@@ -1,0 +1,1133 @@
+"""Production PySide6 QML Bridge for the Phase 6 Learning Center (`LearningCenterPage.qml`)."""
+from __future__ import annotations
+
+from datetime import datetime
+import sqlite3
+import threading
+from typing import Any, Callable
+
+from PySide6.QtCore import Property, QObject, QTimer, Qt, Signal, Slot
+
+from ..desktop_notifications import desktop_side_effects_allowed
+from ..plain_turkish import humanize_error, humanize_workload
+from .desktop_profiler import DesktopMethodProfiler, METHOD_LABELS_TR
+from .guardian_profiler import GuardianBehaviorProfiler, detect_active_workload
+from .observation import LearningObservationTracker
+from .presenter import (
+    MIN_DESKTOP_PROFILE_SAMPLES,
+    MIN_GUARDIAN_BASELINE_SAMPLES,
+    build_research_status_summary,
+    fmt_ts_tr,
+    mode_tr,
+    partition_and_coalesce_research_runs,
+    present_episode,
+    present_lesson,
+    present_proposal,
+    proposal_status_tr,
+)
+from .proposals import ControlledProposalManager
+from .researcher import AutonomousResearchService, _read_system_load
+from .skills import SkillCompiler
+from .store import LearningStore
+
+
+_ACTION_LABELS = {
+    "click": "Tıklama",
+    "scroll": "Kaydırma",
+    "type": "Yazma",
+    "type_text": "Yazma",
+    "focus": "Pencere odaklama",
+    "list_windows": "Pencere listeleme",
+    "get_app_state": "Pencere içeriğini okuma",
+    "run_batch": "Toplu adım",
+    "navigate": "Sayfa gezinme",
+    "screenshot": "Ekran görüntüsü",
+    "read_text": "Dosya okuma",
+    "write_text": "Dosya yazma",
+}
+
+_METRIC_LABELS = {
+    "cpu_temp_c": ("İşlemci sıcaklığı", "°C"),
+    "gpu_temp_c": ("Ekran kartı sıcaklığı", "°C"),
+    "ram_pct": ("Bellek kullanımı", "%"),
+    "cpu_pct": ("İşlemci kullanımı", "%"),
+}
+
+
+def _app_label_tr(app_id: str) -> str:
+    raw = str(app_id or "").strip()
+    mapping = {
+        "org.kde.kcalc": "Hesap Makinesi (KCalc)",
+        "brave-browser": "Brave Tarayıcı",
+        "org.kde.dolphin": "Dolphin Dosya Yöneticisi",
+        "org.kde.okular": "Okular Belge Görüntüleyici",
+        "libreoffice": "LibreOffice",
+        "desktop": "Masaüstü",
+        "browser": "Tarayıcı",
+        "files": "Dosya işlemleri",
+        "system": "Sistem kontrolleri",
+    }
+    return mapping.get(raw, raw)
+
+
+def _empty_progress() -> dict[str, Any]:
+    return {
+        "running": False,
+        "stage_index": 0,
+        "stage_total": 4,
+        "percent": 0,
+        "stage_tr": "",
+        "topic_title_tr": "",
+        "sources": [],
+        "blocker_tr": "",
+        "blocker_tone": "",
+        "outcome_tr": "",
+        "auto_resumed": False,
+    }
+
+
+class LearningCenterBridge(QObject):
+    """Live Qt QObject bridge connecting LearningStore + Profilers + Skills + Research + Proposals to QML."""
+
+    changed = Signal()
+    statusMessageChanged = Signal()
+    researchProgressChanged = Signal()
+    _researchDone = Signal(dict)
+    _researchProgressUpdated = Signal(dict)
+
+    def __init__(
+        self,
+        store: LearningStore,
+        *,
+        skills: SkillCompiler | None = None,
+        desktop_profiler: DesktopMethodProfiler | None = None,
+        guardian_profiler: GuardianBehaviorProfiler | None = None,
+        proposals: ControlledProposalManager | None = None,
+        researcher: AutonomousResearchService | None = None,
+        quota_pct_getter: Callable[[], float | None] | None = None,
+        workload_getter: Callable[[], tuple[str, float, float]] | None = None,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.store = store
+        self.skills = skills or SkillCompiler(store)
+        self.desktop_profiler = desktop_profiler or DesktopMethodProfiler(store)
+        self.guardian_profiler = guardian_profiler or GuardianBehaviorProfiler(store)
+        self.proposals = proposals or ControlledProposalManager(store)
+        self.researcher = researcher or AutonomousResearchService(store, proposals=self.proposals)
+        from .maintenance import LearningMaintenanceEngine
+        self.maintenance = LearningMaintenanceEngine(store)
+        self._maintenance_summary: dict[str, Any] = {}
+        self._quota_pct_getter = quota_pct_getter
+        self._workload_getter = workload_getter
+        self._search_query = ""
+        self._lesson_filter = "all"
+        self._skill_category_filter = "all"
+        self._skill_search_query = ""
+        self._bundled_skills: list[dict[str, Any]] = []
+        self._learned_skills: list[dict[str, Any]] = []
+        self._skill_categories: list[dict[str, Any]] = []
+        self._env_summary: dict[str, Any] = {}
+        self._status_message = ""
+        self._status_tone = "success"
+        self._research_busy = False
+        self._closed = False
+        self._last_refreshed_tr = ""
+        self._research_guard_events: list[dict[str, Any]] = []
+        self._research_progress: dict[str, Any] = _empty_progress()
+        self._observation = LearningObservationTracker(store)
+        self._observation_summary: dict[str, Any] = {}
+        self._researchDone.connect(self._on_research_done, Qt.ConnectionType.QueuedConnection)
+        self._researchProgressUpdated.connect(self._on_research_progress, Qt.ConnectionType.QueuedConnection)
+
+        # Lightweight 45s auto-resume watchdog: detects when gaming/render/heavy load clears and resumes due research!
+        self._auto_resume_timer = QTimer(self)
+        self._auto_resume_timer.setInterval(45_000)
+        self._auto_resume_timer.timeout.connect(self._on_auto_resume_tick)
+
+        self._cache_refresh()
+        self._sync_auto_resume_timer()
+
+    def close(self) -> None:
+        self._closed = True
+        try:
+            self._auto_resume_timer.stop()
+        except Exception:
+            pass
+
+    def _sync_auto_resume_timer(self) -> None:
+        if self._closed:
+            return
+        should_run = bool(
+            self._settings.get("enabled")
+            and (
+                self._settings.get("auto_maintenance_enabled", True)
+                or (
+                    self._settings.get("self_improvement_research")
+                    and str(self._settings.get("research_frequency") or "weekly") != "manual"
+                )
+            )
+        )
+        if should_run:
+            if not self._auto_resume_timer.isActive():
+                self._auto_resume_timer.start()
+        else:
+            if self._auto_resume_timer.isActive():
+                self._auto_resume_timer.stop()
+
+    def _sample_live_system(self) -> tuple[str, float, float]:
+        if callable(self._workload_getter):
+            try:
+                wl, cpu, ram = self._workload_getter()
+                return str(wl or "idle"), float(cpu), float(ram)
+            except Exception:
+                pass
+        try:
+            cpu, ram = _read_system_load()
+            wl = detect_active_workload(cpu_pct=cpu)
+            return wl, cpu, ram
+        except Exception:
+            return "idle", 0.0, 0.0
+
+    def _cache_refresh(self) -> None:
+        self._settings = self.store.get_settings()
+        self._counts = self.store.summary_counts()
+        self._impact_metrics = self.store.compute_impact_metrics()
+        try:
+            self._maintenance_summary = self.maintenance.plain_summary()
+        except Exception:
+            self._maintenance_summary = {}
+        # The overview is independent of the search and archive filters.
+        recent = sorted(self.store.list_lessons(status="active", limit=100),
+                        key=lambda lesson: lesson.get("updated_at", 0), reverse=True)
+        self._recent_lessons = [present_lesson(lesson) for lesson in recent[:3]]
+
+        self._episodes = [
+            present_episode(ep)
+            for ep in self.store.list_episodes(limit=40)
+        ]
+
+        if self._search_query.strip():
+            raw_lessons = self.store.search_lessons(
+                self._search_query,
+                limit=40,
+                include_candidates=True,
+            )
+            if self._lesson_filter == "quarantined":
+                raw_lessons = [
+                    les for les in self.store.list_lessons(status="quarantined", include_quarantined=True)
+                    if self._search_query.casefold() in f"{les['title_tr']} {les['lesson_tr']}".casefold()
+                ]
+        else:
+            if self._lesson_filter == "quarantined":
+                raw_lessons = self.store.list_lessons(status="quarantined", include_quarantined=True)
+            elif self._lesson_filter in ("active", "candidate", "disabled", "archived", "deprecated"):
+                raw_lessons = self.store.list_lessons(status=self._lesson_filter)
+            elif self._lesson_filter == "pinned":
+                raw_lessons = [les for les in self.store.list_lessons(limit=100) if les["pinned"]]
+            else:
+                raw_lessons = self.store.list_lessons(include_quarantined=True, limit=100)
+
+        self._lessons = [present_lesson(les) for les in raw_lessons]
+
+        learned_out: list[dict[str, Any]] = []
+        sq = self._skill_search_query.strip().casefold()
+        for sk in self.skills.list_skills(include_bundled=False):
+            content_res = self.skills.read_skill_content(sk["slug"], allow_candidate=True)
+            conf_pct = int(round(sk["confidence"] * 100))
+            succ = int(sk.get("success_count") or 0)
+            fail = int(sk.get("failure_count") or 0)
+            if sk["status"] == "candidate":
+                conf_meaning = f"Güven %{conf_pct} (doğrulanıyor): Yeterli doğrulanmış başarı kanıtı ve güvenlik taraması tamamlandığında otomatik etkinleşir."
+            elif conf_pct >= 80:
+                conf_meaning = f"Güven %{conf_pct}: {succ} başarılı, {fail} başarısız denemeye göre otomatik doğrulanmış güvenilir beceri."
+            else:
+                conf_meaning = f"Güven %{conf_pct}: Son denemelerde dalgalanma var ({succ} başarılı, {fail} başarısız); dikkatle değerlendirilir."
+            item = {
+                **sk,
+                "origin": "learned",
+                "is_bundled": False,
+                "is_evolved": False,
+                "origin_badge_tr": "Sonradan Öğrenildi",
+                "updated_tr": fmt_ts_tr(sk["updated_at"]),
+                "confidence_pct": conf_pct,
+                "confidence_meaning_tr": conf_meaning,
+                "content_md": content_res.get("content_md", "") if content_res.get("ok") else content_res.get("reason", ""),
+                "caps_text": ", ".join(sk["allowed_capabilities"]),
+                "mode_tr": mode_tr(str(sk["min_mode"])),
+                "preconditions_text": " · ".join(sk.get("preconditions") or []),
+                "verification_text": " · ".join(sk.get("verification") or []),
+                "technical_details_tr": (
+                    f"Beceri kodu: skill:{sk['slug']} v{sk.get('version', 1)} · Kaynak: Sonradan öğrenildi · İzin modu: {sk['min_mode']}\n"
+                    f"Yetenekler: {', '.join(sk['allowed_capabilities']) or 'salt-okunur'}\n"
+                    f"Bütünlük: {'SHA-256 + HMAC doğrulandı' if sk['integrity_ok'] else 'Bütünlük bozuk'} · "
+                    f"Başarı/Hata: {succ}/{fail}\n"
+                    f"Geri alma: {sk.get('rollback_tr') or 'Salt okunur / geri alınabilir'}"
+                ),
+            }
+            if not sq or sq in f"{item['title_tr']} {item['description_tr']} {item['slug']}".casefold():
+                learned_out.append(item)
+        self._learned_skills = learned_out
+        self._skills = list(learned_out)
+
+        all_bundled = self.skills.list_bundled_skills(only_active=False)
+        bundled_active_cnt = sum(1 for b in all_bundled if b["status"] == "active")
+        bundled_evolved_cnt = sum(1 for b in all_bundled if b.get("is_evolved"))
+        self._counts["skills_bundled_total"] = len(all_bundled)
+        self._counts["skills_bundled_active"] = bundled_active_cnt
+        self._counts["skills_bundled_evolved"] = bundled_evolved_cnt
+        self._counts["skills_learned_total"] = int(self._counts.get("skills_active", 0)) + int(self._counts.get("skills_candidate", 0))
+        self._counts["skills_total_active"] = int(self._counts.get("skills_active", 0)) + bundled_active_cnt
+
+        cat_counts: dict[str, int] = {}
+        for b in all_bundled:
+            ck = str(b.get("category") or "")
+            cat_counts[ck] = cat_counts.get(ck, 0) + 1
+        cat_list: list[dict[str, Any]] = [{"key": "all", "label": "Tümü", "count": len(all_bundled)}]
+        for ck, clbl in self.skills.bundled.categories.items():
+            if cat_counts.get(ck, 0) > 0:
+                cat_list.append({"key": ck, "label": clbl, "count": cat_counts[ck]})
+        self._skill_categories = cat_list
+
+        bundled_out: list[dict[str, Any]] = []
+        cat_f = str(self._skill_category_filter or "all").strip().lower()
+        for b in all_bundled:
+            if cat_f and cat_f != "all" and b.get("category") != cat_f:
+                continue
+            if sq and sq not in f"{b['title_tr']} {b['description_tr']} {b['category_tr']} {' '.join(b.get('keywords') or [])}".casefold():
+                continue
+            conf_pct = int(round(float(b["confidence"]) * 100))
+            succ = int(b.get("success_count") or 0)
+            fail = int(b.get("failure_count") or 0)
+            is_evo = bool(b.get("is_evolved"))
+            origin_badge = "Hazır · Geliştirildi" if is_evo else "Hazır Beceri"
+            evo_note = f" · Geliştirme nedeni: {b['evolved_reason_tr']}" if (is_evo and b.get("evolved_reason_tr")) else ""
+            usage_str = f"{succ} başarılı, {fail} başarısız kullanım" if (succ + fail) > 0 else "İlk kullanımdan itibaren hazır"
+            bundled_out.append({
+                **b,
+                "origin_badge_tr": origin_badge,
+                "updated_tr": fmt_ts_tr(b["updated_at"]) if b.get("updated_at") else "Uygulamayla birlikte",
+                "confidence_pct": conf_pct,
+                "confidence_meaning_tr": f"{b['verification_badge_tr']} · {usage_str}{evo_note}",
+                "caps_text": ", ".join(b["allowed_capabilities"]),
+                "mode_tr": mode_tr(str(b["min_mode"])),
+                "preconditions_text": " · ".join(b.get("preconditions") or []),
+                "verification_text": " · ".join(b.get("verification") or []),
+                "technical_details_tr": (
+                    f"Beceri kodu: skill:{b['slug']} v{b.get('version', 1)} · Kategori: {b['category_tr']} · Çalışma yolu: {b['execution_mode_tr']}\n"
+                    f"İzin modu: {b['min_mode']} · Yetenekler: {', '.join(b['allowed_capabilities']) or 'salt-okunur'}\n"
+                    f"Doğrulama: {b['verification_badge_tr']} · Bütünlük: Katalog SHA-256 doğrulandı · Başarı/Hata: {succ}/{fail}\n"
+                    f"Geri alma: {b.get('rollback_tr') or 'Salt okunur / geri alınabilir'}"
+                ),
+            })
+        self._bundled_skills = bundled_out
+
+        envp = self.skills.bundled.env_profile
+        is_ver, _, ver_badge = envp.verification_status(["cachyos-kde-wayland"])
+        self._env_summary = {
+            "distro_name": envp.distro_name,
+            "desktop_label": envp.desktop_label_tr,
+            "pkg_manager": envp.pkg_manager_label_tr,
+            "gpu_stack": envp.gpu_stack_label_tr,
+            "audio_stack": envp.audio_stack_label_tr,
+            "verified_on_current_os": is_ver,
+            "verification_badge_tr": ver_badge,
+            "catalog_version": self.skills.bundled.catalog_version,
+        }
+
+        desk_out: list[dict[str, Any]] = []
+        for p in self.desktop_profiler.list_profiles(limit=50):
+            sample_cnt = int(p.get("sample_count", int(p["success_count"]) + int(p["failure_count"])))
+            min_s = int(p.get("min_samples", MIN_DESKTOP_PROFILE_SAMPLES))
+            ready = bool(p.get("ready", sample_cnt >= min_s))
+            method_lbl = METHOD_LABELS_TR.get(str(p["method_tier"]), str(p["method_tier"]))
+            if ready:
+                summary_tr = f"Tercih edilen yöntem: {method_lbl} · Başarı: {p['success_count']}/{sample_cnt}"
+                badge_tr = f"~{round(float(p['ewma_latency_ms']))} ms"
+            else:
+                summary_tr = f"Yeterli ölçüm toplanıyor ({sample_cnt}/{min_s} ölçüm) · Henüz kesin hız profili belirlenmedi"
+                badge_tr = "Öğrenme devam ediyor"
+            desk_out.append({
+                **p,
+                "sample_count": sample_cnt,
+                "min_samples": min_s,
+                "ready": ready,
+                "updated_tr": fmt_ts_tr(p["updated_at"]),
+                "app_label_tr": _app_label_tr(p["app_id"]),
+                "action_label_tr": _ACTION_LABELS.get(str(p["action_kind"]), str(p["action_kind"])),
+                "method_label_tr": method_lbl,
+                "summary_tr": summary_tr,
+                "badge_tr": badge_tr,
+                "confidence_pct": int(round(p["confidence"] * 100)),
+                "scroll_text": f"{p['scroll_ticks_ema']:.1f} adım" if p["scroll_ticks_ema"] is not None else "—",
+                "settling_text": f"{int(p['settling_ms_p90'])} ms" if p["settling_ms_p90"] is not None else "—",
+                "technical_details_tr": (
+                    f"Uygulama: {p['app_id']} · İşlem: {p['action_kind']} · Katman: {p['method_tier']}\n"
+                    f"EWMA gecikme: {p['ewma_latency_ms']:.1f} ms · Ekran görüntüsü ort.: {p.get('screenshots_ema', 0.0):.2f} · "
+                    f"Ölçüm: {sample_cnt}/{min_s} · Güven: %{int(round(p['confidence'] * 100))}"
+                ),
+            })
+        self._desktop_profiles = desk_out
+
+        guardian_out: list[dict[str, Any]] = []
+        for g in self.guardian_profiler.list_profiles():
+            m_label, unit = _METRIC_LABELS.get(str(g["metric_key"]), (str(g["metric_key"]), ""))
+            w_label = humanize_workload(str(g["workload_mode"]))
+            sample_cnt = int(g["sample_count"])
+            min_s = int(g.get("min_samples", MIN_GUARDIAN_BASELINE_SAMPLES))
+            drift = bool(g["drift_flagged"])
+            ready = bool(g.get("ready", sample_cnt >= min_s and not drift))
+
+            if drift:
+                normal_tr = "Anormal artış algılandı — öğrenme durduruldu"
+                status_tone = "danger"
+                progress_tr = f"Beklenmeyen sürekli yükselme nedeniyle profil donduruldu · {sample_cnt} ölçüm · {fmt_ts_tr(g['updated_at'])}"
+            elif not ready:
+                normal_tr = "Öğrenme devam ediyor"
+                status_tone = "muted"
+                progress_tr = f"Yeterli ölçüm toplanıyor ({sample_cnt}/{min_s} ölçüm) · Henüz normal davranış sonucu üretilmedi · Son ölçüm: {fmt_ts_tr(g['updated_at'])}"
+            else:
+                normal_tr = f"Normal aralık: ~{float(g['median_val']):.1f} {unit}".strip()
+                status_tone = "success"
+                progress_tr = f"{sample_cnt} ölçümle öğrenildi · Son güncelleme: {fmt_ts_tr(g['updated_at'])}"
+
+            ceil = g.get("critical_ceiling")
+            ceil_txt = f" · Değişmez kritik tavan: {ceil}{unit}" if ceil is not None else ""
+            guardian_out.append({
+                **g,
+                "min_samples": min_s,
+                "ready": ready,
+                "status_tone": status_tone,
+                "updated_tr": fmt_ts_tr(g["updated_at"]),
+                "metric_label_tr": m_label,
+                "workload_label_tr": w_label,
+                "normal_summary_tr": normal_tr,
+                "progress_tr": progress_tr,
+                "technical_details_tr": (
+                    f"Metrik: {g['metric_key']} ({g['workload_mode']}) · Medyan: {float(g['median_val']):.1f} · "
+                    f"MAD: {float(g['mad_val']):.2f} · Temiz çapa: {float(g['frozen_anchor_val']):.1f}{ceil_txt}\n"
+                    f"Ölçüm: {sample_cnt}/{min_s} · Güncelleme: {fmt_ts_tr(g['updated_at'])}"
+                ),
+            })
+        self._guardian_profiles = guardian_out
+
+        self._proposals = [
+            present_proposal(pr)
+            for pr in self.proposals.list_proposals()
+        ]
+
+        raw_runs = self.researcher.list_runs(limit=120)
+        real_runs, guard_events = partition_and_coalesce_research_runs(raw_runs)
+        self._research_runs = real_runs
+        self._research_guard_events = guard_events
+
+        quota_now = self._read_current_quota_pct()
+        active_wl, cpu_now, ram_now = self._sample_live_system()
+        self._research_status = build_research_status_summary(
+            settings=self._settings,
+            real_runs=self._research_runs,
+            guard_events=self._research_guard_events,
+            busy=self._research_busy,
+            quota_now=quota_now,
+            active_workload=active_wl,
+            weekly_completed_count=self.researcher.weekly_completed_count(),
+            daily_quota_used_pct=self.researcher.daily_quota_used_pct(),
+            cpu_pct=cpu_now,
+            ram_pct=ram_now,
+            last_refreshed_tr=self._last_refreshed_tr,
+        )
+        self._observation_summary = self._observation.summarize()
+
+    def _read_current_quota_pct(self) -> float | None:
+        if callable(self._quota_pct_getter):
+            try:
+                val = self._quota_pct_getter()
+                return float(val) if val is not None else None
+            except Exception:
+                return None
+        return None
+
+    def _set_status(self, msg: str, tone: str = "success") -> None:
+        self._status_message = msg
+        self._status_tone = tone
+        self.statusMessageChanged.emit()
+
+    # ---- Properties ----
+
+    @Property("QVariantMap", notify=changed)
+    def settings(self) -> dict[str, Any]:
+        return dict(self._settings)
+
+    @Property("QVariantMap", notify=changed)
+    def counts(self) -> dict[str, Any]:
+        return dict(self._counts)
+
+    @Property("QVariantMap", notify=changed)
+    def impactMetrics(self) -> dict[str, Any]:
+        return dict(self._impact_metrics)
+
+    @Property("QVariantList", notify=changed)
+    def episodes(self) -> list[dict[str, Any]]:
+        return list(self._episodes)
+
+    @Property("QVariantList", notify=changed)
+    def recentLessons(self) -> list[dict[str, Any]]:
+        return list(self._recent_lessons)
+
+    @Property("QVariantList", notify=changed)
+    def lessons(self) -> list[dict[str, Any]]:
+        return list(self._lessons)
+
+    @Property("QVariantList", notify=changed)
+    def skillsList(self) -> list[dict[str, Any]]:
+        return list(self._skills)
+
+    @Property("QVariantList", notify=changed)
+    def bundledSkillsList(self) -> list[dict[str, Any]]:
+        return list(self._bundled_skills)
+
+    @Property("QVariantList", notify=changed)
+    def learnedSkillsList(self) -> list[dict[str, Any]]:
+        return list(self._learned_skills)
+
+    @Property("QVariantList", notify=changed)
+    def skillCategories(self) -> list[dict[str, Any]]:
+        return list(self._skill_categories)
+
+    @Property("QVariantMap", notify=changed)
+    def environmentSummary(self) -> dict[str, Any]:
+        return dict(self._env_summary)
+
+    @Property(str, notify=changed)
+    def skillCategoryFilter(self) -> str:
+        return self._skill_category_filter
+
+    @Property(str, notify=changed)
+    def skillSearchQuery(self) -> str:
+        return self._skill_search_query
+
+    @Property("QVariantList", notify=changed)
+    def desktopProfiles(self) -> list[dict[str, Any]]:
+        return list(self._desktop_profiles)
+
+    @Property("QVariantList", notify=changed)
+    def guardianProfiles(self) -> list[dict[str, Any]]:
+        return list(self._guardian_profiles)
+
+    @Property("QVariantList", notify=changed)
+    def proposalsList(self) -> list[dict[str, Any]]:
+        return list(self._proposals)
+
+    @Property("QVariantList", notify=changed)
+    def researchRuns(self) -> list[dict[str, Any]]:
+        return list(self._research_runs)
+
+    @Property("QVariantList", notify=changed)
+    def researchGuardEvents(self) -> list[dict[str, Any]]:
+        return list(self._research_guard_events)
+
+    @Property("QVariantMap", notify=changed)
+    def researchStatus(self) -> dict[str, Any]:
+        return dict(self._research_status)
+
+    @Property("QVariantMap", notify=changed)
+    def observationSummary(self) -> dict[str, Any]:
+        return dict(self._observation_summary)
+
+    @Property("QVariantMap", notify=researchProgressChanged)
+    def researchProgress(self) -> dict[str, Any]:
+        return dict(self._research_progress)
+
+    @Property(bool, notify=changed)
+    def researchBusy(self) -> bool:
+        return bool(self._research_busy)
+
+    @Property(str, notify=statusMessageChanged)
+    def statusMessage(self) -> str:
+        return self._status_message
+
+    @Property(str, notify=statusMessageChanged)
+    def statusTone(self) -> str:
+        return self._status_tone
+
+    @Property(str, notify=changed)
+    def lessonFilter(self) -> str:
+        return self._lesson_filter
+
+    # ---- Auto-Resume & Research Runner ----
+
+    def _start_research_thread(
+        self,
+        *,
+        force_manual: bool,
+        trigger_mode: str,
+        allow_network: bool = True,
+        auto_resumed: bool = False,
+        workload_mode: str | None = None,
+        cpu_pct: float | None = None,
+        ram_pct: float | None = None,
+    ) -> bool:
+        if self._research_busy or self._closed:
+            return False
+        self._research_busy = True
+        self._research_progress = {
+            "running": True,
+            "stage_index": 1,
+            "stage_total": 4,
+            "percent": 15,
+            "stage_tr": (
+                "Duraklatma nedeni kalktı; otonom araştırma otomatik olarak devam ediyor…"
+                if auto_resumed
+                else "Sistem durumu, iş yükü ve kota korumaları denetleniyor…"
+            ),
+            "topic_title_tr": "",
+            "sources": [],
+            "blocker_tr": "",
+            "blocker_tone": "",
+            "outcome_tr": "",
+            "auto_resumed": auto_resumed,
+        }
+        self._cache_refresh()
+        self.changed.emit()
+        self.researchProgressChanged.emit()
+        quota_now = self._read_current_quota_pct()
+
+        def _emit_prog(payload: dict[str, Any]) -> None:
+            if not self._closed:
+                self._researchProgressUpdated.emit({**payload, "auto_resumed": auto_resumed})
+
+        def _worker() -> None:
+            try:
+                res = self.researcher.run_cycle(
+                    provider="local_only",
+                    uses_model=False,
+                    remaining_quota_pct=quota_now,
+                    allow_network=allow_network,
+                    gui_open=True,
+                    trigger_mode=trigger_mode,
+                    workload_mode=workload_mode,
+                    cpu_pct=cpu_pct,
+                    ram_pct=ram_pct,
+                    force_manual=force_manual,
+                    # Do NOT spam guard rows on manual UI clicks or automatic UI resume checks!
+                    record_blocked=False,
+                    on_progress=_emit_prog,
+                )
+            except Exception as exc:
+                err_tr = humanize_error(exc, fallback="Araştırma tamamlanamadı.")
+                _emit_prog({
+                    "running": False,
+                    "stage_index": 0,
+                    "stage_total": 4,
+                    "percent": 0,
+                    "stage_tr": "Araştırma tamamlanamadı",
+                    "topic_title_tr": "",
+                    "sources": [],
+                    "blocker_tr": err_tr,
+                    "blocker_tone": "danger",
+                    "outcome_tr": "",
+                })
+                res = {"ok": False, "reason_tr": err_tr}
+            if not self._closed:
+                self._researchDone.emit({**res, "_auto_resumed": auto_resumed})
+
+        threading.Thread(target=_worker, daemon=True, name="jarvis-learning-research").start()
+        return True
+
+    def check_and_auto_resume(
+        self,
+        *,
+        trigger_mode: str = "gui_auto_resume",
+        allow_network: bool | None = None,
+    ) -> bool:
+        """Automatically resume due autonomous research when pause conditions (game/load) clear."""
+        if self._research_busy or self._closed:
+            return False
+        cfg = self.store.get_settings()
+        if not cfg.get("enabled") or not cfg.get("self_improvement_research"):
+            return False
+        if str(cfg.get("research_frequency") or "weekly") == "manual":
+            return False
+        quota_now = self._read_current_quota_pct()
+        wl, cpu_now, ram_now = self._sample_live_system()
+        gate = self.researcher.check_preconditions(
+            provider="local_only",
+            uses_model=False,
+            remaining_quota_pct=quota_now,
+            gui_open=True,
+            workload_mode=wl,
+            cpu_pct=cpu_now,
+            ram_pct=ram_now,
+            force_manual=False,
+        )
+        if not gate.get("allowed"):
+            return False
+        if self.researcher._pick_next_topic() is None:
+            return False
+        use_net = desktop_side_effects_allowed() if allow_network is None else bool(allow_network)
+        started = self._start_research_thread(
+            force_manual=False,
+            trigger_mode=trigger_mode,
+            allow_network=use_net,
+            auto_resumed=True,
+            workload_mode=wl,
+            cpu_pct=cpu_now,
+            ram_pct=ram_now,
+        )
+        if started:
+            self._set_status("Duraklatma nedeni ortadan kalktı; otonom araştırma otomatik olarak devam ediyor…", "success")
+        return started
+
+    def _clear_stale_progress_blocker(self) -> None:
+        if self._research_busy:
+            return
+        if self._research_progress.get("blocker_tr") and not self._research_status.get("blocker_tr"):
+            self._research_progress = _empty_progress()
+            self.researchProgressChanged.emit()
+
+    def _on_auto_resume_tick(self) -> None:
+        if self._closed or self._research_busy:
+            return
+        # Always refresh live workload status cleanly (zero DB writes)
+        prev_state = str(self._research_status.get("current_state_tr") or "")
+        prev_blocker = str(self._research_status.get("blocker_tr") or "")
+        self._cache_refresh()
+        self._clear_stale_progress_blocker()
+        if (
+            str(self._research_status.get("current_state_tr") or "") != prev_state
+            or str(self._research_status.get("blocker_tr") or "") != prev_blocker
+        ):
+            self.changed.emit()
+        # In real desktop sessions (never uninvited in unit tests), run due idle learning maintenance
+        # (0 LLM quota) and auto-resume due research as soon as pause clears!
+        if desktop_side_effects_allowed():
+            if self._settings.get("auto_maintenance_enabled", True) and self.maintenance.due_cadences():
+                try:
+                    m_res = self.maintenance.run_maintenance(cadence="auto", force=False)
+                    if m_res.get("status") == "completed":
+                        self._cache_refresh()
+                        self.changed.emit()
+                except Exception:
+                    pass
+            if self._settings.get("self_improvement_research"):
+                self.check_and_auto_resume(trigger_mode="gui_auto_resume", allow_network=True)
+
+    # ---- Slots ----
+
+    @Slot()
+    def refresh(self) -> None:
+        self._cache_refresh()
+        self._clear_stale_progress_blocker()
+        self._sync_auto_resume_timer()
+        self.changed.emit()
+
+    @Slot()
+    def refreshFromUser(self) -> None:
+        """Explicit user click on 'Yenile': updates live status, gives immediate feedback, and resumes if unblocked."""
+        self._last_refreshed_tr = datetime.now().strftime("%H:%M:%S")
+        self._cache_refresh()
+        self._clear_stale_progress_blocker()
+        self._sync_auto_resume_timer()
+        self.changed.emit()
+
+        if self._research_busy:
+            self._set_status(f"Güncellendi ({self._last_refreshed_tr}) · Otonom araştırma şu an devam ediyor…", "success")
+            return
+
+        # If autonomous research is due and pause condition has cleared, resume immediately!
+        if desktop_side_effects_allowed() and self.check_and_auto_resume(trigger_mode="user_refresh_resume", allow_network=True):
+            return
+
+        cur_state = str(self._research_status.get("current_state_tr") or "Güncel")
+        tone = str(self._research_status.get("current_state_tone") or "success")
+        badge_tone = "warning" if tone == "warning" else "success"
+        self._set_status(f"Güncellendi ({self._last_refreshed_tr}) · Araştırma durumu: {cur_state}", badge_tone)
+
+    @Slot(str, bool)
+    def setSettingBool(self, key: str, value: bool) -> None:
+        self.store.update_settings(**{key: bool(value)})
+        self._cache_refresh()
+        self._sync_auto_resume_timer()
+        self.changed.emit()
+        self._set_status("Öğrenme ayarı güncellendi.", "success")
+        if key == "self_improvement_research" and value and desktop_side_effects_allowed():
+            self.check_and_auto_resume(trigger_mode="enabled_resume", allow_network=True)
+
+    @Slot(str, int)
+    def setSettingInt(self, key: str, value: int) -> None:
+        self.store.update_settings(**{key: int(value)})
+        self._cache_refresh()
+        self._sync_auto_resume_timer()
+        self.changed.emit()
+        self._set_status("Araştırma sınırı güncellendi.", "success")
+
+    @Slot(str, str)
+    def setSettingStr(self, key: str, value: str) -> None:
+        self.store.update_settings(**{key: str(value)})
+        self._cache_refresh()
+        self._sync_auto_resume_timer()
+        self.changed.emit()
+        self._set_status("Araştırma tercihi güncellendi.", "success")
+
+    @Slot(str)
+    def setSearchQuery(self, query: str) -> None:
+        self._search_query = str(query or "")
+        self._cache_refresh()
+        self.changed.emit()
+
+    @Slot(str)
+    def setLessonFilter(self, filt: str) -> None:
+        self._lesson_filter = str(filt or "all")
+        self._cache_refresh()
+        self.changed.emit()
+
+    @Slot(str, bool)
+    def togglePinLesson(self, lesson_id: str, pinned: bool) -> None:
+        if self.store.set_lesson_state(lesson_id, pinned=bool(pinned)):
+            self._cache_refresh()
+            self.changed.emit()
+            self._set_status(
+                "Ders sabitlendi; zamanla unutulmayacak." if pinned else "Ders sabitlemesi kaldırıldı.",
+                "success",
+            )
+
+    @Slot(str, bool)
+    def setLessonEnabled(self, lesson_id: str, enabled: bool) -> None:
+        target_st = "active" if enabled else "disabled"
+        ok = self.store.set_lesson_state(lesson_id, status=target_st)
+        self._cache_refresh()
+        self.changed.emit()
+        if ok:
+            self._set_status("Ders etkinleştirildi." if enabled else "Ders devre dışı bırakıldı (silinmedi; istediğinizde tekrar açabilirsiniz).", "success")
+        else:
+            self._set_status("Güvenlik filtresine takılan ders etkinleştirilemez.", "error")
+
+    @Slot(str, str)
+    def setLessonStatus(self, lesson_id: str, status: str) -> None:
+        ok = self.store.set_lesson_state(lesson_id, status=status)
+        self._cache_refresh()
+        self.changed.emit()
+        if ok:
+            self._set_status("Ders etkinleştirildi." if status == "active" else "Ders durumu güncellendi.", "success")
+        else:
+            self._set_status("Güvenlik filtresine takılan veya geçersiz ders etkinleştirilemez.", "error")
+
+    @Slot(str)
+    def deleteLesson(self, lesson_id: str) -> None:
+        if self.store.delete_lesson(lesson_id):
+            self._cache_refresh()
+            self.changed.emit()
+            self._set_status("Ders kalıcı olarak silindi ve kendiliğinden geri gelmesi engellendi.", "success")
+
+    @Slot(str)
+    def deleteEpisode(self, episode_id: str) -> None:
+        if self.store.delete_episode(episode_id):
+            self._cache_refresh()
+            self.changed.emit()
+            self._set_status("Görev deneyimi kaydı silindi.", "success")
+
+    @Slot(str)
+    def deleteResearchRun(self, run_id: str) -> None:
+        if self.researcher.delete_run(run_id):
+            self._cache_refresh()
+            self.changed.emit()
+            self._set_status("Araştırma kaydı silindi.", "success")
+
+    @Slot(str)
+    def deleteResearchRunsCsv(self, ids_csv: str) -> None:
+        ids = [x.strip() for x in str(ids_csv or "").split(",") if x.strip()]
+        deleted = self.researcher.delete_runs(ids)
+        if deleted > 0:
+            self._cache_refresh()
+            self.changed.emit()
+            self._set_status(
+                f"{deleted} koruma kaydı silindi." if deleted > 1 else "Kayıt silindi.",
+                "success",
+            )
+
+    @Slot(str)
+    def clearResearchHistory(self, scope: str = "all") -> None:
+        sc = str(scope or "all").strip().lower()
+        deleted = self.researcher.clear_runs(scope=sc)
+        self._cache_refresh()
+        self.changed.emit()
+        if deleted <= 0:
+            self._set_status("Temizlenecek kayıt bulunamadı.", "success")
+        elif sc == "guard":
+            self._set_status(f"Koruma ve duraklatma kayıtları temizlendi ({deleted} kayıt).", "success")
+        elif sc == "research":
+            self._set_status(f"Gerçek araştırma geçmişi temizlendi ({deleted} kayıt). Öğrenilen dersler korundu.", "success")
+        else:
+            self._set_status(f"Tüm araştırma geçmişi temizlendi ({deleted} kayıt). Öğrenilen dersler korundu.", "success")
+
+    def _skill_display_title(self, slug: str) -> str:
+        for sk in (*self._learned_skills, *self._bundled_skills):
+            if sk.get("slug") == slug and sk.get("title_tr"):
+                return str(sk["title_tr"])
+        return "Beceri"
+
+    @Slot(str)
+    def setSkillCategoryFilter(self, category: str) -> None:
+        self._skill_category_filter = str(category or "all").strip().lower() or "all"
+        self._cache_refresh()
+        self.changed.emit()
+
+    @Slot(str)
+    def setSkillSearchQuery(self, query: str) -> None:
+        self._skill_search_query = str(query or "")[:120]
+        self._cache_refresh()
+        self.changed.emit()
+
+    @Slot(str)
+    def resetBundledSkill(self, slug: str) -> None:
+        title = self._skill_display_title(slug)
+        res = self.skills.reset_bundled_skill(slug)
+        self._cache_refresh()
+        self.changed.emit()
+        if res.get("ok"):
+            self._set_status(f"«{title}» becerisi varsayılan hazır sürümüne döndürüldü.", "success")
+        else:
+            self._set_status(str(res.get("reason") or "Hazır beceri sıfırlanamadı."), "error")
+
+    @Slot(str)
+    def approveSkill(self, slug: str) -> None:
+        title = self._skill_display_title(slug)
+        res = self.skills.approve_skill(slug)
+        self._cache_refresh()
+        self.changed.emit()
+        if res.get("ok"):
+            self._set_status(f"«{title}» becerisi onaylandı ve etkinleştirildi.", "success")
+        else:
+            self._set_status(str(res.get("reason") or "Beceri onaylanamadı."), "error")
+
+    @Slot(str, bool)
+    def setSkillEnabled(self, slug: str, enabled: bool) -> None:
+        ok = self.skills.set_skill_enabled(slug, bool(enabled))
+        self._cache_refresh()
+        self.changed.emit()
+        if ok:
+            self._set_status("Beceri açıldı." if enabled else "Beceri kapatıldı.", "success")
+        else:
+            self._set_status("Beceri dosyası bütünlük doğrulamasından geçemedi.", "error")
+
+    @Slot(str)
+    def deleteSkill(self, slug: str) -> None:
+        title = self._skill_display_title(slug)
+        if self.skills.delete_skill(slug):
+            self._cache_refresh()
+            self.changed.emit()
+            self._set_status(f"«{title}» becerisi kalıcı olarak kaldırıldı.", "success")
+
+    # ---- Selective clean-up (2026-12-13): preview with reasons -> backup -> reversible archive ----
+    @Property("QVariantMap", notify=changed)
+    def cleanupPreview(self) -> dict:
+        return getattr(self, "_cleanup_preview", {}) or {}
+
+    @Slot()
+    def previewCleanup(self) -> None:
+        from .cleanup import plan_episode_corrections, plan_lesson_cleanup
+        lessons = plan_lesson_cleanup(self.store.lesson_rows())
+        episodes = plan_episode_corrections(self.store.list_episodes(limit=200))
+        self._cleanup_preview = {
+            "lessons": lessons,
+            "episodes": episodes,
+            "lessonCount": len(lessons),
+            "episodeCount": len(episodes),
+        }
+        self.changed.emit()
+        self._set_status(
+            f"Önizleme: {len(lessons)} ders arşivlenecek, {len(episodes)} yanlış başarı kaydı düzeltilecek. "
+            "Hiçbir şey silinmez; uygulamadan önce yedek alınır.", "info")
+
+    @Slot()
+    def applyCleanup(self) -> None:
+        plan = self.cleanupPreview
+        if not plan:
+            self._set_status("Önce temizlik önizlemesini aç.", "warning")
+            return
+        try:
+            dest = self.store.backup("before-cleanup")
+        except (OSError, sqlite3.Error):
+            self._set_status("Yedek alınamadı; hiçbir kayıt değiştirilmedi.", "error")
+            return
+        n_les = self.store.set_lessons_status([x["id"] for x in plan.get("lessons", [])], "archived")
+        n_ep = self.store.mark_episodes_corrected([x["id"] for x in plan.get("episodes", [])])
+        self._cleanup_preview = {}
+        self._cache_refresh()
+        self.changed.emit()
+        self._set_status(f"{n_les} ders arşivlendi, {n_ep} kayıt düzeltildi. Yedek: {dest.name}", "success")
+
+    @Slot(str, str)
+    def setCategoryStatus(self, kind: str, status: str) -> None:
+        """Category reset: archive (or re-activate) every non-pinned lesson of one kind."""
+        if status not in ("archived", "active"):
+            return
+        rows = [r for r in self.store.lesson_rows()
+                if r.get("kind") == kind and not r.get("pinned") and r.get("status") != "quarantined"]
+        if status == "archived":
+            try:
+                self.store.backup(f"before-{kind}")
+            except (OSError, sqlite3.Error):
+                self._set_status("Yedek alınamadı; hiçbir kayıt değiştirilmedi.", "error")
+                return
+        n = self.store.set_lessons_status([r["id"] for r in rows if r.get("status") != status], status)
+        self._cache_refresh()
+        self.changed.emit()
+        from .cleanup import CATEGORY_LABELS
+        label = CATEGORY_LABELS.get(kind, kind)
+        self._set_status(f"{label}: {n} ders {'arşivlendi' if status == 'archived' else 'yeniden etkinleştirildi'}.", "success")
+
+    @Slot()
+    def archiveAllLessons(self) -> None:
+        """Bulk reset: every non-pinned lesson is archived (pinned and research findings stay)."""
+        try:
+            dest = self.store.backup("before-bulk-reset")
+        except (OSError, sqlite3.Error):
+            self._set_status("Yedek alınamadı; hiçbir kayıt değiştirilmedi.", "error")
+            return
+        ids = [r["id"] for r in self.store.lesson_rows()
+               if not r.get("pinned") and r.get("kind") != "research_finding"
+               and r.get("status") not in ("archived", "quarantined")]
+        n = self.store.set_lessons_status(ids, "archived")
+        self._cache_refresh()
+        self.changed.emit()
+        self._set_status(f"{n} ders arşivlendi (sabitlenenler ve araştırma bulguları korundu). Yedek: {dest.name}", "success")
+
+    @Slot()
+    def resetDesktopProfiles(self) -> None:
+        # Archive the old measurements first: a reset is a new baseline, not data loss (2026-12-13).
+        try:
+            self.store.backup("before-profile-reset")
+        except (OSError, sqlite3.Error):
+            self._set_status("Yedek alınamadı; hız profilleri sıfırlanmadı.", "error")
+            return
+        self.desktop_profiler.reset_profiles()
+        self._cache_refresh()
+        self.changed.emit()
+        self._set_status("Uygulama hız profilleri sıfırlandı.", "success")
+
+    @Property("QVariantMap", notify=changed)
+    def maintenanceSummary(self) -> dict:
+        return dict(self._maintenance_summary)
+
+    @Slot(str)
+    def runMaintenanceNow(self, cadence: str = "auto") -> None:
+        res = self.maintenance.run_maintenance(cadence=str(cadence or "auto"), force=True)
+        self._cache_refresh()
+        self.changed.emit()
+        self._set_status(str(res.get("summary_tr") or "Öğrenme bakımı tamamlandı."), "success" if res.get("ok") else "error")
+
+    @Slot(str)
+    def restoreLearningBackup(self, filename: str) -> None:
+        res = self.store.restore_backup(filename)
+        self._cache_refresh()
+        self.changed.emit()
+        if res.get("ok"):
+            self._set_status(
+                f"Yedek geri yüklendi: {res.get('restored')} (önceki durum korundu: {res.get('safety_backup')}).",
+                "success",
+            )
+        else:
+            self._set_status(str(res.get("reason") or "Yedek geri yüklenemedi."), "error")
+
+    @Slot(str)
+    def reactivateLesson(self, lesson_id: str) -> None:
+        ok = self.store.set_lesson_state(str(lesson_id), status="active")
+        self._cache_refresh()
+        self.changed.emit()
+        self._set_status(
+            "Arşivlenen ders yeniden etkinleştirildi." if ok else "Ders yeniden etkinleştirilemedi.",
+            "success" if ok else "warning",
+        )
+
+    @Slot()
+    def resetGuardianProfiles(self) -> None:
+        try:
+            self.store.backup("before-guardian-profile-reset")
+        except (OSError, sqlite3.Error):
+            self._set_status("Yedek alınamadı; normal davranış profilleri sıfırlanmadı.", "error")
+            return
+        self.guardian_profiler.reset_profiles()
+        self._cache_refresh()
+        self.changed.emit()
+        self._set_status("Sistemin normal davranış profilleri sıfırlandı.", "success")
+
+    @Slot(str, str)
+    def actOnProposal(self, proposal_id: str, action: str) -> None:
+        props = {p["id"]: p for p in self.proposals.list_proposals()}
+        pr = props.get(str(proposal_id)) or {}
+        is_real_worktree = bool((pr.get("test_report") or {}).get("isolated_worktree"))
+        res = self.proposals.transition_proposal(
+            proposal_id,
+            action,
+            owner_physical_confirmed=(action == "approve_apply"),
+            apply_to_disk=is_real_worktree and action in ("approve_apply", "rollback"),
+        )
+        self._cache_refresh()
+        self.changed.emit()
+        if res.get("ok"):
+            st = str(res.get("status") or "")
+            if st == "applied":
+                self._set_status("Geliştirme önerisi onaylandı ve uygulandı.", "success")
+            elif st == "rejected":
+                self._set_status("Geliştirme önerisi reddedildi.", "success")
+            elif st == "rolled_back":
+                self._set_status("Uygulanan değişiklik önceki sürüme geri alındı.", "success")
+            else:
+                self._set_status(f"Öneri durumu güncellendi: {proposal_status_tr(st)}.", "success")
+        else:
+            self._set_status(
+                humanize_error(res.get("reason"), fallback="Geliştirme önerisi işlemi uygulanamadı."),
+                "error",
+            )
+
+    @Slot(str)
+    def deleteProposal(self, proposal_id: str) -> None:
+        if self.proposals.delete_proposal(proposal_id):
+            self._cache_refresh()
+            self.changed.emit()
+            self._set_status("Geliştirme önerisi silindi.", "success")
+
+    @Slot()
+    def runResearchNow(self) -> None:
+        """Manually trigger one bounded, zero-paid-API research cycle with live progress & source streaming."""
+        if self._research_busy:
+            return
+        wl: str | None = None
+        cpu_now: float | None = None
+        ram_now: float | None = None
+        if callable(self._workload_getter):
+            wl, cpu_now, ram_now = self._sample_live_system()
+        self._start_research_thread(
+            force_manual=True,
+            trigger_mode="manual_ui",
+            allow_network=True,
+            auto_resumed=False,
+            workload_mode=wl,
+            cpu_pct=cpu_now,
+            ram_pct=ram_now,
+        )
+
+    @Slot(dict)
+    def _on_research_progress(self, payload: dict) -> None:
+        if self._closed:
+            return
+        self._research_progress = {**_empty_progress(), **dict(payload or {})}
+        self.researchProgressChanged.emit()
+
+    @Slot(dict)
+    def _on_research_done(self, res: dict) -> None:
+        if self._closed:
+            return
+        self._research_busy = False
+        self._last_refreshed_tr = datetime.now().strftime("%H:%M:%S")
+        self._cache_refresh()
+        self.changed.emit()
+        self.researchProgressChanged.emit()
+        auto_res = bool(res.get("_auto_resumed"))
+        if res.get("ok"):
+            prefix = "Otonom araştırma otomatik devam etti ve tamamlandı" if auto_res else "Araştırma tamamlandı"
+            self._set_status(f"{prefix}: {res.get('topic_title_tr', '')}", "success")
+        else:
+            msg = str(res.get("reason_tr") or res.get("pause_reason_tr") or "Araştırma şu an başlatılmadı.")
+            self._set_status(humanize_error(msg, fallback="Araştırma şu an başlatılmadı."), "warning")

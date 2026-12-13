@@ -1,0 +1,1462 @@
+{
+  "schema_version": 1,
+  "catalog_version": "6.8.0",
+  "target_audience": "windows_to_linux_beginners",
+  "verified_platforms_note": "Öncelikle CachyOS + KDE Plasma Wayland üzerinde gerçek günlük görevlerle doğrulanmıştır; diğer dağıtımlarda genel yöntem uyarlaması açıkça test edilmemiş olarak işaretlenir.",
+  "categories": {
+    "packages_apps": "Program Kurma ve Güncelleme",
+    "windows_alternatives": "Windows Alternatifleri",
+    "package_troubleshoot": "Paket ve Bağımlılık Sorunları",
+    "system_health_perf": "Sistem Sağlığı ve Disk Temizliği",
+    "network_audio_hw": "İnternet, Ses ve Donanım",
+    "desktop_customization": "Tema, Panel ve Masaüstü",
+    "gaming_drivers": "Steam, Proton ve Oyunlar",
+    "security_backup_recovery": "Güvenlik, Yedekleme ve Kurtarma"
+  },
+  "skills": [
+    {
+      "slug": "linux_install_program",
+      "category": "packages_apps",
+      "title_tr": "Linux'ta güvenli program kurma",
+      "description_tr": "İstenen program için önce {pkg_manager} kaynaklarını tarar, bağımlılık önizlemesi sunar ve yalnızca kullanıcı onayı ile kurulum hazırlar.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "root",
+      "allowed_capabilities": ["packages.discover_sources", "packages.discover_external_sources", "packages.prepare_install", "packages.install_user_release", "packages.verify_installed"],
+      "keywords": ["program", "uygulama", "kur", "yukle", "indir", "kurulum", "paket", "install", "setup", "exe"],
+      "domain_tags": ["packages", "apps", "install"],
+      "preconditions": ["Program adı veya kullanım amacı net olmalı.", "Kurulum için Root modu ve açık kullanıcı/Polkit onayı gerekir."],
+      "steps": [
+        "İstenen programın sistemde zaten kurulu olup olmadığını ve mevcut kaynaklarını (`packages.discover_sources`) kontrol et.",
+        "Resmî depoda yoksa pes etme: kısaltma veya takma adı sohbet bağlamından tam ada çevir, `packages.discover_external_sources` ile AUR adaylarını (oy, bakımcı, güncellik) ve projenin resmî GitHub sürümünü incele; resmî depo, Flatpak, resmî sürüm arşivi ve AUR arasından en güvenli ve güncel seçeneği gerekçesiyle belirle.",
+        "Resmî depoda olmayan ve yayıncı SHA-256 özeti bulunan resmî sürüm arşivini `packages.install_user_release` ile onay sınırında kullanıcı alanına kurabilirsin; AUR paketini otomatik derleme, PKGBUILD incelemesi gerektiğini açıkla.",
+        "Kurulumu doğrudan çalıştırma; `packages.prepare_install` ile sürüm, indirme boyutu ve bağımlılık önizlemesi oluştur.",
+        "Kullanıcı onayından sonra kurulumu `packages.verify_installed` ile doğrula."
+      ],
+      "verification": ["Kurulum sonrası uygulamanın yürütülebilir/başlatıcı kaydı doğrulanır."],
+      "rollback_tr": "Kurulan program `packages.prepare_uninstall` ile kullanıcı onayıyla temiz biçimde kaldırılabilir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "linux_uninstall_program",
+      "category": "packages_apps",
+      "title_tr": "Program kaldırma ve bağımlılık önizlemesi",
+      "description_tr": "Kurulu bir uygulamayı kaldırmadan önce etkilenecek bağımlılıkları gösterir, kişisel dosyaları koruyarak güvenli kaldırma planı hazırlar.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "root",
+      "allowed_capabilities": ["packages.software_inventory", "packages.prepare_uninstall"],
+      "keywords": ["program", "uygulama", "kaldir", "sil", "uninstall", "paket", "remove"],
+      "domain_tags": ["packages", "apps", "uninstall"],
+      "preconditions": ["Kaldırılacak uygulama sistemde kurulu olmalı.", "Kaldırma için Root modu ve açık kullanıcı onayı gerekir."],
+      "steps": [
+        "Kurulu uygulamayı ve gerçek paket adını `packages.software_inventory` ile doğrula.",
+        "Temel sistem paketlerini etkilemediğinden emin olarak `packages.prepare_uninstall` ile kaldırma önizlemesi oluştur.",
+        "Kişisel kullanıcı ayar/dosyalarının otomatik silinmeyeceğini açıkça belirt ve onay bekle."
+      ],
+      "verification": ["Kaldırma tamamlandığında paketin artık kurulu olmadığı doğrulanır."],
+      "rollback_tr": "Gerekirse aynı paket adı `packages.prepare_install` ile yeniden kurulabilir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "linux_system_update_preview",
+      "category": "packages_apps",
+      "title_tr": "Sistem güncellemelerini kontrol etme ve önizleme",
+      "description_tr": "{distro_name} üzerinde bekleyen {pkg_update_note} paketlerini salt okunur denetler ve güvenli güncelleme önizlemesi sunar.",
+      "execution_mode": "local_r0",
+      "local_capability": "system.check_updates",
+      "local_params": {},
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.check_updates", "packages.prepare_system_update"],
+      "keywords": ["guncelleme", "update", "yukseltme", "bekleyen", "paket", "sistem", "yenilik", "surum"],
+      "domain_tags": ["packages", "updates"],
+      "preconditions": ["Paket veritabanı okunabilir olmalı."],
+      "steps": [
+        "Salt okunur `system.check_updates` aracıyla bekleyen güncellemeleri ve sayısını kontrol et.",
+        "Kullanıcı güncellemeyi başlatmak isterse Root modunda `packages.prepare_system_update` ile tam güncelleme önizlemesi ve snapshot koruması hazırla.",
+        "Kısmi yükseltme önerme; kernel/sürücü güncellemelerinde yeniden başlatma gereksinimini belirt."
+      ],
+      "verification": ["Bekleyen paket listesi veya sistemin güncel olduğu bilgisi doğrulanır."],
+      "rollback_tr": "Salt okunur kontrol değişiklik yapmaz; güncelleme öncesi {snapshot_tool} koruma noktası alınır.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "linux_check_app_installed",
+      "category": "packages_apps",
+      "title_tr": "Programın kurulu olup olmadığını ve kaynağını kontrol etme",
+      "description_tr": "Bir uygulamanın sistemde kurulu olup olmadığını, hangi kaynaktan ({pkg_manager}) kurulabileceğini anında doğrular.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": ["packages.discover_sources", "packages.verify_installed"],
+      "keywords": ["kurulu", "yuklu", "var", "mevcut", "program", "uygulama", "paket", "kaynak"],
+      "domain_tags": ["packages", "inventory"],
+      "preconditions": ["Aranacak uygulama veya paket adı belirtilmeli."],
+      "steps": [
+        "`packages.discover_sources` ile uygulamanın kurulu durumunu, sürümünü ve uygun depo/Flatpak kaynaklarını kontrol et.",
+        "Kuruluysa nereden başlatılabileceğini, değilse en güvenilir kurulum kaynağını sade Türkçe ile belirt."
+      ],
+      "verification": ["Kurulu durumu veya mevcut paket kaynağı çıktısı doğrulandı."],
+      "rollback_tr": "Tamamen salt okunur denetimdir; sistemde değişiklik yapmaz.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "linux_list_installed_apps",
+      "category": "packages_apps",
+      "title_tr": "Kurulu program ve uygulamaları listeleme",
+      "description_tr": "Bilgisayarda kurulu uygulamaları ve paketleri kategori veya ada göre salt okunur listeler.",
+      "execution_mode": "local_r0",
+      "local_capability": "packages.software_inventory",
+      "local_params": {"limit": 25},
+      "min_mode": "advice",
+      "allowed_capabilities": ["packages.software_inventory"],
+      "keywords": ["kurulu", "yuklu", "uygulamalar", "programlar", "paketler", "listele", "envanter"],
+      "domain_tags": ["packages", "inventory"],
+      "preconditions": ["Paket envanteri salt okunur erişilebilir olmalı."],
+      "steps": [
+        "`packages.software_inventory` aracını çağırarak kurulu masaüstü uygulamalarını ve paket kaynaklarını oku.",
+        "Sonuçları kullanıcı için anlaşılır biçimde özetle."
+      ],
+      "verification": ["Envanter listesi başarıyla okundu."],
+      "rollback_tr": "Tamamen salt okunur işlemdir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "linux_flatpak_vs_native_choice",
+      "category": "packages_apps",
+      "title_tr": "Resmî depo, Flatpak ve üçüncü taraf kaynak seçimi",
+      "description_tr": "Windows'taki kurulum dosyası alışkanlığından farklı olarak Linux'ta {pkg_manager} kaynakları arasında güvenli seçim yapmayı açıklar.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": ["packages.discover_sources"],
+      "keywords": ["flatpak", "aur", "depo", "kaynak", "pacman", "apt", "dnf", "hangisi", "guvenli", "secim"],
+      "domain_tags": ["packages", "sources"],
+      "preconditions": ["İlgili uygulama için kaynak keşfi yapılabilir olmalı."],
+      "steps": [
+        "`packages.discover_sources` ile mevcut kaynakları (resmî depo, Flatpak, topluluk deposu) karşılaştır.",
+        "Öncelik sırası: 1) Resmî dağıtım deposu (imzalı, sistemle uyumlu), 2) Doğrulanmış Flatpak (yalıtımlı, dağıtımdan bağımsız), 3) İncelenmiş topluluk/AUR kaynağı.",
+        "İnternetten rastgele indirilip çalıştırılan komut/betiklerin güvenlik riskini açıkla."
+      ],
+      "verification": ["Kaynak karşılaştırması gerçek sistem depolarıyla doğrulandı."],
+      "rollback_tr": "Salt okunur rehberlik adımıdır.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "linux_appimage_portable_usage",
+      "category": "packages_apps",
+      "title_tr": "Taşınabilir (AppImage) uygulamaları güvenle kullanma",
+      "description_tr": "Kurulum gerektirmeyen AppImage dosyalarını güvenli klasörde saklama, çalıştırma izni ve zararlı taraması adımlarını yönetir.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": ["files.find", "system.inspect_executable", "guardian.scan"],
+      "keywords": ["appimage", "tasinabilir", "portable", "calistir", "calistirma", "izin", "chmod"],
+      "domain_tags": ["packages", "files", "apps"],
+      "preconditions": ["Hedef AppImage dosyası güvenilir resmî kaynaktan indirilmiş olmalı."],
+      "steps": [
+        "Dosyanın konumunu `files.find` ile bul ve `system.inspect_executable` ile dosya türünü doğrula.",
+        "Gerekirse önce Guardian ile güvenlik taraması öner.",
+        "Çalıştırma izni verme ve düzenli bir `~/Applications` klasöründe saklama adımlarını sade Türkçe ile açıkla."
+      ],
+      "verification": ["Dosyanın geçerli yürütülebilir biçimde olduğu doğrulandı."],
+      "rollback_tr": "AppImage dosyasını silmek veya çöp kutusuna taşımak uygulamayı tamamen kaldırır.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "linux_launch_or_switch_app",
+      "category": "packages_apps",
+      "title_tr": "Kurulu uygulamayı açma, odaklama veya kapatma",
+      "description_tr": "{desktop_label} üzerinde kurulu uygulamaları masaüstü kaydıyla doğrular; güvenli başlatma veya pencere geçişi yapar.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "root",
+      "allowed_capabilities": ["desktop.discover_apps", "desktop.running_apps", "desktop.launch_app", "desktop.focus_app", "desktop.close_app"],
+      "keywords": ["ac", "baslat", "odakla", "gec", "kapat", "pencere", "uygulama", "calisan"],
+      "domain_tags": ["desktop", "apps"],
+      "preconditions": ["Uygulama güvenilir masaüstü kaydına (.desktop) sahip olmalı."],
+      "steps": [
+        "`desktop.running_apps` ile uygulamanın zaten açık olup olmadığını kontrol et; açıksa `desktop.focus_app` ile öne getir.",
+        "Kapalıysa `desktop.discover_apps` ile doğrulanmış kaydı bul ve Root/onay sınırları içinde `desktop.launch_app` ile başlat.",
+        "Kapatma isteklerinde yalnızca doğrulanmış pencereyi normal biçimde kapat; kaydedilmemiş çalışma uyarısını koru."
+      ],
+      "verification": ["Uygulamanın çalıştığı veya penceresinin açıldığı doğrulanır."],
+      "rollback_tr": "Açılan pencere normal biçimde kapatılabilir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+
+    {
+      "slug": "win_alt_office_suite",
+      "category": "windows_alternatives",
+      "title_tr": "Microsoft Office (Word, Excel, PowerPoint) Linux alternatifleri",
+      "description_tr": "Word, Excel ve PowerPoint yerine Linux'ta kullanabileceğin uyumlu ofis paketlerini önerir ve sisteminde kurulu olanları anında kontrol eder.",
+      "execution_mode": "local_guide",
+      "min_mode": "advice",
+      "allowed_capabilities": ["packages.discover_sources", "office.create_document", "office.create_spreadsheet"],
+      "keywords": ["word", "excel", "powerpoint", "office", "microsoft", "ofis", "belge", "tablo", "sunum", "docx", "xlsx", "alternatif", "yerine"],
+      "domain_tags": ["windows_alternatives", "office"],
+      "alternatives_spec": {
+        "windows_apps": ["Microsoft Word", "Microsoft Excel", "Microsoft PowerPoint", "Microsoft Office"],
+        "topic_tr": "Ofis ve Belge Düzenleme",
+        "recommendations": [
+          {"name": "LibreOffice", "binaries": ["libreoffice", "soffice"], "pkg_hint": "libreoffice-fresh", "why_tr": "Word (.docx), Excel (.xlsx) ve PowerPoint (.pptx) dosyalarını açıp düzenleyen en olgun açık kaynak ofis paketi."},
+          {"name": "OnlyOffice Desktop Editors", "binaries": ["onlyoffice-desktopeditors"], "pkg_hint": "onlyoffice-desktopeditors", "why_tr": "Microsoft Office arayüzüne ve karmaşık .docx/.xlsx biçimlendirmesine en yakın görünümü sunar."}
+        ],
+        "beginner_tip_tr": "Windows'tan gelen belgelerde yazı tipi kaymasını azaltmak için belgeyi paylaşırken PDF olarak dışa aktarmak faydalıdır."
+      },
+      "preconditions": ["Salt okunur yerel sistem kontrolü yeterlidir."],
+      "steps": [
+        "Sistemde LibreOffice veya OnlyOffice'in zaten kurulu olup olmadığını kontrol et.",
+        "Kullanıcının ihtiyacına (karmaşık .docx uyumu vs tam açık kaynak paket) göre öneriyi sun ve isterse kurulum önizlemesi hazırlayabileceğini belirt."
+      ],
+      "verification": ["Önerilen alternatiflerin kurulu/eksik durumu yerel sistemden doğrulandı."],
+      "rollback_tr": "Salt okunur rehberlik; kullanıcı istemedikçe paket kurulmaz.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "win_alt_photo_graphics",
+      "category": "windows_alternatives",
+      "title_tr": "Photoshop, Illustrator ve Paint.NET Linux alternatifleri",
+      "description_tr": "Görsel düzenleme, dijital çizim, vektör tasarım ve RAW fotoğraf işleme için Linux alternatiflerini kurulu durumlarıyla sunar.",
+      "execution_mode": "local_guide",
+      "min_mode": "advice",
+      "allowed_capabilities": ["packages.discover_sources"],
+      "keywords": ["photoshop", "illustrator", "paint", "paintnet", "lightroom", "coreldraw", "fotograf", "gorsel", "resim", "tasarim", "alternatif", "yerine"],
+      "domain_tags": ["windows_alternatives", "graphics"],
+      "alternatives_spec": {
+        "windows_apps": ["Adobe Photoshop", "Adobe Illustrator", "Lightroom", "Paint.NET"],
+        "topic_tr": "Fotoğraf ve Grafik Tasarım",
+        "recommendations": [
+          {"name": "GIMP", "binaries": ["gimp"], "pkg_hint": "gimp", "why_tr": "Photoshop benzeri katmanlı fotoğraf ve görsel düzenleme (PSD dosyalarını açabilir)."},
+          {"name": "Krita", "binaries": ["krita"], "pkg_hint": "krita", "why_tr": "Dijital çizim, illüstrasyon ve hızlı görsel düzenleme için çok modern arayüz."},
+          {"name": "Inkscape", "binaries": ["inkscape"], "pkg_hint": "inkscape", "why_tr": "Illustrator ve CorelDRAW yerine profesyonel SVG vektör çizim aracı."},
+          {"name": "Darktable", "binaries": ["darktable"], "pkg_hint": "darktable", "why_tr": "Lightroom yerine RAW fotoğraf işleme ve renk düzenleme."}
+        ],
+        "beginner_tip_tr": "Basit ekran görüntüsü kırpma ve hızlı düzenleme için KDE Spectacle veya Gwenview ek kurulum gerektirmeden işini görür."
+      },
+      "preconditions": ["Salt okunur yerel sistem kontrolü yeterlidir."],
+      "steps": [
+        "GIMP, Krita, Inkscape ve Darktable araçlarının sistemde kurulu olup olmadığını kontrol et.",
+        "Hangi Windows aracına hangi Linux aracının karşılık geldiğini sade dille açıkla."
+      ],
+      "verification": ["Alternatiflerin yerel kurulum durumu doğrulandı."],
+      "rollback_tr": "Salt okunur rehberliktir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "win_alt_video_audio_edit",
+      "category": "windows_alternatives",
+      "title_tr": "Premiere Pro, CapCut ve ses düzenleme Linux alternatifleri",
+      "description_tr": "Video kurgu, ekran kaydı ve ses düzenleme için Linux üzerinde donanım hızlandırmalı alternatifleri önerir.",
+      "execution_mode": "local_guide",
+      "min_mode": "advice",
+      "allowed_capabilities": ["packages.discover_sources"],
+      "keywords": ["premiere", "capcut", "sony", "vegas", "after", "effects", "davinci", "filmora", "video", "kurgu", "montaj", "audition", "alternatif", "yerine"],
+      "domain_tags": ["windows_alternatives", "video", "audio"],
+      "alternatives_spec": {
+        "windows_apps": ["Adobe Premiere Pro", "CapCut", "Filmora", "Adobe Audition"],
+        "topic_tr": "Video Kurgu ve Ses Düzenleme",
+        "recommendations": [
+          {"name": "Kdenlive", "binaries": ["kdenlive"], "pkg_hint": "kdenlive", "why_tr": "KDE ile tam uyumlu, başlangıç ve ileri seviye kullanıcılar için kolay ve güçlü video kurgu aracı."},
+          {"name": "DaVinci Resolve", "binaries": ["resolve", "/opt/resolve/bin/resolve"], "pkg_hint": "davinci-resolve", "why_tr": "Profesyonel renk düzenleme ve kurgu; Linux'ta GPU/codec gereksinimlerine dikkat edilir."},
+          {"name": "OBS Studio", "binaries": ["obs"], "pkg_hint": "obs-studio", "why_tr": "Wayland PipeWire destekli ekran kaydı ve canlı yayın standardı."},
+          {"name": "Audacity", "binaries": ["audacity"], "pkg_hint": "audacity", "why_tr": "Hızlı ses kaydı, kesme, gürültü azaltma ve dönüştürme."}
+        ],
+        "beginner_tip_tr": "Hızlı ve sorunsuz başlamak için Linux'ta özellikle Kdenlive geniş codec desteğiyle en zahmetsiz seçenektir."
+      },
+      "preconditions": ["Salt okunur yerel sistem kontrolü yeterlidir."],
+      "steps": [
+        "Kdenlive, DaVinci Resolve, OBS Studio ve Audacity kurulu durumunu yerel olarak kontrol et.",
+        "Kullanıcının {gpu_stack} donanımına göre kurgu ve codec notlarını sade biçimde paylaş."
+      ],
+      "verification": ["Önerilen video/ses araçlarının kurulum durumu doğrulandı."],
+      "rollback_tr": "Salt okunur rehberliktir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "win_alt_media_players",
+      "category": "windows_alternatives",
+      "title_tr": "Medya oynatıcılar ve video/ses codec alternatifleri",
+      "description_tr": "Windows Media Player, PotPlayer ve MPC-HC yerine tüm biçimleri oynatan Linux medya oynatıcılarını önerir.",
+      "execution_mode": "local_guide",
+      "min_mode": "advice",
+      "allowed_capabilities": ["packages.discover_sources"],
+      "keywords": ["potplayer", "mpc", "gom", "winamp", "vlc", "mpv", "haruna", "medya", "oynatici", "codec", "film", "muzik", "alternatif", "yerine"],
+      "domain_tags": ["windows_alternatives", "media"],
+      "alternatives_spec": {
+        "windows_apps": ["Windows Media Player", "PotPlayer", "MPC-HC", "GOM Player", "Winamp"],
+        "topic_tr": "Video ve Müzik Oynatma",
+        "recommendations": [
+          {"name": "VLC", "binaries": ["vlc"], "pkg_hint": "vlc", "why_tr": "Ek codec kurmadan neredeyse tüm video/ses biçimlerini oynatır."},
+          {"name": "Haruna", "binaries": ["haruna"], "pkg_hint": "haruna", "why_tr": "KDE Plasma için tasarlanmış, mpv motorlu modern ve hızlı video oynatıcı."},
+          {"name": "MPV", "binaries": ["mpv"], "pkg_hint": "mpv", "why_tr": "Çok hafif, yüksek performanslı ve donanım hızlandırmalı oynatıcı."},
+          {"name": "Elisa / Strawberry", "binaries": ["elisa", "strawberry"], "pkg_hint": "elisa", "why_tr": "Yerel müzik arşivi dinlemek için düzenli müzik oynatıcılar."}
+        ],
+        "beginner_tip_tr": "Linux'ta harici 'codec pack' aramaya gerek yoktur; VLC veya Haruna/mpv kendi çözücüleriyle gelir."
+      },
+      "preconditions": ["Salt okunur yerel kontrol yeterlidir."],
+      "steps": [
+        "VLC, Haruna, MPV ve müzik oynatıcılarının kurulu durumunu kontrol et.",
+        "Hafiflik ve KDE uyumuna göre öneri sun."
+      ],
+      "verification": ["Oynatıcıların kurulu durumu doğrulandı."],
+      "rollback_tr": "Salt okunur rehberliktir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "win_alt_archive_pdf",
+      "category": "windows_alternatives",
+      "title_tr": "WinRAR, 7-Zip ve Adobe Acrobat PDF Linux alternatifleri",
+      "description_tr": "ZIP/RAR/7z sıkıştırma ve PDF okuma/imzalama için Linux yerleşik araçlarını ve alternatiflerini sunar.",
+      "execution_mode": "local_guide",
+      "min_mode": "advice",
+      "allowed_capabilities": ["packages.discover_sources", "archive.create", "archive.extract", "documents.read_document"],
+      "keywords": ["winrar", "7zip", "7-zip", "winzip", "acrobat", "foxit", "rar", "zip", "arsiv", "pdf", "sikistirma", "alternatif", "yerine"],
+      "domain_tags": ["windows_alternatives", "archives", "pdf"],
+      "alternatives_spec": {
+        "windows_apps": ["WinRAR", "7-Zip", "Adobe Acrobat Reader", "Foxit PDF"],
+        "topic_tr": "Arşiv (ZIP/RAR/7z) ve PDF Araçları",
+        "recommendations": [
+          {"name": "Ark", "binaries": ["ark"], "pkg_hint": "ark", "why_tr": "KDE Dolphin sağ tık menüsüyle bütünleşik ZIP, TAR, 7z ve RAR arşiv yöneticisi."},
+          {"name": "Okular", "binaries": ["okular"], "pkg_hint": "okular", "why_tr": "Hızlı PDF/EPUB görüntüleme, not alma, vurgulama ve form doldurma."},
+          {"name": "PeaZip", "binaries": ["peazip"], "pkg_hint": "peazip", "why_tr": "WinRAR/7-Zip tarzı ayrı pencerede gelişmiş arşiv yönetimi isteyenler için."}
+        ],
+        "beginner_tip_tr": "Yaver ayrıca doğrudan arşiv oluşturma (`archive.create`), çıkarma (`archive.extract`) ve PDF okuma araçlarına sahiptir."
+      },
+      "preconditions": ["Salt okunur yerel kontrol yeterlidir."],
+      "steps": [
+        "Ark, Okular ve PeaZip kurulu durumunu kontrol et.",
+        "RAR/7z açma için `unrar`/`p7zip` desteği gereksinimini kısaca belirt."
+      ],
+      "verification": ["Arşiv ve PDF araçlarının kurulu durumu doğrulandı."],
+      "rollback_tr": "Salt okunur rehberliktir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "win_alt_browser_comms",
+      "category": "windows_alternatives",
+      "title_tr": "Tarayıcı, e-posta, mesajlaşma ve telefon eşleştirme alternatifleri",
+      "description_tr": "Chrome/Edge, Outlook, Phone Link ve iletişim uygulamalarının Linux karşılıklarını kurulu durumlarıyla sunar.",
+      "execution_mode": "local_guide",
+      "min_mode": "advice",
+      "allowed_capabilities": ["packages.discover_sources"],
+      "keywords": ["chrome", "edge", "outlook", "whatsapp", "discord", "telegram", "phone", "link", "tarayici", "eposta", "mail", "telefon", "alternatif", "yerine"],
+      "domain_tags": ["windows_alternatives", "comms"],
+      "alternatives_spec": {
+        "windows_apps": ["Microsoft Edge", "Outlook", "Windows Phone Link", "WhatsApp Desktop"],
+        "topic_tr": "Tarayıcı, İletişim ve Telefon Bağlantısı",
+        "recommendations": [
+          {"name": "Brave / Firefox", "binaries": ["brave", "firefox"], "pkg_hint": "brave-bin", "why_tr": "Gizlilik odaklı ve Wayland donanım hızlandırmalı modern web tarayıcıları."},
+          {"name": "Thunderbird", "binaries": ["thunderbird"], "pkg_hint": "thunderbird", "why_tr": "Outlook yerine çoklu hesap, takvim ve kişi destekli e-posta istemcisi."},
+          {"name": "KDE Connect", "binaries": ["kdeconnect-app", "kdeconnect-cli"], "pkg_hint": "kdeconnect", "why_tr": "Phone Link yerine Android/iOS bildirim, pano, dosya paylaşımı ve uzaktan kontrol."},
+          {"name": "Discord / Vesktop / Telegram", "binaries": ["discord", "vesktop", "telegram-desktop"], "pkg_hint": "telegram-desktop", "why_tr": "Sesli/yazılı iletişim; Vesktop Wayland ekran paylaşımında sıkça tercih edilir."}
+        ],
+        "beginner_tip_tr": "WhatsApp için tarayıcıdan web.whatsapp.com'u uygulama kısayolu olarak sabitlemek en güncel ve güvenli yöntemdir."
+      },
+      "preconditions": ["Salt okunur yerel kontrol yeterlidir."],
+      "steps": [
+        "Brave, Firefox, Thunderbird, KDE Connect ve mesajlaşma araçlarının kurulu durumunu kontrol et.",
+        "Wayland ekran paylaşımı ve bildirim uyumu ipuçlarını sade Türkçe ile paylaş."
+      ],
+      "verification": ["İletişim araçlarının yerel kurulum durumu doğrulandı."],
+      "rollback_tr": "Salt okunur rehberliktir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "win_alt_dev_notepad",
+      "category": "windows_alternatives",
+      "title_tr": "Notepad++, Visual Studio ve not araçları Linux alternatifleri",
+      "description_tr": "Metin düzenleme, kod yazma ve not alma için Windows'tan geçen kullanıcılara tanıdık Linux araçlarını sunar.",
+      "execution_mode": "local_guide",
+      "min_mode": "advice",
+      "allowed_capabilities": ["packages.discover_sources"],
+      "keywords": ["notepad", "notepad++", "onenote", "evernote", "sublime", "vscode", "metin", "editor", "kod", "not", "alternatif", "yerine"],
+      "domain_tags": ["windows_alternatives", "editor", "dev"],
+      "alternatives_spec": {
+        "windows_apps": ["Notepad++", "Windows Notepad", "OneNote", "Sublime Text"],
+        "topic_tr": "Metin Düzenleme, Not Alma ve Kod",
+        "recommendations": [
+          {"name": "Kate", "binaries": ["kate"], "pkg_hint": "kate", "why_tr": "Notepad++ yerine sekmeli, sözdizimi renklendirmeli, çok hızlı KDE metin düzenleyici."},
+          {"name": "VS Code / VSCodium", "binaries": ["code", "codium"], "pkg_hint": "code", "why_tr": "Geniş eklenti ekosistemli kod ve proje geliştirme ortamı."},
+          {"name": "Obsidian / Joplin", "binaries": ["obsidian", "joplin-desktop"], "pkg_hint": "obsidian", "why_tr": "OneNote yerine düzenli, çevrimdışı çalışabilen kişisel not ve bilgi defteri."}
+        ],
+        "beginner_tip_tr": "KDE Plasma'da Kate çoğu zaman kurulu gelir ve büyük metin/log dosyalarını kasmadan açar."
+      },
+      "preconditions": ["Salt okunur yerel kontrol yeterlidir."],
+      "steps": [
+        "Kate, VS Code/VSCodium ve Obsidian kurulu durumunu kontrol et.",
+        "İhtiyaca göre hafif metin düzenleyici vs tam geliştirme ortamı farkını anlat."
+      ],
+      "verification": ["Metin ve not araçlarının kurulum durumu doğrulandı."],
+      "rollback_tr": "Salt okunur rehberliktir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "win_alt_run_windows_apps",
+      "category": "windows_alternatives",
+      "title_tr": "Zorunlu Windows (.exe) programlarını Linux'ta çalıştırma rehberi",
+      "description_tr": "Doğal Linux karşılığı olmayan Windows yazılımları için Bottles, Wine, Proton ve sanal makine seçeneklerini güvenli sınırlarıyla açıklar.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": ["packages.discover_sources"],
+      "keywords": ["exe", "msi", "wine", "bottles", "windows", "programi", "calistir", "sanal", "makine", "vm"],
+      "domain_tags": ["windows_alternatives", "compatibility"],
+      "preconditions": ["Önce doğal Linux alternatifi olup olmadığı değerlendirilmeli."],
+      "steps": [
+        "Önce istenen Windows programının doğal ve daha kararlı bir Linux alternatifi olup olmadığını kontrol et.",
+        "Doğal alternatif yoksa uyumluluk seçeneklerini sırayla açıkla: 1) Bottles (yalıtılmış Wine şişeleri, başlangıç için en kolay), 2) Steam dışı oyun/araçlar için Proton, 3) Çekirdek sürücüsü/DRM gerektiren yazılımlar için sanal makine.",
+        "Bilinmeyen `.exe` dosyalarının Wine altında da kişisel dosyalara erişebileceğini, bu yüzden yalnızca güvenilir kaynaklardan çalıştırılması gerektiğini vurgula."
+      ],
+      "verification": ["Bottles/Wine kurulum durumu `packages.discover_sources` ile doğrulandı."],
+      "rollback_tr": "Salt okunur rehberlik; Bottles şişesi silinerek değişiklikler temizlenir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+
+    {
+      "slug": "pkg_diagnose_update_errors",
+      "category": "package_troubleshoot",
+      "title_tr": "Paket yöneticisi ve güncelleme hatalarını tanılama",
+      "description_tr": "{pkg_manager} güncellemelerinde veya kurulumlarında çıkan hataları, kilitleri ve depo sorunlarını salt okunur inceler.",
+      "execution_mode": "local_r0",
+      "local_capability": "system.diagnose_update_errors",
+      "local_params": {},
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.diagnose_update_errors", "system.journal_query"],
+      "keywords": ["guncelleme", "hata", "pacman", "apt", "dnf", "paket", "yoneticisi", "bozuldu", "calismiyor", "ariza"],
+      "domain_tags": ["packages", "troubleshoot"],
+      "preconditions": ["Sistem günlükleri ve paket yöneticisi durumu salt okunur erişilebilir olmalı."],
+      "steps": [
+        "`system.diagnose_update_errors` ile paket kilit dosyası, son paket yöneticisi hataları ve depo/ağ durumunu incele.",
+        "Kanıtla hipotezi ayır; imza kapatma veya veritabanı zorla değiştirme gibi tehlikeli kestirmeler önerme."
+      ],
+      "verification": ["Paket yöneticisi hata kaynağı veya sorunsuzluk durumu doğrulandı."],
+      "rollback_tr": "Salt okunur tanılama; sistem dosyası değiştirilmez.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "pkg_lock_file_troubleshoot",
+      "category": "package_troubleshoot",
+      "title_tr": "Paket yöneticisi kilit dosyası (lock) sorununu inceleme",
+      "description_tr": "Arka planda çalışan bir paket işlemi olup olmadığını doğrulamadan {pkg_lock_note} kaldırmamanın neden önemli olduğunu ve güvenli çözüm yolunu uygular.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.diagnose_update_errors", "system.processes_inspect"],
+      "keywords": ["kilit", "lock", "dblck", "db.lck", "dpkg", "mesgul", "paket", "veritabani"],
+      "domain_tags": ["packages", "troubleshoot"],
+      "preconditions": ["Aktif süreçler ve kilit durumu salt okunur kontrol edilmeli."],
+      "steps": [
+        "`system.processes_inspect` ile aktif çalışan paket yöneticisi süreci olup olmadığını kontrol et.",
+        "Aktif bir güncelleme/kurulum sürüyorsa kesinlikle kilit dosyasını silme ve işlemin bitmesini bekle.",
+        "Hiçbir paket işlemi çalışmıyorsa ve kilit bayat kaldıysa `system.diagnose_update_errors` kanıtıyla kullanıcıya güvenli temizleme adımlarını açıkla."
+      ],
+      "verification": ["Aktif paket süreci yokluğu ve kilit durumu doğrulandı."],
+      "rollback_tr": "Salt okunur inceleme; kilit dosyası otomatik silinmez.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "pkg_dependency_conflict_guide",
+      "category": "package_troubleshoot",
+      "title_tr": "Paket bağımlılık çakışması ve kırık bağımlılık çözümü",
+      "description_tr": "Çakışan paket sürümlerini veya eksik bağımlılıkları inceler; kısmi yükseltme yapmadan güvenli çözüm yolu üretir.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.diagnose_update_errors", "system.package_check"],
+      "keywords": ["bagimlilik", "cakisma", "conflict", "dependency", "kirik", "eksik", "paket", "surum"],
+      "domain_tags": ["packages", "troubleshoot"],
+      "preconditions": ["Hata veren paket adı veya güncelleme çıktısı incelenebilir olmalı."],
+      "steps": [
+        "`system.diagnose_update_errors` ve gerekirse `system.package_check` ile çakışan paketleri tespit et.",
+        "Önce tam sistem güncellemesi gerekip gerekmediğini denetle (yuvarlanan dağıtımlarda kısmi güncelleme bağımlılık kırar).",
+        "Çakışan paketin yerine geçen yeni paket veya üçüncü taraf/AUR paketi yeniden derleme ihtiyacını sade Türkçe ile açıkla."
+      ],
+      "verification": ["Çakışma nedeni gerçek paket verisiyle doğrulandı."],
+      "rollback_tr": "Değişiklik önerisi kullanıcı onayına sunulur; zorla (`--nodeps` / `--force`) bayrağı önerilmez.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "pkg_keyring_signature_fix",
+      "category": "package_troubleshoot",
+      "title_tr": "Paket imza ve anahtarlık hatası çözümü",
+      "description_tr": "Geçersiz veya süresi dolmuş paket imzalarını güvenli biçimde inceler; imza denetimini kapatmadan dağıtım imza anahtarlarını yenileme yolunu gösterir.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.diagnose_update_errors", "system.diagnostics"],
+      "keywords": ["imza", "signature", "pgp", "anahtarlik", "guvenilmiyor", "corrupted"],
+      "domain_tags": ["packages", "troubleshoot", "security"],
+      "preconditions": ["Sistem saati ve paket yöneticisi hata kayıtları okunabilir olmalı."],
+      "steps": [
+        "Önce sistem tarih/saatinin doğru olduğunu kontrol et (yanlış saat geçerli imzaları geçersiz gösterir).",
+        "`system.diagnose_update_errors` ile hangi imza anahtarı paketinin güncel olmadığını incele.",
+        "İmza doğrulamasını asla kapatma; yalnızca resmî dağıtım imza anahtarlarını yenileme ve tam güncelleme sırasını öner."
+      ],
+      "verification": ["Saat ve anahtarlık hatası kaynağı doğrulandı."],
+      "rollback_tr": "Salt okunur tanılama; imza politikası değiştirilmez.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "pkg_mirror_slow_download",
+      "category": "package_troubleshoot",
+      "title_tr": "Yavaş paket indirme ve depo yansı (mirror) sorunlarını çözme",
+      "description_tr": "Paket indirmelerinin aşırı yavaş olması veya depo zaman aşımı durumunda ağ/DNS ve yansı sağlığını ayrıştırır.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.diagnose_network_dns", "system.diagnose_update_errors"],
+      "keywords": ["yavas", "indirme", "mirror", "yansi", "depo", "sunucu", "zaman", "asimi", "404"],
+      "domain_tags": ["packages", "network", "troubleshoot"],
+      "preconditions": ["Ağ ve paket hata tanılama araçları erişilebilir olmalı."],
+      "steps": [
+        "`system.diagnose_network_dns` ile genel internet/DNS gecikmesi olup olmadığını kontrol et.",
+        "`system.diagnose_update_errors` ile belirli bir depo sunucusunun 404/timeout verip vermediğini incele.",
+        "Sorun yansı kaynaklıysa {distro_name} için yakın ve güncel resmî yansı listesini yenileme adımlarını (kullanıcı onayıyla) anlat."
+      ],
+      "verification": ["Ağ gecikmesi ile depo sunucusu sorunu birbirinden ayrıldı."],
+      "rollback_tr": "Yansı listesi değiştirilmeden önce mevcut dosya yedeklenir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "pkg_missing_shared_library",
+      "category": "package_troubleshoot",
+      "title_tr": "Açılmayan program ve eksik kitaplık (.so) tespiti",
+      "description_tr": "Tıklayınca açılmayan veya eksik paylaşımlı kitaplık hatası veren uygulamaların kök nedenini tespit eder.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.diagnose_app_launch", "system.inspect_executable", "system.package_check"],
+      "keywords": ["acilmiyor", "calismiyor", "kutuphane", "kitaplik", "lib", "so", "eksik", "paylasimli", "baslatma"],
+      "domain_tags": ["packages", "apps", "troubleshoot"],
+      "preconditions": ["Açılmayan uygulamanın adı bilinmeli."],
+      "steps": [
+        "`system.diagnose_app_launch` ile uygulamanın başlatıcı kaydını, yürütülebilir dosyasını ve son günlük hatalarını incele.",
+        "Gerekirse `system.inspect_executable` ve `system.package_check` ile eksik `.so` kitaplığını veya bozuk paket dosyalarını bul.",
+        "Eksik paketi veya tam güncelleme gereksinimini sade Türkçe ile açıkla."
+      ],
+      "verification": ["Uygulamanın neden açılmadığı somut çıktı kanıtıyla belirlendi."],
+      "rollback_tr": "Salt okunur tanılama; otomatik dosya değişikliği yapılmaz.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "pkg_orphan_packages_review",
+      "category": "package_troubleshoot",
+      "title_tr": "Artık kullanılmayan yetim (orphan) paketleri inceleme",
+      "description_tr": "Kaldırılan programlardan geriye kalan ve başka hiçbir yazılımın ihtiyaç duymadığı paketleri güvenle listeler.",
+      "execution_mode": "local_r0",
+      "local_capability": "packages.inspect_cleanup",
+      "local_params": {},
+      "min_mode": "advice",
+      "allowed_capabilities": ["packages.inspect_cleanup", "packages.preview_cleanup"],
+      "keywords": ["yetim", "orphan", "artik", "kalinti", "kullanilmayan", "paket", "temizlik"],
+      "domain_tags": ["packages", "cleanup"],
+      "preconditions": ["Paket yöneticisi salt okunur sorgulanabilir olmalı."],
+      "steps": [
+        "`packages.inspect_cleanup` ile yetim paketleri ve paket önbelleğini salt okunur listele.",
+        "Hiçbir paketi otomatik silme; kullanıcı isterse `packages.preview_cleanup` ile seçili kaldırma önizlemesi sun."
+      ],
+      "verification": ["Yetim paket sayısı ve listesi doğrulandı."],
+      "rollback_tr": "Salt okunur inceleme değişiklik yapmaz.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "pkg_integrity_verify",
+      "category": "package_troubleshoot",
+      "title_tr": "Kurulu paketin dosya bütünlüğünü doğrulama",
+      "description_tr": "Bozulduğundan şüphelenilen bir uygulamanın paket dosyalarının eksiksiz ve sağlam olup olmadığını kontrol eder.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.package_check", "packages.verify_installed"],
+      "keywords": ["butunluk", "bozuk", "paket", "dogrula", "eksik", "dosya", "verify", "check"],
+      "domain_tags": ["packages", "troubleshoot"],
+      "preconditions": ["Denetlenecek paket adı belirtilmeli."],
+      "steps": [
+        "`system.package_check` ile paketin sistemdeki dosyalarını ve eksik/değişmiş kayıtları salt okunur denetle.",
+        "Bozukluk tespit edilirse paketi kullanıcı onayıyla yeniden kurma seçeneğini açıkla."
+      ],
+      "verification": ["Paket dosya bütünlüğü raporu alındı."],
+      "rollback_tr": "Salt okunur doğrulamadır.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+
+    {
+      "slug": "sys_cleanup_inspect",
+      "category": "system_health_perf",
+      "title_tr": "Gereksiz önbellek ve disk temizliği incelemesi",
+      "description_tr": "Paket önbelleği, kullanıcı önbelleği, çöp kutusu ve yetim paketlerde kazanılabilecek alanı hiçbir dosyayı silmeden raporlar.",
+      "execution_mode": "local_r0",
+      "local_capability": "packages.inspect_cleanup",
+      "local_params": {},
+      "min_mode": "advice",
+      "allowed_capabilities": ["packages.inspect_cleanup", "system.inspect_disk_hogs", "packages.preview_cleanup"],
+      "keywords": ["temizlik", "gereksiz", "onbellek", "cache", "cop", "kalinti", "yer", "ac", "disk"],
+      "domain_tags": ["system", "cleanup", "disk"],
+      "preconditions": ["Disk ve önbellek klasörleri salt okunur erişilebilir olmalı."],
+      "steps": [
+        "`packages.inspect_cleanup` ile paket önbelleği, kullanıcı önbelleği ve yetim paket boyutlarını ölç.",
+        "Otomatik silme yapma; kişisel dosyaları koruyarak güvenli temizlik seçeneklerini (ör. son 2 paket sürümünü koruma) özetle."
+      ],
+      "verification": ["Geri kazanılabilir alan miktarları gerçek disk ölçümüyle doğrulandı."],
+      "rollback_tr": "Salt okunur inceleme; silme yalnızca ayrı önizleme ve onay ile yapılır.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "sys_disk_space_hogs",
+      "category": "system_health_perf",
+      "title_tr": "Diskte en çok yer kaplayan klasör ve uygulamaları bulma",
+      "description_tr": "Depolama alanının nereye harcandığını, büyük klasörleri, günlükleri ve uygulama verilerini salt okunur analiz eder.",
+      "execution_mode": "local_r0",
+      "local_capability": "system.inspect_disk_hogs",
+      "local_params": {},
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.inspect_disk_hogs", "system.disks_inspect", "system.app_storage_usage"],
+      "keywords": ["disk", "dolu", "yer", "kaplayan", "buyuk", "klasor", "depolama", "alan", "doluluk"],
+      "domain_tags": ["system", "disk"],
+      "preconditions": ["Yerel dosya sistemleri bağlı olmalı."],
+      "steps": [
+        "`system.inspect_disk_hogs` ile en çok alan tüketen klasörleri, çöp kutusunu ve sistem günlüklerini ölç.",
+        "Kullanıcıya hangi kalemlerin güvenle temizlenebileceğini ve hangilerinin kişisel veri olduğunu açıkça ayır."
+      ],
+      "verification": ["Gerçek disk dağılımı ve büyük alan tüketicileri doğrulandı."],
+      "rollback_tr": "Salt okunur analizdir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "sys_ssd_smart_health",
+      "category": "system_health_perf",
+      "title_tr": "SSD ve NVMe disk sağlığı (SMART) kontrolü",
+      "description_tr": "Diskin genel sağlık durumunu, tahmini aşınma yüzdesini, medya hatalarını ve sıcaklığını standart sağlık ölçütleriyle raporlar.",
+      "execution_mode": "local_r0",
+      "local_capability": "system.storage_health",
+      "local_params": {},
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.storage_health"],
+      "keywords": ["ssd", "nvme", "hdd", "disk", "saglik", "smart", "asinma", "omur", "wear", "bozukluk"],
+      "domain_tags": ["system", "storage", "health"],
+      "preconditions": ["UDisks2 veya depolama sensörleri erişilebilir olmalı."],
+      "steps": [
+        "`system.storage_health` ile mevcut SMART verilerini ve ölçüm tazeliğini oku.",
+        "Sonucu yalnızca 4 standart durumla (Sağlıklı, Dikkat Gerekiyor, Kritik, Doğrulanamadı) ve 'Tahmini aşınma' terimiyle sun."
+      ],
+      "verification": ["SMART ölçüm tazeliği ve sağlık durumu doğrulandı."],
+      "rollback_tr": "Tamamen salt okunur donanım sorgusudur.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "sys_high_cpu_ram_processes",
+      "category": "system_health_perf",
+      "title_tr": "En çok işlemci (CPU) ve bellek (RAM) kullanan programları bulma",
+      "description_tr": "Bilgisayarı yoran veya arka planda fazla kaynak tüketen uygulamaları Windows Görev Yöneticisi mantığıyla net listeler.",
+      "execution_mode": "local_r0",
+      "local_capability": "system.processes_inspect",
+      "local_params": {"limit": 12},
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.processes_inspect"],
+      "keywords": ["cpu", "ram", "bellek", "islemci", "cok", "kullanan", "tuketen", "surec", "gorev", "yoneticisi"],
+      "domain_tags": ["system", "performance", "processes"],
+      "preconditions": ["Süreç tablosu okunabilir olmalı."],
+      "steps": [
+        "`system.processes_inspect` ile en yüksek bellek ve işlemci tüketen süreçleri gruplanmış biçimde oku.",
+        "Genel yorumlayıcıları (python/node/tarayıcı sekmeleri) anlaşılır uygulama adlarıyla özetle."
+      ],
+      "verification": ["Canlı süreç kaynak kullanımı doğrulandı."],
+      "rollback_tr": "Salt okunur izlemedir; hiçbir süreç kendiliğinden sonlandırılmaz.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "sys_performance_bottleneck",
+      "category": "system_health_perf",
+      "title_tr": "Sistem yavaşlığı ve performans darboğazı tanılaması",
+      "description_tr": "Bilgisayarın neden yavaşladığını CPU, RAM/swap, disk I/O, sıcaklık ve arka plan yükü üzerinden bütüncül analiz eder.",
+      "execution_mode": "local_r0",
+      "local_capability": "system.diagnose_performance",
+      "local_params": {},
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.diagnose_performance", "system.processes_inspect"],
+      "keywords": ["yavas", "yavasladi", "kasiyor", "donuyor", "performans", "darbogaz", "hizlandir", "sistem"],
+      "domain_tags": ["system", "performance"],
+      "preconditions": ["Sistem metrikleri okunabilir olmalı."],
+      "steps": [
+        "`system.diagnose_performance` ile CPU yükü, bellek/swap baskısı, disk bekleme ve sıcaklık durumunu ölç.",
+        "En olası darboğazı kanıtla göster ve güvenli iyileştirme adımlarını (gereksiz sekmeler, güç profili, arka plan işleri) öner."
+      ],
+      "verification": ["Performans metrikleri canlı sistemden doğrulandı."],
+      "rollback_tr": "Salt okunur tanılamadır.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "sys_power_profile_manage",
+      "category": "system_health_perf",
+      "title_tr": "Güç profilini kontrol etme ve değiştirme",
+      "description_tr": "Aktif güç profilini (Güç Tasarrufu, Dengeli, Performans) salt okunur gösterir; istenirse onaylı biçimde değiştirir.",
+      "execution_mode": "local_r0",
+      "local_capability": "admin.inspect_state",
+      "local_params": {"kind": "power"},
+      "min_mode": "advice",
+      "allowed_capabilities": ["admin.inspect_state", "admin.power_profile"],
+      "keywords": ["guc", "enerji", "profil", "performans", "tasarruf", "dengeli", "pil", "batarya"],
+      "domain_tags": ["system", "power"],
+      "preconditions": ["Güç profili servisi (`power-profiles-daemon` veya eşdeğeri) aktif olmalı."],
+      "steps": [
+        "`admin.inspect_state(kind='power')` ile etkin güç profilini ve desteklenen profilleri oku.",
+        "Kullanıcı profili değiştirmek isterse Root modunda onaylı `admin.power_profile` aracını kullan."
+      ],
+      "verification": ["Mevcut güç profili sistemden okunarak doğrulandı."],
+      "rollback_tr": "Güç profili tek adımda tekrar 'balanced' (Dengeli) moduna alınabilir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "sys_failed_services_check",
+      "category": "system_health_perf",
+      "title_tr": "Hata veren arka plan servislerini inceleme",
+      "description_tr": "Başlatılamayan veya çöken systemd sistem/kullanıcı servislerini tespit eder ve nedenini sade Türkçe özetler.",
+      "execution_mode": "local_r0",
+      "local_capability": "system.services_failed",
+      "local_params": {"include_user": true},
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.services_failed", "system.service_logs", "system.service_status"],
+      "keywords": ["servis", "hizmet", "systemd", "hata", "failed", "coken", "calismayan", "arkaplan"],
+      "domain_tags": ["system", "services"],
+      "preconditions": ["systemd servis yöneticisi erişilebilir olmalı."],
+      "steps": [
+        "`system.services_failed` ile başarısız sistem ve kullanıcı birimlerini listele.",
+        "Hata veren bir servis varsa takip adımında `system.service_logs` ile son hata satırlarını incele."
+      ],
+      "verification": ["Başarısız servis listesi veya tüm servislerin sağlıklı olduğu doğrulandı."],
+      "rollback_tr": "Salt okunur incelemedir; servisler otomatik yeniden başlatılmaz.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "sys_crash_coredump_analyze",
+      "category": "system_health_perf",
+      "title_tr": "Uygulama çökmesi ve sistem günlüklerini inceleme",
+      "description_tr": "Aniden kapanan programların son çökme kayıtlarını (coredump) ve sınırlı sistem günlüklerini güvenli biçimde analiz eder.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.coredump_inspect", "system.journal_query", "system.diagnose_app_launch"],
+      "keywords": ["coktu", "cokme", "kapaniyor", "crash", "coredump", "gunluk", "log", "journal", "hata"],
+      "domain_tags": ["system", "troubleshoot", "logs"],
+      "preconditions": ["Günlük sorgusu sınırlı satır/süre ile salt okunur çalışır."],
+      "steps": [
+        "`system.coredump_inspect` ile son uygulama çökmelerini ve hangi programın çöktüğünü kontrol et.",
+        "Gerekirse ilgili uygulama veya zaman aralığı için `system.journal_query` ile kısıtlı hata kayıtlarını oku.",
+        "Kök neden hipotezini ve güvenli çözüm adımlarını sade Türkçe ile açıkla."
+      ],
+      "verification": ["Çökme veya günlük kayıtları somut kanıtla incelendi."],
+      "rollback_tr": "Salt okunur günlük incelemesidir; hassas yollar maskelenir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+
+    {
+      "slug": "net_dns_connectivity_diag",
+      "category": "network_audio_hw",
+      "title_tr": "İnternet bağlantısı ve DNS sorunlarını tanılama",
+      "description_tr": "Sitelerin açılmaması, yavaş bağlanma veya DNS çözümleme sorunlarını yerel ağ ve ad sunucusu denetimiyle teşhis eder.",
+      "execution_mode": "local_r0",
+      "local_capability": "system.diagnose_network_dns",
+      "local_params": {},
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.diagnose_network_dns", "system.network_inspect"],
+      "keywords": ["internet", "dns", "baglanti", "kopuyor", "acilmiyor", "ag", "ping", "yavas", "cozumleme"],
+      "domain_tags": ["network", "dns", "troubleshoot"],
+      "preconditions": ["Ağ arayüzleri salt okunur sorgulanabilir olmalı."],
+      "steps": [
+        "`system.diagnose_network_dns` ile DNS sunucusu, çözümleme hızı ve yönlendirme durumunu kontrol et.",
+        "Sorun yerel Wi-Fi/Ethernet, DNS veya modem/ISS kaynaklı mı ayırarak net çözüm adımları sun."
+      ],
+      "verification": ["Ağ bağlantısı ve DNS çözümleme durumu doğrulandı."],
+      "rollback_tr": "Salt okunur ağ tanılamasıdır; ağ yapılandırması değiştirilmez.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "net_wifi_interface_inspect",
+      "category": "network_audio_hw",
+      "title_tr": "Wi-Fi, Ethernet, IP ve aktif ağ durumunu kontrol etme",
+      "description_tr": "Bağlı ağ adaptörlerini, yerel IP adresini, bağlantı türünü ve sinyal/arayüz durumunu salt okunur gösterir.",
+      "execution_mode": "local_r0",
+      "local_capability": "system.network_inspect",
+      "local_params": {},
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.network_inspect"],
+      "keywords": ["wifi", "kablosuz", "ethernet", "ip", "ag", "arayuz", "adaptor", "modem", "bagli"],
+      "domain_tags": ["network", "wifi"],
+      "preconditions": ["Ağ arayüz bilgileri salt okunur erişilebilir olmalı."],
+      "steps": [
+        "`system.network_inspect` ile aktif Wi-Fi/Ethernet arayüzlerini, bağlantı durumunu ve yerel IP bilgilerini oku.",
+        "Bağlantı kopuksa donanım anahtarı, sürücü veya servis kontrolü için sonraki adımı belirt."
+      ],
+      "verification": ["Ağ arayüz durumu canlı sistemden okundu."],
+      "rollback_tr": "Salt okunur denetimdir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "audio_pipewire_output_diag",
+      "category": "network_audio_hw",
+      "title_tr": "Ses gelmemesi ve hoparlör/kulaklık çıkışı tanılaması",
+      "description_tr": "{audio_stack} ses servisini, aktif çıkış aygıtını ve sessize alma durumunu inceleyerek ses sorunlarını teşhis eder.",
+      "execution_mode": "local_r0",
+      "local_capability": "system.diagnose_hardware_audio_gpu",
+      "local_params": {},
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.diagnose_hardware_audio_gpu", "system.service_status"],
+      "keywords": ["ses", "gelmiyor", "hoparlor", "kulaklik", "pipewire", "wireplumber", "cikis", "audio", "sessiz"],
+      "domain_tags": ["audio", "hardware", "troubleshoot"],
+      "preconditions": ["Ses sunucusu bilgileri salt okunur okunabilir olmalı."],
+      "steps": [
+        "`system.diagnose_hardware_audio_gpu` ile {audio_stack} durumunu ve algılanan çıkış aygıtlarını (USB/HDMI/analog) kontrol et.",
+        "Yanlış varsayılan çıkış (ör. monitör HDMI yerine kulaklık/hoparlör) veya sessize alma olasılığını sade biçimde açıkla."
+      ],
+      "verification": ["Ses sunucusu ve çıkış aygıtları doğrulandı."],
+      "rollback_tr": "Salt okunur tanılamadır; ses düzeyi veya aygıt seçimi otomatik değiştirilmez.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "audio_microphone_input_check",
+      "category": "network_audio_hw",
+      "title_tr": "Mikrofon algılanmama ve ses girişi kontrolü",
+      "description_tr": "USB veya dahili mikrofonun donanım ve {audio_stack} düzeyinde görülüp görülmediğini kayıt başlatmadan kontrol eder.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.diagnose_hardware_audio_gpu", "system.inspect_usb_state"],
+      "keywords": ["mikrofon", "giris", "sesim", "gitmiyor", "kayit", "usb", "pipewire", "mute"],
+      "domain_tags": ["audio", "microphone", "hardware"],
+      "preconditions": ["Mikrofon kaydı başlatılmaz; yalnızca aygıt varlığı okunur."],
+      "steps": [
+        "`system.diagnose_hardware_audio_gpu` ile ses giriş kaynaklarını kontrol et.",
+        "USB mikrofon kullanılıyorsa `system.inspect_usb_state` ile fiziksel USB bağlantısını doğrula.",
+        "Gizlilik gereği mikrofonu otomatik açma; {desktop_label} Ses Ayarları ve Yaver Sesli Asistan ayarlarından doğru girişi seçme adımlarını anlat."
+      ],
+      "verification": ["Mikrofonun sistem ve USB düzeyinde algılanma durumu doğrulandı."],
+      "rollback_tr": "Salt okunur denetimdir; kayıt yapılmaz.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "hw_bluetooth_troubleshoot",
+      "category": "network_audio_hw",
+      "title_tr": "Bluetooth servisi ve bağlantı sorunlarını kontrol etme",
+      "description_tr": "Bluetooth servisinin çalışıp çalışmadığını ve adaptörün algılanıp algılanmadığını salt okunur denetler.",
+      "execution_mode": "local_r0",
+      "local_capability": "system.service_status",
+      "local_params": {"unit": "bluetooth.service"},
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.service_status", "system.inspect_usb_state", "system.service_logs"],
+      "keywords": ["bluetooth", "bt", "kulaklik", "baglanmiyor", "eslesme", "adaptor", "kablosuz"],
+      "domain_tags": ["hardware", "bluetooth", "troubleshoot"],
+      "preconditions": ["Sistem servis durumu salt okunur okunabilir olmalı."],
+      "steps": [
+        "`system.service_status(unit='bluetooth.service')` ile Bluetooth servisinin etkin ve çalışır olduğunu doğrula.",
+        "Adaptör görünmüyorsa `system.inspect_usb_state` ile USB/dahili Bluetooth yongasını kontrol et.",
+        "Servis kapalıysa Root/onay sınırında açma veya {desktop_label} Bluetooth ayarlarından yeniden eşleştirme adımlarını sun."
+      ],
+      "verification": ["Bluetooth servis durumu doğrulandı."],
+      "rollback_tr": "Salt okunur servis sorgusudur.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "hw_usb_peripheral_inspect",
+      "category": "network_audio_hw",
+      "title_tr": "Bağlı USB aygıtlarını ve çevre birimlerini inceleme",
+      "description_tr": "USB bellek, fare, klavye, kamera, mikrofon ve harici aygıtların çekirdek tarafından tanınıp tanınmadığını kontrol eder.",
+      "execution_mode": "local_r0",
+      "local_capability": "system.inspect_usb_state",
+      "local_params": {},
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.inspect_usb_state"],
+      "keywords": ["usb", "flash", "bellek", "fare", "klavye", "kamera", "aygit", "taninmiyor", "bagli"],
+      "domain_tags": ["hardware", "usb"],
+      "preconditions": ["USB aygıt ağacı salt okunur erişilebilir olmalı."],
+      "steps": [
+        "`system.inspect_usb_state` ile bağlı USB aygıtlarını ve olası bağlantı hatalarını listele.",
+        "Tanınmayan bir aygıt varsa port/kablo, güç veya eksik firmware olasılıklarını sade Türkçe ile açıkla."
+      ],
+      "verification": ["Bağlı USB aygıt listesi canlı sistemden doğrulandı."],
+      "rollback_tr": "Salt okunur donanım sorgusudur.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "hw_display_refresh_scaling",
+      "category": "network_audio_hw",
+      "title_tr": "Monitör çözünürlüğü, yenileme hızı (Hz) ve ölçekleme kontrolü",
+      "description_tr": "{desktop_label} üzerinde bağlı ekranların çözünürlük, yenileme hızı (Hz) ve ölçekleme ayarlarını inceler.",
+      "execution_mode": "local_r0",
+      "local_capability": "system.display_modes",
+      "local_params": {},
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.display_modes"],
+      "keywords": ["monitor", "ekran", "cozunurluk", "hz", "yenileme", "hizi", "olcekleme", "dpi", "coklu"],
+      "domain_tags": ["hardware", "display", "wayland"],
+      "preconditions": ["Ekran çıktıları salt okunur okunabilir olmalı."],
+      "steps": [
+        "`system.display_modes` ile aktif çözünürlük, yenileme hızı ve desteklenen ekran modlarını oku.",
+        "Monitör 60 Hz'de kaldıysa veya yazılar küçük görünüyorsa {desktop_label} Görüntü Ayarlarından yenileme hızı/kesirli ölçekleme seçme yolunu açıkla."
+      ],
+      "verification": ["Bağlı monitör modları ve yenileme hızı doğrulandı."],
+      "rollback_tr": "Salt okunur görüntü sorgusudur.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "hw_full_inventory_inspect",
+      "category": "network_audio_hw",
+      "title_tr": "Sistem donanım kimliği ve bileşen envanteri",
+      "description_tr": "İşlemci, ekran kartı, anakart, BIOS, RAM ve depolama donanım bilgilerini seri numarası sızdırmadan özetler.",
+      "execution_mode": "local_r0",
+      "local_capability": "system.hardware_inventory",
+      "local_params": {},
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.hardware_inventory"],
+      "keywords": ["donanim", "sistem", "ozellikleri", "anakart", "bios", "islemci", "ekran", "karti", "ram", "model"],
+      "domain_tags": ["hardware", "inventory"],
+      "preconditions": ["Sysfs ve donanım envanteri salt okunur erişilebilir olmalı."],
+      "steps": [
+        "`system.hardware_inventory` ile CPU, GPU, RAM, anakart ve BIOS özetini oku.",
+        "Seri numarası veya makine kimliği paylaşmadan sade Türkçe özet sun."
+      ],
+      "verification": ["Donanım envanteri canlı sistemden okundu."],
+      "rollback_tr": "Salt okunur işlemdir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+
+    {
+      "slug": "desk_inspect_current_setup",
+      "category": "desktop_customization",
+      "title_tr": "Mevcut masaüstü teması, panel, widget ve pencere kuralı durumunu inceleme",
+      "description_tr": "{desktop_label} üzerindeki etkin tema, pencere dekorasyonu, renk düzeni, görev çubuğu, widget yerleşimi, ekran köşeleri ve KWin pencere kurallarını salt okunur okur.",
+      "execution_mode": "local_r0",
+      "local_capability": "kde.inspect_desktop",
+      "local_params": {},
+      "min_mode": "advice",
+      "allowed_capabilities": ["kde.inspect_desktop"],
+      "keywords": ["tema", "panel", "masaustu", "gorunum", "simge", "widget", "mevcut", "ayar", "kde", "plasma", "dekorasyon", "kwin"],
+      "domain_tags": ["desktop", "customization"],
+      "preconditions": ["Masaüstü yapılandırması salt okunur erişilebilir olmalı."],
+      "steps": [
+        "`kde.inspect_desktop` ile etkin tema, pencere dekorasyonu, paneller, widgetlar, ekran köşeleri ve kayıtlı KWin kurallarını oku.",
+        "Yapılacak herhangi bir özelleştirme veya sorun giderme öncesinde mevcut düzeni referans olarak kullan."
+      ],
+      "verification": ["Mevcut masaüstü görünüm ve KWin durumu doğrulandı."],
+      "rollback_tr": "Tamamen salt okunur okumadır.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "desk_dark_light_theme",
+      "category": "desktop_customization",
+      "title_tr": "Koyu/açık tema, vurgu rengi, simge paketi ve pencere dekorasyonu değiştirme",
+      "description_tr": "{desktop_tools} kullanarak masaüstü temasını, renk düzenini, simge paketini ve pencere süslemesini (dekorasyonunu) yedek alarak güvenle değiştirir.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "root",
+      "allowed_capabilities": ["kde.inspect_desktop", "kde.apply_appearance", "kde.undo_last_change"],
+      "keywords": ["tema", "koyu", "karanlik", "acik", "dark", "light", "simge", "ikon", "renk", "vurgu", "dekorasyon", "breeze", "degistir"],
+      "domain_tags": ["desktop", "customization", "theme", "decoration"],
+      "preconditions": ["Görünüm değişikliği Root modunda ve mevcut yapılandırma yedeklenerek yapılır."],
+      "steps": [
+        "Önce `kde.inspect_desktop` ile mevcut tema, simge paketi ve pencere dekorasyonunu incele.",
+        "İstenen koyu/açık tema, vurgu rengi, simge paketi veya `window_decoration` değerini `kde.apply_appearance` ile uygula.",
+        "Değişiklikten sonra mevcut durumun uygulandığını doğrula ve tek adımda geri alınabileceğini belirt."
+      ],
+      "verification": ["Tema/simge/dekorasyon yapılandırması güncellendi ve geri alma yedeği kaydedildi."],
+      "rollback_tr": "`kde.undo_last_change` aracıyla önceki tema, dekorasyon ve yapılandırma dosyalarına tam olarak dönülebilir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "desk_panel_position_height",
+      "category": "desktop_customization",
+      "title_tr": "Görev çubuğu (panel) konumu, yüksekliği, hizalama, yüzer stil ve gizleme",
+      "description_tr": "Panel konumu, yüksekliği, hizalaması, uzunluk modu, yüzer (floating) görünümü ve otomatik gizleme ayarlarını geri alınabilir biçimde düzenler.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "root",
+      "allowed_capabilities": ["kde.inspect_desktop", "kde.configure_panel", "kde.add_panel_widget", "kde.replace_widget", "kde.undo_last_change"],
+      "keywords": ["panel", "gorev", "cubugu", "taskbar", "yukseklik", "konum", "yuzer", "floating", "gizle", "alt", "ust", "hizalama", "uzunluk"],
+      "domain_tags": ["desktop", "customization", "panel"],
+      "preconditions": ["Panel yapılandırması okunabilir ve Root/onay sınırında olmalı."],
+      "steps": [
+        "`kde.inspect_desktop` ile mevcut panel kimliğini (`panel_id`), konumunu, yüksekliğini, yüzer durumunu ve widgetlarını oku.",
+        "Kullanıcının istediği değişiklikleri (`location`, `height`, `alignment`, `hiding`, `floating`, `length_mode`) `kde.configure_panel` ile uygula; yalnız tek bir widget görünümü değişecekse paneli değil ilgili widget'ı düzenle.",
+        "Panel durumunu yeniden okuyarak değişikliğin canlı uygulandığını doğrula."
+      ],
+      "verification": ["Yeni panel ayarları masaüstü oturumunda doğrulandı."],
+      "rollback_tr": "`kde.undo_last_change` ile önceki panel düzenine geri dönülebilir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "desk_pin_unpin_taskbar",
+      "category": "desktop_customization",
+      "title_tr": "Görev çubuğuna uygulama sabitleme ve sıralama",
+      "description_tr": "Sık kullanılan uygulamaları görev çubuğuna sabitler, kaldırır veya sırasını düzenler.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "root",
+      "allowed_capabilities": ["kde.inspect_desktop", "kde.pin_app", "kde.unpin_app", "kde.reorder_pinned_apps", "kde.undo_last_change"],
+      "keywords": ["sabitle", "pin", "unpin", "gorev", "cubugu", "panel", "sirala", "kisayol", "uygulama"],
+      "domain_tags": ["desktop", "customization", "panel"],
+      "preconditions": ["Sabitlenecek uygulama sistemde kurulu olmalı."],
+      "steps": [
+        "`kde.inspect_desktop` ile görev çubuğundaki mevcut sabit uygulamaları oku.",
+        "İsteğe göre `kde.pin_app`, `kde.unpin_app` veya `kde.reorder_pinned_apps` aracını çağır.",
+        "Sonuçta sabitlenen veya kaldırılan öğeyi doğrulayarak kullanıcıya bildir."
+      ],
+      "verification": ["Görev çubuğu sabit uygulama listesi güncellendi."],
+      "rollback_tr": "`kde.undo_last_change` veya `kde.unpin_app` ile geri alınabilir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "desk_widgets_manage",
+      "category": "desktop_customization",
+      "title_tr": "Masaüstü ve panel widget'larını keşfetme, ekleme, değiştirme ve ayarlama",
+      "description_tr": "Kurulu veya KDE Store Plasma 6 uyumlu widget'ları keşfeder, ayar şemasını (KConfigXT) okur, panele/masaüstüne ekler, yerinde değiştirir veya yapılandırır.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "root",
+      "allowed_capabilities": ["kde.inspect_desktop", "kde.discover_widgets", "kde.widget_settings", "kde.add_panel_widget", "kde.add_desktop_widget", "kde.replace_widget", "kde.configure_widget", "kde.remove_desktop_widget", "kde.research_personalization", "kde.install_widget", "kde.undo_last_change"],
+      "keywords": ["widget", "arac", "takimi", "saat", "hava", "ekle", "kaldir", "degistir", "panel", "masaustu", "plasmoid", "store"],
+      "domain_tags": ["desktop", "customization", "widgets"],
+      "preconditions": ["Hedef widget sistemde kurulu olmalı (`kde.discover_widgets`) veya kullanıcı seçiminden sonra KDE Store'dan (`kde.install_widget`) güvenli incelemeyle kurulmalı."],
+      "steps": [
+        "`kde.inspect_desktop` ve `kde.discover_widgets` ile mevcut ve kurulu widget eklentilerini incele; mevcut bir widget'ı düzenlemeden önce `kde.widget_settings` ile geçerli ayar şemasını oku.",
+        "Kullanıcı estetik alternatif isterse değiştirmeden önce kurulu seçenekleri ve `kde.research_personalization` ile Plasma 6 Store adaylarını sunup seçimini bekle; seçileni `kde.install_widget` ile kur.",
+        "Konuma göre `kde.add_panel_widget`, `kde.add_desktop_widget`, `kde.replace_widget` veya `kde.configure_widget` uygula ve `kde.inspect_desktop` ile canlı doğrula."
+      ],
+      "verification": ["Widget yerleşimi, ayar şeması ve canlı yapılandırma doğrulandı."],
+      "rollback_tr": "`kde.undo_last_change` veya `kde.remove_desktop_widget` ile önceki widget düzenine dönülebilir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "desk_wallpaper_and_splash",
+      "category": "desktop_customization",
+      "title_tr": "Duvar kâğıdı ve açılış ekranı özelleştirme",
+      "description_tr": "Kullanıcının seçtiği görseli duvar kâğıdı olarak uygular veya açılış ekranı temasını yedekli biçimde günceller.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "root",
+      "allowed_capabilities": ["kde.inspect_desktop", "kde.apply_appearance", "kde.undo_last_change"],
+      "keywords": ["duvar", "kagidi", "wallpaper", "arka", "plan", "acilis", "ekrani", "splash"],
+      "domain_tags": ["desktop", "customization"],
+      "preconditions": ["Seçilen görsel dosya yerel sistemde mevcut ve okunabilir olmalı."],
+      "steps": [
+        "Görsel dosyanın varlığını ve geçerliliğini doğrula.",
+        "`kde.apply_appearance` ile duvar kâğıdını veya açılış ekranını uygula.",
+        "Önceki görünüm yedeğinin saklandığını bildir."
+      ],
+      "verification": ["Yeni duvar kâğıdı veya açılış ekranı yapılandırması doğrulandı."],
+      "rollback_tr": "`kde.undo_last_change` ile önceki duvar kâğıdı ve açılış ekranına tam olarak dönülür.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "desk_animations_effects",
+      "category": "desktop_customization",
+      "title_tr": "Masaüstü animasyon hızı, efektler ve sanal masaüstleri",
+      "description_tr": "Daha akıcı veya daha sade bir masaüstü için animasyon hızını, efektleri ve sanal çalışma alanlarını ayarlar.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "root",
+      "allowed_capabilities": ["kde.set_animation_speed", "kde.toggle_effect", "kde.set_window_behavior", "kde.manage_virtual_desktops", "kde.undo_last_change"],
+      "keywords": ["animasyon", "efekt", "pencere", "hiz", "sanal", "masaustu", "akici", "saydamlik", "blur"],
+      "domain_tags": ["desktop", "customization", "effects"],
+      "preconditions": ["Masaüstü oturumu etkin olmalı."],
+      "steps": [
+        "İstenen ayara göre `kde.set_animation_speed`, `kde.toggle_effect`, `kde.set_window_behavior` veya `kde.manage_virtual_desktops` aracını kullan.",
+        "Özellikle oyun/düşük gecikme veya sade görünüm isteyen kullanıcılara azaltılmış animasyon seçeneğini sun."
+      ],
+      "verification": ["Masaüstü efekt ve animasyon ayarları canlı oturumda doğrulandı."],
+      "rollback_tr": "`kde.undo_last_change` ile önceki ayarlar geri yüklenir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "desk_kwin_window_rules_decoration",
+      "category": "desktop_customization",
+      "title_tr": "KDE pencere kuralları ve sunucu dekorasyonu",
+      "description_tr": "İstemci dekorasyonu (CSD) nedeniyle başlık çubuğu, köşe tıklama boşluğu veya büyütme sorunu yaşayan herhangi bir uygulamaya tek pencereye özel, geri alınabilir KWin kuralı uygular.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "root",
+      "allowed_capabilities": ["desktop.list_windows", "kde.inspect_desktop", "kde.apply_window_rule", "kde.apply_appearance", "kde.set_window_behavior", "kde.undo_last_change"],
+      "keywords": ["pencere", "kurali", "kwin", "dekorasyon", "baslik", "cubugu", "kose", "kapatma", "kenarlik", "csd", "ssd", "breeze", "buyut", "kwinrules", "piksel", "bosluk"],
+      "domain_tags": ["desktop", "customization", "kwin", "window_rules", "decoration"],
+      "preconditions": ["Hedef uygulama penceresi açık ve `desktop.list_windows` ile tekil `window_id` üzerinden doğrulanabilir olmalı; Plasma 6.8+ oturumu etkin olmalı."],
+      "steps": [
+        "`desktop.list_windows` ile hedef pencerenin `window_id`, `wm_class`/`app_id`, `title`, `client_type` ve `bounds` bilgilerini oku.",
+        "`kde.inspect_desktop` ile mevcut pencere süslemesi (`window_decoration`), `BorderlessMaximizedWindows` ve mevcut KWin kurallarını incele.",
+        "Yalnız o uygulamaya özel sunucu başlığı veya açılışta büyütme gerekiyorsa `kde.apply_window_rule(window_id=..., decoration='server', maximize_on_open=...)` uygula; küresel kenarlık/dekorasyon gerekiyorsa `kde.apply_appearance` veya `kde.set_window_behavior` kullan.",
+        "Değişikliğin mevcut diğer kuralları koruduğunu ve kullanıcının tarif ettiği pencere/köşe davranışının canlı olarak çalıştığını bağımsız doğrula."
+      ],
+      "verification": ["KWin kuralı doğrulandı, KWin yeniden yüklendi ve canlı pencere davranışı kontrol edildi."],
+      "rollback_tr": "`kde.undo_last_change` ile eklenen pencere kuralı diğer kurallara dokunmadan bayt düzeyinde kaldırılır.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "desk_kwin_screen_edges_corners",
+      "category": "desktop_customization",
+      "title_tr": "KDE ekran köşeleri, kenar döşeme ve pencere odağı davranışları",
+      "description_tr": "KWin ekran köşesi eylemlerini (ElectricBorders), kenara sürükleyince büyütme/döşemeyi, köşe gecikmesini, odak politikasını ve başlık çubuğu çift tıklamasını düzenler.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "root",
+      "allowed_capabilities": ["kde.inspect_desktop", "kde.set_window_behavior", "kde.undo_last_change"],
+      "keywords": ["ekran", "kose", "koseler", "kenar", "doseme", "tiling", "hotcorner", "electric", "odak", "focus", "cift", "tiklama", "kwin", "overview"],
+      "domain_tags": ["desktop", "customization", "kwin", "screen_edges"],
+      "preconditions": ["KDE Plasma KWin oturumu etkin ve mevcut `kwinrc` ayarları okunabilir olmalı."],
+      "steps": [
+        "`kde.inspect_desktop` ile mevcut `window_behavior` (ekran köşeleri, `ElectricBorderMaximize`, `ElectricBorderTiling`, `FocusPolicy`, `Placement`) değerlerini oku.",
+        "İstenen köşe/kenar veya odak ayarını `kde.set_window_behavior` üzerinden yalnızca izinli `kwinrc` anahtarlarıyla (`ElectricBorders/*`, `Windows/ElectricBorder*`, `Effect-overview/BorderActivate`, `Windows/FocusPolicy`, `Windows/BorderlessMaximizedWindows`) güncelle.",
+        "KWin yeniden yüklendikten sonra yeni değeri `kde.inspect_desktop` ile doğrula."
+      ],
+      "verification": ["Ekran köşesi, kenar döşeme veya odak ayarı KWin'de canlı doğrulandı."],
+      "rollback_tr": "`kde.undo_last_change` ile önceki `kwinrc` anahtarı geri yüklenir ve KWin yeniden yapılandırılır.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "desk_wayland_xwayland_troubleshoot",
+      "category": "desktop_customization",
+      "title_tr": "Wayland ve XWayland pencere, ölçekleme, dekorasyon ve odak sorun giderme",
+      "description_tr": "{desktop_label} üzerinde Wayland veya XWayland pencerelerinde yaşanan ölçekleme/bulanıklık, kenar/köşe boşluğu, dekorasyon, odak veya portal sorunlarını canlı kanıtla tanılar ve geri alınabilir çözer.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": ["desktop.list_windows", "system.display_modes", "system.diagnose_portal_health", "kde.inspect_desktop", "kde.apply_window_rule", "kde.set_window_behavior", "kde.undo_last_change"],
+      "keywords": ["wayland", "xwayland", "bulanik", "olcekleme", "dpi", "kose", "bosluk", "piksel", "dekorasyon", "odak", "sorun", "kwin", "pencere", "cozunurluk"],
+      "domain_tags": ["desktop", "wayland", "xwayland", "troubleshoot"],
+      "preconditions": ["Salt okunur tanılama Öneri modunda da çalışır; KWin kural/ayar değişikliği Root modunda ve onay sınırında uygulanır."],
+      "steps": [
+        "`desktop.list_windows` ile etkilenen pencerenin `client_type` (`wayland` veya `xwayland`), `bounds`, `wm_class` ve odak durumunu doğrula.",
+        "`system.display_modes`, `kde.inspect_desktop` ve gerekirse `system.diagnose_portal_health` ile monitör ölçeği, `Xwayland Scale`, ekran köşeleri, dekorasyon ve portal durumunu topla.",
+        "Kök neden istemci dekorasyonu/XWayland kenar uyumsuzluğuysa Root modunda tek pencereye özel `kde.apply_window_rule` (sunucu dekorasyonu / açılışta büyütme) veya ilgili KWin davranış ayarını (`kde.set_window_behavior`) uygula; Öneri modunda somut geri alınabilir çözüm planı sun.",
+        "Uygulama sonrası hedef pencere davranışını bağımsız kanıtla doğrula; doğrulanmayan sonucu tamamlandı sayma."
+      ],
+      "verification": ["Wayland/XWayland pencere türü, ekran ölçeği ve uygulanan düzeltme canlı doğrulandı."],
+      "rollback_tr": "Salt okunur tanılama değişiklik yapmaz; uygulanan KWin kuralı veya ayarı `kde.undo_last_change` ile tek adımda geri alınır.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "desk_undo_customization",
+      "category": "desktop_customization",
+      "title_tr": "Masaüstü görünüm, panel, widget ve pencere kuralı değişikliğini geri alma",
+      "description_tr": "Beğenilmeyen son tema, dekorasyon, panel, widget, ekran köşesi veya KWin pencere kuralı değişikliğini otomatik alınan yedekten bayt düzeyinde geri yükler.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "root",
+      "allowed_capabilities": ["kde.undo_last_change", "kde.inspect_desktop"],
+      "keywords": ["geri", "al", "eski", "haline", "don", "tema", "panel", "masaustu", "undo", "bozuldu", "kural", "dekorasyon"],
+      "domain_tags": ["desktop", "customization", "rollback"],
+      "preconditions": ["Önceki masaüstü veya pencere kuralı değişikliğine ait yedek mevcut olmalı."],
+      "steps": [
+        "`kde.undo_last_change` aracını çalıştırarak önceki masaüstü yapılandırmasını veya KWin pencere kuralını geri yükle.",
+        "`kde.inspect_desktop` ile önceki görünümün ve kuralların geri geldiğini doğrula."
+      ],
+      "verification": ["Masaüstü yapılandırması ve pencere kuralları önceki yedekle eşleştirildi."],
+      "rollback_tr": "İstenirse özelleştirme veya pencere kuralı yeniden uygulanabilir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+
+    {
+      "slug": "game_gpu_driver_vulkan_check",
+      "category": "gaming_drivers",
+      "title_tr": "Ekran kartı sürücüsü ve Vulkan oyun hızlandırma kontrolü",
+      "description_tr": "{gpu_stack} sürücüsünün doğru yüklendiğini, Vulkan desteğini ve oyun için donanım hızlandırmasını salt okunur doğrular.",
+      "execution_mode": "local_r0",
+      "local_capability": "system.diagnose_hardware_audio_gpu",
+      "local_params": {},
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.diagnose_hardware_audio_gpu", "system.hardware_inventory"],
+      "keywords": ["ekran", "karti", "gpu", "surucu", "driver", "vulkan", "mesa", "radv", "nvidia", "amd", "oyun"],
+      "domain_tags": ["gaming", "gpu", "drivers"],
+      "preconditions": ["DRM/GPU bilgileri salt okunur okunabilir olmalı."],
+      "steps": [
+        "`system.diagnose_hardware_audio_gpu` ile etkin GPU sürücüsünü, Vulkan erişilebilirliğini ve hızlandırma durumunu kontrol et.",
+        "AMD/Intel sistemlerde açık kaynak Mesa sürücüsünün çekirdekle birlikte geldiğini, NVIDIA'da ise uygun sürücü paketinin önemini sade biçimde açıkla."
+      ],
+      "verification": ["GPU sürücü ve Vulkan durumu canlı sistemden doğrulandı."],
+      "rollback_tr": "Salt okunur donanım denetimidir; sürücü değişikliği otomatik yapılmaz.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "game_steam_library_check",
+      "category": "gaming_drivers",
+      "title_tr": "Steam kurulumu ve oyun kütüphanesi kontrolü",
+      "description_tr": "Steam'in kurulu olup olmadığını, oyunların kapladığı disk alanını ve başlatılabilir durumunu denetler.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": ["packages.discover_sources", "desktop.discover_apps", "system.app_storage_usage"],
+      "keywords": ["steam", "oyun", "kutuphane", "kurulu", "disk", "kapliyor", "baslat"],
+      "domain_tags": ["gaming", "steam"],
+      "preconditions": ["Steam veya oyun kütüphanesi salt okunur incelenebilir olmalı."],
+      "steps": [
+        "`packages.discover_sources(query='steam')` ve `desktop.discover_apps(query='steam')` ile Steam kurulumunu doğrula.",
+        "Disk alanı sorulduysa `system.app_storage_usage(app='steam')` ile oyun kütüphanesi boyutunu oku.",
+        "Windows NTFS diskindeki Steam kütüphanelerinin Linux/Proton'da dosya izinleri nedeniyle sorun çıkarabileceğini, yerel Linux dosya sisteminin (Btrfs/ext4) önerildiğini belirt."
+      ],
+      "verification": ["Steam kurulum ve depolama durumu doğrulandı."],
+      "rollback_tr": "Salt okunur denetimdir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "game_proton_compatibility_guide",
+      "category": "gaming_drivers",
+      "title_tr": "Windows oyunlarını Steam Proton ile çalıştırma rehberi",
+      "description_tr": "Steam Play / Proton etkinleştirme, Proton sürümü seçimi (Experimental / GE-Proton) ve anti-cheat uyumluluk sınırlarını sade dille açıklar.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": ["packages.discover_sources", "web.search"],
+      "keywords": ["proton", "steam", "play", "windows", "oyun", "uyumluluk", "protondb", "anticheat", "ge-proton"],
+      "domain_tags": ["gaming", "proton", "steam"],
+      "preconditions": ["Steam kurulu olmalı veya kurulum önerisi sunulabilir olmalı."],
+      "steps": [
+        "Steam Ayarlar → Uyumluluk bölümünden tüm başlıklar için Steam Play (Proton) etkinleştirme adımlarını sade Türkçe ile anlat.",
+        "Bir oyun açılmazsa sırayla Proton Experimental, kararlı Proton sürümü veya topluluk Proton-GE deneme sırasını açıkla.",
+        "Çekirdek düzeyinde anti-cheat kullanan bazı çevrimiçi oyunların (ör. Valorant, bazı EA/Riot oyunları) Linux'ta çalışmadığını dürüstçe belirt; güncel oyun uyumluluğu için gerekirse `web.search` ile ProtonDB durumunu kontrol et."
+      ],
+      "verification": ["Oyun uyumluluğu ve Proton yönlendirmesi güncel/doğru biçimde sunuldu."],
+      "rollback_tr": "Oyun bazlı Proton sürümü Steam özelliklerinden istenildiği an geri değiştirilebilir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "game_launch_troubleshooting",
+      "category": "gaming_drivers",
+      "title_tr": "Açılmayan veya çöken oyunları tanılama",
+      "description_tr": "Steam veya Linux oyunlarının başlamama, siyah ekran veya çökme sorunlarını GPU/Vulkan ve günlük kayıtlarıyla inceler.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.diagnose_hardware_audio_gpu", "system.coredump_inspect", "system.diagnose_app_launch"],
+      "keywords": ["oyun", "acilmiyor", "cokuyor", "siyah", "ekran", "steam", "proton", "hata", "kapaniyor"],
+      "domain_tags": ["gaming", "troubleshoot"],
+      "preconditions": ["Donanım ve çökme günlükleri salt okunur okunabilir olmalı."],
+      "steps": [
+        "`system.diagnose_hardware_audio_gpu` ile GPU sürücüsü ve Vulkan çalışma durumunu doğrula.",
+        "`system.coredump_inspect` ile son oyun çökme kaydı olup olmadığını kontrol et.",
+        "Shader önbelleği, Proton sürümü, eksik 32-bit Vulkan kitaplıkları ve NTFS disk kaynağı gibi en sık 4 nedeni sırayla kontrol ettir."
+      ],
+      "verification": ["GPU/Vulkan durumu ve çökme kayıtları incelendi."],
+      "rollback_tr": "Salt okunur tanılamadır.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "game_fps_performance_tools",
+      "category": "gaming_drivers",
+      "title_tr": "Oyun performansı, MangoHud FPS göstergesi ve GameMode",
+      "description_tr": "Oyunlarda FPS/sıcaklık izleme (MangoHud), otomatik performans iyileştirme (GameMode) ve güç profili kullanımını yönetir.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": ["packages.discover_sources", "admin.inspect_state", "system.diagnose_performance"],
+      "keywords": ["fps", "mangohud", "gamemode", "performans", "oyun", "kasma", "stutter", "sicaklik", "gosterge"],
+      "domain_tags": ["gaming", "performance"],
+      "preconditions": ["Performans ve paket keşif araçları erişilebilir olmalı."],
+      "steps": [
+        "`admin.inspect_state(kind='power')` ile etkin güç profilini kontrol et.",
+        "`packages.discover_sources` ile MangoHud ve GameMode araçlarının kurulu durumunu doğrula.",
+        "Steam başlatma seçeneklerinde `gamemoderun` ve `mangohud` kullanımını sade Türkçe örneklerle açıkla."
+      ],
+      "verification": ["Güç profili ve oyun performans araçlarının kurulum durumu doğrulandı."],
+      "rollback_tr": "Steam başlatma seçenekleri silinerek değişiklikler anında geri alınır.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "game_non_steam_launchers",
+      "category": "gaming_drivers",
+      "title_tr": "Epic Games, GOG ve Amazon oyunlarını Linux'ta oynama",
+      "description_tr": "Steam dışındaki oyun mağazaları için Heroic Games Launcher ve Lutris seçeneklerini kurulu durumlarıyla sunar.",
+      "execution_mode": "local_guide",
+      "min_mode": "advice",
+      "allowed_capabilities": ["packages.discover_sources"],
+      "keywords": ["epic", "gog", "amazon", "ubisoft", "ea", "heroic", "lutris", "oyun", "launcher", "alternatif", "yerine"],
+      "domain_tags": ["gaming", "windows_alternatives"],
+      "alternatives_spec": {
+        "windows_apps": ["Epic Games Launcher", "GOG Galaxy", "Amazon Games", "EA / Ubisoft Launchers"],
+        "topic_tr": "Steam Dışı Oyun Mağazaları",
+        "recommendations": [
+          {"name": "Heroic Games Launcher", "binaries": ["heroic"], "pkg_hint": "heroic-games-launcher-bin", "why_tr": "Epic Games, GOG ve Amazon Prime oyunlarını tek arayüzde Proton/Wine ile kolayca kurar ve çalıştırır."},
+          {"name": "Lutris", "binaries": ["lutris"], "pkg_hint": "lutris", "why_tr": "Diğer Windows oyun başlatıcıları, Battle.net ve retro/özel oyun kurulum betikleri için geniş destek sunar."}
+        ],
+        "beginner_tip_tr": "Heroic, sistemde kurulu Steam Proton sürümlerini otomatik tanıyabilir; ayrıca oyunları doğrudan Steam kütüphanene kısayol olarak ekleyebilir."
+      },
+      "preconditions": ["Salt okunur yerel kontrol yeterlidir."],
+      "steps": [
+        "Heroic Games Launcher ve Lutris kurulu durumunu kontrol et.",
+        "Epic/GOG/Amazon için Heroic'in, diğer başlatıcılar için Lutris'in neden tercih edildiğini özetle."
+      ],
+      "verification": ["Steam dışı oyun başlatıcılarının kurulu durumu doğrulandı."],
+      "rollback_tr": "Salt okunur rehberliktir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "game_controller_gamepad_check",
+      "category": "gaming_drivers",
+      "title_tr": "Oyun kolu (Gamepad / Xbox / PlayStation) bağlantı kontrolü",
+      "description_tr": "USB veya Bluetooth oyun kollarının sistem tarafından algılanmasını, Steam Input uyumunu ve bağlantı sorunlarını denetler.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.inspect_usb_state", "system.service_status"],
+      "keywords": ["gamepad", "oyun", "kolu", "controller", "xbox", "playstation", "dualsense", "joystick", "algilanmiyor"],
+      "domain_tags": ["gaming", "hardware", "usb", "bluetooth"],
+      "preconditions": ["USB ve Bluetooth servis durumu okunabilir olmalı."],
+      "steps": [
+        "Kablolu kol için `system.inspect_usb_state`, kablosuz kol için `system.service_status(unit='bluetooth.service')` kontrolü yap.",
+        "Steam Ayarlar → Kontrolcü bölümünden Steam Input eşlemesinin önemini ve kablosuz Xbox kollarında firmware/xpadneo notlarını sade biçimde anlat."
+      ],
+      "verification": ["Oyun kolunun USB/Bluetooth altyapısı doğrulandı."],
+      "rollback_tr": "Salt okunur donanım kontrolüdür.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "game_wayland_fullscreen_hdr",
+      "category": "gaming_drivers",
+      "title_tr": "Wayland tam ekran oyun, Hz, VRR ve çoklu monitör yönetimi",
+      "description_tr": "{desktop_label} oturumunda oyunların doğru monitörde, tam yenileme hızında (Hz) ve akıcı çalışması için ekran/portal durumunu inceler.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.display_modes", "system.diagnose_portal_health"],
+      "keywords": ["wayland", "tam", "ekran", "fullscreen", "vrr", "freesync", "hdr", "gamescope", "oyun", "hz"],
+      "domain_tags": ["gaming", "display", "wayland"],
+      "preconditions": ["Ekran modları salt okunur okunabilir olmalı."],
+      "steps": [
+        "`system.display_modes` ile aktif monitörlerin çözünürlük ve yenileme hızını doğrula.",
+        "Tam ekran çözünürlük/ölçekleme sorunu yaşayan oyunlarda `gamescope` kullanımını ve {desktop_label} Uyarlanabilir Eşitleme (VRR) ayarını sade dille açıkla."
+      ],
+      "verification": ["Monitör yenileme hızı ve oturum bilgileri doğrulandı."],
+      "rollback_tr": "Salt okunur incelemedir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+
+    {
+      "slug": "sec_guardian_status_check",
+      "category": "security_backup_recovery",
+      "title_tr": "Yaver Guardian güvenlik ve koruma durumunu kontrol etme",
+      "description_tr": "Aktif güvenlik uyarılarını, zararlı imza/YARA/IOC veritabanı güncelliğini ve karantina durumunu salt okunur raporlar.",
+      "execution_mode": "local_r0",
+      "local_capability": "guardian.status",
+      "local_params": {},
+      "min_mode": "advice",
+      "allowed_capabilities": ["guardian.status"],
+      "keywords": ["guvenlik", "guardian", "antivirus", "tehdit", "uyari", "karantina", "koruma", "durum", "virus"],
+      "domain_tags": ["security", "guardian"],
+      "preconditions": ["Guardian servisi erişilebilir olmalı."],
+      "steps": [
+        "`guardian.status` ile aktif uyarıları, imza güncelliğini ve koruma bileşenlerini oku.",
+        "Şüpheli olay ile kesin tehdit ayrımını koruyarak sade Türkçe özet ver."
+      ],
+      "verification": ["Guardian sağlık ve uyarı durumu doğrulandı."],
+      "rollback_tr": "Salt okunur güvenlik denetimidir; koruma ayarlarını gevşetmez.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "sec_malware_file_scan",
+      "category": "security_backup_recovery",
+      "title_tr": "İndirilen dosya veya sistem güvenlik taraması",
+      "description_tr": "Şüpheli dosya, klasör veya sistem bileşenlerini Yaver Guardian (YARA-X / ClamAV) ile salt okunur tarar ve riski sade dille açıklar.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": ["guardian.scan", "security.investigate", "guardian.status"],
+      "keywords": ["tara", "tarama", "virus", "zararli", "supheli", "dosya", "malware", "guvenlik", "incele"],
+      "domain_tags": ["security", "guardian", "scan"],
+      "preconditions": ["Tarama salt okunur yürütülür; karantina/silme kullanıcı onayı gerektirir."],
+      "steps": [
+        "Genel güvenlik incelemesi için `guardian.scan` veya `security.investigate` aracını çalıştır.",
+        "Bulguları 'Ne oldu? / Risk nedir? / Ne yapmalıyım?' düzeniyle sade Türkçe sun; şüpheli bulguyu kesin tehdit olarak etiketleme."
+      ],
+      "verification": ["Tarama tamamlandı ve sonuçlar Guardian kayıtlarıyla doğrulandı."],
+      "rollback_tr": "Tarama salt okunurdur; karantinaya alınan dosyalar güvenlik sayfasından incelenebilir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "sec_snapshot_backup_status",
+      "category": "security_backup_recovery",
+      "title_tr": "Sistem anlık görüntü (snapshot) ve yedekleme durumunu kontrol etme",
+      "description_tr": "{snapshot_tool} durumunu denetler; yerel anlık görüntü ile bağımsız harici yedek farkını dürüstçe raporlar.",
+      "execution_mode": "local_r0",
+      "local_capability": "system.backup_status",
+      "local_params": {},
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.backup_status"],
+      "keywords": ["yedek", "yedekleme", "snapshot", "snapper", "btrfs", "geri", "yukleme", "noktasi", "limine"],
+      "domain_tags": ["security", "backup", "recovery"],
+      "preconditions": ["Yedekleme/snapshot durumu salt okunur okunabilir olmalı."],
+      "steps": [
+        "`system.backup_status` ile yerel snapshot kapsamını (`/`, `/home`, `/boot`) ve harici yedek durumunu oku.",
+        "Aynı diskteki snapshot'ın disk arızasına karşı bağımsız harici yedek yerine geçmediğini her zaman açıkça belirt."
+      ],
+      "verification": ["Snapshot ve yedek kapsamı canlı sistemden doğrulandı."],
+      "rollback_tr": "Tamamen salt okunur durum kontrolüdür.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "sec_external_backup_guide",
+      "category": "security_backup_recovery",
+      "title_tr": "Kişisel dosyalar için güvenli harici yedekleme planı",
+      "description_tr": "Belgeler, fotoğraflar ve proje dosyaları için disk arızasına dayanıklı harici yedekleme yöntemini mevcut disk durumuna göre açıklar.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.backup_status", "system.disks_inspect"],
+      "keywords": ["harici", "yedek", "yedekleme", "disk", "kişisel", "dosyalar", "koruma", "3-2-1", "borg", "restic"],
+      "domain_tags": ["security", "backup"],
+      "preconditions": ["Bağlı diskler ve yedekleme durumu salt okunur okunabilir olmalı."],
+      "steps": [
+        "`system.backup_status` ve `system.disks_inspect` ile mevcut depolama ve snapshot kapsamını incele.",
+        "Yerel snapshot'ın yalnızca yazılım/güncelleme hatalarına karşı hızlı dönüş sağladığını; fiziksel disk kaybı için ayrı USB disk veya şifreli uzak depo gerektiğini anlat.",
+        "Düzenli geri yükleme denemesi yapılmamış yedeğin doğrulanmış sayılmayacağını hatırlat."
+      ],
+      "verification": ["Mevcut disk ve yedek kapsamı doğrulandı."],
+      "rollback_tr": "Salt okunur rehberlik; hiçbir disk biçimlendirilmez veya üzerine yazılmaz.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "sec_system_recovery_guide",
+      "category": "security_backup_recovery",
+      "title_tr": "Açılmayan veya bozulan Linux sistemini güvenli kurtarma rehberi",
+      "description_tr": "Güncelleme veya sürücü değişikliği sonrası sorun yaşandığında {snapshot_tool} üzerinden güvenli geri dönüş adımlarını açıklar.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.backup_status", "system.diagnostics"],
+      "keywords": ["kurtarma", "recovery", "rollback", "geri", "donus", "acilmiyor", "boot", "limine", "grub", "bozuldu"],
+      "domain_tags": ["security", "recovery", "backup"],
+      "preconditions": ["Geri yükleme veya yeniden başlatma asla otomatik başlatılmaz."],
+      "steps": [
+        "`system.backup_status` ile sistemde snapshot ve önyükleyici (Limine/GRUB) entegrasyonu durumunu doğrula.",
+        "Bilgisayar açılışında önyükleme menüsünden son çalışan anlık görüntüyle başlatma ve canlı USB kurtarma seçeneklerini adım adım açıkla.",
+        "Geri yükleme işleminin geri alınamaz veri etkisi olabileceğini ve yalnızca bilinçli kullanıcı onayıyla yapılması gerektiğini vurgula."
+      ],
+      "verification": ["Kurtarma altyapısı durumu dürüstçe doğrulandı."],
+      "rollback_tr": "Salt okunur rehberliktir; sistem üzerinde değişiklik yapmaz.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "sec_permissions_sudo_safety",
+      "category": "security_backup_recovery",
+      "title_tr": "Linux yetki güvenliği, Root/Polkit ve güvenli komut alışkanlıkları",
+      "description_tr": "Windows'taki Yönetici mantığına karşılık Linux'ta normal kullanıcı, Polkit onayı ve internetten bulunan komutların risklerini sade biçimde anlatır.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": ["guardian.status"],
+      "keywords": ["root", "sudo", "polkit", "yetki", "izin", "yonetici", "guvenlik", "parola", "komut", "guvenli"],
+      "domain_tags": ["security", "permissions"],
+      "preconditions": ["Salt okunur rehberliktir."],
+      "steps": [
+        "Günlük işlerin normal kullanıcı haklarıyla yapıldığını, sistem değişikliği gerektiğinde Polkit parola penceresinin kasıtlı bir koruma kapısı olduğunu açıkla.",
+        "İnternetten kopyalanan kaynağı belirsiz tek satırlık kurulum betiklerini doğrudan kabukta çalıştırmamanın ve önce ne yaptığını doğrulamanın önemini vurgula.",
+        "Yaver'in Sadece Öneri ve Root modları arasındaki farkı kısaca özetle."
+      ],
+      "verification": ["Güvenlik ilkeleri Yaver güvenlik anayasasıyla tam uyumlu sunuldu."],
+      "rollback_tr": "Salt okunur bilgilendirmedir.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "sec_firewall_network_ports",
+      "category": "security_backup_recovery",
+      "title_tr": "Güvenlik duvarı ve açık yerel ağ portlarını inceleme",
+      "description_tr": "{firewall_label} servis durumunu ve dinleyen ağ bağlantı noktalarını salt okunur denetler.",
+      "execution_mode": "local_r0",
+      "local_capability": "system.network_inspect",
+      "local_params": {},
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.network_inspect", "system.services_inspect"],
+      "keywords": ["guvenlik", "duvari", "firewall", "ufw", "firewalld", "port", "acik", "dinleyen", "ag"],
+      "domain_tags": ["security", "network"],
+      "preconditions": ["Ağ ve servis durumları salt okunur okunabilir olmalı."],
+      "steps": [
+        "`system.network_inspect` ve gerekirse `system.services_inspect` ile güvenlik duvarı servisi ve ağ durumunu kontrol et.",
+        "Yerel ağda gereksiz açık servis olup olmadığını sade Türkçe ile değerlendir."
+      ],
+      "verification": ["Ağ ve güvenlik duvarı servis durumu doğrulandı."],
+      "rollback_tr": "Salt okunur incelemedir; güvenlik duvarı kuralı otomatik değiştirilmez.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "sec_portal_wayland_health",
+      "category": "security_backup_recovery",
+      "title_tr": "Wayland masaüstü izinleri ve XDG Portal sağlık kontrolü",
+      "description_tr": "Ekran paylaşımı, dosya seçici ve uygulama izinlerini yöneten XDG Desktop Portal servislerinin sağlığını salt okunur doğrular.",
+      "execution_mode": "local_r0",
+      "local_capability": "system.diagnose_portal_health",
+      "local_params": {},
+      "min_mode": "advice",
+      "allowed_capabilities": ["system.diagnose_portal_health"],
+      "keywords": ["portal", "xdg", "ekran", "paylasimi", "wayland", "izin", "dosya", "secici", "calismiyor"],
+      "domain_tags": ["security", "wayland", "desktop"],
+      "preconditions": ["Kullanıcı D-Bus ve portal servisleri salt okunur sorgulanabilir olmalı."],
+      "steps": [
+        "`system.diagnose_portal_health` ile `xdg-desktop-portal` ve masaüstü arka ucunun (`xdg-desktop-portal-kde` vb.) durumunu doğrula.",
+        "Ekran paylaşımı veya dosya seçici çalışmıyorsa tespit edilen servis eksikliğini sade biçimde raporla."
+      ],
+      "verification": ["Portal servis sağlığı canlı oturumdan doğrulandı."],
+      "rollback_tr": "Salt okunur sağlık kontrolüdür; portal izinleri asla atlanmaz.",
+      "verified_platforms": ["cachyos-kde-wayland"]
+    }
+  ]
+}

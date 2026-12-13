@@ -1,0 +1,2863 @@
+"""Safe, boundary-enforced, reversible file and directory operations integrated with CapabilityRegistry."""
+from __future__ import annotations
+
+from contextlib import ExitStack
+from datetime import datetime
+import hashlib
+import json
+import mimetypes
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+from typing import Any
+
+from ..memory_store import credential
+from ..security import PolicyError
+from .contracts import CapabilitySpec, RiskLevel, TrustBoundary, UntrustedContent
+from .registry import CapabilityRegistry
+from .xdg_paths import resolve_location_phrase, resolve_xdg_dir
+from ..time_format import TURKEY_TZ
+
+MAX_TEXT_READ_BYTES = 128 * 1024
+MAX_TEXT_WRITE_BYTES = 256 * 1024
+MAX_WALK_ENTRIES = 6000
+MAX_LIST_ENTRIES = 200
+MAX_FIND_RESULTS = 40
+
+SUPPORTED_TEXT_EXTENSIONS = frozenset({
+    ".txt", ".md", ".markdown", ".bbcode", ".srt", ".vtt", ".ass", ".ssa", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg",
+    ".conf", ".csv", ".tsv", ".log", ".py", ".qml", ".js", ".ts", ".jsx", ".tsx",
+    ".html", ".css", ".scss", ".xml", ".svg", ".sh", ".bash", ".zsh", ".fish",
+    ".rst", ".tex", ".org", ".sql", ".nix", ".lua", ".rs", ".go", ".c", ".h",
+    ".cpp", ".hpp", ".java", ".rb", ".php", ".diff", ".patch", ".env", ".properties",
+    ".service", ".timer", ".socket", ".target", ".mount", ".path", ".unit", ".slice",
+    ".rules", ".desktop", ".gitignore", ".editorconfig", ".dockerfile", ".bashrc",
+    ".profile", "",
+})
+
+ORGANIZE_CATEGORIES: dict[str, str] = {
+    ".pdf": "Belgeler", ".doc": "Belgeler", ".docx": "Belgeler", ".odt": "Belgeler",
+    ".txt": "Belgeler", ".md": "Belgeler", ".csv": "Belgeler", ".xlsx": "Belgeler",
+    ".png": "Görseller", ".jpg": "Görseller", ".jpeg": "Görseller", ".webp": "Görseller",
+    ".gif": "Görseller", ".svg": "Görseller",
+    ".mp4": "Videolar", ".mkv": "Videolar", ".webm": "Videolar", ".avi": "Videolar",
+    ".mp3": "Sesler", ".wav": "Sesler", ".flac": "Sesler", ".ogg": "Sesler",
+    ".zip": "Arşivler", ".tar": "Arşivler", ".gz": "Arşivler", ".xz": "Arşivler",
+    ".zst": "Arşivler", ".7z": "Arşivler", ".rar": "Arşivler",
+    ".py": "Kod", ".js": "Kod", ".ts": "Kod", ".json": "Kod", ".yaml": "Kod", ".yml": "Kod",
+    ".html": "Kod", ".css": "Kod", ".qml": "Kod",
+}
+
+KNOWN_TURKISH_DIRS = {
+    "masaüstü": ("Desktop", "Masaüstü"),
+    "masaustu": ("Desktop", "Masaüstü"),
+    "desktop": ("Desktop", "Masaüstü"),
+    "indirilenler": ("Downloads", "İndirilenler"),
+    "downloads": ("Downloads", "İndirilenler"),
+    "belgeler": ("Documents", "Belgeler"),
+    "belgelerim": ("Documents", "Belgeler"),
+    "documents": ("Documents", "Belgeler"),
+    "resimler": ("Pictures", "Resimler"),
+    "pictures": ("Pictures", "Resimler"),
+    "videolar": ("Videos", "Videolar"),
+    "videos": ("Videos", "Videolar"),
+    "müzik": ("Music", "Müzik"),
+    "muzik": ("Music", "Müzik"),
+    "music": ("Music", "Müzik"),
+    "ev": ("",),
+    "ev dizini": ("",),
+    "home": ("",),
+}
+
+
+def format_bytes_tr(size_bytes: int) -> str:
+    size = max(0, int(size_bytes))
+    if size >= 1024 ** 3:
+        return f"{size / (1024 ** 3):.2f} GiB"
+    if size >= 1024 ** 2:
+        return f"{size / (1024 ** 2):.2f} MiB"
+    if size >= 1024:
+        return f"{size / 1024:.1f} KiB"
+    return f"{size} B"
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fp:
+        while True:
+            chunk = fp.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class FileOperationService:
+    """Reusable, sandbox-boundary-aware file service.
+
+    By default boundaries are restricted to visible (non-dot) paths inside `base_root`
+    (defaults to user's home directory, or an isolated temporary workspace root in tests).
+    """
+
+    def __init__(
+        self,
+        base_root: Path | None = None,
+        *,
+        allow_gio_trash: bool = True,
+        state_dir: Path | None = None,
+        jarvis_workspace: Path | None = None,
+    ) -> None:
+        self._base_root = Path(base_root).resolve() if base_root is not None else None
+        self.allow_gio_trash = allow_gio_trash
+        self._created_text = {}
+        self._created_text_lock = threading.Lock()
+        self._state_dir = Path(state_dir).resolve() if state_dir is not None else None
+        self._yaver_workspace = Path(jarvis_workspace).resolve() if jarvis_workspace is not None else None
+        self._artifact_ledger_path = (
+            self._state_dir / "created_artifacts.json" if self._state_dir is not None else None
+        )
+        self._backup_dir = (
+            self._state_dir / "file-backups" if self._state_dir is not None else None
+        )
+        self._ephemeral_backup_dir: Path | None = None
+        self._artifact_lock = threading.Lock()
+        self._created_artifacts: dict[str, dict[str, Any]] = {}
+        self._load_artifact_ledger()
+
+    def _load_artifact_ledger(self) -> None:
+        path = self._artifact_ledger_path
+        if path is None or not path.exists() or path.is_symlink():
+            return
+        try:
+            st = path.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > 512 * 1024:
+                return
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("artifacts"), dict):
+                loaded: dict[str, dict[str, Any]] = {}
+                for k, v in list(raw["artifacts"].items())[-512:]:
+                    if isinstance(k, str) and isinstance(v, dict) and "dev" in v and "ino" in v:
+                        loaded[k] = dict(v)
+                with self._artifact_lock:
+                    self._created_artifacts = loaded
+        except Exception:
+            return
+
+    def _save_artifact_ledger_locked(self) -> None:
+        path = self._artifact_ledger_path
+        if path is None:
+            return
+        try:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if path.is_symlink():
+                return
+            payload = json.dumps(
+                {"version": 1, "artifacts": self._created_artifacts},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".artifacts-", delete=False) as tf:
+                tmp = Path(tf.name)
+                tf.write(payload)
+                tf.flush()
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        except Exception:
+            pass
+
+    def record_jarvis_artifact(
+        self,
+        path: str | Path,
+        *,
+        capability: str = "",
+        conversation_id: str = "",
+        digest: str = "",
+        root_override: Path | None = None,
+    ) -> bool:
+        """Record a file or directory created by Yaver in the host-trusted provenance ledger."""
+        try:
+            boundary = (root_override or self.root).resolve()
+            p = Path(path).expanduser()
+            if not p.is_absolute():
+                p = boundary / p
+            target = p.resolve(strict=True)
+            st = target.lstat()
+        except (OSError, ValueError, RuntimeError):
+            return False
+        if target.is_symlink():
+            return False
+        if stat.S_ISREG(st.st_mode):
+            if st.st_nlink != 1:
+                return False
+            kind = "file"
+            file_digest = str(digest or "").strip()
+            if not file_digest and st.st_size <= 256 * 1024 * 1024:
+                try:
+                    file_digest = _file_sha256(target)
+                except OSError:
+                    return False
+        elif stat.S_ISDIR(st.st_mode):
+            kind = "dir"
+            file_digest = ""
+        else:
+            return False
+        entry = {
+            "kind": kind,
+            "dev": int(st.st_dev),
+            "ino": int(st.st_ino),
+            "size": int(st.st_size),
+            "mtime_ns": int(st.st_mtime_ns),
+            "sha256": file_digest,
+            "capability": str(capability or ""),
+            "conversation_id": str(conversation_id or ""),
+            "updated_at": round(time.time(), 3),
+        }
+        key = str(target)
+        with self._artifact_lock:
+            if key in self._created_artifacts:
+                self._created_artifacts.pop(key, None)
+            self._created_artifacts[key] = entry
+            while len(self._created_artifacts) > 512:
+                self._created_artifacts.pop(next(iter(self._created_artifacts)))
+            self._save_artifact_ledger_locked()
+        return True
+
+    def forget_jarvis_artifact(self, path: str | Path) -> None:
+        try:
+            key = str(Path(path).expanduser().resolve(strict=False))
+        except Exception:
+            key = str(path)
+        with self._artifact_lock:
+            if key in self._created_artifacts:
+                self._created_artifacts.pop(key, None)
+                self._save_artifact_ledger_locked()
+
+    def is_jarvis_owned_artifact(
+        self,
+        path: str | Path,
+        *,
+        root_override: Path | None = None,
+        require_unmodified: bool = True,
+    ) -> bool:
+        """Verify in host code whether `path` is an authentic Yaver-created artifact.
+
+        Checks canonical path, non-symlink, single hard link, matching (st_dev, st_ino),
+        and (when `require_unmodified=True`) exact SHA-256 match so external user edits
+        are NEVER silently overwritten.
+        """
+        if not path:
+            return False
+        try:
+            from ..safety_constitution import _CREDENTIAL_PATH_RE
+            raw_s = str(path)
+            if _CREDENTIAL_PATH_RE.search(raw_s):
+                return False
+            boundary = (root_override or self.root).resolve()
+            cand = Path(raw_s).expanduser()
+            if not cand.is_absolute():
+                c_primary = boundary / cand
+                if not c_primary.exists() and self._yaver_workspace is not None:
+                    c_alt = self._yaver_workspace / cand
+                    if c_alt.exists():
+                        cand = c_alt
+                    else:
+                        cand = c_primary
+                else:
+                    cand = c_primary
+            if cand.is_symlink():
+                return False
+            target = cand.resolve(strict=True)
+            if _CREDENTIAL_PATH_RE.search(str(target)):
+                return False
+            st = target.lstat()
+        except (OSError, ValueError, RuntimeError):
+            return False
+        with self._artifact_lock:
+            entry = self._created_artifacts.get(str(target))
+        if not entry:
+            return False
+        if entry.get("kind") == "dir":
+            return (
+                stat.S_ISDIR(st.st_mode)
+                and int(st.st_dev) == int(entry.get("dev", -1))
+                and int(st.st_ino) == int(entry.get("ino", -1))
+            )
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return False
+        if int(st.st_dev) != int(entry.get("dev", -1)) or int(st.st_ino) != int(entry.get("ino", -1)):
+            return False
+        if not require_unmodified:
+            return True
+        expected_sha = str(entry.get("sha256") or "")
+        if not expected_sha:
+            return (
+                int(st.st_size) == int(entry.get("size", -1))
+                and int(st.st_mtime_ns) == int(entry.get("mtime_ns", -1))
+            )
+        try:
+            return _file_sha256(target) == expected_sha
+        except OSError:
+            return False
+
+    def is_inside_jarvis_created_dir(
+        self,
+        path: str | Path,
+        *,
+        root_override: Path | None = None,
+    ) -> bool:
+        """Return True iff an ancestor directory of `path` is a verified Yaver-created directory."""
+        if not path:
+            return False
+        try:
+            boundary = (root_override or self.root).resolve()
+            cand = Path(str(path)).expanduser()
+            if not cand.is_absolute():
+                cand = boundary / cand
+            resolved = cand.resolve(strict=False)
+        except (OSError, ValueError, RuntimeError):
+            return False
+        with self._artifact_lock:
+            dir_keys = {k for k, v in self._created_artifacts.items() if v.get("kind") == "dir"}
+        if not dir_keys:
+            return False
+        for parent in resolved.parents:
+            ps = str(parent)
+            if ps in dir_keys and self.is_jarvis_owned_artifact(parent, root_override=boundary):
+                return True
+        return False
+
+    def backup_existing_user_file(self, target: Path) -> str:
+        """Create a verified owner-only backup copy before overwriting/patching a pre-existing user file.
+
+        Returns the backup path if a backup was created, or empty string if the file did not exist
+        or is an unmodified Yaver-owned artifact.
+        """
+        try:
+            if not target.exists() or target.is_symlink() or not target.is_file():
+                return ""
+            if self.is_jarvis_owned_artifact(target, require_unmodified=True):
+                return ""
+            st = target.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 128 * 1024 * 1024:
+                return ""
+            bdir = self._backup_dir
+            if bdir is None:
+                if self._ephemeral_backup_dir is None:
+                    self._ephemeral_backup_dir = Path(tempfile.mkdtemp(prefix="jarvis-file-backups-"))
+                    os.chmod(self._ephemeral_backup_dir, 0o700)
+                bdir = self._ephemeral_backup_dir
+            bdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            src_hash = _file_sha256(target)
+            ts = datetime.now(TURKEY_TZ).strftime("%Y%m%d-%H%M%S")
+            safe_name = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in target.name)[:80] or "file"
+            backup_path = bdir / f"{ts}-{src_hash[:10]}-{safe_name}"
+            if backup_path.exists():
+                backup_path = bdir / f"{ts}-{src_hash[:10]}-{uuid.uuid4().hex[:6]}-{safe_name}"
+            shutil.copy2(target, backup_path)
+            os.chmod(backup_path, 0o600)
+            if not backup_path.is_file() or _file_sha256(backup_path) != src_hash:
+                backup_path.unlink(missing_ok=True)
+                raise PolicyError(f"Mevcut dosya yedeği doğrulanamadı ({target.name}); veri kaybını önlemek için yazma durduruldu.")
+            # Prune oldest backups beyond 200 entries
+            try:
+                backups = sorted((p for p in bdir.iterdir() if p.is_file()), key=lambda p: p.stat().st_mtime)
+                for old_p in backups[:-200]:
+                    old_p.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return str(backup_path)
+        except PolicyError:
+            raise
+        except OSError as exc:
+            raise PolicyError(f"Mevcut dosya yedeklenemedi ({target.name}): {exc}") from None
+
+    @property
+    def root(self) -> Path:
+        return self._base_root if self._base_root is not None else Path.home().resolve()
+
+    def set_workspace_root(self, workspace: Path | None) -> None:
+        self._base_root = Path(workspace).resolve() if workspace is not None else None
+
+    def resolve_named_location(self, label: str, *, root: Path | None = None) -> Path | None:
+        base = (root or self.root).resolve()
+        raw = label.strip().strip("\"'")
+        if not raw:
+            return None
+        # If the user/model named an exact existing entry under `base` (e.g. `~/Projects` when `~/Projeler`
+        # also exists), preserve the literal existing directory instead of redirecting to a synonym!
+        if "/" not in raw and not raw.startswith("~") and (base / raw).exists():
+            return None
+        # Support direct location ('masaüstü', 'belgelerime', 'indirilenler')
+        key, resolved = resolve_location_phrase(raw, base_root=base)
+        if resolved is not None:
+            return resolved
+        # Support prefixed subpath like 'Masaüstü/Deneme', 'Desktop/Deneme', '~/Desktop/Deneme', or '<HOME>/Desktop/Deneme'
+        rel_candidate = raw
+        home_resolved = Path.home().resolve()
+        if rel_candidate.startswith("~/"):
+            rel_candidate = rel_candidate[2:]
+        elif base == home_resolved and rel_candidate.startswith(str(home_resolved) + "/"):
+            rel_candidate = rel_candidate[len(str(home_resolved)) + 1:]
+        elif rel_candidate.startswith(str(base) + "/"):
+            rel_candidate = rel_candidate[len(str(base)) + 1:]
+        if "/" in rel_candidate and not rel_candidate.startswith("/"):
+            head, tail = rel_candidate.split("/", 1)
+            k_head, head_path = resolve_location_phrase(head, base_root=base)
+            if head_path is not None and tail and ".." not in Path(tail).parts:
+                # Route English 'Desktop/...' (and ~/Desktop/..., <HOME>/Desktop/...) to real XDG DESKTOP (e.g. Masaüstü)!
+                if k_head == "DESKTOP" and head.casefold() == "desktop" and base == home_resolved:
+                    return (head_path / tail)
+                if not (base / head).exists():
+                    return (head_path / tail)
+        return None
+
+    def resolve_safe_path(
+        self,
+        raw_path: str,
+        *,
+        must_exist: bool = False,
+        must_not_exist: bool = False,
+        allow_dir: bool = True,
+        allow_file: bool = True,
+        root_override: Path | None = None,
+    ) -> Path:
+        """Resolve and strictly validate a path against boundary, traversal, symlink, and hidden-dir rules."""
+        if not isinstance(raw_path, str) or not raw_path.strip() or len(raw_path) > 500:
+            raise PolicyError("Geçersiz veya çok uzun dosya yolu.")
+        if any(ord(c) < 32 for c in raw_path) or "\x00" in raw_path:
+            raise PolicyError("Dosya yolunda geçersiz kontrol karakteri var.")
+        if credential(raw_path):
+            raise PolicyError("Dosya yolu hassas kimlik bilgisi kalıbı içeriyor; işlem reddedildi.")
+
+        boundary = (root_override or self.root).resolve()
+        cleaned = raw_path.strip().strip("\"'")
+        # Map provider sandbox virtual `/workspace` alias cleanly to Yaver's verified workspace directory
+        # (preserving all traversal, dot-file, and symlink checks inside `_yaver_workspace`).
+        if self._yaver_workspace is not None and (cleaned == "/workspace" or cleaned.startswith("/workspace/")):
+            rel_ws = cleaned[len("/workspace"):].lstrip("/")
+            if ".." in Path(rel_ws).parts:
+                raise PolicyError("Üst dizin geçişi ('..') güvenlik nedeniyle reddedildi.")
+            cleaned = str(self._yaver_workspace / rel_ws) if rel_ws else str(self._yaver_workspace)
+
+        named = self.resolve_named_location(cleaned, root=boundary)
+        if named is not None:
+            candidate = named
+        else:
+            p = Path(cleaned).expanduser()
+            if ".." in p.parts:
+                raise PolicyError("Üst dizin geçişi ('..') güvenlik nedeniyle reddedildi.")
+            if p.is_absolute():
+                candidate = p
+            else:
+                candidate = boundary / p
+                if (
+                    must_exist
+                    and not candidate.exists()
+                    and self._yaver_workspace is not None
+                    and (self._yaver_workspace / p).exists()
+                ):
+                    candidate = self._yaver_workspace / p
+
+        # Allow Yaver's own internal workspace (e.g. .runtime/workspace or --profile /tmp/.../workspace)
+        # when explicitly targeted, while preserving all dot-segment and symlink guards inside it.
+        if self._yaver_workspace is not None:
+            try:
+                candidate.relative_to(self._yaver_workspace)
+                boundary = self._yaver_workspace
+            except ValueError:
+                try:
+                    rp = candidate.parent.resolve(strict=False)
+                    (rp / candidate.name).relative_to(self._yaver_workspace)
+                    candidate = rp / candidate.name
+                    boundary = self._yaver_workspace
+                except ValueError:
+                    pass
+
+        # Reject symlink on target itself or any intermediate path component inside boundary
+        try:
+            rel_unres = candidate.relative_to(boundary)
+        except ValueError:
+            # Try resolving boundary prefix if e.g. /tmp vs /var/tmp alias
+            try:
+                resolved_parent = candidate.parent.resolve(strict=False)
+                rel_unres = (resolved_parent / candidate.name).relative_to(boundary)
+                candidate = resolved_parent / candidate.name
+            except ValueError:
+                raise PolicyError(
+                    f"Hedef yol izin verilen çalışma alanının ({boundary}) dışında; erişim reddedildi."
+                ) from None
+
+        if any(part.startswith(".") for part in rel_unres.parts):
+            raise PolicyError("Gizli dosya veya sistem/kimlik dizinlerine ('.*') erişim kapalı.")
+
+        # Walk components to catch symlinks escaping or pointing elsewhere
+        walk_cur = boundary
+        for part in rel_unres.parts:
+            walk_cur = walk_cur / part
+            if walk_cur.is_symlink():
+                raise PolicyError("Sembolik bağlantı (symlink) hedefleri güvenlik nedeniyle reddedildi.")
+
+        resolved = candidate.resolve(strict=False)
+        try:
+            resolved.relative_to(boundary)
+        except ValueError:
+            raise PolicyError("Çözümlenen yol izin verilen çalışma alanının dışına çıkıyor; reddedildi.") from None
+
+        if must_exist and not resolved.exists():
+            raise PolicyError(f"Hedef bulunamadı: {self.display_path(resolved, boundary)}")
+        if must_not_exist and (resolved.exists() or candidate.is_symlink()):
+            raise PolicyError(
+                f"Hedef zaten mevcut: {self.display_path(resolved, boundary)}. "
+                "Dosyaların üzerine sessizce yazılmaz."
+            )
+        if resolved.exists():
+            st = resolved.lstat()
+            if stat.S_ISLNK(st.st_mode):
+                raise PolicyError("Sembolik bağlantılar işlenmez.")
+            if stat.S_ISDIR(st.st_mode) and not allow_dir:
+                raise PolicyError("Bu işlem için klasör değil dosya gerekli.")
+            if stat.S_ISREG(st.st_mode) and not allow_file:
+                raise PolicyError("Bu işlem için dosya değil klasör gerekli.")
+            if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+                raise PolicyError("Yalnız normal dosya ve klasörler desteklenir.")
+        return resolved
+
+    def display_path(self, path: Path, boundary: Path | None = None) -> str:
+        base = (boundary or self.root).resolve()
+        try:
+            rel = path.resolve().relative_to(base)
+            prefix = "~" if base == Path.home().resolve() else str(base)
+            return prefix if not rel.parts else f"{prefix}/{rel}"
+        except ValueError:
+            return str(path)
+
+    def _effective_root(self, context: dict[str, Any] | None) -> Path | None:
+        if context and context.get("workspace_root"):
+            return Path(str(context["workspace_root"])).resolve()
+        return None
+
+    # ---- Operations ----
+
+    def find_files(
+        self,
+        query: str,
+        *,
+        directory: str = "",
+        max_results: int = MAX_FIND_RESULTS,
+        root_override: Path | None = None,
+        cancel_event=None,
+    ) -> dict[str, Any]:
+        needle = query.strip().casefold()
+        if not needle or ".." in needle:
+            raise PolicyError("Arama terimi boş veya geçersiz.")
+        base = self.resolve_safe_path(
+            directory, must_exist=True, allow_file=False, root_override=root_override
+        ) if directory else (root_override or self.root).resolve()
+        boundary = (root_override or self.root).resolve()
+        matches: list[dict[str, Any]] = []
+        scanned = 0
+        limit_results = max(1, min(MAX_FIND_RESULTS, int(max_results)))
+        for dirpath, dirs, files in os.walk(base, followlinks=False):
+            if cancel_event and cancel_event.is_set():
+                return {"ok": False, "error": "Dosya araması iptal edildi."}
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            for name in sorted(dirs) + sorted(files):
+                if name.startswith("."):
+                    continue
+                scanned += 1
+                if scanned > MAX_WALK_ENTRIES:
+                    break
+                full = Path(dirpath) / name
+                if full.is_symlink():
+                    continue
+                if needle in name.casefold():
+                    try:
+                        st = full.stat()
+                        kind = "klasör" if stat.S_ISDIR(st.st_mode) else "dosya"
+                        matches.append({
+                            "name": name,
+                            "path": str(full),
+                            "display": self.display_path(full, boundary),
+                            "kind": kind,
+                            "size": st.st_size if kind == "dosya" else 0,
+                        })
+                        if len(matches) >= limit_results:
+                            break
+                    except OSError:
+                        continue
+            if scanned > MAX_WALK_ENTRIES or len(matches) >= limit_results:
+                break
+
+        if not matches:
+            return {
+                "ok": True,
+                "verified": True,
+                "matches": [],
+                "scanned": scanned,
+                "summary": f"'{query}' ile eşleşen görünür dosya veya klasör bulunamadı ({scanned} öge tarandı).",
+            }
+        lines = [
+            f"• {m['display']} ({m['kind']}" + (f", {format_bytes_tr(m['size'])}" if m["kind"] == "dosya" else "") + ")"
+            for m in matches[:15]
+        ]
+        summary = f"'{query}' için {len(matches)} eşleşme bulundu ({scanned} öge tarandı):\n" + "\n".join(lines)
+        return {
+            "ok": True,
+            "verified": True,
+            "matches": matches,
+            "scanned": scanned,
+            "target_path": matches[0]["path"],
+            "summary": summary,
+        }
+
+    def list_directory(
+        self,
+        directory: str = "",
+        *,
+        recursive: bool = False,
+        max_depth: int = 3,
+        root_override: Path | None = None,
+    ) -> dict[str, Any]:
+        boundary = (root_override or self.root).resolve()
+        target = (
+            self.resolve_safe_path(directory, must_exist=True, allow_file=False, root_override=boundary)
+            if directory
+            else boundary
+        )
+        entries: list[dict[str, Any]] = []
+        if recursive:
+            depth_cap = max(1, min(4, int(max_depth)))
+            base_depth = len(target.parts)
+            for dirpath, dirs, files in os.walk(target, followlinks=False):
+                cur_p = Path(dirpath)
+                rel_depth = len(cur_p.parts) - base_depth
+                dirs[:] = sorted(d for d in dirs if not d.startswith(".")) if rel_depth < depth_cap else []
+                for name in sorted(dirs) + sorted(files):
+                    if name.startswith("."):
+                        continue
+                    full = cur_p / name
+                    if full.is_symlink():
+                        continue
+                    try:
+                        st = full.stat()
+                        kind = "klasör" if stat.S_ISDIR(st.st_mode) else "dosya"
+                        rel_name = str(full.relative_to(target))
+                        entries.append({
+                            "name": rel_name,
+                            "path": str(full),
+                            "kind": kind,
+                            "size": st.st_size if kind == "dosya" else 0,
+                            "modified": datetime.fromtimestamp(st.st_mtime, TURKEY_TZ).strftime("%d.%m.%Y %H:%M"),
+                        })
+                        if len(entries) >= 80:
+                            break
+                    except OSError:
+                        continue
+                if len(entries) >= 80:
+                    break
+        else:
+            for entry in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.casefold()))[:MAX_LIST_ENTRIES]:
+                if entry.name.startswith(".") or entry.is_symlink():
+                    continue
+                try:
+                    st = entry.stat()
+                    kind = "klasör" if stat.S_ISDIR(st.st_mode) else "dosya"
+                    entries.append({
+                        "name": entry.name,
+                        "path": str(entry),
+                        "kind": kind,
+                        "size": st.st_size if kind == "dosya" else 0,
+                        "modified": datetime.fromtimestamp(st.st_mtime, TURKEY_TZ).strftime("%d.%m.%Y %H:%M"),
+                    })
+                except OSError:
+                    continue
+        disp = self.display_path(target, boundary)
+        if not entries:
+            return {"ok": True, "verified": True, "path": str(target), "entries": [], "summary": f"{disp} klasörü boş."}
+        show_cap = 50 if recursive else 25
+        lines = [
+            f"• {e['name']}/" if e["kind"] == "klasör" else f"• {e['name']} ({format_bytes_tr(e['size'])})"
+            for e in entries[:show_cap]
+        ]
+        extra = f"\n… ve {len(entries) - show_cap} öge daha." if len(entries) > show_cap else ""
+        return {
+            "ok": True,
+            "verified": True,
+            "path": str(target),
+            "recursive": bool(recursive),
+            "entries": entries,
+            "summary": f"{disp} içeriği ({len(entries)} öge):\n" + "\n".join(lines) + extra,
+        }
+
+    def is_created_in_conversation(
+        self,
+        path: str,
+        conversation_id: str,
+        *,
+        root_override: Path | None = None,
+    ) -> bool:
+        """Return True iff `path` was created by Yaver in `conversation_id` and matches its inode."""
+        cid = str(conversation_id or "").strip()
+        if not cid or not path:
+            return False
+        try:
+            boundary = (root_override or self.root).resolve()
+            target = self.resolve_safe_path(path, must_exist=True, allow_dir=False, root_override=boundary)
+        except PolicyError:
+            return False
+        with self._created_text_lock:
+            record = self._created_text.get((cid, target))
+        if not record:
+            return False
+        try:
+            st = target.lstat()
+        except OSError:
+            return False
+        return (
+            stat.S_ISREG(st.st_mode)
+            and st.st_nlink == 1
+            and (st.st_dev, st.st_ino) == record[:2]
+        )
+
+    def patch_text_file(
+        self,
+        path: str,
+        old_text: str,
+        new_text: str,
+        *,
+        replace_all: bool = False,
+        root_override: Path | None = None,
+        conversation_id: str = "",
+    ) -> dict[str, Any]:
+        """Apply an exact, verified surgical text replacement on a workspace text file."""
+        if not old_text:
+            raise PolicyError("Değiştirilecek eski metin (old_text) boş olamaz.")
+        boundary = (root_override or self.root).resolve()
+        target = self.resolve_safe_path(path, must_exist=True, allow_dir=False, root_override=boundary)
+        if target.suffix.lower() not in SUPPORTED_TEXT_EXTENSIONS:
+            raise PolicyError(f"Desteklenmeyen metin dosyası uzantısı: {target.suffix or 'yok'}")
+        raw = target.read_text(encoding="utf-8", errors="strict")
+        count = raw.count(old_text)
+        if count == 0:
+            raise PolicyError(f"Belirtilen metin '{target.name}' dosyasında bulunamadı; değişiklik yapılmadı.")
+        if count > 1 and not replace_all:
+            raise PolicyError(f"Belirtilen metin '{target.name}' dosyasında {count} kez geçiyor; daha özgül bir parça ver veya replace_all=true kullan.")
+        updated = raw.replace(old_text, new_text) if replace_all else raw.replace(old_text, new_text, 1)
+        updated_bytes = updated.encode("utf-8")
+        if len(updated_bytes) > MAX_TEXT_WRITE_BYTES:
+            raise PolicyError("Güncellenmiş dosya güvenli yazma boyut sınırını aşıyor.")
+        was_jarvis_owned = self.is_jarvis_owned_artifact(target, root_override=boundary, require_unmodified=True)
+        backup_path = self.backup_existing_user_file(target) if not was_jarvis_owned else ""
+        # Atomic temp-file + fsync + replace prevents truncation/corruption on crash or ENOSPC
+        tmp_patch = target.with_name(f".jarvis-patch-{os.getpid()}-{target.name}.tmp")
+        try:
+            fd = os.open(tmp_patch, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(updated_bytes)
+                fh.flush()
+                os.fsync(fh.fileno())
+            try:
+                orig_mode = stat.S_IMODE(target.lstat().st_mode)
+                os.chmod(tmp_patch, orig_mode)
+            except OSError:
+                pass
+            os.replace(tmp_patch, target)
+        except Exception:
+            tmp_patch.unlink(missing_ok=True)
+            raise
+        # Independent read-back verification
+        verify_raw = target.read_text(encoding="utf-8", errors="strict")
+        verified = (verify_raw == updated) and (new_text in verify_raw)
+        digest = hashlib.sha256(updated_bytes).hexdigest()
+        if verified and conversation_id:
+            with self._created_text_lock:
+                if (conversation_id, target) in self._created_text:
+                    st = target.lstat()
+                    self._created_text[(conversation_id, target)] = (st.st_dev, st.st_ino, digest)
+        if verified and was_jarvis_owned:
+            self.record_jarvis_artifact(
+                target, capability="files.patch_text", conversation_id=conversation_id, digest=digest, root_override=boundary
+            )
+        disp = self.display_path(target, boundary)
+        backup_note = " (önceki sürüm yedeklendi)" if backup_path else ""
+        res = {
+            "ok": verified,
+            "verified": verified,
+            "require_verified": True,
+            "absolute_path": str(target),
+            "last_file": str(target),
+            "content_sha256": digest,
+            "replacements": count if replace_all else 1,
+            "summary": f"Dosya yamalandı ve okunarak doğrulandı: {disp} ({count if replace_all else 1} değişiklik){backup_note}",
+        }
+        if backup_path:
+            res["backup_path"] = backup_path
+        return res
+
+    def create_directory(
+        self,
+        path: str,
+        *,
+        parents: bool = False,
+        expected_parent: str = "",
+        root_override: Path | None = None,
+    ) -> dict[str, Any]:
+        boundary = (root_override or self.root).resolve()
+        target = self.resolve_safe_path(path, must_not_exist=True, root_override=boundary)
+        if expected_parent:
+            exp = self.resolve_safe_path(expected_parent, must_exist=False, allow_file=False, root_override=boundary)
+            if target.parent.resolve(strict=False) != exp.resolve(strict=False):
+                raise PolicyError(
+                    f"Hedef üst klasör uyuşmazlığı: beklenen {self.display_path(exp, boundary)}, "
+                    f"çözümlenen {self.display_path(target.parent, boundary)}; işlem güvenlik için durduruldu."
+                )
+        if not parents and not target.parent.is_dir():
+            raise PolicyError(f"Üst klasör mevcut değil: {self.display_path(target.parent, boundary)}")
+        target.mkdir(parents=bool(parents), exist_ok=False)
+        real_target = target.resolve(strict=False)
+        verified = real_target.is_dir() and not target.is_symlink()
+        if expected_parent and verified:
+            exp_resolved = self.resolve_safe_path(expected_parent, must_exist=True, allow_file=False, root_override=boundary)
+            verified = real_target.parent == exp_resolved
+        if verified:
+            self.record_jarvis_artifact(real_target, capability="files.mkdir", root_override=boundary)
+        disp = self.display_path(real_target, boundary)
+        loc_note = disp if disp == str(real_target) else f"{disp} ({real_target})"
+        return {
+            "ok": verified,
+            "verified": verified,
+            "require_verified": True,
+            "created_path": str(real_target),
+            "absolute_path": str(real_target),
+            "parent_path": str(real_target.parent),
+            "last_dir": str(real_target),
+            "summary": (
+                f"Klasör oluşturuldu ve doğrulandı: {loc_note}"
+                if verified
+                else f"Klasörün hedeflenen konumda ({disp}) oluşturulduğu doğrulanamadı."
+            ),
+        }
+
+    def create_text_file(
+        self,
+        path: str,
+        content: str = "",
+        *,
+        overwrite: bool = False,
+        root_override: Path | None = None,
+        conversation_id: str = "",
+    ) -> dict[str, Any]:
+        boundary = (root_override or self.root).resolve()
+        target = self.resolve_safe_path(
+            path, must_not_exist=not overwrite, allow_dir=False, root_override=boundary
+        )
+        if target.suffix.lower() not in SUPPORTED_TEXT_EXTENSIONS:
+            raise PolicyError(f"Desteklenmeyen metin dosyası uzantısı: {target.suffix}")
+        raw = content.encode("utf-8")
+        if len(raw) > MAX_TEXT_WRITE_BYTES:
+            raise PolicyError("Dosya boyutu güvenli yazma sınırını (256 KiB) aşıyor.")
+        if not target.parent.is_dir():
+            raise PolicyError(f"Üst klasör mevcut değil: {self.display_path(target.parent, boundary)}")
+        existed_before = target.exists()
+        was_jarvis_owned = existed_before and self.is_jarvis_owned_artifact(target, root_override=boundary, require_unmodified=True)
+        backup_path = self.backup_existing_user_file(target) if (overwrite and existed_before and not was_jarvis_owned) else ""
+        flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | (os.O_TRUNC if overwrite else os.O_EXCL)
+        fd = os.open(target, flags, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as fp:
+                fp.write(raw)
+                identity = os.fstat(fp.fileno())
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        verified = target.is_file() and target.stat().st_size == len(raw)
+        digest = hashlib.sha256(raw).hexdigest()
+        if verified and conversation_id:
+            with self._created_text_lock:
+                if not overwrite or (conversation_id, target) in self._created_text or was_jarvis_owned:
+                    if len(self._created_text) >= 128 and (conversation_id, target) not in self._created_text:
+                        self._created_text.pop(next(iter(self._created_text)))
+                    self._created_text[conversation_id, target] = (identity.st_dev, identity.st_ino, digest)
+        if verified and (not existed_before or was_jarvis_owned):
+            self.record_jarvis_artifact(
+                target, capability="files.write_text", conversation_id=conversation_id, digest=digest, root_override=boundary
+            )
+        disp = self.display_path(target, boundary)
+        backup_note = " (önceki sürüm yedeklendi)" if backup_path else ""
+        res = {
+            "ok": verified,
+            "verified": verified,
+            "require_verified": True,
+            "created_path": str(target),
+            "last_file": str(target),
+            "size": len(raw),
+            "content_sha256": digest,
+            "summary": f"Metin dosyası oluşturuldu ve doğrulandı: {disp} ({format_bytes_tr(len(raw))}){backup_note}",
+        }
+        if backup_path:
+            res["backup_path"] = backup_path
+        return res
+
+    def revise_created_text(self, path, content, expected_sha256, *, conversation_id, root_override=None):
+        target = self.resolve_safe_path(path, must_exist=True, allow_dir=False, root_override=root_override)
+        data = content.encode('utf-8')
+        if len(data) > MAX_TEXT_WRITE_BYTES:
+            raise PolicyError('Yeni içerik güvenli dosya boyutu sınırını aşıyor.')
+        key = (conversation_id, target)
+        with self._created_text_lock:
+            record = self._created_text.get(key)
+            if not record or record[2] != expected_sha256:
+                raise PolicyError('Bu dosya bu konuşmada yeni oluşturulmadı veya verilen içerik özeti güncel değil.')
+            with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as file:
+                identity = os.fstat(file.fileno())
+                if (not stat.S_ISREG(identity.st_mode) or identity.st_nlink != 1
+                        or (identity.st_dev, identity.st_ino) != record[:2]
+                        or hashlib.sha256(file.read(MAX_TEXT_WRITE_BYTES + 1)).hexdigest() != expected_sha256):
+                    raise PolicyError('Dosya Yaver dışında değişmiş. İçerik korunuyor.')
+            with tempfile.NamedTemporaryFile(dir=target.parent, prefix='.jarvis-revision-', delete=False) as staged:
+                prepared = Path(staged.name)
+                try:
+                    staged.write(data)
+                    staged.flush()
+                    os.fsync(staged.fileno())
+                    current = target.lstat()
+                    if (current.st_dev, current.st_ino, current.st_mtime_ns, current.st_ctime_ns) != (
+                        identity.st_dev, identity.st_ino, identity.st_mtime_ns, identity.st_ctime_ns
+                    ):
+                        raise PolicyError('Dosya düzenleme sırasında değişti. İçerik korunuyor.')
+                    updated = os.fstat(staged.fileno())
+                    os.replace(prepared, target)
+                finally:
+                    prepared.unlink(missing_ok=True)
+            if target.read_bytes() != data:
+                raise PolicyError('Yeni içerik tekrar okunarak doğrulanamadı.')
+            digest = hashlib.sha256(data).hexdigest()
+            self._created_text[key] = (updated.st_dev, updated.st_ino, digest)
+        self.record_jarvis_artifact(
+            target, capability="files.revise_created_text", conversation_id=conversation_id, digest=digest, root_override=root_override
+        )
+        return dict(ok=True, verified=True, require_verified=True, absolute_path=str(target),
+                    content_sha256=digest, summary=f'Bu konuşmada oluşturulan {target.name} düzenlendi ve tekrar okundu.')
+
+    def read_text_file(
+        self,
+        path: str,
+        *,
+        max_bytes: int = MAX_TEXT_READ_BYTES,
+        root_override: Path | None = None,
+    ) -> dict[str, Any]:
+        boundary = (root_override or self.root).resolve()
+        target = self.resolve_safe_path(
+            path, must_exist=True, allow_dir=False, root_override=boundary
+        )
+        if target.suffix.lower() not in SUPPORTED_TEXT_EXTENSIONS:
+            raise PolicyError(f"Bu dosya türü güvenli metin okuma için desteklenmiyor: {target.suffix}")
+        st = target.stat()
+        cap = max(1, min(MAX_TEXT_READ_BYTES, int(max_bytes)))
+        with target.open("rb") as fp:
+            raw = fp.read(cap + 1)
+        truncated = len(raw) > cap
+        if truncated:
+            raw = raw[:cap]
+        if b"\x00" in raw:
+            raise PolicyError("İkili (binary) dosya metin olarak okunamaz.")
+        text = raw.decode("utf-8", errors="replace")
+        disp = self.display_path(target, boundary)
+        wrapped = UntrustedContent.wrap(TrustBoundary.EXTERNAL_DOCUMENT, text, origin_label=disp)
+        warn = f"\nUyarı: {wrapped.to_safe_dict()['warning']}" if wrapped.contains_instruction_pattern else ""
+        preview = wrapped.text[:1200] + ("\n… [kısaltıldı]" if len(wrapped.text) > 1200 or truncated else "")
+        return {
+            "ok": True,
+            "verified": True,
+            "path": str(target),
+            "size": st.st_size,
+            "truncated": truncated,
+            "content_sha256": hashlib.sha256(raw).hexdigest() if not truncated else "",
+            "content": wrapped.text,
+            "untrusted": wrapped,
+            "instruction_pattern_detected": wrapped.contains_instruction_pattern,
+            "summary": f"{disp} okundu ({format_bytes_tr(st.st_size)}):{warn}\n{preview}",
+        }
+
+    def copy_file(
+        self,
+        source: str,
+        destination: str,
+        *,
+        overwrite: bool = False,
+        root_override: Path | None = None,
+    ) -> dict[str, Any]:
+        boundary = (root_override or self.root).resolve()
+        src = self.resolve_safe_path(source, must_exist=True, allow_dir=False, root_override=boundary)
+        dst_candidate = self.resolve_safe_path(destination, root_override=boundary)
+        dst = (dst_candidate / src.name) if dst_candidate.is_dir() else dst_candidate
+        dst = self.resolve_safe_path(
+            str(dst), must_not_exist=not overwrite, allow_dir=False, root_override=boundary
+        )
+        if not dst.parent.is_dir():
+            raise PolicyError(f"Hedef üst klasör bulunamadı: {self.display_path(dst.parent, boundary)}")
+        if src == dst:
+            raise PolicyError("Kaynak ve hedef aynı dosya; kopyalama yapılmadı.")
+        existed_before = dst.exists()
+        was_jarvis_owned = existed_before and self.is_jarvis_owned_artifact(dst, root_override=boundary, require_unmodified=True)
+        backup_path = self.backup_existing_user_file(dst) if (overwrite and existed_before and not was_jarvis_owned) else ""
+        src_hash = _file_sha256(src)
+        shutil.copy2(src, dst)
+        verified = dst.is_file() and _file_sha256(dst) == src_hash
+        if verified and (not existed_before or was_jarvis_owned):
+            self.record_jarvis_artifact(dst, capability="files.copy", digest=src_hash, root_override=boundary)
+        backup_note = " (önceki sürüm yedeklendi)" if backup_path else ""
+        res = {
+            "ok": verified,
+            "verified": verified,
+            "require_verified": True,
+            "source_path": str(src),
+            "target_path": str(dst),
+            "last_file": str(dst),
+            "summary": (
+                f"Dosya kopyalandı ve bütünlüğü doğrulandı: "
+                f"{self.display_path(src, boundary)} → {self.display_path(dst, boundary)}{backup_note}"
+            ),
+        }
+        if backup_path:
+            res["backup_path"] = backup_path
+        return res
+
+    def move_file(
+        self,
+        source: str,
+        destination: str,
+        *,
+        overwrite: bool = False,
+        root_override: Path | None = None,
+    ) -> dict[str, Any]:
+        boundary = (root_override or self.root).resolve()
+        src = self.resolve_safe_path(source, must_exist=True, root_override=boundary)
+        dst_candidate = self.resolve_safe_path(destination, root_override=boundary)
+        dst = (dst_candidate / src.name) if dst_candidate.is_dir() else dst_candidate
+        dst = self.resolve_safe_path(str(dst), must_not_exist=not overwrite, root_override=boundary)
+        if not dst.parent.is_dir():
+            raise PolicyError(f"Hedef üst klasör bulunamadı: {self.display_path(dst.parent, boundary)}")
+        if src == dst:
+            raise PolicyError("Kaynak ve hedef aynı; taşıma yapılmadı.")
+        src_jarvis_owned = self.is_jarvis_owned_artifact(src, root_override=boundary, require_unmodified=True)
+        existed_before = dst.exists()
+        dst_jarvis_owned = existed_before and self.is_jarvis_owned_artifact(dst, root_override=boundary, require_unmodified=True)
+        backup_path = self.backup_existing_user_file(dst) if (overwrite and existed_before and not dst_jarvis_owned) else ""
+        src_hash = _file_sha256(src) if src.is_file() else ""
+        shutil.move(str(src), str(dst))
+        verified = dst.exists() and not src.exists() and (not src_hash or _file_sha256(dst) == src_hash)
+        if verified:
+            self.forget_jarvis_artifact(src)
+            if src_jarvis_owned or (not existed_before and dst_jarvis_owned):
+                self.record_jarvis_artifact(dst, capability="files.move", digest=src_hash, root_override=boundary)
+        backup_note = " (önceki sürüm yedeklendi)" if backup_path else ""
+        res = {
+            "ok": verified,
+            "verified": verified,
+            "require_verified": True,
+            "source_path": str(src),
+            "target_path": str(dst),
+            "last_file": str(dst) if dst.is_file() else "",
+            "last_dir": str(dst) if dst.is_dir() else "",
+            "summary": (
+                f"Taşıma tamamlandı ve doğrulandı: "
+                f"{self.display_path(src, boundary)} → {self.display_path(dst, boundary)}{backup_note}"
+            ),
+        }
+        if backup_path:
+            res["backup_path"] = backup_path
+        return res
+
+    def rename_file(
+        self,
+        source: str,
+        new_name: str,
+        *,
+        root_override: Path | None = None,
+    ) -> dict[str, Any]:
+        clean_name = new_name.strip().strip("\"'")
+        if not clean_name or "/" in clean_name or "\\" in clean_name or clean_name in (".", "..") or clean_name.startswith("."):
+            raise PolicyError("Yeni dosya/klasör adı geçersiz; yalnızca düz dosya adı belirt.")
+        boundary = (root_override or self.root).resolve()
+        src = self.resolve_safe_path(source, must_exist=True, root_override=boundary)
+        dst = self.resolve_safe_path(str(src.parent / clean_name), must_not_exist=True, root_override=boundary)
+        src_stat = src.lstat()
+        src_jarvis_owned = self.is_jarvis_owned_artifact(src, root_override=boundary, require_unmodified=True)
+        with self._artifact_lock:
+            digest = str(self._created_artifacts.get(str(src), {}).get("sha256") or "") if src_jarvis_owned else ""
+        src.rename(dst)
+        try:
+            dst_stat = dst.lstat()
+            verified = (src_stat.st_dev, src_stat.st_ino) == (dst_stat.st_dev, dst_stat.st_ino) and not src.exists()
+        except OSError:
+            verified = False
+        if verified:
+            self.forget_jarvis_artifact(src)
+            if src_jarvis_owned:
+                self.record_jarvis_artifact(dst, capability="files.rename", digest=digest, root_override=boundary)
+        return {
+            "ok": verified,
+            "verified": verified,
+            "require_verified": True,
+            "source_path": str(src),
+            "target_path": str(dst),
+            "content_sha256": digest,
+            "last_file": str(dst) if dst.is_file() else "",
+            "last_dir": str(dst) if dst.is_dir() else "",
+            "summary": (
+                f"Yeniden adlandırıldı ve doğrulandı: "
+                f"{self.display_path(src, boundary)} → {self.display_path(dst, boundary)}"
+                if verified else "Yeniden adlandırma sonrasında hedefin dosya kimliği doğrulanamadı."
+            ),
+        }
+
+    def organize_directory(
+        self,
+        directory: str,
+        *,
+        dry_run: bool = False,
+        root_override: Path | None = None,
+    ) -> dict[str, Any]:
+        boundary = (root_override or self.root).resolve()
+        target = self.resolve_safe_path(directory, must_exist=True, allow_file=False, root_override=boundary)
+        planned: list[tuple[Path, Path]] = []
+        skipped: list[str] = []
+        for entry in sorted(target.iterdir(), key=lambda p: p.name.casefold())[:MAX_LIST_ENTRIES]:
+            if entry.name.startswith(".") or entry.is_symlink() or not entry.is_file():
+                continue
+            category = ORGANIZE_CATEGORIES.get(entry.suffix.lower(), "Diğer")
+            dest_dir = target / category
+            dest = dest_dir / entry.name
+            if dest.exists() or dest.is_symlink():
+                skipped.append(entry.name)
+                continue
+            planned.append((entry, dest))
+        disp = self.display_path(target, boundary)
+        if not planned:
+            return {
+                "ok": True,
+                "verified": True,
+                "moved": 0,
+                "skipped": skipped,
+                "summary": f"{disp} içinde taşınacak yeni dosya bulunmadı"
+                + (f" ({len(skipped)} çakışan dosya korundu)." if skipped else "."),
+            }
+        if dry_run:
+            preview = [f"• {src.name} → {dst.parent.name}/{dst.name}" for src, dst in planned[:15]]
+            return {
+                "ok": True,
+                "verified": True,
+                "dry_run": True,
+                "planned_count": len(planned),
+                "skipped": skipped,
+                "summary": f"{disp} düzenleme önizlemesi ({len(planned)} dosya):\n" + "\n".join(preview),
+            }
+        moved: list[dict[str, str]] = []
+        for src, dst in planned:
+            dst.parent.mkdir(exist_ok=True)
+            if dst.exists():
+                skipped.append(src.name)
+                continue
+            shutil.move(str(src), str(dst))
+            if dst.is_file() and not src.exists():
+                moved.append({"from": src.name, "to": f"{dst.parent.name}/{dst.name}"})
+        return {
+            "ok": True,
+            "verified": len(moved) == len(planned) - max(0, len(skipped)),
+            "moved": len(moved),
+            "details": moved[:30],
+            "skipped": skipped,
+            "summary": (
+                f"{disp} klasöründe {len(moved)} dosya türlerine göre düzenlendi ve doğrulandı"
+                + (f" ({len(skipped)} çakışan dosya korunarak atlandı)." if skipped else ".")
+            ),
+        }
+
+    def inspect_metadata(self, path: str, *, root_override: Path | None = None) -> dict[str, Any]:
+        boundary = (root_override or self.root).resolve()
+        target = self.resolve_safe_path(path, must_exist=True, root_override=boundary)
+        st = target.stat()
+        kind = "Klasör" if stat.S_ISDIR(st.st_mode) else "Dosya"
+        mime = "inode/directory" if kind == "Klasör" else (mimetypes.guess_type(target.name)[0] or "bilinmiyor")
+        perms = oct(stat.S_IMODE(st.st_mode))
+        modified = datetime.fromtimestamp(st.st_mtime, TURKEY_TZ).strftime("%d.%m.%Y %H:%M:%S")
+        disp = self.display_path(target, boundary)
+        info = {
+            "path": str(target),
+            "display": disp,
+            "kind": kind,
+            "size": st.st_size,
+            "size_human": format_bytes_tr(st.st_size),
+            "mime": mime,
+            "permissions": perms,
+            "modified": modified,
+        }
+        summary = (
+            f"{disp} ({kind})\n"
+            f"• Boyut: {info['size_human']}\n"
+            f"• Tür: {mime}\n"
+            f"• İzinler: {perms}\n"
+            f"• Son değişiklik: {modified}"
+        )
+        return {"ok": True, "verified": True, "metadata": info, "summary": summary}
+
+    def _resolve_metadata_size_path(self, raw_path: str, *, root_override: Path | None = None) -> Path:
+        """Resolve a path strictly for metadata-only `stat`/`scandir` disk-usage measurement.
+
+        Permits hidden non-credential subdirectories inside home/workspace (e.g. `.venv`, `.git`,
+        `.cache`, `.local`, `.runtime`, `.dev`) when explicitly requested in Root mode, while
+        NEVER relaxing content-reading rules and ALWAYS blocking symlink escape and credential stores.
+        """
+        boundary = (root_override or self.root).resolve()
+        s = str(raw_path or "").strip().strip("\"'")
+        if not s or len(s) > 500:
+            raise PolicyError("Geçerli bir yol belirtilmelidir.")
+        if any(ord(c) < 32 for c in s) or "\x00" in s:
+            raise PolicyError("Dosya yolunda geçersiz kontrol karakteri var.")
+        if credential(s):
+            raise PolicyError("Dosya yolu hassas kimlik bilgisi kalıbı içeriyor; işlem reddedildi.")
+        if self._yaver_workspace is not None and (s == "/workspace" or s.startswith("/workspace/")):
+            rel_ws = s[len("/workspace"):].lstrip("/")
+            if ".." in Path(rel_ws).parts:
+                raise PolicyError("Üst dizin geçişi ('..') yasaktır.")
+            s = str(self._yaver_workspace / rel_ws) if rel_ws else str(self._yaver_workspace)
+        named = self.resolve_named_location(s, root=boundary)
+        if named is not None:
+            cand = named
+        else:
+            p = Path(s).expanduser()
+            if ".." in p.parts:
+                raise PolicyError("Üst dizin geçişi ('..') yasaktır.")
+            cand = p if p.is_absolute() else (boundary / p)
+        if self._yaver_workspace is not None:
+            try:
+                cand.relative_to(self._yaver_workspace)
+                boundary = self._yaver_workspace
+            except ValueError:
+                pass
+        try:
+            rel_unres = cand.relative_to(boundary)
+        except ValueError:
+            try:
+                rp = cand.parent.resolve(strict=False)
+                rel_unres = (rp / cand.name).relative_to(boundary)
+                cand = rp / cand.name
+            except ValueError:
+                raise PolicyError(
+                    f"Hedef yol izin verilen çalışma alanının ({boundary}) dışında; erişim reddedildi."
+                ) from None
+        # Hard-protect sensitive credential stores even for direct metadata targeting.
+        _blocked_dirs = frozenset({".ssh", ".gnupg", ".codex", ".gemini", ".aws", ".kube", ".password-store"})
+        for part in rel_unres.parts:
+            if part.casefold() in _blocked_dirs:
+                raise PolicyError("Kimlik bilgisi ve anahtar dizinlerine erişim kapalıdır.")
+        low_str = str(cand).casefold()
+        if any(tok in low_str for tok in ("kwallet", "keyrings", "login data", "cookies.sqlite", "key4.db", "logins.json")):
+            raise PolicyError("Kimlik bilgisi ve anahtar depolarına erişim kapalıdır.")
+        walk_cur = boundary
+        for part in rel_unres.parts:
+            walk_cur = walk_cur / part
+            if walk_cur.is_symlink():
+                raise PolicyError("Sembolik bağlantılar (symlink) güvenlik nedeniyle reddedildi.")
+        resolved = cand.resolve(strict=False)
+        try:
+            resolved.relative_to(boundary)
+        except ValueError:
+            raise PolicyError("Çözümlenen yol izin verilen çalışma alanının dışına çıkıyor; reddedildi.") from None
+        if not resolved.exists():
+            raise PolicyError(f"Dosya veya klasör bulunamadı: {self.display_path(resolved, boundary)}")
+        return resolved
+
+    def calculate_size(
+        self,
+        path: str,
+        *,
+        include_hidden: bool = False,
+        root_override: Path | None = None,
+        cancel_event=None,
+    ) -> dict[str, Any]:
+        boundary = (root_override or self.root).resolve()
+        target = (
+            self._resolve_metadata_size_path(path, root_override=boundary)
+            if include_hidden
+            else self.resolve_safe_path(path, must_exist=True, root_override=boundary)
+        )
+        disp = self.display_path(target, boundary)
+        if target.is_file():
+            st = target.lstat()
+            sz = st.st_size
+            disk_sz = getattr(st, "st_blocks", 0) * 512 or sz
+            return {
+                "ok": True,
+                "verified": True,
+                "path": str(target),
+                "bytes": sz,
+                "disk_bytes": disk_sz,
+                "apparent_bytes": sz,
+                "files": 1,
+                "dirs": 0,
+                "truncated": False,
+                "exact_total": True,
+                "include_hidden": bool(include_hidden),
+                "metadata_only": True,
+                "summary": f"{disp} boyutu: {format_bytes_tr(sz)} ({sz:,} bayt).",
+            }
+
+        max_entries = 500_000 if include_hidden else MAX_WALK_ENTRIES
+        deadline = time.monotonic() + (15.0 if include_hidden else 8.0)
+        total_disk_bytes = 0
+        total_apparent_bytes = 0
+        file_count = 0
+        dir_count = 0
+        truncated = False
+        unreadable_dirs = 0
+        scanned = 0
+        hidden_dirs = 0
+        hidden_files = 0
+        hidden_included_dirs = 0
+        hidden_included_files = 0
+        seen_inodes: set[tuple[int, int]] = set()
+        # Sensitive credential directories are NEVER opened or enumerated even in metadata mode;
+        # we only count them as policy-skipped so secret file layouts are not inspected.
+        _CRED_DIR_NAMES = frozenset({".ssh", ".gnupg", ".codex", ".gemini", ".aws", ".kube", ".password-store"})
+        top_child_bytes: dict[str, int] = {}
+
+        def _walk_dir(cur_dir: Path, top_key: str | None, inside_hidden: bool) -> None:
+            nonlocal total_disk_bytes, total_apparent_bytes, file_count, dir_count
+            nonlocal truncated, unreadable_dirs, scanned, hidden_dirs, hidden_files
+            nonlocal hidden_included_dirs, hidden_included_files
+            if truncated:
+                return
+            if cancel_event and cancel_event.is_set():
+                return
+            if time.monotonic() > deadline:
+                truncated = True
+                return
+            try:
+                with os.scandir(cur_dir) as it:
+                    entries = list(it)
+            except OSError:
+                unreadable_dirs += 1
+                return
+            for entry in entries:
+                if cancel_event and cancel_event.is_set():
+                    return
+                name = entry.name
+                is_hid = name.startswith(".")
+                child_top = top_key if top_key is not None else name
+                try:
+                    is_link = entry.is_symlink()
+                except OSError:
+                    continue
+                if is_link:
+                    continue
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    unreadable_dirs += 1
+                    continue
+                if is_dir:
+                    if is_hid:
+                        if not include_hidden or name.casefold() in _CRED_DIR_NAMES:
+                            hidden_dirs += 1
+                            continue
+                        hidden_included_dirs += 1
+                    dir_count += 1
+                    try:
+                        st_d = entry.stat(follow_symlinks=False)
+                        d_blk = getattr(st_d, "st_blocks", 0) * 512
+                        total_disk_bytes += d_blk
+                        if child_top:
+                            top_child_bytes[child_top] = top_child_bytes.get(child_top, 0) + d_blk
+                    except OSError:
+                        pass
+                    _walk_dir(Path(entry.path), child_top, inside_hidden or is_hid)
+                    if truncated:
+                        return
+                else:
+                    if is_hid and not include_hidden:
+                        hidden_files += 1
+                        continue
+                    if is_hid and include_hidden:
+                        hidden_included_files += 1
+                    scanned += 1
+                    if scanned > max_entries or (scanned % 4096 == 0 and time.monotonic() > deadline):
+                        truncated = True
+                        return
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    if st.st_nlink > 1:
+                        key_ino = (st.st_dev, st.st_ino)
+                        if key_ino in seen_inodes:
+                            continue
+                        seen_inodes.add(key_ino)
+                    app_sz = st.st_size
+                    disk_sz = getattr(st, "st_blocks", 0) * 512
+                    if disk_sz == 0 and app_sz > 0:
+                        disk_sz = app_sz
+                    total_apparent_bytes += app_sz
+                    total_disk_bytes += disk_sz
+                    file_count += 1
+                    if child_top:
+                        top_child_bytes[child_top] = top_child_bytes.get(child_top, 0) + (
+                            disk_sz if include_hidden else app_sz
+                        )
+
+        _walk_dir(target, None, False)
+        if cancel_event and cancel_event.is_set():
+            return {"ok": False, "error": "Boyut hesaplaması iptal edildi."}
+
+        reported_bytes = total_disk_bytes if include_hidden else total_apparent_bytes
+        exact_total = not truncated and unreadable_dirs == 0 and (include_hidden or (hidden_dirs == 0 and hidden_files == 0))
+        # Never present hidden credential subdirs in top_subdirs ranking, and flag ranking_incomplete if truncated.
+        top_subdirs = [
+            {"name": k, "bytes": v, "human": format_bytes_tr(v)}
+            for k, v in sorted(top_child_bytes.items(), key=lambda kv: -kv[1])[:12]
+        ]
+
+        notes: list[str] = []
+        if truncated:
+            notes.append(f"tarama sınırına ({max_entries:,} dosya / zaman bütçesi) ulaşıldı; eksik ölçüm kesin toplam sayılmamalıdır")
+        if unreadable_dirs:
+            notes.append(f"{unreadable_dirs} alt dizin işletim sistemi izni nedeniyle okunamadı")
+        if include_hidden and (hidden_included_dirs or hidden_included_files):
+            notes.append(
+                f"gizli alt ögeler ({hidden_included_dirs} klasör, {hidden_included_files} dosya) "
+                "yalnızca dosya içeriği okunmadan güvenli metadata (stat) yöntemiyle dahil edildi"
+            )
+        if hidden_dirs or hidden_files:
+            if include_hidden:
+                notes.append(f"{hidden_dirs} korumalı kimlik/anahtar dizini gizlilik gereği dışarıda bırakıldı")
+            else:
+                notes.append(
+                    f"gizlilik gereği {hidden_dirs} gizli klasör ve {hidden_files} gizli dosya hesaba katılmadı, "
+                    "diskteki gerçek boyut daha büyük olabilir"
+                )
+        note_str = f" ({'; '.join(notes)})" if notes else ""
+        return {
+            "ok": True,
+            "verified": True,
+            "path": str(target),
+            "bytes": reported_bytes,
+            "disk_bytes": total_disk_bytes,
+            "apparent_bytes": total_apparent_bytes,
+            "files": file_count,
+            "dirs": dir_count,
+            "truncated": truncated,
+            "exact_total": exact_total,
+            "ranking_incomplete": not exact_total,
+            "unreadable_dirs": unreadable_dirs,
+            "include_hidden": bool(include_hidden),
+            "metadata_only": True,
+            "hidden_included": {"dirs": hidden_included_dirs, "files": hidden_included_files},
+            "hidden_skipped": {"dirs": hidden_dirs, "files": hidden_files},
+            "top_subdirs": top_subdirs,
+            "policy_limited": bool((not include_hidden) and (hidden_dirs or hidden_files)),
+            "summary": (
+                f"{disp} toplam boyutu: {format_bytes_tr(reported_bytes)} "
+                f"({file_count} dosya, {dir_count} alt klasör){note_str}."
+            ),
+        }
+
+    def trash_batch(self, paths: list[str], *, root_override: Path | None = None) -> dict[str, Any]:
+        """Reversibly move a user-approved batch of files/directories to Trash under a single approval."""
+        if not isinstance(paths, list) or not paths:
+            raise PolicyError("Çöp kutusuna taşınacak en az bir yol belirtilmelidir.")
+        if len(paths) > 25:
+            raise PolicyError("Tek seferde en fazla 25 öge çöp kutusuna taşınabilir.")
+        trashed: list[str] = []
+        trash_locations: list[str] = []
+        failed: list[dict[str, str]] = []
+        for raw in paths:
+            p_str = str(raw or "").strip()
+            if not p_str:
+                continue
+            try:
+                res = self.trash_item(p_str, root_override=root_override)
+                if res.get("ok") and res.get("verified"):
+                    trashed.append(str(res.get("trashed_path") or p_str))
+                    if res.get("trash_location"):
+                        trash_locations.append(str(res["trash_location"]))
+                else:
+                    failed.append({"path": p_str, "error": str(res.get("summary") or "Doğrulanamadı")})
+            except Exception as exc:
+                failed.append({"path": p_str, "error": str(exc)})
+        # Independent post-batch absence verification
+        still_present = [p for p in trashed if Path(p).exists()]
+        for p in still_present:
+            trashed.remove(p)
+            failed.append({"path": p, "error": "Öge çöp kutusuna taşındıktan sonra kaynak konumda hâlâ mevcut."})
+        ok = bool(trashed) and not failed
+        return {
+            "ok": ok,
+            "verified": ok,
+            "require_verified": True,
+            "reversible": True,
+            "trashed_count": len(trashed),
+            "verified_absent_count": len(trashed),
+            "trashed_paths": trashed,
+            "trash_locations": trash_locations,
+            "failed": failed,
+            "summary": (
+                f"{len(trashed)} onaylı öge geri alınabilir biçimde çöp kutusuna taşındı ve kaynak konumdan kalktığı doğrulandı."
+                if not failed
+                else f"{len(trashed)} öge çöp kutusuna taşındı, {len(failed)} öge taşınamadı."
+            ),
+        }
+
+    def trash_item(self, path: str, *, root_override: Path | None = None) -> dict[str, Any]:
+        """Reversibly move a file/directory to Trash (never permanent rm -rf)."""
+        boundary = (root_override or self.root).resolve()
+        target = self.resolve_safe_path(path, must_exist=True, root_override=boundary)
+        if target == boundary:
+            raise PolicyError("Çalışma alanının kök klasörü çöpe taşınamaz.")
+        disp = self.display_path(target, boundary)
+
+        # In isolated temporary workspaces, move to workspace-local reversible Trash directory
+        # so tests never pollute the user's real desktop Trash!
+        is_isolated = boundary != Path.home().resolve()
+        gio = Path("/usr/bin/gio")
+        if not is_isolated and self.allow_gio_trash and gio.is_file():
+            proc = subprocess.run(
+                [str(gio), "trash", "--", str(target)],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise PolicyError(f"Öge çöp kutusuna taşınamadı: {(proc.stderr or proc.stdout).strip()[:200]}")
+            absent = not target.exists()
+            trash_location = ""
+            # Best-effort XDG Trash verification (locate moved item in ~/.local/share/Trash/files)
+            try:
+                xdg_data = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+                trash_files = xdg_data / "Trash" / "files"
+                if trash_files.is_dir():
+                    direct = trash_files / target.name
+                    if direct.exists():
+                        trash_location = str(direct)
+                    else:
+                        # gio appends .2, .3 on name collision
+                        matches = sorted(
+                            (p for p in trash_files.iterdir() if p.name == target.name or p.name.startswith(target.name + ".")),
+                            key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+                            reverse=True,
+                        )
+                        if matches:
+                            trash_location = str(matches[0])
+            except OSError:
+                pass
+            verified = absent
+            if verified:
+                self.forget_jarvis_artifact(target)
+            return {
+                "ok": verified,
+                "verified": verified,
+                "require_verified": True,
+                "trashed_path": str(target),
+                "trash_location": trash_location,
+                "reversible": True,
+                "summary": (
+                    f"Öge geri alınabilir biçimde çöp kutusuna taşındı ve doğrulandı: {disp}"
+                    + (f" (Çöp konumu: {trash_location})" if trash_location else "")
+                ),
+            }
+
+        # Isolated workspace reversible trash
+        trash_dir = boundary / ".jarvis_trash"
+        trash_dir.mkdir(mode=0o700, exist_ok=True)
+        dest = trash_dir / f"{int(time.time())}_{target.name}"
+        counter = 1
+        while dest.exists():
+            dest = trash_dir / f"{int(time.time())}_{counter}_{target.name}"
+            counter += 1
+        shutil.move(str(target), str(dest))
+        verified = not target.exists() and dest.exists()
+        if verified:
+            self.forget_jarvis_artifact(target)
+        return {
+            "ok": verified,
+            "verified": verified,
+            "require_verified": True,
+            "trashed_path": str(target),
+            "trash_location": str(dest),
+            "reversible": True,
+            "summary": f"Öge geri alınabilir biçimde izole çöp alanına taşındı: {disp}",
+        }
+
+    # ---- Registry wiring ----
+
+    @staticmethod
+    def user_folders() -> dict[str, Any]:
+        home = Path.home().resolve()
+        candidates = {key: resolve_xdg_dir(key) for key in ("DESKTOP", "DOCUMENTS")}
+        folders = {key: str(path) for key, path in candidates.items()
+                   if path != home and path.is_relative_to(home) and path.is_dir()
+                   and not any(part.startswith(".") for part in path.relative_to(home).parts)}
+        return {"ok": bool(folders), "verified": bool(folders), "folders": folders,
+                "summary": "\n".join(f"{key}: {path}" for key, path in folders.items())
+                           or "Masaüstü veya Belgeler için uygun XDG hedefi bulunamadı."}
+
+    def download_file(self, url: str, destination: str, *, root_override: Path | None = None, cancel_event=None):
+        from urllib.parse import urljoin
+        from ..network.web import request, safe_url
+
+        boundary = (root_override or self.root).resolve()
+        target = self.resolve_safe_path(destination, must_not_exist=True, allow_dir=False, root_override=boundary)
+        if not target.parent.is_dir():
+            raise PolicyError("İndirme hedefinin üst klasörü mevcut olmalı.")
+        if target.suffix.casefold() in {".desktop", ".service", ".socket", ".timer", ".lnk", ".url"}:
+            raise PolicyError("Otomatik çalıştırma ve başlatıcı biçimleri indirme hedefi olarak kullanılamaz.")
+        url = safe_url(url)
+        # Request pins a public DNS result per connection and validates the original TLS hostname.
+        for _ in range(4):
+            if cancel_event and cancel_event.is_set():
+                raise PolicyError("İndirme iptal edildi.")
+            status, headers, data = request(url, limit=16 * 1024 * 1024, accept="*/*", timeout=8)
+            if status in (301, 302, 303, 307, 308):
+                location = headers.get("location")
+                if not location:
+                    raise PolicyError("İndirme kaynağı geçerli bir yönlendirme vermedi.")
+                url = safe_url(urljoin(url, location))
+                continue
+            if status != 200 or not data or headers.get("content-range"):
+                raise PolicyError(f"İndirme tamamlanmadı (HTTP {status}).")
+            length = headers.get("content-length", "")
+            if headers.get("content-encoding", "identity").lower() == "identity" and length.isdecimal() and int(length) != len(data):
+                raise PolicyError("İndirme beklenen bayt sayısına ulaşmadı.")
+            media_type = headers.get("content-type", "").partition(";")[0].strip().lower()
+            if media_type in ("text/html", "application/xhtml+xml") and target.suffix.lower() not in (".html", ".htm"):
+                raise PolicyError("Kaynak dosya yerine bir HTML sayfası döndürdü.")
+            if target.suffix.lower() == ".pdf" and not data.startswith(b"%PDF-"):
+                raise PolicyError("Kaynak geçerli bir PDF başlığı döndürmedi.")
+            result = self._publish_new_file(target, data, cancel_event=cancel_event)
+            if result["verified"]:
+                self.record_jarvis_artifact(
+                    target, capability="web.download_file", digest=result.get("content_sha256", ""), root_override=boundary
+                )
+                result["summary"] = f"Dosya {target} konumuna indirildi ve baytları diskten doğrulandı."
+            return result
+        raise PolicyError("İndirme bağlantısı çok fazla yönlendirme yaptı.")
+
+    def export_to_user_folder(
+        self, source: str, destination: str, *, root_override: Path | None = None, cancel_event=None,
+    ) -> dict[str, Any]:
+        """Publish a new document at the exact approved path in Desktop or Documents."""
+        boundary = (root_override or self.root).resolve()
+        src = self.resolve_safe_path(source, must_exist=True, allow_dir=False, root_override=boundary)
+        dst = Path(destination)
+        home = Path.home().resolve()
+        allowed = {Path(path) for path in self.user_folders()["folders"].values()}
+        if (not dst.is_absolute() or str(dst) != destination or dst.parent not in allowed
+                or any(part.startswith(".") for part in dst.relative_to(home).parts)
+                or any(ord(char) < 32 for char in destination) or credential(destination)):
+            raise PolicyError("Hedef, XDG Masaüstü veya Belgeler klasöründeki yeni bir dosyanın tam yolu olmalı.")
+        document_types = {".txt", ".md", ".pdf", ".csv", ".tsv", ".odt", ".ods", ".docx", ".xlsx", ".py", ".html", ".htm"}
+        if dst.suffix.casefold() not in document_types or dst.suffix.casefold() != src.suffix.casefold():
+            raise PolicyError("Dışa aktarma için kaynak ve hedef aynı desteklenen belge biçiminde olmalı.")
+
+        limit = 16 * 1024 * 1024
+        with ExitStack() as stack:
+            origin = self._directory_fd(src.parent)
+            stack.callback(os.close, origin)
+            fd = os.open(src.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=origin)
+            with os.fdopen(fd, "rb") as fp:
+                st = os.fstat(fp.fileno())
+                if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+                    raise PolicyError("Kaynak normal bir dosya olmalı ve 16 MiB sınırını aşmamalı.")
+                data = fp.read(limit + 1)
+            if len(data) > limit:
+                raise PolicyError("Kaynak 16 MiB sınırını aşıyor.")
+
+        res = self._publish_new_file(dst, data, cancel_event=cancel_event)
+        if res.get("verified"):
+            self.record_jarvis_artifact(
+                dst, capability="files.export_to_user_folder", digest=res.get("content_sha256", ""), root_override=home
+            )
+        return res
+
+    @staticmethod
+    def _directory_fd(path: Path) -> int:
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        fd = os.open(path.anchor, flags)
+        try:
+            for part in path.parts[1:]:
+                opened = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = opened
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def _publish_new_file(self, dst: Path, data: bytes, *, cancel_event=None) -> dict[str, Any]:
+        # Pin the parent descriptor until the exclusive link and final read-back complete.
+        with ExitStack() as stack:
+            parent = self._directory_fd(dst.parent)
+            stack.callback(os.close, parent)
+            if cancel_event and cancel_event.is_set():
+                raise PolicyError("Dışa aktarma iptal edildi.")
+            staged = ".jarvis-export-" + uuid.uuid4().hex
+            fd = os.open(staged, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+            stack.callback(os.unlink, staged, dir_fd=parent)
+            with os.fdopen(fd, "w+b") as fp:
+                fp.write(data)
+                fp.flush()
+                fp.seek(0)
+                if fp.read(len(data) + 1) != data:
+                    raise PolicyError("Dosya içeriği diskten doğrulanamadı.")
+            if cancel_event and cancel_event.is_set():
+                raise PolicyError("Dışa aktarma iptal edildi.")
+            pinned = os.fstat(parent)
+            if not os.path.samestat(pinned, dst.parent.stat(follow_symlinks=False)):
+                raise PolicyError("Onaylanan hedef klasör değişti; dosya yazılmadı.")
+            try:
+                os.link(staged, dst.name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+            except FileExistsError:
+                raise PolicyError("Hedef zaten var; var olan dosyaya dokunulmadı. Yeni dosya adı ver.") from None
+            final_fd = os.open(dst.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            with os.fdopen(final_fd, "rb") as fp:
+                final = os.fstat(fp.fileno())
+                verified = (stat.S_ISREG(final.st_mode) and fp.read(len(data) + 1) == data
+                            and os.path.samestat(final, dst.stat(follow_symlinks=False)))
+        return {
+            "ok": verified, "verified": verified, "require_verified": True,
+            "created_path": str(dst), "size": len(data), "content_sha256": hashlib.sha256(data).hexdigest(),
+            "summary": (f"Belge {dst} konumuna kaydedildi ve içeriği doğrulandı."
+                        if verified else "Dışa aktarılan belgenin içeriği doğrulanamadı."),
+        }
+
+    def analyze_cleanup(
+        self,
+        directory: str = ".",
+        *,
+        max_files: int = 500,
+        max_depth: int = 4,
+        root_override: Path | None = None,
+    ) -> dict[str, Any]:
+        """Read-only provenance, timestamp, dependency, duplicate-hash, and stale-artifact analysis.
+
+        NEVER deletes or modifies any file. Goes beyond caches/orphan packages to inspect
+        home/workspace directories and subdirectories using:
+          - Provenance (Git tracking status, autostart/systemd/desktop/shell references)
+          - Timestamps / age (`mtime_iso`, `age_days`)
+          - Cross-file dependencies (imports, filename references)
+          - Exact SHA-256 duplicates and abandoned test/smoke/debug artifacts
+
+        Classifies items with concrete evidence into:
+          - `safe_to_trash_candidates`
+          - `keep_protected`
+          - `needs_review`
+        """
+        import hashlib
+        import re
+        from datetime import datetime, timezone
+        from ..safety_constitution import _CREDENTIAL_PATH_RE
+        boundary = (root_override or self.root).resolve()
+        base = self.resolve_safe_path(directory, must_exist=True, allow_dir=True, root_override=boundary)
+        if not base.is_dir():
+            raise PolicyError(f"Klasör bulunamadı: {directory}")
+
+        now_ts = time.time()
+        cache_dir_names = frozenset({
+            "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+            ".tox", ".nox", ".cache", "node_modules", ".parcel-cache",
+        })
+        text_exts = frozenset({
+            ".py", ".js", ".ts", ".jsx", ".tsx", ".json", ".yaml", ".yml", ".toml",
+            ".ini", ".cfg", ".md", ".txt", ".html", ".css", ".qml", ".sh", ".sql",
+            ".log", ".out", ".csv",
+        })
+        personal_exts = frozenset({".md", ".pdf", ".docx", ".odt", ".xlsx", ".csv", ".txt", ".png", ".jpg", ".jpeg", ".mp4", ".mp3"})
+        skip_dirs = frozenset({".git", ".hg", ".svn", ".venv", "venv", ".jarvis_trash"})
+        # Standard top-level home folders whose contents we scan for abandoned test artifacts
+        # without ever recommending the folder itself for deletion.
+        protected_home_dirs = frozenset({
+            "Desktop", "Masaüstü", "Documents", "Belgeler", "Downloads", "İndirilenler",
+            "Pictures", "Resimler", "Videos", "Videolar", "Music", "Müzik",
+            "Projects", "Projeler", "Public", "Templates", "Şablonlar",
+        })
+        test_name_re = re.compile(
+            r"(?:^|[_.\-/])(?:test|smoke|duman|tmp|temp|deneme|scratch|debug|probe|fixture|gecici)(?:[_.\-0-9]|$)",
+            re.IGNORECASE,
+        )
+        test_dir_name_re = re.compile(
+            r"^(?:tmp[_-]?test|test[_-]?(?:out|output|tmp|dir|run|artifact)|smoke[_-]|deneme[_-]|jarvis[_-]?test|scratch[_-])",
+            re.IGNORECASE,
+        )
+
+        # 0. Collect Git tracked files (provenance) if base is inside a Git repo
+        git_tracked_rel: set[str] = set()
+        in_git_repo = False
+        try:
+            git_probe = subprocess.run(
+                ["git", "-C", str(base), "rev-parse", "--show-toplevel"],
+                capture_output=True, text=True, timeout=2.5, check=False,
+            )
+            if git_probe.returncode == 0 and git_probe.stdout.strip():
+                in_git_repo = True
+                ls_proc = subprocess.run(
+                    ["git", "-C", str(base), "ls-files"],
+                    capture_output=True, text=True, timeout=3.0, check=False,
+                )
+                if ls_proc.returncode == 0:
+                    git_tracked_rel = {ln.strip() for ln in ls_proc.stdout.splitlines() if ln.strip()}
+        except Exception:
+            pass
+
+        # 0b. Collect external system/session dependency references (autostart, desktop entries, systemd user units, shell rc)
+        system_ref_blobs: dict[str, str] = {}
+        try:
+            home_dir = Path.home().resolve()
+            if base == home_dir or str(base).startswith(str(home_dir) + "/"):
+                ref_sources: list[Path] = []
+                for ref_dir in (
+                    home_dir / ".config" / "autostart",
+                    home_dir / ".local" / "share" / "applications",
+                    home_dir / ".config" / "systemd" / "user",
+                ):
+                    if ref_dir.is_dir():
+                        for p in sorted(ref_dir.iterdir())[:80]:
+                            if p.is_file() and p.suffix.lower() in (".desktop", ".service", ".timer"):
+                                ref_sources.append(p)
+                for rc_name in (".bashrc", ".zshrc", ".profile"):
+                    rc_p = home_dir / rc_name
+                    if rc_p.is_file():
+                        ref_sources.append(rc_p)
+                for rp in ref_sources:
+                    try:
+                        if rp.stat().st_size <= 64 * 1024:
+                            system_ref_blobs[f"system:{rp.name}"] = rp.read_text(encoding="utf-8", errors="ignore")
+                    except OSError:
+                        pass
+        except Exception:
+            pass
+
+        # 1. Bounded traversal (skip symlinks, .git, credential files, hidden dirs at home root except cache dirs)
+        all_files: list[Path] = []
+        all_dirs: list[Path] = []
+        top_entries: list[Path] = []
+        try:
+            top_entries = sorted(base.iterdir(), key=lambda p: p.name.lower())
+        except OSError as exc:
+            raise PolicyError(f"Klasör okunamadı: {exc}") from None
+
+        is_home_root = base == Path.home().resolve()
+
+        def _walk(cur: Path, depth: int) -> None:
+            if depth > max_depth or len(all_files) >= max_files:
+                return
+            try:
+                children = sorted(cur.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                return
+            for ch in children:
+                if len(all_files) >= max_files:
+                    break
+                if ch.is_symlink():
+                    continue
+                if ch.is_dir():
+                    if ch.name in skip_dirs:
+                        continue
+                    # Avoid descending into hidden dot-dirs at home root unless known cache dirs
+                    if is_home_root and ch.name.startswith(".") and ch.name not in cache_dir_names:
+                        continue
+                    all_dirs.append(ch)
+                    if ch.name in cache_dir_names:
+                        # Still count immediate files for size without blowing budget
+                        try:
+                            for sub in ch.rglob("*"):
+                                if len(all_files) >= max_files:
+                                    break
+                                if sub.is_file() and not sub.is_symlink():
+                                    all_files.append(sub)
+                        except OSError:
+                            pass
+                        continue
+                    _walk(ch, depth + 1)
+                elif ch.is_file():
+                    if is_home_root and cur == base and ch.name.startswith("."):
+                        continue
+                    if _CREDENTIAL_PATH_RE.search(str(ch)):
+                        continue
+                    all_files.append(ch)
+
+        _walk(base, 0)
+
+        # 2. Compute exact SHA-256 hashes (for files <= 50 MiB), timestamps & read small text files for reference graph
+        hash_groups: dict[str, list[str]] = {}
+        file_hashes: dict[str, str] = {}
+        file_sizes: dict[str, int] = {}
+        file_mtimes: dict[str, float] = {}
+        text_blobs: dict[str, str] = {}
+        for fp in all_files:
+            rel = str(fp.relative_to(base))
+            try:
+                st = fp.stat()
+                sz = st.st_size
+                mt = st.st_mtime
+            except OSError:
+                continue
+            file_sizes[rel] = sz
+            file_mtimes[rel] = mt
+            if sz <= 50 * 1024 * 1024:
+                try:
+                    h = hashlib.sha256()
+                    with fp.open("rb") as fh:
+                        while True:
+                            chunk = fh.read(65536)
+                            if not chunk:
+                                break
+                            h.update(chunk)
+                    digest = h.hexdigest()[:16]
+                    file_hashes[rel] = digest
+                    hash_groups.setdefault(digest, []).append(rel)
+                except OSError:
+                    pass
+            if fp.suffix.lower() in text_exts and sz <= 256 * 1024:
+                try:
+                    text_blobs[rel] = fp.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    pass
+
+        duplicate_groups = [
+            {"sha256_prefix": h, "files": sorted(paths), "size_bytes": file_sizes.get(paths[0], 0)}
+            for h, paths in hash_groups.items()
+            if len(paths) > 1
+        ]
+
+        def _age_meta(mt: float) -> tuple[float, str]:
+            age_d = round(max(0.0, (now_ts - mt) / 86400.0), 2) if mt > 0 else 0.0
+            iso = datetime.fromtimestamp(mt, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if mt > 0 else ""
+            return age_d, iso
+
+        def _find_references(rel: str, name: str, stem: str, full_str: str) -> list[str]:
+            ref_pat = re.compile(
+                rf"(?:{re.escape(name)}|\bimport\s+{re.escape(stem)}\b|\bfrom\s+{re.escape(stem)}\s+import\b|"
+                rf"require\(['\"][^'\"]*{re.escape(stem)}['\"]\))"
+            )
+            refs = [
+                other for other, content in text_blobs.items()
+                if other != rel and ref_pat.search(content)
+            ]
+            for sys_src, content in system_ref_blobs.items():
+                if name in content or full_str in content:
+                    refs.append(sys_src)
+            return sorted(set(refs))
+
+        def _is_abandoned_test_artifact(
+            rel: str, name: str, ext: str, body: str, age_days: float,
+            referenced_by: list[str], is_tracked: bool,
+        ) -> tuple[bool, str]:
+            if referenced_by or is_tracked:
+                return False, ""
+            low = name.lower()
+            rel_low = rel.lower()
+            has_test_name = bool(test_name_re.search(low))
+            in_test_dir = any(test_dir_name_re.search(part) for part in Path(rel).parts[:-1])
+            # 1. Disposable Python/Shell test/smoke scripts
+            if ext == ".py" and (has_test_name or in_test_dir):
+                has_test_code = (
+                    "assert " in body or "unittest" in body or "pytest" in body
+                    or "tempfile" in body or "TemporaryDirectory" in body
+                    or "TEST" in body or "smoke" in body.lower() or "deneme" in body.lower()
+                )
+                if has_test_code or age_days >= 1.0:
+                    return True, (
+                        f"Git takibinde olmayan, hiçbir modül/servis tarafından referans edilmeyen "
+                        f"terk edilmiş Python test/duman betiği (yaş: {age_days:.1f} gün)."
+                    )
+            if ext == ".sh" and (has_test_name or in_test_dir):
+                if age_days >= 0.5 or "tmp" in low or "smoke" in low or "deneme" in low or "test" in low:
+                    return True, (
+                        f"Git takibinde olmayan, hiçbir servis/oturum betiğince referans edilmeyen "
+                        f"tek kullanımlık test/deneme kabuk betiği (yaş: {age_days:.1f} gün)."
+                    )
+            # 2. Abandoned test/debug logs, outputs, artifacts
+            if ext in (".log", ".out") and (has_test_name or in_test_dir or age_days >= 3.0):
+                return True, f"Referanssız geçici/test günlük çıktısı (yaş: {age_days:.1f} gün)."
+            if ext in (".txt", ".json", ".html", ".csv", ".png", ".mp4") and (has_test_name or in_test_dir):
+                # Extra guard: only mark personal-looking extensions if strongly test/smoke/tmp named or inside test dir
+                if in_test_dir or re.search(r"(?:^|[_-])(?:smoke|duman|tmp|temp|deneme|jarvis_test|test_output|debug)(?:[_.\-0-9]|$)", low):
+                    return True, (
+                        f"Git takibinde olmayan, referanssız terk edilmiş test/deneme çıktısı "
+                        f"(yaş: {age_days:.1f} gün)."
+                    )
+            return False, ""
+
+        # 3. Classify entries (both top-level AND nested safe candidates!)
+        safe_candidates: list[dict[str, Any]] = []
+        keep_protected: list[dict[str, Any]] = []
+        needs_review: list[dict[str, Any]] = []
+        reclaimable_bytes = 0
+        claimed_dirs: set[str] = set()
+
+        # 3a. Classify directories (top-level + nested cache / empty / abandoned test dirs)
+        for entry in top_entries:
+            if entry.is_symlink() or _CREDENTIAL_PATH_RE.search(str(entry)):
+                continue
+            if not entry.is_dir():
+                continue
+            name = entry.name
+            if is_home_root and name.startswith(".") and name not in cache_dir_names:
+                continue
+            full_str = str(entry)
+            try:
+                mt = entry.stat().st_mtime
+            except OSError:
+                mt = 0.0
+            age_d, mtime_iso = _age_meta(mt)
+            if name in skip_dirs:
+                keep_protected.append({
+                    "path": name, "full_path": full_str, "kind": "dir",
+                    "age_days": age_d, "mtime_iso": mtime_iso,
+                    "reason_tr": "Sürüm kontrolü veya sanal ortam dizini; korunmalıdır.",
+                })
+                continue
+            dir_files = [f for f in all_files if str(f.relative_to(base)).startswith(name + "/")]
+            dir_bytes = sum(file_sizes.get(str(f.relative_to(base)), 0) for f in dir_files)
+            try:
+                is_empty = not any(entry.iterdir())
+            except OSError:
+                is_empty = False
+            if name in cache_dir_names:
+                claimed_dirs.add(name)
+                reclaimable_bytes += dir_bytes
+                safe_candidates.append({
+                    "path": name, "full_path": full_str, "kind": "dir", "size_bytes": dir_bytes,
+                    "age_days": age_d, "mtime_iso": mtime_iso, "git_tracked": False,
+                    "category": "regenerable_cache", "provenance": "build_or_runtime_cache",
+                    "reason_tr": f"Yeniden üretilebilir derleme/bayt kodu önbelleği ({len(dir_files)} dosya).",
+                })
+            elif is_empty and name not in protected_home_dirs:
+                claimed_dirs.add(name)
+                safe_candidates.append({
+                    "path": name, "full_path": full_str, "kind": "dir", "size_bytes": 0,
+                    "age_days": age_d, "mtime_iso": mtime_iso, "git_tracked": False,
+                    "category": "empty_dir", "provenance": "empty_directory",
+                    "reason_tr": "İçinde hiç dosya bulunmayan boş klasör.",
+                })
+            elif test_dir_name_re.search(name) and name not in protected_home_dirs and not (entry / ".git").exists():
+                dir_tracked = any(str(f.relative_to(base)) in git_tracked_rel for f in dir_files)
+                dir_refs = _find_references(name, name, name, full_str)
+                if not dir_tracked and not dir_refs:
+                    claimed_dirs.add(name)
+                    reclaimable_bytes += dir_bytes
+                    safe_candidates.append({
+                        "path": name, "full_path": full_str, "kind": "dir", "size_bytes": dir_bytes,
+                        "age_days": age_d, "mtime_iso": mtime_iso, "git_tracked": False,
+                        "category": "abandoned_test_dir", "provenance": "untracked_test_artifact_dir",
+                        "reason_tr": f"Git takibinde olmayan, referanssız terk edilmiş test/deneme klasörü ({len(dir_files)} dosya, yaş: {age_d:.1f} gün).",
+                    })
+                    continue
+                keep_protected.append({
+                    "path": name, "full_path": full_str, "kind": "dir", "size_bytes": dir_bytes,
+                    "age_days": age_d, "mtime_iso": mtime_iso,
+                    "reason_tr": f"Aktif veya takip edilen klasör ({len(dir_files)} dosya).",
+                })
+            else:
+                keep_protected.append({
+                    "path": name, "full_path": full_str, "kind": "dir", "size_bytes": dir_bytes,
+                    "age_days": age_d, "mtime_iso": mtime_iso,
+                    "reason_tr": f"Aktif içerik barındıran klasör ({len(dir_files)} dosya).",
+                })
+
+        # 3b. Also surface nested regenerable caches & abandoned test dirs inside subdirectories
+        for d in all_dirs:
+            rel_d = str(d.relative_to(base))
+            if "/" not in rel_d:
+                continue  # already handled in top_entries
+            if any(rel_d.startswith(cd + "/") or rel_d == cd for cd in claimed_dirs):
+                continue
+            dname = d.name
+            if dname in cache_dir_names:
+                d_files = [f for f in all_files if str(f.relative_to(base)).startswith(rel_d + "/")]
+                d_bytes = sum(file_sizes.get(str(f.relative_to(base)), 0) for f in d_files)
+                age_d, mtime_iso = _age_meta(d.stat().st_mtime if d.exists() else 0.0)
+                claimed_dirs.add(rel_d)
+                reclaimable_bytes += d_bytes
+                safe_candidates.append({
+                    "path": rel_d, "full_path": str(d), "kind": "dir", "size_bytes": d_bytes,
+                    "age_days": age_d, "mtime_iso": mtime_iso, "git_tracked": False,
+                    "category": "regenerable_cache", "provenance": "nested_cache",
+                    "reason_tr": f"Alt klasördeki yeniden üretilebilir önbellek ({len(d_files)} dosya).",
+                })
+            elif test_dir_name_re.search(dname) and not (d / ".git").exists():
+                d_files = [f for f in all_files if str(f.relative_to(base)).startswith(rel_d + "/")]
+                d_bytes = sum(file_sizes.get(str(f.relative_to(base)), 0) for f in d_files)
+                dir_tracked = any(str(f.relative_to(base)) in git_tracked_rel for f in d_files)
+                dir_refs = _find_references(rel_d, dname, dname, str(d))
+                if not dir_tracked and not dir_refs:
+                    age_d, mtime_iso = _age_meta(d.stat().st_mtime if d.exists() else 0.0)
+                    claimed_dirs.add(rel_d)
+                    reclaimable_bytes += d_bytes
+                    safe_candidates.append({
+                        "path": rel_d, "full_path": str(d), "kind": "dir", "size_bytes": d_bytes,
+                        "age_days": age_d, "mtime_iso": mtime_iso, "git_tracked": False,
+                        "category": "abandoned_test_dir", "provenance": "nested_untracked_test_dir",
+                        "reason_tr": f"Alt klasördeki referanssız terk edilmiş test/deneme klasörü ({len(d_files)} dosya, yaş: {age_d:.1f} gün).",
+                    })
+
+        # 3c. Classify files (top-level files -> full classification; nested files -> surface safe candidates!)
+        for fp in all_files:
+            rel = str(fp.relative_to(base))
+            if any(rel.startswith(cd + "/") for cd in claimed_dirs):
+                continue
+            is_top = "/" not in rel
+            name = fp.name
+            full_str = str(fp)
+            sz = file_sizes.get(rel, 0)
+            mt = file_mtimes.get(rel, 0.0)
+            age_d, mtime_iso = _age_meta(mt)
+            digest = file_hashes.get(rel, "")
+            stem = fp.stem
+            low = name.lower()
+            ext = fp.suffix.lower()
+            body = text_blobs.get(rel, "")
+            is_tracked = rel in git_tracked_rel
+            referenced_by = _find_references(rel, name, stem, full_str)
+
+            # Exact SHA-256 duplicate check
+            same_hash = sorted(hash_groups.get(digest, [])) if digest else []
+            dup_others = [p for p in same_hash if p != rel]
+            looks_like_backup_copy = bool(re.search(r"(?:copy|kopya|yedek|backup|bak|old|eski|tmp|temp)", low))
+            canonical_name = sorted(
+                same_hash,
+                key=lambda x: (
+                    x not in git_tracked_rel,
+                    bool(re.search(r"(?:copy|kopya|yedek|backup|bak|old|eski|tmp|temp)", x.lower())),
+                    len(x),
+                    x,
+                ),
+            )[0] if same_hash else rel
+            is_redundant_dup = bool(dup_others and (looks_like_backup_copy or rel != canonical_name) and not referenced_by and not is_tracked)
+
+            is_abandoned_test, test_reason = _is_abandoned_test_artifact(
+                rel, name, ext, body, age_d, referenced_by, is_tracked,
+            )
+
+            common_meta = {
+                "path": rel,
+                "full_path": full_str,
+                "kind": "file",
+                "size_bytes": sz,
+                "sha256_prefix": digest,
+                "age_days": age_d,
+                "mtime_iso": mtime_iso,
+                "git_tracked": is_tracked,
+                "referenced_by": referenced_by[:8],
+            }
+
+            if ext in (".pyc", ".pyo", ".tmp", ".bak", ".swp") and not is_tracked:
+                reclaimable_bytes += sz
+                safe_candidates.append({
+                    **common_meta,
+                    "category": "temp_or_cache",
+                    "provenance": "temp_or_bytecode_file",
+                    "reason_tr": f"Geçici veya yeniden üretilebilir önbellek dosyası (yaş: {age_d:.1f} gün).",
+                })
+            elif is_redundant_dup:
+                reclaimable_bytes += sz
+                safe_candidates.append({
+                    **common_meta,
+                    "category": "exact_duplicate",
+                    "duplicate_of": canonical_name,
+                    "provenance": "untracked_exact_duplicate",
+                    "reason_tr": f"'{canonical_name}' ile birebir aynı SHA-256 içeriğine sahip ({digest}), hiçbir yerde referans edilmeyen yedek kopya.",
+                })
+            elif is_abandoned_test:
+                reclaimable_bytes += sz
+                safe_candidates.append({
+                    **common_meta,
+                    "category": "disposable_test_script" if ext in (".py", ".sh") else "abandoned_test_artifact",
+                    "provenance": "untracked_unreferenced_test_artifact",
+                    "reason_tr": test_reason,
+                })
+            elif not is_top:
+                # Nested protected/normal files don't need to bloat keep_protected/needs_review
+                continue
+            elif referenced_by:
+                keep_protected.append({
+                    **common_meta,
+                    "provenance": "referenced_dependency",
+                    "reason_tr": f"Aktif proje veya sistem referansı var ({', '.join(referenced_by[:4])}); korunmalıdır.",
+                })
+            elif is_tracked:
+                keep_protected.append({
+                    **common_meta,
+                    "provenance": "git_tracked",
+                    "reason_tr": "Git sürüm takibindeki dosya; korunmalıdır.",
+                })
+            elif ext in (".sqlite", ".sqlite3", ".db", ".json", ".yaml", ".yml", ".toml", ".ini"):
+                keep_protected.append({
+                    **common_meta,
+                    "provenance": "config_or_database",
+                    "reason_tr": "Veritabanı veya yapılandırma dosyası; korunmalıdır.",
+                })
+            elif ext in personal_exts:
+                keep_protected.append({
+                    **common_meta,
+                    "provenance": "personal_document_or_media",
+                    "reason_tr": "Kişisel belge/not veya medya dosyası; korunmalıdır.",
+                })
+            elif ext in (".py", ".js", ".ts", ".html", ".qml", ".sh"):
+                keep_protected.append({
+                    **common_meta,
+                    "provenance": "active_source",
+                    "reason_tr": "Aktif kaynak/uygulama dosyası; korunmalıdır.",
+                })
+            else:
+                needs_review.append({
+                    **common_meta,
+                    "provenance": "unclassified_unreferenced",
+                    "reason_tr": f"Referans veya kesin kopya kanıtı yok (yaş: {age_d:.1f} gün); silmeden önce kullanıcı incelemesi gerekir.",
+                })
+
+        candidate_paths = [str(item.get("full_path") or item.get("path") or "") for item in safe_candidates[:25]]
+        cand_preview = ", ".join(str(item.get("path") or "") for item in safe_candidates[:8])
+        if len(safe_candidates) > 8:
+            cand_preview += f" (+{len(safe_candidates) - 8} daha)"
+        return {
+            "ok": True,
+            "verified": True,
+            "read_only": True,
+            "directory": str(base),
+            "in_git_repo": in_git_repo,
+            "scanned_files": len(all_files),
+            "reclaimable_bytes": reclaimable_bytes,
+            "duplicate_groups": duplicate_groups[:20],
+            "candidate_paths": candidate_paths,
+            "safe_to_trash_candidates": safe_candidates,
+            "keep_protected": keep_protected,
+            "needs_review": needs_review,
+            "summary": (
+                f"Salt okunur temizlik analizi tamamlandı ({base}, {len(all_files)} dosya): "
+                f"{len(safe_candidates)} güvenli temizlik adayı ({reclaimable_bytes} B)"
+                + (f" [{cand_preview}]" if cand_preview else "")
+                + f", {len(keep_protected)} korunması gereken öğe, {len(needs_review)} inceleme gerektiren öğe. Hiçbir dosya silinmedi."
+            ),
+        }
+
+    def register_capabilities(self, registry: CapabilityRegistry) -> None:
+        def _root(ctx):
+            return self._effective_root(ctx)
+
+        specs = [
+            CapabilitySpec(
+                name="files.find",
+                title_tr="Dosya ve klasör ara",
+                description_tr="Çalışma alanında veya ev dizininde ad/uzantıya göre görünür dosya ve klasörleri arar.",
+                category="files",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                idempotent=True,
+                max_retries=1,
+                input_schema={
+                    "type": "object",
+                    "required": ["query"],
+                    "properties": {
+                        "query": {"type": "string", "minLength": 1, "maxLength": 120},
+                        "directory": {"type": "string", "maxLength": 400},
+                        "max_results": {"type": "integer", "minimum": 1, "maximum": 40},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.find_files(
+                    p["query"],
+                    directory=p.get("directory", ""),
+                    max_results=p.get("max_results", MAX_FIND_RESULTS),
+                    root_override=_root(ctx),
+                    cancel_event=h.cancel_event,
+                ),
+                source="files",
+            ),
+            CapabilitySpec(
+                name="files.list",
+                title_tr="Klasör içeriğini listele",
+                description_tr="Belirtilen klasördeki görünür dosya ve alt klasörleri listeler (`recursive=true` ile 3 düzeye kadar tüm proje ağacını tek adımda görür).",
+                category="files",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                idempotent=True,
+                max_retries=1,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "directory": {"type": "string", "maxLength": 400},
+                        "recursive": {"type": "boolean"},
+                        "max_depth": {"type": "integer", "minimum": 1, "maximum": 4},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.list_directory(
+                    p.get("directory", ""),
+                    recursive=bool(p.get("recursive", False)),
+                    max_depth=int(p.get("max_depth", 3)),
+                    root_override=_root(ctx),
+                ),
+                source="files",
+            ),
+            CapabilitySpec(
+                name="files.stat",
+                title_tr="Dosya/klasör bilgisi incele",
+                description_tr="Dosya veya klasörün boyut, tür, izin ve değişiklik zamanını okur.",
+                category="files",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                idempotent=True,
+                input_schema={
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 400}},
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.inspect_metadata(p["path"], root_override=_root(ctx)),
+                source="files",
+            ),
+            CapabilitySpec(
+                name="files.size",
+                title_tr="Dosya veya klasör boyutunu hesapla",
+                description_tr=(
+                    "Bir dosya ya da klasörün diskte kapladığı toplam alanı güvenli metadata (stat) yöntemiyle hesaplar. "
+                    "Root modunda gizli alt klasörler (.venv, .git, .cache vb.) dosya içeriği okunmadan boyuta dahil edilir; "
+                    "kimlik/parola depoları (.ssh, .gnupg vb.) korunur. En büyük alt klasör özetini de döndürür."
+                ),
+                category="files",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                idempotent=True,
+                input_schema={
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {
+                        "path": {"type": "string", "minLength": 1, "maxLength": 400},
+                        "include_hidden": {"type": "boolean"},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.calculate_size(
+                    p["path"],
+                    include_hidden=(
+                        bool(p["include_hidden"])
+                        if "include_hidden" in p
+                        else (str(ctx.get("mode", "")).lower() == "root" or getattr(ctx.get("mode"), "value", "") == "Root")
+                    ),
+                    root_override=_root(ctx),
+                    cancel_event=h.cancel_event,
+                ),
+                source="files",
+            ),
+            CapabilitySpec(
+                name="files.read_text",
+                title_tr="Metin dosyasını oku",
+                description_tr="Desteklenen düz metin dosyalarının içeriğini güvenilmeyen veri sınırıyla okur.",
+                category="files",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                idempotent=True,
+                input_schema={
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {
+                        "path": {"type": "string", "minLength": 1, "maxLength": 400},
+                        "max_bytes": {"type": "integer", "minimum": 64, "maximum": MAX_TEXT_READ_BYTES},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.read_text_file(
+                    p["path"], max_bytes=p.get("max_bytes", MAX_TEXT_READ_BYTES), root_override=_root(ctx)
+                ),
+                source="files",
+            ),
+            CapabilitySpec(
+                name="files.mkdir",
+                title_tr="Yeni klasör oluştur",
+                description_tr="İzinli alanda çakışma korumalı yeni klasör oluşturur.",
+                category="files",
+                risk=RiskLevel.LOW,
+                read_only=False,
+                reversible=True,
+                idempotent=False,
+                requires_approval_in_root=False,
+                input_schema={
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {
+                        "path": {"type": "string", "minLength": 1, "maxLength": 400},
+                        "parents": {"type": "boolean"},
+                        "expected_parent": {"type": "string", "maxLength": 400},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.create_directory(
+                    p["path"],
+                    parents=bool(p.get("parents", False)),
+                    expected_parent=str(p.get("expected_parent", "")),
+                    root_override=_root(ctx),
+                ),
+                source="files",
+            ),
+            CapabilitySpec(
+                name="files.write_text",
+                title_tr="Metin dosyası oluştur",
+                description_tr="İzinli alanda yeni metin dosyası oluşturur; mevcut dosyanın üzerine sessizce yazmaz.",
+                category="files",
+                risk=RiskLevel.LOW,
+                read_only=False,
+                reversible=True,
+                idempotent=False,
+                requires_approval_in_root=False,
+                input_schema={
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {
+                        "path": {"type": "string", "minLength": 1, "maxLength": 400},
+                        "content": {"type": "string", "maxLength": MAX_TEXT_WRITE_BYTES},
+                        "overwrite": {"type": "boolean"},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.create_text_file(
+                    p["path"], p.get("content", ""), overwrite=bool(p.get("overwrite", False)), root_override=_root(ctx),
+                    conversation_id=ctx.get("conversation_id", ""),
+                ),
+                source="files",
+            ),
+            CapabilitySpec(
+                name="files.revise_created_text",
+                title_tr="Bu konuşmada oluşturulan metin dosyasını düzelt",
+                description_tr="Yalnız bu konuşmada Yaver'in yeni oluşturduğu ve dışarıdan değişmemiş dosyayı güncel SHA-256 ile düzeltir.",
+                category="files", risk=RiskLevel.LOW, read_only=False, reversible=True,
+                input_schema={
+                    "type": "object", "required": ["path", "content", "expected_sha256"],
+                    "properties": {
+                        "path": {"type": "string", "maxLength": 400},
+                        "content": {"type": "string", "maxLength": MAX_TEXT_WRITE_BYTES},
+                        "expected_sha256": {"type": "string", "pattern": "[0-9a-f]{64}"},
+                    }, "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.revise_created_text(
+                    p["path"], p["content"], p["expected_sha256"],
+                    conversation_id=ctx.get("conversation_id", ""), root_override=_root(ctx),
+                ),
+                source="files",
+            ),
+            CapabilitySpec(
+                name="files.patch_text",
+                title_tr="Metin dosyasında hedefli değişiklik uygula",
+                description_tr="Mevcut bir metin/yapılandırma/betik dosyasında yalnızca belirtilen eski parçayı yenisiyle değiştirip doğrular.",
+                category="files",
+                risk=RiskLevel.LOW,
+                read_only=False,
+                reversible=True,
+                idempotent=False,
+                requires_approval_in_root=True,
+                input_schema={
+                    "type": "object",
+                    "required": ["path", "old_text", "new_text"],
+                    "properties": {
+                        "path": {"type": "string", "minLength": 1, "maxLength": 400},
+                        "old_text": {"type": "string", "minLength": 1, "maxLength": 8000},
+                        "new_text": {"type": "string", "maxLength": 8000},
+                        "replace_all": {"type": "boolean"},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.patch_text_file(
+                    p["path"],
+                    p["old_text"],
+                    p["new_text"],
+                    replace_all=bool(p.get("replace_all", False)),
+                    root_override=_root(ctx),
+                    conversation_id=ctx.get("conversation_id", ""),
+                ),
+                source="files",
+            ),
+            CapabilitySpec(
+                name="files.user_folders",
+                title_tr="İzin istenebilen XDG belge hedeflerini göster",
+                description_tr="Dosya içeriğine erişmeden gerçek Masaüstü ve Belgeler klasör yollarını döndürür. Kaydetmeye yetki vermez.",
+                category="files", risk=RiskLevel.READ_ONLY, read_only=True, idempotent=True,
+                input_schema={"type": "object", "additionalProperties": False},
+                handler=lambda p, ctx, h: self.user_folders(),
+                source="files",
+            ),
+            CapabilitySpec(
+                name="web.download_file",
+                title_tr="Kamusal bağlantıdan dosya indir",
+                description_tr="Genel HTTPS bağlantısından en fazla 16 MiB indirir. Yalnızca izinli alanda yeni dosya oluşturur ve baytları doğrular. Dosyayı çalıştırmaz.",
+                category="files",
+                risk=RiskLevel.LOW,
+                read_only=False,
+                idempotent=False,
+                timeout_s=40.0,
+                input_schema={
+                    "type": "object",
+                    "required": ["url", "destination"],
+                    "properties": {
+                        "url": {"type": "string", "minLength": 1, "maxLength": 2048},
+                        "destination": {"type": "string", "minLength": 1, "maxLength": 400},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.download_file(
+                    p["url"], p["destination"], root_override=_root(ctx), cancel_event=h.cancel_event,
+                ),
+                source="files",
+            ),
+            CapabilitySpec(
+                name="files.export_to_user_folder",
+                title_tr="Belgeyi onaylanan Masaüstü veya Belgeler yoluna kaydet",
+                description_tr="Çalışma alanındaki belgeyi XDG Masaüstü ya da Belgeler klasöründeki tam, mutlak hedefe kopyalar. Tam hedef için ayrı Yaver onayı gerekir. Var olan dosyanın üzerine yazmaz ve kaydedilen baytları doğrular.",
+                category="files",
+                risk=RiskLevel.MEDIUM,
+                read_only=False,
+                requires_approval_in_root=True,
+                input_schema={
+                    "type": "object", "required": ["source", "destination"],
+                    "properties": {
+                        "source": {"type": "string", "maxLength": 500},
+                        "destination": {"type": "string", "pattern": "/.{1,499}"},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.export_to_user_folder(
+                    p["source"], p["destination"], root_override=_root(ctx), cancel_event=h.cancel_event,
+                ),
+                source="files",
+            ),
+            CapabilitySpec(
+                name="files.copy",
+                title_tr="Dosya kopyala",
+                description_tr="Dosyayı çakışma koruması ve bütünlük doğrulamasıyla kopyalar.",
+                category="files",
+                risk=RiskLevel.LOW,
+                read_only=False,
+                reversible=True,
+                idempotent=False,
+                requires_approval_in_root=False,
+                input_schema={
+                    "type": "object",
+                    "required": ["source", "destination"],
+                    "properties": {
+                        "source": {"type": "string", "minLength": 1, "maxLength": 400},
+                        "destination": {"type": "string", "minLength": 1, "maxLength": 400},
+                        "overwrite": {"type": "boolean"},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.copy_file(
+                    p["source"], p["destination"], overwrite=bool(p.get("overwrite", False)), root_override=_root(ctx)
+                ),
+                source="files",
+            ),
+            CapabilitySpec(
+                name="files.move",
+                title_tr="Dosya veya klasör taşı",
+                description_tr="Dosya veya klasörü çakışma korumalı olarak taşır.",
+                category="files",
+                risk=RiskLevel.MEDIUM,
+                read_only=False,
+                reversible=True,
+                idempotent=False,
+                requires_approval_in_root=True,
+                input_schema={
+                    "type": "object",
+                    "required": ["source", "destination"],
+                    "properties": {
+                        "source": {"type": "string", "minLength": 1, "maxLength": 400},
+                        "destination": {"type": "string", "minLength": 1, "maxLength": 400},
+                        "overwrite": {"type": "boolean"},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.move_file(
+                    p["source"], p["destination"], overwrite=bool(p.get("overwrite", False)), root_override=_root(ctx)
+                ),
+                source="files",
+            ),
+            CapabilitySpec(
+                name="files.rename",
+                title_tr="Dosya veya klasörü yeniden adlandır",
+                description_tr="Aynı klasör içinde çakışma korumalı yeniden adlandırma yapar.",
+                category="files",
+                risk=RiskLevel.LOW,
+                read_only=False,
+                reversible=True,
+                idempotent=False,
+                requires_approval_in_root=False,
+                input_schema={
+                    "type": "object",
+                    "required": ["source", "new_name"],
+                    "properties": {
+                        "source": {"type": "string", "minLength": 1, "maxLength": 400},
+                        "new_name": {"type": "string", "minLength": 1, "maxLength": 200},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.rename_file(
+                    p["source"], p["new_name"], root_override=_root(ctx)
+                ),
+                source="files",
+            ),
+            CapabilitySpec(
+                name="files.organize",
+                title_tr="Klasördeki dosyaları türlerine göre düzenle",
+                description_tr="Dosyaları uzantılarına göre alt klasörlere (Belgeler, Görseller, Kod vb.) taşır.",
+                category="files",
+                risk=RiskLevel.MEDIUM,
+                read_only=False,
+                reversible=True,
+                idempotent=False,
+                requires_approval_in_root=True,
+                input_schema={
+                    "type": "object",
+                    "required": ["directory"],
+                    "properties": {
+                        "directory": {"type": "string", "minLength": 1, "maxLength": 400},
+                        "dry_run": {"type": "boolean"},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.organize_directory(
+                    p["directory"], dry_run=bool(p.get("dry_run", False)), root_override=_root(ctx)
+                ),
+                source="files",
+            ),
+            CapabilitySpec(
+                name="files.trash_batch",
+                title_tr="Onaylı birden çok dosya/klasörü çöp kutusuna taşı",
+                description_tr="Kullanıcının tek bir onayıyla en fazla 25 dosya veya klasörü geri alınabilir biçimde çöp kutusuna taşır; kalıcı silme yapmaz.",
+                category="files",
+                risk=RiskLevel.MEDIUM,
+                read_only=False,
+                reversible=True,
+                idempotent=False,
+                requires_approval_in_root=True,
+                input_schema={
+                    "type": "object",
+                    "required": ["paths"],
+                    "properties": {
+                        "paths": {
+                            "type": "array",
+                            "items": {"type": "string", "minLength": 1, "maxLength": 400},
+                            "minItems": 1,
+                            "maxItems": 25,
+                        },
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.trash_batch(list(p["paths"]), root_override=_root(ctx)),
+                source="files",
+            ),
+            CapabilitySpec(
+                name="files.trash",
+                title_tr="Dosya veya klasörü çöp kutusuna taşı",
+                description_tr="Kalıcı silme yerine geri alınabilir çöp kutusuna taşır.",
+                category="files",
+                risk=RiskLevel.MEDIUM,
+                read_only=False,
+                reversible=True,
+                idempotent=False,
+                requires_approval_in_root=True,
+                input_schema={
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 400}},
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.trash_item(p["path"], root_override=_root(ctx)),
+                source="files",
+            ),
+            CapabilitySpec(
+                name="files.search_text",
+                title_tr="Dosyaların içinde metin ara",
+                description_tr=(
+                    "İzin verilen çalışma alanı veya alt klasördeki metin/kod/belge dosyalarının içeriğinde "
+                    "hızlı, sınırlı metin araması yapar; eşleşen dosya yolu, satır numarası ve bağlam özetini döndürür."
+                ),
+                category="files",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                idempotent=True,
+                input_schema={
+                    "type": "object",
+                    "required": ["query"],
+                    "properties": {
+                        "query": {"type": "string", "minLength": 1, "maxLength": 200},
+                        "directory": {"type": "string", "maxLength": 400},
+                        "glob": {"type": "string", "maxLength": 80},
+                        "case_sensitive": {"type": "boolean"},
+                        "context_lines": {"type": "integer", "minimum": 0, "maximum": 5},
+                        "max_matches": {"type": "integer", "minimum": 1, "maximum": 100},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.search_text(
+                    p["query"],
+                    directory=str(p.get("directory") or "."),
+                    glob=str(p.get("glob") or ""),
+                    case_sensitive=bool(p.get("case_sensitive", False)),
+                    context_lines=int(p.get("context_lines", 2)),
+                    max_matches=int(p.get("max_matches", 40)),
+                    root_override=_root(ctx),
+                ),
+                source="files",
+            ),
+            CapabilitySpec(
+                name="files.analyze_cleanup",
+                title_tr="Gereksiz, yinelenen ve artık dosyaları kanıtla analiz et",
+                description_tr=(
+                    "Klasördeki dosyaları tek adımda salt okunur analiz eder: SHA-256 birebir kopyalar, "
+                    "dosyalar arası referans/import bağımlılıkları, geçici test betikleri, önbellekler ve "
+                    "boş klasörleri kanıtlarıyla sınıflandırır; hiçbir dosyayı silmez."
+                ),
+                category="files",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                idempotent=True,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "directory": {"type": "string", "maxLength": 400},
+                        "max_files": {"type": "integer", "minimum": 10, "maximum": 1000},
+                        "max_depth": {"type": "integer", "minimum": 1, "maximum": 6},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.analyze_cleanup(
+                    directory=str(p.get("directory") or "."),
+                    max_files=int(p.get("max_files", 500)),
+                    max_depth=int(p.get("max_depth", 4)),
+                    root_override=_root(ctx),
+                ),
+                source="files",
+            ),
+        ]
+        for spec in specs:
+            registry.register(spec, replace=True)
+
+    def search_text(
+        self,
+        query: str,
+        *,
+        directory: str = ".",
+        glob: str = "",
+        case_sensitive: bool = False,
+        context_lines: int = 2,
+        max_matches: int = 40,
+        root_override: Path | None = None,
+    ) -> dict[str, Any]:
+        """Bounded, privacy-safe multi-file text search inside the authorized workspace."""
+        import fnmatch
+        import time
+
+        needle = str(query or "").strip()
+        if not needle:
+            raise PolicyError("Aranacak metin boş olamaz.")
+        boundary = (root_override or self.root).resolve()
+        base = self.resolve_safe_path(directory or ".", must_exist=True, allow_dir=True, root_override=boundary)
+        if base.is_file():
+            targets = [base]
+        else:
+            targets = []
+        skip_dirs = {".git", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache", ".pytest_cache", ".runtime", ".dev"}
+        max_hits = max(1, min(100, int(max_matches or 40)))
+        ctx_n = max(0, min(5, int(context_lines if context_lines is not None else 2)))
+        needle_cmp = needle if case_sensitive else needle.casefold()
+        terms = [t for t in needle_cmp.split() if len(t) >= 2]
+        matches: list[dict[str, Any]] = []
+        multi_term_matches: list[dict[str, Any]] = []
+        files_scanned = 0
+        max_files = 600
+        deadline = time.monotonic() + 2.5
+
+        def _scan_file(fp: Path) -> None:
+            nonlocal files_scanned
+            if fp.is_symlink() or not fp.is_file():
+                return
+            if fp.name.startswith(".env") or credential(str(fp)):
+                return
+            if glob and not fnmatch.fnmatch(fp.name, glob):
+                return
+            try:
+                if fp.stat().st_size > 1_500_000:
+                    return
+                raw = fp.read_bytes()
+            except OSError:
+                return
+            if b"\x00" in raw[:4096]:
+                return  # skip binary files
+            files_scanned += 1
+            text = raw.decode("utf-8", errors="replace")
+            rel = self.display_path(fp, boundary)
+            lines = text.splitlines()
+            file_matched_exact = False
+            for idx, line in enumerate(lines):
+                hay = line if case_sensitive else line.casefold()
+                if needle_cmp in hay:
+                    file_matched_exact = True
+                    lo = max(0, idx - ctx_n)
+                    hi = min(len(lines), idx + ctx_n + 1)
+                    entry: dict[str, Any] = {
+                        "path": rel,
+                        "line": idx + 1,
+                        "snippet": line.strip()[:220],
+                    }
+                    if ctx_n > 0:
+                        entry["context"] = "\n".join(lines[lo:hi])[:420]
+                    matches.append(entry)
+                    if len(matches) >= max_hits:
+                        return
+            # Support multi-term queries whose terms appear on separate lines of the same file
+            if not file_matched_exact and len(terms) >= 2 and len(multi_term_matches) < max_hits:
+                hay_all = text if case_sensitive else text.casefold()
+                if all(t in hay_all for t in terms):
+                    multi_term_matches.append({
+                        "path": rel,
+                        "line": 1,
+                        "snippet": " | ".join(ln.strip() for ln in lines[:4] if ln.strip())[:240],
+                        "context": "\n".join(lines[: min(len(lines), 8)])[:420],
+                    })
+
+        if targets:
+            _scan_file(targets[0])
+        else:
+            for cur_root, dirs, files in os.walk(base, followlinks=False):
+                dirs[:] = sorted(d for d in dirs if d not in skip_dirs and not d.startswith("."))
+                for fname in sorted(files):
+                    if len(matches) >= max_hits or files_scanned >= max_files or time.monotonic() > deadline:
+                        break
+                    _scan_file(Path(cur_root) / fname)
+                if len(matches) >= max_hits or files_scanned >= max_files or time.monotonic() > deadline:
+                    break
+
+        final_matches = matches if matches else multi_term_matches
+        return {
+            "ok": True,
+            "verified": True,
+            "query": needle,
+            "files_scanned": files_scanned,
+            "match_count": len(final_matches),
+            "matches": final_matches,
+            "summary": (
+                f"{files_scanned} dosya tarandı; '{needle}' için {len(final_matches)} eşleşme bulundu."
+                if final_matches
+                else f"{files_scanned} dosya tarandı; '{needle}' için eşleşme bulunamadı."
+            ),
+        }

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Yaver Linux</vendor>
+  <action id="org.yaverlinux.paketler">
+    <description>Apply a reviewed package transaction</description>
+    <description xml:lang="tr">İncelenen paket işlemini uygula</description>
+    <message>Authentication is required to apply the reviewed Yaver package transaction.</message>
+    <message xml:lang="tr">Yaver’te incelediğin paket işlemini uygulamak için sistem yetkilendirmesi gerekiyor.</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/yaver-linux/management-helper</annotate>
+  </action>
+</policyconfig>

@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Yaver Linux — temiz ve geri alınabilir kaldırma aracı.
+#
+# Kullanım:
+#   ./kaldir.sh                      # servisleri ve KDE menü kaydını kaldırır; kişisel verileri KORUR
+#   ./kaldir.sh --verileri-cope-tasi # kişisel verileri de geri alınabilir biçimde KDE Çöp'e taşır
+set -euo pipefail
+
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+TRASH_DATA=0
+for arg in "$@"; do
+  case "$arg" in
+    --verileri-cope-tasi) TRASH_DATA=1 ;;
+    -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
+    *) echo "Bilinmeyen seçenek: $arg (--help)" >&2; exit 2 ;;
+  esac
+done
+
+echo "Yaver Linux kaldırılıyor..."
+
+# 1. Kullanıcı systemd birimlerini durdur ve kaldır
+for unit in yaver-muhafiz.service yaver-zamanlayici.timer yaver-zamanlayici.service; do
+  systemctl --user disable --now "$unit" 2>/dev/null || true
+  rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$unit"
+done
+systemctl --user daemon-reload 2>/dev/null || true
+echo "  ✓ Kullanıcı servisleri ve zamanlayıcıları durduruldu."
+
+# 2. KDE menü ve simge kayıtlarını kaldır
+rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/applications/yaver-linux.desktop"
+rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps/yaver-linux.svg"
+kbuildsycoca6 --noincremental 2>/dev/null || true
+echo "  ✓ KDE uygulama menüsü kaydı kaldırıldı."
+
+# 3. Kişisel veriler (varsayılan olarak korunur)
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/yaver-linux"
+if [[ $TRASH_DATA -eq 1 ]]; then
+  for d in "$DATA_DIR" "$ROOT/.runtime"; do
+    if [[ -e "$d" ]]; then
+      if command -v gio >/dev/null 2>&1; then
+        gio trash "$d"
+        echo "  ✓ Çöp'e taşındı (geri alınabilir): $d"
+      else
+        echo "  ! gio bulunamadı; veri güvenlik için silinmedi: $d"
+      fi
+    fi
+  done
+else
+  echo "  ✓ Kişisel veriler korundu ($DATA_DIR ve $ROOT/.runtime)."
+fi
+
+# 4. KWallet ve Polkit bilgilendirmesi (parola/sudo gerektirmez, kullanıcıya listeler)
+echo
+echo "Notlar:"
+echo "  • KWallet içindeki 'yaver-linux' kimlik kayıtları güvenlik için otomatik silinmedi."
+echo "  • Eğer ayrıcalıklı Polkit yardımcıları (/usr/lib/yaver-linux) kurulduysa kendi yetkinizle kaldırabilirsiniz."
+echo "  • Eski Jarvis Linux verileri ve servisleri bu işlemden etkilenmedi."
+echo "Kaldırma tamamlandı."

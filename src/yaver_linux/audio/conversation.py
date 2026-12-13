@@ -1,0 +1,1872 @@
+"""Explicit, half-duplex voice sessions; stale work is discarded on stop."""
+import base64
+import importlib.util
+import math
+from pathlib import Path
+import time
+from PySide6.QtCore import QObject, Property, Signal, Slot, Qt, QCoreApplication, QMicrophonePermission, QTimer, QUrl
+from ..jobs import JsonWorker
+from .models import stt_files, tts_files, discover_models, local_model_path
+
+
+class VoiceConversation(QObject):
+    changed = Signal()
+    message = Signal(str)
+    bargeInDetected = Signal(float)
+    wakeWordActivated = Signal(str, float)
+    startInput = Signal(str)
+    stopInput = Signal()
+    releaseInput = Signal()
+    playOutput = Signal(bytes, int, str, float)
+    stopOutput = Signal()
+    enumerateDevices = Signal()
+    diagnostic = Signal(str, dict)
+    apiConsentRequested = Signal()
+    greetingFinished = Signal(bool, str)
+
+    def __init__(self, preferences, parent=None, audio=None, stt=None, tts=None, project_models=None):
+        super().__init__(parent)
+        self.preferences = preferences
+        self._project_models = Path(project_models) if project_models is not None else Path(__file__).resolve().parents[3] / '.models'
+        self._setup_status = 'Ses modelleri henüz doğrulanmadı.'
+        self._stt_issue=self._tts_issue='Henüz denetlenmedi'
+        self._discover_models()
+        self.audio = audio
+        self._owns_audio = False
+        self.stt = stt or JsonWorker('yaver_linux.audio.worker', self, idle_ms=25_000)
+        if tts is None:
+            from .synthesis import SpeechSynthesis
+            tts=SpeechSynthesis(preferences,self)
+            tts.diagnostic.connect(self._synthesis_diagnostic)
+        self.tts = tts
+        self.stt.result.connect(self._transcribed)
+        self.tts.result.connect(self._synthesized)
+        self.stt.failed.connect(self._stt_error)
+        self.api_stt=JsonWorker('yaver_linux.audio.worker',self,idle_ms=30_000)
+        self.api_stt.result.connect(self._transcribed)
+        self.api_stt.failed.connect(self._error)
+        self._pending_pcm=b''
+        self._reply_during_recognition = None
+        self._api_requested=False
+        self._mute_reply=False
+        # Bounded incremental streaming speech state (never accumulates unbounded audio in RAM)
+        self._stream_speech_active = False
+        self._stream_speech_ended = False
+        self._stream_speech_epoch = 0
+        self._stream_segmenter = None
+        self._stream_text_queue: list[str] = []
+        self._stream_pcm_queue: list[tuple[bytes, int]] = []
+        self._stream_tts_in_flight = False
+        self._stream_playing = False
+        self._stream_spoke_any = False
+        self._stream_started_mono = 0.0
+        self._stream_first_seg_ms: float | None = None
+        self._stream_first_tts_ms: float | None = None
+        self._stream_first_audible_ms: float | None = None
+        self._MAX_STREAM_TEXT_SEGMENTS = 12
+        self._MAX_STREAM_PCM_BUFFERS = 3
+        self.tts.failed.connect(self._error)
+        self._state = 'idle'
+        self._status = 'Yaver şu anda dinlemiyor'
+        self._availability = 'unchecked'
+        self._active = self._mic = self._continuous = self._closed = False
+        self._input_level = self._output_level = 0.0
+        self._transcript = ''
+        self._recoveries = 0
+        self._play_epoch = 0
+        self.last_stop_reason = ''
+        self.last_stop_initiator = ''
+        self.recovery_timer = QTimer(self)
+        self.recovery_timer.setSingleShot(True)
+        self.recovery_timer.timeout.connect(self._recover_audio)
+        self._inputs, self._outputs = [], []
+        self.input_id = preferences.values.get('inputDevice', '')
+        self.output_id = preferences.values.get('outputDevice', '') if preferences.values.get('outputRouting') == 'manual' else ''
+        self.awaiting_reply = False
+        self._ptt_held = False
+        self.resume_timer = QTimer(self)
+        self.resume_timer.setSingleShot(True)
+        self.resume_timer.setInterval(250)
+        self.resume_timer.timeout.connect(self._listen)
+        self.phase_timer = QTimer(self)
+        self.phase_timer.setSingleShot(True)
+        self.phase_timer.timeout.connect(self._phase_timeout)
+        self._announcement_queue: list[tuple[str, str]] = []
+        self._last_user_voice_mono: float = 0.0
+        self._speaking_announcement: bool = False
+        self._speaking_greeting: bool = False
+        self._greeting_engine: str = ''
+        self._greeting_last_ok: bool | None = None
+        self._pending_critical_notices: list[tuple[str, str]] = []
+        self._speaking_live_guidance: bool = False
+        self._live_guidance_keys: set[str] = set()
+        self._live_guidance_history: list[tuple[str, str]] = []
+        self._last_sent_transcript_norm: str = ''
+        self._last_sent_transcript_mono: float = 0.0
+        self._external_busy_check = None
+        self._announcement_timer = QTimer(self)
+        self._announcement_timer.setSingleShot(True)
+        self._announcement_timer.setInterval(550)
+        self._announcement_timer.timeout.connect(self._try_drain_announcements)
+        # Opt-in offline "Yaver uyan" wake-word state (DEFAULT OFF in preferences)
+        self._wake_listening = False
+        self._wake_verify_pending = False
+        self._wake_stt = JsonWorker('yaver_linux.audio.worker', self, idle_ms=8000)
+        self._wake_stt.result.connect(self._wake_transcribed)
+        self._wake_stt.failed.connect(self._wake_verification_failed)
+        self._wake_installing = False
+        self._wake_status_note = ''
+        self._wake_last_trigger_mono = 0.0
+        self._wake_last_verification_mono = 0.0
+        self._wake_retries = 0
+        self._wake_detected_count = 0
+        self._wake_resume_timer = QTimer(self)
+        self._wake_resume_timer.setSingleShot(True)
+        self._wake_resume_timer.setInterval(1500)
+        self._wake_resume_timer.timeout.connect(self._sync_wake_word_standby)
+        self._wake_capture_timer = QTimer(self)
+        self._wake_capture_timer.setSingleShot(True)
+        self._wake_capture_timer.timeout.connect(self._begin_capture)
+        self._wake_session = False
+        if audio:
+            self._wire_audio()
+        QTimer.singleShot(0, self.checkModels)
+
+    @Property(str, notify=changed)
+    def state(self): return self._state
+    @Property(str, notify=changed)
+    def displayState(self):
+        return {
+            'idle': 'Dinlemiyor',
+            'listening': 'Dinliyor',
+            'relistening': 'Dinliyor',
+            'transcribing': 'Yanıt hazırlanıyor',
+            'thinking': 'Yanıt hazırlanıyor',
+            'synthesizing': 'Yanıt hazırlanıyor',
+            'stt_permission': 'Yanıt hazırlanıyor',
+            'speaking': 'Konuşuyor',
+            'error': 'Hata oluştu',
+        }.get(self._state, 'Dinlemiyor')
+    @Property(str, notify=changed)
+    def status(self): return self._status
+    @Property(bool, notify=changed)
+    def active(self): return self._active
+    @Property(bool, notify=changed)
+    def continuous(self): return self._active and self._continuous
+    @Property(bool, notify=changed)
+    def canRetry(self): return self._state == 'error' and not self._closed
+    @Property(bool, notify=changed)
+    def canStop(self): return self._active or self._state in ('synthesizing', 'speaking')
+    @Property(bool, notify=changed)
+    def microphoneActive(self): return self._mic
+    def _full_duplex_active(self) -> bool:
+        return bool(self._active and self._continuous and getattr(self.audio, 'supports_full_duplex', False))
+
+    @Property(str, notify=changed)
+    def microphoneStatus(self):
+        if self._mic and self._state == 'speaking':
+            return 'Konuşuyor · Sözünü kesmek için konuşabilirsin'
+        if self._mic and self._state in ('thinking', 'synthesizing', 'transcribing'):
+            return 'Çalışıyor · Durdurmak veya yeni komut vermek için konuşabilirsin'
+        if self._mic: return 'Yaver dinliyor · Mikrofon açık'
+        if self._wake_listening and self.wakeWordEnabled and self.enabled:
+            return "Uyandırma kelimesi dinleniyor ('Yaver uyan') · Mikrofon beklemede"
+        if self._availability=='missing':return 'Mikrofon bulunamadı'
+        if self._availability=='denied':return 'Mikrofon izni reddedildi'
+        if self._availability=='error':return 'Mikrofon veya ses servisi hatası · '+self._status
+        if self._state=='error':return 'Mikrofon kapalı · '+self._status
+        if self._state in ('transcribing','thinking','synthesizing','speaking','relistening','stt_permission'):
+            return 'Mikrofon kapalı · '+self._status
+        if self._active and self._state=='listening':return self._status
+        return {'unchecked':'Mikrofon durumu denetlenmedi · Yaver dinlemiyor',
+                'available':'Mikrofon bağlı · Yaver dinlemiyor', 'missing':'Mikrofon bulunamadı',
+                'denied':'Mikrofon izni reddedildi', 'error':'Mikrofon veya ses servisi hatası'}.get(self._availability, 'Yaver dinlemiyor')
+
+    @Property(float, notify=changed)
+    def inputLevel(self): return self._input_level
+    @Property(float, notify=changed)
+    def outputLevel(self): return self._output_level
+    @Property(str, notify=changed)
+    def transcript(self): return self._transcript
+
+    @Slot()
+    def clearTranscript(self):
+        if self._transcript:
+            self._transcript = ''
+            self.changed.emit()
+    @Property('QVariantList', notify=changed)
+    def inputs(self): return [{'id': '', 'name': 'Sistem varsayılanı'}] + self._inputs
+    @Property('QVariantList', notify=changed)
+    def outputs(self): return [{'id': '', 'name': 'Sistem varsayılanı'}] + self._outputs
+    @Property(str, notify=changed)
+    def inputDevice(self): return self.input_id
+    @Property(str, notify=changed)
+    def outputDevice(self): return self.output_id
+    @Property(str, notify=changed)
+    def sttModel(self): return self.preferences.values['sttModel']
+    @Property(str,notify=changed)
+    def sttLanguage(self):return self.preferences.values.get('sttLanguage','tr')
+
+    @Property('QVariantList',notify=changed)
+    def sttModels(self):
+        result=[]
+        for identity,name,folder in (('turbo','Whisper Large V3 Turbo · CPU int8','faster-whisper-large-v3-turbo'),
+                                     ('base','Whisper base · Önceki yerel model','faster-whisper-base')):
+            path=str(self._project_models/folder)
+            try:stt_files(path);ready=True
+            except (ValueError,OSError):ready=False
+            result.append({'id':identity,'name':name+(' · Kurulu' if ready else ' · Kurulu değil'),'path':path,'installed':ready})
+        return result
+
+    @Property(int,notify=changed)
+    def sttModelIndex(self):return next((i for i,item in enumerate(self.sttModels) if item['path']==self.sttModel),-1)
+
+    @Slot(str,str)
+    def selectSttModel(self,identity,language):
+        if language not in ('tr','en','auto'):return
+        selected=next((item for item in self.sttModels if item['id']==identity),None)
+        if not selected or not selected['installed']:
+            self._error('Seçilen yerel STT modeli kurulu değil; mevcut model korundu.');return
+        if self.active:self._error('STT modeli değişti; Yeniden dene ile görüşmeyi sürdür.')
+        else:self.stop()
+        values={'sttModel':selected['path'],'sttLanguage':language}
+        if self.sttModel!=selected['path']:
+            try:stt_files(self.sttModel);values['sttFallbackModel']=self.sttModel
+            except (ValueError,OSError):pass
+        try:self.preferences.set(**values)
+        except OSError:self._error('STT modeli tercihi kaydedilemedi.');return
+        self.checkModels()
+    @Property(str,notify=changed)
+    def sttEngine(self): return self.preferences.values.get('sttEngine','local')
+
+    @Slot(str)
+    def selectSttEngine(self,engine):
+        if engine not in ('local','openai','auto'): return
+        if self.active: self._error('Tanıma motoru değişti; Yeniden dene ile devam edebilirsin.')
+        try: self.preferences.set(sttEngine=engine)
+        except OSError: self._error('Tanıma tercihi kaydedilemedi.');return
+        self.checkModels()
+    @Property(str, notify=changed)
+    def ttsModel(self): return self.preferences.values['ttsModel']
+    @Property(str, notify=changed)
+    def ttsEngine(self): return self.preferences.values.get('ttsEngine','pocket')
+    @Property(str, notify=changed)
+    def pocketVoice(self): return self.preferences.values.get('pocketVoice','male_1')
+    @Property(str, notify=changed)
+    def engineStatus(self):
+        if self.ttsEngine=='piper': return 'Piper seçili · Yerel CPU üretimi'
+        if getattr(self.tts,'_pocket_unavailable',False): return 'Bu oturumda Pocket TTS kullanılamadı · Piper yedeği etkin'
+        from .pocket import assets
+        try: assets(self.preferences.values)
+        except (ValueError,OSError): return 'Pocket TTS hazır değil · Piper yedeği kullanılacak; indirme yapılmaz.'
+        return 'Pocket TTS Turkish · CPU · '+self.pocketVoice+' · Nötr (duygu etiketi yok) · Piper yedeği açık'
+
+    def _synthesis_diagnostic(self,message,data):
+        self.diagnostic.emit(message,data)
+        if self._state=='synthesizing': self._status=message+' · Mikrofon kapalı'
+        self.changed.emit()
+
+    @Slot(str,str)
+    def selectEngine(self,engine,voice):
+        from .pocket import VOICES
+        if engine not in ('pocket','piper') or voice not in VOICES: return
+        if self.active: self._error('Ses motoru değişti; Yeniden dene ile devam edebilirsin.')
+        else: self.stop()
+        try: self.preferences.set(ttsEngine=engine,pocketVoice=voice)
+        except OSError: self._error('Ses motoru tercihi kaydedilemedi.');return
+        if hasattr(self.tts,'reset'): self.tts.reset()
+        self.checkModels()
+    @Property(float, notify=changed)
+    def speechRate(self): return self.preferences.values['speechRate']
+    @Property(float, notify=changed)
+    def volume(self): return self.preferences.values['volume']
+    @Property(bool, notify=changed)
+    def spokenReplies(self): return self.enabled and self.preferences.values['spokenReplies']
+
+    @Property(str,notify=changed)
+    def voiceResponseLength(self):return self.preferences.values.get('voiceResponseLength','short')
+    @Property(str,notify=changed)
+    def textResponseLength(self):return self.preferences.values.get('textResponseLength','balanced')
+    @Slot(str,str)
+    def configureAnswers(self,voice,text):
+        if voice not in ('short','detailed') or text not in ('short','balanced','detailed'):return
+        try:self.preferences.set(voiceResponseLength=voice,textResponseLength=text)
+        except OSError:
+            self._status='Yanıt uzunluğu kaydedilemedi; önceki tercih korundu.'
+        self.changed.emit()
+
+    @Property(int, notify=changed)
+    def silenceMs(self): return max(600, min(3000, self.preferences.values.get('vadSilenceMs', 1200)))
+
+    @Property(float, notify=changed)
+    def vadThreshold(self):
+        value=self.preferences.values.get('vadThreshold', 0.018)
+        return max(0.005, min(0.08, value)) if math.isfinite(value) else 0.018
+
+    @Slot(int, float)
+    def configureDetection(self, silence_ms, threshold):
+        if not math.isfinite(threshold):
+            self._error('Mikrofon eşiği geçersiz.'); return
+        try:
+            self.preferences.set(vadSilenceMs=max(600,min(3000,int(silence_ms))),
+                                 vadThreshold=max(0.005,min(0.08,float(threshold))))
+        except OSError:
+            self._error('Konuşma algılama ayarları kaydedilemedi. Dosya erişimini kontrol et.'); return
+        if self._active:
+            self._error('Konuşma algılama ayarları değişti. Görüşmeyi sürdürmek için Yeniden dene.')
+        self.changed.emit()
+
+    def _wire_audio(self):
+        self.startInput.connect(self.audio.start_input)
+        self.stopInput.connect(self.audio.stop_input)
+        self.releaseInput.connect(self.audio.finish_input)
+        self.playOutput.connect(self.audio.play)
+        self.stopOutput.connect(self.audio.stop_output)
+        self.enumerateDevices.connect(self.audio.refresh)
+        self.audio.utterance.connect(self._recognize)
+        if hasattr(self.audio, 'bargeIn'):
+            self.audio.bargeIn.connect(self._on_barge_in)
+        if hasattr(self.audio, 'wakeWordDetected'):
+            self.audio.wakeWordDetected.connect(self._on_wake_word_detected)
+        if hasattr(self.audio, 'wakeWordBurst'):
+            self.audio.wakeWordBurst.connect(self._on_wake_word_burst)
+        self.audio.level.connect(self._input_meter)
+        self.audio.outputLevel.connect(self._output_meter)
+        self.audio.inputActive.connect(self._mic_changed)
+        self.audio.playbackDone.connect(self._playback_done)
+        self.audio.devices.connect(self._devices)
+        self.audio.failed.connect(self._error)
+        if hasattr(self.audio, 'diagnostic'):
+            self.audio.diagnostic.connect(self._audio_diagnostic)
+
+    def snapshot(self):
+        """Only lifecycle flags: never transcripts, device IDs, PCM or model paths."""
+        return {'state':self._state, 'active':self._active, 'continuous':self.continuous,
+                'canRecord':self.canRecord, 'listening':self._mic, 'speaking':self._state=='speaking',
+                'awaiting_reply':self.awaiting_reply, 'stt_busy':bool(getattr(self.stt,'busy',False)),
+                'tts_busy':bool(getattr(self.tts,'busy',False)), 'resume_pending':self.resume_timer.isActive()}
+
+    def _audio_diagnostic(self, message, data):
+        self.diagnostic.emit(message, dict(self.snapshot(), aygıt=data))
+
+    def _phase_timeout(self):
+        self._error('Mikrofon açılma bildirimi gelmedi.' if self._state=='listening'
+                    else 'Seslendirme bitiş bildirimi gelmedi. Ses bağlantısını Yeniden dene ile kurtar.')
+
+    def _ensure_audio(self):
+        if self.audio:
+            return
+        from .process import AudioProcess
+        self.audio = AudioProcess(self)
+        self._owns_audio = True
+        self._wire_audio()
+
+    def _discover_models(self):
+        models = self._project_models
+        values = self.preferences.values
+        defaults = {}
+        # Repair only the known old project path, never replace an arbitrary
+        # saved custom model or a valid existing installation.
+        legacy = models.parent / 'faster-whisper-base'
+        try:
+            saved = local_model_path(values['sttModel'])
+            if saved == str(legacy) and not legacy.exists():
+                defaults['sttModel'] = str(stt_files(str(models / 'faster-whisper-base')))
+        except (ValueError, OSError):
+            pass
+        if not values['sttModel'] or not values['ttsModel']:
+            defaults.update({key:value for key,value in discover_models(models).items() if not values[key]})
+        if defaults: self.preferences.set(**defaults)
+
+    @Property(str, notify=changed)
+    def setupStatus(self): return self._setup_status
+
+    @Property(bool, notify=changed)
+    def canRecord(self): return self.enabled and not self._stt_issue and (not self.spokenReplies or not self._tts_issue)
+
+    @Property(bool,notify=changed)
+    def enabled(self):return self.preferences.values.get('voiceEnabled',True)
+
+    @Property(bool, notify=changed)
+    def wakeWordEnabled(self):
+        return bool(self.preferences.values.get('wakeWordEnabled', False))
+
+    @Property(float, notify=changed)
+    def wakeWordSensitivity(self):
+        return float(self.preferences.values.get('wakeWordSensitivity', 0.50))
+
+    @Property(bool, notify=changed)
+    def wakeWordChime(self):
+        return bool(self.preferences.values.get('wakeWordChime', True))
+
+    @Property(bool, notify=changed)
+    def wakeWordShowWindow(self):
+        return bool(self.preferences.values.get('wakeWordShowWindow', True))
+
+    @Slot(bool)
+    def setWakeWordShowWindow(self, show_window):
+        try:
+            self.preferences.set(wakeWordShowWindow=bool(show_window))
+        except OSError:
+            self._wake_status_note = 'Uyandırma pencere tercihi kaydedilemedi.'
+        self.changed.emit()
+
+    @Property(bool, notify=changed)
+    def wakeWordListening(self):
+        return bool(self._wake_listening)
+
+    @Property(bool, notify=changed)
+    def wakeWordModelsInstalled(self):
+        from .wake_word import wakeword_model_status
+        return bool(wakeword_model_status(self._project_models).get('installed', False))
+
+    @Property(bool, notify=changed)
+    def wakeWordInstalling(self):
+        return bool(self._wake_installing)
+
+    @Property(str, notify=changed)
+    def wakeWordSetupInfo(self):
+        from .wake_word import WAKEWORD_SETUP_INFO_TR
+        return WAKEWORD_SETUP_INFO_TR
+
+    @Property(str, notify=changed)
+    def wakeWordStatus(self):
+        if self._wake_status_note:
+            return self._wake_status_note
+        if not self.enabled:
+            return 'Sesli asistan kapalı; uyandırma kelimesi dinlemiyor.'
+        if not self.wakeWordEnabled:
+            return "Kapalı (varsayılan) · Yalnızca açık kullanıcı tercihiyle açılır."
+        if self._availability == 'denied':
+            return 'Mikrofon izni reddedildi; uyandırma kelimesi durduruldu.'
+        if self._active:
+            return 'Aktif sesli görüşme sürüyor (uyandırma beklemede).'
+        engine = 'openWakeWord ONNX' if self.wakeWordModelsInstalled else 'Silero VAD + yerel kısa doğrulama'
+        if self._wake_listening:
+            return f"Etkin · 'Yaver uyan' bekleniyor ({engine})."
+        return f"Etkin · Hazırlanıyor ({engine})."
+
+    @Slot(bool)
+    def setWakeWordEnabled(self, enabled):
+        flag = bool(enabled)
+        self._wake_status_note = ''
+        self._wake_retries = 0
+        try:
+            self.preferences.set(wakeWordEnabled=flag)
+        except OSError:
+            self._wake_status_note = 'Uyandırma kelimesi tercihi kaydedilemedi.'
+            self.changed.emit()
+            return
+        if not flag:
+            self._stop_wake_standby()
+        else:
+            self._sync_wake_word_standby()
+        self.changed.emit()
+
+    @Slot(float, bool)
+    def configureWakeWord(self, sensitivity, chime):
+        sens = round(max(0.25, min(0.85, float(sensitivity))), 2)
+        try:
+            self.preferences.set(wakeWordSensitivity=sens, wakeWordChime=bool(chime))
+        except OSError:
+            self._wake_status_note = 'Uyandırma kelimesi ayarları kaydedilemedi.'
+            self.changed.emit()
+            return
+        if self._wake_listening and self.audio is not None and hasattr(self.audio, 'configure_wake_word'):
+            from .wake_word import wakeword_model_dir
+            self.audio.configure_wake_word(True, sens, str(wakeword_model_dir(self._project_models)))
+        self.changed.emit()
+
+    @Slot()
+    def installWakeWordModels(self):
+        """Explicit user-consented installation of the 3 openWakeWord ONNX files (~2.6 MB)."""
+        if self._wake_installing or self._closed:
+            return
+        import threading
+        self._wake_installing = True
+        self._wake_status_note = 'openWakeWord ONNX modelleri (~2,6 MB) indiriliyor…'
+        self.changed.emit()
+
+        def _worker():
+            from .wake_word import install_openwakeword_models
+            res = install_openwakeword_models(self._project_models)
+            def _finish():
+                self._wake_installing = False
+                if res.get('ok'):
+                    self._wake_status_note = 'openWakeWord ONNX modelleri kuruldu (~2,6 MB, CC BY-NC-SA 4.0).'
+                    if self.wakeWordEnabled and not self._active:
+                        self._sync_wake_word_standby()
+                else:
+                    self._wake_status_note = str(res.get('error') or 'Uyandırma modelleri indirilemedi.')
+                self.changed.emit()
+            QTimer.singleShot(0, self, _finish)
+
+        threading.Thread(target=_worker, daemon=True, name='jarvis-wakeword-install').start()
+
+    def _stop_wake_standby(self):
+        self._wake_resume_timer.stop()
+        if self._wake_verify_pending:
+            self._wake_stt.cancel()
+        self._wake_verify_pending = False
+        was = self._wake_listening
+        self._wake_listening = False
+        if self.audio is not None:
+            if hasattr(self.audio, 'configure_wake_word'):
+                self.audio.configure_wake_word(False, self.wakeWordSensitivity, '')
+            if hasattr(self.audio, 'stop_wake_standby'):
+                self.audio.stop_wake_standby()
+        if was:
+            self.diagnostic.emit('Uyandırma kelimesi dinleme durduruldu', self.snapshot())
+            self.changed.emit()
+
+    def _sync_wake_word_standby(self):
+        if self._closed or not self.enabled or not self.wakeWordEnabled:
+            self._stop_wake_standby()
+            return
+        if self._active or self._state != 'idle':
+            return
+        app = QCoreApplication.instance()
+        if app is not None:
+            state = app.checkPermission(QMicrophonePermission())
+            if state == Qt.PermissionStatus.Denied:
+                self._availability = 'denied'
+                self._stop_wake_standby()
+                self._wake_status_note = 'Mikrofon izni reddedildi; uyandırma kelimesi durduruldu.'
+                self.changed.emit()
+                return
+            if state == Qt.PermissionStatus.Undetermined:
+                app.requestPermission(QMicrophonePermission(), self, self._wake_permission_ready)
+                return
+        self._start_wake_standby_now()
+
+    def _wake_permission_ready(self, permission):
+        if self._closed or not self.wakeWordEnabled or not self.enabled or self._active:
+            return
+        if permission.status() == Qt.PermissionStatus.Granted:
+            self._start_wake_standby_now()
+        else:
+            self._availability = 'denied'
+            self._stop_wake_standby()
+            self._wake_status_note = 'Mikrofon izni verilmedi; uyandırma kelimesi kapatıldı.'
+            self.changed.emit()
+
+    def _start_wake_standby_now(self):
+        if self._closed or not self.enabled or not self.wakeWordEnabled or self._active or self._state != 'idle' or self._wake_listening:
+            return
+        self._ensure_audio()
+        if not hasattr(self.audio, 'start_wake_standby'):
+            return
+        from .wake_word import wakeword_model_dir
+        mdir = str(wakeword_model_dir(self._project_models))
+        if hasattr(self.audio, 'configure_wake_word'):
+            self.audio.configure_wake_word(True, self.wakeWordSensitivity, mdir)
+        self._wake_listening = True
+        self.audio.start_wake_standby(self.input_id)
+        self.diagnostic.emit('Uyandırma kelimesi dinleme başlatıldı', {
+            'onnx_installed': self.wakeWordModelsInstalled,
+            'sensitivity': self.wakeWordSensitivity,
+        })
+        self.changed.emit()
+
+    def _local_wake_stt_model(self) -> str:
+        """Prefer fast local `faster-whisper-base` for short wake-burst confirmation (NEVER cloud)."""
+        base_cand = str(self._project_models / 'faster-whisper-base')
+        try:
+            stt_files(base_cand)
+            return base_cand
+        except (ValueError, OSError):
+            pass
+        try:
+            stt_files(self.sttModel)
+            return self.sttModel
+        except (ValueError, OSError):
+            return ''
+
+    def _on_wake_word_burst(self, pcm: bytes, score: float, engine: str, latency_ms: float):
+        """Locally verify a short Silero-VAD-gated burst (0.3-2.2 s) without cloud calls."""
+        if (self._closed or not self.enabled or not self.wakeWordEnabled
+                or self._active or self._state != 'idle' or not self._wake_listening):
+            return
+        if self._wake_verify_pending or self._wake_stt.busy:
+            return
+        now = time.monotonic()
+        if now - self._wake_last_trigger_mono < 2.0 or now - self._wake_last_verification_mono < 1.5:
+            return
+        model_path = self._local_wake_stt_model()
+        if not model_path:
+            return
+        self._wake_verify_pending = True
+        self._wake_last_verification_mono = now
+        self._wake_pending_meta = (score, engine, latency_ms, time.monotonic())
+        self.diagnostic.emit('Yerel uyandırma adayı', {'audio_ms': len(pcm) // 32, 'score': score, 'engine': engine})
+        if self._wake_stt.submit({'op': 'stt', 'model': model_path, 'language': 'tr', 'wake': True, 'pcm': base64.b64encode(pcm).decode()}, timeout=10_000) is False:
+            self._wake_verify_pending = False
+
+    def _wake_verification_failed(self, _):
+        self._wake_verify_pending = False
+        self.diagnostic.emit('Yerel uyandırma doğrulaması tamamlanamadı', {})
+
+    def _wake_transcribed(self, result):
+        if not self._wake_verify_pending:
+            return
+        self._wake_verify_pending = False
+        if self._closed or not self.wakeWordEnabled or self._active or self._state != 'idle':
+            return
+        from .wake_word import match_wake_phrase
+        matched, remainder = match_wake_phrase(str(result.get('text', '')).strip())
+        self.diagnostic.emit('Yerel uyandırma doğrulandı' if matched else 'Yerel uyandırma eşleşmedi',
+                             {'seconds': result.get('seconds', 0)})
+        if matched:
+            score, engine, lat, start = self._wake_pending_meta
+            lat += (time.monotonic() - start) * 1000
+            self._on_wake_word_detected(max(score, 0.75), f'{engine}+local_phrase', lat, inline_command=remainder)
+
+    def _on_wake_word_detected(self, score: float, engine: str, latency_ms: float, *, inline_command: str = ''):
+        """Activate voice conversation cleanly when 'Yaver uyan' is confirmed."""
+        if self._closed or not self.enabled or not self.wakeWordEnabled or self._active:
+            return
+        if self._state in ('speaking', 'synthesizing', 'thinking', 'transcribing'):
+            return
+        now = time.monotonic()
+        if (now - self._wake_last_trigger_mono) < 2.0:
+            return
+        self._wake_last_trigger_mono = now
+        self._wake_detected_count += 1
+        self._stop_wake_standby()
+        self._wake_session = True
+        self.diagnostic.emit('Yaver uyan uyandırma kelimesi etkinleştirildi', {
+            'engine': engine,
+            'score': round(float(score), 4),
+            'latency_ms': round(float(latency_ms), 1),
+            'has_inline_command': bool(inline_command),
+        })
+        has_chime = self._wake_activation_feedback(engine, score)
+        self.start(True)
+        if inline_command:
+            self._transcript = inline_command
+            self.awaiting_reply = True
+            self._set('thinking', 'Yanıt hazırlanıyor')
+            self.message.emit(inline_command)
+        elif has_chime:
+            self._wake_capture_timer.start(200)
+        else:
+            self._begin_capture()
+
+    def _wake_activation_feedback(self, engine, score):
+        self.wakeWordActivated.emit(str(engine), float(score))
+        if self.wakeWordChime and self.audio is not None and hasattr(self.audio, 'play'):
+            try:
+                from .wake_word import synthesize_activation_chime
+                chime_pcm, chime_rate = synthesize_activation_chime()
+                self.audio.play(chime_pcm, chime_rate, self.output_id, min(0.5, self.volume),
+                                keep_input=self._full_duplex_active())
+                return True
+            except Exception:
+                pass
+        return False
+
+    @Slot(bool)
+    def setEnabled(self,enabled):
+        was_enabled = self.enabled
+        if not enabled:
+            self._stop_wake_standby()
+            self.stopAllSpeech()
+            self.stop(reason='voice_disabled_setting', initiator='voice_settings')
+            if self._owns_audio and self.audio is not None:
+                self.audio.close(permanent=False)
+        self.preferences.set(voiceEnabled=bool(enabled))
+        if enabled and not was_enabled:
+            self.refreshDevices()
+            if self.wakeWordEnabled:
+                self._sync_wake_word_standby()
+        self.changed.emit()
+
+    @Slot(float,float)
+    def setPlayback(self,rate,volume):
+        self.preferences.set(speechRate=max(.7,min(1.4,rate)),volume=max(0.,min(1.,volume)))
+        self.changed.emit()
+
+    @Property(bool, notify=changed)
+    def canPreview(self): return not self._tts_issue
+
+    @Slot(str, result=str)
+    def localModelPath(self, url):
+        value=QUrl(url)
+        return value.toLocalFile() if value.isLocalFile() else ''
+
+    @Property(str, constant=True)
+    def setupInstructions(self):
+        from .setup import SETUP_INSTRUCTIONS
+        return SETUP_INSTRUCTIONS
+
+    @Slot()
+    def checkModels(self):
+        if self._closed: return
+        self._discover_models()
+        issues=[]
+        for label,check,attribute in (('STT',self._stt_preflight,'_stt_issue'),('TTS',self._tts_preflight,'_tts_issue')):
+            try: check(); issue=''
+            except (ValueError,OSError) as exc: issue=str(exc) if isinstance(exc,ValueError) else 'Model dosyası okunamadı.'
+            setattr(self,attribute,issue)
+            issues.append(label+': '+(issue or 'Dosya ve bağımlılıklar bulundu; yükleme/kalite testi bekliyor.'))
+        self._setup_status='\n'.join(issues)
+        if self.wakeWordEnabled and self.enabled and not self._active and self._state == 'idle':
+            QTimer.singleShot(250, self._sync_wake_word_standby)
+        self.changed.emit()
+
+    @Slot()
+    def refreshDevices(self):
+        self._ensure_audio()
+        self.enumerateDevices.emit()
+
+    @Slot(str, str)
+    def selectDevices(self, input_id, output_id):
+        if self.continuous:
+            self._error('Ses cihazı değişti. Görüşmeyi sürdürmek için Yeniden dene.')
+        else:
+            self.stop()
+        self.input_id, self.output_id = input_id, output_id
+        self.preferences.set(inputDevice=input_id, outputDevice=output_id)
+        self.changed.emit()
+
+    @Slot(str)
+    def selectInputDevice(self, input_id):
+        self.selectDevices(input_id, self.output_id)
+
+    @Slot(str)
+    def selectOutputDevice(self, output_id):
+        self.selectDevices(self.input_id, output_id)
+
+    @Slot(str, str, float, float, bool)
+    def configure(self, stt_model, tts_model, rate, volume, spoken):
+        if self.continuous:
+            self._error('Ses ayarları değişti. Görüşmeyi sürdürmek için Yeniden dene.')
+        else:
+            self.stop()
+        try:
+            self.preferences.set(sttModel=local_model_path(stt_model), ttsModel=tts_model.strip(),
+                                 speechRate=max(0.7, min(1.4, rate)), volume=max(0, min(1, volume)), spokenReplies=spoken)
+        except (OSError, ValueError) as exc:
+            self._setup_status=str(exc) if isinstance(exc,ValueError) else 'Ses ayarları kaydedilemedi; dosya erişimini kontrol et.'
+            self.changed.emit()
+            return
+        self.checkModels()
+
+    def _preflight(self, recording=True):
+        if recording: self._stt_preflight()
+        if self.spokenReplies or not recording: self._tts_preflight()
+
+    def _stt_preflight(self):
+        if self.sttEngine=='openai':
+            if not self.preferences.values.get('sttApiConfigured',False):
+                raise ValueError('OpenAI ses tanıma anahtarı eklenmedi. Yerel motoru seçebilir veya güvenli depoya anahtar ekleyebilirsin.')
+            return
+        try: stt_files(self.sttModel)
+        except ValueError:
+            if self.sttEngine=='auto' and self.preferences.values.get('sttApiConfigured',False): return
+            raise
+        if not importlib.util.find_spec('faster_whisper'):
+            raise ValueError('Yerel STT için faster-whisper bağımlılığı eksik.')
+
+    def _tts_preflight(self):
+        if self.ttsEngine=='pocket':
+            from .pocket import assets
+            try: assets(self.preferences.values);return
+            except (ValueError,OSError): pass
+        tts_files(self.ttsModel)
+        if not importlib.util.find_spec('piper'):
+            raise ValueError('Yerel TTS için piper-tts bağımlılığı eksik.')
+
+    @Slot(bool)
+    def start(self, continuous=True):
+        if self._closed or self._active or not self.enabled:
+            return
+        self._wake_resume_timer.stop()
+        self._wake_listening = False
+        self._wake_verify_pending = False
+        self._active = True
+        self._recoveries = 0
+        self._mute_reply = False
+        self._transcript = ''
+        self._continuous = continuous
+        self._ptt_held = not continuous
+        if not self._wake_session:
+            self._begin_capture()
+
+    def _begin_capture(self):
+        if not self._active or self._closed:
+            return
+        try:
+            self._preflight()
+        except ValueError as exc:
+            self._error(str(exc))
+            return
+        self.awaiting_reply = False
+        app = QCoreApplication.instance()
+        permission = QMicrophonePermission()
+        state = app.checkPermission(permission)
+        if state == Qt.PermissionStatus.Denied:
+            self._error('Mikrofon izni reddedildi. KDE uygulama izinlerini kontrol et.')
+            return
+        if state == Qt.PermissionStatus.Undetermined:
+            self._set('idle', 'Mikrofon izni bekleniyor…')
+            app.requestPermission(permission, self, self._permission_ready)
+            return
+        self._listen()
+
+    @Slot()
+    def retry(self):
+        if self.canRetry:
+            self._recoveries = 0
+            continuous=self.continuous
+            self._halt_io()
+            if self._availability == 'error':
+                self._availability = 'available' if self._inputs else 'unchecked'
+            # Restart only the device sidecar; account, models and settings stay.
+            if self.audio and hasattr(self.audio,'close'):
+                try:
+                    self.audio.close(permanent=False)
+                except TypeError:
+                    self.audio.close()
+            self.diagnostic.emit('Ses bağlantısı kullanıcı isteğiyle yeniden başlatılıyor', self.snapshot())
+            if continuous: self._begin_capture()
+            else: self.stop()  # PTT needs a new deliberate press, never auto-listen.
+
+    def pressToTalk(self):
+        if not self._active:
+            self.start(False)
+
+    def cancelPushToTalk(self):
+        if self._active and not self._continuous and self._ptt_held:
+            self.stop()
+
+    def _permission_ready(self, permission):
+        if not self._active:
+            return
+        if permission.status() == Qt.PermissionStatus.Granted:
+            self._listen()
+        else:
+            self._error('Mikrofon izni verilmedi.')
+
+    def _listen(self):
+        if not self._active or self._closed:
+            return
+        self._ensure_audio()
+        if hasattr(self.audio, 'configure_capture'):
+            try:
+                self.audio.configure_capture(self._continuous, self.silenceMs, self.vadThreshold, output_device=self.output_id)
+            except TypeError:
+                self.audio.configure_capture(self._continuous, self.silenceMs, self.vadThreshold)
+        self._set('listening', 'Dinliyor · Mikrofon açılıyor…')
+        self.startInput.emit(self.input_id)
+
+    @Slot()
+    def release(self):
+        self._ptt_held = False
+        if self._active and self._state == 'listening' and not self._continuous:
+            self.releaseInput.emit()
+        elif self._active and self._state == 'idle' and not self._continuous:
+            self.stop()
+
+    def _recognize(self, pcm):
+        if not self._active or self._state != 'listening':
+            return
+        if self._full_duplex_active():
+            if hasattr(self.audio, 'set_barge_in'):
+                self.audio.set_barge_in(True)
+        else:
+            self.stopInput.emit()
+        self._transcript = ''
+        self._pending_pcm=pcm
+        self._api_requested=False
+        self._local_fallback=False
+        if self.sttEngine=='openai': self._ask_api_consent();return
+        status_txt = (
+            'Anlıyor · Türkçe konuşma çözümleniyor · Kesinti dinleme açık'
+            if self._full_duplex_active()
+            else 'Anlıyor · Türkçe konuşma çözümleniyor · Mikrofon kapalı'
+        )
+        self._set('transcribing', status_txt)
+        extra_hints = ''
+        if self.preferences is not None:
+            wp = self.preferences.values.get('weatherPlace') or {}
+            loc_hint = str((wp.get('name') if isinstance(wp, dict) else '') or self.preferences.values.get('savedLocation') or '').strip()
+            if loc_hint:
+                extra_hints = ', '.join(p.strip() for p in loc_hint.split(',')[:2] if p.strip())[:64]
+        req = {'op': 'stt', 'model': self.sttModel, 'language':self.sttLanguage,'pcm': base64.b64encode(pcm).decode()}
+        if extra_hints:
+            req['extraHints'] = extra_hints
+        if self.stt.submit(req) is False:
+            self._stt_error('Yerel tanıma motoru meşgul; kayıt gönderilmedi.')
+
+    def _stt_error(self,message):
+        if self._wake_verify_pending:
+            self._wake_verify_pending = False
+            return
+        fallback=self.preferences.values.get('sttFallbackModel','')
+        if self._state=='transcribing' and self._pending_pcm and fallback and fallback!=self.sttModel and not getattr(self,'_local_fallback',False):
+            try:stt_files(fallback)
+            except (ValueError,OSError):pass
+            else:
+                self._local_fallback=True
+                self._set('transcribing','Yerel tanıma başarısız · Önceki yerel model deneniyor · Mikrofon kapalı')
+                self.stt.submit({'op':'stt','model':fallback,'language':self.sttLanguage,'pcm':base64.b64encode(self._pending_pcm).decode()})
+                return
+        if self.sttEngine=='auto' and self._pending_pcm and self._state=='transcribing' and not self._api_requested:
+            self._ask_api_consent()
+        else: self._error(message)
+
+    def _ask_api_consent(self):
+        self._api_requested=True
+        self._set('stt_permission','Bu ses kaydı için ücretli OpenAI transkripsiyon izni bekleniyor · Mikrofon kapalı')
+        self.apiConsentRequested.emit()
+
+    @Slot(bool)
+    def confirmApiTranscription(self,allowed):
+        if self._state!='stt_permission' or not self._pending_pcm or not self._active: return
+        if not allowed:
+            self._error('Bulut ses tanıma izni verilmedi; kayıt OpenAI API’ye gönderilmedi.');return
+        if not self.preferences.values.get('sttApiConfigured',False):
+            self._error('OpenAI ses tanıma anahtarı eklenmedi; kayıt gönderilmedi.');return
+        pcm,self._pending_pcm=self._pending_pcm,b''
+        self._set('transcribing','Anlıyor · İzin verilen kayıt OpenAI API’ye gönderiliyor · Mikrofon kapalı')
+        self.api_stt.submit({'op':'openai_stt','pcm':base64.b64encode(pcm).decode(),'confirmed':True},timeout=30000)
+
+    def _transcribed(self, result):
+        if not self._active or self._state != 'transcribing':
+            return
+        self._transcript = str(result.get('text', '')).strip()
+        if self.wakeWordEnabled and self._transcript:
+            from .wake_word import match_wake_phrase
+            matched, remainder = match_wake_phrase(self._transcript)
+            if matched:
+                self._transcript = remainder
+                if not remainder:
+                    self._wake_session = not self._continuous or self._wake_session
+                    self._continuous = True
+                    self._pending_pcm = b''
+                    rang = self._wake_activation_feedback('local_transcript', 1.0)
+                    self._resume_after_turn()
+                    if rang and not self._mic:
+                        self._wake_capture_timer.start(220)
+                    return
+        if not self._transcript:
+            self._pending_pcm = b''
+            if self.continuous:
+                # In continuous conversation, empty/filtered noise must NOT pause or break the session!
+                self.diagnostic.emit('Boş veya gürültü transkripti; sürekli dinleme devam ediyor', self.snapshot())
+                if self._reply_during_recognition:
+                    (args, kwargs), self._reply_during_recognition = self._reply_during_recognition, None
+                    self._resume_after_turn()
+                    self.reply(*args, **kwargs)
+                else:
+                    self._resume_after_turn()
+                return
+            self._stt_error('Anlaşılır konuşma algılanamadı. Daha yakın veya daha sessiz bir ortamda tekrar dene.')
+            return
+        self._pending_pcm=b''
+        self._recoveries = 0
+        self._reply_during_recognition = None
+        conf = result.get('confidence') if isinstance(result, dict) and isinstance(result.get('confidence'), dict) else {}
+        self._last_stt_confidence = dict(conf)
+        if conf.get('veryLowConfidence'):
+            # Handle very uncertain/garbled Turkish transcripts gracefully instead of mis-triggering actions
+            self.diagnostic.emit(
+                'Düşük güvenilirlikli ses transkripti; netleştirme istendi',
+                {**self.snapshot(), 'confidence': conf},
+            )
+            self._transcript = ''
+            if self.continuous and self.spokenReplies:
+                self._speak('Tam anlayamadım, lütfen kısaca tekrar eder misin?')
+            elif self.continuous:
+                self._resume_after_turn()
+            else:
+                self._stt_error('Konuşma güvenilir biçimde çözümlenemedi. Lütfen tekrar dene.')
+            return
+        norm_tx = self._transcript.replace('İ', 'i').casefold().replace('i\u0307', 'i').strip(' .!?,;:')
+        now_tx = time.monotonic()
+        if (
+            self.continuous
+            and self._full_duplex_active()
+            and norm_tx
+            and len(norm_tx) <= 80
+            and norm_tx == self._last_sent_transcript_norm
+            and (now_tx - self._last_sent_transcript_mono) < 2.2
+            and not any(k in norm_tx for k in ('devam', 'tekrar', 'aşağı', 'asagi', 'yukarı', 'yukari', 'daha'))
+        ):
+            self.diagnostic.emit('Tekrarlayan ses transkripti elendi', self.snapshot())
+            self._transcript = ''
+            self._resume_after_turn()
+            return
+        self._last_sent_transcript_norm = norm_tx
+        self._last_sent_transcript_mono = now_tx
+        self.await_command_reply()
+        self.message.emit(self._transcript)
+
+    def await_command_reply(self):
+        self.awaiting_reply = True
+        self._set(
+            'thinking',
+            'Yanıt hazırlanıyor · Durdurmak için konuşabilirsin' if self._full_duplex_active() else 'Yanıt hazırlanıyor · Mikrofon kapalı',
+        )
+
+    def holdVisualReply(self):
+        """Keep a continuous call open through capture and model completion."""
+        if not self.continuous:return
+        if self._full_duplex_active():
+            self.tts.cancel()
+            self.stopOutput.emit()
+            if hasattr(self.audio, 'set_barge_in'):
+                self.audio.set_barge_in(True)
+        else:
+            self._halt_io()
+        self._mute_reply=False
+        self.awaiting_reply=True
+        self._set('thinking','Ekran inceleniyor · Yanıt bekleniyor' + (' · Kesinti dinleme açık' if self._full_duplex_active() else ' · Mikrofon kapalı'))
+
+    def reply(self, text, successful=True, voice_turn=False,detailed=False, speak_failure=False):
+        if self._closed: return
+        if voice_turn and self.continuous and self._state in ('transcribing', 'stt_permission'):
+            self._reply_during_recognition = (
+                (text, successful), {'voice_turn': voice_turn, 'detailed': detailed, 'speak_failure': speak_failure},
+            )
+            return
+        if self._mute_reply:
+            self._mute_reply=False
+            if self.awaiting_reply:
+                self.awaiting_reply=False
+                self._resume_after_turn()
+            return
+        if not self.awaiting_reply:
+            if voice_turn:
+                if self._state == 'thinking':
+                    if self._active and self.spokenReplies and (successful or speak_failure):
+                        spoken_msg = text.strip() if text.strip() else ('İşlem tamamlanamadı. Ayrıntıları ekranda paylaştım.' if speak_failure else '')
+                        if spoken_msg:
+                            self._speak(spoken_msg, detailed)
+                            return
+                    self._resume_after_turn()
+                return  # A cancelled voice turn must not become typed-answer TTS.
+            if (successful or (speak_failure and self._active)) and text.strip() and self.spokenReplies and (not self._active or self.continuous):
+                try: self._preflight(recording=False)
+                except ValueError:
+                    if self._state == 'thinking':
+                        self._resume_after_turn()
+                    return
+                self._speak(text,detailed)
+            elif self._state == 'thinking':
+                self._resume_after_turn()
+            return
+        self.awaiting_reply = False
+        self._pending_pcm=b''
+        self.api_stt.cancel()
+        if not successful:
+            # An accepted action may already have run. Never replay the command,
+            # but during an active voice conversation announce meaningful failure outcomes clearly.
+            self.diagnostic.emit('İstek tamamlanamadı; otomatik tekrar gönderilmedi',self.snapshot())
+            if speak_failure and self.spokenReplies and (self._active or voice_turn):
+                failure_spoken = text.strip() or 'İşlem tamamlanamadı. Ayrıntıları ekranda paylaştım.'
+                self._speak(failure_spoken, detailed=False)
+            else:
+                self._resume_after_turn()
+        elif self.spokenReplies and text.strip():
+            self._transcript = ''
+            self._speak(text,detailed)
+        else:
+            self._transcript = ''
+            self._resume_after_turn()
+
+    def _speak(self, text,detailed=False):
+        from .providers import speech_summary
+        text=speech_summary(text,detailed or self.voiceResponseLength=='detailed')
+        self._ensure_audio()
+        if self._full_duplex_active():
+            if hasattr(self.audio, 'set_barge_in'):
+                self.audio.set_barge_in(True)
+            self._set('synthesizing', 'Konuşmaya hazırlanıyor · Sözünü kesmek için konuşabilirsin')
+        else:
+            self.stopInput.emit()
+            self._set('synthesizing', 'Konuşmaya hazırlanıyor · Mikrofon kapalı')
+        self.phase_timer.start(45_000 if self._speaking_greeting else 25_000)
+        if not text.strip():
+            self._finish_greeting(False, 'empty_text')
+            self._resume_after_turn();return
+        if self.tts.submit({'op': 'tts', 'model': self.ttsModel, 'text': text, 'speed': self.speechRate}) is False:
+            self._error('Ses üretim motoru meşgul; Yeniden dene ile görüşmeyi sürdürebilirsin.')
+
+    @Slot()
+    def preview(self):
+        if self._active:
+            return
+        self.stop()
+        try:
+            self._preflight(recording=False)
+        except ValueError as exc:
+            self._error(str(exc))
+            return
+        self._speak('Merhaba ' + self.preferences.values.get('addressName', '') + '. Ben Yaver. Sesimi böyle duyacaksın. Bugün nasıl yardımcı olabilirim?')
+
+    def _clear_stream_speech(self) -> None:
+        """Immediately discard pending streaming speech segments and invalidate stale TTS work."""
+        self._stream_speech_epoch += 1
+        self._stream_speech_active = False
+        self._stream_speech_ended = False
+        self._stream_text_queue.clear()
+        self._stream_pcm_queue.clear()
+        self._stream_tts_in_flight = False
+        self._stream_playing = False
+        self._stream_spoke_any = False
+        if self._stream_segmenter is not None:
+            self._stream_segmenter.reset()
+
+    @property
+    def last_speech_metrics(self) -> dict:
+        return {
+            'first_segment_ms': self._stream_first_seg_ms,
+            'first_tts_ready_ms': self._stream_first_tts_ms,
+            'first_audible_ms': self._stream_first_audible_ms,
+            'streamed_segments': self._stream_segmenter.emitted_count if self._stream_segmenter is not None else 0,
+        }
+
+    def start_stream_speech(self, *, voice_turn: bool = False) -> bool:
+        """Arm incremental streaming speech playback for the active response turn."""
+        if self._closed or self._mute_reply:
+            return False
+        if not self.spokenReplies:
+            return False
+        # Require full-duplex-capable production audio backend (or lazy production AudioProcess)
+        # so legacy half-duplex test doubles keep single-shot turn synthesis behavior.
+        if self.audio is not None and not getattr(self.audio, 'supports_full_duplex', False):
+            return False
+        if voice_turn and not self.awaiting_reply:
+            return False
+        if not voice_turn and self._active:
+            return False
+        try:
+            self._preflight(recording=False)
+        except ValueError:
+            return False
+        from ..rich_content import StreamingSpeechSegmenter
+        self._clear_stream_speech()
+        self._stream_segmenter = StreamingSpeechSegmenter()
+        self._stream_speech_active = True
+        self._stream_speech_ended = False
+        self._stream_started_mono = time.monotonic()
+        self._stream_first_seg_ms = None
+        self._stream_first_tts_ms = None
+        self._stream_first_audible_ms = None
+        return True
+
+    def feed_stream_text(self, chunk: str) -> int:
+        """Feed incremental provider text deltas; synthesizes & plays sentences as they arrive."""
+        if not self._stream_speech_active or self._closed or self._mute_reply or not chunk:
+            return 0
+        if self._stream_segmenter is None:
+            return 0
+        segments = self._stream_segmenter.feed(chunk)
+        enqueued = 0
+        for seg in segments:
+            if len(self._stream_text_queue) >= self._MAX_STREAM_TEXT_SEGMENTS:
+                break
+            self._stream_text_queue.append(seg)
+            enqueued += 1
+            if self._stream_first_seg_ms is None and self._stream_started_mono > 0:
+                self._stream_first_seg_ms = round((time.monotonic() - self._stream_started_mono) * 1000.0, 1)
+        if enqueued:
+            self._pump_stream_tts()
+        return enqueued
+
+    def reset_turn_mute(self) -> None:
+        """Clear per-turn speech suppression and live guidance dedup keys when a new user turn begins."""
+        self._mute_reply = False
+        self._speaking_live_guidance = False
+        self._live_guidance_keys.clear()
+
+    def speak_live_guidance(self, text: str, *, dedup_key: str = '', voice_turn: bool = False) -> bool:
+        """Speak a brief, non-interrupting collaboration notice (e.g. Polkit/approval) mid-turn in voice mode.
+
+        Never interrupts active streaming reply speech, user speech, STT, or ongoing TTS playback.
+        When playback ends while `awaiting_reply` is still True, returns cleanly to `thinking`.
+        """
+        clean = " ".join(str(text or '').split()).strip()
+        if self._closed or self._mute_reply or not self.spokenReplies or not clean:
+            return False
+        if not (self._active or voice_turn):
+            return False
+        if self._stream_speech_active or getattr(self.tts, 'busy', False) or getattr(self.stt, 'busy', False):
+            return False
+        key = str(dedup_key or clean[:64]).strip()
+        if key in self._live_guidance_keys:
+            return False
+        speech_floor = max(0.012, self.vadThreshold * 0.85)
+        if self._active and self._input_level >= speech_floor:
+            return False
+        try:
+            self._preflight(recording=False)
+        except ValueError:
+            return False
+        self._live_guidance_keys.add(key)
+        self._live_guidance_history.append((key, clean))
+        if len(self._live_guidance_history) > 12:
+            self._live_guidance_history = self._live_guidance_history[-12:]
+        self._speaking_live_guidance = True
+        self.diagnostic.emit('Anlık sesli yönlendirme konuşuluyor', {'key': key[:48], **self.snapshot()})
+        self._speak(clean, detailed=False)
+        return True
+
+    def finish_stream_speech(self, successful: bool, *, fallback_text: str = '', voice_turn: bool = False, detailed: bool = False, speak_failure: bool = False) -> bool:
+        """Flush any trailing streamed sentence; returns True if streaming speech handled this turn."""
+        if self._mute_reply:
+            self._clear_stream_speech()
+            self._mute_reply = False
+            if self.awaiting_reply:
+                self.awaiting_reply = False
+                self._resume_after_turn()
+            return True
+        if not self._stream_speech_active:
+            return False
+        if not successful:
+            # Cancelled/failed mid-stream: cancel pending synthesis & playback cleanly.
+            self._clear_stream_speech()
+            self.tts.cancel()
+            self.stopOutput.emit()
+            if self.awaiting_reply:
+                self.awaiting_reply = False
+            if speak_failure and self.spokenReplies and (self._active or voice_turn):
+                failure_spoken = (fallback_text or '').strip() or 'İşlem tamamlanamadı. Ayrıntıları ekranda paylaştım.'
+                self._speak(failure_spoken, detailed=False)
+                return True
+            self._resume_after_turn()
+            return True
+        if self._stream_segmenter is not None:
+            for seg in self._stream_segmenter.finish():
+                if len(self._stream_text_queue) < self._MAX_STREAM_TEXT_SEGMENTS:
+                    self._stream_text_queue.append(seg)
+                    if self._stream_first_seg_ms is None and self._stream_started_mono > 0:
+                        self._stream_first_seg_ms = round((time.monotonic() - self._stream_started_mono) * 1000.0, 1)
+        self._stream_speech_ended = True
+        self.awaiting_reply = False
+        self._transcript = ''
+        if self._stream_text_queue or self._stream_pcm_queue or self._stream_tts_in_flight or self._stream_playing:
+            self._pump_stream_tts()
+            return True
+        if self._stream_spoke_any:
+            # All streamed segments already played cleanly before provider closed the turn -> resume listening!
+            self._stream_speech_active = False
+            self._stream_speech_ended = False
+            self._resume_after_turn()
+            return True
+        # Nothing was emitted during streaming (e.g., short tool-only answer) -> fall back to normal reply()
+        self._clear_stream_speech()
+        return False
+
+    def _pump_stream_tts(self) -> None:
+        if not self._stream_speech_active or self._closed:
+            return
+        if self._stream_tts_in_flight:
+            return
+        if len(self._stream_pcm_queue) >= self._MAX_STREAM_PCM_BUFFERS:
+            return
+        if not self._stream_text_queue:
+            if self._stream_speech_ended and not self._stream_playing and not self._stream_pcm_queue:
+                self._stream_speech_active = False
+                self._stream_speech_ended = False
+                self._resume_after_turn()
+            return
+        next_text = self._stream_text_queue.pop(0)
+        self._ensure_audio()
+        if not self._stream_playing:
+            if self._full_duplex_active():
+                if hasattr(self.audio, 'set_barge_in'):
+                    self.audio.set_barge_in(True)
+                self._set('synthesizing', 'Konuşmaya hazırlanıyor · Sözünü kesmek için konuşabilirsin')
+            else:
+                self.stopInput.emit()
+                self._set('synthesizing', 'Konuşmaya hazırlanıyor · Mikrofon kapalı')
+            self.phase_timer.start(25_000)
+        epoch = self._stream_speech_epoch
+        self._stream_tts_in_flight = True
+        self._stream_spoke_any = True
+        if self.tts.submit({'op': 'tts', 'model': self.ttsModel, 'text': next_text, 'speed': self.speechRate, '_stream_epoch': epoch}) is False:
+            self._stream_tts_in_flight = False
+            self._stream_text_queue.insert(0, next_text)
+
+    def _play_next_stream_pcm(self) -> None:
+        if not self._stream_speech_active or self._closed or self._stream_playing:
+            return
+        if not self._stream_pcm_queue:
+            if self._stream_speech_ended and not self._stream_tts_in_flight and not self._stream_text_queue:
+                self._stream_speech_active = False
+                self._stream_speech_ended = False
+                self._resume_after_turn()
+            else:
+                self._pump_stream_tts()
+            return
+        pcm, rate = self._stream_pcm_queue.pop(0)
+        self._stream_playing = True
+        fd_active = self._full_duplex_active()
+        self._set('speaking', 'Konuşuyor · Sözünü kesmek için konuşabilirsin' if fd_active else 'Konuşuyor · Mikrofon kapalı')
+        self.phase_timer.start(round(len(pcm) / (2 * rate) * 1000) + 10_000)
+        if self._stream_first_audible_ms is None and self._stream_started_mono > 0:
+            self._stream_first_audible_ms = round((time.monotonic() - self._stream_started_mono) * 1000.0, 1)
+        if fd_active and hasattr(self.audio, 'play'):
+            try:
+                self.audio.play(pcm, rate, self.output_id, self.volume, keep_input=True, epoch=self._stream_speech_epoch)
+            except TypeError:
+                self.audio.play(pcm, rate, self.output_id, self.volume, keep_input=True)
+        else:
+            self.playOutput.emit(pcm, rate, self.output_id, self.volume)
+        # Pre-synthesize next queued sentence while current segment plays!
+        self._pump_stream_tts()
+
+    def _synthesized(self, result):
+        if self._closed:
+            return
+        if self._stream_speech_active and self._stream_tts_in_flight:
+            self._stream_tts_in_flight = False
+            try:
+                pcm = base64.b64decode(result['pcm'], validate=True)
+                rate = int(result['sampleRate'])
+                if not pcm or not 8000 <= rate <= 48000 or len(pcm) > rate * 180:
+                    raise ValueError
+            except (ValueError, KeyError, TypeError):
+                self._clear_stream_speech()
+                self._error('Ses motorunun yanıtı geçersiz.')
+                return
+            if self._stream_first_tts_ms is None and self._stream_started_mono > 0:
+                self._stream_first_tts_ms = round((time.monotonic() - self._stream_started_mono) * 1000.0, 1)
+            self._stream_pcm_queue.append((pcm, rate))
+            if not self._stream_playing:
+                self._play_next_stream_pcm()
+            else:
+                self._pump_stream_tts()
+            return
+        if self._state != 'synthesizing':
+            return
+        try:
+            pcm = base64.b64decode(result['pcm'], validate=True)
+            rate = int(result['sampleRate'])
+            if not pcm or not 8000 <= rate <= 48000 or len(pcm) > rate * 180:
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            self._error('Ses motorunun yanıtı geçersiz.')
+            return
+        if self._speaking_greeting:
+            self._greeting_engine = str(result.get('engine') or getattr(self.tts, 'engine', '') or self.ttsEngine)
+        fd_active = self._full_duplex_active()
+        self._set('speaking', 'Konuşuyor · Sözünü kesmek için konuşabilirsin' if fd_active else 'Konuşuyor · Mikrofon kapalı')
+        self.phase_timer.start(round(len(pcm)/(2*rate)*1000)+10_000)
+        self._stream_speech_epoch += 1
+        if fd_active and hasattr(self.audio, 'play'):
+            try:
+                self.audio.play(pcm, rate, self.output_id, self.volume, keep_input=True, epoch=self._stream_speech_epoch)
+            except TypeError:
+                self.audio.play(pcm, rate, self.output_id, self.volume, keep_input=True)
+        else:
+            self.playOutput.emit(pcm, rate, self.output_id, self.volume)
+
+    def _finish_greeting(self, succeeded: bool, detail: str = '') -> None:
+        if not self._speaking_greeting:
+            return
+        eng = detail or self._greeting_engine or self.ttsEngine
+        self._speaking_greeting = False
+        self._greeting_engine = ''
+        self._greeting_last_ok = bool(succeeded)
+        self.greetingFinished.emit(bool(succeeded), str(eng if succeeded else (detail or 'cancelled')))
+
+    def speak_greeting(self, text: str) -> bool:
+        """Speak the short daily startup greeting using the configured local TTS engine.
+
+        Emits `greetingFinished(True, engine)` ONLY after synthesis AND playback finish cleanly.
+        Any preflight error, synthesis failure, timeout, or interruption emits `greetingFinished(False, reason)`.
+        """
+        clean = ' '.join(str(text or '').split()).strip()[:320]
+        if self._closed or not clean or not self.enabled:
+            self._greeting_last_ok = False
+            self.greetingFinished.emit(False, 'disabled')
+            return False
+        if self._active or self._state in ('synthesizing', 'speaking') or getattr(self.tts, 'busy', False):
+            self._greeting_last_ok = False
+            self.greetingFinished.emit(False, 'busy')
+            return False
+        try:
+            self._preflight(recording=False)
+        except ValueError as exc:
+            self._greeting_last_ok = False
+            self.greetingFinished.emit(False, str(exc))
+            return False
+        self._speaking_greeting = True
+        self._greeting_engine = ''
+        self._greeting_last_ok = None
+        self.diagnostic.emit('Günlük sesli karşılama oynatılıyor', self.snapshot())
+        self._speak(clean, detailed=False)
+        return self._speaking_greeting or self._greeting_last_ok is True
+
+    def speak_notification(self, text: str, *, dedup_key: str = '', critical: bool = False) -> bool:
+        """Speak an automation/Guardian notification using the exact configured Yaver voice.
+
+        Works both during an active voice conversation (via non-intrusive announcement queue)
+        and when Yaver is idle on the desktop (via configured Pocket/Piper SpeechSynthesis).
+        Critical security notifications are queued instead of dropped if a greeting is playing.
+        """
+        clean = ' '.join(str(text or '').split()).strip()[:320]
+        if self._closed or not clean or not self.enabled:
+            return False
+        import time as _t
+        key = str(dedup_key or '').strip() or clean.casefold()
+        now = _t.monotonic()
+        recent = getattr(self, '_recent_notification_keys', {})
+        if now - recent.get(key, -1e9) < 60.0:
+            return False  # the same notice is never spoken twice in a row
+        recent = {k: v for k, v in recent.items() if now - v < 600.0}
+        recent[key] = now
+        self._recent_notification_keys = recent
+        if self._active:
+            return self.queue_announcement(clean, dedup_key=dedup_key, force=True)
+        if self._state in ('synthesizing', 'speaking') or getattr(self.tts, 'busy', False):
+            if critical:
+                if not any(existing_key == key for existing_key, _ in self._pending_critical_notices):
+                    if len(self._pending_critical_notices) >= 4:
+                        self._pending_critical_notices.pop(0)
+                    self._pending_critical_notices.append((key, clean))
+                return True
+            return False
+        try:
+            self._preflight(recording=False)
+        except ValueError:
+            return False
+        self._speaking_announcement = True
+        self.diagnostic.emit('Otomasyon sesli bildirimi oynatılıyor', self.snapshot())
+        self._speak(clean, detailed=False)
+        return True
+
+    def _drain_pending_critical_notices(self) -> None:
+        if self._closed or not self.enabled or not self._pending_critical_notices:
+            return
+        if self._active:
+            while self._pending_critical_notices:
+                key, text = self._pending_critical_notices.pop(0)
+                self.queue_announcement(text, dedup_key=key, force=True)
+            return
+        if self._state in ('synthesizing', 'speaking') or getattr(self.tts, 'busy', False):
+            QTimer.singleShot(350, self._drain_pending_critical_notices)
+            return
+        try:
+            self._preflight(recording=False)
+        except ValueError:
+            self._pending_critical_notices.clear()
+            return
+        _key, text = self._pending_critical_notices.pop(0)
+        self._speaking_announcement = True
+        self.diagnostic.emit('Kritik güvenlik sesli bildirimi oynatılıyor', self.snapshot())
+        self._speak(text, detailed=False)
+
+    def queue_announcement(self, text: str, *, dedup_key: str = '', force: bool = False) -> bool:
+        """Queue a non-intrusive Turkish spoken notification while voice conversation is active.
+
+        Never interrupts active user speech, TTS playback, STT transcription, or in-flight turns.
+        Delivers automatically once the conversation returns to quiet `listening`.
+        """
+        clean = str(text or '').strip()
+        # force: the caller already applied its own (independent) speech preference.
+        if self._closed or not self._active or not (force or self.spokenReplies) or not clean:
+            return False
+        key = str(dedup_key or '').strip()
+        if key and any(existing_key == key for existing_key, _ in self._announcement_queue):
+            return False
+        if len(self._announcement_queue) >= 6:
+            self._announcement_queue.pop(0)
+        self._announcement_queue.append((key, clean))
+        self._schedule_announcement_drain(delay_ms=250)
+        return True
+
+    @property
+    def pendingAnnouncementCount(self) -> int:
+        return len(self._announcement_queue)
+
+    def _can_speak_announcement_now(self) -> bool:
+        if self._closed or not self._active or not self.enabled:
+            return False
+        if self._state != 'listening' or self.awaiting_reply or self._stream_speech_active:
+            return False
+        if getattr(self.tts, 'busy', False) or getattr(self.stt, 'busy', False):
+            return False
+        if callable(self._external_busy_check):
+            try:
+                if self._external_busy_check():
+                    return False
+            except Exception:
+                pass
+        speech_floor = max(0.012, self.vadThreshold * 0.85)
+        if self._input_level >= speech_floor:
+            return False
+        if self._last_user_voice_mono > 0 and (time.monotonic() - self._last_user_voice_mono) < 0.85:
+            return False
+        return True
+
+    def _schedule_announcement_drain(self, *, delay_ms: int = 350) -> None:
+        if self._closed or not self._active or not self._announcement_queue:
+            return
+        if not self._announcement_timer.isActive():
+            self._announcement_timer.start(max(100, int(delay_ms)))
+
+    def _try_drain_announcements(self) -> None:
+        if self._closed or not self._active or not self._announcement_queue:
+            return
+        if not self._can_speak_announcement_now():
+            self._announcement_timer.start(550)
+            return
+        try:
+            self._preflight(recording=False)
+        except ValueError:
+            self._announcement_queue.clear()
+            return
+        _key, text = self._announcement_queue.pop(0)
+        self._speaking_announcement = True
+        self.diagnostic.emit('Arka plan işlem bildirimi seslendiriliyor', self.snapshot())
+        self._speak(text, detailed=False)
+
+    def _on_barge_in(self, cut_ms: float = 0.0):
+        """User began speaking while Yaver was talking or running a task: cut TTS & listen immediately."""
+        if self._closed or not self._full_duplex_active():
+            return
+        if self._state not in ('thinking', 'synthesizing', 'speaking'):
+            return
+        self._speaking_announcement = False
+        self._finish_greeting(False, 'barge_in')
+        self._clear_stream_speech()
+        self.recovery_timer.stop()
+        self.phase_timer.stop()
+        self.resume_timer.stop()
+        self._pending_pcm = b''
+        self.api_stt.cancel()
+        if getattr(self.stt, 'busy', False):
+            self.stt.cancel()
+        self.tts.cancel()
+        self.stopOutput.emit()
+        self._output_level = 0.0
+        self._transcript = ''
+        self._set('listening', 'Sözün algılandı · Seni dinliyorum…')
+        if self._mic:
+            # Mic is already open in full-duplex mode; do not arm the 8s mic-open watchdog!
+            self.phase_timer.stop()
+        self.diagnostic.emit('Tam çift yönlü kesinti (barge-in) işlendi', {'cut_ms': round(float(cut_ms), 2), **self.snapshot()})
+        self.bargeInDetected.emit(float(cut_ms))
+
+    def _playback_done(self):
+        # Ignore late completion notifications from cancelled/old playback.
+        if self._closed or self._state != 'speaking':
+            return
+        self._speaking_announcement = False
+        if self._speaking_greeting:
+            self._finish_greeting(True, self._greeting_engine or self.ttsEngine)
+        if self._speaking_live_guidance:
+            self._speaking_live_guidance = False
+            if self.awaiting_reply:
+                self._set('thinking', 'İşlem sürüyor · Onay veya yanıt bekleniyor…')
+                self.phase_timer.stop()
+                return
+        if self._stream_speech_active:
+            self._stream_playing = False
+            if self._stream_pcm_queue:
+                self._play_next_stream_pcm()
+                return
+            if self._stream_text_queue or self._stream_tts_in_flight or not self._stream_speech_ended:
+                # Waiting briefly for next sentence synthesis/stream chunk
+                self._set('synthesizing', 'Sonraki cümle hazırlanıyor…')
+                self._pump_stream_tts()
+                return
+            self._stream_speech_active = False
+            self._stream_speech_ended = False
+        self.diagnostic.emit('Seslendirme tamamlandı; sonraki duruma geçiliyor', self.snapshot())
+        self._resume_after_turn()
+
+    def _resume_after_turn(self):
+        if self._active and self._continuous:
+            if self._full_duplex_active() and self._mic:
+                # Microphone is already open in full-duplex mode: switch back to normal listening immediately!
+                if hasattr(self.audio, 'set_barge_in'):
+                    self.audio.set_barge_in(False)
+                self._set('listening', 'Dinliyor · Konuşma bitince otomatik gönderilir')
+                self.phase_timer.stop()
+                if self._announcement_queue:
+                    self._schedule_announcement_drain(delay_ms=650)
+                return
+            self._set('relistening', 'Tekrar dinliyor · Sesin sönmesi bekleniyor')
+            self.resume_timer.start()
+        else:
+            self.stop(reason='turn_finished_non_continuous', initiator='voice_lifecycle')
+
+    @Property('QVariantMap', notify=changed)
+    def speechPreferences(self):
+        from .speech_policy import SPEECH_PREFERENCES
+        return {k: bool(self.preferences.values.get(k, True)) for k in SPEECH_PREFERENCES}
+
+    @Slot(str, bool)
+    def setSpeechPreference(self, key: str, on: bool):
+        """Owner toggles one of the four independent speech preferences; turning one off is immediate."""
+        from .speech_policy import SPEECH_PREFERENCES
+        if key not in SPEECH_PREFERENCES:
+            return
+        try:
+            self.preferences.set(**{key: bool(on)})
+        except (OSError, ValueError):
+            return
+        if not on:
+            self.stopAllSpeech()
+        self.changed.emit()
+
+    @Slot()
+    def stopAllSpeech(self):
+        """Stop playback now and drop every queued announcement (window close, preference off)."""
+        if self._closed: return
+        self._announcement_queue.clear()
+        self._pending_critical_notices.clear()
+        self._speaking_announcement = False
+        self._finish_greeting(False, 'stopped')
+        if self._state in ('speaking', 'synthesizing') or self._stream_speech_active or getattr(self.tts, 'busy', False):
+            self.interruptSpeech()
+        else:
+            self._clear_stream_speech()
+            self.tts.cancel(); self.stopOutput.emit()
+
+    @Slot()
+    def interruptSpeech(self):
+        """Stop speech playback and suppress further speech for the current response ONLY.
+
+        NEVER cancels active text generation, research, tool execution, or pending results.
+        """
+        if self._closed: return
+        self._finish_greeting(False, 'interrupted')
+        was_streaming = bool(self._stream_speech_active)
+        turn_in_progress = bool(was_streaming or self._state == 'thinking' or self.awaiting_reply)
+        if turn_in_progress:
+            self._mute_reply = True
+        self._clear_stream_speech()
+        self.diagnostic.emit('Ses kullanıcı tarafından kesildi (yanıt/görev iptal edilmedi)', self.snapshot())
+        if self._state=='thinking' and self.awaiting_reply:
+            self.tts.cancel();self.stopOutput.emit()
+            self._output_level = 0.0
+            self._status='Ses susturuldu · Metin yanıtı bekleniyor, ardından tekrar dinlenecek'
+            self.changed.emit();return
+        if self._state in ('speaking','synthesizing','relistening','transcribing','stt_permission'):
+            continuous=self.continuous
+            self._transcript = ''
+            self.recovery_timer.stop()
+            self.phase_timer.stop()
+            self.resume_timer.stop()
+            self.tts.cancel()
+            self.stopOutput.emit()
+            self._output_level = 0.0
+            if continuous and self._full_duplex_active() and self._mic:
+                self.awaiting_reply = False
+                self._pending_pcm = b''
+                self.api_stt.cancel()
+                if getattr(self.stt, 'busy', False):
+                    self.stt.cancel()
+                self._resume_after_turn()
+                return
+            if continuous:
+                self._halt_io()
+                self._resume_after_turn()
+            else:
+                # Non-continuous (typed chat / PTT) speech stop: release active/mic state cleanly
+                # while keeping `_mute_reply = True` if streaming text is still completing.
+                self._halt_io()
+                self._active = False
+                self._mic = False
+                self._ptt_held = False
+                self.awaiting_reply = False
+                self._set('idle', 'Ses susturuldu · Metin yanıtı devam ediyor' if turn_in_progress else 'Hazır')
+        else:
+            self.tts.cancel();self.stopOutput.emit()
+            self._output_level = 0.0
+            self.changed.emit()
+
+    def _devices(self, inputs, outputs):
+        was_missing = self._availability == 'missing'
+        self._inputs, self._outputs = inputs, outputs
+        available=any(not self.input_id or d['id']==self.input_id for d in inputs)
+        if not available: self._availability='missing'
+        elif self._availability != 'denied': self._availability='available'
+        if was_missing and available and self.continuous and self._state == 'error':
+            self._recoveries = 0
+            self.recovery_timer.start(250)
+        if was_missing and available and self.wakeWordEnabled and not self._active:
+            self._wake_retries = 0
+            self._wake_status_note = ''
+            QTimer.singleShot(0, self._sync_wake_word_standby)
+        self.changed.emit()
+
+    def _mic_changed(self, active):
+        was_active=self._mic
+        if self._wake_listening and not self._active and self._state == 'idle':
+            if active:
+                if self._wake_retries:
+                    self._wake_status_note = ''
+                self._wake_retries = 0
+                self._availability = 'available'
+            self.changed.emit()
+            return
+        fd_states = ('listening', 'transcribing', 'thinking', 'synthesizing', 'speaking', 'relistening')
+        allowed = self._active and (self._state in fd_states if self._full_duplex_active() else self._state == 'listening')
+        if not active and not was_active and not allowed:
+            return
+        self._mic = active and allowed
+        if self._mic and self._state == 'listening': self.phase_timer.stop()
+        if active: self._availability = 'available'
+        if active and not allowed:
+            self.stopInput.emit()
+        elif active and self._state == 'listening':
+            self._status = 'Dinliyor · Konuşma bitince otomatik gönderilir' if self._continuous else 'Dinliyor · Göndermek için düğmeyi bırak'
+        elif was_active and allowed and self._state == 'listening':
+            self._status='Mikrofon kaydı kesildi · Ses bağlantısı denetleniyor'
+            self.phase_timer.start(8000)
+        self.diagnostic.emit('Mikrofon etkinliği değişti', self.snapshot())
+        self.changed.emit()
+
+    def _input_meter(self, value):
+        self._input_level = value if (self._mic and (self._state == 'listening' or self._full_duplex_active())) else 0
+        if self._mic and self._state == 'listening' and value >= max(0.012, self.vadThreshold * 0.85):
+            self._last_user_voice_mono = time.monotonic()
+        self.changed.emit()
+
+    def _output_meter(self, value):
+        self._output_level = value if self._state == 'speaking' else 0
+        self.changed.emit()
+
+    def _set(self, state, status):
+        previous=self._state
+        if previous == state and self._status == status:
+            return
+        self.phase_timer.stop()
+        if state!='relistening':self.resume_timer.stop()
+        self._state, self._status = state, status
+        if state=='listening' and not self._mic: self.phase_timer.start(8000)
+        self.diagnostic.emit('Ses durumu değişti: '+previous+' → '+state, self.snapshot())
+        self.changed.emit()
+
+    def _error(self, message):
+        if self._closed:
+            return
+        if self._wake_listening and not self._active:
+            self._stop_wake_standby()
+            self._wake_status_note = message
+            self._wake_retries += 1
+            if self._wake_retries <= 4:
+                self._wake_resume_timer.start(min(15_000, 1500 * 2 ** (self._wake_retries - 1)))
+            self.changed.emit()
+            return
+        self.diagnostic.emit('Ses işlemi duraklatıldı: '+message, self.snapshot())
+        self._finish_greeting(False, message)
+        keep_session = self.continuous
+        self._halt_io()
+        self._active = keep_session
+        if 'Mikrofon izni' in message: self._availability = 'denied'
+        elif 'Mikrofon bulunamadı' in message: self._availability = 'missing'
+        elif any(x in message.casefold() for x in ('mikrofon','ses servisi','ses aygıtı')): self._availability = 'error'
+        self._set('error', message + (' Görüşme açık ve duraklatıldı; Yeniden dene ile devam edebilirsin.' if keep_session else ''))
+        device_issue=any(word in message.casefold() for word in ('mikrofon','ses servisi','ses aygıtı','ses bağlantısı'))
+        denied=any(word in message.casefold() for word in ('izin','redded','bulunamadı'))
+        if keep_session and device_issue and not denied and self._recoveries<4:
+            self._recoveries+=1
+            self.recovery_timer.start(500*self._recoveries)
+
+    def _recover_audio(self):
+        if self._closed or not self.continuous or self._state!='error':return
+        if self.audio and hasattr(self.audio,'close'):
+            try:
+                self.audio.close(permanent=False)
+            except TypeError:
+                self.audio.close()
+        self._begin_capture()
+
+    def _halt_io(self):
+        self._wake_capture_timer.stop()
+        self.recovery_timer.stop()
+        self.phase_timer.stop()
+        self.resume_timer.stop()
+        self._reply_during_recognition = None
+        self.awaiting_reply = False
+        self._pending_pcm=b''
+        self.api_stt.cancel()
+        self._ptt_held = False
+        if getattr(self.stt,'busy',True): self.stt.cancel()
+        self.tts.cancel()
+        self.stopInput.emit()
+        self.stopOutput.emit()
+        self._mic = False
+        self._input_level = self._output_level = 0.0
+
+    @Slot()
+    def stop(self, reason: str = 'explicit_stop', initiator: str = 'voice'):
+        was_active = self._active
+        was_continuous = self.continuous
+        prev_state, prev_status = self._state, self._status
+        if was_active or was_continuous:
+            self.last_stop_reason = str(reason or 'explicit_stop')
+            self.last_stop_initiator = str(initiator or 'voice')
+            self.diagnostic.emit('Sesli görüşme sonlandırıldı', {
+                'reason': self.last_stop_reason,
+                'initiator': self.last_stop_initiator,
+                'was_continuous': was_continuous,
+                'prev_state': prev_state,
+                **self.snapshot(),
+            })
+        changed_extra = bool(self._transcript) or self._availability == 'error'
+        self._announcement_timer.stop()
+        self._announcement_queue.clear()
+        if reason != 'turn_finished_non_continuous':
+            self._pending_critical_notices.clear()
+        self._speaking_announcement = False
+        self._finish_greeting(False, reason)
+        self._clear_stream_speech()
+        self._active = False
+        self._continuous = False
+        self._wake_session = False
+        self._mute_reply = False
+        self._transcript = ''
+        if self._availability == 'error':
+            self._availability = 'available' if self._inputs else 'unchecked'
+        self._halt_io()
+        if was_continuous:
+            if isinstance(self.stt, JsonWorker):
+                self.stt.release_idle()
+            release_tts = getattr(self.tts, 'release_idle', None)
+            if callable(release_tts):
+                release_tts()
+        else:
+            # Non-continuous spoken reply / PTT / notification: keep hot for 20s for quick follow-ups,
+            # then safely retire idle Pocket (~836 MiB) and Whisper (~1.1 GiB) workers.
+            if (
+                isinstance(self.stt, JsonWorker)
+                and not self.stt._closed
+                and not self.stt.busy
+                and self.stt.process.state() != self.stt.process.ProcessState.NotRunning
+            ):
+                self.stt.idle_timer.start(20_000)
+            sched_unload = getattr(self.tts, 'schedule_idle_unload', None)
+            if callable(sched_unload):
+                sched_unload(20_000)
+        self._set('idle', 'Yaver şu anda dinlemiyor')
+        if (not self._closed and self.enabled and self._pending_critical_notices
+                and reason == 'turn_finished_non_continuous'):
+            QTimer.singleShot(150, self._drain_pending_critical_notices)
+        if (not self._closed and self.enabled and self.wakeWordEnabled
+                and reason not in ('app_shutdown', 'voice_disabled_setting')
+                and self._availability != 'denied'):
+            self._wake_resume_timer.start()
+        if changed_extra and prev_state == 'idle' and prev_status == 'Yaver şu anda dinlemiyor':
+            self.changed.emit()
+
+    def close(self):
+        self._stop_wake_standby()
+        self.stop(reason='app_shutdown', initiator='voice_close')
+        self._closed = True
+        self._wake_stt.close()
+        if hasattr(self.stt,'close'): self.stt.close()
+        else: self.stt.cancel()
+        if hasattr(self.api_stt,'close'): self.api_stt.close()
+        else: self.api_stt.cancel()
+        if hasattr(self.tts,'close'): self.tts.close()
+        if self._owns_audio: self.audio.close()

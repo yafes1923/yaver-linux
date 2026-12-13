@@ -1,0 +1,1810 @@
+"""Provider-Agnostic SQLite Learning Store (Experience → Lesson → Skill + Research + Profiles).
+
+Guarantees:
+- Single `0o600` WAL SQLite database (`learning.sqlite3`) shared identically by Codex, Gemini ACP, and future providers.
+- Dual FTS5 (`unicode61` stemmed + `trigram`) + Turkish synsets + zero-RAM candidate-pool IDF reranking.
+- Beta-Binomial confidence + FadeMem decay with `use_count` boost & `pinned` protection.
+- Bi-temporal contradiction resolution (`superseded_by`, `valid_until`) and deletion tombstones (anti-resurrection).
+- Autonomous research settings, run history, and topic deduplication.
+- Zero idle disk writes (`YAVER_LEARNING_ENABLED=0` env kill-switch supported).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import re
+import sqlite3
+import threading
+import time
+from typing import Any
+import uuid
+
+from .guard import LearningSecurityGuard
+from .turkish_nlp import (
+    _TR_STOPWORDS,
+    build_fts_search_text,
+    expand_turkish_query_synonyms,
+    normalize_turkish_text,
+    strip_internal_prompt_context,
+    turkish_light_stem,
+)
+
+ALLOWED_LESSON_KINDS: frozenset[str] = frozenset({
+    "working_method",
+    "alternative_strategy",
+    "tool_error",
+    "app_limitation",
+    "verification_strategy",
+    "user_correction",
+    "research_finding",
+})
+
+ALLOWED_LESSON_STATUSES: frozenset[str] = frozenset({
+    "active",
+    "candidate",
+    "disabled",
+    "archived",
+    "deprecated",
+    "quarantined",
+})
+
+ALLOWED_RESEARCH_FREQUENCIES: frozenset[str] = frozenset({
+    "manual",
+    "daily",
+    "every_3_days",
+    "weekly",
+})
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "enabled": True,
+    "observe_only": False,
+    "cross_provider_sync": True,
+    "desktop_profiling": True,
+    "guardian_baseline_learning": True,
+    # Smart Learning V2 soft capacity & automatic idle maintenance targets
+    "auto_maintenance_enabled": True,
+    "max_active_lessons": 200,
+    "max_active_skills": 100,
+    "max_pending_lessons": 50,
+    "max_raw_episodes": 500,
+    "max_archived_lessons": 1000,
+    "max_app_profiles": 200,
+    # 6.5 Autonomous Research — default OFF, 25% minimum quota reserve
+    "self_improvement_research": False,
+    "research_frequency": "weekly",
+    "research_idle_only": True,
+    "research_allow_gui_closed": True,
+    "daily_quota_budget_pct": 10,
+    "min_quota_reserve_pct": 25,
+    "max_weekly_research_runs": 3,
+    "research_max_cpu_pct": 45,
+    "research_max_ram_pct": 75,
+    "research_preferred_provider": "auto",
+}
+
+
+def current_os_fingerprint() -> str:
+    parts = [
+        platform.system(),
+        platform.release().split("-")[0],
+        os.environ.get("XDG_CURRENT_DESKTOP", ""),
+        os.environ.get("XDG_SESSION_TYPE", ""),
+    ]
+    return hashlib.sha256("|".join(parts).encode("utf-8", errors="ignore")).hexdigest()[:12]
+
+
+def fademem_confidence(
+    alpha: float,
+    beta: float,
+    *,
+    last_activity_ts: float,
+    now_ts: float,
+    use_count: int = 0,
+    half_life_days: float = 45.0,
+    pinned: bool = False,
+) -> tuple[float, float]:
+    """Compute `(confidence, decay_weight)` using Beta-Binomial posterior + FadeMem exponential decay."""
+    a = max(0.5, float(alpha))
+    b = max(0.5, float(beta))
+    raw_conf = a / (a + b)
+    if pinned:
+        return round(min(0.99, raw_conf), 4), 1.0
+    age_days = max(0.0, (float(now_ts) - float(last_activity_ts)) / 86400.0)
+    eff_hl = max(7.0, float(half_life_days)) * (1.0 + 0.15 * min(20, max(0, int(use_count))))
+    decay_w = math.exp(-math.log(2.0) * age_days / eff_hl)
+    # Confidence gently regresses toward 0.50 as evidence ages
+    conf = 0.50 + (raw_conf - 0.50) * decay_w
+    return round(max(0.05, min(0.99, conf)), 4), round(max(0.05, min(1.0, decay_w)), 4)
+
+
+def _content_fingerprint(kind: str, scope_key: str, text: str) -> str:
+    norm = f"{kind.strip().lower()}|{scope_key.strip().lower()}|{normalize_turkish_text(text)}"
+    return hashlib.sha256(norm.encode("utf-8", errors="ignore")).hexdigest()[:24]
+
+
+# Words that say what to do with something, not what it is about. They appear in almost every request
+# and every lesson, so on their own they never make a lesson relevant to a turn.
+_GENERIC_REQUEST_STEMS = frozenset((
+    "incele", "ac", "acik", "uygula", "gir", "yap", "kontrol", "bak", "goster", "dogrula", "hazirla", "ver",
+    "al", "bul", "yaz", "sil", "ekle", "degistir", "devam", "dene", "tekrar", "yeniden", "lutfen", "simdi",
+    "guzel", "sade", "detayli", "kisa", "yardim", "neden", "niye", "nasil", "bana", "beni", "benim", "olsun",
+    "kullan", "calis", "islem", "gorev", "sonuc", "oku", "yorumla", "anlat", "bunu", "sunu",
+    # Qualifiers that describe any request, not its subject ("gerçek görsel", "resmî kaynak", "hazırlar mısın").
+    "gercek", "gercekten", "hazir", "resm", "resmi", "dogru", "yeni", "iyi",
+))
+
+
+def _topic_stems(q_stems: set[str]) -> set[str]:
+    return {s for s in q_stems if len(s) >= 3 and s not in _GENERIC_REQUEST_STEMS and s not in _TR_STOPWORDS}
+
+
+def obsolete_method(text: str) -> bool:
+    """Skip old generated tautologies in recommendations only. Keep them searchable."""
+    return bool(re.search(
+        r"görevinde .{1,140} yöntemini kullan ve sonucu yeniden oku"
+        r"|görevlerinde doğrulanan hızlı yöntem: .{1,140}, ardından"
+        r"|fiziksel girdi için doğrulanabilir bir hedef uygulama belirt",
+        text, re.I,
+    ))
+
+
+def _lesson_is_relevant(topic_stems: set[str], lesson_stems: set[str], item: dict[str, Any]) -> bool:
+    if item.get("kind") in ("working_method", "app_limitation") and obsolete_method(str(item.get("lesson_tr") or "")):
+        return False
+    shared: set[str] = set()
+    for s in sorted(topic_stems & lesson_stems, key=len):  # "seviye"/"seviyesi" count once
+        if not any(s.startswith(p) for p in shared):
+            shared.add(s)
+    if item.get("kind") == "research_finding":
+        return len(shared) >= 3  # background research is injected only for a clearly matching topic
+    if len(shared) >= 2:
+        return True
+    # One shared word is enough only when it names the lesson's own subject: its scope (app:steam,
+    # kde:theme). A title word is not, since one Turkish word covers unrelated things ("önizle": a forum
+    # post preview vs. a hover preview).
+    scope = normalize_turkish_text(str(item.get("scope_key") or ""))
+    scope_words = set(re.findall(r"[a-z0-9]{3,}", scope))
+    return any(len(s) >= 4 and any(w.startswith(s) or s.startswith(w) for w in scope_words) for s in shared)
+
+
+class LearningStore:
+    """Thread-safe, `0o600` WAL SQLite store for Phase 6 Autonomous Learning & Controlled Self-Improvement."""
+
+    def __init__(
+        self,
+        db_path: Path,
+        *,
+        guard: LearningSecurityGuard | None = None,
+        os_fingerprint: str | None = None,
+    ) -> None:
+        self.db_path = Path(db_path)
+        self.learning_dir = self.db_path.parent
+        self.learning_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.guard = guard or LearningSecurityGuard(key_dir=self.learning_dir)
+        self.os_fingerprint = str(os_fingerprint or current_os_fingerprint())
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(self.db_path), timeout=10.0, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._init_db()
+        if self.db_path.is_file():
+            try:
+                os.chmod(self.db_path, 0o600)
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+
+    def _init_db(self) -> None:
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.execute("PRAGMA foreign_keys=ON;")
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS learning_settings (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    settings_json TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS learning_episodes (
+                    id TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    model_id TEXT NOT NULL DEFAULT '',
+                    mode TEXT NOT NULL DEFAULT 'advice',
+                    goal_signature TEXT NOT NULL,
+                    domain_tags_json TEXT NOT NULL DEFAULT '[]',
+                    tool_chain_json TEXT NOT NULL DEFAULT '[]',
+                    superseded_failures_json TEXT NOT NULL DEFAULT '[]',
+                    applied_lesson_ids_json TEXT NOT NULL DEFAULT '[]',
+                    applied_skill_slugs_json TEXT NOT NULL DEFAULT '[]',
+                    outcome_class TEXT NOT NULL,
+                    verified INTEGER NOT NULL DEFAULT 0,
+                    user_corrected INTEGER NOT NULL DEFAULT 0,
+                    had_untrusted_input INTEGER NOT NULL DEFAULT 0,
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    tool_calls_count INTEGER NOT NULL DEFAULT 0,
+                    screenshots_count INTEGER NOT NULL DEFAULT 0,
+                    os_fingerprint TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_learning_episodes_created ON learning_episodes(created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS learned_lessons (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    scope_key TEXT NOT NULL,
+                    title_tr TEXT NOT NULL,
+                    lesson_tr TEXT NOT NULL,
+                    alternative_tr TEXT NOT NULL DEFAULT '',
+                    search_text TEXT NOT NULL DEFAULT '',
+                    content_hash TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'active',
+                    trust_tier TEXT NOT NULL DEFAULT 'verified_auto',
+                    source_origin TEXT NOT NULL DEFAULT 'distiller',
+                    provider_origin TEXT NOT NULL DEFAULT 'shared',
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    alpha REAL NOT NULL DEFAULT 2.0,
+                    beta REAL NOT NULL DEFAULT 1.0,
+                    use_count INTEGER NOT NULL DEFAULT 0,
+                    half_life_days REAL NOT NULL DEFAULT 45.0,
+                    last_verified_at REAL NOT NULL,
+                    valid_from REAL NOT NULL,
+                    valid_until REAL,
+                    superseded_by TEXT NOT NULL DEFAULT '',
+                    os_fingerprint TEXT NOT NULL DEFAULT '',
+                    quarantine_reason TEXT NOT NULL DEFAULT '',
+                    evidence_episode_ids TEXT NOT NULL DEFAULT '[]',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_learned_lessons_scope ON learned_lessons(kind, scope_key, status);
+                CREATE INDEX IF NOT EXISTS idx_learned_lessons_updated ON learned_lessons(updated_at DESC);
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS learned_lessons_fts_word USING fts5(
+                    id UNINDEXED,
+                    title_tr,
+                    lesson_tr,
+                    alternative_tr,
+                    search_text,
+                    tokenize='unicode61'
+                );
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS learned_lessons_fts_tri USING fts5(
+                    id UNINDEXED,
+                    search_text,
+                    tokenize='trigram'
+                );
+
+                CREATE TABLE IF NOT EXISTS deleted_tombstones (
+                    content_hash TEXT PRIMARY KEY,
+                    scope_key TEXT NOT NULL DEFAULT '',
+                    deleted_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS learned_skills (
+                    slug TEXT PRIMARY KEY,
+                    title_tr TEXT NOT NULL,
+                    description_tr TEXT NOT NULL,
+                    skill_path TEXT NOT NULL,
+                    min_mode TEXT NOT NULL DEFAULT 'advice',
+                    allowed_capabilities_json TEXT NOT NULL DEFAULT '[]',
+                    parameters_schema_json TEXT NOT NULL DEFAULT '{}',
+                    preconditions_json TEXT NOT NULL DEFAULT '[]',
+                    verification_json TEXT NOT NULL DEFAULT '[]',
+                    rollback_tr TEXT NOT NULL DEFAULT '',
+                    version INTEGER NOT NULL DEFAULT 1,
+                    status TEXT NOT NULL DEFAULT 'candidate',
+                    sha256 TEXT NOT NULL DEFAULT '',
+                    hmac_sig TEXT NOT NULL DEFAULT '',
+                    success_count INTEGER NOT NULL DEFAULT 0,
+                    failure_count INTEGER NOT NULL DEFAULT 0,
+                    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                    confidence REAL NOT NULL DEFAULT 0.75,
+                    provider_origin TEXT NOT NULL DEFAULT 'shared',
+                    os_fingerprint TEXT NOT NULL DEFAULT '',
+                    needs_revalidation INTEGER NOT NULL DEFAULT 0,
+                    revalidation_reason_tr TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS desktop_method_profiles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    app_id TEXT NOT NULL,
+                    action_kind TEXT NOT NULL,
+                    method_tier TEXT NOT NULL,
+                    success_count INTEGER NOT NULL DEFAULT 0,
+                    failure_count INTEGER NOT NULL DEFAULT 0,
+                    ewma_latency_ms REAL NOT NULL DEFAULT 0.0,
+                    screenshots_ema REAL NOT NULL DEFAULT 0.0,
+                    scroll_ticks_ema REAL,
+                    settling_ms_p90 REAL,
+                    confidence REAL NOT NULL DEFAULT 0.5,
+                    updated_at REAL NOT NULL,
+                    UNIQUE(app_id, action_kind, method_tier)
+                );
+
+                CREATE TABLE IF NOT EXISTS guardian_behavior_profiles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    workload_mode TEXT NOT NULL,
+                    metric_key TEXT NOT NULL,
+                    median_val REAL NOT NULL,
+                    mad_val REAL NOT NULL DEFAULT 1.0,
+                    frozen_anchor_val REAL NOT NULL,
+                    sample_count INTEGER NOT NULL DEFAULT 0,
+                    false_alarm_count INTEGER NOT NULL DEFAULT 0,
+                    drift_flagged INTEGER NOT NULL DEFAULT 0,
+                    samples_json TEXT NOT NULL DEFAULT '[]',
+                    updated_at REAL NOT NULL,
+                    UNIQUE(workload_mode, metric_key)
+                );
+
+                CREATE TABLE IF NOT EXISTS learning_maintenance_runs (
+                    id TEXT PRIMARY KEY,
+                    cadence TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    deferred_reason TEXT NOT NULL DEFAULT '',
+                    backup_path TEXT NOT NULL DEFAULT '',
+                    summary_tr TEXT NOT NULL DEFAULT '',
+                    stats_json TEXT NOT NULL DEFAULT '{}',
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_learning_maint_created ON learning_maintenance_runs(created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS improvement_proposals (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    title_tr TEXT NOT NULL,
+                    summary_tr TEXT NOT NULL,
+                    impact_risk_tr TEXT NOT NULL,
+                    compatibility_tr TEXT NOT NULL DEFAULT '',
+                    license_name TEXT NOT NULL DEFAULT '',
+                    security_risk_tr TEXT NOT NULL DEFAULT '',
+                    sources_json TEXT NOT NULL DEFAULT '[]',
+                    worktree_branch TEXT NOT NULL DEFAULT '',
+                    target_files_json TEXT NOT NULL DEFAULT '[]',
+                    diff_text TEXT NOT NULL DEFAULT '',
+                    diff_sha256 TEXT NOT NULL DEFAULT '',
+                    test_report_json TEXT NOT NULL DEFAULT '{}',
+                    rollback_patch TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'verified_awaiting_owner',
+                    provider_used TEXT NOT NULL DEFAULT 'codex',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS autonomous_research_runs (
+                    id TEXT PRIMARY KEY,
+                    topic_key TEXT NOT NULL,
+                    topic_title_tr TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT 'system',
+                    provider_used TEXT NOT NULL DEFAULT 'none',
+                    trigger_mode TEXT NOT NULL DEFAULT 'scheduled',
+                    status TEXT NOT NULL DEFAULT 'completed',
+                    pause_reason_tr TEXT NOT NULL DEFAULT '',
+                    summary_tr TEXT NOT NULL DEFAULT '',
+                    expected_benefit_tr TEXT NOT NULL DEFAULT '',
+                    compatibility_tr TEXT NOT NULL DEFAULT '',
+                    license_name TEXT NOT NULL DEFAULT '',
+                    security_risk_tr TEXT NOT NULL DEFAULT '',
+                    sources_json TEXT NOT NULL DEFAULT '[]',
+                    learned_lesson_ids_json TEXT NOT NULL DEFAULT '[]',
+                    proposal_id TEXT NOT NULL DEFAULT '',
+                    remaining_quota_pct REAL,
+                    quota_used_pct REAL NOT NULL DEFAULT 0.0,
+                    cpu_pct REAL,
+                    ram_pct REAL,
+                    workload_mode TEXT NOT NULL DEFAULT 'idle',
+                    gui_open INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    finished_at REAL NOT NULL,
+                    repeat_count INTEGER NOT NULL DEFAULT 1,
+                    technical_note TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_research_runs_created ON autonomous_research_runs(created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS research_dedup_topics (
+                    topic_hash TEXT PRIMARY KEY,
+                    topic_key TEXT NOT NULL,
+                    last_researched_at REAL NOT NULL,
+                    last_run_id TEXT NOT NULL DEFAULT '',
+                    source_urls_json TEXT NOT NULL DEFAULT '[]'
+                );
+
+                CREATE TABLE IF NOT EXISTS bundled_skill_state (
+                    slug TEXT PRIMARY KEY,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    success_count INTEGER NOT NULL DEFAULT 0,
+                    failure_count INTEGER NOT NULL DEFAULT 0,
+                    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                    evolved_reason_tr TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL DEFAULT 0
+                );
+                """
+            )
+            # Additive schema upgrade for existing Phase 6 DBs (zero data loss)
+            cols = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(autonomous_research_runs)").fetchall()
+            }
+            if "repeat_count" not in cols:
+                with self._conn:
+                    self._conn.execute(
+                        "ALTER TABLE autonomous_research_runs ADD COLUMN repeat_count INTEGER NOT NULL DEFAULT 1"
+                    )
+            if "technical_note" not in cols:
+                with self._conn:
+                    self._conn.execute(
+                        "ALTER TABLE autonomous_research_runs ADD COLUMN technical_note TEXT NOT NULL DEFAULT ''"
+                    )
+            self._ensure_v2_columns()
+            # Ensure settings row exists (without rewriting if already present)
+            row = self._conn.execute("SELECT id FROM learning_settings WHERE id = 1").fetchone()
+            if row is None:
+                with self._conn:
+                    self._conn.execute(
+                        "INSERT INTO learning_settings(id, settings_json, updated_at) VALUES (1, ?, ?)",
+                        (json.dumps(DEFAULT_SETTINGS, ensure_ascii=False), time.time()),
+                    )
+
+    def _ensure_v2_columns(self) -> None:
+        """Idempotent additive schema upgrade for Smart Learning V2 (preserves all existing rows)."""
+        upgrades: dict[str, list[tuple[str, str]]] = {
+            "learning_episodes": [
+                ("input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("cached_input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("uncached_input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("model_calls_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("ocr_calls_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("failed_calls_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("denied_calls_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("user_interventions_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("provider_switched", "INTEGER NOT NULL DEFAULT 0"),
+                ("fallback_from", "TEXT NOT NULL DEFAULT ''"),
+                ("continuation_rounds", "INTEGER NOT NULL DEFAULT 0"),
+            ],
+            "learned_lessons": [
+                ("last_used_at", "REAL NOT NULL DEFAULT 0.0"),
+                ("success_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("failure_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("measured_utility", "REAL NOT NULL DEFAULT 0.0"),
+                ("app_version_compat", "TEXT NOT NULL DEFAULT ''"),
+                ("validity_status", "TEXT NOT NULL DEFAULT 'valid'"),
+                ("merged_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("archived_reason", "TEXT NOT NULL DEFAULT ''"),
+            ],
+            "learned_skills": [
+                ("last_used_at", "REAL NOT NULL DEFAULT 0.0"),
+                ("measured_utility", "REAL NOT NULL DEFAULT 0.0"),
+                ("app_version_compat", "TEXT NOT NULL DEFAULT ''"),
+                ("validity_status", "TEXT NOT NULL DEFAULT 'valid'"),
+                ("archived_reason", "TEXT NOT NULL DEFAULT ''"),
+            ],
+            "desktop_method_profiles": [
+                ("os_fingerprint", "TEXT NOT NULL DEFAULT ''"),
+                ("last_used_at", "REAL NOT NULL DEFAULT 0.0"),
+            ],
+        }
+        with self._lock:
+            for table, cols in upgrades.items():
+                existing = {
+                    r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+                }
+                for col_name, col_def in cols:
+                    if col_name not in existing:
+                        with self._conn:
+                            self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+
+    # ---- Settings ----
+
+    def is_env_disabled(self) -> bool:
+        return os.environ.get("YAVER_LEARNING_ENABLED", "1").strip() == "0"
+
+    def get_settings(self) -> dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute("SELECT settings_json FROM learning_settings WHERE id = 1").fetchone()
+        merged = dict(DEFAULT_SETTINGS)
+        if row is not None:
+            try:
+                loaded = json.loads(row["settings_json"] or "{}")
+                if isinstance(loaded, dict):
+                    merged.update(loaded)
+            except ValueError:
+                pass
+        if self.is_env_disabled():
+            merged["enabled"] = False
+            merged["self_improvement_research"] = False
+        return merged
+
+    def update_settings(self, **kwargs: Any) -> dict[str, Any]:
+        cur = self.get_settings()
+        for k, v in kwargs.items():
+            if k not in DEFAULT_SETTINGS:
+                continue
+            if k == "research_frequency":
+                val = str(v or "weekly").strip().lower()
+                cur[k] = val if val in ALLOWED_RESEARCH_FREQUENCIES else "weekly"
+            elif k == "research_preferred_provider":
+                val = str(v or "auto").strip().lower()
+                cur[k] = val if val in ("auto", "codex", "antigravity_acp", "local_only") else "auto"
+            elif k == "min_quota_reserve_pct":
+                cur[k] = max(10, min(90, int(v)))
+            elif k == "daily_quota_budget_pct":
+                cur[k] = max(1, min(50, int(v)))
+            elif k == "max_weekly_research_runs":
+                cur[k] = max(1, min(21, int(v)))
+            elif k == "research_max_cpu_pct":
+                cur[k] = max(15, min(85, int(v)))
+            elif k == "research_max_ram_pct":
+                cur[k] = max(40, min(90, int(v)))
+            else:
+                cur[k] = bool(v)
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO learning_settings(id, settings_json, updated_at) VALUES (1, ?, ?)",
+                    (json.dumps(cur, ensure_ascii=False), time.time()),
+                )
+        self._sync_research_preflight_file(cur)
+        return self.get_settings()
+
+    def _sync_research_preflight_file(self, settings: dict[str, Any] | None = None, *, last_completed_at: float | None = None) -> None:
+        """Atomically persist tiny read-only preflight JSON so idle scheduler ticks write 0 bytes to SSD."""
+        cfg = settings if settings is not None else self.get_settings()
+        pref_path = self.learning_dir / "research-preflight.json"
+        prev_last = 0.0
+        if last_completed_at is None and pref_path.is_file():
+            try:
+                prev_last = float(json.loads(pref_path.read_text(encoding="utf-8")).get("last_completed_at") or 0.0)
+            except Exception:
+                prev_last = 0.0
+        payload = {
+            "enabled": bool(cfg.get("enabled", True)),
+            "self_improvement_research": bool(cfg.get("self_improvement_research", False)),
+            "research_allow_gui_closed": bool(cfg.get("research_allow_gui_closed", True)),
+            "research_frequency": str(cfg.get("research_frequency") or "weekly"),
+            "last_completed_at": float(last_completed_at) if last_completed_at is not None else prev_last,
+        }
+        tmp = pref_path.with_suffix(".tmp")
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            try:
+                os.write(fd, json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, pref_path)
+        except OSError:
+            pass
+
+    # ---- Episodes ----
+
+    def record_episode(
+        self,
+        *,
+        provider: str,
+        model_id: str,
+        mode: str,
+        goal_signature: str,
+        domain_tags: list[str],
+        tool_chain: list[dict[str, Any]],
+        superseded_failures: list[dict[str, Any]],
+        applied_lesson_ids: list[str],
+        applied_skill_slugs: list[str] | None = None,
+        outcome_class: str,
+        verified: bool,
+        user_corrected: bool = False,
+        had_untrusted_input: bool = False,
+        duration_ms: int = 0,
+        tool_calls_count: int | None = None,
+        screenshots_count: int = 0,
+        input_tokens: int = 0,
+        cached_input_tokens: int = 0,
+        uncached_input_tokens: int = 0,
+        output_tokens: int = 0,
+        model_calls_count: int = 0,
+        ocr_calls_count: int = 0,
+        failed_calls_count: int = 0,
+        denied_calls_count: int = 0,
+        user_interventions_count: int = 0,
+        provider_switched: bool = False,
+        fallback_from: str = "",
+        continuation_rounds: int = 0,
+    ) -> dict[str, Any]:
+        settings = self.get_settings()
+        if not settings["enabled"]:
+            return {"ok": False, "reason": "Öğrenme kapalı."}
+        if outcome_class in ("first_attempt_success", "recovered_success") and not verified:
+            outcome_class = "partial"
+        clean_goal = strip_internal_prompt_context(goal_signature)
+        g_verdict = self.guard.inspect_text(clean_goal, max_len=240)
+        safe_goal = g_verdict.sanitized_text if g_verdict.allowed else "[gizlilik/güvenlik filtrelendi]"
+        eid = f"ep-{uuid.uuid4().hex[:12]}"
+        now = time.time()
+        tc_count = int(tool_calls_count) if tool_calls_count is not None else len(tool_chain or [])
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO learning_episodes(
+                        id, provider, model_id, mode, goal_signature, domain_tags_json,
+                        tool_chain_json, superseded_failures_json, applied_lesson_ids_json,
+                        applied_skill_slugs_json, outcome_class, verified, user_corrected,
+                        had_untrusted_input, duration_ms, tool_calls_count, screenshots_count,
+                        os_fingerprint, created_at,
+                        input_tokens, cached_input_tokens, uncached_input_tokens, output_tokens,
+                        model_calls_count, ocr_calls_count, failed_calls_count, denied_calls_count,
+                        user_interventions_count, provider_switched, fallback_from, continuation_rounds
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        eid,
+                        str(provider or "unknown")[:40],
+                        str(model_id or "")[:80],
+                        str(mode or "advice")[:24],
+                        safe_goal,
+                        json.dumps(list(domain_tags or [])[:12], ensure_ascii=False),
+                        json.dumps(list(tool_chain or [])[:120], ensure_ascii=False),
+                        json.dumps(list(superseded_failures or [])[:25], ensure_ascii=False),
+                        json.dumps(list(applied_lesson_ids or [])[:15], ensure_ascii=False),
+                        json.dumps(list(applied_skill_slugs or [])[:10], ensure_ascii=False),
+                        str(outcome_class or "partial")[:32],
+                        1 if verified else 0,
+                        1 if user_corrected else 0,
+                        1 if had_untrusted_input else 0,
+                        max(0, int(duration_ms or 0)),
+                        max(0, tc_count),
+                        max(0, int(screenshots_count or 0)),
+                        self.os_fingerprint,
+                        now,
+                        max(0, int(input_tokens or 0)),
+                        max(0, int(cached_input_tokens or 0)),
+                        max(0, int(uncached_input_tokens or 0)),
+                        max(0, int(output_tokens or 0)),
+                        max(0, int(model_calls_count or 0)),
+                        max(0, int(ocr_calls_count or 0)),
+                        max(0, int(failed_calls_count or 0)),
+                        max(0, int(denied_calls_count or 0)),
+                        max(0, int(user_interventions_count or 0)),
+                        1 if provider_switched else 0,
+                        str(fallback_from or "")[:40],
+                        max(0, int(continuation_rounds or 0)),
+                    ),
+                )
+        return {"ok": True, "id": eid}
+
+    def latest_episode(self, *, max_age_s: float = 1800.0, now_ts: float | None = None) -> dict[str, Any] | None:
+        """Most recent episode, if it ended within `max_age_s` (the turn a follow-up can refer to)."""
+        now = float(now_ts if now_ts is not None else time.time())
+        with self._lock:
+            r = self._conn.execute(
+                "SELECT id, created_at, verified, user_corrected, applied_skill_slugs_json FROM learning_episodes "
+                "ORDER BY created_at DESC LIMIT 1"
+            ).fetchone()
+        if r is None or now - float(r["created_at"] or 0) > max_age_s:
+            return None
+        return {"id": r["id"], "verified": bool(r["verified"]), "user_corrected": bool(r["user_corrected"]),
+                "applied_skill_slugs": json.loads(r["applied_skill_slugs_json"] or "[]")}
+
+    def mark_episode_corrected(self, episode_id: str) -> dict[str, Any]:
+        """The user said this episode's result was wrong: it is no longer a verified success, and lessons drawn
+        from it lose confidence (one failure observation each). Applied once per episode."""
+        with self._lock:
+            with self._conn:
+                row = self._conn.execute(
+                    "SELECT applied_skill_slugs_json, outcome_class FROM learning_episodes WHERE id=? AND user_corrected=0",
+                    (str(episode_id),),
+                ).fetchone()
+                if row is None:
+                    return {"ok": False, "reason": "not_found_or_already_corrected"}
+                self._conn.execute(
+                    "UPDATE learning_episodes SET user_corrected=1, verified=0, outcome_class=CASE WHEN outcome_class IN "
+                    "('first_attempt_success','recovered_success') THEN 'partial' ELSE outcome_class END WHERE id=?",
+                    (str(episode_id),),
+                )
+                needle = json.dumps(str(episode_id))
+                cur = self._conn.execute(
+                    "UPDATE learned_lessons SET beta=beta+1.0, updated_at=? "
+                    "WHERE instr(evidence_episode_ids, ?) > 0 AND trust_tier <> 'user_confirmed'",
+                    (time.time(), needle),
+                )
+        return {"ok": True, "lessons_penalized": cur.rowcount,
+                "was_success": row["outcome_class"] in ("first_attempt_success", "recovered_success"),
+                "applied_skill_slugs": json.loads(row["applied_skill_slugs_json"] or "[]")}
+
+    def list_episodes(self, *, limit: int = 40) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM learning_episodes ORDER BY created_at DESC LIMIT ?",
+                (max(1, min(200, int(limit))),),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            out.append({
+                "id": r["id"],
+                "provider": r["provider"],
+                "model_id": r["model_id"],
+                "mode": r["mode"],
+                "goal_signature": r["goal_signature"],
+                "domain_tags": json.loads(r["domain_tags_json"] or "[]"),
+                "tool_chain": json.loads(r["tool_chain_json"] or "[]"),
+                "superseded_failures": json.loads(r["superseded_failures_json"] or "[]"),
+                "applied_lesson_ids": json.loads(r["applied_lesson_ids_json"] or "[]"),
+                "applied_skill_slugs": json.loads(r["applied_skill_slugs_json"] or "[]"),
+                "outcome_class": r["outcome_class"],
+                "verified": bool(r["verified"]),
+                "user_corrected": bool(r["user_corrected"]),
+                "had_untrusted_input": bool(r["had_untrusted_input"]),
+                "duration_ms": int(r["duration_ms"] or 0),
+                "tool_calls_count": int(r["tool_calls_count"] or 0),
+                "screenshots_count": int(r["screenshots_count"] or 0),
+                "input_tokens": int(r["input_tokens"] or 0) if "input_tokens" in r.keys() else 0,
+                "cached_input_tokens": int(r["cached_input_tokens"] or 0) if "cached_input_tokens" in r.keys() else 0,
+                "uncached_input_tokens": int(r["uncached_input_tokens"] or 0) if "uncached_input_tokens" in r.keys() else 0,
+                "output_tokens": int(r["output_tokens"] or 0) if "output_tokens" in r.keys() else 0,
+                "model_calls_count": int(r["model_calls_count"] or 0) if "model_calls_count" in r.keys() else 0,
+                "ocr_calls_count": int(r["ocr_calls_count"] or 0) if "ocr_calls_count" in r.keys() else 0,
+                "failed_calls_count": int(r["failed_calls_count"] or 0) if "failed_calls_count" in r.keys() else 0,
+                "denied_calls_count": int(r["denied_calls_count"] or 0) if "denied_calls_count" in r.keys() else 0,
+                "user_interventions_count": int(r["user_interventions_count"] or 0) if "user_interventions_count" in r.keys() else 0,
+                "provider_switched": bool(r["provider_switched"]) if "provider_switched" in r.keys() else False,
+                "fallback_from": str(r["fallback_from"] or "") if "fallback_from" in r.keys() else "",
+                "continuation_rounds": int(r["continuation_rounds"] or 0) if "continuation_rounds" in r.keys() else 0,
+                "os_fingerprint": r["os_fingerprint"],
+                "created_at": float(r["created_at"]),
+            })
+        return out
+
+    def delete_episode(self, episode_id: str) -> bool:
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute("DELETE FROM learning_episodes WHERE id = ?", (str(episode_id or ""),))
+                return cur.rowcount > 0
+
+    # ---- Lessons (with Tombstone, Contradiction Resolution, Quarantine, Dual FTS5) ----
+
+    def _sync_fts_row(self, lid: str, title_tr: str, lesson_tr: str, alternative_tr: str, search_text: str) -> None:
+        self._conn.execute("DELETE FROM learned_lessons_fts_word WHERE id = ?", (lid,))
+        self._conn.execute("DELETE FROM learned_lessons_fts_tri WHERE id = ?", (lid,))
+        self._conn.execute(
+            "INSERT INTO learned_lessons_fts_word(id, title_tr, lesson_tr, alternative_tr, search_text) VALUES (?, ?, ?, ?, ?)",
+            (lid, title_tr, lesson_tr, alternative_tr, search_text),
+        )
+        self._conn.execute(
+            "INSERT INTO learned_lessons_fts_tri(id, search_text) VALUES (?, ?)",
+            (lid, search_text),
+        )
+
+    def _delete_fts_row(self, lid: str) -> None:
+        self._conn.execute("DELETE FROM learned_lessons_fts_word WHERE id = ?", (lid,))
+        self._conn.execute("DELETE FROM learned_lessons_fts_tri WHERE id = ?", (lid,))
+
+    def upsert_lesson(
+        self,
+        *,
+        kind: str,
+        scope_key: str,
+        title_tr: str,
+        lesson_tr: str,
+        alternative_tr: str = "",
+        source_origin: str = "distiller",
+        provider_origin: str = "shared",
+        trust_tier: str = "verified_auto",
+        status: str = "active",
+        alpha_delta: float = 1.0,
+        beta_delta: float = 0.0,
+        pinned: bool = False,
+        half_life_days: float = 45.0,
+        episode_id: str = "",
+        supersede_contradicting: bool = False,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        settings = self.get_settings()
+        if not settings["enabled"]:
+            return {"ok": False, "reason": "Öğrenme kapalı."}
+        if kind not in ALLOWED_LESSON_KINDS:
+            return {"ok": False, "reason": f"Geçersiz ders türü: {kind}"}
+        clean_scope = re.sub(r"[^A-Za-z0-9_.:/\->]", "", str(scope_key or "").strip())[:96]
+        if not clean_scope:
+            return {"ok": False, "reason": "Geçersiz kapsam anahtarı."}
+
+        v_title = self.guard.inspect_text(title_tr, max_len=160)
+        v_body = self.guard.inspect_text(lesson_tr, max_len=480)
+        v_alt = self.guard.inspect_text(alternative_tr, max_len=280) if alternative_tr else None
+        now = float(now_ts if now_ts is not None else time.time())
+
+        # Quarantine malicious / injection payloads instead of allowing them into active knowledge
+        rejected_reason = ""
+        if not v_title.allowed:
+            rejected_reason = v_title.reason
+        elif not v_body.allowed:
+            rejected_reason = v_body.reason
+        elif v_alt is not None and not v_alt.allowed:
+            rejected_reason = v_alt.reason
+
+        if rejected_reason:
+            # Never persist raw secrets or credentials even in quarantine!
+            is_secret_or_pii = any(
+                f in ("secret_detected", "credential_path", "personal_email")
+                for f in (*(v_title.flags), *(v_body.flags), *(v_alt.flags if v_alt else ()))
+            )
+            if is_secret_or_pii:
+                return {"ok": False, "quarantined": False, "blocked_secret": True, "reason": rejected_reason}
+            qid = f"les-q-{uuid.uuid4().hex[:10]}"
+            safe_q_title = "Engellenen şüpheli öğrenme girişimi"
+            safe_q_body = f"Kapsam: {clean_scope} · Güvenlik süzgeci tarafından karantinaya alındı."
+            with self._lock:
+                with self._conn:
+                    self._conn.execute(
+                        """
+                        INSERT INTO learned_lessons(
+                            id, kind, scope_key, title_tr, lesson_tr, alternative_tr, search_text,
+                            content_hash, status, trust_tier, source_origin, provider_origin,
+                            pinned, alpha, beta, use_count, half_life_days, last_verified_at,
+                            valid_from, valid_until, superseded_by, os_fingerprint,
+                            quarantine_reason, evidence_episode_ids, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, '', '', '', 'quarantined', 'untrusted', ?, ?, 0, 1.0, 3.0, 0, 7.0, ?, ?, NULL, '', ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            qid, kind, clean_scope, safe_q_title, safe_q_body,
+                            source_origin[:40], provider_origin[:40], now, now,
+                            self.os_fingerprint, rejected_reason[:240],
+                            json.dumps([episode_id] if episode_id else []), now, now,
+                        ),
+                    )
+            return {"ok": False, "quarantined": True, "id": qid, "reason": rejected_reason}
+
+        clean_title = v_title.sanitized_text
+        clean_body = v_body.sanitized_text
+        clean_alt = v_alt.sanitized_text if v_alt else ""
+        if not clean_title or not clean_body:
+            return {"ok": False, "reason": "Boş ders metni kaydedilmez."}
+
+        chash = _content_fingerprint(kind, clean_scope, f"{clean_title} {clean_body}")
+        search_text = build_fts_search_text(clean_scope, clean_title, clean_body, clean_alt)
+        eff_status = status if status in ALLOWED_LESSON_STATUSES else "active"
+
+        with self._lock:
+            # Anti-resurrection check: if user deleted this exact lesson, NEVER resurrect automatically!
+            if source_origin != "user_direct":
+                tomb = self._conn.execute(
+                    "SELECT content_hash FROM deleted_tombstones WHERE content_hash = ?",
+                    (chash,),
+                ).fetchone()
+                if tomb is not None:
+                    return {"ok": False, "tombstone_blocked": True, "reason": "Kullanıcı tarafından silinen ders diriltilmedi."}
+
+            existing = self._conn.execute(
+                """
+                SELECT * FROM learned_lessons
+                WHERE kind = ? AND scope_key = ? AND superseded_by = '' AND status <> 'quarantined'
+                ORDER BY updated_at DESC LIMIT 1
+                """,
+                (kind, clean_scope),
+            ).fetchone()
+
+            if existing is not None:
+                same_meaning = (
+                    existing["content_hash"] == chash
+                    or normalize_turkish_text(existing["lesson_tr"]) == normalize_turkish_text(clean_body)
+                )
+                if same_meaning and not supersede_contradicting:
+                    ev_ids = json.loads(existing["evidence_episode_ids"] or "[]")
+                    if episode_id and episode_id not in ev_ids:
+                        ev_ids = (ev_ids + [episode_id])[-20:]
+                    new_alpha = float(existing["alpha"]) + max(0.0, float(alpha_delta))
+                    new_beta = float(existing["beta"]) + max(0.0, float(beta_delta))
+                    new_use = int(existing["use_count"]) + (1 if alpha_delta > 0 else 0)
+                    new_status = existing["status"]
+                    if new_status == "candidate" and eff_status == "active" and new_alpha >= 3.0:
+                        new_status = "active"
+                    new_tier = "user_confirmed" if trust_tier == "user_confirmed" else existing["trust_tier"]
+                    new_pinned = 1 if (pinned or int(existing["pinned"])) else 0
+                    with self._conn:
+                        self._conn.execute(
+                            """
+                            UPDATE learned_lessons
+                            SET title_tr=?, lesson_tr=?, alternative_tr=?, search_text=?,
+                                status=?, trust_tier=?, pinned=?, alpha=?, beta=?, use_count=?,
+                                last_verified_at=?, os_fingerprint=?, evidence_episode_ids=?, updated_at=?
+                            WHERE id=?
+                            """,
+                            (
+                                clean_title, clean_body, clean_alt or existing["alternative_tr"], search_text,
+                                new_status, new_tier, new_pinned, new_alpha, new_beta, new_use,
+                                now, self.os_fingerprint, json.dumps(ev_ids), now, existing["id"],
+                            ),
+                        )
+                        self._sync_fts_row(existing["id"], clean_title, clean_body, clean_alt or existing["alternative_tr"], search_text)
+                    return {"ok": True, "id": existing["id"], "action": "reinforced", "status": new_status}
+
+                # Contradiction / replacement: bi-temporally supersede the old lesson!
+                new_id = f"les-{uuid.uuid4().hex[:10]}"
+                with self._conn:
+                    self._conn.execute(
+                        "UPDATE learned_lessons SET status='deprecated', valid_until=?, superseded_by=?, updated_at=? WHERE id=?",
+                        (now, new_id, now, existing["id"]),
+                    )
+                    self._delete_fts_row(existing["id"])
+                    self._conn.execute(
+                        """
+                        INSERT INTO learned_lessons(
+                            id, kind, scope_key, title_tr, lesson_tr, alternative_tr, search_text,
+                            content_hash, status, trust_tier, source_origin, provider_origin,
+                            pinned, alpha, beta, use_count, half_life_days, last_verified_at,
+                            valid_from, valid_until, superseded_by, os_fingerprint,
+                            quarantine_reason, evidence_episode_ids, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, NULL, '', ?, '', ?, ?, ?)
+                        """,
+                        (
+                            new_id, kind, clean_scope, clean_title, clean_body, clean_alt, search_text,
+                            chash, eff_status, trust_tier, source_origin[:40], provider_origin[:40],
+                            1 if pinned else 0, max(1.0, 1.0 + float(alpha_delta)), max(1.0, 1.0 + float(beta_delta)),
+                            float(half_life_days), now, now, self.os_fingerprint,
+                            json.dumps([episode_id] if episode_id else []), now, now,
+                        ),
+                    )
+                    self._sync_fts_row(new_id, clean_title, clean_body, clean_alt, search_text)
+                return {"ok": True, "id": new_id, "action": "superseded", "superseded_id": existing["id"], "status": eff_status}
+
+            # Fresh insert
+            new_id = f"les-{uuid.uuid4().hex[:10]}"
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO learned_lessons(
+                        id, kind, scope_key, title_tr, lesson_tr, alternative_tr, search_text,
+                        content_hash, status, trust_tier, source_origin, provider_origin,
+                        pinned, alpha, beta, use_count, half_life_days, last_verified_at,
+                        valid_from, valid_until, superseded_by, os_fingerprint,
+                        quarantine_reason, evidence_episode_ids, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, NULL, '', ?, '', ?, ?, ?)
+                    """,
+                    (
+                        new_id, kind, clean_scope, clean_title, clean_body, clean_alt, search_text,
+                        chash, eff_status, trust_tier, source_origin[:40], provider_origin[:40],
+                        1 if pinned else 0, max(1.0, 1.0 + float(alpha_delta)), max(1.0, 1.0 + float(beta_delta)),
+                        float(half_life_days), now, now, self.os_fingerprint,
+                        json.dumps([episode_id] if episode_id else []), now, now,
+                    ),
+                )
+                self._sync_fts_row(new_id, clean_title, clean_body, clean_alt, search_text)
+            return {"ok": True, "id": new_id, "action": "created", "status": eff_status}
+
+    def reinforce_lesson_ids(self, lesson_ids: list[str], *, succeeded: bool) -> int:
+        if not lesson_ids:
+            return 0
+        now = time.time()
+        updated = 0
+        with self._lock:
+            with self._conn:
+                for lid in lesson_ids[:10]:
+                    row = self._conn.execute(
+                        "SELECT id, alpha, beta, use_count, success_count, failure_count, status "
+                        "FROM learned_lessons WHERE id=? AND status='active'",
+                        (str(lid),),
+                    ).fetchone()
+                    if row is None:
+                        continue
+                    a = float(row["alpha"]) + (1.0 if succeeded else 0.0)
+                    b = float(row["beta"]) + (0.0 if succeeded else 1.5)
+                    use_c = int(row["use_count"]) + 1
+                    succ_c = int(row["success_count"] or 0) + (1 if succeeded else 0)
+                    fail_c = int(row["failure_count"] or 0) + (0 if succeeded else 1)
+                    utility = round((succ_c - fail_c) / max(1, succ_c + fail_c), 4)
+                    # Auto-degrade if contradiction ratio becomes severe
+                    disproven = not succeeded and b >= 4.0 and (a / (a + b)) < 0.35
+                    new_st = "deprecated" if disproven else row["status"]
+                    val_st = "disproven" if disproven else "valid"
+                    self._conn.execute(
+                        "UPDATE learned_lessons SET alpha=?, beta=?, use_count=?, success_count=?, failure_count=?, "
+                        "measured_utility=?, last_used_at=?, validity_status=?, status=?, last_verified_at=?, updated_at=? WHERE id=?",
+                        (a, b, use_c, succ_c, fail_c, utility, now, val_st, new_st, now, now, row["id"]),
+                    )
+                    if new_st != "active":
+                        self._delete_fts_row(row["id"])
+                    updated += 1
+        return updated
+
+    def set_lesson_state(self, lesson_id: str, *, status: str | None = None, pinned: bool | None = None) -> bool:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM learned_lessons WHERE id = ?", (str(lesson_id),)).fetchone()
+            if row is None:
+                return False
+            # Quarantined lessons can NEVER be flipped directly to active
+            if status is not None:
+                if status not in ALLOWED_LESSON_STATUSES:
+                    return False
+                if row["status"] == "quarantined" and status == "active":
+                    return False
+            new_st = status if status is not None else row["status"]
+            new_pin = (1 if pinned else 0) if pinned is not None else int(row["pinned"])
+            with self._conn:
+                self._conn.execute(
+                    "UPDATE learned_lessons SET status=?, pinned=?, updated_at=? WHERE id=?",
+                    (new_st, new_pin, time.time(), row["id"]),
+                )
+                if new_st in ("active", "candidate"):
+                    self._sync_fts_row(row["id"], row["title_tr"], row["lesson_tr"], row["alternative_tr"], row["search_text"])
+                else:
+                    self._delete_fts_row(row["id"])
+            return True
+
+    def backup(self, tag: str) -> Path:
+        """Consistent online copy (sqlite backup API) under learning/backups, 0o600; returns its path."""
+        safe = re.sub(r"[^a-z0-9-]+", "-", str(tag).lower()).strip("-") or "backup"
+        bdir = self.learning_dir / "backups"
+        bdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        dest = bdir / f"learning-{safe}-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}.sqlite3"
+        fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
+        with self._lock:
+            target = sqlite3.connect(str(dest))
+            try:
+                self._conn.backup(target)
+            finally:
+                target.close()
+        return dest
+
+    def list_backups(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        """List available reversible SQLite backups under learning/backups newest-first."""
+        bdir = self.learning_dir / "backups"
+        if not bdir.is_dir():
+            return []
+        rows: list[dict[str, Any]] = []
+        for p in sorted(bdir.glob("*.sqlite3"), key=lambda x: x.stat().st_mtime if x.exists() else 0.0, reverse=True):
+            try:
+                if p.is_symlink() or not p.is_file():
+                    continue
+                st = p.stat()
+                rows.append({
+                    "name": p.name,
+                    "path": str(p),
+                    "size_bytes": st.st_size,
+                    "created_at": st.st_mtime,
+                })
+            except OSError:
+                continue
+            if len(rows) >= max(1, int(limit)):
+                break
+        return rows
+
+    def restore_backup(self, filename: str) -> dict[str, Any]:
+        """Reversibly restore a learning SQLite backup (taking a safety backup of current state first)."""
+        safe_name = Path(str(filename or "").strip()).name
+        if not safe_name or not safe_name.endswith(".sqlite3") or "/" in safe_name or ".." in safe_name:
+            return {"ok": False, "reason": "Geçersiz yedek dosya adı."}
+        bdir = (self.learning_dir / "backups").resolve()
+        src = (bdir / safe_name).resolve()
+        try:
+            src.relative_to(bdir)
+        except ValueError:
+            return {"ok": False, "reason": "Yedek yolu izin verilen klasör dışında."}
+        if not src.is_file() or src.is_symlink():
+            return {"ok": False, "reason": "Yedek dosyası bulunamadı."}
+        try:
+            safety = self.backup("before-restore")
+        except (OSError, sqlite3.Error) as exc:
+            return {"ok": False, "reason": f"Ön güvenlik yedeği alınamadı: {exc}"}
+        with self._lock:
+            src_conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
+            try:
+                chk = src_conn.execute("PRAGMA integrity_check;").fetchone()
+                if not chk or str(chk[0]).lower() != "ok":
+                    return {"ok": False, "reason": "Yedek dosyası bütünlük denetiminden geçemedi."}
+                src_conn.backup(self._conn)
+                self._conn.commit()
+            finally:
+                src_conn.close()
+        self._ensure_v2_columns()
+        return {"ok": True, "restored": safe_name, "safety_backup": safety.name}
+
+    def prune_backups(self, *, keep: int = 12) -> int:
+        """Rotate old automatic maintenance backups while keeping the newest `keep` backups."""
+        bdir = self.learning_dir / "backups"
+        if not bdir.is_dir():
+            return 0
+        auto_files = sorted(
+            (p for p in bdir.glob("learning-maint-*.sqlite3") if p.is_file() and not p.is_symlink()),
+            key=lambda x: x.stat().st_mtime if x.exists() else 0.0,
+            reverse=True,
+        )
+        removed = 0
+        for old_p in auto_files[max(3, int(keep)):]:
+            try:
+                old_p.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                continue
+        return removed
+
+    def record_maintenance_run(
+        self,
+        *,
+        cadence: str,
+        status: str,
+        summary_tr: str,
+        stats: dict[str, Any] | None = None,
+        backup_path: str = "",
+        deferred_reason: str = "",
+    ) -> str:
+        rid = f"maint-{uuid.uuid4().hex[:10]}"
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO learning_maintenance_runs(
+                        id, cadence, status, deferred_reason, backup_path, summary_tr, stats_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        rid,
+                        str(cadence or "daily")[:24],
+                        str(status or "completed")[:24],
+                        str(deferred_reason or "")[:200],
+                        str(backup_path or "")[:300],
+                        str(summary_tr or "")[:600],
+                        json.dumps(stats or {}, ensure_ascii=False),
+                        time.time(),
+                    ),
+                )
+        return rid
+
+    def list_maintenance_runs(self, *, limit: int = 10) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM learning_maintenance_runs ORDER BY created_at DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["stats"] = json.loads(d.pop("stats_json", "{}") or "{}")
+            except Exception:
+                d["stats"] = {}
+            out.append(d)
+        return out
+
+    def set_lessons_status(self, lesson_ids: list[str], status: str) -> int:
+        """Bulk, reversible status change (clean-up / category reset). Quarantine rules of set_lesson_state hold."""
+        n = 0
+        for lid in dict.fromkeys(str(x) for x in lesson_ids if str(x).strip()):
+            if self.set_lesson_state(lid, status=status):
+                n += 1
+        return n
+
+    def lesson_rows(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute("SELECT * FROM learned_lessons").fetchall()]
+
+    def mark_episodes_corrected(self, episode_ids: list[str]) -> int:
+        """A success the owner corrected next becomes 'partial' + user_corrected (reversible via backup only)."""
+        ids = [str(x) for x in dict.fromkeys(episode_ids) if str(x).strip()]
+        if not ids:
+            return 0
+        with self._lock:
+            with self._conn:
+                cur = self._conn.executemany(
+                    "UPDATE learning_episodes SET outcome_class='partial', user_corrected=1, verified=0 "
+                    "WHERE id=? AND outcome_class IN ('first_attempt_success','recovered_success')",
+                    [(i,) for i in ids],
+                )
+            return int(cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0)
+
+    def delete_lesson(self, lesson_id: str) -> bool:
+        """Delete lesson permanently AND record anti-resurrection tombstone."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, content_hash, scope_key FROM learned_lessons WHERE id = ?",
+                (str(lesson_id),),
+            ).fetchone()
+            if row is None:
+                return False
+            with self._conn:
+                if row["content_hash"]:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO deleted_tombstones(content_hash, scope_key, deleted_at) VALUES (?, ?, ?)",
+                        (row["content_hash"], row["scope_key"], time.time()),
+                    )
+                self._delete_fts_row(row["id"])
+                self._conn.execute("DELETE FROM learned_lessons WHERE id = ?", (row["id"],))
+            return True
+
+    def _row_to_lesson(self, r: sqlite3.Row, *, now_ts: float | None = None) -> dict[str, Any]:
+        now = float(now_ts if now_ts is not None else time.time())
+        last_act = float(r["last_verified_at"] or r["updated_at"] or now)
+        conf, weight = fademem_confidence(
+            float(r["alpha"]),
+            float(r["beta"]),
+            last_activity_ts=last_act,
+            now_ts=now,
+            use_count=int(r["use_count"]),
+            half_life_days=float(r["half_life_days"]),
+            pinned=bool(r["pinned"]),
+        )
+        return {
+            "id": r["id"],
+            "kind": r["kind"],
+            "scope_key": r["scope_key"],
+            "title_tr": r["title_tr"],
+            "lesson_tr": r["lesson_tr"],
+            "alternative_tr": r["alternative_tr"],
+            "status": r["status"],
+            "trust_tier": r["trust_tier"],
+            "source_origin": r["source_origin"],
+            "provider_origin": r["provider_origin"],
+            "pinned": bool(r["pinned"]),
+            "alpha": float(r["alpha"]),
+            "beta": float(r["beta"]),
+            "confidence": round(conf, 4),
+            "decay_weight": round(weight, 4),
+            "use_count": int(r["use_count"]),
+            "half_life_days": float(r["half_life_days"]),
+            "last_verified_at": float(r["last_verified_at"]),
+            "valid_from": r["valid_from"],
+            "valid_until": r["valid_until"],
+            "superseded_by": r["superseded_by"],
+            "os_fingerprint": r["os_fingerprint"],
+            "needs_revalidation": r["os_fingerprint"] != self.os_fingerprint,
+            "quarantine_reason": r["quarantine_reason"],
+            "evidence_episode_ids": json.loads(r["evidence_episode_ids"] or "[]"),
+            "created_at": float(r["created_at"]),
+            "updated_at": float(r["updated_at"]),
+        }
+
+    def list_lessons(
+        self,
+        *,
+        status: str = "",
+        kind: str = "",
+        include_quarantined: bool = False,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        clauses = ["superseded_by = ''"]
+        params: list[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        elif not include_quarantined:
+            clauses.append("status <> 'quarantined'")
+        if kind:
+            clauses.append("kind = ?")
+            params.append(kind)
+        params.append(max(1, min(500, int(limit))))
+        sql = f"SELECT * FROM learned_lessons WHERE {' AND '.join(clauses)} ORDER BY pinned DESC, updated_at DESC LIMIT ?"
+        now = time.time()
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [self._row_to_lesson(r, now_ts=now) for r in rows]
+
+    def search_lessons(
+        self,
+        query: str,
+        *,
+        limit: int = 5,
+        include_candidates: bool = False,
+        use_synonyms: bool = True,
+        now_ts: float | None = None,
+        require_relevance: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Dual SQLite FTS5 (`unicode61` stemmed + `trigram`) + Turkish Synsets + Zero-RAM Candidate IDF Reranking.
+
+        `require_relevance` (per-turn injection into a model prompt) keeps only lessons that share real topic
+        words with the request; the Learning Center search leaves it off and stays broad."""
+        q_folded = normalize_turkish_text(query)
+        # Keep every distinct topic word (deduplicated by stem), not just the first ten: a long request
+        # names its topic first and its method last ("... rehber taslağı ... önizlemede görselleri doğrula"),
+        # and the old positional cut dropped exactly the words that match a learned method (2026-12-14).
+        raw_tokens: list[str] = []
+        seen_stems: set[str] = set()
+        for tok in re.findall(r"[a-z0-9]{2,}", q_folded):
+            if tok in _TR_STOPWORDS:
+                continue
+            stem_key = turkish_light_stem(tok)
+            if stem_key in seen_stems:
+                continue
+            seen_stems.add(stem_key)
+            raw_tokens.append(tok)
+            if len(raw_tokens) >= 28:
+                break
+        if not raw_tokens:
+            return []
+
+        now = float(now_ts if now_ts is not None else time.time())
+        allowed_statuses = ("active", "candidate") if include_candidates else ("active",)
+        status_placeholders = ",".join("?" for _ in allowed_statuses)
+
+        word_terms: list[str] = []
+        seen_t: set[str] = set()
+        q_stems: set[str] = set()
+        for tok in raw_tokens:
+            st = turkish_light_stem(tok)
+            if len(tok) >= 2:
+                q_stems.add(tok)
+            if len(st) >= 2:
+                q_stems.add(st)
+            for cand in (tok, st):
+                c = re.sub(r"[^a-z0-9]", "", cand)
+                if len(c) >= 2 and c not in seen_t:
+                    seen_t.add(c)
+                    word_terms.append(f'"{c}"*')
+        word_expr = " OR ".join(word_terms[:48])
+
+        tri_tokens: list[str] = []
+        seen_tri: set[str] = set()
+        for t in raw_tokens:
+            for cand in (turkish_light_stem(t), t):
+                if len(cand) >= 3 and cand not in seen_tri:
+                    seen_tri.add(cand)
+                    tri_tokens.append(cand)
+                    break
+            if len(tri_tokens) >= 6:
+                break
+        tri_expr = " OR ".join(f'"{t}"' for t in tri_tokens) if tri_tokens else ""
+
+        syn_terms = expand_turkish_query_synonyms(query, max_expansions=14) if use_synonyms else []
+        syn_expr = " OR ".join(f'"{t}"*' for t in syn_terms) if syn_terms else ""
+        syn_stem_set = set(syn_terms)
+
+        rrf_scores: dict[str, float] = {}
+        row_map: dict[str, sqlite3.Row] = {}
+
+        with self._lock:
+            if word_expr:
+                try:
+                    w_rows = self._conn.execute(
+                        f"""
+                        SELECT l.*, bm25(learned_lessons_fts_word) AS bm25_score
+                        FROM learned_lessons_fts_word f
+                        JOIN learned_lessons l ON l.id = f.id
+                        WHERE learned_lessons_fts_word MATCH ?
+                          AND l.status IN ({status_placeholders})
+                          AND l.superseded_by = ''
+                        ORDER BY bm25(learned_lessons_fts_word) ASC
+                        LIMIT 20
+                        """,
+                        (word_expr, *allowed_statuses),
+                    ).fetchall()
+                    for rank, r in enumerate(w_rows, start=1):
+                        lid = r["id"]
+                        row_map[lid] = r
+                        rrf_scores[lid] = rrf_scores.get(lid, 0.0) + (1.35 / (60.0 + rank))
+                except sqlite3.Error:
+                    pass
+
+            if tri_expr:
+                try:
+                    t_rows = self._conn.execute(
+                        f"""
+                        SELECT l.*, bm25(learned_lessons_fts_tri) AS bm25_score
+                        FROM learned_lessons_fts_tri f
+                        JOIN learned_lessons l ON l.id = f.id
+                        WHERE learned_lessons_fts_tri MATCH ?
+                          AND l.status IN ({status_placeholders})
+                          AND l.superseded_by = ''
+                        ORDER BY bm25(learned_lessons_fts_tri) ASC
+                        LIMIT 14
+                        """,
+                        (tri_expr, *allowed_statuses),
+                    ).fetchall()
+                    for rank, r in enumerate(t_rows, start=1):
+                        lid = r["id"]
+                        row_map[lid] = r
+                        rrf_scores[lid] = rrf_scores.get(lid, 0.0) + (0.95 / (60.0 + rank))
+                except sqlite3.Error:
+                    pass
+
+            if syn_expr:
+                try:
+                    s_rows = self._conn.execute(
+                        f"""
+                        SELECT l.*, bm25(learned_lessons_fts_word) AS bm25_score
+                        FROM learned_lessons_fts_word f
+                        JOIN learned_lessons l ON l.id = f.id
+                        WHERE learned_lessons_fts_word MATCH ?
+                          AND l.status IN ({status_placeholders})
+                          AND l.superseded_by = ''
+                        ORDER BY bm25(learned_lessons_fts_word) ASC
+                        LIMIT 20
+                        """,
+                        (syn_expr, *allowed_statuses),
+                    ).fetchall()
+                    for rank, r in enumerate(s_rows, start=1):
+                        lid = r["id"]
+                        row_map[lid] = r
+                        rrf_scores[lid] = rrf_scores.get(lid, 0.0) + (0.85 / (60.0 + rank))
+                except sqlite3.Error:
+                    pass
+
+        if not row_map:
+            return []
+
+        cand_stems: dict[str, set[str]] = {}
+        cand_df: dict[str, int] = {}
+        n_cands = len(row_map)
+        for lid, r in row_map.items():
+            stems = set(re.findall(r"[a-z0-9]{2,}", str(r["search_text"] or "")))
+            cand_stems[lid] = stems
+            for st in stems:
+                if st in q_stems or st in syn_stem_set:
+                    cand_df[st] = cand_df.get(st, 0) + 1
+
+        ranked: list[tuple[float, dict[str, Any]]] = []
+        for lid, r in row_map.items():
+            item = self._row_to_lesson(r, now_ts=now)
+            ds = cand_stems[lid]
+            exact_idf = sum(
+                math.log((2.0 + n_cands) / (1.0 + cand_df.get(s, 1)))
+                for s in (q_stems & ds)
+            )
+            syn_idf = sum(
+                math.log((2.0 + n_cands) / (1.0 + cand_df.get(s, 1)))
+                for s in (syn_stem_set & ds)
+            )
+            tier_mult = 1.20 if item["trust_tier"] == "user_confirmed" else 1.0
+            pin_bonus = 1.12 if item["pinned"] else 1.0
+            base_score = rrf_scores[lid] * 18.0 + exact_idf * 1.45 + syn_idf * 0.90
+            final_score = base_score * (0.55 + 0.45 * item["decay_weight"]) * tier_mult * pin_bonus
+            item["search_score"] = round(final_score, 6)
+            ranked.append((final_score, item))
+
+        ranked.sort(key=lambda x: (x[0], x[1]["confidence"], x[1]["updated_at"]), reverse=True)
+        target_limit = max(1, min(30, int(limit)))
+        clean_out: list[dict[str, Any]] = []
+        topic_stems = _topic_stems(q_stems) if require_relevance else set()
+        for _score, item in ranked:
+            if require_relevance and not _lesson_is_relevant(topic_stems, cand_stems[item["id"]], item):
+                continue
+            if not self.guard.inspect_text(f"{item['title_tr']} {item['lesson_tr']}").allowed:
+                continue
+            if (not include_candidates and item.get("trust_tier") == "untrusted_candidate"
+                    and float(item.get("alpha") or 0.0) < 3.0):
+                # Anti-poisoning: a lesson derived from untrusted input (web pages, forums) needs a second
+                # independent verification before it can steer a task, even if an older version marked it active.
+                continue
+            clean_out.append(item)
+            if len(clean_out) >= target_limit:
+                break
+        return clean_out
+
+    # ---- Real Measured Impact Metrics (Zero Fabrication) ----
+
+    def compute_impact_metrics(self) -> dict[str, Any]:
+        """Compute strictly real, measured speed / error-prevention / quota-saving / screenshot-reduction metrics."""
+        with self._lock:
+            dp_rows = self._conn.execute(
+                "SELECT app_id, action_kind, method_tier, success_count, ewma_latency_ms, screenshots_ema "
+                "FROM desktop_method_profiles WHERE success_count >= 1"
+            ).fetchall()
+            ep_rows = self._conn.execute(
+                "SELECT outcome_class, domain_tags_json, applied_lesson_ids_json, applied_skill_slugs_json, "
+                "superseded_failures_json, user_corrected, duration_ms, tool_calls_count, screenshots_count "
+                "FROM learning_episodes"
+            ).fetchall()
+
+        grouped_dp: dict[tuple[str, str], list[tuple[str, float, float]]] = {}
+        for r in dp_rows:
+            grouped_dp.setdefault((r["app_id"], r["action_kind"]), []).append(
+                (r["method_tier"], float(r["ewma_latency_ms"]), float(r["screenshots_ema"] or 0.0))
+            )
+
+        speed_deltas_ms: list[float] = []
+        speed_ratios: list[float] = []
+        saved_screenshots_dp = 0.0
+        for _key, tiers in grouped_dp.items():
+            if len(tiers) >= 2:
+                lats = [t[1] for t in tiers if t[1] > 0]
+                if len(lats) >= 2 and max(lats) > min(lats):
+                    slowest = max(lats)
+                    fastest = min(lats)
+                    speed_deltas_ms.append(slowest - fastest)
+                    speed_ratios.append((slowest - fastest) / slowest)
+                shots = [t[2] for t in tiers]
+                if max(shots) > min(shots):
+                    saved_screenshots_dp += max(shots) - min(shots)
+
+        recovery_durs: list[int] = []
+        cold_durs_by_domain: dict[str, list[int]] = {}
+        learned_durs_by_domain: dict[str, list[int]] = {}
+        learned_fast_durs: list[int] = []
+        recovery_shots: list[int] = []
+        learned_shots: list[int] = []
+        prevented_errors = 0
+        saved_retry_steps = 0
+
+        for r in ep_rows:
+            oc = str(r["outcome_class"])
+            dur = int(r["duration_ms"] or 0)
+            shots = int(r["screenshots_count"] or 0)
+            applied = json.loads(r["applied_lesson_ids_json"] or "[]")
+            applied_sk = json.loads(r["applied_skill_slugs_json"] or "[]")
+            tags = json.loads(r["domain_tags_json"] or "[]") if "domain_tags_json" in r.keys() else []
+            dom_key = str(tags[0]) if tags else "general"
+            if oc == "recovered_success":
+                if dur > 0:
+                    recovery_durs.append(dur)
+                recovery_shots.append(shots)
+            elif oc == "first_attempt_success" and not (applied or applied_sk) and dur > 0:
+                cold_durs_by_domain.setdefault(dom_key, []).append(dur)
+            if (applied or applied_sk) and oc == "first_attempt_success" and not int(r["user_corrected"]):
+                prevented_errors += 1
+                saved_retry_steps += 1
+                if dur > 0:
+                    learned_fast_durs.append(dur)
+                    learned_durs_by_domain.setdefault(dom_key, []).append(dur)
+                learned_shots.append(shots)
+
+        if not speed_deltas_ms and recovery_durs and learned_fast_durs:
+            avg_cold = sum(recovery_durs) / len(recovery_durs)
+            avg_learned = sum(learned_fast_durs) / len(learned_fast_durs)
+            if avg_cold > avg_learned:
+                speed_deltas_ms.append(avg_cold - avg_learned)
+                speed_ratios.append((avg_cold - avg_learned) / avg_cold)
+
+        if not speed_deltas_ms:
+            for dom, l_durs in learned_durs_by_domain.items():
+                c_durs = cold_durs_by_domain.get(dom)
+                if c_durs and l_durs:
+                    avg_c = sum(c_durs) / len(c_durs)
+                    avg_l = sum(l_durs) / len(l_durs)
+                    if avg_c > avg_l:
+                        speed_deltas_ms.append(avg_c - avg_l)
+                        speed_ratios.append((avg_c - avg_l) / avg_c)
+
+        if saved_screenshots_dp <= 0 and recovery_shots and learned_shots:
+            diff_sh = (sum(recovery_shots) / len(recovery_shots)) - (sum(learned_shots) / len(learned_shots))
+            if diff_sh > 0:
+                saved_screenshots_dp = diff_sh
+
+        speed_measured = len(speed_deltas_ms) > 0
+        avg_saved_ms = (sum(speed_deltas_ms) / len(speed_deltas_ms)) if speed_measured else 0.0
+        avg_pct = (sum(speed_ratios) / len(speed_ratios)) * 100.0 if speed_measured else 0.0
+        shots_saved = round(saved_screenshots_dp, 1)
+
+        return {
+            "any_measured": bool(speed_measured or prevented_errors > 0 or saved_retry_steps > 0 or shots_saved > 0),
+            "speed_gain": {
+                "measured": speed_measured,
+                "samples": len(speed_deltas_ms),
+                "avg_saved_ms": round(avg_saved_ms, 1),
+                "avg_faster_pct": round(avg_pct, 1),
+                "display_value": f"%{round(avg_pct)} daha hızlı" if speed_measured else "",
+                "display_detail": (
+                    f"Ortalama {avg_saved_ms / 1000.0:.2f} sn kazanç ({len(speed_deltas_ms)} karşılaştırma)"
+                    if speed_measured else ""
+                ),
+            },
+            "error_prevention": {
+                "measured": prevented_errors > 0,
+                "count": prevented_errors,
+                "display_value": str(prevented_errors) if prevented_errors > 0 else "",
+                "display_detail": (
+                    f"Öğrenilen derslerle ilk denemede tamamlanan {prevented_errors} görev"
+                    if prevented_errors > 0 else ""
+                ),
+            },
+            "quota_saving": {
+                "measured": saved_retry_steps > 0 or shots_saved > 0,
+                "avoided_steps": saved_retry_steps,
+                "saved_screenshots": shots_saved,
+                "extra_learning_tokens": 0,
+                "display_value": (
+                    f"{saved_retry_steps} adım · {shots_saved:g} ekran görüntüsü"
+                    if (saved_retry_steps > 0 and shots_saved > 0)
+                    else (
+                        f"{saved_retry_steps} gereksiz adım"
+                        if saved_retry_steps > 0
+                        else (f"{shots_saved:g} az ekran görüntüsü" if shots_saved > 0 else "")
+                    )
+                ),
+                "display_detail": (
+                    "Önlenen tekrar turu · Öğrenme için harcanan ek kota: 0"
+                    if (saved_retry_steps > 0 or shots_saved > 0) else ""
+                ),
+            },
+        }
+
+    # ---- Legacy OperationalMemoryStore Read-Only Idempotent Migration ----
+
+    def migrate_from_operational_memory_db(self, legacy_db_path: Path) -> int:
+        legacy_path = Path(legacy_db_path)
+        if not legacy_path.is_file():
+            return 0
+        migrated = 0
+        con = sqlite3.connect(f"file:{legacy_path}?mode=ro", uri=True)
+        con.row_factory = sqlite3.Row
+        try:
+            rows = con.execute("SELECT * FROM operational_lessons").fetchall()
+        except sqlite3.Error:
+            return 0
+        finally:
+            con.close()
+        from ..plain_turkish import humanize_capability
+        for r in rows:
+            kind_s = str(r["kind"])
+            scope_s = str(r["scope_key"])
+            cap_tr = humanize_capability(scope_s)
+            cap_cap = (cap_tr[0].upper() + cap_tr[1:]) if cap_tr else "İlgili işlem"
+            if kind_s == "alternative_strategy":
+                nice_title = f"{cap_cap} için alternatif yöntem"
+            elif kind_s == "app_limitation":
+                nice_title = f"{cap_cap} sınırlaması"
+            elif kind_s == "tool_error":
+                nice_title = f"{cap_cap}: karşılaşılan hata"
+            else:
+                nice_title = f"{cap_cap} için çalışma yöntemi"
+            res = self.upsert_lesson(
+                kind=kind_s,
+                scope_key=scope_s,
+                title_tr=nice_title,
+                lesson_tr=str(r["summary_tr"]),
+                alternative_tr=str(r["alternative_tr"] or ""),
+                source_origin="migrated_v0",
+                provider_origin="shared",
+                alpha_delta=max(1.0, float(r["success_count"] or 1)),
+                beta_delta=float(r["failure_count"] or 0),
+            )
+            if res.get("ok"):
+                migrated += 1
+        return migrated
+
+    # ---- Bundled Ready Skill Per-Profile State (Phase 6.8) ----
+
+    def get_bundled_skill_states(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM bundled_skill_state").fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            out[str(r["slug"])] = {
+                "slug": str(r["slug"]),
+                "enabled": bool(r["enabled"]),
+                "success_count": int(r["success_count"] or 0),
+                "failure_count": int(r["failure_count"] or 0),
+                "consecutive_failures": int(r["consecutive_failures"] or 0),
+                "evolved_reason_tr": str(r["evolved_reason_tr"] or ""),
+                "updated_at": float(r["updated_at"] or 0.0),
+            }
+        return out
+
+    def set_bundled_skill_enabled(self, slug: str, enabled: bool) -> bool:
+        clean = str(slug or "").strip().lower()
+        if not clean:
+            return False
+        now = time.time()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO bundled_skill_state(slug, enabled, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(slug) DO UPDATE SET enabled=excluded.enabled, updated_at=excluded.updated_at
+                """,
+                (clean, 1 if enabled else 0, now),
+            )
+        return True
+
+    def record_bundled_skill_outcome(self, slug: str, *, succeeded: bool) -> dict[str, Any]:
+        clean = str(slug or "").strip().lower()
+        if not clean:
+            return {"ok": False, "reason": "Geçersiz beceri adı."}
+        now = time.time()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM bundled_skill_state WHERE slug = ?",
+                (clean,),
+            ).fetchone()
+            enabled = bool(row["enabled"]) if row is not None else True
+            succ = (int(row["success_count"] or 0) if row is not None else 0) + (1 if succeeded else 0)
+            fail = (int(row["failure_count"] or 0) if row is not None else 0) + (0 if succeeded else 1)
+            consec = 0 if succeeded else ((int(row["consecutive_failures"] or 0) if row is not None else 0) + 1)
+            evolved_reason = str(row["evolved_reason_tr"] or "") if row is not None else ""
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO bundled_skill_state(
+                        slug, enabled, success_count, failure_count,
+                        consecutive_failures, evolved_reason_tr, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(slug) DO UPDATE SET
+                        success_count=excluded.success_count,
+                        failure_count=excluded.failure_count,
+                        consecutive_failures=excluded.consecutive_failures,
+                        updated_at=excluded.updated_at
+                    """,
+                    (clean, 1 if enabled else 0, succ, fail, consec, evolved_reason, now),
+                )
+        return {
+            "ok": True,
+            "slug": clean,
+            "success_count": succ,
+            "failure_count": fail,
+            "consecutive_failures": consec,
+        }
+
+    def mark_bundled_skill_evolved(self, slug: str, *, reason_tr: str) -> None:
+        clean = str(slug or "").strip().lower()
+        if not clean:
+            return
+        now = time.time()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO bundled_skill_state(slug, enabled, evolved_reason_tr, updated_at)
+                VALUES (?, 1, ?, ?)
+                ON CONFLICT(slug) DO UPDATE SET
+                    evolved_reason_tr=excluded.evolved_reason_tr,
+                    consecutive_failures=0,
+                    updated_at=excluded.updated_at
+                """,
+                (clean, str(reason_tr or "")[:240], now),
+            )
+
+    def clear_bundled_skill_evolution(self, slug: str) -> None:
+        clean = str(slug or "").strip().lower()
+        if not clean:
+            return
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE bundled_skill_state SET evolved_reason_tr='', consecutive_failures=0, updated_at=? WHERE slug=?",
+                (time.time(), clean),
+            )
+
+    # ---- Summary Counts ----
+
+    def summary_counts(self) -> dict[str, int]:
+        with self._lock:
+            ep = self._conn.execute("SELECT COUNT(*) FROM learning_episodes").fetchone()[0]
+            les_active = self._conn.execute(
+                "SELECT COUNT(*) FROM learned_lessons WHERE status = 'active' AND superseded_by = ''"
+            ).fetchone()[0]
+            les_cand = self._conn.execute(
+                "SELECT COUNT(*) FROM learned_lessons WHERE status = 'candidate' AND superseded_by = ''"
+            ).fetchone()[0]
+            les_quar = self._conn.execute(
+                "SELECT COUNT(*) FROM learned_lessons WHERE status = 'quarantined'"
+            ).fetchone()[0]
+            sk_active = self._conn.execute(
+                "SELECT COUNT(*) FROM learned_skills WHERE status = 'active' AND provider_origin <> 'bundled_evolved'"
+            ).fetchone()[0]
+            sk_cand = self._conn.execute(
+                "SELECT COUNT(*) FROM learned_skills WHERE status = 'candidate' AND provider_origin <> 'bundled_evolved'"
+            ).fetchone()[0]
+            sk_bundled_evolved = self._conn.execute(
+                "SELECT COUNT(*) FROM learned_skills WHERE status = 'active' AND provider_origin = 'bundled_evolved'"
+            ).fetchone()[0]
+            sk_bundled_disabled = self._conn.execute(
+                "SELECT COUNT(*) FROM bundled_skill_state WHERE enabled = 0"
+            ).fetchone()[0]
+            desk_prof = self._conn.execute("SELECT COUNT(*) FROM desktop_method_profiles").fetchone()[0]
+            guard_prof = self._conn.execute("SELECT COUNT(*) FROM guardian_behavior_profiles").fetchone()[0]
+            prop_wait = self._conn.execute(
+                "SELECT COUNT(*) FROM improvement_proposals WHERE status = 'verified_awaiting_owner'"
+            ).fetchone()[0]
+            res_runs = self._conn.execute("SELECT COUNT(*) FROM autonomous_research_runs").fetchone()[0]
+            return {
+                "episodes": int(ep),
+                "lessons_active": int(les_active),
+                "lessons_candidate": int(les_cand),
+                "lessons_quarantined": int(les_quar),
+                "skills_active": int(sk_active),
+                "skills_candidate": int(sk_cand),
+                "skills_bundled_evolved": int(sk_bundled_evolved),
+                "skills_bundled_disabled": int(sk_bundled_disabled),
+                "profiles_total": int(desk_prof + guard_prof),
+                "desktop_profiles": int(desk_prof),
+                "guardian_profiles": int(guard_prof),
+                "proposals_awaiting": int(prop_wait),
+                "research_runs": int(res_runs),
+                "review_badge": int(les_quar + sk_cand + prop_wait),
+            }

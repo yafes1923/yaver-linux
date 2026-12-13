@@ -1,0 +1,4124 @@
+"""Thin replaceable Desktop Backend adapter integrating pinned `agent-sh/computer-use-linux` over MCP.
+
+Architectural & Security Design:
+- Primary desktop backend: `agent-sh/computer-use-linux` v0.7.62 (MIT, Rust), pinned & SHA-256 verified
+  at `.tools/bin/computer-use-linux`.
+- Strictly portal-only & zero shell bypass:
+  * Blocks `run_shell`, `js`, `js_reset`, `setup_accessibility`, `setup_window_targeting`, `complete_interaction`.
+  * Forces `COMPUTER_USE_LINUX_FORCE_PORTAL_POINTER=1`, `COMPUTER_USE_LINUX_FORCE_PORTAL_KEYBOARD=1`,
+    and `COMPUTER_USE_LINUX_PERSIST_REMOTE_DESKTOP=0` so `/dev/uinput` is never used to bypass KDE Wayland portal consent.
+- Lazy on-demand startup (~5-10 ms, ~25 MiB RSS) with 60s automatic idle teardown (`0 MiB` permanent RAM).
+- Automatic fallback to Yaver's native QtDBus `AtSpiBridge` + `KdeWindowBridge` + `psutil` when unavailable.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from contextlib import nullcontext
+from pathlib import Path
+import threading
+import time
+from typing import Any
+
+from ..security import PolicyError
+from ..computer_use import DesktopInputLease, active_binary, editable_readback_query, qt_editable_matches
+from .contracts import CapabilitySpec, RiskLevel, TrustBoundary, UntrustedContent
+from .mcp_client import McpClientError, McpServerConfig, McpStdioClient
+from .registry import CapabilityRegistry
+
+PINNED_COMPUTER_USE_LINUX_VERSION = "v0.7.62"
+PINNED_COMPUTER_USE_LINUX_SHA256 = "daeb115f36deb6099c7bc4a4fe913f8454d541c40e5d3506571dadf8ecf87d2d"
+
+BLOCKED_CUL_TOOLS = (
+    "run_shell",
+    "js",
+    "js_reset",
+    "setup_accessibility",
+    "setup_window_targeting",
+    "complete_interaction",
+)
+
+READONLY_CUL_TOOLS = (
+    "doctor",
+    "list_windows",
+    "focused_window",
+    "list_apps",
+    "get_app_state",
+    "get_tree_page",
+    "screenshot",
+)
+
+PORTAL_SAFE_ENV_ALLOWLIST = (
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "XDG_RUNTIME_DIR",
+    "WAYLAND_DISPLAY",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_TYPE",
+    "DISPLAY",
+)
+
+PORTAL_SAFE_ENV_OVERRIDES = (
+    ("COMPUTER_USE_LINUX_FORCE_PORTAL_POINTER", "1"),
+    ("COMPUTER_USE_LINUX_FORCE_PORTAL_KEYBOARD", "1"),
+    ("COMPUTER_USE_LINUX_PERSIST_REMOTE_DESKTOP", "0"),
+    ("COMPUTER_USE_LINUX_NOTIFY_ON_COMPLETE", "0"),
+)
+
+
+def default_computer_use_linux_binary() -> Path:
+    return active_binary()[1]
+
+
+def verify_pinned_binary(path: Path, expected_sha256: str | None = None) -> tuple[bool, str]:
+    """Verify the local pinned binary exists, is a regular non-world-writable executable, and matches SHA-256."""
+    if not path.is_file() or path.is_symlink():
+        return False, f"İkili bulunamadı: {path}"
+    try:
+        st = path.stat()
+        if st.st_mode & 0o022 or st.st_uid != os.getuid():
+            return False, "İkili dosyanın sahibi veya yazma izinleri geçersiz."
+        if not os.access(path, os.X_OK):
+            return False, "İkili çalıştırılabilir değil."
+        if expected_sha256 is None:
+            expected_sha256 = active_binary()[2]
+        if expected_sha256:
+            h = hashlib.sha256()
+            with path.open("rb") as f:
+                for chunk in iter(lambda: f.read(131072), b""):
+                    h.update(chunk)
+            actual = h.hexdigest()
+            if actual != expected_sha256:
+                return False, f"SHA-256 uyuşmazlığı: beklenen {expected_sha256[:12]}…, gerçek {actual[:12]}…"
+        return True, "İkili SHA-256 özeti doğrulandı."
+    except OSError as exc:
+        return False, str(exc)
+
+
+def _portal_window_note(window: dict[str, Any] | None) -> str:
+    """KWin keeps KDE Portal windows out of screen casts: say what is really in front."""
+    if not window:
+        return ""
+    from .portal_dialogs import classify_portal_window
+    kind = classify_portal_window(str(window.get("app_id") or window.get("wm_class") or ""), str(window.get("title") or ""))
+    if kind == "file_dialog":
+        return (f"\nNOT: Odakta KDE dosya penceresi var ('{str(window.get('title') or '')[:80]}'); KDE bu pencereyi ekran "
+                "paylaşımından gizler, bu karede görünmez. Tıklama/koordinat kullanma; desktop.file_dialog_select ile yolu ver.")
+    if kind == "protected":
+        return ("\nNOT: Odakta KDE izin penceresi var (ekran paylaşımında görünmez). Bunu yalnız kullanıcı yanıtlar; "
+                "kullanıcıya bildir ve bekle.")
+    return ""
+
+
+def _without_protected_accessibility_nodes(value):
+    if isinstance(value, list):
+        return [node for item in value if (node := _without_protected_accessibility_nodes(item)) is not None]
+    if isinstance(value, dict):
+        role = str(value.get("role") or "").casefold()
+        if "password" in role or value.get("is_password") is True:
+            return None
+        return {key: _without_protected_accessibility_nodes(item) for key, item in value.items()}
+    return value
+
+
+_SELF_INPUT_REFUSAL = ("Yaver'in kendi penceresine fiziksel girdi gönderilemez; onay, mod ve ayar değişiklikleri "
+                       "yalnız kullanıcının kendi eylemidir.")
+
+
+
+# Coordinates alone do not say what a click does. The model names the target so the safety constitution can
+# hold consequential external actions (send, add friend, invite, publish) for Yaver's approval card.
+_HOVER_SETTLE_MS = 1600  # total time a hover waits for a delayed card before reporting no change
+
+_INPUT_PURPOSE_DESC_TR = (
+    "Hedefin görünen adı ve amacı (ör. 'Arkadaş olarak ekle'). Gönder/ekle/davet/yayınla gibi dış işlemlerde "
+    "zorunlu: Yaver onay kartı gösterir."
+)
+
+class DesktopBackendAdapter:
+    # A human reads and answers the KDE consent dialog; never discard a slow approval.
+    _portal_consent_wait_s: float = 120.0
+    """Single replaceable desktop backend: `computer-use-linux` MCP primary + native QtDBus fallback."""
+
+    def __init__(
+        self,
+        *,
+        binary_path: Path | None = None,
+        expected_sha256: str | None = None,
+        idle_timeout_s: float = 60.0,
+        atspi_bridge=None,
+        window_bridge=None,
+        portal_session=None,
+        portal_input=None,
+        enable_mcp: bool = True,
+        gui_invoke=None,
+        screen_start=None,
+        screen_stop=None,
+        screen_allowed=None,
+        input_start=None,
+        input_allowed=None,
+
+    ) -> None:
+        self._managed_binary = binary_path is None and expected_sha256 is None
+        try:
+            self.binary_version, managed_path, managed_digest = active_binary()
+        except (ValueError, OSError):
+            from ..computer_use import INSTALL
+            self.binary_version, managed_path, managed_digest = "doğrulanamadı", INSTALL / "unavailable", ""
+        self.binary_path = Path(binary_path) if binary_path is not None else managed_path
+        if expected_sha256 is None:
+            expected_sha256 = managed_digest
+        self.expected_sha256 = expected_sha256
+        self.idle_timeout_s = idle_timeout_s
+        self.atspi_bridge = atspi_bridge
+        self.window_bridge = window_bridge
+        self.portal_session = portal_session
+        self.portal_input = portal_input
+        self.enable_mcp = enable_mcp
+        self._on_gui = gui_invoke or (lambda fn: fn())
+        self._screen_start = screen_start
+        self._screen_stop = screen_stop
+        self._screen_allowed = screen_allowed
+        self._input_start = input_start
+        self._input_allowed = input_allowed
+        self._input_prompt_lock = threading.Lock()
+
+        self._lock = threading.RLock()
+        self._client: McpStdioClient | None = None
+        self._binary_verified: bool | None = None
+        self._verify_note: str = ""
+        self._last_backend_used: str = "native_fallback"
+        self._observer_invalidate_cb = None
+        self._last_observed_epoch: int = 0
+        self._last_observed_window_fp: str = ""
+        self._last_capture_sig: bytes | None = None
+        self._last_capture_scope = ""
+        self._last_capture_size: tuple[int, int] | None = None
+        self._last_raw_frame: dict[str, Any] | None = None
+        self._last_crop_transform: dict[str, Any] | None = None
+        self._last_mutation_mono: float = 0.0
+        self._last_target_app: str = ""
+        self._last_target_window_id: int | None = None
+        self._last_focus_error: str = ""
+        self._last_scroll_app: str = ""
+        self._scroll_ticks_per_viewport: dict[str, float] = {}
+        self._focused_cache: tuple[float, dict[str, Any]] | None = None
+        self._desktop_control = None
+        self._task_context_store = None
+        self._conversation_id_getter = None
+        self._recovery_restart_cooldown: dict[str, float] = {}
+
+    def set_invalidation_callback(self, cb) -> None:
+        self._observer_invalidate_cb = cb
+
+    def record_observed_window(self, epoch: int, window_fingerprint: str) -> None:
+        self._last_observed_epoch = int(epoch)
+        self._last_observed_window_fp = str(window_fingerprint or "")
+
+    def cache_raw_frame(
+        self,
+        raw_bytes: bytes,
+        *,
+        seq: int = 0,
+        ts_mono: float | None = None,
+        generation: int = 0,
+        logical_size: tuple[int, int] | None = None,
+        monitor_pos: tuple[int, int] = (0, 0),
+        overview_size: tuple[int, int] | None = None,
+        focused_window: dict[str, Any] | None = None,
+    ) -> None:
+        """Retain ONLY the single latest raw frame in RAM for instant native-resolution region crops."""
+        if not raw_bytes or len(raw_bytes) > 12_000_000:
+            return
+        with self._lock:
+            self._last_raw_frame = {
+                "raw_bytes": bytes(raw_bytes),
+                "seq": int(seq or 0),
+                "ts_mono": float(ts_mono if ts_mono is not None else time.monotonic()),
+                "generation": int(generation or 0),
+                "logical_size": tuple(logical_size) if logical_size else None,
+                "monitor_pos": (int(monitor_pos[0]), int(monitor_pos[1])) if monitor_pos else (0, 0),
+                "overview_size": tuple(overview_size) if overview_size else None,
+                "focused_window": dict(focused_window) if isinstance(focused_window, dict) else {},
+            }
+
+    def clear_raw_frame_cache(self) -> None:
+        """Immediately wipe any cached raw frame and crop coordinate transform from RAM."""
+        with self._lock:
+            self._last_raw_frame = None
+            self._last_crop_transform = None
+            self._last_capture_sig = None
+            self._last_capture_scope = ""
+
+    def _notify_desktop_mutation(self, reason: str) -> None:
+        self._focused_cache = None
+        self._last_mutation_mono = time.monotonic()
+        if callable(self._observer_invalidate_cb):
+            try:
+                self._observer_invalidate_cb(reason)
+            except Exception:
+                pass
+
+    def validate_coordinates_fresh(
+        self,
+        *,
+        expected_epoch: int | None = None,
+        expected_window_fingerprint: str = "",
+        cancel_event=None,
+    ) -> tuple[bool, str]:
+        """Reject stale pointer coordinates if observation epoch or focused window geometry/identity changed."""
+        if expected_epoch is not None and self._last_observed_epoch and int(expected_epoch) != self._last_observed_epoch:
+            return False, "Önceki gözlem sonrası masaüstü durumu değiştiği için bayat koordinatlar reddedildi; yeniden gözlem yap."
+        if expected_window_fingerprint:
+            from .observation import compute_window_fingerprint
+            fw = self.focused_window(cancel_event=cancel_event, fresh=True)
+            actual_fp = compute_window_fingerprint(fw.get("window") or {}) if fw.get("ok") else ""
+            if actual_fp != expected_window_fingerprint:
+                return False, "Hedef pencere kimliği veya düzeni yeniden doğrulanamadı; taze gözlem gerekli."
+        return True, ""
+
+    def build_mcp_config(self, *, enabled: bool = True) -> McpServerConfig:
+        return McpServerConfig(
+            name="computer_use_linux",
+            command=str(self.binary_path.resolve()),
+            args=("mcp",),
+            enabled=enabled,
+            read_only_tools=READONLY_CUL_TOOLS,
+            blocked_tools=BLOCKED_CUL_TOOLS,
+            default_risk=RiskLevel.MEDIUM,
+            requires_approval=True,
+            timeout_s=15.0,
+            max_output_bytes=65536,
+            env_allowlist=PORTAL_SAFE_ENV_ALLOWLIST,
+            env_overrides=PORTAL_SAFE_ENV_OVERRIDES,
+            idle_timeout_s=self.idle_timeout_s,
+            description_tr=f"Native KDE/Wayland masaüstü arka ucu (computer-use-linux {self.binary_version}, portal-only, kabuk kapalı)",
+        )
+
+    def _is_mcp_ready_locked(self) -> bool:
+        if not self.enable_mcp:
+            return False
+        if self._managed_binary:
+            try:
+                version, path, digest = active_binary()
+            except (ValueError, OSError) as exc:
+                self._verify_note = str(exc)
+                return False
+            if (version, path, digest) != (self.binary_version, self.binary_path, self.expected_sha256):
+                if self._client is not None:
+                    self._client.close()
+                    self._client = None
+                self.binary_version, self.binary_path, self.expected_sha256 = version, path, digest
+                self._binary_verified = None
+        if self._binary_verified is None:
+            ok, note = verify_pinned_binary(self.binary_path, self.expected_sha256)
+            self._binary_verified = ok
+            self._verify_note = note
+        return bool(self._binary_verified)
+
+    def _ensure_client_locked(self, *, cancel_event=None) -> McpStdioClient | None:
+        if not self._is_mcp_ready_locked():
+            return None
+        if self._client is not None and self._client.connected:
+            return self._client
+        if self._client is not None:
+            self._client.close()
+            self._client = None
+        cfg = self.build_mcp_config(enabled=True)
+        client = McpStdioClient(cfg)
+        client.connect(cancel_event=cancel_event)
+        client.list_tools(cancel_event=cancel_event)
+        self._client = client
+        return client
+
+    @property
+    def worker_pid(self) -> int:
+        c = self._client
+        if c is not None and c.connected and c._proc is not None:
+            return int(c._proc.pid)
+        return 0
+
+    def backend_status(self) -> dict[str, Any]:
+        with self._lock:
+            ready = self._is_mcp_ready_locked()
+            connected = bool(self._client and self._client.connected)
+            pid = self.worker_pid
+            note = self._verify_note
+        return {
+            "primary_backend": "computer_use_linux_mcp" if ready else "native_qtdbus_fallback",
+            "pinned_version": self.binary_version,
+            "binary_path": str(self.binary_path),
+            "binary_verified": ready,
+            "verification_note": note,
+            "mcp_connected": connected,
+            "worker_pid": pid,
+            "portal_only_enforced": True,
+            "shell_tools_blocked": list(BLOCKED_CUL_TOOLS),
+            "last_backend_used": self._last_backend_used,
+        }
+
+    def _call_mcp_json(self, tool_name: str, arguments: dict[str, Any], *, cancel_event=None) -> tuple[bool, dict[str, Any]]:
+        guard = nullcontext() if tool_name in READONLY_CUL_TOOLS else DesktopInputLease()
+        with guard, self._lock:
+            client = self._ensure_client_locked(cancel_event=cancel_event)
+            if client is None:
+                return False, {}
+            if tool_name == "get_app_state":
+                schema = next((entry["inputSchema"] for entry in client.tools if entry["name"] == tool_name), {})
+                properties = schema.get("properties", {})
+                if schema.get("additionalProperties") is False:
+                    # These narrow the observation workload. Target and permission options are never dropped.
+                    hints = {"tree_detail", "max_tree_bytes", "interactive_only"}
+                    arguments = {k: v for k, v in arguments.items() if k not in hints or k in properties}
+            res = client.call_tool(tool_name, arguments, cancel_event=cancel_event)
+        self._last_backend_used = "computer_use_linux_mcp"
+        if not res.get("ok"):
+            return False, {"error": res.get("error", ""), "raw": res.get("text", "")}
+        raw_txt = str(res.get("text") or "").strip()
+        try:
+            parsed = json.loads(raw_txt)
+            if isinstance(parsed, dict):
+                if res.get("image_data_url"):
+                    parsed["_image_data_url"] = res["image_data_url"]
+                return True, parsed
+        except json.JSONDecodeError:
+            pass
+        return True, {"text": raw_txt, **({"_image_data_url": res["image_data_url"]} if res.get("image_data_url") else {})}
+
+    def focused_window(self, *, cancel_event=None, fresh: bool = False) -> dict[str, Any]:
+        cached = self._focused_cache
+        now = time.monotonic()
+        if not fresh and cached is not None and (now - cached[0]) <= 0.30:
+            return dict(cached[1])
+        t0 = now
+        try:
+            ok, data = self._call_mcp_json("focused_window", {}, cancel_event=cancel_event)
+            if ok and isinstance(data.get("focused_window"), dict):
+                fw = data["focused_window"]
+                elapsed = int(round((time.monotonic() - t0) * 1000))
+                title = str(fw.get("title") or "")
+                app_id = str(fw.get("app_id") or fw.get("wm_class") or "")
+                res = {
+                    "ok": True,
+                    "verified": True,
+                    "backend": "computer_use_linux_mcp",
+                    "duration_ms": elapsed,
+                    "window": fw,
+                    "summary": f"Aktif pencere: {title or app_id} (app_id: {app_id}, PID: {fw.get('pid')}, {elapsed} ms)",
+                }
+                self._focused_cache = (time.monotonic(), res)
+                return dict(res)
+        except Exception:
+            pass
+        self._last_backend_used = "native_qtdbus_fallback"
+        return {
+            "ok": False,
+            "verified": False,
+            "backend": "native_qtdbus_fallback",
+            "window": {},
+            "summary": "Aktif pencere KWin arka ucundan okunamadı.",
+        }
+
+    @staticmethod
+    def _app_id_aliases(raw: str) -> set[str]:
+        val = str(raw or "").strip().casefold().removesuffix(".desktop")
+        if not val:
+            return set()
+        generic = {
+            "org", "com", "net", "app", "kde", "xdg", "gtk", "qt", "qt6",
+            "lib", "gnu", "desktop", "linux", "window", "bin",
+        }
+        out = {val}
+        if "." in val:
+            tail = val.rsplit(".", 1)[-1]
+            if len(tail) >= 3 and tail not in generic:
+                out.add(tail)
+        if "-" in val:
+            head = val.split("-", 1)[0]
+            if len(head) >= 3 and head not in generic:
+                out.add(head)
+        for tok in list(out):
+            compact = tok.replace("_", "").replace("-", "")
+            if len(compact) >= 3 and compact not in generic:
+                out.add(compact)
+        if "onlyoffice" in val or "desktopeditors" in val:
+            out.update({"onlyoffice", "desktopeditors", "onlyoffice-desktopeditors"})
+        return {x for x in out if x}
+
+    def focused_target(
+        self,
+        app_id: str,
+        *,
+        fresh: bool = True,
+        window_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Verify current KWin focus before delivering input to an approved application."""
+        from ..safety_constitution import is_sensitive_or_financial_window
+        focus = self.focused_window(fresh=fresh)
+        window = focus.get("window", {}) if focus.get("ok") else {}
+        if not isinstance(window, dict) or not window:
+            return {}
+        if window.get("focused") is False or window.get("hidden") is True or window.get("minimized") is True:
+            return {}
+        if window_id is not None and str(window.get("window_id")) != str(window_id):
+            return {}
+        expected = self._app_id_aliases(app_id)
+        names: set[str] = set()
+        for k in ("app_id", "wm_class"):
+            names.update(self._app_id_aliases(str(window.get(k) or "")))
+        is_self = bool(expected & {"yaver", "yaverlinux", "yaver-linux"}) and (
+            window.get("pid") == os.getpid() or "yaver" in str(window.get("title") or "").casefold()
+        )
+        if not is_self and (not expected or not (expected & names)):
+            return {}
+        if is_sensitive_or_financial_window(str(window.get("title") or ""), " ".join(names))[0]:
+            return {}
+        return window
+
+    def _ensure_target_focused(
+        self,
+        app_id: str,
+        *,
+        window_id: int | None = None,
+        cancel_event=None,
+    ) -> dict[str, Any]:
+        """If target app is open but unfocused (e.g. Yaver chat stole focus), activate and verify focus.
+
+        Refuses to guess between multiple ambiguous windows of the same application unless an exact
+        `window_id` is supplied or matches the last explicitly focused window of that app.
+        """
+        self._last_focus_error = ""
+        existing = self.focused_target(app_id, fresh=True, window_id=window_id)
+        if existing and window_id is not None:
+            return existing
+        lw = self.list_windows(limit=40, cancel_event=cancel_event)
+        if existing and not lw.get("ok"):
+            return existing
+        if not lw.get("ok"):
+            return {}
+        expected = self._app_id_aliases(app_id)
+        want_self = bool(expected & {"yaver", "yaverlinux", "yaver-linux"})
+        from ..safety_constitution import is_sensitive_or_financial_window
+        candidates: list[dict[str, Any]] = []
+        for w in lw.get("windows") or []:
+            if not isinstance(w, dict) or w.get("hidden") is True:
+                continue
+            wnames: set[str] = set()
+            for k in ("app_id", "wm_class"):
+                wnames.update(self._app_id_aliases(str(w.get(k) or "")))
+            matched = bool(expected & wnames) or (
+                want_self and (w.get("pid") == os.getpid() or "yaver" in str(w.get("title") or "").casefold())
+            )
+            if not matched:
+                continue
+            if is_sensitive_or_financial_window(str(w.get("title") or ""), " ".join(wnames))[0]:
+                continue
+            if window_id is not None and str(w.get("window_id")) != str(window_id):
+                continue
+            candidates.append(w)
+        if existing:
+            # A focused window of the right app is the target only when it is the app's only window or the one
+            # this task explicitly targeted before; otherwise the owner's other window of the same app (e.g. their
+            # own fish Konsole) would silently receive the agent's keys (2026-12-13, madde 7).
+            if len(candidates) <= 1 or str(existing.get("window_id")) == str(self._last_target_window_id):
+                return existing
+            self._last_focus_error = (
+                f"Aynı uygulamaya ({app_id}) ait {len(candidates)} açık pencere var; odaktaki pencerenin hedef "
+                "olduğu doğrulanmadı. Yanlış pencereye girdi göndermemek için `window_id` belirt."
+            )
+            return {}
+        if not candidates:
+            return {}
+        if len(candidates) > 1:
+            if (
+                self._last_target_window_id is not None
+                and bool(expected & self._app_id_aliases(self._last_target_app))
+            ):
+                narrowed = [w for w in candidates if str(w.get("window_id")) == str(self._last_target_window_id)]
+                if len(narrowed) == 1:
+                    candidates = narrowed
+        if len(candidates) != 1:
+            self._last_focus_error = (
+                f"Aynı uygulamaya ({app_id}) ait {len(candidates)} açık pencere var; "
+                "yanlış pencereye girdi göndermemek için `window_id` belirt veya önce hedef pencereyi odakla."
+            )
+            return {}
+        cand = candidates[0]
+        target_wid = cand.get("window_id")
+        self.activate_window(
+            window_id=target_wid,
+            pid=cand.get("pid") or None,
+            app_id=str(cand.get("app_id") or cand.get("wm_class") or ""),
+            title=str(cand.get("title") or "") if want_self else "",
+            cancel_event=cancel_event,
+        )
+        deadline = time.monotonic() + 0.55
+        while time.monotonic() < deadline:
+            if cancel_event and cancel_event.is_set():
+                return {}
+            ft = self.focused_target(app_id, fresh=True, window_id=target_wid)
+            if ft:
+                return ft
+            time.sleep(0.05)
+        return self.focused_target(app_id, fresh=True, window_id=target_wid)
+
+    def list_windows(self, *, limit: int = 25, cancel_event=None) -> dict[str, Any]:
+        t0 = time.monotonic()
+        try:
+            ok, data = self._call_mcp_json("list_windows", {}, cancel_event=cancel_event)
+            if ok and isinstance(data.get("windows"), list):
+                wins = data["windows"][: max(1, min(40, int(limit)))]
+                from .portal_dialogs import classify_portal_window
+                elapsed = int(round((time.monotonic() - t0) * 1000))
+                lines = []
+                for w in wins:
+                    mark = "★ " if w.get("focused") else "• "
+                    term = ""
+                    if w.get("terminal_cwd") or w.get("terminal_command"):
+                        term = f" [terminal: {w.get('terminal_command') or ''} @ {w.get('terminal_cwd') or ''}]"
+                    kind = classify_portal_window(str(w.get("app_id") or w.get("wm_class") or ""), str(w.get("title") or ""))
+                    if kind == "file_dialog":
+                        term += " [KDE dosya penceresi: ekran görüntüsünde görünmez; desktop.file_dialog_select ile yanıtla]"
+                    elif kind == "protected":
+                        term += " [KDE izin penceresi: yalnız kullanıcı yanıtlar]"
+                    lines.append(f"{mark}{w.get('title') or w.get('app_id')} ({w.get('app_id') or w.get('wm_class')}, PID {w.get('pid')}){term}")
+                return {
+                    "ok": True,
+                    "verified": True,
+                    "backend": "computer_use_linux_mcp",
+                    "duration_ms": elapsed,
+                    "windows": wins,
+                    "summary": f"Açık pencereler ({len(wins)}, {elapsed} ms):\n" + "\n".join(lines),
+                }
+        except Exception:
+            pass
+        self._last_backend_used = "native_qtdbus_fallback"
+        return {
+            "ok": False,
+            "verified": False,
+            "backend": "native_qtdbus_fallback",
+            "windows": [],
+            "summary": "Pencere listesi KWin arka ucundan alınamadı.",
+        }
+
+    def list_accessible_apps(self, *, cancel_event=None) -> dict[str, Any]:
+        try:
+            ok, data = self._call_mcp_json("list_apps", {}, cancel_event=cancel_event)
+            if ok and isinstance(data.get("accessible_apps"), list):
+                apps = data["accessible_apps"]
+                return {
+                    "ok": True,
+                    "verified": True,
+                    "backend": "computer_use_linux_mcp",
+                    "apps": apps,
+                    "summary": f"AT-SPI erişilebilir uygulamalar ({len(apps)}): " + ", ".join(str(a.get("name", "")) for a in apps[:15]),
+                }
+        except Exception:
+            pass
+        if self.atspi_bridge is not None:
+            self._last_backend_used = "native_qtdbus_fallback"
+            apps = self.atspi_bridge.list_applications()
+            return {
+                "ok": True,
+                "verified": True,
+                "backend": "native_qtdbus_fallback",
+                "apps": apps,
+                "summary": f"AT-SPI (native QtDBus) uygulamalar ({len(apps)}): " + ", ".join(str(a.get("name", "")) for a in apps[:15]),
+            }
+        return {"ok": False, "verified": False, "backend": "none", "apps": [], "summary": "AT-SPI uygulamaları okunamadı."}
+
+    def get_app_state(
+        self,
+        *,
+        app_name: str = "",
+        pid: int | None = None,
+        window_id: int | None = None,
+        include_screenshot: bool = False,
+        interactive_only: bool = True,
+        tree_detail: str = "compact",
+        max_tree_bytes: int = 8192,
+        cancel_event=None,
+    ) -> dict[str, Any]:
+        args: dict[str, Any] = {
+            "include_screenshot": bool(include_screenshot),
+            "interactive_only": bool(interactive_only),
+            "tree_detail": str(tree_detail or "compact"),
+            "max_tree_bytes": max(2048, min(16384, int(max_tree_bytes or 8192))),
+        }
+        if app_name:
+            args["app_name_or_bundle_identifier"] = app_name
+            if "." in app_name or "-" in app_name:
+                args["app_id"] = app_name
+        if pid is not None and pid > 0:
+            args["pid"] = int(pid)
+        if window_id is not None and window_id > 0:
+            args["window_id"] = int(window_id)
+        window_only = None
+        try:
+            ok, data = self._call_mcp_json("get_app_state", args, cancel_event=cancel_event)
+            win_info = data.get("window_context") or data.get("window")
+            has_tree = bool(data.get("accessibility_tree") or data.get("accessibility_tree_raw_count"))
+            if (app_name and window_id is None and not win_info and not has_tree
+                    and not (cancel_event and cancel_event.is_set())):
+                aliases = self._app_id_aliases(app_name)
+                windows = self.list_windows(limit=40, cancel_event=cancel_event).get("windows", [])
+                matches = [
+                    w for w in windows
+                    if type(w.get("window_id")) is int
+                    and (pid is None or w.get("pid") == pid)
+                    and aliases & (self._app_id_aliases(w.get("app_id")) | self._app_id_aliases(w.get("wm_class")))
+                ]
+                if len(matches) == 1:
+                    exact_args = {k: v for k, v in args.items() if k not in {"app_id", "app_name_or_bundle_identifier"}}
+                    exact_args["window_id"] = matches[0]["window_id"]
+                    ok, data = self._call_mcp_json("get_app_state", exact_args, cancel_event=cancel_event)
+                    win_info = data.get("window_context") or data.get("window")
+                    has_tree = bool(data.get("accessibility_tree") or data.get("accessibility_tree_raw_count"))
+            has_accessibility = not data.get("accessibility_error") and has_tree
+            if isinstance(win_info, dict):
+                from ..safety_constitution import is_sensitive_or_financial_window
+                protected, _ = is_sensitive_or_financial_window(
+                    str(win_info.get("title") or ""), str(win_info.get("app_id") or win_info.get("wm_class") or ""),
+                )
+                if protected:
+                    return {"ok": False, "verified": False, "blocked_by_policy": True,
+                            "summary": "Hassas pencerenin içeriği okunmadı."}
+            if ok and has_accessibility:
+                data = _without_protected_accessibility_nodes(data)
+                txt = json.dumps({k: v for k, v in data.items() if k != "_image_data_url"}, ensure_ascii=False)[:6000]
+                wrapped = UntrustedContent.wrap(TrustBoundary.SCREEN_CONTENT, txt, origin_label="desktop:get_app_state", max_chars=6000)
+                return {
+                    "ok": True,
+                    "verified": True,
+                    "backend": "computer_use_linux_mcp",
+                    "snapshot_id": data.get("snapshot_id", ""),
+                    "state": data,
+                    "image_data_url": data.get("_image_data_url", ""),
+                    "untrusted": wrapped,
+                    "summary": f"Uygulama durumu okundu ({app_name or pid or 'aktif'}):\n{wrapped.text[:1800]}",
+                }
+            if ok and not has_accessibility and isinstance(win_info, dict):
+                window_only = {
+                    "ok": True,
+                    "verified": True,
+                    "backend": "computer_use_linux_mcp_window_only",
+                    "snapshot_id": data.get("snapshot_id", ""),
+                    "window_bounds": win_info.get("bounds") or {},
+                    "accessibility_unavailable": True,
+                    "accessibility_error": str(data.get("accessibility_error") or "AT-SPI ağacı boş.")[:200],
+                    "state": {"window": win_info},
+                    "image_data_url": data.get("_image_data_url", "") if include_screenshot else "",
+                    "summary": (
+                        f"Pencere konumu okundu ({win_info.get('title') or app_name}); "
+                        "AT-SPI denetimleri bulunamadı. Doğrulanmış odakta klavye kullanılabilir. "
+                        "Hedefi veya etkisini saptamak için gerekirse tek bir kare al."
+                    ),
+                }
+                from ..desktop_session_env import BROWSER_ACCESSIBILITY_OFF_HINT, chromium_accessibility_state
+                if chromium_accessibility_state(win_info.get("pid")) == "off":
+                    window_only["browser_accessibility"] = "off"
+                    window_only["summary"] += " " + BROWSER_ACCESSIBILITY_OFF_HINT
+        except Exception:
+            pass
+        # Native KDE Wayland fallback: combine Yaver's QtDBus AtSpiBridge (window-relative extents)
+        # with KWin window global logical bounds to provide exact physical mouse targets on any accessible app.
+        native_app_name = app_name
+        if window_only:
+            window = window_only["state"]["window"]
+            native_app_name = str(window.get("app_id") or window.get("wm_class") or app_name)
+        if self.atspi_bridge is not None and native_app_name:
+            try:
+                app_ref = self.atspi_bridge.find_application(native_app_name, cancel_event=cancel_event)
+                if app_ref is not None:
+                    win_bounds: dict[str, int] = {}
+                    lw = self.list_windows(limit=40, cancel_event=cancel_event)
+                    expected = self._app_id_aliases(native_app_name)
+                    matching = []
+                    for w in (lw.get("windows") or []):
+                        wnames = self._app_id_aliases(str(w.get("app_id") or "")) | self._app_id_aliases(str(w.get("wm_class") or ""))
+                        if expected & wnames and (pid is None or w.get("pid") == pid):
+                            matching.append(w)
+                    observed_id = window_only["state"]["window"].get("window_id") if window_only else None
+                    target_id = window_id if window_id is not None else observed_id
+                    targets = [w for w in matching if target_id is None or w.get("window_id") == target_id]
+                    if len(targets) != 1:
+                        return window_only or {"ok": False, "verified": False, "error": "Tekil hedef pencere doğrulanamadı."}
+                    target = targets[0]
+                    win_bounds = dict(target.get("bounds") or {})
+                    if len(matching) > 1:
+                        app_ref = self.atspi_bridge.find_toplevel(
+                            app_ref, str(target.get("title") or ""), cancel_event=cancel_event,
+                        )
+                        if app_ref is None:
+                            return window_only or {"ok": False, "verified": False, "error": "Hedef pencerenin AT-SPI kökü doğrulanamadı."}
+                    elems = self.atspi_bridge.discover_for_app(
+                        app_ref, max_nodes=160, use_cache=False, cancel_event=cancel_event,
+                    )
+                    controls: list[dict[str, Any]] = []
+                    wx = int(win_bounds.get("x", 0)) if win_bounds else 0
+                    wy = int(win_bounds.get("y", 0)) if win_bounds else 0
+                    for el in elems:
+                        if el.role.casefold() in ("push button", "toggle button", "menu item", "text", "entry", "label", "check box", "radio button", "combo box", "link", "spin button"):
+                            ext = self.atspi_bridge.get_extents(el.bus_name, el.path, coord_type=1)
+                            entry: dict[str, Any] = {
+                                "role": el.role,
+                                "name": el.name[:80],
+                                "text": (el.text or "")[:120],
+                            }
+                            if ext:
+                                entry["window_rect"] = ext
+                                if win_bounds:
+                                    cx = wx + ext["x"] + ext["width"] // 2
+                                    cy = wy + ext["y"] + ext["height"] // 2
+                                    entry["screen_center"] = {"x": cx, "y": cy}
+                            controls.append(entry)
+                            if len(controls) >= 80:
+                                break
+                    if not controls and window_only:
+                        return window_only
+                    payload = {
+                        "app_name": app_ref["name"],
+                        "window_bounds": win_bounds,
+                        "controls": controls,
+                        "control_count": len(controls),
+                    }
+                    txt = json.dumps(payload, ensure_ascii=False)[:6000]
+                    wrapped = UntrustedContent.wrap(TrustBoundary.SCREEN_CONTENT, txt, origin_label="desktop:atspi_extents", max_chars=6000)
+                    return {
+                        "ok": True,
+                        "verified": True,
+                        "backend": "native_atspi_kwin",
+                        "window_bounds": win_bounds,
+                        "controls": controls,
+                        "state": payload,
+                        "image_data_url": window_only["image_data_url"] if window_only else "",
+                        "untrusted": wrapped,
+                        "summary": f"Uygulama arayüzü ve mantıksal ekran koordinatları okundu ({app_ref['name']}, {len(controls)} öge, pencere={win_bounds}).",
+                    }
+            except Exception as exc:
+                if window_only:
+                    return window_only
+                return {"ok": False, "verified": False, "error": str(exc)[:240], "summary": f"Uygulama durumu alınamadı: {exc}"}
+        if window_only:
+            return window_only
+        return {"ok": False, "verified": False, "error": "Uygulama durumu okunamadı.", "summary": "Uygulama durumu okunamadı."}
+
+    def get_tree_page(
+        self,
+        *,
+        snapshot_id: str,
+        query: str = "",
+        role: str = "",
+        interactive_only: bool = True,
+        offset: int = 0,
+        tree_detail: str = "compact",
+        cancel_event=None,
+    ) -> dict[str, Any]:
+        """Paginate or search a previously captured AT-SPI snapshot via pinned computer-use-linux v0.7.62."""
+        sid = str(snapshot_id or "").strip()
+        if not sid:
+            return {"ok": False, "verified": False, "error": "snapshot_id gerekli."}
+        args: dict[str, Any] = {
+            "snapshot_id": sid,
+            "interactive_only": bool(interactive_only),
+            "offset": max(0, int(offset or 0)),
+            "tree_detail": str(tree_detail or "compact"),
+        }
+        if query:
+            args["query"] = str(query)[:120]
+        if role:
+            args["role"] = str(role)[:60]
+        try:
+            ok, data = self._call_mcp_json("get_tree_page", args, cancel_event=cancel_event)
+            if ok:
+                data = _without_protected_accessibility_nodes(data)
+                txt = json.dumps(data, ensure_ascii=False)[:5000]
+                wrapped = UntrustedContent.wrap(TrustBoundary.SCREEN_CONTENT, txt, origin_label="desktop:get_tree_page", max_chars=5000)
+                return {
+                    "ok": True,
+                    "verified": True,
+                    "backend": "computer_use_linux_mcp",
+                    "snapshot_id": sid,
+                    "page": data,
+                    "untrusted": wrapped,
+                    "summary": f"AT-SPI sayfa sonucu ({query or role or 'tümü'}):\n{wrapped.text[:1600]}",
+                }
+            return {"ok": False, "verified": False, "error": str(data.get("error") or "AT-SPI sayfası okunamadı.")}
+        except Exception as exc:
+            return {"ok": False, "verified": False, "error": str(exc)[:240]}
+
+    def activate_window(self, *, app_id: str = "", title: str = "", pid: int | None = None, window_id: int | None = None, cancel_event=None) -> dict[str, Any]:
+        args: dict[str, Any] = {}
+        if window_id is not None:
+            args["window_id"] = int(window_id)
+        if pid is not None:
+            args["pid"] = int(pid)
+        if app_id:
+            args["app_id"] = app_id
+        if title:
+            args["title"] = title
+        if not args:
+            return {"ok": False, "verified": False, "error": "Hedef pencere belirtilmedi."}
+        def _focus_matches(obs: dict[str, Any]) -> bool:
+            w_pid = obs.get("pid")
+            w_wid = obs.get("window_id")
+            w_app = str(obs.get("app_id") or obs.get("wm_class") or "").casefold()
+            w_title = str(obs.get("title") or "").casefold()
+            if window_id is not None:
+                return str(w_wid) == str(window_id)
+            want_self = bool(app_id and (self._app_id_aliases(app_id) & {"yaver", "yaverlinux", "yaver-linux"}))
+            app_ok = (not app_id) or bool(self._app_id_aliases(app_id) & self._app_id_aliases(w_app)) or (
+                want_self and (str(w_pid) == str(os.getpid()) or "yaver" in w_title)
+            )
+            return (
+                (pid is None or str(w_pid) == str(pid))
+                and app_ok
+                and (not title or title.casefold() in w_title)
+            )
+
+        def _verify_fresh_focus(attempts: int = 3) -> tuple[bool, dict[str, Any]]:
+            observed: dict[str, Any] = {}
+            for idx in range(attempts):
+                fw = self.focused_window(cancel_event=cancel_event, fresh=True)
+                if fw.get("ok") and isinstance(fw.get("window"), dict):
+                    observed = fw["window"]
+                    if _focus_matches(observed):
+                        resolved_app = str(observed.get("app_id") or observed.get("wm_class") or app_id or "").strip()
+                        if resolved_app and "yaver" not in resolved_app.casefold():
+                            self._last_target_app = resolved_app
+                            obs_wid = observed.get("window_id")
+                            self._last_target_window_id = int(obs_wid) if isinstance(obs_wid, int) else None
+                        return True, observed
+                if idx + 1 < attempts:
+                    time.sleep(0.06)
+            return False, observed
+
+        backend_used = "computer_use_linux_mcp"
+        ok = False
+        data: dict[str, Any] = {}
+        try:
+            ok, data = self._call_mcp_json("activate_window", args, cancel_event=cancel_event)
+            self._notify_desktop_mutation("activate_window")
+            focus_verified = False
+            observed_focus: dict[str, Any] = {}
+            if ok:
+                focus_verified, observed_focus = _verify_fresh_focus(3)
+            # Native KWin fallback whenever MCP fails OR did not achieve verified focus
+            if not (ok and focus_verified):
+                try:
+                    from .kwin_window import change_window
+                    lw = self.list_windows(limit=40, cancel_event=cancel_event)
+                    cand = next((w for w in (lw.get("windows") or []) if _focus_matches(w)), None)
+                    if cand is not None:
+                        kw_res = change_window("focus", cand, {}, cancel_event=cancel_event)
+                        if kw_res.get("ok"):
+                            self._notify_desktop_mutation("activate_window")
+                            ok = True
+                            backend_used = "native_kwin_fallback"
+                            focus_verified, observed_focus = _verify_fresh_focus(3)
+                except Exception:
+                    pass
+            return {
+                "ok": bool(ok and focus_verified),
+                "verified": bool(ok and focus_verified),
+                "focus_verified": focus_verified,
+                "observed_focused_window": observed_focus,
+                "backend": backend_used,
+                "data": data,
+                "summary": (
+                    f"Pencere odaklandı ve aktif odak bağımsız doğrulandı: {title or app_id or pid or window_id}."
+                    if (ok and focus_verified)
+                    else f"Pencere odaklama isteği gönderildi ancak odak taze gözlemle doğrulanamadı ({title or app_id or pid or window_id})."
+                    if ok
+                    else f"Pencere odaklanamadı: {data.get('error', '')}"
+                ),
+            }
+        except Exception as exc:
+            return {"ok": False, "verified": False, "error": str(exc)[:240]}
+
+    def _guard_input_target(
+        self,
+        *,
+        app_id: str = "",
+        text: str = "",
+        check_focused: bool = True,
+        check_game: bool = True,
+        require_portal_input_active: bool = False,
+        cancel_event=None,
+    ) -> str | None:
+        """Fail-closed pre-flight security guard before semantic or physical input mutations."""
+        from ..safety_constitution import is_sensitive_or_financial_window
+        from .interaction import BLOCKED_AUTH_APPS, BLOCKED_AUTH_TEXT_RE
+        from .portal_input import detect_active_fullscreen_game
+
+        if require_portal_input_active and self.portal_input is not None and not getattr(self.portal_input, "active", False):
+            return "Etkin KDE RemoteDesktop Portal fiziksel girdi yetkisi yok; önce Root modunda kullanıcı onayı gerekir."
+
+        from .portal_dialogs import input_block_reason, is_portal_app
+
+        low_app = (app_id or "").casefold()
+        portal_target = bool(low_app) and is_portal_app(low_app)
+        if portal_target:
+            # A portal window is controllable only as a verified file dialog: the focused window's title decides.
+            check_focused = True
+        elif low_app and (any(b in low_app for b in BLOCKED_AUTH_APPS) or BLOCKED_AUTH_TEXT_RE.search(low_app)):
+            return "Güvenlik/kimlik doğrulama penceresine (Polkit, KWallet, parola/sudo) girdi gönderilemez."
+        sens_app, sens_cat = is_sensitive_or_financial_window("", app_id)
+        if sens_app:
+            return (
+                "Kalıcı Güvenlik Anayasası: Ödeme/satın alma/bankacılık penceresine otonom girdi engellendi."
+                if sens_cat == "financial_safety"
+                else "Kalıcı Güvenlik Anayasası: Parola yöneticisi veya kimlik doğrulama penceresine girdi engellendi."
+            )
+        if text:
+            import re as _re
+            from ..memory_store import credential as _has_credential
+            if _has_credential(text) or _re.search(
+                r"(?i)(?:gh[pousr]_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}|-----BEGIN\s+[A-Z ]*PRIVATE\s+KEY-----|\bsudo\s+(?:password|parola|şifre|sifre|-S)\b)",
+                text,
+            ):
+                return "Parola veya hassas kimlik bilgisi içeren metin otomatik girdiyle gönderilemez."
+        if check_game:
+            game = detect_active_fullscreen_game()
+            if game and game not in low_app:
+                return f"Tam ekran oyun ({game}) etkinken fiziksel fare/klavye girdisi güvenlik nedeniyle ertelendi."
+        if check_focused:
+            fw = self.focused_window(cancel_event=cancel_event, fresh=True)
+            if portal_target and not (fw.get("ok") and isinstance(fw.get("window"), dict)):
+                return "Odaktaki pencere doğrulanamadı; KDE dosya penceresine girdi gönderilmedi."
+            if fw.get("ok") and isinstance(fw.get("window"), dict):
+                w = fw["window"]
+                w_title = str(w.get("title") or "")
+                w_app = f"{w.get('app_id') or ''} {w.get('wm_class') or ''}".strip()
+                f_blob = f"{w_app} {w_title}".casefold()
+                if is_portal_app(w_app):
+                    reason = input_block_reason(str(w.get("app_id") or w.get("wm_class") or ""), w_title)
+                    if reason:
+                        return "Odaktaki pencere: " + reason
+                elif portal_target:
+                    return "Hedef KDE dosya penceresi odakta değil; girdi durduruldu."
+                elif any(b in f_blob for b in BLOCKED_AUTH_APPS) or BLOCKED_AUTH_TEXT_RE.search(f_blob):
+                    return "Odaktaki pencere güvenlik/parola/yetkilendirme penceresi olduğu için girdi engellendi."
+                sens_fw, sens_fw_cat = is_sensitive_or_financial_window(w_title, w_app)
+                if sens_fw:
+                    return (
+                        "Kalıcı Güvenlik Anayasası: Odaktaki pencere ödeme/satın alma/bankacılık akışı olduğu için koordinat/klavye girdisi engellendi."
+                        if sens_fw_cat == "financial_safety"
+                        else "Kalıcı Güvenlik Anayasası: Odaktaki pencere parola/kimlik doğrulama penceresi olduğu için girdi engellendi."
+                    )
+                focused_app = w_app or low_app
+            else:
+                focused_app = ""
+            if text:
+                from ..safety_constitution import typed_text_execution_risk
+                if typed_text_execution_risk(text, focused_app):
+                    return ("Kalıcı Güvenlik Anayasası: Kimlik deposu yolu veya yıkıcı komut içeren metin bir terminale "
+                            "ya da doğrulanamayan odağa yazılamaz; metin orada komut olarak çalışabilir.")
+        elif text:
+            from ..safety_constitution import typed_text_execution_risk
+            if typed_text_execution_risk(text, low_app):
+                return ("Kalıcı Güvenlik Anayasası: Kimlik deposu yolu veya yıkıcı komut içeren metin bir terminale "
+                        "ya da doğrulanamayan odağa yazılamaz; metin orada komut olarak çalışabilir.")
+        return None
+
+    def doctor(self, *, cancel_event=None) -> dict[str, Any]:
+        ok, data = self._call_mcp_json("doctor", {}, cancel_event=cancel_event)
+        portal_caps = self.portal_input.capabilities() if self.portal_input is not None else {}
+        return {
+            "ok": ok,
+            "verified": ok,
+            "backend": "computer_use_linux_mcp",
+            "doctor": data,
+            "portal_input": portal_caps,
+            "screen_sharing_active": bool(self.portal_session and getattr(self.portal_session, "active", False)),
+            "summary": (
+                f"Masaüstü kontrol tanılaması tamamlandı (portal-only zorunlu, kabuk kapalı; "
+                f"ekran paylaşımı={'etkin' if (self.portal_session and getattr(self.portal_session, 'active', False)) else 'kapalı'}, "
+                f"fiziksel portal girdisi={'etkin' if portal_caps.get('portal_input_active') else 'kapalı'})."
+                if ok
+                else f"Masaüstü kontrol tanılaması alınamadı: {data.get('error', '')}"
+            ),
+        }
+
+    def screen_share(self, action: str, *, cancel_event=None, automatic=True) -> dict[str, Any]:
+        portal = self.portal_session
+        if portal is None:
+            raise PolicyError("KDE ekran paylaşımı kullanılamıyor.")
+        if action == "status":
+            return {"ok": True, "verified": True, "active": portal.active, "pending": portal.pending,
+                    "input_active": bool(getattr(self.portal_input, "active", False)),
+                    "frame_verified": bool(getattr(portal, "frame_verified", False)),
+                    "summary": portal.status}
+        if action == "stop" and self._screen_stop:
+            self.clear_raw_frame_cache()
+            self._on_gui(self._screen_stop)
+            return {"ok": not (portal.active or portal.pending), "verified": not (portal.active or portal.pending),
+                    "summary": portal.status}
+        if (action != "start" or not self._screen_start or not self._screen_allowed
+                or not self._screen_allowed() or not self._input_allowed or not self._input_allowed()):
+            raise PolicyError("Ekran paylaşımı bu modda veya gizlilik ayarları nedeniyle başlatılamadı.")
+        if getattr(portal, "control_revoked", False):
+            raise PolicyError("Kullanıcı masaüstü kontrolünü durdurdu. Paylaşımı yeniden Yaver arayüzünden başlatabilir.")
+        started = not (portal.active or portal.pending)
+        if started:
+            self._on_gui(lambda: self._screen_start(automatic))
+        # A repeated start while the same KDE dialog is still open must not stack another long wait.
+        wait_s = float(self._portal_consent_wait_s) if started else min(5.0, float(self._portal_consent_wait_s))
+        deadline = time.monotonic() + wait_s
+        while portal.pending and time.monotonic() < deadline:
+            if cancel_event and cancel_event.wait(0.1):
+                break
+            if cancel_event is None:
+                time.sleep(0.1)
+        if started and self._screen_stop and cancel_event is not None and cancel_event.is_set():
+            self._on_gui(self._screen_stop)
+            return {"ok": False, "verified": False, "authorization_required": True,
+                    "summary": "İşlem iptal edildi; KDE ekran paylaşımı isteği kapatıldı."}
+        if portal.pending:
+            # Leave the owner's KDE dialog open: closing it here would discard a late
+            # "Allow + remember" and its restore token. The share starts when the owner answers.
+            return {"ok": False, "verified": False, "authorization_required": True, "pending": True,
+                    "do_not_retry": True,
+                    "summary": ("KDE ekran paylaşımı izni penceresi hâlâ açık ve sahibinin yanıtını bekliyor. "
+                                "İzni yeniden isteme (desktop_screen_share_start çağırma): aynı pencere geçerli. "
+                                "Bu sırada pencere içeriğini ekran paylaşımı gerektirmeyen desktop_get_app_state "
+                                "(erişilebilirlik ağacı) ile oku; paylaşımın açılıp açılmadığını yalnız "
+                                "desktop_screen_share_status ile denetle.")}
+        return {"ok": portal.active, "verified": portal.active, "summary": portal.status}
+
+    @staticmethod
+    def _sleep_cancelable(seconds: float, cancel_event=None) -> bool:
+        """Wait up to `seconds` in 40ms slices; returns False if cancelled."""
+        dur = max(0.0, min(3.5, float(seconds or 0.0)))
+        if dur <= 0.0:
+            return not (cancel_event is not None and cancel_event.is_set())
+        deadline = time.monotonic() + dur
+        while time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            rem = deadline - time.monotonic()
+            if cancel_event is not None:
+                if cancel_event.wait(min(0.04, max(0.005, rem))):
+                    return False
+            else:
+                time.sleep(min(0.04, max(0.005, rem)))
+        return not (cancel_event is not None and cancel_event.is_set())
+
+    def _acquire_authorized_raw_frame(
+        self,
+        *,
+        fresh: bool = False,
+        wait_ms: int = 0,
+        wait_after_seq: int | None = None,
+        wait_for_stable: bool = False,
+        cancel_event=None,
+    ) -> dict[str, Any]:
+        """Acquire a validated raw frame from the active authorized KDE ScreenCast session."""
+        from ..actions.portal import PipeWireFrameReadError
+
+        if ((self._screen_allowed is not None and not self._screen_allowed())
+                or self.portal_session is None or not getattr(self.portal_session, "active", False)):
+            self.clear_raw_frame_cache()
+            return {
+                "ok": False,
+                "verified": False,
+                "authorization_required": True,
+                "error": "Etkin kullanıcı onaylı KDE ekran paylaşımı oturumu yok; gizli ekran görüntüsü alınmadı.",
+                "summary": "Ekran görüntüsü alınmadı: Önce Yaver arayüzünden KDE ekran paylaşımını başlatmalısın.",
+            }
+        # Refuse capture when a password manager, auth dialog, or payment window is focused
+        from ..safety_constitution import is_sensitive_or_financial_window
+        fw = self.focused_window(cancel_event=cancel_event, fresh=True)
+        if fw.get("ok") and isinstance(fw.get("window"), dict):
+            w = fw["window"]
+            is_sens, sens_cat = is_sensitive_or_financial_window(
+                str(w.get("title") or ""), f"{w.get('app_id') or ''} {w.get('wm_class') or ''}"
+            )
+            if is_sens:
+                self.clear_raw_frame_cache()
+                return {
+                    "ok": False,
+                    "verified": True,
+                    "blocked_by_policy": True,
+                    "error": f"Kalıcı Güvenlik Anayasası ({sens_cat}): Hassas parola/yetkilendirme/ödeme penceresi odaktayken ekran görüntüsü alınmaz.",
+                    "summary": "Hassas parola/kimlik doğrulama/ödeme penceresi açıkken gizlilik gereği ekran görüntüsü yakalanmadı.",
+                }
+
+        if wait_ms and int(wait_ms) > 0:
+            if not self._sleep_cancelable(min(3000, int(wait_ms)) / 1000.0, cancel_event):
+                return {"ok": False, "verified": False, "cancelled": True, "error": "Ekran karesi beklemesi iptal edildi.", "summary": "Ekran karesi iptal edildi."}
+
+        portal = self.portal_session
+        raw_img = None
+        stream_mode = "oneshot_pipewire"
+        frame_seq = 0
+        frame_ts = time.monotonic()
+        frame_age_ms = 0.0
+        last_exc = None
+
+        eff_wait_seq = wait_after_seq
+        # If fresh is requested (or a desktop mutation happened recently), prefer a newer live frame
+        if fresh and eff_wait_seq is None and hasattr(portal, "live_frame_seq"):
+            cur_seq = int(portal.live_frame_seq() or 0)
+            if cur_seq > 0:
+                eff_wait_seq = cur_seq
+
+        if hasattr(portal, "latest_frame"):
+            live = portal.latest_frame(
+                max_age_s=0.35 if fresh else 0.9,
+                wait_after_seq=eff_wait_seq,
+                wait_timeout_s=0.45 if (fresh or eff_wait_seq is not None) else 0.35,
+                cancel=cancel_event,
+            )
+            # If waiting for a newer seq timed out on a static screen, grab the latest buffered frame cleanly
+            # rather than spawning a competing second pipewiresrc consumer on the same KWin ScreenCast node.
+            if live is None and not (cancel_event and cancel_event.is_set()):
+                live = portal.latest_frame(max_age_s=3.5, wait_after_seq=None, wait_timeout_s=0.25, cancel=cancel_event)
+            if live is not None:
+                frame_seq, frame_ts, raw_img = live
+                stream_mode = "continuous_pipewire_buffer"
+                frame_age_ms = round(max(0.0, (time.monotonic() - frame_ts) * 1000.0), 1)
+
+        if raw_img is None:
+            for attempt in range(2):
+                if cancel_event and cancel_event.is_set():
+                    return {"ok": False, "verified": False, "cancelled": True, "error": "Ekran karesi iptal edildi.", "summary": "Ekran karesi iptal edildi."}
+                try:
+                    if hasattr(portal, "frame_snapshot"):
+                        fd, stream, serial, epoch = self._on_gui(portal.frame_snapshot)
+                        try:
+                            raw_img = portal.frames.read(fd, stream, serial=serial, cancel=cancel_event)
+                        finally:
+                            os.close(fd)
+                        if not portal.active or portal.generation != epoch or portal.locked:
+                            raise PolicyError("Ekran paylaşımı kare alınırken değişti; görüntü gönderilmedi.")
+                    else:
+                        raw_img = portal.capture(target=None)
+                    frame_ts = time.monotonic()
+                    frame_age_ms = 0.0
+                    break
+                except Exception as exc:
+                    if isinstance(exc, PolicyError) and not isinstance(exc, PipeWireFrameReadError):
+                        raise
+                    last_exc = exc
+                    if attempt == 0:
+                        authorized_generation = getattr(portal, "generation", 0)
+                        if hasattr(portal, "recover_stream"):
+                            try:
+                                portal.recover_stream()
+                            except Exception:
+                                pass
+                        if (not portal.active or getattr(portal, "locked", False)
+                                or getattr(portal, "generation", 0) != authorized_generation):
+                            raise PolicyError("KDE ekran paylaşımı kare alınırken değişti; görüntü gönderilmedi.")
+                        if not self._sleep_cancelable(0.2, cancel_event):
+                            return {"ok": False, "verified": False, "cancelled": True, "error": "Ekran karesi iptal edildi.", "summary": "Ekran karesi iptal edildi."}
+                        if hasattr(portal, "latest_frame"):
+                            live = portal.latest_frame(max_age_s=0.9, wait_timeout_s=0.25, cancel=cancel_event)
+                            if live is not None:
+                                if (not portal.active or getattr(portal, "locked", False)
+                                        or getattr(portal, "generation", 0) != authorized_generation):
+                                    raise PolicyError("KDE ekran paylaşımı kare alınırken değişti; görüntü gönderilmedi.")
+                                frame_seq, frame_ts, raw_img = live
+                                stream_mode = "continuous_pipewire_buffer"
+                                frame_age_ms = round(max(0.0, (time.monotonic() - frame_ts) * 1000.0), 1)
+                                break
+
+        if raw_img is None:
+            raise last_exc or RuntimeError("Ekran karesi alınamadı.")
+
+        # Bounded stability wait (max 2 samples, ~220ms apart) so newly loaded pages/profiles finish painting
+        settled = True
+        if wait_for_stable and hasattr(portal, "latest_frame"):
+            from .visual_perception import frames_visual_diff
+            prev_raw = raw_img
+            prev_seq = frame_seq
+            for _ in range(2):
+                if not self._sleep_cancelable(0.22, cancel_event):
+                    return {"ok": False, "verified": False, "cancelled": True, "error": "Ekran beklemesi iptal edildi.", "summary": "Ekran karesi iptal edildi."}
+                nxt = portal.latest_frame(max_age_s=0.6, wait_after_seq=prev_seq if prev_seq > 0 else None, wait_timeout_s=0.30, cancel=cancel_event)
+                if nxt is None:
+                    settled = True
+                    break
+                n_seq, n_ts, n_raw = nxt
+                delta = frames_visual_diff(prev_raw, n_raw)
+                raw_img, frame_seq, frame_ts = n_raw, n_seq, n_ts
+                frame_age_ms = round(max(0.0, (time.monotonic() - frame_ts) * 1000.0), 1)
+                if 0.0 <= delta <= 1.2:
+                    settled = True
+                    break
+                settled = False
+                prev_raw, prev_seq = n_raw, n_seq
+
+        # Resolve logical monitor geometry & origin
+        log_size = getattr(self.portal_input, "_stream_size", None) if self.portal_input is not None else None
+        mon_pos = getattr(self.portal_input, "_stream_position", None) if self.portal_input is not None else None
+        if log_size is None:
+            streams = getattr(portal, "streams", ()) or ()
+            props = streams[0][1] if streams and isinstance(streams[0], (list, tuple)) and len(streams[0]) == 2 and isinstance(streams[0][1], dict) else {}
+            ls = props.get("logical_size") or props.get("size")
+            if isinstance(ls, (list, tuple)) and len(ls) == 2:
+                log_size = (int(ls[0]), int(ls[1]))
+            if mon_pos is None and isinstance(props.get("position"), (list, tuple)) and len(props["position"]) == 2:
+                mon_pos = (int(props["position"][0]), int(props["position"][1]))
+        focused_info = fw.get("window") if (fw.get("ok") and isinstance(fw.get("window"), dict)) else {}
+        return {
+            "ok": True,
+            "raw_bytes": raw_img,
+            "stream_mode": stream_mode,
+            "frame_seq": frame_seq,
+            "frame_ts": frame_ts,
+            "frame_age_ms": frame_age_ms,
+            "fresh": eff_wait_seq is None or stream_mode == "oneshot_pipewire" or frame_seq > eff_wait_seq,
+            "settled": settled,
+            "logical_size": log_size,
+            "monitor_pos": tuple(mon_pos) if mon_pos else (0, 0),
+            "focused_info": focused_info,
+            "generation": int(getattr(portal, "generation", 0) or 0),
+        }
+
+    def capture_authorized_screen(
+        self,
+        *,
+        run_ocr: bool = False,
+        fresh: bool = False,
+        wait_ms: int = 0,
+        wait_for_stable: bool = False,
+        detail: str = "balanced",
+        progress_tr: str = "",
+        wait_after_seq: int | None = None,
+        auto_recover: bool = True,
+        cancel_event=None,
+    ) -> dict[str, Any]:
+        """Capture a live high-clarity overview frame strictly from an active user-authorized ScreenCast Portal session."""
+        try:
+            from ..actions.portal import prepare_vision_image
+            from ..actions.screen_watch import signature as frame_signature, different as frames_different
+            acq = self._acquire_authorized_raw_frame(
+                fresh=bool(fresh or (self._last_mutation_mono and (time.monotonic() - self._last_mutation_mono) < 1.5)),
+                wait_ms=wait_ms,
+                wait_after_seq=wait_after_seq,
+                wait_for_stable=wait_for_stable,
+                cancel_event=cancel_event,
+            )
+            if not acq.get("ok"):
+                return acq
+            raw_img = acq["raw_bytes"]
+            log_size = acq["logical_size"]
+            mon_pos = acq["monitor_pos"]
+            focused_info = acq["focused_info"]
+
+            # Detect blank/black/stale application views and perform ONE safe non-destructive repaint recovery
+            from .visual_perception import analyze_frame_health
+            view_health = analyze_frame_health(
+                raw_img,
+                window_bounds=focused_info.get("bounds") if isinstance(focused_info, dict) else None,
+                logical_size=log_size,
+                monitor_pos=mon_pos,
+            )
+            recovery_attempted = False
+            recovery_succeeded = False
+            recovery_method = ""
+            resume_original_task = False
+            suggested_recovery = ""
+            if auto_recover and not view_health.get("healthy", True) and focused_info and not (cancel_event and cancel_event.is_set()):
+                f_app = str(focused_info.get("app_id") or focused_info.get("wm_class") or "").strip()
+                has_real_window = bool(focused_info.get("window_id") is not None or focused_info.get("pid"))
+                if f_app and has_real_window and "jarvis" not in f_app.casefold():
+                    recovery_attempted = True
+                    recovery_method = "kwin_repaint"
+                    nudged = False
+                    try:
+                        from .kwin_window import change_window
+                        r1 = change_window("restore", focused_info, {}, cancel_event=cancel_event)
+                        r2 = change_window("focus", focused_info, {}, cancel_event=cancel_event)
+                        nudged = bool(r1.get("ok") or r2.get("ok"))
+                    except Exception:
+                        nudged = False
+                    if nudged and self._sleep_cancelable(0.35, cancel_event):
+                        acq2 = self._acquire_authorized_raw_frame(
+                            fresh=True,
+                            wait_after_seq=acq["frame_seq"] if acq["frame_seq"] > 0 else None,
+                            cancel_event=cancel_event,
+                        )
+                        if acq2.get("ok"):
+                            raw_img = acq2["raw_bytes"]
+                            acq = acq2
+                            focused_info = acq["focused_info"]
+                            view_health = analyze_frame_health(
+                                raw_img,
+                                window_bounds=focused_info.get("bounds") if isinstance(focused_info, dict) else None,
+                                logical_size=log_size,
+                                monitor_pos=mon_pos,
+                            )
+                            recovery_succeeded = bool(view_health.get("healthy", False))
+                            if recovery_succeeded:
+                                resume_original_task = True
+                    # Step 2: If KWin repaint did not fix a black/blank window and cooperative restart is authorized,
+                    # safely restart the app (preserving unsaved-work/protected-app guards, max once per 90s per app),
+                    # re-verify healthy render, record recovery context, and signal immediate resumption of original task!
+                    if (
+                        not recovery_succeeded
+                        and self._desktop_control is not None
+                        and callable(self._input_allowed)
+                        and self._input_allowed()
+                    ):
+                        now_m = time.monotonic()
+                        app_key = f_app.casefold()
+                        last_rst = self._recovery_restart_cooldown.get(app_key, 0.0)
+                        if (now_m - last_rst) >= 90.0:
+                            self._recovery_restart_cooldown[app_key] = now_m
+                            recovery_method = "cooperative_restart"
+                            try:
+                                rst = self._desktop_control.restart_app(
+                                    f_app, cancel_event=cancel_event, verify_screen=False
+                                )
+                            except Exception:
+                                rst = {"ok": False, "verified": False}
+                            if rst.get("ok") and rst.get("verified") and self._sleep_cancelable(0.6, cancel_event):
+                                acq3 = self._acquire_authorized_raw_frame(
+                                    fresh=True,
+                                    wait_after_seq=acq["frame_seq"] if acq["frame_seq"] > 0 else None,
+                                    cancel_event=cancel_event,
+                                )
+                                if acq3.get("ok"):
+                                    raw_img = acq3["raw_bytes"]
+                                    acq = acq3
+                                    focused_info = acq["focused_info"]
+                                    view_health = analyze_frame_health(
+                                        raw_img,
+                                        window_bounds=focused_info.get("bounds") if isinstance(focused_info, dict) else None,
+                                        logical_size=log_size,
+                                        monitor_pos=mon_pos,
+                                    )
+                                    recovery_succeeded = bool(view_health.get("healthy", False))
+                                    resume_original_task = recovery_succeeded
+                    # Persist sanitized recovery outcome to TaskContextStore for follow-up continuity
+                    if self._task_context_store is not None and callable(self._conversation_id_getter):
+                        try:
+                            cid = str(self._conversation_id_getter() or "").strip()
+                            if cid:
+                                doc = self._task_context_store.get_context(cid) or {}
+                                objs = doc.get("objectives") or []
+                                orig_task = str(objs[-1] or "") if objs else ""
+                                self._task_context_store.record_recovery_event(
+                                    cid,
+                                    app_id=f_app,
+                                    issue=str(view_health.get("issue") or "blank_view"),
+                                    method=recovery_method,
+                                    recovered=recovery_succeeded,
+                                    original_task=orig_task,
+                                    summary_tr=(
+                                        f"{f_app} siyah/boş görünümü '{recovery_method}' ile kurtarıldı ve sağlıklı doğrulandı; özgün göreve devam edildi."
+                                        if recovery_succeeded
+                                        else f"{f_app} siyah/boş görünümü için '{recovery_method}' denendi ancak sağlıklı kare doğrulanamadı."
+                                    ),
+                                )
+                        except Exception:
+                            pass
+                    if recovery_succeeded:
+                        suggested_recovery = (
+                            f"Odaktaki '{f_app}' penceresi siyah/boş tespit edildi; '{recovery_method}' kurtarması "
+                            f"uygulandı ve sağlıklı yeni görüntü doğrulandı. Doğrudan kullanıcının özgün görevine devam et."
+                        )
+                    else:
+                        suggested_recovery = (
+                            f"Odaktaki '{f_app}' penceresi siyah/boş ({view_health.get('issue')}, "
+                            f"dark_ratio={view_health.get('dark_ratio')}); '{recovery_method}' denendi ancak "
+                            f"görüntü düzelmedi. Siyah ekrana tıklamaya devam etmek yerine durumu açıkça bildir veya "
+                            f"uygun güvenlik sınırı içinde yeniden aç."
+                        )
+
+            prepared = prepare_vision_image(raw_img, detail=detail)
+            data_url = prepared["data_url"]
+            img_w = int(prepared.get("width", 0) or 0)
+            img_h = int(prepared.get("height", 0) or 0)
+            orig_w = int(prepared.get("original_width", img_w) or img_w)
+            orig_h = int(prepared.get("original_height", img_h) or img_h)
+            self._last_capture_size = (img_w, img_h) if img_w > 0 and img_h > 0 else None
+
+            # Retain single latest raw full-res frame in RAM for instant native-resolution region inspection
+            self.cache_raw_frame(
+                raw_img,
+                seq=acq["frame_seq"],
+                ts_mono=acq["frame_ts"],
+                generation=acq["generation"],
+                logical_size=log_size,
+                monitor_pos=mon_pos,
+                overview_size=(img_w, img_h),
+                focused_window=focused_info,
+            )
+
+            # A small window can change without moving enough pixels in the full monitor thumbnail.
+            from .observation import compute_window_fingerprint
+            region = None
+            bounds = focused_info.get("bounds") or {}
+            if log_size and all(isinstance(bounds.get(key), (int, float)) for key in ("x", "y", "width", "height")):
+                sx, sy = img_w / log_size[0], img_h / log_size[1]
+                left, top = bounds["x"] - mon_pos[0], bounds["y"] - mon_pos[1]
+                x0, y0 = max(0, round(left * sx)), max(0, round(top * sy))
+                x1 = min(img_w, round((left + bounds["width"]) * sx))
+                y1 = min(img_h, round((top + bounds["height"]) * sy))
+                if x1 - x0 >= 48 and y1 - y0 >= 48:
+                    region = (x0, y0, x1 - x0, y1 - y0)
+            scope = compute_window_fingerprint(focused_info) if region else ""
+            sig = frame_signature(prepared, region)
+            prev_sig = self._last_capture_sig if self._last_capture_scope == scope else None
+            frame_changed = frames_different(prev_sig, sig) if prev_sig is not None else True
+            mean_delta = (
+                round(sum(abs(a - b) for a, b in zip(prev_sig, sig)) / max(1, len(sig)), 2)
+                if prev_sig is not None and len(prev_sig) == len(sig)
+                else None
+            )
+            self._last_capture_sig = sig
+            self._last_capture_scope = scope
+
+            scale_x = round(log_size[0] / img_w, 4) if (log_size and img_w > 0) else round(orig_w / max(1, img_w), 4)
+            scale_y = round(log_size[1] / img_h, 4) if (log_size and img_h > 0) else round(orig_h / max(1, img_h), 4)
+
+            ocr_text = ""
+            ocr_backend = "none"
+            ocr_ms = 0
+            if run_ocr:
+                from .ocr import extract_text_from_png
+                ores = extract_text_from_png(raw_img)
+                if ores.get("ok"):
+                    ocr_text = str(ores.get("text") or "")[:3000]
+                    ocr_backend = str(ores.get("backend") or "ocr")
+                    ocr_ms = int(ores.get("duration_ms") or 0)
+            return {
+                "ok": True,
+                "verified": True,
+                "source": "authorized_screencast_portal",
+                "stream_mode": acq["stream_mode"],
+                "frame_seq": acq["frame_seq"],
+                "frame_age_ms": acq["frame_age_ms"],
+                "frame_settled": acq["settled"],
+                "fresh_image": bool(acq.get("fresh")),
+                "frame_signature": hashlib.blake2s(data_url.encode("ascii"), digest_size=12).hexdigest(),
+                "image_data_url": data_url,
+                "image_format": prepared.get("format", "png"),
+                "image_bytes": int(prepared.get("bytes") or 0),
+                "prep_ms": float(prepared.get("prep_ms") or 0.0),
+                "width": img_w,
+                "height": img_h,
+                "original_size": [orig_w, orig_h],
+                "screen_logical_size": list(log_size) if log_size else [orig_w, orig_h],
+                "monitor_position": list(mon_pos),
+                "image_to_logical_scale": {"x": scale_x, "y": scale_y},
+                "focused_window": {
+                    "app_id": focused_info.get("app_id") or focused_info.get("wm_class") or "",
+                    "title": str(focused_info.get("title") or "")[:120],
+                    "bounds": focused_info.get("bounds") or {},
+                } if focused_info else {},
+                "frame_changed_vs_previous": frame_changed,
+                "mean_pixel_delta": mean_delta,
+                "view_health": view_health,
+                "blank_view_detected": not bool(view_health.get("healthy", True)),
+                "recovery_attempted": recovery_attempted,
+                "recovery_method": recovery_method,
+                "recovery_succeeded": recovery_succeeded,
+                "resume_original_task": resume_original_task,
+                "suggested_recovery": suggested_recovery,
+                "ocr_backend": ocr_backend,
+                "ocr_duration_ms": ocr_ms,
+                "ocr_text": ocr_text,
+                "ocr_is_text_only_not_full_visual_understanding": bool(run_ocr),
+                "adaptive_zoom_available": True,
+                "summary": (
+                    f"Yetkili KDE ekran paylaşımından güncel kare alındı ({img_w}×{img_h}, ham {orig_w}×{orig_h}, {prepared.get('format','png')}, {int(prepared.get('bytes',0))//1024} KB"
+                    + (f", mantıksal ekran {log_size[0]}×{log_size[1]}, ölçek {scale_x}×{scale_y}" if log_size else "")
+                    + (f", önceki kareye göre değişim={'EVET' if frame_changed else 'HAYIR'} (delta={mean_delta})" if mean_delta is not None else "")
+                    + (f", odaktaki pencere: {focused_info.get('app_id') or focused_info.get('wm_class')} bounds={focused_info.get('bounds')}" if focused_info else "")
+                    + "). Küçük sayı, rozet veya metin belirsizse desktop.inspect_region ile ilgili bölgeyi özgün çözünürlükte büyütüp OCR ile doğrulayabilirsin."
+                    + (f"\nUYARI (Siyah/Boş Görünüm): {suggested_recovery}" if suggested_recovery else "")
+                    + _portal_window_note(focused_info)
+                    + (f"\nOCR metin çıkarımı ({ocr_backend}, {ocr_ms} ms):\n{ocr_text[:1000]}" if ocr_text else "")
+                ),
+            }
+        except Exception as exc:
+            sharing_active = bool(getattr(self.portal_session, "active", False))
+            return {
+                "ok": False,
+                "verified": False,
+                "screen_sharing_active": sharing_active,
+                "error": str(exc)[:240],
+                "summary": (
+                    f"Yetkili ekran karesi alınamadı: {exc}"
+                    + (" Paylaşım hâlâ etkin. Yeni izin istemeden pencere durumu veya erişilebilirlik ile ilerle."
+                       if sharing_active else "")
+                ),
+            }
+
+    def inspect_screen_region(
+        self,
+        *,
+        x: float | None = None,
+        y: float | None = None,
+        width: float | None = None,
+        height: float | None = None,
+        coordinate_space: str = "logical",
+        preset: str = "",
+        zoom: float = 2.5,
+        enhance: str = "auto",
+        fresh: bool = False,
+        wait_ms: int = 0,
+        run_ocr: bool = True,
+        cross_check_ocr: bool = False,
+        include_atspi: bool = False,
+        progress_tr: str = "",
+        cancel_event=None,
+    ) -> dict[str, Any]:
+        """Adaptively crop and magnify a specific screen region at ORIGINAL FULL RESOLUTION with local OCR/AT-SPI cross-verification."""
+        t_start = time.monotonic()
+        if ((self._screen_allowed is not None and not self._screen_allowed())
+                or self.portal_session is None or not getattr(self.portal_session, "active", False)):
+            self.clear_raw_frame_cache()
+            return {
+                "ok": False,
+                "verified": False,
+                "authorization_required": True,
+                "error": "Etkin kullanıcı onaylı KDE ekran paylaşımı oturumu yok; bölge incelenemedi.",
+                "summary": "Bölge incelemesi yapılamadı: Önce Yaver arayüzünden KDE ekran paylaşımını başlatmalısın.",
+            }
+
+        try:
+            from .visual_perception import inspect_region_from_frame, verify_crop_with_ocr
+
+            portal = self.portal_session
+            portal_gen = int(getattr(portal, "generation", 0) or 0)
+            now = time.monotonic()
+            cached = None
+            with self._lock:
+                c = self._last_raw_frame
+                if (
+                    not fresh
+                    and wait_ms <= 0
+                    and c is not None
+                    and c.get("generation") == portal_gen
+                    and (now - float(c.get("ts_mono", 0.0))) <= 1.5
+                    and float(c.get("ts_mono", 0.0)) >= self._last_mutation_mono
+                ):
+                    cached = dict(c)
+
+            if cached is not None:
+                # Still re-verify focused window is not sensitive before exposing any region!
+                from .observation import compute_window_fingerprint
+                from ..safety_constitution import is_sensitive_or_financial_window
+                fw = self.focused_window(cancel_event=cancel_event, fresh=True)
+                if fw.get("ok") and isinstance(fw.get("window"), dict):
+                    w = fw["window"]
+                    is_sens, sens_cat = is_sensitive_or_financial_window(
+                        str(w.get("title") or ""), f"{w.get('app_id') or ''} {w.get('wm_class') or ''}"
+                    )
+                    if is_sens:
+                        self.clear_raw_frame_cache()
+                        return {
+                            "ok": False,
+                            "verified": True,
+                            "blocked_by_policy": True,
+                            "error": f"Kalıcı Güvenlik Anayasası ({sens_cat}): Hassas pencerede bölge incelemesi engellendi.",
+                            "summary": "Hassas parola/kimlik doğrulama/ödeme penceresi açıkken bölge incelemesi yapılmadı.",
+                        }
+                    if compute_window_fingerprint(w) != compute_window_fingerprint(cached.get("focused_window") or {}):
+                        cached = None
+                else:
+                    cached = None
+
+            if cached is not None:
+                raw_bytes = cached["raw_bytes"]
+                log_size = cached.get("logical_size")
+                mon_pos = cached.get("monitor_pos") or (0, 0)
+                overview_size = cached.get("overview_size") or self._last_capture_size
+                focused_info = cached.get("focused_window") or {}
+                frame_source = "cached_native_frame"
+                frame_age_ms = round(max(0.0, (time.monotonic() - float(cached.get("ts_mono", now))) * 1000.0), 1)
+                frame_seq = int(cached.get("seq") or 0)
+                frame_fresh = False
+            else:
+                acq = self._acquire_authorized_raw_frame(
+                    fresh=True,
+                    wait_ms=wait_ms,
+                    cancel_event=cancel_event,
+                )
+                if not acq.get("ok"):
+                    return acq
+                raw_bytes = acq["raw_bytes"]
+                log_size = acq["logical_size"]
+                mon_pos = acq["monitor_pos"]
+                overview_size = self._last_capture_size
+                focused_info = acq["focused_info"]
+                frame_source = acq["stream_mode"]
+                frame_age_ms = acq["frame_age_ms"]
+                frame_seq = acq["frame_seq"]
+                frame_fresh = bool(acq.get("fresh"))
+                self.cache_raw_frame(
+                    raw_bytes,
+                    seq=frame_seq,
+                    ts_mono=acq["frame_ts"],
+                    generation=acq["generation"],
+                    logical_size=log_size,
+                    monitor_pos=mon_pos,
+                    overview_size=overview_size,
+                    focused_window=focused_info,
+                )
+
+            region_arg = None
+            if all(v is not None for v in (x, y, width, height)):
+                region_arg = {"x": float(x), "y": float(y), "width": float(width), "height": float(height)}
+
+            win_bounds = focused_info.get("bounds") if isinstance(focused_info, dict) else None
+            inspected = inspect_region_from_frame(
+                raw_bytes,
+                region=region_arg,
+                coordinate_space=coordinate_space,
+                logical_size=log_size,
+                overview_size=overview_size,
+                monitor_position=mon_pos,
+                window_bounds=win_bounds,
+                preset=preset,
+                zoom=zoom,
+                enhance=enhance,
+            )
+            ocr_png = inspected.pop("_ocr_png", b"")
+            ocr_alt_png = inspected.pop("_ocr_alt_png", b"")
+            transform = inspected.get("crop_to_logical_transform") or {}
+            with self._lock:
+                self._last_crop_transform = dict(transform)
+
+            ocr_info: dict[str, Any] = {
+                "ok": False,
+                "backend": "none",
+                "backends_used": [],
+                "agreement": "skipped",
+                "average_confidence": 0.0,
+                "items": [],
+                "text": "",
+                "raw_preview": "",
+                "duration_ms": 0,
+            }
+            if run_ocr and ocr_png and not (cancel_event and cancel_event.is_set()):
+                ocr_info = verify_crop_with_ocr(
+                    ocr_png,
+                    alt_png=ocr_alt_png or None,
+                    transform=transform,
+                    cross_check=bool(cross_check_ocr),
+                )
+
+            atspi_excerpt = ""
+            if include_atspi and isinstance(focused_info, dict) and not (cancel_event and cancel_event.is_set()):
+                pid = focused_info.get("pid")
+                app_nm = str(focused_info.get("app_id") or focused_info.get("wm_class") or "")
+                try:
+                    st = self.get_app_state(app_name=app_nm, pid=int(pid) if pid else None, include_screenshot=False, cancel_event=cancel_event)
+                    if st.get("ok"):
+                        atspi_excerpt = str(st.get("summary") or "")[:1200]
+                except Exception:
+                    pass
+
+            total_ms = round((time.monotonic() - t_start) * 1000.0, 1)
+            lr = inspected["crop_region_logical"]
+            summary_bits = [
+                f"Ekran bölgesi özgün çözünürlükte incelendi (mantıksal {lr['x']},{lr['y']} {lr['width']}×{lr['height']} → "
+                f"{inspected['width']}×{inspected['height']}, büyütme {inspected['magnification']}×, iyileştirme={inspected['enhancement_applied']}, "
+                f"{inspected['bytes']//1024} KB, hazırlama={inspected['prep_ms']} ms)."
+            ]
+            if run_ocr:
+                if ocr_info.get("raw_preview"):
+                    summary_bits.append(
+                        f"Yerel OCR ({', '.join(ocr_info.get('backends_used') or [ocr_info.get('backend', 'ocr')])}, "
+                        f"uyum={ocr_info.get('agreement')}, güven={ocr_info.get('average_confidence')}, {ocr_info.get('duration_ms')} ms): "
+                        f"{ocr_info['raw_preview'][:420]}"
+                    )
+                else:
+                    summary_bits.append(f"Yerel OCR ({ocr_info.get('duration_ms')} ms) metin algılamadı; görsel kırpımı doğrudan incele.")
+            if atspi_excerpt:
+                summary_bits.append(f"AT-SPI özeti: {atspi_excerpt[:400]}")
+
+            return {
+                "ok": True,
+                "verified": True,
+                "source": frame_source,
+                "frame_seq": frame_seq,
+                "frame_age_ms": frame_age_ms,
+                "fresh_image": frame_fresh,
+                "image_data_url": inspected["data_url"],
+                "crop_image_digest": hashlib.sha256(inspected["data_url"].encode("ascii")).hexdigest(),
+                "image_format": inspected["format"],
+                "image_bytes": inspected["bytes"],
+                "width": inspected["width"],
+                "height": inspected["height"],
+                "original_frame_size": inspected["original_frame_size"],
+                "crop_region_original_px": inspected["crop_region_original_px"],
+                "crop_region_logical": inspected["crop_region_logical"],
+                "magnification": inspected["magnification"],
+                "enhancement_applied": inspected["enhancement_applied"],
+                "crop_to_logical_transform": transform,
+                "prep_ms": inspected["prep_ms"],
+                "ocr_backend": ocr_info.get("backend", "none"),
+                "ocr_backends_used": ocr_info.get("backends_used", []),
+                "ocr_agreement": ocr_info.get("agreement", "skipped"),
+                "ocr_average_confidence": ocr_info.get("average_confidence", 0.0),
+                "ocr_duration_ms": ocr_info.get("duration_ms", 0),
+                "ocr_items": ocr_info.get("items", [])[:25],
+                "ocr_text": ocr_info.get("text", ""),
+                "atspi_text": atspi_excerpt,
+                "total_ms": total_ms,
+                "summary": "\n".join(summary_bits),
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "verified": False,
+                "error": str(exc)[:240],
+                "summary": f"Ekran bölgesi incelenemedi: {exc}",
+            }
+
+    def ocr_workspace_image(self, path: str, *, file_service=None) -> dict[str, Any]:
+        if file_service is None:
+            return {"ok": False, "verified": False, "error": "Dosya servisi bağlı değil."}
+        target = file_service.resolve_safe_path(path, must_exist=True, allow_dir=False)
+        raw = target.read_bytes()
+        from .ocr import extract_text_from_png
+        ores = extract_text_from_png(raw)
+        if not ores.get("ok"):
+            return {"ok": False, "verified": False, "error": ores.get("error", "OCR başarısız.")}
+        txt = str(ores.get("text") or "")
+        return {
+            "ok": True,
+            "verified": True,
+            "backend": ores.get("backend", "rapidocr"),
+            "duration_ms": ores.get("duration_ms", 0),
+            "text": txt,
+            "summary": f"OCR tamamlandı ({ores.get('backend')}, {ores.get('duration_ms', 0)} ms):\n{txt[:1500]}",
+        }
+
+    def set_window_state(self, *, action, app_id="", title="", pid=None, window_id=None, cancel_event=None, **dimensions):
+        from ..safety_constitution import is_sensitive_or_financial_window
+        from .kwin_window import change_window
+
+        def matches(window):
+            if not any((app_id, title, pid, window_id)):
+                return bool(window.get("focused"))
+            names = self._app_id_aliases(window.get("app_id")) | self._app_id_aliases(window.get("wm_class"))
+            return (
+                (not app_id or bool(names & self._app_id_aliases(app_id)))
+                and (not title or title.casefold() == str(window.get("title", "")).casefold())
+                and (pid is None or str(window.get("pid")) == str(pid))
+                and (window_id is None or str(window.get("window_id")) == str(window_id))
+            )
+
+        windows = [w for w in self.list_windows(limit=40, cancel_event=cancel_event).get("windows", []) if matches(w)]
+        if len(windows) != 1:
+            return {"ok": False, "verified": False, "summary": "Tek bir pencere doğrulanamadı. Tam pencere başlığını belirt."}
+        window = windows[0]
+        identity = str(window.get("app_id") or window.get("wm_class") or "")
+        if is_sensitive_or_financial_window(str(window.get("title") or ""), identity)[0]:
+            return {"ok": False, "verified": False, "summary": "Korunan pencerenin durumu değiştirilemez."}
+        result = change_window(action, window, dimensions, cancel_event=cancel_event)
+        if action == "focus" and result.get("verified"):
+            focused = self.focused_window(cancel_event=cancel_event, fresh=True).get("window") or {}
+            target_id = window.get("window_id")
+            same_window = (str(focused.get("window_id")) == str(target_id) if target_id is not None else
+                           focused.get("pid") == window.get("pid") and focused.get("title") == window.get("title"))
+            if not same_window:
+                return {"ok": False, "verified": False, "summary": "Etkin pencere hedefle eşleşmedi."}
+        if result.get("verified"):
+            self._notify_desktop_mutation(action + "_window")
+        return result
+
+    def move_window(self, *, x: int, y: int, **target) -> dict[str, Any]:
+        return self.set_window_state(action="move", x=x, y=y, **target)
+
+    def resize_window(self, *, width: int, height: int, **target) -> dict[str, Any]:
+        return self.set_window_state(action="resize", width=width, height=height, **target)
+
+    def _semantic_target_is_jarvis(self, app_id: str, cancel_event=None) -> bool:
+        """Yaver's own window (chat, approval cards, settings) never takes accessibility actions
+        from Yaver's agent: approving, changing mode or settings stays a physical user act."""
+        if self._app_id_aliases(app_id) & {"yaver", "yaverlinux", "yaver-linux"}:
+            return True
+        if app_id:
+            return False
+        fw = self.focused_window(cancel_event=cancel_event, fresh=True)
+        w = fw.get("window") if fw.get("ok") else None
+        return isinstance(w, dict) and (w.get("pid") == os.getpid()
+                                        or str(w.get("app_id") or "").casefold() == "yaver-linux")
+
+    def perform_semantic_action(
+        self,
+        *,
+        action: str = "click",
+        snapshot_id: str = "",
+        element_index: int | None = None,
+        app_id: str = "",
+        name: str = "",
+        role: str = "",
+        cancel_event=None,
+    ) -> dict[str, Any]:
+        err = self._guard_input_target(app_id=app_id, check_focused=True, check_game=False, cancel_event=cancel_event)
+        if not err and self._semantic_target_is_jarvis(app_id, cancel_event):
+            err = "Yaver'in kendi penceresine erişilebilirlik eylemi gönderilemez; onay ve ayarlar yalnız kullanıcıya aittir."
+        if err:
+            return {"ok": False, "verified": False, "error": err, "summary": err}
+        args: dict[str, Any] = {"action": str(action or "click")}
+        if snapshot_id:
+            args["snapshot_id"] = snapshot_id
+        if element_index is not None:
+            args["element_index"] = int(element_index)
+        if app_id:
+            args["app_id"] = app_id
+        if name:
+            args["name"] = name
+        if role:
+            args["role"] = role
+        try:
+            ok, data = self._call_mcp_json("perform_action", args, cancel_event=cancel_event)
+            if ok:
+                self._notify_desktop_mutation(f"perform_semantic_action:{action}")
+            return {
+                "ok": ok,
+                "verified": ok,
+                "backend": "computer_use_linux_mcp",
+                "data": data,
+                "summary": f"Semantik eylem uygulandı ({action})." if ok else f"Semantik eylem başarısız: {data.get('error', '')}",
+            }
+        except Exception as exc:
+            return {"ok": False, "verified": False, "error": str(exc)[:240]}
+
+    def set_semantic_value(
+        self,
+        *,
+        value: str,
+        snapshot_id: str = "",
+        element_index: int | None = None,
+        app_id: str = "",
+        name: str = "",
+        role: str = "",
+        cancel_event=None,
+    ) -> dict[str, Any]:
+        err = self._guard_input_target(app_id=app_id, text=value, check_focused=True, check_game=False, cancel_event=cancel_event)
+        if not err and self._semantic_target_is_jarvis(app_id, cancel_event):
+            err = "Yaver'in kendi penceresine erişilebilirlik eylemi gönderilemez; onay ve ayarlar yalnız kullanıcıya aittir."
+        if err:
+            return {"ok": False, "verified": False, "error": err, "summary": err}
+        args: dict[str, Any] = {"value": str(value)}
+        if snapshot_id:
+            args["snapshot_id"] = snapshot_id
+        if element_index is not None:
+            args["element_index"] = int(element_index)
+        if app_id:
+            args["app_id"] = app_id
+        if name:
+            args["name"] = name
+        if role:
+            args["role"] = role
+        try:
+            with DesktopInputLease(), self._lock:
+                identity = ""
+                if ("\n" in value or "\u2029" in value) and snapshot_id and element_index is not None:
+                    found, page = self._call_mcp_json("get_tree_page", {
+                        "snapshot_id": snapshot_id, "within": element_index, "interactive_only": False,
+                    }, cancel_event=cancel_event)
+                    if found:
+                        identity = next((n.get("object_ref") for n in page.get("nodes", [])
+                                         if n.get("index") == element_index), "")
+                if identity:
+                    args.update(include_tree=True, max_tree_bytes=4096)
+                ok, data = self._call_mcp_json("set_value", args, cancel_event=cancel_event)
+                if identity and data.get("verified") is False and data.get("tree_scoped") and data.get("snapshot_id"):
+                    query = editable_readback_query(value)
+                    nodes = data.get("accessibility_tree", [])
+                    selector = {"query": query} if query else {"within": element_index}
+                    found, page = self._call_mcp_json("get_tree_page", {
+                        "snapshot_id": data["snapshot_id"], **selector, "interactive_only": False,
+                    }, cancel_event=cancel_event)
+                    if found:
+                        nodes = page.get("nodes", [])
+                    if any(qt_editable_matches(node, identity, value) for node in nodes):
+                        data.update(ok=True, verified=True, message="AT-SPI metni doğrulandı (Qt paragraf ayraçları eşdeğer).")
+                ok = ok and bool(data.get("ok", True))
+            if ok:
+                self._notify_desktop_mutation("set_semantic_value")
+            return {
+                "ok": ok,
+                "verified": ok and bool(data.get("verified", True)),
+                "backend": "computer_use_linux_mcp",
+                "data": data,
+                "summary": "Semantik metin alanı güncellendi." if ok else f"Semantik değer atanamadı: {data.get('message') or data.get('error', '')}",
+            }
+        except Exception as exc:
+            return {"ok": False, "verified": False, "error": str(exc)[:240]}
+
+    def _run_portal_input(
+        self, action, *, app_id: str, window_id: int | None = None, cancel_event=None, text: str = "", coordinates=False,
+        expected_epoch=None, expected_fingerprint="",
+    ) -> dict[str, Any]:
+        try:
+            with DesktopInputLease():
+                return self._dispatch_portal_input(
+                    action, app_id=app_id, window_id=window_id, cancel_event=cancel_event, text=text, coordinates=coordinates,
+                    expected_epoch=expected_epoch, expected_fingerprint=expected_fingerprint,
+                )
+        except OSError:
+            return {"ok": False, "verified": False, "error": "Masaüstü girdisi başka bir istemciye ait veya güvenli kilit açılamadı."}
+
+    def _dispatch_portal_input(
+        self, action, *, app_id: str, window_id: int | None = None, cancel_event=None, text: str = "", coordinates=False,
+        expected_epoch=None, expected_fingerprint="",
+    ) -> dict[str, Any]:
+        """After Yaver approval, use the exact KDE session handle held by this process."""
+        def failed(message):
+            return {"ok": False, "verified": False, "error": message, "summary": message}
+
+        portal = self.portal_input
+        # Security-first: ALWAYS run focused-window / financial / auth guard before checking portal/app_id!
+        blocked = self._guard_input_target(app_id=app_id, text=text, cancel_event=cancel_event)
+        if blocked:
+            return failed(blocked)
+        if self._app_id_aliases(app_id) & {"yaver", "yaverlinux", "yaver-linux"}:
+            return failed(_SELF_INPUT_REFUSAL)
+        if not app_id or portal is None:
+            return failed("Fiziksel girdi için doğrulanabilir bir hedef uygulama belirt.")
+        if self._input_allowed is not None and not self._input_allowed():
+            return failed("Fiziksel girdi yalnızca Root modunda kullanılabilir.")
+        if cancel_event and cancel_event.is_set():
+            return failed("Fiziksel girdi iptal edildi.")
+        if coordinates and not getattr(portal, "_shared_session", False):
+            if getattr(self.portal_session, "control_revoked", False):
+                return failed("Fiziksel kontrol kapatıldı; koordinat için yeni açık KDE izni gerekli.")
+            shared = self.screen_share("start", cancel_event=cancel_event, automatic=False)
+            if not shared.get("ok") or not getattr(portal, "_shared_session", False):
+                return failed(shared.get("summary") or "Koordinat için birleşik KDE ekran ve fiziksel kontrol izni gerekli.")
+        # Reuse the combined session when possible. The input-only fallback has its own token.
+        if (not portal.active and self.portal_session is not None
+                and not getattr(self.portal_session, "control_revoked", False)):
+            try:
+                self.screen_share("start", cancel_event=cancel_event, automatic=False)
+            except PolicyError:
+                pass
+        if not portal.active and getattr(self.portal_session, "pending", False):
+            # One consent dialog at a time: never stack a separate RemoteDesktop prompt on top.
+            return failed("KDE ekran paylaşımı ve denetim izni penceresi hâlâ açık; sahibinin onayı bekleniyor, "
+                          "fiziksel girdi gönderilmedi.")
+        if not portal.active:
+            if getattr(self.portal_session, "control_revoked", False):
+                return failed("Fiziksel kontrol durduruldu; etkinleştirmek için yeni açık kullanıcı izni gerekiyor.")
+            if not self._input_start:
+                return failed("Etkin KDE RemoteDesktop girdi izni yok.")
+            if not self._input_prompt_lock.acquire(blocking=False):
+                return failed("Önceki KDE RemoteDesktop izin isteği hâlâ sonuçlanmadı.")
+            started = False
+            try:
+                if not portal.active and not portal.pending:
+                    self._on_gui(self._input_start)
+                    started = portal.pending
+                deadline = time.monotonic() + 25
+                while portal.pending and time.monotonic() < deadline:
+                    if cancel_event and cancel_event.wait(0.1):
+                        break
+                    if cancel_event is None:
+                        time.sleep(0.1)
+                if cancel_event and cancel_event.is_set() and started:
+                    self._on_gui(portal.stop)
+                    return failed("Kullanıcı işlemi iptal etti; fiziksel girdi gönderilmedi.")
+                if not portal.active:
+                    if started and portal.pending:
+                        self._on_gui(portal.stop)
+                        return failed("KDE RemoteDesktop izni sonuçlanmadı; fiziksel girdi gönderilmedi.")
+                    return failed(portal.status)
+            finally:
+                self._input_prompt_lock.release()
+        if cancel_event and cancel_event.is_set():
+            return failed("Fiziksel girdi iptal edildi.")
+        # Best-effort auto-focus of target window when KWin backend has it open;
+        # pointer/keyboard actions still enforce strict focused_target() inside action(portal).
+        self._last_focus_error = ""
+        if window_id is not None:
+            focused_win = self._ensure_target_focused(app_id, window_id=window_id, cancel_event=cancel_event) or {"app_id": app_id}
+        else:
+            focused_win = self._ensure_target_focused(app_id, cancel_event=cancel_event) or {"app_id": app_id}
+        blocked = self._guard_input_target(app_id=app_id, text=text, cancel_event=cancel_event)
+        if blocked:
+            return failed(blocked)
+        # Input goes only to the approved target while it is verifiably focused right now. When focus moved
+        # (e.g. back to Yaver' own window with its approval cards and Root dialog), nothing is sent.
+        verified_win = (
+            self.focused_target(app_id, fresh=True, window_id=window_id)
+            if window_id is not None
+            else self.focused_target(app_id, fresh=True)
+        )
+        if not verified_win:
+            # Nothing was sent: these refusals change no state, so a later successful input replaces them.
+            if self._last_focus_error:
+                return {**failed(self._last_focus_error), "input_sent": False}
+            fw_now = self.focused_window(cancel_event=cancel_event, fresh=True)
+            w_now = fw_now.get("window") if fw_now.get("ok") else None
+            if isinstance(w_now, dict) and (w_now.get("pid") == os.getpid()
+                                            or str(w_now.get("app_id") or "").casefold() == "yaver-linux"):
+                return {**failed(_SELF_INPUT_REFUSAL), "input_sent": False}
+            return {**failed("Hedef uygulama şu anda odakta değil; yanlış pencereye girdi gönderilmedi."), "input_sent": False}
+        self._last_target_app = app_id
+        if isinstance(verified_win.get("window_id"), int):
+            self._last_target_window_id = int(verified_win["window_id"])
+        focused_win = verified_win
+        if coordinates:
+            fresh, reason = self.validate_coordinates_fresh(
+                expected_epoch=expected_epoch, expected_window_fingerprint=expected_fingerprint,
+                cancel_event=cancel_event,
+            )
+            if not fresh:
+                return {
+                    **failed(reason), "stale_coordinates": True, "input_dispatched": False,
+                    "safe_alternatives": ["desktop.get_app_state", "desktop.capture_screen"],
+                }
+        try:
+            if not portal.active or (self._input_allowed is not None and not self._input_allowed()):
+                return failed("KDE girdi izni sona erdi.")
+            result = action(portal)
+        except (PolicyError, OSError, RuntimeError) as exc:
+            return failed(str(exc))
+        if isinstance(result, dict):
+            self._notify_desktop_mutation("portal_input")
+            return result
+        self._notify_desktop_mutation("portal_input")
+        return {"ok": True, "verified": False, "backend": "kde_remotedesktop",
+                "target_window": {
+                    "app_id": focused_win.get("app_id") or focused_win.get("wm_class") or app_id,
+                    "title": str(focused_win.get("title") or "")[:120],
+                    "bounds": focused_win.get("bounds") or {},
+                    "window_id": focused_win.get("window_id"),
+                    "pid": focused_win.get("pid"),
+                },
+                "summary": "KDE girdiyi kabul etti. Uygulama sonucunu yeni durum gözlemiyle doğrula."}
+
+    def portal_action(self, kind: str, payload: dict[str, Any], *, cancel_event=None):
+        """Adapt the existing semantic interaction tool to the same approved portal session."""
+        app_id = str(payload.get("target_app") or "")
+        if kind == "shortcut":
+            return self.portal_press_key(key=str(payload.get("combo") or ""), app_id=app_id, cancel_event=cancel_event)
+        if kind == "type_text":
+            return self.portal_type_text(text=str(payload.get("text") or ""), app_id=app_id, cancel_event=cancel_event)
+        if kind in ("scroll", "pointer_scroll"):
+            kind = "pointer_scroll"
+        elif kind == "pointer_click":
+            x, y = payload.get("x"), payload.get("y")
+            if type(x) is not int or type(y) is not int:
+                raise PolicyError("Tıklama için hedef pencere içindeki doğrulanabilir x ve y koordinatları gerekli.")
+            return self.portal_click(x=x, y=y, button=str(payload.get("button") or "left"),
+                                     app_id=app_id, cancel_event=cancel_event)
+        elif kind != "pointer_move":
+            raise PolicyError("Desteklenmeyen KDE girdi işlemi.")
+        if kind == "pointer_scroll":
+            steps = payload.get("steps", 1)
+            axis = payload.get("axis", 0)
+            if type(steps) is not int or not 1 <= abs(steps) <= 20 or axis not in (0, 1):
+                raise PolicyError("Geçersiz kaydırma adımı veya ekseni.")
+        return self._run_portal_input(
+            lambda portal: portal.execute_action(kind, payload, cancel_event=cancel_event),
+            app_id=app_id, cancel_event=cancel_event,
+        )
+
+    def _to_logical_xy(self, x: int, y: int, coordinate_space: str = "logical") -> tuple[int, int]:
+        space = str(coordinate_space or "logical").strip().lower()
+        if space == "global":
+            position = getattr(self.portal_input, "_stream_position", None)
+            if position is None:
+                raise PolicyError("Küresel koordinat için izinli ekranın konumu gerekli.")
+            return x - int(position[0]), y - int(position[1])
+        if space == "crop":
+            tf = self._last_crop_transform
+            if isinstance(tf, dict) and "offset_x" in tf and "scale_x" in tf:
+                position = getattr(self.portal_input, "_stream_position", None) or (0, 0)
+                lx = float(tf["offset_x"]) + x * float(tf["scale_x"])
+                ly = float(tf["offset_y"]) + y * float(tf["scale_y"])
+                return round(lx - position[0]), round(ly - position[1])
+            # Never fall back to raw numbers: crop pixels are not screen pixels.
+            raise PolicyError("Kırpım koordinatı için önce desktop.inspect_region ile güncel bir bölge al.")
+        if space == "image":
+            log_size = getattr(self.portal_input, "_stream_size", None) if self.portal_input is not None else None
+            cap_size = self._last_capture_size
+            if log_size and cap_size and cap_size[0] > 0 and cap_size[1] > 0:
+                return int(round(x * (log_size[0] / cap_size[0]))), int(round(y * (log_size[1] / cap_size[1])))
+            raise PolicyError("Görüntü koordinatı için önce desktop.capture_screen ile güncel kare al.")
+        return int(x), int(y)
+
+    def _quick_screen_sig(self, *, cancel_event=None) -> tuple[bytes | None, dict[str, Any] | None]:
+        """Capture a fast RAM-only screen frame + RGB signature for closed-loop post-action verification."""
+        portal = self.portal_session
+        if portal is None or not getattr(portal, "active", False) or getattr(portal, "locked", False):
+            return None, None
+        try:
+            from ..actions.portal import prepare_vision_png
+            from ..actions.screen_watch import signature as frame_signature
+            if hasattr(portal, "frame_snapshot"):
+                fd, stream, serial, epoch = self._on_gui(portal.frame_snapshot)
+                try:
+                    raw_png = portal.frames.read(fd, stream, serial=serial, cancel=cancel_event)
+                finally:
+                    os.close(fd)
+                if not portal.active or portal.generation != epoch or portal.locked:
+                    return None, None
+            else:
+                raw_png = portal.capture(target=None)
+            prep = prepare_vision_png(raw_png)
+            return frame_signature(prep), prep
+        except Exception:
+            return None, None
+
+    def _resolve_target_app(self, app_id: str = "") -> str:
+        """Resolve an explicit, currently focused non-Yaver, or verified cached window app_id for portal input.
+
+        Never redirects input blindly to Yaver itself, never bypasses a focused sensitive/auth/banking
+        window, and never hijacks focus away from an actively focused normal window back to an older
+        background cached app.
+        """
+        explicit = str(app_id or "").strip()
+        if explicit:
+            return explicit
+
+        focused_cand = ""
+        focused_wid: int | None = None
+        focused_sensitive = False
+        try:
+            from ..safety_constitution import is_sensitive_or_financial_window
+            fw = self.focused_window(fresh=True)
+            if fw.get("ok") and isinstance(fw.get("window"), dict):
+                win = fw["window"]
+                cand = str(win.get("app_id") or win.get("wm_class") or "").strip()
+                title = str(win.get("title") or "").strip()
+                if cand and "yaver" not in cand.casefold() and "jarvis" not in cand.casefold() and win.get("pid") != os.getpid():
+                    if is_sensitive_or_financial_window(title, cand)[0]:
+                        focused_sensitive = True
+                    else:
+                        focused_cand = cand
+                        wid_val = win.get("window_id")
+                        focused_wid = int(wid_val) if isinstance(wid_val, int) else None
+        except Exception:
+            pass
+
+        if focused_sensitive:
+            return ""
+
+        if focused_cand:
+            self._last_target_app = focused_cand
+            self._last_target_window_id = focused_wid
+            return focused_cand
+
+        cached = str(self._last_target_app or "").strip()
+        if cached:
+            # Yaver (or desktop) is focused; reuse cached app ONLY if it is still open.
+            try:
+                lw = self.list_windows(limit=40)
+                if lw.get("ok") and isinstance(lw.get("windows"), list):
+                    cached_aliases = self._app_id_aliases(cached)
+                    still_open = any(
+                        bool(cached_aliases & (
+                            self._app_id_aliases(str(w.get("app_id") or ""))
+                            | self._app_id_aliases(str(w.get("wm_class") or ""))
+                        ))
+                        for w in lw["windows"]
+                        if isinstance(w, dict) and w.get("hidden") is not True
+                    )
+                    if still_open:
+                        return cached
+                    self._last_target_app = ""
+                    self._last_target_window_id = None
+                else:
+                    return cached
+            except Exception:
+                return cached
+
+        return ""
+
+    def portal_click(self, *, x: int, y: int, button="left", click_count=1, app_id="",
+                     window_id: int | None = None,
+                     coordinate_space: str = "logical",
+                     expected_observation_epoch=None, expected_window_fingerprint="",
+                     expected_window_closed=False, cancel_event=None):
+        eff_app = self._resolve_target_app(app_id)
+        def _checked_focus(expected_wid=None):
+            if expected_wid is not None:
+                return self.focused_target(eff_app, fresh=True, window_id=expected_wid) or {}
+            return self.focused_target(eff_app, fresh=True) or {}
+
+        def _point_in_window(win: dict[str, Any], lx: int, ly: int, portal) -> bool:
+            bounds = win.get("geometry") or win.get("bounds")
+            if not isinstance(bounds, dict):
+                return False
+            left, top, width, height = (bounds.get(k) for k in ("x", "y", "width", "height"))
+            if not all(type(n) in (int, float) for n in (left, top, width, height)):
+                return False
+            if width <= 0 or height <= 0:
+                return False
+            pos = getattr(portal, "_stream_position", None) or (0, 0)
+            gx, gy = lx + pos[0], ly + pos[1]
+            return left <= gx < left + width and top <= gy < top + height
+
+        def click(portal):
+            target = _checked_focus(window_id)
+            target_wid = window_id if window_id is not None else target.get("window_id")
+            if not target_wid:
+                raise PolicyError("Tıklanacak pencerenin kimliği doğrulanamadı.")
+            lx, ly = self._to_logical_xy(x, y, coordinate_space)
+            if not _point_in_window(target, lx, ly, portal):
+                raise PolicyError("Fare hareketinden önce hedef pencerenin konumu doğrulanamadı.")
+            portal.move_pointer_absolute(lx, ly, target_app=eff_app)
+            for _ in range(click_count):
+                if cancel_event and cancel_event.is_set():
+                    raise PolicyError("Tıklama iptal edildi.")
+                # Fresh KWin focus + geometry verification right before EVERY mouse button press:
+                # catches FocusFollowsMouse switches, popups, or window disappearance during motion.
+                live_win = _checked_focus(target_wid)
+                if not live_win or not _point_in_window(live_win, lx, ly, portal):
+                    raise PolicyError(
+                        "Tıklama öncesi pencere odağı veya konumu değişti; yanlış pencereye tıklanması engellendi."
+                    )
+                portal.click_pointer(button, target_app=eff_app, window_id=target_wid, point=(lx, ly))
+            time.sleep(0.06)
+            result = {
+                "ok": True,
+                "verified": False,
+                "backend": "kde_remotedesktop",
+                "clicked_logical_x": lx,
+                "clicked_logical_y": ly,
+                "input_dispatched": True,
+                "button": button,
+                "click_count": click_count,
+                "summary": f"Fiziksel fare tıklaması gönderildi ({button} ×{click_count} @ mantıksal {lx},{ly}, uygulama={eff_app}). Uygulama sonucunu yeniden oku/doğrula.",
+            }
+            if expected_window_closed:
+                remains = None
+                for _ in range(3):
+                    if cancel_event and cancel_event.is_set():
+                        break
+                    ok, snapshot = self._call_mcp_json("list_windows", {}, cancel_event=cancel_event)
+                    windows = snapshot.get("windows")
+                    if ok and isinstance(windows, list):
+                        remains = any(w.get("window_id") == target_wid for w in windows)
+                        if not remains:
+                            return dict(result, verified=True, window_closed=True, window_id=target_wid,
+                                        summary=result["summary"].split(" Uygulama sonucunu", 1)[0]
+                                        + " Hedef pencere KWin listesinden kalktı.")
+                    time.sleep(.15)
+                message = ("Tıklama gönderildi ancak hedef pencere KWin listesinde duruyor."
+                           if remains else "Tıklama gönderildi ancak pencerenin kapandığı doğrulanamadı.")
+                return dict(result, ok=False, postcondition_failed=True, expected_window_close=True,
+                            window_id=target_wid, summary=message, error=message)
+            return result
+        return self._run_portal_input(
+            click, app_id=eff_app, window_id=window_id, cancel_event=cancel_event, coordinates=True,
+            expected_epoch=expected_observation_epoch, expected_fingerprint=expected_window_fingerprint,
+        )
+
+    def portal_hover(
+        self,
+        *,
+        x: int,
+        y: int,
+        wait_ms: int = 450,
+        capture_change: bool = True,
+        run_ocr: bool = False,
+        app_id: str = "",
+        coordinate_space: str = "logical",
+        progress_tr: str = "",
+        cancel_event=None,
+    ) -> dict[str, Any]:
+        """Move pointer to (x, y) without clicking and optionally capture any hover tooltip/popover."""
+        from .visual_perception import detect_changed_bbox, inspect_region_from_frame
+
+        eff_app = self._resolve_target_app(app_id)
+        wait_clamped = max(100, min(2500, int(wait_ms or 450)))
+
+        before_raw: bytes | None = None
+        before_seq = 0
+        if capture_change:
+            with self._lock:
+                cached = dict(self._last_raw_frame) if isinstance(self._last_raw_frame, dict) else None
+            if cached is not None and (time.monotonic() - float(cached.get("ts_mono") or 0.0)) <= 1.5:
+                before_raw = cached.get("raw_bytes")
+                before_seq = int(cached.get("seq") or 0)
+            else:
+                pre = self._acquire_authorized_raw_frame(fresh=False, wait_ms=0, cancel_event=cancel_event)
+                if pre.get("ok"):
+                    before_raw = pre.get("raw_bytes")
+                    before_seq = int(pre.get("frame_seq") or 0)
+
+        def hover(portal):
+            lx, ly = self._to_logical_xy(x, y, coordinate_space)
+            portal.move_pointer_absolute(lx, ly, target_app=eff_app)
+            if not self._sleep_cancelable(wait_clamped / 1000.0, cancel_event):
+                raise PolicyError("Üzerine gelme (hover) beklemesi iptal edildi.")
+            return {
+                "ok": True,
+                "verified": True,
+                "backend": "kde_remotedesktop",
+                "hover_logical_x": lx,
+                "hover_logical_y": ly,
+                "wait_ms": wait_clamped,
+            }
+
+        moved = self._run_portal_input(
+            hover,
+            app_id=eff_app,
+            cancel_event=cancel_event,
+            coordinates=True,
+        )
+        if not moved.get("ok"):
+            return moved
+
+        lx = int(moved.get("hover_logical_x", x))
+        ly = int(moved.get("hover_logical_y", y))
+        out: dict[str, Any] = {
+            **moved,
+            "hover_changed": False,
+            "ocr_backend": "none",
+            "ocr_duration_ms": 0,
+            "progress_tr": str(progress_tr or "").strip(),
+            "summary": f"Fare imleci mantıksal ({lx},{ly}) konumuna taşındı ({wait_clamped} ms beklendi, uygulama={eff_app}).",
+        }
+        if not capture_change:
+            return out
+
+        after = self._acquire_authorized_raw_frame(
+            fresh=True,
+            wait_ms=0,
+            wait_after_seq=before_seq if before_seq > 0 else None,
+            cancel_event=cancel_event,
+        )
+        if not after.get("ok"):
+            return out
+        first_focus = after.get("focused_info") or {}
+        if not self.focused_target(eff_app, window_id=first_focus.get("window_id")):
+            return {**out, "ok": False, "verified": False, "summary": "Önizleme hedefi artık odakta değil."}
+        after_raw = after["raw_bytes"]
+        log_size = after.get("logical_size")
+        mon_pos = after.get("monitor_pos") or (0, 0)
+        focused_info = after.get("focused_info") or {}
+        self.cache_raw_frame(
+            after_raw,
+            seq=after["frame_seq"],
+            ts_mono=after["frame_ts"],
+            generation=after["generation"],
+            logical_size=log_size,
+            monitor_pos=mon_pos,
+            focused_window=focused_info,
+        )
+        out["frame_seq"] = after["frame_seq"]
+
+        if before_raw is None:
+            return out
+
+        # Map logical anchor to full-res frame pixel coords for local change search
+        anchor_px: tuple[int, int] | None = None
+        if log_size and log_size[0] > 0 and log_size[1] > 0:
+            anchor_px = (max(0, lx - int(mon_pos[0])), max(0, ly - int(mon_pos[1])))
+
+        diff_box = detect_changed_bbox(
+            before_raw,
+            after_raw,
+            threshold=18,
+            pad_px=24,
+            anchor_xy=anchor_px, logical_size=log_size,
+            max_radius_px=560,
+        )
+        late_ms = _HOVER_SETTLE_MS - wait_clamped
+        # A row highlight, underline or cursor is often the first change, before the card.
+        small_change = (int(diff_box.get("height", 0)) <= 90
+                        or int(diff_box.get("width", 0)) <= 90)
+        if small_change and late_ms >= 150:
+            # Many toolkits open hover cards/tooltips after a delay (≈0.5–1.5 s): look once more before
+            # reporting "nothing appeared", so a short default wait does not hide the information.
+            if self._sleep_cancelable(late_ms / 1000.0, cancel_event):
+                late = self._acquire_authorized_raw_frame(
+                    fresh=True, wait_ms=0, wait_after_seq=int(after.get("frame_seq") or 0) or None,
+                    cancel_event=cancel_event)
+                if late.get("ok"):
+                    if not self.focused_target(eff_app, window_id=first_focus.get("window_id")):
+                        return {**out, "ok": False, "verified": False, "summary": "Önizleme sırasında hedef değişti."}
+                    if (late.get("generation") != after.get("generation")
+                            or late.get("logical_size") != log_size
+                            or (late.get("monitor_pos") or (0, 0)) != mon_pos):
+                        return {**out, "verified": False, "summary": "Ekran değişti. Hedefi yeniden doğrula."}
+                    late_box = detect_changed_bbox(before_raw, late["raw_bytes"], threshold=18, pad_px=24,
+                                                   anchor_xy=anchor_px, logical_size=log_size, max_radius_px=560)
+                    after_raw = late["raw_bytes"]
+                    out["frame_seq"] = late["frame_seq"]
+                    out["wait_ms"] = _HOVER_SETTLE_MS
+                    wait_clamped = _HOVER_SETTLE_MS
+                    self.cache_raw_frame(after_raw, seq=late["frame_seq"], ts_mono=late["frame_ts"],
+                                         generation=late["generation"], logical_size=log_size,
+                                         monitor_pos=mon_pos, focused_window=late.get("focused_info") or {})
+                    diff_box = late_box
+            else:
+                raise PolicyError("Üzerine gelme beklemesi iptal edildi.")
+        if not diff_box.get("changed"):
+            out["summary"] = (
+                f"Fare ({lx},{ly}) konumuna taşındı ({wait_clamped} ms beklendi) ancak anlamlı bir "
+                f"açılır önizleme/değişim algılanmadı (uygulama={eff_app})."
+            )
+            return out
+
+        bx, by, bw, bh = int(diff_box["x"]), int(diff_box["y"]), int(diff_box["width"]), int(diff_box["height"])
+        auto_zoom = 1.6 if max(bw, bh) < 420 else 1.0
+        inspected = inspect_region_from_frame(
+            after_raw,
+            region={"x": bx, "y": by, "width": bw, "height": bh},
+            coordinate_space="original_px",
+            logical_size=log_size,
+            monitor_position=mon_pos,
+            zoom=auto_zoom,
+            enhance="auto",
+        )
+        if inspected.get("crop_to_logical_transform"):
+            self._last_crop_transform = inspected["crop_to_logical_transform"]
+        ocr_backend = "none"
+        ocr_duration_ms = 0
+        ocr_text = ""
+        ocr_preview = ""
+        if run_ocr and inspected.get("crop_png"):
+            from .visual_perception import verify_region_text
+            ver = verify_region_text(
+                inspected["crop_png"],
+                alt_png=inspected.get("alt_crop_png"),
+                cross_check=False,
+                crop_to_logical_transform=inspected.get("crop_to_logical_transform"),
+            )
+            ocr_backend = str(ver.get("backend") or "none")
+            ocr_duration_ms = int(ver.get("duration_ms") or 0)
+            ocr_text = str(ver.get("text") or "")
+            ocr_preview = str(ver.get("raw_preview") or "").strip()
+        out.update({
+            "hover_changed": True,
+            "changed_bbox_px": [bx, by, bw, bh],
+            "changed_pixels_est": diff_box.get("changed_pixels_est", 0),
+            "image_data_url": inspected.get("data_url", ""),
+            "width": inspected.get("width"),
+            "height": inspected.get("height"),
+            "magnification": inspected.get("effective_zoom"),
+            "image_bytes": inspected.get("bytes"),
+            "image_format": inspected.get("format"),
+            "prep_ms": inspected.get("prep_ms"),
+            "ocr_backend": ocr_backend,
+            "ocr_duration_ms": ocr_duration_ms,
+            "ocr_text": ocr_text,
+            "crop_to_logical_transform": inspected.get("crop_to_logical_transform"),
+        })
+        out["summary"] = (
+            f"Fare ({lx},{ly}) üzerine getirildi ({wait_clamped} ms); açılır önizleme/değişim bölgesi "
+            f"algılandı ve kırpıldı ({bw}×{bh} px → {inspected.get('width')}×{inspected.get('height')}, "
+            f"{int(inspected.get('bytes') or 0) // 1024} KB, hazırlama={inspected.get('prep_ms')} ms)."
+            + (f"\nOCR: {ocr_preview[:240]}" if ocr_preview else "")
+        )
+        return out
+
+    @staticmethod
+    def _estimate_scroll_displacement(
+        before_raw: bytes,
+        after_raw: bytes,
+        *,
+        bounds: dict[str, Any] | None = None,
+        screen_size: tuple[int, int] | None = None,
+        monitor_position: tuple[int, int] = (0, 0),
+        pointer: tuple[int, int] | None = None,
+        direction: str = "down",
+    ) -> dict[str, Any]:
+        """Measure actual vertical page displacement inside the target window crop (immune to in-place animations).
+
+        Uses downsampled 2D block SAD across vertical shifts within the scrollable interior crop
+        (excluding browser header/tabs and bottom taskbar). An auto-playing video thumbnail or cursor
+        blink stays centered at shift=0, whereas true scrolling produces a strong coherent shift.
+        """
+        try:
+            import io
+            from PIL import Image
+            img_a = Image.open(io.BytesIO(before_raw)).convert("L")
+            img_b = Image.open(io.BytesIO(after_raw)).convert("L")
+            iw, ih = img_a.size
+            if img_b.size != (iw, ih) or iw < 64 or ih < 64:
+                return {"verified": False, "shift_px": 0, "viewport_fraction": 0.0}
+            # Crop target window interior when bounds are known; otherwise center 70% of screen
+            if bounds and screen_size and screen_size[0] > 0 and screen_size[1] > 0:
+                sx = iw / float(screen_size[0])
+                sy = ih / float(screen_size[1])
+                left = bounds.get("x", 0) - monitor_position[0]
+                top = bounds.get("y", 0) - monitor_position[1]
+                width = bounds.get("width", screen_size[0])
+                x0 = max(0, int((left + 40) * sx))
+                y0 = max(0, int((top + 135) * sy))
+                x1 = min(iw, int((left + width - 40) * sx))
+                y1 = min(ih, int((top + bounds.get("height", screen_size[1]) - 45) * sy))
+                if pointer is not None:
+                    radius = max(160, width * 0.26)
+                    px0 = max(x0, int((pointer[0] - radius) * sx))
+                    px1 = min(x1, int((pointer[0] + radius) * sx))
+                    if px1 - px0 >= 80:
+                        x0, x1 = px0, px1
+                if (x1 - x0) >= 80 and (y1 - y0) >= 80:
+                    img_a = img_a.crop((x0, y0, x1, y1))
+                    img_b = img_b.crop((x0, y0, x1, y1))
+            else:
+                img_a = img_a.crop((int(iw * 0.12), int(ih * 0.15), int(iw * 0.88), int(ih * 0.90)))
+                img_b = img_b.crop((int(iw * 0.12), int(ih * 0.15), int(iw * 0.88), int(ih * 0.90)))
+            crop_h_px = img_a.size[1]
+            # Compact 64x140 grid -> fast (<4ms) and captures fine vertical layout displacement
+            gw, gh = 64, 140
+            a = img_a.resize((gw, gh), Image.Resampling.BILINEAR).tobytes()
+            b = img_b.resize((gw, gh), Image.Resampling.BILINEAR).tobytes()
+            rows_a = [a[r * gw:(r + 1) * gw] for r in range(gh)]
+            rows_b = [b[r * gw:(r + 1) * gw] for r in range(gh)]
+
+            def _sad_for_shift(shift: int) -> float:
+                # Scrolling DOWN moves page content UP on screen: row r in after matches row (r + shift) in before
+                if shift >= 0:
+                    overlap = gh - shift
+                    if overlap < 24:
+                        return 999.0
+                    total = 0
+                    for r in range(overlap):
+                        ra = rows_a[r + shift]
+                        rb = rows_b[r]
+                        for c in range(0, gw, 2):
+                            total += abs(ra[c] - rb[c])
+                    return total / float(overlap * (gw // 2))
+                s = -shift
+                overlap = gh - s
+                if overlap < 24:
+                    return 999.0
+                total = 0
+                for r in range(overlap):
+                    ra = rows_a[r]
+                    rb = rows_b[r + s]
+                    for c in range(0, gw, 2):
+                        total += abs(ra[c] - rb[c])
+                return total / float(overlap * (gw // 2))
+
+            sad0 = _sad_for_shift(0)
+            max_shift = int(gh * 0.72)
+            # Search in the requested scroll direction first (positive for down, negative for up)
+            candidates = range(2, max_shift + 1, 2) if direction == "down" else range(-2, -(max_shift + 1), -2)
+            best_s = 0
+            best_sad = sad0
+            for s in candidates:
+                val = _sad_for_shift(s)
+                if val < best_sad:
+                    best_sad = val
+                    best_s = s
+            # Refine +/- 1 row around best match
+            if best_s != 0:
+                for ds in (-1, 1):
+                    cand = best_s + ds
+                    if 1 <= abs(cand) <= max_shift:
+                        val = _sad_for_shift(cand)
+                        if val < best_sad:
+                            best_sad = val
+                            best_s = cand
+            improvement = (sad0 - best_sad) / max(1.0, sad0) if sad0 > 0.5 else 0.0
+            frac = abs(best_s) / float(gh)
+            est_px = int(round(frac * crop_h_px))
+            verified = bool(abs(best_s) >= 2 and sad0 >= 3.0 and improvement >= 0.16)
+            return {
+                "verified": verified,
+                "shift_px": est_px if verified else 0,
+                "viewport_fraction": round(frac, 3) if verified else 0.0,
+                "sad_zero": round(sad0, 2),
+                "sad_best": round(best_sad, 2),
+                "improvement": round(improvement, 3),
+            }
+        except Exception:
+            return {"verified": False, "shift_px": 0, "viewport_fraction": 0.0}
+
+    def _grab_live_frame_raw(self, *, wait_after_seq: int | None = None, cancel_event=None) -> tuple[int, bytes | None]:
+        """Fast local frame grab from continuous PipeWire stream, or fallback single-shot read."""
+        portal = self.portal_session
+        if portal is None or not getattr(portal, "active", False):
+            return 0, None
+        if hasattr(portal, "latest_frame"):
+            live = portal.latest_frame(max_age_s=0.9, wait_after_seq=wait_after_seq, wait_timeout_s=0.32, cancel=cancel_event)
+            if live is not None:
+                return int(live[0]), live[2]
+        # Fallback to one-shot read only when continuous stream isn't active
+        try:
+            if hasattr(portal, "frame_snapshot"):
+                fd, stream, serial, epoch = self._on_gui(portal.frame_snapshot)
+                try:
+                    raw = portal.frames.read(fd, stream, serial=serial, cancel=cancel_event)
+                finally:
+                    os.close(fd)
+                if portal.active and portal.generation == epoch and not portal.locked:
+                    return 0, raw
+            elif hasattr(portal, "capture"):
+                return 0, portal.capture(target=None)
+        except Exception:
+            pass
+        return 0, None
+
+    def portal_scroll(
+        self,
+        *,
+        direction: str,
+        x=None,
+        y=None,
+        pages: int = 1,
+        steps: int | None = None,
+        intensity: str = "normal",
+        browse_seconds: float = 0.0,
+        app_id: str = "",
+        coordinate_space: str = "logical",
+        capture_after: bool = False,
+        cancel_event=None,
+    ):
+        eff_app = app_id or self._last_scroll_app or self._last_target_app
+        def scroll(portal):
+            from ..actions.portal import prepare_vision_png
+            from ..actions.screen_watch import different as frames_different
+            t_start = time.monotonic()
+            win = self.focused_target(eff_app)
+            bounds = (win.get("bounds") or win.get("geometry") or {}) if isinstance(win, dict) else {}
+            tx, ty = x, y
+            if tx is not None and ty is not None:
+                tx, ty = self._to_logical_xy(int(tx), int(ty), coordinate_space)
+            elif all(isinstance(bounds.get(k), (int, float)) for k in ("x", "y", "width", "height")):
+                pos = getattr(portal, "_stream_position", None) or (0, 0)
+                tx = int(bounds["x"] + bounds["width"] * 0.50 - pos[0])
+                ty = int(bounds["y"] + bounds["height"] * 0.55 - pos[1])
+            if tx is not None and ty is not None and getattr(portal, "_shared_session", False):
+                portal.move_pointer_absolute(tx, ty, target_app=eff_app)
+
+            self._last_scroll_app = eff_app
+            app_key = (eff_app or "default").casefold()
+            mode_clean = str(intensity or "normal").strip().lower()
+            sign = -1 if direction in ("up", "left") else 1
+            axis = int(direction in ("left", "right"))
+            log_size = getattr(portal, "_stream_size", None)
+            monitor_position = getattr(portal, "_stream_position", None) or (0, 0)
+            pointer = (tx, ty) if tx is not None and ty is not None else None
+
+            # Continuous controlled browsing mode (e.g. "yavaş yavaş aşağı in videolara bakıyorum")
+            # Bounded safely (max 12s), adapts tick/cadence to intensity, and polls cancel_event every 40ms so "dur" stops promptly!
+            if mode_clean == "browse" or float(browse_seconds or 0.0) > 0.0:
+                dur = max(1.0, min(12.0, float(browse_seconds or 6.0)))
+                end_at = time.monotonic() + dur
+                cadence_map = {
+                    "small": (2, 0.55),
+                    "slow": (2, 0.55),
+                    "browse": (4, 0.45),
+                    "normal": (4, 0.45),
+                    "fast": (8, 0.30),
+                    "very_fast": (12, 0.22),
+                }
+                burst_ticks, pause_s = cadence_map.get(mode_clean, (4, 0.45))
+                before_seq_b, before_raw_b = self._grab_live_frame_raw(cancel_event=cancel_event)
+                total_ticks = 0
+                cancelled_mid = False
+                while time.monotonic() < end_at:
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled_mid = True
+                        break
+                    sent = portal.scroll_pointer(burst_ticks * sign, axis=axis, target_app=eff_app, cancel_event=cancel_event)
+                    total_ticks += int(sent if isinstance(sent, int) else burst_ticks)
+                    # Wait pause_s in 40ms slices so voice/button "dur" interrupts immediately
+                    step_deadline = time.monotonic() + pause_s
+                    while time.monotonic() < step_deadline:
+                        if cancel_event is not None and cancel_event.is_set():
+                            cancelled_mid = True
+                            break
+                        time.sleep(0.04)
+                    if cancelled_mid:
+                        break
+                _, after_raw = self._grab_live_frame_raw(
+                    wait_after_seq=before_seq_b if before_seq_b > 0 else None,
+                    cancel_event=cancel_event,
+                )
+                browse_disp = (
+                    self._estimate_scroll_displacement(before_raw_b, after_raw, bounds=bounds, screen_size=log_size,
+                                                       monitor_position=monitor_position, pointer=pointer, direction=direction)
+                    if (before_raw_b is not None and after_raw is not None and direction in ("down", "up"))
+                    else {"verified": False, "shift_px": 0, "viewport_fraction": 0.0}
+                )
+                after_prep = prepare_vision_png(after_raw) if (capture_after and after_raw) else None
+                out = {
+                    "ok": True,
+                    "verified": bool(browse_disp.get("verified")),
+                    "displacement_verified": bool(browse_disp.get("verified")),
+                    "estimated_displacement_px": int(browse_disp.get("shift_px", 0)),
+                    "viewport_fraction": float(browse_disp.get("viewport_fraction", 0.0)),
+                    "backend": "kde_remotedesktop",
+                    "mode": "browse",
+                    "intensity": mode_clean,
+                    "direction": direction,
+                    "ticks_sent": total_ticks,
+                    "cancelled": cancelled_mid,
+                    "elapsed_ms": int(round((time.monotonic() - t_start) * 1000)),
+                    "pointer_xy": [tx, ty] if tx is not None and ty is not None else None,
+                    "summary": (
+                        f"{eff_app} penceresinde kontrollü kaydırma kullanıcı isteğiyle durduruldu ({total_ticks} adım)."
+                        if cancelled_mid
+                        else f"{eff_app} penceresinde '{direction}' yönünde kontrollü kaydırma tamamlandı ({total_ticks} adım, hız={mode_clean}, {round(time.monotonic() - t_start, 1)} sn)."
+                    ),
+                }
+                if after_prep and after_prep.get("data_url"):
+                    out["fresh_image"] = True
+                    out["image_data_url"] = after_prep["data_url"]
+                    out["width"] = after_prep.get("width", 0)
+                    out["height"] = after_prep.get("height", 0)
+                return out
+
+            # Natural adaptive displacement targets (fraction of scrollable viewport height)
+            target_frac_map = {
+                "small": 0.28,
+                "normal": 0.65 * max(1, int(pages)),
+                "fast": 1.35 * max(1, int(pages)),
+                "very_fast": 2.20 * max(1, int(pages)),
+            }
+            target_frac = min(4.5, target_frac_map.get(mode_clean, 0.65 * max(1, int(pages))))
+            # Default realistic calibration: ~22 discrete ticks per full viewport on Wayland/Chromium
+            calibrated_tpv = float(self._scroll_ticks_per_viewport.get(app_key, 22.0))
+            if steps is not None:
+                initial_ticks = max(1, min(120, int(steps)))
+            else:
+                initial_ticks = max(4, min(90, int(round(target_frac * calibrated_tpv))))
+
+            before_seq, before_raw = self._grab_live_frame_raw(cancel_event=cancel_event)
+            before_sig, _ = (None, None)
+            if before_raw is None:
+                before_sig, _ = self._quick_screen_sig(cancel_event=cancel_event)
+
+            total_ticks = 0
+            total_disp_px = 0
+            total_frac = 0.0
+            adaptations = 0
+            screen_changed = None
+            mean_delta = None
+            after_raw = None
+            after_prep = None
+            displacement_verified = False
+
+            cur_ticks = initial_ticks
+            cur_before_raw = before_raw
+            cur_before_seq = before_seq
+
+            # Local closed-loop adaptive execution (max 3 bursts inside ONE tool call; ZERO extra LLM turns!)
+            for attempt in range(3):
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                sent = portal.scroll_pointer(cur_ticks * sign, axis=axis, target_app=eff_app, cancel_event=cancel_event)
+                delivered = int(sent if isinstance(sent, int) else cur_ticks)
+                total_ticks += delivered
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+
+                # Wait for live compositor frame update (~120-260ms instead of blind 350ms + 700ms subprocess)
+                if cur_before_raw is not None:
+                    if not self._sleep_cancelable(0.22, cancel_event):
+                        break
+                    after_seq, after_raw = self._grab_live_frame_raw(
+                        wait_after_seq=cur_before_seq if cur_before_seq > 0 else None,
+                        cancel_event=cancel_event,
+                    )
+                    if after_raw is not None and direction in ("down", "up"):
+                        disp = self._estimate_scroll_displacement(
+                            cur_before_raw, after_raw, bounds=bounds, screen_size=log_size,
+                            monitor_position=monitor_position, pointer=pointer, direction=direction,
+                        )
+                        if disp["verified"]:
+                            displacement_verified = True
+                            screen_changed = True
+                            total_disp_px += int(disp["shift_px"])
+                            total_frac += float(disp["viewport_fraction"])
+                            # Calibrate per-app scroll speed for faster future scrolls!
+                            if disp["viewport_fraction"] >= 0.08:
+                                observed_tpv = max(8.0, min(60.0, delivered / float(disp["viewport_fraction"])))
+                                self._scroll_ticks_per_viewport[app_key] = round(0.6 * observed_tpv + 0.4 * calibrated_tpv, 2)
+                                calibrated_tpv = self._scroll_ticks_per_viewport[app_key]
+                        else:
+                            if screen_changed is None:
+                                screen_changed = False
+                        # Stop if we achieved >= 65% of requested displacement (or user asked explicit steps)
+                        if steps is not None or total_frac >= target_frac * 0.65:
+                            break
+                        # If second consecutive attempt moved 0 px, we likely hit page top/bottom -> stop honestly!
+                        if not disp["verified"]:
+                            break
+                        # Adaptively scale next burst to cover the remaining distance in ONE smooth move
+                        adaptations += 1
+                        remaining_frac = max(0.25, target_frac - total_frac)
+                        cur_ticks = max(8, min(60, int(round(remaining_frac * calibrated_tpv)))) if disp["verified"] else min(48, cur_ticks + 12)
+                        cur_before_raw = after_raw
+                        cur_before_seq = after_seq
+                    else:
+                        break
+                else:
+                    # Fallback path for unit tests / non-live-stream mock sessions
+                    time.sleep(0.18)
+                    after_sig, after_prep = self._quick_screen_sig(cancel_event=cancel_event)
+                    if before_sig is not None and after_sig is not None and len(before_sig) == len(after_sig):
+                        screen_changed = frames_different(before_sig, after_sig)
+                        mean_delta = round(sum(abs(a - b) for a, b in zip(before_sig, after_sig)) / len(before_sig), 2)
+                    break
+
+            if capture_after and after_prep is None and after_raw is not None:
+                try:
+                    after_prep = prepare_vision_png(after_raw)
+                except Exception:
+                    after_prep = None
+
+            elapsed_ms = int(round((time.monotonic() - t_start) * 1000))
+            out: dict[str, Any] = {
+                "ok": True,
+                "verified": bool(displacement_verified or screen_changed) if (displacement_verified or screen_changed is not None) else False,
+                "backend": "kde_remotedesktop",
+                "direction": direction,
+                "intensity": mode_clean,
+                "pages_requested": int(pages),
+                "ticks_sent": total_ticks,
+                "adaptations": adaptations,
+                "retried": adaptations > 0,
+                "elapsed_ms": elapsed_ms,
+                "pointer_xy": [tx, ty] if tx is not None and ty is not None else None,
+                "screen_changed": screen_changed,
+                "displacement_verified": displacement_verified,
+                "estimated_displacement_px": total_disp_px,
+                "viewport_fraction": round(total_frac, 2),
+                "mean_pixel_delta": mean_delta,
+                "target_window": {
+                    "app_id": win.get("app_id") or eff_app,
+                    "title": str(win.get("title") or "")[:120],
+                } if isinstance(win, dict) else {},
+                "summary": (
+                    f"{eff_app} penceresinde '{direction}' yönünde {total_ticks} adım kaydırıldı ({elapsed_ms} ms); "
+                    f"gerçek içerik kayması doğrulandı (~{total_disp_px} px, görünümün %{int(round(total_frac * 100))}'i"
+                    + (f", {adaptations} yerel uyarlama" if adaptations else "")
+                    + ")."
+                    if displacement_verified
+                    else f"{eff_app} penceresinde '{direction}' yönünde {total_ticks} adım kaydırıldı ve ekranda görsel değişiklik doğrulandı ({elapsed_ms} ms, delta={mean_delta})."
+                    if screen_changed is True
+                    else f"{eff_app} penceresine '{direction}' yönünde {total_ticks} kaydırma adımı gönderildi ancak anlamlı içerik kayması doğrulanamadı ({elapsed_ms} ms; sayfa başında/sonunda olabilir)."
+                    if screen_changed is False
+                    else f"{eff_app} penceresine '{direction}' yönünde {total_ticks} kaydırma adımı gönderildi ({elapsed_ms} ms; ekran paylaşımı kapalı olduğu için görsel doğrulama yapılamadı)."
+                ),
+            }
+            if capture_after and after_prep and after_prep.get("data_url"):
+                out["fresh_image"] = True
+                out["image_data_url"] = after_prep["data_url"]
+                out["width"] = after_prep.get("width", 0)
+                out["height"] = after_prep.get("height", 0)
+            return out
+        return self._run_portal_input(
+            scroll, app_id=eff_app, cancel_event=cancel_event,
+            coordinates=bool(x is not None and y is not None),
+        )
+
+    def portal_type_text(self, *, text: str, html: str = "", sanitize_symbols: bool = False, app_id="", cancel_event=None):
+        if len(text) > 8000:
+            return {"ok": False, "verified": False, "error": "Tek bir KDE girdi isteği en fazla 8.000 karakter içerebilir."}
+        eff_app = self._resolve_target_app(app_id)
+        payload = {"text": text, "target_app": eff_app, "sanitize_symbols": bool(sanitize_symbols)}
+        if html:
+            payload["html"] = str(html)
+        return self._run_portal_input(
+            lambda p: p.execute_action("type_text", payload, cancel_event=cancel_event),
+            app_id=eff_app, cancel_event=cancel_event, text=f"{text}\n{html}" if html else text,
+        )
+
+    def portal_paste_image(self, *, path: str, app_id: str, window_id: int,
+                           workspace_root: str, file_service, cancel_event=None):
+        import io
+        from PIL import Image
+
+        if not workspace_root or file_service is None:
+            raise PolicyError("Görsel yapıştırmak için etkin çalışma alanı gerekiyor.")
+        file_path = file_service.resolve_safe_path(
+            path, must_exist=True, allow_dir=False, root_override=Path(workspace_root),
+        )
+        if file_path.suffix.lower() != ".png":
+            raise PolicyError("Görsel yapıştırma yalnız PNG dosyasını destekler.")
+        limit = 8 * 1024 * 1024
+        with file_path.open("rb") as source:
+            payload = source.read(limit + 1)
+        if len(payload) > limit:
+            raise PolicyError("PNG dosyası 8 MiB sınırını aşıyor.")
+        with Image.open(io.BytesIO(payload), formats=["PNG"]) as image:
+            if max(image.size) > 4096 or getattr(image, "is_animated", False):
+                raise PolicyError("Yalnız 4096 pikseli aşmayan tek kare PNG kullanılabilir.")
+            image.verify()
+        return self._run_portal_input(
+            lambda portal: portal.paste_png(
+                payload, target_app=app_id, window_id=window_id, cancel_event=cancel_event,
+            ),
+            app_id=app_id, window_id=window_id, cancel_event=cancel_event,
+        )
+
+    def portal_press_key(self, *, key: str, app_id="", observe_title=False, cancel_event=None):
+        from ..safety_constitution import is_dangerous_shortcut
+        if is_dangerous_shortcut(key):
+            return {"ok": False, "verified": False, "blocked_by_policy": True,
+                    "error": f"Tehlikeli sistem kısayolu ({key}) fiziksel klavye ile gönderilemez."}
+        eff_app = self._resolve_target_app(app_id)
+        before = {}
+
+        def send(portal):
+            if observe_title:
+                before.update(self.focused_target(eff_app, fresh=True))
+            portal.send_shortcut(key, target_app=eff_app)
+
+        result = self._run_portal_input(send, app_id=eff_app, cancel_event=cancel_event)
+        if isinstance(result, dict):
+            result.setdefault("key", str(key)[:40])
+        if not result.get("ok") or not before:
+            return result
+        title = str(before.get("title") or "")
+        for _ in range(3):
+            if not self._sleep_cancelable(0.10, cancel_event):
+                break
+            after = self.focused_target(eff_app, fresh=True)
+            if not after or after.get("window_id") != before.get("window_id") or after.get("pid") != before.get("pid"):
+                break
+            current = str(after.get("title") or "")
+            if current and current != title:
+                result.update(verified=True, state_changed=True, title_before=title[:120], title_after=current[:120],
+                              summary="Aynı hedef pencerenin başlığı değişti. İstenen değeri başlıklardan doğrula.")
+                return result
+        result.update(title_before=title[:120], title_changed=False)
+        return result
+
+    def open_file_dialogs(self, *, cancel_event=None) -> list[dict[str, Any]]:
+        """KDE Portal file choosers (caller-titled), never consent dialogs. Invisible to screen casts."""
+        from .portal_dialogs import classify_portal_window
+        lw = self.list_windows(limit=40, cancel_event=cancel_event)
+        return [w for w in (lw.get("windows") or [])
+                if classify_portal_window(str(w.get("app_id") or w.get("wm_class") or ""), str(w.get("title") or "")) == "file_dialog"]
+
+    def file_dialog_select(self, *, path: str, mode: str = "open", file_service=None, cancel_event=None) -> dict[str, Any]:
+        """Answer an open KDE file dialog (open/upload, save/download, folder) with an authorized local path.
+
+        The dialog is drawn by xdg-desktop-portal-kde: KWin keeps it out of screen casts and it has no
+        AT-SPI tree, so it is driven by the keyboard (its file-name field has focus: full path + Return)
+        and verified by the dialog closing and, for saves, by the file appearing on disk.
+        """
+        from .portal_dialogs import sensitive_upload_reason
+        mode = str(mode or "open").strip().casefold()
+        if mode not in ("open", "save", "folder"):
+            return {"ok": False, "verified": False, "error": "Geçersiz kip; open, save veya folder olmalı."}
+        raw = str(path or "").strip()
+        try:
+            if file_service is not None:
+                target = file_service.resolve_safe_path(
+                    raw, must_exist=mode != "save", must_not_exist=mode == "save",
+                    allow_dir=mode == "folder", allow_file=mode != "folder")
+            else:
+                target = Path(raw).expanduser()
+                if not target.is_absolute() or ".." in target.parts:
+                    raise PolicyError("Dosya yolu mutlak ve üst dizin geçişsiz olmalı.")
+                if mode == "save" and target.exists():
+                    raise PolicyError("Hedef dosya zaten var; üzerine yazma bu araçla yapılmaz.")
+                if mode != "save" and not target.exists():
+                    raise PolicyError("Seçilecek dosya bulunamadı.")
+        except PolicyError as exc:
+            return {"ok": False, "verified": False, "blocked_by_policy": True, "error": str(exc)}
+        if mode == "save" and not target.parent.is_dir():
+            return {"ok": False, "verified": False, "error": f"Kayıt klasörü yok: {target.parent}"}
+        why = sensitive_upload_reason(str(target))
+        if why:
+            return {"ok": False, "verified": False, "blocked_by_policy": True, "error": why}
+
+        dialogs = self.open_file_dialogs(cancel_event=cancel_event)
+        if not dialogs:
+            return {"ok": False, "verified": False,
+                    "error": "Açık bir KDE dosya penceresi yok. Önce uygulamadaki Yükle/Gözat/Farklı Kaydet düğmesine bas; "
+                             "pencere açılınca bu aracı tekrar çağır (pencere ekran görüntüsünde görünmez)."}
+        dlg = next((w for w in dialogs if w.get("focused")), dialogs[-1])
+        wid = dlg.get("window_id")
+        app = str(dlg.get("app_id") or dlg.get("wm_class") or "org.freedesktop.impl.portal.desktop.kde")
+        act = self.activate_window(window_id=wid, cancel_event=cancel_event)
+        if not act.get("ok"):
+            return {"ok": False, "verified": False, "error": "KDE dosya penceresi öne getirilemedi; girdi gönderilmedi."}
+
+        def answer(portal):
+            portal.send_shortcut("ctrl+a", target_app=app)
+            typed = portal.execute_action("type_text", {"text": str(target), "target_app": app}, cancel_event=cancel_event)
+            if isinstance(typed, dict) and not typed.get("ok", True):
+                raise PolicyError(str(typed.get("error") or "Dosya yolu yazılamadı; Enter gönderilmedi."))
+            portal.send_shortcut("Return", target_app=app)
+
+        sent = self._run_portal_input(answer, app_id=app, cancel_event=cancel_event, text=str(target))
+        if not sent.get("ok"):
+            return sent
+        closed = False
+        for _ in range(30):
+            if not self._sleep_cancelable(0.15, cancel_event):
+                break
+            if not any(w.get("window_id") == wid for w in self.open_file_dialogs(cancel_event=cancel_event)):
+                closed = True
+                break
+        if not closed:
+            return {"ok": False, "verified": False, "dialog_title": str(dlg.get("title") or "")[:120],
+                    "error": "Dosya penceresi kapanmadı (yol kabul edilmedi veya ek soru açıldı). Pencere listesini "
+                             "kontrol et; aynı yolu körlemesine tekrar gönderme."}
+        result = {"ok": True, "dialog_title": str(dlg.get("title") or "")[:120], "path": str(target), "mode": mode}
+        if mode == "save":
+            for _ in range(40):
+                if target.exists():
+                    break
+                if not self._sleep_cancelable(0.25, cancel_event):
+                    break
+            if target.exists():
+                result.update(verified=True, summary=f"Kaydetme penceresine {target} verildi; dosya diskte doğrulandı ({target.stat().st_size} bayt).")
+            else:
+                result.update(verified=False, summary=f"Kaydetme penceresi {target} yoluyla kapandı ama dosya henüz diskte yok; "
+                                                      "indirme sürüyor olabilir, uygulamada durumu kontrol et.")
+        else:
+            result.update(verified=True, dialog_closed=True,
+                          summary=f"Dosya penceresi {target.name} seçilerek kapandı. Seçimin uygulamaya geçtiğini "
+                                  "(ör. sayfada dosya adı/önizleme) ekran görüntüsüyle doğrula.")
+        return result
+
+    def portal_drag(self, *, start_x: int, start_y: int, end_x: int, end_y: int, app_id="",
+                    expected_observation_epoch=None, expected_window_fingerprint="", cancel_event=None):
+        eff_app = self._resolve_target_app(app_id)
+        def drag(portal):
+            # Toolkits (Qt, GTK, Chromium HTML5 drag-and-drop) start a drag only after motion past a
+            # threshold while pressed, and accept the drop only after the pointer hovers the target.
+            # A press -> single jump -> release never starts the drag, so move in small timed steps.
+            portal.move_pointer_absolute(start_x, start_y, target_app=eff_app)
+            portal.set_pointer_button("left", True, target_app=eff_app)
+            try:
+                if not self._sleep_cancelable(0.12, cancel_event):
+                    raise PolicyError("Sürükleme iptal edildi.")
+                dx, dy = end_x - start_x, end_y - start_y
+                steps = max(8, min(30, int(max(abs(dx), abs(dy)) / 25)))
+                for i in range(1, steps + 1):
+                    t = i / steps
+                    portal.move_pointer_absolute(round(start_x + dx * t), round(start_y + dy * t), target_app=eff_app)
+                    if not self._sleep_cancelable(0.03, cancel_event):
+                        raise PolicyError("Sürükleme iptal edildi.")
+                if not self._sleep_cancelable(0.2, cancel_event):
+                    raise PolicyError("Sürükleme iptal edildi.")
+            finally:
+                if portal.active:
+                    portal.set_pointer_button("left", False, target_app=eff_app)
+        return self._run_portal_input(
+            drag, app_id=eff_app, cancel_event=cancel_event, coordinates=True,
+            expected_epoch=expected_observation_epoch, expected_fingerprint=expected_window_fingerprint,
+        )
+
+    def portal_run_batch(
+        self,
+        *,
+        steps: list[dict[str, Any]],
+        delay_ms: int = 80,
+        stop_on_error: bool = True,
+        cancel_event=None,
+    ) -> dict[str, Any]:
+        """Execute up to 12 sequential desktop steps in a single tool call through Yaver's own
+        Portal-only input & safety-constitution guards, cutting multi-step LLM round-trips and tokens."""
+        from ..safety_constitution import assess_step_constitution
+        from ..security import Mode
+
+        if not isinstance(steps, list) or not 1 <= len(steps) <= 12:
+            return {"ok": False, "verified": False, "error": "1 ile 12 arasında adım gereklidir."}
+
+        def cancelled():
+            return {"ok": False, "verified": False, "steps": results, "error": "Toplu masaüstü adımı iptal edildi."}
+
+        def wait(seconds: float) -> bool:
+            if cancel_event is not None:
+                return cancel_event.wait(seconds)
+            time.sleep(seconds)
+            return False
+
+        gap_s = max(0.0, min(2.0, int(delay_ms or 0) / 1000.0))
+        results: list[dict[str, Any]] = []
+        last_screenshot: dict[str, Any] | None = None
+        last_snapshot_id = ""
+        all_ok = True
+        for idx, step in enumerate(steps):
+            if cancel_event and cancel_event.is_set():
+                return cancelled()
+            if not isinstance(step, dict):
+                results.append({"index": idx, "ok": False, "error": "Geçersiz adım biçimi."})
+                all_ok = False
+                if stop_on_error:
+                    break
+                continue
+            if "sleep_ms" in step and not step.get("action"):
+                ms = max(0, min(5000, int(step.get("sleep_ms") or 0)))
+                if wait(ms / 1000.0):
+                    return cancelled()
+                results.append({"index": idx, "action": "sleep_ms", "ok": True, "verified": True, "ms": ms})
+                continue
+            action = str(step.get("action") or step.get("tool") or "").strip().lower()
+            args = dict(step.get("args") or {})
+            cap_map = {
+                "focus_app": "desktop.focus_app",
+                "activate_window": "desktop.focus_app",
+                "get_app_state": "desktop.get_app_state",
+                "get_tree_page": "desktop.get_tree_page",
+                "click": "desktop.click",
+                "type_text": "desktop.type_text",
+                "press_key": "desktop.press_key",
+                "scroll": "desktop.scroll",
+                "capture_screen": "desktop.capture_screen",
+            }
+            cap_name = cap_map.get(action, "")
+            if not cap_name:
+                results.append({"index": idx, "action": action, "ok": False, "error": f"Desteklenmeyen toplu adım: {action}"})
+                all_ok = False
+                if stop_on_error:
+                    break
+                continue
+            verdict = assess_step_constitution(cap_name, args, mode=Mode.ROOT)
+            if verdict.decision != "allow":
+                results.append({"index": idx, "action": action, "ok": False, "blocked_by_policy": True, "error": verdict.reason_tr})
+                all_ok = False
+                break
+            if action not in ("get_tree_page", "capture_screen"):
+                last_snapshot_id = ""
+            if action in ("focus_app", "activate_window"):
+                r = self.activate_window(
+                    app_id=str(args.get("app_id") or ""),
+                    title=str(args.get("title") or ""),
+                    pid=args.get("pid"),
+                    window_id=args.get("window_id"),
+                    cancel_event=cancel_event,
+                )
+            elif action == "get_app_state":
+                app_name = str(args.get("app_name") or args.get("app_id") or "").strip()
+                pid = args.get("pid") if type(args.get("pid")) is int else None
+                window_id = args.get("window_id") if type(args.get("window_id")) is int else None
+                if app_name or (pid or 0) > 0 or (window_id or 0) > 0:
+                    r = self.get_app_state(
+                        app_name=app_name,
+                        pid=pid,
+                        window_id=window_id,
+                        max_tree_bytes=2048,
+                        cancel_event=cancel_event,
+                    )
+                else:
+                    r = {"ok": False, "error": "Toplu arayüz gözlemi için app_id, pid veya window_id belirt."}
+                if r.get("ok"):
+                    last_snapshot_id = str(r.get("snapshot_id") or "")
+            elif action == "get_tree_page":
+                query = str(args.get("query") or "").strip()
+                role = str(args.get("role") or "").strip()
+                if last_snapshot_id and (query or role):
+                    r = self.get_tree_page(snapshot_id=last_snapshot_id, query=query, role=role,
+                                           cancel_event=cancel_event)
+                else:
+                    r = {"ok": False, "error": "Sayfa araması için aynı çağrıda taze get_app_state ve query veya role gerekli."}
+            elif action == "click":
+                r = self.portal_click(
+                    x=int(args["x"]),
+                    y=int(args["y"]),
+                    button=str(args.get("button") or "left"),
+                    click_count=max(1, min(3, int(args.get("click_count", args.get("count", 1))))),
+                    coordinate_space=str(args.get("coordinate_space") or "logical"),
+                    app_id=str(args.get("app_id") or ""),
+                    window_id=args.get("window_id") if type(args.get("window_id")) is int else None,
+                    cancel_event=cancel_event,
+                )
+            elif action == "type_text":
+                r = self.portal_type_text(
+                    text=str(args.get("text") or ""),
+                    html=str(args.get("html") or ""),
+                    sanitize_symbols=bool(args.get("sanitize_symbols", False)),
+                    app_id=str(args.get("app_id") or ""),
+                    cancel_event=cancel_event,
+                )
+            elif action == "press_key":
+                r = self.portal_press_key(
+                    key=str(args.get("key") or ""),
+                    app_id=str(args.get("app_id") or ""),
+                    cancel_event=cancel_event,
+                )
+            elif action == "scroll":
+                r = self.portal_scroll(
+                    direction=str(args.get("direction") or "down"),
+                    intensity=str(args.get("intensity") or "normal"),
+                    x=args.get("x"),
+                    y=args.get("y"),
+                    app_id=str(args.get("app_id") or ""),
+                    coordinate_space=str(args.get("coordinate_space") or "logical"),
+                    cancel_event=cancel_event,
+                )
+            else:  # capture_screen
+                r = self.capture_authorized_screen(
+                    fresh=bool(args.get("fresh", True)),
+                    detail=str(args.get("detail") or "compact"),
+                    cancel_event=cancel_event,
+                )
+                if r.get("ok"):
+                    last_screenshot = r
+            ok_step = bool(r.get("ok"))
+            entry = {
+                "index": idx,
+                "action": action,
+                "ok": ok_step,
+                "verified": bool(ok_step and r.get("verified")),
+                "summary": str(r.get("summary") or r.get("error") or "")[:240],
+            }
+            if action in ("get_app_state", "get_tree_page") and ok_step:
+                observation = r.get("untrusted")
+                if isinstance(observation, UntrustedContent):
+                    entry["observation"] = UntrustedContent.wrap(
+                        observation.source, observation.text, observation.origin_label, max_chars=2048,
+                    ).to_safe_dict()
+                entry["snapshot_id"] = r.get("snapshot_id", "")
+            results.append(entry)
+            if cancel_event and cancel_event.is_set():
+                return cancelled()
+            if not ok_step:
+                all_ok = False
+                if stop_on_error:
+                    break
+            if gap_s > 0 and idx + 1 < len(steps) and wait(gap_s):
+                return cancelled()
+        out: dict[str, Any] = {
+            "ok": all_ok,
+            "verified": all_ok and all(step.get("verified") for step in results),
+            "step_count": len(results),
+            "steps": results,
+            "summary": f"Toplu masaüstü dizisi ({sum(1 for x in results if x.get('ok'))}/{len(results)} başarılı): "
+                       + " → ".join(f"{x.get('action')}({'ok' if x.get('ok') else 'hata'})" for x in results),
+        }
+        if last_screenshot and last_screenshot.get("image_url"):
+            out["image_url"] = last_screenshot["image_url"]
+        return out
+
+    def close(self) -> None:
+        self.clear_raw_frame_cache()
+        with self._lock:
+            if self._client is not None:
+                self._client.close()
+                self._client = None
+
+    def request_control_permission(self) -> dict[str, Any]:
+        """Proactively trigger the official KDE RemoteDesktop Portal consent dialog when needed."""
+        pi = self.portal_input
+        if pi is None:
+            return {
+                "ok": False,
+                "verified": False,
+                "error": "Fiziksel masaüstü kontrol denetleyicisi bağlı değil.",
+                "summary": "KDE RemoteDesktop Portal denetleyicisi kullanılamıyor.",
+            }
+        if ((self._input_allowed is not None and not self._input_allowed())
+                or getattr(self.portal_session, "control_revoked", False)):
+            return {
+                "ok": False, "verified": False, "requires_portal_consent": True,
+                "summary": "Fiziksel kontrolü yeniden başlatmak için Yaver arayüzündeki izin düğmesini kullan.",
+            }
+        if pi.active:
+            return {
+                "ok": True,
+                "verified": True,
+                "portal_input_active": True,
+                "summary": "KDE RemoteDesktop Portal fiziksel kontrol izni zaten etkin.",
+            }
+        if pi.pending or getattr(self.portal_session, "pending", False):
+            return {
+                "ok": True,
+                "verified": False,
+                "portal_input_pending": True,
+                "requires_portal_consent": True,
+                "summary": "KDE RemoteDesktop Portal izin penceresi zaten açık; kullanıcının onaylaması bekleniyor.",
+            }
+        # Prefer the ONE unified RemoteDesktop+ScreenCast portal session (reusing saved remote-desktop.json
+        # restore token!) so Root mode NEVER stacks a second separate input-only KDE prompt.
+        if self.portal_session is not None:
+            unified = self.screen_share("start", automatic=False)
+            if pi.active or unified.get("ok"):
+                return {
+                    "ok": True,
+                    "verified": bool(pi.active),
+                    "portal_input_active": bool(pi.active),
+                    "portal_input_pending": bool(getattr(self.portal_session, "pending", False)),
+                    "requires_portal_consent": not bool(pi.active),
+                    "summary": unified.get("summary") or (
+                        "Birleşik KDE ekran paylaşımı ve fiziksel kontrol izni etkinleştirildi."
+                        if pi.active else "Birleşik KDE izin penceresi açıldı; kullanıcı onayı bekleniyor."
+                    ),
+                }
+        try:
+            from ..security import Mode
+            self._on_gui(lambda: pi.request_session(Mode.ROOT, explicit_gesture=True))
+        except Exception as exc:
+            return {
+                "ok": False,
+                "verified": False,
+                "requires_portal_consent": True,
+                "error": str(exc),
+                "summary": f"KDE RemoteDesktop Portal izni başlatılamadı: {exc}",
+            }
+        return {
+            "ok": True,
+            "verified": False,
+            "portal_input_pending": bool(pi.pending),
+            "portal_input_active": bool(pi.active),
+            "requires_portal_consent": not bool(pi.active),
+            "summary": pi.status or "KDE RemoteDesktop Portal izin penceresi açıldı; kullanıcı onayı bekleniyor.",
+        }
+
+    def register_capabilities(self, registry: CapabilityRegistry, *, file_service=None) -> None:
+        specs = [
+            CapabilitySpec(
+                name="desktop.screen_share_start",
+                title_tr="KDE ekran paylaşımını başlat",
+                description_tr="Kullanıcı paylaşım istediğinde mevcut KDE izin ve geçerli geri yükleme akışını açar; izin sonuçlanınca aynı görev sürer.",
+                category="desktop", risk=RiskLevel.MEDIUM, read_only=False, requires_approval_in_root=True,
+                input_schema={"type": "object", "additionalProperties": False},
+                handler=lambda p, ctx, h: self.screen_share("start", cancel_event=h.cancel_event),
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.screen_share_status",
+                title_tr="KDE ekran paylaşımının durumunu oku",
+                description_tr="Mevcut ekran paylaşımının etkin veya KDE onayı bekliyor olduğunu okur; kare almaz.",
+                category="desktop", risk=RiskLevel.READ_ONLY, read_only=True,
+                input_schema={"type": "object", "additionalProperties": False},
+                handler=lambda p, ctx, h: self.screen_share("status"),
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.screen_share_stop",
+                title_tr="KDE ekran paylaşımını durdur",
+                description_tr="Kullanıcı istediğinde etkin ekran paylaşımını ve bağlı fiziksel kontrolü durdurur.",
+                category="desktop", risk=RiskLevel.LOW, read_only=False,
+                input_schema={"type": "object", "additionalProperties": False},
+                handler=lambda p, ctx, h: self.screen_share("stop"),
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.request_control_permission",
+                title_tr="KDE fiziksel masaüstü kontrol izni iste",
+                description_tr="Görünür tarayıcı/uygulama etkileşimi için izin gerektiğinde resmi KDE RemoteDesktop Portal onay penceresini proaktif olarak açar.",
+                category="desktop", risk=RiskLevel.MEDIUM, read_only=False, requires_approval_in_root=False,
+                input_schema={"type": "object", "additionalProperties": False},
+                handler=lambda p, ctx, h: self.request_control_permission(),
+                source="desktop_backend",
+            ),
+
+            CapabilitySpec(
+                name="desktop.backend_status",
+                title_tr="Masaüstü kontrol arka uç durumunu denetle",
+                description_tr="Pinlenmiş computer-use-linux MCP ve yerel QtDBus masaüstü arka uçlarının durumunu raporlar.",
+                category="desktop",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                idempotent=True,
+                input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+                handler=lambda p, ctx, h: {
+                    "ok": True,
+                    "verified": True,
+                    **self.backend_status(),
+                    "summary": f"Masaüstü arka ucu: {self.backend_status()['primary_backend']} ({self.backend_status()['verification_note']})",
+                },
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.doctor",
+                title_tr="Wayland masaüstü algılama ve portal hazırlığını tanıla",
+                description_tr="AT-SPI, KWin pencere kontrolü, ekran paylaşımı ve KDE RemoteDesktop Portal girdi durumunu raporlar.",
+                category="desktop",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                idempotent=True,
+                input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+                handler=lambda p, ctx, h: self.doctor(cancel_event=h.cancel_event),
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.focused_window",
+                title_tr="Odaktaki pencereyi oku",
+                description_tr="KDE Plasma KWin üzerinde klavye odağındaki aktif pencerenin başlığını, uygulamasını ve PID bilgisini okur.",
+                category="desktop",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                idempotent=True,
+                input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+                handler=lambda p, ctx, h: self.focused_window(cancel_event=h.cancel_event),
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.list_windows",
+                title_tr="Açık masaüstü pencerelerini listele",
+                description_tr="KDE Plasma KWin üzerindeki açık pencereleri, odak durumunu ve terminal/süreç metaverilerini listeler.",
+                category="desktop",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                idempotent=True,
+                input_schema={
+                    "type": "object",
+                    "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 40}},
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.list_windows(limit=int(p.get("limit", 25)), cancel_event=h.cancel_event),
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.get_app_state",
+                title_tr="Uygulamanın canlı erişilebilirlik durumunu ve anlık görüntüsünü oku",
+                description_tr="Hedef uygulamanın AT-SPI arayüz ağacını ve snapshot_id bilgisini okur (bayatlama korumalı).",
+                category="desktop",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                idempotent=True,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "app_name": {"type": "string", "maxLength": 120},
+                        "pid": {"type": "integer", "minimum": 1},
+                        "window_id": {"type": "integer", "minimum": 1},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.get_app_state(
+                    app_name=str(p.get("app_name", "")),
+                    pid=p.get("pid"),
+                    window_id=p.get("window_id"),
+                    include_screenshot=False,
+                    cancel_event=h.cancel_event,
+                ),
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.get_tree_page",
+                title_tr="AT-SPI erişilebilirlik ağacında daraltılmış arama/sayfalama yap",
+                description_tr="Önceki desktop.get_app_state snapshot_id çıktısında query/role/offset ile hedefli AT-SPI öğesi arar.",
+                category="desktop",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                idempotent=True,
+                input_schema={
+                    "type": "object",
+                    "required": ["snapshot_id"],
+                    "properties": {
+                        "snapshot_id": {"type": "string", "maxLength": 120},
+                        "query": {"type": "string", "maxLength": 120},
+                        "role": {"type": "string", "maxLength": 60},
+                        "interactive_only": {"type": "boolean"},
+                        "offset": {"type": "integer", "minimum": 0},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.get_tree_page(
+                    snapshot_id=str(p.get("snapshot_id", "")),
+                    query=str(p.get("query", "")),
+                    role=str(p.get("role", "")),
+                    interactive_only=bool(p.get("interactive_only", True)),
+                    offset=int(p.get("offset", 0) or 0),
+                    cancel_event=h.cancel_event,
+                ),
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.run_batch",
+                title_tr="Ardışık güvenli masaüstü adımlarını tek çağrıda yürüt",
+                description_tr="Root onayıyla en fazla 12 masaüstü adımı yürütür. Her adımı {action, args} veya {sleep_ms} olarak ver. Girdiden sonra app_id, pid veya window_id ile get_app_state çağır. Aynı dizide ardından get_tree_page ile query veya role üzerinden sonucu ara. Fiziksel girdi tek başına doğrulanmış sonuç sayılmaz.",
+                category="desktop",
+                risk=RiskLevel.MEDIUM,
+                read_only=False,
+                reversible=True,
+                idempotent=False,
+                requires_approval_in_root=True,
+                input_schema={
+                    "type": "object",
+                    "required": ["steps"],
+                    "properties": {
+                        "steps": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 12,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "action": {"type": "string", "enum": ["focus_app", "activate_window", "get_app_state", "get_tree_page", "click", "type_text", "press_key", "scroll", "capture_screen"]},
+                                    "args": {
+                                        "type": "object",
+                                        "properties": {
+                                            "app_id": {"type": "string", "maxLength": 120},
+                                            "app_name": {"type": "string", "maxLength": 120},
+                                            "title": {"type": "string", "maxLength": 240},
+                                            "pid": {"type": "integer", "minimum": 1},
+                                            "window_id": {"type": "integer", "minimum": 1},
+                                            "query": {"type": "string", "maxLength": 120},
+                                            "role": {"type": "string", "maxLength": 60},
+                                            "x": {"type": "integer", "minimum": -32768, "maximum": 32768},
+                                            "y": {"type": "integer", "minimum": -32768, "maximum": 32768},
+                                            "button": {"type": "string", "enum": ["left", "right", "middle"]},
+                                            "click_count": {"type": "integer", "minimum": 1, "maximum": 3},
+                                            "count": {"type": "integer", "minimum": 1, "maximum": 3},
+                                            "coordinate_space": {"type": "string", "enum": ["logical", "global", "image", "crop"]},
+                                            "text": {"type": "string", "maxLength": 8000},
+                                            "html": {"type": "string", "maxLength": 250000},
+                                            "sanitize_symbols": {"type": "boolean"},
+                                            "key": {"type": "string", "minLength": 1, "maxLength": 40},
+                                            "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
+                                            "intensity": {"type": "string", "enum": ["small", "normal", "fast", "very_fast", "browse"]},
+                                            "fresh": {"type": "boolean"},
+                                            "detail": {"type": "string", "enum": ["balanced", "compact", "high"]},
+                                        },
+                                        "additionalProperties": False,
+                                    },
+                                    "sleep_ms": {"type": "integer", "minimum": 0, "maximum": 5000},
+                                },
+                                "additionalProperties": False,
+                            },
+                        },
+                        "delay_ms": {"type": "integer", "minimum": 0, "maximum": 2000},
+                        "stop_on_error": {"type": "boolean"},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.portal_run_batch(
+                    steps=list(p.get("steps") or []),
+                    delay_ms=int(p.get("delay_ms", 80) or 0),
+                    stop_on_error=bool(p.get("stop_on_error", True)),
+                    cancel_event=h.cancel_event,
+                ),
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.capture_screen",
+                title_tr="Yetkili ekran paylaşımından yüksek netlikte güncel kare ve isteğe bağlı OCR al",
+                description_tr="Etkin KDE ekran paylaşımından yüksek netlikte genel görünüm karesi alır. Sayfa yüklenmesi sonrası taze kare için fresh=true, wait_ms veya wait_for_stable=true kullanılabilir. Küçük sayılar/rozetler için desktop.inspect_region kullan.",
+                category="desktop",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                idempotent=True,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "run_ocr": {"type": "boolean"},
+                        "fresh": {"type": "boolean"},
+                        "wait_ms": {"type": "integer", "minimum": 0, "maximum": 3000},
+                        "wait_for_stable": {"type": "boolean"},
+                        "detail": {"type": "string", "enum": ["balanced", "high", "compact"]},
+                        "progress_tr": {"type": "string", "maxLength": 140},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.capture_authorized_screen(
+                    run_ocr=bool(p.get("run_ocr", False)),
+                    fresh=bool(p.get("fresh", False)),
+                    wait_ms=int(p.get("wait_ms", 0) or 0),
+                    wait_for_stable=bool(p.get("wait_for_stable", False)),
+                    detail=str(p.get("detail", "balanced") or "balanced"),
+                    progress_tr=str(p.get("progress_tr", "") or ""),
+                    cancel_event=h.cancel_event,
+                ),
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.inspect_region",
+                title_tr="Ekranın belirli bölgesini özgün çözünürlükte kırp, büyüt ve isteğe bağlı OCR ile doğrula",
+                description_tr="Ekran bölgesini özgün kareden kırpıp yerelde büyütür ve kontrastını iyileştirir. Varsayılan run_ocr=false; yalnız küçük/soluk metin doğrulamasında run_ocr=true (gerekirse cross_check_ocr=true).",
+                category="desktop",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                idempotent=True,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "x": {"type": "number", "minimum": -32768, "maximum": 32768},
+                        "y": {"type": "number", "minimum": -32768, "maximum": 32768},
+                        "width": {"type": "number", "minimum": 0.01, "maximum": 7680},
+                        "height": {"type": "number", "minimum": 0.01, "maximum": 4320},
+                        "coordinate_space": {"type": "string", "enum": ["logical", "global", "normalized", "image", "original_px"]},
+                        "preset": {"type": "string", "enum": ["window", "top_left", "top_right", "bottom_left", "bottom_right", "center", "header", "top_half", "bottom_half", "left_half", "right_half"]},
+                        "zoom": {"type": "number", "minimum": 1.0, "maximum": 4.0},
+                        "enhance": {"type": "string", "enum": ["auto", "none", "contrast", "dark_ui", "sharpen"]},
+                        "fresh": {"type": "boolean"},
+                        "wait_ms": {"type": "integer", "minimum": 0, "maximum": 3000},
+                        "run_ocr": {"type": "boolean"},
+                        "cross_check_ocr": {"type": "boolean"},
+                        "include_atspi": {"type": "boolean"},
+                        "progress_tr": {"type": "string", "maxLength": 140},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.inspect_screen_region(
+                    x=p.get("x"),
+                    y=p.get("y"),
+                    width=p.get("width"),
+                    height=p.get("height"),
+                    coordinate_space=str(p.get("coordinate_space", "logical") or "logical"),
+                    preset=str(p.get("preset", "") or ""),
+                    zoom=float(p.get("zoom", 2.5) if p.get("zoom") is not None else 2.5),
+                    enhance=str(p.get("enhance", "auto") or "auto"),
+                    fresh=bool(p.get("fresh", False)),
+                    wait_ms=int(p.get("wait_ms", 0) or 0),
+                    run_ocr=bool(p.get("run_ocr", False)),
+                    cross_check_ocr=bool(p.get("cross_check_ocr", False)),
+                    include_atspi=bool(p.get("include_atspi", False)),
+                    progress_tr=str(p.get("progress_tr", "") or ""),
+                    cancel_event=h.cancel_event,
+                ),
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.ocr_image",
+                title_tr="Çalışma alanındaki PNG görüntüsünden yerel OCR ile metin çıkar",
+                description_tr="RapidOCR/Tesseract kullanarak çalışma alanındaki bir PNG dosyasından çevrimdışı metin çıkarır.",
+                category="desktop",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                idempotent=True,
+                input_schema={
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 260}},
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.ocr_workspace_image(str(p["path"]), file_service=file_service),
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.activate_window",
+                title_tr="Belirli bir masaüstü penceresini odakla",
+                description_tr="app_id, başlık, PID veya pencere kimliğine göre açık pencereyi öne getirir.",
+                category="desktop",
+                risk=RiskLevel.LOW,
+                read_only=False,
+                reversible=True,
+                idempotent=True,
+                requires_approval_in_root=False,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "app_id": {"type": "string", "maxLength": 120},
+                        "title": {"type": "string", "maxLength": 160},
+                        "pid": {"type": "integer", "minimum": 1},
+                        "window_id": {"type": "integer", "minimum": 1},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.activate_window(
+                    app_id=str(p.get("app_id", "")),
+                    title=str(p.get("title", "")),
+                    pid=p.get("pid"),
+                    window_id=p.get("window_id"),
+                    cancel_event=h.cancel_event,
+                ),
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.move_window",
+                title_tr="Açık masaüstü penceresini taşı",
+                description_tr="KWin üzerinden belirtilen pencereyi (x, y) koordinatına taşır.",
+                category="desktop",
+                risk=RiskLevel.LOW,
+                read_only=False,
+                reversible=True,
+                idempotent=True,
+                requires_approval_in_root=False,
+                input_schema={
+                    "type": "object",
+                    "required": ["x", "y"],
+                    "properties": {
+                        "x": {"type": "integer", "minimum": -7680, "maximum": 7680},
+                        "y": {"type": "integer", "minimum": -4320, "maximum": 4320},
+                        "app_id": {"type": "string", "maxLength": 120},
+                        "title": {"type": "string", "maxLength": 240},
+                        "pid": {"type": "integer", "minimum": 1},
+                        "window_id": {"type": "integer", "minimum": 1},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.move_window(
+                    x=int(p["x"]),
+                    y=int(p["y"]),
+                    app_id=str(p.get("app_id", "")),
+                    title=str(p.get("title", "")),
+                    pid=p.get("pid"),
+                    window_id=p.get("window_id"),
+                    cancel_event=h.cancel_event,
+                ),
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.set_window_state",
+                title_tr="Pencere durumunu değiştir",
+                description_tr="Bir KDE Wayland penceresini büyütür, tam ekrana alır, geri yükler, küçültür veya odaklar. Sonucu KWin üzerinden doğrular.",
+                category="desktop",
+                risk=RiskLevel.LOW,
+                read_only=False,
+                reversible=True,
+                idempotent=True,
+                requires_approval_in_root=False,
+                input_schema={
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "action": {"type": "string", "enum": ["maximize", "fullscreen", "restore", "minimize", "focus"]},
+                        "app_id": {"type": "string", "maxLength": 120},
+                        "title": {"type": "string", "maxLength": 240},
+                        "pid": {"type": "integer", "minimum": 1},
+                        "window_id": {"type": "integer", "minimum": 1},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.set_window_state(**p, cancel_event=h.cancel_event),
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.resize_window",
+                title_tr="Açık masaüstü penceresini boyutlandır",
+                description_tr="KWin üzerinden belirtilen pencerenin genişlik ve yüksekliğini değiştirir.",
+                category="desktop",
+                risk=RiskLevel.LOW,
+                read_only=False,
+                reversible=True,
+                idempotent=True,
+                requires_approval_in_root=False,
+                input_schema={
+                    "type": "object",
+                    "required": ["width", "height"],
+                    "properties": {
+                        "width": {"type": "integer", "minimum": 240, "maximum": 3840},
+                        "height": {"type": "integer", "minimum": 180, "maximum": 2160},
+                        "app_id": {"type": "string", "maxLength": 120},
+                        "title": {"type": "string", "maxLength": 240},
+                        "pid": {"type": "integer", "minimum": 1},
+                        "window_id": {"type": "integer", "minimum": 1},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.resize_window(
+                    width=int(p["width"]),
+                    height=int(p["height"]),
+                    app_id=str(p.get("app_id", "")),
+                    title=str(p.get("title", "")),
+                    pid=p.get("pid"),
+                    window_id=p.get("window_id"),
+                    cancel_event=h.cancel_event,
+                ),
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.perform_action",
+                title_tr="Uygulama öğesinde semantik AT-SPI eylemi uygula",
+                description_tr="get_app_state ile alınan snapshot_id/element_index veya semantik seçiciyle tıklama/eylem uygular.",
+                category="desktop",
+                risk=RiskLevel.LOW,
+                read_only=False,
+                reversible=True,
+                requires_approval_in_root=False,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "maxLength": 40},
+                        "snapshot_id": {"type": "string", "maxLength": 80},
+                        "element_index": {"type": "integer", "minimum": 0, "maximum": 5000},
+                        "app_id": {"type": "string", "maxLength": 120},
+                        "name": {"type": "string", "maxLength": 160},
+                        "role": {"type": "string", "maxLength": 60},
+                        "purpose": {"type": "string", "maxLength": 160, "description": _INPUT_PURPOSE_DESC_TR},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.perform_semantic_action(
+                    action=str(p.get("action", "click")),
+                    snapshot_id=str(p.get("snapshot_id", "")),
+                    element_index=p.get("element_index"),
+                    app_id=str(p.get("app_id", "")),
+                    name=str(p.get("name", "")),
+                    role=str(p.get("role", "")),
+                    cancel_event=h.cancel_event,
+                ),
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.set_value",
+                title_tr="Uygulama metin alanına semantik değer yaz",
+                description_tr="AT-SPI üzerinden erişilebilir bir metin/değer alanını güvenle doldurur (parola pencereleri engelli).",
+                category="desktop",
+                risk=RiskLevel.LOW,
+                read_only=False,
+                reversible=True,
+                requires_approval_in_root=False,
+                input_schema={
+                    "type": "object",
+                    "required": ["value"],
+                    "properties": {
+                        "value": {"type": "string", "maxLength": 2000},
+                        "snapshot_id": {"type": "string", "maxLength": 80},
+                        "element_index": {"type": "integer", "minimum": 0, "maximum": 5000},
+                        "app_id": {"type": "string", "maxLength": 120},
+                        "name": {"type": "string", "maxLength": 160},
+                        "role": {"type": "string", "maxLength": 60},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.set_semantic_value(
+                    value=str(p["value"]),
+                    snapshot_id=str(p.get("snapshot_id", "")),
+                    element_index=p.get("element_index"),
+                    app_id=str(p.get("app_id", "")),
+                    name=str(p.get("name", "")),
+                    role=str(p.get("role", "")),
+                    cancel_event=h.cancel_event,
+                ),
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.hover",
+                title_tr="KDE Portal üzerinden fareyi tıklamadan bir öğenin üzerine getir ve açılır önizlemeyi oku",
+                description_tr="İmleci tıklamadan hedefe taşır, tooltip/önizlemeyi bekler (wait_ms); capture_change=true ise değişen bölgeyi aynı çağrıda döndürür.",
+                category="desktop",
+                risk=RiskLevel.LOW,
+                read_only=False,
+                reversible=True,
+                requires_approval_in_root=False,
+                input_schema={
+                    "type": "object",
+                    "required": ["x", "y"],
+                    "properties": {
+                        "x": {"type": "integer", "minimum": -32768, "maximum": 32768},
+                        "y": {"type": "integer", "minimum": -32768, "maximum": 32768},
+                        "wait_ms": {"type": "integer", "minimum": 100, "maximum": 2500},
+                        "capture_change": {"type": "boolean"},
+                        "run_ocr": {"type": "boolean"},
+                        "app_id": {"type": "string", "maxLength": 120},
+                        "coordinate_space": {"type": "string", "enum": ["logical", "global", "image", "crop"]},
+                        "progress_tr": {"type": "string", "maxLength": 140},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.portal_hover(
+                    x=int(p["x"]),
+                    y=int(p["y"]),
+                    wait_ms=int(p.get("wait_ms", 450) or 450),
+                    capture_change=bool(p.get("capture_change", True)),
+                    run_ocr=bool(p.get("run_ocr", False)),
+                    app_id=str(p.get("app_id", "")),
+                    coordinate_space=str(p.get("coordinate_space", "logical")),
+                    progress_tr=str(p.get("progress_tr", "") or ""),
+                    cancel_event=h.cancel_event,
+                ),
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.click",
+                title_tr="KDE Portal üzerinden fiziksel fare tıklaması yap",
+                description_tr="Yetkili KDE Portal oturumunda fare tıklaması yapar. Hedef pencerenin kapanması bekleniyorsa expected_window_closed=true kullan. AT-SPI screen_center ve KWin sınırları için 'global', seçili ekran için 'logical', görüntü için 'image', son kırpım için 'crop' kullan.",
+                category="desktop",
+                risk=RiskLevel.MEDIUM,
+                read_only=False,
+                reversible=True,
+                requires_approval_in_root=True,
+                input_schema={
+                    "type": "object",
+                    "required": ["x", "y"],
+                    "properties": {
+                        "x": {"type": "integer", "minimum": -32768, "maximum": 32768},
+                        "y": {"type": "integer", "minimum": -32768, "maximum": 32768},
+                        "button": {"type": "string", "enum": ["left", "right", "middle"]},
+                        "click_count": {"type": "integer", "minimum": 1, "maximum": 3},
+                        "app_id": {"type": "string", "maxLength": 120},
+                        "window_id": {"type": "integer", "minimum": 1},
+                        "coordinate_space": {"type": "string", "enum": ["logical", "global", "image", "crop"]},
+                        "expected_window_closed": {"type": "boolean"},
+                        "purpose": {"type": "string", "maxLength": 160, "description": _INPUT_PURPOSE_DESC_TR},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.portal_click(
+                    x=int(p["x"]),
+                    y=int(p["y"]),
+                    button=str(p.get("button", "left")),
+                    click_count=int(p.get("click_count", 1)),
+                    app_id=str(p.get("app_id", "")),
+                    window_id=int(p["window_id"]) if p.get("window_id") is not None else None,
+                    coordinate_space=str(p.get("coordinate_space", "logical")),
+                    expected_window_closed=bool(p.get("expected_window_closed", False)),
+                    cancel_event=h.cancel_event,
+                ),
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.scroll",
+                title_tr="KDE Portal üzerinden uyarlamalı hızlı/kontrollü kaydırma ve görsel doğrulama",
+                description_tr="Hedef pencereyi odaklayıp içerik alanı üzerinde uyarlamalı kaydırma yapar; gerçek içerik kaymasını (px / görünüm oranı) ölçer ve gerekirse tek araç çağrısında yerel olarak hızını ayarlar. intensity: small (biraz), normal (standart), fast (hızlı), very_fast (baya aşağı), browse (yavaş gezinme, dur deyince anında kesilir).",
+                category="desktop",
+                risk=RiskLevel.MEDIUM,
+                read_only=False,
+                reversible=True,
+                requires_approval_in_root=True,
+                input_schema={
+                    "type": "object",
+                    "required": ["direction"],
+                    "properties": {
+                        "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
+                        "intensity": {"type": "string", "enum": ["small", "normal", "fast", "very_fast", "browse"]},
+                        "browse_seconds": {"type": "number", "minimum": 0, "maximum": 15},
+                        "x": {"type": "integer", "minimum": -32768, "maximum": 32768},
+                        "y": {"type": "integer", "minimum": -32768, "maximum": 32768},
+                        "pages": {"type": "integer", "minimum": 1, "maximum": 10},
+                        "steps": {"type": "integer", "minimum": 1, "maximum": 120},
+                        "app_id": {"type": "string", "maxLength": 120},
+                        "coordinate_space": {"type": "string", "enum": ["logical", "global", "image"]},
+                        "capture_after": {"type": "boolean"},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.portal_scroll(
+                    direction=str(p["direction"]),
+                    intensity=str(p.get("intensity", "normal")),
+                    browse_seconds=float(p.get("browse_seconds", 0.0)),
+                    x=p.get("x"),
+                    y=p.get("y"),
+                    pages=int(p.get("pages", 1)),
+                    steps=p.get("steps"),
+                    app_id=str(p.get("app_id", "")),
+                    coordinate_space=str(p.get("coordinate_space", "logical")),
+                    capture_after=bool(p.get("capture_after", False)),
+                    cancel_event=h.cancel_event,
+                ),
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.type_text",
+                title_tr="KDE Portal üzerinden fiziksel klavyeyle metin yaz",
+                description_tr="Yetkili KDE Portal oturumunda odaktaki alana Unicode metin yazar. Zengin düzenleyicide html de ver. html_offered yalnız pano teslimidir; düzenleyiciyi geri oku.",
+                category="desktop",
+                risk=RiskLevel.MEDIUM,
+                read_only=False,
+                reversible=True,
+                requires_approval_in_root=True,
+                input_schema={
+                    "type": "object",
+                    "required": ["text"],
+                    "properties": {
+                        "text": {"type": "string", "minLength": 1, "maxLength": 8000},
+                        "html": {"type": "string", "maxLength": 250000},
+                        "app_id": {"type": "string", "maxLength": 120},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.portal_type_text(
+                    text=str(p["text"]),
+                    html=str(p.get("html", "") or ""),
+                    app_id=str(p.get("app_id", "")),
+                    cancel_event=h.cancel_event,
+                ),
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.paste_image",
+                title_tr="Odaktaki düzenleyiciye PNG yapıştır",
+                description_tr="Dosya seçici sunmayan editöre çalışma alanındaki PNG'yi yetkili KDE panosundan verir. Hedef pencere kimliği gerekir. Önizlemeden doğrula.",
+                category="desktop",
+                risk=RiskLevel.MEDIUM,
+                read_only=False,
+                reversible=True,
+                requires_approval_in_root=True,
+                input_schema={
+                    "type": "object",
+                    "required": ["path", "app_id", "window_id"],
+                    "properties": {
+                        "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+                        "app_id": {"type": "string", "minLength": 1, "maxLength": 120},
+                        "window_id": {"type": "integer", "minimum": 1},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.portal_paste_image(
+                    path=p["path"], app_id=p["app_id"], window_id=p["window_id"],
+                    workspace_root=ctx.get("workspace_root") or "", file_service=file_service,
+                    cancel_event=h.cancel_event,
+                ),
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.press_key",
+                title_tr="KDE Portal üzerinden fiziksel tuş veya kısayol gönder",
+                description_tr="Yalnız yetkili KDE RemoteDesktop Portal oturumunda Root onayıyla kısayol/tuş (ör. Ctrl+K, Return) gönderir.",
+                category="desktop",
+                risk=RiskLevel.MEDIUM,
+                read_only=False,
+                reversible=True,
+                requires_approval_in_root=True,
+                input_schema={
+                    "type": "object",
+                    "required": ["key"],
+                    "properties": {
+                        "key": {"type": "string", "minLength": 1, "maxLength": 40},
+                        "app_id": {"type": "string", "maxLength": 120},
+                        "observe_title": {"type": "boolean", "description": "Ölçek gibi bir değer pencere başlığındaysa önceki ve sonraki başlığı gözle."},
+                        "purpose": {"type": "string", "maxLength": 160, "description": _INPUT_PURPOSE_DESC_TR},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.portal_press_key(
+                    key=str(p["key"]),
+                    app_id=str(p.get("app_id", "")),
+                    observe_title=bool(p.get("observe_title", False)),
+                    cancel_event=h.cancel_event,
+                ),
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.file_dialog_select",
+                title_tr="Açık KDE dosya penceresine dosya yolu ver (yükle/aç/kaydet)",
+                description_tr=(
+                    "Açık KDE dosya penceresine (yükle/aç/kaydet; ekran görüntüsünde görünmez) yetkili yerel yolu yazıp onaylar. "
+                    "Önce sayfadaki yükle/gözat düğmesine bas. mode: open, save (yeni dosya), folder."),
+                category="desktop",
+                risk=RiskLevel.LOW,
+                read_only=False,
+                reversible=True,
+                requires_approval_in_root=False,
+                input_schema={
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {
+                        "path": {"type": "string", "minLength": 1, "maxLength": 500},
+                        "mode": {"type": "string", "enum": ["open", "save", "folder"]},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.file_dialog_select(
+                    path=str(p["path"]), mode=str(p.get("mode") or "open"), file_service=file_service,
+                    cancel_event=h.cancel_event,
+                ),
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.drag",
+                title_tr="KDE Portal üzerinden fiziksel fare sürükleme yap",
+                description_tr="Yalnız yetkili KDE RemoteDesktop Portal oturumunda Root onayıyla başlangıçtan bitişe sürükler.",
+                category="desktop",
+                risk=RiskLevel.MEDIUM,
+                read_only=False,
+                reversible=True,
+                requires_approval_in_root=True,
+                input_schema={
+                    "type": "object",
+                    "required": ["start_x", "start_y", "end_x", "end_y"],
+                    "properties": {
+                        "start_x": {"type": "integer", "minimum": 0, "maximum": 7680},
+                        "start_y": {"type": "integer", "minimum": 0, "maximum": 4320},
+                        "end_x": {"type": "integer", "minimum": 0, "maximum": 7680},
+                        "end_y": {"type": "integer", "minimum": 0, "maximum": 4320},
+                        "app_id": {"type": "string", "maxLength": 120},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.portal_drag(
+                    start_x=int(p["start_x"]),
+                    start_y=int(p["start_y"]),
+                    end_x=int(p["end_x"]),
+                    end_y=int(p["end_y"]),
+                    app_id=str(p.get("app_id", "")),
+                    cancel_event=h.cancel_event,
+                ),
+                source="desktop_backend",
+            ),
+        ]
+        for spec in specs:
+            registry.register(spec, replace=True)

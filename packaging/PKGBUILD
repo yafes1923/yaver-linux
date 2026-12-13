@@ -1,0 +1,60 @@
+# Maintainer: Yaver Linux Owner
+# Native Arch/CachyOS package for Yaver Linux scoped privileged helpers.
+# Installs root-owned zipapps and Polkit policies; never weakens pacman signature verification.
+
+pkgname=yaver-linux-helpers
+pkgver=0.4.0
+pkgrel=1
+pkgdesc="Scoped Polkit privileged helpers (package management and system administration) for Yaver Linux"
+arch=('any')
+url="https://github.com/yafes1923/yaver-linux"
+license=('custom')
+depends=('python>=3.12' 'polkit' 'pacman' 'snapper')
+optdepends=(
+  'snap-pac: native pre-update snapshot integration'
+  'limine-snapper-sync: Limine boot recovery verification'
+  'power-profiles-daemon: user-scope power profile management'
+)
+# Built from local verified source tree via YAVER_SRC_ROOT (default: parent of packaging/).
+source=()
+sha256sums=()
+
+_src_root() {
+  if [[ -n "${YAVER_SRC_ROOT:-}" ]]; then
+    printf '%s\n' "${YAVER_SRC_ROOT}"
+  else
+    printf '%s\n' "$(cd "${startdir}/.." && pwd)"
+  fi
+}
+
+build() {
+  local root
+  root="$(_src_root)"
+  mkdir -p "${srcdir}/built"
+  PYTHONPATH="${root}/src" python3 "${root}/tools/build_management_helper.py" \
+    --output "${srcdir}/built/management-helper"
+  PYTHONPATH="${root}/src" python3 "${root}/tools/build_admin_helper.py" \
+    --output "${srcdir}/built/admin-helper"
+}
+
+check() {
+  "${srcdir}/built/management-helper" --check | grep -qx "Yaver package helper protocol 2"
+  "${srcdir}/built/admin-helper" --check | grep -qx "Yaver admin helper protocol 1"
+}
+
+package() {
+  local root
+  root="$(_src_root)"
+  install -dm755 "${pkgdir}/usr/lib/yaver-linux"
+  install -dm755 "${pkgdir}/usr/share/polkit-1/actions"
+
+  install -m755 "${srcdir}/built/management-helper" \
+    "${pkgdir}/usr/lib/yaver-linux/management-helper"
+  install -m755 "${srcdir}/built/admin-helper" \
+    "${pkgdir}/usr/lib/yaver-linux/admin-helper"
+
+  install -m644 "${root}/packaging/org.yaverlinux.paketler.policy" \
+    "${pkgdir}/usr/share/polkit-1/actions/org.yaverlinux.paketler.policy"
+  install -m644 "${root}/packaging/org.yaverlinux.yonetim.policy" \
+    "${pkgdir}/usr/share/polkit-1/actions/org.yaverlinux.yonetim.policy"
+}

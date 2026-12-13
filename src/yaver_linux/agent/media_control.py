@@ -1,0 +1,230 @@
+"""Native Wayland MPRIS2 D-Bus Media Controller (Haruna, mpv, Brave, Firefox, Elisa, VLC, etc.).
+
+Zero X11 dependencies; communicates directly over session D-Bus `org.mpris.MediaPlayer2.Player`
+with independent post-action state verification.
+"""
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from ..security import PolicyError, require_normal_user
+from .contracts import CapabilitySpec, RiskLevel
+from .registry import CapabilityRegistry
+
+
+def _unwrap_dbus(val: Any) -> Any:
+    if hasattr(val, "variant"):
+        try:
+            return val.variant()
+        except Exception:
+            pass
+    return val
+
+
+class MprisMediaService:
+    """Application-independent MPRIS2 media inspection and playback control over session D-Bus."""
+
+    PREFIX = "org.mpris.MediaPlayer2."
+    OBJ_PATH = "/org/mpris/MediaPlayer2"
+    PLAYER_IFACE = "org.mpris.MediaPlayer2.Player"
+    ROOT_IFACE = "org.mpris.MediaPlayer2"
+    PROPS_IFACE = "org.freedesktop.DBus.Properties"
+
+    def _bus(self):
+        from PySide6.QtDBus import QDBusConnection
+        return QDBusConnection.sessionBus()
+
+    def _list_player_services(self) -> list[str]:
+        from PySide6.QtDBus import QDBusMessage
+        bus = self._bus()
+        if not bus.isConnected():
+            return []
+        rep = bus.call(
+            QDBusMessage.createMethodCall(
+                "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames"
+            ),
+            timeout=1500,
+        )
+        if rep.type() == QDBusMessage.MessageType.ErrorMessage or not rep.arguments():
+            return []
+        return sorted(str(n) for n in rep.arguments()[0] if str(n).startswith(self.PREFIX))
+
+    def _get_prop(self, service: str, iface: str, prop: str) -> Any:
+        from PySide6.QtDBus import QDBusMessage
+        bus = self._bus()
+        msg = QDBusMessage.createMethodCall(service, self.OBJ_PATH, self.PROPS_IFACE, "Get")
+        msg.setArguments([iface, prop])
+        rep = bus.call(msg, timeout=1500)
+        if rep.type() == QDBusMessage.MessageType.ErrorMessage or not rep.arguments():
+            return None
+        return _unwrap_dbus(rep.arguments()[0])
+
+    def _inspect_service(self, service: str) -> dict[str, Any]:
+        identity = str(self._get_prop(service, self.ROOT_IFACE, "Identity") or service[len(self.PREFIX):])
+        status = str(self._get_prop(service, self.PLAYER_IFACE, "PlaybackStatus") or "Unknown")
+        meta = self._get_prop(service, self.PLAYER_IFACE, "Metadata")
+        title = ""
+        artist = ""
+        if isinstance(meta, dict):
+            title = str(_unwrap_dbus(meta.get("xesam:title") or ""))
+            art = _unwrap_dbus(meta.get("xesam:artist") or "")
+            if isinstance(art, (list, tuple)):
+                artist = ", ".join(str(x) for x in art if x)
+            else:
+                artist = str(art or "")
+        vol = self._get_prop(service, self.PLAYER_IFACE, "Volume")
+        volume = round(float(vol), 2) if isinstance(vol, (int, float)) else None
+        return {
+            "service": service,
+            "name": service[len(self.PREFIX):],
+            "identity": identity,
+            "status": status,
+            "title": title,
+            "artist": artist,
+            "volume": volume,
+        }
+
+    def list_players(self, *, player_filter: str = "") -> dict[str, Any]:
+        require_normal_user()
+        services = self._list_player_services()
+        needle = player_filter.strip().casefold()
+        players = []
+        for svc in services:
+            info = self._inspect_service(svc)
+            if needle and needle not in info["name"].casefold() and needle not in info["identity"].casefold():
+                continue
+            players.append(info)
+        if not players:
+            return {
+                "ok": True,
+                "verified": True,
+                "players": [],
+                "summary": (
+                    f"'{player_filter}' ile eşleşen aktif MPRIS medya oynatıcısı bulunamadı."
+                    if needle
+                    else "Şu anda MPRIS üzerinden yayın yapan aktif medya oynatıcısı yok."
+                ),
+            }
+        lines = []
+        for p in players:
+            track = f" — {p['artist']}: {p['title']}" if p["artist"] and p["title"] else (f" — {p['title']}" if p["title"] else "")
+            lines.append(f"• {p['identity']} ({p['status']}){track}")
+        return {
+            "ok": True,
+            "verified": True,
+            "players": players,
+            "summary": f"Aktif medya oynatıcıları ({len(players)}):\n" + "\n".join(lines),
+        }
+
+    def control(self, action: str, *, player_filter: str = "") -> dict[str, Any]:
+        require_normal_user()
+        action_map = {
+            "play": "Play",
+            "pause": "Pause",
+            "play_pause": "PlayPause",
+            "stop": "Stop",
+            "next": "Next",
+            "previous": "Previous",
+        }
+        method = action_map.get(action.strip().casefold())
+        if not method:
+            raise PolicyError(f"Desteklenmeyen medya komutu: {action}")
+        listed = self.list_players(player_filter=player_filter)
+        players = listed.get("players", [])
+        if not players:
+            return {
+                "ok": False,
+                "verified": False,
+                "error": "Kontrol edilecek aktif MPRIS medya oynatıcısı bulunamadı.",
+                "summary": "Aktif bir medya oynatıcısı (Haruna, mpv, Brave vb.) bulunamadı.",
+            }
+        target = players[0]
+        before_status = target["status"]
+
+        from PySide6.QtDBus import QDBusMessage
+        bus = self._bus()
+        msg = QDBusMessage.createMethodCall(target["service"], self.OBJ_PATH, self.PLAYER_IFACE, method)
+        rep = bus.call(msg, timeout=2000)
+        if rep.type() == QDBusMessage.MessageType.ErrorMessage:
+            return {
+                "ok": False,
+                "verified": False,
+                "error": f"MPRIS komutu reddedildi: {rep.errorMessage()[:200]}",
+                "summary": f"{target['identity']} medya komutu uygulanamadı.",
+            }
+
+        # Independent post-action state check over D-Bus
+        after_status = before_status
+        expected_statuses = {
+            "play": {"Playing"},
+            "pause": {"Paused"},
+            "stop": {"Stopped"},
+        }.get(action.strip().casefold())
+        for wait_s in (0.08, 0.15, 0.25):
+            time.sleep(wait_s)
+            after_status = str(self._get_prop(target["service"], self.PLAYER_IFACE, "PlaybackStatus") or "Unknown")
+            if not expected_statuses or after_status in expected_statuses:
+                break
+
+        verified = True if not expected_statuses else (after_status in expected_statuses)
+        return {
+            "ok": verified,
+            "verified": verified,
+            "require_verified": True,
+            "service": target["service"],
+            "identity": target["identity"],
+            "action": action,
+            "before_status": before_status,
+            "after_status": after_status,
+            "summary": (
+                f"{target['identity']} medya durumu güncellendi ve doğrulandı: {before_status} → {after_status}."
+                if verified
+                else f"{target['identity']} için '{action}' gönderildi ancak beklenen durum doğrulanamadı (görülen: {after_status})."
+            ),
+            "error": "" if verified else f"Beklenen medya durumu doğrulanamadı (görülen: {after_status}).",
+        }
+
+    def register_capabilities(self, registry: CapabilityRegistry) -> None:
+        specs = [
+            CapabilitySpec(
+                name="media.status",
+                title_tr="Medya oynatıcı durumunu denetle",
+                description_tr="MPRIS2 D-Bus üzerinden aktif medya oynatıcılarını (Haruna, mpv, Brave vb.) ve oynatma durumunu okur.",
+                category="media",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                idempotent=True,
+                input_schema={
+                    "type": "object",
+                    "properties": {"player": {"type": "string", "maxLength": 80}},
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.list_players(player_filter=str(p.get("player", ""))),
+                source="media",
+            ),
+            CapabilitySpec(
+                name="media.control",
+                title_tr="Medya oynatımını kontrol et",
+                description_tr="MPRIS2 D-Bus üzerinden aktif oynatıcıda oynat, duraklat, durdur, sonraki/önceki işlemlerini uygular ve doğrular.",
+                category="media",
+                risk=RiskLevel.LOW,
+                read_only=False,
+                reversible=True,
+                idempotent=False,
+                requires_approval_in_root=False,
+                input_schema={
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "action": {"type": "string", "enum": ["play", "pause", "play_pause", "stop", "next", "previous"]},
+                        "player": {"type": "string", "maxLength": 80},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.control(str(p["action"]), player_filter=str(p.get("player", ""))),
+                source="media",
+            ),
+        ]
+        for spec in specs:
+            registry.register(spec, replace=True)

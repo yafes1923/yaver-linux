@@ -1,0 +1,1243 @@
+{
+  "origin": "Real KDE UI and independent source reads, 2026-11-15; offline regression only",
+  "questions": [
+    {
+      "query": "Bugün Türkiye gündemindeki en önemli üç doğrulanmış haber hangileri? Her haberin olay tarihini ve doğrudan kaynak bağlantısını ver.",
+      "answer": "Bu soruyu destekleyen yeterli kanıt doğrulanamadı. Kesin bir bilgi vermiyorum. Bulunan içerik soruyu doğrudan yanıtlamaya yetmedi.",
+      "status": "Tamamlanamadı",
+      "answer_characters": 130,
+      "answer_record_is_excerpt": false,
+      "sources": [
+        {
+          "url": "https://www.haberturk.com/spor/besiktas-76-bursaspor-basketbol-71-mac-sonucu-3927539",
+          "title": "Beşiktaş: 76 - Bursaspor Basketbol: 71 | MAÇ SONUCU - Son Dakika Spor Haberleri - Habertürk",
+          "published": "2026-11-15T20:38:46+03:00",
+          "modified": "2026-11-15T20:38:46+03:00",
+          "crawled": "2026-11-15T20:49:58+03:00",
+          "retrieved": "2026-11-15T21:47:56+03:00",
+          "provenance": "page_read",
+          "verification": ""
+        },
+        {
+          "url": "https://www.ensondakika.com.tr/kktc-cumhurbaskani-tatar-ordu-da-konustu/741315/",
+          "title": "KKTC Cumhurbaşkanı Tatar, Ordu’da konuştu - En Son Dakika",
+          "published": "2026-11-15T17:47:59.000+03:00",
+          "modified": "2026-11-15T17:54:06.000+03:00",
+          "crawled": "2026-11-15T17:57:27+03:00",
+          "retrieved": "2026-11-15T21:47:57+03:00",
+          "provenance": "page_read",
+          "verification": ""
+        },
+        {
+          "url": "https://ekonomipolitikasi.com.tr/cop31-turkiyeye-enerji-donusumunde-firsat-sunacak/",
+          "title": "COP31 Türkiye’ye enerji dönüşümünde fırsat sunacak | Ekonomi Politikasıv",
+          "published": "2026-11-15T16:46:25+03:00",
+          "modified": "2026-11-15T16:46:25+03:00",
+          "crawled": "2026-11-15T16:51:28+03:00",
+          "retrieved": "2026-11-15T21:47:58+03:00",
+          "provenance": "page_read",
+          "verification": ""
+        }
+      ],
+      "source_cards_visible": true,
+      "source_links_rendered": 3,
+      "network_result": {
+        "provider": "Brave LLM Context",
+        "evidence_count": 3,
+        "source_count": 3,
+        "cached": false,
+        "evidence": [
+          {
+            "url": "https://www.haberturk.com/spor/besiktas-76-bursaspor-basketbol-71-mac-sonucu-3927539",
+            "text": "Basketbol \n Gündem \n Ekonomi \n Dünya \n Magazin \n Kadın \n Sağlık \n Yazılar \n Teknoloji \n Gastro \n Video \n Resmi İlanlar \n Transfer \n Futbol \n Süper Lig Şampiyonlar Ligi Türkiye Kupası Avrupa Ligi İspanya İngiltere Almanya İtalya Fransa TFF 1. Lig TFF 2. Lig TFF 3. Lig \n Basketbol \n TBL TKBL Euro League Euro Cup Dünya Şampiyonası Şampiyonlar Ligi Kadınlar Euro League Milli Takım Diğer \n Tenis \n WTA ATP GRAND SLAM İSTANBUL CUP DİĞER \n Voleybol \n NBA \n Puan Durumu \n Fikstür \n Canlı Skor \n Yazarlar \n Tüm Haberler \n Haberler Spor Basketbol Beşiktaş: 76 - Bursaspor Basketbol: 71 | MAÇ SONUCU \nBeşiktaş: 76 - Bursaspor Basketbol: 71 | MAÇ SONUCU \nTürkiye Sigorta Basketbol Süper Ligi'nin 8. haftasında Beşiktaş, konuk ettiği Bursaspor Basketbol'u 76-71 yendi. \n Anadolu Ajansı \n Giriş: 15 Kasım 2026 - 20:38 Güncelleme: 15 Kasım 2026 - 20:38 \n facebook \n twitter-x \n nsosyal \n linkedin \n whatsapp \n mail \n print \n copy Google’da haber kaynağınızı Habertürk olarak seçmek için tıklayın \n Beşiktaş, Bursaspor'u mağlup etti! \nBeşiktaş, Türkiye Sigorta Basketbol Süper Ligi'nin 8. haftasında ağırladığı Bursaspor Basketbol'u 76-71 mağlup etti. \nSiyah-beyazlı ekip, bu sonuçla ligde 4. galibiyetini elde etti. Bursaspor Basketbol ise 7. yenilgisini yaşadı. \nSalon: Turkcell Basketbol Gelişim Merkezi \nHakemler: Mehmet Şahin, Ahmet Tatlıcı, Orhan Çağrı Hekimoğlu \nBeşiktaş : Dotson 3, Jeffries 8, Omoruyi 4, Furkan Korkmaz 10, Zizic 14, Dejulius 6, Morgan 6, Metecan Birsen 11, Brown 14, Berk Uğurlu \nBursaspor Basketbol: Hammonds 4, Ergi Tırpancı 4, Taylor 24, Washington 10, Brown 11, Moore 10, Watson 7, Buğra Çal 1, Ömer Can İlyasoğlu \n1. Periyot: 24-15 \n REKLAM \nDevre: 45-27 \n3. Periyot: 55-50 \n4. Periyot: 76-71 \nBeş faulle oyundan çıkan: 39.25 Taylor (Bursaspor Basketbol) \n ÖNERİLEN VİDEO \nZ kuşağı kızlar dikkat! Kellik riski var \nZ kuşağı kızlar kellik riskiyle karşı karşıya... Temiz bakımlı kız topuzu görünümü elde etmek için sıkı sıkıya toplanan saçlar kellik riskini artırıyor \n #beşiktaş \nŞurada Paylaş! \n facebook \n twitter-x \n nsosyal \n linkedin \n whatsapp \n mail \n print \n copy \nYazı Boyutu \n Küçük Normal Orta Büyük Ekstra Büyük \n Ana Sayfa \n Yazı Boyutu \n Paylaş \n Kaydet \n Görüntüle \nGÜNÜN ÖNEMLİ MANŞETLERİ \n Halıya sarılı cesedin kimliği belirlendi! \n Fon tasfiyesinde 161 milyar TL ödendi \n Kenan Yıldız'dan kötü haber! \n Biden'dan Netanyahu itirafı: Aramızda pek güven yoktu \n Lang için Galatasaray devreye giriyor! \n İran'dan uyarı \n Futbolcuları taşıyan otobüs yandı! Son anda kurtuldular! \n Tek tuşla 51 dronu düşürdü \n MHP Genel Başkanı Bahçeli'den \"Terörsüz Türkiye\" açıklaması \n Karayolları İHA-SİHA pisti olacak \n A Milli Takım Fransa deplasmanında! \n 3 gün cipte hedefini bekledi! Yemek siparişlerini bile araca söylemiş! \n WSJ iddiası: İran'ın 2 bini aşkın füzesi var \n Maksilla operasyonunda 5 tutuklama! \n Büyük güne sayılı günler kaldı \n Jorge Jesus'tan şok Ronaldo sözleri! \n \"Paramız kalmadı!\" \n Avrupa'da protesto dalgası! \n İkonik dans hiç gerçekleşmeyebilirmiş! \n Hayali yarım kaldı \nÖzel İçerikler \n TÜMÜ \n Nutuk'un aslı yüz seneden buyana hiç yayınlanmadı! \n Müziğin laik olanı da mı var? \n Çorum'da bir \"Contürk sürgünü\" \n Fermuar ve mikroçip \n COP31, iklim zirvesinden fazlası \n Üç yıl diye başladık, üç yıl daha uzattık! \n Başkalarının acısında saklanmak \n Yine hüsran! \n Sinop'ta Güney Kore, Trakya'da Kanada mı? \n Washington'dan Londra'ya: İsrail dostlarının \"Hasanabi\" mesaisi   \n REKLAM advertisement1",
+            "published": "2026-11-15T20:38:46+03:00",
+            "provenance": "page_read"
+          },
+          {
+            "url": "https://www.ensondakika.com.tr/kktc-cumhurbaskani-tatar-ordu-da-konustu/741315/",
+            "text": "AA KKTC Cumhurbaşkanı Tatar, Ordu’da konuştu [ Fotoğraf: Anadolu Ajansı ] \nOrdu Haber — Kuzey Kıbrıs Türk Cumhuriyeti 'nin ( KKTC ) 5. Cumhurbaşkanı Ersin Tatar, Türkiye Cumhuriyeti'nin bugün dünyada sözü geçen önemli ülkelerden biri haline geldiğini söyledi. \nÇeşitli temaslarda bulunmak üzere Ordu'ya gelen Tatar, KKTC'nin 43. kuruluş yıl dönümü dolayısıyla Şarkiye Mahallesi'ndeki Atatürk Anıtı önünde düzenlenen törene katıldı. \nTatar'ın Atatürk Anıtı'na çelenk sunmasının ardından saygı duruşunda bulunuldu, İstiklal Marşı okundu. \nTürkiye'nin hiçbir zaman Kıbrıs Türkü'nü yalnız bırakmadığını belirten Tatar, Türkiye Cumhuriyeti ile birlikte bugün Doğu Akdeniz'deki KKTC'de barış ve huzurun devam ettiğini vurguladı. \nTatar, Türkiye Cumhuriyeti'nin milli savunma sanayisindeki başarısına işaret ederek, \"Türkiye Cumhurbaşkanı Recep Tayyip Erdoğan'ın yaptığı açıklamayla, bugün Kuzey Kıbrıs Türk Cumhuriyeti'nin asla yalnız kalmayacağını, Türk Silahlı Kuvvetleri'nin her daim orada barışın, huzurun ve güvenin teminatı olmaya devam edeceğini, Kuzey Kıbrıs Türk milletinin ilelebet yaşayacağını bir kez daha sizinle paylaşmanın gururunu yaşıyorum.\" dedi. \n\"Ana vatana bir kez daha teşekkür ediyorum\" \nErsin Tatar, daha sonra Altınordu ilçesindeki bir otelde düzenlenen programda gazetecilerle bir araya geldi. \nAntalya'daki Küresel İklim Zirvesi COP31'in önemli bir organizasyon olduğunu belirten Tatar, şöyle devam etti: \n\"Türkiye Cumhuriyeti yüzden fazla devlet başkanını ağırlamış, binlerce kişiyi böylesine önemli bir konuda misafir etmiştir. Bir kez daha Türkiye Cumhuriyeti NATO toplantısından sonra buradaki altyapı ile önemli ve kalabalık toplantılara ev sahipliği yapabileceğini göstermiştir. Dolayısıyla Türkiye Cumhuriyeti'nin Cumhurbaşkanı Recep Tayyip Erdoğan'ı, hükümet yetkililerini, ilgili Bakan Murat Kurum'u ve emeği geçenleri tebrik ediyorum.\" \nTürkiye'nin bölgesindeki gücüne dikkati çeken Tatar, \"Türkiye Cumhuriyeti bugün dünyada sözü geçen önemli ülkelerden biri haline gelmiştir.\" diye konuştu. \nTatar, \"Türkiye, İskenderun'dan Ege Adaları'na kadar 2 bin kilometre sahil şeridiyle bugün Akdeniz'de söz sahibidir.\" dedi. \nTürkiye'nin savunma sanayisi, İHA ve SİHA'larıyla her türlü donanıma sahip olduğuna dikkati çeken Tatar, \"Artık Kuzey Kıbrıs Türk Cumhuriyeti'nde bizlerin geleceğe umutla bakabilmesi için gerek egemenliğimiz gerek varlığımız gerek güvenliğimiz ve gerekse istikrarın devam etmesi suretiyle bu coğrafyada eskiye göre çok daha güvenli bir biçimde geleceğe hep birlikte ilerliyoruz. Ana vatana bir kez daha teşekkür ediyorum.\" dedi. \nTatar, Gülyalı Belediyesince düzenlenen 1. Kitap Fuarı'nı da ziyaret etti. \nErsin Tatar'a programları sırasında Vali Muammer Erol, AK Parti Ordu Milletvekili Mustafa Hamarat, Büyükşehir Belediye Başkan Vekili Aşkın Baş ile diğer ilgililer eşlik etti. \nİlgili Haberler \nSamsun’daki 4. Türkiye Bowling Açık 2026 sona erdi \nMısır, Batı Mina sahasında doğal gaz üretimine başladı \nRefah’ın Mevasi bölgesine saldırı: 1 Filistinli öldü \nMuğla Marmaris’te uyuşturucu operasyonunda 7 tutuklama \nÇok Okunan Haberler \nGÜNDEM ÖZETİ / 15 Kasım 2026 \nKonya’da motosikletçilerden kadına şiddete dikkat çeken kortej \nKocaeli’de 4 aracın karıştığı zincirleme kazada 8 yaralı \nNiğde’de 3 araç çarpıştı: 1 yaralı \nHatay Mustafa Kemal Üniversitesi iklim krizine karşı geliştirdiği 8 projeyi yarın COP31’de sunacak",
+            "published": "2026-11-15T17:47:59.000+03:00",
+            "provenance": "page_read"
+          },
+          {
+            "url": "https://ekonomipolitikasi.com.tr/cop31-turkiyeye-enerji-donusumunde-firsat-sunacak/",
+            "text": "COP31 kapsamında Antalya’da düzenlenen Liderler Zirvesi, Türkiye’nin enerji dönüşümü ve iklim diplomasisi açısından önemli fırsatlar ortaya koydu.\n COP31 Türkiye’ye kazandıracak fırsatlar Antalya Liderler Zirvesi’nde öne çıktı. Enerji güvenliği, elektrifikasyon ve iklim finansmanı gündemde. \nTürkiye’nin ev sahipliğinde gerçekleştirilen COP31 kapsamındaki Antalya Liderler Zirvesi, enerji güvenliği, elektrifikasyon ve iklim finansmanını ortak bir gündemde buluşturdu. 11-12 Kasım tarihlerinde düzenlenen toplantıya 6 kıtadan 95 ülke ile 7 uluslararası kuruluş katıldı. \nBirleşmiş Milletler İklim Değişikliği Çerçeve Sözleşmesi’nin 31. Taraflar Konferansı’na ilk kez ev sahipliği yapan Türkiye, konferans başkanlığını üstlenirken müzakereler Avustralya İklim Değişikliği ve Enerji Bakanı Chris Bowen tarafından yürütülüyor. Zirvenin öne çıkan sonuçlarından biri, iklim mücadelesinin enerji arz güvenliği ve ekonomik kalkınmayla birlikte ele alınması oldu. \nElektrifikasyon hedefi öne çıktı \nCOP31 Başkanlığı tarafından gündeme getirilen 35’e 35 Küresel Elektrifikasyon Taahhüdü, elektriğin toplam enerji tüketimindeki payının mevcut yüzde 23 seviyesinden 2035’te yüzde 35’e çıkarılmasını öngörüyor. Avustralya, Etiyopya, Almanya, Norveç ve Pakistan’ın da aralarında bulunduğu çok sayıda ülke gönüllülük esasına dayanan girişime destek verdi. \nEnerji ve Tabii Kaynaklar Bakanlığı, elektrifikasyonun emisyonları ve enerjide dışa bağımlılığı azaltabileceğine dikkat çekerken, COP31 Başkanı ve Çevre, Şehircilik ve İklim Değişikliği Bakanı Murat Kurum, Eylem Gündemi kapsamında ölçülebilir bir yol haritası oluşturulduğunu açıkladı. \nAntalya’daki görüşmelerde enerji güvenliği, farklı ekonomik yapılara sahip ülkelerin ortak çıkar alanı olarak öne çıktı. Daha düşük enerji maliyetleri, azalan emisyonlar ve güvenilir enerji kaynaklarına erişim, elektrifikasyon hedefinin uluslararası destek bulmasında etkili oldu. \nTürkiye için enerji dönüşümü fırsatı \nCOP31 Türkiye’ye kazandıracak en önemli fırsatlardan biri, ulusal enerji politikalarının küresel iklim hedefleriyle daha güçlü biçimde ilişkilendirilmesi olarak öne çıkıyor. Türkiye’nin Milli Enerji 2040 vizyonunda elektrik kurulu gücünün 281 gigavata, yenilenebilir enerjinin toplam kurulu güç içindeki payının ise yüzde 77’ye çıkarılması hedefleniyor. \nTürkiye Odalar ve Borsalar Birliği koordinasyonunda düzenlenen İş ve Yatırım Forumu’nda iş dünyası da yüzde 35 elektrifikasyon hedefini destekledi. Böylece Türkiye’nin enerji dönüşümü planlarıyla uluslararası taahhüt arasında ortak bir zemin oluştu. \nAncak elektrifikasyon yatırımlarının hayata geçirilmesi için özellikle gelişmekte olan ülkelerin finansman ve teknolojiye erişimi kritik önem taşıyor. Cumhurbaşkanı Recep Tayyip Erdoğan, gelişmiş ülkelerin iklim finansmanı ve emisyon azaltımı konusunda daha fazla sorumluluk üstlenmesi gerektiğini vurguladı. Murat Kurum ise Türkiye’nin gelişmiş ve gelişmekte olan ülkeler arasında köprü rolü üstlenebileceğini belirtti. \nBu kapsamda geliştirilen İklim Uygulama Köprüsü’nün, ülkelerin ulusal iklim planlarını somut projeler ve finansman kaynaklarıyla buluşturması hedefleniyor. Ayrıca gelişmekte olan ülkelerde temiz elektrifikasyon yatırımlarını desteklemek amacıyla küresel bir finans koalisyonu kurulması gündeme geldi. \nTemiz enerji vurgusu \nBazı ada ülkeleri ise elektrifikasyon hedefinin fosil yakıtlardan çıkış politikasının yerine geçmemesi gerektiğini ifade etti. Palau, Seyşeller ve Marshall Adaları, elektrifikasyonun yenilenebilir enerji ve daha temiz elektrik üretimiyle birlikte yürütülmesi gerektiğine dikkat çekti. \n20 Kasım’da sona erecek COP31, Türkiye’ye enerji dönüşümünü uluslararası gündemin önemli başlıklarından biri haline getirme imkânı sunuyor. Bu fırsatın kalıcı bir kazanıma dönüşmesi ise zirvede ortaya konulan hedeflerin konferans kararlarına, yatırım programlarına ve finansman mekanizmalarına yansıtılmasına bağlı. \nKaynak: Anadolu Ajansı) \n5 saat önce Son güncelleme: 15 Kasım 2026 \n 25 \n Facebook \n X \n LinkedIn \n Skype \n Messenger \n Messenger \n E-Posta ile paylaş \n Yazdır \n Starship, uzay uçuşunun ardından kuleye geri döndü \n Starship, uzay uçuşunun ardından kuleye geri döndü \n İstanbul Havalimanı Avrupa uçuş trafiğinin zirvesinde \n İstanbul Havalimanı Avrupa uçuş trafiğinin zirvesinde \n İlgili Makaleler \n Gayrimenkul sektörü haftanın gündeminde öne çıktı \n9 saat önce \n Turizm geliri 51,3 milyar dolara yükseldi \n16 saat önce \n 9-15 Kasım 2026’nın öne çıkan emlak haberleri \n19 saat önce \n Güncel Konut Kredi Faizleri: 9-13 Kasım 2026 \n21 saat önce \nSon Gelişmeler \n Üniversite tarlasında patates üretimi burs sağlıyor \n 11 dakika önce \n Bab-ı Zer Otel 140 milyon liraya satışa çıkarıldı \n 18 dakika önce \n Erpolat İnovasyon Lojistik filosuna 5 Ford F-MAX ekledi \n 18 dakika önce \n SPK tasfiye edilen fonların hisseleri için açıklama \n 41 dakika önce \n Fon soruşturması: 161 milyar lira ödendi, bütçe kullanılmadı \n 55 dakika önce \n Facebook \n X \n WhatsApp \n Telegram \n Başa dön tuşu \n Kapalı \r\nX \nfeed \nEkonomi’de Gündem \nBorsa & Kripto Haberleri \nDünya Haberleri \nEmtia Enerji \nGündemdekiler \nİhracat-İthalat \nİklim Ekonomisi \nİş Dünyası \nKAP Haberleri \nKüresel Ekonomi \nPiyasalarda Son Durum \nKampanyalar \nÇok Konuşulanlar \nAltın Haberleri \nDemir-Çelik \nDenizcilik Sektörü \nEmlak Haberleri \nEnerji Haberleri \nFuarcılık Sektörü \nReel Sektör \nResmi İlanlar \nŞehir Haberleri \nVideo Haberler \nPR Haberler \nSektör Haberleri \nGıda Sektörü \nİklimlendirme \nİnşaat Sektörü \nKOBİ Haberleri \nLojistik’te Gelişmeler \nMadencilik Dünyası \nMakine Dünyası \nMedikal Haberleri \nMobilya Sektörü \nMücevher Sektörü \nDiğer Haberler \nBanka ve Aracı Kurum Haberleri \nOtomotiv Sektörü \nPerakende Sektörü \nSavunma Sanayi \nŞirketler’de Son Durum \nTarım Haberleri \nTeknolojik Gelişmeler \nTekstil’de Gündem \nTemiz Enerji Haberleri \nTurizm Haberleri \n Kapalı",
+            "published": "2026-11-15T16:46:25+03:00",
+            "provenance": "page_read"
+          }
+        ],
+        "resolved_query": "15 Kasım 2026 Türkiye haberleri resmî açıklamalar Anadolu Ajansı Reuters",
+        "plan": {
+          "_remaining_calls": 2,
+          "alternative": "",
+          "cached": false,
+          "force": true,
+          "query": "15 Kasım 2026 Türkiye gündemindeki en önemli üç doğrulanmış haber olay tarihi ve doğrudan kaynak bağlantıları",
+          "risk": "news",
+          "route": "research",
+          "time": "today"
+        },
+        "diagnostics": {
+          "accepted": 3,
+          "api_attempts": 1,
+          "candidates": 8,
+          "duration_ms": 4039,
+          "http": [
+            {
+              "duration_ms": 1759,
+              "endpoint": "context",
+              "status": 200
+            }
+          ],
+          "page_read_failures": 0,
+          "page_reads": 3,
+          "rejected": {},
+          "searches": 1,
+          "stage": "evidence_ready"
+        },
+        "warning": "",
+        "result_text": "Bulunan sayfalardan kısa bölümler:\n\n# Beşiktaş: 76 - Bursaspor Basketbol: 71 \\| MAÇ SONUCU ## Türkiye Sigorta Basketbol Süper Ligi'nin 8. haftasında Beşiktaş, konuk ettiği Bursaspor Basketbol'u 76-71 yendi. Anadolu Ajansı **Giriş:** 15 Kasım 2026 - 20:38 **Güncelleme:** 15 Kasım 2026 - 20:38 Google’da haber kaynağınızı Habertürk olarak seçmek için tıklayın Google’da haber kaynağınızı Habertürk olarak seçmek için tıklayın Beşiktaş, Bursaspor'u mağlup etti! {\"author\":{\"name\":\"Anadolu Ajansı\"},\"dateCreated\":\"2026-11-15T20:38:46+03:00\nYayın/sayfa: 2026-11-15T17:38:46Z · Tarama: 2026-11-15T20:49:58+03:00\n\n# KKTC Cumhurbaşkanı Tatar, Ordu’da konuştu ## Ordu Haberleri — Ersin Tatar, Türkiye’nin bugün dünyada sözü geçen önemli ülkelerden biri haline geldiğini söyledi. Anadolu Ajansı 15.11.2026 17:",
+        "sources": [
+          {
+            "crawled": "2026-11-15T20:49:58+03:00",
+            "modified": "2026-11-15T20:38:46+03:00",
+            "provenance": "page_read",
+            "published": "2026-11-15T20:38:46+03:00",
+            "retrieved": "2026-11-15T21:47:56+03:00",
+            "title": "Beşiktaş: 76 - Bursaspor Basketbol: 71 | MAÇ SONUCU - Son Dakika Spor Haberleri - Habertürk",
+            "url": "https://www.haberturk.com/spor/besiktas-76-bursaspor-basketbol-71-mac-sonucu-3927539",
+            "verification": "Sayfa doğrudan okundu."
+          },
+          {
+            "crawled": "2026-11-15T17:57:27+03:00",
+            "modified": "2026-11-15T17:54:06.000+03:00",
+            "provenance": "page_read",
+            "published": "2026-11-15T17:47:59.000+03:00",
+            "retrieved": "2026-11-15T21:47:57+03:00",
+            "title": "KKTC Cumhurbaşkanı Tatar, Ordu’da konuştu - En Son Dakika",
+            "url": "https://www.ensondakika.com.tr/kktc-cumhurbaskani-tatar-ordu-da-konustu/741315/",
+            "verification": "Sayfa doğrudan okundu."
+          },
+          {
+            "crawled": "2026-11-15T16:51:28+03:00",
+            "modified": "2026-11-15T16:46:25+03:00",
+            "provenance": "page_read",
+            "published": "2026-11-15T16:46:25+03:00",
+            "retrieved": "2026-11-15T21:47:58+03:00",
+            "title": "COP31 Türkiye’ye enerji dönüşümünde fırsat sunacak | Ekonomi Politikasıv",
+            "url": "https://ekonomipolitikasi.com.tr/cop31-turkiyeye-enerji-donusumunde-firsat-sunacak/",
+            "verification": "Sayfa doğrudan okundu."
+          }
+        ]
+      },
+      "route": "network",
+      "rendered": true,
+      "finished_at": "2026-11-15T21:48:15.301412+03:00",
+      "model_failure_category": "",
+      "model_info": {
+        "requested_model": "gpt-6.1-sol",
+        "configured_model": "gpt-6.1-sol",
+        "model_provider": "openai",
+        "routed_model": ""
+      },
+      "elapsed": 48.89,
+      "diagnostics": [
+        {
+          "stage": "decision_started",
+          "request_id": "6304f82a9e0242ada8e06685cd19ad5d",
+          "duration_ms": 0,
+          "explicit": true
+        },
+        {
+          "stage": "decision",
+          "request_id": "6304f82a9e0242ada8e06685cd19ad5d",
+          "duration_ms": 4619,
+          "route": "research"
+        },
+        {
+          "request_id": "6304f82a9e0242ada8e06685cd19ad5d",
+          "accepted": 3,
+          "api_attempts": 1,
+          "candidates": 8,
+          "duration_ms": 4279,
+          "http": [
+            {
+              "duration_ms": 1930,
+              "endpoint": "context",
+              "status": 200
+            }
+          ],
+          "page_read_failures": 0,
+          "page_reads": 3,
+          "rejected": {},
+          "searches": 1,
+          "stage": "evidence_ready"
+        },
+        {
+          "stage": "synthesis",
+          "request_id": "6304f82a9e0242ada8e06685cd19ad5d",
+          "duration_ms": 8964,
+          "sources": 3,
+          "cached": false
+        },
+        {
+          "stage": "grounding",
+          "request_id": "6304f82a9e0242ada8e06685cd19ad5d",
+          "duration_ms": 27936,
+          "accepted": 0,
+          "accepted_ids": [],
+          "rejected": {
+            "claim_text": 3
+          }
+        },
+        {
+          "stage": "targeted_retry",
+          "request_id": "6304f82a9e0242ada8e06685cd19ad5d",
+          "duration_ms": 27942,
+          "reason": "no_grounded_answer",
+          "searches": 1,
+          "api_attempts": 1
+        },
+        {
+          "request_id": "6304f82a9e0242ada8e06685cd19ad5d",
+          "accepted": 3,
+          "api_attempts": 1,
+          "candidates": 8,
+          "duration_ms": 4039,
+          "http": [
+            {
+              "duration_ms": 1759,
+              "endpoint": "context",
+              "status": 200
+            }
+          ],
+          "page_read_failures": 0,
+          "page_reads": 3,
+          "rejected": {},
+          "searches": 1,
+          "stage": "evidence_ready"
+        },
+        {
+          "stage": "synthesis",
+          "request_id": "6304f82a9e0242ada8e06685cd19ad5d",
+          "duration_ms": 31996,
+          "sources": 3,
+          "cached": false
+        },
+        {
+          "stage": "grounding",
+          "request_id": "6304f82a9e0242ada8e06685cd19ad5d",
+          "duration_ms": 48821,
+          "accepted": 0,
+          "accepted_ids": [],
+          "rejected": {
+            "claim_text": 3
+          }
+        },
+        {
+          "stage": "completed",
+          "request_id": "6304f82a9e0242ada8e06685cd19ad5d",
+          "duration_ms": 48828,
+          "verified_claims": 0,
+          "sources": 3
+        }
+      ],
+      "model_phases": [
+        {
+          "phase": "decision",
+          "status": "completed",
+          "output": "{\"route\":\"research\",\"query\":\"15 Kasım 2026 Türkiye gündemindeki en önemli üç doğrulanmış haber olay tarihi ve doğrudan kaynak bağlantıları\",\"time\":\"today\",\"risk\":\"news\",\"force\":false,\"alternative\":\"15 Kasım 2026 Türkiye haberleri resmî açıklamalar Anadolu Ajansı Reuters\"}"
+        },
+        {
+          "phase": "draft",
+          "status": "completed",
+          "output": "{\"claims\":[{\"id\":\"C1\",\"text\":\"15 Kasım 2026 gündem derlemesinde KKTC’nin kuruluş yıl dönümü kapsamında törenlerin sürdüğü, Girne’deki Türk Yıldızları gösterisinin ise planlandığı belirtiliyor. Haber bağlantısı: https://www.nukteler.com/15-kasim-gundem/\",\"support\":[{\"source\":\"S2\",\"quote\":\"Kuzey Kıbrıs Türk Cumhuriyeti’nin 15 Kasım 1983’te ilan edilen kuruluşunun 43. yıl dönümü kutlanıyor. Lefkoşa başta olmak üzere KKTC genelinde törenler ve çeşitli etkinlikler düzenleniyor. Cumhuriyet Bayramı kapsamında Girne’de Türk Yıldızları’nın gösteri uçuşu da gerçekleştirilecek.\"}]},{\"id\":\"C2\",\"text\":\"Nukteler, Malatya’nın Yeşilyurt ilçesinde 12 Kasım’da meydana gelen askerî helikopter kazasında dört askerin şehit olduğunu ve törenler düzenlendiğini aktarıyor; bu ciddi olay için sağlanan içerikte bağımsız doğrulama bulunmuyor. Haber bağlantısı: https://www.nukteler.com/15-kasim-gundem/\",\"support\":[{\"source\":\"S2\",\"quote\":\"Malatya’nın Yeşilyurt ilçesinde 12 Kasım’da meydana gelen askeri helikopter kazasında dört asker şehit oldu. Şehit askerler için düzenlenen törenler\"}]},{\"id\":\"C3\",\"text\":\"CNN Türk’ün AFAD’a dayandırdığı haberde, 15 Kasım Pazar günü saat 08:51’de Bingöl’ün Genç ilçesine bağlı Bayırlı’da deprem meydana geldiği aktarılıyor. Haber bağlantısı: https://www.cnnturk.com/turkiye/son-dakika-deprem-15-kasim-bugun-deprem-mi-oldu-nerede-kac-siddetinde-15-kasim-2026-afad-ve-kandilli-rasathanesi-son-depremler-listesi-3493392\",\"support\":[{\"source\":\"S3\",\"quote\":\"AFAD tarafından yapılan son açıklamaya göre 15 Kasım Pazar günü Bingöl'de deprem meydana geldi. Saat 08:51'de meydana gelen BAYIRLI-GENC (BINGOL) depremi 2.0 şiddetinde 19.2 km'de gerçekleşti.\"}]}],\"conclusion\":\"Bunlar sağlanan haberlerdeki aktarımlardır; Türkiye’nin en önemli üç doğrulanmış haberi olarak kesinleştirilemez.\",\"uncertainty\":\"Birincil kaynak içerikleri ve bağımsız teyit sunulmadığından olayların doğruluğu ve önem sıralaması kesinleştirilemiyor. Yayın ve erişim zamanları olay tarihi olarak kullanılmadı; bağlantılar doğrudan resmî açıklamalara değil haber sayfalarına gidiyor.\"}"
+        },
+        {
+          "phase": "draft",
+          "status": "completed",
+          "output": "{\"claims\":[{\"id\":\"C1\",\"text\":\"Beşiktaş, Türkiye Sigorta Basketbol Süper Ligi’nde Bursaspor Basketbol’u 76-71 mağlup etti. Haber metnindeki yayın ve güncelleme tarihi 15 Kasım 2026; maçın olay tarihi ayrıca belirtilmiyor. Doğrudan bağlantı: https://www.haberturk.com/spor/besiktas-76-bursaspor-basketbol-71-mac-sonucu-3927539\",\"support\":[{\"source\":\"S1\",\"quote\":\"Türkiye Sigorta Basketbol Süper Ligi'nin 8. haftasında Beşiktaş, konuk ettiği Bursaspor Basketbol'u 76-71 yendi.\"},{\"source\":\"S1\",\"quote\":\"Giriş: 15 Kasım 2026 - 20:38 Güncelleme: 15 Kasım 2026 - 20:38\"}]},{\"id\":\"C2\",\"text\":\"Ersin Tatar, Ordu’da KKTC’nin kuruluş yıl dönümü törenine katıldı. Olay tarihi metinde açıkça belirtilmiyor. Doğrudan bağlantı: https://www.ensondakika.com.tr/kktc-cumhurbaskani-tatar-ordu-da-konustu/741315/\",\"support\":[{\"source\":\"S2\",\"quote\":\"Çeşitli temaslarda bulunmak üzere Ordu'ya gelen Tatar, KKTC'nin 43. kuruluş yıl dönümü dolayısıyla Şarkiye Mahallesi'ndeki Atatürk Anıtı önünde düzenlenen törene katıldı.\"}]},{\"id\":\"C3\",\"text\":\"Antalya’da Türkiye’nin ev sahipliğinde gerçekleştirilen COP31 Liderler Zirvesi’nde enerji güvenliği, elektrifikasyon ve iklim finansmanı ele alındı. Metin toplantının olay tarihini 11-12 Kasım olarak veriyor; yıl belirtilmiyor. Doğrudan bağlantı: https://ekonomipolitikasi.com.tr/cop31-turkiyeye-enerji-donusumunde-firsat-sunacak/\",\"support\":[{\"source\":\"S3\",\"quote\":\"Türkiye’nin ev sahipliğinde gerçekleştirilen COP31 kapsamındaki Antalya Liderler Zirvesi, enerji güvenliği, elektrifikasyon ve iklim finansmanını ortak bir gündemde buluşturdu. 11-12 Kasım tarihlerinde düzenlenen toplantıya 6 kıtadan 95 ülke ile 7 uluslararası kuruluş katıldı.\"}]}],\"conclusion\":\"Metinlerde bir basketbol sonucu, Ordu’daki anma töreni ve Antalya’daki iklim zirvesi aktarılıyor.\",\"uncertainty\":\"Bunların bugünün en önemli üç haberi olduğu doğrulanamıyor. Resmî kaynak veya bağımsız teyit sunulmamış; olay tarihleri de tüm haberlerde açık değil. Özet yalnız sağlanan metinlerin aktardıklarıyla sınırlı.\"}"
+        }
+      ],
+      "research_verified": false,
+      "budget_reservations": 2,
+      "budget_before": {
+        "known": true,
+        "state": "available",
+        "daily": "11/50",
+        "monthly": "170/500",
+        "renewal": "16 Kasım 2026, 03.00"
+      },
+      "budget_after": {
+        "known": true,
+        "state": "available",
+        "daily": "13/50",
+        "monthly": "172/500",
+        "renewal": "16 Kasım 2026, 03.00"
+      },
+      "brave_http_attempts": 2,
+      "brave_http_responses": 2,
+      "error_category": "",
+      "mode": "Sadece Öneri",
+      "screenshot": ".dev/research-live10-2026-11-15/screens/question-10.png"
+    }
+  ],
+  "afad_table": {
+    "url": "https://deprem.afad.gov.tr/last-earthquakes.html",
+    "checked_at": "2026-11-15T21:47:39.992234+03:00",
+    "page": {
+      "url": "https://deprem.afad.gov.tr/last-earthquakes.html",
+      "title": "deprem.afad.gov.tr",
+      "text": "AFAD Son Depremler(Son 100 Deprem) Anasayfa \nTarih(TS) Enlem Boylam Derinlik(Km) Tip Büyüklük Yer Deprem Id \n2026-11-15 21:13:32 39.43567 27.341 7.0 ML 2.5 İvrindi (Balıkesir) Detay \n2026-11-15 20:53:09 37.987 37.46633 7.0 ML 1.3 Nurhak (Kahramanmaraş) Detay \n2026-11-15 20:39:56 39.41917 39.12217 7.0 ML 2.5 Ovacık (Tunceli) Detay \n2026-11-15 20:30:29 38.35517 37.69217 14.89 ML 1.3 Akçadağ (Malatya) Detay \n2026-11-15 20:22:06 39.42933 27.3435 17.31 ML 1.4 İvrindi (Balıkesir) Detay \n2026-11-15 20:13:23 39.48367 39.171 8.22 ML 1.5 Kemah (Erzincan) Detay \n2026-11-15 20:09:14 38.36767 38.74083 10.8 ML 0.9 Kale (Malatya) Detay \n2026-11-15 20:04:32 37.63767 35.384 7.0 ML 1.4 Aladağ (Adana) Detay \n2026-11-15 20:01:49 37.56833 35.64217 10.72 ML 1.8 Kozan (Adana) Detay \n2026-11-15 19:57:05 37.91783 31.88867 7.0 ML 0.9 Beyşehir (Konya) Detay \n2026-11-15 18:40:55 39.40983 39.12067 15.78 ML 1.6 Ovacık (Tunceli) Detay \n2026-11-15 18:23:21 39.1695 28.26167 11.0 ML 1.0 Sındırgı (Balıkesir) Detay \n2026-11-15 18:15:05 39.39067 26.0705 16.17 ML 1.8 Ege Denizi - [09.87 km] Ayvacık (Çanakkale) Detay \n2026-11-15 17:48:54 39.375 26.0745 17.68 ML 1.7 Ege Denizi - [11.63 km] Ayvacık (Çanakkale) Detay \n2026-11-15 17:36:22 37.66067 35.3725 7.0 ML 1.2 Aladağ (Adana) Detay \n2026-11-15 17:35:32 39.19967 28.14883 11.01 ML 1.2 Sındırgı (Balıkesir) Detay \n2026-11-15 17:33:18 37.78683 36.39067 7.03 ML 1.1 Andırın (Kahramanmaraş) Detay \n2026-11-15 17:08:39 40.787 34.03917 10.08 ML 1.1 Yapraklı (Çankırı) Detay \n2026-11-15 15:53:35 40.682 27.34267 7.54 ML 1.6 Marmara Denizi - [04.25 km] Şarköy (Tekirdağ) Detay \n2026-11-15 14:56:54 38.09717 38.439 7.0 ML 1.2 Çelikhan (Adıyaman) Detay \n2026-11-15 14:54:20 38.37633 28.51933 6.97 ML 1.0 Alaşehir (Manisa) Detay \n2026-11-15 14:53:30 39.4185 39.14483 6.99 ML 1.3 Ovacık (Tunceli) Detay \n2026-11-15 14:07:10 37.5465 35.62517 7.05 ML 1.1 Kozan (Adana) Detay \n2026-11-15 14:06:06 38.05417 27.04417 6.68 ML 1.4 Menderes (İzmir) Detay \n2026-11-15 13:50:59 37.05917 37.15767 9.64 ML 2.5 Şahinbey (Gaziantep) Detay \n2026-11-15 13:36:39 40.7835 28.9355 6.77 ML 1.5 Marmara Denizi - [10.31 km] Adalar (İstanbul) Detay \n2026-11-15 13:33:21 40.43617 26.37467 7.0 ML 1.3 Ege Denizi - Saros Körfezi - [09.68 km] Gelibolu (Çanakkale) Detay \n2026-11-15 13:33:06 38.61633 39.50933 9.38 ML 1.8 Keban Barajı - [02.95 km] Merkez (Elazığ) Detay \n2026-11-15 13:09:50 38.38067 28.527 9.28 ML 2.2 Alaşehir (Manisa) Detay \n2026-11-15 13:03:33 36.65517 29.31483 7.0 ML 1.1 Seydikemer (Muğla) Detay \n2026-11-15 12:20:22 35.20583 26.7185 7.18 ML 2.1 Akdeniz - [177.77 km] Datça (Muğla) Detay \n2026-11-15 12:15:03 40.45717 26.374 11.38 ML 1.7 Ege Denizi - Saros Körfezi - [10.97 km] Gelibolu (Çanakkale) Detay \n2026-11-15 12:10:01 39.59033 27.6715 6.83 ML 0.9 Altıeylül (Balıkesir) Detay \n2026-11-15 12:06:50 39.5865 27.61883 7.13 ML 1.1 İvrindi (Balıkesir) Detay \n2026-11-15 12:03:49 38.24433 38.90433 3.73 ML 0.8 Pütürge (Malatya) Detay \n2026-11-15 11:17:21 38.211 38.578 7.0 ML 1.6 Battalgazi (Malatya) Detay \n2026-11-15 10:41:33 40.03983 27.24117 15.62 ML 1.5 Yenice (Çanakkale) Detay \n2026-11-15 08:31:04 38.836 40.26567 7.0 ML 1.5 Palu (Elazığ) Detay \n2026-11-15 06:57:58 36.9245 27.81733 6.96 ML 1.5 Ege Denizi - Gökova Körfezi - [10.66 km] Milas (Muğla) Detay \n2026-11-15 06:19:13 36.91783 27.81983 6.96 ML 1.5 Ege Denizi - Gökova Körfezi - [11.40 km] Milas (Muğla) Detay \n2026-11-15 05:53:22 35.89967 30.88817 18.31 ML 2.0 Akdeniz - [63.00 km] Kumluca (Antalya) Detay \n2026-11-15 05:49:29 38.905 30.05633 6.92 ML 1.6 Altıntaş (Kütahya) Detay \n2026-11-15 05:48:16 36.916 27.73167 6.88 ML 1.8 Ege Denizi - Gökova Körfezi - [10.92 km] Bodrum (Muğla) Detay \n2026-11-15 05:46:04 36.90333 27.81783 8.29 MW 3.8 Ege Denizi - Gökova Körfezi - [13.01 km] Milas (Muğla) Detay \n2026-11-15 05:09:12 38.341 37.5475 6.99 ML 2.0 Elbistan (Kahramanmaraş) Detay \n2026-11-15 03:37:48 38.55717 38.121 7.0 ML 0.8 Yazıhan (Malatya) Detay \n2026-11-15 03:23:34 39.25183 29.00217 5.34 ML 1.4 Simav (Kütahya) Detay \n2026-11-15 03:03:26 38.54717 39.49117 5.99 ML 2.2 Merkez (Elazığ) Detay \n2026-11-15 02:54:43 37.92617 36.48517 6.99 ML 1.1 Göksun (Kahramanmaraş) Detay \n2026-11-15 02:52:42 39.91967 40.748 19.33 ML 2.4 Aşkale (Erzurum) Detay \n2026-11-15 02:21:01 36.89833 27.79533 15.65 ML 1.1 Ege Denizi - Gökova Körfezi - [13.44 km] Datça (Muğla) Detay \n2026-11-15 01:29:16 37.98983 38.36567 5.29 ML 1.4 Çelikhan (Adıyaman) Detay \n2026-11-15 01:22:42 39.4195 39.12517 7.01 ML 3.3 Ovacık (Tunceli) Detay \n2026-11-15 01:01:15 38.755 36.53333 13.15 ML 2.2 Pınarbaşı (Kayseri) Detay \n2026-11-15 00:52:22 39.031 37.409 16.27 ML 1.4 Kangal (Sivas) Detay \n2026-11-15 00:13:31 40.4955 42.01633 11.04 ML 1.8 Oltu (Erzurum) Detay \n2026-11-14 23:19:25 37.5555 35.63483 6.93 ML 1.4 Kozan (Adana) Detay \n2026-11-14 22:42:02 38.17567 37.96783 7.0 ML 1.4 Doğanşehir (Malatya) Detay \n2026-11-14 20:48:21 37.54317 35.62167 7.01 ML 1.6 Kozan (Adana) Detay \n2026-11-14 20:44:32 37.54367 35.60783 16.74 ML 2.3 Kozan (Adana) Detay \n2026-11-14 20:12:54 34.69967 32.68017 12.1 ML 2.6 Limassol (Güney Kıbrıs Rum Yönetimi) Detay \n2026-11-14 20:01:39 39.432 26.14183 15.36 ML 1.7 Ege Denizi - [07.51 km] Ayvacık (Çanakkale) Detay \n2026-11-14 19:48:34 37.5375 35.633 7.16 ML 1.5 Kozan (Adana) Detay \n2026-11-14 19:33:37 37.55267 35.62017 11.82 ML 2.2 Kozan (Adana) Detay \n2026-11-14 19:17:24 38.26967 38.77383 9.74 ML 1.2 Pütürge (Malatya) Detay \n2026-11-14 18:20:47 41.7055 24.76167 19.17 ML 3.2 Chepelare, Smolyan (Bulgaristan) - [131.52 km] Merkez (Edirne) Detay \n2026-11-14 18:15:32 37.6395 35.37633 7.19 ML 2.2 Aladağ (Adana) Detay \n2026-11-14 18:10:54 41.69583 25.01533 6.4 ML 2.5 Banite, Smolyan (Bulgaristan) - [110.52 km] Merkez (Edirne) Detay \n2026-11-14 17:59:18 39.54417 28.17817 6.99 ML 1.3 Bigadiç (Balıkesir) Detay \n2026-11-14 16:52:00 40.81167 27.88633 7.07 ML 1.9 Marmara Denizi - [18.00 km] Marmaraereğlisi (Tekirdağ) Detay \n2026-11-14 15:03:38 39.417 39.12483 7.2 ML 2.1 Ovacık (Tunceli) Detay \n2026-11-14 14:34:21 37.81867 36.41217 6.55 ML 2.5 Andırın (Kahramanmaraş) Detay \n2026-11-14 13:43:04 39.404 39.122 7.04 ML 2.6 Ovacık (Tunceli) Detay \n2026-11-14 13:39:07 40.7065 30.53883 7.01 ML 1.5 Akyazı (Sakarya) Detay \n2026-11-14 12:50:39 37.50333 40.34267 7.1 ML 1.6 Mazıdağı (Mardin) Detay \n2026-11-14 12:23:03 40.16217 32.99117 7.03 ML 1.7 Çubuk (Ankara) Detay \n2026-11-14 11:33:33 38.68783 43.26667 7.0 ML 1.7 Tuşba (Van) Detay \n2026-11-14 10:11:11 40.75917 30.3105 6.97 ML 2.3 Serdivan (Sakarya) Detay \n2026-11-14 09:31:01 39.96333 34.35633 7.0 ML 1.4 Sungurlu (Çorum) Detay \n2026-11-14 08:48:31 39.82683 33.51767 7.0 ML 1.4 Merkez (Kırıkkale) Detay \n2026-11-14 08:09:16 38.5245 45.0305 6.84 ML 1.9 Khoy, West Azarbaijan (İran) - [56.29 km] Başkale (Van) Detay \n2026-11-14 07:35:20 38.74767 28.84833 7.0 ML 1.5 Selendi (Manisa) Detay \n2026-11-14 07:20:37 38.52267 39.53033 12.07 ML 1.3 Maden (Elazığ) Detay \n2026-11-14 07:18:16 34.14167 26.26833 10.76 ML 3.5 Akdeniz Detay \n2026-11-14 06:10:21 40.49567 28.77767 7.0 ML 1.7 Marmara Denizi - Gemlik Körfezi - [03.99 km] Armutlu (Yalova) Detay \n2026-11-14 05:57:47 39.63917 40.65833 7.05 ML 1.2 Tercan (Erzincan) Detay \n2026-11-14 05:47:26 39.12967 29.01517 11.94 ML 2.0 Simav (Kütahya) Detay \n2026-11-14 05:39:38 38.24633 38.177 7.0 ML 1.1 Yeşilyurt (Malatya) Detay \n2026-11-14 05:25:45 42.9355 39.572 7.0 ML 2.6 Karadeniz Detay \n2026-11-14 05:18:07 43.44767 39.377 9.35 ML 3.0 Karadeniz Detay \n2026-11-14 05:14:53 39.19983 41.847 7.0 ML 1.5 Hınıs (Erzurum) Detay \n2026-11-14 04:47:44 37.59917 35.38017 11.72 ML 1.7 Aladağ (Adana) Detay \n2026-11-14 04:42:42 39.41217 39.11667 7.07 ML 1.4 Ovacık (Tunceli) Detay \n2026-11-14 04:38:59 38.05533 42.83183 16.32 ML 2.1 Bahçesaray (Van) Detay \n2026-11-14 04:35:47 37.722 36.10267 7.0 ML 1.8 Sumbas (Osmaniye) Detay \n2026-11-14 04:16:51 37.54417 35.6115 7.03 ML 1.7 Kozan (Adana) Detay \n2026-11-14 04:13:39 40.08167 36.19883 7.04 ML 1.5 Artova (Tokat) Detay \n2026-11-14 04:12:10 36.53067 26.71033 8.5 ML 2.7 Ege Denizi - [68.38 km] Datça (Muğla) Detay \n2026-11-14 03:56:53 38.103 36.5785 7.0 ML 1.8 Göksun (Kahramanmaraş) Detay \n2026-11-14 03:55:44 39.247 28.93483 14.28 ML 1.9 Simav (Kütahya) Detay",
+      "image_urls": [
+        "https://deprem.afad.gov.tr/assets/img/AFADLogoTRYatay.png"
+      ],
+      "published": "",
+      "modified": "",
+      "article": false,
+      "retrieved": "2026-11-15T21:47:40+03:00",
+      "untrusted": true,
+      "snippet_only": false
+    },
+    "source_http_requests": 2,
+    "host_delays": {
+      "deprem.afad.gov.tr": 1
+    }
+  },
+  "cisa": {
+    "data": {
+      "title": "CISA Catalog of Known Exploited Vulnerabilities",
+      "catalogVersion": "2026.11.13",
+      "dateReleased": "2026-11-13T20:24:18.3008Z",
+      "count": 1781,
+      "vulnerabilities": [
+        {
+          "cveID": "CVE-2026-114713",
+          "vendorProject": "UnrealIRCd",
+          "product": "UnrealIRCd",
+          "vulnerabilityName": "UnrealIRCd Improper Neutralization of Delimiters Vulnerability",
+          "dateAdded": "2026-11-13",
+          "shortDescription": "UnrealIRCd UnrealIRCd contains an improper neutralization of delimiters vulnerability that allows any user on a network with two or more linked servers to inject server-to-server commands that are executed with server authority.",
+          "requiredAction": "Apply mitigations in accordance with vendor instructions, ensuring compliance with CISA’s BOD 26-04 Prioritizing Security Updates Based on Risk (see URL in Notes) guidance and CISA’s “Forensics Triage Requirements” (see URL in Notes). Follow applicable BOD 26-04 guidance for cloud services or discontinue use of the product if mitigations are unavailable. Stakeholders are responsible for evaluating each asset's internet exposure and ensuring adherence to BOD 26-04 patching guidelines.",
+          "dueDate": "2026-11-16",
+          "knownRansomwareCampaignUse": "Unknown",
+          "forensicTriage": "Yes",
+          "notes": "https://forums.unrealircd.org/viewtopic.php?t=9487 ; BOD 26-04: https://www.cisa.gov/news-events/directives/bod-26-04-prioritizing-security-updates-based-risk ; Forensics Triage Requirements: https://www.cisa.gov/news-events/directives/bod-26-04-implementation-guidance-prioritizing-security-updates-based-risk ; https://nvd.nist.gov/vuln/detail/CVE-2026-114713",
+          "cwes": [
+            "CWE-140"
+          ]
+        },
+        {
+          "cveID": "CVE-2026-123039",
+          "vendorProject": "Check Point",
+          "product": "Multiple Products",
+          "vulnerabilityName": "Check Point Multiple Products Incorrect Permission Assignment for Critical Resource Vulnerability",
+          "dateAdded": "2026-11-13",
+          "shortDescription": "Check Point Firewall, Multi-Domain Security Management Server, Scalable Platforms, Security Gateway, and Security Management Server contain an incorrect permissions assignment for critical resources vulnerability when the Gaia OS DynamicCLI daemon runs as root and listens on a world-writable local socket without authenticating connecting processes. An authenticated local user can send a command to the socket and have it executed as root.",
+          "requiredAction": "Apply mitigations in accordance with vendor instructions, ensuring compliance with CISA’s BOD 26-04 Prioritizing Security Updates Based on Risk (see URL in Notes) guidance and CISA’s “Forensics Triage Requirements” (see URL in Notes). Follow applicable BOD 26-04 guidance for cloud services or discontinue use of the product if mitigations are unavailable. Stakeholders are responsible for evaluating each asset's internet exposure and ensuring adherence to BOD 26-04 patching guidelines.",
+          "dueDate": "2026-11-16",
+          "knownRansomwareCampaignUse": "Unknown",
+          "forensicTriage": "Yes",
+          "notes": "https://support.checkpoint.com/results/sk/sk1000362 ; BOD 26-04: https://www.cisa.gov/news-events/directives/bod-26-04-prioritizing-security-updates-based-risk ; Forensics Triage Requirements: https://www.cisa.gov/news-events/directives/bod-26-04-implementation-guidance-prioritizing-security-updates-based-risk ; https://nvd.nist.gov/vuln/detail/CVE-2026-123039",
+          "cwes": [
+            "CWE-732",
+            "CWE-862"
+          ]
+        },
+        {
+          "cveID": "CVE-2026-124194",
+          "vendorProject": "Microsoft",
+          "product": "Office",
+          "vulnerabilityName": "Microsoft Office Outlook Missing User Interaction for Potentially Unsafe Action Vulnerability",
+          "dateAdded": "2026-11-10",
+          "shortDescription": "Microsoft Office Outlook contains a missing user interaction for potentially unsafe action vulnerability that allows an unauthorized attacker to perform spoofing over a network.",
+          "requiredAction": "Apply mitigations in accordance with vendor instructions, ensuring compliance with CISA’s BOD 26-04 Prioritizing Security Updates Based on Risk (see URL in Notes) guidance and CISA’s “Forensics Triage Requirements” (see URL in Notes). Follow applicable BOD 26-04 guidance for cloud services or discontinue use of the product if mitigations are unavailable. Stakeholders are responsible for evaluating each asset's internet exposure and ensuring adherence to BOD 26-04 patching guidelines.",
+          "dueDate": "2026-11-24",
+          "knownRansomwareCampaignUse": "Unknown",
+          "forensicTriage": "No",
+          "notes": "https://msrc.microsoft.com/update-guide/en-US/vulnerability/CVE-2026-124194 ; https://nvd.nist.gov/vuln/detail/CVE-2026-124194",
+          "cwes": [
+            "CWE-356"
+          ]
+        },
+        {
+          "cveID": "CVE-2026-111793",
+          "vendorProject": "Openwave Messaging Limited",
+          "product": "Webtop Media Transcoder",
+          "vulnerabilityName": "Openwave Messaging Limited Webtop Media Transcoder Incorrect Resource Transfer Between Spheres Vulnerability",
+          "dateAdded": "2026-11-10",
+          "shortDescription": "Openwave Messaging Limited Webtop Media Transcoder contains an incorrect resource transfer between spheres vulnerability that may allow an authenticated user to process and convert unintended document types if bypassing the Webmail experience.",
+          "requiredAction": "Apply mitigations in accordance with vendor instructions, ensuring compliance with CISA’s BOD 26-04 Prioritizing Security Updates Based on Risk (see URL in Notes) guidance and CISA’s “Forensics Triage Requirements” (see URL in Notes). Follow applicable BOD 26-04 guidance for cloud services or discontinue use of the product if mitigations are unavailable. Stakeholders are responsible for evaluating each asset's internet exposure and ensuring adherence to BOD 26-04 patching guidelines.",
+          "dueDate": "2026-11-24",
+          "knownRansomwareCampaignUse": "Unknown",
+          "forensicTriage": "No",
+          "notes": "https://github.com/GISOpenwave/security-advisories-public/blob/main/CAN-2026-2032674.md ; https://jvn.jp/en/vu/JVNVU93403064/ ; BOD 26-04: https://www.cisa.gov/news-events/directives/bod-26-04-prioritizing-security-updates-based-risk ; Forensics Triage Requirements: https://www.cisa.gov/news-events/directives/bod-26-04-implementation-guidance-prioritizing-security-updates-based-risk ; https://nvd.nist.gov/vuln/detail/CVE-2026-111793",
+          "cwes": [
+            "CWE-669"
+          ]
+        },
+        {
+          "cveID": "CVE-2026-20320",
+          "vendorProject": "Cisco",
+          "product": "BroadWorks",
+          "vulnerabilityName": "Cisco BroadWorks Improper Restriction of XML External Entity Reference Vulnerability",
+          "dateAdded": "2026-11-10",
+          "shortDescription": "Cisco BroadWorks contains an improper restriction of XML external entity reference vulnerability that could allow an unauthenticated, remote attacker to read sensitive configuration information on an affected system.",
+          "requiredAction": "Apply mitigations in accordance with vendor instructions, ensuring compliance with CISA’s BOD 26-04 Prioritizing Security Updates Based on Risk (see URL in Notes) guidance and CISA’s “Forensics Triage Requirements” (see URL in Notes). Follow applicable BOD 26-04 guidance for cloud services or discontinue use of the product if mitigations are unavailable. Stakeholders are responsible for evaluating each asset's internet exposure and ensuring adherence to BOD 26-04 patching guidelines.",
+          "dueDate": "2026-11-24",
+          "knownRansomwareCampaignUse": "Unknown",
+          "forensicTriage": "No",
+          "notes": "https://sec.cloudapps.cisco.com/security/center/content/CiscoSecurityAdvisory/cisco-sa-bworks-xxe-uwUd7CEt ; BOD 26-04: https://www.cisa.gov/news-events/directives/bod-26-04-prioritizing-security-updates-based-risk ; Forensics Triage Requirements: https://www.cisa.gov/news-events/directives/bod-26-04-implementation-guidance-prioritizing-security-updates-based-risk ; https://nvd.nist.gov/vuln/detail/CVE-2026-20320",
+          "cwes": [
+            "CWE-611"
+          ]
+        },
+        {
+          "cveID": "CVE-2026-111560",
+          "vendorProject": "Barracuda Networks",
+          "product": "Multiple Products",
+          "vulnerabilityName": "Barracuda Networks Multiple Products OS Command Injection Vulnerability",
+          "dateAdded": "2026-11-10",
+          "shortDescription": "Barracuda Networks Email Security Gateway (ESG), Load Balancer, Application Delivery Controller (ADC), Message Archiver (BMA), WAF Control Center (WCC), Web Application Firewall (WAF), and Web Security Gateway (WSG) contain an OS command injection vulnerability. This vulnerability could allow an authenticated administrator to inject OS commands that execute with root privileges when the crafted timezone value is subsequently processed. This vulnerability can be chained with CVE-2026-116606",
+          "requiredAction": "Apply mitigations in accordance with vendor instructions, ensuring compliance with CISA’s BOD 26-04 Prioritizing Security Updates Based on Risk (see URL in Notes) guidance and CISA’s “Forensics Triage Requirements” (see URL in Notes). Follow applicable BOD 26-04 guidance for cloud services or discontinue use of the product if mitigations are unavailable. Stakeholders are responsible for evaluating each asset's internet exposure and ensuring adherence to BOD 26-04 patching guidelines.",
+          "dueDate": "2026-11-13",
+          "knownRansomwareCampaignUse": "Unknown",
+          "forensicTriage": "Yes",
+          "notes": "https://trust.barracuda.com/security/pre-authentication-authorization-bypass-command-injection ; https://github.com/mandiant/Vulnerability-Disclosures/blob/master/2026/MNDT-2026-0041.md ; BOD 26-04: https://www.cisa.gov/news-events/directives/bod-26-04-prioritizing-security-updates-based-risk ; Forensics Triage Requirements: https://www.cisa.gov/news-events/directives/bod-26-04-implementation-guidance-prioritizing-security-updates-based-risk ; https://nvd.nist.gov/vuln/detail/CVE-2026-111560",
+          "cwes": [
+            "CWE-78"
+          ]
+        },
+        {
+          "cveID": "CVE-2026-116606",
+          "vendorProject": "Barracuda Networks",
+          "product": "Barracuda Email Security Gateway (ESG)",
+          "vulnerabilityName": "Barracuda Networks Email Security Gateway (ESG) Authentication Bypass Using an Alternate Path or Channel Vulnerability",
+          "dateAdded": "2026-11-10",
+          "shortDescription": "Barracuda Networks Email Security Gateway (ESG) contains an authentication bypass using an alternate path or channel that could allow an unauthenticated remote attacker to invoke a configuration-import function and restore a crafted, compatible backup archive, resulting in unauthorized modification of the appliance’s global configuration. This vulnerability can be chained with CVE-2026-111560.",
+          "requiredAction": "Apply mitigations in accordance with vendor instructions, ensuring compliance with CISA’s BOD 26-04 Prioritizing Security Updates Based on Risk (see URL in Notes) guidance and CISA’s “Forensics Triage Requirements” (see URL in Notes). Follow applicable BOD 26-04 guidance for cloud services or discontinue use of the product if mitigations are unavailable. Stakeholders are responsible for evaluating each asset's internet exposure and ensuring adherence to BOD 26-04 patching guidelines.",
+          "dueDate": "2026-11-13",
+          "knownRansomwareCampaignUse": "Unknown",
+          "forensicTriage": "Yes",
+          "notes": "https://trust.barracuda.com/security/pre-authentication-authorization-bypass-command-injection ; https://github.com/mandiant/Vulnerability-Disclosures/blob/master/2026/MNDT-2026-0042.md ; BOD 26-04: https://www.cisa.gov/news-events/directives/bod-26-04-prioritizing-security-updates-based-risk ; Forensics Triage Requirements: https://www.cisa.gov/news-events/directives/bod-26-04-implementation-guidance-prioritizing-security-updates-based-risk ; https://nvd.nist.gov/vuln/detail/CVE-2026-116606",
+          "cwes": [
+            "CWE-288"
+          ]
+        },
+        {
+          "cveID": "CVE-2026-125350",
+          "vendorProject": "Google",
+          "product": "Chromium",
+          "vulnerabilityName": "Google Chromium Use-After-Free Vulnerability",
+          "dateAdded": "2026-11-10",
+          "shortDescription": "Google Chromium contains a use-after-free vulnerability in the XML component that could allow a remote attacker to execute arbitrary code inside the sandbox via a specially crafted webpage. This vulnerability could affect multiple web browsers that utilize Chromium, including, but not limited to, Google Chrome, Microsoft Edge, and Opera.",
+          "requiredAction": "Apply mitigations in accordance with vendor instructions, ensuring compliance with CISA’s BOD 26-04 Prioritizing Security Updates Based on Risk (see URL in Notes) guidance and CISA’s “Forensics Triage Requirements” (see URL in Notes). Follow applicable BOD 26-04 guidance for cloud services or discontinue use of the product if mitigations are unavailable. Stakeholders are responsible for evaluating each asset's internet exposure and ensuring adherence to BOD 26-04 patching guidelines.",
+          "dueDate": "2026-11-24",
+          "knownRansomwareCampaignUse": "Unknown",
+          "forensicTriage": "No",
+          "notes": "https://chromereleases.googleblog.com/2026/11/stable-channel-update-for-desktop_018223192.html ; BOD 26-04: https://www.cisa.gov/news-events/directives/bod-26-04-prioritizing-security-updates-based-risk ; Forensics Triage Requirements: https://www.cisa.gov/news-events/directives/bod-26-04-implementation-guidance-prioritizing-security-updates-based-risk ; https://nvd.nist.gov/vuln/detail/CVE-2026-125350",
+          "cwes": [
+            "CWE-416"
+          ]
+        },
+        {
+          "cveID": "CVE-2026-20349",
+          "vendorProject": "Cisco",
+          "product": "Secure Firewall Adaptive Security Appliance (ASA) and Secure Firewall Threat Defense (FTD)",
+          "vulnerabilityName": "Cisco Secure Firewall Adaptive Security Appliance (ASA) and Secure Firewall Threat Defense (FTD) Heap Inspection Vulnerability",
+          "dateAdded": "2026-08-11",
+          "shortDescription": "Cisco Secure Firewall Adaptive Security Appliance (ASA) and Secure Firewall Threat Defense (FTD) contain a heap inspection vulnerability that could allow an unauthenticated, remote attacker to cause the device to reload unexpectedly, resulting in a denial of service (DoS) condition.",
+          "requiredAction": "Apply mitigations in accordance with vendor instructions, ensuring compliance with CISA’s BOD 26-04 Prioritizing Security Updates Based on Risk (see URL in Notes) guidance and CISA’s “Forensics Triage Requirements” (see URL in Notes). Follow applicable BOD 26-04 guidance for cloud services or discontinue use of the product if mitigations are unavailable. Stakeholders are responsible for evaluating each asset's internet exposure and ensuring adherence to BOD 26-04 patching guidelines.",
+          "dueDate": "2026-08-14",
+          "knownRansomwareCampaignUse": "Unknown",
+          "forensicTriage": "No",
+          "notes": "https://sec.cloudapps.cisco.com/security/center/content/CiscoSecurityAdvisory/cisco-sa-asaftd-vpn-dos-dzv4mQFF ; BOD 26-04: https://www.cisa.gov/news-events/directives/bod-26-04-prioritizing-security-updates-based-risk ; Forensics Triage Requirements: https://www.cisa.gov/news-events/directives/bod-26-04-implementation-guidance-prioritizing-security-updates-based-risk ; https://nvd.nist.gov/vuln/detail/CVE-2026-20349",
+          "cwes": [
+            "CWE-244"
+          ]
+        },
+        {
+          "cveID": "CVE-2026-68820",
+          "vendorProject": "Microsoft",
+          "product": "Windows Ancillary Function Driver for WinSock",
+          "vulnerabilityName": "Microsoft Windows Ancillary Function Driver for WinSock Use-After-Free Vulnerability",
+          "dateAdded": "2026-08-11",
+          "shortDescription": "Microsoft Windows Ancillary Function Driver for WinSock contains a use-after-free vulnerability that allows an authorized attacker to elevate privileges locally.",
+          "requiredAction": "Apply mitigations in accordance with vendor instructions, ensuring compliance with CISA’s BOD 26-04 Prioritizing Security Updates Based on Risk (see URL in Notes) guidance and CISA’s “Forensics Triage Requirements” (see URL in Notes). Follow applicable BOD 26-04 guidance for cloud services or discontinue use of the product if mitigations are unavailable. Stakeholders are responsible for evaluating each asset's internet exposure and ensuring adherence to BOD 26-04 patching guidelines.",
+          "dueDate": "2026-08-25",
+          "knownRansomwareCampaignUse": "Unknown",
+          "forensicTriage": "No",
+          "notes": "https://portal.msrc.microsoft.com/en-US/security-guidance/advisory/CVE-2026-68820 ; BOD 26-04: https://www.cisa.gov/news-events/directives/bod-26-04-prioritizing-security-updates-based-risk ; Forensics Triage Requirements: https://www.cisa.gov/news-events/directives/bod-26-04-implementation-guidance-prioritizing-security-updates-based-risk ; https://nvd.nist.gov/vuln/detail/CVE-2026-68820",
+          "cwes": [
+            "CWE-416"
+          ]
+        },
+        {
+          "cveID": "CVE-2026-72898",
+          "vendorProject": "Metabase",
+          "product": "Metabase",
+          "vulnerabilityName": "Metabase SQL Injection Vulnerability",
+          "dateAdded": "2026-08-11",
+          "shortDescription": "Metabase contains a SQL Injection vulnerability that allows an unauthenticated remote attacker to inject arbitrary SQL into the Metabase application database, which can give them administrator access to the instance. From there, the attacker could change the application configuration, steal stored credentials for the connected databases, read any data accessible through those connections, and export data.",
+          "requiredAction": "Apply mitigations in accordance with vendor instructions, ensuring compliance with CISA’s BOD 26-04 Prioritizing Security Updates Based on Risk (see URL in Notes) guidance and CISA’s “Forensics Triage Requirements” (see URL in Notes). Follow applicable BOD 26-04 guidance for cloud services or discontinue use of the product if mitigations are unavailable. Stakeholders are responsible for evaluating each asset's internet exposure and ensuring adherence to BOD 26-04 patching guidelines.",
+          "dueDate": "2026-08-14",
+          "knownRansomwareCampaignUse": "Unknown",
+          "forensicTriage": "Yes",
+          "notes": "https://www.metabase.com/blog/security-update ; https://github.com/metabase/metabase/security/advisories/GHSA-vwf4-m7j8-wcjf ; BOD 26-04: https://www.cisa.gov/news-events/directives/bod-26-04-prioritizing-security-updates-based-risk ; Forensics Triage Requirements: https://www.cisa.gov/news-events/directives/bod-26-04-implementation-guidance-prioritizing-security-updates-based-risk ; https://nvd.nist.gov/vuln/detail/CVE-2026-72898",
+          "cwes": [
+            "CWE-89"
+          ]
+        }
+      ]
+    }
+  },
+  "successful_versions": [
+    {
+      "query": "Linux çekirdeğinin en son kararlı sürümü hangisi? Kernel.org üzerinden doğrula.",
+      "answer": "Linux çekirdeğinin en son kararlı sürümü 7.3.4; yayın tarihi 2026-11-10. Resmî kaynak kernel.org sürüm listesidir. [1] 7.4-rc2, kararlı sürüm değil, mainline ön-sürümüdür. [1][2]\n\n[Resmî kaynak: kernel.org](https://kernel.org/)\n\nNot: Sonuç, sağlanan kernel.org sayfa içeriklerine dayanır; ayrıca canlı erişimle doğrulama yapılmadı.",
+      "status": "",
+      "answer_characters": 331,
+      "answer_record_is_excerpt": false,
+      "sources": [
+        {
+          "url": "https://kernel.org/",
+          "title": "The Linux Kernel Archives",
+          "published": "",
+          "modified": "",
+          "crawled": "2026-11-15T12:11:44+03:00",
+          "retrieved": "2026-11-15T21:45:47+03:00",
+          "provenance": "page_read",
+          "verification": ""
+        },
+        {
+          "url": "https://www.kernel.org/releases.html",
+          "title": "Active kernel releases",
+          "published": "",
+          "modified": "",
+          "crawled": "2026-11-15T00:35:10+03:00",
+          "retrieved": "2026-11-15T21:45:49+03:00",
+          "provenance": "page_read",
+          "verification": ""
+        }
+      ],
+      "source_cards_visible": true,
+      "source_links_rendered": 2,
+      "network_result": {
+        "provider": "Brave LLM Context",
+        "evidence_count": 2,
+        "source_count": 5,
+        "cached": false,
+        "evidence": [
+          {
+            "url": "https://kernel.org/",
+            "text": "Protocol \n Location \n HTTP \n https://www.kernel.org/pub/ \n GIT \n https://git.kernel.org/ \n RSYNC \n rsync://rsync.kernel.org/pub/ \n Latest Release \n 7.3.4 \n mainline: \n 7.4-rc2 \n 2026-11-09 \n [ tarball ] \n [ patch ] \n [ inc. patch ] \n [ view diff ] \n [ browse ] \n stable: \n 7.3.4 \n 2026-11-10 \n [ tarball ] \n [ pgp ] \n [ patch ] \n [ inc. patch ] \n [ view diff ] \n [ browse ] \n [ changelog ] \n stable: \n 7.2.15 [EOL] \n 2026-11-01 \n [ tarball ] \n [ pgp ] \n [ patch ] \n [ inc. patch ] \n [ view diff ] \n [ browse ] \n [ changelog ] \n longterm: \n 6.18.63 \n 2026-11-10 \n [ tarball ] \n [ pgp ] \n [ patch ] \n [ inc. patch ] \n [ view diff ] \n [ browse ] \n [ changelog ] \n longterm: \n 6.12.117 \n 2026-11-10 \n [ tarball ] \n [ pgp ] \n [ patch ] \n [ inc. patch ] \n [ view diff ] \n [ browse ] \n [ changelog ] \n longterm: \n 6.6.162 \n 2026-11-06 \n [ tarball ] \n [ pgp ] \n [ patch ] \n [ inc. patch ] \n [ view diff ] \n [ browse ] \n [ changelog ] \n longterm: \n 6.1.192 \n 2026-11-06 \n [ tarball ] \n [ pgp ] \n [ patch ] \n [ inc. patch ] \n [ view diff ] \n [ browse ] \n [ changelog ] \n longterm: \n 5.15.225 \n 2026-11-06 \n [ tarball ] \n [ pgp ] \n [ patch ] \n [ inc. patch ] \n [ view diff ] \n [ browse ] \n [ changelog ] \n longterm: \n 5.10.274 \n 2026-11-06 \n [ tarball ] \n [ pgp ] \n [ patch ] \n [ inc. patch ] \n [ view diff ] \n [ browse ] \n [ changelog ] \n linux-next: \n next-20261113 \n 2026-11-13 \n [ browse ] \nOther resources \nGit Trees \nDocumentation \nKernel Mailing Lists \nPatchwork \nCode of Conduct \nReporting Issues \nMirrors \nLinux.com \nLinux Foundation \nSocial \nSite Atom feed \nReleases Atom Feed \nKernel Planet",
+            "published": "",
+            "provenance": "page_read"
+          },
+          {
+            "url": "https://www.kernel.org/releases.html",
+            "text": "There are several main categories into which kernel releases may fall: \n Prepatch \n Prepatch or \"RC\" kernels are mainline kernel pre-releases that are\nmostly aimed at other kernel developers and Linux enthusiasts. They\nmust be compiled from source and usually contain new features that\nmust be tested before they can be put into a stable release.\nPrepatch kernels are maintained and released by Linus Torvalds. \n Mainline \n Mainline tree is maintained by Linus Torvalds. It's the tree where\nall new features are introduced and where all the exciting new\ndevelopment happens. New mainline kernels are released every 9-10\nweeks. \n Stable \n After each mainline kernel is released, it is considered \"stable.\"\nAny bug fixes for a stable kernel are backported from the mainline\ntree and applied by a designated stable kernel maintainer. There are\nusually only a few bugfix kernel releases until next mainline kernel\nbecomes available -- unless it is designated a \"longterm maintenance\nkernel.\" Stable kernel updates are released on as-needed basis,\nusually once a week. \n Longterm \n There are usually several \"longterm maintenance\" kernel releases\nprovided for the purposes of backporting bugfixes for older kernel\ntrees. Only important bugfixes are applied to such kernels and they\ndon't usually see very frequent releases, especially for older\ntrees. \n Longterm release kernels \nVersion \n Maintainer \n Released \n Projected EOL \n6.18 \n Greg Kroah-Hartman & Sasha Levin \n 2025-11-30 \n Dec, 2028 \n6.12 \n Greg Kroah-Hartman & Sasha Levin \n 2024-11-17 \n Dec, 2028 \n6.6 \n Greg Kroah-Hartman & Sasha Levin \n 2023-10-29 \n Dec, 2027 \n6.1 \n Greg Kroah-Hartman & Sasha Levin \n 2022-12-11 \n Dec, 2027 \n5.15 \n Greg Kroah-Hartman & Sasha Levin \n 2021-10-31 \n Dec, 2026 \n5.10 \n Greg Kroah-Hartman & Sasha Levin \n 2020-12-13 \n Dec, 2026 \nDistribution kernels \nMany Linux distributions provide their own \"longterm maintenance\"\nkernels that may or may not be based on those maintained by kernel\ndevelopers. These kernel releases are not hosted at kernel.org and\nkernel developers can provide no support for them. \nIt is easy to tell if you are running a distribution kernel. Unless you\ndownloaded, compiled and installed your own version of kernel from\nkernel.org, you are running a distribution kernel. To find out the\nversion of your kernel, run uname -r : \n# uname -r\n5.6.19-300.fc32.x86_64\nIf you see anything at all after the dash, you are running a distribution\nkernel. Please use the support channels offered by your distribution\nvendor to obtain kernel support. \nReleases FAQ \nHere are some questions we routinely receive about kernel release\nversions. See also the main \"FAQ\" section for some other topics. \n When is the next mainline kernel version going to be released? \nLinux kernel follows a simple release cadence: \nafter each mainline release, there is a 2-week \"merge window\" period\nduring which new major features are introduced into the kernel \nafter the merge window closes, there is a 7-week bugfix and\nstabilization period with weekly \"release candidate\" snapshots \nrc7 is usually the last release candidate, though occasionally there\nmay be additional rc8+ releases if that is deemed necessary \nSo, to find the approximate date of the next mainline kernel release,\ntake the date of the previous mainline release and add 9-10 weeks. \nYou can also subscribe to the releases calendar that forecasts key\ndevelopment dates for the upcoming kernels: \nhttps://www.kernel.org/releases-calendar.ics \n What is the next longterm release going to be? \nLongterm kernels are picked based on various factors -- major new\nfeatures, popular commercial distribution needs, device manufacturer\ndemand, maintainer workload and availability, etc. You can roughly\nestimate when the new longterm version will become available based on\nhow much time has elapsed since the last longterm version was chosen. \n Why are some longterm versions supported longer than others? \nThe \"projected EOL\" dates are not set in stone. Each new longterm kernel\nusually starts with only a 2-year projected EOL that can be extended\nfurther if there is enough interest from the industry at large to help\nsupport it for a longer period of time. \n Does the major version number (4.x vs 5.x) mean anything? \nNo. The major version number is incremented when the number after the\ndot starts looking \"too big.\" There is literally no other reason. \n Does the odd-even number still mean anything? \nA long time ago Linux used a system where odd numbers after the first\ndot indicated pre-release, development kernels (e.g. 2.1, 2.3, 2.5).\nThis scheme was abandoned after the release of kernel 2.6 and these days\npre-release kernels are indicated with \"-rc\". \nOther resources \nGit Trees \nDocumentation \nKernel Mailing Lists \nPatchwork \nCode of Conduct \nReporting Issues \nMirrors \nLinux.com \nLinux Foundation \nSocial \nSite Atom feed \nReleases Atom Feed \nKernel Planet",
+            "published": "",
+            "provenance": "page_read"
+          }
+        ],
+        "resolved_query": "site:kernel.org Linux kernel latest stable release",
+        "plan": {
+          "alternative": "site:kernel.org releases latest stable kernel",
+          "force": true,
+          "query": "site:kernel.org Linux kernel latest stable release",
+          "risk": "release",
+          "route": "research",
+          "time": "now"
+        },
+        "diagnostics": {
+          "accepted": 2,
+          "api_attempts": 1,
+          "candidates": 8,
+          "duration_ms": 4632,
+          "http": [
+            {
+              "duration_ms": 1729,
+              "endpoint": "context",
+              "status": 200
+            }
+          ],
+          "page_read_failures": 0,
+          "page_reads": 3,
+          "rejected": {
+            "duplicate_content": 1
+          },
+          "searches": 1,
+          "stage": "evidence_ready"
+        },
+        "warning": "",
+        "result_text": "Bulunan sayfalardan kısa bölümler:\n\nLatest Release 7.3.4 Download mainline: 7.4-rc2 2026-11-09 [tarball] [patch] [inc. patch] [view diff] [browse] stable: 7.3.4 2026-11-10 [tarball] [pgp] [patch] [inc. patch] [view diff] [browse] [changelog] stable: 7.2.15 [EOL] 2026-11-01 [tarball] [pgp] [patch] [inc. patch] [view diff] [browse] [changelog] longterm: 6.18.63 2026-11-10 [tarball] [pgp] [patch] [inc. patch] [view diff] [browse] [changelog] longterm: 6.6.162 2026-11-06 [tarball] [pgp] [patch] [inc. patch] [view diff] [browse] [chang\nYayın/sayfa: 2026-10-23T07:13:04Z · Tarama: 2026-11-15T12:11:44+03:00\n\nLatest Release 7.3.1 Download mainline: 7.4-rc1 2026-11-01 [tarball] [patch] [view diff] [browse] stable: 7.3.1 2026-10-30 [tarball] [pgp] [patch] [view diff] [browse] [changelog] stable: 7.2.",
+        "sources": [
+          {
+            "crawled": "2026-11-15T12:11:44+03:00",
+            "modified": "",
+            "provenance": "page_read",
+            "published": "",
+            "retrieved": "2026-11-15T21:45:47+03:00",
+            "title": "The Linux Kernel Archives",
+            "url": "https://kernel.org/",
+            "verification": "Sayfa doğrudan okundu."
+          },
+          {
+            "crawled": "2026-11-15T00:35:10+03:00",
+            "modified": "",
+            "provenance": "page_read",
+            "published": "",
+            "retrieved": "2026-11-15T21:45:49+03:00",
+            "title": "Active kernel releases",
+            "url": "https://www.kernel.org/releases.html",
+            "verification": "Sayfa doğrudan okundu."
+          },
+          {
+            "crawled": "2026-11-03T21:19:30+03:00",
+            "published": "2026-08-16T00:00:00Z",
+            "retrieved": "2026-11-15T21:45:46+03:00",
+            "title": "The Linux Kernel Archives",
+            "url": "https://www.kernel.org/?lang=1",
+            "verification": "Sayfa içeriği ve tarih bilgisi Brave LLM Context üzerinden alındı."
+          },
+          {
+            "crawled": "2026-11-15T14:03:38+03:00",
+            "published": "2026-02-25T00:00:00Z",
+            "retrieved": "2026-11-15T21:45:46+03:00",
+            "title": "The Linux Kernel Archives - Releases",
+            "url": "https://www.kernel.org/category/releases.html",
+            "verification": "Sayfa içeriği ve tarih bilgisi Brave LLM Context üzerinden alındı."
+          },
+          {
+            "crawled": "2026-11-15T00:35:10+03:00",
+            "published": "2024-07-24T15:20:03Z",
+            "retrieved": "2026-11-15T21:45:46+03:00",
+            "title": "The latest stable version of the Linux kernel is: 7.3.4",
+            "url": "https://www.kernel.org/finger_banner",
+            "verification": "Sayfa içeriği ve tarih bilgisi Brave LLM Context üzerinden alındı."
+          }
+        ]
+      },
+      "route": "network",
+      "rendered": true,
+      "finished_at": "2026-11-15T21:46:02.102699+03:00",
+      "model_failure_category": "",
+      "model_info": {
+        "requested_model": "gpt-6.1-sol",
+        "configured_model": "gpt-6.1-sol",
+        "model_provider": "openai",
+        "routed_model": ""
+      },
+      "elapsed": 20.83,
+      "diagnostics": [
+        {
+          "stage": "decision_started",
+          "request_id": "6ed52e4a5ede4ce79ec3e7328411f506",
+          "duration_ms": 0,
+          "explicit": true
+        },
+        {
+          "stage": "decision",
+          "request_id": "6ed52e4a5ede4ce79ec3e7328411f506",
+          "duration_ms": 3404,
+          "route": "research"
+        },
+        {
+          "request_id": "6ed52e4a5ede4ce79ec3e7328411f506",
+          "accepted": 2,
+          "api_attempts": 1,
+          "candidates": 8,
+          "duration_ms": 4632,
+          "http": [
+            {
+              "duration_ms": 1729,
+              "endpoint": "context",
+              "status": 200
+            }
+          ],
+          "page_read_failures": 0,
+          "page_reads": 3,
+          "rejected": {
+            "duplicate_content": 1
+          },
+          "searches": 1,
+          "stage": "evidence_ready"
+        },
+        {
+          "stage": "synthesis",
+          "request_id": "6ed52e4a5ede4ce79ec3e7328411f506",
+          "duration_ms": 8092,
+          "sources": 2,
+          "cached": false
+        },
+        {
+          "stage": "grounding",
+          "request_id": "6ed52e4a5ede4ce79ec3e7328411f506",
+          "duration_ms": 17393,
+          "accepted": 2,
+          "accepted_ids": [
+            "C1",
+            "C2"
+          ],
+          "rejected": {}
+        },
+        {
+          "stage": "review",
+          "request_id": "6ed52e4a5ede4ce79ec3e7328411f506",
+          "duration_ms": 20820,
+          "accepted_ids": [
+            "C1",
+            "C2"
+          ],
+          "supported": 2,
+          "contradicted": 0,
+          "irrelevant": 0,
+          "insufficient": 0,
+          "answers_question": true
+        },
+        {
+          "stage": "completed",
+          "request_id": "6ed52e4a5ede4ce79ec3e7328411f506",
+          "duration_ms": 20823,
+          "verified_claims": 2,
+          "sources": 2
+        }
+      ],
+      "model_phases": [
+        {
+          "phase": "decision",
+          "status": "completed",
+          "output": "{\"route\":\"research\",\"query\":\"site:kernel.org Linux kernel latest stable release\",\"time\":\"now\",\"risk\":\"release\",\"force\":true,\"alternative\":\"site:kernel.org releases latest stable kernel\"}"
+        },
+        {
+          "phase": "draft",
+          "status": "completed",
+          "output": "{\"claims\":[{\"id\":\"C1\",\"text\":\"Linux çekirdeğinin en son kararlı sürümü 7.3.4; yayın tarihi 2026-11-10. Resmî kaynak kernel.org sürüm listesidir.\",\"support\":[{\"source\":\"S1\",\"quote\":\"Latest Release\\n7.3.4\\nmainline:\\n7.4-rc2\\n2026-11-09\\n[ tarball ]\\n[ patch ]\\n[ inc. patch ]\\n[ view diff ]\\n[ browse ]\\nstable:\\n7.3.4\\n2026-11-10\"}]},{\"id\":\"C2\",\"text\":\"7.4-rc2, kararlı sürüm değil, mainline ön-sürümüdür.\",\"support\":[{\"source\":\"S1\",\"quote\":\"mainline:\\n7.4-rc2\\n2026-11-09\\n[ tarball ]\"},{\"source\":\"S2\",\"quote\":\"Prepatch or \\\"RC\\\" kernels are mainline kernel pre-releases that are\\nmostly aimed at other kernel developers and Linux enthusiasts.\"}]}],\"conclusion\":\"Kararlı sürüm 7.3.4; 7.4-rc2 ile karıştırılmamalıdır.\",\"uncertainty\":\"Sonuç, sağlanan kernel.org sayfa içeriklerine dayanır; ayrıca canlı erişimle doğrulama yapılmadı.\"}"
+        },
+        {
+          "phase": "review",
+          "status": "completed",
+          "output": "{\"answers_question\":true,\"supported\":[\"C1\",\"C2\"],\"contradicted\":[],\"irrelevant\":[],\"insufficient\":[]}"
+        }
+      ],
+      "research_verified": true,
+      "budget_reservations": 1,
+      "budget_before": {
+        "known": true,
+        "state": "available",
+        "daily": "5/50",
+        "monthly": "164/500",
+        "renewal": "16 Kasım 2026, 03.00"
+      },
+      "budget_after": {
+        "known": true,
+        "state": "available",
+        "daily": "6/50",
+        "monthly": "165/500",
+        "renewal": "16 Kasım 2026, 03.00"
+      },
+      "brave_http_attempts": 1,
+      "brave_http_responses": 1,
+      "error_category": "",
+      "mode": "Sadece Öneri",
+      "screenshot": ".dev/research-live10-2026-11-15/screens/question-05.png"
+    },
+    {
+      "query": "KDE Plasma'nın en son yayımlanan kararlı sürümü hangisi? Resmî duyuru tarihini de söyle.",
+      "answer": "KDE Plasma 6.8.3, resmî KDE duyurusunda 10 Kasım 2026 Salı günü yayımlanan hata düzeltme sürümü olarak belirtiliyor. [1]\n\n[Resmî kaynak: kde.org](https://kde.org/announcements/plasma/6/6.8.3/)\n\nNot: Sunulan tek duyuru, bu sürümün şu an en son kararlı sürüm olduğunu tek başına doğrulamıyor.",
+      "status": "",
+      "answer_characters": 290,
+      "answer_record_is_excerpt": false,
+      "sources": [
+        {
+          "url": "https://kde.org/announcements/plasma/6/6.8.3/",
+          "title": "KDE Plasma 6.8.3, Bugfix Release for November - KDE Community",
+          "published": "2026-11-10T00:00:00+00:00",
+          "modified": "2026-11-10T14:43:51+05:30",
+          "crawled": "2026-11-15T17:33:18+03:00",
+          "retrieved": "2026-11-15T21:46:08+03:00",
+          "provenance": "page_read",
+          "verification": ""
+        }
+      ],
+      "source_cards_visible": true,
+      "source_links_rendered": 1,
+      "network_result": {
+        "provider": "Brave LLM Context",
+        "evidence_count": 1,
+        "source_count": 5,
+        "cached": false,
+        "evidence": [
+          {
+            "url": "https://kde.org/announcements/plasma/6/6.8.3/",
+            "text": "KDE Plasma 6.8.3, Bugfix Release for November \nTuesday, 10 November 2026 \nToday KDE releases a bugfix update to KDE Plasma 6, versioned 6.8.3. \nPlasma 6.8 was released in October 2026 with many feature refinements and new modules to complete the desktop experience. \nThis release adds two weeks’ worth of new translations and fixes from KDE’s contributors. The bugfixes are typically small but important and include: View full changelog \nLive Images \nThe easiest way to try it out is with a live image booted off a USB disk. Docker images also provide a quick and easy way to test Plasma. Download live images with Plasma \n Download Docker images with Plasma \nPackage Downloads \nDistributions have created, or are in the process of creating, packages listed on our wiki page. \nNote that packages of this release might not be available on all distributions at the time of this announcement. Package download wiki page \nSource Downloads \nYou can install Plasma directly from source. Community instructions to compile it \n Source Info Page \nFeedback \nYou can give us feedback and get updates on our social media channels:\nDiscuss KDE on the KDE Forums . \nYou can provide feedback direct to the developers via the #Plasma Matrix channel , Plasma-devel mailing list or report issues via Bugzilla . If you like what the team is doing, please let them know! \nYour feedback is greatly appreciated. \nSupporting KDE \nKDE is a Free Software community that exists and grows only because of the help of many volunteers that donate their time and effort. KDE is always looking for new volunteers and contributions, whether it is help with coding, bug fixing or reporting, writing documentation, translations, promotion, money, etc. All contributions are gratefully appreciated and eagerly accepted. Please read through the Supporting KDE page for further information or become a KDE e.V. supporting member through our Join the Game initiative. \nAbout KDE \nKDE is an international technology team that creates free and open source software for desktop and portable computing. Among KDE’s products are a modern desktop system for Linux and UNIX platforms, comprehensive office productivity and groupware suites and hundreds of software titles in many categories including Internet and web applications, multimedia, entertainment, educational, graphics and software development. KDE software is translated into more than 60 languages and is built with ease of use and modern accessibility principles in mind. KDE’s full-featured applications run natively on Linux, BSD, Windows, Haiku, and macOS. \nTrademark Notices. \nKDE ® and the K Desktop Environment ® logo are registered trademarks of KDE e.V.. \nLinux is a registered trademark of Linus Torvalds. UNIX is a registered trademark of The Open Group in the United States and other countries. \nAll other trademarks and copyrights referred to in this announcement are the property of their respective owners. Press Contacts \nFor more information send us an email: press@kde.org",
+            "published": "2026-11-10T00:00:00+00:00",
+            "provenance": "page_read"
+          }
+        ],
+        "resolved_query": "KDE Plasma en son yayımlanan kararlı sürümü ve resmî duyuru tarihi site:kde.org",
+        "plan": {
+          "alternative": "site:kde.org announcements plasma latest stable release November 2026",
+          "force": false,
+          "query": "KDE Plasma en son yayımlanan kararlı sürümü ve resmî duyuru tarihi site:kde.org",
+          "risk": "release",
+          "route": "research",
+          "time": "now"
+        },
+        "diagnostics": {
+          "accepted": 1,
+          "api_attempts": 1,
+          "candidates": 8,
+          "duration_ms": 4237,
+          "http": [
+            {
+              "duration_ms": 1440,
+              "endpoint": "context",
+              "status": 200
+            }
+          ],
+          "page_read_failures": 0,
+          "page_reads": 3,
+          "rejected": {
+            "duplicate_content": 2
+          },
+          "searches": 1,
+          "stage": "evidence_ready"
+        },
+        "warning": "",
+        "result_text": "Bulunan sayfalardan kısa bölümler:\n\n# KDE Plasma 6.8.3, Bugfix Release for November Tuesday, 10 November 2026 Today KDE releases a bugfix update to KDE Plasma 6, versioned 6.8.3. 2. KDE Plasma 6.8.3, Bugfix Release for November\nYayın/sayfa: 2026-11-10T09:13:51Z · Tarama: 2026-11-15T17:33:18+03:00\n\n# KDE Plasma 6.8.1, Bugfix Release for October Tuesday, 20 October 2026 Today KDE releases a bugfix update to KDE Plasma 6, versioned 6.8.1. Plasma 6.8 was released in October 2026 with many feature refinements and new modules to complete the desktop experience. 2. KDE Plasma 6.8.1, Bugfix Release for October\nYayın/sayfa: 2026-11-03T12:48:48Z · Tarama: 2026-11-13T20:02:53+03:00\n\n# KDE Plasma 6.7.5, Bugfix Release for September Tuesday, 8 September 2026 Today KDE releases a bugfix update to KDE Pl",
+        "sources": [
+          {
+            "crawled": "2026-11-15T17:33:18+03:00",
+            "modified": "2026-11-10T14:43:51+05:30",
+            "provenance": "page_read",
+            "published": "2026-11-10T00:00:00+00:00",
+            "retrieved": "2026-11-15T21:46:08+03:00",
+            "title": "KDE Plasma 6.8.3, Bugfix Release for November - KDE Community",
+            "url": "https://kde.org/announcements/plasma/6/6.8.3/",
+            "verification": "Sayfa doğrudan okundu."
+          },
+          {
+            "crawled": "2026-11-13T20:02:53+03:00",
+            "published": "2026-11-03T12:48:48Z",
+            "retrieved": "2026-11-15T21:46:07+03:00",
+            "title": "KDE Plasma 6.8.1, Bugfix Release for October - KDE Community",
+            "url": "https://kde.org/announcements/plasma/6/6.8.1/",
+            "verification": "Sayfa içeriği ve tarih bilgisi Brave LLM Context üzerinden alındı."
+          },
+          {
+            "crawled": "2026-11-14T19:45:21+03:00",
+            "published": "2026-11-03T12:19:00Z",
+            "retrieved": "2026-11-15T21:46:07+03:00",
+            "title": "KDE Plasma 6.7.5, Bugfix Release for September - KDE Community",
+            "url": "https://kde.org/announcements/plasma/6/6.7.5/",
+            "verification": "Sayfa içeriği ve tarih bilgisi Brave LLM Context üzerinden alındı."
+          },
+          {
+            "crawled": "2026-11-01T00:27:22+03:00",
+            "published": "2026-10-27T12:21:15Z",
+            "retrieved": "2026-11-15T21:46:07+03:00",
+            "title": "KDE Plasma 6.8.2, Bugfix Release for October - KDE Community",
+            "url": "https://kde.org/announcements/plasma/6/6.8.2/",
+            "verification": "Sayfa içeriği ve tarih bilgisi Brave LLM Context üzerinden alındı."
+          },
+          {
+            "crawled": "2026-11-15T10:40:52+03:00",
+            "published": "2026-10-27T00:00:00Z",
+            "retrieved": "2026-11-15T21:46:07+03:00",
+            "title": "Schedules/Plasma 6 - KDE Community Wiki",
+            "url": "https://community.kde.org/Schedules/Plasma_6",
+            "verification": "Sayfa içeriği ve tarih bilgisi Brave LLM Context üzerinden alındı."
+          }
+        ]
+      },
+      "route": "network",
+      "rendered": true,
+      "finished_at": "2026-11-15T21:46:20.401415+03:00",
+      "model_failure_category": "",
+      "model_info": {
+        "requested_model": "gpt-6.1-sol",
+        "configured_model": "gpt-6.1-sol",
+        "model_provider": "openai",
+        "routed_model": ""
+      },
+      "elapsed": 18.24,
+      "diagnostics": [
+        {
+          "stage": "decision_started",
+          "request_id": "8cd7728fa69e49a8a2339e1609b48b88",
+          "duration_ms": 0,
+          "explicit": true
+        },
+        {
+          "stage": "decision",
+          "request_id": "8cd7728fa69e49a8a2339e1609b48b88",
+          "duration_ms": 3879,
+          "route": "research"
+        },
+        {
+          "request_id": "8cd7728fa69e49a8a2339e1609b48b88",
+          "accepted": 1,
+          "api_attempts": 1,
+          "candidates": 8,
+          "duration_ms": 4237,
+          "http": [
+            {
+              "duration_ms": 1440,
+              "endpoint": "context",
+              "status": 200
+            }
+          ],
+          "page_read_failures": 0,
+          "page_reads": 3,
+          "rejected": {
+            "duplicate_content": 2
+          },
+          "searches": 1,
+          "stage": "evidence_ready"
+        },
+        {
+          "stage": "synthesis",
+          "request_id": "8cd7728fa69e49a8a2339e1609b48b88",
+          "duration_ms": 8174,
+          "sources": 1,
+          "cached": false
+        },
+        {
+          "stage": "grounding",
+          "request_id": "8cd7728fa69e49a8a2339e1609b48b88",
+          "duration_ms": 14103,
+          "accepted": 1,
+          "accepted_ids": [
+            "C1"
+          ],
+          "rejected": {}
+        },
+        {
+          "stage": "review",
+          "request_id": "8cd7728fa69e49a8a2339e1609b48b88",
+          "duration_ms": 18212,
+          "accepted_ids": [
+            "C1"
+          ],
+          "supported": 1,
+          "contradicted": 0,
+          "irrelevant": 0,
+          "insufficient": 0,
+          "answers_question": true
+        },
+        {
+          "stage": "completed",
+          "request_id": "8cd7728fa69e49a8a2339e1609b48b88",
+          "duration_ms": 18217,
+          "verified_claims": 1,
+          "sources": 1
+        }
+      ],
+      "model_phases": [
+        {
+          "phase": "decision",
+          "status": "completed",
+          "output": "{\"route\":\"research\",\"query\":\"KDE Plasma en son yayımlanan kararlı sürümü ve resmî duyuru tarihi site:kde.org\",\"time\":\"now\",\"risk\":\"release\",\"force\":false,\"alternative\":\"site:kde.org announcements plasma latest stable release November 2026\"}"
+        },
+        {
+          "phase": "draft",
+          "status": "completed",
+          "output": "{\"claims\":[{\"id\":\"C1\",\"text\":\"KDE Plasma 6.8.3, resmî KDE duyurusunda 10 Kasım 2026 Salı günü yayımlanan hata düzeltme sürümü olarak belirtiliyor.\",\"support\":[{\"source\":\"S1\",\"quote\":\"Tuesday, 10 November 2026\\nToday KDE releases a bugfix update to KDE Plasma 6, versioned 6.8.3.\"}]}],\"conclusion\":\"Resmî duyuruyla doğrulanan sürüm KDE Plasma 6.8.3; duyuru tarihi 10 Kasım 2026 Salı.\",\"uncertainty\":\"Sunulan tek duyuru, bu sürümün şu an en son kararlı sürüm olduğunu tek başına doğrulamıyor.\"}"
+        },
+        {
+          "phase": "review",
+          "status": "completed",
+          "output": "{\"answers_question\":true,\"supported\":[\"C1\"],\"contradicted\":[],\"irrelevant\":[],\"insufficient\":[]}"
+        }
+      ],
+      "research_verified": true,
+      "budget_reservations": 1,
+      "budget_before": {
+        "known": true,
+        "state": "available",
+        "daily": "6/50",
+        "monthly": "165/500",
+        "renewal": "16 Kasım 2026, 03.00"
+      },
+      "budget_after": {
+        "known": true,
+        "state": "available",
+        "daily": "7/50",
+        "monthly": "166/500",
+        "renewal": "16 Kasım 2026, 03.00"
+      },
+      "brave_http_attempts": 1,
+      "brave_http_responses": 1,
+      "error_category": "",
+      "mode": "Sadece Öneri",
+      "screenshot": ".dev/research-live10-2026-11-15/screens/question-06.png"
+    },
+    {
+      "query": "Python'un en son kararlı sürümü hangisi? Python.org üzerinden doğrula.",
+      "answer": "Python'un en güncel kararlı sürümü 3.15.2; yayın tarihi 25 Ekim 2026. Resmî Python.org indirme listesi ve sürüm notları bunu destekliyor. [2][3] Python 3.16 ön-sürüm aşamasında; kararlı sürümle karıştırılmamalı. [2]\n\n[Resmî kaynak: python.org](https://www.python.org/downloads/)\n\nNot: Değerlendirme sağlanan Python.org sayfa metinleriyle sınırlıdır; ayrıca canlı arama yapılmadı.",
+      "status": "",
+      "answer_characters": 379,
+      "answer_record_is_excerpt": false,
+      "sources": [
+        {
+          "url": "https://www.python.org/downloads/release/python-3150/",
+          "title": "Python Release Python 3.15.0 | Python.org",
+          "published": "",
+          "modified": "",
+          "crawled": "2026-11-15T02:46:18+03:00",
+          "retrieved": "2026-11-15T21:46:27+03:00",
+          "provenance": "page_read",
+          "verification": ""
+        },
+        {
+          "url": "https://www.python.org/downloads/",
+          "title": "Download Python | Python.org",
+          "published": "",
+          "modified": "",
+          "crawled": "2026-11-15T07:04:37+03:00",
+          "retrieved": "2026-11-15T21:46:28+03:00",
+          "provenance": "page_read",
+          "verification": ""
+        },
+        {
+          "url": "https://www.python.org/downloads/release/python-3152/",
+          "title": "Python Release Python 3.15.2 | Python.org",
+          "published": "",
+          "modified": "",
+          "crawled": "2026-11-15T07:51:10+03:00",
+          "retrieved": "2026-11-15T21:46:30+03:00",
+          "provenance": "page_read",
+          "verification": ""
+        }
+      ],
+      "source_cards_visible": true,
+      "source_links_rendered": 3,
+      "network_result": {
+        "provider": "Brave LLM Context",
+        "evidence_count": 3,
+        "source_count": 5,
+        "cached": false,
+        "evidence": [
+          {
+            "url": "https://www.python.org/downloads/release/python-3150/",
+            "text": "Notice: This page displays a fallback because interactive scripts did not run. Possible causes include disabled JavaScript or failure to load scripts or stylesheets. \n Note: Python 3.15.0 has been superseded by Python 3.15.2 .\nRelease date: Oct. 9, 2026 \nThis is the stable release of Python 3.15.0 \nPython 3.15.0 is the newest major release of the Python programming language,\nand it contains many new features and optimisations compared to Python 3.14,\nin 5,643 commits from 1,012 contributors. \nMajor new features of the 3.15 series, compared to 3.14 \nSome of the major new features and changes in Python 3.15 are: \n Interpreter improvements \nPEP 810 : Explicit lazy imports for faster startup times \nPEP 814 : Add frozendict built-in type \nPEP 661 : Add sentinel built-in type \nPEP 798 : Unpacking in comprehensions \nPEP 686 : Python now uses UTF-8 as the default encoding \nPEP 829 : Package startup configuration files \nThe experimental JIT compiler has been significantly upgraded, with 7-8% geometric mean performance improvement on x86-64 Linux over the standard interpreter, and 11-12% speedup on AArch64 macOS over the tail-calling interpreter \nImproved error messages \n Significant improvements in the standard library \nPEP 799 : Tachyon: High frequency statistical sampling profiler \nPEP 799 : A dedicated profiling package for organizing Python profiling tools \nMore color \n New typing features \nPEP 728 : TypedDict with typed extra items \nPEP 747 : Annotating type forms with TypeForm \nPEP 800 : Disjoint bases in the type system \n C API improvements \nPEP 803, 820, 793 : Stable ABI for free-threaded builds and related C API \nPEP 782 : A new PyBytesWriter C API to create a Python bytes object \nPEP 788 : Protection against finalization in the C API \n Build changes \nPEP 831 : Frame pointers are enabled by default for improved system-level observability \n Release changes \nThe official Windows 64-bit binaries now use the tail-calling interpreter \nThe official macOS binaries now install free-threading support by default \nFor more details on the changes to Python 3.15, see What’s new in Python 3.15 . \n Attention macOS 27.0 IDLE or tkinter users \nWhen running IDLE or other GUI applications that use the tkinter module, these applications may hang when using an application's menu command that opens a dialog (for example, IDLE's About IDLE , Settings , and Open Module commands) resulting in a spinning beach ball with Force Quit needed. \nThis problem is due to an operating system behavior change in macOS 27.0 that is believed to affect all current versions of the Tk graphics toolkit and thus the tkinter module in all current Python versions. \nIf you depend on Tk-based applications (like IDLE) on macOS, you may want to consider deferring installing macOS 27.0 until a Tk or macOS workaround is available or testing that your application workflow is not affected. Follow issue #158053 for updates. \nMore resources \nOnline documentation \nPEP 790 , 3.15 release schedule \nReport bugs at https://github.com/python/cpython/issues \nHelp fund Python directly (or via GitHub Sponsors ) and support the Python community \nAnd now for something completely different \nTo celebrate the new 3.15, Barry Warsaw has a present for us! \nI had this idea to whip up a little TUI adventure game that takes you through a What’s New in Python 3.15. I present to you “whatsnewt”: \nFrom the README: \nA TUI text adventure through what’s new in Python 3.15. \nYou wake up in the Startup Foyer, somewhere inside the interpreter, and work your way to the Release Gate. Along the way there are eighteen puzzles, and every one of them is a real 3.15 feature you have to actually use. You’re not just answering boring questions, you’re actually writing and running code, in a Python 3.15 interpreter. \nSome puzzles require a type checker, and in those cases, answers are verified by pyrefly, which is a dependency for exactly that reason, and the verdict quotes what it says back. \nThe easiest way to play it is to run: \nuvx --python 3.15 whatsnewt \nAnd yes, there are easter eggs \nEnjoy the new release \nThanks to all of the many volunteers who help make Python development and these releases possible! Please consider supporting our efforts by volunteering yourself or through organisation contributions to the Python Software Foundation . \nHuge thanks to Georgi Ker and Marie Nordin for the Python 3.15 logo! \nAnd also huge thanks to the Sovereign Tech Agency for supporting Hugo van Kemenade's work as release manager\nfor Python 3.14 and 3.15 through the Sovereign Tech Fellowship . \nFull Changelog \n macOS \n Download macOS installer \n Windows \n Download Python install manager \n Source release \n Download XZ compressed source tarball \n Version \n Operating system \n Description \n File size \n Sigstore \n SBOM \n SHA-256 checksum \n Gzipped source tarball \n Source release \n 41.7 MB \n .sigstore \n SPDX \n 438596cac081036d 3c1d532ab7e7335e eb35567bc961749a 0d5797176db0db68 \n XZ compressed source tarball \n Source release \n 34.0 MB \n .sigstore \n SPDX \n ba4bed1ba346b916 890b76d9e3204514 20aa69f6408997d3 3c66482eeae3d575 \n Android embeddable package (aarch64) \n Android \n 23.1 MB \n .sigstore \n 571e4cf4e0aee3d1 ab54a52ca3d4e684 5b85ec0bb327f7de bfb873172f445dab \n Android embeddable package (x86_64) \n Android \n 23.4 MB \n .sigstore \n 2413d51948d612cf 42baefba25295bb8 3c2ed84df5726af6 fe5bde2dec5d87e7 \n iOS XCframework \n iOS \n 80.6 MB \n .sigstore \n 68e98ab35cc0643b a3a227a8c7768da4 5c2a5e67dbe1bc26 598537e96680fd19 \n macOS installer \n macOS \n for macOS 10.15 and later \n 84.9 MB \n .sigstore \n 7c7e7eca61cbfa5f 0c6f80cd594cddbf d492f4e8b3fb87e3 d9fa1efebaec43ed \n Windows installer (64-bit) \n Windows \n Recommended \n 43.3 MB \n .sigstore \n SPDX \n 67d9a63eb145a34a a939f02eadbf8c57 f21fcdd6decb901c cac578d2d1f01d6f \n Windows installer (32-bit) \n Windows \n 41.6 MB \n .sigstore \n SPDX \n 222f79df7d2d5653 871c09aef73dd776 23514a356ca7f4a4 f3ba5b9217e55e8a \n Windows installer (ARM64) \n Windows \n 42.6 MB \n .sigstore \n SPDX \n bb1c5123cc63d7bb 37962ea7bf65e2b0 6389be9e5d48b6b5 32346d42ae487c4f \n Windows embeddable package (64-bit) \n Windows \n 13.1 MB \n .sigstore \n SPDX \n a6999bcbcbe56f93 7159ef79c2630260 eca99f65f7860bc5 cd20430324079a44 \n Windows embeddable package (32-bit) \n Windows \n 11.4 MB \n .sigstore \n SPDX \n da1ca8f1a491444b 2a227b898caa9c44 537ac27dcf27cff5 8347f3b4119f79ad \n Windows embeddable package (ARM64) \n Windows \n 12.4 MB \n .sigstore \n SPDX \n abedaa8460572f9b ade5e332db5ee0dc 95c2dbf6c8dec687 a1f03c3e6cd7f7d4 \n Windows release manifest \n Windows \n Install with 'py install 3.15' \n 15.0 KB \n .sigstore \n ebbd6a12b77ee2cb ba5bf9fbb034c609 c8336877823f7989 126be10a237c11df",
+            "published": "",
+            "provenance": "page_read"
+          },
+          {
+            "url": "https://www.python.org/downloads/",
+            "text": "Notice: This page displays a fallback because interactive scripts did not run. Possible causes include disabled JavaScript or failure to load scripts or stylesheets. \n Security notice: the emSign root CA has been removed from certifi. Upgrade certifi, pip, uv and sigstore now.    See more \nActive Python releases \nFor more information visit the Python Developer's Guide . \n Python version \n Maintenance status \n First released \n End of support \n Release schedule \n 3.16 \n pre-release \n Download \n 2027-10-06 (planned) \n 2032-10 \n PEP 826 \n 3.15 \n bugfix \n Download \n 2026-10-09 \n 2031-10 \n PEP 790 \n 3.14 \n bugfix \n Download \n 2025-10-07 \n 2030-10 \n PEP 745 \n 3.13 \n security \n Download \n 2024-10-07 \n 2029-10 \n PEP 719 \n 3.12 \n security \n Download \n 2023-10-02 \n 2028-10 \n PEP 693 \n 3.11 \n security \n Download \n 2022-10-24 \n 2027-10 \n PEP 664 \n 3.10 \n end-of-life, last release was 3.10.22 \n Download \n 2021-10-04 \n 2026-10-01 \n PEP 619 \nLooking for a specific release? \nPython releases by version number: \n Release version \n Release date \n Click for more \n Python 3.15.2 \n Oct. 25, 2026 \n Download \n Release notes \n Python 3.15.1 \n Oct. 21, 2026 \n Download \n Release notes \n Python 3.15.0 \n Oct. 9, 2026 \n Download \n Release notes \n Python 3.14.10 \n Oct. 25, 2026 \n Download \n Release notes \n Python 3.14.9 \n Oct. 21, 2026 \n Download \n Release notes \n Python 3.14.8 \n Sept. 30, 2026 \n Download \n Release notes \n Python 3.14.7 \n Aug. 5, 2026 \n Download \n Release notes \n Python 3.14.6 \n June 10, 2026 \n Download \n Release notes \n Python 3.14.5 \n May 10, 2026 \n Download \n Release notes \n Python 3.14.4 \n April 7, 2026 \n Download \n Release notes \n Python 3.14.3 \n Feb. 3, 2026 \n Download \n Release notes \n Python 3.14.2 \n Dec. 5, 2025 \n Download \n Release notes \n Python 3.14.1 \n Dec. 2, 2025 \n Download \n Release notes \n Python 3.14.0 \n Oct. 7, 2025 \n Download \n Release notes \n Python 3.13.18 \n Oct. 25, 2026 \n Download \n Release notes \n Python 3.13.17 \n Oct. 21, 2026 \n Download \n Release notes \n Python 3.13.16 \n Sept. 30, 2026 \n Download \n Release notes \n Python 3.13.15 \n Aug. 5, 2026 \n Download \n Release notes \n Python 3.13.14 \n June 10, 2026 \n Download \n Release notes \n Python 3.13.13 \n April 7, 2026 \n Download \n Release notes \n Python 3.13.12 \n Feb. 3, 2026 \n Download \n Release notes \n Python 3.13.11 \n Dec. 5, 2025 \n Download \n Release notes \n Python 3.13.10 \n Dec. 2, 2025 \n Download \n Release notes \n Python 3.13.9 \n Oct. 14, 2025 \n Download \n Release notes \n Python 3.13.8 \n Oct. 7, 2025 \n Download \n Release notes \n Python 3.13.7 \n Aug. 14, 2025 \n Download \n Release notes \n Python 3.13.6 \n Aug. 6, 2025 \n Download \n Release notes \n Python 3.13.5 \n June 11, 2025 \n Download \n Release notes \n Python 3.13.4 \n June 3, 2025 \n Download \n Release notes \n Python 3.13.3 \n April 8, 2025 \n Download \n Release notes \n Python 3.13.2 \n Feb. 4, 2025 \n Download \n Release notes \n Python 3.13.1 \n Dec. 3, 2024 \n Download \n Release notes \n Python 3.13.0 \n Oct. 7, 2024 \n Download \n Release notes \n Python 3.12.16 \n Oct. 25, 2026 \n Download \n Release notes \n Python 3.12.15 \n Sept. 30, 2026 \n Download \n Release notes \n Python 3.12.14 \n Aug. 12, 2026 \n Download \n Release notes \n Python 3.12.13 \n March 3, 2026 \n Download \n Release notes \n Python 3.12.12 \n Oct. 9, 2025 \n Download \n Release notes \n Python 3.12.11 \n June 3, 2025 \n Download \n Release notes \n Python 3.12.10 \n April 8, 2025 \n Download \n Release notes \n Python 3.12.9 \n Feb. 4, 2025 \n Download \n Release notes \n Python 3.12.8 \n Dec. 3, 2024 \n Download \n Release notes \n Python 3.12.7 \n Oct. 1, 2024 \n Download \n Release notes \n Python 3.12.6 \n Sept. 6, 2024 \n Download \n Release notes \n Python 3.12.5 \n Aug. 6, 2024 \n Download \n Release notes \n Python 3.12.4 \n June 6, 2024 \n Download \n Release notes \n Python 3.12.3 \n April 9, 2024 \n Download \n Release notes \n Python 3.12.2 \n Feb. 6, 2024 \n Download \n Release notes \n Python 3.12.1 \n Dec. 8, 2023 \n Download \n Release notes \n Python 3.12.0 \n Oct. 2, 2023 \n Download \n Release notes \n Python 3.11.18 \n Oct. 25, 2026 \n Download \n Release notes \n Python 3.11.17 \n Oct. 1, 2026 \n Download \n Release notes \n Python 3.11.16 \n Aug. 12, 2026 \n Download \n Release notes \n Python 3.11.15 \n March 3, 2026 \n Download \n Release notes \n Python 3.11.14 \n Oct. 9, 2025 \n Download \n Release notes \n Python 3.11.13 \n June 3, 2025 \n Download \n Release notes \n Python 3.11.12 \n April 8, 2025 \n Download \n Release notes \n Python 3.11.11 \n Dec. 3, 2024 \n Download \n Release notes \n Python 3.11.10 \n Sept. 7, 2024 \n Download \n Release notes \n Python 3.11.9 \n April 2, 2024 \n Download \n Release notes \n Python 3.11.8 \n Feb. 6, 2024 \n Download \n Release notes \n Python 3.11.7 \n Dec. 4, 2023 \n Download \n Release notes \n Python 3.11.6 \n Oct. 2, 2023 \n Download \n Release notes \n Python 3.11.5 \n Aug. 24, 2023 \n Download \n Release notes \n Python 3.11.4 \n June 6, 2023 \n Download \n Release notes \n Python 3.11.3 \n April 5, 2023 \n Download \n Release notes \n Python 3.11.2 \n Feb. 8, 2023 \n Download \n Release notes \n Python 3.11.1 \n Dec. 6, 2022 \n Download \n Release notes \n Python 3.11.0 \n Oct. 24, 2022 \n Download \n Release notes \n Python 3.10.22 \n Oct. 1, 2026 \n Download \n Release notes \n Python 3.10.21 \n Aug. 12, 2026 \n Download \n Release notes \n Python 3.10.20 \n March 3, 2026 \n Download \n Release notes \n Python 3.10.19 \n Oct. 9, 2025 \n Download \n Release notes \n Python 3.10.18 \n June 3, 2025 \n Download \n Release notes \n Python 3.10.17 \n April 8, 2025 \n Download \n Release notes \n Python 3.10.16 \n Dec. 3, 2024 \n Download \n Release notes \n Python 3.10.15 \n Sept. 7, 2024 \n Download \n Release notes \n Python 3.10.14 \n March 19, 2024 \n Download \n Release notes \n Python 3.10.13 \n Aug. 24, 2023 \n Download \n Release notes \n Python 3.10.12 \n June 6, 2023 \n Download \n Release notes \n Python 3.10.11 \n April 5, 2023 \n Download \n Release notes \n Python 3.10.10 \n Feb. 8, 2023 \n Download \n Release notes \n Python 3.10.9 \n Dec. 6, 2022 \n Download \n Release notes \n Python 3.10.8 \n Oct. 11, 2022 \n Download \n Release notes \n Python 3.10.7 \n Sept. 6, 2022 \n Download \n Release notes \n Python 3.10.6 \n Aug. 2, 2022 \n Download \n Release notes \n Python 3.10.5 \n June 6, 2022 \n Download \n Release notes \n Python 3.10.4 \n March 24, 2022 \n Download \n Release notes \n Python 3.10.3 \n March 16, 2022 \n Download \n Release notes \n Python 3.10.2 \n Jan. 14, 2022 \n Download \n Release notes \n Python 3.10.1 \n Dec. 6, 2021 \n Download \n Release notes \n Python 3.10.0 \n Oct. 4, 2021 \n Download \n Release notes \n Python 3.9.25 \n Oct. 31, 2025 \n Download \n Release notes \n Python 3.9.24 \n Oct. 9, 2025 \n Download \n Release notes \n Python 3.9.23 \n June 3, 2025 \n Download \n Release notes \n Python 3.9.22 \n April 8, 2025 \n Download \n Release notes \n Python 3.9.21 \n Dec. 3, 2024 \n Download \n Release notes \n Python 3.9.20 \n Sept. 6, 2024 \n Download \n Release notes \n Python 3.9.19 \n March 19, 2024 \n Download \n Release notes \n Python 3.9.18 \n Aug. 24, 2023 \n Download \n Release notes \n Python 3.9.17 \n June 6, 2023 \n Download \n Release notes \n Python 3.9.16 \n Dec. 6, 2022 \n Download \n Release notes \n Python 3.9.15 \n Oct. 11, 2022 \n Download \n Release notes \n Python 3.9.14 \n Sept. 6, 2022 \n Download \n Release notes \n Python 3.9.13 \n May 17, 2022 \n Download \n Release notes \n Python 3.9.12 \n March 23, 2022 \n Download \n Release notes \n Python 3.9.11 \n March 16, 2022 \n Download \n Release notes \n Python 3.9.10 \n Jan. 14, 2022 \n Download \n Release notes \n Python 3.9.9 \n Nov. 15, 2021 \n Download \n Release notes \n Python 3.9.8 \n Nov. 5, 2021 \n Download \n Release notes \n Python 3.9.7 \n Aug. 30, 2021 \n Download \n Release notes \n Python 3.9.6 \n June 28, 2021 \n Download \n Release notes \n Python 3.9.5 \n May 3, 2021 \n Download \n Release notes \n Python 3.9.4 \n April 4, 2021 \n Download \n Release notes \n Python 3.9.2 \n Feb. 19, 2021 \n Download \n Release notes \n Python 3.9.1 \n Dec. 7, 2020 \n Download \n Release notes \n Python 3.9.0 \n Oct. 5, 2020 \n Download \n Release notes \n Python 3.8.20 \n Sept. 6, 2024 \n Download \n Release notes \n Python 3.8.19 \n March 19, 2024 \n Download \n Release notes \n Python 3.8.18 \n Aug. 24, 2023 \n Download \n Release notes \n Python 3.8.17 \n June 6, 2023 \n Download \n Release notes \n Python 3.8.16 \n Dec. 6, 2022 \n Download \n Release notes \n Python 3.8.15 \n Oct. 11, 2022 \n Download \n Release notes \n Python 3.8.14 \n Sept. 6, 2022 \n Download \n Release notes \n Python 3.8.13 \n March 16, 2022 \n Download \n Release notes \n Python 3.8.12 \n Aug. 30, 2021 \n Download \n Release notes \n Python 3.8.11 \n June 28, 2021 \n Download \n Release notes \n Python 3.8.10 \n May 3, 2021 \n Download \n Release notes \n Python 3.8.9 \n April 2, 2021 \n Download \n Release notes \n Python 3.8.8 \n Feb. 19, 2021 \n Download \n Release notes \n Python 3.8.7 \n Dec. 21, 2020 \n Download \n Release notes \n Python 3.8.6 \n Sept. 24, 2020 \n Download \n Release notes \n Python 3.8.5 \n July 20, 2020 \n Download \n Release notes \n Python 3.8.4 \n July 13, 2020 \n Download \n Release notes \n Python 3.8.3 \n May 13, 2020 \n Download \n Release notes \n Python 3.8.2 \n Feb. 24, 2020 \n Download \n Release notes \n Python 3.8.1 \n Dec. 18, 2019 \n Download \n Release notes \n Python 3.8.0 \n Oct. 14, 2019 \n Download \n Release notes \n Python 3.7.17 \n June 6, 2023 \n Download \n Release notes \n Python 3.7.16 \n Dec. 6, 2022 \n Download \n Release notes \n Python 3.7.15 \n Oct. 11, 2022 \n Download \n Release notes \n Python 3.7.14 \n Sept. 6, 2022 \n Download \n Release notes \n Python 3.7.13 \n March 16, 2022 \n Download \n Release notes \n Python 3.7.12 \n Sept. 4, 2021 \n Download \n Release notes \n Python 3.7.11 \n June 28, 2021 \n Download \n Release notes \n Python 3.7.10 \n Feb. 15, 2021 \n Download \n Release notes \n Python 3.7.9 \n Aug. 17, 2020 \n Download \n Release notes \n Python 3.7.8 \n June 27, 2020 \n Download \n Release notes \n Python 3.7.7 \n March 10, 2020 \n Download \n Release notes \n Python 3.7.6 \n Dec. 18, 2019 \n Download \n Release notes \n Python 3.7.5 \n Oct. 15, 2019 \n Download \n Release notes \n Python 3.7.4 \n July 8, 2019 \n Download \n Release notes \n Python 3.7.3 \n March 25, 2019 \n Download \n Release notes \n Python 3.7.2 \n Dec. 24, 2018 \n Download \n Release notes \n Python 3.7.1 \n Oct. 20, 2018 \n Download \n Release notes \n Python 3.7.0 \n June 27, 2018 \n Download \n Release notes \n Python 3.6.15 \n Sept. 4, 2021 \n Download \n Release notes \n Python 3.6.14 \n June 28, 2021 \n Download \n Release notes \n Python 3.6.13 \n Feb. 15, 2021 \n Download \n Release notes \n Python 3.6.12 \n Aug. 17, 2020 \n Download \n Release notes \n Python 3.6.11 \n June 27, 2020 \n Download \n Release notes \n Python 3.6.10 \n Dec. 18, 2019 \n Download \n Release notes \n Python 3.6.9 \n July 2, 2019 \n Download \n Release notes \n Python 3.6.8 \n Dec. 24, 2018 \n Download \n Release notes \n Python 3.6.7 \n Oct. 20, 2018 \n Download \n Release notes \n Python 3.6.6 \n June 27, 2018 \n Download \n Release notes \n Python 3.6.5 \n March 28, 2018 \n Download \n Release notes \n Python 3.6.4 \n Dec. 19, 2017 \n Download \n Release notes \n Python 3.6.3 \n Oct. 3, 2017 \n Download \n Release notes \n Python 3.6.2 \n July 17, 2017 \n Download \n Release notes \n Python 3.6.1 \n March 21, 2017 \n Download \n Release notes \n Python 3.6.0 \n Dec. 23, 2016 \n Download \n Release notes \n Python 3.5.10 \n Sept. 5, 2020 \n Download \n Release notes \n Python 3.5.9 \n Nov. 2, 2019 \n Download \n Release notes \n Python 3.5.8 \n Oct. 29, 2019 \n Download \n Release notes \n Python 3.5.7 \n March 18, 2019 \n Download \n Release notes \n Python 3.5.6 \n Aug. 2, 2018 \n Download \n Release notes \n Python 3.5.5 \n Feb. 5, 2018 \n Download \n Release notes \n Python 3.5.4 \n Aug. 8, 2017 \n Download \n Release notes \n Python 3.5.3 \n Jan. 17, 2017 \n Download \n Release notes \n Python 3.5.2 \n June 27, 2016 \n Download \n Release notes \n Python 3.5.1 \n Dec. 7, 2015 \n Download \n Release notes \n Python 3.5.0 \n Sept. 13, 2015 \n Download \n Release notes \n Python 3.4.10 \n March 18, 2019 \n Download \n Release notes \n Python 3.4.9 \n Aug. 2, 2018 \n Download \n Release notes \n Python 3.4.8 \n Feb. 5, 2018 \n Download \n Release notes \n Python 3.4.7 \n Aug. 9, 2017 \n Download \n Release notes \n Python 3.4.6 \n Jan. 17, 2017 \n Download \n Release notes \n Python 3.4.5 \n June 27, 2016 \n Download \n Release notes \n Python 3.4.4 \n Dec. 21, 2015 \n Download \n Release notes \n Python 3.4.3 \n Feb. 25, 2015 \n Download \n Release notes \n Python 3.4.2 \n Oct. 13, 2014 \n Download \n Release notes \n Python 3.4.1 \n May 19, 2014 \n Download \n Release notes \n Python 3.4.0 \n March 17, 2014 \n Download \n Release notes \n Python 3.3.7 \n Sept. 19, 2017 \n Download \n Release notes \n Python 3.3.6 \n Oct. 12, 2014 \n Download \n Release notes \n Python 3.3.5 \n March 9, 2014 \n Download \n Release notes \n Python 3.3.4 \n Feb. 9, 2014 \n Download \n Release notes \n Python 3.3.3 \n Nov. 17, 2013 \n Download \n Release notes \n Python 3.3.2 \n May 15, 2013 \n Download \n Release notes \n Python 3.3.1 \n April 6, 2013 \n Download \n Release notes \n Python 3.3.0 \n Sept. 29, 2012 \n Download \n Release notes \n Python 3.2.6 \n Oct. 12, 2014 \n Download \n Release notes \n Python 3.2.5 \n May 15, 2013 \n Download \n Release notes \n Python 3.2.4 \n April 6, 2013 \n Download \n Release notes \n Python 3.2.3 \n April 10, 2012 \n Download \n Release notes \n Python 3.2.2 \n Sept. 3, 2011 \n Download \n Release notes \n Python 3.2.1 \n July 9, 2011 \n Download \n Release notes \n Python 3.2.0 \n Feb. 20, 2011 \n Download \n Release notes \n Python 3.1.5 \n April 9, 2012 \n Download \n Release notes \n Python 3.1.4 \n June 11, 2011 \n Download \n Release notes \n Python 3.1.3 \n Nov. 27, 2010 \n Download \n Release notes \n Python 3.1.2 \n March 20, 2010 \n Download \n Release notes \n Python 3.1.1 \n Aug. 17, 2009 \n Download \n Release notes \n Python 3.1.0 \n June 26, 2009 \n Download \n Release notes \n Python 3.0.1 \n Feb. 13, 2009 \n Download \n Release notes \n Python 3.0.0 \n Dec. 3, 2008 \n Download \n Release notes \n Python 2.7.18 \n April 20, 2020 \n Download \n Release notes \n Python 2.7.17 \n Oct. 19, 2019 \n Download \n Release notes \n Python 2.7.16 \n March 4, 2019 \n Download \n Release notes \n Python 2.7.15 \n May 1, 2018 \n Download \n Release notes \n Pyt",
+            "published": "",
+            "provenance": "page_read"
+          },
+          {
+            "url": "https://www.python.org/downloads/release/python-3152/",
+            "text": "Notice: This page displays a fallback because interactive scripts did not run. Possible causes include disabled JavaScript or failure to load scripts or stylesheets. \nRelease date: Oct. 25, 2026 \nThis is the second maintenance release of Python 3.15 \nPython 3.15.2 is an expedited security release and the second maintenance release of 3.15, containing around 130 bugfixes, build improvements and documentation changes from 70 contributors since 3.15.1. \nThis is an expedited security release to address the compromised eMudhra intermediate CA keys . These keys are now blocked by the ssl module as a last resort against their use. Normal uses of pip , including to upgrade pip itself, are now safe from attacks based on those compromised keys, even if pip hasn't been updated yet. \nSecurity content in this release \nCVE-2026-115557 gh-160040 : Distrust compromised eMudhra intermediate CA keys \nCVE-2026-114583 gh-160097 : Reject links replacing the destination in tarfile.tar_filter \ngh-160300 : Reject cookies with a negative version in http.cookiejar \nFull Changelog \n macOS \n Download macOS installer \n Windows \n Download Python install manager \n Source release \n Download XZ compressed source tarball \n Version \n Operating system \n Description \n File size \n Sigstore \n SBOM \n SHA-256 checksum \n Gzipped source tarball \n Source release \n 34.2 MB \n .sigstore \n SPDX \n f74e1db0eabd651c d01e4e2a00201bd4 1866abe74869ab71 6f9bf33cbbaa0943 \n XZ compressed source tarball \n Source release \n 26.7 MB \n .sigstore \n SPDX \n 8b5536d280142ecf 6cdfe15d12a21ba1 c65e300bbf7b28a8 d0cdb849575797de \n Android embeddable package (aarch64) \n Android \n 23.2 MB \n .sigstore \n cfd4f0fdaff465ba 62ebf3c3df2c8c41 0d0802fef3f98897 082460df704cfef6 \n Android embeddable package (x86_64) \n Android \n 23.6 MB \n .sigstore \n e5b46c72295e5589 91bbe98415ac29bc 1448aca35a8e660d dfe017e20305cbf8 \n iOS XCframework \n iOS \n 82.2 MB \n .sigstore \n 0f9fc7f61ceb8278 a69fc7ec6089aad8 1789a96fa42f31cf e6d2f5f860d20a62 \n macOS installer \n macOS \n for macOS 10.15 and later \n 78.1 MB \n .sigstore \n 2c6104475535b720 b45774c68b0dfc9f cca2235353cf9ff8 1e05488f89845396 \n Windows installer (64-bit) \n Windows \n Recommended \n 35.9 MB \n .sigstore \n SPDX \n 06e225a228191b0f 4d1dcf6905fbb21b f9f6970d13a2ec63 137ab9bee76f15aa \n Windows installer (32-bit) \n Windows \n 34.3 MB \n .sigstore \n SPDX \n a1040151c8af7a31 dcfa3d4da2648040 806dfe8605062216 6cbebc7747f23027 \n Windows installer (ARM64) \n Windows \n 35.2 MB \n .sigstore \n SPDX \n a3957667a6305f0f a4c5ce6c73def927 ddcad36190b9e27e b4a04e1a9a153c93 \n Windows embeddable package (64-bit) \n Windows \n 13.1 MB \n .sigstore \n SPDX \n d012f3aa29cf0743 6dae8aea1fec0fd1 95c2612a0b059b1f 915ae0afb9ad1f62 \n Windows embeddable package (32-bit) \n Windows \n 11.4 MB \n .sigstore \n SPDX \n 8d20269d37804011 7c9cec11d1ad6c6d 17c6b77774424955 ee180a0f49c6b41e \n Windows embeddable package (ARM64) \n Windows \n 12.4 MB \n .sigstore \n SPDX \n 089eae5e8aba8284 c2ce59df008c1dc9 15af46fd9e8b1227 e3a7f315211567c9",
+            "published": "",
+            "provenance": "page_read"
+          }
+        ],
+        "resolved_query": "site:python.org Python latest stable release",
+        "plan": {
+          "alternative": "site:python.org/downloads/ Python stable releases",
+          "force": true,
+          "query": "site:python.org Python latest stable release",
+          "risk": "release",
+          "route": "research",
+          "time": "now"
+        },
+        "diagnostics": {
+          "accepted": 3,
+          "api_attempts": 1,
+          "candidates": 8,
+          "duration_ms": 5380,
+          "http": [
+            {
+              "duration_ms": 1569,
+              "endpoint": "context",
+              "status": 200
+            }
+          ],
+          "page_read_failures": 0,
+          "page_reads": 3,
+          "rejected": {},
+          "searches": 1,
+          "stage": "evidence_ready"
+        },
+        "warning": "",
+        "result_text": "Bulunan sayfalardan kısa bölümler:\n\n# Python 3.15.0 Note: Python 3.15.0 has been superseded by Python 3.15.2. **Release date:** Oct. 9, 2026 ## Major new features of the 3.15 series, compared to 3.14 ### Release changes - The official Windows 64-bit binaries now use the tail-calling interpreter - The official macOS binaries now install free-threading support by default For more details on the changes to Python 3.15, see What’s new in Python 3.15. # And now for something completely different > > A TUI text adventure through what’s \nYayın/sayfa: 2026-10-26T14:13:04Z · Tarama: 2026-11-15T02:46:18+03:00\n\n# Download the latest version of Python ## Looking for a specific release? 1. Python 3.15.2 Oct. 25, 2026 Download Release notes 2. Python 3.15.1 Oct. 21, 2026 Download Release notes 3. Python",
+        "sources": [
+          {
+            "crawled": "2026-11-15T02:46:18+03:00",
+            "modified": "",
+            "provenance": "page_read",
+            "published": "",
+            "retrieved": "2026-11-15T21:46:27+03:00",
+            "title": "Python Release Python 3.15.0 | Python.org",
+            "url": "https://www.python.org/downloads/release/python-3150/",
+            "verification": "Sayfa doğrudan okundu."
+          },
+          {
+            "crawled": "2026-11-15T07:04:37+03:00",
+            "modified": "",
+            "provenance": "page_read",
+            "published": "",
+            "retrieved": "2026-11-15T21:46:28+03:00",
+            "title": "Download Python | Python.org",
+            "url": "https://www.python.org/downloads/",
+            "verification": "Sayfa doğrudan okundu."
+          },
+          {
+            "crawled": "2026-11-15T07:51:10+03:00",
+            "modified": "",
+            "provenance": "page_read",
+            "published": "",
+            "retrieved": "2026-11-15T21:46:30+03:00",
+            "title": "Python Release Python 3.15.2 | Python.org",
+            "url": "https://www.python.org/downloads/release/python-3152/",
+            "verification": "Sayfa doğrudan okundu."
+          },
+          {
+            "crawled": "2026-11-15T07:51:10+03:00",
+            "published": "2026-10-25T00:00:00Z",
+            "retrieved": "2026-11-15T21:46:26+03:00",
+            "title": "Python Release Python 3.15.2",
+            "url": "https://www.python.org/downloads/latest/",
+            "verification": "Sayfa içeriği ve tarih bilgisi Brave LLM Context üzerinden alındı."
+          },
+          {
+            "crawled": "2026-11-15T20:10:34+03:00",
+            "published": "2026-10-21T15:53:02Z",
+            "retrieved": "2026-11-15T21:46:26+03:00",
+            "title": "What’s new in Python 3.15 — Python 3.15.2 documentation",
+            "url": "https://docs.python.org/3/whatsnew/3.15.html",
+            "verification": "Sayfa içeriği ve tarih bilgisi Brave LLM Context üzerinden alındı."
+          }
+        ]
+      },
+      "route": "network",
+      "rendered": true,
+      "finished_at": "2026-11-15T21:46:42.801487+03:00",
+      "model_failure_category": "",
+      "model_info": {
+        "requested_model": "gpt-6.1-sol",
+        "configured_model": "gpt-6.1-sol",
+        "model_provider": "openai",
+        "routed_model": ""
+      },
+      "elapsed": 22.33,
+      "diagnostics": [
+        {
+          "stage": "decision_started",
+          "request_id": "e8082184d14d4342a941bd4943ce56c1",
+          "duration_ms": 0,
+          "explicit": true
+        },
+        {
+          "stage": "decision",
+          "request_id": "e8082184d14d4342a941bd4943ce56c1",
+          "duration_ms": 4150,
+          "route": "research"
+        },
+        {
+          "request_id": "e8082184d14d4342a941bd4943ce56c1",
+          "accepted": 3,
+          "api_attempts": 1,
+          "candidates": 8,
+          "duration_ms": 5380,
+          "http": [
+            {
+              "duration_ms": 1569,
+              "endpoint": "context",
+              "status": 200
+            }
+          ],
+          "page_read_failures": 0,
+          "page_reads": 3,
+          "rejected": {},
+          "searches": 1,
+          "stage": "evidence_ready"
+        },
+        {
+          "stage": "synthesis",
+          "request_id": "e8082184d14d4342a941bd4943ce56c1",
+          "duration_ms": 9598,
+          "sources": 3,
+          "cached": false
+        },
+        {
+          "stage": "grounding",
+          "request_id": "e8082184d14d4342a941bd4943ce56c1",
+          "duration_ms": 18784,
+          "accepted": 2,
+          "accepted_ids": [
+            "C1",
+            "C2"
+          ],
+          "rejected": {}
+        },
+        {
+          "stage": "review",
+          "request_id": "e8082184d14d4342a941bd4943ce56c1",
+          "duration_ms": 22256,
+          "accepted_ids": [
+            "C1",
+            "C2"
+          ],
+          "supported": 2,
+          "contradicted": 0,
+          "irrelevant": 0,
+          "insufficient": 0,
+          "answers_question": true
+        },
+        {
+          "stage": "completed",
+          "request_id": "e8082184d14d4342a941bd4943ce56c1",
+          "duration_ms": 22262,
+          "verified_claims": 2,
+          "sources": 3
+        }
+      ],
+      "model_phases": [
+        {
+          "phase": "decision",
+          "status": "completed",
+          "output": "{\"route\":\"research\",\"query\":\"site:python.org Python latest stable release\",\"time\":\"now\",\"risk\":\"release\",\"force\":true,\"alternative\":\"site:python.org/downloads/ Python stable releases\"}"
+        },
+        {
+          "phase": "draft",
+          "status": "completed",
+          "output": "{\"claims\":[{\"id\":\"C1\",\"text\":\"Python'un en güncel kararlı sürümü 3.15.2; yayın tarihi 25 Ekim 2026. Resmî Python.org indirme listesi ve sürüm notları bunu destekliyor.\",\"support\":[{\"source\":\"S2\",\"quote\":\"Python releases by version number:\\nRelease version\\nRelease date\\nClick for more\\nPython 3.15.2\\nOct. 25, 2026\\nDownload\\nRelease notes\"},{\"source\":\"S3\",\"quote\":\"Release date: Oct. 25, 2026\\nThis is the second maintenance release of Python 3.15\\nPython 3.15.2 is an expedited security release and the second maintenance release of 3.15,\"},{\"source\":\"S2\",\"quote\":\"3.15\\nbugfix\\nDownload\\n2026-10-09\\n2031-10\\nPEP 790\"}]},{\"id\":\"C2\",\"text\":\"Python 3.16 ön-sürüm aşamasında; kararlı sürümle karıştırılmamalı.\",\"support\":[{\"source\":\"S2\",\"quote\":\"3.16\\npre-release\\nDownload\\n2027-10-06 (planned)\"}]}],\"conclusion\":\"En güncel kararlı sürüm Python 3.15.2'dir.\",\"uncertainty\":\"Değerlendirme sağlanan Python.org sayfa metinleriyle sınırlıdır; ayrıca canlı arama yapılmadı.\"}"
+        },
+        {
+          "phase": "review",
+          "status": "completed",
+          "output": "{\"answers_question\":true,\"supported\":[\"C1\",\"C2\"],\"contradicted\":[],\"irrelevant\":[],\"insufficient\":[]}"
+        }
+      ],
+      "research_verified": true,
+      "budget_reservations": 1,
+      "budget_before": {
+        "known": true,
+        "state": "available",
+        "daily": "7/50",
+        "monthly": "166/500",
+        "renewal": "16 Kasım 2026, 03.00"
+      },
+      "budget_after": {
+        "known": true,
+        "state": "available",
+        "daily": "8/50",
+        "monthly": "167/500",
+        "renewal": "16 Kasım 2026, 03.00"
+      },
+      "brave_http_attempts": 1,
+      "brave_http_responses": 1,
+      "error_category": "",
+      "mode": "Sadece Öneri",
+      "screenshot": ".dev/research-live10-2026-11-15/screens/question-07.png"
+    }
+  ]
+}

@@ -1,0 +1,6761 @@
+"""Phase 5 Yaver Guardian — Opt-in, Lightweight, Deterministic Local Health & Security Monitor.
+
+Design & Safety Invariants:
+- 100% local deterministic monitoring by default: ZERO idle AI requests, ZERO idle tokens,
+  ZERO paid API calls, ZERO heavy continuous daemons (no auditd/Falco/osquery/AIDE daemon).
+- Strictly READ-ONLY: NEVER automatically modifies security settings, kills processes,
+  installs updates, or deletes files.
+- Never collects secrets, private keys, or sensitive file contents (metadata/stat only).
+- Honestly reports unavailable privileged telemetry (e.g., SMART details requiring root/Polkit).
+- Distinguishes genuine degradation from normal Linux page cache (`MemAvailable`), gaming,
+  compilation, and rendering workloads using sustained measurements, hysteresis, cooldowns,
+  and lightweight rolling baselines.
+- Critical alerts are NEVER silently suppressed during gaming or DND; non-critical alerts
+  are deferred appropriately.
+- Exact Arch/CachyOS package vulnerability matching via `security.archlinux.org/all.json`
+  (TTL-cached locally) + `pacman -Q` + `/usr/bin/vercmp`.
+"""
+from __future__ import annotations
+
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+import copy
+import hashlib
+import stat
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import threading
+import time
+import urllib.request
+import uuid
+from typing import Any, Callable
+from zoneinfo import ZoneInfo
+
+import psutil
+
+from .automation import send_kde_notification
+from .contracts import CapabilitySpec, RiskLevel
+
+TZ_ISTANBUL = ZoneInfo("Europe/Istanbul")
+
+DEFAULT_GUARDIAN_THRESHOLDS: dict[str, float] = {
+    "cpu_temp_warn_c": 85.0,
+    "cpu_temp_crit_c": 93.0,
+    "gpu_edge_warn_c": 85.0,
+    "gpu_edge_crit_c": 95.0,
+    "gpu_junction_warn_c": 98.0,
+    "gpu_junction_crit_c": 108.0,
+    "nvme_temp_warn_c": 65.0,
+    "nvme_temp_crit_c": 75.0,
+    "psi_cpu_some_avg60_warn": 35.0,
+    "psi_mem_full_avg60_warn": 10.0,
+    "psi_io_full_avg60_warn": 25.0,
+    "ram_avail_pct_warn": 12.0,
+    "ram_avail_pct_crit": 6.0,
+    "disk_used_pct_warn": 85.0,
+    "disk_used_pct_crit": 93.0,
+    "ssd_io_latency_warn_ms": 25.0,
+    "ssd_io_latency_crit_ms": 60.0,
+    "thermal_trend_delta_c": 18.0,
+    "thermal_trend_explained_cpu_pct": 30.0,
+    "jarvis_pss_warn_mib": 750.0,
+    "jarvis_pss_crit_mib": 1400.0,
+    "cooldown_noncritical_s": 900.0,
+    "cooldown_critical_s": 300.0,
+}
+
+# Finding lifecycle (2026-12-05): each rule is one tracked issue (active -> resolved, or
+# acknowledged by the owner) instead of a new row per scan.
+_SEV_RANK = {"low": 1, "medium": 2, "high": 3, "critical": 4}
+_SECURITY_RULES = frozenset((
+    "auth_failure_burst", "new_listening_port", "persistence_changed", "sensitive_file_changed",
+    "yaver_managed_file_modified", "arch_pkg_vulnerabilities",
+    "realtime_password_access", "realtime_cookie_access", "realtime_persistence_event",
+    "realtime_sensitive_file_event", "realtime_suspicious_process",
+    "realtime_suspicious_network", "realtime_privilege_escalation",
+    "realtime_ransomware_behavior",
+    "malware_eicar_test", "malware_hash_match", "malware_pattern_match",
+    "malware_disguised_executable", "malware_double_extension",
+    "malware_yarax_match", "malware_clamav_match",
+    "suspicious_desktop_launcher", "ransomware_note_detected",
+    "guardian_self_tampered",
+))
+# Event findings describe something that happened (a log event, a new port/unit, a changed
+# file). They stay active until the owner verifies them; a quiet scan does not "resolve" them.
+_STICKY_RULES = frozenset((
+    "auth_failure_burst", "new_listening_port", "persistence_changed", "sensitive_file_changed",
+    "yaver_managed_file_modified", "journal_oom", "journal_amdgpu", "journal_kwin",
+    "realtime_password_access", "realtime_cookie_access", "realtime_persistence_event",
+    "realtime_sensitive_file_event", "realtime_suspicious_process",
+    "realtime_suspicious_network", "realtime_privilege_escalation",
+    "realtime_ransomware_behavior",
+    "malware_eicar_test", "malware_hash_match", "malware_pattern_match",
+    "malware_disguised_executable", "malware_double_extension",
+    "malware_yarax_match", "malware_clamav_match",
+    "suspicious_desktop_launcher", "ransomware_note_detected",
+    "guardian_self_tampered",
+))
+_CRITICAL_REMINDER_S = 3600.0
+CUSTOM_RULE_METRICS: dict[str, tuple[str, str]] = {
+    "cpu_temp_c": ("İşlemci sıcaklığı", "°C"),
+    "gpu_edge_c": ("Ekran kartı sıcaklığı", "°C"),
+    "nvme_temp_c": ("NVMe disk sıcaklığı", "°C"),
+    "cpu_percent": ("İşlemci kullanımı", "%"),
+    "ram_percent": ("Bellek kullanımı", "%"),
+    "ram_avail_pct": ("Boş bellek", "%"),
+    "disk_root_pct": ("Disk kullanımı", "%"),
+    "jarvis_pss_mib": ("Yaver bellek kullanımı", "MiB"),
+}
+_STATE_LABEL_TR = {
+    "critical": "Kritik sorun var",
+    "attention": "Dikkat gerekli",
+    "ok": "Sorun saptanmadı",
+    "partial": "Ölçülen alanlarda sorun yok",
+    "unknown": "Henüz ölçülmedi",
+}
+
+
+def rule_domain(rule_id: str) -> str:
+    rid = str(rule_id or "")
+    if rid in _SECURITY_RULES or rid.startswith(("realtime_", "malware_", "rootkit_", "ransomware_")):
+        return "security"
+    return "health"
+
+
+def format_alert_tr(finding: dict[str, Any]) -> tuple[str, str]:
+    """Concise, modern desktop notification title and <=2-line body for a Guardian finding."""
+    kind = str(finding.get("alert_kind") or "new")
+    area = "Güvenlik" if rule_domain(finding.get("rule_id", "")) == "security" else "Sistem sağlığı"
+    title_txt = " ".join(str(finding.get("title_tr") or "").split()).strip()
+    meas = " ".join(str(finding.get("measurements_tr") or "").split()).strip()
+    if kind == "resolved":
+        line1 = title_txt or "Uyarı normale döndü."
+        return area, f"{line1[:90]}\nDurum normale döndü."
+    if not title_txt:
+        title_txt = "Yeni durum algılandı."
+    if kind == "escalated":
+        # Plain fact instead of an alarming "(kötüleşti)": the current severity of the same event.
+        sev_tr = {"critical": "kritik", "high": "yüksek", "medium": "orta", "low": "düşük"}.get(str(finding.get("severity") or ""), "")
+        if sev_tr:
+            title_txt = f"{title_txt} · önem: {sev_tr}"
+    if meas:
+        # Pass the whole measurement: the desktop formatter keeps plain lines and moves PIDs, paths and file names
+        # to the event detail. Cutting here hid the "PID" marker and left a half sentence ending in "…" on screen.
+        return area, f"{title_txt[:100]}\n{meas[:400]}"
+    return area, title_txt[:140]
+
+
+_GAME_PROCS = frozenset((
+    "cs2", "dota2", "gamescope", "wine64-preloader", "wineserver", "proton",
+    "cyberpunk2077.exe", "eldenring.exe", "valorant", "hl2_linux", "factorio",
+    "minecraft-launcher", "lutris", "heroic", "theforest.exe", "mangohud",
+    "apex", "r5apex.exe", "gta5.exe", "witcher3.exe", "bg3",
+))
+SMART_CHECK_INTERVAL_S = 86400.0  # Daily SSD SMART check (24h)
+DEFAULT_QUICK_SCAN_SCHEDULE: dict[str, Any] = {
+    "enabled": True,
+    "frequency": "daily",
+    "hour": 13,
+    "minute": 0,
+}
+DEFAULT_FULL_SCAN_SCHEDULE: dict[str, Any] = {
+    "enabled": True,
+    "frequency": "weekly",
+    "weekday": 6,  # Pazar
+    "hour": 21,
+    "minute": 0,
+}
+_QUICK_FREQ_SECONDS: dict[str, float] = {
+    "daily": 86400.0,
+    "every_3_days": 3 * 86400.0,
+    "weekly": 7 * 86400.0,
+}
+_FULL_FREQ_SECONDS: dict[str, float] = {
+    "weekly": 7 * 86400.0,
+    "biweekly": 14 * 86400.0,
+    "monthly": 30 * 86400.0,
+}
+
+
+def _normalize_scan_schedule(raw: Any, defaults: dict[str, Any], valid_freqs: set[str]) -> dict[str, Any]:
+    out = dict(defaults)
+    if isinstance(raw, dict):
+        if "enabled" in raw:
+            out["enabled"] = bool(raw["enabled"])
+        freq = str(raw.get("frequency") or out["frequency"]).strip().casefold()
+        if freq == "off":
+            out["enabled"] = False
+            out["frequency"] = "off"
+        elif freq in valid_freqs:
+            out["frequency"] = freq
+        if "hour" in raw:
+            try:
+                out["hour"] = max(0, min(23, int(raw["hour"])))
+            except (TypeError, ValueError):
+                pass
+        if "minute" in raw:
+            try:
+                out["minute"] = max(0, min(59, int(raw["minute"])))
+            except (TypeError, ValueError):
+                pass
+        if "weekday" in defaults and "weekday" in raw:
+            try:
+                out["weekday"] = max(0, min(6, int(raw["weekday"])))
+            except (TypeError, ValueError):
+                pass
+    if not out.get("enabled"):
+        out["frequency"] = out.get("frequency") if out.get("frequency") in valid_freqs else defaults["frequency"]
+    return out
+_COMPILE_PROCS = frozenset((
+    "gcc", "g++", "cc1", "cc1plus", "clang", "clang++", "rustc", "cargo",
+    "ninja", "make", "cmake", "ld", "lld", "mold", "makepkg",
+))
+_RENDER_PROCS = frozenset(("ffmpeg", "blender", "gst-launch-1.0", "x264", "x265", "handbrakecli"))
+
+_SECRET_MASK_RE = re.compile(r"(?i)(token|password|parola|secret|apikey|api_key|authorization)\s*[:=]\s*\S+")
+
+
+def _now_utc_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _iso_to_ts(iso_s: str | None) -> float:
+    try:
+        dt = datetime.fromisoformat(str(iso_s or "").replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return time.time()
+
+
+def _fmt_tr(iso_s: str) -> str:
+    try:
+        dt = datetime.fromisoformat(iso_s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(TZ_ISTANBUL).strftime("%d.%m.%Y %H:%M")
+    except Exception:
+        return "—"
+
+
+def _mask_log_line(line: str) -> str:
+    return _SECRET_MASK_RE.sub(r"\1=[MASKED]", " ".join(str(line or "").split()))[:220]
+
+
+def read_linux_psi() -> dict[str, dict[str, float]]:
+    """Read Linux kernel Pressure Stall Information from /proc/pressure/{cpu,memory,io}."""
+    out: dict[str, dict[str, float]] = {}
+    for res in ("cpu", "memory", "io"):
+        p = Path(f"/proc/pressure/{res}")
+        if not p.is_file():
+            continue
+        entry: dict[str, float] = {}
+        try:
+            for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = line.strip().split()
+                if not parts:
+                    continue
+                kind = parts[0]
+                if kind not in ("some", "full"):
+                    continue
+                for kv in parts[1:]:
+                    if "=" in kv:
+                        k, v = kv.split("=", 1)
+                        try:
+                            entry[f"{kind}_{k}"] = float(v)
+                        except ValueError:
+                            pass
+        except OSError:
+            continue
+        out[res] = entry
+    return out
+
+
+def read_sensors_temps() -> dict[str, Any]:
+    """Read hardware temperatures & hardware-specific crit/max limits via `sensors -j`."""
+    temps: dict[str, Any] = {
+        "cpu_c": None,
+        "gpu_edge_c": None,
+        "gpu_junction_c": None,
+        "gpu_mem_c": None,
+        "nvme_c": None,
+        "ddr_ram_c": None,
+        "gpu_power_w": None,
+        "gpu_power_cap_w": None,
+        "gpu_fan_rpm": None,
+        "hw_limits": {},
+        "available": False,
+    }
+    if not shutil.which("sensors"):
+        return temps
+    try:
+        r = subprocess.run(["sensors", "-j"], capture_output=True, text=True, timeout=3.0, check=False)
+        if r.returncode != 0 or not r.stdout.strip():
+            return temps
+        data = json.loads(r.stdout)
+        temps["available"] = True
+    except Exception:
+        return temps
+
+    for chip, features in (data.items() if isinstance(data, dict) else []):
+        if not isinstance(features, dict):
+            continue
+        low = chip.lower()
+        if any(k in low for k in ("k10temp", "coretemp", "zenpower")):
+            for fname in ("Tctl", "Package id 0", "Tdie", "Tccd1"):
+                f = features.get(fname)
+                if isinstance(f, dict):
+                    for k, v in f.items():
+                        if k.endswith("_input") and isinstance(v, (int, float)) and 0 < v < 150:
+                            temps["cpu_c"] = round(float(v), 1)
+                        elif k.endswith("_crit") and isinstance(v, (int, float)) and 50 < v < 125:
+                            temps["hw_limits"]["cpu_crit"] = round(float(v), 1)
+                        elif k.endswith("_max") and isinstance(v, (int, float)) and 50 < v < 115:
+                            temps["hw_limits"]["cpu_max"] = round(float(v), 1)
+                    if temps["cpu_c"] is not None:
+                        break
+        elif "amdgpu" in low or "nouveau" in low:
+            for key_name, target in (("edge", "gpu_edge_c"), ("junction", "gpu_junction_c"), ("mem", "gpu_mem_c")):
+                f = features.get(key_name)
+                if isinstance(f, dict):
+                    for k, v in f.items():
+                        if k.endswith("_input") and isinstance(v, (int, float)) and 0 < v < 150:
+                            temps[target] = round(float(v), 1)
+                        elif k.endswith("_crit") and isinstance(v, (int, float)) and 40 < v < 140:
+                            temps["hw_limits"][f"{target}_crit"] = round(float(v), 1)
+            ppt = features.get("PPT")
+            if isinstance(ppt, dict):
+                for k, v in ppt.items():
+                    if k.endswith("_average") and isinstance(v, (int, float)) and v >= 0:
+                        temps["gpu_power_w"] = round(float(v), 1)
+                    elif k.endswith("_cap") and isinstance(v, (int, float)) and v > 0:
+                        temps["gpu_power_cap_w"] = round(float(v), 1)
+            fan = features.get("fan1")
+            if isinstance(fan, dict):
+                for k, v in fan.items():
+                    if k.endswith("_input") and isinstance(v, (int, float)) and v >= 0:
+                        temps["gpu_fan_rpm"] = int(round(float(v)))
+        elif "nvme" in low:
+            f = features.get("Composite")
+            if isinstance(f, dict):
+                for k, v in f.items():
+                    if k.endswith("_input") and isinstance(v, (int, float)) and 0 < v < 120:
+                        temps["nvme_c"] = round(float(v), 1)
+                    elif k.endswith("_max") and isinstance(v, (int, float)) and 40 < v < 110:
+                        temps["hw_limits"]["nvme_max"] = round(float(v), 1)
+                    elif k.endswith("_crit") and isinstance(v, (int, float)) and 40 < v < 120:
+                        temps["hw_limits"]["nvme_crit"] = round(float(v), 1)
+        elif "spd5118" in low or "jc42" in low:
+            f = features.get("temp1")
+            if isinstance(f, dict):
+                for k, v in f.items():
+                    if k.endswith("_input") and isinstance(v, (int, float)) and 0 < v < 110:
+                        temps["ddr_ram_c"] = round(float(v), 1)
+                    elif k.endswith("_crit") and isinstance(v, (int, float)) and 40 < v < 110:
+                        temps["hw_limits"]["ddr_ram_crit"] = round(float(v), 1)
+    return temps
+
+
+def read_hardware_profile() -> dict[str, str]:
+    """Read local CPU, GPU, and NVMe model names (read-only, zero privilege)."""
+    cpu_model = ""
+    try:
+        for ln in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+            if ln.lower().startswith("model name"):
+                cpu_model = ln.split(":", 1)[1].strip()
+                break
+    except OSError:
+        pass
+    gpu_model = ""
+    try:
+        if shutil.which("lspci"):
+            r = subprocess.run(["lspci"], capture_output=True, text=True, timeout=2.0, check=False)
+            for ln in (r.stdout or "").splitlines():
+                if any(k in ln.lower() for k in ("vga compatible", "3d controller", "display controller")):
+                    part = ln.split(":", 2)[-1].strip()
+                    gpu_model = re.sub(r"\s*\(rev [^)]+\)$", "", part)
+                    break
+    except Exception:
+        pass
+    nvme_model = ""
+    try:
+        for m in sorted(Path("/sys/block").glob("nvme*n*/device/model")):
+            txt = m.read_text(encoding="utf-8", errors="ignore").strip()
+            if txt:
+                nvme_model = txt
+                break
+    except OSError:
+        pass
+    return {"cpu_model": cpu_model, "gpu_model": gpu_model, "nvme_model": nvme_model}
+
+
+def derive_hardware_thresholds(temps: dict[str, Any], cpu_model: str = "") -> dict[str, float]:
+    """Derive hardware-specific thermal thresholds from real `sensors -j` limits & CPU family."""
+    derived: dict[str, float] = {}
+    limits = (temps or {}).get("hw_limits") or {}
+    # CPU: use sensor crit/max if reported; otherwise derive from AMD Ryzen / Intel TjMax specs
+    cpu_crit = limits.get("cpu_crit")
+    if isinstance(cpu_crit, (int, float)) and 70 <= cpu_crit <= 115:
+        derived["cpu_temp_crit_c"] = round(float(cpu_crit) - 2.0, 1)
+        derived["cpu_temp_warn_c"] = round(float(cpu_crit) - 10.0, 1)
+    elif "ryzen" in cpu_model.casefold():
+        # AMD Ryzen 7000/9000 (Zen 4/5) TjMax is 95°C; Ryzen 5000 (Zen 3) is 90-95°C
+        tjmax = 95.0 if re.search(r"\b[789]\d{3}", cpu_model) else 90.0
+        derived["cpu_temp_crit_c"] = round(tjmax - 2.0, 1)
+        derived["cpu_temp_warn_c"] = round(tjmax - 10.0, 1)
+    elif "intel" in cpu_model.casefold():
+        derived["cpu_temp_crit_c"] = 95.0
+        derived["cpu_temp_warn_c"] = 85.0
+
+    # GPU edge / junction directly from amdgpu/nouveau sensor limits
+    gpu_edge_crit = limits.get("gpu_edge_c_crit")
+    if isinstance(gpu_edge_crit, (int, float)) and 75 <= gpu_edge_crit <= 115:
+        derived["gpu_edge_crit_c"] = round(float(gpu_edge_crit) - 2.0, 1)
+        derived["gpu_edge_warn_c"] = round(float(gpu_edge_crit) - 12.0, 1)
+    gpu_junc_crit = limits.get("gpu_junction_c_crit")
+    if isinstance(gpu_junc_crit, (int, float)) and 85 <= gpu_junc_crit <= 125:
+        derived["gpu_junction_crit_c"] = round(float(gpu_junc_crit) - 2.0, 1)
+        derived["gpu_junction_warn_c"] = round(float(gpu_junc_crit) - 12.0, 1)
+
+    # NVMe directly from NVMe Composite max / crit sensor thresholds
+    nvme_crit = limits.get("nvme_crit")
+    nvme_max = limits.get("nvme_max")
+    if isinstance(nvme_crit, (int, float)) and 60 <= nvme_crit <= 100:
+        derived["nvme_temp_crit_c"] = round(float(nvme_crit) - 2.0, 1)
+    if isinstance(nvme_max, (int, float)) and 55 <= nvme_max <= 95:
+        derived["nvme_temp_warn_c"] = round(float(nvme_max) - 5.0, 1)
+    elif isinstance(nvme_crit, (int, float)) and 60 <= nvme_crit <= 100:
+        derived["nvme_temp_warn_c"] = round(float(nvme_crit) - 10.0, 1)
+    return derived
+
+
+def read_gpu_vram_usage() -> dict[str, Any]:
+    """Read unprivileged AMDGPU/DRM busy% and VRAM usage from sysfs."""
+    out: dict[str, Any] = {"available": False, "gpu_busy_pct": None, "vram_used_mib": None, "vram_total_mib": None, "vram_pct": None}
+    drm = Path("/sys/class/drm")
+    if not drm.is_dir():
+        return out
+    for card in sorted(drm.glob("card[0-9]*/device")):
+        used_p = card / "mem_info_vram_used"
+        total_p = card / "mem_info_vram_total"
+        busy_p = card / "gpu_busy_percent"
+        if used_p.is_file() and total_p.is_file():
+            try:
+                used = int(used_p.read_text(encoding="utf-8").strip())
+                total = int(total_p.read_text(encoding="utf-8").strip())
+                out["available"] = True
+                out["vram_used_mib"] = round(used / (1024 * 1024), 1)
+                out["vram_total_mib"] = round(total / (1024 * 1024), 1)
+                if total > 0:
+                    out["vram_pct"] = round((used / total) * 100.0, 1)
+                if busy_p.is_file():
+                    out["gpu_busy_pct"] = float(busy_p.read_text(encoding="utf-8").strip())
+                break
+            except Exception:
+                continue
+    return out
+
+
+def read_smart_status() -> dict[str, Any]:
+    """Read unprivileged UDisks2 NVMe/ATA SMART (including SmartGetAttributes) + fallback smartctl."""
+    now_ts = int(time.time())
+    out: dict[str, Any] = {
+        "available": False,
+        "udisks_available": False,
+        "privileged_required": False,
+        "measured_at_epoch": now_ts,
+        "devices": [],
+        "udisks_drives": [],
+        "note_tr": "",
+    }
+    # 1. Unprivileged UDisks2 NVMe/ATA SMART (works immediately without root or Polkit!)
+    try:
+        from ..system_info import collect_storage_health
+        sh = collect_storage_health()
+        drives = [d for d in (sh.get("drives") or []) if isinstance(d, dict) and d.get("smart_available")]
+        if drives:
+            out["udisks_available"] = True
+            out["udisks_drives"] = drives[:6]
+            for d in drives[:6]:
+                if d.get("full_smart_available"):
+                    out["available"] = True
+                    out["devices"].append({
+                        "device": d.get("interface") or "NVMe",
+                        "model": str(d.get("model") or ""),
+                        "passed": bool(d.get("critical_warning_clean", True)) and str(d.get("selftest_status") or "").lower() != "failed",
+                        "critical_warning": d.get("critical_warning", ""),
+                        "critical_warning_clean": bool(d.get("critical_warning_clean", True)),
+                        "selftest_status": str(d.get("selftest_status") or ""),
+                        "percentage_used": d.get("wear_percentage_used"),
+                        "available_spare": d.get("available_spare_pct"),
+                        "available_spare_threshold": d.get("available_spare_threshold_pct"),
+                        "temperature_c": d.get("temperature_c"),
+                        "power_on_hours": d.get("power_on_hours"),
+                        "power_cycles": d.get("power_cycles"),
+                        "media_errors": d.get("media_errors", 0),
+                        "num_err_log_entries": d.get("num_err_log_entries"),
+                        "warning_temp_time": d.get("warning_temp_time"),
+                        "critical_temp_time": d.get("critical_temp_time"),
+                        "unsafe_shutdowns": d.get("unsafe_shutdowns"),
+                        "total_data_written_tb": d.get("total_data_written_tb"),
+                        "smart_updated_epoch": d.get("smart_updated_epoch"),
+                        "measured_at_epoch": d.get("smart_updated_epoch") or now_ts,
+                        "source": "udisks2_nvme_smart",
+                    })
+            if out["available"]:
+                out["note_tr"] = "UDisks2 üzerinden ayrıcalıksız tam NVMe SMART (tahmini aşınma, yedek blok, medya hatası, sıcaklık) okunuyor."
+                return out
+    except Exception:
+        pass
+
+    if not shutil.which("smartctl"):
+        out["note_tr"] = (
+            "UDisks2 NVMe sağlığı izleniyor; tam tahmini aşınma ve medya sayaçları için smartctl kurulu değil."
+            if out["udisks_available"] else "smartctl kurulu değil."
+        )
+        return out
+    try:
+        scan = subprocess.run(["smartctl", "--scan"], capture_output=True, text=True, timeout=3.0, check=False)
+        devs = [ln.split()[0] for ln in scan.stdout.splitlines() if ln.strip().startswith("/dev/")]
+    except Exception:
+        devs = []
+    if not devs:
+        out["note_tr"] = "UDisks2 NVMe sağlığı aktif; taranabilir smartctl aygıtı algılanmadı." if out["udisks_available"] else "Taranabilir SMART diski algılanmadı."
+        return out
+    for dev in devs[:4]:
+        try:
+            r = subprocess.run(["smartctl", "-j", "-H", "-A", dev], capture_output=True, text=True, timeout=4.0, check=False)
+            if r.stdout.strip():
+                j = json.loads(r.stdout)
+                msgs = [str(m.get("string") or "") for m in (j.get("smartctl", {}).get("messages") or [])]
+                if any("permission denied" in m.lower() or "operation not permitted" in m.lower() for m in msgs):
+                    out["privileged_required"] = True
+                    continue
+                nvme = j.get("nvme_smart_health_information_log") or {}
+                out["available"] = True
+                out["devices"].append({
+                    "device": dev,
+                    "model": str(j.get("model_name") or ""),
+                    "passed": bool((j.get("smart_status") or {}).get("passed", True)),
+                    "critical_warning": nvme.get("critical_warning", 0),
+                    "percentage_used": nvme.get("percentage_used"),
+                    "available_spare": nvme.get("available_spare"),
+                    "available_spare_threshold": nvme.get("available_spare_threshold"),
+                    "temperature_c": (j.get("temperature") or {}).get("current"),
+                    "power_on_hours": (j.get("power_on_time") or {}).get("hours"),
+                    "power_cycles": nvme.get("power_cycles"),
+                    "media_errors": nvme.get("media_errors", 0),
+                    "num_err_log_entries": nvme.get("num_err_log_entries"),
+                    "warning_temp_time": nvme.get("warning_temp_time"),
+                    "critical_temp_time": nvme.get("critical_temp_time"),
+                    "unsafe_shutdowns": nvme.get("unsafe_shutdowns", 0),
+                    "measured_at_epoch": now_ts,
+                    "source": "smartctl",
+                })
+        except Exception:
+            out["privileged_required"] = True
+    if not out["available"] and out["privileged_required"]:
+        if out["udisks_available"]:
+            out["note_tr"] = (
+                "UDisks2 ile NVMe kritik uyarı, sıcaklık ve çalışma saati izleniyor; "
+                "tahmini aşınma ve medya hata sayacı için Polkit yetkili SMART gerekir."
+            )
+        else:
+            out["note_tr"] = (
+                "Ayrıntılı SMART tahmini aşınma/hata sayacı ayrıcalıklı (Polkit/root) erişim gerektirir; "
+                "salt okunur NVMe sıcaklık (`sensors`) ve disk doluluk oranı izleniyor."
+            )
+    return out
+
+
+def detect_active_workload() -> dict[str, Any]:
+    """Identify legitimate heavy desktop workloads (gaming, compilation, rendering) to avoid false alarms."""
+    games: list[str] = []
+    compiles: list[str] = []
+    renders: list[str] = []
+    try:
+        for p in psutil.process_iter(["name"]):
+            name = str(p.info.get("name") or "").lower()
+            if name in _GAME_PROCS and name not in games:
+                games.append(name)
+            elif name in _COMPILE_PROCS and name not in compiles:
+                compiles.append(name)
+            elif name in _RENDER_PROCS and name not in renders:
+                renders.append(name)
+    except Exception:
+        pass
+    return {
+        "gaming": bool(games),
+        "compiling": bool(compiles),
+        "rendering": bool(renders),
+        "heavy_legitimate": bool(games or compiles or renders),
+        "processes": (games + compiles + renders)[:8],
+    }
+
+
+def read_failed_services() -> dict[str, list[str]]:
+    failed = {"system": [], "user": []}
+    if not shutil.which("systemctl"):
+        return failed
+    for scope, cmd in (
+        ("system", ["systemctl", "--failed", "--no-legend", "--no-pager"]),
+        ("user", ["systemctl", "--user", "--failed", "--no-legend", "--no-pager"]),
+    ):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=3.0, check=False)
+            if r.returncode == 0:
+                for ln in r.stdout.splitlines():
+                    parts = ln.strip().split()
+                    if parts:
+                        unit = parts[0].lstrip("●").strip()
+                        if unit:
+                            failed[scope].append(unit)
+        except Exception:
+            pass
+    return failed
+
+
+_KNOWN_LEGIT_LISTENING_APPS: dict[int, dict[str, Any]] = {
+    27036: {"app": "Steam Uzaktan Oynatma", "steam": True, "packages": frozenset({"steam", "steam-native-runtime"})},
+    27040: {"app": "Steam Yerel Ağ Aktarımı", "steam": True, "packages": frozenset({"steam", "steam-native-runtime"})},
+    27031: {"app": "Steam Yayın Akışı", "steam": True, "packages": frozenset({"steam", "steam-native-runtime"})},
+    27032: {"app": "Steam Yayın Akışı", "steam": True, "packages": frozenset({"steam", "steam-native-runtime"})},
+    1716: {"app": "KDE Connect", "bins": frozenset({"kdeconnectd"}), "packages": frozenset({"kdeconnect"})},
+    5355: {"app": "systemd-resolved (LLMNR)", "system_port": True, "bins": frozenset({"systemd-resolved"}), "packages": frozenset({"systemd"})},
+    5353: {"app": "mDNS / Avahi", "system_port": True, "bins": frozenset({"avahi-daemon", "systemd-resolved"}), "packages": frozenset({"avahi", "systemd"})},
+    631: {"app": "CUPS Yazıcı Servisi", "system_port": True, "bins": frozenset({"cupsd"}), "packages": frozenset({"cups"})},
+    57621: {"app": "Spotify Yerel Keşif", "bins": frozenset({"spotify"}), "packages": frozenset({"spotify", "spotify-launcher"})},
+    8384: {"app": "Syncthing Arayüzü", "bins": frozenset({"syncthing"}), "packages": frozenset({"syncthing"})},
+    22000: {"app": "Syncthing Eşitleme", "bins": frozenset({"syncthing"}), "packages": frozenset({"syncthing"})},
+}
+
+_PORT_SUSPICIOUS_DIRS = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/")
+_TRUSTED_BIN_PREFIXES = ("/usr/bin/", "/usr/sbin/", "/usr/lib/", "/usr/lib32/", "/usr/libexec/", "/bin/", "/sbin/", "/opt/")
+
+
+def _socket_inode_owners() -> dict[str, dict[str, Any]]:
+    """Map socket inode numbers to visible owning processes via `/proc/<pid>/fd` (zero root)."""
+    owners: dict[str, dict[str, Any]] = {}
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return owners
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        fd_dir = f"/proc/{entry}/fd"
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        inodes: list[str] = []
+        for fd_name in fds[:160]:
+            try:
+                link = os.readlink(f"{fd_dir}/{fd_name}")
+            except OSError:
+                continue
+            if link.startswith("socket:[") and link.endswith("]"):
+                inodes.append(link[8:-1])
+        if not inodes:
+            continue
+        pid = int(entry)
+        exe_raw = ""
+        comm = ""
+        try:
+            exe_raw = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            pass
+        try:
+            comm = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            pass
+        deleted = exe_raw.endswith(" (deleted)")
+        exe = exe_raw.replace(" (deleted)", "")
+        info = {"pid": pid, "proc_name": comm or (Path(exe).name if exe else ""), "exe": exe, "exe_deleted": deleted}
+        for ino in inodes:
+            if ino not in owners:
+                owners[ino] = info
+    return owners
+
+
+def _is_verified_steam_exe(exe: str, pkg: str | None) -> bool:
+    """Verify Steam binary by real install path or pacman ownership — NEVER by process name alone."""
+    if not exe:
+        return False
+    low = exe.casefold()
+    if any(low.startswith(d) for d in _PORT_SUSPICIOUS_DIRS) or "/.cache/" in low or "/downloads/" in low:
+        return False
+    if pkg in ("steam", "steam-native-runtime"):
+        return True
+    home_steam = str(Path.home() / ".local/share/Steam").casefold()
+    home_steam_alt = str(Path.home() / ".steam").casefold()
+    if low.startswith((home_steam + "/", home_steam_alt + "/", "/usr/lib/steam/", "/usr/lib32/steam/")):
+        base = Path(exe).name.casefold()
+        if base in ("steam", "steamwebhelper", "steam-runtime-launcher-service", "srt-bwrap", "pressure-vessel-adverb"):
+            return True
+    return False
+
+
+def classify_listening_port(entry: dict[str, Any], *, pkg_lookup: Callable[[str], str | None] | None = None) -> dict[str, Any]:
+    """Classify a listening TCP socket by verified process origin and behavior (never blind name trust)."""
+    port = int(entry.get("port") or 0)
+    public = bool(entry.get("public"))
+    pid = entry.get("pid")
+    proc_name = str(entry.get("proc_name") or "").strip()
+    exe = str(entry.get("exe") or "").strip()
+    exe_deleted = bool(entry.get("exe_deleted"))
+    pkg = entry.get("package")
+    if pkg is None and exe and not exe_deleted and callable(pkg_lookup):
+        pkg = pkg_lookup(exe)
+
+    known = _KNOWN_LEGIT_LISTENING_APPS.get(port)
+    res = {
+        **entry,
+        "package": pkg,
+        "known_service": known["app"] if known else "",
+        "legitimate": False,
+        "suspicious": False,
+        "risk": "low",
+        "origin_class": "unknown",
+        "reason_tr": "",
+    }
+
+    if not public:
+        res.update(legitimate=True, risk="low", origin_class="loopback", reason_tr="Yalnız yerel makine (loopback) bağlantısı.")
+        return res
+
+    # Red flags checked FIRST — even if process claims a legitimate app name or port!
+    exe_low = exe.casefold()
+    if exe_deleted:
+        res.update(
+            suspicious=True, risk="critical", origin_class="deleted_binary",
+            reason_tr=f"Diskten silinmiş program dosyası ({proc_name or '?'}) port {port} üzerinden dinliyor.",
+        )
+        return res
+    if exe and (any(exe_low.startswith(d) for d in _PORT_SUSPICIOUS_DIRS) or "/.cache/" in exe_low):
+        res.update(
+            suspicious=True, risk="critical", origin_class="temp_binary",
+            reason_tr=f"Geçici/önbellek dizinindeki ikili ({exe}) dışa açık port {port} dinliyor.",
+        )
+        return res
+
+    if pid is None and not exe:
+        if known and known.get("system_port"):
+            res.update(
+                legitimate=True, risk="low", origin_class="system_port_unprivileged",
+                reason_tr=f"Bilinen sistem portu ({known['app']}); süreç başka kullanıcı/root yetkisinde (tam süreç doğrulaması için ayrıcalık gerekir).",
+            )
+            return res
+        res.update(
+            legitimate=False, risk="medium", origin_class="hidden_other_user",
+            reason_tr=f"Port {port} dinleyen sürecin sahibi normal kullanıcı yetkisiyle görülemedi.",
+        )
+        return res
+
+    # Verified Steam ports (e.g. 27036 Steam Remote Play, 27040 Steam Local Transfer)
+    if known and known.get("steam"):
+        if _is_verified_steam_exe(exe, pkg):
+            res.update(
+                legitimate=True, risk="low", origin_class="verified_steam",
+                reason_tr=f"Doğrulanan Steam uygulaması ({exe}) — {known['app']}.",
+            )
+            return res
+        res.update(
+            suspicious=True, risk="high", origin_class="impersonation_or_unexpected",
+            reason_tr=f"Steam portu ({port}) doğrulanmayan ikili tarafından dinleniyor: {exe or proc_name}.",
+        )
+        return res
+
+    # Other verified known desktop/system apps
+    if known:
+        exe_base = Path(exe).name.casefold() if exe else ""
+        bins_ok = not known.get("bins") or exe_base in known["bins"]
+        pkg_ok = bool(pkg and pkg in (known.get("packages") or frozenset()))
+        path_ok = bool(exe and any(exe_low.startswith(p) for p in _TRUSTED_BIN_PREFIXES))
+        if (pkg_ok or path_ok) and bins_ok:
+            res.update(
+                legitimate=True, risk="low", origin_class="verified_package",
+                reason_tr=f"Doğrulanan {known['app']} ({pkg or exe}).",
+            )
+            return res
+        res.update(
+            suspicious=True, risk="high", origin_class="impersonation_or_unexpected",
+            reason_tr=f"Bilinen {known['app']} portu ({port}) doğrulanmayan süreçle dinleniyor: {exe or proc_name}.",
+        )
+        return res
+
+    # Unknown port owned by a real pacman-packaged system binary (e.g. local dev server / known app)
+    if pkg and exe and any(exe_low.startswith(p) for p in _TRUSTED_BIN_PREFIXES):
+        res.update(
+            legitimate=False, risk="medium", origin_class="packaged_unknown_port",
+            reason_tr=f"{pkg} paketine ait süreç ({proc_name}) alışılmadık genel port {port} dinliyor.",
+        )
+        return res
+
+    # Unknown unpackaged binary listening publicly
+    res.update(
+        suspicious=True, risk="high", origin_class="unverified_public_listener",
+        reason_tr=f"Paket yöneticisi dışı süreç ({proc_name or '?'} · {exe or 'yol yok'}) dışa açık port {port} dinliyor.",
+    )
+    return res
+
+
+def read_listening_ports(*, resolve_owners: bool = True) -> list[dict[str, Any]]:
+    """Read listening TCP ports without root via `/proc/net/tcp*` and enrich with verified process origin."""
+    listeners: list[dict[str, Any]] = []
+    seen: set[tuple[str, int]] = set()
+    inode_owners = _socket_inode_owners() if resolve_owners else {}
+    for path, ipv6 in (("/proc/net/tcp", False), ("/proc/net/tcp6", True)):
+        p = Path(path)
+        if not p.is_file():
+            continue
+        try:
+            for ln in p.read_text(encoding="utf-8", errors="ignore").splitlines()[1:]:
+                cols = ln.split()
+                if len(cols) < 10 or cols[3] != "0A":  # 0A == TCP_LISTEN
+                    continue
+                addr_hex, port_hex = cols[1].split(":")
+                port = int(port_hex, 16)
+                inode = cols[9]
+                if not ipv6:
+                    b = bytes.fromhex(addr_hex)
+                    ip = ".".join(str(x) for x in reversed(b))
+                    public = ip not in ("127.0.0.1",) and not ip.startswith("127.")
+                else:
+                    ip = "::1" if addr_hex == "00000000000000000000000001000000" else "::" if addr_hex == "0" * 32 else addr_hex
+                    public = ip not in ("::1",)
+                key = (ip, port)
+                if key not in seen:
+                    seen.add(key)
+                    owner = inode_owners.get(inode) or {}
+                    listeners.append({
+                        "ip": ip,
+                        "port": port,
+                        "public": public,
+                        "inode": inode,
+                        "pid": owner.get("pid"),
+                        "proc_name": owner.get("proc_name", ""),
+                        "exe": owner.get("exe", ""),
+                        "exe_deleted": bool(owner.get("exe_deleted")),
+                    })
+        except OSError:
+            continue
+    if resolve_owners and listeners:
+        pub_exes = sorted({os.path.realpath(x["exe"]) for x in listeners if x.get("public") and x.get("exe") and not x.get("exe_deleted")})
+        pkg_map: dict[str, str | None] = {}
+        if pub_exes:
+            try:
+                from .security_investigation import _pacman_owners
+                pkg_map = _pacman_owners(pub_exes, timeout_s=3.0)
+            except Exception:
+                pkg_map = {}
+        listeners = [
+            classify_listening_port(
+                x,
+                pkg_lookup=lambda exe_p: pkg_map.get(os.path.realpath(exe_p)),
+            )
+            for x in listeners
+        ]
+    return listeners
+
+
+def read_ssd_io_stat() -> dict[str, Any]:
+    """Read unprivileged kernel block I/O counters from `/sys/block/nvme*/stat` for latency deltas."""
+    out: dict[str, Any] = {"available": False, "device": "", "reads": 0, "read_ms": 0, "writes": 0, "write_ms": 0}
+    block = Path("/sys/block")
+    if not block.is_dir():
+        return out
+    cands = sorted(block.glob("nvme*n*")) or sorted(block.glob("sd[a-z]"))
+    for dev in cands:
+        st_p = dev / "stat"
+        if not st_p.is_file():
+            continue
+        try:
+            cols = [int(x) for x in st_p.read_text(encoding="utf-8").split()]
+            if len(cols) >= 8:
+                out.update({
+                    "available": True,
+                    "device": dev.name,
+                    "reads": cols[0],
+                    "read_ms": cols[3],
+                    "writes": cols[4],
+                    "write_ms": cols[7],
+                })
+                break
+        except Exception:
+            continue
+    return out
+
+
+def read_incremental_journal(cursor_file: Path, *, max_lines: int = 120) -> dict[str, Any]:
+    """Read new priority>=err journal entries using bounded fields + cursor file (zero daemon, no env leaks)."""
+    res: dict[str, Any] = {
+        "available": False,
+        "oom_events": [],
+        "amdgpu_errors": [],
+        "kwin_errors": [],
+        "auth_failures": [],
+        "crashes": [],
+        "crash_records": [],
+        "other_errors": 0,
+    }
+    if not shutil.which("journalctl"):
+        return res
+    cursor_file.parent.mkdir(parents=True, exist_ok=True)
+    saved_cursor = ""
+    if cursor_file.is_file():
+        try:
+            saved_cursor = cursor_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            saved_cursor = ""
+    cmd = [
+        "journalctl",
+        "-p", "err..emerg",
+        "-n", str(max_lines),
+        "-o", "json",
+        "--output-fields=MESSAGE,_SYSTEMD_UNIT,SYSLOG_IDENTIFIER,PRIORITY,__CURSOR,__REALTIME_TIMESTAMP",
+        "--no-pager",
+    ]
+    if saved_cursor:
+        cmd.append(f"--after-cursor={saved_cursor}")
+    else:
+        cmd.extend(["--since", "-30 min"])
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=4.0, check=False)
+        if r.returncode != 0:
+            return res
+        res["available"] = True
+        last_cursor = saved_cursor
+        for ln in r.stdout.splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                obj = json.loads(ln)
+            except ValueError:
+                continue
+            if obj.get("__CURSOR"):
+                last_cursor = str(obj["__CURSOR"])
+            msg = _mask_log_line(str(obj.get("MESSAGE") or ""))
+            unit = str(obj.get("_SYSTEMD_UNIT") or obj.get("SYSLOG_IDENTIFIER") or "")
+            low = f"{unit} {msg}".lower()
+            if "out of memory" in low or "oom-killer" in low or "killed process" in low:
+                res["oom_events"].append(f"{unit}: {msg}")
+            elif "amdgpu" in low and any(k in low for k in ("reset", "ring", "hang", "fault", "timeout")):
+                res["amdgpu_errors"].append(f"{unit}: {msg}")
+            elif "kwin" in low and any(k in low for k in ("crash", "segfault", "freeze", "assert", "fatal")):
+                res["kwin_errors"].append(f"{unit}: {msg}")
+            elif any(k in low for k in ("authentication failure", "failed password", "invalid user", "polkit")) and "failed" in low:
+                res["auth_failures"].append(f"{unit}: {msg}")
+            elif "systemd-coredump" in low or "dumped core" in low or "segfault" in low:
+                res["crashes"].append(f"{unit}: {msg}")
+                ts_us = obj.get("__REALTIME_TIMESTAMP")
+                when_tr = "Zaman bilinmiyor"
+                if ts_us and str(ts_us).isdigit():
+                    try:
+                        when_tr = datetime.fromtimestamp(int(ts_us) / 1_000_000.0, tz=timezone.utc).astimezone(TZ_ISTANBUL).strftime("%d.%m.%Y %H:%M")
+                    except (OSError, ValueError):
+                        pass
+                app_m = re.search(r"Process\s+\d+\s+\(([^)]+)\)", msg) or re.search(r"^([A-Za-z0-9_.+-]+)\[\d+\]", msg)
+                app_name = (app_m.group(1) if app_m else (unit or "Bilinmeyen uygulama")).strip()[:60]
+                sig_m = re.search(r"dumped core|SIG[A-Z0-9]+|segfault[^.;]*", msg, re.I)
+                reason_tr = sig_m.group(0).strip()[:100] if sig_m else "Neden bilinmiyor (günlük incelemesi gerekir)"
+                res["crash_records"].append({
+                    "app": app_name,
+                    "time_tr": when_tr,
+                    "reason": reason_tr,
+                    "status_tr": "Aktif inceleme",
+                    "resolved": False,
+                })
+            else:
+                res["other_errors"] += 1
+        if last_cursor and last_cursor != saved_cursor:
+            try:
+                cursor_file.write_text(last_cursor, encoding="utf-8")
+            except OSError:
+                pass
+    except Exception:
+        pass
+    return res
+
+
+# Persistence locations (names only) and sensitive files (stat metadata only: never contents).
+_SENSITIVE_PATHS: tuple[tuple[str, str], ...] = (
+    ("ssh_authorized_keys", "~/.ssh/authorized_keys"),
+    ("ssh_authorized_keys2", "~/.ssh/authorized_keys2"),
+    ("ssh_config", "~/.ssh/config"),
+    ("bashrc", "~/.bashrc"),
+    ("bash_profile", "~/.bash_profile"),
+    ("profile", "~/.profile"),
+    ("zshrc", "~/.zshrc"),
+    ("fish_config", "~/.config/fish/config.fish"),
+    ("fish_conf_d", "~/.config/fish/conf.d"),
+    ("environment_d", "~/.config/environment.d"),
+    ("etc_sudoers", "/etc/sudoers"),
+    ("etc_sudoers_d", "/etc/sudoers.d"),
+    ("etc_passwd", "/etc/passwd"),
+    ("etc_shadow", "/etc/shadow"),
+    ("etc_group", "/etc/group"),
+    ("etc_ld_so_preload", "/etc/ld.so.preload"),
+)
+_SENSITIVE_LABELS_TR = {
+    "ssh_authorized_keys": "SSH yetkili anahtarları", "ssh_authorized_keys2": "SSH yetkili anahtarları (2)",
+    "ssh_config": "SSH istemci yapılandırması", "bashrc": "Bash başlangıç dosyası", "bash_profile": "Bash oturum dosyası",
+    "profile": "Oturum profili", "zshrc": "Zsh başlangıç dosyası", "fish_config": "Fish yapılandırması",
+    "fish_conf_d": "Fish conf.d klasörü", "environment_d": "Oturum ortam değişkenleri",
+    "etc_sudoers": "sudoers", "etc_sudoers_d": "sudoers.d klasörü", "etc_passwd": "/etc/passwd",
+    "etc_shadow": "/etc/shadow", "etc_group": "/etc/group", "etc_ld_so_preload": "/etc/ld.so.preload (önyükleme kütüphanesi)",
+}
+_MANAGED_LEDGER = "jarvis-managed-files.json"
+
+
+def _unit_names(directory: Path) -> list[str]:
+    try:
+        return sorted(p.name for p in directory.iterdir()
+                      if p.suffix in (".service", ".timer", ".path", ".socket") and (p.is_file() or p.is_symlink()))
+    except OSError:
+        return []
+
+
+def _sha256_small(path: Path, limit: int = 262_144) -> str:
+    try:
+        if not path.is_file() or path.stat().st_size > limit:
+            return ""
+        import hashlib
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def record_yaver_managed_file(runtime_dir: Path, path: Path, content: str | bytes) -> None:
+    """Remember the exact content Yaver wrote to a persistence file (path + SHA-256), so the
+    health & security monitor can tell Yaver's own units from others by content, not by name."""
+    import hashlib
+    data = content.encode("utf-8") if isinstance(content, str) else bytes(content)
+    ledger = Path(runtime_dir) / _MANAGED_LEDGER
+    try:
+        current = json.loads(ledger.read_text(encoding="utf-8")) if ledger.is_file() else {}
+        if not isinstance(current, dict):
+            current = {}
+    except (OSError, ValueError):
+        current = {}
+    current[str(Path(path).expanduser())] = hashlib.sha256(data).hexdigest()
+    try:
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        tmp = ledger.with_suffix(".tmp")
+        tmp.write_text(json.dumps(dict(list(current.items())[-200:]), ensure_ascii=False), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, ledger)
+    except OSError:
+        pass
+
+
+_PER_ACTOR_RULES = frozenset({"realtime_password_access", "realtime_cookie_access", "realtime_suspicious_process"})
+
+
+_STORE_ALIASES = {"kwalletd": "kwallet"}
+# One access is reported by both observers within seconds (inotify write = critical, fanotify open = high);
+# a known accessor's second report inside this window updates the issue without a second toast.
+_ACTOR_BURST_S = 60.0
+
+
+GUARDIAN_NOTIFICATION_PREFIX = "guardian:"
+
+
+def guardian_notification_key(issue: dict[str, Any]) -> str:
+    """Desktop-notification identity of an issue: replaced while it changes, withdrawn once it is not active.
+    A "resolved" notice is its own short-lived toast; it must not replace (and so lose) the alert it follows."""
+    if issue.get("alert_kind") == "resolved":
+        return ""
+    key = str(issue.get("_issue_key") or issue.get("key") or issue.get("issue_key") or "")
+    return GUARDIAN_NOTIFICATION_PREFIX + key if key else ""
+
+
+def reconcile_guardian_notifications(active_issues: list[dict[str, Any]]) -> list[str]:
+    """Withdraw desktop notifications of issues that were resolved, dismissed or re-evaluated as false alarms."""
+    try:
+        from ..desktop_notifications import reconcile_keyed_notifications
+        live = {guardian_notification_key(i) for i in active_issues}
+        return reconcile_keyed_notifications(GUARDIAN_NOTIFICATION_PREFIX, {k for k in live if k})
+    except Exception:
+        return []
+
+
+def _issue_key_for(rule_id: str, evidence: dict[str, Any]) -> str:
+    """Issue identity. Secret-store access rules get one issue per protected store (`rule:store`),
+    and persistence/sensitive-file events get one issue per target path so a second persistence
+    mechanism (e.g. systemd unit after autostart .desktop) never overwrites or suppresses the first."""
+    if rule_id in ("realtime_password_access", "realtime_cookie_access"):
+        store = str(evidence.get("tag") or evidence.get("category") or "")
+        store = _STORE_ALIASES.get(store, store)
+        if store:
+            return f"{rule_id}:{store}"
+    if rule_id in ("realtime_persistence_event", "realtime_sensitive_file_event"):
+        target = str(evidence.get("target") or evidence.get("path") or "").strip()
+        if target:
+            short = hashlib.sha256(target.encode("utf-8")).hexdigest()[:12]
+            return f"{rule_id}:{short}"
+    return rule_id
+
+
+def _actor_fingerprint(rule_id: str, evidence: dict[str, Any]) -> str:
+    """Who-and-where identity of a realtime finding: store tag + program path (or name when the exe is unknown)."""
+    if rule_id == "realtime_suspicious_process":
+        return str(evidence.get("exe") or evidence.get("name") or "")
+    acc = (evidence.get("accessors") or [{}])[0] or {}
+    who = str(acc.get("exe") or acc.get("name") or "?")
+    store = str(evidence.get("tag") or evidence.get("category") or "")
+    # The inotify observer names the KWallet store "kwalletd", the fanotify access monitor "kwallet": same store.
+    store = _STORE_ALIASES.get(store, store)
+    return f"{store}|{who}"
+
+
+def _is_jarvis_rendered_unit(path: Path) -> bool:
+    """Content provenance, not a name check: the unit (or its .service sibling for a timer) names a Yaver profile
+    and the file is byte-identical to what Yaver renders for that profile in either scheduler mode."""
+    if path.name == "yaver-muhafiz.service":
+        from .guardian_daemon import is_installed_daemon_unit
+        return is_installed_daemon_unit(path)
+    try:
+        service = path if path.suffix == ".service" else path.with_suffix(".service")
+        svc_text = service.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    m = re.search(r'--profile "([^"]+)"', svc_text)
+    if not m:
+        return False
+    from .automation import AutomationService
+    renderer = AutomationService.__new__(AutomationService)
+    renderer.runtime_dir = Path(m.group(1))
+    for disc in (False, True):
+        try:
+            svc, tmr = renderer._render_systemd_units(discovery_only=disc, svc_name=service.name)
+        except Exception:
+            return False
+        if text == (svc if path.suffix == ".service" else tmr):
+            return True
+    return False
+
+
+def load_yaver_managed_files(runtime_dir: Path) -> dict[str, str]:
+    try:
+        data = json.loads((Path(runtime_dir) / _MANAGED_LEDGER).read_text(encoding="utf-8"))
+        return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def read_persistence_and_integrity_metadata() -> dict[str, Any]:
+    """Read persistence entries & sensitive-file metadata ONLY (never reads secret contents!)."""
+    home = Path.home()
+    autostart_dir = home / ".config" / "autostart"
+    systemd_user_dir = home / ".config" / "systemd" / "user"
+    autostart_files = sorted(p.name for p in autostart_dir.glob("*.desktop")) if autostart_dir.is_dir() else []
+    user_units = _unit_names(systemd_user_dir) if systemd_user_dir.is_dir() else []
+    meta_files: dict[str, dict[str, Any]] = {}
+    for label, raw in _SENSITIVE_PATHS:
+        path = Path(os.path.expanduser(raw))
+        try:
+            st = path.stat()  # metadata only; the file itself is never opened
+            meta_files[label] = {"exists": True, "mtime": int(st.st_mtime), "size": int(st.st_size),
+                                 "mode": oct(st.st_mode & 0o7777), "uid": int(st.st_uid)}
+        except PermissionError:
+            meta_files[label] = {"exists": True, "privileged_required": True}
+        except FileNotFoundError:
+            meta_files[label] = {"exists": False}
+        except OSError:
+            meta_files[label] = {"exists": None}
+    return {
+        "autostart_files": autostart_files[:60],
+        "user_systemd_units": user_units[:80],
+        # Unit files are configuration (not secrets): their digest proves which ones Yaver wrote.
+        "user_unit_hashes": {n: _sha256_small(systemd_user_dir / n) for n in user_units[:80]},
+        "user_unit_paths": {n: str(systemd_user_dir / n) for n in user_units[:80]},
+        "autostart_hashes": {n: _sha256_small(autostart_dir / n) for n in autostart_files[:60]},
+        "user_units_local": _unit_names(home / ".local" / "share" / "systemd" / "user")[:60],
+        "system_autostart_files": sorted(p.name for p in Path("/etc/xdg/autostart").glob("*.desktop"))[:120],
+        "system_units": _unit_names(Path("/etc/systemd/system"))[:200],
+        "sensitive_metadata": meta_files,
+    }
+
+
+def _vercmp(v1: str, v2: str) -> int:
+    """Exact Arch Linux version comparison via `/usr/bin/vercmp` (fallback to tuple compare)."""
+    if shutil.which("vercmp"):
+        try:
+            r = subprocess.run(["vercmp", str(v1), str(v2)], capture_output=True, text=True, timeout=2.0, check=False)
+            if r.returncode == 0:
+                return int(r.stdout.strip())
+        except Exception:
+            pass
+    return -1 if str(v1) < str(v2) else (1 if str(v1) > str(v2) else 0)
+
+
+_ARCH_VULN_MEM_CACHE: dict[tuple[str, int, int], tuple[float, dict[str, Any]]] = {}
+
+
+def _stat_mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def check_arch_package_vulnerabilities(
+    cache_path: Path,
+    *,
+    allow_network: bool = True,
+    ttl_s: int = 6 * 3600,
+    installed_override: dict[str, str] | None = None,
+    advisories_override: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Match installed Arch/CachyOS packages against official Arch Security Tracker with exact `vercmp`."""
+    # Fast-path memoization when neither /var/lib/pacman/local nor the advisory cache changed
+    # (eliminates ~552 vercmp subprocess forks every 5-minute Guardian tick!).
+    cache_key: tuple[str, int, int] | None = None
+    if installed_override is None and advisories_override is None:
+        pac_mtime = _stat_mtime_ns(Path("/var/lib/pacman/local"))
+        adv_mtime = _stat_mtime_ns(Path(cache_path))
+        if pac_mtime and adv_mtime:
+            cache_key = (str(Path(cache_path).resolve()), pac_mtime, adv_mtime)
+            cached = _ARCH_VULN_MEM_CACHE.get(cache_key)
+            if cached is not None:
+                cached_at, cached_payload = cached
+                if (time.time() - cached_at) < min(ttl_s, 1800) and (time.time() - (adv_mtime / 1e9)) < ttl_s:
+                    return copy.deepcopy(cached_payload)
+    out: dict[str, Any] = {
+        "available": False,
+        "source": "security.archlinux.org/all.json",
+        "installed_count": 0,
+        "cachyos_specific_count": 0,
+        "arch_tracked_count": 0,
+        "advisory_age_hours": None,
+        "advisory_fresh": False,
+        "matched": [],
+        "note_tr": "",
+    }
+    if installed_override is not None:
+        installed = dict(installed_override)
+    else:
+        if not shutil.which("pacman"):
+            out["note_tr"] = "pacman bulunamadı."
+            return out
+        try:
+            r = subprocess.run(["pacman", "-Q"], capture_output=True, text=True, timeout=4.0, check=False)
+            installed = {}
+            for ln in r.stdout.splitlines():
+                parts = ln.strip().split()
+                if len(parts) == 2:
+                    installed[parts[0]] = parts[1]
+        except Exception as exc:
+            out["note_tr"] = f"pacman -Q okunamadı: {exc}"
+            return out
+    out["installed_count"] = len(installed)
+    # The Arch tracker covers packages that exist in Arch's own repositories. CachyOS's optimized rebuilds
+    # (pkgrel like "1.1") keep the Arch name and upstream version, so they ARE matched by vercmp; only
+    # packages absent from core/extra/multilib (CachyOS-only, AUR, local) are outside its coverage.
+    arch_names: set[str] | None = None
+    if installed_override is None and shutil.which("pacman"):
+        try:
+            rs = subprocess.run(["pacman", "-Slq", "core", "extra", "multilib"], capture_output=True, text=True,
+                                timeout=6.0, check=False)
+            names = {ln.strip() for ln in rs.stdout.splitlines() if ln.strip()}
+            arch_names = names if rs.returncode == 0 and len(names) > 1000 else None
+        except Exception:
+            arch_names = None
+    if arch_names is not None:
+        cachy_pkgs = sorted(p for p in installed if p not in arch_names)
+    else:
+        cachy_pkgs = sorted(p for p in installed if "cachyos" in p.lower())
+    out["cachyos_specific_count"] = len(cachy_pkgs)
+    out["untracked_packages"] = cachy_pkgs[:60]
+    out["arch_tracked_count"] = max(0, len(installed) - len(cachy_pkgs))
+
+    advisories: list[dict[str, Any]] | None = advisories_override
+    if advisories_override is not None:
+        out["advisory_age_hours"] = 0.0
+        out["advisory_fresh"] = True
+    if advisories is None:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_age_s = (time.time() - cache_path.stat().st_mtime) if cache_path.is_file() else 1e9
+        use_cache = cache_path.is_file() and cache_age_s < ttl_s
+        if use_cache:
+            try:
+                advisories = json.loads(cache_path.read_text(encoding="utf-8"))
+                out["advisory_age_hours"] = round(cache_age_s / 3600.0, 2)
+                out["advisory_fresh"] = cache_age_s <= 24 * 3600
+            except Exception:
+                advisories = None
+        if advisories is None and allow_network and os.environ.get("YAVER_SIMULATE_OFFLINE") != "1":
+            try:
+                req = urllib.request.Request(
+                    "https://security.archlinux.org/all.json",
+                    headers={"User-Agent": "YaverLinux-Guardian/0.1 (Arch Security Audit)"},
+                )
+                with urllib.request.urlopen(req, timeout=8.0) as resp:
+                    raw = resp.read(12 * 1024 * 1024)
+                    advisories = json.loads(raw.decode("utf-8"))
+                    if isinstance(advisories, list) and cache_path.parent.is_dir():
+                        cache_path.write_text(json.dumps(advisories, ensure_ascii=False), encoding="utf-8")
+                        out["advisory_age_hours"] = 0.0
+                        out["advisory_fresh"] = True
+            except Exception as exc:
+                if cache_path.is_file():
+                    try:
+                        advisories = json.loads(cache_path.read_text(encoding="utf-8"))
+                        age_h = round((time.time() - cache_path.stat().st_mtime) / 3600.0, 2)
+                        out["advisory_age_hours"] = age_h
+                        out["advisory_fresh"] = age_h <= 24.0
+                        out["note_tr"] = f"Çevrimdışı önbellekteki Arch kayıtları kullanıldı ({age_h} sa önce)."
+                    except Exception:
+                        out["note_tr"] = f"Arch güvenlik takipçisine erişilemedi: {exc}"
+                else:
+                    out["note_tr"] = f"Arch güvenlik takipçisine erişilemedi: {exc}"
+
+    if not isinstance(advisories, list):
+        return out
+
+    out["available"] = True
+    matched: list[dict[str, Any]] = []
+    unaffected_critical: list[dict[str, Any]] = []
+    for adv in advisories:
+        if not isinstance(adv, dict):
+            continue
+        status = str(adv.get("status") or "").strip().lower()
+        if status not in ("vulnerable", "fixed", "testing"):
+            continue
+        pkgs = adv.get("packages") or []
+        fixed_ver = str(adv.get("fixed") or "").strip()
+        affected_ver = str(adv.get("affected") or "").strip()
+        severity = str(adv.get("severity") or "Unknown").strip()
+        sev_low = severity.lower()
+        adv_name = str(adv.get("name") or "")
+        issues = list(adv.get("issues") or [])[:4]
+        adv_type = str(adv.get("type") or "")
+        any_affected_in_adv = False
+        checked_reasons: list[str] = []
+        for pkg in pkgs:
+            pkg_s = str(pkg)
+            inst_ver = installed.get(pkg_s)
+            if not inst_ver:
+                if sev_low == "critical":
+                    checked_reasons.append(f"{pkg_s} kurulu değil")
+                continue
+            is_vuln = False
+            if fixed_ver:
+                if _vercmp(inst_ver, fixed_ver) < 0:
+                    is_vuln = True
+                elif sev_low == "critical":
+                    checked_reasons.append(f"{pkg_s} {inst_ver} >= {fixed_ver} (düzeltilmiş)")
+            elif status == "vulnerable":
+                if not affected_ver or _vercmp(inst_ver, affected_ver) <= 0:
+                    is_vuln = True
+                elif sev_low == "critical":
+                    checked_reasons.append(f"{pkg_s} {inst_ver} etkilenen sürümün üzerinde")
+            if is_vuln:
+                any_affected_in_adv = True
+                remediation_tr = (
+                    f"Arch/CachyOS güvenliği için kısmi güncelleme yerine onaylı tam sistem güncellemesiyle `{pkg_s}` paketini {fixed_ver} veya üstüne yükseltin (otomatik kurulum yapılmaz)."
+                    if fixed_ver
+                    else f"`{pkg_s}` için henüz düzeltme sürümü yayınlanmadı; ilgili servisi kısıtlayın veya güncel duyuruyu izleyin."
+                )
+                matched.append({
+                    "package": pkg_s,
+                    "installed": inst_ver,
+                    "fixed": fixed_ver or "henüz yok",
+                    "severity": severity,
+                    "avg": adv_name,
+                    "issues": issues,
+                    "type": adv_type,
+                    "applicability": "affected",
+                    "remediation_tr": remediation_tr,
+                })
+        if sev_low == "critical" and not any_affected_in_adv and checked_reasons:
+            unaffected_critical.append({
+                "avg": adv_name,
+                "packages": [str(p) for p in pkgs[:4]],
+                "severity": severity,
+                "issues": issues,
+                "type": adv_type,
+                "applicability": "unaffected",
+                "reason_tr": "; ".join(checked_reasons[:3]),
+            })
+    # Sort Critical/High first
+    rank = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+    matched.sort(key=lambda m: (rank.get(m["severity"].lower(), 4), m["package"]))
+    out["matched"] = matched[:40]
+    out["unaffected_critical"] = unaffected_critical[:20]
+    if matched:
+        out["applicability"] = "affected"
+    elif out["advisory_fresh"]:
+        out["applicability"] = "unaffected"
+    else:
+        out["applicability"] = "unknown"
+    if cache_key is not None and out.get("available"):
+        # Re-read adv_mtime in case network refresh updated cache_path during this call
+        final_key = (cache_key[0], cache_key[1], _stat_mtime_ns(Path(cache_path)))
+        _ARCH_VULN_MEM_CACHE.clear()
+        _ARCH_VULN_MEM_CACHE[final_key] = (time.time(), copy.deepcopy(out))
+    return out
+
+
+def classify_vulnerability_status(vulns: dict[str, Any] | None) -> dict[str, Any]:
+    """Distinguish affected, unaffected, and unknown security status honestly."""
+    v = vulns if isinstance(vulns, dict) else {}
+    available = bool(v.get("available"))
+    fresh = bool(v.get("advisory_fresh", False))
+    matched = [m for m in (v.get("matched") or []) if isinstance(m, dict)]
+    unaffected_crit = [u for u in (v.get("unaffected_critical") or []) if isinstance(u, dict)]
+    cachy_cnt = int(v.get("cachyos_specific_count") or 0)
+    age_h = v.get("advisory_age_hours")
+
+    affected_crit = [m for m in matched if str(m.get("severity") or "").lower() == "critical"]
+    affected_high = [m for m in matched if str(m.get("severity") or "").lower() == "high"]
+
+    unknown_reasons: list[str] = []
+    if not available:
+        unknown_reasons.append(str(v.get("note_tr") or "Arch güvenlik duyurularına erişilemedi."))
+    elif not fresh:
+        age_txt = f" ({age_h:.1f} saat eski)" if isinstance(age_h, (int, float)) else ""
+        unknown_reasons.append(f"Güvenlik duyuru önbelleği güncel değil{age_txt}.")
+    if cachy_cnt > 0:
+        names = [str(n) for n in (v.get("untracked_packages") or [])][:8]
+        kernels = [n for n in (v.get("untracked_packages") or []) if str(n).startswith("linux-")]
+        unknown_reasons.append(
+            f"Arch depolarında bulunmayan {cachy_cnt} paket (CachyOS'a özel, AUR veya yerel) Arch Security Tracker "
+            f"kapsamında değil" + (f"; çekirdek dâhil: {', '.join(kernels[:3])}" if kernels else "")
+            + (f" (ör. {', '.join(names)})" if names else "") + "."
+        )
+
+    if affected_crit or affected_high or matched:
+        applicability = "affected"
+    elif not available or not fresh:
+        applicability = "unknown"
+    else:
+        applicability = "unaffected"
+
+    return {
+        "applicability": applicability,
+        "available": available,
+        "advisory_fresh": fresh,
+        "coverage_complete": bool(available and fresh and cachy_cnt == 0),
+        "affected_critical": affected_crit,
+        "affected_high": affected_high,
+        "affected_all": matched,
+        "unaffected_critical": unaffected_crit,
+        "unknown_reasons": unknown_reasons,
+    }
+
+
+def sample_jarvis_self_pss_mib() -> tuple[float, int]:
+    """Measure Yaver's own process tree PSS (MiB) and descendant count."""
+    total, count, _breakdown = sample_jarvis_tree_breakdown()
+    return total, count
+
+
+def sample_jarvis_tree_breakdown() -> tuple[float, int, dict[str, Any]]:
+    """Yaver process tree PSS split into Yaver's own Python processes ("core") and the AI
+    provider / helper processes it started (Codex, Gemini/AGY, Node MCP, browser)."""
+    root_pid = os.getpid()
+    children_map: dict[int, list[int]] = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        try:
+            st = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
+            rp = st.rfind(")")
+            if rp == -1:
+                continue
+            ppid = int(st[rp + 2:].split()[1])
+            children_map.setdefault(ppid, []).append(pid)
+        except Exception:
+            continue
+    pids: list[int] = []
+    stack = [root_pid]
+    seen = set()
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        pids.append(cur)
+        stack.extend(children_map.get(cur, []))
+    total_kb = 0
+    core_kb = 0
+    by_name: dict[str, int] = {}
+    for pid in pids:
+        try:
+            pss_kb = 0
+            for ln in Path(f"/proc/{pid}/smaps_rollup").read_text(encoding="utf-8", errors="ignore").splitlines():
+                if ln.startswith("Pss:"):
+                    pss_kb = int(ln.split()[1])
+                    break
+            total_kb += pss_kb
+            name = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="ignore").strip() or "?"
+            if pid == root_pid:
+                core_kb += pss_kb
+            else:
+                if name.startswith("python"):
+                    from ..diagnostics import _worker_role_from_cmdline
+                    name = _worker_role_from_cmdline(pid)
+                by_name[name] = by_name.get(name, 0) + pss_kb
+        except Exception:
+            pass
+    helpers = {k: round(v / 1024.0, 1) for k, v in sorted(by_name.items(), key=lambda kv: -kv[1]) if v >= 1024}
+    return round(total_kb / 1024.0, 1), len(pids), {"core_mib": round(core_kb / 1024.0, 1), "helpers_mib": dict(list(helpers.items())[:6])}
+
+
+class GuardianService:
+    """Proactive, lightweight local system health & security monitor backed by `tasks.sqlite3`."""
+
+    def __init__(
+        self,
+        runtime_dir: Path,
+        *,
+        on_alert: Callable[[dict[str, Any], bool], None] | None = None,
+        on_changed: Callable[[], None] | None = None,
+        dnd_getter: Callable[[], bool] | None = None,
+    ) -> None:
+        self.runtime_dir = Path(runtime_dir)
+        self.db_path = self.runtime_dir / "tasks.sqlite3"
+        self.cursor_path = self.runtime_dir / "guardian.cursor"
+        self.advisory_cache = self.runtime_dir / "arch_advisories_cache.json"
+        self._on_alert = on_alert
+        self._on_changed = on_changed
+        self._dnd_getter = dnd_getter or (lambda: False)
+        self._lock = threading.RLock()
+        self._closed = False
+        self._last_scan: dict[str, Any] = {}
+        self._last_snap: dict[str, Any] = {}
+        self._last_alert_ts: dict[str, float] = {}
+        self._prev_ssd_io: dict[str, Any] | None = None
+        self._prev_cpu_times: tuple[float, float] | None = None
+        self._authorized_smart_cache: dict[str, Any] | None = None
+        self._smart_cache: dict[str, Any] | None = None
+        self._smart_cache_ts: float = 0.0
+        self._failed_svc_cache: dict[str, list[str]] | None = None
+        self._failed_svc_cache_ts: float = 0.0
+        self._config_cache: dict[str, Any] | None = None
+        self._config_cache_sig: tuple[int, int, int, int] | None = None
+        self._last_baseline_write_ts: float = 0.0
+        self._last_baseline_sig: tuple[Any, ...] | None = None
+        self._wal_initialized: bool = False
+        self._privileged_smart_fn: Callable[[], dict[str, Any]] | None = None
+        self._learning_profiler = None
+        self._hw_profile_cache: dict[str, str] | None = None
+        self._realtime_monitor = None
+        self._last_security_investigation: dict[str, Any] = {}
+        self._last_malware_scan: dict[str, Any] = {}
+        self._scan_cancel_event: threading.Event | None = None
+        self._scan_progress: dict[str, Any] = {"running": False, "mode": "", "scanned": 0, "total": 0, "current": ""}
+        self._on_security_update_progress: Callable[[dict[str, Any]], None] | None = None
+        self._security_update_progress: dict[str, Any] = {
+            "running": False, "completed": 0, "total": 6, "stage_tr": "",
+            "succeeded": [], "failed": [], "skipped": [], "status": "", "summary_tr": "", "finished_at_tr": "",
+        }
+        self._last_remediation: dict[str, Any] = {}
+        self._remediations: list[dict[str, Any]] = []
+        from .guardian_feeds import GuardianFeedManager
+        feed_base = self.runtime_dir.parent if self.runtime_dir.name == "actions" else self.runtime_dir
+        self.feed_manager = GuardianFeedManager(feed_base)
+        self.scan_cache_path = feed_base / "guardian-scan-cache.sqlite3"
+        self._init_schema()
+
+    def start_realtime(self, *, extra_watches: list[dict[str, Any]] | None = None, force_local: bool = False) -> bool:
+        """Start lightweight unprivileged real-time inotify + /proc/network security monitor.
+
+        Core security monitoring (password stores, system integrity, persistence, network, processes)
+        runs independently of real-time antivirus file/download scanning (`antivirus_realtime_enabled`).
+        """
+        from .guardian_daemon import is_daemon_holding_lock
+        from .realtime_guardian import RealtimeGuardianMonitor
+        cfg = self.get_config()
+        av_rt_on = bool(cfg.get("antivirus_realtime_enabled", False))
+        with self._lock:
+            if not force_local and extra_watches is None and is_daemon_holding_lock(self.runtime_dir):
+                return True
+            if self._realtime_monitor is not None and self._realtime_monitor.is_running():
+                self._realtime_monitor.set_antivirus_realtime_enabled(av_rt_on)
+                return True
+            self._realtime_monitor = RealtimeGuardianMonitor(
+                on_finding=self.ingest_realtime_finding,
+                managed_ledger_fn=lambda: load_yaver_managed_files(self.runtime_dir),
+                extra_watches=extra_watches,
+                enable_antivirus_realtime=av_rt_on,
+                scan_cache_path=self.scan_cache_path,
+                access_state_file=self.runtime_dir / "guardian-access.last",
+                permission_checker=self.has_active_permission,
+                feed_manager=self.feed_manager,
+            )
+            ok = self._realtime_monitor.start()
+        if callable(self._on_changed):
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+        return ok
+
+    def close(self) -> None:
+        """Final shutdown: stop live monitoring; a scan still running in the background finishes without touching
+        the profile again (no directory or database is re-created after the owner's process let it go)."""
+        self._closed = True
+        self.stop_realtime()
+
+    def stop_realtime(self) -> None:
+        with self._lock:
+            mon = self._realtime_monitor
+            self._realtime_monitor = None
+        if mon is not None:
+            mon.stop()
+        if callable(self._on_changed):
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+
+    def realtime_status(self) -> dict[str, Any]:
+        with self._lock:
+            mon = self._realtime_monitor
+        if mon is None:
+            from .guardian_daemon import is_daemon_holding_lock, read_daemon_heartbeat
+            cfg = self.get_config()
+            if is_daemon_holding_lock(self.runtime_dir):
+                hb = read_daemon_heartbeat(self.runtime_dir)
+                av_on = bool(hb.get("antivirus_realtime_enabled", cfg.get("antivirus_realtime_enabled", False)))
+                av_alive = bool(hb.get("antivirus_worker_alive", av_on))
+                return {
+                    "active": bool(hb.get("active", cfg.get("realtime_enabled", True))),
+                    "via_daemon": True,
+                    "engine": "Guardian arka plan hizmeti (kesintisiz inotify + fanotify)",
+                    "antivirus_realtime_enabled": av_on,
+                    "antivirus_worker_alive": av_alive,
+                    "antivirus_watched_paths": int(hb.get("antivirus_watched_paths") or (3 if av_on else 0)),
+                    "privileged_fanotify_available": False,
+                    "access_monitor": {},
+                    "watched_paths": int(hb.get("watched_paths") or 0),
+                    "watched_categories": {
+                        "password_store": 1, "browser_cookies": 1, "sensitive_system": 1, "persistence": 1,
+                        "downloads": 1 if av_on else 0, "ransomware_watch": 1 if av_on else 0,
+                    },
+                    "events_seen": int(hb.get("events_seen") or 0),
+                    "legitimate_ignored": 0,
+                    "alerts_emitted": int(hb.get("alerts_emitted") or 0),
+                    "error": "",
+                }
+            return {
+                "active": False,
+                "via_daemon": False,
+                "engine": "Linux inotify + /proc süreç/ağ izleyicisi",
+                "antivirus_realtime_enabled": bool(cfg.get("antivirus_realtime_enabled", False)),
+                "antivirus_worker_alive": False,
+                "antivirus_watched_paths": 0,
+                "privileged_fanotify_available": False,
+                "access_monitor": {},
+                "watched_paths": 0,
+                "watched_categories": {
+                    "password_store": 0, "browser_cookies": 0, "sensitive_system": 0, "persistence": 0,
+                    "downloads": 0, "ransomware_watch": 0,
+                },
+                "events_seen": 0,
+                "legitimate_ignored": 0,
+                "alerts_emitted": 0,
+                "error": "",
+            }
+        return mon.status()
+
+    def ingest_realtime_finding(self, finding: dict[str, Any]) -> dict[str, Any]:
+        """Process a real-time security finding through lifecycle, persistence, KDE notification & optional voice."""
+        if self._closed:
+            return dict(finding)
+        f = dict(finding)
+        ev = f.get("evidence") if isinstance(f.get("evidence"), dict) else {}
+        # Never trust arbitrary external filenames/cmdlines to skip alerts; only explicit internal test flag
+        if ev.get("test_event") is True:
+            return {**f, "ignored_test_artifact": True}
+        # Respect active scoped user permissions (canonical path + verified SHA-256 + scope)
+        from .guardian_alerts import extract_issue_actor_and_scope
+        actor = extract_issue_actor_and_scope(f)
+        if actor["exe_clean"] and self.has_active_permission(actor["exe_clean"], actor["scope"]):
+            return {**f, "suppressed_by_permission": True}
+        cfg = self.get_config()
+        is_crit = f.get("severity") == "critical" or bool(f.get("immediate_action_needed"))
+        if is_crit and cfg.get("notify_spoken_critical"):
+            f["notify_spoken"] = True
+        now_ts = _iso_to_ts(f.get("created_at"))
+        in_game = bool(detect_active_workload().get("gaming"))
+        in_dnd = bool(self._dnd_getter()) if callable(self._dnd_getter) else False
+        notify, resolved = self._apply_lifecycle([f], {}, now_ts=now_ts, cfg=cfg, resolve_prefix="__realtime_never__")
+        self._deliver(notify, resolved, now_ts=now_ts, in_game=in_game, in_dnd=in_dnd)
+        if callable(self._on_changed):
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+        return f
+
+    def run_security_investigation(self) -> dict[str, Any]:
+        """Run on-demand read-only process/network/persistence investigation and cache summary."""
+        from .security_investigation import investigate
+        res = investigate()
+        self._last_security_investigation = res
+        if callable(self._on_changed):
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+        return res
+
+    def bind_privileged_smart_inspector(self, fn: Callable[[], dict[str, Any]]) -> None:
+        """Bind existing Polkit-gated `system_ops.inspect_privileged_hardware_info(target='smart_nvme')`."""
+        self._privileged_smart_fn = fn
+
+    def bind_learning_profiler(self, profiler: Any) -> None:
+        """Bind Phase 6 GuardianBehaviorProfiler (read-only/passive workload baselines; NEVER weakens security)."""
+        self._learning_profiler = profiler
+
+    def request_authorized_smart_inspection(self) -> dict[str, Any]:
+        """Explicit user-triggered optional SMART inspection via existing Polkit helper (NEVER unattended)."""
+        if not callable(self._privileged_smart_fn):
+            return {
+                "ok": False,
+                "error": "Yetkili Guardian SMART denetimi bu oturuma bağlı değil; salt okunur NVMe sıcaklık ve disk kapasitesi izlenmeye devam ediyor.",
+            }
+        res = self._privileged_smart_fn()
+        if isinstance(res, dict) and res.get("ok"):
+            cached = dict(res)
+            cached["measured_at_epoch"] = int(time.time())
+            if not cached.get("devices") and isinstance(cached.get("nvme_health"), dict):
+                nv = cached["nvme_health"]
+                cached["devices"] = [{
+                    "device": str(cached.get("device") or "NVMe"),
+                    "model": str(cached.get("model_name") or ""),
+                    "passed": bool(cached.get("smart_passed", True)),
+                    "critical_warning": nv.get("critical_warning", 0),
+                    "percentage_used": nv.get("percentage_used"),
+                    "available_spare": nv.get("available_spare"),
+                    "available_spare_threshold": nv.get("available_spare_threshold"),
+                    "temperature_c": nv.get("temperature"),
+                    "power_on_hours": nv.get("power_on_hours"),
+                    "power_cycles": nv.get("power_cycles"),
+                    "media_errors": nv.get("media_errors", 0),
+                    "num_err_log_entries": nv.get("num_err_log_entries"),
+                    "warning_temp_time": nv.get("warning_temp_time"),
+                    "critical_temp_time": nv.get("critical_temp_time"),
+                    "unsafe_shutdowns": nv.get("unsafe_shutdowns"),
+                    "data_units_written": nv.get("data_units_written"),
+                    "measured_at_epoch": cached["measured_at_epoch"],
+                    "source": "polkit_smartctl",
+                }]
+            self._authorized_smart_cache = cached
+        return res if isinstance(res, dict) else {"ok": False, "error": "SMART yanıtı alınamadı."}
+
+    def _db_file_sig(self) -> tuple[int, int, int, int]:
+        try:
+            st_db = self.db_path.stat()
+            a, b = int(st_db.st_mtime_ns), int(st_db.st_size)
+        except OSError:
+            a, b = 0, 0
+        wal = Path(f"{self.db_path}-wal")
+        try:
+            st_wal = wal.stat()
+            c, d = int(st_wal.st_mtime_ns), int(st_wal.st_size)
+        except OSError:
+            c, d = 0, 0
+        return (a, b, c, d)
+
+    def _connect(self):
+        if self._closed:
+            raise RuntimeError("Guardian kapatıldı; veritabanı yeniden açılmaz.")
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        if not self._wal_initialized:
+            conn.execute("PRAGMA journal_mode=WAL")
+            self._wal_initialized = True
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA busy_timeout=5000")
+        return closing(conn)
+
+    def _init_schema(self) -> None:
+        with self._lock, self._connect() as conn:
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS guardian_config (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS guardian_findings (
+                    id TEXT PRIMARY KEY,
+                    rule_id TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    component TEXT NOT NULL,
+                    title_tr TEXT NOT NULL,
+                    measurements_tr TEXT NOT NULL,
+                    evidence_json TEXT NOT NULL DEFAULT '{}',
+                    possible_cause_tr TEXT NOT NULL DEFAULT '',
+                    confidence TEXT NOT NULL DEFAULT 'yüksek',
+                    recommended_action_tr TEXT NOT NULL DEFAULT '',
+                    immediate_action_needed INTEGER NOT NULL DEFAULT 0,
+                    notified INTEGER NOT NULL DEFAULT 0,
+                    deferred_reason TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_guardian_findings_time ON guardian_findings(created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS guardian_issues (
+                    key TEXT PRIMARY KEY,
+                    rule_id TEXT NOT NULL,
+                    domain TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    component TEXT NOT NULL DEFAULT '',
+                    title_tr TEXT NOT NULL,
+                    measurements_tr TEXT NOT NULL DEFAULT '',
+                    evidence_json TEXT NOT NULL DEFAULT '{}',
+                    possible_cause_tr TEXT NOT NULL DEFAULT '',
+                    confidence TEXT NOT NULL DEFAULT '',
+                    recommended_action_tr TEXT NOT NULL DEFAULT '',
+                    finding_class TEXT NOT NULL DEFAULT 'suspected',
+                    status TEXT NOT NULL DEFAULT 'active',
+                    first_seen TEXT NOT NULL,
+                    last_seen TEXT NOT NULL,
+                    resolved_at TEXT NOT NULL DEFAULT '',
+                    acknowledged_at TEXT NOT NULL DEFAULT '',
+                    acknowledged_severity TEXT NOT NULL DEFAULT '',
+                    occurrences INTEGER NOT NULL DEFAULT 1,
+                    notified_severity TEXT NOT NULL DEFAULT '',
+                    last_notified_at REAL NOT NULL DEFAULT 0,
+                    deferred_reason TEXT NOT NULL DEFAULT '',
+                    resolution_tr TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_guardian_issues_status ON guardian_issues(status, last_seen DESC);
+
+                CREATE TABLE IF NOT EXISTS guardian_baselines (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    recorded_at TEXT NOT NULL,
+                    cpu_pct REAL,
+                    ram_avail_pct REAL,
+                    cpu_temp_c REAL,
+                    gpu_edge_c REAL,
+                    jarvis_pss_mib REAL,
+                    public_ports_json TEXT NOT NULL DEFAULT '[]',
+                    persistence_json TEXT NOT NULL DEFAULT '{}'
+                );
+
+                CREATE TABLE IF NOT EXISTS guardian_permissions (
+                    id TEXT PRIMARY KEY,
+                    app_name TEXT NOT NULL,
+                    exe_path TEXT NOT NULL,
+                    exe_sha256 TEXT NOT NULL DEFAULT '',
+                    package_name TEXT NOT NULL DEFAULT '',
+                    scope TEXT NOT NULL,
+                    grant_type TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL DEFAULT '',
+                    revoked_at TEXT NOT NULL DEFAULT '',
+                    reason_tr TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_guardian_permissions_lookup
+                    ON guardian_permissions(status, exe_path, scope);
+
+                CREATE TABLE IF NOT EXISTS guardian_deleted_history (
+                    key TEXT PRIMARY KEY,
+                    deleted_at TEXT NOT NULL
+                );
+            """)
+
+    def get_state(self, key: str, default: Any = None) -> Any:
+        """Read persistent JSON state from `guardian_config`."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT value_json FROM guardian_config WHERE key = ?",
+                (str(key),),
+            ).fetchone()
+        if not row:
+            return default
+        try:
+            return json.loads(row["value_json"])
+        except Exception:
+            return default
+
+    def set_state(self, key: str, value: Any) -> None:
+        """Persist JSON state into `guardian_config`."""
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO guardian_config(key, value_json) VALUES (?, ?)",
+                (str(key), json.dumps(value, ensure_ascii=False)),
+            )
+
+    def get_config(self) -> dict[str, Any]:
+        with self._lock:
+            sig = self._db_file_sig()
+            if self._config_cache is not None and self._config_cache_sig == sig:
+                return json.loads(json.dumps(self._config_cache))
+            cfg: dict[str, Any] = {
+                "enabled": True,
+                "realtime_enabled": True,
+                # New installs default to OFF for realtime AV file/download scanning; existing installs preserve preference below.
+                "antivirus_realtime_enabled": False,
+                "notify_spoken_critical": False,
+                "interval_seconds": 300,
+                "quick_scan_schedule": dict(DEFAULT_QUICK_SCAN_SCHEDULE),
+                "full_scan_schedule": dict(DEFAULT_FULL_SCAN_SCHEDULE),
+                "thresholds": dict(DEFAULT_GUARDIAN_THRESHOLDS),
+                "custom_thresholds": [],
+                "custom_rules": [],
+            }
+            seen_keys: set[str] = set()
+            with self._connect() as conn:
+                for row in conn.execute("SELECT key, value_json FROM guardian_config").fetchall():
+                    key = str(row["key"])
+                    seen_keys.add(key)
+                    try:
+                        val = json.loads(row["value_json"])
+                    except Exception:
+                        continue
+                    if key == "thresholds" and isinstance(val, dict):
+                        cfg["thresholds"].update({k: float(v) for k, v in val.items() if k in DEFAULT_GUARDIAN_THRESHOLDS})
+                    elif key == "custom_rules" and isinstance(val, list):
+                        cfg["custom_rules"] = val
+                    elif key == "custom_thresholds" and isinstance(val, list):
+                        cfg["custom_thresholds"] = [str(x) for x in val]
+                    elif key == "quick_scan_schedule":
+                        cfg["quick_scan_schedule"] = _normalize_scan_schedule(
+                            val, DEFAULT_QUICK_SCAN_SCHEDULE, set(_QUICK_FREQ_SECONDS.keys())
+                        )
+                    elif key == "full_scan_schedule":
+                        cfg["full_scan_schedule"] = _normalize_scan_schedule(
+                            val, DEFAULT_FULL_SCAN_SCHEDULE, set(_FULL_FREQ_SECONDS.keys())
+                        )
+                    else:
+                        cfg[key] = val
+            # Preserve existing owner preference on upgrade: if `realtime_enabled` was previously saved
+            # before `antivirus_realtime_enabled` existed, inherit that existing preference; fresh installs stay False.
+            if "antivirus_realtime_enabled" not in seen_keys and "realtime_enabled" in seen_keys:
+                cfg["antivirus_realtime_enabled"] = bool(cfg.get("realtime_enabled", False))
+            self._config_cache = cfg
+            self._config_cache_sig = self._db_file_sig()
+            return json.loads(json.dumps(cfg))
+
+    def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+        cur = self.get_config()
+        changed_keys: list[str] = []
+        if "enabled" in patch:
+            nv = bool(patch["enabled"])
+            if cur.get("enabled") != nv or "enabled" in patch:
+                cur["enabled"] = nv
+                changed_keys.append("enabled")
+        if "realtime_enabled" in patch:
+            nv = bool(patch["realtime_enabled"])
+            cur["realtime_enabled"] = nv
+            changed_keys.append("realtime_enabled")
+        if "antivirus_realtime_enabled" in patch:
+            nv = bool(patch["antivirus_realtime_enabled"])
+            cur["antivirus_realtime_enabled"] = nv
+            changed_keys.append("antivirus_realtime_enabled")
+        if "notify_spoken_critical" in patch:
+            cur["notify_spoken_critical"] = bool(patch["notify_spoken_critical"])
+            changed_keys.append("notify_spoken_critical")
+        if "interval_seconds" in patch:
+            cur["interval_seconds"] = max(60, min(3600, int(patch["interval_seconds"])))
+            changed_keys.append("interval_seconds")
+        if "quick_scan_schedule" in patch and isinstance(patch["quick_scan_schedule"], dict):
+            cur["quick_scan_schedule"] = _normalize_scan_schedule(
+                {**cur.get("quick_scan_schedule", DEFAULT_QUICK_SCAN_SCHEDULE), **patch["quick_scan_schedule"]},
+                DEFAULT_QUICK_SCAN_SCHEDULE,
+                set(_QUICK_FREQ_SECONDS.keys()),
+            )
+            changed_keys.append("quick_scan_schedule")
+        if "full_scan_schedule" in patch and isinstance(patch["full_scan_schedule"], dict):
+            cur["full_scan_schedule"] = _normalize_scan_schedule(
+                {**cur.get("full_scan_schedule", DEFAULT_FULL_SCAN_SCHEDULE), **patch["full_scan_schedule"]},
+                DEFAULT_FULL_SCAN_SCHEDULE,
+                set(_FULL_FREQ_SECONDS.keys()),
+            )
+            changed_keys.append("full_scan_schedule")
+        if "thresholds" in patch and isinstance(patch["thresholds"], dict):
+            custom_set = set(cur.get("custom_thresholds") or [])
+            for k, v in patch["thresholds"].items():
+                if k in DEFAULT_GUARDIAN_THRESHOLDS:
+                    cur["thresholds"][k] = float(v)
+                    custom_set.add(k)
+            cur["custom_thresholds"] = sorted(custom_set)
+            changed_keys.extend(["thresholds", "custom_thresholds"])
+        if "custom_rules" in patch and isinstance(patch["custom_rules"], list):
+            cur["custom_rules"] = list(patch["custom_rules"])[:32]
+            changed_keys.append("custom_rules")
+        unique_keys = list(dict.fromkeys(changed_keys))
+        if unique_keys:
+            with self._lock, self._connect() as conn:
+                conn.execute("BEGIN")
+                try:
+                    for k in unique_keys:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO guardian_config(key, value_json) VALUES (?, ?)",
+                            (k, json.dumps(cur[k], ensure_ascii=False)),
+                        )
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+                self._config_cache = None
+                self._config_cache_sig = None
+        if "realtime_enabled" in patch or "enabled" in patch:
+            if cur.get("enabled") and cur.get("realtime_enabled"):
+                self.start_realtime()
+            else:
+                self.stop_realtime()
+            try:
+                self.feed_manager.record_self_integrity(config_snapshot=self._security_config_snapshot())
+            except Exception:
+                pass
+        elif "antivirus_realtime_enabled" in patch:
+            with self._lock:
+                mon = self._realtime_monitor
+            if mon is not None and mon.is_running():
+                mon.set_antivirus_realtime_enabled(bool(cur.get("antivirus_realtime_enabled", False)))
+            try:
+                self.feed_manager.record_self_integrity(config_snapshot=self._security_config_snapshot())
+            except Exception:
+                pass
+        if callable(self._on_changed):
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+        return cur
+
+    def add_custom_rule(
+        self,
+        *,
+        title: str,
+        metric: str,
+        op: str = ">=",
+        threshold: float,
+        severity: str = "high",
+        notify_desktop: bool = True,
+        notify_spoken: bool = False,
+        enable_guardian: bool = True,
+        sustained_seconds: int = 0,
+        sample_interval_seconds: int | None = None,
+        recovery_threshold: float | None = None,
+        cooldown_seconds: int = 600,
+    ) -> dict[str, Any]:
+        """Persist a custom proactive monitoring rule (with sustained duration, sampling, recovery, and cooldown) in Guardian config."""
+        valid_metrics = CUSTOM_RULE_METRICS
+        m_key = str(metric or "").strip().lower()
+        if m_key == "gpu_temp_c":
+            m_key = "gpu_edge_c"
+        elif m_key == "disk_percent":
+            m_key = "disk_root_pct"
+        if m_key not in valid_metrics:
+            raise ValueError(f"Desteklenmeyen izleme metriği: {metric}")
+        clean_op = str(op or ">=").strip()
+        if clean_op not in (">=", ">", "<=", "<", "=="):
+            clean_op = ">="
+        clean_sev = str(severity or "high").strip().lower()
+        if clean_sev not in ("critical", "high", "medium", "low"):
+            clean_sev = "high"
+        sust_s = max(0, min(86400, int(sustained_seconds or 0)))
+        if sample_interval_seconds is None:
+            samp_s = 15 if sust_s >= 60 else 30
+        else:
+            samp_s = max(10, min(3600, int(sample_interval_seconds)))
+        cd_s = max(30, min(86400, int(cooldown_seconds or 600)))
+        rec_thr = float(recovery_threshold) if recovery_threshold is not None else None
+        cur = self.get_config()
+        rules = list(cur.get("custom_rules") or [])
+        rule = {
+            "id": f"rule-{uuid.uuid4().hex[:8]}",
+            "title": " ".join(str(title or f"{valid_metrics[m_key][0]} {clean_op} {threshold}{valid_metrics[m_key][1]}").split())[:140],
+            "metric": m_key,
+            "metric_label_tr": valid_metrics[m_key][0],
+            "unit": valid_metrics[m_key][1],
+            "op": clean_op,
+            "threshold": float(threshold),
+            "sustained_seconds": sust_s,
+            "sample_interval_seconds": samp_s,
+            "recovery_threshold": rec_thr,
+            "cooldown_seconds": cd_s,
+            "severity": clean_sev,
+            "notify_desktop": bool(notify_desktop),
+            "notify_spoken": bool(notify_spoken),
+            "enabled": True,
+            "created_at": _now_utc_iso(),
+        }
+        # Replace existing rule with same metric+op+title to avoid duplicates
+        rules = [r for r in rules if not (r.get("metric") == m_key and r.get("op") == clean_op and r.get("title") == rule["title"])]
+        rules.append(rule)
+        patch: dict[str, Any] = {"custom_rules": rules}
+        if enable_guardian:
+            patch["enabled"] = True
+        self.update_config(patch)
+        return rule
+
+    def _load_rule_state(self) -> dict[str, dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT value_json FROM guardian_config WHERE key = 'custom_rule_state'").fetchone()
+            if not row:
+                return {}
+            try:
+                parsed = json.loads(row["value_json"])
+                return parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                return {}
+
+    def _save_rule_state(self, state: dict[str, dict[str, Any]]) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO guardian_config(key, value_json) VALUES('custom_rule_state', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+                (json.dumps(state, ensure_ascii=False),),
+            )
+            conn.commit()
+
+    def evaluate_custom_rules(
+        self,
+        metric_values: dict[str, float | None],
+        *,
+        now_ts: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Evaluate persisted custom rules with sustained duration, recovery hysteresis, and persisted cooldowns."""
+        cur_ts = float(now_ts if now_ts is not None else time.time())
+        cfg_rules = list((self.get_config().get("custom_rules") or []))
+        if not cfg_rules:
+            return []
+        state = self._load_rule_state()
+        state_dirty = False
+        triggered_findings: list[dict[str, Any]] = []
+
+        for rule in cfg_rules:
+            if not isinstance(rule, dict) or not rule.get("enabled", True):
+                continue
+            rid = str(rule.get("id") or "")
+            m_key = str(rule.get("metric") or "")
+            obs = metric_values.get(m_key)
+            if obs is None or not rid:
+                continue
+            obs_f = float(obs)
+            thr_val = float(rule.get("threshold", 0.0))
+            op = str(rule.get("op") or ">=")
+            sust_s = max(0, int(rule.get("sustained_seconds") or 0))
+            cd_s = max(30, int(rule.get("cooldown_seconds") or 600))
+            rec_thr_raw = rule.get("recovery_threshold")
+            rec_thr = float(rec_thr_raw) if rec_thr_raw is not None else thr_val
+
+            matched = (
+                (obs_f >= thr_val) if op == ">=" else
+                (obs_f > thr_val) if op == ">" else
+                (obs_f <= thr_val) if op == "<=" else
+                (obs_f < thr_val) if op == "<" else
+                (abs(obs_f - thr_val) < 1e-6)
+            )
+            recovered = (
+                (obs_f < rec_thr) if op in (">=", ">") else
+                (obs_f > rec_thr) if op in ("<=", "<") else
+                (not matched)
+            )
+
+            st = dict(state.get(rid) or {})
+            breach_start = float(st.get("breach_started_at") or 0.0)
+            last_notified = float(st.get("last_notified_at") or 0.0)
+            consec = int(st.get("consecutive_breaches") or 0)
+            active_alert = bool(st.get("active_alert", False))
+
+            if matched:
+                if breach_start <= 0.0:
+                    breach_start = cur_ts
+                    consec = 1
+                else:
+                    consec += 1
+                elapsed = max(0.0, cur_ts - breach_start)
+                st.update({
+                    "breach_started_at": breach_start,
+                    "last_sample_at": cur_ts,
+                    "last_value": round(obs_f, 2),
+                    "consecutive_breaches": consec,
+                })
+                state[rid] = st
+                state_dirty = True
+
+                if elapsed >= sust_s:
+                    cooldown_ok = (last_notified <= 0.0) or ((cur_ts - last_notified) >= cd_s)
+                    sev = str(rule.get("severity") or "high")
+                    unit = str(rule.get("unit") or "")
+                    lbl = str(rule.get("metric_label_tr") or m_key)
+                    dur_note = f" ({int(elapsed)} sn kesintisiz)" if sust_s > 0 else ""
+                    finding = {
+                        "id": f"grd-{uuid.uuid4().hex[:10]}",
+                        "rule_id": f"custom_{rid}",
+                        "custom_rule_id": rid,
+                        "domain": "health",
+                        "severity": sev,
+                        "component": "Özel İzleme Kuralı",
+                        "category": "Özel İzleme Kuralı",
+                        "possible_cause_tr": "Kullanıcı tarafından tanımlanan izleme kuralının eşiği aşıldı.",
+                        "created_at": datetime.fromtimestamp(cur_ts, timezone.utc).isoformat(),
+                        "title_tr": str(rule.get("title") or f"{lbl} eşiği aşıldı"),
+                        "measurements_tr": f"{lbl}: {obs_f:.1f}{unit} (Kural: {op} {thr_val:g}{unit}{dur_note})",
+                        "evidence": {
+                            "metric": m_key,
+                            "observed": round(obs_f, 2),
+                            "op": op,
+                            "threshold": thr_val,
+                            "sustained_seconds": sust_s,
+                            "elapsed_seconds": round(elapsed, 1),
+                            "consecutive_breaches": consec,
+                            "cooldown_seconds": cd_s,
+                        },
+                        "cause_tr": "Kullanıcı tarafından tanımlanan proaktif Guardian izleme kuralı tetiklendi.",
+                        "confidence": "yüksek",
+                        "recommended_action_tr": "İlgili donanım/sistem kaynağını kontrol edin.",
+                        "immediate_action_needed": sev == "critical",
+                        "finding_class": "confirmed",
+                        "notify_spoken": bool(rule.get("notify_spoken", False)),
+                        "notify_desktop": bool(rule.get("notify_desktop", True)),
+                        "cooldown_seconds": cd_s,
+                        "cooldown_ok": cooldown_ok,
+                    }
+                    triggered_findings.append(finding)
+                    if cooldown_ok:
+                        st["active_alert"] = True
+                        st["last_notified_at"] = cur_ts
+                        state[rid] = st
+                        state_dirty = True
+            elif recovered:
+                if breach_start > 0.0 or active_alert or consec > 0:
+                    st.update({
+                        "breach_started_at": 0.0,
+                        "last_sample_at": cur_ts,
+                        "last_value": round(obs_f, 2),
+                        "consecutive_breaches": 0,
+                        "active_alert": False,
+                    })
+                    state[rid] = st
+                    state_dirty = True
+            else:
+                # Hysteresis band between recovery_threshold and threshold: keep breach state without resetting
+                st["last_sample_at"] = cur_ts
+                st["last_value"] = round(obs_f, 2)
+                state[rid] = st
+                state_dirty = True
+
+        if state_dirty:
+            self._save_rule_state(state)
+        return triggered_findings
+
+    def run_quick_rule_check(
+        self,
+        *,
+        metrics: dict[str, float | None] | None = None,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Lightweight local-only custom rule evaluation (zero AI calls, no full journal/vuln scan)."""
+        cfg = self.get_config()
+        if not cfg.get("enabled") or not (cfg.get("custom_rules") or []):
+            return {"ok": True, "checked": 0, "triggered": []}
+        if metrics is None:
+            qm = self.collect_quick_metrics()
+            metrics = {
+                "cpu_temp_c": qm.get("cpu_temp_c"),
+                "gpu_edge_c": qm.get("gpu_edge_c"),
+                "nvme_temp_c": qm.get("nvme_temp_c"),
+                "cpu_percent": qm.get("cpu_percent"),
+                "ram_percent": qm.get("ram_percent"),
+                "ram_avail_pct": qm.get("ram_avail_pct"),
+                "disk_root_pct": qm.get("disk_percent"),
+            }
+        cur_ts = float(now_ts if now_ts is not None else time.time())
+        self._metric_values = dict(metrics)
+        triggered = self.evaluate_custom_rules(metrics, now_ts=cur_ts)
+        in_game = bool(detect_active_workload().get("gaming"))
+        in_dnd = bool(self._dnd_getter()) if callable(self._dnd_getter) else False
+        notify, resolved = self._apply_lifecycle(triggered, {}, now_ts=cur_ts, cfg=cfg, resolve_prefix="custom_")
+        self._deliver(notify, resolved, now_ts=cur_ts, in_game=in_game, in_dnd=in_dnd)
+        if (notify or resolved) and callable(self._on_changed):
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "checked": len(cfg.get("custom_rules") or []),
+            "triggered": triggered,
+            "notified": [f for f, _kind in notify if f.get("notified")],
+        }
+
+    def remove_custom_rule(self, rule_id: str) -> bool:
+        cur = self.get_config()
+        rules = list(cur.get("custom_rules") or [])
+        new_rules = [r for r in rules if str(r.get("id") or "") != str(rule_id or "")]
+        if len(new_rules) == len(rules):
+            return False
+        self.update_config({"custom_rules": new_rules})
+        return True
+
+    def update_custom_rule(self, rule_id: str, changes: dict[str, Any]) -> bool:
+        """Edit or enable/disable a custom rule. Unknown metrics/operators are refused."""
+        rules = list(self.get_config().get("custom_rules") or [])
+        idx = next((i for i, r in enumerate(rules) if str(r.get("id") or "") == str(rule_id or "")), -1)
+        if idx < 0 or not isinstance(changes, dict):
+            return False
+        rule = dict(rules[idx])
+        try:
+            if "metric" in changes:
+                m_key = str(changes["metric"] or "").strip().lower()
+                m_key = {"gpu_temp_c": "gpu_edge_c", "disk_percent": "disk_root_pct"}.get(m_key, m_key)
+                if m_key not in CUSTOM_RULE_METRICS:
+                    return False
+                rule["metric"] = m_key
+                rule["metric_label_tr"], rule["unit"] = CUSTOM_RULE_METRICS[m_key]
+            if "op" in changes:
+                if str(changes["op"]) not in (">=", ">", "<=", "<", "=="):
+                    return False
+                rule["op"] = str(changes["op"])
+            if "severity" in changes:
+                if str(changes["severity"]).lower() not in _SEV_RANK:
+                    return False
+                rule["severity"] = str(changes["severity"]).lower()
+            if "title" in changes:
+                title = " ".join(str(changes["title"] or "").split())[:140]
+                if not title:
+                    return False
+                rule["title"] = title
+            if "threshold" in changes:
+                rule["threshold"] = float(changes["threshold"])
+            if "recovery_threshold" in changes:
+                rv = changes["recovery_threshold"]
+                rule["recovery_threshold"] = None if rv in (None, "") else float(rv)
+            if "sustained_seconds" in changes:
+                rule["sustained_seconds"] = max(0, min(86400, int(changes["sustained_seconds"])))
+            if "sample_interval_seconds" in changes:
+                rule["sample_interval_seconds"] = max(10, min(3600, int(changes["sample_interval_seconds"])))
+            if "cooldown_seconds" in changes:
+                rule["cooldown_seconds"] = max(30, min(86400, int(changes["cooldown_seconds"])))
+            for flag in ("enabled", "notify_desktop", "notify_spoken"):
+                if flag in changes:
+                    rule[flag] = bool(changes[flag])
+        except (TypeError, ValueError):
+            return False
+        rule["updated_at"] = _now_utc_iso()
+        rules[idx] = rule
+        self.update_config({"custom_rules": rules})
+        if not rule.get("enabled", True):
+            # A paused rule restarts its sustained-duration window when re-enabled.
+            state = self._load_rule_state()
+            if state.pop(str(rule_id), None) is not None:
+                self._save_rule_state(state)
+        return True
+
+    def _cpu_percent_since_last_sample(self) -> float:
+        """Average CPU use since the previous Guardian sample (quick check or full scan).
+
+        A 50-100 ms point sample says little about a "sustained for N seconds" rule and reads
+        0.0 on a briefly idle desktop. Without a previous sample one short real measurement is taken.
+        """
+        cur = psutil.cpu_times()
+        idle = float(cur.idle) + float(getattr(cur, "iowait", 0.0) or 0.0)
+        total = sum(float(getattr(cur, f, 0.0) or 0.0) for f in
+                    ("user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal"))
+        with self._lock:
+            prev = self._prev_cpu_times
+            self._prev_cpu_times = (total, idle)
+        if prev is not None:
+            d_total = total - prev[0]
+            d_idle = idle - prev[1]
+            if d_total > 0:
+                return round(max(0.0, min(100.0, (d_total - d_idle) * 100.0 / d_total)), 1)
+        return round(float(psutil.cpu_percent(interval=0.25)), 1)
+
+    def collect_quick_metrics(self) -> dict[str, float]:
+        vm = psutil.virtual_memory()
+        disk = psutil.disk_usage("/")
+        temps = read_sensors_temps()
+        psi = read_linux_psi()
+        out = {
+            "cpu_percent": self._cpu_percent_since_last_sample(),
+            "ram_percent": float(vm.percent),
+            "ram_avail_pct": round((vm.available / vm.total) * 100.0, 1) if vm.total else 100.0,
+            "disk_percent": float(disk.percent),
+            "psi_cpu_some_avg60": float((psi.get("cpu") or {}).get("some_avg60", 0.0)),
+            "psi_mem_full_avg60": float((psi.get("memory") or {}).get("full_avg60", 0.0)),
+            "psi_io_full_avg60": float((psi.get("io") or {}).get("full_avg60", 0.0)),
+        }
+        if temps.get("cpu_c") is not None:
+            out["cpu_temp_c"] = float(temps["cpu_c"])
+        if temps.get("gpu_edge_c") is not None:
+            out["gpu_temp_c"] = float(temps["gpu_edge_c"])
+        return out
+
+    def collect_snapshot(
+        self,
+        *,
+        include_vulnerabilities: bool = True,
+        allow_network: bool = True,
+        force_smart: bool = False,
+    ) -> dict[str, Any]:
+        vm = psutil.virtual_memory()
+        swap = psutil.swap_memory()
+        disk = psutil.disk_usage("/")
+        psi = read_linux_psi()
+        temps = read_sensors_temps()
+        if self._hw_profile_cache is None:
+            self._hw_profile_cache = read_hardware_profile()
+        hw_profile = dict(self._hw_profile_cache)
+        hw_thresholds = derive_hardware_thresholds(temps, hw_profile.get("cpu_model", ""))
+        gpu = read_gpu_vram_usage()
+        now_wall = time.time()
+        if self._smart_cache is None and not force_smart:
+            persisted = self.get_state("smart_cache")
+            if isinstance(persisted, dict) and isinstance(persisted.get("data"), dict):
+                self._smart_cache = dict(persisted["data"])
+                self._smart_cache_ts = float(persisted.get("ts") or 0.0)
+        if force_smart or self._smart_cache is None or (now_wall - self._smart_cache_ts) >= SMART_CHECK_INTERVAL_S:
+            smart = read_smart_status()
+            self._smart_cache = dict(smart)
+            self._smart_cache_ts = now_wall
+            try:
+                self.set_state("smart_cache", {"ts": now_wall, "data": smart})
+            except sqlite3.Error:
+                pass
+        else:
+            smart = dict(self._smart_cache)
+            if self._smart_cache_ts and not smart.get("measured_at_epoch"):
+                smart["measured_at_epoch"] = int(self._smart_cache_ts)
+        if not smart.get("available") and isinstance(self._authorized_smart_cache, dict):
+            smart = {
+                "available": True,
+                "udisks_available": bool(smart.get("udisks_available")),
+                "privileged_required": False,
+                "authorized_via_helper": True,
+                "measured_at_epoch": self._authorized_smart_cache.get("measured_at_epoch"),
+                "devices": list(self._authorized_smart_cache.get("devices") or []),
+                "udisks_drives": list(smart.get("udisks_drives") or []),
+                "note_tr": "Yetkili Polkit Guardian SMART denetiminden alınan doğrulanmış özet aktif.",
+            }
+        ssd_io = read_ssd_io_stat()
+        ssd_latency_ms: float | None = None
+        # Latency is a delta between two scans: say why it is missing instead of a bare "unmeasured".
+        ssd_latency_state = "unavailable"
+        if ssd_io.get("available"):
+            ssd_latency_state = "first_sample"
+        if ssd_io.get("available") and self._prev_ssd_io and self._prev_ssd_io.get("device") == ssd_io.get("device"):
+            d_ops = max(0, (ssd_io["reads"] - self._prev_ssd_io["reads"]) + (ssd_io["writes"] - self._prev_ssd_io["writes"]))
+            d_ms = max(0, (ssd_io["read_ms"] - self._prev_ssd_io["read_ms"]) + (ssd_io["write_ms"] - self._prev_ssd_io["write_ms"]))
+            if d_ops > 0:
+                ssd_latency_ms = round(d_ms / float(d_ops), 2)
+                ssd_latency_state = "measured"
+            else:
+                ssd_latency_state = "no_io"
+        if ssd_io.get("available"):
+            self._prev_ssd_io = ssd_io
+        workload = detect_active_workload()
+        failed_svc = read_failed_services()
+        listeners = read_listening_ports()
+        journal = read_incremental_journal(self.cursor_path)
+        persistence = read_persistence_and_integrity_metadata()
+        jarvis_pss, jarvis_procs, jarvis_breakdown = sample_jarvis_tree_breakdown()
+        if include_vulnerabilities:
+            vulns = check_arch_package_vulnerabilities(self.advisory_cache, allow_network=allow_network)
+        elif isinstance(self._last_snap.get("vulnerabilities"), dict) and self._last_snap["vulnerabilities"].get("available"):
+            vulns = dict(self._last_snap["vulnerabilities"])
+        else:
+            # After a restart there is no in-memory result yet: match against the local advisory cache only
+            # (no network) instead of reporting the source as unreachable.
+            vulns = check_arch_package_vulnerabilities(self.advisory_cache, allow_network=False)
+            if not vulns.get("available") and not vulns.get("note_tr"):
+                vulns["note_tr"] = "Hızlı taramada ağ kullanılmadı ve yerel duyuru önbelleği yok; tam taramada ölçülür."
+        top_procs: list[dict[str, Any]] = []
+        try:
+            proc_rows: list[tuple[float, float, int, str]] = []
+            for p in psutil.process_iter(["pid", "name", "cpu_percent", "memory_info"]):
+                try:
+                    info = p.info
+                    mem_mib = round((info["memory_info"].rss if info.get("memory_info") else 0) / (1024 * 1024), 1)
+                    cpu_p = float(info.get("cpu_percent") or 0.0)
+                    name = str(info.get("name") or "").strip()
+                    if name and (mem_mib >= 20.0 or cpu_p >= 0.5):
+                        proc_rows.append((cpu_p, mem_mib, int(info.get("pid") or 0), name))
+                except (psutil.NoSuchProcess, psutil.AccessDenied, KeyError, TypeError):
+                    continue
+            proc_rows.sort(key=lambda r: (r[0] * 4.0 + r[1] / 64.0), reverse=True)
+            for cpu_p, mem_mib, pid_v, pname in proc_rows[:6]:
+                top_procs.append({"name": pname[:48], "pid": pid_v, "cpu_pct": round(cpu_p, 1), "ram_mib": mem_mib})
+        except Exception:
+            pass
+        return {
+            "collected_at": _now_utc_iso(),
+            "cpu_percent": self._cpu_percent_since_last_sample(),
+            "ram_total_gib": round(vm.total / (1024 ** 3), 2),
+            "ram_used_gib": round((vm.total - vm.available) / (1024 ** 3), 2),
+            "ram_available_gib": round(vm.available / (1024 ** 3), 2),
+            "ram_avail_pct": round((vm.available / vm.total) * 100.0, 1) if vm.total else 100.0,
+            "ram_cached_gib": round(getattr(vm, "cached", 0) / (1024 ** 3), 2),
+            "swap_percent": round(float(swap.percent), 1),
+            "disk_root_pct": round(float(disk.percent), 1),
+            "disk_root_total_gib": round(disk.total / (1024 ** 3), 1),
+            "disk_root_used_gib": round(disk.used / (1024 ** 3), 1),
+            "disk_root_free_gib": round(disk.free / (1024 ** 3), 1),
+            "top_processes": top_procs,
+            "psi": psi,
+            "temps": temps,
+            "hw_profile": hw_profile,
+            "hw_thresholds": hw_thresholds,
+            "gpu": gpu,
+            "smart": smart,
+            "ssd_io": ssd_io,
+            "ssd_latency_ms": ssd_latency_ms,
+            "ssd_latency_state": ssd_latency_state,
+            "workload": workload,
+            "failed_services": failed_svc,
+            "listeners": listeners,
+            "journal": journal,
+            "persistence": persistence,
+            "jarvis_pss_mib": jarvis_pss,
+            "jarvis_procs": jarvis_procs,
+            "jarvis_pss_breakdown": jarvis_breakdown,
+            "vulnerabilities": vulns,
+        }
+
+    def _read_recent_metric_history(self, limit: int = 24) -> dict[str, list[float]]:
+        """Return ONLY genuine persisted telemetry samples from guardian_baselines (never fabricated)."""
+        out: dict[str, list[float]] = {
+            "cpu_temp_c": [],
+            "gpu_edge_c": [],
+            "cpu_pct": [],
+            "ram_used_pct": [],
+        }
+        try:
+            with self._lock, self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT cpu_pct, ram_avail_pct, cpu_temp_c, gpu_edge_c FROM guardian_baselines ORDER BY id DESC LIMIT ?",
+                    (max(2, min(60, int(limit))),),
+                ).fetchall()
+            for r in reversed(rows):
+                if isinstance(r["cpu_temp_c"], (int, float)):
+                    out["cpu_temp_c"].append(round(float(r["cpu_temp_c"]), 1))
+                if isinstance(r["gpu_edge_c"], (int, float)):
+                    out["gpu_edge_c"].append(round(float(r["gpu_edge_c"]), 1))
+                if isinstance(r["cpu_pct"], (int, float)):
+                    out["cpu_pct"].append(round(float(r["cpu_pct"]), 1))
+                if isinstance(r["ram_avail_pct"], (int, float)):
+                    out["ram_used_pct"].append(round(max(0.0, min(100.0, 100.0 - float(r["ram_avail_pct"]))), 1))
+        except Exception:
+            pass
+        return out
+
+    def _get_previous_baseline(self) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM guardian_baselines ORDER BY id DESC LIMIT 1").fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            try:
+                d["public_ports"] = json.loads(d.pop("public_ports_json") or "[]")
+            except Exception:
+                d["public_ports"] = []
+            try:
+                d["persistence"] = json.loads(d.pop("persistence_json") or "{}")
+            except Exception:
+                d["persistence"] = {}
+            return d
+
+    def _save_baseline(self, snap: dict[str, Any]) -> None:
+        public_ports = sorted({int(x["port"]) for x in (snap.get("listeners") or []) if x.get("public")})
+        pers_json = json.dumps(snap.get("persistence") or {}, ensure_ascii=False, sort_keys=True)
+        ports_json = json.dumps(public_ports)
+        now_m = time.monotonic()
+        sig = (ports_json, hashlib.sha256(pers_json.encode("utf-8")).hexdigest()[:16])
+        # Reduce SSD writes: skip writing a redundant baseline row if <15 min elapsed and security state unchanged
+        if self._last_baseline_sig == sig and (now_m - self._last_baseline_write_ts) < 900.0:
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN")
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO guardian_baselines (
+                        recorded_at, cpu_pct, ram_avail_pct, cpu_temp_c, gpu_edge_c,
+                        jarvis_pss_mib, public_ports_json, persistence_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        snap.get("collected_at") or _now_utc_iso(),
+                        snap.get("cpu_percent"),
+                        snap.get("ram_avail_pct"),
+                        (snap.get("temps") or {}).get("cpu_c"),
+                        (snap.get("temps") or {}).get("gpu_edge_c"),
+                        snap.get("jarvis_pss_mib"),
+                        ports_json,
+                        pers_json,
+                    ),
+                )
+                cnt = conn.execute("SELECT COUNT(*) FROM guardian_baselines").fetchone()[0]
+                if cnt > 150:
+                    conn.execute(
+                        "DELETE FROM guardian_baselines WHERE id NOT IN (SELECT id FROM guardian_baselines ORDER BY id DESC LIMIT 120)"
+                    )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        self._last_baseline_write_ts = now_m
+        self._last_baseline_sig = sig
+
+    def _evaluate_persistence(self, prev_pers: dict[str, Any], cur_pers: dict[str, Any], add: Callable[..., None]) -> None:
+        """Persistence and sensitive-file changes against the previous baseline (names, digests of
+        unit files and stat metadata only; secret contents are never read)."""
+        def new_items(key: str) -> list[str]:
+            if key not in prev_pers:  # older baseline without this list: no comparison yet
+                return []
+            return sorted(set(cur_pers.get(key) or []) - set(prev_pers.get(key) or []))
+
+        ledger = load_yaver_managed_files(self.runtime_dir)
+        prev_hashes = prev_pers.get("user_unit_hashes") or {}
+        cur_hashes = cur_pers.get("user_unit_hashes") or {}
+        unit_paths = cur_pers.get("user_unit_paths") or {}
+        unit_dir = Path.home() / ".config" / "systemd" / "user"
+        candidates = new_items("user_systemd_units") + sorted(
+            n for n, h in cur_hashes.items() if h and prev_hashes.get(n) and prev_hashes[n] != h)
+        own: list[str] = []
+        tampered: list[str] = []
+        foreign_units: list[str] = []
+        for name in dict.fromkeys(candidates):
+            path = str(unit_paths.get(name) or unit_dir / name)
+            digest = str(cur_hashes.get(name) or "")
+            recorded = ledger.get(path)
+            if recorded and digest and recorded == digest:
+                own.append(name)  # exactly the content Yaver wrote
+            elif not recorded and _is_jarvis_rendered_unit(Path(path)):
+                own.append(name)  # byte-identical to Yaver' own template for the profile it names (another profile wrote it)
+            elif recorded:
+                tampered.append(name)  # Yaver wrote this file; its content has since changed
+            else:
+                foreign_units.append(name)
+        if tampered:
+            add(
+                "yaver_managed_file_modified", "high", "Oturum Kalıcılığı",
+                "Yaver'in oluşturduğu başlangıç birimi dışarıdan değiştirilmiş",
+                f"Değişen birim: {', '.join(tampered)} (içerik özeti Yaver'in yazdığıyla eşleşmiyor)",
+                {"units": tampered},
+                "Dosya elle düzenlenmiş veya başka bir program Yaver'in birimine komut eklemiş olabilir.",
+                "orta",
+                "`systemctl --user cat <birim>` ile içeriği inceleyin; tanımıyorsanız Yaver'de zamanlanmış görevleri kapatıp açarak birimi yeniden yazdırın.",
+                False,
+            )
+        new_auto = new_items("autostart_files")
+        auto_hashes = cur_pers.get("autostart_hashes") or {}
+        auto_dir = Path.home() / ".config" / "autostart"
+        new_auto = [n for n in new_auto if not (auto_hashes.get(n) and ledger.get(str(auto_dir / n)) == auto_hashes.get(n))]
+        sys_auto = new_items("system_autostart_files")
+        sys_units = new_items("system_units")
+        try:
+            from .guardian_access_client import UNIT_NAME as _ACCESS_UNIT, UNIT_PATH as _ACCESS_PATH, is_installed_access_unit
+            if _ACCESS_UNIT in sys_units and is_installed_access_unit(_ACCESS_PATH):
+                sys_units = [n for n in sys_units if n != _ACCESS_UNIT]
+                own.append(_ACCESS_UNIT)  # Owner-approved helper, byte-identical to the installer's unit.
+        except Exception:
+            pass
+        local_units = new_items("user_units_local")
+        if new_auto or foreign_units or sys_auto or sys_units or local_units:
+            parts = []
+            for label, items in (("Kullanıcı autostart", new_auto), ("Kullanıcı systemd birimi", foreign_units),
+                                 ("Kullanıcı birimi (~/.local)", local_units), ("Sistem autostart", sys_auto),
+                                 ("Sistem birimi (/etc)", sys_units)):
+                if items:
+                    parts.append(f"{label}: {', '.join(items[:6])}{' …' if len(items) > 6 else ''}")
+            add(
+                "persistence_changed", "medium", "Oturum Kalıcılığı",
+                "Yeni veya değişmiş başlangıç öğesi",
+                " · ".join(parts),
+                {"new_autostart": new_auto, "user_units": foreign_units, "user_units_local": local_units,
+                 "system_autostart": sys_auto, "system_units": sys_units, "jarvis_owned_ignored": own},
+                "Yeni kurulan bir uygulama veya paket başlangıca kendini eklemiş olabilir; bilinmeyen bir öğe kalıcılık girişimi de olabilir.",
+                "düşük",
+                "Öğeyi siz veya kurduğunuz bir uygulama eklediyse 'Doğruladım' ile kapatın; tanımıyorsanız dosyanın içeriğini ve sahibini inceleyin.",
+                False,
+            )
+
+        prev_meta = prev_pers.get("sensitive_metadata") or {}
+        cur_meta = cur_pers.get("sensitive_metadata") or {}
+        changes: list[dict[str, Any]] = []
+        for key, cur in cur_meta.items():
+            prev = prev_meta.get(key)
+            if not isinstance(prev, dict) or not isinstance(cur, dict):
+                continue
+            if prev.get("privileged_required") or cur.get("privileged_required"):
+                continue
+            if prev.get("exists") is None or cur.get("exists") is None:
+                continue
+            # A field the previous baseline never recorded (older Yaver) is a schema addition, not a change.
+            diff = {f: [prev.get(f), cur.get(f)] for f in ("exists", "size", "mtime", "mode", "uid")
+                    if f in prev and prev.get(f) is not None and prev.get(f) != cur.get(f)}
+            if diff:
+                changes.append({"key": key, "label_tr": _SENSITIVE_LABELS_TR.get(key, key), "fields": diff,
+                                "path": dict(_SENSITIVE_PATHS).get(key, "")})
+        # System accounts appended by a pacman transaction (systemd-sysusers) are verified exactly and kept in the
+        # event history only; anything that does not verify stays an alert below.
+        from .package_account_verify import ACCOUNT_KEYS, verify_account_file_changes
+        acct = [c for c in changes if c["key"] in ACCOUNT_KEYS]
+        if acct:
+            verdict = verify_account_file_changes(acct)
+            if verdict.get("verified"):
+                self._record_verified_normal(
+                    "sensitive_file_changed:package_accounts", "sensitive_file_changed", "Hassas Dosyalar",
+                    "Paket kurulumu sistem hesabı ekledi",
+                    " · ".join(f"{c['label_tr']}: {c['fields']['size'][0]}→{c['fields']['size'][1]} bayt" for c in acct),
+                    {"changes": acct, "packages": verdict["packages"], "accounts": verdict["accounts"], "content_read": False},
+                    verdict["reason_tr"],
+                )
+                changes = [c for c in changes if c["key"] not in ACCOUNT_KEYS]
+        if changes:
+            high_keys = {"ssh_authorized_keys", "ssh_authorized_keys2", "etc_sudoers", "etc_sudoers_d", "etc_ld_so_preload"}
+            # An account-file change that failed package verification is not a routine edit.
+            high_keys |= set(ACCOUNT_KEYS)
+            sev = "high" if any(c["key"] in high_keys for c in changes) else "medium"
+
+            def _desc(c: dict[str, Any]) -> str:
+                f = c["fields"]
+                bits = []
+                if "exists" in f:
+                    bits.append("oluşturuldu" if f["exists"][1] else "silindi")
+                if "size" in f and "exists" not in f:
+                    bits.append(f"boyut {f['size'][0]}→{f['size'][1]} bayt")
+                if "mode" in f and "exists" not in f:
+                    bits.append(f"izin {f['mode'][0]}→{f['mode'][1]}")
+                if "uid" in f and "exists" not in f:
+                    bits.append("sahibi değişti")
+                if "mtime" in f and len(bits) == 0:
+                    bits.append("değiştirilme zamanı güncellendi")
+                return f"{c['key']} ({c['label_tr']}): {', '.join(bits)}"
+
+            add(
+                "sensitive_file_changed", sev, "Hassas Dosyalar",
+                "Hassas dosyalarda değişiklik algılandı",
+                " · ".join(_desc(c) for c in changes[:6]),
+                {"changes": changes[:12], "content_read": False},
+                "Yalnız dosya metaverisi (boyut, zaman, izin, sahip) karşılaştırıldı; içerik okunmadı. Kendi düzenlemeniz, paket kurulumu (ör. yeni sistem kullanıcısı) veya yetkisiz bir değişiklik olabilir.",
+                "düşük",
+                "Değişikliği siz veya bir güncelleme yaptıysa 'Doğruladım' ile kapatın; tanımıyorsanız dosyayı kendiniz inceleyin.",
+                sev == "high",
+            )
+
+    def evaluate_snapshot(
+        self,
+        snap: dict[str, Any],
+        *,
+        thresholds: dict[str, float] | None = None,
+        prev_baseline: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Pure, deterministic evaluation of a host or simulated telemetry snapshot."""
+        thr = dict(DEFAULT_GUARDIAN_THRESHOLDS)
+        if thresholds:
+            thr.update(thresholds)
+        findings: list[dict[str, Any]] = []
+        wl = snap.get("workload") or {}
+        heavy_wl = bool(wl.get("heavy_legitimate"))
+        wl_note = f" (aktif iş yükü: {', '.join(wl.get('processes') or [])})" if heavy_wl else ""
+
+        def add(
+            rule_id: str, severity: str, component: str, title: str,
+            measurements: str, evidence: dict[str, Any], cause: str,
+            confidence: str, action: str, immediate: bool,
+        ) -> None:
+            findings.append({
+                "id": f"grd-{uuid.uuid4().hex[:10]}",
+                "rule_id": rule_id,
+                "domain": rule_domain(rule_id),
+                "severity": severity,
+                "component": component,
+                "title_tr": title,
+                "measurements_tr": measurements,
+                "evidence": evidence,
+                "possible_cause_tr": cause,
+                "confidence": confidence,
+                "recommended_action_tr": action,
+                "immediate_action_needed": bool(immediate),
+                "created_at": snap.get("collected_at") or _now_utc_iso(),
+            })
+
+        # 1. Linux PSI sustained pressure (distinguishes real stalls from normal caching/gaming)
+        psi = snap.get("psi") or {}
+        mem_full = float((psi.get("memory") or {}).get("full_avg60", 0.0))
+        io_full = float((psi.get("io") or {}).get("full_avg60", 0.0))
+        cpu_some = float((psi.get("cpu") or {}).get("some_avg60", 0.0))
+        if mem_full >= thr["psi_mem_full_avg60_warn"]:
+            sev = "critical" if mem_full >= thr["psi_mem_full_avg60_warn"] * 2.5 else "high"
+            add(
+                "psi_memory_pressure", sev, "Bellek (PSI)",
+                "Sürekli bellek baskısı (Linux PSI) algılandı",
+                f"memory full avg60={mem_full:.1f}%, kullanılabilir RAM=%{snap.get('ram_avail_pct', 0):.1f}",
+                {"psi_memory": psi.get("memory"), "ram_avail_pct": snap.get("ram_avail_pct")},
+                "Yüksek bellek tüketimi veya takas (swap) sıkışması nedeniyle görevler bellek bekliyor.",
+                "yüksek",
+                "En çok bellek tüketen uygulamaları kontrol edin; gerekirse kullanılmayan sekmeleri/süreçleri kapatın.",
+                sev == "critical",
+            )
+        if io_full >= thr["psi_io_full_avg60_warn"] and not heavy_wl:
+            add(
+                "psi_io_pressure", "medium", "Disk G/Ç (PSI)",
+                "Sürekli disk G/Ç gecikmesi (PSI)",
+                f"io full avg60={io_full:.1f}%",
+                {"psi_io": psi.get("io")},
+                "Yoğun disk okuma/yazma veya yavaşlayan depolama tepkisi.",
+                "orta",
+                "Arka plan disk işlemlerini ve NVMe/disk sağlığını inceleyin.",
+                False,
+            )
+        if cpu_some >= thr["psi_cpu_some_avg60_warn"] and not heavy_wl:
+            add(
+                "psi_cpu_pressure", "medium", "İşlemci (PSI)",
+                "Sürekli işlemci kuyruk baskısı",
+                f"cpu some avg60={cpu_some:.1f}%, CPU=%{snap.get('cpu_percent', 0):.1f}",
+                {"psi_cpu": psi.get("cpu")},
+                "Oyun/derleme/render dışı bir süreç işlemciyi sürekli doyuruyor olabilir.",
+                "orta",
+                "İşlem listesinde beklenmeyen yüksek CPU kullanan süreci kontrol edin.",
+                False,
+            )
+
+        # 2. RAM availability (uses MemAvailable, never confuses Linux page cache with leak!)
+        ram_avail_pct = float(snap.get("ram_avail_pct", 100.0))
+        swap_pct = float(snap.get("swap_percent", 0.0))
+        if ram_avail_pct <= thr["ram_avail_pct_crit"]:
+            add(
+                "ram_critical", "critical", "Bellek (RAM)",
+                "Kullanılabilir RAM kritik seviyede düşük",
+                f"Kullanılabilir RAM=%{ram_avail_pct:.1f} ({snap.get('ram_available_gib', 0)} GiB), Swap=%{swap_pct:.1f}",
+                {"ram_avail_pct": ram_avail_pct, "swap_percent": swap_pct},
+                "Bellek tükenmesi yakın; OOM Killer tetiklenebilir.",
+                "yüksek",
+                "Açık çalışmalarınızı kaydedin ve yoğun bellek kullanan uygulamaları azaltın.",
+                True,
+            )
+        elif ram_avail_pct <= thr["ram_avail_pct_warn"] and swap_pct >= 40.0:
+            add(
+                "ram_low_with_swap", "high", "Bellek (RAM)",
+                "Düşük kullanılabilir RAM ve yüksek swap kullanımı",
+                f"Kullanılabilir RAM=%{ram_avail_pct:.1f}, Swap=%{swap_pct:.1f}{wl_note}",
+                {"ram_avail_pct": ram_avail_pct, "swap_percent": swap_pct},
+                "Aktif bellek talebi fiziksel RAM sınırına yaklaştı.",
+                "yüksek",
+                "Bellek tüketen uygulamaları gözden geçirin.",
+                False,
+            )
+
+        # 3. Hardware-specific temperatures (CPU, GPU edge/junction, NVMe)
+        temps = snap.get("temps") or {}
+        cpu_c = temps.get("cpu_c")
+        if isinstance(cpu_c, (int, float)):
+            if cpu_c >= thr["cpu_temp_crit_c"]:
+                add(
+                    "cpu_temp_crit", "critical", "İşlemci Sıcaklığı",
+                    "İşlemci sıcaklığı kritik eşikte",
+                    f"CPU={cpu_c:.1f}°C (eşik {thr['cpu_temp_crit_c']:.0f}°C){wl_note}",
+                    {"cpu_c": cpu_c},
+                    "Termal kısma (thermal throttling) veya soğutma yetersizliği.",
+                    "yüksek",
+                    "Ağır yükü azaltın; fan eğrisini, soğutucu temasını ve kasa hava akışını kontrol edin.",
+                    True,
+                )
+            elif cpu_c >= thr["cpu_temp_warn_c"]:
+                # Dangerous heat under real load (compile, game, render) is exactly when it matters:
+                # never suppressed by a workload and never deferred as "non-critical".
+                load = snap.get("cpu_percent")
+                loaded = isinstance(load, (int, float)) and load >= thr["thermal_trend_explained_cpu_pct"]
+                add(
+                    "cpu_temp_warn", "high" if loaded else "medium", "İşlemci Sıcaklığı",
+                    "İşlemci yük altında tehlikeli sıcaklıkta" if loaded else "İşlemci sıcaklığı yüksek seyrediyor",
+                    f"CPU={cpu_c:.1f}°C (uyarı {thr['cpu_temp_warn_c']:.0f}°C)"
+                    + (f", yük=%{float(load):.0f}" if isinstance(load, (int, float)) else "") + wl_note,
+                    {"cpu_c": cpu_c, "cpu_percent": load},
+                    "Sürekli yüksek işlemci yükü, yetersiz soğutma veya tozlanma.",
+                    "yüksek" if loaded else "orta",
+                    "Ağır işi kısa süre duraklatın; fan eğrisini, soğutucu temasını ve kasa hava akışını kontrol edin.",
+                    loaded,
+                )
+
+        gpu_edge = temps.get("gpu_edge_c")
+        gpu_junc = temps.get("gpu_junction_c")
+        if isinstance(gpu_edge, (int, float)) and gpu_edge >= thr["gpu_edge_crit_c"]:
+            add(
+                "gpu_edge_crit", "critical", "Ekran Kartı Sıcaklığı",
+                "Ekran kartı sıcaklığı kritik seviyede",
+                f"GPU edge={gpu_edge:.1f}°C (eşik {thr['gpu_edge_crit_c']:.0f}°C){wl_note}",
+                {"gpu_edge_c": gpu_edge, "gpu_junction_c": gpu_junc},
+                "GPU termal kısma veya fan durması riski.",
+                "yüksek",
+                "GPU fanlarının döndüğünü ve kasa hava akışını hemen kontrol edin.",
+                True,
+            )
+        if isinstance(gpu_junc, (int, float)) and gpu_junc >= thr["gpu_junction_crit_c"]:
+            add(
+                "gpu_junc_crit", "critical", "Ekran Kartı Sıcaklığı",
+                "GPU bağlantı noktası (junction) sıcaklığı kritik eşikte",
+                f"GPU junction={gpu_junc:.1f}°C (eşik {thr['gpu_junction_crit_c']:.0f}°C)",
+                {"gpu_junction_c": gpu_junc},
+                "Yüksek GPU güç/ısı yoğunluğu.",
+                "yüksek",
+                "Oyun/render yükünü düşürün ve GPU soğutmasını kontrol edin.",
+                True,
+            )
+
+        nvme_c = temps.get("nvme_c")
+        if isinstance(nvme_c, (int, float)) and nvme_c >= thr["nvme_temp_warn_c"]:
+            sev = "critical" if nvme_c >= thr["nvme_temp_crit_c"] else "medium"
+            add(
+                "nvme_temp", sev, "SSD / NVMe",
+                "NVMe SSD sıcaklığı yüksek",
+                f"NVMe Composite={nvme_c:.1f}°C (eşik {thr['nvme_temp_warn_c']:.0f}°C)",
+                {"nvme_c": nvme_c},
+                "Yoğun disk yazımı veya NVMe soğutucu eksikliği.",
+                "yüksek",
+                "NVMe ısı dağıtıcısını ve kasa hava akışını kontrol edin.",
+                sev == "critical",
+            )
+
+        # 4. Disk capacity & SMART
+        disk_pct = float(snap.get("disk_root_pct", 0.0))
+        if disk_pct >= thr["disk_used_pct_warn"]:
+            sev = "critical" if disk_pct >= thr["disk_used_pct_crit"] else "medium"
+            add(
+                "disk_capacity", sev, "Depolama",
+                "Kök disk alanı kritik/düşük seviyede" if sev == "critical" else "Kök disk doluluk oranı yüksek",
+                f"Doluluk=%{disk_pct:.1f} (boş: {snap.get('disk_root_free_gib', 0)} GiB)",
+                {"disk_root_pct": disk_pct, "disk_root_free_gib": snap.get("disk_root_free_gib")},
+                "Eski önbellekler, büyük medya dosyaları veya Btrfs snapshot birikimi.",
+                "yüksek",
+                "Disk kullanımını inceleyin ve onaylı paket/önbellek temizliği planlayın.",
+                sev == "critical",
+            )
+        from ..ssd_health import (
+            STATUS_ATTENTION as _SSD_ATTN,
+            STATUS_CRITICAL as _SSD_CRIT,
+            evaluate_ssd_device as _eval_ssd_dev,
+        )
+        smart_dict = snap.get("smart") or {}
+        smart_fb_ts = smart_dict.get("measured_at_epoch")
+        evaluated_dev_keys: set[str] = set()
+        for dev in (smart_dict.get("devices") or []):
+            if not isinstance(dev, dict):
+                continue
+            ev = _eval_ssd_dev(
+                dev,
+                fallback_measured_epoch=smart_fb_ts,
+                temp_warn_c=thr["nvme_temp_warn_c"],
+                temp_crit_c=thr["nvme_temp_crit_c"],
+            )
+            dev_lbl = str(dev.get("model") or dev.get("device") or "SSD")
+            dev_slug = re.sub(r"[^a-z0-9]+", "_", str(dev.get("device") or dev_lbl).lower()).strip("_") or "ssd"
+            evaluated_dev_keys.add(str(dev.get("model") or "").casefold())
+            if ev["status"] == _SSD_CRIT:
+                reason_txt = "; ".join(ev["critical_reasons_tr"]) or "Kritik SMART sağlık bulgusu"
+                add(
+                    f"smart_err_{dev_slug}", "critical", "SSD / NVMe SMART",
+                    f"SSD sağlığı: Kritik ({dev_lbl})",
+                    f"{reason_txt} · {ev['wear_text_tr']} · Medya hatası: {dev.get('media_errors', '?')}",
+                    {**dev, "ssd_status_tr": ev["status_tr"], "reasons_tr": ev["reasons_tr"]},
+                    "Depolama biriminde fiziksel blok, eşik veya denetleyici düzeyinde kritik SMART bulgusu.",
+                    "yüksek",
+                    "Önemli verilerinizi hemen harici bir ortama yedekleyin.",
+                    True,
+                )
+            elif ev["status"] == _SSD_ATTN:
+                reason_txt = "; ".join(ev["attention_reasons_tr"]) or "Dikkat gerektiren SMART bulgusu"
+                add(
+                    f"smart_warn_{dev_slug}", "high", "SSD / NVMe SMART",
+                    f"SSD sağlığı: Dikkat Gerekiyor ({dev_lbl})",
+                    f"{reason_txt} · {ev['wear_text_tr']} · Medya hatası: {dev.get('media_errors', '?')}",
+                    {**dev, "ssd_status_tr": ev["status_tr"], "reasons_tr": ev["reasons_tr"]},
+                    "SSD SMART göstergeleri uyarı eşiğine ulaştı.",
+                    "yüksek",
+                    "Yedeklerinizi güncel tutun ve SMART göstergelerini düzenli izleyin.",
+                    False,
+                )
+        for udrv in (smart_dict.get("udisks_drives") or []):
+            if not isinstance(udrv, dict):
+                continue
+            mdl = str(udrv.get("model") or "NVMe")
+            if mdl.casefold() in evaluated_dev_keys:
+                continue
+            if udrv.get("critical_warning_clean") is False or udrv.get("failing") is True or udrv.get("smart_failing") is True:
+                add(
+                    f"smart_err_udisks_{re.sub(r'[^a-z0-9]+', '_', mdl.lower()).strip('_')}", "critical", "SSD / NVMe SMART",
+                    f"SSD sağlığı: Kritik ({mdl})",
+                    f"Kritik SMART uyarısı: {udrv.get('critical_warning') or 'arızalı'} · Sıcaklık: {udrv.get('temperature_c')} °C",
+                    {**udrv, "ssd_status_tr": "Kritik"},
+                    "Depolama denetleyicisi kritik donanım uyarısı bildirdi.",
+                    "yüksek",
+                    "Önemli verilerinizi hemen harici bir ortama yedekleyin.",
+                    True,
+                )
+
+        # 5. Kernel / OOM / AMDGPU / KWin / Failed services
+        j = snap.get("journal") or {}
+        if j.get("oom_events"):
+            add(
+                "journal_oom", "critical", "Çekirdek / OOM",
+                "Bellek yetersizliği (OOM Killer) olayı kaydedildi",
+                f"{len(j['oom_events'])} OOM kaydı: {j['oom_events'][0][:120]}",
+                {"events": j["oom_events"][:3]},
+                "Bir süreç fiziksel bellek + swap sınırını aştığı için çekirdek tarafından sonlandırıldı.",
+                "yüksek",
+                "Sonlandırılan süreci ve bellek sızıntısı ihtimalini inceleyin.",
+                True,
+            )
+        if j.get("amdgpu_errors"):
+            add(
+                "journal_amdgpu", "high", "AMDGPU / Grafik",
+                "AMDGPU sürücü sıfırlama veya hata kaydı",
+                f"{len(j['amdgpu_errors'])} kayıt: {j['amdgpu_errors'][0][:120]}",
+                {"events": j["amdgpu_errors"][:3]},
+                "GPU sürücü zaman aşımı, kararsız hız aşırtma veya çekirdek/Mesa regresyonu.",
+                "yüksek",
+                "Çekirdek ve Mesa sürüm notlarını inceleyin; tekrar ederse çekirdek günlüğünü kontrol edin.",
+                False,
+            )
+        if j.get("kwin_errors"):
+            add(
+                "journal_kwin", "high", "KDE KWin / Wayland",
+                "KWin pencere yöneticisi hata/çökme kaydı",
+                f"{len(j['kwin_errors'])} kayıt: {j['kwin_errors'][0][:120]}",
+                {"events": j["kwin_errors"][:3]},
+                "Wayland kompozitörü veya grafik sürücüsü hatası.",
+                "orta",
+                "KDE/KWin güncellemelerini ve grafik günlüğünü inceleyin.",
+                False,
+            )
+        fsvc = snap.get("failed_services") or {}
+        all_failed = list(fsvc.get("system") or []) + list(fsvc.get("user") or [])
+        if all_failed:
+            add(
+                "systemd_failed_services", "high", "Systemd Servisleri",
+                f"Başarısız systemd servisi ({len(all_failed)} adet)",
+                f"Birimler: {', '.join(all_failed[:5])}",
+                {"failed_services": fsvc},
+                "Bir sistem veya kullanıcı servisi başlatılamadı ya da çöktü.",
+                "yüksek",
+                "İlgili servisin `systemctl status` ve günlük kayıtlarını inceleyin.",
+                False,
+            )
+
+        # 6. Security: auth failure bursts, unexpected public ports, persistence changes
+        if len(j.get("auth_failures") or []) >= 3:
+            add(
+                "auth_failure_burst", "high", "Kimlik Doğrulama",
+                f"Tekrarlayan kimlik doğrulama hataları ({len(j['auth_failures'])} adet)",
+                f"Örnek: {j['auth_failures'][0][:120]}",
+                {"count": len(j["auth_failures"]), "samples": j["auth_failures"][:3]},
+                "Yanlış parola denemeleri veya yerel/uzak yetkisiz erişim denemesi.",
+                "orta",
+                "SSH/sudo/Polkit oturum kayıtlarını kontrol edin; beklenmeyen uzak erişim varsa SSH erişimini gözden geçirin.",
+                True,
+            )
+        pub_listeners = [x for x in (snap.get("listeners") or []) if x.get("public")]
+        cur_pub_ports = sorted({int(x["port"]) for x in pub_listeners})
+        classified_pub: dict[int, dict[str, Any]] = {}
+        for x in pub_listeners:
+            p_num = int(x["port"])
+            entry = x if "origin_class" in x else classify_listening_port(x)
+            # Keep highest-risk classification if IPv4+IPv6 share the same port
+            prev_e = classified_pub.get(p_num)
+            if prev_e is None or (entry.get("suspicious") and not prev_e.get("suspicious")):
+                classified_pub[p_num] = entry
+        if prev_baseline is not None:
+            prev_ports = set(int(p) for p in (prev_baseline.get("public_ports") or []))
+            new_ports = sorted(set(cur_pub_ports) - prev_ports)
+            flagged_ports: list[dict[str, Any]] = []
+            for p_num in new_ports:
+                info = classified_pub.get(p_num) or {}
+                # Never raise false alarms for verified legitimate apps like Steam Remote Play (27036/27040)
+                if info.get("legitimate") and not info.get("suspicious"):
+                    continue
+                flagged_ports.append(info or {"port": p_num, "risk": "high", "reason_tr": f"Doğrulanmayan dinleme portu {p_num}."})
+            if flagged_ports:
+                has_crit = any(f.get("risk") == "critical" for f in flagged_ports)
+                has_high = any(f.get("risk") == "high" or f.get("suspicious") for f in flagged_ports)
+                sev = "critical" if has_crit else ("high" if has_high else "medium")
+                port_nums = [int(f["port"]) for f in flagged_ports]
+                detail_bits = []
+                for f in flagged_ports[:4]:
+                    who = f.get("proc_name") or "sahibi görülemedi"
+                    if f.get("pid"):
+                        who = f"{who} (PID {f['pid']})"
+                    detail_bits.append(f"port {f['port']} · {who}")
+                add(
+                    "new_listening_port", sev, "Ağ Portları",
+                    f"Doğrulanmayan açık ağ portu algılandı: {', '.join(map(str, port_nums))}",
+                    " · ".join(detail_bits),
+                    {
+                        "new_ports": port_nums,
+                        "flagged": flagged_ports[:8],
+                        "all_public_ports": cur_pub_ports,
+                    },
+                    flagged_ports[0].get("reason_tr") or "Doğrulanmayan bir süreç tüm ağ arayüzlerinde dinlemeye geçti.",
+                    "yüksek" if has_crit or has_high else "orta",
+                    "Portu açan sürecin kökenini ve yolunu doğrulayın; bilginiz dışındaysa 'Sorunu çöz' ile inceleyip kapatın.",
+                    has_crit,
+                )
+            prev_pers = prev_baseline.get("persistence") or {}
+            cur_pers = snap.get("persistence") or {}
+            self._evaluate_persistence(prev_pers, cur_pers, add)
+
+        # 7. Distro-specific package vulnerabilities (exact Arch vercmp match)
+        vulns = (snap.get("vulnerabilities") or {}).get("matched") or []
+        crit_high = [v for v in vulns if str(v.get("severity") or "").lower() in ("critical", "high")]
+        if crit_high:
+            has_crit = any(str(v.get("severity") or "").lower() == "critical" for v in crit_high)
+            sample_txt = ", ".join(f"{v['package']} ({v['installed']} < {v['fixed']})" for v in crit_high[:4])
+            fingerprints = [
+                f"{v.get('avg') or v.get('package')}:{v.get('package')}:{v.get('installed')}:{v.get('fixed')}"
+                for v in crit_high
+                if str(v.get("severity") or "").lower() == "critical"
+            ]
+            top_remed = next((str(v.get("remediation_tr") or "") for v in crit_high if v.get("remediation_tr")), "")
+            add(
+                "arch_pkg_vulnerabilities", "critical" if has_crit else "high", "Paket Güvenliği (Arch/CachyOS)",
+                (
+                    f"Sistemi etkileyen kritik güvenlik açığı tespit edildi ({len(crit_high)} paket)"
+                    if has_crit
+                    else f"Yüksek/kritik güvenlik duyurusu eşleşen {len(crit_high)} paket var"
+                ),
+                f"Eşleşenler: {sample_txt}",
+                {
+                    "count": len(crit_high),
+                    "total_matched": len(vulns),
+                    "top": crit_high[:8],
+                    "critical_fingerprints": fingerprints,
+                    "applicability": "affected",
+                },
+                "Resmî Arch Linux Security Tracker kayıtlarına göre kurulu paket sürümü bilinen zafiyet aralığında.",
+                "yüksek",
+                top_remed or "Uygun zamanda Yaver'den onaylı sistem güncellemesi önizlemesi isteyin; otomatik kurulum yapılmadı.",
+                has_crit,
+            )
+
+        # 8. SSD I/O latency & Thermal Trend (rolling baseline delta)
+        ssd_lat = snap.get("ssd_latency_ms")
+        if isinstance(ssd_lat, (int, float)) and ssd_lat >= thr["ssd_io_latency_warn_ms"] and not heavy_wl:
+            sev = "critical" if ssd_lat >= thr["ssd_io_latency_crit_ms"] else "high"
+            add(
+                "ssd_io_latency", sev, "SSD / NVMe G/Ç Gecikmesi",
+                "SSD/NVMe okuma-yazma gecikmesi yüksek",
+                f"Ortalama G/Ç gecikmesi={ssd_lat:.1f} ms/işlem (eşik {thr['ssd_io_latency_warn_ms']:.0f} ms)",
+                {"ssd_latency_ms": ssd_lat, "ssd_io": snap.get("ssd_io")},
+                "Depolama kuyruğu doygunluğu, termal kısma veya yıpranan NAND blokları.",
+                "yüksek",
+                "Yoğun disk yazan süreçleri ve NVMe sıcaklığını/SMART durumunu kontrol edin.",
+                sev == "critical",
+            )
+        if prev_baseline is not None and not heavy_wl:
+            prev_cpu_t = prev_baseline.get("cpu_temp_c")
+            cur_cpu_t = (snap.get("temps") or {}).get("cpu_c")
+            cpu_load = snap.get("cpu_percent")
+            # A rise the current CPU load explains is normal heating, not an anomaly; dangerous heat
+            # is still caught by the absolute cpu_temp rules. Only an unexplained rise is reported.
+            load_explains = isinstance(cpu_load, (int, float)) and cpu_load >= thr["thermal_trend_explained_cpu_pct"]
+            if isinstance(prev_cpu_t, (int, float)) and isinstance(cur_cpu_t, (int, float)) and not load_explains:
+                delta_t = cur_cpu_t - prev_cpu_t
+                if delta_t >= thr["thermal_trend_delta_c"] and cur_cpu_t >= 70.0:
+                    add(
+                        "thermal_trend_anomaly", "medium", "Termal Trend",
+                        "İşlemci sıcaklığında anormal yükseliş eğilimi",
+                        f"CPU={cur_cpu_t:.1f}°C (önceki taban: {prev_cpu_t:.1f}°C, +{delta_t:.1f}°C)",
+                        {"cur_cpu_c": cur_cpu_t, "prev_cpu_c": prev_cpu_t, "delta_c": round(delta_t, 1), "cpu_percent": cpu_load},
+                        f"İşlemci yükü düşükken (%{float(cpu_load or 0):.0f}) ısınma: soğutma performansı düşüşü veya fan/termal macun sorunu.",
+                        "orta",
+                        "Fan hızlarını ve arka plan CPU tüketicilerini kontrol edin.",
+                        False,
+                    )
+
+        # 9. Classify each finding clearly as 'confirmed' vs 'suspected'
+        _confirmed_rules = frozenset((
+            "arch_pkg_vulnerabilities", "journal_oom", "systemd_failed_services",
+            "cpu_temp_crit", "gpu_edge_crit", "gpu_junc_crit", "ram_critical",
+            "disk_capacity", "psi_memory_pressure", "ssd_io_latency",
+        ))
+        for f in findings:
+            r_id = str(f.get("rule_id") or "")
+            f["finding_class"] = "confirmed" if (r_id in _confirmed_rules or r_id.startswith(("smart_err_", "smart_warn_"))) else "suspected"
+
+        # 10. Yaver own abnormal resource consumption. The tree also holds AI provider processes
+        # (Codex app-server, Gemini/AGY, Node MCP, browser) that are expected while a provider is
+        # connected; severity follows Yaver's own processes, helpers are shown as evidence.
+        j_pss = float(snap.get("jarvis_pss_mib") or 0.0)
+        brk = snap.get("jarvis_pss_breakdown") or {}
+        core = float(brk["core_mib"]) if isinstance(brk.get("core_mib"), (int, float)) else j_pss
+        helpers = brk.get("helpers_mib") or {}
+        mem_some = float((snap.get("psi") or {}).get("memory", {}).get("some_avg60", 0.0) or 0.0)
+        real_pressure = (float(snap.get("ram_avail_pct", 100.0)) <= 2 * thr["ram_avail_pct_warn"]
+                         or mem_some >= thr["psi_mem_full_avg60_warn"])
+        # Preserve core anomaly measurements without turning an isolated high PSS into a RAM alert.
+        # MemoryDiagnosticsMonitor tracks sustained idle growth independently of host pressure.
+        if (j_pss >= thr["jarvis_pss_warn_mib"] and not wl.get("rendering")
+                and (core >= thr["jarvis_pss_warn_mib"] or real_pressure)):
+            if core >= thr["jarvis_pss_warn_mib"]:
+                sev = "high" if core >= thr["jarvis_pss_crit_mib"] else "medium"
+                cause = "Yaver'in kendi süreçlerinde uzun oturum sonrası model/önbellek belleği birikmiş olabilir."
+                conf = "orta"
+            else:
+                sev = "low"
+                cause = "Belleğin çoğu Yaver'in başlattığı yapay zekâ sağlayıcısı/yardımcı süreçlere ait; sağlayıcı bağlıyken beklenen bir durumdur."
+                conf = "yüksek"
+            if not real_pressure:
+                sev = "low"
+                cause = "Şu anda bellek baskısı yok. Boşta kullanımın artıp artmadığı izleniyor."
+            helper_txt = ", ".join(f"{k} {v:.0f} MiB" for k, v in list(helpers.items())[:4])
+            add(
+                "jarvis_self_pss", sev, "Yaver Kendi Kaynağı",
+                "Yaver bellek ölçümü" if not real_pressure else (
+                    "Yaver bellek kullanımı yüksek" if sev != "low" else "Yaver ve yardımcılarının bellek kullanımı"),
+                f"Toplam PSS={j_pss:.0f} MiB ({snap.get('jarvis_procs', 1)} süreç) · Yaver çekirdeği {core:.0f} MiB"
+                + (f" · Yardımcılar: {helper_txt}" if helper_txt else ""),
+                {"jarvis_pss_mib": j_pss, "jarvis_procs": snap.get("jarvis_procs"), "core_mib": core, "helpers_mib": helpers},
+                cause,
+                conf,
+                "İşlem gerekmiyor." if not real_pressure else "Görev bittikten sonra boşta bellek kullanımını yeniden kontrol edin.",
+                False,
+            )
+
+        # 11. User-configured custom proactive Guardian monitoring rules (sustained duration + recovery + cooldown)
+        metric_values: dict[str, float | None] = {
+            "cpu_temp_c": (snap.get("temps") or {}).get("cpu_c"),
+            "gpu_edge_c": (snap.get("temps") or {}).get("gpu_edge_c"),
+            "nvme_temp_c": (snap.get("temps") or {}).get("nvme_c"),
+            "cpu_percent": snap.get("cpu_percent"),
+            "ram_percent": (100.0 - float(snap["ram_avail_pct"])) if snap.get("ram_avail_pct") is not None else None,
+            "ram_avail_pct": snap.get("ram_avail_pct"),
+            "disk_root_pct": snap.get("disk_root_pct"),
+            "jarvis_pss_mib": snap.get("jarvis_pss_mib"),
+        }
+        self._metric_values = dict(metric_values)
+        for cf in self.evaluate_custom_rules(metric_values):
+            findings.append(cf)
+
+        return findings
+
+    def _build_monitoring_coverage(self, snap: dict[str, Any], *, is_live_host: bool = True) -> list[dict[str, str]]:
+        temps = snap.get("temps") or {}
+        smart = snap.get("smart") or {}
+        gpu = snap.get("gpu") or {}
+        vulns = snap.get("vulnerabilities") or {}
+        j = snap.get("journal") or {}
+        ssd_io = snap.get("ssd_io") or {}
+        adv_age = vulns.get("advisory_age_hours")
+        adv_fresh = bool(vulns.get("advisory_fresh", False))
+        cachy_cnt = int(vulns.get("cachyos_specific_count") or 0)
+        arch_cnt = int(vulns.get("arch_tracked_count") or 0)
+        vuln_detail = (
+            f"{vulns.get('installed_count', 0)} paket (Arch kapsamı: {arch_cnt}, CachyOS özel/derleme: {cachy_cnt}) · "
+            f"security.archlinux.org + vercmp"
+            + (f" · duyuru yaşı: {adv_age} sa ({'taze' if adv_fresh else 'eski'})" if adv_age is not None else "")
+        )
+        rt = self.realtime_status()
+        rt_active = bool(rt.get("active"))
+        rt_watched = int(rt.get("watched_paths") or 0)
+        sens_meta = (snap.get("persistence") or {}).get("sensitive_metadata") or {}
+        has_priv_sens = any(isinstance(v, dict) and v.get("privileged_required") for v in sens_meta.values())
+        from ..ssd_health import evaluate_smart_payload as _eval_cov_smart
+        _smart_has_devs = bool(smart.get("devices") or smart.get("udisks_drives"))
+        _smart_cov_eval = _eval_cov_smart(smart) if _smart_has_devs else None
+        _smart_stale = bool(_smart_cov_eval and _smart_cov_eval.get("stale"))
+        _smart_avail = bool(smart.get("available")) and not _smart_stale
+        _smart_cov_status = (
+            "Kısmi (Ölçüm Eski — Doğrulanamadı)"
+            if _smart_stale
+            else (
+                "Aktif (Yetkili SMART)" if smart.get("authorized_via_helper")
+                else ("Aktif" if _smart_avail else ("Kısmi (UDisks2 Aktif · Polkit Gerekir)" if smart.get("udisks_available") else "Kısmi (Ayrıcalık Gerekir)"))
+            )
+        )
+        rows: list[dict[str, Any]] = [
+            {"area": "CPU / RAM / Swap / Linux PSI", "domain": "health", "status": "Aktif", "available": True, "detail": "psutil + /proc/pressure/{cpu,memory,io}"},
+            {"area": "Sıcaklıklar & Donanıma Özgü Eşikler", "domain": "health", "status": "Aktif" if temps.get("available") else "Kısıtlı", "available": bool(temps.get("available")), "detail": "lm-sensors (sensors -j) + donanım termal sınırları"},
+            {"area": "GPU / VRAM", "domain": "health", "status": "Aktif" if gpu.get("available") else "Kısıtlı", "available": bool(gpu.get("available")), "detail": "sysfs DRM telemetrisi"},
+            {
+                "area": "SSD / NVMe SMART & G/Ç Gecikmesi",
+                "domain": "health",
+                "status": _smart_cov_status,
+                "available": _smart_avail,
+                "detail": (
+                    (smart.get("note_tr") or "smartctl salt okunur erişim aktif")
+                    + (f" · G/Ç gecikme izleme aktif ({ssd_io.get('device')})" if ssd_io.get("available") else "")
+                ),
+            },
+            {"area": "Çekirdek / KWin / AMDGPU / OOM günlükleri", "domain": "health", "status": "Aktif" if j.get("available") else "Kısıtlı", "available": bool(j.get("available")), "detail": "Artımlı journalctl --after-cursor (sınırlı alanlar)"},
+        ]
+        if is_live_host or self._realtime_monitor is not None:
+            rows.append({
+                "area": "Gerçek Zamanlı Koruma (Parola, Çerez, Kalıcılık)",
+                "domain": "security",
+                "status": f"Etkin ({rt_watched} yol)" if rt_active else "Kapalı",
+                "available": rt_active,
+                "detail": (
+                    f"Linux inotify + /proc süreç eşleştirmesi (içerik okunmaz · {rt.get('events_seen', 0)} olay, {rt.get('legitimate_ignored', 0)} meşru elendi)"
+                    if rt_active else "Gerçek zamanlı koruma kapalı; açıldığında parola depoları, tarayıcı çerezleri ve kalıcılık yolları anlık izlenir."
+                ),
+            })
+        rows.extend([
+            {"area": "Oturum açma / yetki yükseltme günlükleri", "domain": "security", "status": "Aktif" if j.get("available") else "Kısıtlı", "available": bool(j.get("available")), "detail": "journald (sshd, sudo, pkexec, polkit) artımlı okuma"},
+            {
+                "area": "Paket Güvenlik Açıkları (Arch/CachyOS)",
+                "domain": "security",
+                "status": "Aktif" if (vulns.get("available") and adv_fresh) else ("Kısmi (Eski Önbellek)" if vulns.get("available") else "Erişilemez/Çevrimdışı"),
+                "available": bool(vulns.get("available") and adv_fresh),
+                "detail": vuln_detail,
+            },
+            {"area": "Açık ağ portları ve bağlantılar", "domain": "security", "status": "Aktif", "available": "listeners" in snap, "detail": "/proc/net/tcp*, /proc/net/tcp6 ve olağandışı dış port denetimi"},
+            {"area": "Başlangıç ve kalıcılık öğeleri", "domain": "security", "status": "Aktif", "available": bool(snap.get("persistence")), "detail": "autostart .desktop, systemd kullanıcı/sistem birimleri; Yaver'in yazdıkları içerik özetiyle ayrılır"},
+            {"area": "Hassas dosya metaverisi", "domain": "security", "status": "Aktif (içerik okunmaz)", "available": bool(sens_meta), "detail": "SSH anahtarları, kabuk başlangıç dosyaları, passwd/group, ld.so.preload: yalnız boyut, zaman, izin ve sahip"},
+        ])
+        if is_live_host or has_priv_sens:
+            from .guardian_access_client import monitor_status as _acc_status
+            acc = _acc_status() if is_live_host else {"installed": False, "active": False, "outdated": False}
+            if acc.get("active") and not acc.get("outdated"):
+                rows.append({
+                    "area": "Kısıtlı sistem dosyası izleme (/etc/shadow, sudoers)",
+                    "domain": "security",
+                    "status": "Etkin (Guardian çekirdek koruması)",
+                    "available": True,
+                    "detail": "Guardian çekirdek koruması /etc/shadow, /etc/sudoers ve parola depolarına erişen süreç kimliğini anlık izliyor (içerik okunmaz).",
+                })
+            elif acc.get("active") and acc.get("outdated"):
+                rows.append({
+                    "area": "Kısıtlı sistem dosyası izleme (/etc/shadow, sudoers)",
+                    "domain": "security",
+                    "status": "Etkin · Güncelleme gerekir",
+                    "available": True,
+                    "detail": "Guardian çekirdek koruması etkin ancak kurulu sürüm güncel değil; Koruma Ayarları'ndan yeniden kurabilirsiniz.",
+                })
+            else:
+                rows.append({
+                    "area": "Kısıtlı sistem dosyası izleme (/etc/shadow, sudoers)",
+                    "domain": "security",
+                    "status": "Kısmi (Polkit onayı gerekir)",
+                    "available": False,
+                    "detail": "Yaver normal kullanıcı yetkisiyle çalışır; kök sistem dosyalarının çekirdek düzeyi izlenmesi isteğe bağlı Guardian çekirdek koruması kurulumunu gerektirir.",
+                })
+        return rows
+
+    def build_ui_cards(
+        self,
+        snap: dict[str, Any],
+        active_issues: list[dict[str, Any]],
+        effective_thr: dict[str, float],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Build honest, clickable Avast-style Health & Security card models backed by real telemetry."""
+        temps = snap.get("temps") or {}
+        gpu = snap.get("gpu") or {}
+        smart = snap.get("smart") or {}
+        psi = snap.get("psi") or {}
+        fsvc = snap.get("failed_services") or {}
+        j = snap.get("journal") or {}
+        vulns = snap.get("vulnerabilities") or {}
+        pers = snap.get("persistence") or {}
+        hw = snap.get("hw_profile") or {}
+        rt = self.realtime_status()
+        inv = self._last_security_investigation or {}
+
+        def _match_issues(prefixes: tuple[str, ...]) -> list[dict[str, Any]]:
+            return [i for i in active_issues if any(str(i.get("rule_id") or "").startswith(p) for p in prefixes)]
+
+        def _card_state(issues: list[dict[str, Any]], *, measured: bool = True, partial: bool = False, inactive: bool = False) -> tuple[str, str]:
+            if any(i.get("severity") == "critical" for i in issues):
+                return "critical", "Kritik"
+            if issues:
+                return "attention", f"{len(issues)} uyarı"
+            if inactive:
+                return "inactive", "Kapalı"
+            if not measured:
+                return "partial", "Ölçülemedi"
+            if partial:
+                return "partial", "Kısmi"
+            return "ok", "Normal"
+
+        from ..ssd_health import (
+            STATUS_ATTENTION as _SSD_ATTN,
+            STATUS_CRITICAL as _SSD_CRIT,
+            STATUS_HEALTHY as _SSD_OK,
+            STATUS_UNVERIFIED as _SSD_UNV,
+            evaluate_smart_payload as _eval_smart_payload,
+        )
+        ssd_eval = _eval_smart_payload(
+            smart,
+            nvme_temp_c=temps.get("nvme_c"),
+            temp_warn_c=effective_thr["nvme_temp_warn_c"],
+            temp_crit_c=effective_thr["nvme_temp_crit_c"],
+        )
+        # ---- HEALTH CARDS (6 focused health cards — NO duplication of Donanım Bilgileri CPU/GPU/RAM usage!) ----
+        # 1. SSD & Storage Health (unified SMART evaluation: Sağlıklı / Dikkat Gerekiyor / Kritik / Doğrulanamadı)
+        sto_issues = _match_issues(("disk_capacity", "smart_err_", "smart_warn_", "ssd_io_latency", "psi_io", "nvme_temp"))
+        full_smart = bool(smart.get("available")) and bool(ssd_eval.get("fresh"))
+        disk_pct = snap.get("disk_root_pct")
+        disk_free = snap.get("disk_root_free_gib")
+        udisks_list = smart.get("udisks_drives") or []
+        smart_devs = smart.get("devices") or []
+        d0 = smart_devs[0] if smart_devs else (udisks_list[0] if udisks_list else {})
+
+        # Combine SMART status with any non-SMART storage issues (disk capacity / I/O latency / NVMe temp)
+        has_crit_issue = any(i.get("severity") == "critical" for i in sto_issues)
+        has_warn_issue = bool(sto_issues) and not has_crit_issue
+        if ssd_eval["status"] == _SSD_CRIT or has_crit_issue:
+            sto_st, sto_status_tr = "critical", "Kritik"
+        elif ssd_eval["status"] == _SSD_ATTN or has_warn_issue:
+            sto_st, sto_status_tr = "attention", "Dikkat Gerekiyor"
+        elif ssd_eval["status"] == _SSD_OK:
+            sto_st, sto_status_tr = "ok", "Sağlıklı"
+        else:
+            sto_st, sto_status_tr = "partial", "Doğrulanamadı"
+
+        sto_headline = sto_status_tr
+        sto_subtitle = ssd_eval["subtitle_tr"]
+        if has_warn_issue and ssd_eval["status"] == _SSD_OK:
+            sto_subtitle = f"{ssd_eval['wear_text_tr']} · {sto_issues[0].get('title_tr') or 'Depolama uyarısı'}"
+        elif has_crit_issue and ssd_eval["status"] != _SSD_CRIT:
+            sto_subtitle = str(sto_issues[0].get("title_tr") or ssd_eval["subtitle_tr"])
+
+        m_ssd = ssd_eval.get("metrics") or {}
+        wear_val = m_ssd.get("percentage_used")
+        spare_val = m_ssd.get("available_spare")
+        spare_thr = m_ssd.get("available_spare_threshold")
+        media_val = m_ssd.get("media_errors")
+        err_log_val = m_ssd.get("num_err_log_entries")
+        cw_val = m_ssd.get("critical_warning") or "Yok"
+        st_val = m_ssd.get("selftest_status") or "—"
+        meas_tr = ssd_eval.get("measured_at_tr") or ""
+        age_tr = ssd_eval.get("age_tr") or ""
+        fresh_tag = "güncel" if ssd_eval.get("fresh") else ("eski — yeniden doğrulanmalı" if ssd_eval.get("stale") else "doğrulanamadı")
+        sto_details = [
+            {"label": "SSD sağlık durumu", "value": sto_status_tr + (f" ({'; '.join(ssd_eval['reasons_tr'][:2])})" if ssd_eval.get("reasons_tr") and sto_status_tr != "Sağlıklı" else "")},
+            {"label": "Disk modeli", "value": hw.get("nvme_model") or m_ssd.get("model") or "Bilinmiyor"},
+            {"label": "Tahmini aşınma", "value": f"%{wear_val} (NVMe Percentage Used)" if wear_val is not None else "Doğrulanamadı"},
+            {"label": "Medya hatası / Hata günlüğü", "value": (
+                f"{media_val} medya hatası" + (f" · {err_log_val} hata kaydı" if err_log_val is not None else "")
+                if media_val is not None else "Doğrulanamadı"
+            )},
+            {"label": "Yedek blok / Kritik uyarı", "value": (
+                (f"%{spare_val}" + (f" (eşik %{spare_thr})" if spare_thr is not None else "") if spare_val is not None else "Doğrulanamadı")
+                + f" · Kritik uyarı: {cw_val}"
+                + (f" · Self-test: {st_val}" if st_val != "—" else "")
+            )},
+            {"label": "Son SMART ölçümü", "value": f"{meas_tr} ({age_tr} · {fresh_tag})" if meas_tr else "Doğrulanamadı (ölçüm zamanı yok)"},
+            {"label": "Kök dosya sistemi (/)", "value": (
+                f"%{disk_pct:.1f} dolu · {disk_free:.1f} GiB boş"
+                if isinstance(disk_pct, (int, float)) and isinstance(disk_free, (int, float))
+                else (f"%{disk_pct:.1f} dolu" if isinstance(disk_pct, (int, float)) else "ölçülemedi")
+            )},
+            {"label": "NVMe sıcaklık", "value": f"{temps['nvme_c']:.1f} °C" if temps.get("nvme_c") is not None else (f"{m_ssd['temperature_c']:.1f} °C" if isinstance(m_ssd.get("temperature_c"), (int, float)) else "ölçülemedi")},
+            {"label": "G/Ç gecikmesi", "value": f"{snap['ssd_latency_ms']:.2f} ms" if snap.get("ssd_latency_ms") is not None else ("aralıkta G/Ç yok" if snap.get("ssd_latency_state") == "no_io" else "sonraki ölçümde hesaplanır")},
+        ]
+        if m_ssd.get("power_on_hours") is not None or m_ssd.get("total_data_written_tb") is not None:
+            poh_s = f"{m_ssd['power_on_hours']} saat" if m_ssd.get("power_on_hours") is not None else "—"
+            wtb_s = f"{m_ssd['total_data_written_tb']:.2f} TB yazıldı" if isinstance(m_ssd.get("total_data_written_tb"), (int, float)) else ""
+            usd_s = f"{m_ssd['unsafe_shutdowns']} beklenmedik kapanma" if m_ssd.get("unsafe_shutdowns") is not None else ""
+            sto_details.append({"label": "Çalışma süresi / Yazım", "value": " · ".join(p for p in (poh_s, wtb_s, usd_s) if p)})
+        src_note = (
+            "Tam SMART (UDisks2)" if m_ssd.get("source") == "udisks2_nvme_smart"
+            else ("Tam SMART (Polkit)" if m_ssd.get("source") == "polkit_smartctl"
+                  else (smart.get("note_tr") or "Ayrıntılı SMART için yönetici onayı gerekir"))
+        )
+        sto_details.append({"label": "SMART kaynağı / Sıklık", "value": f"{src_note} · Ayrıntılı SMART günde bir güncellenir"})
+        sto_card = {
+            "id": "storage", "title": "SSD ve Depolama Sağlığı", "icon": "disk",
+            "status": sto_st, "status_tr": sto_status_tr,
+            "measured": full_smart,
+            "headline": sto_headline,
+            "subtitle": sto_subtitle,
+            "summary_tr": smart.get("note_tr") or "SSD sağlığı, tahmini aşınma, SMART göstergeleri, doluluk ve disk gecikmesi.",
+            "spoken_tr": ssd_eval["spoken_tr"],
+            "ssd_health": ssd_eval,
+            "details": sto_details,
+            "action_key": "" if full_smart else "smart_polkit",
+            "action_label": "" if full_smart else "Tam SMART Oku (Polkit)",
+            "issue_count": len(sto_issues),
+            "issue_keys": [str(i.get("key") or "") for i in sto_issues],
+        }
+
+        # 2. Overheating & Thermal Health
+        thm_issues = _match_issues(("cpu_temp", "gpu_edge", "gpu_junc", "nvme_temp", "thermal_trend"))
+        thm_st, thm_lbl = _card_state(thm_issues, measured=bool(temps.get("available")))
+        sensor_pairs = [
+            ("İşlemci", temps.get("cpu_c")),
+            ("GPU", temps.get("gpu_edge_c")),
+            ("SSD", temps.get("nvme_c")),
+        ]
+        valid_pairs = [(lbl, float(val)) for lbl, val in sensor_pairs if isinstance(val, (int, float))]
+        hot_lbl, max_temp = max(valid_pairs, key=lambda kv: kv[1]) if valid_pairs else ("", None)
+        thm_card = {
+            "id": "thermal", "title": "Sıcaklık ve Soğutma", "icon": "thermometer",
+            "status": thm_st, "status_tr": "Sıcak" if thm_issues else ("Normal" if max_temp is not None else "Ölçülemedi"),
+            "measured": bool(temps.get("available")),
+            "headline": f"{max_temp:.0f} °C" if isinstance(max_temp, (int, float)) else "—",
+            "subtitle": f"En sıcak: {hot_lbl} · Aşırı ısınma yok" if (max_temp is not None and not thm_issues) else ("Aşırı sıcaklık algılandı" if thm_issues else "Sensör verisi bekleniyor"),
+            "summary_tr": "Aşırı ısınma, anormal sıcaklık artışı ve soğutma durumu (donanım eşikleriyle).",
+            "details": [
+                {"label": "İşlemci", "value": f"{temps['cpu_c']:.1f} °C (uyarı {effective_thr['cpu_temp_warn_c']:.0f} / kritik {effective_thr['cpu_temp_crit_c']:.0f} °C)" if temps.get("cpu_c") is not None else "ölçülemedi"},
+                {"label": "GPU Edge", "value": f"{temps['gpu_edge_c']:.1f} °C (uyarı {effective_thr['gpu_edge_warn_c']:.0f} / kritik {effective_thr['gpu_edge_crit_c']:.0f} °C)" if temps.get("gpu_edge_c") is not None else "ölçülemedi"},
+                {"label": "GPU Junction", "value": f"{temps['gpu_junction_c']:.1f} °C (kritik {effective_thr['gpu_junction_crit_c']:.0f} °C)" if temps.get("gpu_junction_c") is not None else "ölçülemedi"},
+                {"label": "NVMe SSD", "value": f"{temps['nvme_c']:.1f} °C (uyarı {effective_thr['nvme_temp_warn_c']:.0f} / kritik {effective_thr['nvme_temp_crit_c']:.0f} °C)" if temps.get("nvme_c") is not None else "ölçülemedi"},
+                {"label": "DDR5 RAM", "value": f"{temps['ddr_ram_c']:.1f} °C" if temps.get("ddr_ram_c") is not None else "sensör yok"},
+                {"label": "GPU Fan / Güç", "value": (f"{temps['gpu_fan_rpm']} RPM" if temps.get("gpu_fan_rpm") is not None else "—") + (f" · {temps['gpu_power_w']:.0f} W" if temps.get("gpu_power_w") is not None else "")},
+            ],
+            "issue_count": len(thm_issues),
+            "issue_keys": [str(i.get("key") or "") for i in thm_issues],
+        }
+
+        # 3. Hardware & Driver Errors (GPU resets, KWin crashes, hardware faults)
+        hw_err_issues = _match_issues(("journal_amdgpu", "journal_kwin"))
+        amd_errs = len(j.get("amdgpu_errors") or [])
+        kwin_errs = len(j.get("kwin_errors") or [])
+        drv_total = amd_errs + kwin_errs
+        hw_err_st, hw_err_lbl = _card_state(hw_err_issues, measured=bool(j.get("available")))
+        if drv_total > 0 and hw_err_st == "ok":
+            hw_err_st, hw_err_lbl = "attention", f"{drv_total} kayıt"
+        hw_err_card = {
+            "id": "hardware_errors", "title": "Donanım ve Sürücü Hataları", "icon": "driver",
+            "status": hw_err_st, "status_tr": hw_err_lbl if (hw_err_issues or drv_total) else ("Temiz" if j.get("available") else "Ölçülemedi"),
+            "measured": bool(j.get("available")),
+            "headline": "Hata yok" if (j.get("available") and drv_total == 0 and not hw_err_issues) else (f"{max(drv_total, len(hw_err_issues))} sürücü hatası" if j.get("available") else "Ölçülemedi"),
+            "subtitle": "Grafik sürücüsü ve ekran yöneticisi" if drv_total == 0 else "Son günlüklerde sürücü hatası görüldü",
+            "summary_tr": "Ekran kartı sıfırlamaları, Wayland/KWin hataları ve donanım arıza kayıtları.",
+            "details": [
+                {"label": "Grafik sürücüsü (AMDGPU) hatası", "value": str(amd_errs)},
+                {"label": "Masaüstü / KWin hatası", "value": str(kwin_errs)},
+                {"label": "İşlemci modeli", "value": hw.get("cpu_model") or "Bilinmiyor"},
+                {"label": "Ekran kartı", "value": hw.get("gpu_model") or "Bilinmiyor"},
+                {"label": "Günlük kaynağı", "value": "Artımlı sistem günlüğü (journald)" if j.get("available") else "Okunamadı"},
+            ],
+            "issue_count": len(hw_err_issues),
+            "issue_keys": [str(i.get("key") or "") for i in hw_err_issues],
+        }
+
+        # 4. System Stability (OOM, crashes, Yaver stability — no contradictory Normal + "2 olay"!)
+        stab_issues = _match_issues(("journal_oom", "jarvis_self_pss"))
+        oom_errs = len(j.get("oom_events") or [])
+        crash_errs = len(j.get("crashes") or [])
+        stab_st, stab_lbl = _card_state(stab_issues, measured=bool(j.get("available")))
+        if (oom_errs > 0 or crash_errs > 0) and stab_st == "ok":
+            stab_st, stab_lbl = "attention", f"{oom_errs + crash_errs} çökme"
+        stab_card = {
+            "id": "stability", "title": "Sistem Kararlılığı", "icon": "pulse",
+            "status": stab_st, "status_tr": stab_lbl if (stab_issues or oom_errs or crash_errs) else ("Kararlı" if j.get("available") else "Ölçülemedi"),
+            "measured": bool(j.get("available")),
+            "headline": "Kararlı" if (j.get("available") and oom_errs == 0 and crash_errs == 0 and not stab_issues) else (f"{max(oom_errs + crash_errs, len(stab_issues))} olay" if j.get("available") else "Ölçülemedi"),
+            "subtitle": "Çökme veya bellek taşması yok" if (oom_errs == 0 and crash_errs == 0 and not stab_issues) else "Uygulama çökmesi veya bellek baskısı saptandı",
+            "summary_tr": "Bellek taşması (OOM), beklenmeyen uygulama çökmeleri ve Yaver kararlılığı.",
+            "details": [
+                {"label": "Bellek taşması (OOM Killer)", "value": str(oom_errs)},
+                {"label": "Uygulama çökmesi (coredump)", "value": str(crash_errs)},
+                {"label": "Diğer sistem hata kayıtları", "value": str(j.get("other_errors", 0))},
+                {"label": "Yaver bellek kullanımı (PSS)", "value": f"{snap.get('jarvis_pss_mib', 0):.0f} MiB ({snap.get('jarvis_procs', 1)} süreç)"},
+            ],
+            "issue_count": len(stab_issues),
+            "issue_keys": [str(i.get("key") or "") for i in stab_issues],
+        }
+
+        # 5. Performance & Responsiveness (PSI stalls, memory pressure, I/O bottlenecks — NOT raw usage duplication)
+        perf_issues = _match_issues(("psi_cpu", "psi_memory", "psi_io", "ram_", "ssd_io_latency"))
+        cpu_psi = float((psi.get("cpu") or {}).get("some_avg60", 0.0))
+        mem_psi = float((psi.get("memory") or {}).get("full_avg60", 0.0))
+        io_psi = float((psi.get("io") or {}).get("full_avg60", 0.0))
+        max_psi = max(cpu_psi, mem_psi, io_psi)
+        perf_avail = bool(psi) or snap.get("ram_avail_pct") is not None
+        perf_st, perf_lbl = _card_state(perf_issues, measured=perf_avail)
+        perf_card = {
+            "id": "performance", "title": "Performans ve Tepki", "icon": "gauge",
+            "status": perf_st, "status_tr": perf_lbl if perf_issues else ("Akıcı" if perf_avail else "Ölçülemedi"),
+            "measured": perf_avail,
+            "headline": "Darboğaz yok" if (perf_avail and not perf_issues) else (f"{len(perf_issues)} darboğaz" if perf_issues else "Ölçülemedi"),
+            "subtitle": "Sistem yanıt süresi normal" if not perf_issues else "İşlemci, bellek veya disk beklemesi yüksek",
+            "summary_tr": "Çekirdek bekleme baskısı (PSI), bellek daralması ve disk gecikmesi darboğazları.",
+            "details": [
+                {"label": "İşlemci beklemesi (PSI 60 sn)", "value": f"%{cpu_psi:.1f}"},
+                {"label": "Bellek sıkışması (PSI 60 sn)", "value": f"%{mem_psi:.1f}"},
+                {"label": "Disk G/Ç beklemesi (PSI 60 sn)", "value": f"%{io_psi:.1f}"},
+                {"label": "Kullanılabilir bellek", "value": f"%{snap['ram_avail_pct']:.1f} ({snap.get('ram_available_gib', 0):.1f} GiB)" if snap.get("ram_avail_pct") is not None else "ölçülemedi"},
+                {"label": "Swap / ZRAM baskısı", "value": f"%{float(snap.get('swap_percent') or 0):.1f}"},
+                {"label": "En yüksek bekleme oranı", "value": f"%{max_psi:.1f}"},
+            ],
+            "issue_count": len(perf_issues),
+            "issue_keys": [str(i.get("key") or "") for i in perf_issues],
+        }
+
+        # 6. Failed Services
+        svc_issues = _match_issues(("systemd_failed_services",))
+        sys_f = list(fsvc.get("system") or [])
+        usr_f = list(fsvc.get("user") or [])
+        all_f = sys_f + usr_f
+        svc_st, svc_lbl = _card_state(svc_issues, measured=True)
+        svc_card = {
+            "id": "services", "title": "Sistem Servisleri", "icon": "server",
+            "status": svc_st, "status_tr": svc_lbl if svc_issues else "Çalışıyor",
+            "measured": True,
+            "headline": "Tümü çalışıyor" if not all_f else f"{len(all_f)} hatalı",
+            "subtitle": "Başarısız arka plan servisi yok" if not all_f else f"Hatalı: {', '.join(all_f[:2])}",
+            "summary_tr": "Başlatılamayan veya çöken sistem ve kullanıcı servislerinin denetimi.",
+            "details": [
+                {"label": "Hatalı sistem birimi", "value": ", ".join(sys_f[:5]) if sys_f else "yok"},
+                {"label": "Hatalı kullanıcı birimi", "value": ", ".join(usr_f[:5]) if usr_f else "yok"},
+            ],
+            "issue_count": len(svc_issues),
+            "issue_keys": [str(i.get("key") or "") for i in svc_issues],
+        }
+
+        health_cards = [sto_card, thm_card, hw_err_card, stab_card, perf_card, svc_card]
+
+        # ---- SECURITY CARDS (6 clean modern cards; zero 'yardımcı' jargon, consistent active counts) ----
+        from .guardian_access_client import monitor_status as _access_monitor_status
+        _acc = _access_monitor_status()
+        rt_issues = _match_issues(("realtime_", "malware_", "ransomware_", "suspicious_desktop_launcher"))
+        rt_active = bool(rt.get("active"))
+        rt_st, rt_lbl = _card_state(rt_issues, measured=rt_active, inactive=not rt_active)
+        if rt_active and not rt_issues:
+            rt_lbl = "Etkin"
+        _acc_active = bool(_acc.get("active"))
+        _kernel_prot_detail = (
+            "Etkin (Guardian çekirdek koruması · /etc/shadow, /etc/sudoers ve parola depoları izleniyor)"
+            if _acc.get("active") and not _acc.get("outdated") else
+            "Etkin ama sürüm güncel değil (Koruma Ayarları'ndan yenileyin)"
+            if _acc.get("active") and _acc.get("outdated") else
+            "Kurulu ancak çalışmıyor" if _acc.get("installed") else
+            "Kurulu değil · Koruma Ayarları'ndan Polkit onayıyla etkinleştirilebilir"
+        )
+        av_rt_active = bool(rt.get("antivirus_realtime_enabled")) and bool(rt.get("antivirus_worker_alive", True)) and rt_active
+        rt_card = {
+            "id": "realtime", "title": "Gerçek Zamanlı Koruma", "icon": "radar",
+            "status": rt_st, "status_tr": rt_lbl, "measured": rt_active,
+            "headline": f"{len(rt_issues)} uyarı" if rt_issues else ("Etkin" if rt_active else "Kapalı"),
+            "subtitle": (
+                "Parola, bütünlük, ağ ve anlık antivirüs açık"
+                if (rt_active and av_rt_active) else
+                "Parola, bütünlük ve ağ açık · anlık antivirüs kapalı"
+                if rt_active else "Koruma ayarlarından açılabilir"
+            ),
+            "summary_tr": "Parola depoları, sistem bütünlüğü, ağ ve süreçler anlık izlenir; antivirüs anlık dosya/indirme taraması bağımsız olarak açılıp kapatılabilir.",
+            "details": [
+                {"label": "Motor", "value": str(rt.get("engine") or "Linux inotify + yerel tehdit tarayıcı")},
+                {"label": "Anlık antivirüs (dosya/indirme)", "value": "Etkin (işçi çalışıyor)" if av_rt_active else "Kapalı (tarama işçisi durduruldu)"},
+                {"label": "İzlenen yol sayısı", "value": str(rt.get("watched_paths", 0))},
+                {"label": "İncelenen olay", "value": str(rt.get("events_seen", 0))},
+                {"label": "Meşru uygulama elenen", "value": str(rt.get("legitimate_ignored", 0))},
+                {"label": "Üretilen uyarı", "value": str(rt.get("alerts_emitted", 0))},
+                {"label": "Yapay zekâ kotası", "value": "0 (tamamen yerel izleme)"},
+                {"label": "Guardian çekirdek koruması (/etc/shadow)", "value": _kernel_prot_detail},
+            ],
+            "action_key": "toggle_realtime",
+            "action_label": "Korumayı Duraklat" if rt_active else "Gerçek Zamanlı Korumayı Aç",
+            "issue_count": len(rt_issues),
+            "issue_keys": [str(i.get("key") or "") for i in rt_issues],
+        }
+
+        priv_issues = _match_issues(("realtime_password_access", "realtime_cookie_access"))
+        wcats = rt.get("watched_categories") or {}
+        priv_watched = int(wcats.get("password_store", 0)) + int(wcats.get("browser_cookies", 0))
+        priv_st, priv_lbl = _card_state(priv_issues, measured=rt_active and priv_watched > 0, inactive=not rt_active)
+        if rt_active and priv_watched > 0 and not priv_issues:
+            priv_lbl = "Korunuyor"
+        priv_card = {
+            "id": "privacy", "title": "Gizlilik ve Parola Koruması", "icon": "lock",
+            "status": priv_st, "status_tr": priv_lbl, "measured": rt_active and priv_watched > 0,
+            "headline": "Korunuyor" if (rt_active and priv_watched > 0 and not priv_issues) else ("Kapalı" if not rt_active else f"{len(priv_issues)} uyarı"),
+            "subtitle": (
+                (f"{priv_watched} kasa izleniyor · erişen uygulama tanınır" if _acc_active
+                 else f"{priv_watched} kasa izleniyor · erişen uygulama tanınmıyor")
+                if rt_active else "Gerçek zamanlı koruma kapalı"
+            ),
+            "summary_tr": "Parola kasaları, SSH/GPG anahtarları ve tarayıcı çerezleri yetkisiz erişime karşı izlenir.",
+            "details": [
+                {"label": "Parola ve anahtar depoları", "value": f"{wcats.get('password_store', 0)} dizin izleniyor (KWallet, SSH, GnuPG, keyrings)"},
+                {"label": "Tarayıcı çerez/giriş veritabanları", "value": f"{wcats.get('browser_cookies', 0)} profil izleniyor (Brave, Firefox, Chromium)"},
+                {"label": "Erişen uygulamanın kimliği", "value": (
+                    "Tanınır (Guardian çekirdek koruması etkin)" if _acc_active else
+                    "Tanınmaz: yalnız dosya değişikliği görülür, okuma erişimi görülmez. "
+                    "Koruma Ayarları'ndan çekirdek korumasını Polkit onayıyla açabilirsiniz")},
+                {"label": "Dosya taramasında", "value": "Bu dosyalar içerik taramasına alınmaz (gizlilik); kötü amaçlı yazılım "
+                    "yine de bu dosyaları açan programdan veya indirilen dosyadan yakalanır"},
+                {"label": "Gizlilik garantisi", "value": "Parola, çerez ve belirteç içerikleri asla açılmaz veya okunmaz"},
+                {"label": "Meşru ayrım", "value": "Doğrulanmış tarayıcı ve anahtarlık işlemlerinin kendi dosyalarına erişimi yanlış alarm üretmez"},
+            ],
+            "issue_count": len(priv_issues),
+            "issue_keys": [str(i.get("key") or "") for i in priv_issues],
+        }
+
+        app_issues = _match_issues(("realtime_suspicious_process", "realtime_ransomware_behavior", "malware_", "suspicious_desktop_launcher", "ransomware_note_detected"))
+        inv_sus = len((inv.get("suspicious") or [])) if isinstance(inv, dict) else 0
+        app_st, app_lbl = _card_state(app_issues, measured=rt_active or bool(inv) or bool(self._last_malware_scan))
+        if inv_sus > 0 and app_st == "ok":
+            app_st, app_lbl = "attention", f"{inv_sus} inceleme bulgusu"
+        app_card = {
+            "id": "suspicious_apps", "title": "Zararlı ve Şüpheli Etkinlik", "icon": "app_scan",
+            "status": app_st, "status_tr": app_lbl if (app_issues or inv_sus) else ("Temiz" if (rt_active or inv or self._last_malware_scan) else "Bekliyor"),
+            "measured": rt_active or bool(inv) or bool(self._last_malware_scan),
+            "headline": f"{len(app_issues)} aktif uyarı" if app_issues else (f"{inv_sus} inceleme bulgusu" if inv_sus else "Tehdit saptanmadı"),
+            "subtitle": (
+                "İndirilen dosyalar, süreçler ve fidye yazılımı davranışı temiz"
+                if not (app_issues or inv_sus) else "İncelenmesi gereken dosya veya süreç etkinliği"
+            ),
+            "summary_tr": "İndirilen dosyalar, EICAR/IOC imzaları, fidye yazılımı davranışı ve çalışan süreç kökeni yerel olarak denetlenir.",
+            "details": [
+                {"label": "Gerçek zamanlı indirme ve süreç koruması", "value": "Etkin" if rt_active else "Kapalı"},
+                {"label": "Son dosya taraması", "value": str(self._last_malware_scan.get("summary_tr") or "Henüz çalıştırılmadı")},
+                {"label": "Son derin süreç incelemesi", "value": f"{len((inv.get('legitimate') or []))} paketli · {len((inv.get('unknown') or []))} paketsiz · {inv_sus} şüpheli" if inv else "Henüz çalıştırılmadı"},
+                {"label": "Görünürlük sınırı", "value": "Normal kullanıcı yetkisiyle görülebilen süreçler ve dosyalar incelenir; çekirdek içi gizlenmeler bu yöntemle dışlanamaz"},
+            ],
+            "action_key": "investigate_security",
+            "action_label": "Süreç ve Bağlantı İncelemesi Çalıştır",
+            "issue_count": len(app_issues),
+            "issue_keys": [str(i.get("key") or "") for i in app_issues],
+        }
+
+        net_issues = _match_issues(("new_listening_port", "realtime_suspicious_network"))
+        pub_entries = [x if "origin_class" in x else classify_listening_port(x) for x in (snap.get("listeners") or []) if x.get("public")]
+        seen_p: dict[int, dict[str, Any]] = {}
+        for x in pub_entries:
+            pn = int(x["port"])
+            if pn not in seen_p or (x.get("suspicious") and not seen_p[pn].get("suspicious")):
+                seen_p[pn] = x
+        verified_ports = [x for x in seen_p.values() if x.get("legitimate")]
+        unverified_ports = [x for x in seen_p.values() if not x.get("legitimate")]
+        net_st, net_lbl = _card_state(net_issues, measured="listeners" in snap)
+        port_lines = []
+        for pn in sorted(seen_p):
+            e = seen_p[pn]
+            tag = e.get("known_service") or e.get("proc_name") or "sahibi görülemedi"
+            state_txt = "doğrulandı" if e.get("legitimate") else ("şüpheli" if e.get("suspicious") else "incelenmeli")
+            port_lines.append(f"{pn} ({tag} · {state_txt})")
+        net_card = {
+            "id": "network", "title": "Ağ Güvenliği", "icon": "network",
+            "status": net_st, "status_tr": net_lbl if net_issues else ("Normal" if "listeners" in snap else "Ölçülemedi"),
+            "measured": "listeners" in snap,
+            "headline": f"{len(net_issues)} ağ uyarısı" if net_issues else (f"{len(seen_p)} açık port" if seen_p else "Açık port yok"),
+            "subtitle": (
+                f"{len(verified_ports)} tanınan · {len(unverified_ports)} doğrulanmamış"
+                if seen_p else "Dışa açık dinleyen bağlantı yok"
+            ),
+            "summary_tr": "Açık portlar ve dış bağlantılar süreç kökeni doğrulanarak değerlendirilir; Steam gibi meşru uygulamalar yanlış alarm üretmez.",
+            "details": [
+                {"label": "Dışa açık portlar ve sahiplik", "value": ", ".join(port_lines[:10]) if port_lines else "yok"},
+                {"label": "Toplam yerel dinleyici", "value": str(len(snap.get("listeners") or []))},
+                {"label": "Olağandışı dış port denetimi", "value": "Etkin" if rt_active else "Yalnız taramada"},
+                {"label": "Görünürlük sınırı", "value": "Başka kullanıcı/root süreçlerinin soket sahipleri normal yetkiyle doğrulanamaz"},
+            ],
+            "issue_count": len(net_issues),
+            "issue_keys": [str(i.get("key") or "") for i in net_issues],
+        }
+
+        int_issues = _match_issues(("persistence_changed", "sensitive_file_changed", "yaver_managed_file_modified", "auth_failure_burst", "realtime_persistence_event", "realtime_sensitive_file_event", "realtime_privilege_escalation", "rootkit_"))
+        int_partial = not bool(_acc.get("active"))
+        int_st, int_lbl = _card_state(int_issues, measured=bool(pers), partial=int_partial)
+        root_file_note = (
+            "/etc/shadow, /etc/sudoers ve parola/çerez depolarını açan süreç, Guardian çekirdek korumasıyla anlık "
+            "kimliğiyle izleniyor; dosya içerikleri okunmaz. İzin reddiyle biten başarısız erişimler bu yöntemle görülmez."
+            if _acc["active"] else
+            "Guardian çekirdek koruması kurulu ancak şu an çalışmıyor; /etc/shadow ve /etc/sudoers erişimleri izlenemiyor (kapsam kısmi)."
+            if _acc["installed"] else
+            "/etc/shadow ve /etc/sudoers normal yetkiyle ölçülemiyor; çekirdek erişim kimliği için "
+            "Koruma Ayarları'ndan isteğe bağlı Guardian çekirdek korumasını (Polkit onayı) etkinleştirebilirsiniz."
+        )
+        int_card = {
+            "id": "integrity", "title": "Sistem Bütünlüğü", "icon": "file_shield",
+            "status": int_st, "status_tr": int_lbl if int_issues else ("Korunuyor" if _acc.get("active") else "Kısmi"),
+            "measured": bool(pers),
+            "headline": f"{len(int_issues)} değişiklik" if int_issues else ("Korunuyor" if _acc.get("active") else "Kısmi izleme"),
+            "subtitle": (
+                "Başlangıç öğeleri ve kritik sistem dosyaları izleniyor"
+                if (not int_issues and _acc.get("active")) else
+                ("Kullanıcı başlangıç dosyaları normal · Kök dosyaları kısıtlı" if not int_issues else "Beklenmeyen dosya veya başlangıç olayı")
+            ),
+            "summary_tr": "Otomatik başlatma, systemd birimleri, kabuk profilleri, rootkit göstergeleri ve yetki hataları izlenir.",
+            "details": [
+                {"label": "Kullanıcı autostart / systemd", "value": f"{len(pers.get('autostart_files') or [])} autostart · {len(pers.get('user_systemd_units') or [])} birim"},
+                {"label": "Kimlik doğrulama hataları (son tarama)", "value": str(len(j.get("auth_failures") or []))},
+                {"label": "İzlenen hassas dosya metaverisi", "value": f"{len(pers.get('sensitive_metadata') or {})} hedef (içerik okunmaz)"},
+                {"label": "Guardian çekirdek koruması", "value": root_file_note},
+            ],
+            "issue_count": len(int_issues),
+            "issue_keys": [str(i.get("key") or "") for i in int_issues],
+        }
+
+        vuln_issues = _match_issues(("arch_pkg_vulnerabilities",))
+        vuln_avail = bool(vulns.get("available"))
+        vuln_fresh = bool(vulns.get("advisory_fresh", False))
+        vuln_matched = vulns.get("matched") or []
+        kev_matched = sum(1 for m in vuln_matched if m.get("actively_exploited"))
+        untracked = [str(n) for n in (vulns.get("untracked_packages") or [])]
+        untracked_n = int(vulns.get("cachyos_specific_count") or 0)
+        vuln_gap = vuln_avail and vuln_fresh and untracked_n > 0 and not vuln_issues
+        vuln_st, vuln_lbl = _card_state(vuln_issues, measured=vuln_avail and vuln_fresh,
+                                        partial=vuln_avail and (not vuln_fresh or untracked_n > 0))
+        kernels = [n for n in untracked if n.startswith("linux-")]
+        feed_st = self.feed_manager.get_state()
+        kev_total = int(((feed_st.get("feeds") or {}).get("cisa_kev") or {}).get("count") or 0)
+        vuln_card = {
+            "id": "vulnerabilities", "title": "Güvenlik Açıkları", "icon": "bug_shield",
+            "status": vuln_st,
+            "status_tr": "Kısmi" if vuln_gap else (vuln_lbl if (vuln_issues or not vuln_avail or not vuln_fresh) else "Temiz"),
+            "measured": vuln_avail and vuln_fresh,
+            "headline": (
+                f"{len(vuln_matched)} açık" + (f" ({kev_matched} KEV)" if kev_matched else "")
+                if vuln_matched else "Açık saptanmadı"
+            ) if vuln_avail else "Ölçülemedi",
+            "subtitle": ((f"{vulns.get('arch_tracked_count', 0)} paket denetlendi · {untracked_n} kapsam dışı"
+                          + (" (çekirdek dâhil)" if kernels else "")) if untracked_n
+                         else f"{vulns.get('installed_count', 0)} paket tarandı") if vuln_avail else "Duyuru kaynağına ulaşılamadı",
+            "summary_tr": "Kurulu sistem paketleri resmî Arch Security Tracker ve CISA KEV aktif istismar kayıtlarıyla karşılaştırılır.",
+            "details": [
+                {"label": "Eşleşen zafiyetli paket", "value": str(len(vuln_matched)) if vuln_avail else "ölçülemedi"},
+                {"label": "CISA KEV aktif istismar eşleşmesi", "value": f"{kev_matched} eşleşme (yerel KEV kataloğu: {kev_total} CVE)"},
+                {"label": "Arch takipçisinde denetlenen / kapsam dışı", "value": f"{vulns.get('arch_tracked_count', 0)} / {untracked_n}"},
+                {"label": "Kapsam dışı paketler (CachyOS'a özel, AUR, yerel)",
+                 "value": (", ".join((kernels + [n for n in untracked if n not in kernels])[:10]) + (" …" if untracked_n > 10 else ""))
+                 if untracked else "yok"},
+                {"label": "Duyuru güncelliği", "value": f"Taze ({vulns.get('advisory_age_hours', 0)} sa önce)" if vuln_fresh else (vulns.get("note_tr") or "Güncel değil / çevrimdışı")},
+                {"label": "Güncelleme kuralı", "value": "Kısmi sistem güncellemesi yapılmaz; tam güncelleme onaylı yürütülür"},
+            ],
+            "issue_count": len(vuln_issues),
+            "issue_keys": [str(i.get("key") or "") for i in vuln_issues],
+        }
+
+        # Keep structured real-telemetry `view` payloads for every card without turning
+        # counts (crashes, events, watched directories, open ports, packages) into meaningless bars.
+        hist = self._read_recent_metric_history(limit=24)
+
+        def _temp_state(val: float | None, warn_k: str, crit_k: str) -> tuple[str, str]:
+            if not isinstance(val, (int, float)):
+                return "partial", "Sensör yok"
+            crit = effective_thr.get(crit_k)
+            warn = effective_thr.get(warn_k)
+            if isinstance(crit, (int, float)) and val >= crit:
+                return "critical", "Kritik"
+            if isinstance(warn, (int, float)) and val >= warn:
+                return "attention", "Uyarı"
+            return "ok", "Normal"
+
+        cpu_ts, cpu_tl = _temp_state(temps.get("cpu_c"), "cpu_temp_warn_c", "cpu_temp_crit_c")
+        gpu_ts, gpu_tl = _temp_state(temps.get("gpu_edge_c"), "gpu_edge_warn_c", "gpu_edge_crit_c")
+        ssd_ts, ssd_tl = _temp_state(temps.get("nvme_c"), "nvme_temp_warn_c", "nvme_temp_crit_c")
+        ram_t = temps.get("ddr_ram_c")
+        ram_ts, ram_tl = ("ok", "Normal") if isinstance(ram_t, (int, float)) else ("partial", "Sensör yok")
+        if isinstance(ram_t, (int, float)) and ram_t >= 75:
+            ram_ts, ram_tl = "critical", "Kritik"
+        elif isinstance(ram_t, (int, float)) and ram_t >= 60:
+            ram_ts, ram_tl = "attention", "Uyarı"
+
+        thm_card["view"] = {
+            "kind": "thermal",
+            "tiles": [
+                {"icon": "chip", "name": "İşlemci", "value": f"{temps['cpu_c']:.1f} °C" if isinstance(temps.get("cpu_c"), (int, float)) else "—", "status": cpu_ts, "status_tr": cpu_tl},
+                {"icon": "driver", "name": "GPU", "value": f"{temps['gpu_edge_c']:.1f} °C" if isinstance(temps.get("gpu_edge_c"), (int, float)) else "—", "status": gpu_ts, "status_tr": gpu_tl},
+                {"icon": "disk", "name": "SSD", "value": f"{temps['nvme_c']:.1f} °C" if isinstance(temps.get("nvme_c"), (int, float)) else "—", "status": ssd_ts, "status_tr": ssd_tl},
+                {"icon": "pulse", "name": "RAM", "value": f"{ram_t:.1f} °C" if isinstance(ram_t, (int, float)) else "—", "status": ram_ts, "status_tr": ram_tl},
+            ],
+            "extra_rows": [
+                {"label": "GPU sıcak noktası (Junction)", "value": f"{temps['gpu_junction_c']:.1f} °C" if isinstance(temps.get("gpu_junction_c"), (int, float)) else "Ölçülemedi"},
+                {"label": "Fan devri", "value": f"{temps['gpu_fan_rpm']} RPM" if temps.get("gpu_fan_rpm") is not None else "Ölçülemedi"},
+                {"label": "GPU güç tüketimi", "value": f"{temps['gpu_power_w']:.0f} W" if isinstance(temps.get("gpu_power_w"), (int, float)) else "Ölçülemedi"},
+            ],
+            "history_cpu": hist["cpu_temp_c"] if len(hist["cpu_temp_c"]) >= 2 else [],
+            "history_gpu": hist["gpu_edge_c"] if len(hist["gpu_edge_c"]) >= 2 else [],
+        }
+
+        # Stability: structured crashes (active vs resolved) + clean rows (no progress bars)
+        resolved_stab = [
+            {
+                "app": str(i.get("component") or i.get("title_tr") or "Sistem olayı")[:60],
+                "time_tr": _fmt_tr(i.get("resolved_at") or i.get("last_seen") or ""),
+                "reason": str(i.get("possible_cause_tr") or i.get("measurements_tr") or "Neden bilinmiyor")[:110],
+                "status_tr": "Çözüldü",
+                "resolved": True,
+            }
+            for i in self.list_issues("resolved", limit=20)
+            if str(i.get("rule_id") or "").startswith(("journal_oom", "jarvis_self_pss", "journal_crash"))
+        ][:5]
+        active_crashes = list(j.get("crash_records") or [])
+        if not active_crashes and j.get("crashes"):
+            for raw_c in (j.get("crashes") or [])[:5]:
+                active_crashes.append({
+                    "app": str(raw_c).split(":", 1)[0].strip()[:60] or "Bilinmeyen uygulama",
+                    "time_tr": "Son tarama",
+                    "reason": str(raw_c).split(":", 1)[1].strip()[:110] if ":" in str(raw_c) else "Neden bilinmiyor",
+                    "status_tr": "Aktif inceleme",
+                    "resolved": False,
+                })
+        stab_card["view"] = {
+            "kind": "stability",
+            "rows": [
+                {"label": "Uygulama çökmesi", "value": f"{crash_errs} olay" if j.get("available") else "Ölçülemedi"},
+                {"label": "Bellek taşması (OOM)", "value": f"{oom_errs} olay" if j.get("available") else "Ölçülemedi"},
+                {"label": "Yaver bellek kullanımı (PSS)", "value": f"{snap.get('jarvis_pss_mib', 0):.0f} MiB ({snap.get('jarvis_procs', 1)} süreç)"},
+                {"label": "Diğer sistem hataları", "value": f"{int(j.get('other_errors') or 0)} kayıt" if j.get("available") else "Ölçülemedi"},
+            ],
+            "active_events": active_crashes[:6],
+            "resolved_events": resolved_stab,
+            "investigate_card_id": "stability",
+        }
+
+        # Storage: single meaningful disk fullness bar + separated SSD wear vs SMART health
+        disk_total = snap.get("disk_root_total_gib")
+        disk_used = snap.get("disk_root_used_gib")
+        nvme_t = temps.get("nvme_c") if isinstance(temps.get("nvme_c"), (int, float)) else m_ssd.get("temperature_c")
+        sto_card["view"] = {
+            "kind": "storage",
+            "disk_name": hw.get("nvme_model") or m_ssd.get("model") or "Ana Disk (/)",
+            "disk_percent": float(disk_pct) if isinstance(disk_pct, (int, float)) else None,
+            "capacity_tr": f"{disk_total:.1f} GiB" if isinstance(disk_total, (int, float)) else "Ölçülemedi",
+            "used_free_tr": (
+                f"{disk_used:.1f} GiB kullanılıyor · {disk_free:.1f} GiB boş"
+                if isinstance(disk_used, (int, float)) and isinstance(disk_free, (int, float))
+                else (f"{disk_free:.1f} GiB boş" if isinstance(disk_free, (int, float)) else "Ölçülemedi")
+            ),
+            "temp_tr": f"{float(nvme_t):.1f} °C" if isinstance(nvme_t, (int, float)) else "Ölçülemedi",
+            "smart_status_tr": sto_status_tr,
+            "wear_tr": (
+                f"%{wear_val} aşınma (üretici NVMe/SMART aşınma sayacı)"
+                if wear_val is not None else "Ölçülemedi"
+            ),
+            "spare_tr": f"%{spare_val}" if spare_val is not None else "Ölçülemedi",
+            "media_errors_tr": f"{media_val} medya hatası" if media_val is not None else "Ölçülemedi",
+            "investigate_card_id": "storage" if sto_issues else "",
+        }
+
+        # Performance: CPU/GPU/RAM/Disk live usage + top apps + real history sparklines (never fake!)
+        cpu_now = snap.get("cpu_percent")
+        gpu_dict = snap.get("gpu") or {}
+        gpu_now = gpu_dict.get("gpu_busy_pct") if gpu_dict.get("gpu_busy_pct") is not None else gpu_dict.get("busy_percent")
+        vram_pct = gpu_dict.get("vram_pct")
+        gpu_sub = f"VRAM %{float(vram_pct):.0f}" if isinstance(vram_pct, (int, float)) else "Anlık kullanım"
+        ram_used_pct = round(max(0.0, min(100.0, 100.0 - float(snap["ram_avail_pct"]))), 1) if isinstance(snap.get("ram_avail_pct"), (int, float)) else None
+        perf_card["view"] = {
+            "kind": "performance",
+            "metrics": [
+                {"icon": "chip", "name": "İşlemci", "value": f"%{cpu_now:.0f}" if isinstance(cpu_now, (int, float)) else "—", "sub": f"Bekleme %{cpu_psi:.1f}"},
+                {"icon": "driver", "name": "GPU", "value": f"%{float(gpu_now):.0f}" if isinstance(gpu_now, (int, float)) else "—", "sub": gpu_sub},
+                {"icon": "pulse", "name": "Bellek", "value": f"%{ram_used_pct:.0f}" if isinstance(ram_used_pct, (int, float)) else "—", "sub": f"{snap.get('ram_available_gib', 0):.1f} GiB boş"},
+                {"icon": "disk", "name": "Disk", "value": f"%{disk_pct:.0f}" if isinstance(disk_pct, (int, float)) else "—", "sub": f"G/Ç bekleme %{io_psi:.1f}"},
+            ],
+            "top_processes": list(snap.get("top_processes") or [])[:5],
+            "history_cpu": hist["cpu_pct"] if len(hist["cpu_pct"]) >= 2 else [],
+            "history_ram": hist["ram_used_pct"] if len(hist["ram_used_pct"]) >= 2 else [],
+        }
+
+        hw_err_card["view"] = {
+            "kind": "rows",
+            "rows": [
+                {"label": "Grafik sürücüsü (AMDGPU) hatası", "value": f"{amd_errs} kayıt" if j.get("available") else "Ölçülemedi"},
+                {"label": "Masaüstü / KWin hatası", "value": f"{kwin_errs} kayıt" if j.get("available") else "Ölçülemedi"},
+                {"label": "Ekran kartı", "value": hw.get("gpu_model") or "Bilinmiyor"},
+                {"label": "İşlemci", "value": hw.get("cpu_model") or "Bilinmiyor"},
+            ],
+            "investigate_card_id": "hardware_errors",
+        }
+
+        svc_card["view"] = {
+            "kind": "rows",
+            "rows": [
+                {"label": "Hatalı sistem servisi", "value": ", ".join(sys_f[:5]) if sys_f else "Yok (tümü çalışıyor)"},
+                {"label": "Hatalı kullanıcı servisi", "value": ", ".join(usr_f[:5]) if usr_f else "Yok (tümü çalışıyor)"},
+            ],
+            "investigate_card_id": "services" if all_f else "",
+        }
+
+        # Realtime protection: 4 separate module rows + 3 plain counters (NO progress bars!)
+        priv_mod_state = "ok" if (rt_active and _acc_active) else ("partial" if rt_active else "inactive")
+        priv_mod_tr = "Etkin" if (rt_active and _acc_active) else ("Kısıtlı" if rt_active else "Devre dışı")
+        priv_mod_note = (
+            "Parola depoları ve erişen uygulama kimliği izleniyor" if (rt_active and _acc_active)
+            else ("Yalnız dosya değişikliği izleniyor · çekirdek koruması kapalı" if rt_active else "Gerçek zamanlı izleme kapalı")
+        )
+        int_mod_state = "ok" if (rt_active and _acc_active) else ("partial" if rt_active else "inactive")
+        int_mod_tr = "Etkin" if (rt_active and _acc_active) else ("Kısıtlı" if rt_active else "Devre dışı")
+        int_mod_note = (
+            "Başlangıç dosyaları ve /etc/shadow, /etc/sudoers izleniyor" if (rt_active and _acc_active)
+            else ("Kullanıcı başlangıç dosyaları izleniyor · kök dosyaları kısıtlı" if rt_active else "Gerçek zamanlı izleme kapalı")
+        )
+        rt_card["view"] = {
+            "kind": "realtime",
+            "modules": [
+                {
+                    "icon": "shield", "name": "Anlık antivirüs (dosya ve indirme)",
+                    "status": "ok" if av_rt_active else "inactive",
+                    "status_tr": "Etkin" if av_rt_active else "Devre dışı",
+                    "note": "İndirilen ve değişen dosyalar yerel imzalarla taranır" if av_rt_active else "Tarama işçisi kapalı · Koruma Ayarları'ndan açılabilir",
+                },
+                {
+                    "icon": "lock", "name": "Parola ve gizlilik izleme",
+                    "status": priv_mod_state, "status_tr": priv_mod_tr, "note": priv_mod_note,
+                },
+                {
+                    "icon": "file_shield", "name": "Sistem bütünlüğü",
+                    "status": int_mod_state, "status_tr": int_mod_tr, "note": int_mod_note,
+                },
+                {
+                    "icon": "network", "name": "Ağ izleme",
+                    "status": "ok" if rt_active else "inactive",
+                    "status_tr": "Etkin" if rt_active else "Devre dışı",
+                    "note": "Açık portlar ve sıra dışı dış bağlantılar izleniyor" if rt_active else "Yalnız elle taramada denetlenir",
+                },
+            ],
+            "counters": [
+                {"label": "İncelenen olay", "value": str(int(rt.get("events_seen") or 0))},
+                {"label": "İzlenen yol", "value": str(int(rt.get("watched_paths") or 0))},
+                {"label": "Aktif uyarı", "value": str(len(rt_issues))},
+            ],
+        }
+
+        # Privacy: monitored vaults & browser profiles list (no progress bars!) + monitoring vs blocking note
+        watched_priv = list(rt.get("watched_privacy_items") or [])
+        vaults = [x for x in watched_priv if x.get("category") == "password_store"]
+        browsers = [x for x in watched_priv if x.get("category") == "browser_cookies"]
+        priv_card["view"] = {
+            "kind": "privacy",
+            "vaults": vaults,
+            "browsers": browsers,
+            "vault_count": int(wcats.get("password_store") or len(vaults)),
+            "browser_count": int(wcats.get("browser_cookies") or len(browsers)),
+            "monitoring_note": (
+                "İzleme ile engelleme farkı: Guardian bu dizinlere erişimi izler ve yetkisiz etkinlikte uyarı üretir; "
+                "tarayıcı veya anahtarlık dosyalarını kilitlemez ve parola/anahtar içeriklerini kesinlikle okumaz."
+            ),
+            "identity_mode": (
+                "Erişen uygulama kimliği çekirdek korumasıyla doğrulanır." if _acc_active
+                else "Normal kullanıcı kipinde yalnız dosya değişikliği görülür; erişen uygulama kimliği için çekirdek koruması gerekir."
+            ),
+        }
+
+        # Network: structured port rows (normal connections are NOT threats!)
+        port_rows = []
+        for pn in sorted(seen_p):
+            e = seen_p[pn]
+            app_lbl = str(e.get("known_service") or e.get("proc_name") or "Sahibi görülemedi")
+            is_legit = bool(e.get("legitimate"))
+            is_sus = bool(e.get("suspicious"))
+            port_rows.append({
+                "port": str(pn),
+                "app": app_lbl,
+                "scope": "Dışa açık (0.0.0.0/::)" if e.get("public") else "Yerel",
+                "status": "critical" if is_sus else ("ok" if is_legit else "attention"),
+                "status_tr": "Şüpheli" if is_sus else ("Normal · Tanınan" if is_legit else "İnceleme gerekli"),
+            })
+        net_card["view"] = {
+            "kind": "network",
+            "ports": port_rows[:12],
+            "total_listeners": len(snap.get("listeners") or []),
+            "unverified_count": len(unverified_ports),
+            "investigate_card_id": "network",
+        }
+
+        # Vulnerabilities: tracked vs untracked split + matched CVEs + honest partial-coverage note
+        vuln_rows = []
+        for m in vuln_matched[:10]:
+            vuln_rows.append({
+                "package": str(m.get("package") or ""),
+                "risk": "Kritik · KEV" if m.get("actively_exploited") else str(m.get("severity") or "Orta"),
+                "source": "Arch Security Tracker + CISA KEV" if m.get("actively_exploited") else "Arch Security Tracker",
+                "fix": "Root modunda onaylı tam sistem güncellemesi (pacman -Syu)",
+            })
+        vuln_card["view"] = {
+            "kind": "vulnerabilities",
+            "tracked_count": int(vulns.get("arch_tracked_count") or 0) if vuln_avail else None,
+            "untracked_count": untracked_n if vuln_avail else None,
+            "untracked_sample": (kernels + [n for n in untracked if n not in kernels])[:8],
+            "matched": vuln_rows,
+            "partial_note": (
+                f"{untracked_n} paket (CachyOS'a özel/AUR/yerel) Arch güvenlik takipçisinin kapsamı dışındadır; tam güvenlik garantisi verilmez."
+                if untracked_n > 0 else ("" if (vuln_avail and vuln_fresh) else (vulns.get("note_tr") or "Duyuru kaynağı güncel değil; tam kapsam garanti edilmez."))
+            ),
+            "investigate_card_id": "vulnerabilities" if (vuln_matched or not vuln_fresh) else "",
+        }
+
+        app_card["view"] = {
+            "kind": "rows",
+            "rows": [
+                {"label": "Gerçek zamanlı indirme ve süreç izleme", "value": "Etkin" if rt_active else "Devre dışı"},
+                {"label": "Son dosya taraması", "value": str(self._last_malware_scan.get("summary_tr") or "Henüz çalıştırılmadı")},
+                {"label": "Son süreç incelemesi", "value": f"{len(inv.get('legitimate') or [])} paketli · {len(inv.get('unknown') or [])} paketsiz · {inv_sus} şüpheli" if inv else "Henüz çalıştırılmadı"},
+            ],
+            "investigate_card_id": "suspicious_apps",
+        }
+
+        int_card["view"] = {
+            "kind": "rows",
+            "rows": [
+                {"label": "Başlangıç öğeleri", "value": f"{len(pers.get('autostart_files') or [])} autostart · {len(pers.get('user_systemd_units') or [])} kullanıcı birimi"},
+                {"label": "Hassas dosya metaverisi", "value": f"{len(pers.get('sensitive_metadata') or {})} hedef (içerik okunmaz)"},
+                {"label": "Kimlik doğrulama hatası", "value": f"{len(j.get('auth_failures') or [])} kayıt"},
+                {"label": "Çekirdek koruması (/etc/shadow)", "value": "Etkin" if _acc_active else ("Kurulu ama kapalı" if _acc.get("installed") else "Kısıtlı (kurulu değil)")},
+            ],
+            "investigate_card_id": "integrity" if int_issues else "",
+        }
+
+        security_cards = [rt_card, priv_card, app_card, net_card, int_card, vuln_card]
+        return health_cards, security_cards
+
+    def run_scan(
+        self,
+        *,
+        manual: bool = False,
+        include_vulnerabilities: bool = True,
+        allow_network: bool = True,
+        snapshot_override: dict[str, Any] | None = None,
+        record_baseline: bool | None = None,
+    ) -> dict[str, Any]:
+        if self._closed:
+            return {}
+        cfg = self.get_config()
+        thr = dict(cfg["thresholds"])
+        prev_base = self._get_previous_baseline()
+        snap = snapshot_override if snapshot_override is not None else self.collect_snapshot(
+            include_vulnerabilities=include_vulnerabilities,
+            allow_network=allow_network,
+            force_smart=bool(manual),
+        )
+        self._last_snap = dict(snap)
+        # Cross-reference Arch vulnerability matches with local CISA KEV catalog (zero network, offline-safe)
+        vulns = snap.get("vulnerabilities")
+        if isinstance(vulns, dict) and isinstance(vulns.get("matched"), list):
+            kev_map = self.feed_manager.load_kev_map()
+            if kev_map:
+                kev_hits = 0
+                for item in vulns["matched"]:
+                    if not isinstance(item, dict):
+                        continue
+                    cves = [str(c).strip().upper() for c in (item.get("issues") or [])]
+                    hit_cves = [c for c in cves if c in kev_map]
+                    if hit_cves:
+                        item["actively_exploited"] = True
+                        item["kev_cves"] = hit_cves
+                        if str(item.get("severity") or "").lower() not in ("critical",):
+                            item["severity"] = "Critical"
+                        kev_hits += 1
+                vulns["kev_count"] = kev_hits
+        # Opportunistically purge expired 24h+ Computer Use trashed captures on live runs (strictly manifest-scoped)
+        if snapshot_override is None:
+            try:
+                from ..desktop_notifications import desktop_side_effects_allowed
+                if desktop_side_effects_allowed():
+                    from ..computer_use_mcp import purge_expired_trashed_captures
+                    purge_expired_trashed_captures()
+            except Exception:
+                pass
+        # Apply hardware-specific thermal thresholds automatically for keys the user did not manually override
+        custom_thr_keys = set(cfg.get("custom_thresholds") or [])
+        for k, v in (snap.get("hw_thresholds") or {}).items():
+            if k in thr and k not in custom_thr_keys:
+                thr[k] = float(v)
+        # Evidence-based re-evaluation of existing active issues (clears provable old false alarms!)
+        if self.reevaluate_active_issues(snap):
+            reconcile_guardian_notifications(self.list_issues("active"))
+        findings = self.evaluate_snapshot(snap, thresholds=thr, prev_baseline=prev_base)
+        # Phase 6.4 Guardian Workload Behavior Learning: passively observe clean baselines & reduce non-critical
+        # workload false alarms WITHOUT ever relaxing critical ceilings or security rules.
+        if self._learning_profiler is not None:
+            try:
+                from ..learning.guardian_profiler import detect_active_workload as _detect_wl_mode
+                wl_raw = snap.get("workload") if isinstance(snap.get("workload"), dict) else {}
+                wl_mode = (
+                    "gaming" if wl_raw.get("gaming") else
+                    "compile" if wl_raw.get("compiling") else
+                    "render" if wl_raw.get("rendering") else
+                    _detect_wl_mode(cpu_pct=snap.get("cpu_percent"))
+                )
+                sec_alert_active = any(
+                    rule_domain(str(f.get("rule_id") or "")) == "security" for f in findings
+                ) or bool([i for i in self.list_issues("active") if i.get("domain") == "security"])
+                temps = snap.get("temps") if isinstance(snap.get("temps"), dict) else {}
+                for mkey, mval in (
+                    ("cpu_temp_c", temps.get("cpu_c")),
+                    ("gpu_temp_c", temps.get("gpu_edge_c")),
+                    ("cpu_pct", snap.get("cpu_percent")),
+                    ("ram_pct", (100.0 - float(snap["ram_avail_pct"])) if isinstance(snap.get("ram_avail_pct"), (int, float)) else None),
+                ):
+                    if isinstance(mval, (int, float)):
+                        self._learning_profiler.observe_sample(
+                            workload_mode=wl_mode,
+                            metric_key=mkey,
+                            value=float(mval),
+                            security_alert_active=sec_alert_active,
+                        )
+                # Filter ONLY non-critical health warnings that fall within learned heavy-workload norms
+                filtered_findings = []
+                for f in findings:
+                    rid = str(f.get("rule_id") or "")
+                    sev = str(f.get("severity") or "")
+                    if rule_domain(rid) == "health" and sev not in ("critical",) and rid == "cpu_temp_warn":
+                        cpu_val = (f.get("evidence") or {}).get("cpu_c")
+                        if isinstance(cpu_val, (int, float)):
+                            ev_res = self._learning_profiler.evaluate_metric(
+                                workload_mode=wl_mode,
+                                metric_key="cpu_temp_c",
+                                value=float(cpu_val),
+                                base_warn_threshold=float(thr.get("cpu_temp_warn_c", 85.0)),
+                                rule_id=rid,
+                            )
+                            if ev_res.get("suppress_warning"):
+                                continue
+                    filtered_findings.append(f)
+                findings = filtered_findings
+            except Exception:
+                pass
+        if record_baseline if record_baseline is not None else snapshot_override is None:
+            self._save_baseline(snap)
+
+        in_game = bool((snap.get("workload") or {}).get("gaming"))
+        in_dnd = bool(self._dnd_getter())
+
+        now_ts = _iso_to_ts(snap.get("collected_at"))
+        notify, resolved = self._apply_lifecycle(findings, snap, now_ts=now_ts, cfg=cfg)
+        if cfg.get("notify_spoken_critical"):
+            for f, _kind in notify:
+                if f.get("severity") == "critical" or f.get("immediate_action_needed"):
+                    f["notify_spoken"] = True
+        self._deliver(notify, resolved, now_ts=now_ts, in_game=in_game, in_dnd=in_dnd)
+        for f in findings:
+            f.setdefault("notified", False)
+            f.setdefault("deferred_reason", "")
+
+        coverage = self._build_monitoring_coverage(snap, is_live_host=snapshot_override is None)
+        cov_total = len(coverage)
+        cov_active = sum(1 for c in coverage if c.get("available"))
+        cov_pct = int(round((cov_active / max(1, cov_total)) * 100))
+        unavailable_checks = [
+            {"area": c["area"], "status": c["status"], "detail": c["detail"], "domain": c.get("domain", "health"),
+             "finding_class": "unavailable"}
+            for c in coverage if not c.get("available")
+        ]
+        coverage_label = (
+            "Tam Kapsam" if cov_active == cov_total else
+            ("Kısmi Kapsam" if cov_pct >= 70 else "Kısıtlı Kapsam")
+        )
+        confirmed_findings = [f for f in findings if f.get("finding_class") == "confirmed"]
+        suspected_findings = [f for f in findings if f.get("finding_class") != "confirmed"]
+        active_issues = self.list_issues("active")
+        health = self._domain_status("health", active_issues, coverage)
+        security = self._domain_status("security", active_issues, coverage)
+        health_cards, security_cards = self.build_ui_cards(snap, active_issues, thr)
+        status_label = f"Sağlık: {health['label_tr']} · Güvenlik: {security['label_tr']}"
+        if unavailable_checks:
+            status_label += f" · Kısmi kapsam: {len(unavailable_checks)} alan ölçülemedi"
+
+        health_issues = [i for i in active_issues if i.get("domain") == "health"]
+        security_issues = [i for i in active_issues if i.get("domain") == "security"]
+        health_recs = [str(i.get("recommended_action_tr") or "") for i in health_issues[:5] if i.get("recommended_action_tr")]
+        security_recs = [str(i.get("recommended_action_tr") or "") for i in security_issues[:5] if i.get("recommended_action_tr")]
+        health_unavail = [u for u in unavailable_checks if u.get("domain") == "health"]
+        if not health_recs:
+            health_recs = (
+                ["Ölçülen sağlık alanlarında sorun saptanmadı; ölçülemeyen alanlar için yetkili tarama gerekir."]
+                if health_unavail else ["Ölçülen tüm sağlık alanları normal."]
+            )
+        recommendations = list(health_recs)
+        summary_tr = (
+            f"Sistem Sağlığı ve Güvenlik taraması — {status_label}. "
+            f"Aktif bulgu: {len(active_issues)} · Bu taramada: {len(confirmed_findings)} kesin, "
+            f"{len(suspected_findings)} şüpheli · İzleme kapsamı {cov_active}/{cov_total}."
+        )
+        result = {
+            "ok": True,
+            "verified": True,
+            "scanned_at": snap.get("collected_at") or _now_utc_iso(),
+            "scanned_at_tr": _fmt_tr(snap.get("collected_at") or _now_utc_iso()),
+            "live_updated_tr": datetime.now(TZ_ISTANBUL).strftime("%H:%M:%S"),
+            "status_label": status_label,
+            "health": health,
+            "security": security,
+            "card_schema": 3,
+            "health_cards": health_cards,
+            "security_cards": security_cards,
+            "hw_profile": snap.get("hw_profile") or {},
+            "effective_thresholds": thr,
+            "realtime": self.realtime_status(),
+            "active_issue_count": len(active_issues),
+            "coverage_active": cov_active,
+            "coverage_total": cov_total,
+            "coverage_pct": cov_pct,
+            "coverage_label": coverage_label,
+            "confirmed_count": len(confirmed_findings),
+            "suspected_count": len(suspected_findings),
+            "unavailable_checks": unavailable_checks,
+            "findings": findings,
+            "recommendations_tr": recommendations,
+            "health_recommendations_tr": health_recs,
+            "security_recommendations_tr": security_recs,
+            "coverage": coverage,
+            "vulnerabilities": snap.get("vulnerabilities") or {},
+            "metrics": {
+                "cpu_percent": snap.get("cpu_percent"),
+                "ram_avail_pct": snap.get("ram_avail_pct"),
+                "disk_root_pct": snap.get("disk_root_pct"),
+                "cpu_temp_c": (snap.get("temps") or {}).get("cpu_c"),
+                "gpu_edge_c": (snap.get("temps") or {}).get("gpu_edge_c"),
+                "nvme_temp_c": (snap.get("temps") or {}).get("nvme_c"),
+                "ssd_latency_ms": snap.get("ssd_latency_ms"),
+                "ssd_latency_state": snap.get("ssd_latency_state") or "",
+                "jarvis_pss_mib": snap.get("jarvis_pss_mib"),
+                "vuln_matched_count": len((snap.get("vulnerabilities") or {}).get("matched") or []),
+                "cachyos_specific_count": (snap.get("vulnerabilities") or {}).get("cachyos_specific_count", 0),
+                "advisory_fresh": bool((snap.get("vulnerabilities") or {}).get("advisory_fresh", False)),
+            },
+            "summary_tr": summary_tr,
+        }
+        self._last_scan = result
+        compact = {k: v for k, v in result.items() if k not in ("findings", "vulnerabilities")}
+        try:
+            self.set_state("last_scan", compact)
+        except sqlite3.Error:
+            pass
+        if callable(self._on_changed):
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+        return result
+
+    # ---- Evidence-Based Re-evaluation, Live 3s Refresh & Guided Remediation ----
+
+    def _resolve_issue_with_reason(self, key: str, reason_tr: str, *, now_iso: str | None = None) -> bool:
+        ts = now_iso or _now_utc_iso()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE guardian_issues SET status='resolved', resolved_at=?, last_seen=?, resolution_tr=? "
+                "WHERE key=? AND status='active'",
+                (ts, ts, reason_tr, str(key)),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    def _record_verified_normal(self, key: str, rule_id: str, component: str, title_tr: str, measurements_tr: str,
+                                evidence: dict[str, Any], reason_tr: str) -> None:
+        """Write a verified normal system change straight into the event history (never active, never notified)."""
+        ts = _now_utc_iso()
+        stamped_key = f"{key}:{ts}"
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """INSERT OR REPLACE INTO guardian_issues (
+                       key, rule_id, domain, severity, component, title_tr, measurements_tr, evidence_json,
+                       possible_cause_tr, confidence, recommended_action_tr, finding_class, status,
+                       first_seen, last_seen, resolved_at, acknowledged_at, acknowledged_severity,
+                       occurrences, notified_severity, last_notified_at, deferred_reason, resolution_tr
+                   ) VALUES (?, ?, 'security', 'low', ?, ?, ?, ?, ?, 'yüksek', '', 'verified_normal', 'resolved',
+                             ?, ?, ?, '', '', 1, '', 0, '', ?)""",
+                (stamped_key, rule_id, component, title_tr, measurements_tr,
+                 json.dumps(evidence, ensure_ascii=False)[:4000], reason_tr, ts, ts, ts, reason_tr),
+            )
+            conn.commit()
+
+    def _reopen_issue(self, key: str) -> bool:
+        ts = _now_utc_iso()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE guardian_issues SET status='active', resolved_at='', acknowledged_at='', last_seen=?, resolution_tr='' "
+                "WHERE key=? AND status IN ('resolved', 'acknowledged')",
+                (ts, str(key)),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    def reevaluate_active_issues(self, snap: dict[str, Any]) -> list[dict[str, Any]]:
+        """Re-evaluate existing active issues against fresh live evidence to clear provable old false alarms
+        without ever hiding genuine active threats."""
+        from .realtime_guardian import _legit_store_daemon_running, is_transient_store_temp_file
+
+        resolved_list: list[dict[str, Any]] = []
+        active = self.list_issues("active")
+        if not active:
+            return resolved_list
+        now_iso = _now_utc_iso()
+
+        # Index current classified public listeners by port
+        cur_listeners: dict[int, dict[str, Any]] = {}
+        for x in (snap.get("listeners") or []):
+            if not x.get("public"):
+                continue
+            entry = x if "origin_class" in x else classify_listening_port(x)
+            pn = int(entry["port"])
+            if pn not in cur_listeners or (entry.get("suspicious") and not cur_listeners[pn].get("suspicious")):
+                cur_listeners[pn] = entry
+
+        verified_account_mtimes: set[int] = set(self._recent_verified_account_mtimes())
+        deferred_realtime: list[tuple[str, str]] = []
+        # Metadata comparisons first: they carry the before/after sizes the realtime events lack.
+        active.sort(key=lambda i: 0 if str(i.get("rule_id") or "") == "sensitive_file_changed" else 1)
+        for issue in active:
+            rid = str(issue.get("rule_id") or "")
+            key = str(issue.get("key") or "")
+            ev = issue.get("evidence") or {}
+
+            # 1. Old `sensitive_file_changed` caused purely by `uid: null -> value` schema migration
+            if rid == "sensitive_file_changed":
+                changes = ev.get("changes") or []
+                if changes and all(
+                    isinstance(c, dict)
+                    and isinstance(c.get("fields"), dict)
+                    and bool(c["fields"])
+                    and all(
+                        isinstance(vals, (list, tuple)) and len(vals) == 2 and vals[0] is None
+                        for vals in c["fields"].values()
+                    )
+                    for c in changes
+                ):
+                    reason = "Eski şema farkı (boş→değer) güncel kanıtla yeniden değerlendirildi; gerçek yetkisiz dosya değişikliği yok."
+                    if self._resolve_issue_with_reason(key, reason, now_iso=now_iso):
+                        resolved_list.append({"key": key, "rule_id": rid, "reason_tr": reason})
+                    continue
+                from .package_account_verify import ACCOUNT_KEYS, verify_account_file_changes
+                if changes and all(isinstance(c, dict) and c.get("key") in ACCOUNT_KEYS for c in changes):
+                    verdict = verify_account_file_changes(changes)
+                    if verdict.get("verified"):
+                        reason = f"Yanlış alarm değil, normal sistem değişikliği. {verdict['reason_tr']}"
+                        if self._resolve_issue_with_reason(key, reason, now_iso=now_iso):
+                            resolved_list.append({"key": key, "rule_id": rid, "reason_tr": reason})
+                            verified_account_mtimes.update(int(c["fields"]["mtime"][1]) for c in changes)
+                continue
+
+            # 1a. Realtime write on an account file with no attributable process: the same package transaction the
+            # metadata comparison verified above (the file has not been written since: identical mtime).
+            if rid == "realtime_sensitive_file_event" and not (ev.get("accessors") or []):
+                from .package_account_verify import ACCOUNT_KEYS
+                tgt = str(ev.get("target") or "")
+                if tgt in ACCOUNT_KEYS.values():
+                    deferred_realtime.append((key, tgt))
+                continue
+
+            # 1b. "Deleted executable" alarm that was really a package upgrade of a running program (pacman -Syu
+            # while the app stayed open). Same evidence rule as live detection; never decided by process name.
+            if rid == "realtime_suspicious_process" and str(ev.get("exe") or "").endswith(" (deleted)"):
+                from .realtime_guardian import (
+                    _last_package_change_ts, _package_owner, deleted_exe_explained_by_package_upgrade,
+                )
+                exe = str(ev.get("exe"))
+                pid = int(ev.get("pid") or 0)
+                explained = False
+                if pid > 0 and os.path.exists(f"/proc/{pid}"):
+                    explained = deleted_exe_explained_by_package_upgrade(pid, exe)
+                else:
+                    path = exe[: -len(" (deleted)")]
+                    pkg = _package_owner(path) if path.startswith("/") and os.path.isfile(path) else None
+                    changed = _last_package_change_ts(pkg) if pkg else None
+                    try:
+                        first = datetime.fromisoformat(str(issue.get("first_seen") or "")).timestamp()
+                    except ValueError:
+                        first = None
+                    explained = bool(changed and first and changed <= first)
+                if explained:
+                    reason = ("Yanlış alarm: program çalışırken paket güncellemesiyle dosyası yenilendi "
+                              "(pacman kaydı doğruladı). Tehdit değil; programı yeniden başlatmanız yeterli.")
+                    if self._resolve_issue_with_reason(key, reason, now_iso=now_iso):
+                        resolved_list.append({"key": key, "rule_id": rid, "reason_tr": reason})
+                continue
+
+            # 2b. Persistence alarm for Guardian kernel protection unit or its atomic-write temp file
+            if rid == "realtime_persistence_event":
+                from .guardian_access_client import UNIT_NAME, is_access_unit_installer_temp, is_installed_access_unit
+                tgt = str(ev.get("target") or "")
+                if Path(tgt).name.startswith(f".{UNIT_NAME}-") and is_access_unit_installer_temp(tgt, wait_s=0):
+                    reason = ("Yanlış alarm: Guardian çekirdek koruması kurucusunun geçici dosyasıydı; doğrulanan "
+                              "birim dosyasına taşındı.")
+                    if self._resolve_issue_with_reason(key, reason, now_iso=now_iso):
+                        resolved_list.append({"key": key, "rule_id": rid, "reason_tr": reason})
+                    continue
+                if tgt and is_installed_access_unit(tgt):
+                    reason = "Yanlış alarm: doğrulanmış Yaver Guardian çekirdek koruması birim dosyası."
+                    if self._resolve_issue_with_reason(key, reason, now_iso=now_iso):
+                        resolved_list.append({"key": key, "rule_id": rid, "reason_tr": reason})
+                    continue
+                # A system start-up file written by a package transaction: package-owned, byte-identical to the
+                # package's mtree digest, and that package changed around the alarm (pacman.log).
+                if tgt and not (ev.get("accessors") or []):
+                    from .realtime_guardian import _is_system_package_path, package_explains_change
+                    try:
+                        first_ts = datetime.fromisoformat(str(issue.get("first_seen") or "")).timestamp()
+                    except ValueError:
+                        first_ts = None
+                    if first_ts and _is_system_package_path(tgt):
+                        explained, pkg = package_explains_change(tgt, first_ts)
+                        if explained:
+                            reason = (f"Yanlış alarm: dosya {pkg} paketinin güncellemesiyle yazıldı. Paket kaydı ve "
+                                      "SHA-256 özeti dosyayla birebir eşleşiyor; tehdit değil.")
+                            if self._resolve_issue_with_reason(key, reason, now_iso=now_iso):
+                                resolved_list.append({"key": key, "rule_id": rid, "reason_tr": reason})
+                            continue
+
+            # 2c. Persistence scan alarm solely for verified Yaver Guardian kernel protection unit
+            if rid == "persistence_changed":
+                from .guardian_access_client import UNIT_NAME, UNIT_PATH, is_installed_access_unit
+                sys_units = [str(u) for u in (ev.get("system_units") or [])]
+                others = any(ev.get(k) for k in ("new_autostart", "user_units", "system_autostart"))
+                if not others and sys_units and all(u == UNIT_NAME for u in sys_units) and is_installed_access_unit(UNIT_PATH):
+                    reason = "Yanlış alarm: doğrulanmış Yaver Guardian çekirdek koruması birim dosyası."
+                    if self._resolve_issue_with_reason(key, reason, now_iso=now_iso):
+                        resolved_list.append({"key": key, "rule_id": rid, "reason_tr": reason})
+                    continue
+
+            # 2e. Self-integrity "HMAC downgraded" alarm: an older/locked-keyring Guardian writer used to rewrite its own
+            # signed manifest unsigned. Closed only when the manifest now verifies with the KWallet key AND every
+            # protected file matches; any other tamper reason stays active.
+            if rid == "guardian_self_tampered":
+                reasons = [str(t.get("reason") or "") for t in (ev.get("tampered_files") or []) if isinstance(t, dict)]
+                if reasons and all("düşürülmüş" in r for r in reasons):
+                    cur = self.feed_manager.check_self_integrity(config_snapshot=self._security_config_snapshot())
+                    if cur.get("ok") and cur.get("hmac_protected") and not cur.get("tampered"):
+                        reason = ("Güncel denetim: bütünlük kaydı KWallet imzasıyla doğrulandı ve tüm koruma dosyaları "
+                                  "eşleşiyor. Eski uyarı, Guardian'ın kendi kaydını imzasız yeniden yazmasından kaynaklıydı.")
+                        if self._resolve_issue_with_reason(key, reason, now_iso=now_iso):
+                            resolved_list.append({"key": key, "rule_id": rid, "reason_tr": reason})
+                continue
+
+            # 2d. User unit alarm where every unit is byte-identical to Yaver' own rendered unit (e.g. the Guardian
+            # daemon unit, whose ledger entry an earlier installer bug failed to write).
+            if rid == "persistence_changed":
+                units = [str(u) for u in (ev.get("user_units") or [])]
+                others = any(ev.get(k) for k in ("new_autostart", "system_autostart", "system_units", "user_units_local"))
+                unit_dir = Path.home() / ".config" / "systemd" / "user"
+                if units and not others and all(_is_jarvis_rendered_unit(unit_dir / u) for u in units):
+                    reason = ("Normal sistem değişikliği: Yaver'in kendi oluşturduğu birim "
+                              f"({', '.join(units)}); içerik Yaver şablonuyla birebir aynı.")
+                    if self._resolve_issue_with_reason(key, reason, now_iso=now_iso):
+                        resolved_list.append({"key": key, "rule_id": rid, "reason_tr": reason})
+                    continue
+
+            # 1c. A start-up item alarm whose every reported file now sits in Yaver' quarantine vault (e.g. the
+            # sibling alarm of the same file was remediated). A file merely missing is NOT auto-closed.
+            if rid in ("persistence_changed", "realtime_persistence_event"):
+                home_auto = Path.home() / ".config" / "autostart"
+                if rid == "realtime_persistence_event":
+                    paths = [str(ev.get("target") or "")] if ev.get("target") else []
+                else:
+                    extra = [ev.get(k) for k in ("user_units", "system_autostart", "system_units")]
+                    paths = [] if any(extra) else [str(home_auto / str(fn)) for fn in (ev.get("new_autostart") or [])]
+                if paths and all(p and not Path(p).exists() for p in paths):
+                    vaulted = {str(it.get("original_path") or "") for it in self.list_quarantine_items()
+                               if it.get("status") == "quarantined"}
+                    for it in self.list_quarantine_items():
+                        if it.get("status") == "quarantined":
+                            vaulted.update(str(f.get("original") or "") for f in (it.get("files") or []))
+                    if all(p in vaulted for p in paths):
+                        reason = "Bildirilen başlangıç öğesi Yaver karantina kasasında; oturum açılışında çalışmaz."
+                        if self._resolve_issue_with_reason(key, reason, now_iso=now_iso):
+                            resolved_list.append({"key": key, "rule_id": rid, "reason_tr": reason})
+                continue
+
+            # 2. Old `new_listening_port` where every flagged port is now verified legitimate (e.g. Steam 27036) or closed
+            if rid == "new_listening_port":
+                ports = [int(p) for p in (ev.get("new_ports") or []) if str(p).isdigit()]
+                if not ports:
+                    continue
+                all_safe = True
+                notes: list[str] = []
+                for pn in ports:
+                    live = cur_listeners.get(pn)
+                    if live is None:
+                        notes.append(f"port {pn} artık dinlemiyor")
+                    elif live.get("legitimate") and not live.get("suspicious"):
+                        notes.append(f"port {pn} doğrulandı ({live.get('known_service') or live.get('proc_name')})")
+                    else:
+                        all_safe = False
+                        break
+                if all_safe:
+                    reason = f"Kanıta dayalı yeniden değerlendirme: {', '.join(notes)}; yanlış alarm düzeltildi."
+                    if self._resolve_issue_with_reason(key, reason, now_iso=now_iso):
+                        resolved_list.append({"key": key, "rule_id": rid, "reason_tr": reason})
+                continue
+
+            # 2c. Fanotify access alarm whose every reader is now a recognised legitimate reader of that store (e.g.
+            # the login manager unlocking KWallet via PAM). Package ownership is re-resolved; names are never trusted.
+            if rid in ("realtime_password_access", "realtime_cookie_access") and ev.get("source") == "fanotify":
+                from .guardian_access_client import expected_packages, package_owner
+                accessors = [a for a in (ev.get("accessors") or []) if isinstance(a, dict)]
+                expected = expected_packages(str(ev.get("tag") or ""), package_owner)
+                legit = bool(accessors) and bool(expected) and all(
+                    (exe := str(a.get("exe") or "")) and not exe.endswith(" (deleted)")
+                    and package_owner(exe) in expected for a in accessors)
+                if legit:
+                    names = ", ".join(sorted({str(a.get("exe")) for a in accessors}))
+                    reason = (f"Yanlış alarm: açan program ({names}) bu deponun meşru okuyucusu olarak doğrulandı "
+                              "(paket sahipliğiyle).")
+                    if self._resolve_issue_with_reason(key, reason, now_iso=now_iso):
+                        resolved_list.append({"key": key, "rule_id": rid, "reason_tr": reason})
+                    continue
+
+            # 2d. Inotify access alarm whose only event was a read-only open of the store *directory* (IN_ISDIR, no write
+            # bit): a file search or backup walking the folder, not a read of cookies or passwords. New events of this
+            # kind are no longer raised; this clears the ones recorded before that fix, from their own event mask.
+            if rid in ("realtime_password_access", "realtime_cookie_access") and ev.get("source") != "fanotify":
+                from .guardian_alerts import _directory_listing_only
+                # The issue is per store and keeps the latest event; any other actor seen on it keeps it open.
+                if _directory_listing_only(ev) and len(set(ev.get("seen_actors") or [])) <= 1:
+                    reason = ("Yanlış alarm: yalnız depo klasörünün içeriği listelendi (ör. dosya araması); çerez veya "
+                              "parola dosyası açılmadı ve içerik okunmadı.")
+                    if self._resolve_issue_with_reason(key, reason, now_iso=now_iso):
+                        resolved_list.append({"key": key, "rule_id": rid, "reason_tr": reason})
+                    continue
+
+            # 3. Old `realtime_password_access` for transient `.temp-*` atomic keyring write with no suspicious process
+            if rid == "realtime_password_access":
+                tname = str(ev.get("target_name") or "")
+                tag = str(ev.get("tag") or "")
+                accessors = ev.get("accessors") or []
+                if (
+                    not accessors
+                    and tag != "synthetic_test"
+                    and is_transient_store_temp_file(tname)
+                    and _legit_store_daemon_running(tag)
+                ):
+                    reason = f"Kısa ömürlü anahtarlık geçici dosyası ({tname}) doğrulanan sistem anahtarlığı işlemi olarak yeniden değerlendirildi."
+                    if self._resolve_issue_with_reason(key, reason, now_iso=now_iso):
+                        resolved_list.append({"key": key, "rule_id": rid, "reason_tr": reason})
+                continue
+
+        for key, tgt in deferred_realtime:
+            try:
+                mtime = int(os.stat(tgt).st_mtime)
+            except OSError:
+                continue
+            if mtime in verified_account_mtimes:
+                reason = ("Normal sistem değişikliği: bu yazma, doğrulanmış paket kurulumunun sistem hesabı eklemesiydi "
+                          "(dosya o andan beri değişmedi).")
+                if self._resolve_issue_with_reason(key, reason, now_iso=now_iso):
+                    resolved_list.append({"key": key, "rule_id": "realtime_sensitive_file_event", "reason_tr": reason})
+
+        return resolved_list
+
+    def _recent_verified_account_mtimes(self, days: float = 7.0) -> list[int]:
+        """mtimes of account-file changes already verified as package operations (event history)."""
+        cutoff = datetime.fromtimestamp(time.time() - days * 86400, tz=timezone.utc).isoformat()
+        out: list[int] = []
+        try:
+            with self._lock, self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT evidence_json FROM guardian_issues WHERE finding_class='verified_normal' "
+                    "AND key LIKE 'sensitive_file_changed:package_accounts:%' AND last_seen >= ?", (cutoff,)).fetchall()
+        except Exception:
+            return out
+        for r in rows:
+            try:
+                for c in (json.loads(r[0] or "{}").get("changes") or []):
+                    out.append(int(c["fields"]["mtime"][1]))
+            except (ValueError, KeyError, TypeError, IndexError):
+                continue
+        return out
+
+    def refresh_live_metrics(self) -> dict[str, Any]:
+        """Fast (~15-30ms), zero-network, zero-AI live refresh for Health & Security pages (runs every 3s while visible)."""
+        if not self._last_snap:
+            return self.run_scan(manual=False, include_vulnerabilities=False, allow_network=False)
+        vm = psutil.virtual_memory()
+        swap = psutil.swap_memory()
+        disk = psutil.disk_usage("/")
+        psi = read_linux_psi()
+        temps = read_sensors_temps()
+        ssd_io = read_ssd_io_stat()
+        ssd_latency_ms = self._last_snap.get("ssd_latency_ms")
+        ssd_latency_state = self._last_snap.get("ssd_latency_state") or "unavailable"
+        if ssd_io.get("available") and self._prev_ssd_io and self._prev_ssd_io.get("device") == ssd_io.get("device"):
+            d_ops = max(0, (ssd_io["reads"] - self._prev_ssd_io["reads"]) + (ssd_io["writes"] - self._prev_ssd_io["writes"]))
+            d_ms = max(0, (ssd_io["read_ms"] - self._prev_ssd_io["read_ms"]) + (ssd_io["write_ms"] - self._prev_ssd_io["write_ms"]))
+            if d_ops > 0:
+                ssd_latency_ms = round(d_ms / float(d_ops), 2)
+                ssd_latency_state = "measured"
+            else:
+                ssd_latency_state = "no_io"
+            self._prev_ssd_io = ssd_io
+        now_m = time.monotonic()
+        if self._failed_svc_cache is None or (now_m - self._failed_svc_cache_ts) >= 30.0:
+            failed_svc = read_failed_services()
+            self._failed_svc_cache = failed_svc
+            self._failed_svc_cache_ts = now_m
+        else:
+            failed_svc = self._failed_svc_cache
+        cpu_pct = self._cpu_percent_since_last_sample()
+
+        snap = dict(self._last_snap)
+        snap.update({
+            "cpu_percent": cpu_pct,
+            "ram_available_gib": round(vm.available / (1024 ** 3), 2),
+            "ram_avail_pct": round((vm.available / vm.total) * 100.0, 1) if vm.total else 100.0,
+            "swap_percent": round(float(swap.percent), 1),
+            "disk_root_pct": round(float(disk.percent), 1),
+            "disk_root_free_gib": round(disk.free / (1024 ** 3), 1),
+            "psi": psi,
+            "temps": temps,
+            "ssd_io": ssd_io,
+            "ssd_latency_ms": ssd_latency_ms,
+            "ssd_latency_state": ssd_latency_state,
+            "failed_services": failed_svc,
+        })
+        self._last_snap = snap
+
+        # Immediately catch critical thermal or failed-service events without waiting 5 minutes
+        cfg = self.get_config()
+        thr = dict(self._last_scan.get("effective_thresholds") or cfg["thresholds"])
+        crit_alerts: list[dict[str, Any]] = []
+        cpu_c = temps.get("cpu_c")
+        if isinstance(cpu_c, (int, float)) and cpu_c >= thr["cpu_temp_crit_c"]:
+            crit_alerts.append({
+                "id": f"live-{uuid.uuid4().hex[:8]}", "rule_id": "cpu_temp_crit", "domain": "health",
+                "severity": "critical", "component": "Sıcaklık ve Soğutma",
+                "title_tr": "İşlemci sıcaklığı kritik sınırda",
+                "measurements_tr": f"İşlemci={cpu_c:.1f} °C (kritik eşik {thr['cpu_temp_crit_c']:.0f} °C)",
+                "evidence": {"cpu_c": cpu_c, "threshold": thr["cpu_temp_crit_c"], "live": True},
+                "possible_cause_tr": "Yoğun yük altında soğutma yetersizliği veya fan sorunu.",
+                "confidence": "yüksek", "recommended_action_tr": "Ağır işlemi durdurun ve soğutma fanlarını kontrol edin.",
+                "immediate_action_needed": True, "finding_class": "confirmed", "created_at": _now_utc_iso(),
+            })
+        if crit_alerts:
+            now_ts = time.time()
+            notify, resolved = self._apply_lifecycle(crit_alerts, snap, now_ts=now_ts, cfg=cfg)
+            self._deliver(notify, resolved, now_ts=now_ts, in_game=False, in_dnd=bool(self._dnd_getter()))
+
+        active = self.list_issues("active")
+        h_cards, s_cards = self.build_ui_cards(snap, active, thr)
+        if self._last_scan:
+            self._last_scan["health_cards"] = h_cards
+            self._last_scan["security_cards"] = s_cards
+            self._last_scan["live_updated_tr"] = datetime.now(TZ_ISTANBUL).strftime("%H:%M:%S")
+            self._last_scan["realtime"] = self.realtime_status()
+            m = dict(self._last_scan.get("metrics") or {})
+            m.update({
+                "cpu_percent": cpu_pct,
+                "ram_avail_pct": snap["ram_avail_pct"],
+                "disk_root_pct": snap["disk_root_pct"],
+                "cpu_temp_c": temps.get("cpu_c"),
+                "gpu_edge_c": temps.get("gpu_edge_c"),
+                "nvme_temp_c": temps.get("nvme_c"),
+                "ssd_latency_ms": ssd_latency_ms,
+                "ssd_latency_state": ssd_latency_state,
+            })
+            self._last_scan["metrics"] = m
+        return dict(self._last_scan)
+
+    def remediate_issue(self, key: str, *, approved: bool = False) -> dict[str, Any]:
+        """'Sorunu çöz' engine: re-verify -> identify root cause -> apply safe fix or request approval -> verify -> support rollback."""
+        issue = next((i for i in self.list_issues("active", limit=200) if str(i.get("key") or "") == str(key)), None)
+        if issue is None:
+            return {"ok": False, "status": "not_found", "key": key, "summary_tr": "Aktif uyarı bulunamadı veya zaten çözüldü."}
+
+        rid = str(issue.get("rule_id") or "")
+        ev = issue.get("evidence") or {}
+        rem_id = f"rem-{uuid.uuid4().hex[:10]}"
+
+        def _store(rec: dict[str, Any]) -> dict[str, Any]:
+            self._last_remediation = dict(rec)
+            self._remediations = [dict(rec), *self._remediations][:30]
+            if callable(self._on_changed):
+                try:
+                    self._on_changed()
+                except Exception:
+                    pass
+            return rec
+
+        # Case 1: Listening port alert — re-verify live port & process origin!
+        if rid == "new_listening_port":
+            live_listeners = read_listening_ports(resolve_owners=True)
+            by_port: dict[int, dict[str, Any]] = {}
+            for x in live_listeners:
+                if x.get("public"):
+                    pn = int(x["port"])
+                    if pn not in by_port or (x.get("suspicious") and not by_port[pn].get("suspicious")):
+                        by_port[pn] = x
+            ports = [int(p) for p in (ev.get("new_ports") or []) if str(p).isdigit()]
+            safe_notes, closed_unverified, risky = [], [], []
+            for pn in ports:
+                info = by_port.get(pn)
+                if info is None:
+                    closed_unverified.append(pn)
+                elif info.get("legitimate") and not info.get("suspicious"):
+                    safe_notes.append(f"Port {pn}: {info.get('reason_tr')}")
+                else:
+                    risky.append(info)
+            if not risky and safe_notes and not closed_unverified:
+                reason = f"Yeniden doğrulandı: {' · '.join(safe_notes)}. Yanlış alarm düzeltildi (meşru uygulama/port kapatılmadı)."
+                self._resolve_issue_with_reason(key, reason)
+                self.run_scan(manual=False, include_vulnerabilities=False, allow_network=False)
+                return _store({
+                    "id": rem_id, "ok": True, "status": "resolved", "key": key, "rule_id": rid,
+                    "title_tr": "Yanlış alarm düzeltildi",
+                    "root_cause_tr": " · ".join(safe_notes),
+                    "action_taken_tr": "Meşru uygulama bağlantısı kapatılmadı; uyarı kanıta dayanarak çözüldü ve yeniden tarandı.",
+                    "verified": True, "can_rollback": True, "rollback_kind": "reopen_issue",
+                    "rollback_data": {"key": key},
+                })
+            if not risky and closed_unverified:
+                # NEVER mark resolved merely because the port/process exited without proving benign provenance!
+                plist = ", ".join(str(p) for p in closed_unverified[:6])
+                return _store({
+                    "id": rem_id, "ok": True, "status": "guided", "key": key, "rule_id": rid,
+                    "title_tr": "Port kapandı — inceleme gerekiyor (çözüldü sayılmadı)",
+                    "root_cause_tr": f"Port {plist} şu an dinlemiyor, ancak açan uygulamanın güvenilir olduğu kanıtlanmadı.",
+                    "action_taken_tr": "Süreç kapandığı için uyarı otomatik 'çözüldü' işaretlenmedi. Bu portu siz başlattıysanız 'Doğruladım' ile inceleme kaydına alabilirsiniz; aksi halde son çalıştırdığınız programları kontrol edin.",
+                    "verified": False, "can_rollback": False,
+                })
+            # Genuine risky user-owned process listening on a public port -> require explicit approval before SIGTERM!
+            own_uid = os.getuid()
+            target = risky[0]
+            t_pid = target.get("pid")
+            can_terminate = False
+            if isinstance(t_pid, int) and t_pid > 1 and t_pid != os.getpid():
+                try:
+                    st_uid = Path(f"/proc/{t_pid}").stat().st_uid
+                    can_terminate = (st_uid == own_uid)
+                except OSError:
+                    can_terminate = False
+            if can_terminate and not approved:
+                return _store({
+                    "id": rem_id, "ok": True, "status": "needs_approval", "key": key, "rule_id": rid,
+                    "title_tr": "Onay gerekli: Doğrulanmayan dinleyen süreci durdur",
+                    "root_cause_tr": target.get("reason_tr") or f"Port {target['port']} doğrulanmayan süreçle açık.",
+                    "proposed_action_tr": f"Süreç {target.get('proc_name') or '?'} (PID {t_pid} · {target.get('exe') or 'yol yok'}) güvenli biçimde sonlandırılacak (SIGTERM) ve portun kapandığı yeniden taranarak doğrulanacak.",
+                    "risk_tr": "Süreç durdurulur; bu programı siz başlattıysanız kaydedilmemiş veri kapanabilir.",
+                    "verified": False, "can_rollback": False,
+                })
+            if can_terminate and approved:
+                import signal as _sig
+                try:
+                    os.kill(int(t_pid), _sig.SIGTERM)
+                    time.sleep(0.35)
+                except ProcessLookupError:
+                    pass
+                except PermissionError as exc:
+                    return _store({
+                        "id": rem_id, "ok": False, "status": "error", "key": key, "rule_id": rid,
+                        "title_tr": "Yetki yetersiz", "root_cause_tr": str(exc),
+                        "action_taken_tr": "Süreç sonlandırılamadı.", "verified": False, "can_rollback": False,
+                    })
+                # Re-verify port is closed
+                after_ports = {int(x["port"]) for x in read_listening_ports(resolve_owners=False) if x.get("public")}
+                still_open = int(target["port"]) in after_ports
+                if not still_open:
+                    self._resolve_issue_with_reason(key, f"Doğrulanmayan süreç (PID {t_pid}) kullanıcı onayıyla sonlandırıldı; port {target['port']} kapandığı doğrulandı.")
+                    self.run_scan(manual=False, include_vulnerabilities=False, allow_network=False)
+                    return _store({
+                        "id": rem_id, "ok": True, "status": "resolved", "key": key, "rule_id": rid,
+                        "title_tr": "Riskli port kapatıldı ve doğrulandı",
+                        "root_cause_tr": target.get("reason_tr") or "",
+                        "action_taken_tr": f"PID {t_pid} sonlandırıldı; port {target['port']} artık dinlemiyor.",
+                        "verified": True, "can_rollback": False,
+                    })
+                return _store({
+                    "id": rem_id, "ok": False, "status": "guided", "key": key, "rule_id": rid,
+                    "title_tr": "Port hâlâ açık",
+                    "root_cause_tr": f"SIGTERM sonrası port {target['port']} açık kaldı.",
+                    "action_taken_tr": "Süreci başlatan servisi (`systemctl status`) kontrol edin.",
+                    "verified": False, "can_rollback": False,
+                })
+            return _store({
+                "id": rem_id, "ok": True, "status": "guided", "key": key, "rule_id": rid,
+                "title_tr": "Yönetici yetkisi gerektiren açık port",
+                "root_cause_tr": target.get("reason_tr") or f"Port {target['port']} başka kullanıcı/sistem yetkisinde.",
+                "action_taken_tr": "Yaver normal kullanıcı yetkisiyle sistem servisini kapatmaz. Terminalde `ss -tulpn` ile inceleyip gerekirse ilgili servisi durdurun.",
+                "verified": False, "can_rollback": False,
+            })
+
+        # Case 2: Sensitive file changed — re-evaluate schema false alarm vs real change
+        if rid == "sensitive_file_changed":
+            changes = ev.get("changes") or []
+            only_schema = bool(changes) and all(
+                isinstance(c, dict) and isinstance(c.get("fields"), dict) and bool(c["fields"])
+                and all(isinstance(v, (list, tuple)) and len(v) == 2 and v[0] is None for v in c["fields"].values())
+                for c in changes
+            )
+            if only_schema:
+                reason = "Yeniden doğrulandı: Eski şema güncellemesi kaynaklı uid farkıydı; gerçek dosya değişikliği yok."
+                self._resolve_issue_with_reason(key, reason)
+                self.run_scan(manual=False, include_vulnerabilities=False, allow_network=False)
+                return _store({
+                    "id": rem_id, "ok": True, "status": "resolved", "key": key, "rule_id": rid,
+                    "title_tr": "Yanlış alarm düzeltildi",
+                    "root_cause_tr": "Eski sürüm temel kaydında `uid` alanı yoktu (boş→mevcut sahip).",
+                    "action_taken_tr": "Dosyalara dokunulmadı; yanlış alarm çözüldü ve temel kayıt güncellendi.",
+                    "verified": True, "can_rollback": True, "rollback_kind": "reopen_issue",
+                    "rollback_data": {"key": key},
+                })
+            return _store({
+                "id": rem_id, "ok": True, "status": "guided", "key": key, "rule_id": rid,
+                "title_tr": "İnceleme gerekli: Hassas dosya metaverisi değişti",
+                "root_cause_tr": str(issue.get("measurements_tr") or "Dosya boyutu, izni veya zaman damgası değişti."),
+                "action_taken_tr": "Yaver hassas dosya içeriğini okumaz ve otomatik değiştirmez. Değişiklik size aitse 'Doğruladım' ile kapatın; değilse dosyayı inceleyin.",
+                "verified": False, "can_rollback": False,
+            })
+
+        # Case 3: Realtime password/cookie access — check transient keyring temp file vs real process
+        if rid in ("realtime_password_access", "realtime_cookie_access"):
+            from .realtime_guardian import _legit_store_daemon_running, is_transient_store_temp_file
+            tname = str(ev.get("target_name") or "")
+            tag = str(ev.get("tag") or "")
+            accessors = ev.get("accessors") or []
+            if not accessors and tag != "synthetic_test" and is_transient_store_temp_file(tname) and _legit_store_daemon_running(tag):
+                reason = f"Yeniden doğrulandı: {tname} geçici anahtarlık dosyası normal sistem anahtarlığı işlemi; yanlış alarm düzeltildi."
+                self._resolve_issue_with_reason(key, reason)
+                self.run_scan(manual=False, include_vulnerabilities=False, allow_network=False)
+                return _store({
+                    "id": rem_id, "ok": True, "status": "resolved", "key": key, "rule_id": rid,
+                    "title_tr": "Yanlış alarm düzeltildi",
+                    "root_cause_tr": f"Doğrulanan sistem anahtarlığı geçici dosya ({tname}) yazdı.",
+                    "action_taken_tr": "Anahtarlık dosyasına dokunulmadı; uyarı çözüldü ve yeniden tarandı.",
+                    "verified": True, "can_rollback": True, "rollback_kind": "reopen_issue",
+                    "rollback_data": {"key": key},
+                })
+            # Check if accessing PID is still alive — NEVER mark resolved merely because the process exited!
+            alive = [a for a in accessors if isinstance(a.get("pid"), int) and Path(f"/proc/{a['pid']}").exists()]
+            if not alive:
+                return _store({
+                    "id": rem_id, "ok": True, "status": "guided", "key": key, "rule_id": rid,
+                    "title_tr": "Erişen süreç sonlandı — inceleme gerekli (çözüldü sayılmadı)",
+                    "root_cause_tr": str(issue.get("measurements_tr") or "Parola veya çerez deposuna erişen süreç artık çalışmıyor."),
+                    "action_taken_tr": (
+                        "Süreç kapandığı için olay zararsız varsayılmadı ve 'çözüldü' olarak kapatılmadı. "
+                        "Bu erişimin size ait olduğundan eminseniz 'Doğruladım' ile işaretleyin; şüpheniz varsa ilgili hesap parolalarınızı değiştirin."
+                    ),
+                    "risk_tr": "Süreç kapansa bile erişim sırasında veri okunmuş olabilir.",
+                    "verified": False, "can_rollback": False,
+                })
+            return _store({
+                "id": rem_id, "ok": True, "status": "guided", "key": key, "rule_id": rid,
+                "title_tr": "Aktif erişim sürüyor",
+                "root_cause_tr": f"Aktif süreç: {alive[0].get('name')} (PID {alive[0].get('pid')})",
+                "action_taken_tr": "Sürecin kaynağını doğrulayın ve yetkisizse sonlandırıp ilgili parolaları değiştirin.",
+                "verified": False, "can_rollback": False,
+            })
+
+        # Case 4: User autostart persistence change — quarantine user .desktop entry with full 1-click rollback!
+        if rid in ("persistence_changed", "realtime_persistence_event"):
+            home_auto = Path.home() / ".config" / "autostart"
+            targets: list[Path] = []
+            if rid == "realtime_persistence_event" and ev.get("target"):
+                p = Path(str(ev["target"]))
+                if p.is_file() and (p.parent == home_auto or str(p).startswith(str(self.runtime_dir))):
+                    targets.append(p)
+            else:
+                for fn in (ev.get("new_autostart") or []):
+                    p = home_auto / str(fn)
+                    if p.is_file():
+                        targets.append(p)
+            if not targets:
+                return _store({
+                    "id": rem_id, "ok": True, "status": "guided", "key": key, "rule_id": rid,
+                    "title_tr": "Dosya konumunda bulunamadı — karantina uygulanmadı",
+                    "root_cause_tr": "Bildirilen başlangıç öğesi şu an o konumda yok; karantina işlemi yapılmadı.",
+                    "action_taken_tr": "Dosya silinmiş veya taşınmış olabilir. Başka bir yere taşınıp taşınmadığını kontrol edin; kendiniz kaldırdıysanız 'Doğruladım' ile işaretleyin.",
+                    "verified": False, "can_rollback": False,
+                })
+            if not approved:
+                names = ", ".join(p.name for p in targets[:4])
+                return _store({
+                    "id": rem_id, "ok": True, "status": "needs_approval", "key": key, "rule_id": rid,
+                    "title_tr": "Onay gerekli: Başlangıç öğesini karantinaya al",
+                    "root_cause_tr": f"Oturum başlangıcına eklenen dosya: {names}",
+                    "proposed_action_tr": f"Dosya silinmez; Yaver karantina kasasına taşınır ({names}). Karantina sekmesinden istediğinizde geri yükleyebilir veya onaylayarak kalıcı silebilirsiniz.",
+                    "risk_tr": "İlgili uygulama oturum açılışında otomatik başlamaz; geri yükleme ile eski yerine döner.",
+                    "verified": False, "can_rollback": True,
+                })
+            qdir = self.runtime_dir / "quarantine" / rem_id
+            qdir.mkdir(parents=True, mode=0o700, exist_ok=True)
+            moved: list[dict[str, Any]] = []
+            for p in targets:
+                if p.is_symlink() or not p.is_file():
+                    continue
+                raw_bytes = p.read_bytes()
+                sha = hashlib.sha256(raw_bytes).hexdigest()
+                size_b = len(raw_bytes)
+                orig_mode = stat.S_IMODE(p.stat().st_mode)
+                # Neutral name: no extension a launcher/file manager could act on (.desktop, .sh, ...).
+                dst = qdir / f"{sha[:16]}.quarantined"
+                shutil.move(str(p), str(dst))
+                os.chmod(dst, 0o400)  # not executable, not readable by other users; vault dir is 0700
+                # Strictly verify isolation before claiming quarantine.
+                if (not dst.is_file() or p.exists() or stat.S_IMODE(dst.stat().st_mode) & 0o177
+                        or hashlib.sha256(dst.read_bytes()).hexdigest() != sha):
+                    raise RuntimeError(f"Karantina doğrulaması başarısız: {p.name}")
+                moved.append({
+                    "name": p.name,
+                    "original": str(p),
+                    "quarantined": str(dst),
+                    "sha256": sha,
+                    "size_bytes": size_b,
+                    "original_mode": oct(orig_mode),
+                    "isolation_tr": "Çalıştırma izni kaldırıldı (0400), uzantısız adla 0700 kasada saklanıyor; SHA-256 kayıtlı.",
+                })
+            if not moved:
+                shutil.rmtree(qdir, ignore_errors=True)
+                return _store({
+                    "id": rem_id, "ok": False, "status": "guided", "key": key, "rule_id": rid,
+                    "title_tr": "Karantina uygulanamadı",
+                    "root_cause_tr": "Karantinaya alınabilir düzenli dosya doğrulanamadı (simgesel bağlantılar taşınmaz).",
+                    "action_taken_tr": "Dosyayı elle inceleyin.",
+                    "verified": False, "can_rollback": False,
+                })
+            manifest_doc = {
+                "id": rem_id,
+                "key": key,
+                "rule_id": rid,
+                "status": "quarantined",
+                "quarantined_at": _now_utc_iso(),
+                "reason_tr": str(issue.get("measurements_tr") or issue.get("title_tr") or "Doğrulanmayan oturum başlangıç öğesi"),
+                "evidence": ev,
+                "files": moved,
+            }
+            (qdir / "manifest.json").write_text(json.dumps(manifest_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+            self._resolve_issue_with_reason(key, f"Başlangıç öğesi karantinaya alındı ve doğrulandı ({', '.join(m['name'] for m in moved)}).")
+            self.run_scan(manual=False, include_vulnerabilities=False, allow_network=False)
+            return _store({
+                "id": rem_id, "ok": True, "status": "resolved", "key": key, "rule_id": rid,
+                "title_tr": "Başlangıç öğesi karantinaya alındı ve doğrulandı",
+                "root_cause_tr": "Doğrulanmayan otomatik başlatma kaydı kullanıcı oturumundan yalıtıldı.",
+                "action_taken_tr": f"Karantinaya alınan dosya: {', '.join(m['name'] for m in moved)}. Karantina sekmesinden geri yükleyebilir veya kalıcı silebilirsiniz.",
+                "verified": True, "can_rollback": True, "rollback_kind": "restore_quarantine",
+                "rollback_data": {"key": key, "files": moved, "qdir": str(qdir), "quarantine_id": rem_id},
+            })
+
+        # Case 5: Failed systemd services — re-verify; safely restart/reset user units on approval; guide for system units
+        if rid == "systemd_failed_services":
+            live_f = read_failed_services()
+            sys_f = list(live_f.get("system") or [])
+            usr_f = list(live_f.get("user") or [])
+            if not sys_f and not usr_f:
+                reason = "Yeniden doğrulandı: Başarısız systemd servisi kalmadı."
+                self._resolve_issue_with_reason(key, reason)
+                self.run_scan(manual=False, include_vulnerabilities=False, allow_network=False)
+                return _store({
+                    "id": rem_id, "ok": True, "status": "resolved", "key": key, "rule_id": rid,
+                    "title_tr": "Servisler normale dönmüş",
+                    "root_cause_tr": reason,
+                    "action_taken_tr": "Yeniden tarama temiz; uyarı kapatıldı.",
+                    "verified": True, "can_rollback": True, "rollback_kind": "reopen_issue",
+                    "rollback_data": {"key": key},
+                })
+            if usr_f and not sys_f:
+                if not approved:
+                    return _store({
+                        "id": rem_id, "ok": True, "status": "needs_approval", "key": key, "rule_id": rid,
+                        "title_tr": "Onay gerekli: Hatalı kullanıcı servisini yeniden başlat",
+                        "root_cause_tr": f"Hatalı kullanıcı birimleri: {', '.join(usr_f[:5])}",
+                        "proposed_action_tr": f"`systemctl --user reset-failed` ve yeniden başlatma denenip durum doğrulanacak.",
+                        "risk_tr": "Yalnız kullanıcı kapsamındaki servisler etkilenir; yönetici yetkisi gerekmez.",
+                        "verified": False, "can_rollback": False,
+                    })
+                for unit in usr_f[:5]:
+                    subprocess.run(["systemctl", "--user", "reset-failed", unit], capture_output=True, text=True, timeout=5.0, check=False)
+                    subprocess.run(["systemctl", "--user", "restart", unit], capture_output=True, text=True, timeout=8.0, check=False)
+                after_f = read_failed_services()
+                if not after_f.get("user") and not after_f.get("system"):
+                    self._resolve_issue_with_reason(key, f"Kullanıcı servisleri yeniden başlatıldı ve sağlıklı olduğu doğrulandı: {', '.join(usr_f[:5])}.")
+                    self.run_scan(manual=False, include_vulnerabilities=False, allow_network=False)
+                    return _store({
+                        "id": rem_id, "ok": True, "status": "resolved", "key": key, "rule_id": rid,
+                        "title_tr": "Kullanıcı servisi kurtarıldı",
+                        "root_cause_tr": f"Durmuş birim: {', '.join(usr_f[:5])}",
+                        "action_taken_tr": "Servis yeniden başlatıldı ve başarısız listesinin boşaldığı doğrulandı.",
+                        "verified": True, "can_rollback": False,
+                    })
+                return _store({
+                    "id": rem_id, "ok": False, "status": "guided", "key": key, "rule_id": rid,
+                    "title_tr": "Servis yeniden başlatılamadı",
+                    "root_cause_tr": f"Hâlâ hatalı: {', '.join(after_f.get('user') or [])}",
+                    "action_taken_tr": f"`systemctl --user status {usr_f[0]}` ile günlük hatasını inceleyin.",
+                    "verified": False, "can_rollback": False,
+                })
+            return _store({
+                "id": rem_id, "ok": True, "status": "guided", "key": key, "rule_id": rid,
+                "title_tr": "Sistem servisi yönetici yetkisi gerektirir",
+                "root_cause_tr": f"Hatalı sistem birimi: {', '.join(sys_f[:5])}",
+                "action_taken_tr": f"Yaver sistem servislerini izinsiz değiştirmez. `systemctl status {sys_f[0]}` ile inceleyip gerekirse yönetici yetkisiyle yeniden başlatın.",
+                "verified": False, "can_rollback": False,
+            })
+
+        # Case 6: Arch/CachyOS package vulnerabilities — NEVER partial upgrade!
+        if rid == "arch_pkg_vulnerabilities":
+            return _store({
+                "id": rem_id, "ok": True, "status": "guided", "key": key, "rule_id": rid,
+                "title_tr": "Tam sistem güncellemesi gerekir (Arch/CachyOS)",
+                "root_cause_tr": str(issue.get("measurements_tr") or "Bilinen güvenlik açığı bulunan sistem paketleri var."),
+                "action_taken_tr": "CachyOS/Arch kurallarına göre kısmi paket güncellemesi yapılmaz. Tüm sistem paketlerini uyumlu biçimde güncellemek için onaylı tam sistem güncellemesi (`sudo pacman -Syu`) uygulayın.",
+                "verified": False, "can_rollback": False,
+            })
+
+        # Case 7: Health transient/metric alerts & custom rules — re-measure live right now!
+        snap = self.collect_snapshot(include_vulnerabilities=False, allow_network=False)
+        cfg = self.get_config()
+        thr = dict(cfg["thresholds"])
+        for k_t, v_t in (snap.get("hw_thresholds") or {}).items():
+            if k_t in thr and k_t not in set(cfg.get("custom_thresholds") or []):
+                thr[k_t] = float(v_t)
+        fresh = self.evaluate_snapshot(snap, thresholds=thr, prev_baseline=self._get_previous_baseline())
+        still_present = any(str(f.get("rule_id") or "") == rid for f in fresh)
+        if not still_present:
+            reason = "Yeniden ölçüm yapıldı; değer normal aralığa döndüğü için uyarı çözüldü."
+            self._resolve_issue_with_reason(key, reason)
+            self.run_scan(manual=False, include_vulnerabilities=False, allow_network=False)
+            return _store({
+                "id": rem_id, "ok": True, "status": "resolved", "key": key, "rule_id": rid,
+                "title_tr": "Durum normale döndü ve doğrulandı",
+                "root_cause_tr": "Canlı yeniden ölçümde eşik aşımı kalmadı.",
+                "action_taken_tr": "Uyarı çözüldü olarak kapatıldı ve güncel tarama doğrulandı.",
+                "verified": True, "can_rollback": True, "rollback_kind": "reopen_issue",
+                "rollback_data": {"key": key},
+            })
+
+        return _store({
+            "id": rem_id, "ok": True, "status": "guided", "key": key, "rule_id": rid,
+            "title_tr": "Sorun canlı ölçümde devam ediyor",
+            "root_cause_tr": str(issue.get("possible_cause_tr") or issue.get("measurements_tr") or ""),
+            "action_taken_tr": str(issue.get("recommended_action_tr") or "İlgili bileşen veya süreci inceleyin."),
+            "verified": False, "can_rollback": False,
+        })
+
+    def rollback_remediation(self, remediation_id: str) -> dict[str, Any]:
+        """Reverse a previously applied reversible remediation (e.g. restore quarantined file or reopen dismissed alert)."""
+        rec = next((r for r in self._remediations if r.get("id") == remediation_id), None)
+        if rec is None and self._last_remediation.get("id") == remediation_id:
+            rec = self._last_remediation
+        if not rec or not rec.get("can_rollback"):
+            return {"ok": False, "summary_tr": "Bu işlem için geri alma kaydı bulunamadı."}
+        kind = str(rec.get("rollback_kind") or "")
+        data = rec.get("rollback_data") or {}
+        if kind == "restore_quarantine":
+            qid = str(data.get("quarantine_id") or Path(str(data.get("qdir") or "")).name)
+            if qid:
+                res_q = self.restore_quarantine_item(qid)
+                if res_q.get("ok"):
+                    rec["can_rollback"] = False
+                    rec["rolled_back"] = True
+                return res_q
+            restored = []
+            for item in (data.get("files") or []):
+                src = Path(str(item["quarantined"]))
+                dst = Path(str(item["original"]))
+                if src.is_file():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(src), str(dst))
+                    restored.append(dst.name)
+            self._reopen_issue(str(data.get("key") or ""))
+            rec["can_rollback"] = False
+            rec["rolled_back"] = True
+            self.run_scan(manual=False, include_vulnerabilities=False, allow_network=False)
+            return {"ok": True, "summary_tr": f"Karantinadaki dosya geri yüklendi ({', '.join(restored) or 'tamam'}) ve uyarı yeniden açıldı."}
+        if kind == "reopen_issue":
+            self._reopen_issue(str(data.get("key") or ""))
+            rec["can_rollback"] = False
+            rec["rolled_back"] = True
+            if callable(self._on_changed):
+                try:
+                    self._on_changed()
+                except Exception:
+                    pass
+            return {"ok": True, "summary_tr": "İşlem geri alındı; uyarı yeniden aktif listeye taşındı."}
+        return {"ok": False, "summary_tr": "Desteklenmeyen geri alma türü."}
+
+    # ---- Dedicated Quarantine Management -----------------------------------------------
+
+    def _quarantine_dir_for(self, item_id: str) -> Path:
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "", str(item_id or ""))
+        if not safe or safe in (".", ".."):
+            raise ValueError("Geçersiz karantina kimliği.")
+        base = (self.runtime_dir / "quarantine").resolve()
+        target = (base / safe).resolve()
+        if target.parent != base:
+            raise ValueError("Karantina dizini sınırı dışına çıkılamaz.")
+        return target
+
+    def list_quarantine_items(self) -> list[dict[str, Any]]:
+        """List all isolated quarantine entries with metadata, evidence, verification status, and actions."""
+        qroot = self.runtime_dir / "quarantine"
+        if not qroot.is_dir():
+            return []
+        status_map = {
+            "quarantined": "Karantinada",
+            "restored": "Geri yüklendi",
+            "deleted": "Kalıcı silindi",
+        }
+        items: list[dict[str, Any]] = []
+        for sub in sorted(qroot.iterdir(), reverse=True):
+            if sub.is_symlink() or not sub.is_dir():
+                continue
+            mf = sub / "manifest.json"
+            if not mf.is_file() or mf.is_symlink():
+                continue
+            try:
+                doc = json.loads(mf.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            files = [f for f in (doc.get("files") or []) if isinstance(f, dict)]
+            st = str(doc.get("status") or "quarantined")
+            first = files[0] if files else {}
+            q_exists = any(
+                Path(str(f.get("quarantined") or "")).is_file()
+                and not Path(str(f.get("quarantined") or "")).is_symlink()
+                for f in files
+            )
+            if st == "quarantined" and not q_exists:
+                st = "missing"
+            q_iso = str(doc.get("quarantined_at") or "")
+            items.append({
+                "id": str(doc.get("id") or sub.name),
+                "key": str(doc.get("key") or ""),
+                "rule_id": str(doc.get("rule_id") or ""),
+                "name": ", ".join(str(f.get("name") or Path(str(f.get("original") or "")).name) for f in files) or sub.name,
+                "original_path": str(first.get("original") or ""),
+                "isolation_tr": str(first.get("isolation_tr") or
+                                    "Yalnız taşındı (eski kayıt): çalıştırma izni korunuyor; geri yükleyip yeniden karantinaya alın."),
+                "next_step_tr": ("Dosyayı tanıyorsanız geri yükleyin; tanımıyorsanız kalıcı silin." if st == "quarantined"
+                                 else "İşlem tamamlandı; başka adım gerekmiyor."),
+                "event_tr": str((doc.get("evidence") or {}).get("accessor_tr") or doc.get("rule_id") or ""),
+                "quarantined_path": str(first.get("quarantined") or ""),
+                "sha256": str(first.get("sha256") or ""),
+                "size_bytes": sum(int(f.get("size_bytes") or 0) for f in files),
+                "reason_tr": str(doc.get("reason_tr") or "Doğrulanmayan dosya karantinaya alındı"),
+                "evidence": doc.get("evidence") or {},
+                "quarantined_at": q_iso,
+                "quarantined_at_tr": _fmt_tr(q_iso) if q_iso else "",
+                "restored_at_tr": _fmt_tr(str(doc.get("restored_at") or "")) if doc.get("restored_at") else "",
+                "deleted_at_tr": _fmt_tr(str(doc.get("deleted_at") or "")) if doc.get("deleted_at") else "",
+                "status": st,
+                "status_tr": status_map.get(st, "Dosya bulunamadı" if st == "missing" else st),
+                "file_exists": q_exists,
+                "can_restore": st == "quarantined" and q_exists,
+                "can_delete": st == "quarantined" and q_exists,
+                "files": files,
+            })
+        items.sort(key=lambda x: str(x.get("quarantined_at") or x.get("id") or ""), reverse=True)
+        return items
+
+    def restore_quarantine_item(self, item_id: str) -> dict[str, Any]:
+        """Safely restore quarantined file(s) back to their original location and verify on disk."""
+        qdir = self._quarantine_dir_for(item_id)
+        mf = qdir / "manifest.json"
+        if not mf.is_file():
+            return {"ok": False, "summary_tr": "Karantina kaydı bulunamadı."}
+        doc = json.loads(mf.read_text(encoding="utf-8"))
+        if doc.get("status") not in (None, "quarantined"):
+            return {"ok": False, "summary_tr": "Bu öğe artık karantinada değil."}
+        restored: list[str] = []
+        blocked: list[str] = []
+        for item in (doc.get("files") or []):
+            src = Path(str(item.get("quarantined") or "")).resolve()
+            if src.parent != qdir.resolve() or src.is_symlink() or not src.is_file():
+                continue
+            dst = Path(str(item.get("original") or ""))
+            if dst.exists() or dst.is_symlink():
+                blocked.append(dst.name)  # never overwrite a file created after quarantine
+                continue
+            # Harden destination parent against symlink traversal outside user home / tmp
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            parent_real = str(dst.parent.resolve())
+            home_real = str(Path.home().resolve())
+            if not (parent_real == home_real or parent_real.startswith(home_real + os.sep) or parent_real == "/tmp" or parent_real.startswith("/tmp/")):
+                blocked.append(f"{dst.name} (izin verilmeyen konum)")
+                continue
+            src_bytes = src.read_bytes()
+            want = str(item.get("sha256") or "")
+            if want and hashlib.sha256(src_bytes).hexdigest() != want:
+                raise RuntimeError(f"Karantina dosyası değişmiş, geri yükleme durduruldu: {dst.name}")
+            # Atomic O_CREAT|O_EXCL|O_NOFOLLOW write (no symlink/overwrite TOCTOU!)
+            safe_mode = 0o600
+            if item.get("original_mode"):
+                try:
+                    # Strip SUID/SGID/sticky bits on restore
+                    safe_mode = int(str(item["original_mode"]), 8) & 0o0777
+                except ValueError:
+                    safe_mode = 0o600
+            out_fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, safe_mode)
+            try:
+                with os.fdopen(out_fd, "wb") as fh:
+                    out_fd = -1
+                    fh.write(src_bytes)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.chmod(dst, safe_mode)
+            finally:
+                if out_fd >= 0:
+                    os.close(out_fd)
+            src.unlink()
+            if not dst.is_file() or src.exists():
+                raise RuntimeError(f"Geri yükleme doğrulanamadı: {dst.name}")
+            restored.append(dst.name)
+        if blocked and not restored:
+            return {"ok": False, "summary_tr": "Özgün konumda artık başka bir dosya var; üzerine yazılmadı: "
+                                               + ", ".join(blocked) + ". Önce o dosyayı taşıyın veya inceleyin."}
+        if not restored:
+            return {"ok": False, "summary_tr": "Karantinada geri yüklenecek dosya bulunamadı."}
+        doc["status"] = "restored"
+        doc["restored_at"] = _now_utc_iso()
+        mf.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+        if doc.get("key"):
+            self._reopen_issue(str(doc["key"]))
+        self.run_scan(manual=False, include_vulnerabilities=False, allow_network=False)
+        if callable(self._on_changed):
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "verified": True,
+            "id": str(item_id),
+            "restored": restored,
+            "summary_tr": f"Karantinadaki dosya geri yüklendi ve doğrulandı: {', '.join(restored)}.",
+        }
+
+    def delete_quarantine_item(self, item_id: str, *, confirmed: bool = False) -> dict[str, Any]:
+        """Permanently delete a quarantined file ONLY after explicit user confirmation (`confirmed=True`)."""
+        if not confirmed:
+            return {
+                "ok": False,
+                "needs_confirmation": True,
+                "summary_tr": "Kalıcı silme için açık kullanıcı onayı gereklidir.",
+            }
+        qdir = self._quarantine_dir_for(item_id)
+        mf = qdir / "manifest.json"
+        if not mf.is_file():
+            return {"ok": False, "summary_tr": "Karantina kaydı bulunamadı."}
+        doc = json.loads(mf.read_text(encoding="utf-8"))
+        if doc.get("status") not in (None, "quarantined"):
+            return {"ok": False, "summary_tr": "Bu öğe artık karantinada değil."}
+        deleted: list[str] = []
+        for item in (doc.get("files") or []):
+            src = Path(str(item.get("quarantined") or "")).resolve()
+            if src.parent != qdir or src.is_symlink():
+                continue
+            if src.is_file():
+                src.unlink()
+                if src.exists():
+                    raise RuntimeError(f"Kalıcı silme doğrulanamadı: {src.name}")
+                deleted.append(str(item.get("name") or src.name))
+        if not deleted:
+            return {"ok": False, "summary_tr": "Kalıcı silinecek karantina dosyası bulunamadı."}
+        doc["status"] = "deleted"
+        doc["deleted_at"] = _now_utc_iso()
+        mf.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+        if callable(self._on_changed):
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "verified": True,
+            "id": str(item_id),
+            "deleted": deleted,
+            "summary_tr": f"Karantinadaki dosya kalıcı olarak silindi ve doğrulandı: {', '.join(deleted)}.",
+        }
+
+    # ---- Finding lifecycle -------------------------------------------------------------
+
+    def _rule_measured(self, rule_id: str, snap: dict[str, Any], cfg: dict[str, Any]) -> tuple[bool, str]:
+        """Whether this scan measured the rule's area, so an absent finding means "back to normal".
+        An unmeasured area never resolves an issue."""
+        temps = snap.get("temps") or {}
+        r = str(rule_id or "")
+        if r.startswith("custom_"):
+            rid = r[len("custom_"):]
+            rule = next((x for x in cfg.get("custom_rules") or [] if str(x.get("id") or "") == rid), None)
+            if rule is None:
+                return True, "Kural kaldırıldı."
+            if not rule.get("enabled", True):
+                return True, "Kural duraklatıldı."
+            value = (getattr(self, "_metric_values", None) or {}).get(str(rule.get("metric") or ""))
+            st = self._load_rule_state().get(rid) or {}
+            ok = value is not None and float(st.get("breach_started_at") or 0.0) <= 0.0
+            return ok, f"Ölçüm normale döndü: {float(value):.1f}{rule.get('unit', '')}" if ok else ""
+        probes: tuple[tuple[str, Any], ...] = (
+            ("psi_", snap.get("psi")),
+            ("ram_", snap.get("ram_avail_pct")),
+            ("cpu_temp", temps.get("cpu_c")),
+            ("thermal_trend", temps.get("cpu_c")),
+            ("gpu_edge", temps.get("gpu_edge_c")),
+            ("gpu_junc", temps.get("gpu_junction_c")),
+            ("nvme_temp", temps.get("nvme_c")),
+            ("disk_capacity", snap.get("disk_root_pct")),
+            ("smart_err_", (snap.get("smart") or {}).get("available") or None),
+            ("systemd_failed_services", snap.get("failed_services")),
+            ("arch_pkg_vulnerabilities", (snap.get("vulnerabilities") or {}).get("available") or None),
+            ("ssd_io_latency", snap.get("ssd_latency_ms")),
+            ("jarvis_self_pss", snap.get("jarvis_pss_mib")),
+        )
+        for prefix, value in probes:
+            if r.startswith(prefix):
+                ok = value is not None and value != {}
+                return ok, "Son taramada ölçüm normal aralıkta." if ok else ""
+        return True, "Son taramada koşul tekrar görülmedi."
+
+    def _apply_lifecycle(
+        self,
+        findings: list[dict[str, Any]],
+        snap: dict[str, Any],
+        *,
+        now_ts: float,
+        cfg: dict[str, Any],
+        resolve_prefix: str | None = None,
+    ) -> tuple[list[tuple[dict[str, Any], str]], list[dict[str, Any]]]:
+        """Merge this scan's findings into tracked issues. Returns (alerts to send, resolved issues).
+        Notification state is persisted with wall-clock times, so a restart does not repeat alerts."""
+        thr = cfg["thresholds"]
+        now_iso = datetime.fromtimestamp(now_ts, timezone.utc).isoformat()
+        notify: list[tuple[dict[str, Any], str]] = []
+        resolved: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        seen_crit_vulns = self.get_state("seen_critical_vulns", {})
+        if not isinstance(seen_crit_vulns, dict):
+            seen_crit_vulns = {}
+        vulns_dirty = False
+        with self._lock, self._connect() as conn:
+            for f in findings:
+                rid = str(f.get("rule_id") or "")
+                key = _issue_key_for(rid, dict(f.get("evidence") or {})) if rid else ""
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+                f["_issue_key"] = key
+                f.setdefault("domain", rule_domain(rid))
+                new_actor = False
+                if rid in _PER_ACTOR_RULES:
+                    # One issue per rule, but each distinct accessor (store + program) is remembered and alerts once.
+                    ev = dict(f.get("evidence") or {})
+                    fp = _actor_fingerprint(rid, ev)
+                    prev = conn.execute("SELECT status, evidence_json FROM guardian_issues WHERE key = ?", (key,)).fetchone()
+                    seen_fps: list[str] = []
+                    if prev is not None and prev["status"] == "active":
+                        try:
+                            seen_fps = list((json.loads(prev["evidence_json"] or "{}") or {}).get("seen_actors") or [])
+                        except ValueError:
+                            seen_fps = []
+                        new_actor = bool(fp) and fp not in seen_fps
+                    if fp and fp not in seen_fps:
+                        seen_fps.append(fp)
+                    ev["seen_actors"] = seen_fps[-20:]
+                    f["evidence"] = ev
+                sev = str(f.get("severity") or "medium")
+                rank = _SEV_RANK.get(sev, 1)
+                sticky = rid in _STICKY_RULES
+                values = (
+                    key, f["domain"], sev, str(f.get("component") or ""), str(f.get("title_tr") or ""),
+                    str(f.get("measurements_tr") or ""), json.dumps(f.get("evidence") or {}, ensure_ascii=False)[:4000],
+                    str(f.get("possible_cause_tr") or f.get("cause_tr") or ""), str(f.get("confidence") or ""),
+                    str(f.get("recommended_action_tr") or ""), str(f.get("finding_class") or "suspected"),
+                )
+                row = conn.execute("SELECT * FROM guardian_issues WHERE key = ?", (key,)).fetchone()
+                kind: str | None = None
+                if row is None or row["status"] == "resolved" or (sticky and row["status"] == "acknowledged"):
+                    is_crit = sev == "critical" or bool(f.get("immediate_action_needed"))
+                    cd = float(thr["cooldown_critical_s"] if is_crit else thr["cooldown_noncritical_s"])
+                    last_n = float(row["last_notified_at"] or 0.0) if row is not None else 0.0
+                    flapping = row is not None and last_n > 0 and now_ts - last_n < cd and not sticky
+                    conn.execute(
+                        """INSERT OR REPLACE INTO guardian_issues (
+                               key, rule_id, domain, severity, component, title_tr, measurements_tr, evidence_json,
+                               possible_cause_tr, confidence, recommended_action_tr, finding_class, status,
+                               first_seen, last_seen, resolved_at, acknowledged_at, acknowledged_severity,
+                               occurrences, notified_severity, last_notified_at, deferred_reason, resolution_tr
+                           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, '', '', '', 1, ?, ?, '', '')""",
+                        values[:1] + (rid,) + values[1:] + (now_iso, now_iso,
+                                                            row["notified_severity"] if flapping else "",
+                                                            last_n if flapping else 0.0),
+                    )
+                    kind = None if flapping else "new"
+                else:
+                    status = row["status"]
+                    if status == "acknowledged" and rank > _SEV_RANK.get(row["acknowledged_severity"], 0):
+                        status, kind = "active", "escalated"
+                    elif status == "active":
+                        ns = row["notified_severity"]
+                        if not ns:
+                            kind = "new"  # never delivered (deferred during a game / DND)
+                        elif rank > _SEV_RANK.get(ns, 0):
+                            # A different program is news in itself; "kötüleşti" is for the same accessor getting worse.
+                            kind = "new_actor" if new_actor else "escalated"
+                            if (rid in _PER_ACTOR_RULES and not new_actor
+                                    and now_ts - float(row["last_notified_at"] or 0.0) < _ACTOR_BURST_S):
+                                # Same accessor, same burst: the card shows the higher severity; no second toast.
+                                kind = None
+                                conn.execute("UPDATE guardian_issues SET notified_severity=? WHERE key=?", (sev, key))
+                        elif sev == "critical" and now_ts - float(row["last_notified_at"] or 0.0) >= _CRITICAL_REMINDER_S:
+                            kind = "reminder"
+                        elif new_actor:
+                            kind = "new_actor"
+                    conn.execute(
+                        """UPDATE guardian_issues SET domain=?, severity=?, component=?, title_tr=?, measurements_tr=?,
+                               evidence_json=?, possible_cause_tr=?, confidence=?, recommended_action_tr=?, finding_class=?,
+                               status=?, last_seen=?, occurrences=occurrences+1 WHERE key=?""",
+                        values[1:] + (status, now_iso, key),
+                    )
+                if rid.startswith("custom_"):
+                    # The rule's own sustained-duration/cooldown state decides (shared with the quick check).
+                    kind = (kind or "reminder") if f.get("cooldown_ok") else None
+                if rid == "arch_pkg_vulnerabilities" and sev == "critical":
+                    fps = list((f.get("evidence") or {}).get("critical_fingerprints") or [])
+                    new_fps = [fp for fp in fps if fp not in seen_crit_vulns]
+                    if new_fps:
+                        f["evidence"]["newly_discovered_fingerprints"] = new_fps
+                        for fp in new_fps:
+                            seen_crit_vulns[fp] = now_iso
+                        vulns_dirty = True
+                        kind = kind or "new"
+                    elif kind == "new":
+                        kind = None  # these advisories were already announced
+                if kind:
+                    notify.append((f, kind))
+
+            for row in conn.execute(
+                "SELECT * FROM guardian_issues WHERE status IN ('active', 'acknowledged')"
+            ).fetchall():
+                key = row["key"]
+                if key in seen or row["rule_id"] in _STICKY_RULES:
+                    continue
+                if resolve_prefix and not key.startswith(resolve_prefix):
+                    continue
+                ok, note = self._rule_measured(row["rule_id"], snap, cfg)
+                if not ok:
+                    continue
+                conn.execute(
+                    "UPDATE guardian_issues SET status='resolved', resolved_at=?, resolution_tr=? WHERE key=?",
+                    (now_iso, note, key),
+                )
+                if row["status"] == "active" and row["notified_severity"]:
+                    item = self._issue_row(row)
+                    item.update({"measurements_tr": note or "Ölçüm normale döndü.", "_issue_key": key})
+                    resolved.append(item)
+            if vulns_dirty:
+                conn.execute(
+                    "INSERT OR REPLACE INTO guardian_config(key, value_json) VALUES (?, ?)",
+                    ("seen_critical_vulns", json.dumps(dict(list(seen_crit_vulns.items())[-200:]), ensure_ascii=False)),
+                )
+        return notify, resolved
+
+    def _deliver(self, notify: list[tuple[dict[str, Any], str]], resolved: list[dict[str, Any]], *, now_ts: float,
+                 in_game: bool, in_dnd: bool) -> None:
+        if resolved:
+            reconcile_guardian_notifications(self.list_issues("active"))
+        for f, kind in notify + [(r, "resolved") for r in resolved]:
+            is_crit = kind != "resolved" and (f.get("severity") == "critical" or bool(f.get("immediate_action_needed")))
+            if kind != "resolved" and f.get("severity") == "low" and not str(f.get("rule_id", "")).startswith("custom_"):
+                continue  # informational: listed on screen, no desktop notification
+            if not is_crit and (in_game or in_dnd):
+                f["deferred_reason"] = "Oyun/Rahatsız Etme modu nedeniyle kritik olmayan bildirim ertelendi."
+                f["notified"] = False
+                if kind != "resolved":
+                    self._mark_issue(f["_issue_key"], deferred_reason=f["deferred_reason"])
+                continue
+            f["alert_kind"] = kind
+            f["notified"] = self._dispatch_alert(f, is_crit)
+            if kind != "resolved" and f["notified"]:
+                self._mark_issue(f["_issue_key"], notified_severity=str(f.get("severity") or ""),
+                                 last_notified_at=now_ts, deferred_reason="")
+                self._log_event(f)
+
+    def _dispatch_alert(self, f: dict[str, Any], is_crit: bool) -> bool:
+        if callable(self._on_alert):
+            try:
+                self._on_alert(f, is_crit)
+                return True
+            except Exception:
+                return False
+        title_txt, body_txt = format_alert_tr(f)
+        notified = False
+        if f.get("notify_desktop", True):
+            sec = rule_domain(f.get("rule_id", "")) == "security"
+            notified = send_kde_notification(title_txt, body_txt, urgency="critical" if is_crit else "normal",
+                                             replace_key=guardian_notification_key(f),
+                                             category="jarvis.security" if sec else "jarvis.guardian",
+                                             route_page="security" if sec else "health",
+                                             detail_id=str(f.get("_issue_key") or f.get("key") or f.get("issue_key")
+                                                           or f.get("rule_id") or ""))
+        if f.get("notify_spoken") and f.get("alert_kind") != "resolved":
+            try:
+                from ..audio.configured_tts import speak_notification_headless
+                from .guardian_alerts import format_guardian_spoken_text
+                sp_text = format_guardian_spoken_text(f)
+                res_sp = speak_notification_headless(sp_text, kind="security")
+                notified = bool(notified or res_sp.get("played"))
+            except Exception:
+                pass
+        return bool(notified)
+
+    def _mark_issue(self, key: str, **cols: Any) -> None:
+        allowed = {"notified_severity", "last_notified_at", "deferred_reason"}
+        sets = {k: v for k, v in cols.items() if k in allowed}
+        if not sets:
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                f"UPDATE guardian_issues SET {', '.join(f'{k}=?' for k in sets)} WHERE key=?",
+                (*sets.values(), key),
+            )
+
+    def _log_event(self, f: dict[str, Any]) -> None:
+        """Append a delivered alert to the bounded notification log (one row per alert, not per scan)."""
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """INSERT OR REPLACE INTO guardian_findings (
+                       id, rule_id, severity, component, title_tr, measurements_tr, evidence_json,
+                       possible_cause_tr, confidence, recommended_action_tr, immediate_action_needed,
+                       notified, deferred_reason, created_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)""",
+                (
+                    str(f.get("id") or f"grd-{uuid.uuid4().hex[:10]}"), str(f.get("rule_id") or ""),
+                    str(f.get("severity") or ""), str(f.get("component") or ""), str(f.get("title_tr") or ""),
+                    str(f.get("measurements_tr") or ""), json.dumps(f.get("evidence") or {}, ensure_ascii=False)[:4000],
+                    str(f.get("possible_cause_tr") or ""), str(f.get("confidence") or ""),
+                    str(f.get("recommended_action_tr") or ""), int(bool(f.get("immediate_action_needed"))),
+                    {"escalated": "Önem güncellendi", "reminder": "Hatırlatma"}.get(str(f.get("alert_kind") or ""), ""),
+                    str(f.get("created_at") or _now_utc_iso()),
+                ),
+            )
+            conn.execute(
+                "DELETE FROM guardian_findings WHERE id NOT IN (SELECT id FROM guardian_findings ORDER BY created_at DESC LIMIT 300)"
+            )
+
+    @staticmethod
+    def _issue_row(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            d["evidence"] = json.loads(d.pop("evidence_json") or "{}")
+        except ValueError:
+            d["evidence"] = {}
+        d["status_tr"] = {"active": "Aktif", "acknowledged": "Kullanıcı doğruladı", "resolved": "Çözüldü"}.get(
+            d.get("status", ""), d.get("status", ""))
+        d["domain_tr"] = "Güvenlik" if d.get("domain") == "security" else "Sistem Sağlığı"
+        d["severity_tr"] = {"critical": "Kritik", "high": "Yüksek", "medium": "Orta", "low": "Düşük"}.get(
+            d.get("severity", ""), d.get("severity", ""))
+        d["confidence_tr"] = str(d.get("confidence") or "")
+        d["class_tr"] = "Kesin" if d.get("finding_class") == "confirmed" else "Şüpheli"
+        for k in ("first_seen", "last_seen", "resolved_at", "acknowledged_at"):
+            d[k + "_tr"] = _fmt_tr(d[k]) if d.get(k) else ""
+        d["sticky"] = d.get("rule_id") in _STICKY_RULES
+        # Closed after evidence showed no threat: never keep presenting it as a confirmed threat.
+        d["false_positive"] = d.get("status") == "resolved" and str(d.get("resolution_tr") or "").startswith("Yanlış alarm")
+        if d["false_positive"]:
+            d["class_tr"] = "Yanlış alarm"
+            d["status_tr"] = "Kapatıldı"
+        from .guardian_alerts import enrich_issue_for_ui
+        return enrich_issue_for_ui(d)
+
+    def list_issues(self, status: str = "active", *, limit: int = 100) -> list[dict[str, Any]]:
+        """status: active | acknowledged | resolved | all."""
+        where = "" if status == "all" else "WHERE status = ?"
+        args: tuple[Any, ...] = () if status == "all" else (status,)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM guardian_issues {where} ORDER BY last_seen DESC LIMIT ?",
+                (*args, max(1, min(500, int(limit)))),
+            ).fetchall()
+        items = [self._issue_row(r) for r in rows]
+        if status == "active":
+            items.sort(key=lambda i: (-_SEV_RANK.get(i.get("severity", ""), 0), i.get("last_seen", "")), reverse=False)
+        return items
+
+    def acknowledge_issue(self, key: str) -> bool:
+        """Owner verified an active issue: it stays recorded but stops alerting unless it worsens
+        (or, for event findings, until a new event of that kind)."""
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE guardian_issues SET status='acknowledged', acknowledged_at=?, acknowledged_severity=severity "
+                "WHERE key=? AND status='active'",
+                (_now_utc_iso(), str(key or "")),
+            )
+            changed = cur.rowcount > 0
+        if changed and callable(self._on_changed):
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+        return changed
+
+    @staticmethod
+    def _domain_status(domain: str, active_issues: list[dict[str, Any]], coverage: list[dict[str, Any]]) -> dict[str, Any]:
+        issues = [i for i in active_issues if i.get("domain") == domain]
+        areas = [c for c in coverage if c.get("domain", "health") == domain]
+        unmeasured = [{"area": c["area"], "status": c["status"], "detail": c["detail"]} for c in areas if not c.get("available")]
+        critical = sum(1 for i in issues if i.get("severity") == "critical")
+        if critical:
+            state = "critical"
+        elif issues:
+            state = "attention"
+        elif unmeasured:
+            state = "partial"
+        elif areas:
+            state = "ok"
+        else:
+            state = "unknown"
+        label = _STATE_LABEL_TR[state]
+        if state == "partial":
+            label += f" ({len(unmeasured)} alan ölçülemedi)"
+        return {
+            "state": state, "label_tr": label, "active_count": len(issues), "critical_count": critical,
+            "measured_count": len(areas) - len(unmeasured), "total_count": len(areas), "unmeasured": unmeasured,
+        }
+
+    def list_history(self, *, limit: int = 40) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM guardian_findings ORDER BY created_at DESC LIMIT ?",
+                (max(1, min(100, int(limit))),),
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                try:
+                    d["evidence"] = json.loads(d.pop("evidence_json") or "{}")
+                except Exception:
+                    d["evidence"] = {}
+                d["immediate_action_needed"] = bool(d.get("immediate_action_needed"))
+                d["notified"] = bool(d.get("notified"))
+                d["created_tr"] = _fmt_tr(d.get("created_at") or "")
+                out.append(d)
+            return out
+
+    def delete_history_issue(self, key: str) -> dict[str, Any]:
+        """Delete a single resolved/acknowledged historical issue ONLY (NEVER touches active threats, quarantine, or permissions)."""
+        clean_key = str(key or "").strip()
+        if not clean_key:
+            return {"ok": False, "summary_tr": "Geçersiz kayıt anahtarı."}
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT status FROM guardian_issues WHERE key = ?", (clean_key,)).fetchone()
+            if row is None:
+                return {"ok": False, "summary_tr": "Silinecek geçmiş kaydı bulunamadı."}
+            if str(row["status"]) == "active":
+                return {"ok": False, "summary_tr": "Aktif tehdit veya sorun olay geçmişinden silinemez."}
+            cur = conn.execute(
+                "DELETE FROM guardian_issues WHERE key = ? AND status IN ('resolved', 'acknowledged')",
+                (clean_key,),
+            )
+            if cur.rowcount > 0:
+                conn.execute(
+                    "INSERT OR REPLACE INTO guardian_deleted_history(key, deleted_at) VALUES (?, ?)",
+                    (clean_key, _now_utc_iso()),
+                )
+            deleted = cur.rowcount > 0
+        if deleted and callable(self._on_changed):
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+        return {
+            "ok": deleted,
+            "deleted": int(deleted),
+            "summary_tr": "Olay geçmişi kaydı kalıcı olarak silindi." if deleted else "Kayıt silinemedi.",
+        }
+
+    def delete_history_log(self, finding_id: str) -> dict[str, Any]:
+        """Delete a single notification log row from `guardian_findings` (never touches active threats, quarantine, or permissions)."""
+        fid = str(finding_id or "").strip()
+        if not fid:
+            return {"ok": False, "summary_tr": "Geçersiz günlük kaydı."}
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM guardian_findings WHERE id = ?", (fid,))
+            deleted = cur.rowcount > 0
+        if deleted and callable(self._on_changed):
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+        return {
+            "ok": deleted,
+            "deleted": int(deleted),
+            "summary_tr": "Olay kaydı silindi." if deleted else "Olay kaydı bulunamadı.",
+        }
+
+    def clear_history(self, domain: str = "all") -> dict[str, Any]:
+        """Confirmed bulk clear of resolved/acknowledged history & logs for `domain` (NEVER affects active threats, quarantine, or permissions)."""
+        dom = str(domain or "all").strip().lower()
+        if dom not in ("all", "security", "health"):
+            dom = "all"
+        now_iso = _now_utc_iso()
+        deleted_issues = 0
+        deleted_logs = 0
+        with self._lock, self._connect() as conn:
+            if dom == "all":
+                keys = [
+                    str(r["key"])
+                    for r in conn.execute("SELECT key FROM guardian_issues WHERE status IN ('resolved', 'acknowledged')").fetchall()
+                ]
+                cur_i = conn.execute("DELETE FROM guardian_issues WHERE status IN ('resolved', 'acknowledged')")
+                deleted_issues = int(cur_i.rowcount or 0)
+                cur_l = conn.execute("DELETE FROM guardian_findings")
+                deleted_logs = int(cur_l.rowcount or 0)
+            else:
+                keys = [
+                    str(r["key"])
+                    for r in conn.execute(
+                        "SELECT key FROM guardian_issues WHERE domain = ? AND status IN ('resolved', 'acknowledged')",
+                        (dom,),
+                    ).fetchall()
+                ]
+                cur_i = conn.execute(
+                    "DELETE FROM guardian_issues WHERE domain = ? AND status IN ('resolved', 'acknowledged')",
+                    (dom,),
+                )
+                deleted_issues = int(cur_i.rowcount or 0)
+                rows_l = conn.execute("SELECT id, rule_id FROM guardian_findings").fetchall()
+                ids_to_del = [str(r["id"]) for r in rows_l if rule_domain(str(r["rule_id"] or "")) == dom]
+                for fid in ids_to_del:
+                    conn.execute("DELETE FROM guardian_findings WHERE id = ?", (fid,))
+                deleted_logs = len(ids_to_del)
+            for k in keys:
+                conn.execute(
+                    "INSERT OR REPLACE INTO guardian_deleted_history(key, deleted_at) VALUES (?, ?)",
+                    (k, now_iso),
+                )
+        if (deleted_issues or deleted_logs) and callable(self._on_changed):
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+        total = deleted_issues + deleted_logs
+        return {
+            "ok": True,
+            "deleted_issues": deleted_issues,
+            "deleted_logs": deleted_logs,
+            "deleted_total": total,
+            "summary_tr": (
+                f"Olay geçmişinden {total} kayıt temizlendi (aktif uyarılar, karantina ve izinler korundu)."
+                if total else "Temizlenecek geçmiş kaydı yok."
+            ),
+        }
+
+    def _live_last_scan(self, active_issues: list[dict[str, Any]]) -> dict[str, Any]:
+        """Last full scan with its health/security state recomputed from the issues active now.
+
+        Quick custom-rule checks open and resolve issues between full scans; the domain cards must
+        follow them instead of showing the stale state of the last full scan.
+        """
+        last = dict(self._last_scan or self.get_state("last_scan", {}) or {})
+        coverage = last.get("coverage")
+        if not isinstance(coverage, list) or not coverage:
+            return last
+        health = self._domain_status("health", active_issues, coverage)
+        security = self._domain_status("security", active_issues, coverage)
+        label = f"Sağlık: {health['label_tr']} · Güvenlik: {security['label_tr']}"
+        unmeasured = sum(1 for c in coverage if not c.get("available"))
+        if unmeasured:
+            label += f" · Kısmi kapsam: {unmeasured} alan ölçülemedi"
+        last.update({"health": health, "security": security, "status_label": label,
+                     "active_issue_count": len(active_issues)})
+        if self._last_snap:
+            thr = dict(last.get("effective_thresholds") or self.get_config()["thresholds"])
+            h_cards, s_cards = self.build_ui_cards(self._last_snap, active_issues, thr)
+            last["health_cards"] = h_cards
+            last["security_cards"] = s_cards
+            health_issues = [i for i in active_issues if i.get("domain") == "health"]
+            security_issues = [i for i in active_issues if i.get("domain") == "security"]
+            h_recs = [str(i.get("recommended_action_tr") or "") for i in health_issues[:5] if i.get("recommended_action_tr")]
+            s_recs = [str(i.get("recommended_action_tr") or "") for i in security_issues[:5] if i.get("recommended_action_tr")]
+            if not h_recs:
+                h_unavail = any(not c.get("available") and c.get("domain") == "health" for c in coverage)
+                h_recs = ["Ölçülen sağlık alanlarında sorun saptanmadı; ölçülemeyen alanlar için yetkili tarama gerekir."] if h_unavail else ["Ölçülen tüm sağlık alanları normal."]
+            last["health_recommendations_tr"] = h_recs
+            last["security_recommendations_tr"] = s_recs
+            last["recommendations_tr"] = list(h_recs)
+        else:
+            # Reconcile cached card issue lists against live active_issues before first full scan completes
+            active_keys = {str(i.get("key") or "") for i in active_issues}
+            for card_list_key in ("health_cards", "security_cards"):
+                cards = last.get(card_list_key)
+                if not isinstance(cards, list):
+                    continue
+                updated_cards = []
+                for c in cards:
+                    if not isinstance(c, dict):
+                        continue
+                    cc = dict(c)
+                    kept = [k for k in (cc.get("issue_keys") or []) if str(k) in active_keys]
+                    cc["issue_keys"] = kept
+                    cc["issue_count"] = len(kept)
+                    updated_cards.append(cc)
+                last[card_list_key] = updated_cards
+        return last
+
+    # ---- Scoped Permission Management (App + Scope, NEVER blanket interpreter trust) ----
+
+    def list_permissions(self, *, include_revoked: bool = False) -> list[dict[str, Any]]:
+        from .guardian_alerts import friendly_scope_label
+        now_iso = _now_utc_iso()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE guardian_permissions SET status='expired' "
+                "WHERE status='active' AND expires_at != '' AND expires_at <= ?",
+                (now_iso,),
+            )
+            where = "" if include_revoked else "WHERE status = 'active'"
+            rows = conn.execute(
+                f"SELECT * FROM guardian_permissions {where} ORDER BY created_at DESC LIMIT 100"
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["scope_tr"] = friendly_scope_label(d.get("scope") or "")
+            d["grant_type_tr"] = "Kalıcı (her zaman)" if d.get("grant_type") == "always" else "Tek seferlik"
+            d["created_at_tr"] = _fmt_tr(d.get("created_at") or "")
+            d["expires_at_tr"] = _fmt_tr(d.get("expires_at") or "") if d.get("expires_at") else "Süresiz (geri alınabilir)"
+            out.append(d)
+        return out
+
+    def has_active_permission(self, exe_path: str, scope: str) -> bool:
+        raw_exe = str(exe_path or "").replace(" (deleted)", "").strip()
+        sc = str(scope or "").strip().casefold()
+        if not raw_exe or not sc:
+            return False
+        exe_clean = os.path.realpath(raw_exe) if os.path.exists(raw_exe) else raw_exe
+        from .guardian_alerts import is_generic_interpreter
+        if is_generic_interpreter(exe_clean):
+            # Never auto-suppress generic interpreters globally; only short-lived 'once' entries if exact match
+            allow_types = ("once",)
+        else:
+            allow_types = ("always", "once")
+        now_iso = _now_utc_iso()
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, exe_sha256, grant_type, expires_at FROM guardian_permissions "
+                "WHERE status='active' AND (exe_path=? OR exe_path=?) AND scope=?",
+                (exe_clean, raw_exe, sc),
+            ).fetchall()
+        for r in rows:
+            if r["grant_type"] not in allow_types:
+                continue
+            exp = str(r["expires_at"] or "")
+            if exp and exp <= now_iso:
+                continue
+            want_sha = str(r["exe_sha256"] or "")
+            if r["grant_type"] == "always":
+                # Mandatory SHA-256 verification on permanent permissions (invalidates immediately if binary altered!)
+                if not want_sha or not os.path.isfile(exe_clean):
+                    continue
+                try:
+                    st_f = os.lstat(exe_clean)
+                    if not stat.S_ISREG(st_f.st_mode) or (st_f.st_mode & 0o002):
+                        continue
+                    if hashlib.sha256(Path(exe_clean).read_bytes()).hexdigest() != want_sha:
+                        continue
+                except OSError:
+                    continue
+            elif want_sha and os.path.isfile(exe_clean):
+                try:
+                    if hashlib.sha256(Path(exe_clean).read_bytes()).hexdigest() != want_sha:
+                        continue
+                except OSError:
+                    continue
+            return True
+        return False
+
+    def grant_permission_for_issue(self, key: str, *, grant_type: str = "once") -> dict[str, Any]:
+        """Grant a scoped permission ('once' or 'always') for an alert's verified app + scope."""
+        from .guardian_alerts import extract_issue_actor_and_scope, friendly_scope_label, is_generic_interpreter
+        gtype = "always" if str(grant_type).strip().casefold() == "always" else "once"
+        issue = next((i for i in self.list_issues("all", limit=200) if i.get("key") == key), None)
+        if not issue:
+            return {"ok": False, "summary_tr": "İlgili uyarı bulunamadı."}
+        info = extract_issue_actor_and_scope(issue)
+        raw_exe = info["exe_clean"]
+        exe = os.path.realpath(raw_exe) if (raw_exe and os.path.exists(raw_exe)) else raw_exe
+        app_name = info["app_name"] or "Bilinmeyen uygulama"
+        scope = info["scope"]
+        if gtype == "always":
+            if not exe or info["exe_deleted"] or not os.path.isfile(exe):
+                return {
+                    "ok": False,
+                    "summary_tr": "Doğrulanabilir program dosyası olmayan bir erişime kalıcı izin verilemez.",
+                }
+            if is_generic_interpreter(exe, app_name):
+                return {
+                    "ok": False,
+                    "summary_tr": (
+                        "Python, bash veya node gibi genel yorumlayıcılara toplu kalıcı izin verilemez; "
+                        "yalnızca bu erişim için 'Bir kez izin ver' seçebilirsiniz."
+                    ),
+                }
+            low_exe = exe.casefold()
+            if any(low_exe.startswith(p) for p in ("/tmp/", "/var/tmp/", "/dev/shm/")) or "/downloads/" in low_exe or "/i̇ndirilenler/" in low_exe or "/indirilenler/" in low_exe:
+                return {
+                    "ok": False,
+                    "summary_tr": "Geçici dizin veya İndirilenler içindeki doğrulanmamış ikililere kalıcı izin verilemez.",
+                }
+            try:
+                st_exe = os.lstat(exe)
+                if not stat.S_ISREG(st_exe.st_mode) or (st_exe.st_mode & 0o002):
+                    return {"ok": False, "summary_tr": "Herkese yazılabilir veya normal olmayan dosyaya kalıcı izin verilemez."}
+            except OSError:
+                return {"ok": False, "summary_tr": "Program dosyası doğrulanamadı."}
+        exe_sha = ""
+        if exe and os.path.isfile(exe):
+            try:
+                if os.path.getsize(exe) <= 64 * 1024 * 1024:
+                    exe_sha = hashlib.sha256(Path(exe).read_bytes()).hexdigest()
+            except OSError:
+                pass
+        if gtype == "always" and not exe_sha:
+            return {"ok": False, "summary_tr": "Program dosyasının SHA-256 özeti hesaplanamadığı için kalıcı izin verilmedi."}
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        exp_iso = "" if gtype == "always" else datetime.fromtimestamp(now_dt.timestamp() + 900, timezone.utc).isoformat()
+        perm_id = f"perm-{uuid.uuid4().hex[:10]}"
+        scope_tr = friendly_scope_label(scope)
+        reason = (
+            f"{app_name} uygulamasına '{scope_tr}' kapsamı için kalıcı izin verildi."
+            if gtype == "always" else
+            f"{app_name} uygulamasına '{scope_tr}' kapsamı için tek seferlik (15 dk) izin verildi."
+        )
+        with self._lock, self._connect() as conn:
+            if exe:
+                conn.execute(
+                    "UPDATE guardian_permissions SET status='revoked', revoked_at=? "
+                    "WHERE status='active' AND exe_path=? AND scope=?",
+                    (now_iso, exe, scope),
+                )
+            conn.execute(
+                "INSERT INTO guardian_permissions "
+                "(id, app_name, exe_path, exe_sha256, package_name, scope, grant_type, status, created_at, expires_at, reason_tr) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)",
+                (perm_id, app_name, exe or f"unknown:{app_name}", exe_sha, info["package"], scope, gtype, now_iso, exp_iso, reason),
+            )
+            conn.execute(
+                "UPDATE guardian_issues SET status='acknowledged', acknowledged_at=?, acknowledged_severity=severity, resolution_tr=? "
+                "WHERE key=? AND status='active'",
+                (now_iso, reason, str(key)),
+            )
+            conn.commit()
+        if callable(self._on_changed):
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+        return {"ok": True, "id": perm_id, "grant_type": gtype, "summary_tr": reason}
+
+    def revoke_permission(self, perm_id: str) -> dict[str, Any]:
+        now_iso = _now_utc_iso()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE guardian_permissions SET status='revoked', revoked_at=? WHERE id=? AND status='active'",
+                (now_iso, str(perm_id or "")),
+            )
+            changed = cur.rowcount > 0
+            conn.commit()
+        if changed and callable(self._on_changed):
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+        return {
+            "ok": changed,
+            "summary_tr": "Kalıcı izin geri alındı; uygulama tekrar erişirse Guardian yeniden uyarır." if changed else "İzin kaydı bulunamadı.",
+        }
+
+    # ---- Explicit Security Alert Actions (Block, Quarantine, Dismiss, Investigate, Scan, Feeds) ----
+
+    def dismiss_issue(self, key: str) -> dict[str, Any]:
+        """Close an active alert cleanly without granting any permission."""
+        now_iso = _now_utc_iso()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE guardian_issues SET status='acknowledged', acknowledged_at=?, acknowledged_severity=severity, "
+                "resolution_tr='Kullanıcı uyarıyı izin vermeden kapattı.' WHERE key=? AND status='active'",
+                (now_iso, str(key or "")),
+            )
+            changed = cur.rowcount > 0
+            conn.commit()
+        if changed and callable(self._on_changed):
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+        return {"ok": changed, "summary_tr": "Uyarı kapatıldı (kalıcı izin verilmedi)." if changed else "Aktif uyarı bulunamadı."}
+
+    def block_issue(self, key: str) -> dict[str, Any]:
+        """Execute a genuinely supported blocking action (terminate user-owned suspicious PID or quarantine autostart)."""
+        from .guardian_alerts import extract_issue_actor_and_scope
+        issue = next((i for i in self.list_issues("active", limit=200) if i.get("key") == key), None)
+        if not issue:
+            return {"ok": False, "summary_tr": "Aktif uyarı bulunamadı."}
+        if not issue.get("can_block"):
+            return {"ok": False, "summary_tr": "Bu olay türü için engelleme desteklenmiyor."}
+        rid = str(issue.get("rule_id") or "")
+        info = extract_issue_actor_and_scope(issue)
+        if rid in ("persistence_changed", "realtime_persistence_event"):
+            return self.quarantine_issue_file(key)
+        pid = int(info.get("pid") or 0)
+        if pid <= 1 or pid == os.getpid():
+            return {"ok": False, "summary_tr": "Engellenecek geçerli kullanıcı süreci bulunamadı."}
+        try:
+            st = os.stat(f"/proc/{pid}")
+            if st.st_uid != os.getuid():
+                return {"ok": False, "summary_tr": "Başka kullanıcıya/sisteme ait süreç engellenemez."}
+            os.kill(pid, signal.SIGTERM)
+            reason = f"Kullanıcıya ait şüpheli süreç ({info['app_name'] or pid}) sonlandırılarak engellendi."
+            self._resolve_issue_with_reason(key, reason)
+            if callable(self._on_changed):
+                try:
+                    self._on_changed()
+                except Exception:
+                    pass
+            return {"ok": True, "summary_tr": reason}
+        except OSError as exc:
+            from ..plain_turkish import humanize_error
+            return {"ok": False, "summary_tr": f"Süreç sonlandırılamadı: {humanize_error(exc, fallback='Süreç zaten kapanmış veya izin yetersiz olabilir.')}"}
+
+    def quarantine_issue_file(self, key: str) -> dict[str, Any]:
+        """Isolate a detected local file into Guardian's hardened 0400 neutral-name quarantine vault."""
+        from .guardian_alerts import extract_issue_actor_and_scope
+        issue = next((i for i in self.list_issues("active", limit=200) if i.get("key") == key), None)
+        if not issue:
+            return {"ok": False, "summary_tr": "Aktif uyarı bulunamadı."}
+        if not issue.get("can_quarantine"):
+            return {"ok": False, "summary_tr": "Bu uyarı için karantinaya alınabilir güvenli bir yerel dosya bulunamadı."}
+        info = extract_issue_actor_and_scope(issue)
+        p = Path(info["target_path"])
+        _MAX_QUARANTINE_BYTES = 256 * 1024 * 1024  # 256 MiB hard cap against OOM
+        try:
+            src_fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            return {"ok": False, "summary_tr": "Dosya artık konumunda değil veya sembolik bağlantı."}
+        rem_id = f"q-{uuid.uuid4().hex[:8]}"
+        qdir = self.runtime_dir / "quarantine" / rem_id
+        qdir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        tmp_dst = qdir / f".staging-{rem_id}"
+        hasher = hashlib.sha256()
+        size_b = 0
+        try:
+            st_src = os.fstat(src_fd)
+            if not stat.S_ISREG(st_src.st_mode):
+                return {"ok": False, "summary_tr": "Yalnız normal dosyalar karantinaya alınabilir."}
+            if st_src.st_size > _MAX_QUARANTINE_BYTES:
+                return {"ok": False, "summary_tr": "Dosya karantina boyut sınırını (256 MiB) aşıyor."}
+            orig_mode = stat.S_IMODE(st_src.st_mode) & 0o0777
+            src_dev_ino = (st_src.st_dev, st_src.st_ino)
+            tmp_fd = os.open(tmp_dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400)
+            try:
+                with os.fdopen(src_fd, "rb") as fh, os.fdopen(tmp_fd, "wb") as out_fh:
+                    src_fd = -1
+                    tmp_fd = -1
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        size_b += len(chunk)
+                        if size_b > _MAX_QUARANTINE_BYTES:
+                            raise RuntimeError("Dosya karantina boyut sınırını (256 MiB) aşıyor.")
+                        hasher.update(chunk)
+                        out_fh.write(chunk)
+                    out_fh.flush()
+                    os.fsync(out_fh.fileno())
+            finally:
+                if tmp_fd >= 0:
+                    os.close(tmp_fd)
+        except Exception:
+            tmp_dst.unlink(missing_ok=True)
+            raise
+        finally:
+            if src_fd >= 0:
+                os.close(src_fd)
+        sha = hasher.hexdigest()
+        dst = qdir / f"{sha[:16]}.quarantined"
+        os.replace(tmp_dst, dst)
+        os.chmod(dst, 0o400)
+        # Verify staged quarantine file via streaming hash & permissions
+        verify_hasher = hashlib.sha256()
+        with dst.open("rb") as vfh:
+            while True:
+                buf = vfh.read(65536)
+                if not buf:
+                    break
+                verify_hasher.update(buf)
+        if (not dst.is_file() or stat.S_IMODE(dst.stat().st_mode) & 0o177
+                or verify_hasher.hexdigest() != sha):
+            dst.unlink(missing_ok=True)
+            raise RuntimeError(f"Karantina doğrulaması başarısız: {p.name}")
+        # Verify same (st_dev, st_ino) before unlinking to prevent TOCTOU swap
+        try:
+            st_now = os.lstat(p)
+        except OSError:
+            st_now = None
+        if st_now is None or (st_now.st_dev, st_now.st_ino) != src_dev_ino:
+            dst.unlink(missing_ok=True)
+            raise RuntimeError(f"Karantina sırasında kaynak dosya değişti: {p.name}")
+        p.unlink()
+        if p.exists():
+            raise RuntimeError(f"Karantina kaynak dosyası kaldırılamadı: {p.name}")
+        now_iso = _now_utc_iso()
+        manifest = {
+            "id": rem_id,
+            "key": key,
+            "rule_id": str(issue.get("rule_id") or ""),
+            "status": "quarantined",
+            "quarantined_at": now_iso,
+            "reason_tr": str(issue.get("title_tr") or "Şüpheli/zararlı dosya karantinaya alındı"),
+            "evidence": issue.get("evidence") or {},
+            "files": [{
+                "name": p.name,
+                "original": str(p),
+                "quarantined": str(dst),
+                "sha256": sha,
+                "size_bytes": size_b,
+                "original_mode": oct(orig_mode),
+                "isolation_tr": "Çalıştırma izni kaldırıldı (0400), uzantısız adla 0700 kasada saklanıyor; SHA-256 kayıtlı.",
+            }],
+        }
+        (qdir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.chmod(qdir / "manifest.json", 0o600)
+        reason = f"'{p.name}' dosyası karantinaya alındı (çalıştırma izni kaldırıldı, SHA-256 doğrulandı)."
+        self._resolve_issue_with_reason(key, reason, now_iso=now_iso)
+        if callable(self._on_changed):
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+        return {"ok": True, "id": rem_id, "summary_tr": reason}
+
+    def build_investigation_prompt_for_issue(self, key: str) -> str:
+        from .guardian_alerts import build_jarvis_investigation_prompt
+        issue = next((i for i in self.list_issues("all", limit=200) if i.get("key") == key), None)
+        if not issue:
+            return ""
+        return build_jarvis_investigation_prompt(issue)
+
+    def build_investigation_prompt_for_card(self, card_id: str) -> str:
+        prompts = {
+            "stability": "Sistem kararlılığı, son uygulama çökmeleri (coredump) ve OOM kayıtlarını journalctl ile salt okunur incele; kök nedenleri, etkilenen uygulamaları ve güvenli çözüm önerilerini özetle.",
+            "hardware_errors": "Son 7 günlük AMDGPU, DRM ve KWin sürücü hata kayıtlarını salt okunur incele; gerçek bir sürücü veya donanım sorunu olup olmadığını kök nedenleriyle açıkla.",
+            "storage": "Disk sağlığı, SMART verileri ve yüksek disk kullanımını salt okunur incele; gerçek bir sağlık riski varsa güvenli çözüm seçeneklerini sun.",
+            "services": "Başarısız sistem ve kullanıcı systemd servislerini salt okunur incele; her başarısız servisin kök nedenini günlüklerden çıkar ve güvenli düzeltme öner.",
+            "network": "Açık dinleyen portları ve özellikle tanınmayan ağ bağlantılarını salt okunur incele; hangi uygulamaya ait olduklarını ve gerçek bir risk oluşturup oluşturmadıklarını raporla.",
+            "suspicious_apps": "Çalışan süreçleri, dış bağlantıları ve son güvenlik bulgularını salt okunur incele; şüpheli bir etkinlik varsa kanıtıyla açıkla.",
+            "integrity": "Sistem bütünlüğü, başlangıç öğeleri ve son kimlik doğrulama hatalarını salt okunur incele; olağandışı bir değişiklik varsa raporla.",
+            "vulnerabilities": "Güvenlik açığı denetimi sonuçlarını, kapsam dışı paketleri ve bekleyen güvenlik güncellemelerini salt okunur özetle; güvenli güncelleme adımlarını belirt.",
+        }
+        return prompts.get(str(card_id or "").strip(), "")
+
+    def _security_config_snapshot(self) -> dict[str, Any]:
+        cfg = self.get_config()
+        return {
+            "enabled": bool(cfg.get("enabled", False)),
+            "realtime_enabled": bool(cfg.get("realtime_enabled", True)),
+        }
+
+    def check_self_integrity_and_alert(self) -> dict[str, Any]:
+        """Verify Guardian's own rules, feed state, integrity HMAC, and service files have not been tampered with."""
+        res = self.feed_manager.check_self_integrity(config_snapshot=self._security_config_snapshot())
+        if not res.get("ok") and res.get("tampered"):
+            first = res["tampered"][0]
+            self.ingest_realtime_finding({
+                "id": f"tamper-{uuid.uuid4().hex[:8]}",
+                "rule_id": "guardian_self_tampered",
+                "domain": "security",
+                "severity": "critical",
+                "finding_class": "suspected",
+                "component": "Guardian Öz-Koruma",
+                "title_tr": "Guardian koruma dosyalarına izinsiz müdahale saptandı",
+                "measurements_tr": f"Guardian dosyasının bütünlüğü bozuldu: {Path(str(first.get('path') or '')).name} ({first.get('reason')})",
+                "possible_cause_tr": "Guardian kuralları, veritabanı veya arka plan hizmet dosyası Guardian dışında değiştirilmiş olabilir.",
+                "recommended_action_tr": "Değişikliği siz yapmadıysanız tehdit veritabanını yeniden güncelleyin veya önceki sağlam sürüme dönüp Yaver ile inceleyin.",
+                "confidence": "yüksek",
+                "immediate_action_needed": True,
+                "evidence": {"tampered_files": res["tampered"], "source": "guardian-self-integrity"},
+            })
+        return res
+
+    def stop_malware_scan(self) -> bool:
+        ev = self._scan_cancel_event
+        if ev is not None:
+            ev.set()
+            return True
+        return False
+
+    def run_malware_scan(
+        self,
+        mode: str = "quick",
+        *,
+        custom_paths: list[str | Path] | None = None,
+        max_files: int | None = None,
+        use_worker: bool = True,
+        background: bool = False,
+        use_cache: bool = True,
+    ) -> dict[str, Any]:
+        """Run local quick, full, custom, or scheduled file threat scan (0 AI quota) with live progress, cache & thermal throttle."""
+        from .guardian_scanner import run_targeted_file_scan
+        cancel_ev = threading.Event()
+        self._scan_cancel_event = cancel_ev
+        self._scan_progress = {"running": True, "mode": mode, "scanned": 0, "total": 0, "current": "Dosyalar hazırlanıyor…"}
+        _prog_cb = getattr(self, "_on_scan_progress", None)
+        if callable(_prog_cb):
+            try:
+                _prog_cb(dict(self._scan_progress))
+            except Exception:
+                pass
+        elif callable(self._on_changed):
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+
+        last_emit = [0.0]
+
+        def _on_prog(scanned: int, total: int, cur_name: str) -> None:
+            self._scan_progress = {"running": True, "mode": mode, "scanned": scanned, "total": total, "current": cur_name}
+            now_m = time.monotonic()
+            if (now_m - last_emit[0]) < 0.2 and scanned < total:
+                return
+            last_emit[0] = now_m
+            cb = getattr(self, "_on_scan_progress", None)
+            if callable(cb):
+                try:
+                    cb(dict(self._scan_progress))
+                except Exception:
+                    pass
+            elif callable(self._on_changed):
+                try:
+                    self._on_changed()
+                except Exception:
+                    pass
+
+        try:
+            res = run_targeted_file_scan(
+                mode,
+                custom_paths=custom_paths,
+                feed_manager=self.feed_manager,
+                quarantine_root=self.runtime_dir / "quarantine",
+                cache_path=self.scan_cache_path,
+                use_cache=use_cache,
+                background=background,
+                max_files=max_files,
+                on_progress=_on_prog,
+                cancel_event=cancel_ev,
+                use_worker=use_worker,
+            )
+        finally:
+            self._scan_progress = {
+                "running": False, "mode": mode,
+                "scanned": int(self._scan_progress.get("scanned") or 0),
+                "total": int(self._scan_progress.get("total") or 0),
+                "current": "",
+            }
+            self._scan_cancel_event = None
+            cb_done = getattr(self, "_on_scan_progress", None)
+            if callable(cb_done):
+                try:
+                    cb_done(dict(self._scan_progress))
+                except Exception:
+                    pass
+        if res.get("deferred"):
+            self.set_state("deferred_scan_status", {
+                "mode": res["mode"],
+                "mode_tr": res["mode_tr"],
+                "reason_tr": res.get("deferred_reason_tr") or "",
+                "at": res["scanned_at"],
+                "at_tr": _fmt_tr(res["scanned_at"]),
+            })
+            if callable(self._on_changed):
+                try:
+                    self._on_changed()
+                except Exception:
+                    pass
+            return res
+        for finding in (res.get("findings") or []):
+            self.ingest_realtime_finding(finding)
+        summary_entry = {
+            "mode": res["mode"],
+            "mode_tr": res["mode_tr"],
+            "cancelled": bool(res.get("cancelled")),
+            "deferred": False,
+            "scanned_at": res["scanned_at"],
+            "scanned_at_tr": _fmt_tr(res["scanned_at"]),
+            "scanned_files": res["scanned_files"],
+            "total_files": res.get("total_files", res["scanned_files"]),
+            "cached_skipped": int(res.get("cached_skipped") or 0),
+            "throttled_ms": int(res.get("throttled_ms") or 0),
+            "duration_ms": res["duration_ms"],
+            "confirmed_count": res["confirmed_count"],
+            "suspected_count": res["suspected_count"],
+            "engines": res["engines"],
+            "engines_used": res.get("engines_used") or [],
+            "rootkit_scope_note_tr": res["rootkit_scope_note_tr"],
+            "summary_tr": res["summary_tr"],
+            "limit_reached": bool(res.get("limit_reached")),
+            "skipped_credential_stores": int(res.get("skipped_credential_stores") or 0),
+            "custom_paths": [str(p) for p in (custom_paths or [])][:5],
+            "findings": [
+                {"title_tr": str(f.get("title_tr") or ""), "severity": str(f.get("severity") or ""),
+                 "finding_class": str(f.get("finding_class") or ""),
+                 "path": str((f.get("evidence") or {}).get("path") or "")}
+                for f in (res.get("findings") or [])[:20]
+            ],
+        }
+        self._last_malware_scan = summary_entry
+        try:
+            self.set_state("last_malware_scan", summary_entry)
+            if not res.get("cancelled") and mode in ("quick", "full"):
+                self.set_state(f"last_{mode}_scan_at", res["scanned_at"])
+                self.set_state("deferred_scan_status", {})
+        except sqlite3.Error:
+            pass
+        if callable(self._on_changed):
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+        return res
+
+    def is_scheduled_scan_due(self, kind: str, *, now_ts: float | None = None) -> bool:
+        """Return True if the user's configured quick (daily) or full (weekly) file scan is due."""
+        k = "full" if str(kind).strip().casefold() == "full" else "quick"
+        cfg = self.get_config()
+        if not cfg.get("enabled", True):
+            return False
+        sched = cfg.get(f"{k}_scan_schedule") or (DEFAULT_FULL_SCAN_SCHEDULE if k == "full" else DEFAULT_QUICK_SCAN_SCHEDULE)
+        if not sched.get("enabled", True) or sched.get("frequency") == "off":
+            return False
+        freq_map = _FULL_FREQ_SECONDS if k == "full" else _QUICK_FREQ_SECONDS
+        interval_s = freq_map.get(str(sched.get("frequency") or ""), 7 * 86400.0 if k == "full" else 86400.0)
+        now = time.time() if now_ts is None else float(now_ts)
+        last_iso = str(self.get_state(f"last_{k}_scan_at", "") or "")
+        if not last_iso:
+            # Wait for scheduled clock window on the current day/weekday before first auto-run
+            dt_tr = datetime.fromtimestamp(now, TZ_ISTANBUL)
+            target_h = int(sched.get("hour", 21 if k == "full" else 13))
+            target_m = int(sched.get("minute", 0))
+            if k == "full" and dt_tr.weekday() != int(sched.get("weekday", 6)):
+                return False
+            return (dt_tr.hour, dt_tr.minute) >= (target_h, target_m)
+        prev_ts = _iso_to_ts(last_iso)
+        if (now - prev_ts) < (interval_s - 300.0):
+            return False
+        # Catch up immediately if overdue by >= 12h; otherwise wait for configured hour
+        if (now - prev_ts) >= (interval_s + 12 * 3600.0):
+            return True
+        dt_tr = datetime.fromtimestamp(now, TZ_ISTANBUL)
+        target_h = int(sched.get("hour", 21 if k == "full" else 13))
+        target_m = int(sched.get("minute", 0))
+        return (dt_tr.hour, dt_tr.minute) >= (target_h, target_m)
+
+    def run_due_scheduled_scans(self, *, now_ts: float | None = None, use_worker: bool = True) -> dict[str, Any]:
+        """Run due scheduled quick/full scans unless deferred by gaming, high load, or high temperatures."""
+        for kind in ("full", "quick"):
+            if self.is_scheduled_scan_due(kind, now_ts=now_ts):
+                return self.run_malware_scan(kind, background=True, use_worker=use_worker)
+        return {"ok": True, "skipped": True, "reason": "not_due"}
+
+    def update_threat_feeds(self, *, force: bool = True, allow_network: bool = True) -> dict[str, Any]:
+        res = self.feed_manager.update_feeds(force=force, allow_network=allow_network)
+        if callable(self._on_changed):
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+        return res
+
+    def update_all_security(self, *, force: bool = True, allow_network: bool = True) -> dict[str, Any]:
+        """Run unified verified bulk security update (ClamAV, YARA, IOC, CVE DBs & Guardian YARA-X engine)."""
+        def _on_prog(prog: dict[str, Any]) -> None:
+            self._security_update_progress = dict(prog)
+            cb = getattr(self, "_on_security_update_progress", None)
+            if callable(cb):
+                try:
+                    cb(dict(prog))
+                except Exception:
+                    pass
+
+        res = self.feed_manager.update_all_security(
+            force=force,
+            allow_network=allow_network,
+            on_progress=_on_prog,
+        )
+        if callable(self._on_changed):
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+        return res
+
+    def rollback_threat_feeds(self) -> dict[str, Any]:
+        res = self.feed_manager.rollback()
+        if callable(self._on_changed):
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+        return res
+
+    def configure_threat_feeds(self, patch: dict[str, Any]) -> dict[str, Any]:
+        st = self.feed_manager.update_config(patch)
+        if callable(self._on_changed):
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+        return st
+
+    def status_summary(self, *, compact: bool = False) -> dict[str, Any]:
+        cfg = self.get_config()
+        active = self.list_issues("active")
+        if not compact:
+            reconcile_guardian_notifications(active)  # acknowledge/dismiss from the GUI withdraws the toast too
+        if compact:
+            keep = ("rule_id", "domain_tr", "severity_tr", "status_tr", "title_tr", "measurements_tr",
+                    "possible_cause_tr", "confidence", "recommended_action_tr", "first_seen_tr", "last_seen_tr",
+                    "resolved_at_tr", "occurrences")
+            last = self._live_last_scan(active)
+            for k in ("findings", "coverage", "vulnerabilities"):
+                last.pop(k, None)
+            return {
+                "enabled": cfg["enabled"], "interval_seconds": cfg["interval_seconds"],
+                "custom_rules": list(cfg.get("custom_rules") or []), "last_scan": last,
+                "active_issues": [{k: i.get(k) for k in keep} for i in active[:20]],
+                "acknowledged_issues": [{k: i.get(k) for k in keep} for i in self.list_issues("acknowledged", limit=10)],
+                "recently_resolved": [{k: i.get(k) for k in keep} for i in self.list_issues("resolved", limit=10)],
+            }
+        return {
+            "enabled": cfg["enabled"],
+            "realtime_enabled": bool(cfg.get("realtime_enabled", True)),
+            "antivirus_realtime_enabled": bool(cfg.get("antivirus_realtime_enabled", False)),
+            "notify_spoken_critical": bool(cfg.get("notify_spoken_critical", False)),
+            "quick_scan_schedule": dict(cfg.get("quick_scan_schedule") or DEFAULT_QUICK_SCAN_SCHEDULE),
+            "full_scan_schedule": dict(cfg.get("full_scan_schedule") or DEFAULT_FULL_SCAN_SCHEDULE),
+            "deferred_scan_status": dict(self.get_state("deferred_scan_status", {}) or {}),
+            "realtime": self.realtime_status(),
+            "interval_seconds": cfg["interval_seconds"],
+            "thresholds": cfg["thresholds"],
+            "custom_rules": list(cfg.get("custom_rules") or []),
+            "last_scan": self._live_last_scan(active),
+            "history": self.list_history(limit=25),
+            "issues_active": active,
+            "issues_acknowledged": self.list_issues("acknowledged", limit=50),
+            "issues_resolved": self.list_issues("resolved", limit=60),
+            "security_investigation": dict(self._last_security_investigation or {}),
+            "last_remediation": dict(self._last_remediation or {}),
+            "remediations": list(self._remediations[:12]),
+            "quarantine": self.list_quarantine_items(),
+            "permissions": self.list_permissions(),
+            "feed_state": self.feed_manager.get_state(),
+            "last_file_scan": dict(self._last_malware_scan or self.get_state("last_malware_scan", {}) or {}),
+            "scan_progress": dict(self._scan_progress),
+            "security_update_progress": dict(self._security_update_progress),
+            "engines_status": self._engines_status_summary(),
+            "daemon_status": self._daemon_status_summary(),
+        }
+
+    def _engines_status_summary(self) -> dict[str, Any]:
+        from .guardian_scanner import detect_optional_engines
+        return detect_optional_engines(self.feed_manager)
+
+    def _daemon_status_summary(self) -> dict[str, Any]:
+        from .guardian_daemon import daemon_service_status
+        return daemon_service_status(self.runtime_dir)
+
+    def _cap_configure(self, p: dict[str, Any], _ctx, _h) -> dict[str, Any]:
+        patch: dict[str, Any] = {}
+        if "enabled" in p:
+            patch["enabled"] = bool(p["enabled"])
+        if "interval_seconds" in p:
+            patch["interval_seconds"] = int(p["interval_seconds"])
+        if "thresholds" in p and isinstance(p["thresholds"], dict):
+            patch["thresholds"] = dict(p["thresholds"])
+            # Updating thresholds via natural language implicitly enables Guardian unless explicitly disabled
+            if "enabled" not in patch:
+                patch["enabled"] = True
+        if patch:
+            self.update_config(patch)
+
+        added_rule = None
+        if isinstance(p.get("add_rule"), dict):
+            ar = p["add_rule"]
+            added_rule = self.add_custom_rule(
+                title=str(ar.get("title") or ""),
+                metric=str(ar.get("metric") or ""),
+                op=str(ar.get("op") or ">="),
+                threshold=float(ar.get("threshold", 0.0)),
+                severity=str(ar.get("severity") or "high"),
+                notify_desktop=bool(ar.get("notify_desktop", True)),
+                notify_spoken=bool(ar.get("notify_spoken", False)),
+                enable_guardian=bool(p.get("enabled", True)),
+                sustained_seconds=int(ar.get("sustained_seconds") or 0),
+                sample_interval_seconds=(int(ar["sample_interval_seconds"]) if ar.get("sample_interval_seconds") is not None else None),
+                recovery_threshold=(float(ar["recovery_threshold"]) if ar.get("recovery_threshold") is not None else None),
+                cooldown_seconds=int(ar.get("cooldown_seconds") or 600),
+            )
+            # Only sync instantaneous built-in thresholds when the custom rule has NO sustained duration
+            if int(added_rule.get("sustained_seconds") or 0) <= 0:
+                m_key = added_rule["metric"]
+                thr_sync_map = {
+                    "cpu_temp_c": "cpu_temp_warn_c",
+                    "gpu_edge_c": "gpu_edge_warn_c",
+                    "nvme_temp_c": "nvme_temp_warn_c",
+                    "disk_root_pct": "disk_used_pct_warn",
+                    "ram_avail_pct": "ram_avail_pct_warn",
+                }
+                if m_key in thr_sync_map:
+                    self.update_config({"thresholds": {thr_sync_map[m_key]: float(added_rule["threshold"])}})
+
+        removed = False
+        if p.get("remove_rule_id"):
+            removed = self.remove_custom_rule(str(p["remove_rule_id"]))
+
+        cfg = self.get_config()
+        parts: list[str] = [f"Sistem sağlığı ve güvenlik izleme {'açık' if cfg['enabled'] else 'kapalı'} (aralık: {cfg['interval_seconds']} sn)."]
+        if added_rule:
+            parts.append(
+                f"Kalıcı kural eklendi: '{added_rule['title']}' "
+                f"({added_rule['metric_label_tr']} {added_rule['op']} {added_rule['threshold']:g}{added_rule['unit']})."
+            )
+        if removed:
+            parts.append(f"Kural kaldırıldı: {p.get('remove_rule_id')}.")
+        return {
+            "ok": True,
+            "verified": True,
+            "config": cfg,
+            "added_rule": added_rule,
+            "removed": removed,
+            "summary": " ".join(parts),
+        }
+
+    def register_capabilities(self, registry) -> None:
+        registry.register(
+            CapabilitySpec(
+                name="guardian.configure",
+                title_tr="Yaver Guardian izleme kurallarını ve eşiklerini yapılandır",
+                description_tr=(
+                    "Doğal dilden proaktif izleme istekleri için Yaver Guardian'ı kalıcı olarak etkinleştirir, "
+                    "sıcaklık/disk/RAM uyarı eşiklerini günceller ve kalıcı özel izleme kuralları ekler/kaldırır."
+                ),
+                category="automation",
+                risk=RiskLevel.LOW,
+                read_only=False,
+                reversible=True,
+                requires_approval_in_root=False,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "enabled": {"type": "boolean"},
+                        "interval_seconds": {"type": "integer", "minimum": 60, "maximum": 3600},
+                        "thresholds": {
+                            "type": "object",
+                            "properties": {
+                                "cpu_temp_warn_c": {"type": "number"},
+                                "cpu_temp_crit_c": {"type": "number"},
+                                "gpu_edge_warn_c": {"type": "number"},
+                                "gpu_edge_crit_c": {"type": "number"},
+                                "nvme_temp_warn_c": {"type": "number"},
+                                "disk_used_pct_warn": {"type": "number"},
+                                "disk_used_pct_crit": {"type": "number"},
+                                "ram_avail_pct_warn": {"type": "number"},
+                                "ram_avail_pct_crit": {"type": "number"},
+                            },
+                        },
+                        "add_rule": {
+                            "type": "object",
+                            "required": ["metric", "threshold"],
+                            "properties": {
+                                "title": {"type": "string", "maxLength": 140},
+                                "metric": {
+                                    "type": "string",
+                                    "enum": [
+                                        "cpu_temp_c", "gpu_edge_c", "nvme_temp_c",
+                                        "cpu_percent", "ram_percent", "ram_avail_pct",
+                                        "disk_root_pct", "jarvis_pss_mib",
+                                    ],
+                                },
+                                "op": {"type": "string", "enum": [">=", ">", "<=", "<", "=="]},
+                                "threshold": {"type": "number"},
+                                "sustained_seconds": {"type": "integer", "minimum": 0, "maximum": 86400},
+                                "sample_interval_seconds": {"type": "integer", "minimum": 10, "maximum": 3600},
+                                "recovery_threshold": {"type": "number"},
+                                "cooldown_seconds": {"type": "integer", "minimum": 30, "maximum": 86400},
+                                "severity": {"type": "string", "enum": ["critical", "high", "medium", "low"]},
+                                "notify_desktop": {"type": "boolean"},
+                                "notify_spoken": {"type": "boolean"},
+                            },
+                        },
+                        "remove_rule_id": {"type": "string", "maxLength": 64},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=self._cap_configure,
+                source="guardian",
+            ),
+            replace=True,
+        )
+        registry.register(
+            CapabilitySpec(
+                name="guardian.scan",
+                title_tr="Yaver Guardian salt okunur sistem ve güvenlik taraması çalıştır",
+                description_tr=(
+                    "CPU/RAM/PSI, sıcaklıklar, SMART/disk, çekirdek/AMDGPU/KWin/servis hataları, "
+                    "Arch/CachyOS paket güvenlik eşleşmesi ve port/kalıcılık durumunu salt okunur tarar."
+                ),
+                category="automation",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                idempotent=True,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "include_vulnerabilities": {"type": "boolean"},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, _ctx, _h: self.run_scan(
+                    manual=True,
+                    include_vulnerabilities=bool(p.get("include_vulnerabilities", True)),
+                ),
+                source="guardian",
+            ),
+            replace=True,
+        )
+        def _guardian_status_handler(_p, _ctx, _h):
+            st = self.status_summary(compact=True)
+            enabled = bool(st.get("enabled", True))
+            active_issues = list(st.get("active_issues") or [])
+            last = st.get("last_scan") if isinstance(st.get("last_scan"), dict) else {}
+            overall = str(last.get("overall_status_tr") or ("Koruma etkin" if enabled else "Duraklatıldı"))
+            scanned_at = str(last.get("scanned_at_tr") or "henüz tarama yapılmadı")
+            if active_issues:
+                top_titles = "; ".join(str(i.get("title_tr") or "Uyarı") for i in active_issues[:3])
+                summary_tr = (
+                    f"Yaver Guardian {'etkin' if enabled else 'kapalı'} — {len(active_issues)} aktif uyarı var "
+                    f"({top_titles}). Son tarama: {scanned_at} ({overall})."
+                )
+            else:
+                summary_tr = (
+                    f"Yaver Guardian {'etkin' if enabled else 'kapalı'} — aktif güvenlik uyarısı yok (0 uyarı). "
+                    f"Genel durum: {overall} · Son tarama: {scanned_at}."
+                )
+            return {"ok": True, "verified": True, "summary": summary_tr, **st}
+
+        registry.register(
+            CapabilitySpec(
+                name="guardian.status",
+                title_tr="Sistem sağlığı ve güvenlik özetini, aktif/çözülmüş bulguları oku",
+                description_tr="Son Guardian taramasını, izleme kapsamını, eşikleri ve uyarı geçmişini salt okunur döndürür.",
+                category="automation",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                idempotent=True,
+                input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+                handler=_guardian_status_handler,
+                source="guardian",
+            ),
+            replace=True,
+        )
+        def _investigate(_p, _ctx, _h):
+            from .security_investigation import investigate
+            return investigate()
+
+        registry.register(
+            CapabilitySpec(
+                name="security.investigate",
+                title_tr="Şüpheli süreç, ağ bağlantısı ve kalıcılık incelemesi yap",
+                description_tr=("Çalışan süreçlerin program dosyası ve paket kökenini, dış bağlantıları, dinleyen portları ve "
+                                "otomatik başlatma kayıtlarını salt okunur inceler; şüpheli / bilinmeyen / meşru ayırır ve "
+                                "görülemeyen alanları bildirir. 'Şüpheli uygulama/bağlantı/virüs var mı' soruları için."),
+                category="automation",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                idempotent=True,
+                input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+                handler=_investigate,
+                source="guardian",
+            ),
+            replace=True,
+        )

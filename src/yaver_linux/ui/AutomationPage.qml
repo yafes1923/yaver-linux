@@ -1,0 +1,1277 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+
+// Otomasyon ve Görevler — Muhafız tasarım standardına uyumlu merkezi yönetim ekranı.
+// Siyah #080808 arka plan, antrasit #191919 kartlar, camgöbeği #22D3EE vurgu.
+Item {
+    id: root
+    objectName: "automationPage"
+    Theme { id: theme }
+
+    // 0: Görevler, 1: Çalışma Geçmişi
+    property int activeTab: 0
+    property string taskFilter: "all"       // "all" | "active" | "paused" | "attention"
+    property string runFilter: "all"        // "all" | "completed" | "failed"
+    property bool showCreateForm: false
+    property string editingTaskId: ""
+    property string pendingDeleteTaskId: ""
+    property string pendingDeleteTaskTitle: ""
+
+    readonly property var allTasks: (backend && backend.automation) ? (backend.automation.tasks || []) : []
+    readonly property var allRuns: (backend && backend.automation) ? (backend.automation.runs || []) : []
+
+    readonly property int activeTaskCount: {
+        var n = 0
+        for (var i = 0; i < allTasks.length; i++)
+            if (allTasks[i].enabled && allTasks[i].status !== "paused" && allTasks[i].status !== "cancelled") n++
+        return n
+    }
+    readonly property int pausedTaskCount: {
+        var n = 0
+        for (var i = 0; i < allTasks.length; i++)
+            // Cancelled/finished tasks are not "paused" (2026-12-13: 3 cancelled tasks were counted here).
+            if (allTasks[i].status === "paused" || (!allTasks[i].enabled && allTasks[i].status === "active")) n++
+        return n
+    }
+    readonly property int attentionTaskCount: {
+        var n = 0
+        for (var i = 0; i < allTasks.length; i++) {
+            var st = allTasks[i].status || ""
+            if (st === "failed" || st === "awaiting_approval") n++
+        }
+        return n
+    }
+    readonly property int failedRunCount: {
+        var n = 0
+        for (var i = 0; i < allRuns.length; i++)
+            if (allRuns[i].status === "failed") n++
+        return n
+    }
+
+    readonly property var filteredTasks: {
+        if (taskFilter === "all") return allTasks
+        var out = []
+        for (var i = 0; i < allTasks.length; i++) {
+            var t = allTasks[i]
+            var isPaused = t.status === "paused" || (!t.enabled && t.status === "active")
+            var isAtt = t.status === "failed" || t.status === "awaiting_approval"
+            if (taskFilter === "active" && !isPaused && t.status !== "cancelled") out.push(t)
+            else if (taskFilter === "paused" && isPaused) out.push(t)
+            else if (taskFilter === "attention" && isAtt) out.push(t)
+        }
+        return out
+    }
+
+    readonly property var filteredRuns: {
+        if (runFilter === "all") return allRuns
+        var out = []
+        for (var i = 0; i < allRuns.length; i++) {
+            var st = allRuns[i].status || ""
+            if (runFilter === "completed" && st === "completed") out.push(allRuns[i])
+            else if (runFilter === "failed" && st === "failed") out.push(allRuns[i])
+        }
+        return out
+    }
+
+    readonly property var scheduleModes: [
+        { key: "immediate",   label: "Hemen" },
+        { key: "once",        label: "Tek Seferlik" },
+        { key: "daily",       label: "Günlük" },
+        { key: "weekly",      label: "Haftalık" },
+        { key: "monthly",     label: "Aylık" },
+        { key: "interval",    label: "Belirli Aralıkla" },
+        { key: "conditional", label: "Koşullu" },
+        { key: "every_login", label: "Her oturum açılışında" },
+        { key: "first_login_of_day", label: "Günün ilk oturum açılışında" }
+    ]
+    readonly property var onceSubModes: [
+        { key: "datetime", label: "Belirli Tarih ve Saat" },
+        { key: "delay",    label: "Süre Sonra" }
+    ]
+    readonly property var durationUnits: [
+        { key: "seconds", label: "Saniye" },
+        { key: "minutes", label: "Dakika" },
+        { key: "hours",   label: "Saat" },
+        { key: "days",    label: "Gün" }
+    ]
+    readonly property var conditionMetrics: [
+        { key: "cpu_temp_c",     label: "İşlemci sıcaklığı (°C)" },
+        { key: "gpu_edge_c",     label: "Ekran kartı sıcaklığı (°C)" },
+        { key: "nvme_temp_c",    label: "NVMe disk sıcaklığı (°C)" },
+        { key: "disk_root_pct",  label: "Disk kullanımı (%)" },
+        { key: "ram_percent",    label: "Bellek kullanımı (%)" },
+        { key: "cpu_percent",    label: "İşlemci kullanımı (%)" },
+        { key: "network_online", label: "Ağ bağlantısı çevrimiçi" }
+    ]
+    readonly property var conditionOps: [
+        { key: ">=", label: "Büyük veya eşit (>=)" },
+        { key: ">",  label: "Büyük (>)" },
+        { key: "<=", label: "Küçük veya eşit (<=)" },
+        { key: "<",  label: "Küçük (<)" }
+    ]
+    readonly property var weekdayNames: ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"]
+    property var selectedWeekdays: [0]
+
+    component SourceGrid: GridLayout {
+        required property var entries
+        Layout.fillWidth: true
+        columns: width > 900 ? 3 : width > 560 ? 2 : 1
+        rowSpacing: 10
+        columnSpacing: 10
+        Repeater {
+            model: entries
+            delegate: Rectangle {
+                id: article
+                required property var modelData
+                required property int index
+                readonly property color badgeInk: root.itemTypeColor(modelData.item_type)
+                readonly property string resolvedCoverUrl: {
+                    var direct = String(modelData.image_url || "").trim()
+                    if (direct.indexOf("https://") === 0) return direct
+                    var app = /^https:\/\/store[.]steampowered[.]com\/app\/([0-9]{1,12})(?:\/|$)/.exec(String(modelData.url || ""))
+                    return app ? ("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" + app[1] + "/header.jpg") : ""
+                }
+                readonly property string domainLabel: {
+                    if (modelData.source_domain) return String(modelData.source_domain)
+                    var parts = String(modelData.url || "").split("/")
+                    return parts.length > 2 ? String(parts[2]).replace(/^www\./, "") : ""
+                }
+                readonly property string dateLabel: {
+                    var raw = String(modelData.published || "").trim()
+                    if (!raw) return ""
+                    var d = new Date(raw)
+                    if (isNaN(d.getTime())) return raw.slice(0, 10)
+                    return d.toLocaleDateString(Qt.locale("tr_TR"), "d MMMM yyyy")
+                }
+                readonly property int extraCount: Array.isArray(modelData.extra_sources) ? modelData.extra_sources.length : 0
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                Layout.preferredWidth: 1
+                implicitHeight: story.implicitHeight + 24
+                color: theme.surfaceAlt
+                radius: 10
+                border.width: 1
+                border.color: modelData.is_new ? theme.accentBorder : theme.borderSubtle
+                ColumnLayout {
+                    id: story
+                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
+                    spacing: 7
+                    // Real cover image ONLY when a verified image actually loads (zero giant fake date/placeholder boxes!)
+                    Rectangle {
+                        Layout.fillWidth: true
+                        visible: article.resolvedCoverUrl.length > 0 && cover.status === Image.Ready
+                        implicitHeight: visible ? 104 : 0
+                        radius: 8
+                        color: theme.surface
+                        clip: true
+                        Image {
+                            id: cover
+                            anchors.fill: parent
+                            source: article.resolvedCoverUrl
+                            sourceSize.width: 480
+                            asynchronous: true
+                            fillMode: Image.PreserveAspectCrop
+                        }
+                    }
+                    // Clean metadata row: source domain + readable Turkish date + campaign/new badge
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+                        Rectangle {
+                            visible: Boolean(modelData.is_new)
+                            radius: 5; implicitHeight: 18; implicitWidth: newTagTxt.implicitWidth + 10
+                            color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.16)
+                            Text { id: newTagTxt; anchors.centerIn: parent; text: "Yeni"; color: theme.accent; font.pixelSize: 10; font.weight: Font.DemiBold }
+                        }
+                        Rectangle {
+                            visible: {
+                                var lbl = root.itemTypeLabel(modelData)
+                                return Boolean(lbl && lbl !== "Gelişme" && lbl !== "Kaynak" && lbl !== "Haber")
+                            }
+                            radius: 5; implicitHeight: 18; implicitWidth: kindTagTxt.implicitWidth + 10
+                            color: Qt.rgba(article.badgeInk.r, article.badgeInk.g, article.badgeInk.b, 0.14)
+                            Text { id: kindTagTxt; anchors.centerIn: parent; text: root.itemTypeLabel(modelData); color: article.badgeInk; font.pixelSize: 10; font.weight: Font.DemiBold }
+                        }
+                        Text {
+                            Layout.fillWidth: true
+                            text: [article.domainLabel, article.extraCount > 0 ? ("+" + article.extraCount + " kaynak") : "", article.dateLabel].filter(Boolean).join(" · ")
+                            color: theme.muted; font.pixelSize: 11; elide: Text.ElideRight; textFormat: Text.PlainText
+                        }
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: modelData.title || "Sonuç"
+                        color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold; lineHeight: 1.25
+                        wrapMode: Text.Wrap; textFormat: Text.PlainText
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        visible: Boolean(modelData.snippet)
+                        text: modelData.snippet || ""
+                        color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.Wrap
+                        maximumLineCount: article.more ? 40 : 3; elide: Text.ElideRight; textFormat: Text.PlainText
+                        id: excerpt
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: modelData.ends_at ? ("Bitiş: " + Qt.formatDateTime(new Date(modelData.ends_at), "dd.MM.yyyy HH:mm")) : ""
+                        visible: text.length > 0
+                        color: theme.warning; font.pixelSize: 11; font.weight: Font.Medium; wrapMode: Text.Wrap; textFormat: Text.PlainText
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+                        ActionButton {
+                            visible: Boolean(modelData.url)
+                            compact: true; quiet: true
+                            text: String(modelData.url || "").indexOf("store.steampowered.com") >= 0 ? "Mağazada aç ↗" : "Kaynağı aç ↗"
+                            hint: modelData.url || ""
+                            onClicked: backend.openSource(modelData.url)
+                        }
+                        ActionButton {
+                            visible: excerpt.truncated || article.more
+                            compact: true; quiet: true
+                            text: article.more ? "Daralt" : "Devamı"
+                            onClicked: article.more = !article.more
+                        }
+                    }
+                }
+                property bool more: false
+            }
+        }
+    }
+
+    function itemTypeLabel(item) {
+        if (!item) return ""
+        if (item.item_type_label_tr) return String(item.item_type_label_tr)
+        var t = String(item.item_type || "")
+        if (t === "permanent_free") return "Kalıcı promosyon"
+        if (t === "base_game") return "Ana Oyun"
+        if (t === "dlc") return "DLC / Ek Paket"
+        if (t === "demo") return "Demo"
+        if (t === "temporary_free") return "Geçici Ücretsiz Erişim"
+        if (t === "price") return "Fiyat"
+        if (t === "news") return "Haber"
+        if (t === "research") return "Kaynak"
+        return ""
+    }
+    function itemTypeColor(itemType) {
+        var t = String(itemType || "")
+        if (t === "permanent_free") return theme.success
+        if (t === "base_game" || t === "dlc") return theme.info
+        if (t === "temporary_free") return theme.warning
+        if (t === "demo") return theme.muted
+        if (t === "price") return theme.accent
+        return theme.accent
+    }
+    function currentScheduleKey() {
+        var idx = scheduleModeCombo.currentIndex
+        return (idx >= 0 && idx < scheduleModes.length) ? scheduleModes[idx].key : "once"
+    }
+    function currentOnceSubKey() {
+        var idx = onceModeCombo.currentIndex
+        return (idx >= 0 && idx < onceSubModes.length) ? onceSubModes[idx].key : "datetime"
+    }
+    function currentUnitKey() {
+        var idx = durationUnitCombo.currentIndex
+        return (idx >= 0 && idx < durationUnits.length) ? durationUnits[idx].key : "minutes"
+    }
+    function currentMetricKey() {
+        var idx = conditionMetricCombo.currentIndex
+        return (idx >= 0 && idx < conditionMetrics.length) ? conditionMetrics[idx].key : "cpu_temp_c"
+    }
+    function currentOpKey() {
+        var idx = conditionOpCombo.currentIndex
+        return (idx >= 0 && idx < conditionOps.length) ? conditionOps[idx].key : ">="
+    }
+    function toggleWeekday(dayIdx) {
+        var arr = selectedWeekdays.slice()
+        var pos = arr.indexOf(dayIdx)
+        if (pos >= 0) { if (arr.length > 1) arr.splice(pos, 1) }
+        else { arr.push(dayIdx); arr.sort() }
+        selectedWeekdays = arr
+    }
+    function defaultDateStr() {
+        var d = new Date()
+        return String(d.getDate()).padStart(2, "0") + "." + String(d.getMonth() + 1).padStart(2, "0") + "." + d.getFullYear()
+    }
+    function defaultTimeStr() {
+        var d = new Date(Date.now() + 10 * 60 * 1000)
+        return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0")
+    }
+    function resetForm() {
+        root.editingTaskId = ""
+        taskTitleInput.text = ""
+        taskDescInput.text = ""
+        scheduleModeCombo.currentIndex = 1
+        onceModeCombo.currentIndex = 1
+        misfireCombo.currentIndex = 0
+        dateInput.text = defaultDateStr()
+        timeInput.text = defaultTimeStr()
+        durationValueInput.text = "5"
+        durationUnitCombo.currentIndex = 1
+        dayOfMonthInput.text = "1"
+        root.selectedWeekdays = [0]
+        conditionMetricCombo.currentIndex = 0
+        conditionOpCombo.currentIndex = 0
+        conditionThresholdInput.text = "85"
+        notifyDesktopCheck.checked = true
+        notifySpokenCheck.checked = false
+    }
+    function loadTaskIntoForm(task) {
+        root.editingTaskId = task.id || ""
+        taskTitleInput.text = task.title || ""
+        taskDescInput.text = task.description || ""
+        notifyDesktopCheck.checked = Boolean(task.notify_desktop)
+        notifySpokenCheck.checked = Boolean(task.notify_spoken)
+        var sched = task.schedule || {}
+        var cond = task.condition || {}
+        var kind = (cond && cond.metric) ? "conditional" : (sched.kind || "once")
+        var modeIdx = 1
+        for (var i = 0; i < scheduleModes.length; i++) {
+            if (scheduleModes[i].key === kind) { modeIdx = i; break }
+        }
+        scheduleModeCombo.currentIndex = modeIdx
+        misfireCombo.currentIndex = task.misfire_policy === "skip" ? 1 : 0
+        timeInput.text = sched.time_hhmm || defaultTimeStr()
+        dateInput.text = defaultDateStr()
+        root.selectedWeekdays = (kind === "weekly" && sched.days_of_week && sched.days_of_week.length > 0)
+            ? sched.days_of_week.slice() : [0]
+        dayOfMonthInput.text = String(sched.day_of_month || 1)
+        var sec = parseInt(sched.interval_seconds || sched.delay_seconds || 300)
+        if (sec >= 86400 && sec % 86400 === 0) { durationValueInput.text = String(sec / 86400); durationUnitCombo.currentIndex = 3 }
+        else if (sec >= 3600 && sec % 3600 === 0) { durationValueInput.text = String(sec / 3600); durationUnitCombo.currentIndex = 2 }
+        else if (sec >= 60 && sec % 60 === 0) { durationValueInput.text = String(sec / 60); durationUnitCombo.currentIndex = 1 }
+        else { durationValueInput.text = String(Math.max(5, sec)); durationUnitCombo.currentIndex = 0 }
+        if (cond && cond.metric) {
+            for (var m = 0; m < conditionMetrics.length; m++)
+                if (conditionMetrics[m].key === cond.metric) { conditionMetricCombo.currentIndex = m; break }
+            for (var o = 0; o < conditionOps.length; o++)
+                if (conditionOps[o].key === (cond.op || ">=")) { conditionOpCombo.currentIndex = o; break }
+            if (cond.threshold !== undefined) conditionThresholdInput.text = String(cond.threshold)
+        }
+        root.activeTab = 0
+        root.showCreateForm = true
+    }
+
+    function statusColor(st) {
+        if (st === "active" || st === "completed") return theme.success
+        if (st === "critical" || st === "failed") return theme.danger
+        if (st === "awaiting_approval" || st === "deferred_quota" || st === "deferred_offline") return theme.warning
+        if (st === "paused" || st === "cancelled" || st === "skipped_misfire") return theme.muted
+        return theme.accent
+    }
+    function categoryColor(cat) {
+        if (cat === "research") return theme.accent
+        if (cat === "monitor") return theme.warning
+        if (cat === "workflow") return theme.success
+        return theme.textSecondary
+    }
+    function categoryIcon(cat) {
+        if (cat === "research") return "globe"
+        if (cat === "monitor") return "pulse"
+        if (cat === "workflow") return "layers"
+        return "clock"
+    }
+    function categoryLabel(item) {
+        if (item && item.task_category_label_tr) return item.task_category_label_tr
+        var map = { "one_time": "Tek Seferlik", "recurring": "Yinelenen", "conditional": "Koşullu", "workflow": "İş Akışı" }
+        return map[item ? item.task_type : ""] || "Görev"
+    }
+    function statusLabel(st) {
+        var map = {
+            "active": "Aktif", "paused": "Duraklatıldı", "completed": "Tamamlandı",
+            "failed": "Başarısız", "cancelled": "İptal Edildi", "awaiting_approval": "Onay Bekliyor",
+            "deferred_offline": "Çevrimdışı", "deferred_quota": "Ertelendi", "running": "Çalışıyor",
+            "skipped_misfire": "Atlandı"
+        }
+        return map[st] || st || "Aktif"
+    }
+    function formatDuration(ms) {
+        var v = Number(ms || 0)
+        if (v >= 60000) return (v / 60000).toFixed(1) + " dk"
+        if (v >= 1000) return (v / 1000).toFixed(1) + " sn"
+        return v + " ms"
+    }
+
+    ColumnLayout {
+        anchors.fill: parent
+        spacing: 14
+
+        // ---- TOP NAVIGATION TABS (Görevler vs Çalışma Geçmişi) ----
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+            Flow {
+                Layout.fillWidth: true
+                spacing: 8
+                TabAction {
+                    objectName: "automationTabTasks"
+                    text: root.allTasks.length > 0 ? ("Görevler (" + root.allTasks.length + ")") : "Görevler"
+                    selected: root.activeTab === 0
+                    onClicked: root.activeTab = 0
+                }
+                TabAction {
+                    objectName: "automationTabHistory"
+                    text: root.allRuns.length > 0 ? ("Çalışma Geçmişi (" + root.allRuns.length + ")") : "Çalışma Geçmişi"
+                    selected: root.activeTab === 1
+                    onClicked: root.activeTab = 1
+                }
+            }
+            ActionButton {
+                objectName: "automationRefreshBtn"
+                compact: true; quiet: true
+                glyph: "refresh"
+                text: "Yenile"
+                onClicked: backend.automation.refresh()
+            }
+        }
+
+        // Compact status feedback strip (strictly automation-only; never Muhafız security feeds)
+        StatusBadge {
+            objectName: "automationStatusStrip"
+            Layout.fillWidth: true
+            visible: backend.automation.automationStatusMessage !== ""
+            tone: backend.automation.automationStatusMessage.indexOf("başarısız") >= 0 || backend.automation.automationStatusMessage.indexOf("oluşturulamadı") >= 0 ? "error" : "success"
+            text: backend.automation.automationStatusMessage
+        }
+
+        // ---- TAB 0: GÖREVLER ----
+        UiScrollView {
+            id: tasksScroll
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            visible: root.activeTab === 0
+
+            ColumnLayout {
+                width: Math.max(360, tasksScroll.availableWidth - 6)
+                spacing: 14
+
+                // Muhafız-style Top Automation Management Hero Card
+                SurfaceCard {
+                    id: automationHeroCard
+                    objectName: "automationHeroCard"
+                    Layout.fillWidth: true
+                    implicitHeight: heroCol.implicitHeight + 40
+                    radius: theme.radiusCard
+
+                    ColumnLayout {
+                        id: heroCol
+                        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 20 }
+                        spacing: 16
+
+                        // 1. Top row: icon + title + concise description + New Task CTA
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 14
+                            readonly property bool timerOn: Boolean(backend.automation.timerStatus.active && !backend.automation.timerStatus.discovery_only)
+
+                            Rectangle {
+                                width: 50; height: 50; radius: 14
+                                Layout.alignment: Qt.AlignTop
+                                readonly property color tone: parent.timerOn ? theme.success : theme.accent
+                                color: Qt.rgba(tone.r, tone.g, tone.b, 0.14)
+                                border.width: 1.5
+                                border.color: Qt.rgba(tone.r, tone.g, tone.b, 0.42)
+                                LineIcon {
+                                    anchors.centerIn: parent
+                                    width: 24; height: 24
+                                    kind: "tasks"
+                                    ink: parent.tone
+                                }
+                            }
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 3
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: parent.parent.timerOn ? "Otomasyon etkin" : "Otomasyon hazır"
+                                    color: theme.text; font.pixelSize: 19; font.weight: Font.DemiBold
+                                    wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: backend.automation.timerStatus.other_profile
+                                        ? "Bu profilin görevleri Yaver açıkken çalışır."
+                                        : parent.parent.timerOn
+                                            ? "Zamanlanan görevler pencere kapalıyken de yerel zamanlayıcıyla çalıştırılır."
+                                            : "Görevler Yaver açıkken çalışır. Uygulama kapalıyken de çalışmaları için zamanlayıcıyı açın."
+                                    color: theme.textSecondary; font.pixelSize: 13
+                                    wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                }
+                            }
+
+                            ActionButton {
+                                objectName: "newTaskButton"
+                                implicitHeight: 42
+                                accentFill: !root.showCreateForm
+                                quiet: root.showCreateForm
+                                glyph: root.showCreateForm ? "close" : "plus"
+                                text: root.showCreateForm ? "Formu Kapat" : "Yeni Görev"
+                                onClicked: {
+                                    if (!root.showCreateForm) root.resetForm()
+                                    root.showCreateForm = !root.showCreateForm
+                                }
+                            }
+                        }
+
+                        // 2. Thin divider
+                        Rectangle { Layout.fillWidth: true; height: 1; color: theme.border }
+
+                        // 3. Background timer row with Muhafız-standard PillSwitch
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 14
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 2
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: "Arka plan zamanlayıcısı"
+                                    color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold
+                                    textFormat: Text.PlainText
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: backend.automation.timerStatus.active
+                                        ? "Açık · Pencere kapalıyken zamanı gelen görevleri otomatik çalıştırır."
+                                        : (backend.automation.timerStatus.note_tr || "Kapalı · Yalnız Yaver açıkken çalışır.")
+                                    color: theme.muted; font.pixelSize: 12
+                                    wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                }
+                            }
+                            PillSwitch {
+                                objectName: "backgroundTimerSwitch"
+                                enabled: !Boolean(backend.automation.timerStatus.other_profile)
+                                checked: Boolean(backend.automation.timerStatus.active && !backend.automation.timerStatus.discovery_only)
+                                Accessible.name: "Arka plan zamanlayıcısı"
+                                onToggled: backend.automation.setBackgroundTimer(checked)
+                            }
+                        }
+
+                        // 4. Inline Create / Edit Form (clean inset panel)
+                        Rectangle {
+                            visible: root.showCreateForm
+                            Layout.fillWidth: true
+                            implicitHeight: formCol.implicitHeight + 32
+                            radius: 12
+                            color: theme.background
+                            border.color: theme.accentBorder
+
+                            ColumnLayout {
+                                id: formCol
+                                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 16 }
+                                spacing: 12
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: root.editingTaskId !== "" ? "Görevi Düzenle" : "Yeni Otomasyon Görevi"
+                                        color: theme.accent; font.pixelSize: 14; font.weight: Font.DemiBold
+                                    }
+                                    ActionButton {
+                                        compact: true; quiet: true
+                                        text: "Vazgeç"
+                                        onClicked: { root.resetForm(); root.showCreateForm = false }
+                                    }
+                                }
+
+                                GridLayout {
+                                    Layout.fillWidth: true
+                                    columns: automationHeroCard.width >= 680 ? 2 : 1
+                                    columnSpacing: 12; rowSpacing: 10
+                                    SettingInput {
+                                        id: taskTitleInput
+                                        objectName: "taskTitleInput"
+                                        Layout.fillWidth: true
+                                        placeholderText: "Görev başlığı (örn. Günlük Linux Haber Özeti)"
+                                    }
+                                    RowLayout {
+                                        Layout.fillWidth: true; spacing: 8
+                                        Text { text: "Zamanlama"; color: theme.muted; font.pixelSize: 12 }
+                                        UiCombo {
+                                            id: scheduleModeCombo
+                                            objectName: "scheduleModeCombo"
+                                            Layout.fillWidth: true
+                                            model: root.scheduleModes.map(function(x) { return x.label })
+                                            currentIndex: 1
+                                        }
+                                    }
+                                }
+
+                                SettingInput {
+                                    id: taskDescInput
+                                    objectName: "taskDescInput"
+                                    Layout.fillWidth: true
+                                    placeholderText: "Açıklama, araştırma konusu veya hatırlatma metni"
+                                }
+
+                                Text {
+                                    visible: root.currentScheduleKey() === "immediate"
+                                    text: "Görev kaydedildiği anda hemen çalıştırılır."
+                                    color: theme.textSecondary; font.pixelSize: 12
+                                }
+
+                                Flow {
+                                    Layout.fillWidth: true
+                                    spacing: 10
+                                    visible: root.currentScheduleKey() === "once"
+                                    Row {
+                                        spacing: 8
+                                        Text { text: "Çalışma şekli"; color: theme.muted; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter }
+                                        UiCombo {
+                                            id: onceModeCombo; objectName: "onceModeCombo"
+                                            model: root.onceSubModes.map(function(x) { return x.label })
+                                            currentIndex: 1; implicitWidth: 185
+                                        }
+                                    }
+                                    Row {
+                                        spacing: 8
+                                        visible: root.currentOnceSubKey() === "datetime"
+                                        Text { text: "Tarih"; color: theme.muted; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter }
+                                        SettingInput { id: dateInput; objectName: "dateInput"; implicitWidth: 125; text: root.defaultDateStr(); placeholderText: "GG.AA.YYYY" }
+                                    }
+                                }
+
+                                Flow {
+                                    Layout.fillWidth: true; spacing: 6
+                                    visible: root.currentScheduleKey() === "weekly"
+                                    Text { text: "Günler:"; color: theme.muted; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter }
+                                    Repeater {
+                                        model: root.weekdayNames
+                                        delegate: ActionButton {
+                                            required property int index
+                                            required property string modelData
+                                            objectName: "weekdayBtn_" + index
+                                            compact: true
+                                            text: modelData
+                                            selected: root.selectedWeekdays.indexOf(index) >= 0
+                                            onClicked: root.toggleWeekday(index)
+                                        }
+                                    }
+                                }
+
+                                RowLayout {
+                                    visible: root.currentScheduleKey() === "monthly"
+                                    Layout.fillWidth: true; spacing: 8
+                                    Text { text: "Ayın günü (1–31)"; color: theme.muted; font.pixelSize: 12 }
+                                    SettingInput { id: dayOfMonthInput; objectName: "dayOfMonthInput"; implicitWidth: 74; text: "1" }
+                                    Item { Layout.fillWidth: true }
+                                }
+
+                                RowLayout {
+                                    visible: (root.currentScheduleKey() === "once" && root.currentOnceSubKey() === "datetime")
+                                          || root.currentScheduleKey() === "daily"
+                                          || root.currentScheduleKey() === "weekly"
+                                          || root.currentScheduleKey() === "monthly"
+                                    Layout.fillWidth: true; spacing: 8
+                                    Text { text: "Saat (TSİ)"; color: theme.muted; font.pixelSize: 12 }
+                                    SettingInput { id: timeInput; objectName: "timeInput"; implicitWidth: 96; text: "09:00"; placeholderText: "SS:DD" }
+                                    Item { Layout.fillWidth: true }
+                                }
+
+                                Flow {
+                                    visible: root.currentScheduleKey() === "conditional"
+                                    Layout.fillWidth: true; spacing: 8
+                                    UiCombo { id: conditionMetricCombo; objectName: "conditionMetricCombo"; model: root.conditionMetrics.map(function(x) { return x.label }); implicitWidth: 210 }
+                                    UiCombo { id: conditionOpCombo; objectName: "conditionOpCombo"; visible: root.currentMetricKey() !== "network_online"; model: root.conditionOps.map(function(x) { return x.label }); implicitWidth: 165 }
+                                    SettingInput { id: conditionThresholdInput; objectName: "conditionThresholdInput"; visible: root.currentMetricKey() !== "network_online"; implicitWidth: 80; text: "85"; placeholderText: "Eşik" }
+                                }
+
+                                Flow {
+                                    visible: (root.currentScheduleKey() === "once" && root.currentOnceSubKey() === "delay")
+                                          || root.currentScheduleKey() === "interval"
+                                          || root.currentScheduleKey() === "conditional"
+                                    Layout.fillWidth: true; spacing: 8
+                                    Text {
+                                        text: root.currentScheduleKey() === "conditional" ? "Kontrol aralığı"
+                                            : (root.currentScheduleKey() === "interval" ? "Tekrar aralığı" : "Bekleme süresi")
+                                        color: theme.muted; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter
+                                    }
+                                    SettingInput { id: durationValueInput; objectName: "durationValueInput"; implicitWidth: 82; text: "5" }
+                                    UiCombo { id: durationUnitCombo; objectName: "durationUnitCombo"; model: root.durationUnits.map(function(x) { return x.label }); currentIndex: 1; implicitWidth: 120 }
+                                }
+
+                                RowLayout {
+                                    visible: root.currentScheduleKey() !== "immediate"
+                                    Layout.fillWidth: true; spacing: 8
+                                    Text { text: "Kaçırılan çalışma"; color: theme.muted; font.pixelSize: 12 }
+                                    UiCombo {
+                                        id: misfireCombo; objectName: "misfireCombo"
+                                        model: ["İlk fırsatta bir kez çalıştır", "Atla"]
+                                        currentIndex: 0; Layout.fillWidth: true
+                                    }
+                                }
+
+                                Flow {
+                                    Layout.fillWidth: true; spacing: 12
+                                    UiCheck { id: notifyDesktopCheck; objectName: "notifyDesktopCheck"; text: "Masaüstü bildirimi"; checked: true }
+                                    UiCheck { id: notifySpokenCheck; objectName: "notifySpokenCheck"; text: "Sesli bildirim"; checked: false }
+                                }
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Item { Layout.fillWidth: true }
+                                    ActionButton {
+                                        objectName: "saveTaskButton"
+                                        accentFill: true
+                                        glyph: "check"
+                                        text: root.editingTaskId !== "" ? "Değişiklikleri Kaydet" : "Görevi Kaydet"
+                                        onClicked: {
+                                            var payload = {
+                                                title: taskTitleInput.text,
+                                                description: taskDescInput.text,
+                                                schedule_mode: root.currentScheduleKey(),
+                                                misfire_policy: misfireCombo.currentIndex === 1 ? "skip" : "run_once",
+                                                once_mode: root.currentOnceSubKey(),
+                                                date_iso: dateInput.text,
+                                                time_hhmm: timeInput.text,
+                                                days_of_week: root.selectedWeekdays,
+                                                day_of_month: parseInt(dayOfMonthInput.text || "1"),
+                                                duration_value: parseInt(durationValueInput.text || "5"),
+                                                duration_unit: root.currentUnitKey(),
+                                                condition_metric: root.currentMetricKey(),
+                                                condition_op: root.currentOpKey(),
+                                                condition_threshold: parseFloat(conditionThresholdInput.text || "85"),
+                                                notify_desktop: notifyDesktopCheck.checked,
+                                                notify_spoken: notifySpokenCheck.checked
+                                            }
+                                            if (root.editingTaskId !== "") {
+                                                backend.automation.editTaskFromForm(root.editingTaskId, JSON.stringify(payload))
+                                                root.editingTaskId = ""
+                                            } else {
+                                                backend.automation.createTaskFromForm(JSON.stringify(payload))
+                                            }
+                                            root.resetForm()
+                                            root.showCreateForm = false
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ---- COMPACT FILTER BAR (Replaces oversized 4-tile KPI counter cards) ----
+                Flow {
+                    objectName: "automationSummaryRow"
+                    Layout.fillWidth: true
+                    spacing: 8
+
+                    TabAction {
+                        objectName: "autoStatTotal"
+                        text: "Tümü (" + root.allTasks.length + ")"
+                        selected: root.taskFilter === "all"
+                        onClicked: root.taskFilter = "all"
+                    }
+                    TabAction {
+                        objectName: "autoStatActive"
+                        text: "Aktif (" + root.activeTaskCount + ")"
+                        selected: root.taskFilter === "active"
+                        onClicked: root.taskFilter = (root.taskFilter === "active" ? "all" : "active")
+                    }
+                    TabAction {
+                        objectName: "autoStatPaused"
+                        text: "Duraklatılan (" + root.pausedTaskCount + ")"
+                        selected: root.taskFilter === "paused"
+                        onClicked: root.taskFilter = (root.taskFilter === "paused" ? "all" : "paused")
+                    }
+                    TabAction {
+                        objectName: "autoStatRuns"
+                        text: root.attentionTaskCount > 0
+                            ? ("Dikkat (" + root.attentionTaskCount + ")")
+                            : ("Geçmiş (" + root.allRuns.length + ")")
+                        selected: root.taskFilter === "attention"
+                        onClicked: {
+                            if (root.attentionTaskCount > 0) root.taskFilter = (root.taskFilter === "attention" ? "all" : "attention")
+                            else root.activeTab = 1
+                        }
+                    }
+                }
+
+                // ---- MODERN TASK CARDS ----
+                EmptyState {
+                    visible: root.filteredTasks.length === 0
+                    Layout.fillWidth: true
+                    glyph: "tasks"
+                    text: root.allTasks.length === 0
+                        ? "Henüz kayıtlı otomasyon görevi yok. 'Yeni Görev' düğmesinden veya sohbetten doğal Türkçe ile oluşturabilirsiniz."
+                        : "Bu filtrede gösterilecek görev bulunmuyor."
+                }
+
+                Repeater {
+                    model: root.filteredTasks
+                    delegate: SurfaceCard {
+                        id: taskCard
+                        required property var modelData
+                        property bool detailsOpen: false
+                        readonly property bool isTaskActive: Boolean(modelData.enabled && modelData.status !== "paused" && modelData.status !== "cancelled")
+                        readonly property var resultItems: modelData.cards || modelData.result_items || []
+                        readonly property var newResultItems: Array.isArray(modelData.new_result_items) ? modelData.new_result_items : []
+                        readonly property var seenResultItems: Array.isArray(modelData.seen_result_items) ? modelData.seen_result_items : []
+                        readonly property int newItemsCount: resultItems.filter(x => x.is_new).length
+                        readonly property string resultText: modelData.last_error
+                            ? ("Hata: " + modelData.last_error)
+                            : (modelData.caption || "")
+                        readonly property var visibleResultItems: {
+                            if (resultItems.length === 0) return []
+                            return detailsOpen ? resultItems : resultItems.slice(0, 3)
+                        }
+                        objectName: "automationTaskCard_" + (modelData.id || "")
+                        Layout.fillWidth: true
+                        implicitHeight: taskCol.implicitHeight + 32
+                        radius: theme.radiusCard
+                        opacity: taskCard.isTaskActive ? 1.0 : 0.78
+                        border.color: modelData.status === "failed" ? theme.dangerBorder
+                            : (modelData.status === "awaiting_approval" ? theme.warning
+                            : (taskCard.newItemsCount > 0 ? theme.accentBorder : theme.border))
+
+                        ColumnLayout {
+                            id: taskCol
+                            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 16 }
+                            spacing: 12
+
+                            // Top row: Icon + Title + Status + New badge + Per-task Switch
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 12
+
+                                Rectangle {
+                                    width: 38; height: 38; radius: 11
+                                    Layout.alignment: Qt.AlignTop
+                                    readonly property color cTone: root.categoryColor(modelData.task_category)
+                                    color: Qt.rgba(cTone.r, cTone.g, cTone.b, 0.14)
+                                    border.width: 1
+                                    border.color: Qt.rgba(cTone.r, cTone.g, cTone.b, 0.34)
+                                    LineIcon {
+                                        anchors.centerIn: parent
+                                        width: 18; height: 18
+                                        kind: root.categoryIcon(modelData.task_category)
+                                        ink: parent.cTone
+                                    }
+                                }
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 6
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 8
+                                        Text {
+                                            Layout.fillWidth: true
+                                            Layout.minimumWidth: 0
+                                            text: modelData.title || "Görev"
+                                            color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold
+                                            elide: Text.ElideRight; textFormat: Text.PlainText
+                                        }
+                                        // New results highlight badge
+                                        Rectangle {
+                                            visible: taskCard.newItemsCount > 0
+                                            radius: 9; implicitHeight: 22; implicitWidth: newBadgeTxt.implicitWidth + 14
+                                            color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.16)
+                                            border.width: 1
+                                            border.color: theme.accentBorder
+                                            Text {
+                                                id: newBadgeTxt
+                                                anchors.centerIn: parent
+                                                text: "Yeni: " + taskCard.newItemsCount
+                                                color: theme.accent; font.pixelSize: 10; font.weight: Font.DemiBold
+                                            }
+                                        }
+                                        // Status pill
+                                        Rectangle {
+                                            radius: 9; implicitHeight: 22; implicitWidth: stRow.implicitWidth + 14
+                                            readonly property color sTone: root.statusColor(modelData.status)
+                                            color: Qt.rgba(sTone.r, sTone.g, sTone.b, 0.14)
+                                            border.width: 1
+                                            border.color: Qt.rgba(sTone.r, sTone.g, sTone.b, 0.38)
+                                            Row {
+                                                id: stRow; anchors.centerIn: parent; spacing: 5
+                                                Rectangle { width: 6; height: 6; radius: 3; anchors.verticalCenter: parent.verticalCenter; color: parent.parent.sTone }
+                                                Text { text: root.statusLabel(modelData.status); color: parent.parent.sTone; font.pixelSize: 10; font.weight: Font.DemiBold }
+                                            }
+                                        }
+                                    }
+
+                                    // Separated schedule metadata pills: Kategori, Zamanlama, Son kontrol, Sonraki çalışma
+                                    Flow {
+                                        Layout.fillWidth: true
+                                        spacing: 6
+
+                                        Rectangle {
+                                            radius: 7; implicitHeight: 22; implicitWidth: catMetaTxt.implicitWidth + 12
+                                            color: theme.background; border.width: 1; border.color: theme.borderSubtle
+                                            Text {
+                                                id: catMetaTxt; anchors.centerIn: parent
+                                                text: root.categoryLabel(modelData) + (modelData.schedule_label ? " · " + modelData.schedule_label : "")
+                                                color: theme.textSecondary; font.pixelSize: 11; textFormat: Text.PlainText
+                                            }
+                                        }
+                                        Rectangle {
+                                            radius: 7; implicitHeight: 22; implicitWidth: lastMetaTxt.implicitWidth + 12
+                                            color: theme.background; border.width: 1; border.color: theme.borderSubtle
+                                            Text {
+                                                id: lastMetaTxt; anchors.centerIn: parent
+                                                text: "Son kontrol: " + (modelData.last_run_tr || "Henüz çalışmadı")
+                                                color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText
+                                            }
+                                        }
+                                        Rectangle {
+                                            radius: 7; implicitHeight: 22; implicitWidth: nextMetaTxt.implicitWidth + 12
+                                            color: theme.background; border.width: 1; border.color: theme.borderSubtle
+                                            Text {
+                                                id: nextMetaTxt; anchors.centerIn: parent
+                                                text: "Sonraki çalışma: " + (modelData.next_run_tr || "Planlanmadı")
+                                                color: modelData.next_run_tr ? theme.accent : theme.muted
+                                                font.pixelSize: 11; textFormat: Text.PlainText
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Per-task On/Off switch
+                                PillSwitch {
+                                    objectName: "taskToggle_" + (modelData.id || "")
+                                    checked: taskCard.isTaskActive
+                                    Accessible.name: (modelData.title || "Görev") + " etkin"
+                                    onToggled: {
+                                        if (checked) backend.automation.resumeTask(modelData.id)
+                                        else backend.automation.pauseTask(modelData.id)
+                                    }
+                                }
+                            }
+
+                            // Structured Modern Result Cards (for all automation types)
+                            ColumnLayout {
+                                visible: taskCard.visibleResultItems.length > 0
+                                Layout.fillWidth: true
+                                spacing: 8
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+                                    Text {
+                                        text: taskCard.newItemsCount > 0
+                                            ? ("Yeni Sonuçlar (" + taskCard.newItemsCount + ") · Toplam " + taskCard.resultItems.length)
+                                            : (taskCard.modelData.previous_results ? "Önceki geçerli sonuçlar" : "Son sonuçlar")
+                                        color: taskCard.newItemsCount > 0 ? theme.accent : theme.textSecondary
+                                        font.pixelSize: 12; font.weight: Font.DemiBold
+                                    }
+                                    Item { Layout.fillWidth: true }
+                                    Text {
+                                        visible: taskCard.resultItems.length > 3 && !taskCard.detailsOpen
+                                        text: "+" + (taskCard.resultItems.length - 3) + " sonuç daha"
+                                        color: theme.muted; font.pixelSize: 11
+                                    }
+                                }
+
+                                Text {
+                                    Layout.fillWidth: true
+                                    visible: !modelData.last_error && taskCard.resultText.length > 0
+                                    text: taskCard.resultText
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.Wrap
+                                    color: theme.text
+                                    font.pixelSize: 14
+                                    lineHeight: 1.25
+                                }
+                                SourceGrid { entries: taskCard.visibleResultItems }
+                            }
+
+                            // Readable fallback card when there are no structured items (reminders / error / plain text)
+                            Rectangle {
+                                visible: (taskCard.visibleResultItems.length === 0 || Boolean(modelData.last_error)) && taskCard.resultText.length > 0
+                                Layout.fillWidth: true
+                                implicitHeight: plainResTxt.implicitHeight + 18
+                                radius: 10
+                                color: theme.background
+                                border.width: 1
+                                border.color: modelData.last_error ? theme.dangerBorder : theme.borderSubtle
+                                Text {
+                                    id: plainResTxt
+                                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 9 }
+                                    text: taskCard.resultText
+                                    color: modelData.last_error ? theme.warning : theme.textSecondary
+                                    font.pixelSize: 13; wrapMode: Text.WordWrap
+                                    maximumLineCount: taskCard.detailsOpen ? 30 : 3
+                                    elide: Text.ElideRight
+                                    textFormat: Text.PlainText
+                                }
+                            }
+
+                            // Action bar + collapsible full details
+                            Flow {
+                                Layout.fillWidth: true
+                                spacing: 8
+
+                                ActionButton {
+                                    objectName: "taskRunBtn_" + (modelData.id || "")
+                                    compact: true
+                                    accentFill: modelData.status === "awaiting_approval"
+                                    glyph: modelData.status === "awaiting_approval" ? "check" : "play"
+                                    text: modelData.status === "awaiting_approval"
+                                        ? "Onayla"
+                                        : (modelData.status === "failed" || modelData.status === "cancelled" ? "Yeniden Dene" : "Çalıştır")
+                                    onClicked: {
+                                        if (modelData.status === "awaiting_approval") backend.automation.approveTask(modelData.id)
+                                        else if (modelData.status === "failed" || modelData.status === "cancelled") backend.automation.retryTask(modelData.id)
+                                        else backend.automation.runNow(modelData.id)
+                                    }
+                                }
+
+                                ActionButton {
+                                    objectName: "taskEditBtn_" + (modelData.id || "")
+                                    compact: true; quiet: true
+                                    glyph: "edit"
+                                    text: "Düzenle"
+                                    onClicked: root.loadTaskIntoForm(modelData)
+                                }
+
+                                ActionButton {
+                                    objectName: "taskResultToggle_" + (modelData.id || "")
+                                    compact: true; quiet: true
+                                    visible: taskCard.resultText.length > 0 || taskCard.resultItems.length > 3 || Boolean(modelData.description)
+                                    text: taskCard.detailsOpen
+                                        ? "Ayrıntıları gizle"
+                                        : (taskCard.resultItems.length > 3 ? ("Tüm sonuçlar (" + taskCard.resultItems.length + ")") : "Görev ayrıntıları")
+                                    onClicked: taskCard.detailsOpen = !taskCard.detailsOpen
+                                }
+
+                                ActionButton {
+                                    id: taskMenuBtn
+                                    objectName: "taskContextMenuBtn"
+                                    compact: true; quiet: true
+                                    text: "⋯"
+                                    hint: "Diğer işlemler"
+                                    onClicked: taskActionsMenu.open()
+                                    Menu {
+                                        id: taskActionsMenu
+                                        y: taskMenuBtn.height + 4
+                                        background: Rectangle {
+                                            implicitWidth: 168
+                                            color: theme.surface; border.color: theme.border; radius: theme.radiusControl
+                                        }
+                                        MenuItem {
+                                            text: "Yeniden Dene"
+                                            onTriggered: backend.automation.retryTask(modelData.id)
+                                            contentItem: Text { text: parent.text; color: theme.text; font.pixelSize: 12; verticalAlignment: Text.AlignVCenter; leftPadding: 8 }
+                                        }
+                                        MenuItem {
+                                            text: "İptal Et"
+                                            onTriggered: backend.automation.cancelTask(modelData.id)
+                                            contentItem: Text { text: parent.text; color: theme.warning; font.pixelSize: 12; verticalAlignment: Text.AlignVCenter; leftPadding: 8 }
+                                        }
+                                        MenuItem {
+                                            text: "Sil"
+                                            onTriggered: {
+                                                root.pendingDeleteTaskId = modelData.id
+                                                root.pendingDeleteTaskTitle = modelData.title || "Görev"
+                                                deleteTaskDialog.open()
+                                            }
+                                            contentItem: Text { text: parent.text; color: theme.danger; font.pixelSize: 12; verticalAlignment: Text.AlignVCenter; leftPadding: 8 }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Expandable Task Definition & Full Summary Details
+                            Rectangle {
+                                visible: taskCard.detailsOpen && Boolean(modelData.description)
+                                Layout.fillWidth: true
+                                implicitHeight: detCol.implicitHeight + 20
+                                radius: 10
+                                color: theme.background
+                                border.color: modelData.last_error ? theme.dangerBorder : theme.borderSubtle
+                                ColumnLayout {
+                                    id: detCol
+                                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
+                                    spacing: 6
+                                    Text {
+                                        visible: Boolean(modelData.description)
+                                        Layout.fillWidth: true
+                                        text: "Görev tanımı: " + (modelData.description || "")
+                                        color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- TAB 1: ÇALIŞMA GEÇMİŞİ (Dedicated History Tab) ----
+        UiScrollView {
+            id: runsScroll
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            visible: root.activeTab === 1
+
+            ColumnLayout {
+                width: Math.max(360, runsScroll.availableWidth - 6)
+                spacing: 12
+
+                Flow {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    TabAction { text: "Tümü (" + root.allRuns.length + ")"; selected: root.runFilter === "all"; quiet: !selected; implicitHeight: 30; onClicked: root.runFilter = "all" }
+                    TabAction { text: "Tamamlanan"; selected: root.runFilter === "completed"; quiet: !selected; implicitHeight: 30; onClicked: root.runFilter = "completed" }
+                    TabAction {
+                        text: root.failedRunCount > 0 ? ("Başarısız (" + root.failedRunCount + ")") : "Başarısız"
+                        selected: root.runFilter === "failed"; quiet: !selected; implicitHeight: 30
+                        onClicked: root.runFilter = "failed"
+                    }
+                }
+
+                EmptyState {
+                    visible: root.filteredRuns.length === 0
+                    Layout.fillWidth: true
+                    glyph: "clock"
+                    text: "Bu filtrede gösterilecek çalışma kaydı bulunmuyor."
+                }
+
+                Repeater {
+                    model: root.filteredRuns
+                    delegate: SurfaceCard {
+                        id: runCard
+                        property bool technical: false
+                        required property var modelData
+                        property bool expanded: false
+                        readonly property color rTone: root.statusColor(modelData.status)
+                        Layout.fillWidth: true
+                        implicitHeight: runCol.implicitHeight + 28
+                        radius: theme.radiusCard
+                        border.color: modelData.status === "failed" ? theme.dangerBorder : theme.border
+
+                        ColumnLayout {
+                            id: runCol
+                            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 14 }
+                            spacing: 8
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 10
+                                LineIcon {
+                                    width: 17; height: 17
+                                    kind: modelData.status === "completed" ? "check" : (modelData.status === "failed" ? "alert" : "clock")
+                                    ink: runCard.rTone
+                                }
+                                Text {
+                                    Layout.fillWidth: true; Layout.minimumWidth: 0
+                                    text: modelData.task_title || "Görev"
+                                    color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold
+                                    elide: Text.ElideRight; textFormat: Text.PlainText
+                                }
+                                Rectangle {
+                                    radius: 8; implicitHeight: 22; implicitWidth: rSt.implicitWidth + 12
+                                    color: Qt.rgba(runCard.rTone.r, runCard.rTone.g, runCard.rTone.b, 0.14)
+                                    border.color: Qt.rgba(runCard.rTone.r, runCard.rTone.g, runCard.rTone.b, 0.36)
+                                    Text { id: rSt; anchors.centerIn: parent; text: root.statusLabel(modelData.status); color: runCard.rTone; font.pixelSize: 10; font.weight: Font.DemiBold }
+                                }
+                                Text {
+                                    text: (modelData.started_tr || "") + " · " + root.formatDuration(modelData.duration_ms)
+                                    color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText
+                                }
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                visible: Boolean(modelData.summary || modelData.error)
+                                spacing: 8
+                                Text {
+                                    Layout.fillWidth: true
+                                    visible: !runCard.expanded
+                                    text: modelData.error_plain_tr || modelData.caption || (modelData.cards && modelData.cards.length ? modelData.cards[0].title : modelData.error || "")
+                                    color: modelData.error ? theme.warning : theme.textSecondary
+                                    font.pixelSize: 12; maximumLineCount: 1; elide: Text.ElideRight; textFormat: Text.PlainText
+                                }
+                                Item { Layout.fillWidth: true; visible: runCard.expanded }
+                                ActionButton {
+                                    compact: true; quiet: true; implicitHeight: 26
+                                    objectName: "automationRunDetails_" + modelData.run_id
+                                    text: runCard.expanded ? "Ayrıntıları gizle" : "Ayrıntılar"
+                                    onClicked: runCard.expanded = !runCard.expanded
+                                }
+                            }
+
+                            Rectangle {
+                                visible: runCard.expanded && Boolean(modelData.summary || modelData.error || (Array.isArray(modelData.result_items) && modelData.result_items.length > 0))
+                                Layout.fillWidth: true
+                                implicitHeight: runDetCol.implicitHeight + 20
+                                radius: 10
+                                color: theme.background
+                                border.color: modelData.error ? theme.dangerBorder : theme.borderSubtle
+                                ColumnLayout {
+                                    id: runDetCol
+                                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
+                                    spacing: 8
+                                    TextEdit {
+                                        id: runDetTxt
+                                        visible: Boolean(modelData.caption || modelData.error)
+                                        Layout.fillWidth: true
+                                        readOnly: true; selectByMouse: true; wrapMode: TextEdit.Wrap
+                                        textFormat: TextEdit.PlainText
+                                        color: modelData.error ? theme.warning : theme.textSecondary
+                                        font.pixelSize: 13
+                                        text: modelData.error_plain_tr || modelData.caption || (modelData.cards && modelData.cards.length ? modelData.cards[0].title : modelData.error || "")
+                                    }
+                                    SourceGrid { entries: runCard.expanded ? (modelData.cards || modelData.result_items || []) : [] }
+                                    ActionButton {
+                                        visible: Boolean(modelData.error && modelData.error_plain_tr && modelData.error !== modelData.error_plain_tr)
+                                        text: runCard.technical ? "Teknik ayrıntıları gizle" : "Teknik ayrıntılar"
+                                        quiet: true
+                                        onClicked: runCard.technical = !runCard.technical
+                                    }
+                                    TextEdit {
+                                        visible: runCard.technical && Boolean(modelData.error && modelData.error_plain_tr && modelData.error !== modelData.error_plain_tr)
+                                        Layout.fillWidth: true
+                                        readOnly: true; selectByMouse: true; wrapMode: TextEdit.Wrap
+                                        textFormat: TextEdit.PlainText
+                                        color: theme.muted
+                                        font.family: "monospace"
+                                        font.pixelSize: 11
+                                        text: "Teknik ayrıntı: " + String(modelData.error || "")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    UiDialog {
+        id: deleteTaskDialog
+        objectName: "deleteTaskConfirmDialog"
+        parent: Overlay.overlay
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(parent ? parent.width - 40 : 420, 420)
+        title: "Görevi sil"
+        ColumnLayout {
+            Layout.fillWidth: true; spacing: 14
+            Text {
+                Layout.fillWidth: true
+                text: "'" + root.pendingDeleteTaskTitle + "' görevini kalıcı olarak silmek istiyor musunuz?"
+                color: theme.textSecondary; font.pixelSize: 13; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+            }
+            RowLayout {
+                Layout.fillWidth: true; spacing: 8
+                Item { Layout.fillWidth: true }
+                ActionButton { text: "Vazgeç"; quiet: true; onClicked: deleteTaskDialog.close() }
+                ActionButton {
+                    text: "Sil"; primary: true; tone: "danger"
+                    onClicked: {
+                        if (root.pendingDeleteTaskId) backend.automation.deleteTask(root.pendingDeleteTaskId)
+                        root.pendingDeleteTaskId = ""
+                        deleteTaskDialog.close()
+                    }
+                }
+            }
+        }
+    }
+}

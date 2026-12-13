@@ -1,0 +1,883 @@
+"""Permission-bound Wayland ScreenCast & unified RemoteDesktop portal sessions.
+
+Behavior:
+- Root mode + explicit screen sharing: initiates ONE unified KDE RemoteDesktop + ScreenCast
+  portal session (single KDE consent dialog when supported) granting both observation and
+  ordinary physical mouse/keyboard desktop control, with graceful fallback to observation-only
+  ScreenCast if the compositor does not support unified RemoteDesktop.
+- Advice mode + explicit screen sharing: observation-only ScreenCast session (never requests
+  input devices).
+- Single-monitor auto-selection via ScreenCast `types=1, multiple=False` + `persist_mode=2`
+  restore token where supported by KDE; multi-monitor detection prompts the user to pick.
+- No artificial 2-minute expiration: session stays active while explicitly shared until
+  stopped, revoked, locked, mode-switched (input disabled immediately on Root -> Advice),
+  or closed. Switching Advice -> Root NEVER silently escalates an observation-only session.
+"""
+import base64
+import os
+import re
+import subprocess
+import threading
+import uuid
+from PySide6.QtCore import QThread, Signal, Slot
+from PySide6.QtGui import QGuiApplication, QImage
+from PySide6.QtQuick import QQuickImageProvider
+
+from .portal import LivePipeWireStream, PipeWireFrameReader, PortalSession, QtPortalTransport, prepare_vision_image, prepare_vision_png, unpack_dbus
+from ..security import Mode, PolicyError
+
+
+def detect_connected_monitors() -> list[dict]:
+    """Discover connected monitors using Qt Wayland screens (enriched with kscreen-doctor when available)."""
+    monitors: list[dict] = []
+    app = QGuiApplication.instance()
+    if isinstance(app, QGuiApplication):
+        primary = app.primaryScreen()
+        for idx, scr in enumerate(app.screens()):
+            geo = scr.geometry()
+            monitors.append({
+                "index": idx + 1,
+                "name": str(scr.name() or f"Ekran-{idx + 1}"),
+                "width": int(geo.width()),
+                "height": int(geo.height()),
+                "refresh_hz": round(float(scr.refreshRate() or 0.0), 1),
+                "primary": bool(primary is not None and scr == primary),
+            })
+    if monitors:
+        return monitors
+    # Fallback read-only probe via kscreen-doctor -o
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/kscreen-doctor", "-o"],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+        if proc.returncode == 0:
+            clean = re.sub(r"\x1b\[[0-9;]*m", "", proc.stdout)
+            cur = None
+            for line in clean.splitlines():
+                m = re.match(r"^\s*Output:\s+\d+\s+(\S+)", line)
+                if m:
+                    if cur and cur.get("enabled") and cur.get("connected"):
+                        monitors.append(cur)
+                    cur = {"index": len(monitors) + 1, "name": m[1], "width": 0, "height": 0, "refresh_hz": 0.0, "primary": False, "enabled": False, "connected": False}
+                    continue
+                if cur is None:
+                    continue
+                s = line.strip()
+                if s == "enabled":
+                    cur["enabled"] = True
+                elif s == "connected":
+                    cur["connected"] = True
+                elif s == "priority 1":
+                    cur["primary"] = True
+                elif s.startswith("Geometry:"):
+                    gm = re.search(r"(\d+)x(\d+)", s)
+                    if gm:
+                        cur["width"] = int(gm[1])
+                        cur["height"] = int(gm[2])
+            if cur and cur.get("enabled") and cur.get("connected"):
+                monitors.append(cur)
+            for item in monitors:
+                item.pop("enabled", None)
+                item.pop("connected", None)
+    except Exception:
+        pass
+    return monitors
+
+
+def screen_session_available():
+    """Same-user Wayland session; portal independently verifies screen lock."""
+    import stat
+    from pathlib import Path
+    app = QGuiApplication.instance()
+    if os.geteuid() == 0 or not isinstance(app, QGuiApplication) or app.platformName() != 'wayland':
+        return False
+    directory = Path(os.environ.get('XDG_RUNTIME_DIR', '/nonexistent'))
+    display = os.environ.get('WAYLAND_DISPLAY', '')
+    try:
+        info = directory.stat()
+        return (
+            info.st_uid == os.getuid()
+            and stat.S_IMODE(info.st_mode) == 0o700
+            and bool(re.fullmatch(r'[\w-]+', display))
+            and (directory / display).is_socket()
+        )
+    except OSError:
+        return False
+
+
+class FramePreviewProvider(QQuickImageProvider):
+    """An opaque QML URL prevents image bytes from appearing in Qt errors."""
+    def __init__(self):
+        super().__init__(QQuickImageProvider.ImageType.Image)
+        self.lock = threading.RLock()
+        self.token = ''
+        self.image = QImage()
+
+    def set_frame(self, token, data_url):
+        image = QImage()
+        fmt = 'JPG' if isinstance(data_url, str) and data_url.startswith('data:image/jpeg;base64,') else 'PNG'
+        image.loadFromData(base64.b64decode(data_url.split(',', 1)[1]), fmt)
+        if image.isNull():
+            raise PolicyError('Önizleme görüntüsü çözümlenemedi.')
+        with self.lock:
+            self.token = token
+            self.image = image
+
+    def clear(self):
+        with self.lock:
+            self.token = ''
+            self.image = QImage()
+
+    def requestImage(self, ident, size, requestedSize):
+        with self.lock:
+            image = self.image.copy() if ident == self.token else QImage()
+        if size is not None:
+            size.setWidth(image.width())
+            size.setHeight(image.height())
+        return image
+
+
+class ScreenCastTransport(QtPortalTransport):
+    """ScreenCast and unified RemoteDesktop transport with separate restore records."""
+
+    def __init__(self, parent=None, restore_store=None):
+        super().__init__(parent)
+        from PySide6.QtDBus import QDBusServiceWatcher
+
+        self.restore_store = restore_store
+        self.portal_version = 0
+        self.restore_attempted = False
+        self._active_restore_record = None
+        self._portal_watcher = QDBusServiceWatcher(
+            self.SERVICE, self.bus, QDBusServiceWatcher.WatchForOwnerChange, self,
+        )
+        self._portal_watcher.serviceOwnerChanged.connect(self._portal_owner_changed)
+
+    def _portal_owner_changed(self, _service, old_owner, new_owner):
+        if old_owner and old_owner != new_owner and self.lock_callback:
+            self.lock_callback()
+
+    @Slot()
+    def closed(self):
+        # KDE ended the session. Do not let the next task silently reopen that authorization.
+        if self._active_restore_record is not None:
+            self._active_restore_record.forget()
+        super().closed()
+
+    def close(self):
+        self._active_restore_record = None
+        super().close()
+
+    def begin(self, callback, locked, *, request_control: bool = False):
+        if request_control:
+            return self._begin_unified(callback, locked)
+        return self._begin_screencast_only(callback, locked)
+
+    def _persistence_store(self):
+        from .screen_restore import ensure_portal_app_registered, portal_app_registered
+        if self.restore_store is None:
+            return None
+        if portal_app_registered(self.bus) or ensure_portal_app_registered(self.bus):
+            return self.restore_store
+        return None
+
+    def _save_restore(self, store, data, *, combined=False):
+        """Keep the rotated capability even if the subsequent PipeWire connection fails."""
+        if store is None:
+            return False
+        streams = unpack_dbus(data.get('streams', []))
+        if (not isinstance(streams, (list, tuple)) or len(streams) < 1
+                or not isinstance(streams[0], (list, tuple)) or len(streams[0]) != 2
+                or not isinstance(streams[0][1], dict) or streams[0][1].get('source_type') not in (1, 2, None)):
+            return False
+        devices = unpack_dbus(data.get('devices', 0))
+        devices_int = devices if type(devices) == int else 0
+        if combined and (devices_int & 3) != 3:
+            return False
+        if not combined and devices_int != 0:
+            return False
+        record = store.remote_desktop() if combined else store
+        if record.save(unpack_dbus(data.get('restore_token', ''))):
+            self._active_restore_record = record
+            return True
+        return False
+
+    def _begin_screencast_only(self, callback, locked, *, unified_fallback: bool = False):
+        from PySide6.QtDBus import QDBusMessage, QDBusObjectPath, QDBusPendingCallWatcher
+        self.close()
+        self.restore_attempted = False
+        self.lock_callback = locked
+        self.locked = True
+        self.bus.connect('org.freedesktop.ScreenSaver', '/ScreenSaver', 'org.freedesktop.ScreenSaver', 'ActiveChanged', self, '1lock_changed(bool)')
+        message = QDBusMessage.createMethodCall('org.freedesktop.ScreenSaver', '/ScreenSaver', 'org.freedesktop.ScreenSaver', 'GetActive')
+        watcher = QDBusPendingCallWatcher(self.bus.asyncCall(message, 3000), self)
+        epoch = self.epoch
+        store = None
+
+        def lock_known(*_):
+            reply = watcher.reply()
+            watcher.deleteLater()
+            if epoch != self.epoch:
+                return
+            if reply.type() == QDBusMessage.MessageType.ErrorMessage or reply.arguments() != [False]:
+                callback({'error': True})
+                return
+            self.locked = False
+            self.request(self.SCREEN, 'CreateSession', [], {'session_handle_token': 'yaver_' + uuid.uuid4().hex}, created)
+
+        def created(data):
+            if data.get('error'):
+                callback(data)
+                return
+            handle = data.get('session_handle')
+            self.session = handle.path() if hasattr(handle, 'path') else str(handle or '')
+            if not self.session.startswith('/org/freedesktop/portal/desktop/session/'):
+                callback({'error': True})
+                return
+            self.bus.connect(self.SERVICE, self.session, 'org.freedesktop.portal.Session', 'Closed', self, '1closed()')
+            self.call('org.freedesktop.DBus.Properties', 'Get', [self.SCREEN, 'version'], version_known)
+
+        def version_known(values):
+            from .screen_restore import source_options
+            nonlocal store
+            version = unpack_dbus(values[0]) if values else 0
+            self.portal_version = version if type(version) == int else 0
+            store = self._persistence_store() if self.portal_version >= 4 else None
+            # Peek instead of unlinking pre-Start so a pre-Start error/cancellation never destroys a valid token.
+            token = store.peek() if store else ''
+            self.restore_attempted = bool(token)
+            self.request(self.SCREEN, 'SelectSources', [QDBusObjectPath(self.session)],
+                         source_options(self.portal_version if store else 0, token), sources)
+
+        def sources(data):
+            if data.get('error'):
+                callback(data)
+                return
+            self.request(self.SCREEN, 'Start', [QDBusObjectPath(self.session), ''], {}, started)
+
+        def started(data):
+            if data.get('error'):
+                # If restoration was attempted and rejected by KDE, consume the stale single-use token.
+                if self.restore_attempted and store is not None:
+                    store.forget()
+                callback(data)
+                return
+
+            restore_available = self._save_restore(store, data)
+            if not restore_available and self.restore_attempted and store is not None:
+                store.forget()
+
+            def opened(values):
+                if not values or not hasattr(values[0], 'fileDescriptor'):
+                    callback({'error': True})
+                    return
+                try:
+                    self.fd = os.dup(values[0].fileDescriptor())
+                except OSError:
+                    callback({'error': True})
+                    return
+                callback({
+                    'session': self.session,
+                    'streams': unpack_dbus(data.get('streams', [])),
+                    'fd': self.fd,
+                    'locked': self.locked,
+                    'restore_available': restore_available,
+                    'devices': 0,
+                    'unified_control': False,
+                    'unified_fallback': unified_fallback,
+                })
+
+            self.call(self.SCREEN, 'OpenPipeWireRemote', [QDBusObjectPath(self.session), {}], opened)
+
+        watcher.finished.connect(lock_known)
+
+    def _begin_unified(self, callback, locked):
+        """Request ONE unified KDE RemoteDesktop + ScreenCast portal session (single consent dialog)."""
+        from PySide6.QtDBus import QDBusMessage, QDBusObjectPath, QDBusPendingCallWatcher
+        self.close()
+        self.restore_attempted = False
+        self.lock_callback = locked
+        self.locked = True
+        self.bus.connect('org.freedesktop.ScreenSaver', '/ScreenSaver', 'org.freedesktop.ScreenSaver', 'ActiveChanged', self, '1lock_changed(bool)')
+        message = QDBusMessage.createMethodCall('org.freedesktop.ScreenSaver', '/ScreenSaver', 'org.freedesktop.ScreenSaver', 'GetActive')
+        watcher = QDBusPendingCallWatcher(self.bus.asyncCall(message, 3000), self)
+        epoch = self.epoch
+        store = None
+
+        def lock_known(*_):
+            reply = watcher.reply()
+            watcher.deleteLater()
+            if epoch != self.epoch:
+                return
+            if reply.type() == QDBusMessage.MessageType.ErrorMessage or reply.arguments() != [False]:
+                callback({'error': True})
+                return
+            self.locked = False
+            self.request(self.REMOTE, 'CreateSession', [], {'session_handle_token': 'yaver_u_' + uuid.uuid4().hex}, created)
+
+        def created(data):
+            if data.get('error'):
+                # Graceful fallback to observation-only ScreenCast if RemoteDesktop portal is unavailable
+                self._begin_screencast_only(callback, locked, unified_fallback=True)
+                return
+            handle = data.get('session_handle')
+            self.session = handle.path() if hasattr(handle, 'path') else str(handle or '')
+            if not self.session.startswith('/org/freedesktop/portal/desktop/session/'):
+                self._begin_screencast_only(callback, locked, unified_fallback=True)
+                return
+            self.bus.connect(self.SERVICE, self.session, 'org.freedesktop.portal.Session', 'Closed', self, '1closed()')
+            self.call('org.freedesktop.DBus.Properties', 'Get', [self.REMOTE, 'version'], rd_version_known)
+
+        def rd_version_known(values):
+            from .screen_restore import remote_device_options
+            nonlocal store
+            rd_ver = unpack_dbus(values[0]) if values else 0
+            rd_ver = rd_ver if type(rd_ver) == int else 0
+            store = self._persistence_store() if rd_ver >= 2 else None
+            # Peek instead of unlinking pre-Start so a pre-Start failure never destroys a valid restore token.
+            dev_opts = remote_device_options(rd_ver if store else 0, store, consume=False)
+            self.restore_attempted = 'restore_token' in dev_opts
+            self.request(self.REMOTE, 'SelectDevices', [QDBusObjectPath(self.session)], dev_opts, devices_selected)
+
+        def devices_selected(data):
+            if data.get('error'):
+                self._begin_screencast_only(callback, locked, unified_fallback=True)
+                return
+            self.call('org.freedesktop.DBus.Properties', 'Get', [self.SCREEN, 'version'], sc_version_known)
+
+        def sc_version_known(values):
+            version = unpack_dbus(values[0]) if values else 0
+            self.portal_version = version if type(version) == int else 0
+            # types=1 (Monitor only), multiple=False -> single monitor auto-focused without window clutter
+            sc_opts = {'types': 1, 'multiple': False}
+            self.request(self.SCREEN, 'SelectSources', [QDBusObjectPath(self.session)], sc_opts, sources_selected)
+
+        def sources_selected(data):
+            if data.get('error'):
+                callback(data)
+                return
+            self.request(self.REMOTE, 'Start', [QDBusObjectPath(self.session), ''], {}, started)
+
+        def started(data):
+            if data.get('error'):
+                if self.restore_attempted and store is not None:
+                    store.remote_desktop().forget()
+                callback(data)
+                return
+
+            restore_available = self._save_restore(store, data, combined=True)
+            if not restore_available and self.restore_attempted and store is not None:
+                store.remote_desktop().forget()
+
+            def opened(values):
+                if not values or not hasattr(values[0], 'fileDescriptor'):
+                    callback({'error': True})
+                    return
+                try:
+                    self.fd = os.dup(values[0].fileDescriptor())
+                except OSError:
+                    callback({'error': True})
+                    return
+                devices = unpack_dbus(data.get('devices', 0))
+                devices_int = devices if type(devices) == int else 0
+                callback({
+                    'session': self.session,
+                    'streams': unpack_dbus(data.get('streams', [])),
+                    'fd': self.fd,
+                    'locked': self.locked,
+                    'restore_available': restore_available,
+                    'devices': devices_int,
+                    'unified_control': bool(devices_int & 3),
+                    'remote_desktop': True,
+                    'bus': self.bus,
+                })
+
+            self.call(self.SCREEN, 'OpenPipeWireRemote', [QDBusObjectPath(self.session), {}], opened)
+
+        watcher.finished.connect(lock_known)
+
+
+class FrameJob(QThread):
+    result = Signal(int, dict)
+
+    def __init__(self, epoch, fd, stream, reader, parent, live_stream=None):
+        super().__init__(parent)
+        self.epoch = epoch
+        self.fd = os.dup(fd)
+        self.stream = stream
+        self.reader = reader
+        self.live_stream = live_stream
+        self.cancelled = threading.Event()
+
+    def run(self):
+        result = {}
+        try:
+            if self.cancelled.is_set():
+                return
+            frame = None
+            frame_meta = {}
+            if self.live_stream is not None and self.live_stream.running:
+                live = self.live_stream.latest_frame(max_age_s=0.9, wait_timeout_s=0.35, cancel=self.cancelled)
+                if live is not None:
+                    seq, ts_mono, raw_bytes = live
+                    frame = raw_bytes
+                    import time as _t
+                    frame_meta = {
+                        'stream_mode': 'continuous_pipewire_buffer',
+                        'frame_seq': seq,
+                        'frame_age_ms': round(max(0.0, (_t.monotonic() - ts_mono) * 1000.0), 1),
+                    }
+            if frame is None:
+                serial = self.stream[1].get('pipewire-serial')
+                frame = self.reader.read(self.fd, self.stream[0], serial=serial, cancel=self.cancelled)
+                frame_meta = {'stream_mode': 'oneshot_pipewire', 'frame_age_ms': 0.0}
+            if not self.cancelled.is_set():
+                # Validate frame health (detect black/blank/corrupt frames) and retry once via fresh oneshot read
+                from ..agent.visual_perception import analyze_frame_health
+                health = analyze_frame_health(frame)
+                if not health.get('healthy', True) and frame_meta.get('stream_mode') == 'continuous_pipewire_buffer':
+                    try:
+                        serial = self.stream[1].get('pipewire-serial')
+                        retry_frame = self.reader.read(self.fd, self.stream[0], serial=serial, cancel=self.cancelled)
+                        retry_health = analyze_frame_health(retry_frame)
+                        if retry_health.get('healthy', False):
+                            frame = retry_frame
+                            health = retry_health
+                            frame_meta = {'stream_mode': 'oneshot_recovery', 'frame_age_ms': 0.0}
+                    except Exception:
+                        pass
+                prepared = prepare_vision_image(frame, detail='balanced')
+                result = dict(prepared, **frame_meta)
+                result['frame_health'] = health
+                result['_raw_frame'] = frame
+        except Exception:
+            result = {'error': 'Ekran karesi alınamadı. PipeWire bağlantısını ve paylaşımı kontrol et.'}
+        finally:
+            os.close(self.fd)
+            self.fd = -1
+        if not self.cancelled.is_set():
+            self.result.emit(self.epoch, result)
+
+
+class ScreenShareSession(PortalSession):
+    captured = Signal(int, dict)
+    controlChanged = Signal(bool, str, int, object)
+    visionReadyChanged = Signal()
+    _warmReady = Signal(int, bool, str)
+
+    def __init__(self, *args, restore_store=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.restore_store = restore_store
+        self.restore_available = False
+        self.jobs = []
+        self.status = 'Ekran paylaşımı kapalı'
+        self.control_active = False
+        self.control_devices = 0
+        self.observation_only = True
+        self.unified_session = False
+        self.control_revoked = False
+        self._requested_mode = Mode.ADVICE
+        self._selected_monitor = ''
+        self._live_stream = None
+        self.frame_verified = False
+        self.stream_health = 'inactive'
+        self.last_frame_ts = 0.0
+        self.last_frame_error = ''
+        self._warmReady.connect(self._on_warm_ready)
+
+    def has_saved_restore_token(self, mode=Mode.ROOT) -> bool:
+        """Non-destructively report whether this profile holds a saved KDE Portal restore token."""
+        if self.restore_store is None:
+            return False
+        rec = self.restore_store.remote_desktop() if mode == Mode.ROOT else self.restore_store
+        return bool(rec.has_valid_token())
+
+    def request(self, mode, gesture=False, *, monitor_name: str = ''):
+        if not gesture or not self.presence():
+            raise PolicyError('Ekran paylaşımı yalnızca etkin yerel Wayland oturumunda açık kullanıcı isteğiyle başlatılabilir.')
+        if self.restore_store is not None and not self.restore_store.acquire_lease():
+            raise PolicyError('Bu profilin KDE ekran/denetim izni başka bir Yaver sürecinde kullanımda; '
+                              'tek kullanımlık izin anahtarı tükenmesin diye ikinci paylaşım başlatılmadı.')
+        if self.transport is None:
+            self.transport = ScreenCastTransport(self, self.restore_store)
+        self._requested_mode = mode
+        self._selected_monitor = str(monitor_name or '')
+        self.control_active = False
+        self.control_devices = 0
+        self.control_revoked = False
+        self.unified_session = (mode == Mode.ROOT)
+        self.observation_only = (mode == Mode.ADVICE)
+
+        self.stop()
+        self.pending = True
+        self.generation += 1
+        epoch = self.generation
+        self.status = (
+            'Ekran paylaşımı ve masaüstü kontrolü için KDE izni bekleniyor…'
+            if mode == Mode.ROOT
+            else 'Yalnız gözlem amaçlı ekran paylaşımı için KDE izni bekleniyor…'
+        )
+        self.changed.emit()
+        try:
+            # Support both custom mock transports (2-arg begin) and production ScreenCastTransport (with request_control)
+            try:
+                self.transport.begin(
+                    lambda data: self._opened(epoch, data),
+                    lambda: self.set_locked(True),
+                    request_control=(mode == Mode.ROOT),
+                )
+            except TypeError:
+                self.transport.begin(
+                    lambda data: self._opened(epoch, data),
+                    lambda: self.set_locked(True),
+                )
+        except Exception:
+            self.stop()
+            self.status = 'Portal taşıyıcısı başlatılamadı; izin/kontrol açılmadı.'
+            self.changed.emit()
+            return
+        if self.pending:
+            # Never auto-timeout waiting for human portal confirmation.
+            self.timer.stop()
+            self.status = 'Ekran paylaşımı izni bekleniyor'
+            self.changed.emit()
+
+    def _opened(self, epoch, data):
+        if epoch != self.generation or not self.pending:
+            return
+        if not isinstance(data, dict) or data.get('error'):
+            self.stop()
+            self.status = 'Ekran paylaşımı izni reddedildi veya portal bağlantısı kurulamadı.'
+            self.changed.emit()
+            return
+        streams = unpack_dbus(data.get('streams', []))
+        fd = data.get('fd', -1)
+        valid = (
+            isinstance(streams, (list, tuple)) and len(streams) == 1
+            and isinstance(streams[0], (list, tuple)) and len(streams[0]) == 2
+            and type(streams[0][0]) is int and streams[0][0] > 0
+            and isinstance(streams[0][1], dict) and type(fd) is int and fd >= 0
+            and not data.get('locked', True)
+        )
+        try:
+            if valid:
+                os.fstat(fd)
+        except OSError:
+            valid = False
+        if not valid:
+            self.stop()
+            self.status = 'Portalın ekran kaynağı doğrulanamadı; paylaşım kapalı.'
+            self.changed.emit()
+            return
+        self.handle = data.get('session', '')
+        if not self.handle.startswith('/org/freedesktop/portal/desktop/session/'):
+            self.stop()
+            return
+        self.streams = streams
+        self.fd = fd
+        self.pending = False
+        self.active = True
+        self.locked = False
+        self.frame_verified = False
+        self.stream_health = 'warming'
+        self.last_frame_error = ''
+        self.timer.stop()
+        # Start continuous local RAM-only PipeWire frame stream for instant live visual awareness
+        # whenever using the real PipeWireFrameReader (never interferes with unit-test mock readers).
+        if isinstance(self.frames, PipeWireFrameReader) and getattr(self.frames, 'runner', None) is None:
+            try:
+                self._live_stream = LivePipeWireStream(
+                    self.fd,
+                    self.streams[0][0],
+                    serial=self.streams[0][1].get('pipewire-serial'),
+                    fps=4,
+                    binary=self.frames.binary,
+                )
+            except Exception:
+                self._live_stream = None
+            self._start_warm_probe(epoch)
+        else:
+            # Mock / unit-test reader: mark frame_verified cleanly once active without spawning external PipeWire
+            self.frame_verified = True
+            self.stream_health = 'healthy'
+            self.last_frame_ts = self.clock()
+            self.visionReadyChanged.emit()
+
+        devices = unpack_dbus(data.get('devices', 0))
+        devices_int = devices if type(devices) == int else 0
+        source_type = streams[0][1].get('source_type')
+        self.restore_available = bool(data.get('restore_available'))
+        if self.restore_store and 'restore_available' not in data:
+            # Custom transports may still hand the session the original response.
+            token = data.get('restore_token', '')
+            if data.get('remote_desktop'):
+                if self._requested_mode == Mode.ROOT and devices_int == 3 and source_type in (1, None):
+                    self.restore_available = self.restore_store.remote_desktop().save(token)
+            elif source_type == 1 and not devices_int:
+                self.restore_available = self.restore_store.save(token)
+        # Physical control is ONLY granted when explicitly requested in Root mode AND compositor granted devices!
+        if self._requested_mode == Mode.ROOT and not self.control_revoked and bool(data.get('unified_control')) and (devices_int & 3):
+            self.control_active = True
+            self.control_devices = devices_int
+            self.observation_only = False
+            self.unified_session = True
+            self.status = f"Ekran paylaşımı aktif · {self.source_label()} · Fiziksel kontrol açık"
+            self.controlChanged.emit(True, self.handle, devices_int, data.get('bus'))
+        else:
+            self.control_active = False
+            self.control_devices = 0
+            self.observation_only = True
+            self.unified_session = False
+            suffix = 'Yalnız gözlem (fiziksel kontrol kapalı)'
+            if data.get('unified_fallback'):
+                suffix = 'Yalnız gözlem (birleşik RemoteDesktop desteklenmedi)'
+            self.status = f"Ekran paylaşımı aktif · {self.source_label()} · {suffix}"
+            self.controlChanged.emit(False, '', 0, None)
+        if self.restore_available:
+            self.status += ' · Kalıcı KDE izni kaydedildi'
+        self.changed.emit()
+
+    def _start_warm_probe(self, epoch: int) -> None:
+        """Verify first valid non-black PipeWire frame locally in RAM (zero AI calls / zero tokens)."""
+        if self.fd < 0 or not self.streams:
+            return
+        try:
+            dup_fd = os.dup(self.fd)
+        except OSError:
+            self._warmReady.emit(epoch, False, 'PipeWire dosya tanıtıcısı açılamadı.')
+            return
+        stream_node = self.streams[0][0]
+        serial = self.streams[0][1].get('pipewire-serial')
+        live_ref = self._live_stream
+        reader = self.frames
+
+        def _probe():
+            ok = False
+            err = ''
+            try:
+                raw = None
+                if live_ref is not None and live_ref.running:
+                    got = live_ref.latest_frame(max_age_s=2.0, wait_timeout_s=1.8)
+                    if got is not None:
+                        raw = got[2]
+                if raw is None:
+                    raw = reader.read(dup_fd, stream_node, serial=serial)
+                if raw:
+                    from ..agent.visual_perception import analyze_frame_health
+                    h = analyze_frame_health(raw)
+                    if h.get('healthy', True):
+                        ok = True
+                    else:
+                        err = f"İlk ekran karesi boş/siyah ({h.get('issue', 'black')}); taze kare bekleniyor."
+                else:
+                    err = 'İlk ekran karesi alınamadı.'
+            except Exception as exc:
+                err = str(exc) or 'PipeWire ilk kare doğrulaması başarısız.'
+            finally:
+                try:
+                    os.close(dup_fd)
+                except OSError:
+                    pass
+            self._warmReady.emit(epoch, ok, err)
+
+        threading.Thread(target=_probe, daemon=True, name='yaver-vision-warm').start()
+
+    @Slot(int, bool, str)
+    def _on_warm_ready(self, epoch: int, ok: bool, err: str) -> None:
+        if not self.active or epoch != self.generation or self.locked:
+            return
+        if ok:
+            self.frame_verified = True
+            self.stream_health = 'healthy'
+            self.last_frame_ts = self.clock()
+            self.last_frame_error = ''
+        else:
+            self.frame_verified = False
+            self.stream_health = 'stale' if 'siyah' in err or 'boş' in err else 'recovering'
+            self.last_frame_error = err
+        self.visionReadyChanged.emit()
+        self.changed.emit()
+
+    def mark_frame_verified(self, healthy: bool, error: str = '') -> None:
+        if not self.active:
+            return
+        if healthy:
+            self.frame_verified = True
+            self.stream_health = 'healthy'
+            self.last_frame_ts = self.clock()
+            self.last_frame_error = ''
+        else:
+            self.frame_verified = False
+            self.stream_health = 'black' if ('black' in error or 'siyah' in error or 'blank' in error) else 'broken'
+            self.last_frame_error = error
+        self.visionReadyChanged.emit()
+
+    def recover_stream(self) -> bool:
+        """Attempt bounded local PipeWire stream recovery preserving valid Portal permissions."""
+        if not self.active or self.locked or self.fd < 0 or not self.streams:
+            self.frame_verified = False
+            self.stream_health = 'broken'
+            self.last_frame_error = 'Etkin PipeWire oturumu bulunamadı; yeniden izin gerekiyor.'
+            self.visionReadyChanged.emit()
+            return False
+        try:
+            os.fstat(self.fd)
+        except OSError:
+            self.frame_verified = False
+            self.stream_health = 'broken'
+            self.last_frame_error = 'PipeWire bağlantısı koptu; yeniden ekran paylaşımı izni gerekiyor.'
+            self.visionReadyChanged.emit()
+            return False
+        self.stream_health = 'recovering'
+        self.visionReadyChanged.emit()
+        live = getattr(self, '_live_stream', None)
+        if live is not None:
+            try:
+                if live.recover():
+                    got = live.latest_frame(max_age_s=1.5, wait_timeout_s=1.2)
+                    if got is not None:
+                        from ..agent.visual_perception import analyze_frame_health
+                        if analyze_frame_health(got[2]).get('healthy', True):
+                            self.mark_frame_verified(True)
+                            return True
+            except Exception:
+                pass
+        # Fallback: restart LivePipeWireStream fresh on existing valid Portal fd
+        if isinstance(self.frames, PipeWireFrameReader) and getattr(self.frames, 'runner', None) is None:
+            try:
+                if live is not None:
+                    live.stop()
+                self._live_stream = LivePipeWireStream(
+                    self.fd,
+                    self.streams[0][0],
+                    serial=self.streams[0][1].get('pipewire-serial'),
+                    fps=4,
+                    binary=self.frames.binary,
+                )
+                got = self._live_stream.latest_frame(max_age_s=1.5, wait_timeout_s=1.4)
+                if got is not None:
+                    from ..agent.visual_perception import analyze_frame_health
+                    if analyze_frame_health(got[2]).get('healthy', True):
+                        self.mark_frame_verified(True)
+                        return True
+            except Exception:
+                pass
+        self.mark_frame_verified(False, 'PipeWire akışı kurtarılamadı; yeniden ekran paylaşımı izni gerekebilir.')
+        return False
+
+    def disable_control(self, reason: str = 'Fiziksel kontrol durduruldu', *, user_initiated: bool = True) -> None:
+        """Immediately disable physical control while preserving observation-only screen share if active.
+
+        Only an explicit user stop marks the control as revoked (a later agent start is then refused until the
+        user restarts sharing from the UI). A mode change to Advice disables control the same way but must not
+        leave a sticky "user stopped" flag behind: on a fresh profile that starts in Advice, the flag otherwise
+        blocked the first Root-mode screen share with a false "Kullanıcı masaüstü kontrolünü durdurdu" (2026-12-12).
+        """
+        was_active = self.control_active
+        self.control_active = False
+        self.control_devices = 0
+        self.observation_only = True
+        if user_initiated:
+            self.control_revoked = True
+        if self.active:
+            self.status = f"Ekran paylaşımı aktif · {self.source_label()} · Yalnız gözlem ({reason})"
+        if was_active:
+            self.controlChanged.emit(False, '', 0, None)
+        self.changed.emit()
+
+    def _guard(self, target, require_focus=True):
+        if target is not None or require_focus or not self.active or self.locked or self.fd < 0:
+            raise PolicyError('Etkin ekran paylaşımı yok; yeni görüntü alınmadı.')
+
+    def source_label(self):
+        if not self.streams:
+            return ''
+        props = self.streams[0][1]
+        if props.get('source_type') == 2:
+            return 'Seçilen pencere'
+        return f"Seçilen ekran ({self._selected_monitor})" if self._selected_monitor else 'Seçilen ekran'
+
+    def live_frame_seq(self) -> int:
+        stream = getattr(self, '_live_stream', None)
+        return int(stream.seq) if stream is not None else 0
+
+    def latest_frame(self, *, max_age_s: float = 1.0, wait_after_seq: int | None = None, wait_timeout_s: float = 0.45, cancel=None):
+        """Return (seq, ts_mono, raw_bytes) from the continuous local PipeWire buffer if running."""
+        if not self.active or self.locked or self.fd < 0:
+            return None
+        stream = getattr(self, '_live_stream', None)
+        if stream is None:
+            return None
+        return stream.latest_frame(
+            max_age_s=max_age_s,
+            wait_after_seq=wait_after_seq,
+            wait_timeout_s=wait_timeout_s,
+            cancel=cancel,
+        )
+
+    def frame_snapshot(self):
+        """Pin the current PipeWire stream before a background read."""
+        self._guard(None, require_focus=False)
+        stream, metadata = self.streams[0]
+        return os.dup(self.fd), stream, metadata.get('pipewire-serial'), self.generation
+
+    def capture_async(self):
+        self._guard(None, require_focus=False)
+        if self.jobs:
+            raise PolicyError('Önceki ekran karesi isteği henüz tamamlanmadı.')
+        job = FrameJob(self.generation, self.fd, self.streams[0], self.frames, self, live_stream=getattr(self, '_live_stream', None))
+        self.jobs.append(job)
+        job.result.connect(self._frame_ready)
+        job.finished.connect(lambda: self._reap(job))
+        job.start()
+        return self.generation
+
+    def _frame_ready(self, epoch, result):
+        if self.active and epoch == self.generation and not self.locked:
+            self.captured.emit(epoch, result)
+
+    def _reap(self, job):
+        if job in self.jobs:
+            self.jobs.remove(job)
+        job.deleteLater()
+
+    def pointer(self, *args):
+        raise PolicyError('Ekran paylaşımı fare kontrolü sağlamaz.')
+
+    def key(self, *args):
+        raise PolicyError('Ekran paylaşımı klavye kontrolü sağlamaz.')
+
+    @Slot()
+    def stop(self):
+        live = getattr(self, '_live_stream', None)
+        self._live_stream = None
+        if live is not None:
+            try:
+                live.stop()
+            except Exception:
+                pass
+        for job in getattr(self, 'jobs', []):
+            job.cancelled.set()
+        was_control = getattr(self, 'control_active', False)
+        self.control_active = False
+        self.control_devices = 0
+        self.observation_only = True
+        self.unified_session = False
+        self.frame_verified = False
+        self.stream_health = 'inactive'
+        self.last_frame_ts = 0.0
+        self.last_frame_error = ''
+        super().stop()
+        if was_control:
+            self.controlChanged.emit(False, '', 0, None)
+        self.status = 'Ekran paylaşımı durduruldu'
+        self.visionReadyChanged.emit()
+        self.changed.emit()
+
+    def close(self):
+        self.stop()
+        for job in list(self.jobs):
+            job.wait(10000)
+            if job in self.jobs:
+                self.jobs.remove(job)

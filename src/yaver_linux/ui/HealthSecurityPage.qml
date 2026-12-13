@@ -1,0 +1,3196 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import QtQuick.Dialogs
+
+// Sistem Sağlığı ve Güvenlik: Avast tarzı modern, sade ve profesyonel arayüz.
+// Yaver'in mevcut koyu temasını korur; sağlık ve güvenlik kapsamları kesin olarak ayrıdır.
+// Ölçülemeyen veya kapalı alanlar asla güvenli/etkin gösterilmez; yapay 0-100 puan kullanılmaz.
+Item {
+    id: root
+    objectName: root.scope === "security" ? "securityPage" : "systemHealthPage"
+    Theme { id: theme }
+
+    property string scope: "health"
+    property int tab: 0
+    property string selectedCardId: ""
+    property string deletingRuleId: ""
+    property string historyFilter: "all"
+    property string editingRuleId: ""
+    property var pendingDeleteQuarantine: null
+    property string pendingDeleteHistoryKey: ""
+
+    readonly property var quarantineItems: (backend && backend.automation) ? (backend.automation.guardianQuarantineItems || []) : []
+    readonly property var permissionsList: (backend && backend.automation) ? (backend.automation.guardianPermissions || []) : []
+    readonly property var feedState: (backend && backend.automation) ? (backend.automation.guardianFeedState || ({})) : ({})
+    readonly property var lastFileScan: (backend && backend.automation) ? (backend.automation.guardianLastFileScan || ({})) : ({})
+    readonly property var scanProgress: (backend && backend.automation) ? (backend.automation.guardianScanProgress || ({})) : ({})
+    readonly property var securityUpdateProgress: (backend && backend.automation) ? (backend.automation.guardianSecurityUpdateProgress || ({})) : ({})
+    readonly property bool securityUpdating: (backend && backend.automation) ? Boolean(backend.automation.guardianSecurityUpdating) : false
+    readonly property var enginesStatus: (backend && backend.automation) ? (backend.automation.guardianEnginesStatus || ({})) : ({})
+    readonly property string lastSecurityUpdateText: {
+        var prog = root.securityUpdateProgress || ({})
+        if (prog.finished_at_tr) return String(prog.finished_at_tr)
+        var fs = root.feedState || ({})
+        if (fs.last_security_update_tr && fs.last_security_update_tr !== "—") return String(fs.last_security_update_tr)
+        if (fs.last_success_tr && fs.last_success_tr !== "—") return String(fs.last_success_tr).replace(/\s*TSİ$/, "")
+        return ""
+    }
+    function countLabel(label, n) { return n > 0 ? label + " (" + n + ")" : label }
+    readonly property var daemonStatus: (backend && backend.automation) ? (backend.automation.guardianDaemonStatus || ({})) : ({})
+    readonly property int quarantineActiveCount: {
+        var n = 0
+        for (var i = 0; i < root.quarantineItems.length; i++)
+            if (root.quarantineItems[i].status === "quarantined") n++
+        return n
+    }
+    // Desktop notification click: open the exact event (issue key, or its rule id) with its evidence shown.
+    property string focusIssueKey: ""
+    function openIssue(key) {
+        var k = String(key || "")
+        if (!k) return false
+        var lists = [[root.byDomain(root.activeIssues, root.scope), root.scope === "security" ? 2 : 1, ""],
+                     [root.scoped(root.ackIssues), 4, "acknowledged"], [root.scoped(root.resolvedIssues), 4, "resolved"]]
+        for (var pass = 0; pass < 2; pass++) {
+            for (var l = 0; l < lists.length; l++) {
+                var items = lists[l][0]
+                for (var i = 0; i < items.length; i++) {
+                    if ((pass === 0 && items[i].key === k) || (pass === 1 && items[i].rule_id === k)) {
+                        root.tab = lists[l][1]
+                        if (lists[l][2]) root.historyFilter = lists[l][2]
+                        root.focusIssueKey = items[i].key || k
+                        return true
+                    }
+                }
+            }
+        }
+        root.tab = root.scope === "security" ? 2 : 1
+        return false
+    }
+    function openCardDetail(cardId) {
+        var id = String(cardId || "")
+        if (!id) return
+        root.selectedCardId = id
+        cardDetailDialog.open()
+    }
+
+    onVisibleChanged: {
+        if (!backend || !backend.automation) return
+        if (root.scope === "security") backend.automation.setSecurityPageActive(visible)
+        else backend.automation.setHealthPageActive(visible)
+    }
+    Component.onCompleted: {
+        if (!backend || !backend.automation) return
+        if (root.scope === "security") backend.automation.setSecurityPageActive(visible)
+        else backend.automation.setHealthPageActive(visible)
+    }
+
+    readonly property var scan: backend.automation.guardianLastScan || ({})
+    readonly property bool scanned: Boolean(root.scan.scanned_at)
+    readonly property var health: root.scan.health || ({})
+    readonly property var security: root.scan.security || ({})
+    readonly property var activeIssues: backend.automation.guardianIssuesActive || []
+    readonly property var ackIssues: backend.automation.guardianIssuesAcknowledged || []
+    readonly property var resolvedIssues: backend.automation.guardianIssuesResolved || []
+    readonly property var lastRemediation: backend.automation.guardianLastRemediation || ({})
+    readonly property var coverage: root.scan.coverage || []
+    readonly property var domainBlock: root.scope === "security" ? root.security : root.health
+    readonly property var domainCoverage: root.scoped(root.coverage)
+    readonly property int domainMeasured: root.countAvailable(root.domainCoverage)
+    readonly property var cardsModel: root.scope === "security"
+        ? (root.scan.security_cards && root.scan.security_cards.length ? root.scan.security_cards : root.fallbackSecurityCards())
+        : (root.scan.health_cards && root.scan.health_cards.length ? root.scan.health_cards : root.fallbackHealthCards())
+    readonly property var selectedCard: root.findCard(root.selectedCardId)
+    readonly property var severities: [
+        { key: "critical", label: "Kritik" }, { key: "high", label: "Yüksek" },
+        { key: "medium", label: "Orta" }, { key: "low", label: "Düşük" }
+    ]
+    readonly property var ops: [">", ">=", "<", "<="]
+
+    function scoped(list) { return root.byDomain(list, root.scope) }
+    function byDomain(list, domain) {
+        var out = []
+        if (!list) return out
+        for (var i = 0; i < list.length; i++)
+            if ((list[i].domain || "health") === domain) out.push(list[i])
+        return out
+    }
+    function countAvailable(list) {
+        var n = 0
+        for (var i = 0; i < list.length; i++) if (list[i].available) n++
+        return n
+    }
+    function findCard(cid) {
+        if (!cid) return null
+        var list = root.cardsModel || []
+        for (var i = 0; i < list.length; i++)
+            if (list[i].id === cid) return list[i]
+        return null
+    }
+    function cardIssues(card) {
+        if (!card || !card.issue_keys || !card.issue_keys.length) return []
+        var keys = card.issue_keys
+        var out = []
+        for (var i = 0; i < root.activeIssues.length; i++) {
+            var it = root.activeIssues[i]
+            if (keys.indexOf(String(it.key || "")) >= 0) out.push(it)
+        }
+        return out
+    }
+    function statusColor(st) {
+        if (st === "critical") return theme.danger
+        if (st === "attention" || st === "partial") return theme.warning
+        if (st === "ok") return theme.success
+        return theme.muted
+    }
+    function heroIconKind() {
+        var st = root.scanned ? String(root.domainBlock.state || "inactive") : "inactive"
+        if (st === "critical" || st === "attention") return "alert"
+        if (root.scope === "security") return backend.automation.guardianRealtimeEnabled ? "file_shield" : "shield"
+        return st === "ok" ? "check" : "pulse"
+    }
+    function heroTitle() {
+        if (!backend.automation.guardianEnabled)
+            return root.scope === "security" ? "Güvenlik izleme kapalı" : "Sağlık izleme kapalı"
+        if (!root.scanned)
+            return root.scope === "security" ? "Güvenlik taraması hazırlanıyor…" : "Sağlık taraması hazırlanıyor…"
+        var st = String(root.domainBlock.state || "unknown")
+        if (root.scope === "security") {
+            if (st === "critical") return "Kritik güvenlik uyarısı var"
+            if (st === "attention") return "İncelenmesi gereken güvenlik uyarısı var"
+            if (st === "ok") return backend.automation.guardianRealtimeEnabled ? "Koruma etkin" : "Ölçülen alanlarda tehdit yok"
+            if (st === "partial") return backend.automation.guardianRealtimeEnabled ? "Koruma etkin · Kısmi kapsam" : "Ölçülen alanlarda tehdit yok"
+            return "Henüz taranmadı"
+        }
+        if (st === "critical") return "Kritik sistem sağlığı sorunu"
+        if (st === "attention") return "Dikkat gerektiren sağlık bulgusu"
+        if (st === "ok") return "Sistem sağlıklı"
+        if (st === "partial") return "Ölçülen bileşenler sağlıklı"
+        return "Henüz taranmadı"
+    }
+    function healthHeroColor() {
+        if (!backend.automation.guardianEnabled) return theme.muted
+        var st = root.scanned ? String(root.domainBlock.state || "ok") : "inactive"
+        if (st === "critical") return theme.danger
+        if (st === "attention") return theme.warning
+        if (st === "ok" || st === "partial") return theme.success
+        return theme.info
+    }
+    function healthHeroDescription() {
+        if (!backend.automation.guardianEnabled)
+            return "Otomatik sağlık izleme kapalı. Durum yalnız elle tarama yaptığınızda güncellenir."
+        if (!root.scanned)
+            return "Donanım sensörleri, SSD sağlığı, kararlılık ve sistem servisleri kontrol ediliyor."
+        var covTxt = root.domainCoverage.length > 0
+            ? (root.domainMeasured + "/" + root.domainCoverage.length + " bileşen ölçülüyor")
+            : "Ölçüm kapsamı hazırlanıyor"
+        var st = String(root.domainBlock.state || "unknown")
+        if (st === "critical")
+            return covTxt + " · Kritik sistem sağlığı sorunu saptandı; Aktif Sorunlar sekmesini inceleyin."
+        if (st === "attention")
+            return covTxt + " · Dikkat gerektiren sağlık bulgusu var; ayrıntıları karttan görebilirsiniz."
+        if (st === "partial")
+            return covTxt + " · Ölçülen bileşenler sağlıklı; ölçülemeyen alanları Kapsam sekmesinden görebilirsiniz."
+        return covTxt + " · Depolama, sıcaklık, performans ve sistem servisleri normal aralıkta."
+    }
+    function securityHeroColor() {
+        if (!backend.automation.guardianEnabled) return theme.muted
+        var st = root.scanned ? String(root.domainBlock.state || "ok") : "ok"
+        if (st === "critical") return theme.danger
+        if (st === "attention") return theme.warning
+        return theme.success
+    }
+    function securityHeroDescription() {
+        if (!backend.automation.guardianEnabled)
+            return "Güvenlik izleme duraklatıldı. Koruma Ayarları sekmesinden yeniden açabilirsiniz."
+        var st = root.scanned ? String(root.domainBlock.state || "unknown") : "unknown"
+        if (st === "critical")
+            return "İncelenmesi gereken kritik güvenlik uyarısı bulundu. Aktif Uyarılar sekmesini kontrol edin."
+        if (st === "attention")
+            return "Dikkat gerektiren güvenlik bulgusu var. Ayrıntıları ilgili karttan inceleyebilirsiniz."
+        if (!backend.automation.guardianRealtimeEnabled)
+            return "Gerçek zamanlı koruma kapalı. İsteğe bağlı tarama ve güvenlik güncellemeleri hazır."
+        if (st !== "ok") return "Bazı kontroller tamamlanmadı. Kapsamı aşağıdaki kartlardan inceleyin."
+        return "Tamamlanan kontrollerde etkin bir uyarı bulunmadı."
+    }
+    function sourceNamesCsv(list) {
+        if (!list || !list.length) return ""
+        var out = []
+        for (var i = 0; i < list.length; i++) {
+            var lbl = String((list[i] && list[i].label_tr) || "")
+            if (lbl) out.push(lbl)
+        }
+        return out.join(", ")
+    }
+    function heroSubtitle() {
+        var parts = []
+        if (root.scan.live_updated_tr) parts.push("Canlı: " + root.scan.live_updated_tr)
+        else if (root.scanned) parts.push("Son tarama: " + (root.scan.scanned_at_tr || "—"))
+        else parts.push("İlk tarama bekleniyor")
+        if (root.domainCoverage.length > 0)
+            parts.push(root.domainMeasured + "/" + root.domainCoverage.length + " alan ölçülüyor")
+        if (root.scope === "security") {
+            var rt = backend.automation.guardianRealtimeStatus || ({})
+            parts.push(rt.active ? "Anlık koruma açık" : "Anlık koruma kapalı")
+        }
+        return parts.join(" · ")
+    }
+    function minutes(sec) {
+        var s = Number(sec || 0)
+        return s >= 60 ? Math.round(s / 60) + " dk" : s + " sn"
+    }
+    function fmtCount(n) {
+        var v = Math.max(0, Math.floor(Number(n || 0)))
+        return String(v).replace(/\B(?=(\d{3})+(?!\d))/g, ".")
+    }
+    function historyItems() {
+        var out = []
+        if (root.historyFilter === "all" || root.historyFilter === "resolved")
+            out = out.concat(root.scoped(root.resolvedIssues))
+        if (root.historyFilter === "all" || root.historyFilter === "acknowledged")
+            out = out.concat(root.scoped(root.ackIssues))
+        out.sort(function(a, b) { return String(b.last_seen || "").localeCompare(String(a.last_seen || "")) })
+        return out
+    }
+    function scopedLogHistory() {
+        var raw = backend.automation.guardianHistory || []
+        var out = []
+        for (var i = 0; i < raw.length; i++) {
+            var rid = String(raw[i].rule_id || "")
+            var isSec = rid.indexOf("realtime_") === 0 || rid === "auth_failure_burst" || rid === "new_listening_port"
+                || rid === "persistence_changed" || rid === "sensitive_file_changed"
+                || rid === "yaver_managed_file_modified" || rid === "arch_pkg_vulnerabilities"
+            if ((root.scope === "security" && isSec) || (root.scope === "health" && !isSec)) out.push(raw[i])
+        }
+        return out
+    }
+    function fallbackHealthCards() {
+        return [
+            { id: "storage", title: "SSD ve Depolama Sağlığı", icon: "disk", status: "inactive", status_tr: "Bekliyor", headline: "—", subtitle: "Disk sağlığı kontrol ediliyor", summary_tr: "SSD sağlığı, tahmini aşınma, SMART hataları ve disk gecikmesi.", details: [], action_key: "smart_polkit", action_label: "Tam SMART Oku (Polkit)" },
+            { id: "thermal", title: "Sıcaklık ve Soğutma", icon: "thermometer", status: "inactive", status_tr: "Bekliyor", headline: "—", subtitle: "Sensörler okunuyor", summary_tr: "Aşırı ısınma ve soğutma durumu.", details: [] },
+            { id: "hardware_errors", title: "Donanım ve Sürücü Hataları", icon: "driver", status: "inactive", status_tr: "Bekliyor", headline: "—", subtitle: "Günlükler inceleniyor", summary_tr: "Grafik sürücüsü ve donanım arıza kayıtları.", details: [] },
+            { id: "stability", title: "Sistem Kararlılığı", icon: "pulse", status: "inactive", status_tr: "Bekliyor", headline: "—", subtitle: "Çökme kayıtları inceleniyor", summary_tr: "Bellek taşması ve uygulama çökmeleri.", details: [] },
+            { id: "performance", title: "Performans ve Tepki", icon: "gauge", status: "inactive", status_tr: "Bekliyor", headline: "—", subtitle: "Darboğazlar ölçülüyor", summary_tr: "Sistem bekleme baskısı ve bellek sıkışması.", details: [] },
+            { id: "services", title: "Sistem Servisleri", icon: "server", status: "inactive", status_tr: "Bekliyor", headline: "—", subtitle: "Arka plan servisleri denetleniyor", summary_tr: "Başarısız sistem ve kullanıcı servisleri.", details: [] }
+        ]
+    }
+    function fallbackSecurityCards() {
+        var rt = backend.automation.guardianRealtimeStatus || ({})
+        var rtOn = Boolean(rt.active)
+        return [
+            { id: "realtime", title: "Gerçek Zamanlı Koruma", icon: "radar", status: rtOn ? "ok" : "inactive", status_tr: rtOn ? "Etkin" : "Kapalı", headline: rtOn ? "Etkin" : "Kapalı", subtitle: rtOn ? "Anlık dosya ve süreç koruması açık" : "Koruma ayarlarından açılabilir", summary_tr: "Anlık dosya, süreç ve yetki yükseltme izleme.", details: [], action_key: "toggle_realtime", action_label: rtOn ? "Korumayı Duraklat" : "Gerçek Zamanlı Korumayı Aç" },
+            { id: "privacy", title: "Gizlilik ve Parola Koruması", icon: "lock", status: rtOn ? "ok" : "inactive", status_tr: rtOn ? "Korunuyor" : "Kapalı", headline: rtOn ? "Korunuyor" : "Kapalı", subtitle: "Parola ve çerez içeriği asla okunmaz", summary_tr: "KWallet, SSH, GnuPG ve tarayıcı çerez koruması.", details: [] },
+            { id: "suspicious_apps", title: "Şüpheli Uygulamalar", icon: "app_scan", status: "inactive", status_tr: "Bekliyor", headline: "—", subtitle: "Çalışan uygulamalar inceleniyor", summary_tr: "Süreç kökeni ve silinmiş ikili denetimi.", details: [], action_key: "investigate_security", action_label: "Süreç ve Bağlantı İncelemesi Çalıştır" },
+            { id: "network", title: "Ağ Güvenliği", icon: "network", status: "inactive", status_tr: "Bekliyor", headline: "—", subtitle: "Açık portlar doğrulanıyor", summary_tr: "Açık portlar ve dış bağlantılar.", details: [] },
+            { id: "integrity", title: "Sistem Bütünlüğü", icon: "file_shield", status: "partial", status_tr: "Kısmi", headline: "—", subtitle: "Başlangıç öğeleri izleniyor", summary_tr: "Autostart, systemd ve sistem dosyası bütünlüğü.", details: [] },
+            { id: "vulnerabilities", title: "Güvenlik Açıkları", icon: "bug_shield", status: "inactive", status_tr: "Bekliyor", headline: "—", subtitle: "Paket güvenlik kayıtları", summary_tr: "Kurulu paketler için resmî güvenlik duyuruları.", details: [] }
+        ]
+    }
+    function runCardAction(key) {
+        if (key === "smart_polkit") backend.automation.runAuthorizedSmartScan()
+        else if (key === "toggle_realtime") backend.automation.setMuhafızRealtimeEnabled(!backend.automation.guardianRealtimeEnabled)
+        else if (key === "investigate_security") backend.automation.runSecurityInvestigation()
+    }
+    function remediationRelevant() {
+        var r = root.lastRemediation
+        if (!r || !r.id) return false
+        var rid = String(r.rule_id || "")
+        if (!rid) return true
+        var isSec = rid.indexOf("realtime_") === 0 || rid === "auth_failure_burst" || rid === "new_listening_port"
+            || rid === "persistence_changed" || rid === "sensitive_file_changed"
+            || rid === "yaver_managed_file_modified" || rid === "arch_pkg_vulnerabilities"
+        return (root.scope === "security" && isSec) || (root.scope === "health" && !isSec)
+    }
+
+    // ---- Modern 4-Question Plain-Turkish Issue Card (zero raw JSON/PID/UID in default view) ----
+    component IssueCard: SurfaceCard {
+        id: card
+        required property var issue
+        readonly property bool focused: root.focusIssueKey !== "" && card.issue.key === root.focusIssueKey
+        property bool evidenceOpen: card.focused
+        Theme { id: t }
+        function sevColor(sev) {
+            return sev === "critical" ? t.danger : (sev === "high" || sev === "medium") ? t.warning : t.muted
+        }
+        Layout.fillWidth: true
+        implicitHeight: body.implicitHeight + 28
+        border.color: card.focused ? t.accent : (card.issue.status === "active" && card.issue.severity === "critical" ? t.dangerBorder : t.border)
+        border.width: card.focused ? 2 : 1
+        ColumnLayout {
+            id: body
+            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 14 }
+            spacing: 8
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Rectangle { width: 9; height: 9; radius: 5; color: card.issue.false_positive ? t.muted : card.sevColor(card.issue.severity); Layout.alignment: Qt.AlignVCenter }
+                Text {
+                    Layout.fillWidth: true
+                    text: card.issue.title_tr || ""
+                    color: t.text; font.pixelSize: 14; font.weight: Font.DemiBold
+                    wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                }
+                Rectangle {
+                    radius: 9; implicitHeight: 22; implicitWidth: badgeText.implicitWidth + 14
+                    color: card.issue.status === "active"
+                        ? Qt.rgba(card.sevColor(card.issue.severity).r, card.sevColor(card.issue.severity).g, card.sevColor(card.issue.severity).b, 0.16)
+                        : t.raised
+                    border.width: 1
+                    border.color: card.issue.status === "active"
+                        ? Qt.rgba(card.sevColor(card.issue.severity).r, card.sevColor(card.issue.severity).g, card.sevColor(card.issue.severity).b, 0.45)
+                        : t.border
+                    Text {
+                        id: badgeText
+                        anchors.centerIn: parent
+                        text: (card.issue.threat_badge_tr || card.issue.severity_tr || "") + " · " + (card.issue.status_tr || "")
+                        color: card.issue.status === "active" ? card.sevColor(card.issue.severity) : t.muted
+                        font.pixelSize: 10; font.weight: Font.DemiBold
+                    }
+                }
+            }
+
+            // Compact 5-question context strip: Hangi uygulama? & Ne zaman?
+            Flow {
+                Layout.fillWidth: true
+                spacing: 12
+                visible: Boolean(card.issue.component || card.issue.app_name || card.issue.last_seen_tr || card.issue.first_seen_tr)
+                Text {
+                    visible: Boolean(card.issue.app_name || card.issue.component)
+                    text: "Uygulama / Bileşen: " + String(card.issue.app_name || card.issue.component || "Bilinmiyor")
+                    color: t.textSecondary; font.pixelSize: 11; font.weight: Font.Medium; textFormat: Text.PlainText
+                }
+                Text {
+                    visible: Boolean(card.issue.last_seen_tr || card.issue.first_seen_tr)
+                    text: "Zaman: " + String(card.issue.last_seen_tr || card.issue.first_seen_tr || "—")
+                        + (card.issue.occurrences > 1 ? " (" + card.issue.occurrences + " kez)" : "")
+                    color: t.muted; font.pixelSize: 11; textFormat: Text.PlainText
+                }
+            }
+
+            GridLayout {
+                Layout.fillWidth: true
+                columns: width >= 620 ? 3 : 1
+                columnSpacing: 10
+                rowSpacing: 8
+                Repeater {
+                    model: [
+                        {label: "Ne oldu?", value: card.issue.what_happened_tr || card.issue.measurements_tr, ink: t.text},
+                        {label: "Risk nedir?", value: card.issue.risk_tr || card.issue.possible_cause_tr, ink: card.sevColor(card.issue.severity)},
+                        {label: "Ne yapılabilir?", value: card.issue.status === "active" && (card.issue.what_to_do_tr || card.issue.guardian_recommends_tr || card.issue.recommended_action_tr), ink: t.accent}
+                    ]
+                    delegate: Rectangle {
+                        required property var modelData
+                        visible: Boolean(modelData.value)
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        Layout.preferredWidth: 1
+                        implicitHeight: note.implicitHeight + 24
+                        radius: 10
+                        color: t.surfaceAlt
+                        Column {
+                            id: note
+                            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
+                            spacing: 6
+                            Text { text: modelData.label; color: modelData.ink; font.pixelSize: 12; font.bold: true }
+                            Text { width: parent.width; text: modelData.value || ""; textFormat: Text.PlainText; wrapMode: Text.Wrap; color: t.textSecondary; font.pixelSize: 13 }
+                        }
+                    }
+                }
+            }
+            // 4. Hangi işleme izin veriyorsun?
+            Rectangle {
+                Layout.fillWidth: true
+                visible: Boolean(card.issue.permission_scope_tr) && card.issue.status === "active"
+                radius: 8; color: t.surfaceAlt; border.color: t.borderSubtle; border.width: 1
+                implicitHeight: permTxt.implicitHeight + 12
+                Text {
+                    id: permTxt
+                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 6 }
+                    text: "Hangi işleme izin veriyorsun? " + (card.issue.permission_scope_tr || "")
+                    color: t.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                }
+            }
+            Text {
+                Layout.fillWidth: true
+                visible: card.issue.status !== "active" && Boolean(card.issue.resolution_tr)
+                text: card.issue.status === "acknowledged" ? "Uyarı kapatıldı. Sorunun giderildiği doğrulanmadı." : (card.issue.resolution_tr || "")
+                color: card.issue.status === "resolved" ? t.success : t.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+            }
+            Text {
+                Layout.fillWidth: true
+                visible: card.evidenceOpen
+                text: "İlk görülme: " + (card.issue.first_seen_tr || "—") + " · Son: " + (card.issue.last_seen_tr || "—")
+                    + (card.issue.occurrences > 1 ? " · " + card.issue.occurrences + " kez" : "")
+                color: t.subtle; font.pixelSize: 11; elide: Text.ElideRight
+            }
+
+            Flow {
+                Layout.fillWidth: true
+                spacing: 8
+                ActionButton {
+                    objectName: "quarantineIssue_" + (card.issue.key || "")
+                    compact: true; primary: true
+                    visible: Boolean(card.issue.can_quarantine)
+                    enabled: !backend.automation.busy
+                    glyph: "shield"
+                    text: "Karantinaya al"
+                    onClicked: backend.automation.quarantineMuhafızIssue(card.issue.key)
+                }
+                ActionButton {
+                    objectName: "blockIssue_" + (card.issue.key || "")
+                    compact: true; tone: "danger"
+                    visible: Boolean(card.issue.can_block)
+                    enabled: !backend.automation.busy
+                    text: "Engelle"
+                    onClicked: backend.automation.blockMuhafızIssue(card.issue.key)
+                }
+                ActionButton {
+                    objectName: "allowOnceIssue_" + (card.issue.key || "")
+                    compact: true
+                    visible: Boolean(card.issue.can_allow_once)
+                    enabled: !backend.automation.busy
+                    text: "Bir kez izin ver"
+                    onClicked: backend.automation.allowMuhafızIssueOnce(card.issue.key)
+                }
+                ActionButton {
+                    objectName: "allowAlwaysIssue_" + (card.issue.key || "")
+                    compact: true
+                    visible: Boolean(card.issue.can_allow_always)
+                    enabled: !backend.automation.busy
+                    text: "Her zaman izin ver"
+                    onClicked: backend.automation.allowMuhafızIssueAlways(card.issue.key)
+                }
+                ActionButton {
+                    objectName: "investigateIssue_" + (card.issue.key || "")
+                    compact: true
+                    visible: Boolean(card.issue.can_investigate_jarvis)
+                    enabled: !backend.automation.busy
+                    text: "Yaver ile incele"
+                    onClicked: backend.automation.investigateMuhafızIssueWithYaver(card.issue.key)
+                }
+                ActionButton {
+                    objectName: "remediateHealth_" + (card.issue.key || "")
+                    compact: true; primary: true
+                    visible: Boolean(card.issue.can_remediate_health)
+                    enabled: !backend.automation.busy
+                    glyph: "wrench"
+                    text: "Çözümü incele"
+                    onClicked: backend.automation.remediateMuhafızIssue(card.issue.key, false)
+                }
+                ActionButton {
+                    objectName: "dismissIssue_" + (card.issue.key || "")
+                    compact: true; quiet: true
+                    visible: card.issue.status === "active"
+                    text: "Uyarıyı kaldır"
+                    hint: "Yalnızca uyarıyı kapatır. Sorunu çözmez veya programa izin vermez."
+                    onClicked: backend.automation.dismissMuhafızIssue(card.issue.key)
+                }
+                ActionButton {
+                    objectName: "deleteHistoryIssue_" + (card.issue.key || "")
+                    compact: true; quiet: true; tone: "danger"
+                    visible: card.issue.status !== "active"
+                    text: "Sil"
+                    onClicked: {
+                        root.pendingDeleteHistoryKey = String(card.issue.key || "")
+                        deleteHistoryIssueDialog.open()
+                    }
+                }
+                ActionButton {
+                    objectName: "techDetailsIssue_" + (card.issue.key || "")
+                    compact: true; quiet: true
+                    text: card.evidenceOpen ? "Teknik ayrıntıları gizle" : "Teknik ayrıntılar"
+                    onClicked: card.evidenceOpen = !card.evidenceOpen
+                }
+            }
+            Rectangle {
+                Layout.fillWidth: true
+                visible: card.evidenceOpen
+                radius: 8; color: t.codeBg; border.color: t.borderSubtle; border.width: 1
+                implicitHeight: evTxt.implicitHeight + 16
+                TextEdit {
+                    id: evTxt
+                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
+                    readOnly: true; selectByMouse: true; wrapMode: TextEdit.Wrap
+                    color: t.textSecondary; font.pixelSize: 11; font.family: "monospace"
+                    text: String(card.issue.technical_details_tr || JSON.stringify(card.issue.evidence || {}, null, 2))
+                }
+            }
+        }
+    }
+
+    // ---- Modern Avast-Style Clickable Subsystem Card (Graphical LineIcon, zero abbreviation boxes) ----
+    component SubsystemCard: Rectangle {
+        id: tile
+        required property var cardData
+        readonly property bool selected: root.selectedCardId === String(cardData.id || "")
+        readonly property color stColor: root.statusColor(cardData.status)
+        objectName: "guardianCard_" + (cardData.id || "")
+        Layout.fillWidth: true
+        implicitHeight: 142
+        radius: 16
+        color: tile.selected ? theme.selectedBg : (tileHover.containsMouse ? theme.raised : theme.surface)
+        border.width: tile.selected ? 1.5 : 1
+        border.color: tile.selected ? theme.accent : (cardData.status === "critical" ? theme.dangerBorder : (tileHover.containsMouse ? theme.borderStrong : theme.border))
+
+        Accessible.role: Accessible.Button
+        Accessible.name: (cardData.title || "") + " — " + (cardData.status_tr || "") + " — " + (cardData.headline || "")
+        Accessible.onPressAction: root.openCardDetail(cardData.id)
+
+        Behavior on color { ColorAnimation { duration: theme.motion } }
+        Behavior on border.color { ColorAnimation { duration: theme.motion } }
+
+        RowLayout {
+            anchors { fill: parent; margins: 16 }
+            spacing: 14
+            Rectangle {
+                Layout.preferredWidth: 52
+                Layout.preferredHeight: 70
+                radius: 16
+                color: Qt.alpha(tile.stColor, 0.11)
+                LineIcon { anchors.centerIn: parent; width: 28; height: 28; kind: cardData.icon || "shield"; ink: tile.stColor }
+            }
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 6
+                Text { Layout.fillWidth: true; text: cardData.title || ""; color: theme.textSecondary; font.pixelSize: 13; elide: Text.ElideRight }
+                Text { Layout.fillWidth: true; text: cardData.headline || "—"; color: theme.text; font.pixelSize: 20; font.weight: Font.DemiBold; elide: Text.ElideRight }
+                Text { Layout.fillWidth: true; text: cardData.subtitle || ""; color: theme.muted; font.pixelSize: 12; elide: Text.ElideRight }
+                RowLayout {
+                    Rectangle { implicitWidth: 7; implicitHeight: 7; radius: 4; color: tile.stColor }
+                    Text { text: cardData.status_tr || ""; color: tile.stColor; font.pixelSize: 11 }
+                    Item { Layout.fillWidth: true }
+                    Text { text: "Ayrıntı ›"; color: theme.accent; font.pixelSize: 12 }
+                }
+            }
+        }
+
+        MouseArea {
+            id: tileHover
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.openCardDetail(cardData.id)
+        }
+    }
+
+    ColumnLayout {
+        anchors.fill: parent
+        spacing: 12
+
+        // ---- CLEAN TAB NAVIGATION (Both Health & Security use dedicated Overview Hero Card inside Tab 0) ----
+        Flow {
+            Layout.fillWidth: true
+            spacing: 8
+            TabAction { objectName: "hsTabOverview"; text: "Genel Bakış"; selected: root.tab === 0; onClicked: root.tab = 0 }
+            TabAction {
+                objectName: "hsTabScan"
+                visible: root.scope === "security"
+                text: "Tarama"
+                selected: root.tab === 7; onClicked: root.tab = 7
+            }
+            TabAction {
+                objectName: "hsTabHealth"
+                visible: root.scope === "health"
+                text: root.countLabel("Aktif Sorunlar", root.byDomain(root.activeIssues, "health").length)
+                selected: root.tab === 1; onClicked: root.tab = 1
+            }
+            TabAction {
+                objectName: "hsTabSecurity"
+                visible: root.scope === "security"
+                text: root.countLabel("Aktif Uyarılar", root.byDomain(root.activeIssues, "security").length)
+                selected: root.tab === 2; onClicked: root.tab = 2
+            }
+            TabAction {
+                objectName: "hsTabPermissions"
+                visible: root.scope === "security"
+                text: root.countLabel("İzin Verilenler", root.permissionsList.length)
+                selected: root.tab === 6; onClicked: root.tab = 6
+            }
+            TabAction {
+                objectName: "hsTabQuarantine"
+                visible: root.scope === "security"
+                text: root.countLabel("Karantina", root.quarantineActiveCount)
+                selected: root.tab === 5; onClicked: root.tab = 5
+            }
+            TabAction {
+                objectName: "hsTabRules"
+                text: root.scope === "security" ? "Koruma Ayarları" : "İzleme Ayarları"
+                selected: root.tab === 3; onClicked: root.tab = 3
+            }
+            TabAction {
+                objectName: "hsTabHistory"
+                text: root.scope === "security" ? "Olay Geçmişi" : "Sağlık Geçmişi"
+                selected: root.tab === 4; onClicked: root.tab = 4
+            }
+        }
+
+        // ---- REMEDIATION RESULT / APPROVAL / ROLLBACK CARD ----
+        SurfaceCard {
+            id: remediationCard
+            objectName: "guardianRemediationCard"
+            Layout.fillWidth: true
+            visible: root.remediationRelevant()
+            implicitHeight: remCol.implicitHeight + 24
+            border.color: root.lastRemediation.status === "needs_approval" ? theme.warning
+                : (root.lastRemediation.status === "resolved" ? theme.success : theme.accentBorder)
+            ColumnLayout {
+                id: remCol
+                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
+                spacing: 6
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    LineIcon {
+                        width: 18; height: 18
+                        kind: root.lastRemediation.status === "resolved" ? "check" : "wrench"
+                        ink: root.lastRemediation.status === "needs_approval" ? theme.warning
+                            : (root.lastRemediation.status === "resolved" ? theme.success : theme.info)
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: String(root.lastRemediation.title_tr || "Çözüm özeti")
+                        color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold
+                        wrapMode: Text.WordWrap
+                    }
+                    ActionButton {
+                        compact: true; quiet: true
+                        text: "Kapat"
+                        onClicked: backend.automation.clearMuhafızRemediation()
+                    }
+                }
+                Text {
+                    Layout.fillWidth: true
+                    visible: Boolean(root.lastRemediation.root_cause_tr)
+                    text: "Kök neden: " + String(root.lastRemediation.root_cause_tr || "")
+                    color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                }
+                Text {
+                    Layout.fillWidth: true
+                    visible: Boolean(root.lastRemediation.proposed_action_tr || root.lastRemediation.action_taken_tr)
+                    text: (root.lastRemediation.status === "needs_approval" ? "Önerilen işlem: " : "Sonuç: ")
+                        + String(root.lastRemediation.proposed_action_tr || root.lastRemediation.action_taken_tr || "")
+                    color: theme.text; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                }
+                Text {
+                    Layout.fillWidth: true
+                    visible: Boolean(root.lastRemediation.risk_tr)
+                    text: "Etki: " + String(root.lastRemediation.risk_tr || "")
+                    color: theme.warning; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                }
+                Flow {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    visible: root.lastRemediation.status === "needs_approval" || Boolean(root.lastRemediation.can_rollback)
+                    ActionButton {
+                        objectName: "approveRemediationButton"
+                        compact: true; primary: true
+                        visible: root.lastRemediation.status === "needs_approval"
+                        enabled: !backend.automation.busy
+                        text: "Onayla ve uygula"
+                        onClicked: backend.automation.remediateMuhafızIssue(root.lastRemediation.key, true)
+                    }
+                    ActionButton {
+                        objectName: "rollbackRemediationButton"
+                        compact: true; quiet: true
+                        visible: Boolean(root.lastRemediation.can_rollback) && root.lastRemediation.status === "resolved"
+                        enabled: !backend.automation.busy
+                        text: "Geri al"
+                        onClicked: backend.automation.rollbackMuhafızRemediation(root.lastRemediation.id)
+                    }
+                }
+            }
+        }
+
+        Text {
+            Layout.fillWidth: true
+            visible: backend.automation.statusMessage !== "" && !remediationCard.visible && root.tab !== 7 && !(root.scope === "security" && root.tab === 0)
+            text: backend.automation.statusMessage
+            color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap; maximumLineCount: 2; elide: Text.ElideRight
+        }
+
+        StackLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            currentIndex: root.tab
+
+            // ---- TAB 0: AVAST-STYLE CLICKABLE 6-CARD DASHBOARD ----
+            UiScrollView {
+                id: ovScroll
+                ColumnLayout {
+                    width: ovScroll.availableWidth - 4
+                    spacing: 14
+
+                    Notice {
+                        Layout.fillWidth: true
+                        visible: !backend.automation.guardianEnabled
+                        tone: "warning"
+                        text: "İzleme kapalı. Durum yalnız elle başlattığınız taramalarda güncellenir; Ayarlar sekmesinden yeniden açabilirsiniz."
+                    }
+
+                    // ---- GUARDIAN-STANDARD HEALTH HERO STATUS CARD (Health Overview Tab) ----
+                    SurfaceCard {
+                        id: healthHeroCard
+                        objectName: "healthStatusCard"
+                        visible: root.scope !== "security"
+                        Layout.fillWidth: true
+                        implicitHeight: healthHeroCol.implicitHeight + 40
+                        radius: theme.radiusCard
+                        color: theme.surface
+                        readonly property color statusTone: root.healthHeroColor()
+                        border.width: 1
+                        border.color: root.domainBlock.state === "critical"
+                            ? theme.dangerBorder
+                            : (root.domainBlock.state === "attention" ? theme.warning : theme.border)
+
+                        ColumnLayout {
+                            id: healthHeroCol
+                            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 20 }
+                            spacing: 16
+
+                            // 1. Top-left: status icon, health status title, and truthful coverage description
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 14
+
+                                Rectangle {
+                                    width: 52; height: 52; radius: 15
+                                    Layout.alignment: Qt.AlignTop
+                                    color: Qt.rgba(healthHeroCard.statusTone.r, healthHeroCard.statusTone.g, healthHeroCard.statusTone.b, 0.14)
+                                    border.width: 1.5
+                                    border.color: Qt.rgba(healthHeroCard.statusTone.r, healthHeroCard.statusTone.g, healthHeroCard.statusTone.b, 0.45)
+                                    LineIcon {
+                                        anchors.centerIn: parent
+                                        width: 26; height: 26
+                                        kind: root.heroIconKind()
+                                        ink: healthHeroCard.statusTone
+                                    }
+                                }
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 4
+                                    Text {
+                                        objectName: "healthHeroTitle"
+                                        Layout.fillWidth: true
+                                        text: root.heroTitle()
+                                        color: theme.text; font.pixelSize: 20; font.weight: Font.DemiBold
+                                        wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                    }
+                                    Text {
+                                        objectName: "healthHeroSubtitle"
+                                        Layout.fillWidth: true
+                                        text: root.healthHeroDescription()
+                                        color: theme.textSecondary; font.pixelSize: 13
+                                        wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                    }
+                                }
+                            }
+
+                            GridLayout {
+                                Layout.fillWidth: true
+                                columns: width >= 680 ? 5 : 3
+                                columnSpacing: 12
+                                rowSpacing: 12
+                                Repeater {
+                                    model: ["İşlemci", "Ekran kartı", "Bellek", "İşlemci sıcaklığı", "Disk doluluğu"]
+                                    delegate: ColumnLayout {
+                                        required property int index
+                                        required property string modelData
+                                        readonly property var metrics: backend.metrics || ({})
+                                        readonly property var reading: [metrics.cpu, (metrics.gpu || {}).usage,
+                                            metrics.ram, metrics.cpuTemp, metrics.disk][index]
+                                        id: healthReading
+                                        Layout.fillWidth: true
+                                        Layout.preferredWidth: 120
+                                        spacing: 4
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: healthReading.modelData
+                                            color: theme.textSecondary; font.pixelSize: 12
+                                            wrapMode: Text.WordWrap
+                                        }
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: typeof healthReading.reading !== "number" || !isFinite(healthReading.reading) || healthReading.reading < 0
+                                                ? "—" : healthReading.index === 3 ? Math.round(healthReading.reading) + " °C" : "%" + Math.round(healthReading.reading)
+                                            color: theme.text; font.pixelSize: 18; font.weight: Font.DemiBold
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 2. Thin horizontal divider line
+                            Rectangle {
+                                Layout.fillWidth: true
+                                height: 1
+                                color: theme.border
+                            }
+
+                            // 3. Automatic monitoring toggle row (synced with İzleme Ayarları)
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 14
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 3
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: "Otomatik sağlık izleme"
+                                        color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold
+                                        textFormat: Text.PlainText
+                                    }
+                                    Text {
+                                        objectName: "healthOverviewMonitorSubtitle"
+                                        Layout.fillWidth: true
+                                        text: backend.automation.guardianEnabled
+                                            ? "Açık · Donanım sıcaklığı, SSD sağlığı ve sistem servisleri 5 dakikada bir denetleniyor."
+                                            : "Kapalı · Yalnız elle başlattığınız sağlık taramaları çalışır."
+                                        color: theme.muted; font.pixelSize: 12
+                                        wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                    }
+                                }
+
+                                PillSwitch {
+                                    objectName: "healthOverviewMonitorSwitch"
+                                    checked: backend.automation.guardianEnabled
+                                    Accessible.name: "Otomatik sağlık izleme"
+                                    Accessible.description: checked ? "Açık. Kapatmak için tıklayın." : "Kapalı. Açmak için tıklayın."
+                                    onToggled: backend.automation.setMuhafızEnabled(checked)
+                                }
+                            }
+
+                            // 4. Equal-width action row: Sağlık Taraması + Ölçüm Kapsamı
+                            GridLayout {
+                                Layout.fillWidth: true
+                                columns: healthHeroCard.width >= 460 ? 2 : 1
+                                columnSpacing: 12
+                                rowSpacing: 10
+
+                                ActionButton {
+                                    objectName: "guardianHealthScanButton"
+                                    Layout.fillWidth: true
+                                    Layout.preferredWidth: 1
+                                    implicitHeight: 44
+                                    accentFill: true
+                                    glyph: "pulse"
+                                    enabled: !backend.automation.busy
+                                    text: backend.automation.busy ? "Taranıyor…" : "Sağlık Taraması"
+                                    onClicked: backend.automation.runMuhafızScan()
+                                }
+
+                                ActionButton {
+                                    objectName: "healthCoverageShortcutBtn"
+                                    Layout.fillWidth: true
+                                    Layout.preferredWidth: 1
+                                    implicitHeight: 44
+                                    glyph: "layers"
+                                    text: root.domainCoverage.length > 0
+                                        ? ("Ölçüm Kapsamı (" + root.domainMeasured + "/" + root.domainCoverage.length + ")")
+                                        : "Ölçüm Kapsamı"
+                                    onClicked: {
+                                        root.historyFilter = "coverage"
+                                        root.tab = 4
+                                    }
+                                }
+                            }
+
+                            // 5. Bottom timestamp
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+                                LineIcon { width: 14; height: 14; kind: "clock"; ink: theme.muted }
+                                Text {
+                                    objectName: "healthLastScanText"
+                                    Layout.fillWidth: true
+                                    text: root.scan.live_updated_tr
+                                        ? ("Son canlı güncelleme: " + root.scan.live_updated_tr + (root.scan.scanned_at_tr ? " · Son tam tarama: " + root.scan.scanned_at_tr : ""))
+                                        : (root.scanned ? ("Son sağlık taraması: " + (root.scan.scanned_at_tr || "—")) : "Son sağlık taraması: Bekleniyor")
+                                    color: theme.muted; font.pixelSize: 12
+                                    wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                }
+                            }
+                        }
+                    }
+
+                    // ---- CENTRALIZED GUARDIAN SECURITY HERO PROTECTION CARD (Overview Tab) ----
+                    SurfaceCard {
+                        id: securityHeroCard
+                        objectName: "securityStatusCard"
+                        visible: root.scope === "security"
+                        Layout.fillWidth: true
+                        implicitHeight: secHeroCol.implicitHeight + 40
+                        radius: 16
+                        color: theme.surface
+                        readonly property color shieldTone: root.securityHeroColor()
+                        border.width: 1
+                        border.color: root.domainBlock.state === "critical"
+                            ? theme.dangerBorder
+                            : (root.domainBlock.state === "attention" ? theme.warning : theme.border)
+
+                        ColumnLayout {
+                            id: secHeroCol
+                            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 20 }
+                            spacing: 16
+
+                            // 1. Top-left: Green shield icon, protection status title, and short description
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 14
+
+                                Rectangle {
+                                    width: 52; height: 52; radius: 15
+                                    Layout.alignment: Qt.AlignTop
+                                    color: Qt.rgba(securityHeroCard.shieldTone.r, securityHeroCard.shieldTone.g, securityHeroCard.shieldTone.b, 0.14)
+                                    border.width: 1.5
+                                    border.color: Qt.rgba(securityHeroCard.shieldTone.r, securityHeroCard.shieldTone.g, securityHeroCard.shieldTone.b, 0.45)
+                                    LineIcon {
+                                        anchors.centerIn: parent
+                                        width: 26; height: 26
+                                        kind: (root.domainBlock.state === "critical" || root.domainBlock.state === "attention")
+                                            ? "alert"
+                                            : "file_shield"
+                                        ink: securityHeroCard.shieldTone
+                                    }
+                                }
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 4
+                                    Text {
+                                        objectName: "securityHeroTitle"
+                                        Layout.fillWidth: true
+                                        text: root.heroTitle()
+                                        color: theme.text; font.pixelSize: 20; font.weight: Font.DemiBold
+                                        wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                    }
+                                    Text {
+                                        objectName: "securityHeroSubtitle"
+                                        Layout.fillWidth: true
+                                        text: root.securityHeroDescription()
+                                        color: theme.textSecondary; font.pixelSize: 13
+                                        wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                    }
+                                }
+                            }
+
+                            // 2. Thin horizontal divider line
+                            Rectangle {
+                                Layout.fillWidth: true
+                                height: 1
+                                color: theme.border
+                            }
+
+                            // 3. Anlık antivirüs row: title + description on left, toggle switch on right
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 14
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 3
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: "Anlık antivirüs"
+                                        color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold
+                                        textFormat: Text.PlainText
+                                    }
+                                    Text {
+                                        objectName: "guardianOverviewAvSubtitle"
+                                        Layout.fillWidth: true
+                                        text: !(backend.automation.guardianEnabled && backend.automation.guardianRealtimeEnabled)
+                                            ? "Temel gerçek zamanlı izleme kapalı olduğu için duraklatıldı."
+                                            : (backend.automation.guardianAntivirusRealtimeEnabled
+                                                ? "Yeni indirilen dosyalar ve fidye yazılımı davranışı anlık taranıyor."
+                                                : "Kapalı · Parola, ağ ve sistem bütünlüğü izlemesi bağımsız sürer.")
+                                        color: theme.muted; font.pixelSize: 12
+                                        wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                    }
+                                }
+
+                                Switch {
+                                    id: overviewAvSwitch
+                                    objectName: "guardianOverviewAvSwitch"
+                                    Layout.alignment: Qt.AlignVCenter
+                                    Layout.preferredWidth: 52
+                                    Layout.preferredHeight: 32
+                                    implicitWidth: 52
+                                    implicitHeight: 32
+                                    padding: 4
+                                    hoverEnabled: true
+                                    focusPolicy: Qt.StrongFocus
+                                    checked: backend.automation.guardianAntivirusRealtimeEnabled
+                                    enabled: backend.automation.guardianEnabled && backend.automation.guardianRealtimeEnabled
+                                    Accessible.name: "Anlık antivirüs"
+                                    Accessible.description: checked
+                                        ? "Açık. Kapatmak için tıklayın."
+                                        : "Kapalı. Açmak için tıklayın."
+                                    onToggled: backend.automation.setMuhafızAntivirusRealtimeEnabled(checked)
+                                    indicator: Rectangle {
+                                        width: 44
+                                        height: 24
+                                        radius: 12
+                                        anchors.centerIn: parent
+                                        color: overviewAvSwitch.checked
+                                            ? Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.22)
+                                            : (overviewAvSwitch.hovered ? theme.buttonHover : theme.background)
+                                        border.width: overviewAvSwitch.activeFocus ? 2 : 1
+                                        border.color: overviewAvSwitch.checked
+                                            ? theme.accent
+                                            : (overviewAvSwitch.activeFocus ? theme.textSecondary : theme.borderStrong)
+                                        opacity: overviewAvSwitch.enabled ? 1 : 0.45
+                                        Behavior on color { ColorAnimation { duration: theme.motion } }
+                                        Rectangle {
+                                            x: overviewAvSwitch.checked ? parent.width - width - 4 : 4
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            width: 16; height: 16; radius: 8
+                                            color: overviewAvSwitch.checked ? theme.accent : theme.muted
+                                            Behavior on x { NumberAnimation { duration: theme.motion } }
+                                        }
+                                    }
+                                    contentItem: Item {}
+                                }
+                            }
+
+                            // 4. Bottom row: Equal-width icon buttons (Akıllı Tarama + Güvenliği Güncelle)
+                            GridLayout {
+                                Layout.fillWidth: true
+                                columns: securityHeroCard.width >= 460 ? 2 : 1
+                                columnSpacing: 12
+                                rowSpacing: 10
+
+                                Button {
+                                    id: smartScanBtn
+                                    objectName: "guardianScanButton"
+                                    Layout.fillWidth: true
+                                    Layout.preferredWidth: 1
+                                    implicitHeight: 44
+                                    hoverEnabled: true
+                                    focusPolicy: Qt.StrongFocus
+                                    enabled: !backend.automation.busy
+                                    text: (backend.automation.busy && !root.securityUpdating) ? "Taranıyor…" : "Akıllı Tarama"
+                                    Accessible.name: text
+                                    Accessible.onPressAction: { if (enabled) clicked() }
+                                    onClicked: backend.automation.runMuhafızScan()
+                                    contentItem: Item {
+                                        clip: true
+                                        Row {
+                                            anchors.centerIn: parent
+                                            spacing: 8
+                                            LineIcon {
+                                                width: 18; height: 18
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                kind: "radar"
+                                                ink: smartScanBtn.enabled ? theme.accentTextOn : theme.subtle
+                                            }
+                                            Text {
+                                                text: smartScanBtn.text
+                                                textFormat: Text.PlainText
+                                                color: smartScanBtn.enabled ? theme.accentTextOn : theme.subtle
+                                                font.pixelSize: 13; font.weight: Font.DemiBold
+                                                anchors.verticalCenter: parent.verticalCenter
+                                            }
+                                        }
+                                    }
+                                    background: Rectangle {
+                                        radius: 12
+                                        color: !smartScanBtn.enabled
+                                            ? theme.buttonDisabled
+                                            : (smartScanBtn.down ? Qt.darker(theme.accent, 1.15) : (smartScanBtn.hovered ? theme.accentSoft : theme.accent))
+                                        border.width: smartScanBtn.activeFocus ? 2 : 1
+                                        border.color: smartScanBtn.activeFocus ? theme.text : (smartScanBtn.enabled ? theme.accent : theme.border)
+                                        Behavior on color { ColorAnimation { duration: theme.motion } }
+                                    }
+                                }
+
+                                Button {
+                                    id: updateAllBtn
+                                    objectName: "guardianUpdateAllBtn"
+                                    Layout.fillWidth: true
+                                    Layout.preferredWidth: 1
+                                    implicitHeight: 44
+                                    hoverEnabled: true
+                                    focusPolicy: Qt.StrongFocus
+                                    enabled: !backend.automation.busy && !root.securityUpdating
+                                    text: root.securityUpdating ? "Güncelleniyor…" : "Güvenliği Güncelle"
+                                    Accessible.name: text
+                                    Accessible.onPressAction: { if (enabled) clicked() }
+                                    onClicked: backend.automation.updateMuhafızSecurity()
+                                    contentItem: Item {
+                                        clip: true
+                                        Row {
+                                            anchors.centerIn: parent
+                                            spacing: 8
+                                            LineIcon {
+                                                width: 18; height: 18
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                kind: "refresh"
+                                                ink: updateAllBtn.enabled ? theme.accent : theme.subtle
+                                            }
+                                            Text {
+                                                text: updateAllBtn.text
+                                                textFormat: Text.PlainText
+                                                color: updateAllBtn.enabled ? theme.text : theme.subtle
+                                                font.pixelSize: 13; font.weight: Font.DemiBold
+                                                anchors.verticalCenter: parent.verticalCenter
+                                            }
+                                        }
+                                    }
+                                    background: Rectangle {
+                                        radius: 12
+                                        color: !updateAllBtn.enabled
+                                            ? theme.buttonDisabled
+                                            : (updateAllBtn.down ? theme.background : (updateAllBtn.hovered ? theme.raised : theme.surfaceAlt))
+                                        border.width: updateAllBtn.activeFocus ? 2 : 1
+                                        border.color: updateAllBtn.activeFocus
+                                            ? theme.accent
+                                            : (updateAllBtn.hovered && updateAllBtn.enabled ? theme.accent : theme.borderStrong)
+                                        Behavior on color { ColorAnimation { duration: theme.motion } }
+                                        Behavior on border.color { ColorAnimation { duration: theme.motion } }
+                                    }
+                                }
+                            }
+
+                            // 4b. Inline bulk update progress & succeeded/failed sources summary
+                            Rectangle {
+                                id: updateStatusStrip
+                                objectName: "guardianUpdateProgressStrip"
+                                Layout.fillWidth: true
+                                visible: root.securityUpdating
+                                    || Boolean(root.securityUpdateProgress && (root.securityUpdateProgress.status === "ok"
+                                        || root.securityUpdateProgress.status === "partial"
+                                        || root.securityUpdateProgress.status === "error"
+                                        || root.securityUpdateProgress.status === "rolled_back"
+                                        || root.securityUpdateProgress.status === "offline"))
+                                radius: 10
+                                color: theme.background
+                                border.width: 1
+                                border.color: root.securityUpdating
+                                    ? theme.accentBorder
+                                    : (root.securityUpdateProgress.status === "error" || root.securityUpdateProgress.status === "rolled_back"
+                                        ? theme.dangerBorder
+                                        : (root.securityUpdateProgress.status === "partial" ? theme.warning : theme.borderSubtle))
+                                implicitHeight: updStripCol.implicitHeight + 20
+
+                                ColumnLayout {
+                                    id: updStripCol
+                                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
+                                    spacing: 6
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 8
+                                        Text {
+                                            objectName: "guardianUpdateStageText"
+                                            Layout.fillWidth: true
+                                            text: String(root.securityUpdateProgress.stage_tr || root.securityUpdateProgress.summary_tr || "")
+                                            color: theme.text; font.pixelSize: 12; font.weight: Font.Medium
+                                            wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                        }
+                                        Text {
+                                            visible: root.securityUpdating
+                                            text: String(root.securityUpdateProgress.completed || 0) + " / " + String(root.securityUpdateProgress.total || 6)
+                                            color: theme.accent; font.pixelSize: 11; font.weight: Font.DemiBold
+                                        }
+                                    }
+
+                                    UiProgress {
+                                        Layout.fillWidth: true
+                                        visible: root.securityUpdating
+                                        from: 0
+                                        to: Math.max(1, Number(root.securityUpdateProgress.total || 6))
+                                        value: Number(root.securityUpdateProgress.completed || 0)
+                                    }
+
+                                    Text {
+                                        objectName: "guardianUpdateSucceededText"
+                                        Layout.fillWidth: true
+                                        visible: !root.securityUpdating && (root.securityUpdateProgress.succeeded || []).length > 0
+                                        text: "Başarılı (" + (root.securityUpdateProgress.succeeded || []).length + "): " + root.sourceNamesCsv(root.securityUpdateProgress.succeeded)
+                                        color: theme.success; font.pixelSize: 11
+                                        wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                    }
+
+                                    Text {
+                                        objectName: "guardianUpdateFailedText"
+                                        Layout.fillWidth: true
+                                        visible: !root.securityUpdating && (root.securityUpdateProgress.failed || []).length > 0
+                                        text: "Başarısız (" + (root.securityUpdateProgress.failed || []).length + "): " + root.sourceNamesCsv(root.securityUpdateProgress.failed)
+                                        color: theme.danger; font.pixelSize: 11
+                                        wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                    }
+                                }
+                            }
+
+                            // 5. Very bottom: Last security update date and time
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+                                LineIcon {
+                                    width: 14; height: 14
+                                    kind: "clock"
+                                    ink: theme.muted
+                                }
+                                Text {
+                                    objectName: "guardianLastUpdateText"
+                                    Layout.fillWidth: true
+                                    text: root.lastSecurityUpdateText
+                                        ? ("Son güvenlik güncellemesi: " + root.lastSecurityUpdateText)
+                                        : "Son güvenlik güncellemesi: Henüz yapılmadı"
+                                    color: theme.muted; font.pixelSize: 12
+                                    wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                }
+                            }
+                        }
+                    }
+
+                    // Balanced 3x2 / 2x3 / 1x6 Clickable Card Grid (stable integer model keeps delegates/focus/AT-SPI intact across 3s live refreshes!)
+                    GridLayout {
+                        Layout.fillWidth: true
+                        columns: root.width >= 960 ? 3 : (root.width >= 560 ? 2 : 1)
+                        columnSpacing: 14
+                        rowSpacing: 14
+                        Repeater {
+                            model: root.cardsModel.length
+                            delegate: SubsystemCard {
+                                required property int index
+                                cardData: root.cardsModel[index] || ({})
+                            }
+                        }
+                    }
+
+                    // Compact Active Findings Section (ONLY shown when there ARE active findings for this scope)
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        visible: root.scoped(root.activeIssues).length > 0
+                        spacing: 8
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Text {
+                                Layout.fillWidth: true
+                                text: root.scope === "security" ? "Aktif güvenlik uyarıları" : "Aktif sağlık sorunları"
+                                color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold
+                            }
+                            ActionButton {
+                                compact: true; quiet: true
+                                visible: root.scoped(root.activeIssues).length > 2
+                                text: "Tümünü gör (" + root.scoped(root.activeIssues).length + ")"
+                                onClicked: root.tab = root.scope === "security" ? 2 : 1
+                            }
+                        }
+                        Repeater {
+                            model: root.scoped(root.activeIssues).slice(0, 2)
+                            delegate: IssueCard { required property var modelData; issue: modelData }
+                        }
+                    }
+
+                    // Health-only Recommendations Card (NEVER shows security recommendations on Sistem Sağlığı!)
+                    SurfaceCard {
+                        objectName: "healthRecommendationsCard"
+                        Layout.fillWidth: true
+                        visible: root.scope === "health" && root.scanned && root.byDomain(root.activeIssues, "health").length > 0 && (root.scan.health_recommendations_tr || []).length > 0
+                        implicitHeight: recCol.implicitHeight + 20
+                        ColumnLayout {
+                            id: recCol
+                            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
+                            spacing: 4
+                            Text { text: "Sağlık önerileri"; color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold }
+                            Repeater {
+                                model: (root.scan.health_recommendations_tr || []).slice(0, 3)
+                                delegate: Text {
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    text: "• " + String(modelData || "")
+                                    color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                }
+                            }
+                        }
+                    }
+                    Item { Layout.preferredHeight: 8 }
+                }
+            }
+
+            // ---- TAB 1: AKTİF SAĞLIK SORUNLARI ----
+            UiScrollView {
+                id: hScroll
+                ColumnLayout {
+                    width: hScroll.availableWidth - 4
+                    spacing: 10
+                    EmptyState {
+                        Layout.fillWidth: true
+                        visible: root.byDomain(root.activeIssues, "health").length === 0
+                        glyph: "check"
+                        text: root.scanned ? "Ölçülen sağlık alanlarında aktif sorun yok." : "Henüz tarama yapılmadı."
+                    }
+                    Repeater {
+                        model: root.byDomain(root.activeIssues, "health")
+                        delegate: IssueCard { required property var modelData; issue: modelData }
+                    }
+                    Text {
+                        visible: root.byDomain(root.ackIssues, "health").length > 0 || root.byDomain(root.resolvedIssues, "health").length > 0
+                        text: "Çözülen ve doğrulanan kayıtlar Sağlık Geçmişi sekmesinde saklanır."
+                        color: theme.subtle; font.pixelSize: 11
+                    }
+                    Item { Layout.preferredHeight: 6 }
+                }
+            }
+
+            // ---- TAB 2: AKTİF GÜVENLİK UYARILARI ----
+            UiScrollView {
+                id: sScroll
+                ColumnLayout {
+                    width: sScroll.availableWidth - 4
+                    spacing: 10
+                    EmptyState {
+                        Layout.fillWidth: true
+                        visible: root.byDomain(root.activeIssues, "security").length === 0
+                        glyph: "shield"
+                        text: root.scanned ? "Ölçülen güvenlik alanlarında aktif uyarı yok." : "Henüz tarama yapılmadı."
+                    }
+                    Repeater {
+                        model: root.byDomain(root.activeIssues, "security")
+                        delegate: IssueCard { required property var modelData; issue: modelData }
+                    }
+                    Text {
+                        visible: root.byDomain(root.ackIssues, "security").length > 0 || root.byDomain(root.resolvedIssues, "security").length > 0
+                        text: "Çözülen ve doğrulanan kayıtlar Olay Geçmişi sekmesinde saklanır."
+                        color: theme.subtle; font.pixelSize: 11
+                    }
+                    Item { Layout.preferredHeight: 6 }
+                }
+            }
+
+            // ---- TAB 3: İZLEME / KORUMA AYARLARI (Dedicated settings section!) ----
+            UiScrollView {
+                id: rScroll
+                ColumnLayout {
+                    width: rScroll.availableWidth - 4
+                    spacing: 14
+
+                    SurfaceCard {
+                        objectName: "guardianSettingsCard"
+                        Layout.fillWidth: true
+                        implicitHeight: setCol.implicitHeight + 28
+                        ColumnLayout {
+                            id: setCol
+                            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 14 }
+                            spacing: 10
+                            Text {
+                                text: root.scope === "security" ? "Koruma ve izleme ayarları" : "Sağlık izleme ayarları"
+                                color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold
+                            }
+                            UiSwitch {
+                                objectName: "guardianEnableSwitch"
+                                text: "Arka planda düzenli sistem sağlığı denetimi (5 dakikada bir)"
+                                checked: backend.automation.guardianEnabled
+                                onToggled: backend.automation.setMuhafızEnabled(checked)
+                            }
+                            UiSwitch {
+                                objectName: "guardianRealtimeSwitch"
+                                visible: root.scope === "security"
+                                text: "Temel gerçek zamanlı izleme (parola, sistem bütünlüğü, ağ)"
+                                checked: backend.automation.guardianRealtimeEnabled
+                                enabled: backend.automation.guardianEnabled
+                                onToggled: backend.automation.setMuhafızRealtimeEnabled(checked)
+                            }
+                            UiSwitch {
+                                objectName: "guardianAntivirusRealtimeSwitch"
+                                visible: root.scope === "security"
+                                text: "Anlık antivirüs dosya ve indirme taraması"
+                                checked: backend.automation.guardianAntivirusRealtimeEnabled
+                                enabled: backend.automation.guardianEnabled && backend.automation.guardianRealtimeEnabled
+                                onToggled: backend.automation.setMuhafızAntivirusRealtimeEnabled(checked)
+                            }
+                            Text {
+                                objectName: "guardianAntivirusRealtimeNote"
+                                visible: root.scope === "security"
+                                Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 11
+                                text: backend.automation.guardianAntivirusRealtimeEnabled
+                                    ? "Açık: Yeni indirilen dosyalar ve fidye yazılımı davranışı anlık taranır. Kapattığınızda ilgili tarama işçisi durur; parola, bütünlük, ağ ve sistem sağlığı izlemesi bağımsız sürer."
+                                    : "Kapalı: Antivirüs anlık tarama işçisi çalışmıyor (yeni kurulumda varsayılan kapalı). Parola kasaları, sistem bütünlüğü, ağ ve sistem sağlığı izlemesi bağımsız olarak devam eder."
+                            }
+                            UiSwitch {
+                                objectName: "guardianContinuousDaemonSwitch"
+                                visible: root.scope === "security"
+                                text: "Yaver kapalıyken de koru"
+                                checked: Boolean(root.daemonStatus.active && root.daemonStatus.enabled)
+                                onToggled: backend.automation.setMuhafızContinuousDaemon(checked)
+                            }
+                            Text {
+                                visible: root.scope === "security"
+                                Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 11
+                                text: String(root.daemonStatus.label_tr || "")
+                            }
+                            UiSwitch {
+                                objectName: "guardianSpokenSwitch"
+                                text: "Kritik olaylarda sesli uyarı ver"
+                                checked: backend.automation.guardianSpokenCritical
+                                onToggled: backend.automation.setMuhafızSpokenCritical(checked)
+                            }
+                            ColumnLayout {
+                                id: scanSchedCard
+                                objectName: "scanScheduleSettingsCard"
+                                visible: root.scope === "security"
+                                Layout.fillWidth: true
+                                spacing: 8
+                                readonly property var qSched: backend.automation.guardianQuickScanSchedule || ({enabled: true, frequency: "daily", hour: 13})
+                                readonly property var fSched: backend.automation.guardianFullScanSchedule || ({enabled: true, frequency: "weekly", weekday: 6, hour: 21})
+                                readonly property var defStatus: backend.automation.guardianDeferredScanStatus || ({})
+                                readonly property var quickFreqKeys: ["off", "daily", "every_3_days", "weekly"]
+                                readonly property var quickFreqLabels: ["Kapalı", "Günlük", "3 günde bir", "Haftalık"]
+                                readonly property var fullFreqKeys: ["off", "weekly", "biweekly", "monthly"]
+                                readonly property var fullFreqLabels: ["Kapalı", "Haftalık", "2 haftada bir", "Aylık"]
+                                readonly property var weekdayLabels: ["Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi", "Pazar"]
+                                readonly property var hourLabels: ["00:00", "01:00", "02:00", "03:00", "04:00", "05:00", "06:00", "07:00", "08:00", "09:00", "10:00", "11:00", "12:00", "13:00", "14:00", "15:00", "16:00", "17:00", "18:00", "19:00", "20:00", "21:00", "22:00", "23:00"]
+                                Rectangle { Layout.fillWidth: true; height: 1; color: theme.borderSubtle }
+                                Text {
+                                    text: "Otomatik dosya tarama zamanlaması"
+                                    color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold
+                                }
+                                Flow {
+                                    Layout.fillWidth: true
+                                    spacing: 10
+                                    Row {
+                                        spacing: 6
+                                        Text { text: "Hızlı tarama"; color: theme.textSecondary; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter }
+                                        UiCombo {
+                                            id: quickFreqCombo
+                                            objectName: "guardianQuickScanFreqCombo"
+                                            implicitWidth: 130
+                                            model: scanSchedCard.quickFreqLabels
+                                            currentIndex: {
+                                                var sc = scanSchedCard.qSched
+                                                if (!sc || sc.enabled === false) return 0
+                                                var idx = scanSchedCard.quickFreqKeys.indexOf(String(sc.frequency || "daily"))
+                                                return idx >= 0 ? idx : 1
+                                            }
+                                            onActivated: backend.automation.setMuhafızScanSchedule("quick", scanSchedCard.quickFreqKeys[currentIndex], quickHourCombo.currentIndex, 0)
+                                        }
+                                        UiCombo {
+                                            id: quickHourCombo
+                                            objectName: "guardianQuickScanHourCombo"
+                                            implicitWidth: 92
+                                            enabled: quickFreqCombo.currentIndex > 0
+                                            model: scanSchedCard.hourLabels
+                                            currentIndex: Math.max(0, Math.min(23, Number(scanSchedCard.qSched.hour !== undefined ? scanSchedCard.qSched.hour : 13)))
+                                            onActivated: backend.automation.setMuhafızScanSchedule("quick", scanSchedCard.quickFreqKeys[quickFreqCombo.currentIndex], currentIndex, 0)
+                                        }
+                                    }
+                                    Row {
+                                        spacing: 6
+                                        Text { text: "Tam tarama"; color: theme.textSecondary; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter }
+                                        UiCombo {
+                                            id: fullFreqCombo
+                                            objectName: "guardianFullScanFreqCombo"
+                                            implicitWidth: 135
+                                            model: scanSchedCard.fullFreqLabels
+                                            currentIndex: {
+                                                var sc = scanSchedCard.fSched
+                                                if (!sc || sc.enabled === false) return 0
+                                                var idx = scanSchedCard.fullFreqKeys.indexOf(String(sc.frequency || "weekly"))
+                                                return idx >= 0 ? idx : 1
+                                            }
+                                            onActivated: backend.automation.setMuhafızScanSchedule("full", scanSchedCard.fullFreqKeys[currentIndex], fullHourCombo.currentIndex, fullDayCombo.currentIndex)
+                                        }
+                                        UiCombo {
+                                            id: fullDayCombo
+                                            objectName: "guardianFullScanDayCombo"
+                                            implicitWidth: 112
+                                            enabled: fullFreqCombo.currentIndex > 0
+                                            model: scanSchedCard.weekdayLabels
+                                            currentIndex: Math.max(0, Math.min(6, Number(scanSchedCard.fSched.weekday !== undefined ? scanSchedCard.fSched.weekday : 6)))
+                                            onActivated: backend.automation.setMuhafızScanSchedule("full", scanSchedCard.fullFreqKeys[fullFreqCombo.currentIndex], fullHourCombo.currentIndex, currentIndex)
+                                        }
+                                        UiCombo {
+                                            id: fullHourCombo
+                                            objectName: "guardianFullScanHourCombo"
+                                            implicitWidth: 92
+                                            enabled: fullFreqCombo.currentIndex > 0
+                                            model: scanSchedCard.hourLabels
+                                            currentIndex: Math.max(0, Math.min(23, Number(scanSchedCard.fSched.hour !== undefined ? scanSchedCard.fSched.hour : 21)))
+                                            onActivated: backend.automation.setMuhafızScanSchedule("full", scanSchedCard.fullFreqKeys[fullFreqCombo.currentIndex], currentIndex, fullDayCombo.currentIndex)
+                                        }
+                                    }
+                                }
+                                Text {
+                                    Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 11
+                                    text: "Oyun veya yüksek işlemci/ekran kartı yükünde ağır taramalar otomatik ertelenir; sıcaklık yükseldiğinde yavaşlatılır. Değişmeyen temiz dosyalar yeni imzalar gelene kadar tekrar taranmaz."
+                                }
+                                Text {
+                                    visible: Boolean(scanSchedCard.defStatus && scanSchedCard.defStatus.reason_tr)
+                                    Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.warning; font.pixelSize: 11
+                                    text: "Son erteleme: " + String(scanSchedCard.defStatus.mode_tr || "Tarama") + " — " + String(scanSchedCard.defStatus.reason_tr || "")
+                                        + (scanSchedCard.defStatus.at_tr ? " (" + scanSchedCard.defStatus.at_tr + ")" : "")
+                                }
+                            }
+                            ColumnLayout {
+                                objectName: "accessMonitorCard"
+                                visible: root.scope === "security"
+                                Layout.fillWidth: true
+                                spacing: 6
+                                readonly property var acc: backend.automation.guardianAccessMonitor || ({})
+                                Text {
+                                    text: "Muhafız çekirdek koruması (isteğe bağlı)"
+                                    color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold
+                                }
+                                Text {
+                                    Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.textSecondary; font.pixelSize: 11
+                                    text: (parent.acc.label_tr || "") + "\nParola kasalarını ve /etc/shadow dosyasını hangi uygulamanın açtığını gösterir. "
+                                        + "Dosya içeriklerini okumaz, hiçbir şeyi engellemez. Kurulum Polkit onayı ister."
+                                }
+                                RowLayout {
+                                    ActionButton {
+                                        objectName: "installAccessMonitor"
+                                        text: parent.parent.acc.installed ? "Muhafız korumasını güncelle" : "Muhafız korumasını etkinleştir (Polkit onayı)"
+                                        primary: !parent.parent.acc.installed
+                                        enabled: !backend.automation.guardianAccessBusy
+                                        onClicked: backend.automation.installMuhafızAccessMonitor()
+                                    }
+                                    ActionButton {
+                                        objectName: "uninstallAccessMonitor"
+                                        text: "Kaldır"
+                                        quiet: true
+                                        visible: !!parent.parent.acc.installed
+                                        enabled: !backend.automation.guardianAccessBusy
+                                        onClicked: backend.automation.uninstallMuhafızAccessMonitor()
+                                    }
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    visible: Boolean(parent.acc.technical_detail)
+                                    wrapMode: Text.WordWrap
+                                    color: theme.subtle
+                                    font.pixelSize: 11
+                                    font.family: "monospace"
+                                    textFormat: Text.PlainText
+                                    text: String(parent.acc.technical_detail || "")
+                                }
+                            }
+                            ColumnLayout {
+                                objectName: "threatFeedsSettingsCard"
+                                visible: root.scope === "security"
+                                Layout.fillWidth: true
+                                spacing: 6
+                                Rectangle { Layout.fillWidth: true; height: 1; color: theme.borderSubtle }
+                                Text {
+                                    text: "Otomatik tehdit veritabanı güncellemeleri"
+                                    color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold
+                                }
+                                UiSwitch {
+                                    objectName: "guardianFeedAutoSwitch"
+                                    text: "Tehdit veritabanını otomatik güncelle (4 saatte bir)"
+                                    checked: root.feedState.auto_update_enabled !== false
+                                    onToggled: backend.automation.setMuhafızFeedAutoUpdate(checked)
+                                }
+                                UiSwitch {
+                                    objectName: "guardianYaraForgeSwitch"
+                                    text: "YARA-Forge kurallarını kullan"
+                                    checked: root.feedState.yara_forge_enabled !== false
+                                    onToggled: backend.automation.setMuhafızYaraForgeEnabled(checked)
+                                }
+                                UiSwitch {
+                                    objectName: "guardianEngineAutoUpdateSwitch"
+                                    text: "Tarama motorunu otomatik güncelle"
+                                    checked: root.feedState.engine_auto_update_enabled !== false
+                                    onToggled: backend.automation.setMuhafızEngineAutoUpdate(checked)
+                                }
+                                Text {
+                                    Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 11
+                                    text: "Her güncelleme önce test edilir; sorun çıkarsa önceki sürüme dönülür."
+                                }
+                                Flow {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+                                    visible: Boolean(root.feedState.has_previous_backup)
+                                    ActionButton {
+                                        objectName: "guardianRollbackFeedsBtn"
+                                        compact: true; quiet: true
+                                        enabled: !backend.automation.busy && !root.securityUpdating
+                                        text: "Önceki veritabanı sürümüne dön"
+                                        onClicked: backend.automation.rollbackMuhafızFeeds()
+                                    }
+                                }
+                                Rectangle { Layout.fillWidth: true; height: 1; color: theme.borderSubtle; Layout.topMargin: 4 }
+                                Text {
+                                    text: "abuse.ch tehdit akışları (isteğe bağlı)"
+                                    color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold
+                                }
+                                Text {
+                                    Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.textSecondary; font.pixelSize: 11
+                                    readonly property var acFeed: (root.feedState.feeds && root.feedState.feeds.abuse_ch) ? root.feedState.feeds.abuse_ch : ({})
+                                    readonly property var acSrc: acFeed.sources || ({})
+                                    text: (root.feedState.abuse_ch_key_configured
+                                        ? ("Anahtar KWallet'ta kayıtlı."
+                                           + (acFeed.status === "ok"
+                                              ? (" (ThreatFox: " + Number(acSrc.threatfox || 0) + " · MalwareBazaar: " + Number(acSrc.malwarebazaar || 0) + " · URLhaus: " + Number(acSrc.urlhaus || 0) + ")")
+                                              : " İlk güncelleme bekleniyor."))
+                                        : "auth.abuse.ch üzerinden ücretsiz Auth-Key alıp buraya yapıştırın. Anahtar yalnız KWallet'ta saklanır.")
+                                }
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+                                    SettingInput {
+                                        id: abuseChKeyInput
+                                        objectName: "abuseChKeyInput"
+                                        Layout.fillWidth: true
+                                        echoMode: TextInput.Password
+                                        placeholderText: root.feedState.abuse_ch_key_configured ? "Yeni Auth-Key ile değiştir…" : "abuse.ch ücretsiz Auth-Key yapıştırın"
+                                    }
+                                    ActionButton {
+                                        objectName: "saveAbuseChKeyBtn"
+                                        compact: true; primary: true
+                                        enabled: abuseChKeyInput.text.trim().length >= 8
+                                        text: "KWallet'a kaydet"
+                                        onClicked: {
+                                            backend.automation.saveAbuseChApiKey(abuseChKeyInput.text.trim())
+                                            abuseChKeyInput.text = ""
+                                        }
+                                    }
+                                    ActionButton {
+                                        objectName: "clearAbuseChKeyBtn"
+                                        compact: true; quiet: true
+                                        visible: Boolean(root.feedState.abuse_ch_key_configured)
+                                        text: "Anahtarı sil"
+                                        onClicked: backend.automation.clearAbuseChApiKey()
+                                    }
+                                }
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                text: root.scope === "security"
+                                    ? "Yenileme sıklığı: Sistem sağlığı 5 dk · SSD kontrolü günde bir · Tehdit veritabanı 4 saatte bir · Hızlı tarama günlük · Tam tarama haftalık · Gerçek zamanlı olaylar anında algılanır."
+                                    : "Yenileme sıklığı: Sayfa açıkken canlı değerler 3 sn · Sistem sağlığı taraması 5 dk · Ayrıntılı SSD SMART kontrolü günde bir · Kritik olaylar anında."
+                                color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap
+                            }
+                        }
+                    }
+
+                    // Health-specific thresholds & custom monitoring rules live inside İzleme Ayarları
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        visible: root.scope === "health"
+                        spacing: 12
+
+                        Text { text: "Yerleşik donanım eşikleri"; color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold }
+                        SurfaceCard {
+                            Layout.fillWidth: true
+                            implicitHeight: thrFlow.implicitHeight + 24
+                            Flow {
+                                id: thrFlow
+                                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
+                                spacing: 10
+                                Row { spacing: 6; Text { text: "İşlemci uyarı °C"; color: theme.textSecondary; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter } SettingInput { id: thrCpu; implicitWidth: 70; text: String(backend.automation.guardianThresholds.cpu_temp_warn_c || 85) } }
+                                Row { spacing: 6; Text { text: "GPU uyarı °C"; color: theme.textSecondary; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter } SettingInput { id: thrGpu; implicitWidth: 70; text: String(backend.automation.guardianThresholds.gpu_edge_warn_c || 85) } }
+                                Row { spacing: 6; Text { text: "Disk doluluk %"; color: theme.textSecondary; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter } SettingInput { id: thrDisk; implicitWidth: 70; text: String(backend.automation.guardianThresholds.disk_used_pct_warn || 85) } }
+                                Row { spacing: 6; Text { text: "En az boş RAM %"; color: theme.textSecondary; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter } SettingInput { id: thrRam; implicitWidth: 70; text: String(backend.automation.guardianThresholds.ram_avail_pct_warn || 12) } }
+                                ActionButton {
+                                    objectName: "saveThresholdsButton"
+                                    text: "Eşikleri kaydet"
+                                    onClicked: backend.automation.updateMuhafızThresholds(
+                                        parseFloat(thrCpu.text || "85"), parseFloat(thrGpu.text || "85"),
+                                        parseFloat(thrDisk.text || "85"), parseFloat(thrRam.text || "12"))
+                                }
+                            }
+                        }
+
+                        CollapsibleCard {
+                            Layout.fillWidth: true
+                            title: "Yeni özel izleme kuralı"
+                            subtitle: "Bir ölçüm belirli bir süre eşiği aşınca bildirim gönderir."
+                            glyph: "bulb"
+                            toggleObjectName: "newRuleToggle"
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+                                SettingInput { id: nrTitle; objectName: "newRuleTitle"; Layout.fillWidth: true; placeholderText: "Kural adı (ör. Uzun süreli yüksek bellek)" }
+                                Flow {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+                                    ColumnLayout {
+                                        spacing: 3
+                                        Text { text: "Ölçüm"; color: theme.muted; font.pixelSize: 11 }
+                                        UiCombo { id: nrMetric; objectName: "newRuleMetric"; implicitWidth: 220; model: (backend.automation.guardianRuleMetrics || []).map(function(m) { return m.label + " (" + m.unit + ")" }) }
+                                    }
+                                    ColumnLayout {
+                                        spacing: 3
+                                        Text { text: "Koşul"; color: theme.muted; font.pixelSize: 11 }
+                                        UiCombo { id: nrOp; implicitWidth: 80; model: root.ops }
+                                    }
+                                    ColumnLayout {
+                                        spacing: 3
+                                        Text { text: "Eşik"; color: theme.muted; font.pixelSize: 11 }
+                                        SettingInput { id: nrThr; objectName: "newRuleThreshold"; implicitWidth: 90; placeholderText: "ör. 90" }
+                                    }
+                                    ColumnLayout {
+                                        spacing: 3
+                                        Text { text: "Kesintisiz süre (sn)"; color: theme.muted; font.pixelSize: 11 }
+                                        SettingInput { id: nrSust; objectName: "newRuleSustain"; implicitWidth: 130; placeholderText: "0 = hemen"; text: "300" }
+                                    }
+                                    ColumnLayout {
+                                        spacing: 3
+                                        Text { text: "Önem"; color: theme.muted; font.pixelSize: 11 }
+                                        UiCombo { id: nrSev; implicitWidth: 120; model: root.severities.map(function(s) { return s.label }); currentIndex: 1 }
+                                    }
+                                    ColumnLayout {
+                                        spacing: 3
+                                        Text { text: " "; font.pixelSize: 11 }
+                                        ActionButton {
+                                            objectName: "createRuleButton"
+                                            text: "Kuralı ekle"
+                                            primary: true
+                                            enabled: nrThr.text.length > 0 && nrMetric.currentIndex >= 0
+                                            onClicked: {
+                                                var m = backend.automation.guardianRuleMetrics[nrMetric.currentIndex]
+                                                backend.automation.createMuhafızRule({
+                                                    title: nrTitle.text, metric: m.key, op: root.ops[nrOp.currentIndex],
+                                                    threshold: parseFloat(nrThr.text), sustained_seconds: parseInt(nrSust.text || "0"),
+                                                    severity: root.severities[nrSev.currentIndex].key
+                                                })
+                                                nrTitle.text = ""; nrThr.text = ""
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Text { text: "Özel kurallar (" + backend.automation.guardianCustomRules.length + ")"; color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold }
+                        EmptyState {
+                            Layout.fillWidth: true
+                            visible: backend.automation.guardianCustomRules.length === 0
+                            glyph: "bulb"
+                            text: "Henüz özel kural yok. Yukarıdan veya sohbetten ekleyebilirsiniz."
+                        }
+                        Repeater {
+                            model: backend.automation.guardianCustomRules
+                            delegate: SurfaceCard {
+                                id: ruleCard
+                                required property var modelData
+                                readonly property bool editing: root.editingRuleId === modelData.id
+                                Layout.fillWidth: true
+                                implicitHeight: ruleCol.implicitHeight + 20
+                                opacity: modelData.enabled === false ? 0.72 : 1
+                                ColumnLayout {
+                                    id: ruleCol
+                                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
+                                    spacing: 6
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 8
+                                        UiSwitch {
+                                            objectName: "ruleEnabled_" + modelData.id
+                                            Layout.fillWidth: false
+                                            checked: modelData.enabled !== false
+                                            Accessible.name: "Kural etkin: " + (modelData.title || "")
+                                            onToggled: backend.automation.setMuhafızRuleEnabled(modelData.id, checked)
+                                        }
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 1
+                                            Text { Layout.fillWidth: true; text: modelData.title || "Özel kural"; color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold; wrapMode: Text.WordWrap }
+                                            Text {
+                                                Layout.fillWidth: true
+                                                text: (modelData.metric_label_tr || modelData.metric) + " " + (modelData.op || ">=") + " " + modelData.threshold + (modelData.unit || "")
+                                                    + ((modelData.sustained_seconds || 0) > 0 ? " · " + root.minutes(modelData.sustained_seconds) + " boyunca" : " · anında")
+                                                    + " · " + ({critical: "Kritik", high: "Yüksek", medium: "Orta", low: "Düşük"}[modelData.severity] || "Yüksek")
+                                                color: theme.textSecondary; font.pixelSize: 11; wrapMode: Text.WordWrap
+                                            }
+                                        }
+                                        ActionButton { compact: true; quiet: true; text: ruleCard.editing ? "Vazgeç" : "Düzenle"; onClicked: root.editingRuleId = ruleCard.editing ? "" : modelData.id }
+                                        ActionButton { objectName: "deleteRule_" + modelData.id; compact: true; quiet: true; tone: "danger"; visible: root.deletingRuleId !== modelData.id; text: "Sil"; onClicked: root.deletingRuleId = modelData.id }
+                                        ActionButton { objectName: "confirmDeleteRule_" + modelData.id; compact: true; tone: "danger"; visible: root.deletingRuleId === modelData.id; text: "Evet, sil"; onClicked: { root.deletingRuleId = ""; backend.automation.removeMuhafızRule(modelData.id) } }
+                                        ActionButton { compact: true; quiet: true; visible: root.deletingRuleId === modelData.id; text: "Vazgeç"; onClicked: root.deletingRuleId = "" }
+                                    }
+                                    Flow {
+                                        Layout.fillWidth: true
+                                        visible: ruleCard.editing
+                                        spacing: 8
+                                        Row { spacing: 6; Text { text: "Ad"; color: theme.textSecondary; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter } SettingInput { id: erTitle; implicitWidth: 220; text: modelData.title || "" } }
+                                        Row { spacing: 6; Text { text: "Koşul"; color: theme.textSecondary; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter } UiCombo { id: erOp; implicitWidth: 80; model: root.ops; currentIndex: Math.max(0, root.ops.indexOf(modelData.op || ">")) } }
+                                        Row { spacing: 6; Text { text: "Eşik"; color: theme.textSecondary; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter } SettingInput { id: erThr; implicitWidth: 85; text: String(modelData.threshold) } }
+                                        Row { spacing: 6; Text { text: "Süre (sn)"; color: theme.textSecondary; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter } SettingInput { id: erSust; implicitWidth: 95; text: String(modelData.sustained_seconds || 0) } }
+                                        Row { spacing: 6; Text { text: "Önem"; color: theme.textSecondary; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter } UiCombo { id: erSev; implicitWidth: 110; model: root.severities.map(function(s) { return s.label }); currentIndex: Math.max(0, root.severities.map(function(s) { return s.key }).indexOf(modelData.severity || "high")) } }
+                                        ActionButton {
+                                            text: "Kaydet"; primary: true
+                                            onClicked: {
+                                                var ruleId = modelData.id
+                                                var changes = { title: erTitle.text, op: root.ops[erOp.currentIndex], threshold: parseFloat(erThr.text), sustained_seconds: parseInt(erSust.text || "0"), severity: root.severities[erSev.currentIndex].key }
+                                                root.editingRuleId = ""
+                                                backend.automation.updateMuhafızRule(ruleId, changes)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Item { Layout.preferredHeight: 6 }
+                }
+            }
+
+            // ---- TAB 4: GEÇMİŞ & KAPSAM ----
+            UiScrollView {
+                id: histScroll
+                ColumnLayout {
+                    width: histScroll.availableWidth - 4
+                    spacing: 10
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            TabAction { text: "Tümü"; selected: root.historyFilter === "all"; onClicked: root.historyFilter = "all" }
+                            TabAction { text: "Çözülenler (" + root.scoped(root.resolvedIssues).length + ")"; selected: root.historyFilter === "resolved"; onClicked: root.historyFilter = "resolved" }
+                            TabAction { text: "Doğrulananlar (" + root.scoped(root.ackIssues).length + ")"; selected: root.historyFilter === "acknowledged"; onClicked: root.historyFilter = "acknowledged" }
+                            TabAction { objectName: "hsHistoryNotifications"; text: "Olay kaydı (" + root.scopedLogHistory().length + ")"; selected: root.historyFilter === "log"; onClicked: root.historyFilter = "log" }
+                            TabAction {
+                                objectName: "hsHistoryUpdates"
+                                visible: root.scope === "security"
+                                text: "Güncelleme geçmişi (" + ((root.feedState.history || []).length) + ")"
+                                selected: root.historyFilter === "updates"
+                                onClicked: root.historyFilter = "updates"
+                            }
+                            TabAction { text: (root.scope === "security" ? "Güvenlik Kapsamı (" : "Sağlık Kapsamı (") + root.domainMeasured + "/" + root.domainCoverage.length + ")"; selected: root.historyFilter === "coverage"; onClicked: root.historyFilter = "coverage" }
+                        }
+                        ActionButton {
+                            objectName: "clearMuhafızHistoryBtn"
+                            compact: true; quiet: true; tone: "danger"
+                            visible: (root.scoped(root.resolvedIssues).length + root.scoped(root.ackIssues).length + root.scopedLogHistory().length) > 0
+                            text: "Geçmişi temizle"
+                            onClicked: clearMuhafızHistoryDialog.open()
+                        }
+                    }
+                    EmptyState {
+                        Layout.fillWidth: true
+                        visible: root.historyFilter !== "log" && root.historyFilter !== "coverage" && root.historyFilter !== "updates" && root.historyItems().length === 0
+                        glyph: "clock"
+                        text: "Bu filtrede kayıt yok."
+                    }
+                    EmptyState {
+                        Layout.fillWidth: true
+                        visible: root.historyFilter === "updates" && ((root.feedState.history || []).length === 0)
+                        glyph: "refresh"
+                        text: "Henüz güvenlik güncelleme kaydı yok."
+                    }
+                    Repeater {
+                        model: (root.historyFilter === "log" || root.historyFilter === "coverage" || root.historyFilter === "updates") ? [] : root.historyItems()
+                        delegate: IssueCard { required property var modelData; issue: modelData }
+                    }
+                    Repeater {
+                        model: root.historyFilter === "updates" ? (root.feedState.history || []) : []
+                        delegate: SurfaceCard {
+                            required property var modelData
+                            Layout.fillWidth: true
+                            implicitHeight: updHistCol.implicitHeight + 16
+                            ColumnLayout {
+                                id: updHistCol
+                                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
+                                spacing: 2
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: (modelData.at_tr || "") + " · " + ({
+                                        ok: "Başarılı",
+                                        partial: "Kısmen güncel",
+                                        rolled_back: "Geri alındı",
+                                        offline_cached: "Çevrimdışı",
+                                        error: "Başarısız"
+                                    }[modelData.status] || String(modelData.status || "Güncelleme"))
+                                    color: modelData.status === "ok" ? theme.success : (modelData.status === "partial" ? theme.warning : (modelData.status === "error" || modelData.status === "rolled_back" ? theme.danger : theme.text))
+                                    font.pixelSize: 12; font.weight: Font.Medium; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: String(modelData.detail || "")
+                                    color: theme.textSecondary; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                }
+                            }
+                        }
+                    }
+                    Repeater {
+                        model: root.historyFilter === "log" ? root.scopedLogHistory() : []
+                        delegate: SurfaceCard {
+                            required property var modelData
+                            Layout.fillWidth: true
+                            implicitHeight: logCol.implicitHeight + 16
+                            ColumnLayout {
+                                id: logCol
+                                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
+                                spacing: 2
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: (modelData.created_tr || "") + " · " + (modelData.title_tr || "")
+                                        color: theme.text; font.pixelSize: 12; font.weight: Font.Medium; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                    }
+                                    ActionButton {
+                                        objectName: "deleteHistoryLog_" + (modelData.id || "")
+                                        compact: true; quiet: true; tone: "danger"
+                                        text: "Sil"
+                                        onClicked: backend.automation.deleteMuhafızHistoryLog(modelData.id)
+                                    }
+                                }
+                                Text { Layout.fillWidth: true; text: modelData.measurements_tr || ""; color: theme.textSecondary; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                            }
+                        }
+                    }
+                    SurfaceCard {
+                        Layout.fillWidth: true
+                        visible: root.historyFilter === "coverage" && root.domainCoverage.length > 0
+                        implicitHeight: covList.implicitHeight + 20
+                        ColumnLayout {
+                            id: covList
+                            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
+                            spacing: 8
+                            Repeater {
+                                model: root.domainCoverage
+                                delegate: RowLayout {
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    spacing: 10
+                                    Rectangle { width: 8; height: 8; radius: 4; color: modelData.available ? theme.success : theme.warning; Layout.alignment: Qt.AlignTop; Layout.topMargin: 4 }
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 1
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            Text { Layout.fillWidth: true; text: modelData.area || ""; color: theme.text; font.pixelSize: 12; font.weight: Font.DemiBold }
+                                            Text { text: modelData.status || ""; color: modelData.available ? theme.success : theme.warning; font.pixelSize: 11 }
+                                        }
+                                        Text { Layout.fillWidth: true; text: modelData.detail || ""; color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Item { Layout.preferredHeight: 6 }
+                }
+            }
+
+            // ---- TAB 5: KARANTİNA YÖNETİMİ (Security only) ----
+            UiScrollView {
+                id: quarScroll
+                ColumnLayout {
+                    width: quarScroll.availableWidth - 4
+                    spacing: 10
+
+                    SurfaceCard {
+                        Layout.fillWidth: true
+                        implicitHeight: qIntro.implicitHeight + 24
+                        ColumnLayout {
+                            id: qIntro
+                            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
+                            spacing: 4
+                            Text { text: "Karantina Kasası"; color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold }
+                            Text {
+                                Layout.fillWidth: true
+                                text: "Karantinaya alınan dosyalar silinmeden güvenli bir klasöre taşınır ve otomatik çalışmaları engellenir. Her öğeyi özgün konumuna geri yükleyebilir veya açık onay vererek kalıcı silebilirsiniz."
+                                color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap
+                            }
+                        }
+                    }
+
+                    EmptyState {
+                        objectName: "quarantineEmptyState"
+                        Layout.fillWidth: true
+                        visible: root.quarantineItems.length === 0
+                        glyph: "shield"
+                        text: "Karantinada öğe bulunmuyor."
+                    }
+
+                    Repeater {
+                        model: root.quarantineItems
+                        delegate: SurfaceCard {
+                            id: qCard
+                            required property var modelData
+                            property bool evOpen: false
+                            objectName: "quarantineItem_" + (modelData.id || "")
+                            Layout.fillWidth: true
+                            implicitHeight: qCol.implicitHeight + 24
+                            border.color: modelData.status === "quarantined" ? theme.warning : theme.border
+                            ColumnLayout {
+                                id: qCol
+                                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
+                                spacing: 6
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+                                    LineIcon {
+                                        width: 18; height: 18
+                                        kind: "file_shield"
+                                        ink: modelData.status === "quarantined" ? theme.warning : (modelData.status === "restored" ? theme.accent : theme.muted)
+                                    }
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: modelData.name || modelData.id || ""
+                                        color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold
+                                        wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                    }
+                                    Rectangle {
+                                        radius: 10; implicitHeight: 22; implicitWidth: qStLbl.implicitWidth + 14
+                                        color: modelData.status === "quarantined" ? Qt.rgba(theme.warning.r, theme.warning.g, theme.warning.b, 0.16) : theme.raised
+                                        border.width: 1
+                                        border.color: modelData.status === "quarantined" ? theme.warning : theme.border
+                                        Text {
+                                            id: qStLbl
+                                            anchors.centerIn: parent
+                                            text: modelData.status_tr || ""
+                                            color: modelData.status === "quarantined" ? theme.warning : theme.textSecondary
+                                            font.pixelSize: 10; font.weight: Font.DemiBold
+                                        }
+                                    }
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: "Neden yalıtıldı: " + (modelData.reason_tr || "")
+                                    color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: "Özgün konum: " + (modelData.original_path || "—")
+                                    color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    visible: modelData.status === "quarantined" && !!modelData.isolation_tr
+                                    text: "Yalıtım: " + (modelData.isolation_tr || "")
+                                    color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    visible: !!modelData.next_step_tr
+                                    text: "Sonraki adım: " + (modelData.next_step_tr || "")
+                                    color: theme.accent; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: "Tarih: " + (modelData.quarantined_at_tr || "—")
+                                        + (modelData.size_bytes ? " · Boyut: " + modelData.size_bytes + " bayt" : "")
+                                        + (modelData.sha256 ? " · SHA-256: " + String(modelData.sha256).slice(0, 12) + "…" : "")
+                                        + (modelData.restored_at_tr ? " · Geri yüklendi: " + modelData.restored_at_tr : "")
+                                        + (modelData.deleted_at_tr ? " · Kalıcı silindi: " + modelData.deleted_at_tr : "")
+                                    color: theme.subtle; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                }
+                                Flow {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+                                    ActionButton {
+                                        compact: true; quiet: true
+                                        text: qCard.evOpen ? "Kanıtı gizle" : "Kanıtı gör"
+                                        onClicked: qCard.evOpen = !qCard.evOpen
+                                    }
+                                    ActionButton {
+                                        objectName: "restoreQuarantine_" + (modelData.id || "")
+                                        compact: true; primary: true
+                                        visible: Boolean(modelData.can_restore)
+                                        enabled: visible && !backend.automation.busy
+                                        text: "Geri yükle"
+                                        onClicked: backend.automation.restoreQuarantineItem(modelData.id)
+                                    }
+                                    ActionButton {
+                                        objectName: "deleteQuarantine_" + (modelData.id || "")
+                                        compact: true; tone: "danger"
+                                        visible: Boolean(modelData.can_delete)
+                                        enabled: visible && !backend.automation.busy
+                                        text: "Kalıcı sil"
+                                        onClicked: {
+                                            root.pendingDeleteQuarantine = modelData
+                                            quarantineDeleteDialog.open()
+                                        }
+                                    }
+                                }
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    visible: qCard.evOpen
+                                    radius: 8; color: theme.codeBg; border.color: theme.borderSubtle; border.width: 1
+                                    implicitHeight: qEvTxt.implicitHeight + 14
+                                    TextEdit {
+                                        id: qEvTxt
+                                        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 7 }
+                                        readOnly: true; selectByMouse: true; wrapMode: TextEdit.Wrap
+                                        color: theme.textSecondary; font.pixelSize: 11; font.family: "monospace"
+                                        text: JSON.stringify(modelData.evidence || {}, null, 2)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Item { Layout.preferredHeight: 6 }
+                }
+            }
+
+            // ---- TAB 6: İZİN VERİLEN UYGULAMALAR (Security only, scoped & revocable) ----
+            UiScrollView {
+                id: permScroll
+                ColumnLayout {
+                    width: permScroll.availableWidth - 4
+                    spacing: 10
+
+                    SurfaceCard {
+                        Layout.fillWidth: true
+                        implicitHeight: pIntro.implicitHeight + 24
+                        ColumnLayout {
+                            id: pIntro
+                            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
+                            spacing: 4
+                            Text { text: "İzin Verilen Uygulamalar"; color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold }
+                            Text {
+                                Layout.fillWidth: true
+                                text: "İzinler yalnızca belirli uygulama ve erişim kapsamı için geçerlidir. Python, bash veya node gibi genel yorumlayıcılara asla toplu kalıcı izin verilmez. Buradan istediğiniz izni tek tıkla geri alabilirsiniz."
+                                color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap
+                            }
+                        }
+                    }
+
+                    EmptyState {
+                        objectName: "permissionsEmptyState"
+                        Layout.fillWidth: true
+                        visible: root.permissionsList.length === 0
+                        glyph: "lock"
+                        text: "Şu anda tanımlı kalıcı veya geçici uygulama izni bulunmuyor."
+                    }
+
+                    Repeater {
+                        model: root.permissionsList
+                        delegate: SurfaceCard {
+                            required property var modelData
+                            objectName: "permissionItem_" + (modelData.id || "")
+                            Layout.fillWidth: true
+                            implicitHeight: pCol.implicitHeight + 24
+                            ColumnLayout {
+                                id: pCol
+                                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
+                                spacing: 6
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+                                    LineIcon { width: 18; height: 18; kind: "lock"; ink: theme.accent }
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: (modelData.app_name || "Uygulama") + " · " + (modelData.scope_tr || "")
+                                        color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold
+                                        wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                    }
+                                    ActionButton {
+                                        objectName: "revokePerm_" + (modelData.id || "")
+                                        compact: true; tone: "danger"
+                                        text: "İzni geri al"
+                                        onClicked: backend.automation.revokeMuhafızPermission(modelData.id)
+                                    }
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: "Tür: " + (modelData.grant_type_tr || "") + " · Verildi: " + (modelData.created_at_tr || "—")
+                                        + " · Geçerlilik: " + (modelData.expires_at_tr || "Süresiz")
+                                    color: theme.textSecondary; font.pixelSize: 11; wrapMode: Text.WordWrap
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    visible: Boolean(modelData.reason_tr)
+                                    text: String(modelData.reason_tr || "")
+                                    color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap
+                                }
+                            }
+                        }
+                    }
+                    Item { Layout.preferredHeight: 6 }
+                }
+            }
+            // ---- TAB 7: TARAMA MERKEZİ (Security only) ----
+            UiScrollView {
+                id: scanTabScroll
+                FolderDialog {
+                    id: scanFolderDialog
+                    title: "Taranacak klasörü seçin"
+                    acceptLabel: "Seç"; rejectLabel: "Vazgeç"
+                    onAccepted: customScanInput.text = backend.automation.localPathFromUrl(selectedFolder.toString())
+                }
+                FileDialog {
+                    id: scanFileDialog
+                    title: "Taranacak dosyayı seçin"
+                    fileMode: FileDialog.OpenFile
+                    acceptLabel: "Seç"; rejectLabel: "Vazgeç"
+                    onAccepted: customScanInput.text = backend.automation.localPathFromUrl(selectedFile.toString())
+                }
+                ColumnLayout {
+                    width: scanTabScroll.availableWidth - 4
+                    spacing: 14
+                    // Security Scan Center + Engine Telemetry + Progress/Cancel (Security scope only)
+                    SurfaceCard {
+                        objectName: "guardianScanCenterCard"
+                        Layout.fillWidth: true
+                        visible: root.scope === "security"
+                        implicitHeight: scanCenterCol.implicitHeight + 28
+                        ColumnLayout {
+                            id: scanCenterCol
+                            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 14 }
+                            spacing: 10
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 10
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 3
+                                    Text { text: "Tarama"; color: theme.text; font.pixelSize: 18; font.weight: Font.DemiBold }
+                                    Text {
+                                        objectName: "guardianEnginesSummaryText"
+                                        Layout.fillWidth: true
+                                        readonly property var sigs: root.enginesStatus.signatures || root.feedState.signatures || ({})
+                                        readonly property int total: Number(sigs.total_signatures || sigs.malware_signatures || 0)
+                                        text: (root.enginesStatus.active_engines_tr || "Yerleşik Muhafız")
+                                            + (total > 0 ? " · " + root.fmtCount(total) + " imza" : "")
+                                            + (root.feedState.last_success_tr && root.feedState.last_success_tr !== "—" ? " · güncellendi " + root.feedState.last_success_tr : " · imzalar henüz indirilmedi")
+                                        color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap
+                                    }
+                                    Text {
+                                        objectName: "guardianScanPrivacyNote"
+                                        Layout.fillWidth: true
+                                        text: "Parola kasaları, SSH/GPG anahtarları ve tarayıcı parola/çerez dosyaları gizlilik için taranmaz; bu dosyalara erişim Gizlilik ve Parola Koruması ile izlenir."
+                                        color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap
+                                    }
+                                }
+                                Flow {
+                                    spacing: 8
+                                    ActionButton {
+                                        objectName: "guardianQuickScanBtn"
+                                        compact: true; primary: true
+                                        enabled: !backend.automation.busy
+                                        text: "Hızlı Tarama"
+                                        onClicked: backend.automation.runMalwareScan("quick", "")
+                                    }
+                                    ActionButton {
+                                        objectName: "guardianFullScanBtn"
+                                        compact: true
+                                        enabled: !backend.automation.busy
+                                        text: "Tam Tarama"
+                                        onClicked: backend.automation.runMalwareScan("full", "")
+                                    }
+                                    ActionButton {
+                                        objectName: "guardianScheduleScanBtn"
+                                        compact: true; quiet: true
+                                        enabled: !backend.automation.busy
+                                        text: "Günlük Zamanla"
+                                        onClicked: backend.automation.scheduleMuhafızScan("daily", "21:00")
+                                    }
+                                    ActionButton {
+                                        objectName: "guardianStopScanBtn"
+                                        compact: true; tone: "danger"
+                                        visible: Boolean(root.scanProgress.running)
+                                        text: "Taramayı durdur"
+                                        onClicked: backend.automation.stopMalwareScan()
+                                    }
+                                }
+                            }
+                            // Live Scan Progress Bar (visible during active scan)
+                            ColumnLayout {
+                                objectName: "guardianScanProgressBox"
+                                Layout.fillWidth: true
+                                visible: Boolean(root.scanProgress.running)
+                                spacing: 4
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: "Taranıyor: " + (root.scanProgress.current || "…")
+                                        color: theme.textSecondary; font.pixelSize: 11; elide: Text.ElideMiddle
+                                    }
+                                    Text {
+                                        text: String(root.scanProgress.scanned || 0) + (root.scanProgress.total > 0 ? " / " + root.scanProgress.total : " dosya")
+                                        color: theme.accent; font.pixelSize: 11; font.weight: Font.DemiBold
+                                    }
+                                }
+                                UiProgress {
+                                    Layout.fillWidth: true
+                                    from: 0; to: Math.max(1, Number(root.scanProgress.total || 1))
+                                    value: Number(root.scanProgress.scanned || 0)
+                                    indeterminate: Number(root.scanProgress.total || 0) === 0
+                                }
+                            }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+                                SettingInput {
+                                    id: customScanInput
+                                    objectName: "guardianCustomScanPath"
+                                    Layout.fillWidth: true
+                                    placeholderText: "Özel tarama: dosya veya klasör seçin ya da yol yazın"
+                                }
+                                ActionButton {
+                                    objectName: "guardianPickFolderBtn"
+                                    compact: true
+                                    enabled: !backend.automation.busy
+                                    text: "Klasör seç…"
+                                    onClicked: scanFolderDialog.open()
+                                }
+                                ActionButton {
+                                    objectName: "guardianPickFileBtn"
+                                    compact: true
+                                    enabled: !backend.automation.busy
+                                    text: "Dosya seç…"
+                                    onClicked: scanFileDialog.open()
+                                }
+                                ActionButton {
+                                    objectName: "guardianCustomScanBtn"
+                                    compact: true
+                                    enabled: !backend.automation.busy && customScanInput.text.trim().length > 0
+                                    text: "Tara"
+                                    onClicked: backend.automation.runMalwareScan("custom", customScanInput.text.trim())
+                                }
+                            }
+                        }
+                    }
+
+                    // Last scan result: coverage and findings
+                    SurfaceCard {
+                        objectName: "guardianScanResultCard"
+                        Layout.fillWidth: true
+                        visible: !root.scanProgress.running && Boolean(root.lastFileScan.scanned_at_tr)
+                        implicitHeight: scanResCol.implicitHeight + 28
+                        ColumnLayout {
+                            id: scanResCol
+                            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 14 }
+                            spacing: 8
+                            readonly property int hits: Number(root.lastFileScan.confirmed_count || 0) + Number(root.lastFileScan.suspected_count || 0)
+                            RowLayout {
+                                spacing: 10
+                                LineIcon {
+                                    width: 22; height: 22
+                                    kind: (scanResCol.hits > 0 || root.lastFileScan.cancelled) ? "alert" : "check"
+                                    ink: Number(root.lastFileScan.confirmed_count || 0) > 0 ? theme.danger
+                                        : (scanResCol.hits > 0 ? theme.warning : (root.lastFileScan.cancelled ? theme.muted : theme.success))
+                                }
+                                Text {
+                                    objectName: "guardianScanResultTitle"
+                                    text: root.lastFileScan.cancelled ? "Tarama durduruldu"
+                                        : (scanResCol.hits > 0 ? (scanResCol.hits + " bulgu") : "Tehdit bulunamadı")
+                                    color: theme.text; font.pixelSize: 17; font.weight: Font.DemiBold
+                                }
+                            }
+                            Text {
+                                objectName: "guardianScanCoverageText"
+                                Layout.fillWidth: true
+                                text: String(root.lastFileScan.mode_tr || "") + " · " + String(root.lastFileScan.scanned_files || 0)
+                                    + (root.lastFileScan.cancelled ? " / " + String(root.lastFileScan.total_files || 0) : "") + " dosya · "
+                                    + Math.round(Number(root.lastFileScan.duration_ms || 0) / 1000) + " sn · " + String(root.lastFileScan.scanned_at_tr || "")
+                                color: theme.textSecondary; font.pixelSize: 13; wrapMode: Text.WordWrap
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                visible: Boolean(root.lastFileScan.limit_reached)
+                                text: "Dosya sınırına ulaşıldı; kalan dosyalar için Özel tarama kullanın."
+                                color: theme.warning; font.pixelSize: 12; wrapMode: Text.WordWrap
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                visible: Number(root.lastFileScan.skipped_credential_stores || 0) > 0
+                                text: "Parola ve anahtar depoları gizlilik için taranmadı (şifreli içerik; Muhafız bunları ayrıca gerçek zamanlı korur)."
+                                color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap
+                            }
+                            Repeater {
+                                model: root.lastFileScan.findings || []
+                                delegate: Text {
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    text: "• " + String(modelData.title_tr || "") + (modelData.path ? "  —  " + modelData.path : "")
+                                    color: modelData.finding_class === "confirmed" ? theme.danger : theme.warning
+                                    font.pixelSize: 12; elide: Text.ElideMiddle
+                                }
+                            }
+                            ActionButton {
+                                visible: scanResCol.hits > 0
+                                compact: true
+                                text: "Tehditleri incele"
+                                onClicked: root.tab = 2
+                            }
+                        }
+                    }
+                    Item { Layout.preferredHeight: 6 }
+                }
+            }
+        }
+    }
+
+    // ---- DEDICATED CARD DETAIL MODAL DIALOG (Minimalist, compact, component-specific layout) ----
+    UiDialog {
+        id: cardDetailDialog
+        objectName: "guardianCardDetailPanel"
+        anchors.centerIn: Overlay.overlay
+        preferredWidth: 740
+        property bool expanded: false
+        readonly property var dataCard: root.selectedCard || ({})
+        readonly property var viewData: dataCard.view || ({})
+        readonly property string viewKind: String(viewData.kind || "rows")
+        readonly property color ink: root.statusColor(dataCard.status)
+        onOpened: { expanded = false; detailScroll.contentY = 0 }
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        glyph: root.selectedCard ? String(root.selectedCard.icon || "shield") : "shield"
+        tone: root.selectedCard && root.selectedCard.status === "critical" ? "error"
+            : (root.selectedCard && (root.selectedCard.status === "attention" || root.selectedCard.status === "partial") ? "warning" : "")
+        title: root.selectedCard ? String(root.selectedCard.title || "Ayrıntılar") : "Ayrıntılar"
+        onClosed: root.selectedCardId = ""
+
+        ColumnLayout {
+            width: parent.width
+            spacing: 12
+
+            // Minimalist compact status strip (replaces oversized hero banner)
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Rectangle {
+                    radius: 8; implicitHeight: 24; implicitWidth: dlgStRow.implicitWidth + 16
+                    color: Qt.rgba(cardDetailDialog.ink.r, cardDetailDialog.ink.g, cardDetailDialog.ink.b, 0.13)
+                    border.width: 1; border.color: Qt.rgba(cardDetailDialog.ink.r, cardDetailDialog.ink.g, cardDetailDialog.ink.b, 0.35)
+                    Row {
+                        id: dlgStRow; anchors.centerIn: parent; spacing: 6
+                        Rectangle { width: 7; height: 7; radius: 4; anchors.verticalCenter: parent.verticalCenter; color: cardDetailDialog.ink }
+                        Text {
+                            text: String(cardDetailDialog.dataCard.status_tr || "—")
+                            color: cardDetailDialog.ink; font.pixelSize: 11; font.weight: Font.DemiBold; textFormat: Text.PlainText
+                        }
+                    }
+                }
+                Text {
+                    Layout.fillWidth: true
+                    text: String(cardDetailDialog.dataCard.subtitle || "")
+                    color: theme.textSecondary; font.pixelSize: 12; elide: Text.ElideRight; textFormat: Text.PlainText
+                }
+            }
+
+            Flickable {
+                id: detailScroll
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(Math.max(160, root.height - 190), dlgBody.implicitHeight + 12)
+                contentWidth: width
+                contentHeight: dlgBody.implicitHeight
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                ColumnLayout {
+                    id: dlgBody
+                    width: parent.width - 10
+                    spacing: 12
+
+                    // Active issues scoped to this card (always structured with 5 questions)
+                    Repeater {
+                        model: root.cardIssues(root.selectedCard)
+                        delegate: IssueCard { required property var modelData; issue: modelData }
+                    }
+
+                    // ==== 1. THERMAL: 2x2 Component Cards (CPU, GPU, SSD, RAM) + Junction/Fan/Power + Optional Real History ====
+                    ColumnLayout {
+                        visible: cardDetailDialog.viewKind === "thermal"
+                        Layout.fillWidth: true
+                        spacing: 10
+
+                        GridLayout {
+                            Layout.fillWidth: true
+                            columns: width >= 460 ? 2 : 1
+                            columnSpacing: 10; rowSpacing: 10
+                            Repeater {
+                                model: cardDetailDialog.viewData.tiles || []
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    readonly property color tInk: root.statusColor(modelData.status)
+                                    Layout.fillWidth: true; Layout.preferredWidth: 1
+                                    implicitHeight: thmTileCol.implicitHeight + 24
+                                    radius: 12; color: theme.surfaceAlt
+                                    border.width: 1
+                                    border.color: (modelData.status === "critical" || modelData.status === "attention")
+                                        ? Qt.rgba(tInk.r, tInk.g, tInk.b, 0.45) : theme.borderSubtle
+                                    ColumnLayout {
+                                        id: thmTileCol
+                                        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
+                                        spacing: 6
+                                        RowLayout {
+                                            Layout.fillWidth: true; spacing: 8
+                                            LineIcon { width: 16; height: 16; kind: modelData.icon || "thermometer"; ink: tInk }
+                                            Text { Layout.fillWidth: true; text: modelData.name || ""; color: theme.textSecondary; font.pixelSize: 12; font.weight: Font.Medium; textFormat: Text.PlainText }
+                                            Text { text: modelData.status_tr || ""; color: tInk; font.pixelSize: 11; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                                        }
+                                        Text {
+                                            text: modelData.value || "—"
+                                            color: theme.text; font.pixelSize: 24; font.weight: Font.DemiBold; textFormat: Text.PlainText
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Supplementary GPU Junction, Fan RPM, GPU Power rows
+                        Rectangle {
+                            Layout.fillWidth: true
+                            implicitHeight: thmExtraCol.implicitHeight + 20
+                            radius: 10; color: theme.surface; border.width: 1; border.color: theme.borderSubtle
+                            ColumnLayout {
+                                id: thmExtraCol
+                                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
+                                spacing: 6
+                                Repeater {
+                                    model: cardDetailDialog.viewData.extra_rows || []
+                                    delegate: RowLayout {
+                                        required property var modelData
+                                        Layout.fillWidth: true
+                                        Text { Layout.fillWidth: true; text: modelData.label || ""; color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
+                                        Text { text: modelData.value || "—"; color: theme.text; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Optional real historical temperature graph (ONLY shown if >= 2 real persisted samples exist)
+                        RowLayout {
+                            visible: (cardDetailDialog.viewData.history_cpu || []).length >= 2 || (cardDetailDialog.viewData.history_gpu || []).length >= 2
+                            Layout.fillWidth: true
+                            spacing: 10
+                            ColumnLayout {
+                                visible: (cardDetailDialog.viewData.history_cpu || []).length >= 2
+                                Layout.fillWidth: true; spacing: 4
+                                Text { text: "İşlemci sıcaklık geçmişi (°C)"; color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
+                                MetricSparkline { Layout.fillWidth: true; implicitHeight: 46; samples: cardDetailDialog.viewData.history_cpu || []; strokeColor: theme.accent }
+                            }
+                            ColumnLayout {
+                                visible: (cardDetailDialog.viewData.history_gpu || []).length >= 2
+                                Layout.fillWidth: true; spacing: 4
+                                Text { text: "GPU sıcaklık geçmişi (°C)"; color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
+                                MetricSparkline { Layout.fillWidth: true; implicitHeight: 46; samples: cardDetailDialog.viewData.history_gpu || []; strokeColor: theme.info }
+                            }
+                        }
+                    }
+
+                    // ==== 2. STABILITY: Clean metric rows + Active vs Resolved Crashes + Yaver Log Analysis ====
+                    ColumnLayout {
+                        visible: cardDetailDialog.viewKind === "stability"
+                        Layout.fillWidth: true
+                        spacing: 10
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            implicitHeight: stabRowsCol.implicitHeight + 20
+                            radius: 10; color: theme.surfaceAlt; border.width: 1; border.color: theme.borderSubtle
+                            ColumnLayout {
+                                id: stabRowsCol
+                                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
+                                spacing: 7
+                                Repeater {
+                                    model: cardDetailDialog.viewData.rows || []
+                                    delegate: RowLayout {
+                                        required property var modelData
+                                        Layout.fillWidth: true
+                                        Text { Layout.fillWidth: true; text: modelData.label || ""; color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
+                                        Text { text: modelData.value || "—"; color: theme.text; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                                    }
+                                }
+                            }
+                        }
+
+                        ColumnLayout {
+                            visible: (cardDetailDialog.viewData.active_events || []).length > 0
+                            Layout.fillWidth: true; spacing: 6
+                            Text { text: "Aktif çökme olayları"; color: theme.warning; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                            Repeater {
+                                model: cardDetailDialog.viewData.active_events || []
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    Layout.fillWidth: true; implicitHeight: evRowCol.implicitHeight + 16
+                                    radius: 10; color: theme.surface; border.width: 1; border.color: theme.border
+                                    ColumnLayout {
+                                        id: evRowCol; anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
+                                        spacing: 3
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            Text { Layout.fillWidth: true; text: modelData.app || "Bilinmeyen uygulama"; color: theme.text; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                                            Text { text: (modelData.time_tr || "—") + " · " + (modelData.status_tr || "Aktif"); color: theme.warning; font.pixelSize: 11; textFormat: Text.PlainText }
+                                        }
+                                        Text { Layout.fillWidth: true; text: modelData.reason || "Neden bilinmiyor"; color: theme.textSecondary; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                                    }
+                                }
+                            }
+                        }
+
+                        ColumnLayout {
+                            visible: (cardDetailDialog.viewData.resolved_events || []).length > 0
+                            Layout.fillWidth: true; spacing: 6
+                            Text { text: "Geçmişte çözülmüş olaylar"; color: theme.muted; font.pixelSize: 12; font.weight: Font.Medium; textFormat: Text.PlainText }
+                            Repeater {
+                                model: cardDetailDialog.viewData.resolved_events || []
+                                delegate: RowLayout {
+                                    required property var modelData
+                                    Layout.fillWidth: true; spacing: 8
+                                    Text { text: "• " + (modelData.app || ""); color: theme.textSecondary; font.pixelSize: 11; font.weight: Font.Medium; textFormat: Text.PlainText }
+                                    Text { Layout.fillWidth: true; text: modelData.reason || "Çözüldü"; color: theme.muted; font.pixelSize: 11; elide: Text.ElideRight; textFormat: Text.PlainText }
+                                    Text { text: modelData.time_tr || ""; color: theme.subtle; font.pixelSize: 10; textFormat: Text.PlainText }
+                                }
+                            }
+                        }
+                    }
+
+                    // ==== 3. STORAGE: Disk info + Single Fullness Bar + Separated SSD Wear vs SMART ====
+                    ColumnLayout {
+                        visible: cardDetailDialog.viewKind === "storage"
+                        Layout.fillWidth: true
+                        spacing: 10
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            implicitHeight: stoMainCol.implicitHeight + 24
+                            radius: 12; color: theme.surfaceAlt; border.width: 1; border.color: theme.borderSubtle
+                            ColumnLayout {
+                                id: stoMainCol
+                                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
+                                spacing: 8
+                                RowLayout {
+                                    Layout.fillWidth: true; spacing: 8
+                                    LineIcon { width: 18; height: 18; kind: "disk"; ink: cardDetailDialog.ink }
+                                    Text { Layout.fillWidth: true; text: cardDetailDialog.viewData.disk_name || "Ana Disk"; color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold; elide: Text.ElideRight; textFormat: Text.PlainText }
+                                    Text { text: cardDetailDialog.viewData.capacity_tr || ""; color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
+                                }
+                                // Single meaningful usage bar ONLY for disk fullness
+                                ColumnLayout {
+                                    visible: typeof cardDetailDialog.viewData.disk_percent === "number"
+                                    Layout.fillWidth: true; spacing: 4
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Text { Layout.fillWidth: true; text: cardDetailDialog.viewData.used_free_tr || ""; color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
+                                        Text {
+                                            readonly property real pct: Number(cardDetailDialog.viewData.disk_percent || 0)
+                                            text: "%" + pct.toFixed(1)
+                                            color: pct >= 90 ? theme.danger : (pct >= 80 ? theme.warning : theme.text)
+                                            font.pixelSize: 13; font.weight: Font.DemiBold; textFormat: Text.PlainText
+                                        }
+                                    }
+                                    Rectangle {
+                                        Layout.fillWidth: true; implicitHeight: 8; radius: 4; color: theme.border
+                                        Rectangle {
+                                            readonly property real pct: Math.max(0, Math.min(100, Number(cardDetailDialog.viewData.disk_percent || 0)))
+                                            height: parent.height; radius: 4
+                                            width: parent.width * (pct / 100.0)
+                                            color: pct >= 90 ? theme.danger : (pct >= 80 ? theme.warning : theme.accent)
+                                        }
+                                    }
+                                }
+                                Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: theme.borderSubtle }
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Text { Layout.fillWidth: true; text: "SMART sağlık durumu"; color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
+                                    Text { text: cardDetailDialog.viewData.smart_status_tr || "—"; color: cardDetailDialog.ink; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                                }
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Text { Layout.fillWidth: true; text: "Disk sıcaklığı"; color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
+                                    Text { text: cardDetailDialog.viewData.temp_tr || "Ölçülemedi"; color: theme.text; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                                }
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Text { Layout.fillWidth: true; text: "SSD aşınma sayacı"; color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
+                                    Text { Layout.maximumWidth: 380; horizontalAlignment: Text.AlignRight; wrapMode: Text.WordWrap; text: cardDetailDialog.viewData.wear_tr || "Ölçülemedi"; color: theme.text; font.pixelSize: 12; textFormat: Text.PlainText }
+                                }
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Text { Layout.fillWidth: true; text: "Medya hatası / Yedek blok"; color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
+                                    Text { text: (cardDetailDialog.viewData.media_errors_tr || "—") + " · " + (cardDetailDialog.viewData.spare_tr || "—"); color: theme.text; font.pixelSize: 12; textFormat: Text.PlainText }
+                                }
+                            }
+                        }
+                    }
+
+                    // ==== 4. PERFORMANCE: CPU/GPU/RAM/Disk Compact Tiles + Top Apps + Real History ====
+                    ColumnLayout {
+                        visible: cardDetailDialog.viewKind === "performance"
+                        Layout.fillWidth: true
+                        spacing: 10
+
+                        GridLayout {
+                            Layout.fillWidth: true
+                            columns: width >= 460 ? 4 : 2
+                            columnSpacing: 8; rowSpacing: 8
+                            Repeater {
+                                model: cardDetailDialog.viewData.metrics || []
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    Layout.fillWidth: true; Layout.preferredWidth: 1
+                                    implicitHeight: perfTileCol.implicitHeight + 20
+                                    radius: 10; color: theme.surfaceAlt; border.width: 1; border.color: theme.borderSubtle
+                                    ColumnLayout {
+                                        id: perfTileCol; anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
+                                        spacing: 4
+                                        RowLayout {
+                                            spacing: 6
+                                            LineIcon { width: 14; height: 14; kind: modelData.icon || "gauge"; ink: theme.accent }
+                                            Text { text: modelData.name || ""; color: theme.textSecondary; font.pixelSize: 11; font.weight: Font.Medium; textFormat: Text.PlainText }
+                                        }
+                                        Text { text: modelData.value || "—"; color: theme.text; font.pixelSize: 20; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                                        Text { text: modelData.sub || ""; color: theme.muted; font.pixelSize: 10; elide: Text.ElideRight; Layout.fillWidth: true; textFormat: Text.PlainText }
+                                    }
+                                }
+                            }
+                        }
+
+                        RowLayout {
+                            visible: (cardDetailDialog.viewData.history_cpu || []).length >= 2 || (cardDetailDialog.viewData.history_ram || []).length >= 2
+                            Layout.fillWidth: true; spacing: 10
+                            ColumnLayout {
+                                visible: (cardDetailDialog.viewData.history_cpu || []).length >= 2
+                                Layout.fillWidth: true; spacing: 4
+                                Text { text: "İşlemci kullanım geçmişi (%)"; color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
+                                MetricSparkline { Layout.fillWidth: true; implicitHeight: 44; samples: cardDetailDialog.viewData.history_cpu || []; strokeColor: theme.accent }
+                            }
+                            ColumnLayout {
+                                visible: (cardDetailDialog.viewData.history_ram || []).length >= 2
+                                Layout.fillWidth: true; spacing: 4
+                                Text { text: "Bellek kullanım geçmişi (%)"; color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
+                                MetricSparkline { Layout.fillWidth: true; implicitHeight: 44; samples: cardDetailDialog.viewData.history_ram || []; strokeColor: theme.info }
+                            }
+                        }
+
+                        Rectangle {
+                            visible: (cardDetailDialog.viewData.top_processes || []).length > 0
+                            Layout.fillWidth: true; implicitHeight: topProcCol.implicitHeight + 20
+                            radius: 10; color: theme.surface; border.width: 1; border.color: theme.borderSubtle
+                            ColumnLayout {
+                                id: topProcCol; anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
+                                        spacing: 6
+                                Text { text: "En fazla kaynak kullanan uygulamalar"; color: theme.text; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                                Repeater {
+                                    model: cardDetailDialog.viewData.top_processes || []
+                                    delegate: RowLayout {
+                                        required property var modelData
+                                        Layout.fillWidth: true; spacing: 8
+                                        Text { Layout.fillWidth: true; text: modelData.name || ""; color: theme.textSecondary; font.pixelSize: 12; elide: Text.ElideRight; textFormat: Text.PlainText }
+                                        Text { visible: Number(modelData.cpu_pct || 0) > 0; text: "CPU %" + Number(modelData.cpu_pct || 0).toFixed(1); color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
+                                        Text { Layout.preferredWidth: 82; horizontalAlignment: Text.AlignRight; text: Number(modelData.ram_mib || 0).toFixed(0) + " MiB"; color: theme.text; font.pixelSize: 12; font.weight: Font.Medium; textFormat: Text.PlainText }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ==== 5. REALTIME PROTECTION: 4 Module Rows + 3 Plain Numeric Summary Tiles (NO Progress Bars!) ====
+                    ColumnLayout {
+                        visible: cardDetailDialog.viewKind === "realtime"
+                        Layout.fillWidth: true
+                        spacing: 10
+
+                        Rectangle {
+                            Layout.fillWidth: true; implicitHeight: rtModCol.implicitHeight + 20
+                            radius: 12; color: theme.surfaceAlt; border.width: 1; border.color: theme.borderSubtle
+                            ColumnLayout {
+                                id: rtModCol; anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
+                                        spacing: 8
+                                Repeater {
+                                    model: cardDetailDialog.viewData.modules || []
+                                    delegate: RowLayout {
+                                        required property var modelData
+                                        readonly property color mInk: modelData.status === "ok" ? theme.success : (modelData.status === "partial" ? theme.warning : theme.muted)
+                                        Layout.fillWidth: true; spacing: 10
+                                        LineIcon { width: 16; height: 16; kind: modelData.icon || "shield"; ink: mInk }
+                                        ColumnLayout {
+                                            Layout.fillWidth: true; spacing: 2
+                                            Text { text: modelData.name || ""; color: theme.text; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                                            Text { Layout.fillWidth: true; text: modelData.note || ""; color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                                        }
+                                        Rectangle {
+                                            radius: 7; implicitHeight: 22; implicitWidth: rtPillTxt.implicitWidth + 14
+                                            color: Qt.rgba(mInk.r, mInk.g, mInk.b, 0.13)
+                                            border.width: 1; border.color: Qt.rgba(mInk.r, mInk.g, mInk.b, 0.35)
+                                            Text { id: rtPillTxt; anchors.centerIn: parent; text: modelData.status_tr || ""; color: mInk; font.pixelSize: 10; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        GridLayout {
+                            Layout.fillWidth: true; columns: 3; columnSpacing: 8
+                            Repeater {
+                                model: cardDetailDialog.viewData.counters || []
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    Layout.fillWidth: true; Layout.preferredWidth: 1; implicitHeight: rtCntCol.implicitHeight + 18
+                                    radius: 10; color: theme.surface; border.width: 1; border.color: theme.borderSubtle
+                                    ColumnLayout {
+                                        id: rtCntCol; anchors { left: parent.left; right: parent.right; top: parent.top; margins: 9 }
+                                        spacing: 3
+                                        Text { text: modelData.label || ""; color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
+                                        Text { text: modelData.value || "0"; color: theme.text; font.pixelSize: 18; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ==== 6. PRIVACY & PASSWORD PROTECTION: Monitored Vaults & Browser Profiles (NO Bars!) ====
+                    ColumnLayout {
+                        visible: cardDetailDialog.viewKind === "privacy"
+                        Layout.fillWidth: true
+                        spacing: 10
+
+                        Rectangle {
+                            Layout.fillWidth: true; implicitHeight: privListCol.implicitHeight + 20
+                            radius: 12; color: theme.surfaceAlt; border.width: 1; border.color: theme.borderSubtle
+                            ColumnLayout {
+                                id: privListCol; anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
+                                        spacing: 8
+                                Text {
+                                    text: "İzlenen parola ve anahtar depoları (" + Number(cardDetailDialog.viewData.vault_count || 0) + ")"
+                                    color: theme.text; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText
+                                }
+                                Repeater {
+                                    model: cardDetailDialog.viewData.vaults || []
+                                    delegate: RowLayout {
+                                        required property var modelData
+                                        Layout.fillWidth: true; spacing: 8
+                                        LineIcon { width: 14; height: 14; kind: "lock"; ink: theme.success }
+                                        Text { Layout.fillWidth: true; text: modelData.label_tr || modelData.tag || ""; color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
+                                        Text { text: "İzleniyor"; color: theme.success; font.pixelSize: 11; textFormat: Text.PlainText }
+                                    }
+                                }
+                                Text {
+                                    visible: (cardDetailDialog.viewData.vaults || []).length === 0
+                                    text: "KWallet, SSH, GnuPG ve sistem anahtarlığı dizinleri otomatik izlenir."
+                                    color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                }
+                                Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: theme.borderSubtle }
+                                Text {
+                                    text: "İzlenen tarayıcı profilleri (" + Number(cardDetailDialog.viewData.browser_count || 0) + ")"
+                                    color: theme.text; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText
+                                }
+                                Repeater {
+                                    model: cardDetailDialog.viewData.browsers || []
+                                    delegate: RowLayout {
+                                        required property var modelData
+                                        Layout.fillWidth: true; spacing: 8
+                                        LineIcon { width: 14; height: 14; kind: "globe"; ink: theme.accent }
+                                        Text { Layout.fillWidth: true; text: (modelData.label_tr || modelData.tag || "") + (modelData.profile ? " · " + modelData.profile : ""); color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
+                                        Text { text: "İzleniyor"; color: theme.success; font.pixelSize: 11; textFormat: Text.PlainText }
+                                    }
+                                }
+                                Text {
+                                    visible: (cardDetailDialog.viewData.browsers || []).length === 0
+                                    text: "Kurulu Brave, Firefox ve Chromium profilleri otomatik izlenir."
+                                    color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true; implicitHeight: privNoteCol.implicitHeight + 18
+                            radius: 10; color: theme.surface; border.width: 1; border.color: theme.borderSubtle
+                            ColumnLayout {
+                                id: privNoteCol; anchors { left: parent.left; right: parent.right; top: parent.top; margins: 9 }
+                                        spacing: 4
+                                Text { Layout.fillWidth: true; text: cardDetailDialog.viewData.monitoring_note || ""; color: theme.textSecondary; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                                Text { Layout.fillWidth: true; text: cardDetailDialog.viewData.identity_mode || ""; color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                            }
+                        }
+                    }
+
+                    // ==== 7. NETWORK SECURITY: Open Ports Table (Normal != Threat) ====
+                    ColumnLayout {
+                        visible: cardDetailDialog.viewKind === "network"
+                        Layout.fillWidth: true
+                        spacing: 10
+
+                        Rectangle {
+                            Layout.fillWidth: true; implicitHeight: netCol.implicitHeight + 20
+                            radius: 12; color: theme.surfaceAlt; border.width: 1; border.color: theme.borderSubtle
+                            ColumnLayout {
+                                id: netCol; anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
+                                        spacing: 7
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Text { Layout.fillWidth: true; text: "Dışa açık portlar ve ilgili uygulamalar"; color: theme.text; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                                    Text { text: "Toplam yerel dinleyici: " + Number(cardDetailDialog.viewData.total_listeners || 0); color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
+                                }
+                                Text {
+                                    visible: (cardDetailDialog.viewData.ports || []).length === 0
+                                    text: "Dışa açık dinleyen bağlantı noktası yok. Yerel bağlantılar normaldir."
+                                    color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                }
+                                Repeater {
+                                    model: cardDetailDialog.viewData.ports || []
+                                    delegate: RowLayout {
+                                        required property var modelData
+                                        readonly property color pInk: modelData.status === "critical" ? theme.danger : (modelData.status === "attention" ? theme.warning : theme.textSecondary)
+                                        Layout.fillWidth: true; spacing: 8
+                                        Text { Layout.preferredWidth: 66; text: "Port " + (modelData.port || ""); color: theme.text; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                                        Text { Layout.fillWidth: true; text: (modelData.app || "—") + " · " + (modelData.scope || ""); color: theme.textSecondary; font.pixelSize: 12; elide: Text.ElideRight; textFormat: Text.PlainText }
+                                        Text { text: modelData.status_tr || ""; color: pInk; font.pixelSize: 11; font.weight: Font.Medium; textFormat: Text.PlainText }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ==== 8. VULNERABILITIES: Tracked vs Untracked Split + Matched CVEs + Honest Coverage Note ====
+                    ColumnLayout {
+                        visible: cardDetailDialog.viewKind === "vulnerabilities"
+                        Layout.fillWidth: true
+                        spacing: 10
+
+                        GridLayout {
+                            Layout.fillWidth: true; columns: 2; columnSpacing: 10
+                            Rectangle {
+                                Layout.fillWidth: true; Layout.preferredWidth: 1; implicitHeight: vTrkCol.implicitHeight + 18
+                                radius: 10; color: theme.surfaceAlt; border.width: 1; border.color: theme.borderSubtle
+                                ColumnLayout {
+                                    id: vTrkCol; anchors { left: parent.left; right: parent.right; top: parent.top; margins: 9 }
+                                        spacing: 3
+                                    Text { text: "Denetlenen paket (Arch Tracker)"; color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
+                                    Text { text: cardDetailDialog.viewData.tracked_count !== null && cardDetailDialog.viewData.tracked_count !== undefined ? String(cardDetailDialog.viewData.tracked_count) : "Ölçülemedi"; color: theme.text; font.pixelSize: 19; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                                }
+                            }
+                            Rectangle {
+                                Layout.fillWidth: true; Layout.preferredWidth: 1; implicitHeight: vUntCol.implicitHeight + 18
+                                radius: 10; color: theme.surfaceAlt; border.width: 1; border.color: theme.borderSubtle
+                                ColumnLayout {
+                                    id: vUntCol; anchors { left: parent.left; right: parent.right; top: parent.top; margins: 9 }
+                                        spacing: 3
+                                    Text { text: "Kapsam dışı paket (CachyOS / AUR / yerel)"; color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
+                                    Text { text: cardDetailDialog.viewData.untracked_count !== null && cardDetailDialog.viewData.untracked_count !== undefined ? String(cardDetailDialog.viewData.untracked_count) : "—"; color: theme.warning; font.pixelSize: 19; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            visible: Boolean(cardDetailDialog.viewData.partial_note)
+                            Layout.fillWidth: true; implicitHeight: vPartTxt.implicitHeight + 16
+                            radius: 10; color: theme.surface; border.width: 1; border.color: theme.borderSubtle
+                            Text {
+                                id: vPartTxt; anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
+                                text: cardDetailDialog.viewData.partial_note || ""
+                                color: theme.textSecondary; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                            }
+                        }
+
+                        Repeater {
+                            model: cardDetailDialog.viewData.matched || []
+                            delegate: Rectangle {
+                                required property var modelData
+                                Layout.fillWidth: true; implicitHeight: vRowCol.implicitHeight + 16
+                                radius: 10; color: theme.surface; border.width: 1; border.color: theme.dangerBorder
+                                ColumnLayout {
+                                    id: vRowCol; anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
+                                        spacing: 3
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Text { Layout.fillWidth: true; text: modelData.package || ""; color: theme.text; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                                        Text { text: (modelData.risk || "") + " · " + (modelData.source || ""); color: theme.danger; font.pixelSize: 11; textFormat: Text.PlainText }
+                                    }
+                                    Text { Layout.fillWidth: true; text: "Çözüm: " + (modelData.fix || ""); color: theme.accent; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                                }
+                            }
+                        }
+                    }
+
+                    // ==== 9. GENERIC COMPACT ROWS (Hardware Errors, Services, Suspicious Apps, Integrity) ====
+                    Rectangle {
+                        visible: cardDetailDialog.viewKind === "rows"
+                        Layout.fillWidth: true
+                        implicitHeight: genRowsCol.implicitHeight + 20
+                        radius: 10; color: theme.surfaceAlt; border.width: 1; border.color: theme.borderSubtle
+                        ColumnLayout {
+                            id: genRowsCol; anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
+                                        spacing: 7
+                            Repeater {
+                                model: (cardDetailDialog.viewData.rows && cardDetailDialog.viewData.rows.length)
+                                    ? cardDetailDialog.viewData.rows
+                                    : (cardDetailDialog.dataCard.details || []).slice(0, 4)
+                                delegate: RowLayout {
+                                    required property var modelData
+                                    Layout.fillWidth: true; spacing: 10
+                                    Text { Layout.fillWidth: true; text: modelData.label || ""; color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                                    Text { Layout.maximumWidth: 360; horizontalAlignment: Text.AlignRight; text: modelData.value || "—"; color: theme.text; font.pixelSize: 12; font.weight: Font.DemiBold; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                                }
+                            }
+                        }
+                    }
+
+                    // ==== COLLAPSIBLE TECHNICAL DETAILS (Thresholds, raw telemetry, sensor limits) ====
+                    ActionButton {
+                        objectName: "guardianTechnicalToggle"
+                        quiet: true
+                        text: cardDetailDialog.expanded ? "Teknik ayrıntıları gizle  ▴" : "Teknik ayrıntılar  ▾"
+                        onClicked: cardDetailDialog.expanded = !cardDetailDialog.expanded
+                    }
+                    Rectangle {
+                        Layout.fillWidth: true
+                        visible: cardDetailDialog.expanded
+                        implicitHeight: techCol.implicitHeight + 20
+                        radius: 10; color: theme.surface; border.width: 1; border.color: theme.borderSubtle
+                        ColumnLayout {
+                            id: techCol
+                            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
+                            spacing: 6
+                            Text {
+                                Layout.fillWidth: true
+                                visible: Boolean(cardDetailDialog.dataCard.summary_tr)
+                                text: cardDetailDialog.dataCard.summary_tr || ""
+                                color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.Wrap; textFormat: Text.PlainText
+                            }
+                            Repeater {
+                                model: cardDetailDialog.dataCard.details || []
+                                delegate: RowLayout {
+                                    required property var modelData
+                                    Layout.fillWidth: true; spacing: 10
+                                    Text { Layout.preferredWidth: 195; text: modelData.label || ""; color: theme.muted; font.pixelSize: 11; wrapMode: Text.Wrap; textFormat: Text.PlainText }
+                                    Text { Layout.fillWidth: true; text: modelData.value || ""; color: theme.text; font.pixelSize: 12; wrapMode: Text.Wrap; textFormat: Text.PlainText }
+                                }
+                            }
+                        }
+                    }
+                    Rectangle {
+                        Layout.fillWidth: true
+                        visible: root.selectedCard && root.selectedCard.id === "suspicious_apps" && Boolean((backend.automation.guardianSecurityInvestigation || ({})).summary)
+                        radius: 8; color: theme.codeBg; border.color: theme.borderSubtle; border.width: 1
+                        implicitHeight: invDlgTxt.implicitHeight + 16
+                        TextEdit {
+                            id: invDlgTxt
+                            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
+                            readOnly: true; selectByMouse: true; wrapMode: TextEdit.Wrap
+                            color: theme.textSecondary; font.pixelSize: 11
+                            text: String((backend.automation.guardianSecurityInvestigation || ({})).summary || "")
+                        }
+                    }
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                ActionButton {
+                    objectName: "guardianCardDetailAction"
+                    compact: true; primary: true
+                    visible: Boolean(root.selectedCard && root.selectedCard.action_label)
+                    enabled: !backend.automation.busy
+                    text: root.selectedCard ? (root.selectedCard.action_label || "") : ""
+                    onClicked: if (root.selectedCard) root.runCardAction(root.selectedCard.action_key)
+                }
+                ActionButton {
+                    objectName: "guardianCardInvestigateBtn"
+                    compact: true
+                    visible: Boolean(cardDetailDialog.viewData.investigate_card_id)
+                    enabled: !backend.automation.busy
+                    text: "Yaver ile incele"
+                    onClicked: {
+                        var cid = String(cardDetailDialog.viewData.investigate_card_id || "")
+                        cardDetailDialog.close()
+                        if (cid) backend.automation.investigateMuhafızCardWithYaver(cid)
+                    }
+                }
+                ActionButton {
+                    objectName: "guardianCardOpenSettingsBtn"
+                    compact: true; quiet: true
+                    visible: cardDetailDialog.viewKind === "realtime" || cardDetailDialog.viewKind === "privacy"
+                    text: "Koruma Ayarları"
+                    onClicked: {
+                        cardDetailDialog.close()
+                        root.tab = 4
+                    }
+                }
+                Item { Layout.fillWidth: true }
+                ActionButton {
+                    objectName: "guardianCardDetailClose"
+                    compact: true; quiet: true
+                    text: "Kapat"
+                    onClicked: cardDetailDialog.close()
+                }
+            }
+        }
+    }
+
+    // ---- CONFIRMATION DIALOGS FOR GUARDIAN HISTORY DELETION (NEVER AFFECTS ACTIVE THREATS/QUARANTINE/PERMISSIONS) ----
+    UiDialog {
+        id: deleteHistoryIssueDialog
+        objectName: "deleteHistoryIssueDialog"
+        anchors.centerIn: Overlay.overlay
+        preferredWidth: 460
+        glyph: "alert"
+        tone: "warning"
+        destructive: true
+        hasActions: true
+        confirmText: "Kaydı sil"
+        title: "Olay geçmişi kaydını sil"
+        onAccepted: {
+            if (root.pendingDeleteHistoryKey) {
+                backend.automation.deleteMuhafızHistoryIssue(root.pendingDeleteHistoryKey)
+            }
+            root.pendingDeleteHistoryKey = ""
+        }
+        onRejected: root.pendingDeleteHistoryKey = ""
+        contentItem: Text {
+            wrapMode: Text.WordWrap; textFormat: Text.PlainText
+            color: theme.textSecondary; font.pixelSize: 13
+            text: "Bu geçmiş kaydı kalıcı olarak silinecek ve yeniden oluşmayacak. Aktif tehditler, karantina ve izinler etkilenmez."
+        }
+    }
+
+    UiDialog {
+        id: clearMuhafızHistoryDialog
+        objectName: "clearMuhafızHistoryDialog"
+        anchors.centerIn: Overlay.overlay
+        preferredWidth: 480
+        glyph: "alert"
+        tone: "warning"
+        destructive: true
+        hasActions: true
+        confirmText: "Geçmişi temizle"
+        title: root.scope === "security" ? "Güvenlik olay geçmişini temizle" : "Sağlık geçmişini temizle"
+        onAccepted: backend.automation.clearMuhafızHistory(root.scope)
+        contentItem: Text {
+            wrapMode: Text.WordWrap; textFormat: Text.PlainText
+            color: theme.textSecondary; font.pixelSize: 13
+            text: "Çözülen, doğrulanan kayıtlar ve olay günlükleri kalıcı olarak silinecek. Aktif tehditler, karantina kasası ve kayıtlı uygulama izinleri kesinlikle etkilenmez."
+        }
+    }
+
+    // ---- EXPLICIT CONFIRMATION DIALOG FOR PERMANENT QUARANTINE DELETION ----
+    UiDialog {
+        id: quarantineDeleteDialog
+        objectName: "quarantineDeleteConfirmDialog"
+        anchors.centerIn: Overlay.overlay
+        preferredWidth: 500
+        glyph: "alert"
+        tone: "error"
+        destructive: true
+        hasActions: true
+        confirmText: "Kalıcı olarak sil"
+        title: "Karantinadaki dosyayı kalıcı olarak sil"
+        onAccepted: {
+            if (root.pendingDeleteQuarantine && root.pendingDeleteQuarantine.id) {
+                backend.automation.deleteQuarantineItem(root.pendingDeleteQuarantine.id, true)
+            }
+            root.pendingDeleteQuarantine = null
+        }
+        onRejected: root.pendingDeleteQuarantine = null
+
+        ColumnLayout {
+            width: parent.width
+            spacing: 8
+            Text {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                color: theme.text; font.pixelSize: 13
+                text: root.pendingDeleteQuarantine
+                    ? ("'" + (root.pendingDeleteQuarantine.name || "") + "' dosyası karantinadan kalıcı olarak silinecek.")
+                    : ""
+            }
+            Text {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                color: theme.muted; font.pixelSize: 11
+                text: root.pendingDeleteQuarantine
+                    ? ("Özgün konum: " + (root.pendingDeleteQuarantine.original_path || "—"))
+                    : ""
+            }
+            Text {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                color: theme.warning; font.pixelSize: 12
+                text: "Bu işlem geri alınamaz. Dosyaya ihtiyacınız olabileceğini düşünüyorsanız önce 'Geri yükle' seçeneğini kullanın."
+            }
+        }
+    }
+}

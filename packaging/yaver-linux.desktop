@@ -1,0 +1,14 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Yaver Linux
+GenericName=Masaüstü Asistanı
+GenericName[tr]=Masaüstü Asistanı
+Comment=Türkçe, yerel kontrol odaklı açık kaynak KDE masaüstü asistanı
+Exec=yaver
+Icon=yaver-linux
+Terminal=false
+StartupNotify=true
+StartupWMClass=yaver-linux
+Categories=Utility;System;
+Keywords=asistan;yaver;linux;kde;

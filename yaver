@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+yaver_project_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+yaver_venv="${YAVER_VENV:-${JARVIS_VENV:-$yaver_project_dir/.venv}}"
+if [[ ! -x "$yaver_venv/bin/python" ]]; then
+    echo "Yaver sanal ortamı bulunamadı. Kurulum: $yaver_project_dir/kur.sh" >&2
+    exit 1
+fi
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
+export PYTHONPATH="$yaver_project_dir/src"
+exec "$yaver_venv/bin/python" -m yaver_linux "$@"

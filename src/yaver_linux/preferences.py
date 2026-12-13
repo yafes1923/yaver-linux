@@ -1,0 +1,225 @@
+"""Only non-secret preferences; explicit per-project paths, no account access."""
+import json
+import math
+import os
+from pathlib import Path
+from .network.providers import DEFAULT_SEARCH_ENDPOINT
+from .network.research_cache import CATEGORIES, INTERVALS
+from .network.search_order import PROVIDER_LABELS, valid_order
+from .providers.fallback import DEFAULT_FALLBACK_ORDER, normalize_fallback_order
+
+DEFAULTS = {'selectedMode':'Sadece Öneri','selectedModel':'','chatProvider':'codex','acpModel':'','acpAutoConnect':True,'codexEffort':'','acpEffort':'','openaiApiEffort':'','manualDisconnect':{},'accountLabels':{},'accountProfiles':{},'autoFallbackEnabled':False,'autoFallbackOrder':list(DEFAULT_FALLBACK_ORDER),'autoFallbackAllowPaidApi':False,'openaiApiConfigured':False,'openaiApiAutoConnect':True,'openaiApiModel':'','openaiApiBudgetUsd':4.84,'theme':'obsidian','rememberSession': False, 'autoConnect': False, 'sttModel': '', 'ttsModel': '',
+            'ttsEngine': 'pocket', 'pocketPython': '', 'setupCompleted': False,
+            'pocketModel': '', 'pocketVoice': 'male_1',
+            'sttEngine':'local','sttApiConfigured':False,'braveConfigured':False,'serperConfigured':False,'exaConfigured':False,'exaSearchMode':'lite',
+            'sttLanguage':'tr','sttFallbackModel':'',
+            'voiceResponseLength':'short','textResponseLength':'balanced',
+            'searchProvider':'auto','searchRoutingMode':'','searchProviderOrder':[],'searchDisabledProviders':[],
+            'tavilyConfigured':False,'tavilySearchMode':'basic',
+            'speechRate': 0.95, 'volume': 0.8, 'spokenReplies': True, 'spokenTaskCompletions': True, 'spokenAutomationNotifications': True, 'spokenSecurityAlerts': True,
+            'vadSilenceMs': 1200, 'vadThreshold': 0.018,
+            'wakeWordEnabled': False, 'wakeWordSensitivity': 0.50, 'wakeWordChime': True, 'wakeWordShowWindow': True,
+            'startAtLogin': False, 'startInBackground': False, 'closeToTray': False,
+            'startupVoiceGreeting': False,
+            'animationQuality': 1, 'addressName': '', 'weatherPlace': {}, 'savedLocation':'', 'locationUseAllowed':True,
+            'navigationOpen':True,'backgroundResearchEnabled':True,'backgroundResearchInterval':60,
+            'backgroundResearchDisabledCategories':[],
+            'reducedMotion':False,'orbPaused':False,'orbPanelOpen':False,'shareMetrics':False,'screenSharingAllowed':True,'desktopNotifications':True,'voiceEnabled':True,'defaultLanguage':'tr',
+            'startupBriefingEnabled':False,'startupBriefingFrequency':'once_daily',
+            'startupBriefingWeather':True,'startupBriefingNews':True,'startupBriefingSecurity':True,
+            'startupBriefingSystemHealth':True,'startupBriefingUpdates':True,'startupBriefingTasks':True,
+            'startupBriefingSpoken':False,
+            'inputDevice': '', 'outputDevice': '', 'outputRouting': 'system', 'autoLocation': False, 'autoOpenApps': False, 'searchEndpoint': DEFAULT_SEARCH_ENDPOINT}
+
+
+class Preferences:
+    def __init__(self, directory):
+        self.path = Path(directory) / 'preferences.json'
+        self.values = dict(DEFAULTS)
+        self._disk_needs_sync = False
+        if self.path.is_symlink():
+            raise ValueError('Ayar dosyası sembolik bağlantı olamaz.')
+        loaded_data = None
+        try:
+            data = json.loads(self.path.read_text())
+            if isinstance(data, dict):
+                loaded_data = data
+            for key, default in DEFAULTS.items():
+                if key in data and (type(data[key]) is type(default) or (isinstance(default, float) and type(data[key]) is int)):
+                    self.values[key] = float(data[key]) if isinstance(default, float) else data[key]
+        except (OSError, ValueError, TypeError):
+            pass
+        if not self.values['searchEndpoint']:
+            self.values['searchEndpoint']=DEFAULT_SEARCH_ENDPOINT
+        # Retired Basic mode must never inherit Root or launch permissions.
+        if self.values['selectedMode'] not in ('Sadece Öneri','Root'):
+            self.values['selectedMode']='Sadece Öneri'
+            self.values['autoOpenApps']=False
+        if self.values['searchProvider'] not in ('auto','serper','brave','searxng','exa','tavily'):
+            self.values['searchProvider']='auto'
+        if self.values['exaSearchMode'] not in ('lite', 'auto'):
+            self.values['exaSearchMode']='lite'
+        if self.values['chatProvider'] not in ('codex', 'openai_api', 'antigravity_acp'):
+            self.values['chatProvider']='codex'
+        if self.values['theme'] not in ('obsidian', 'classic_blue', 'sandstone'):
+            self.values['theme']='obsidian'
+        for ek in ('codexEffort', 'acpEffort', 'openaiApiEffort'):
+            if self.values.get(ek) not in ('', 'low', 'medium', 'high'):
+                self.values[ek] = ''
+        if not isinstance(self.values.get('manualDisconnect'), dict):
+            self.values['manualDisconnect'] = {}
+        self.values['manualDisconnect'] = {
+            k: bool(v) for k, v in self.values['manualDisconnect'].items()
+            if k in ('codex', 'antigravity_acp', 'openai_api')
+        }
+        self._validate_account_labels(self.values)
+        self._validate_account_profiles(self.values)
+        self.values['autoFallbackEnabled'] = bool(self.values.get('autoFallbackEnabled', False))
+        self.values['autoFallbackAllowPaidApi'] = bool(self.values.get('autoFallbackAllowPaidApi', False))
+        self.values['autoFallbackOrder'] = normalize_fallback_order(self.values.get('autoFallbackOrder'))
+        # Migrate legacy profiles where acpAutoConnect defaulted to False before Dec 1
+        # without any intentional user disconnect of Antigravity ACP.
+        if (
+            not self.values.get('acpAutoConnect', True)
+            and not self.values['manualDisconnect'].get('antigravity_acp', False)
+        ):
+            self.values['acpAutoConnect'] = True
+        self.values['openaiApiBudgetUsd'] = self._clean_budget_usd(self.values.get('openaiApiBudgetUsd', 4.84))
+        if self.values['openaiApiBudgetUsd'] <= 0.0:
+            self.values['autoFallbackAllowPaidApi'] = False
+        if self.values.get('startupBriefingFrequency') not in ('once_daily', 'morning_and_evening', 'every_start'):
+            self.values['startupBriefingFrequency'] = 'once_daily'
+        self.values['wakeWordSensitivity'] = round(max(0.25, min(0.85, float(self.values.get('wakeWordSensitivity', 0.50)))), 2)
+        self._validate_search_order(self.values)
+        self._validate_background(self.values)
+        if isinstance(loaded_data, dict):
+            self._disk_needs_sync = any(
+                loaded_data.get(k) != self.values[k] for k in loaded_data if k in self.values
+            )
+
+    @staticmethod
+    def _clean_budget_usd(raw) -> float:
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(val) or val <= 0.0:
+            return 0.0
+        return round(max(0.05, min(50.0, val)), 2)
+
+    @staticmethod
+    def _validate_account_labels(values):
+        raw = values.get('accountLabels')
+        if not isinstance(raw, dict):
+            values['accountLabels'] = {}
+            return
+        cleaned = {}
+        for k, v in raw.items():
+            if k in ('codex', 'antigravity_acp') and isinstance(v, str):
+                txt = ' '.join(ch for ch in v.strip().splitlines() if ch.strip())
+                txt = ''.join(c for c in txt if ord(c) >= 32).strip()[:64]
+                if txt:
+                    cleaned[k] = txt
+        values['accountLabels'] = cleaned
+
+    @staticmethod
+    def _validate_account_profiles(values):
+        """Validate strictly non-secret cached verified identity metadata (never stores tokens or secrets)."""
+        raw = values.get('accountProfiles')
+        if not isinstance(raw, dict):
+            values['accountProfiles'] = {}
+            return
+        cleaned = {}
+        for k, entry in raw.items():
+            if k not in ('codex', 'antigravity_acp') or not isinstance(entry, dict):
+                continue
+            def _clean(field, max_len):
+                val = entry.get(field)
+                if not isinstance(val, str):
+                    return ''
+                txt = ' '.join(line.strip() for line in val.splitlines() if line.strip())
+                return ''.join(c for c in txt if ord(c) >= 32).strip()[:max_len]
+            email = _clean('email', 160)
+            if email and ('@' not in email or ' ' in email):
+                email = ''
+            name = _clean('name', 96)
+            plan = _clean('plan', 64)
+            workspace = _clean('workspace', 96)
+            tier_id = _clean('tier_id', 64)
+            if email or name:
+                cleaned[k] = {
+                    'email': email,
+                    'name': name,
+                    'plan': plan,
+                    'workspace': workspace,
+                    'tier_id': tier_id,
+                }
+        values['accountProfiles'] = cleaned
+
+    @staticmethod
+    def _validate_search_order(values):
+        order = values['searchProviderOrder']
+        if not valid_order(order):
+            values['searchProviderOrder'] = []
+        else:
+            values['searchProvider'] = order[0]
+        disabled = values['searchDisabledProviders']
+        values['searchDisabledProviders'] = [p for p in PROVIDER_LABELS if isinstance(disabled, list) and p in disabled]
+        if values['searchRoutingMode'] not in ('','auto','manual'):
+            values['searchRoutingMode']=''
+        if values['tavilySearchMode'] not in ('basic','advanced'):
+            values['tavilySearchMode'] = 'basic'
+
+    @staticmethod
+    def _validate_background(values):
+        if values['backgroundResearchInterval'] not in INTERVALS:
+            values['backgroundResearchInterval'] = 60
+        disabled = values['backgroundResearchDisabledCategories']
+        values['backgroundResearchDisabledCategories'] = [c for c in CATEGORIES if c in disabled]
+
+    def set(self, **values):
+        updated=dict(self.values)
+        updated.update({k: v for k, v in values.items() if k in DEFAULTS})
+        if 'outputDevice' in values:
+            updated['outputRouting'] = 'manual' if values['outputDevice'] else 'system'
+        if updated['selectedMode'] not in ('Sadece Öneri','Root'):
+            updated['selectedMode']='Sadece Öneri'
+            updated['autoOpenApps']=False
+        if updated['searchProvider'] not in ('auto','serper','brave','searxng','exa','tavily'):
+            updated['searchProvider']='auto'
+        if updated['exaSearchMode'] not in ('lite', 'auto'):
+            updated['exaSearchMode']='lite'
+        if updated['chatProvider'] not in ('codex', 'openai_api', 'antigravity_acp'):
+            updated['chatProvider']='codex'
+        if updated['theme'] not in ('obsidian', 'classic_blue', 'sandstone'):
+            updated['theme']='obsidian'
+        for ek in ('codexEffort', 'acpEffort', 'openaiApiEffort'):
+            if updated.get(ek) not in ('', 'low', 'medium', 'high'):
+                updated[ek] = ''
+        if not isinstance(updated.get('manualDisconnect'), dict):
+            updated['manualDisconnect'] = {}
+        updated['manualDisconnect'] = {
+            k: bool(v) for k, v in updated['manualDisconnect'].items()
+            if k in ('codex', 'antigravity_acp', 'openai_api')
+        }
+        self._validate_account_labels(updated)
+        self._validate_account_profiles(updated)
+        updated['autoFallbackEnabled'] = bool(updated.get('autoFallbackEnabled', False))
+        updated['autoFallbackAllowPaidApi'] = bool(updated.get('autoFallbackAllowPaidApi', False))
+        updated['autoFallbackOrder'] = normalize_fallback_order(updated.get('autoFallbackOrder'))
+        updated['openaiApiBudgetUsd'] = self._clean_budget_usd(updated.get('openaiApiBudgetUsd', 4.84))
+        if updated['openaiApiBudgetUsd'] <= 0.0:
+            updated['autoFallbackAllowPaidApi'] = False
+        updated['wakeWordSensitivity'] = round(max(0.25, min(0.85, float(updated.get('wakeWordSensitivity', 0.50)))), 2)
+        self._validate_search_order(updated)
+        self._validate_background(updated)
+        if updated == self.values and self.path.is_file() and not self._disk_needs_sync:
+            return
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        temporary = self.path.with_suffix('.tmp')
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(updated, stream, ensure_ascii=False)
+        temporary.replace(self.path)
+        self.values=updated
+        self._disk_needs_sync = False

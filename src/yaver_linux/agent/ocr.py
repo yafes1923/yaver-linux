@@ -1,0 +1,322 @@
+"""Isolated, idle-retiring on-demand OCR helper (0.0 MiB permanent main-process RAM).
+
+Design & Memory Policy:
+- Never loads PyTorch, large local VLMs, or ONNXRuntime/OpenCV inside the main Qt GUI process.
+- Runs RapidOCR in a short-lived isolated subprocess (`ocr_worker.py`, `idle_timeout_s=45.0`)
+  so warm burst calls stay fast while idle/close returns 100% of native ONNX/OpenCV arenas to the OS.
+- Falls back to host `/usr/bin/tesseract` if RapidOCR is unavailable.
+- All OCR text is wrapped in `UntrustedContent(TrustBoundary.SCREEN_CONTENT)`.
+"""
+from __future__ import annotations
+
+import base64
+import importlib.util
+import json
+import os
+from pathlib import Path
+import selectors
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from typing import Any
+
+from .contracts import TrustBoundary, UntrustedContent
+
+
+class _IsolatedRapidOcrClient:
+    """Thread-safe, idle-retiring subprocess client for RapidOCR (zero main-process native heap leak)."""
+
+    def __init__(self, *, idle_timeout_s: float = 45.0) -> None:
+        self.idle_timeout_s = idle_timeout_s
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+        self._last_used = 0.0
+        self._idle_timer: threading.Timer | None = None
+
+    @property
+    def active(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    @property
+    def worker_pid(self) -> int:
+        return int(self._proc.pid) if self.active and self._proc else 0
+
+    def _ensure_locked(self) -> None:
+        if self.active:
+            return
+        self._close_locked()
+        env = {k: os.environ[k] for k in ("HOME", "PATH", "LANG", "LC_ALL") if k in os.environ}
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
+        self._proc = subprocess.Popen(
+            [sys.executable, "-m", "yaver_linux.agent.ocr_worker"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+            shell=False,
+        )
+        self._last_used = time.monotonic()
+
+    def _schedule_idle_locked(self) -> None:
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+        if self.idle_timeout_s > 0:
+            t = threading.Timer(self.idle_timeout_s, self._idle_check)
+            t.daemon = True
+            t.start()
+            self._idle_timer = t
+
+    def _idle_check(self) -> None:
+        with self._lock:
+            if self.active and (time.monotonic() - self._last_used) >= self.idle_timeout_s:
+                self._close_locked()
+
+    def run_ocr(self, png_bytes: bytes, *, timeout_s: float = 12.0) -> dict[str, Any]:
+        with self._lock:
+            self._ensure_locked()
+            assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+            req_id = uuid.uuid4().hex
+            payload = {"id": req_id, "op": "ocr", "png_b64": base64.b64encode(png_bytes).decode("ascii")}
+            try:
+                self._proc.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
+                self._proc.stdin.flush()
+            except OSError as exc:
+                self._close_locked()
+                return {"ok": False, "backend": "rapidocr_isolated", "text": "", "error": f"OCR işçisine yazılamadı: {exc}"}
+
+            deadline = time.monotonic() + max(2.0, float(timeout_s))
+            buf = bytearray()
+            fd = self._proc.stdout.fileno()
+            with selectors.DefaultSelector() as sel:
+                sel.register(fd, selectors.EVENT_READ)
+                while True:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        self._close_locked()
+                        return {"ok": False, "backend": "rapidocr_isolated", "text": "", "error": f"OCR işlemi zaman aşımına uğradı ({timeout_s:.1f} sn)."}
+                    if not sel.select(min(0.1, rem)):
+                        if self._proc.poll() is not None:
+                            code = self._proc.returncode
+                            self._close_locked()
+                            return {"ok": False, "backend": "rapidocr_isolated", "text": "", "error": f"İzole OCR işçisi sonlandı (kod {code})."}
+                        continue
+                    chunk = os.read(fd, 8192)
+                    if not chunk:
+                        self._close_locked()
+                        return {"ok": False, "backend": "rapidocr_isolated", "text": "", "error": "İzole OCR işçisi bağlantıyı kapattı."}
+                    buf.extend(chunk)
+                    while b"\n" in buf:
+                        nl = buf.index(b"\n")
+                        line = bytes(buf[:nl]).strip()
+                        del buf[: nl + 1]
+                        if not line:
+                            continue
+                        try:
+                            msg = json.loads(line.decode("utf-8"))
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            continue
+                        if isinstance(msg, dict) and msg.get("id") == req_id:
+                            self._last_used = time.monotonic()
+                            self._schedule_idle_locked()
+                            return msg
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+    def _close_locked(self) -> None:
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        if proc.poll() is None and proc.stdin:
+            try:
+                proc.stdin.write((json.dumps({"id": "close", "op": "close"}) + "\n").encode("utf-8"))
+                proc.stdin.flush()
+            except OSError:
+                pass
+        for s in (proc.stdin, proc.stdout):
+            try:
+                if s:
+                    s.close()
+            except OSError:
+                pass
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except OSError:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        proc.kill()
+                    try:
+                        proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+
+
+_OCR_WORKER = _IsolatedRapidOcrClient(idle_timeout_s=45.0)
+
+
+def close_ocr_worker() -> None:
+    """Deterministically terminate the isolated RapidOCR worker so zero child processes remain."""
+    _OCR_WORKER.close()
+
+
+def ocr_worker_pid() -> int:
+    return _OCR_WORKER.worker_pid
+
+
+def evaluate_ocr_backends() -> dict[str, Any]:
+    rapid = importlib.util.find_spec("rapidocr") is not None
+    tess = shutil.which("tesseract") or ""
+    tess_langs: list[str] = []
+    if tess:
+        try:
+            proc = subprocess.run([tess, "--list-langs"], capture_output=True, text=True, timeout=3, check=False)
+            if proc.returncode == 0:
+                tess_langs = [ln.strip() for ln in proc.stdout.splitlines()[1:] if ln.strip()]
+        except OSError:
+            pass
+    return {
+        "rapidocr_installed": rapid,
+        "rapidocr_isolated_worker": rapid,
+        "tesseract_path": tess,
+        "tesseract_langs": tess_langs,
+        "turkish_ocr_ready": rapid or ("tur" in tess_langs),
+        "recommended_primary": "vision_model",
+        "secondary_ocr_backend": "rapidocr_isolated" if rapid else ("tesseract" if tess else "none"),
+    }
+
+
+def run_tesseract_ocr(
+    png_bytes: bytes,
+    *,
+    psm: int = 6,
+    timeout_s: float = 8.0,
+) -> dict[str, Any]:
+    """Run host /usr/bin/tesseract as a fast complementary OCR verification engine."""
+    info = evaluate_ocr_backends()
+    tess = info["tesseract_path"]
+    if not tess:
+        return {"ok": False, "backend": "none", "text": "", "raw_text": "", "error": "Tesseract kurulu değil."}
+    if not png_bytes or not png_bytes.startswith(b"\x89PNG\r\n\x1a\n") or len(png_bytes) > 8_000_000:
+        return {"ok": False, "backend": "tesseract", "text": "", "raw_text": "", "error": "Geçersiz PNG görüntüsü."}
+    t0 = time.monotonic()
+    lang = "tur+eng" if "tur" in info["tesseract_langs"] else "eng"
+    safe_psm = str(int(psm)) if int(psm) in (3, 4, 6, 7, 8, 11) else "6"
+    try:
+        with tempfile.NamedTemporaryFile(prefix="jarvis-ocr-", suffix=".png", delete=True) as tf:
+            tf.write(png_bytes)
+            tf.flush()
+            proc = subprocess.run(
+                [tess, tf.name, "stdout", "-l", lang, "--psm", safe_psm],
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"},
+            )
+        raw_text = (proc.stdout or "").strip()
+        wrapped = UntrustedContent.wrap(TrustBoundary.SCREEN_CONTENT, raw_text, origin_label=f"ocr:tesseract({lang})", max_chars=4000)
+        return {
+            "ok": proc.returncode == 0,
+            "backend": f"tesseract:{lang}",
+            "duration_ms": int(round((time.monotonic() - t0) * 1000)),
+            "text": wrapped.text,
+            "raw_text": raw_text,
+            "untrusted": wrapped,
+            "error": "" if proc.returncode == 0 else (proc.stderr or "")[:200],
+        }
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "backend": "tesseract", "text": "", "raw_text": "", "error": str(exc)[:200]}
+
+
+def extract_text_from_png(
+    png_bytes: bytes,
+    *,
+    crop_box: tuple[int, int, int, int] | None = None,
+    timeout_s: float = 12.0,
+    return_details: bool = False,
+) -> dict[str, Any]:
+    """Run bounded on-demand OCR on PNG/JPEG bytes via isolated subprocess worker (0 MiB main GUI RAM)."""
+    is_png = bool(png_bytes and png_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+    is_jpg = bool(png_bytes and png_bytes.startswith(b"\xff\xd8") and png_bytes.endswith(b"\xff\xd9"))
+    if not (is_png or is_jpg) or len(png_bytes) > 12_000_000:
+        return {"ok": False, "backend": "none", "text": "", "raw_text": "", "items": [], "error": "Geçersiz görüntü verisi."}
+    data = png_bytes
+    if is_jpg or crop_box is not None:
+        try:
+            from PySide6.QtCore import QBuffer, QIODevice, QRect
+            from PySide6.QtGui import QImage
+            img = QImage()
+            if img.loadFromData(png_bytes, "JPG" if is_jpg else "PNG") and not img.isNull():
+                work = img
+                if crop_box is not None:
+                    x, y, w, h = crop_box
+                    rect = QRect(max(0, int(x)), max(0, int(y)), max(1, int(w)), max(1, int(h))).intersected(img.rect())
+                    if not rect.isEmpty():
+                        work = img.copy(rect)
+                qbuf = QBuffer()
+                qbuf.open(QIODevice.OpenModeFlag.WriteOnly)
+                if work.save(qbuf, "PNG"):
+                    data = bytes(qbuf.data())
+                qbuf.close()
+        except Exception:
+            pass
+
+    t0 = time.monotonic()
+    info = evaluate_ocr_backends()
+    if info["rapidocr_installed"]:
+        res = _OCR_WORKER.run_ocr(data, timeout_s=timeout_s)
+        if res.get("ok"):
+            raw_text = str(res.get("text") or "")
+            items = list(res.get("items") or []) if return_details else []
+            wrapped = UntrustedContent.wrap(TrustBoundary.SCREEN_CONTENT, raw_text, origin_label="ocr:rapidocr_isolated", max_chars=4000)
+            out = {
+                "ok": True,
+                "backend": "rapidocr_isolated",
+                "duration_ms": int(round((time.monotonic() - t0) * 1000)),
+                "text": wrapped.text,
+                "raw_text": raw_text,
+                "untrusted": wrapped,
+            }
+            if return_details:
+                out["items"] = items
+            return out
+        return {"ok": False, "backend": "rapidocr_isolated", "text": "", "raw_text": "", "items": [], "error": str(res.get("error") or "OCR başarısız.")[:200]}
+
+    if info["tesseract_path"]:
+        tres = run_tesseract_ocr(data, psm=6, timeout_s=timeout_s)
+        if return_details:
+            tres["items"] = [{"text": ln, "score": 0.7} for ln in str(tres.get("raw_text") or "").splitlines() if ln.strip()]
+        return tres
+
+    return {"ok": False, "backend": "none", "text": "", "raw_text": "", "items": [], "error": "Kurulu OCR motoru yok."}
+
+
+def extract_text_from_data_url(data_url: str, *, crop_box: tuple[int, int, int, int] | None = None) -> dict[str, Any]:
+    if not isinstance(data_url, str) or not (data_url.startswith("data:image/png;base64,") or data_url.startswith("data:image/jpeg;base64,")):
+        return {"ok": False, "backend": "none", "text": "", "error": "PNG veya JPEG data URL bekleniyor."}
+    try:
+        raw = base64.b64decode(data_url.split(",", 1)[1], validate=True)
+    except Exception:
+        return {"ok": False, "backend": "none", "text": "", "error": "Base64 çözümlenemedi."}
+    return extract_text_from_png(raw, crop_box=crop_box)

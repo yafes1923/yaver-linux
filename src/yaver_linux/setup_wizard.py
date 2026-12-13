@@ -1,0 +1,1757 @@
+"""First-run & resumable Turkish setup wizard backend.
+
+Capabilities:
+- Automatic read-only system & hardware detection (OS, KDE/Wayland, CPU, GPU/VRAM, RAM, disk, Btrfs/Limine/Snapper, PipeWire, sandbox).
+- Strict component separation into Mandatory (Zorunlu), Recommended (Önerilen), and Optional (İsteğe bağlı) tiers.
+- Safe user-space in-UI component installation with real progress, cancellation, error handling, and atomic rollback.
+- Never runs sudo or triggers Polkit unattended; root/Polkit items are clearly labeled for manual approval.
+- Persistent wizard state in `<profile>/setup-wizard-state.json` (0o600, atomic replace) with crash-safe resume from the last step.
+- Real non-mocked operational self-verification at the final step, honestly reporting interactive/Polkit items as pending manual approval.
+- Existing profiles without an in-progress wizard state are marked completed silently so the owner's working setup is never interrupted.
+"""
+from __future__ import annotations
+
+from datetime import datetime
+import hashlib
+import importlib.metadata as importlib_metadata
+import importlib.util
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any
+import urllib.error
+import urllib.request
+
+import psutil
+from PySide6.QtCore import Property, QObject, Qt, Signal, Slot
+
+from .time_format import TURKEY_TZ
+
+_PROJECT = Path(__file__).resolve().parents[2]
+_STATE_FILENAME = "setup-wizard-state.json"
+_ROLLBACK_DIRNAME = ".wizard-rollback"
+_STEP_COUNT = 6
+_MAX_HISTORY = 30
+
+_PIPER_BASE = "https://huggingface.co/rhasspy/piper-voices/resolve/main/tr/tr_TR/dfki/medium/"
+_PIPER_FILES = {
+    "tr_TR-dfki-medium.onnx": "2844717f524ab965d3fe86e60562cbb601d3e456836efcc2196cc3a14112a8fb",
+    "tr_TR-dfki-medium.onnx.json": "13ebd7810f1b61b5027583cf3131a0a233b6ea81c38f2200ebc4ff41c3cca039",
+}
+
+
+def _now_iso() -> str:
+    return datetime.now(TURKEY_TZ).isoformat(timespec="seconds")
+
+
+def _module(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    if path.is_symlink():
+        raise ValueError(f"Sihirbaz durum dosyası sembolik bağlantı olamaz: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp_name = tempfile.mkstemp(prefix=".wizard-state-", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+        os.replace(tmp_path, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _default_state() -> dict[str, Any]:
+    return {
+        "version": 2,
+        "status": "not_started",
+        "currentStep": 0,
+        "completedSteps": [],
+        "components": {},
+        "activeTransaction": None,
+        "installHistory": [],
+        "lastError": "",
+        "lastNotice": "",
+        "lastVerification": None,
+        "updatedAt": _now_iso(),
+    }
+
+
+class WizardStateStore:
+    """Crash-safe atomic state persistence for setup wizard progress and rollback records."""
+
+    def __init__(self, profile_dir: Path) -> None:
+        self.profile_dir = Path(profile_dir)
+        self.path = self.profile_dir / _STATE_FILENAME
+        self.rollback_root = self.profile_dir / _ROLLBACK_DIRNAME
+
+    def exists(self) -> bool:
+        return self.path.is_file() and not self.path.is_symlink()
+
+    def load(self) -> dict[str, Any]:
+        state = _default_state()
+        if not self.exists():
+            return state
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return state
+        if not isinstance(raw, dict):
+            return state
+        status = str(raw.get("status") or "not_started")
+        if status not in ("not_started", "in_progress", "completed"):
+            status = "not_started"
+        state["status"] = status
+        try:
+            step = int(raw.get("currentStep", 0))
+        except (TypeError, ValueError):
+            step = 0
+        state["currentStep"] = max(0, min(_STEP_COUNT - 1, step))
+        completed = raw.get("completedSteps")
+        if isinstance(completed, list):
+            state["completedSteps"] = sorted({
+                int(x) for x in completed if isinstance(x, int) and 0 <= x < _STEP_COUNT
+            })
+        if isinstance(raw.get("components"), dict):
+            state["components"] = dict(raw["components"])
+        if isinstance(raw.get("activeTransaction"), dict):
+            state["activeTransaction"] = dict(raw["activeTransaction"])
+        if isinstance(raw.get("installHistory"), list):
+            state["installHistory"] = list(raw["installHistory"])[-_MAX_HISTORY:]
+        state["lastError"] = str(raw.get("lastError") or "")[:400]
+        state["lastNotice"] = str(raw.get("lastNotice") or "")[:400]
+        if isinstance(raw.get("lastVerification"), dict):
+            state["lastVerification"] = dict(raw["lastVerification"])
+        state["updatedAt"] = str(raw.get("updatedAt") or _now_iso())
+        return state
+
+    def save(self, state: dict[str, Any]) -> None:
+        state["updatedAt"] = _now_iso()
+        if isinstance(state.get("installHistory"), list) and len(state["installHistory"]) > _MAX_HISTORY:
+            state["installHistory"] = state["installHistory"][-_MAX_HISTORY:]
+        _atomic_write_json(self.path, state)
+
+
+def _safe_within(path: Path, allowed_roots: list[Path]) -> bool:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    for root in allowed_roots:
+        try:
+            if resolved.is_relative_to(root.resolve()):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def execute_file_rollback(
+    tx: dict[str, Any],
+    *,
+    allowed_roots: list[Path],
+) -> tuple[bool, str]:
+    """Restore pre-existing files from backup and remove newly created / temporary files atomically."""
+    restored = 0
+    removed = 0
+    errors: list[str] = []
+
+    for raw_tmp in tx.get("tempPaths") or []:
+        p = Path(str(raw_tmp))
+        if _safe_within(p, allowed_roots):
+            try:
+                if p.is_file() or p.is_symlink():
+                    p.unlink(missing_ok=True)
+                    removed += 1
+            except OSError as exc:
+                errors.append(f"Geçici dosya silinemedi ({p.name}): {exc}")
+
+    for raw_created in tx.get("createdPaths") or []:
+        p = Path(str(raw_created))
+        if _safe_within(p, allowed_roots):
+            try:
+                if p.is_file() or p.is_symlink():
+                    p.unlink(missing_ok=True)
+                    removed += 1
+            except OSError as exc:
+                errors.append(f"Yeni dosya kaldırılamadı ({p.name}): {exc}")
+
+    for orig_str, backup_str in (tx.get("backups") or {}).items():
+        orig = Path(str(orig_str))
+        backup = Path(str(backup_str))
+        if not (_safe_within(orig, allowed_roots) and _safe_within(backup, allowed_roots)):
+            errors.append(f"Geri alma yolu izinli kapsam dışında: {orig.name}")
+            continue
+        try:
+            if backup.is_file():
+                orig.parent.mkdir(parents=True, exist_ok=True)
+                tmp_restore = orig.with_name(orig.name + ".rollback.tmp")
+                shutil.copy2(backup, tmp_restore)
+                os.replace(tmp_restore, orig)
+                restored += 1
+        except OSError as exc:
+            errors.append(f"Yedek geri yüklenemedi ({orig.name}): {exc}")
+
+    backup_dir_raw = str(tx.get("backupDir") or "").strip()
+    if backup_dir_raw:
+        bdir = Path(backup_dir_raw)
+        if _safe_within(bdir, allowed_roots) and bdir.is_dir():
+            shutil.rmtree(bdir, ignore_errors=True)
+
+    if errors:
+        return False, "; ".join(errors)
+    parts = []
+    if restored:
+        parts.append(f"{restored} dosya eski haline döndürüldü")
+    if removed:
+        parts.append(f"{removed} geçici/yeni dosya temizlendi")
+    return True, ("Geri alma tamamlandı: " + ", ".join(parts) + ".") if parts else "Geri alma tamamlandı (ek dosya değişikliği yoktu)."
+
+
+def detect_system_hardware() -> dict[str, Any]:
+    """Read-only automatic OS, desktop, CPU, GPU, RAM, disk and security capability detection."""
+    from .system_info import disk_inventory, plasma_version, read_cpu_identity, read_dmi_identity, software_info
+    from .telemetry import TelemetryReader
+
+    try:
+        sw = software_info()
+    except OSError:
+        sw = {
+            "distribution": "Bilinmiyor",
+            "kernel": platform.release(),
+            "desktop": os.environ.get("XDG_CURRENT_DESKTOP", "Bilinmiyor"),
+            "session": os.environ.get("XDG_SESSION_TYPE", "Bilinmiyor"),
+            "packageManager": "Doğrulanamadı",
+            "bootloader": "Doğrulanamadı",
+            "rootFilesystem": "Bilinmiyor",
+            "snapshotTool": "Doğrulanamadı",
+            "pythonVersion": platform.python_version(),
+            "qtVersion": "6",
+        }
+    try:
+        cpu = read_cpu_identity()
+    except Exception:
+        cpu = {"model": platform.processor() or "Doğrulanamadı", "physical_cores": psutil.cpu_count(logical=False), "logical_threads": psutil.cpu_count(logical=True)}
+    try:
+        dmi = read_dmi_identity()
+    except Exception:
+        dmi = {"motherboard": {"display": "Bilinmiyor"}, "bios": {"display": "Bilinmiyor", "boot_mode": "Bilinmiyor"}}
+    try:
+        gpu = TelemetryReader().gpu()
+    except Exception:
+        gpu = {"name": "Doğrulanamadı", "vramTotal": None}
+    try:
+        vm = psutil.virtual_memory()
+        ram_gib = round(vm.total / (1024 ** 3), 1)
+    except Exception:
+        ram_gib = 0.0
+    try:
+        root_usage = psutil.disk_usage("/")
+        free_gib = round(root_usage.free / (1024 ** 3), 1)
+        total_gib = round(root_usage.total / (1024 ** 3), 1)
+    except OSError:
+        free_gib, total_gib = 0.0, 0.0
+    try:
+        disks = disk_inventory()
+    except Exception:
+        disks = []
+    primary_disk = ""
+    if disks:
+        d0 = disks[0]
+        primary_disk = f"{d0.get('model') or d0.get('name')} ({d0.get('type') or 'Disk'})"
+
+    vram_gib = round(float(gpu["vramTotal"]) / (1024 ** 3), 1) if isinstance(gpu.get("vramTotal"), (int, float)) and gpu["vramTotal"] > 0 else None
+    gpu_label = str(gpu.get("name") or "Doğrulanamadı")
+    if vram_gib:
+        gpu_detail = f"{vram_gib:.1f} GiB VRAM"
+    else:
+        gpu_detail = "Yerel DRM/sysfs algılandı" if gpu_label != "Doğrulanamadı" else "VRAM ölçülemedi"
+
+    runtime_dir = Path(os.environ.get("XDG_RUNTIME_DIR", "/nonexistent"))
+    pipewire_ok = (runtime_dir / "pipewire-0").is_socket()
+    wayland_ok = str(sw.get("session") or "").casefold() == "wayland"
+    kde_ok = "kde" in str(sw.get("desktop") or "").casefold()
+    bwrap_ok = bool(shutil.which("bwrap"))
+    portal_ok = Path("/usr/lib/xdg-desktop-portal-kde").exists()
+    secret_ok = bool(shutil.which("secret-tool"))
+    p_ver = plasma_version()
+    cores_txt = f"{cpu.get('physical_cores') or '?'} çekirdek / {cpu.get('logical_threads') or '?'} iş parçacığı"
+    storage_detail = f"{free_gib:.1f} / {total_gib:.1f} GiB boş · {sw.get('rootFilesystem', '?')} · {sw.get('bootloader', '?')}"
+    if sw.get("snapshotTool") and sw.get("snapshotTool") != "Doğrulanamadı":
+        storage_detail += f" · {sw['snapshotTool']}"
+
+    summary_cards = [
+        {
+            "id": "os",
+            "label": "İşletim Sistemi",
+            "value": str(sw.get("distribution") or "Linux"),
+            "detail": f"Çekirdek {sw.get('kernel', '?')} · {sw.get('packageManager', '?')}",
+            "ok": True,
+            "icon": "layers",
+        },
+        {
+            "id": "desktop",
+            "label": "Masaüstü Oturumu",
+            "value": f"{sw.get('desktop', 'Linux')} · {str(sw.get('session', '?')).capitalize()}",
+            "detail": p_ver if p_ver != "Ölçülemiyor" else ("KDE Wayland önerilir" if not (kde_ok and wayland_ok) else "KDE Plasma Wayland"),
+            "ok": kde_ok and wayland_ok,
+            "icon": "screen",
+        },
+        {
+            "id": "cpu",
+            "label": "İşlemci",
+            "value": str(cpu.get("model") or "Doğrulanamadı"),
+            "detail": cores_txt,
+            "ok": bool(cpu.get("model")),
+            "icon": "chip",
+        },
+        {
+            "id": "gpu",
+            "label": "Ekran Kartı",
+            "value": gpu_label,
+            "detail": gpu_detail,
+            "ok": gpu_label not in ("", "GPU", "Doğrulanamadı"),
+            "icon": "gauge",
+        },
+        {
+            "id": "ram",
+            "label": "Bellek (RAM)",
+            "value": f"{ram_gib:.1f} GiB" if ram_gib > 0 else "Ölçülemiyor",
+            "detail": "Yerel ses ve Muhafız taraması için yeterli" if ram_gib >= 7.5 else "Hafif kip önerilir (Piper + isteğe bağlı antivirüs)",
+            "ok": ram_gib >= 4.0,
+            "icon": "server",
+        },
+        {
+            "id": "storage",
+            "label": "Depolama ve Açılış",
+            "value": primary_disk or "Kök disk",
+            "detail": storage_detail,
+            "ok": free_gib >= 2.0,
+            "icon": "disk",
+        },
+        {
+            "id": "audio",
+            "label": "Ses Altyapısı",
+            "value": "PipeWire hazır" if pipewire_ok else "PipeWire soketi bulunamadı",
+            "detail": "Mikrofon yalnızca siz başlattığınızda açılır",
+            "ok": pipewire_ok,
+            "icon": "mic",
+        },
+        {
+            "id": "security",
+            "label": "Güvenlik Altyapısı",
+            "value": "Yalıtım ve anahtarlık hazır" if (bwrap_ok and secret_ok and portal_ok) else "Bazı sistem paketleri eksik",
+            "detail": (
+                f"bwrap: {'var' if bwrap_ok else 'yok'} · "
+                f"KWallet: {'var' if secret_ok else 'yok'} · "
+                f"KDE Portal: {'var' if portal_ok else 'yok'}"
+            ),
+            "ok": bwrap_ok and secret_ok and portal_ok,
+            "icon": "shield",
+        },
+    ]
+
+    return {
+        "os": str(sw.get("distribution") or "Linux"),
+        "kernel": str(sw.get("kernel") or ""),
+        "desktop": str(sw.get("desktop") or ""),
+        "plasmaVersion": p_ver,
+        "session": str(sw.get("session") or ""),
+        "packageManager": str(sw.get("packageManager") or ""),
+        "bootloader": str(sw.get("bootloader") or ""),
+        "rootFilesystem": str(sw.get("rootFilesystem") or ""),
+        "snapshotTool": str(sw.get("snapshotTool") or ""),
+        "pythonVersion": str(sw.get("pythonVersion") or platform.python_version()),
+        "qtVersion": str(sw.get("qtVersion") or ""),
+        "cpu": str(cpu.get("model") or "Doğrulanamadı"),
+        "cpuCores": cores_txt,
+        "motherboard": str((dmi.get("motherboard") or {}).get("display") or "Bilinmiyor"),
+        "gpu": gpu_label,
+        "vramGiB": vram_gib,
+        "ramGiB": ram_gib,
+        "primaryDisk": primary_disk,
+        "freeDiskGiB": free_gib,
+        "audioServer": "PipeWire" if pipewire_ok else "Bulunamadı",
+        "pipewireReady": pipewire_ok,
+        "sandboxReady": bwrap_ok,
+        "portalReady": portal_ok,
+        "keychainReady": secret_ok,
+        "summaryCards": summary_cards,
+        "detectedAt": _now_iso(),
+    }
+
+
+def _desktop_entry_path(profile_dir: Path, isolated_profile: bool) -> Path:
+    if isolated_profile:
+        return profile_dir / "xdg-data" / "applications" / "yaver-linux.desktop"
+    xdg_data = Path(os.environ.get("XDG_DATA_HOME", "") or (Path.home() / ".local/share"))
+    return xdg_data / "applications" / "yaver-linux.desktop"
+
+
+def _effective_models_dir(project_root: Path, models_dir: Path | None) -> Path:
+    return Path(models_dir) if models_dir is not None else (project_root / ".models")
+
+
+def _guardian_feed_ready(profile_dir: Path) -> tuple[bool, str]:
+    try:
+        from .agent.guardian_feeds import GuardianFeedManager
+        summary = GuardianFeedManager(profile_dir).signature_summary()
+        rules = int(summary.get("yara_rule_count") or 0)
+        ioc_hashes = int(summary.get("ioc_hash_count") or 0)
+        last_upd = str(summary.get("last_update") or "").strip()
+        if rules > 0 or last_upd:
+            return True, f"Hazır · {rules} YARA kuralı, {ioc_hashes} IOC özeti"
+        return False, "Yerel tehdit veritabanı henüz senkronize edilmedi (arayüzden güvenli kurulabilir)"
+    except Exception:
+        return False, "Guardian akış durumu okunamadı"
+
+
+def _computer_use_ready(project_root: Path) -> tuple[bool, str]:
+    try:
+        from .computer_use import active_binary
+        bin_path = active_binary(project_root / ".tools" / "computer-use")
+        if bin_path and bin_path.is_file():
+            return True, f"Aktif ikili hazır ({bin_path.parent.name})"
+    except Exception:
+        pass
+    return False, "İsteğe bağlı · Masaüstü gözlemi ve Portal kontrolü için Ayarlar → Bileşen Güncellemeleri'nden yönetilir"
+
+
+def _root_helpers_status() -> tuple[bool, str]:
+    admin_bin = Path("/usr/lib/yaver-linux/admin-helper")
+    access_bin = Path("/usr/lib/yaver-linux/guardian-access-monitor")
+    have_admin = admin_bin.is_file()
+    have_access = access_bin.is_file()
+    if have_admin and have_access:
+        return True, "Kök yardımcısı ve çekirdek koruma yardımcısı kurulu (güncelleme gerekirse Polkit ister)"
+    if have_admin or have_access:
+        return False, "Kısmen kurulu · Güncelleme/kurulum için Polkit onayı gerekir (elle başlatılır)"
+    return False, "İsteğe bağlı · Polkit onayı gerektirir, sihirbaz otomatik yetki istemez"
+
+
+def component_catalog(
+    values: dict[str, Any] | None = None,
+    *,
+    profile_dir: Path | None = None,
+    models_dir: Path | None = None,
+    project_root: Path | None = None,
+    state: dict[str, Any] | None = None,
+    isolated_profile: bool = False,
+) -> list[dict[str, Any]]:
+    """Return all Yaver components separated into Mandatory (required), Recommended, and Optional tiers."""
+    from .audio.pocket import find_python
+    from .audio.wake_word import wakeword_model_status
+
+    values = values or {}
+    root = Path(project_root or _PROJECT)
+    mdir = _effective_models_dir(root, models_dir)
+    pdir = Path(profile_dir) if profile_dir is not None else (root / ".runtime")
+    comp_state = (state or {}).get("components") or {}
+
+    piper_onnx = mdir / "tr_TR-dfki-medium.onnx"
+    piper_json = mdir / "tr_TR-dfki-medium.onnx.json"
+    piper_ok = piper_onnx.is_file() and piper_json.is_file()
+    pocket_ok = find_python(values) is not None
+    wake_info = wakeword_model_status(mdir)
+    wake_ok = bool(wake_info.get("installed"))
+    feed_ok, feed_detail = _guardian_feed_ready(pdir)
+    desktop_ok = _desktop_entry_path(pdir, isolated_profile).is_file()
+    cu_ok, cu_detail = _computer_use_ready(root)
+    helpers_ok, helpers_detail = _root_helpers_status()
+
+    has_codex = bool(shutil.which("codex"))
+    has_agy = bool(shutil.which("agy"))
+    has_openai_key = bool(values.get("openaiApiConfigured"))
+    chat_ok = has_codex or has_agy or has_openai_key
+    chat_parts = []
+    if has_codex:
+        chat_parts.append("Codex CLI")
+    if has_agy:
+        chat_parts.append("Antigravity (agy)")
+    if has_openai_key:
+        chat_parts.append("OpenAI API")
+    chat_ok_detail = "Hazır: " + " · ".join(chat_parts) if chat_parts else ""
+
+    voice_pkg_ok = _module("faster_whisper") and _module("piper")
+    web_ok = _module("trafilatura")
+    guardian_ok = _module("yara_x")
+    ocr_ok = _module("rapidocr") and _module("PIL")
+    browser_ok = _module("playwright")
+    clamav_ok = bool(shutil.which("clamscan"))
+    keys_ok = bool(shutil.which("secret-tool"))
+    bwrap_ok = bool(shutil.which("bwrap"))
+    portal_ok = Path("/usr/lib/xdg-desktop-portal-kde").exists()
+    py_ok = sys.version_info >= (3, 12) and _module("PySide6")
+
+    raw_items: list[dict[str, Any]] = [
+        # ---- ZORUNLU (Mandatory) ----
+        {
+            "id": "core_runtime",
+            "tier": "required",
+            "tierLabel": "Zorunlu",
+            "label": "Yaver çekirdeği (Python 3.12+ & Qt6)",
+            "ok": py_ok,
+            "detail": f"Python {platform.python_version()} ve PySide6 aktif" if py_ok else "Python 3.12+ ve PySide6 zorunludur.",
+            "costLabel": "Ücretsiz · Yerel",
+            "license": "LGPL / PSF",
+            "sizeHint": "Kurulu",
+            "installable": False,
+            "requiresPolkit": False,
+            "actionType": "",
+            "manualCommand": "",
+        },
+        {
+            "id": "keys",
+            "tier": "required",
+            "tierLabel": "Zorunlu",
+            "label": "Güvenli anahtar deposu (KWallet / libsecret)",
+            "ok": keys_ok,
+            "detail": "KWallet/Secret Service hazır — API anahtarları şifreli saklanır" if keys_ok else "`secret-tool` eksik — API anahtarları güvenli kaydedilemez (sistem paketi, Polkit gerekir)",
+            "costLabel": "Ücretsiz · Sistem paketi",
+            "license": "LGPL-2.1",
+            "sizeHint": "~1 MB",
+            "installable": False,
+            "requiresPolkit": True,
+            "actionType": "",
+            "manualCommand": "sudo pacman -S --needed libsecret",
+        },
+        {
+            "id": "sandbox",
+            "tier": "required",
+            "tierLabel": "Zorunlu",
+            "label": "Bubblewrap yalıtım ortamı (bwrap)",
+            "ok": bwrap_ok,
+            "detail": "Arka plan araçları ve sağlayıcılar yalıtılmış çalıştırılabilir" if bwrap_ok else "`bwrap` bulunamadı — güvenli yalıtım için zorunlu sistem paketi (Polkit gerekir)",
+            "costLabel": "Ücretsiz · Sistem paketi",
+            "license": "LGPL-2.0",
+            "sizeHint": "~1 MB",
+            "installable": False,
+            "requiresPolkit": True,
+            "actionType": "",
+            "manualCommand": "sudo pacman -S --needed bubblewrap",
+        },
+        {
+            "id": "portal",
+            "tier": "required",
+            "tierLabel": "Zorunlu",
+            "label": "KDE Ekran ve Girdi İzni (Portal)",
+            "ok": portal_ok,
+            "detail": "KDE Portal hazır; ekran ve girdi izni her zaman KDE penceresinde sorulur" if portal_ok else "`xdg-desktop-portal-kde` eksik — ekran paylaşımı ve güvenli masaüstü izni çalışmaz",
+            "costLabel": "Ücretsiz · Sistem paketi",
+            "license": "LGPL-2.1",
+            "sizeHint": "~5 MB",
+            "installable": False,
+            "requiresPolkit": True,
+            "actionType": "",
+            "manualCommand": "sudo pacman -S --needed xdg-desktop-portal-kde",
+        },
+        # ---- ÖNERİLEN (Recommended) ----
+        {
+            "id": "chat",
+            "tier": "recommended",
+            "tierLabel": "Önerilen",
+            "label": "Yapay zekâ sağlayıcısı (Codex / Gemini / API)",
+            "ok": chat_ok,
+            "detail": chat_ok_detail if chat_ok else "Codex CLI, Antigravity (agy) veya OpenAI API anahtarı eklenebilir (3. adımda rehber var)",
+            "costLabel": "Abonelik veya Ücretli API",
+            "license": "Sağlayıcı koşulları",
+            "sizeHint": "CLI / API",
+            "installable": False,
+            "requiresPolkit": False,
+            "actionType": "",
+            "manualCommand": "npm i -g @openai/codex",
+        },
+        {
+            "id": "voice",
+            "tier": "recommended",
+            "tierLabel": "Önerilen",
+            "label": "Sesli asistan motoru (Whisper + Piper)",
+            "ok": voice_pkg_ok and (piper_ok or pocket_ok),
+            "detail": (
+                "Yerel konuşma tanıma ve Türkçe ses hazır" + (" (Pocket)" if pocket_ok else " (Piper)")
+                if (voice_pkg_ok and (piper_ok or pocket_ok))
+                else ("Python ses motoru kurulu; Türkçe Piper ses modeli eksik" if voice_pkg_ok else "Ses paketi eksik — arayüzden güvenli kurulabilir (sudo gerekmez)")
+            ),
+            "costLabel": "Ücretsiz · Yerel",
+            "license": "MIT / GPL-3.0",
+            "sizeHint": "~120 MB",
+            "installable": not voice_pkg_ok,
+            "requiresPolkit": False,
+            "actionType": "pip_extra",
+            "extra": "voice",
+            "manualCommand": "./install.sh --extras voice",
+        },
+        {
+            "id": "piper_model",
+            "tier": "recommended",
+            "tierLabel": "Önerilen",
+            "label": "Türkçe Piper ses modeli (SHA-256 doğrulamalı)",
+            "ok": piper_ok,
+            "detail": "tr_TR-dfki-medium.onnx yerel dizinde hazır" if piper_ok else "Çevrimdışı Türkçe konuşma için önerilir — tek tıkla SHA-256 doğrulamalı kurulabilir",
+            "costLabel": "Ücretsiz · Çevrimdışı",
+            "license": "CC BY-NC-SA 4.0",
+            "sizeHint": "~63 MB",
+            "installable": True,
+            "requiresPolkit": False,
+            "actionType": "piper_model",
+            "manualCommand": ".venv/bin/python tools/fetch_voice_model.py",
+        },
+        {
+            "id": "web",
+            "tier": "recommended",
+            "tierLabel": "Önerilen",
+            "label": "İnternet araştırması (trafilatura)",
+            "ok": web_ok,
+            "detail": "Web sayfası metin çıkarıcı hazır (ücretsiz kamu aramasıyla hemen çalışır)" if web_ok else "Web metin çıkarıcı eksik — arayüzden güvenli kurulabilir",
+            "costLabel": "Ücretsiz · Yerel",
+            "license": "Apache-2.0",
+            "sizeHint": "~5 MB",
+            "installable": True,
+            "requiresPolkit": False,
+            "actionType": "pip_extra",
+            "extra": "web",
+            "manualCommand": "./install.sh --extras web",
+        },
+        {
+            "id": "guardian",
+            "tier": "recommended",
+            "tierLabel": "Önerilen",
+            "label": "Guardian dosya tarama motoru (YARA-X)",
+            "ok": guardian_ok,
+            "detail": "YARA-X motoru hazır" + (" · ClamAV kurulu" if clamav_ok else "") if guardian_ok else "YARA-X eksik — arayüzden kullanıcı ortamına güvenli kurulabilir",
+            "costLabel": "Ücretsiz · Yerel",
+            "license": "BSD-3-Clause",
+            "sizeHint": "~15 MB",
+            "installable": True,
+            "requiresPolkit": False,
+            "actionType": "pip_extra",
+            "extra": "guardian",
+            "manualCommand": "./install.sh --extras guardian",
+        },
+        {
+            "id": "guardian_feeds",
+            "tier": "recommended",
+            "tierLabel": "Önerilen",
+            "label": "Guardian tehdit kuralları ve IOC veritabanı",
+            "ok": feed_ok,
+            "detail": feed_detail,
+            "costLabel": "Ücretsiz · Açık kaynak",
+            "license": "YARA-Forge / Açık",
+            "sizeHint": "~5–15 MB",
+            "installable": True,
+            "requiresPolkit": False,
+            "actionType": "guardian_feeds",
+            "manualCommand": "./jarvis --update-guardian-feeds",
+        },
+        {
+            "id": "desktop_entry",
+            "tier": "recommended",
+            "tierLabel": "Önerilen",
+            "label": "KDE Uygulama Menüsü kaydı",
+            "ok": desktop_ok,
+            "detail": "KDE menüsünde Yaver Linux başlatıcısı hazır" if desktop_ok else "Tek tıkla kullanıcı uygulama menüsüne eklenebilir (sudo gerekmez)",
+            "costLabel": "Ücretsiz · Kullanıcı alanı",
+            "license": "Yerel",
+            "sizeHint": "<1 MB",
+            "installable": True,
+            "requiresPolkit": False,
+            "actionType": "desktop_entry",
+            "manualCommand": ".venv/bin/python tools/install_desktop_entry.py",
+        },
+        # ---- İSTEĞE BAĞLI (Optional) ----
+        {
+            "id": "wakeword_models",
+            "tier": "optional",
+            "tierLabel": "İsteğe bağlı",
+            "label": "Uyandırma kelimesi modelleri ('Yaver uyan')",
+            "ok": wake_ok,
+            "detail": "openWakeWord ONNX modelleri kurulu (çevrimdışı)" if wake_ok else "İsteğe bağlı · 'Yaver uyan' çevrimdışı algılama için tek tıkla kurulabilir",
+            "costLabel": "Ücretsiz · Çevrimdışı",
+            "license": "CC BY-NC-SA 4.0",
+            "sizeHint": "~2,6 MB",
+            "installable": True,
+            "requiresPolkit": False,
+            "actionType": "wakeword_models",
+            "manualCommand": "",
+        },
+        {
+            "id": "ocr",
+            "tier": "optional",
+            "tierLabel": "İsteğe bağlı",
+            "label": "Görsel metin okuma (RapidOCR + Pillow)",
+            "ok": ocr_ok,
+            "detail": "Yerel ekran/görsel OCR motoru hazır" if ocr_ok else "Ekran görüntülerinden yerel metin okumak için isteğe bağlı",
+            "costLabel": "Ücretsiz · Yerel",
+            "license": "Apache-2.0",
+            "sizeHint": "~40 MB",
+            "installable": True,
+            "requiresPolkit": False,
+            "actionType": "pip_extra",
+            "extra": "ocr",
+            "manualCommand": "./install.sh --extras ocr",
+        },
+        {
+            "id": "browser",
+            "tier": "optional",
+            "tierLabel": "İsteğe bağlı",
+            "label": "Tarayıcı otomasyonu (Playwright)",
+            "ok": browser_ok,
+            "detail": "Playwright tarayıcı motoru hazır" if browser_ok else "Dinamik web sayfaları ve etkileşimli web görevleri için isteğe bağlı",
+            "costLabel": "Ücretsiz · Yerel",
+            "license": "Apache-2.0",
+            "sizeHint": "~40 MB",
+            "installable": True,
+            "requiresPolkit": False,
+            "actionType": "pip_extra",
+            "extra": "browser",
+            "manualCommand": "./install.sh --extras browser",
+        },
+        {
+            "id": "computer_use",
+            "tier": "optional",
+            "tierLabel": "İsteğe bağlı",
+            "label": "Masaüstü kontrol motoru (Computer Use Linux)",
+            "ok": cu_ok,
+            "detail": cu_detail,
+            "costLabel": "Ücretsiz · Yerel",
+            "license": "MIT / Açık kaynak",
+            "sizeHint": "~15 MB",
+            "installable": False,
+            "requiresPolkit": False,
+            "actionType": "",
+            "manualCommand": "",
+        },
+        {
+            "id": "pocket_tts",
+            "tier": "optional",
+            "tierLabel": "İsteğe bağlı",
+            "label": "Pocket TTS doğal Türkçe ses ortamı",
+            "ok": pocket_ok,
+            "detail": "Ayrı Python 3.12 Pocket TTS ortamı hazır" if pocket_ok else "İsteğe bağlı · Doğal ses için ayrı Python 3.12 ortamı kurar; yoksa Piper kullanılır",
+            "costLabel": "Ücretsiz · Yerel",
+            "license": "CC BY 4.0",
+            "sizeHint": "~1 GB",
+            "installable": False,
+            "requiresPolkit": False,
+            "actionType": "",
+            "manualCommand": "./install.sh --with-pocket",
+        },
+        {
+            "id": "clamav",
+            "tier": "optional",
+            "tierLabel": "İsteğe bağlı",
+            "label": "ClamAV antivirüs imza motoru",
+            "ok": clamav_ok,
+            "detail": "Kurulu (YARA-X ile birlikte ikinci katman tarama)" if clamav_ok else "İsteğe bağlı sistem paketi — Polkit/sudo gerektirir, sihirbaz otomatik kurmaz",
+            "costLabel": "Ücretsiz · Sistem paketi",
+            "license": "GPL-2.0",
+            "sizeHint": "~200 MB",
+            "installable": False,
+            "requiresPolkit": True,
+            "actionType": "",
+            "manualCommand": "sudo pacman -S --needed clamav",
+        },
+        {
+            "id": "root_helpers",
+            "tier": "optional",
+            "tierLabel": "İsteğe bağlı",
+            "label": "Yetkili Guardian kök yardımcıları (Polkit)",
+            "ok": helpers_ok,
+            "detail": helpers_detail,
+            "costLabel": "Ücretsiz · Polkit onayı",
+            "license": "Yerel",
+            "sizeHint": "<5 MB",
+            "installable": False,
+            "requiresPolkit": True,
+            "actionType": "",
+            "manualCommand": "",
+        },
+    ]
+
+    for item in raw_items:
+        saved = comp_state.get(item["id"]) or {}
+        rb = saved.get("rollback")
+        item["rollbackAvailable"] = bool(isinstance(rb, dict) and (rb.get("createdPaths") or rb.get("backups")))
+        item["lastError"] = str(saved.get("error") or "")
+        item["installStatus"] = str(saved.get("status") or ("installed" if item["ok"] else "missing"))
+    return raw_items
+
+
+def readiness_checks(values: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Backward-compatible plain-language status list covering core readiness checks. Read-only."""
+    return component_catalog(values)
+
+
+def provider_guides() -> list[dict[str, Any]]:
+    """Clear Turkish free vs paid explanation and official API key acquisition guides."""
+    return [
+        {
+            "id": "codex",
+            "title": "ChatGPT Aboneliği (Codex CLI)",
+            "costBadge": "Abonelik · Ücretsiz / Plus / Pro",
+            "costTone": "accent",
+            "summary": "Mevcut ChatGPT hesabınızla ek API ücreti ödemeden çalışır. Giriş tarayıcıda OpenAI sayfasında yapılır; Yaver parolanızı görmez.",
+            "url": "https://chatgpt.com",
+            "keyService": "",
+            "steps": [
+                "Bilgisayarda `codex` CLI kurulu olmalıdır (gerekirse: `npm i -g @openai/codex`).",
+                "Yukarıdaki 'ChatGPT (Codex) ile bağlan' düğmesine basın.",
+                "Açılan resmî OpenAI sayfasında oturum açıp yetkilendirin; Yaver oturumu otomatik algılar.",
+            ],
+        },
+        {
+            "id": "antigravity_acp",
+            "title": "Google AI Pro (Gemini · Antigravity ACP)",
+            "costBadge": "Abonelik · Ücretsiz / AI Pro",
+            "costTone": "accent",
+            "summary": "Google hesabınızla Antigravity CLI (`agy`) üzerinden Gemini modellerini kullanır. Abonelik kotanızla çalışır.",
+            "url": "https://antigravity.google",
+            "keyService": "",
+            "steps": [
+                "Resmî `agy` CLI kurulu olmalıdır.",
+                "Yukarıdaki 'Google AI Pro ile bağlan' düğmesine basın.",
+                "Google doğrulama bağlantısında giriş yapın ve gerekiyorsa doğrulama kodunu Ayarlar → Hesaplar alanına yapıştırın.",
+            ],
+        },
+        {
+            "id": "openai_api",
+            "title": "OpenAI API (Kullandıkça Öde)",
+            "costBadge": "Ücretli · Bütçe Sınırlı",
+            "costTone": "warning",
+            "summary": "ChatGPT aboneliğinden tamamen ayrıdır ve kullanım başı ücretlenir. Yaver varsayılan bütçe sınırı ve açık onay olmadan ücretli API'ye asla sessiz geçiş yapmaz.",
+            "url": "https://platform.openai.com/api-keys",
+            "keyService": "openai-api",
+            "steps": [
+                "Tarayıcıda platform.openai.com/api-keys adresine girin ve faturalandırma bütçe sınırınızı belirleyin.",
+                "'Create new secret key' ile yeni bir anahtar oluşturup kopyalayın (sk-...).",
+                "Aşağıdaki alana yapıştırıp 'KWallet'a kaydet' deyin; anahtar düz metin dosyasına yazılmaz.",
+            ],
+        },
+        {
+            "id": "search_free_paid",
+            "title": "İnternet Araştırması (Ücretsiz & İsteğe Bağlı API)",
+            "costBadge": "Ücretsiz hazır · İsteğe bağlı API",
+            "costTone": "success",
+            "summary": "Yaver ek anahtar olmadan da ücretsiz çalışır (kamu SearXNG, Open-Meteo, Steam, Wikipedia, RSS). Daha yüksek hız ve kapsam için ücretsiz kotalı/ücretli arama anahtarları isteğe bağlı eklenebilir.",
+            "url": "https://serper.dev",
+            "keyService": "serper-search",
+            "steps": [
+                "Google (Serper): serper.dev → ücretsiz başlangıç kredisiyle API anahtarı alın.",
+                "Brave Search: api.search.brave.com → ücretsiz/ücretli plandan abonelik anahtarı alın.",
+                "Exa (dashboard.exa.ai) veya Tavily (app.tavily.com) anahtarlarını da KWallet'a kaydedebilirsiniz.",
+            ],
+        },
+    ]
+
+
+def run_operational_verification(
+    *,
+    profile_dir: Path,
+    values: dict[str, Any],
+    models_dir: Path | None = None,
+    project_root: Path | None = None,
+) -> dict[str, Any]:
+    """Execute real non-mocked, non-Polkit, non-interactive operational self-checks."""
+    from .audio.models import discover_models, stt_files, tts_files
+    from .audio.pocket import find_python
+    from .system_info import read_cpu_identity, software_info
+    from .telemetry import TelemetryReader
+
+    root = Path(project_root or _PROJECT)
+    mdir = _effective_models_dir(root, models_dir)
+    results: list[dict[str, Any]] = []
+
+    def _add(check_id: str, title: str, status: str, detail: str, started: float) -> None:
+        results.append({
+            "id": check_id,
+            "title": title,
+            "status": status,  # "pass" | "warn" | "pending_manual" | "fail"
+            "detail": detail,
+            "durationMs": int(round((time.monotonic() - started) * 1000)),
+        })
+
+    # 1. Real Profile & SQLite write/read + 0600 permission check
+    t0 = time.monotonic()
+    probe_db = profile_dir / ".wizard-verify-probe.sqlite3"
+    try:
+        profile_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        conn = sqlite3.connect(str(probe_db), timeout=5.0)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("CREATE TABLE IF NOT EXISTS probe (k TEXT PRIMARY KEY, v TEXT)")
+            conn.execute("INSERT OR REPLACE INTO probe (k, v) VALUES ('ok', 'jarvis-verify')")
+            conn.commit()
+            row = conn.execute("SELECT v FROM probe WHERE k = 'ok'").fetchone()
+        finally:
+            conn.close()
+        os.chmod(probe_db, 0o600)
+        mode = stat.S_IMODE(probe_db.stat().st_mode)
+        if row and row[0] == "jarvis-verify" and (mode & 0o077) == 0:
+            _add("profile_sqlite", "Profil ve SQLite yazma/okuma (0600)", "pass",
+                 f"WAL modunda yazma/okuma doğrulandı; izinler {oct(mode)} (yalnız sahip erişimi).", t0)
+        else:
+            _add("profile_sqlite", "Profil ve SQLite yazma/okuma (0600)", "fail",
+                 f"Doğrulama satırı veya dosya izni beklenenden farklı ({oct(mode)}).", t0)
+    except Exception as exc:
+        _add("profile_sqlite", "Profil ve SQLite yazma/okuma (0600)", "fail", f"SQLite doğrulaması başarısız: {exc}", t0)
+    finally:
+        for suffix in ("", "-wal", "-shm"):
+            Path(str(probe_db) + suffix).unlink(missing_ok=True)
+
+    # 2. Real Hardware & OS Telemetry check
+    t0 = time.monotonic()
+    try:
+        sw = software_info()
+        cpu = read_cpu_identity()
+        vm = psutil.virtual_memory()
+        gpu = TelemetryReader().gpu()
+        ram_gib = round(vm.total / (1024 ** 3), 1)
+        _add(
+            "system_telemetry",
+            "Donanım ve sistem telemetrisi",
+            "pass",
+            f"{sw.get('distribution', 'Linux')} · {cpu.get('model', 'CPU')} · {ram_gib:.1f} GiB RAM · {gpu.get('name', 'GPU')}",
+            t0,
+        )
+    except Exception as exc:
+        _add("system_telemetry", "Donanım ve sistem telemetrisi", "fail", f"Donanım okuması başarısız: {exc}", t0)
+
+    # 3. Real Bubblewrap (bwrap) sandbox probe
+    t0 = time.monotonic()
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        _add("sandbox_bwrap", "Bubblewrap (bwrap) yalıtım testi", "warn",
+             "bwrap bulunamadı; güvenli araç yalıtımı için `bubblewrap` paketi önerilir.", t0)
+    else:
+        try:
+            proc = subprocess.run(
+                [bwrap, "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+                 "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+                 "--unshare-net", "--die-with-parent", "/usr/bin/true"],
+                capture_output=True, text=True, timeout=5.0, check=False,
+            )
+            if proc.returncode == 0:
+                _add("sandbox_bwrap", "Bubblewrap (bwrap) yalıtım testi", "pass",
+                     "Ağdan yalıtılmış salt okunur kullanıcı alanı kapsayıcısı başarıyla çalıştı.", t0)
+            else:
+                err = (proc.stderr or "").strip().splitlines()[-1:] or ["çıkış kodu " + str(proc.returncode)]
+                _add("sandbox_bwrap", "Bubblewrap (bwrap) yalıtım testi", "fail",
+                     f"bwrap denemesi başarısız: {err[0][:160]}", t0)
+        except Exception as exc:
+            _add("sandbox_bwrap", "Bubblewrap (bwrap) yalıtım testi", "fail", f"bwrap çalıştırılamadı: {exc}", t0)
+
+    # 4. Real Guardian YARA-X compile/scan & feed integrity probe
+    t0 = time.monotonic()
+    if not _module("yara_x"):
+        _add("guardian_yara", "Guardian tarama motoru (YARA-X)", "warn",
+             "yara-x kurulu değil; Bileşenler adımından arayüz üzerinden kurulabilir.", t0)
+    else:
+        try:
+            import yara_x
+            compiler = yara_x.Compiler()
+            compiler.add_source('rule jarvis_setup_probe { strings: $s = "jarvis-verify-ok" condition: $s }')
+            rules = compiler.build()
+            scan_res = rules.scan(b"jarvis-verify-ok")
+            matched = [m.identifier for m in scan_res.matching_rules]
+            feed_ok, feed_msg = _guardian_feed_ready(profile_dir)
+            if "jarvis_setup_probe" in matched:
+                _add(
+                    "guardian_yara",
+                    "Guardian tarama motoru (YARA-X)",
+                    "pass" if feed_ok else "warn",
+                    f"YARA-X kural derleme ve tarama doğrulandı · {feed_msg}",
+                    t0,
+                )
+            else:
+                _add("guardian_yara", "Guardian tarama motoru (YARA-X)", "fail",
+                     "YARA-X test kuralı beklenen eşleşmeyi üretmedi.", t0)
+        except Exception as exc:
+            _add("guardian_yara", "Guardian tarama motoru (YARA-X)", "fail", f"YARA-X doğrulaması başarısız: {exc}", t0)
+
+    # 5. Real Voice asset & PipeWire readiness (read-only; NEVER opens mic or speaker)
+    t0 = time.monotonic()
+    pw_ok = (Path(os.environ.get("XDG_RUNTIME_DIR", "/nonexistent")) / "pipewire-0").is_socket()
+    discovered = discover_models(mdir)
+    tts_candidate = str(values.get("ttsModel") or discovered.get("ttsModel") or (mdir / "tr_TR-dfki-medium.onnx"))
+    stt_candidate = str(values.get("sttModel") or discovered.get("sttModel") or "")
+    piper_valid = False
+    try:
+        tts_files(tts_candidate)
+        piper_valid = True
+    except Exception:
+        piper_valid = False
+    stt_valid = False
+    if stt_candidate:
+        try:
+            stt_files(stt_candidate)
+            stt_valid = True
+        except Exception:
+            stt_valid = False
+    pocket_valid = find_python(values) is not None
+    voice_parts = [
+        "PipeWire: hazır" if pw_ok else "PipeWire: yok",
+        "TTS: " + ("Pocket + Piper" if (pocket_valid and piper_valid) else ("Pocket" if pocket_valid else ("Piper" if piper_valid else "eksik"))),
+        "Yerel Whisper: hazır" if stt_valid else "Yerel Whisper: model seçilmedi/eksik",
+    ]
+    voice_status = "pass" if (pw_ok and (piper_valid or pocket_valid)) else "warn"
+    _add("voice_assets", "Ses dosyaları ve PipeWire (sessiz kontrol)", voice_status, " · ".join(voice_parts), t0)
+
+    # 6. Real AI provider & keychain status (read-only; NO OAuth login triggered)
+    t0 = time.monotonic()
+    codex_ok = bool(shutil.which("codex"))
+    agy_ok = bool(shutil.which("agy"))
+    secret_ok = bool(shutil.which("secret-tool"))
+    openai_cfg = bool(values.get("openaiApiConfigured"))
+    prov_parts = [
+        f"Codex CLI: {'var' if codex_ok else 'yok'}",
+        f"agy CLI: {'var' if agy_ok else 'yok'}",
+        f"OpenAI API: {'kayıtlı' if openai_cfg else 'yok'}",
+        f"KWallet (secret-tool): {'hazır' if secret_ok else 'yok'}",
+    ]
+    _add(
+        "providers_status",
+        "Yapay zekâ ve anahtar deposu durumu",
+        "pass" if (secret_ok and (codex_ok or agy_ok or openai_cfg)) else "warn",
+        " · ".join(prov_parts),
+        t0,
+    )
+
+    # 7. Honest list of items requiring physical / Polkit / browser interaction
+    t0 = time.monotonic()
+    pending_items = [
+        "Tarayıcı üzerinden ChatGPT (Codex) / Google AI Pro hesap girişi",
+        "Fiziksel mikrofon kayıt ve hoparlör ses önizleme testi",
+        "İlk masaüstü kontrolünde KDE 'Uzaktan Denetim' Portal onayı",
+        "İsteğe bağlı sistem paketleri / kök yardımcıları için Polkit parolası",
+    ]
+    _add(
+        "manual_pending",
+        "Fiziksel / Polkit onayı bekleyen adımlar",
+        "pending_manual",
+        "Otomatik atlanmaz — bilgisayar başındayken elle onaylanır: " + "; ".join(pending_items) + ".",
+        t0,
+    )
+
+    counts = {"pass": 0, "warn": 0, "pending_manual": 0, "fail": 0}
+    for r in results:
+        st = r["status"]
+        if st in counts:
+            counts[st] += 1
+
+    return {
+        "ranAt": _now_iso(),
+        "items": results,
+        "counts": counts,
+        "ok": counts["fail"] == 0,
+        "summary": (
+            f"{counts['pass']} geçti · {counts['warn']} uyarı · "
+            f"{counts['pending_manual']} elle onay bekliyor · {counts['fail']} başarısız"
+        ),
+    }
+
+
+class SetupWizardBridge(QObject):
+    changed = Signal()
+    _workerUpdate = Signal()
+
+    def __init__(
+        self,
+        preferences,
+        *,
+        fresh_profile: bool,
+        isolated_profile: bool | None = None,
+        models_dir: Path | None = None,
+        project_root: Path | None = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._prefs = preferences
+        self._project_root = Path(project_root or _PROJECT)
+        self._profile_dir = Path(preferences.path).parent
+        if isolated_profile is None:
+            try:
+                self._isolated_profile = self._profile_dir.resolve() != (self._project_root / ".runtime").resolve()
+            except OSError:
+                self._isolated_profile = True
+        else:
+            self._isolated_profile = bool(isolated_profile)
+        self._models_dir = Path(models_dir) if models_dir is not None else (
+            (self._profile_dir / "models") if self._isolated_profile and not (self._project_root / ".models").is_dir() else (self._project_root / ".models")
+        )
+        self._store = WizardStateStore(self._profile_dir)
+        self._state = self._store.load()
+        self._lock = threading.Lock()
+        self._cancel_event = threading.Event()
+        self._active_proc: subprocess.Popen | None = None
+        self._install_busy = False
+        self._install_progress = 0
+        self._install_component = ""
+        self._install_stage = ""
+        self._verify_busy = False
+        self._resumed = False
+        self._checks: list[dict[str, Any]] = []
+        self._hardware: dict[str, Any] = {}
+        self._verification: dict[str, Any] = self._state.get("lastVerification") or {}
+        self._guides: list[dict[str, Any]] = provider_guides()
+        self._install_handlers: dict[str, Any] = {}
+
+        self._workerUpdate.connect(self._on_worker_update, Qt.ConnectionType.QueuedConnection)
+
+        # Crash recovery: if a previous install transaction was interrupted mid-flight, roll it back cleanly now.
+        if isinstance(self._state.get("activeTransaction"), dict):
+            self._recover_interrupted_transaction()
+
+        skip_env = os.environ.get("YAVER_SKIP_SETUP_WIZARD") == "1"
+        has_in_progress = (
+            self._store.exists()
+            and self._state.get("status") == "in_progress"
+            and not bool(self._prefs.values.get("setupCompleted"))
+        )
+
+        if has_in_progress and not skip_env:
+            self._resumed = True
+            if not self._state.get("lastNotice"):
+                self._state["lastNotice"] = f"Kurulum kaldığınız yerden (Adım {self._state['currentStep'] + 1}) devam ediyor."
+                self._safe_save_state()
+        elif fresh_profile:
+            self._state["status"] = "in_progress"
+            self._state["currentStep"] = 0
+            self._safe_save_state()
+            if self._prefs.values.get("ttsEngine") == "pocket" and not self.pocketAvailable:
+                self._prefs.set(ttsEngine="piper")
+        else:
+            if not self._prefs.values.get("setupCompleted"):
+                self._prefs.set(setupCompleted=True)  # existing installation: never interrupt it
+
+    def _allowed_rollback_roots(self) -> list[Path]:
+        roots = [self._profile_dir, self._models_dir]
+        if not self._isolated_profile:
+            xdg_data = Path(os.environ.get("XDG_DATA_HOME", "") or (Path.home() / ".local/share"))
+            roots.append(xdg_data / "applications")
+            roots.append(xdg_data / "icons")
+        return roots
+
+    def _safe_save_state(self) -> None:
+        try:
+            self._store.save(self._state)
+        except OSError:
+            pass
+
+    def _append_history(self, component_id: str, action: str, ok: bool, detail: str) -> None:
+        entry = {
+            "at": _now_iso(),
+            "componentId": component_id,
+            "action": action,
+            "ok": bool(ok),
+            "detail": str(detail)[:260],
+        }
+        hist = list(self._state.get("installHistory") or [])
+        hist.append(entry)
+        self._state["installHistory"] = hist[-_MAX_HISTORY:]
+
+    def _recover_interrupted_transaction(self) -> None:
+        tx = self._state.get("activeTransaction")
+        if not isinstance(tx, dict):
+            return
+        comp_id = str(tx.get("componentId") or "unknown")
+        ok, msg = execute_file_rollback(tx, allowed_roots=self._allowed_rollback_roots())
+        self._state["activeTransaction"] = None
+        comps = dict(self._state.get("components") or {})
+        comps[comp_id] = {
+            "status": "rolled_back",
+            "updatedAt": _now_iso(),
+            "error": "Önceki kurulum tamamlanmadan kapandı ve otomatik geri alındı.",
+            "rollback": None,
+        }
+        self._state["components"] = comps
+        self._state["lastNotice"] = f"Yarım kalan '{comp_id}' kurulumu güvenli biçimde geri alındı. {msg}"
+        self._append_history(comp_id, "crash_rollback", ok, msg)
+        self._safe_save_state()
+
+    @Slot()
+    def _on_worker_update(self) -> None:
+        self._checks = self._build_catalog()
+        self.changed.emit()
+
+    def _build_catalog(self) -> list[dict[str, Any]]:
+        return component_catalog(
+            self._prefs.values,
+            profile_dir=self._profile_dir,
+            models_dir=self._models_dir,
+            project_root=self._project_root,
+            state=self._state,
+            isolated_profile=self._isolated_profile,
+        )
+
+    # ---- Qt Properties ----
+
+    @Property(bool, notify=changed)
+    def needed(self) -> bool:
+        return not bool(self._prefs.values.get("setupCompleted"))
+
+    @Property(bool, notify=changed)
+    def resumed(self) -> bool:
+        return self._resumed
+
+    @Property(int, notify=changed)
+    def currentStep(self) -> int:
+        return int(self._state.get("currentStep", 0))
+
+    @Property("QVariantList", notify=changed)
+    def completedSteps(self) -> list[int]:
+        return list(self._state.get("completedSteps") or [])
+
+    @Property(bool, notify=changed)
+    def pocketAvailable(self) -> bool:
+        from .audio.pocket import find_python
+        return find_python(self._prefs.values) is not None
+
+    @Property("QVariantList", notify=changed)
+    def checks(self) -> list[dict[str, Any]]:
+        return list(self._checks)
+
+    @Property("QVariantMap", notify=changed)
+    def hardwareInfo(self) -> dict[str, Any]:
+        return dict(self._hardware)
+
+    @Property("QVariantList", notify=changed)
+    def hardwareCards(self) -> list[dict[str, Any]]:
+        return list(self._hardware.get("summaryCards") or [])
+
+    @Property("QVariantList", notify=changed)
+    def providerGuides(self) -> list[dict[str, Any]]:
+        return list(self._guides)
+
+    @Property(bool, notify=changed)
+    def installBusy(self) -> bool:
+        return self._install_busy
+
+    @Property(int, notify=changed)
+    def installProgress(self) -> int:
+        return self._install_progress
+
+    @Property(str, notify=changed)
+    def installComponent(self) -> str:
+        return self._install_component
+
+    @Property(str, notify=changed)
+    def installStage(self) -> str:
+        return self._install_stage
+
+    @Property(str, notify=changed)
+    def lastError(self) -> str:
+        return str(self._state.get("lastError") or "")
+
+    @Property(str, notify=changed)
+    def lastNotice(self) -> str:
+        return str(self._state.get("lastNotice") or "")
+
+    @Property("QVariantList", notify=changed)
+    def installHistory(self) -> list[dict[str, Any]]:
+        return list(reversed(self._state.get("installHistory") or []))[:10]
+
+    @Property(bool, notify=changed)
+    def verifyBusy(self) -> bool:
+        return self._verify_busy
+
+    @Property("QVariantMap", notify=changed)
+    def verificationResult(self) -> dict[str, Any]:
+        return dict(self._verification)
+
+    @Property("QVariantList", notify=changed)
+    def verificationItems(self) -> list[dict[str, Any]]:
+        return list(self._verification.get("items") or [])
+
+    @Property(str, notify=changed)
+    def stateFilePath(self) -> str:
+        return str(self._store.path)
+
+    # ---- Navigation, Persistence & Lifecycle Slots ----
+
+    @Slot()
+    def refresh(self) -> None:
+        self._hardware = detect_system_hardware()
+        self._checks = self._build_catalog()
+        self.changed.emit()
+
+    @Slot(int)
+    def setStep(self, step: int) -> None:
+        clamped = max(0, min(_STEP_COUNT - 1, int(step)))
+        prev = int(self._state.get("currentStep", 0))
+        completed = set(self._state.get("completedSteps") or [])
+        if clamped > prev:
+            completed.add(prev)
+        if clamped != prev and self._state.get("lastNotice"):
+            self._state["lastNotice"] = ""
+        self._state["currentStep"] = clamped
+        self._state["completedSteps"] = sorted(completed)
+        if self._state.get("status") != "completed":
+            self._state["status"] = "in_progress"
+        self._safe_save_state()
+        self.changed.emit()
+
+    @Slot()
+    def pauseForLater(self) -> None:
+        """Close the wizard temporarily while preserving exact step and progress for resume."""
+        self._state["status"] = "in_progress"
+        self._state["lastNotice"] = f"İlerleme kaydedildi (Adım {self.currentStep + 1}). Bir sonraki açılışta buradan devam edersiniz."
+        self._safe_save_state()
+        self.changed.emit()
+
+    @Slot()
+    def finish(self) -> None:
+        completed = set(self._state.get("completedSteps") or [])
+        completed.add(self.currentStep)
+        self._state["completedSteps"] = sorted(completed)
+        self._state["status"] = "completed"
+        self._state["lastError"] = ""
+        self._safe_save_state()
+        self._prefs.set(setupCompleted=True)
+        self._resumed = False
+        self.changed.emit()
+
+    @Slot()
+    def reopen(self) -> None:
+        self._state["status"] = "in_progress"
+        self._safe_save_state()
+        self._prefs.set(setupCompleted=False)
+        self.refresh()
+
+    @Slot()
+    def clearNotices(self) -> None:
+        self._state["lastError"] = ""
+        self._state["lastNotice"] = ""
+        self._safe_save_state()
+        self.changed.emit()
+
+    @Slot(str)
+    def copyCommand(self, command: str) -> None:
+        txt = str(command or "").strip()
+        if not txt:
+            return
+        try:
+            from PySide6.QtGui import QGuiApplication
+            cb = QGuiApplication.clipboard()
+            if cb is not None:
+                cb.setText(txt)
+                self._state["lastNotice"] = "Komut panoya kopyalandı (Yaver otomatik sudo çalıştırmaz)."
+                self._safe_save_state()
+                self.changed.emit()
+        except Exception:
+            pass
+
+    # ---- Safe User-Space Component Install, Cancel & Rollback ----
+
+    def _find_component(self, comp_id: str) -> dict[str, Any] | None:
+        catalog = self._checks or self._build_catalog()
+        for item in catalog:
+            if item["id"] == comp_id:
+                return item
+        return None
+
+    @Slot(str)
+    def installComponentById(self, comp_id: str) -> None:
+        comp_id = str(comp_id or "").strip()
+        if self._install_busy:
+            return
+        item = self._find_component(comp_id)
+        if item is None:
+            self._state["lastError"] = f"Bilinmeyen bileşen: {comp_id}"
+            self._safe_save_state()
+            self.changed.emit()
+            return
+        if item.get("requiresPolkit") or not item.get("installable"):
+            self._state["lastError"] = (
+                f"'{item['label']}' otomatik kurulamaz; sistem yetkilendirmesi (Polkit) veya elle işlem gerektirir."
+            )
+            self._safe_save_state()
+            self.changed.emit()
+            return
+        self._start_install_thread([item])
+
+    @Slot()
+    def installRecommendedMissing(self) -> None:
+        if self._install_busy:
+            return
+        catalog = self._build_catalog()
+        targets = [
+            item for item in catalog
+            if item["tier"] == "recommended"
+            and not item["ok"]
+            and item["installable"]
+            and not item["requiresPolkit"]
+        ]
+        if not targets:
+            self._state["lastNotice"] = "Eksik kullanıcı alanı önerilen bileşen yok."
+            self._state["lastError"] = ""
+            self._safe_save_state()
+            self.changed.emit()
+            return
+        self._start_install_thread(targets)
+
+    @Slot()
+    def cancelInstall(self) -> None:
+        if not self._install_busy:
+            return
+        self._cancel_event.set()
+        proc = self._active_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        self._install_stage = "İptal ediliyor ve değişiklikler geri alınıyor…"
+        self.changed.emit()
+
+    @Slot(str)
+    def rollbackComponent(self, comp_id: str) -> None:
+        comp_id = str(comp_id or "").strip()
+        if self._install_busy:
+            return
+        comps = dict(self._state.get("components") or {})
+        rec = comps.get(comp_id) or {}
+        rb = rec.get("rollback")
+        if not isinstance(rb, dict):
+            self._state["lastError"] = f"'{comp_id}' için kayıtlı geri alma noktası bulunamadı."
+            self._safe_save_state()
+            self.changed.emit()
+            return
+        ok, msg = execute_file_rollback(rb, allowed_roots=self._allowed_rollback_roots())
+        comps[comp_id] = {
+            "status": "rolled_back" if ok else "rollback_failed",
+            "updatedAt": _now_iso(),
+            "error": "" if ok else msg,
+            "rollback": None if ok else rb,
+        }
+        self._state["components"] = comps
+        self._state["lastError"] = "" if ok else msg
+        self._state["lastNotice"] = msg if ok else ""
+        self._append_history(comp_id, "rollback", ok, msg)
+        self._safe_save_state()
+        self._checks = self._build_catalog()
+        self.changed.emit()
+
+    def _start_install_thread(self, targets: list[dict[str, Any]]) -> None:
+        self._cancel_event.clear()
+        self._install_busy = True
+        self._install_progress = 2
+        self._install_component = targets[0]["id"]
+        self._install_stage = f"Hazırlanıyor: {targets[0]['label']}…"
+        self._state["lastError"] = ""
+        self._state["lastNotice"] = ""
+        self._safe_save_state()
+        self.changed.emit()
+
+        def _worker() -> None:
+            total = len(targets)
+            installed_labels: list[str] = []
+            try:
+                for idx, item in enumerate(targets):
+                    if self._cancel_event.is_set():
+                        self._state["lastNotice"] = "Kurulum kullanıcı tarafından iptal edildi."
+                        break
+                    base_pct = int((idx / total) * 100)
+                    span_pct = max(1, int(100 / total))
+                    self._install_component = item["id"]
+                    self._install_progress = max(5, base_pct + 5)
+                    self._install_stage = f"Kuruluyor ({idx + 1}/{total}): {item['label']}…"
+                    self._workerUpdate.emit()
+
+                    ok, msg = self._run_single_install(
+                        item,
+                        progress_cb=lambda frac, text: self._emit_progress(
+                            min(98, base_pct + int(frac * span_pct)), text
+                        ),
+                    )
+                    if ok:
+                        installed_labels.append(item["label"])
+                    else:
+                        self._state["lastError"] = msg
+                        self._safe_save_state()
+                        break
+                else:
+                    if installed_labels:
+                        self._state["lastNotice"] = "Kurulum tamamlandı: " + ", ".join(installed_labels) + "."
+                        self._state["lastError"] = ""
+                        self._safe_save_state()
+            finally:
+                self._active_proc = None
+                self._install_busy = False
+                self._install_progress = 100 if not self._state.get("lastError") and not self._cancel_event.is_set() else 0
+                self._install_component = ""
+                self._install_stage = ""
+                self._workerUpdate.emit()
+
+        t = threading.Thread(target=_worker, name="jarvis-wizard-install", daemon=True)
+        t.start()
+
+    def _emit_progress(self, pct: int, stage: str) -> None:
+        self._install_progress = max(0, min(100, int(pct)))
+        self._install_stage = str(stage)[:180]
+        self._workerUpdate.emit()
+
+    def _begin_file_transaction(self, comp_id: str, planned_paths: list[Path]) -> dict[str, Any]:
+        ts = int(time.time() * 1000)
+        backup_dir = self._store.rollback_root / f"{comp_id}-{ts}"
+        backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        backups: dict[str, str] = {}
+        created: list[str] = []
+        for idx, target in enumerate(planned_paths):
+            if target.is_file():
+                bfile = backup_dir / f"{idx}-{target.name}"
+                shutil.copy2(target, bfile)
+                os.chmod(bfile, 0o600)
+                backups[str(target)] = str(bfile)
+            else:
+                created.append(str(target))
+        tx = {
+            "componentId": comp_id,
+            "startedAt": _now_iso(),
+            "backupDir": str(backup_dir),
+            "backups": backups,
+            "createdPaths": created,
+            "tempPaths": [],
+        }
+        self._state["activeTransaction"] = tx
+        self._safe_save_state()
+        return tx
+
+    def _commit_transaction(self, comp_id: str, tx: dict[str, Any] | None, detail: str) -> None:
+        self._state["activeTransaction"] = None
+        comps = dict(self._state.get("components") or {})
+        comps[comp_id] = {
+            "status": "installed",
+            "updatedAt": _now_iso(),
+            "error": "",
+            "rollback": tx,
+        }
+        self._state["components"] = comps
+        self._append_history(comp_id, "install", True, detail)
+        self._safe_save_state()
+
+    def _abort_transaction(self, comp_id: str, tx: dict[str, Any] | None, reason: str) -> str:
+        rb_msg = ""
+        if isinstance(tx, dict):
+            rb_ok, rb_msg = execute_file_rollback(tx, allowed_roots=self._allowed_rollback_roots())
+            self._append_history(comp_id, "rollback", rb_ok, rb_msg)
+        self._state["activeTransaction"] = None
+        comps = dict(self._state.get("components") or {})
+        comps[comp_id] = {
+            "status": "failed",
+            "updatedAt": _now_iso(),
+            "error": reason[:300],
+            "rollback": None,
+        }
+        self._state["components"] = comps
+        full_msg = f"{reason} {rb_msg}".strip()
+        self._append_history(comp_id, "install", False, full_msg)
+        self._safe_save_state()
+        return full_msg
+
+    def _run_single_install(self, item: dict[str, Any], *, progress_cb) -> tuple[bool, str]:
+        comp_id = item["id"]
+        action = str(item.get("actionType") or "")
+        custom = self._install_handlers.get(comp_id)
+        if callable(custom):
+            return custom(item, progress_cb)
+
+        if action == "desktop_entry":
+            return self._install_desktop_entry(comp_id, progress_cb)
+        if action == "piper_model":
+            return self._install_piper_model(comp_id, progress_cb)
+        if action == "wakeword_models":
+            return self._install_wakeword_models(comp_id, progress_cb)
+        if action == "guardian_feeds":
+            return self._install_guardian_feeds(comp_id, progress_cb)
+        if action == "pip_extra":
+            return self._install_pip_extra(comp_id, str(item.get("extra") or ""), progress_cb)
+        return False, f"'{item['label']}' için desteklenen otomatik kurulum yöntemi yok."
+
+    def _install_desktop_entry(self, comp_id: str, progress_cb) -> tuple[bool, str]:
+        data_home = (self._profile_dir / "xdg-data") if self._isolated_profile else Path(
+            os.environ.get("XDG_DATA_HOME", "") or (Path.home() / ".local/share")
+        )
+        desktop_dst = data_home / "applications" / "yaver-linux.desktop"
+        icon_dst = data_home / "icons/hicolor/512x512/apps" / "yaver-linux.png"
+        tx = self._begin_file_transaction(comp_id, [desktop_dst, icon_dst])
+        try:
+            progress_cb(0.35, "KDE menü başlatıcısı oluşturuluyor…")
+            if self._cancel_event.is_set():
+                return False, self._abort_transaction(comp_id, tx, "Kurulum iptal edildi.")
+            tools_dir = str(self._project_root / "tools")
+            if tools_dir not in sys.path:
+                sys.path.insert(0, tools_dir)
+            import install_desktop_entry as ide
+            d_path, i_path = ide.install_user_desktop(data_home=data_home)
+            progress_cb(0.9, "Masaüstü dosyası doğrulanıyor…")
+            if not (d_path.is_file() and i_path.is_file()):
+                return False, self._abort_transaction(comp_id, tx, "Masaüstü başlatıcı dosyaları doğrulanamadı.")
+            self._commit_transaction(comp_id, tx, f"KDE başlatıcısı kuruldu: {d_path.name}")
+            return True, f"KDE başlatıcısı kuruldu ({d_path})."
+        except Exception as exc:
+            return False, self._abort_transaction(comp_id, tx, f"KDE başlatıcısı kurulamadı: {exc}")
+
+    def _install_piper_model(self, comp_id: str, progress_cb) -> tuple[bool, str]:
+        self._models_dir.mkdir(parents=True, exist_ok=True)
+        targets = [self._models_dir / name for name in _PIPER_FILES]
+        tx = self._begin_file_transaction(comp_id, targets)
+        try:
+            total_files = len(_PIPER_FILES)
+            for idx, (name, expected_sha) in enumerate(_PIPER_FILES.items()):
+                dest = self._models_dir / name
+                if dest.is_file() and _sha256_file(dest) == expected_sha:
+                    progress_cb((idx + 1) / total_files, f"Doğrulandı: {name}")
+                    continue
+                if self._cancel_event.is_set():
+                    return False, self._abort_transaction(comp_id, tx, "İndirme iptal edildi.")
+                tmp = dest.with_suffix(dest.suffix + ".part")
+                tx["tempPaths"].append(str(tmp))
+                self._state["activeTransaction"] = tx
+                self._safe_save_state()
+                progress_cb(idx / total_files + 0.1, f"İndiriliyor: {name}…")
+                req = urllib.request.Request(_PIPER_BASE + name, headers={"User-Agent": "YaverLinux-SetupWizard/1.0"})
+                with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, "wb") as out:
+                    total_bytes = int(resp.headers.get("Content-Length") or 0)
+                    done = 0
+                    while True:
+                        if self._cancel_event.is_set():
+                            return False, self._abort_transaction(comp_id, tx, "İndirme iptal edildi.")
+                        chunk = resp.read(256 * 1024)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        done += len(chunk)
+                        if total_bytes > 0:
+                            frac = (idx + min(1.0, done / total_bytes)) / total_files
+                            progress_cb(frac, f"İndiriliyor: {name} (%{int((done / total_bytes) * 100)})")
+                if _sha256_file(tmp) != expected_sha:
+                    return False, self._abort_transaction(comp_id, tx, f"SHA-256 özet doğrulaması uyuşmadı: {name}.")
+                os.replace(tmp, dest)
+                os.chmod(dest, 0o644)
+            self._commit_transaction(comp_id, tx, "Türkçe Piper modeli SHA-256 ile doğrulandı ve kuruldu.")
+            return True, "Türkçe Piper ses modeli kuruldu."
+        except Exception as exc:
+            return False, self._abort_transaction(comp_id, tx, f"Piper modeli kurulamadı: {exc}")
+
+    def _install_wakeword_models(self, comp_id: str, progress_cb) -> tuple[bool, str]:
+        from .audio.wake_word import install_openwakeword_models, wakeword_model_dir
+
+        wdir = wakeword_model_dir(self._models_dir)
+        planned = [wdir / name for name in ("melspectrogram.onnx", "embedding_model.onnx", "yaver_uyan_v0.1.onnx")]
+        tx = self._begin_file_transaction(comp_id, planned)
+        try:
+            progress_cb(0.25, "openWakeWord ONNX modelleri indiriliyor (~2,6 MB)…")
+            if self._cancel_event.is_set():
+                return False, self._abort_transaction(comp_id, tx, "Kurulum iptal edildi.")
+            res = install_openwakeword_models(self._models_dir, timeout=30.0)
+            if not res.get("ok"):
+                return False, self._abort_transaction(comp_id, tx, str(res.get("error") or "Uyandırma modelleri kurulamadı."))
+            progress_cb(0.95, "Modeller doğrulandı.")
+            self._commit_transaction(comp_id, tx, "openWakeWord ONNX modelleri kuruldu.")
+            return True, "Uyandırma kelimesi modelleri kuruldu."
+        except Exception as exc:
+            return False, self._abort_transaction(comp_id, tx, f"Uyandırma modelleri kurulamadı: {exc}")
+
+    def _install_guardian_feeds(self, comp_id: str, progress_cb) -> tuple[bool, str]:
+        from .agent.guardian_feeds import GuardianFeedManager
+
+        try:
+            progress_cb(0.25, "Guardian tehdit kuralları senkronize ediliyor…")
+            if self._cancel_event.is_set():
+                return False, "Tehdit akışı güncellemesi iptal edildi."
+            res = GuardianFeedManager(self._profile_dir).update_feeds(force=True, allow_network=True)
+            if res.get("ok") or res.get("offline_fallback"):
+                msg = str(res.get("summary_tr") or "Guardian tehdit veritabanı güncellendi.")
+                self._commit_transaction(comp_id, None, msg)
+                return True, msg
+            err = str(res.get("error") or res.get("summary_tr") or "Guardian tehdit akışı güncellenemedi.")
+            return False, self._abort_transaction(comp_id, None, err)
+        except Exception as exc:
+            return False, self._abort_transaction(comp_id, None, f"Guardian tehdit veritabanı güncellenemedi: {exc}")
+
+    def _install_pip_extra(self, comp_id: str, extra: str, progress_cb) -> tuple[bool, str]:
+        if sys.prefix == sys.base_prefix:
+            return False, "Sistem Python ortamına doğrudan paket kurulmaz; lütfen Yaver sanal ortamı (.venv) kullanın."
+        if extra not in ("voice", "web", "ocr", "browser", "guardian"):
+            return False, f"Desteklenmeyen eklenti grubu: {extra}"
+
+        before_pkgs = {d.metadata["Name"].lower(): d.version for d in importlib_metadata.distributions() if d.metadata.get("Name")}
+        progress_cb(0.2, f"Python eklentisi kuruluyor: [{extra}]…")
+        spec = f"{self._project_root}[{extra}]"
+        cmd = [sys.executable, "-m", "pip", "install", "--no-input", "--disable-pip-version-check", "-e", spec]
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self._active_proc = proc
+            while proc.poll() is None:
+                if self._cancel_event.is_set():
+                    proc.terminate()
+                    break
+                time.sleep(0.15)
+            _, stderr = proc.communicate(timeout=15)
+            self._active_proc = None
+            if self._cancel_event.is_set() or proc.returncode != 0:
+                after_pkgs = {d.metadata["Name"].lower(): d.version for d in importlib_metadata.distributions() if d.metadata.get("Name")}
+                added = sorted(set(after_pkgs) - set(before_pkgs))
+                if added:
+                    subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", *added], capture_output=True, text=True, timeout=60, check=False)
+                err_tail = (stderr or "").strip().splitlines()[-1:] or ["Kurulum iptal edildi veya hata verdi."]
+                return False, self._abort_transaction(comp_id, None, f"Eklenti kurulamadı ({extra}): {err_tail[0][:180]}")
+            progress_cb(0.95, f"[{extra}] paketi doğrulandı.")
+            self._commit_transaction(comp_id, None, f"Python eklentisi [{extra}] kullanıcı ortamına kuruldu.")
+            return True, f"[{extra}] bileşeni kuruldu."
+        except Exception as exc:
+            self._active_proc = None
+            return False, self._abort_transaction(comp_id, None, f"Python kurulumu başarısız: {exc}")
+
+    # ---- Final Stage: Real Operational Verification ----
+
+    @Slot()
+    def runVerification(self) -> None:
+        if self._verify_busy:
+            return
+        self._verify_busy = True
+        self.changed.emit()
+
+        def _worker() -> None:
+            try:
+                res = run_operational_verification(
+                    profile_dir=self._profile_dir,
+                    values=dict(self._prefs.values),
+                    models_dir=self._models_dir,
+                    project_root=self._project_root,
+                )
+                self._verification = res
+                self._state["lastVerification"] = res
+                self._safe_save_state()
+            finally:
+                self._verify_busy = False
+                self._workerUpdate.emit()
+
+        t = threading.Thread(target=_worker, name="jarvis-wizard-verify", daemon=True)
+        t.start()

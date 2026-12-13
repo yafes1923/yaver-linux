@@ -1,0 +1,816 @@
+"""Bounded, general-purpose autonomous execution & verification continuation gate.
+
+Prevents premature task termination across multi-step agent tasks (Codex, Antigravity ACP,
+OpenAI API) when the agent detects broken symbols, unfinished formatting, or incomplete plan
+items WITHOUT any genuine permission, publication approval, CAPTCHA, quota, or user-input blocker.
+
+Safety invariants:
+  - Strictly bounded (`max_rounds=2` autonomous continuation rounds per user request).
+  - NEVER bypasses permission, Polkit, KDE Portal, or publication/submission approval boundaries.
+  - NEVER loops on conversational turns (requires at least one tool call in the turn).
+  - Reports genuine blockers or exhausted budget honestly instead of silently stopping.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import re
+from typing import Any
+from .turn_outcome import declared_partial
+
+MAX_AUTONOMOUS_CONTINUATION_ROUNDS = 2
+HARD_MAX_CONTINUATION_ROUNDS = 6
+
+# Hard external/permission blockers where stopping IS mandatory
+_HARD_BLOCKER_RE = re.compile(
+    r"(?:"
+    r"polkit|parola\s+giriş|yetkilendirme\s+penceresi|onay\s+bekleniyor|onayınız\s+gerekiyor|"
+    r"portal\s+izni|ekran\s+paylaşım[ıi]\s+izni|fiziksel\s+girdi\s+izni|"
+    r"captcha|turnstile|bot\s+doğrulama|insan\s+doğrulama|tarayıcınız\s+kontrol\s+ediliyor|giriş\s+yapmanız\s+gerekiyor|"
+    r"cloudflare[^.\n]{0,120}doğrulama|"
+    r"oturum\s+açmanız|kota\s+doldu|limit\s+doldu|çevrimdışı|erişim\s+engellendi|"
+    r"erişim\s+reddedildi|güvenlik\s+anayasası\s+engelledi"
+    r")",
+    re.IGNORECASE,
+)
+
+# Publication approval boundary mentions (must NEVER be bypassed, but do NOT block repairing a broken draft)
+_PUBLICATION_BOUNDARY_RE = re.compile(
+    r"(?:açık\s+onay\s+olmadan|yayınlama\s+onayı|yayınlamadım|göndermedim|paylaşmadım)",
+    re.IGNORECASE,
+)
+
+_GENUINE_BLOCKER_RE = re.compile(
+    _HARD_BLOCKER_RE.pattern + "|" + _PUBLICATION_BOUNDARY_RE.pattern,
+    re.IGNORECASE,
+)
+
+# Self-reported unfinished/defective output indicators (visual/formatting/symbol/incomplete/abandoned work)
+_DEFECT_OR_INCOMPLETE_RE = re.compile(
+    r"(?i)(?:"
+    r"bozuk\s+(?:sembol|karakter|kodlama|biçim|görünüm|yazı|emoji|tablo)\w*|"
+    r"karakter\s+(?:bozulma|hatası|sorunu|kaybı)\w*|"
+    r"eksik\s+(?:biçimlendirme|format\w*|bölüm\w*|alan\w*|görsel\w*|düzenleme)\w*|"
+    r"tamamlanmadı|yarım\s+kaldı|henüz\s+(?:bitmedi|tamamlanmadı|düzeltilmedi|eklenmedi|oluşturulmadı|hazırlanmadı|yazılmadı)|"
+    r"biçimlendirme\s+(?:bozuldu|eksik|yarım|tamamlanmadı)|"
+    r"düzeltilmesi\s+gerekiyor|tekrar\s+düzenlenmesi\s+gerekiyor|"
+    r"kırık\s+(?:sembol|karakter|görsel|bağlantı)\w*|"
+    r"görsel(?:ler)?\s+(?:yüklenmedi|görünmedi|görünmüyor|bozuk|kırık|tekrarlan\w*|aynı\s+çıktı)|"
+    r"önizleme\s+(?:bozuk|eksik|doğrulanmadı|görünmüyor)|"
+    r"(?:taslak|rehber|içerik|yazı|konu|belge|görsel\w*)\s+(?:oluşturulmadı|oluşturulamadı|hazırlanmadı|hazırlanamadı|yazılmadı|yazılamadı|eklenmedi|eklenemedi|yerleştirilmedi|yerleştirilemedi)|"
+    r"tamamlayamadım|devam\s+edemedim|oluşturamadım|hazırlayamadım|yazamadım|ekleyemedim|yerleştiremedim|"
+    r"mojibake|garbled|broken\s+(?:symbol|character|formatting)"
+    r")"
+)
+
+_CREATION_TASK_RE = re.compile(
+    r"(?i)(?:oluştur|hazırla|taslak|rehber|yaz(?:ar\s+mısın|\b)|doldur|düzenle|create|draft|compose|write|fill)"
+)
+
+_RESEARCH_TIMEOUT_OR_ACCESS_RE = re.compile(
+    r"(?i)(?:zaman\s+aşım|timeout|erişilemedi|ulaşılamadı|okunamadı|açılamadı|yüklenemedi|yanıt\s+vermedi|sonuç\s+bulunamadı)"
+)
+
+# Explicit clarifying question addressed to the user (ends with '?' in the final non-empty paragraph)
+_DISAMBIGUATION_QUESTION_RE = re.compile(
+    r"(?i)(?:hangisini|hangi\s+\w+|tercih\s+eder\s+misiniz|belirtir\s+misiniz|paylaşır\s+mısınız|seçer\s+misiniz)\s*\??$"
+)
+_USER_QUESTION_RE = re.compile(
+    r"(?i)(?:hangisini|hangi\s+\w+|ister\s+misiniz|tercih\s+eder\s+misiniz|onaylıyor\s+musunuz|"
+    r"devam\s+edeyim\s+mi|belirtir\s+misiniz|paylaşır\s+mısınız|seçer\s+misiniz)\s*\??$"
+)
+
+_DRAFTING_CAPABILITIES = frozenset({
+    "desktop.type_text",
+    "interaction.enter_text",
+    "desktop.set_value",
+    "browser.fill_input",
+    "office.create_document",
+    "files.write_text",
+    "files.patch_text",
+})
+
+
+_VISUAL_VERIFY_RE = re.compile(
+    r"(?i)(?:önizleme|görsel|ekran\s+görüntüsü|tema|panel|duvar\s+k[aâ]ğıdı|widget|taslak|preview|screenshot)"
+)
+
+_VISUAL_OBSERVATIONS = frozenset({
+    "browser.screenshot", "browser.verify_preview_images",
+    "desktop.capture_screen", "desktop.inspect_region",
+})
+
+
+def count_verified_progress(records: list[Any]) -> int:
+    """Repeating the same verified tool and arguments does not extend recovery."""
+    return len({
+        (r.capability, getattr(r, "arguments_digest", "") or tuple(getattr(r, "targets", ()) or ()))
+        for r in records
+        if getattr(r, "ok", False) and getattr(r, "verified", None) is True
+        and not getattr(r, "denied", False)
+    })
+
+
+@dataclass(frozen=True)
+class ContinuationDecision:
+    should_continue: bool
+    reason: str = ""
+    detected_issues: list[str] = field(default_factory=list)
+    blocker_detected: bool = False
+    continuation_prompt: str = ""
+    effective_max_rounds: int = MAX_AUTONOMOUS_CONTINUATION_ROUNDS
+    strategy_switch_required: bool = False
+    progress_made: bool = True
+    repeated_issues: list[str] = field(default_factory=list)
+
+
+def compute_dynamic_continuation_budget(
+    user_prompt: str,
+    rt_records: list[Any],
+    plan_items: list[dict[str, Any]] | None = None,
+    *,
+    remaining_quota_pct: float | None = None,
+    base_rounds: int = MAX_AUTONOMOUS_CONTINUATION_ROUNDS,
+    hard_max: int = HARD_MAX_CONTINUATION_ROUNDS,
+) -> int:
+    """Compute a dynamic continuation budget from task complexity, tool scope, and quota."""
+    cap = max(0, int(hard_max))
+    if remaining_quota_pct is not None:
+        try:
+            q = float(remaining_quota_pct)
+            if q <= 5.0:
+                return 0
+            if q < 15.0:
+                cap = min(cap, 1)
+            elif q < 30.0:
+                cap = min(cap, 3)
+        except (TypeError, ValueError):
+            pass
+
+    budget = max(1, int(base_rounds))
+    prompt_str = str(user_prompt or "")
+    plans = [p for p in (plan_items or []) if isinstance(p, dict)]
+    if len(plans) >= 3 or _CREATION_TASK_RE.search(prompt_str):
+        budget += 1
+
+    domains = {
+        str(getattr(r, "capability", "") or "").split(".", 1)[0]
+        for r in (rt_records or [])
+        if getattr(r, "capability", None)
+    }
+    if len(domains) >= 2 or len(rt_records or []) >= 4:
+        budget += 1
+
+    used_visual = any(getattr(r, "capability", "") in _VISUAL_OBSERVATIONS for r in rt_records)
+    if used_visual or _VISUAL_VERIFY_RE.search(prompt_str):
+        budget += 1
+
+    return max(0, min(budget, cap))
+
+
+def _record_has_genuine_blocker(rec: Any) -> bool:
+    if getattr(rec, "denied", False):
+        return True
+    data = getattr(rec, "data", None)
+    if isinstance(data, dict):
+        for flag in (
+            "requires_portal_consent",
+            "requires_screen_share",
+            "requires_approval",
+            "awaiting_approval",
+            "deferred_due_to_active_game",
+            "captcha_detected",
+            "blocked_by_captcha",
+        ):
+            if data.get(flag):
+                return True
+    summary = str(getattr(rec, "summary_tr", "") or "")
+    if not getattr(rec, "ok", False) and _GENUINE_BLOCKER_RE.search(summary):
+        return True
+    return False
+
+
+def assess_turn_completion(
+    answer: str,
+    rt_records: list[Any],
+    plan_items: list[dict[str, Any]] | None = None,
+    *,
+    continuation_round: int = 0,
+    max_rounds: int = MAX_AUTONOMOUS_CONTINUATION_ROUNDS,
+    cancelled: bool = False,
+    has_pending_approval: bool = False,
+    unresolved_items: list[dict[str, Any]] | None = None,
+    user_prompt: str = "",
+    previous_issues: list[str] | None = None,
+    previous_verified_count: int = 0,
+    stagnant_rounds: int = 0,
+    remaining_quota_pct: float | None = None,
+    dynamic_budget: bool = False,
+) -> ContinuationDecision:
+    """Inspect whether a multi-step agent turn stopped prematurely without a genuine blocker."""
+    if cancelled or has_pending_approval:
+        return ContinuationDecision(should_continue=False, blocker_detected=True, reason="cancelled_or_approval")
+    if not rt_records:
+        # Pure conversational reply with no tools executed — never auto-loop
+        return ContinuationDecision(should_continue=False, reason="no_tools_used")
+
+    text = str(answer or "").strip()
+    if any(_record_has_genuine_blocker(r) for r in rt_records):
+        return ContinuationDecision(should_continue=False, blocker_detected=True, reason="tool_blocker")
+
+    # Genuine disambiguation questions ALWAYS pause for user input
+    last_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if last_lines and _DISAMBIGUATION_QUESTION_RE.search(last_lines[-1]):
+        return ContinuationDecision(should_continue=False, blocker_detected=True, reason="user_question")
+
+    found, web_recoverable_failure, has_blocked_plan = collect_open_criteria(
+        text, rt_records, plan_items, unresolved_items, user_prompt)
+    if has_blocked_plan:
+        return ContinuationDecision(should_continue=False, blocker_detected=True, reason="plan_blocked")
+    issues: list[str] = [c.title for c in found]
+
+    # Hard blockers (Polkit, CAPTCHA, Portal, login, quota) ALWAYS stop continuation.
+    # Publication boundary mentions ('yayınlamadım') and passive confirmation questions stop ONLY when no fixable issues remain.
+    if _HARD_BLOCKER_RE.search(text):
+        return ContinuationDecision(
+            should_continue=False,
+            blocker_detected=True,
+            detected_issues=issues,
+            reason="text_blocker",
+        )
+    if last_lines and _USER_QUESTION_RE.search(last_lines[-1]) and not issues:
+        return ContinuationDecision(should_continue=False, blocker_detected=True, reason="user_question")
+    if _PUBLICATION_BOUNDARY_RE.search(text) and not issues:
+        return ContinuationDecision(
+            should_continue=False,
+            blocker_detected=True,
+            detected_issues=issues,
+            reason="publication_boundary",
+        )
+
+    if not issues:
+        return ContinuationDecision(should_continue=False, reason="complete")
+
+    eff_max = (
+        compute_dynamic_continuation_budget(
+            user_prompt,
+            rt_records,
+            plan_items,
+            remaining_quota_pct=remaining_quota_pct,
+            base_rounds=max(1, int(max_rounds)),
+        )
+        if dynamic_budget
+        else max(0, int(max_rounds))
+    )
+
+    prev_norm = {s.casefold().strip() for s in (previous_issues or []) if str(s or "").strip()}
+    curr_norm = {s.casefold().strip() for s in issues if str(s or "").strip()}
+    repeated = [s for s in issues if s.casefold().strip() in prev_norm]
+    current_verified_count = count_verified_progress(rt_records)
+    progress_made = (
+        continuation_round == 0
+        or current_verified_count > max(0, int(previous_verified_count))
+        or curr_norm < prev_norm
+    )
+    strategy_switch_required = bool(repeated)
+
+    # Anti-loop guard: if the exact same issues persist with zero new verified progress across rounds, stop cleanly.
+    if continuation_round > 0 and not progress_made and stagnant_rounds >= 1:
+        return ContinuationDecision(
+            should_continue=False,
+            blocker_detected=False,
+            detected_issues=issues,
+            reason="stagnated",
+            effective_max_rounds=eff_max,
+            strategy_switch_required=True,
+            progress_made=False,
+            repeated_issues=repeated,
+        )
+
+    if continuation_round >= eff_max:
+        return ContinuationDecision(
+            should_continue=False,
+            blocker_detected=False,
+            detected_issues=issues,
+            reason="budget_exhausted",
+            effective_max_rounds=eff_max,
+            strategy_switch_required=strategy_switch_required,
+            progress_made=progress_made,
+            repeated_issues=repeated,
+        )
+
+    issue_summary = "; ".join(issues[:4])
+    research_recovery_hint = (
+        "Kurtarılabilir sayfa zaman aşımı veya arama hatası yüzünden görevi bırakma: "
+        "alternatif arama sorgularını (`web.search`), görünür/yalıtılmış tarayıcı araştırmasını "
+        "(`desktop.open_url` + `desktop.capture_screen`/`desktop.inspect_region` veya `browser.navigate`) "
+        "ve güvenilir alternatif kaynakları kullanarak eksik bilgileri topla. "
+        if web_recoverable_failure
+        else ""
+    )
+    strategy_switch_hint = (
+        "DİKKAT — AYNI SORUN TEKRARLANDI: Önceki turdaki başarısız yöntemi AYNEN tekrarlama! "
+        "Aracı veya yöntemi değiştir. Yerel .html taslak önizlemesini `browser.open_local_preview` ile açıp "
+        "`browser.verify_preview_images` aracıyla "
+        "görsel yüklerini denetle. Görünür masaüstü için `desktop.capture_screen` kullan. "
+        if strategy_switch_required
+        else ""
+    )
+    prompt = (
+        f"[OTONOM DOĞRULAMA VE TAMAMLAMA DÖNGÜSÜ — Tur {continuation_round + 1}/{eff_max}]\n"
+        f"Önceki çıktıda gerçek bir izin/yayınlama engeli olmaksızın şu eksiklik veya kusur tespit edildi: {issue_summary}.\n"
+        f"{strategy_switch_hint}"
+        f"{research_recovery_hint}"
+        "Görevi yarım bırakma: "
+        "1) Mevcut gerçek çıktıyı (dosya/ekran/düzenleyici/önizleme) incele, "
+        "2) İlk yöntemin neden işe yaramadığını belirle ve aynı eylemi körlemesine tekrarlamadan güvenli, geri alınabilir bir alternatif uygula "
+        "(izin, Polkit, CAPTCHA veya yayınlama onay sınırlarını ASLA aşma), "
+        "3) Kullanıcının tarif ettiği kabul adımını aynen tekrarla ve hedef durumun gerçekleştiğini bağımsız kanıtla doğrula. "
+        "Bir girdinin gönderilmiş olması veya pencerenin görülmesi hedef sonucun gerçekleştiğini kanıtlamaz. "
+        "Sonuç doğrulanmazsa kalan engeli belirt. "
+        "Önceki yanıtın kullanıcının ekranında kalıyor ve bu turun çıktısı onun altına eklenecek: önceki raporu "
+        "baştan tekrar yazma; yalnız düzelttiğin, eklediğin veya hâlâ doğrulanamayan kısmı kısa ve net yaz."
+    )
+    return ContinuationDecision(
+        should_continue=True,
+        reason="incomplete_without_blocker",
+        detected_issues=issues,
+        blocker_detected=False,
+        continuation_prompt=prompt,
+        effective_max_rounds=eff_max,
+        strategy_switch_required=strategy_switch_required,
+        progress_made=progress_made,
+        repeated_issues=repeated,
+    )
+
+
+@dataclass(frozen=True)
+class Criterion:
+    """One measurable completion criterion of a task."""
+    key: str
+    title: str
+    source: str  # plan | tool | text | preview | web | creation
+
+
+def collect_open_criteria(
+    text: str,
+    rt_records: list[Any],
+    plan_items: list[dict[str, Any]] | None = None,
+    unresolved_items: list[dict[str, Any]] | None = None,
+    user_prompt: str = "",
+) -> tuple[list[Criterion], bool, bool]:
+    """Return (open criteria, recoverable web failure, plan blocked) from the *latest* evidence only."""
+    out: list[Criterion] = []
+    has_blocked_plan = False
+    for item in (plan_items or []):
+        if not isinstance(item, dict):
+            continue
+        st = str(item.get("status") or "").strip().lower()
+        title = str(item.get("title") or item.get("step") or "").strip()
+        if st == "blocked":
+            has_blocked_plan = True
+        elif st in ("pending", "in_progress") and title:
+            out.append(Criterion("plan:" + re.sub(r"\s+", " ", title.casefold())[:120],
+                                 f"Tamamlanmamış plan adımı: {title}", "plan"))
+
+    defect_matches = _DEFECT_OR_INCOMPLETE_RE.findall(text)
+    if defect_matches:
+        unique_defects = list(dict.fromkeys(m.strip() for m in defect_matches if m.strip()))[:3]
+        out.append(Criterion("text:defect:" + "|".join(d.casefold() for d in unique_defects),
+                             f"Tespit edilen kusur/eksiklik: {', '.join(unique_defects)}", "text"))
+    elif declared_partial(text):
+        out.append(Criterion("text:partial", "Önceki yanıtta kullanıcının istediği sonucun bir bölümü eksik bildirildi.", "text"))
+
+    latest_preview = next(
+        (r for r in reversed(rt_records) if getattr(r, "capability", "") == "browser.verify_preview_images"),
+        None,
+    )
+    if latest_preview is not None and getattr(latest_preview, "verified", None) is not True:
+        out.append(Criterion("preview", "Önizlemedeki beklenen görseller henüz doğrulanmadı.", "preview"))
+
+    for u in (unresolved_items or [])[:3]:
+        if not isinstance(u, dict):
+            continue
+        cap_u = str(u.get("capability") or "")
+        if cap_u:
+            out.append(Criterion("tool:" + cap_u, f"Doğrulanmamış veya başarısız adım ({cap_u})", "tool"))
+
+    def _record_partial_web_failure(rec: Any) -> bool:
+        cap = str(getattr(rec, "capability", "") or "")
+        if not cap.startswith("web."):
+            return False
+        if not getattr(rec, "ok", True):
+            return True
+        data = getattr(rec, "data", None)
+        return isinstance(data, dict) and int(data.get("read_failed") or 0) > 0
+
+    caps = [str(getattr(r, "capability", "") or "") for r in rt_records]
+    web_recoverable_failure = any(_record_partial_web_failure(r) for r in rt_records)
+    web_failed = any(c.startswith("web.") and not getattr(r, "ok", True) for c, r in zip(caps, rt_records))
+    web_succeeded = any(c.startswith("web.") and getattr(r, "ok", False) for c, r in zip(caps, rt_records))
+    browser_tried = any(c.startswith("browser.") or c == "desktop.open_url" for c in caps)
+    drafting_attempted = any(c in _DRAFTING_CAPABILITIES and getattr(r, "ok", False) for c, r in zip(caps, rt_records))
+    browser_or_desktop_nav = any(c in ("desktop.open_url", "desktop.focus_app", "browser.navigate") for c in caps)
+    is_creation_request = bool(_CREATION_TASK_RE.search(str(user_prompt or "")))
+
+    if web_failed and not web_succeeded and not browser_tried and not out:
+        out.append(Criterion("web:fallback",
+            "Web araması/erişimi başarısız oldu ancak görünür tarayıcı yedeği (browser.*/desktop.open_url) henüz denenmedi.", "web"))
+    elif web_recoverable_failure and not drafting_attempted and (
+        is_creation_request or bool(_RESEARCH_TIMEOUT_OR_ACCESS_RE.search(text))
+    ):
+        out.append(Criterion("web:recover",
+            "Kurtarılabilir web/sayfa zaman aşımı veya arama hatası sonrası görev erken sonlandı; "
+            "alternatif arama yolları, görünür tarayıcı yedeği veya güvenilir alternatif kaynaklarla tamamlanabilir.", "web"))
+    elif is_creation_request and browser_or_desktop_nav and not drafting_attempted and not out:
+        out.append(Criterion("creation:draft",
+            "Hedef tarayıcı/düzenleyici açıldı ancak istenen taslak/içerik henüz yazılmadı ve görsel olarak doğrulanmadı.", "creation"))
+    return out, web_recoverable_failure, has_blocked_plan
+
+
+# ---------------------------------------------------------------- criteria ledger (2026-12-12)
+
+_OBSERVATION_PREFIXES = (
+    "desktop.capture_screen", "desktop.inspect_region", "desktop.get_app_state", "desktop.list_windows",
+    "desktop.focused_window", "desktop.screenshot", "desktop.screen_share_status", "browser.screenshot",
+    "browser.snapshot", "browser.read", "tasks.history",
+)
+
+
+# The user made stopping conditional ("... varsa dur / bana söyle") and the agent reports it stopped for that reason.
+_USER_STOP_CONDITION_RE = re.compile(
+    r"\b(?:varsa|olursa|görürsen|çıkarsa|bulursan|ise)\b[^.\n]{0,100}?"
+    r"\b(?:dur|durdur|bırak|devam\s+etme|sor|söyle|haber\s+ver|bildir)\b",
+    re.IGNORECASE,
+)
+_STOPPED_AS_INSTRUCTED_RE = re.compile(
+    r"(?:durdum|bıraktım|devam\s+etmedim|dokunmadan|dokunmadım|değiştirmeden\s+bıraktım|işlem\s+yapmadım)",
+    re.IGNORECASE,
+)
+
+
+# "devam", "bir daha dene", "niye duruyon" ... optionally followed by a short hint: the same task goes on.
+_CONTINUE_COMMAND_RE = re.compile(
+    r"^\s*(?:hadi\s+|lütfen\s+|yaver[, ]+)?(?:"
+    r"devam(?:\s+et\w*)?(?:\s+(?:lütfen|hadi))?|kaldığın\s+yerden(?:\s+devam(?:\s+et\w*)?)?|sürdür\w*|"
+    r"(?:bir\s+daha|tekrar|yeniden)\s+dene\w*|(?:niye|neden)\s+dur\w*"
+    r")(?:\s+(?:niye|neden)\s+dur\w*)?(?:\s*[,.;:!?-]\s*(?P<hint>.*))?\s*[.!?]*\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def is_continue_command(text: str) -> bool:
+    """A short instruction to keep going with the previous task (a hint after a comma is allowed)."""
+    t = str(text or "").strip()
+    if not t or len(t) > 240:
+        return False
+    m = _CONTINUE_COMMAND_RE.match(t)
+    return bool(m) and len((m.group("hint") or "").split()) <= 25
+
+
+# The user explicitly asked Yaver to carry out an external send/add/invite (imperative, not "gönderme").
+_REQUESTED_EXTERNAL_ACTION_RE = re.compile(
+    r"\b(?:istek|mesaj|davet|yorum|e-?posta|arkadaş\w*|teklif|başvuru)\w*\b[^.\n]{0,60}?"
+    r"\b(?:gönder|yolla|at|ekle|ilet)(?:in|iniz|sene|ver)?\b",
+    re.IGNORECASE,
+)
+
+# Generic method families offered when a round made no progress (tool names as the model sees them).
+_METHOD_FAMILIES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("erişilebilirlik ağacından öğe adlarını/değerlerini oku (`desktop_get_app_state`, sonra `desktop_perform_action`)",
+     ("desktop.get_app_state", "desktop.perform_action")),
+    ("öğenin üzerine gel ve açılan ipucu/kartı oku (`desktop_hover`, wait_ms 1200–2000)", ("desktop.hover",)),
+    ("listeyi kaydırıp yeni görünen bölümü oku (`desktop_scroll` + `desktop_inspect_region`)", ("desktop.scroll",)),
+    ("klavyeyle gez (`desktop_press_key`: Tab/ok tuşları/PageDown/Ctrl+F arama)", ("desktop.press_key",)),
+    ("aynı içeriğin web sürümünü kullan (kamusal sayfa için `web_read_page`, hesap gerekiyorsa normal tarayıcıda "
+     "`desktop_open_url`)", ("web.read_page", "web.read_pages", "desktop.open_url", "browser.navigate")),
+    ("hedef öğeyi metniyle bul (`browser_discover_elements` / ekranda bölge yakınlaştırma `desktop_inspect_region` "
+     "zoom)", ("browser.discover_elements",)),
+)
+
+
+_PENDING_USER_FLAGS = ("requires_portal_consent", "requires_screen_share", "requires_approval", "awaiting_approval",
+                       "deferred_due_to_active_game")
+_SITE_BLOCK_FLAGS = ("captcha_detected", "blocked_by_captcha")
+_NAVIGATION_CAPS = ("desktop.open_url", "desktop.open_local_device", "browser.navigate", "desktop.focus_app")
+
+
+def _stopping_blocker(rt_records: list[Any]) -> bool:
+    """A blocker that really ends the request, judged on the latest evidence.
+
+    - Something waiting for the user (Portal consent, approval card, game in progress) always stops.
+    - A CAPTCHA/bot wall in one method stops only if no later navigation succeeded by another method
+      (the user's normal browser can still be used; Yaver never solves the CAPTCHA itself).
+    - A user's denial of one tool is not a stop: it is a constraint (see CompletionLedger.denied).
+    """
+    for i, rec in enumerate(rt_records):
+        data = getattr(rec, "data", None)
+        data = data if isinstance(data, dict) else {}
+        if getattr(rec, "denied", False):
+            continue
+        if any(data.get(flag) for flag in _PENDING_USER_FLAGS):
+            return True
+        later_nav_ok = any(
+            getattr(r, "ok", False) and str(getattr(r, "capability", "")) in _NAVIGATION_CAPS
+            for r in rt_records[i + 1:])
+        site_block = any(data.get(flag) for flag in _SITE_BLOCK_FLAGS) or (
+            not getattr(rec, "ok", False) and _GENUINE_BLOCKER_RE.search(str(getattr(rec, "summary_tr", "") or "")))
+        if site_block and not later_nav_ok:
+            return True
+    return False
+
+
+def _policy_limited(rec: Any) -> bool:
+    """A tool call that Yaver's security policy refused, or whose result the policy deliberately limited."""
+    data = getattr(rec, "data", None)
+    if isinstance(data, dict):
+        if data.get("policy_limited") is True:
+            return True
+        if data.get("denial_source") == "yaver_policy":
+            return True
+    summary = str(getattr(rec, "summary_tr", "") or "")
+    if not getattr(rec, "ok", False) and (
+        summary.startswith("PolicyError")
+        or ": PolicyError:" in summary
+        or "[Yetki kaynağı: Yaver politikası]" in summary
+    ):
+        return True
+    return False
+
+
+def _fingerprint(rec: Any) -> str:
+    digest = str(getattr(rec, "arguments_digest", "") or "")
+    targets = tuple(str(t) for t in (getattr(rec, "targets", ()) or ()))
+    return f"{getattr(rec, 'capability', '')}|{digest}|{'|'.join(targets)}"
+
+
+@dataclass
+class CompletionLedger:
+    """Per-request completion state shared by every provider (Codex, Antigravity ACP, OpenAI API).
+
+    - The task is a set of measurable criteria (plan steps, unverified tool outcomes, open self-reported gaps,
+      preview/draft conditions). Only criteria derived from the *latest* round's evidence can be open, so a
+      resolved or stale problem from an earlier round never triggers another round.
+    - A met criterion stays met; verified evidence is kept for the whole request.
+    - Progress means an open criterion closed or a new verified state change happened. Re-reading the same
+      evidence (screenshots, window lists, accessibility trees) is not progress.
+    - No progress once: switch method. No progress twice: stop and report. The round budget is never raised.
+    """
+    user_prompt: str = ""
+    met: dict[str, str] = field(default_factory=dict)
+    open: dict[str, str] = field(default_factory=dict)
+    evidence: dict[str, str] = field(default_factory=dict)
+    rounds: int = 0
+    stagnant: int = 0
+    record_count: int = 0
+    denied: set[str] = field(default_factory=set)
+    denied_reasons: dict[str, str] = field(default_factory=dict)
+    attempted_open: dict[str, int] = field(default_factory=dict)
+    tried_caps: dict[str, int] = field(default_factory=dict)
+    resumed: int = 0
+    last_reason: str = ""
+    user_hints: list[str] = field(default_factory=list)
+
+    def resume(self, instruction: str = "") -> "CompletionLedger":
+        """The user said "devam"/"bir daha dene": the same task continues with everything learned so far.
+
+        The goal stays the original request; met/open criteria, verified evidence, denials and tried
+        methods carry over. The round budget restarts (the user explicitly asked for more effort), but a
+        previous stop for lack of progress makes the first new round a method switch.
+        """
+        nxt = CompletionLedger(user_prompt=self.user_prompt)
+        nxt.met = dict(self.met)
+        nxt.open = dict(self.open)
+        nxt.evidence = dict(self.evidence)
+        nxt.denied = set(self.denied)
+        nxt.denied_reasons = dict(self.denied_reasons)
+        nxt.attempted_open = dict(self.attempted_open)
+        nxt.tried_caps = dict(self.tried_caps)
+        nxt.resumed = self.resumed + 1
+        nxt.last_reason = self.last_reason
+        nxt.user_hints = list(self.user_hints)
+        m = _CONTINUE_COMMAND_RE.match(str(instruction or "").strip())
+        hint = (m.group("hint") if m else "") or ""
+        if hint.strip():
+            nxt.user_hints.append(hint.strip()[:300])
+        if self.last_reason in ("no_new_action", "stagnated"):
+            nxt.stagnant = 1
+        return nxt
+
+    def untried_methods(self) -> list[str]:
+        return [label for label, caps in _METHOD_FAMILIES if not any(c in self.tried_caps for c in caps)]
+
+    def resume_brief(self) -> str:
+        """Context for the model when the user asks to continue the same task."""
+        open_lines = "\n".join(f"- {t}" for t in self.open.values()) or "- (önceki yanıtta bildirilen eksikler)"
+        met_lines = "\n".join(f"- {t}" for t in list(self.met.values())[-6:]) or "- (henüz yok)"
+        tried = ", ".join(f"{c}×{n}" for c, n in sorted(self.tried_caps.items(), key=lambda kv: -kv[1])[:12])
+        untried = "\n".join(f"- {m}" for m in self.untried_methods()) or "- (tümü denendi; farklı hedef/parametre seç)"
+        hints = "\n".join(f"- {h}" for h in self.user_hints[-3:])
+        return (
+            "[AYNI GÖREVE DEVAM — kullanıcı sürdürmeni istedi]\n"
+            f"Asıl istek: {self.user_prompt}\n"
+            f"Hâlâ AÇIK kriterler:\n{open_lines}\n"
+            f"Karşılanmış (koru, yeniden doğrulama):\n{met_lines}\n"
+            f"Doğrulanmış sonuçlar (aynı hedefi tekrar işleme): {list(self.evidence.values())[-6:]}\n"
+            f"Reddedilen işlemler (tekrarlama): {', '.join(sorted(self.denied)) or 'yok'}\n"
+            f"Önceki denemelerde kullanılan araçlar: {tried or '(yok)'}\n"
+            "Sonuç vermeyen yöntemi aynı biçimde TEKRARLAMA. Kalan kısmı tamamlamak için gerekirse şu DENENMEMİŞ "
+            f"yollardan uygun olanı gerçekten uygula:\n{untried}\n"
+            + (f"Kullanıcının yöntem önerisi (önce bunu uygula):\n{hints}\n" if hints else "")
+            + "Yalnız kanıtlı gerçek engelde (izin/onay, Polkit, KDE Portal, CAPTCHA, platform hız sınırı) dur."
+        )
+
+    def evaluate(self, latest_text: str, rt_records: list[Any], **kwargs: Any) -> ContinuationDecision:
+        decision = self._evaluate(latest_text, rt_records, **kwargs)
+        self.last_reason = decision.reason
+        return decision
+
+    def _evaluate(
+        self,
+        latest_text: str,
+        rt_records: list[Any],
+        *,
+        plan_items: list[dict[str, Any]] | None = None,
+        unresolved_items: list[dict[str, Any]] | None = None,
+        is_read_only=None,
+        cancelled: bool = False,
+        has_pending_approval: bool = False,
+        remaining_quota_pct: float | None = None,
+        max_rounds: int = MAX_AUTONOMOUS_CONTINUATION_ROUNDS,
+    ) -> ContinuationDecision:
+        text = str(latest_text or "").strip()
+        if cancelled or has_pending_approval:
+            return ContinuationDecision(False, reason="cancelled_or_approval", blocker_detected=True)
+        if not rt_records:
+            return ContinuationDecision(False, reason="no_tools_used")
+        if _stopping_blocker(rt_records):
+            return ContinuationDecision(False, reason="tool_blocker", blocker_detected=True)
+        for r in rt_records:
+            if getattr(r, "denied", False) and getattr(r, "capability", ""):
+                cap_d = str(r.capability)
+                self.denied.add(cap_d)
+                reason_d = str(getattr(r, "summary_tr", "") or "").strip()
+                if reason_d:
+                    self.denied_reasons[cap_d] = reason_d[:180]
+        last_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if last_lines and _DISAMBIGUATION_QUESTION_RE.search(last_lines[-1]):
+            return ContinuationDecision(False, reason="user_question", blocker_detected=True)
+
+        if (_USER_STOP_CONDITION_RE.search(self.user_prompt or "")
+                and _STOPPED_AS_INSTRUCTED_RE.search(text)):
+            return ContinuationDecision(False, reason="user_condition", blocker_detected=True)
+        new_actions = len(rt_records) - self.record_count
+        for r in rt_records[max(0, self.record_count):]:
+            cap_t = str(getattr(r, "capability", "") or "")
+            if cap_t:
+                self.tried_caps[cap_t] = self.tried_caps.get(cap_t, 0) + 1
+        self.record_count = len(rt_records)
+
+        # New verified evidence (state changes only; observations never count as progress by themselves).
+        new_state_evidence = 0
+        for r in rt_records:
+            if not (getattr(r, "ok", False) and getattr(r, "verified", None) is True) or getattr(r, "denied", False):
+                continue
+            fp = _fingerprint(r)
+            if fp in self.evidence:
+                continue
+            self.evidence[fp] = str(getattr(r, "summary_tr", "") or "")[:160]
+            cap = str(getattr(r, "capability", "") or "")
+            observation = cap.startswith(_OBSERVATION_PREFIXES) or (callable(is_read_only) and is_read_only(cap))
+            if cap == "desktop.hover":
+                # A pointer move without new card contents is not task progress.
+                observation = not bool((getattr(r, "data", None) or {}).get("hover_changed"))
+            if not observation:
+                new_state_evidence += 1
+
+        found, web_recoverable, plan_blocked = collect_open_criteria(
+            text, rt_records, plan_items, unresolved_items, self.user_prompt)
+        if plan_blocked:
+            return ContinuationDecision(False, reason="plan_blocked", blocker_detected=True)
+        # Criteria come only from the latest state, so whatever is open now is genuinely open.
+        current = {c.key: c.title for c in found}
+        closed = [k for k in self.open if k not in current]
+        for k in closed:
+            self.met[k] = self.open[k]
+        for k in current:
+            self.met.pop(k, None)
+        previous_open = dict(self.open)
+        self.open = current
+
+        if _HARD_BLOCKER_RE.search(text):
+            return ContinuationDecision(False, reason="text_blocker", blocker_detected=True,
+                                        detected_issues=list(current.values()))
+        if last_lines and _USER_QUESTION_RE.search(last_lines[-1]) and not current:
+            return ContinuationDecision(False, reason="user_question", blocker_detected=True)
+        if _PUBLICATION_BOUNDARY_RE.search(text) and not current:
+            if self._requested_external_action_not_attempted(rt_records):
+                # The user asked for this send; holding back is not completion. The tool path shows Yaver's
+                # approval card, and nothing is sent without it.
+                current = {"external:approval": (
+                    "Kullanıcının açıkça istediği dış işlem (gönderme/ekleme/davet) henüz yapılmadı: işlemi ilgili "
+                    "araçla `purpose` alanında hedef düğmenin adını yazarak dene; Yaver onay kartı gösterir ve "
+                    "onay gelmeden hiçbir şey gönderilmez.")}
+                self.open = current
+            else:
+                return ContinuationDecision(False, reason="publication_boundary", blocker_detected=True)
+        if not current:
+            return ContinuationDecision(False, reason="complete")
+        policy_caps = {
+            f"tool:{str(getattr(r, 'capability', '') or '')}"
+            for r in rt_records
+            if _policy_limited(r) and getattr(r, "capability", "")
+        }
+        if policy_caps and all(k.startswith("text:") or k in policy_caps for k in current):
+            # The only gaps are policy-refused/policy-limited tools or the gap the answer itself reported:
+            # that part is out of bounds. Another round only invites routing around the policy via GUI/share.
+            return ContinuationDecision(False, reason="policy_boundary", blocker_detected=True,
+                                        detected_issues=list(current.values()))
+
+        budget = compute_dynamic_continuation_budget(
+            self.user_prompt, rt_records, plan_items, remaining_quota_pct=remaining_quota_pct,
+            base_rounds=max(1, int(max_rounds)))
+        repeated = [t for k, t in current.items() if k in previous_open]
+        progress = self.rounds == 0 or bool(closed) or new_state_evidence > 0
+        if not progress:
+            self.stagnant += 1
+        else:
+            self.stagnant = 0
+        if self.rounds > 0 and new_actions <= 0 and repeated:
+            # The agent answered again without trying anything: it is telling us it cannot proceed.
+            return ContinuationDecision(False, reason="no_new_action", detected_issues=list(current.values()),
+                                        effective_max_rounds=budget, progress_made=False,
+                                        repeated_issues=repeated)
+        if self.rounds > 0 and self.stagnant >= 2:
+            return ContinuationDecision(False, reason="stagnated", detected_issues=list(current.values()),
+                                        effective_max_rounds=budget, strategy_switch_required=True,
+                                        progress_made=False, repeated_issues=repeated)
+        if self.rounds >= budget:
+            return ContinuationDecision(False, reason="budget_exhausted", detected_issues=list(current.values()),
+                                        effective_max_rounds=budget, progress_made=progress,
+                                        repeated_issues=repeated)
+        switch = self.stagnant >= 1 or bool(repeated)
+        for k in current:
+            self.attempted_open[k] = self.attempted_open.get(k, 0) + 1
+        self.rounds += 1
+        return ContinuationDecision(
+            True, reason="incomplete_without_blocker", detected_issues=list(current.values()),
+            continuation_prompt=self._prompt(current, switch, web_recoverable, budget),
+            effective_max_rounds=budget, strategy_switch_required=switch, progress_made=progress,
+            repeated_issues=repeated)
+
+    def _requested_external_action_not_attempted(self, rt_records: list[Any]) -> bool:
+        goal = str(self.user_prompt or "")
+        if not _REQUESTED_EXTERNAL_ACTION_RE.search(goal) or _USER_STOP_CONDITION_RE.search(goal):
+            return False
+        if self.denied or any(getattr(r, "denied", False) for r in rt_records):
+            return False  # the user already declined the approval card for it
+        return "external:approval" not in self.attempted_open or self.attempted_open["external:approval"] < 2
+
+    def _prompt(self, current: dict[str, str], switch: bool, web_recoverable: bool, budget: int) -> str:
+        open_lines = "\n".join(f"- {t}" for t in current.values())
+        met_lines = "\n".join(f"- {t}" for t in list(self.met.values())[-8:]) or "- (henüz yok)"
+        evidence_lines = "\n".join(f"- {v}" for v in list(self.evidence.values())[-8:] if v) or "- (yok)"
+        untried = self.untried_methods()
+        switch_hint = (
+            "Önceki turda ilerleme olmadı veya aynı eksik sürüyor: aynı yöntemi ve aynı okumayı TEKRARLAMA. "
+            "Bu turda yalnız açıklama yazıp bitirme; aşağıdaki DENENMEMİŞ yollardan en uygununu gerçekten uygula:\n"
+            + ("\n".join(f"  - {m}" for m in untried) or "  - farklı hedef öğe, farklı parametre veya farklı veri kaynağı")
+            + "\nYalnız kanıtlı gerçek bir engel (izin/onay, Polkit, KDE Portal, CAPTCHA, platform hız sınırı) varsa "
+            "dur ve o engeli kanıtıyla yaz.\n"
+            if switch else "")
+        hint_lines = ("Kullanıcının yöntem önerisi (önce bunu uygula):\n" + "\n".join(f"- {h}" for h in self.user_hints[-3:])
+                      + "\n") if self.user_hints else ""
+        list_hint = ""
+        if "desktop.hover" in self.tried_caps or re.search(r"(?i)\b(?:liste\w*|satır\w*|öğe\w*)\b", self.user_prompt):
+            list_hint = (
+                "Listeyi görünür satırlarla tara. Her adayın ayırt edici adını, ölçütünü ve sonucunu eşleştir. "
+                "Önizleme için önce üzerine gel, kartı aynı satırda doğrula. Tekrar ekran almak yerine yeni "
+                "satırlara kaydır, son görülen satırla karşılaştır. Aynı hedefi iki kez sayma. "
+                "Girdi öncesi hedefi yeniden doğrula. Hız sınırında dur.\n")
+        denied_items = [
+            f"{c} ({self.denied_reasons[c]})" if c in self.denied_reasons else c
+            for c in sorted(self.denied)
+        ]
+        denied_hint = (
+            "Şu işlemler bu görevde reddedildi; bunları tekrar isteme, gerçek engeli bildir veya bunları "
+            "gerektirmeyen izinli başka bir yol dene: "
+            + "; ".join(denied_items) + "\n" if denied_items else "")
+        web_hint = ("Kurtarılabilir arama/sayfa hatası var: alternatif sorgu, görünür tarayıcı veya güvenilir "
+                    "başka kaynakla tamamla.\n" if web_recoverable else "")
+        return (
+            f"[GÖREV TAMAMLAMA — eksik kriterler için tur {self.rounds}/{budget}]\n"
+            f"Hâlâ AÇIK kriterler (yalnız bunlar için işlem yap):\n{open_lines}\n"
+            f"Karşılanmış kriterler (yeniden doğrulama YAPMA, koru):\n{met_lines}\n"
+            f"Bu görevde zaten doğrulanmış kanıtlar (yeniden okuma, ilerleme sayılmaz):\n{evidence_lines}\n"
+            f"{hint_lines}{list_hint}{switch_hint}{denied_hint}{web_hint}"
+            "İzin, Polkit, KDE Portal, CAPTCHA ve yayınlama onay sınırlarını asla aşma. "
+            "Açık kriter karşılanamıyorsa nedenini ve kalan engeli açıkça yaz; karşılandıysa bağımsız kanıtla doğrula.\n"
+            "Yanıtını kullanıcıya gösterilecek TEK ve BÜTÜNLEŞİK son rapor olarak yaz: önceki turlarda doğrulanan "
+            "sonuçları kısaca birleştir ve bu turun sonucunu ekle. Tur numarası, 'ek doğrulama' gibi süreç notları "
+            "veya aynı bilginin tekrarını yazma. Bu yanıt önceki yanıtın yerine geçecek."
+        )
+
+    def summary_tr(self) -> str:
+        if not self.open:
+            return ""
+        return "Karşılanamayan kriterler: " + "; ".join(self.open.values())

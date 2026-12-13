@@ -1,0 +1,646 @@
+"""Zero-API-key general public web research using standard RSS search and official public APIs.
+
+Strictly read-only, SSRF-checked, and never attempts CAPTCHA or anti-bot bypasses
+(e.g. intentionally excludes DuckDuckGo endpoints returning HTTP 202 bot challenges).
+Used automatically as a general fallback when paid search API keys (Serper, Brave,
+Exa, Tavily) are absent and no local/configured SearXNG instance is reachable.
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+import html
+import json
+import re
+from typing import Any
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
+from urllib.request import Request, urlopen
+import xml.etree.ElementTree as ET
+
+from ..time_format import TURKEY_TZ
+from .ssrf import is_blocked_metadata_host, is_blocked_non_global_ip, parse_ip_any_form
+
+
+def safe_public_url(url: str) -> bool:
+    """Validate that a URL is an external public HTTP(S) target without SSRF/local hosts."""
+    try:
+        p = urlsplit(str(url or "").strip())
+    except ValueError:
+        return False
+    if p.scheme not in ("http", "https"):
+        return False
+    host = (p.hostname or "").strip().lower().rstrip(".")
+    if not host or "." not in host:
+        return False
+    if host in ("localhost", "localhost.localdomain") or host.endswith((".local", ".internal", ".home", ".lan")):
+        return False
+    if is_blocked_metadata_host(host):
+        return False
+    ip_obj, _ = parse_ip_any_form(host)
+    if ip_obj is not None and is_blocked_non_global_ip(ip_obj):
+        return False
+    return True
+
+USER_AGENT = "Yaver-Linux/1.0 (Read-Only Research; KDE Plasma Linux)"
+_TAG_RE = re.compile(r"<[^>]+>")
+_STEAM_APP_ID_RE = re.compile(r"/apps/(\d+)/")
+_STEAM_QUERY_RE = re.compile(r"(?i)\bsteam\b")
+_STEAM_FREE_RE = re.compile(
+    r"(?i)(?:ücretsiz|ucretsiz|bedava|free|indirim|kampanya|hafta\s*sonu|weekend|giveaway|dağıt|dagit)"
+)
+_GITHUB_QUERY_RE = re.compile(
+    r"(?i)\b(?:github|repo|repositor\w*|açık\s+kaynak|acik\s+kaynak|open\s+source|"
+    r"plasmoid|plasma\s+widget|cli\s+tool|release\s+notes?|sürüm\s+not\w*|surum\s+not\w*)\b"
+)
+_ARCH_QUERY_RE = re.compile(
+    r"(?i)\b(?:arch\s*linux|cachyos|pacman|paket\w*|package\w*)\b"
+)
+
+
+def _clean_text(raw: str, max_len: int = 260) -> str:
+    txt = html.unescape(_TAG_RE.sub(" ", str(raw or "")))
+    txt = " ".join(txt.split())
+    return txt[:max_len]
+
+
+def _parse_rfc2822_iso(raw: str) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    try:
+        dt = parsedate_to_datetime(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(TURKEY_TZ).isoformat()
+    except Exception:
+        return ""
+
+
+def _http_get_bytes(url: str, *, timeout: float = 6.0, max_bytes: int = 384_000, accept: str = "*/*") -> bytes:
+    if not safe_public_url(url):
+        raise ValueError("Yalnızca güvenli kamusal HTTP(S) adresleri sorgulanabilir.")
+    req = Request(url, headers={"User-Agent": USER_AGENT, "Accept": accept})
+    with urlopen(req, timeout=timeout) as resp:
+        status = getattr(resp, "status", 200)
+        if status != 200:
+            raise ValueError(f"Beklenmeyen HTTP yanıtı: {status}")
+        return resp.read(max_bytes)
+
+
+def _unwrap_bing_url(raw_link: str) -> str:
+    link = str(raw_link or "").strip()
+    if not link:
+        return ""
+    parts = urlsplit(link)
+    if (parts.hostname or "").casefold().endswith("bing.com") and "apiclick" in parts.path.casefold():
+        qs = parse_qs(parts.query)
+        target = (qs.get("url") or [""])[0].strip()
+        if target.startswith(("http://", "https://")):
+            return target
+    return link
+
+
+def search_bing_news_rss(
+    query: str,
+    *,
+    language: str = "tr",
+    limit: int = 8,
+    timeout: float = 6.0,
+) -> list[dict[str, Any]]:
+    """Query Bing's standard public News RSS feed and unwrap canonical publisher URLs."""
+    q = " ".join(str(query or "").split())
+    if len(q) < 2:
+        return []
+    setlang = "tr-TR" if str(language or "").lower().startswith("tr") else "en-US"
+    mkt = "tr-TR" if setlang == "tr-TR" else "en-US"
+    url = f"https://www.bing.com/news/search?{urlencode({'q': q, 'format': 'rss', 'setlang': setlang, 'mkt': mkt})}"
+    raw = _http_get_bytes(url, timeout=timeout, accept="application/rss+xml, application/xml, text/xml")
+    root = ET.fromstring(raw)
+    hits: list[dict[str, Any]] = []
+    for item in root.findall(".//item"):
+        title = _clean_text(item.findtext("title") or "", 180)
+        link = _unwrap_bing_url(item.findtext("link") or "")
+        if not title or not link or not safe_public_url(link):
+            continue
+        desc = _clean_text(item.findtext("description") or "", 260)
+        pub = _parse_rfc2822_iso(item.findtext("pubDate") or "")
+        hits.append({
+            "title": title,
+            "url": link,
+            "target_url": link,
+            "snippet": desc,
+            "published": pub,
+            "published_source": "publisher_feed" if pub else "",
+            "provider": "Ücretsiz RSS Arama (Bing News RSS)",
+            "search_engine": "public_rss",
+            "content_kind": "news",
+            "is_official": False,
+        })
+        if len(hits) >= max(1, min(12, int(limit or 8))) * 2:
+            break
+    # Prefer recent dated articles over multi-year-old archive items when dates are available
+    hits.sort(key=lambda h: str(h.get("published") or ""), reverse=True)
+    return hits[: max(1, min(12, int(limit or 8)))]
+
+
+def search_google_news_rss(
+    query: str,
+    *,
+    language: str = "tr",
+    limit: int = 6,
+    timeout: float = 6.0,
+) -> list[dict[str, Any]]:
+    """Query Google News's standard public RSS search feed for dated corroboration."""
+    q = " ".join(str(query or "").split())
+    if len(q) < 2:
+        return []
+    is_tr = str(language or "").lower().startswith("tr")
+    params = (
+        {"q": q, "hl": "tr", "gl": "TR", "ceid": "TR:tr"}
+        if is_tr
+        else {"q": q, "hl": "en-US", "gl": "US", "ceid": "US:en"}
+    )
+    url = f"https://news.google.com/rss/search?{urlencode(params)}"
+    raw = _http_get_bytes(url, timeout=timeout, accept="application/rss+xml, application/xml, text/xml")
+    root = ET.fromstring(raw)
+    hits: list[dict[str, Any]] = []
+    for item in root.findall(".//item"):
+        title = _clean_text(item.findtext("title") or "", 180)
+        link = str(item.findtext("link") or "").strip()
+        if not title or not link or not safe_public_url(link):
+            continue
+        src_el = item.find("source")
+        src_name = _clean_text(src_el.text if src_el is not None and src_el.text else "", 80)
+        pub = _parse_rfc2822_iso(item.findtext("pubDate") or "")
+        snippet = f"Kaynak: {src_name}" if src_name else _clean_text(item.findtext("description") or "", 200)
+        hits.append({
+            "title": title,
+            "url": link,
+            "target_url": link,
+            "snippet": snippet,
+            "published": pub,
+            "published_source": "publisher_feed" if pub else "",
+            "provider": "Ücretsiz RSS Arama (Google News RSS)",
+            "search_engine": "public_rss",
+            "content_kind": "news",
+            "is_official": False,
+        })
+        if len(hits) >= max(1, min(10, int(limit or 6))):
+            break
+    return hits
+
+
+def classify_steam_offer(title: str, snippet: str = "", offer_kind: str = "") -> tuple[str, str]:
+    """Distinguish product type and explicit temporary or keep-forever offers."""
+    blob = f"{title} {snippet} {offer_kind}".casefold()
+    if (
+        offer_kind == "free_weekend"
+        or re.search(r"(?:free\s+weekend|ücretsiz\s+hafta\s+sonu|geçici\s+oynama|gecici\s+oynama|temporary\s+free|play\s+for\s+free\s+for)", blob)
+    ):
+        return "temporary_free", "Geçici Ücretsiz Erişim"
+    if re.search(r"(?:\bdemo\b|\bprologue\b|\btrial\b|deneme\s+sürümü|deneme\s+surumu)", blob):
+        return "demo", "Demo"
+    if re.search(
+        r"(?:\bdlc\b|starter\s+pack|costume\s+pack|skin\s+pack|music\s+pack|weapon\s+pack|character\s+pack|"
+        r"item\s+pack|bonus\s+pack|booster\s+pack|soundtrack|\bost\b|expansion|season\s+pass|add-?on|"
+        r"ek\s+paket|eklenti|kostüm\s+paketi|kostum\s+paketi|başlangıç\s+paketi|baslangic\s+paketi)",
+        blob,
+    ):
+        return "dlc", "DLC / Ek Paket"
+    if (offer_kind == "free_to_keep" or re.search(
+            r"\b(?:free to keep|keep it forever|keep forever|kalıcı olarak ücretsiz|kalıcı olarak ekle|"
+            r"sonsuza kadar sende|ücretsiz al ve sakla)\b", blob)):
+        return "permanent_free", "Kalıcı promosyon"
+    return "base_game", "Ana Oyun"
+
+
+_STEAM_APP_TYPES = {"dlc": ("dlc", "DLC / Ek Paket"), "demo": ("demo", "Demo"), "music": ("dlc", "DLC / Ek Paket"),
+                    "video": ("dlc", "DLC / Ek Paket")}
+
+
+def steam_app_type(app_id: str, *, timeout: float = 5.0) -> str:
+    """Official product type from the keyless store appdetails endpoint ('game', 'dlc', 'demo', ...); '' if unknown.
+
+    Name heuristics called "Dying Light - Hellraid" a base game; the store itself says dlc (2026-12-13).
+    """
+    if not re.fullmatch(r"\d{1,10}", str(app_id or "")):
+        return ""
+    try:
+        raw = _http_get_bytes(f"https://store.steampowered.com/api/appdetails?appids={app_id}&filters=basic",
+                              timeout=timeout, accept="application/json")
+        node = (json.loads(raw.decode("utf-8", "replace")) or {}).get(str(app_id)) or {}
+        if node.get("success"):
+            return str((node.get("data") or {}).get("type") or "").strip().lower()
+    except Exception:
+        pass
+    return ""
+
+
+def _apply_official_steam_types(hits: list[dict], *, timeout: float) -> None:
+    ids = [(h, m.group(1)) for h in hits if (m := re.search(r"/app/(\d+)", str(h.get("url") or "")))]
+    if not ids:
+        return
+    with ThreadPoolExecutor(max_workers=min(5, len(ids)), thread_name_prefix="jarvis-steamtype") as pool:
+        types = list(pool.map(lambda pair: steam_app_type(pair[1], timeout=timeout), ids))
+    for (hit, _app), kind in zip(ids, types):
+        if hit.get("item_type") == "temporary_free" or not kind:
+            continue
+        if kind in _STEAM_APP_TYPES:
+            hit["item_type"], hit["item_type_label_tr"] = _STEAM_APP_TYPES[kind]
+        elif kind == "game" and hit.get("item_type") in ("dlc", "demo"):
+            hit["item_type"], hit["item_type_label_tr"] = "base_game", "Ana Oyun"
+        hit["official_app_type"] = kind
+        hit["snippet"] = re.sub(r"\(([^()]*)\): ", f"({hit['item_type_label_tr']}): ", str(hit.get("snippet") or ""), count=1)
+
+
+def steam_offer_end(item: dict) -> str:
+    """An explicit offer expiry only. A fetch/publication timestamp is not an end date."""
+    raw = item.get("discount_expiration") or item.get("expiration")
+    try:
+        ts = int(raw)
+        if ts > 0:
+            return datetime.fromtimestamp(ts, TURKEY_TZ).isoformat(timespec="minutes")
+    except (TypeError, ValueError, OverflowError, OSError):
+        pass
+    return ""
+
+
+def search_steam_store_official(
+    query: str,
+    *,
+    language: str = "tr",
+    limit: int = 6,
+    timeout: float = 6.0,
+) -> list[dict[str, Any]]:
+    """Query Steam's official public Store JSON endpoints for active free promotions."""
+    lang = "turkish" if str(language or "").lower().startswith("tr") else "english"
+    cc = "TR" if lang == "turkish" else "US"
+    now_iso = datetime.now(TURKEY_TZ).isoformat()
+    hits: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+
+    # 1. Active limited-time free specials (maxprice=free&specials=1)
+    try:
+        sp_url = (
+            f"https://store.steampowered.com/search/results/"
+            f"?query=&maxprice=free&specials=1&json=1&l={lang}&cc={cc}"
+        )
+        data = json.loads(_http_get_bytes(sp_url, timeout=timeout, accept="application/json").decode("utf-8", "replace"))
+        for item in (data.get("items") or [])[:limit]:
+            name = _clean_text(item.get("name") or "", 160)
+            logo = str(item.get("logo") or "")
+            m = _STEAM_APP_ID_RE.search(logo)
+            if not name or not m:
+                continue
+            app_id = m.group(1)
+            app_url = f"https://store.steampowered.com/app/{app_id}/"
+            if app_url in seen_urls:
+                continue
+            seen_urls.add(app_url)
+            item_type, item_type_tr = classify_steam_offer(name, "")
+            image_url = f"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/capsule_231x87.jpg"
+            hits.append({
+                "title": f"Steam Ücretsiz Promosyon: {name}",
+                "url": app_url,
+                "target_url": app_url,
+                "image_url": image_url,
+                "ends_at": steam_offer_end(item),
+                "item_type": item_type,
+                "item_type_label_tr": item_type_tr,
+                "snippet": f"Steam resmî mağazasında şu anda ücretsiz kampanya kapsamında ({item_type_tr}): {name} (AppID {app_id}).",
+                "published": now_iso,
+                "published_source": "official_api",
+                "provider": "Steam Resmî Mağaza API",
+                "search_engine": "official_api",
+                "content_kind": "web",
+                "is_official": True,
+            })
+    except Exception:
+        pass
+    _apply_official_steam_types([h for h in hits if h.get("item_type") != "temporary_free"], timeout=min(timeout, 5.0))
+
+    # 2. Featured categories: Free Weekend / 100% off spotlights & specials
+    try:
+        fc_url = f"https://store.steampowered.com/api/featuredcategories?l={lang}&cc={cc}"
+        fc = json.loads(_http_get_bytes(fc_url, timeout=timeout, accept="application/json").decode("utf-8", "replace"))
+        for _, cat in fc.items():
+            if not isinstance(cat, dict):
+                continue
+            for it in (cat.get("items") or []):
+                if not isinstance(it, dict):
+                    continue
+                name = _clean_text(it.get("name") or "", 160)
+                body = _clean_text(it.get("body") or "", 200)
+                discount = int(it.get("discount_percent") or 0)
+                final_price = it.get("final_price")
+                is_free_promo = (
+                    discount >= 100
+                    or (final_price == 0 and discount > 0)
+                    or bool(re.search(r"(?i)ücretsiz\s+hafta\s+sonu|free\s+weekend|100%\s*off|ücretsiz\s+oyna", f"{name} {body}"))
+                )
+                if not is_free_promo:
+                    continue
+                raw_url = str(it.get("url") or "").strip()
+                app_id = it.get("id")
+                if not app_id and raw_url:
+                    m_u = re.search(r"/app/(\d+)", raw_url)
+                    if m_u:
+                        app_id = m_u.group(1)
+                target_url = raw_url if raw_url.startswith("https://store.steampowered.com/") else (
+                    f"https://store.steampowered.com/app/{app_id}/" if app_id else ""
+                )
+                if not target_url or target_url in seen_urls or not safe_public_url(target_url):
+                    continue
+                seen_urls.add(target_url)
+                clean_body = "" if re.search(r"%\d*\$?[sd]", body) else body
+                display_name = name
+                if app_id and re.fullmatch(r"(?i)(?:ücretsiz\s+hafta\s+sonu|free\s+weekend|midweek\s+deal|special\s+offer)", name):
+                    try:
+                        ad = json.loads(
+                            _http_get_bytes(
+                                f"https://store.steampowered.com/api/appdetails?appids={app_id}&filters=basic",
+                                timeout=min(timeout, 3.5),
+                                accept="application/json",
+                            ).decode("utf-8", "replace")
+                        )
+                        real_name = _clean_text(((ad.get(str(app_id)) or {}).get("data") or {}).get("name") or "", 140)
+                        if real_name:
+                            display_name = f"{real_name} ({name})"
+                    except Exception:
+                        pass
+                is_weekend = bool(re.search(r"(?i)free\s+weekend|ücretsiz\s+hafta\s+sonu", f"{name} {display_name} {body}"))
+                event_label = ("Ücretsiz Hafta Sonu (geçici oynama, kalıcı değil)" if is_weekend
+                               else "Ücretsiz Etkinlik")
+                title_str = (
+                    f"Steam {display_name}: {clean_body}"
+                    if clean_body and clean_body.casefold() != display_name.casefold()
+                    else f"Steam {event_label}: {display_name}"
+                )
+                item_type, item_type_tr = classify_steam_offer(display_name, clean_body, "free_weekend" if is_weekend else "free_event")
+                image_url = (
+                    f"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/capsule_231x87.jpg"
+                    if app_id else ""
+                )
+                hits.append({
+                    "title": title_str,
+                    "url": target_url,
+                    "target_url": target_url,
+                    "image_url": image_url,
+                    "ends_at": steam_offer_end(it),
+                    "item_type": item_type,
+                    "item_type_label_tr": item_type_tr,
+                    "snippet": f"Steam Resmî Mağaza öne çıkan ücretsiz kampanya ({item_type_tr}): {display_name}. {clean_body}".strip(),
+                    "offer_kind": "free_weekend" if is_weekend else "free_event",
+                    "published": now_iso,
+                    "published_source": "official_api",
+                    "provider": "Steam Resmî Mağaza API",
+                    "search_engine": "official_api",
+                    "content_kind": "web",
+                    "is_official": True,
+                })
+                if len(hits) >= limit:
+                    break
+            if len(hits) >= limit:
+                break
+    except Exception:
+        pass
+
+    return hits[:limit]
+
+
+def search_github_official(
+    query: str,
+    *,
+    limit: int = 4,
+    timeout: float = 6.0,
+) -> list[dict[str, Any]]:
+    """Query GitHub's official public repository search API (unauthenticated read-only)."""
+    q = " ".join(str(query or "").split())
+    if len(q) < 2:
+        return []
+    url = f"https://api.github.com/search/repositories?{urlencode({'q': q, 'sort': 'updated', 'per_page': max(1, min(6, limit))})}"
+    data = json.loads(
+        _http_get_bytes(url, timeout=timeout, accept="application/vnd.github+json").decode("utf-8", "replace")
+    )
+    hits: list[dict[str, Any]] = []
+    for repo in (data.get("items") or [])[:limit]:
+        html_url = str(repo.get("html_url") or "").strip()
+        full_name = str(repo.get("full_name") or "").strip()
+        if not html_url or not full_name or not safe_public_url(html_url):
+            continue
+        desc = _clean_text(repo.get("description") or "", 240)
+        stars = int(repo.get("stargazers_count") or 0)
+        pushed = str(repo.get("pushed_at") or "").strip()
+        hits.append({
+            "title": f"{full_name} (GitHub)",
+            "url": html_url,
+            "target_url": html_url,
+            "snippet": f"{desc} (★{stars})".strip(),
+            "published": pushed,
+            "published_source": "official_api" if pushed else "",
+            "provider": "GitHub Resmî API",
+            "search_engine": "official_api",
+            "content_kind": "web",
+            "is_official": True,
+        })
+    return hits
+
+
+def search_arch_packages_official(
+    query: str,
+    *,
+    limit: int = 4,
+    timeout: float = 6.0,
+) -> list[dict[str, Any]]:
+    """Query Arch Linux's official public package search JSON API."""
+    tokens = [
+        t for t in re.findall(r"[A-Za-z0-9._+-]{2,}", str(query or ""))
+        if t.casefold() not in {"arch", "linux", "cachyos", "pacman", "paket", "paketi", "package", "son", "sürüm", "surum", "güncel", "guncel"}
+    ]
+    if not tokens:
+        return []
+    q = " ".join(tokens[:3])
+    url = f"https://archlinux.org/packages/search/json/?{urlencode({'q': q})}"
+    data = json.loads(_http_get_bytes(url, timeout=timeout, accept="application/json").decode("utf-8", "replace"))
+    hits: list[dict[str, Any]] = []
+    for pkg in (data.get("results") or [])[:limit]:
+        repo = str(pkg.get("repo") or "").strip()
+        arch = str(pkg.get("arch") or "").strip()
+        name = str(pkg.get("pkgname") or "").strip()
+        ver = str(pkg.get("pkgver") or "").strip()
+        rel = str(pkg.get("pkgrel") or "").strip()
+        if not (repo and arch and name):
+            continue
+        pkg_url = f"https://archlinux.org/packages/{quote(repo)}/{quote(arch)}/{quote(name)}/"
+        updated = str(pkg.get("last_update") or "").strip()
+        hits.append({
+            "title": f"Arch Linux Paketi: {name} {ver}-{rel} ({repo})",
+            "url": pkg_url,
+            "target_url": pkg_url,
+            "snippet": _clean_text(pkg.get("pkgdesc") or "", 240),
+            "published": updated,
+            "published_source": "official_api" if updated else "",
+            "provider": "Arch Linux Resmî Paket API",
+            "search_engine": "official_api",
+            "content_kind": "web",
+            "is_official": True,
+        })
+    return hits
+
+
+def search_wikipedia_official(
+    query: str,
+    *,
+    language: str = "tr",
+    limit: int = 4,
+    timeout: float = 6.0,
+) -> list[dict[str, Any]]:
+    """Query Wikimedia's official OpenSearch/Query API as a factual reference fallback."""
+    lang = "tr" if str(language or "").lower().startswith("tr") else "en"
+    q = " ".join(str(query or "").split())
+    if len(q) < 2:
+        return []
+    url = (
+        f"https://{lang}.wikipedia.org/w/api.php?"
+        + urlencode({
+            "action": "query",
+            "list": "search",
+            "srsearch": q,
+            "srlimit": max(1, min(6, int(limit or 4))),
+            "format": "json",
+            "utf8": "1",
+        })
+    )
+    data = json.loads(_http_get_bytes(url, timeout=timeout, accept="application/json").decode("utf-8", "replace"))
+    hits: list[dict[str, Any]] = []
+    for it in ((data.get("query") or {}).get("search") or [])[:limit]:
+        title = str(it.get("title") or "").strip()
+        if not title:
+            continue
+        page_url = f"https://{lang}.wikipedia.org/wiki/{quote(title.replace(' ', '_'))}"
+        hits.append({
+            "title": f"{title} — Vikipedi" if lang == "tr" else f"{title} — Wikipedia",
+            "url": page_url,
+            "target_url": page_url,
+            "snippet": _clean_text(it.get("snippet") or "", 240),
+            "published": str(it.get("timestamp") or "").strip(),
+            "published_source": "official_api" if it.get("timestamp") else "",
+            "provider": "Wikipedia (Resmî API)",
+            "search_engine": "official_api",
+            "content_kind": "web",
+            "is_official": True,
+        })
+    return hits
+
+
+def _canonical_url_key(url: str) -> str:
+    p = urlsplit(str(url or "").strip())
+    host = (p.hostname or "").casefold().removeprefix("www.")
+    path = (p.path or "/").rstrip("/") or "/"
+    return f"{host}{path}"
+
+
+def search_public_web(
+    query: str,
+    *,
+    language: str = "tr",
+    kind: str = "web",
+    recent: bool = False,
+    limit: int = 8,
+    timeout: float = 6.0,
+) -> list[dict[str, Any]]:
+    """General zero-API-key research combining official public APIs + standard public RSS search.
+
+    Returns deduplicated, SSRF-verified hits prioritizing official structured sources
+    and direct canonical publisher links over redirect feeds.
+    """
+    q = " ".join(str(query or "").split())
+    if len(q) < 2:
+        return []
+    max_n = max(1, min(12, int(limit or 8)))
+
+    tasks: list[tuple[int, str, Any]] = []
+    # Domain-aware official public JSON APIs (priority 0)
+    if _STEAM_QUERY_RE.search(q) and _STEAM_FREE_RE.search(q):
+        tasks.append((0, "steam_official", lambda: search_steam_store_official(q, language=language, limit=5, timeout=timeout)))
+    if _GITHUB_QUERY_RE.search(q):
+        tasks.append((0, "github_official", lambda: search_github_official(q, limit=4, timeout=timeout)))
+    if _ARCH_QUERY_RE.search(q):
+        tasks.append((0, "arch_official", lambda: search_arch_packages_official(q, limit=4, timeout=timeout)))
+
+    # General public RSS search (priority 1: direct canonical URLs from Bing News RSS, priority 2: Google News RSS)
+    tasks.append((1, "bing_rss", lambda: search_bing_news_rss(q, language=language, limit=max_n, timeout=timeout)))
+    tasks.append((2, "google_news_rss", lambda: search_google_news_rss(q, language=language, limit=min(max_n, 6), timeout=timeout)))
+
+    # General reference fallback for non-news factual lookups (priority 3)
+    if kind != "news" and not recent:
+        tasks.append((3, "wikipedia", lambda: search_wikipedia_official(q, language=language, limit=4, timeout=timeout)))
+
+    buckets: list[tuple[int, list[dict[str, Any]]]] = []
+    with ThreadPoolExecutor(max_workers=min(4, len(tasks)), thread_name_prefix="jarvis-pubsearch") as pool:
+        fut_map = {pool.submit(fn): (prio, name) for prio, name, fn in tasks}
+        for fut in as_completed(fut_map, timeout=timeout + 2.5):
+            prio, _name = fut_map[fut]
+            try:
+                res = fut.result(timeout=0.1)
+                if res:
+                    buckets.append((prio, list(res)))
+            except Exception:
+                continue
+
+    buckets.sort(key=lambda pair: pair[0])
+    # If Steam's authoritative official live Store API already returned active free promotions,
+    # do NOT dilute them with unrelated third-party RSS clickbait (e.g. Kick GTA 6 or months-old giveaways).
+    is_steam_free_q = bool(_STEAM_QUERY_RE.search(q) and _STEAM_FREE_RE.search(q))
+    has_official_steam = any(
+        prio == 0 and any("store.steampowered.com" in str(h.get("url") or "") for h in items)
+        for prio, items in buckets
+    )
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    direct_count = 0
+    for prio, items in buckets:
+        if is_steam_free_q and has_official_steam and prio > 0:
+            continue
+        # If official APIs + direct canonical RSS hits already gave >=3 strong results,
+        # skip opaque news.google.com redirect links so every clickable link is direct.
+        if prio == 2 and direct_count >= 3:
+            continue
+        for h in items:
+            u = str(h.get("url") or "").strip()
+            if not u or not safe_public_url(u):
+                continue
+            if is_steam_free_q and prio > 0:
+                blob = f"{h.get('title') or ''} {h.get('snippet') or ''} {u}".casefold()
+                if "steam" not in blob:
+                    continue
+            key = _canonical_url_key(u)
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(h)
+            if prio in (0, 1):
+                direct_count += 1
+            if len(merged) >= max_n * 2:
+                break
+        if len(merged) >= max_n * 2:
+            break
+    return merged[:max_n]
+
+
+class PublicWebSearch:
+    """SearchProvider-compatible adapter wrapping Yaver's zero-API-key public search stack."""
+
+    name = "public"
+    supports_context = False
+
+    def search(self, query: str, *, kind: str = "web", recent: bool = False, language: str = "tr", limit: int = 8) -> dict[str, Any]:
+        hits = search_public_web(query, language=language, kind=kind, recent=recent, limit=limit)
+        if not hits:
+            raise ValueError("Ücretsiz kamusal kaynaklarda bu sorgu için doğrulanabilir sonuç bulunamadı.")
+        return {
+            "hits": hits,
+            "images": [],
+            "provider": "Ücretsiz Resmî/RSS Arama",
+        }

@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# Yaver Linux yerel çalışma zamanı, modeller ve araçlar (ASLA Git'e eklenmez)
+.runtime
+.runtime/
+.dev
+.dev/
+.models
+.models/
+.tools
+.tools/
+.playwright-browsers
+.playwright-browsers/
+.cache/
+.pytest_cache/
+
+# Veritabanları, anahtarlar ve gizli/kişisel dosyalar
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+*.db-wal
+*.db-shm
+*.hmac_key
+*.key
+*.pem
+.env
+.env.*
+preferences.json
+
+# Geçici devir ve oturum dosyaları
+DEVIR_HAZIR.json
+*.log
+*.tmp
+*~
+.DS_Store

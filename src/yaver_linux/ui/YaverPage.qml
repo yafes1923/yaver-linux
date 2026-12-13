@@ -1,0 +1,589 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import QtQuick.Window
+
+Item {
+    id: yaverPage
+    objectName: "yaverEnergyOrbPage"
+    Theme { id: theme }
+
+    property bool animate: true
+    property bool fullscreenActive: false
+    property bool showSubtitles: true
+    signal toggleFullscreenRequested()
+    signal openVoiceSettingsRequested()
+
+    // Real assistant state mapping (zero fake states)
+    readonly property string rawVoiceState: (backend && backend.voice) ? String(backend.voice.state || "idle") : "idle"
+    readonly property bool micEnabled: (backend && backend.voice) ? Boolean(backend.voice.enabled) : false
+    readonly property bool micActive: (backend && backend.voice) ? Boolean(backend.voice.microphoneActive) : false
+    readonly property bool isBusy: backend ? Boolean(backend.busy) : false
+    readonly property string assistantState: {
+        if (rawVoiceState === "error") return "error"
+        if (!micEnabled) return "muted"
+        if (rawVoiceState === "speaking") return "speaking"
+        if (rawVoiceState === "listening" || rawVoiceState === "relistening") return "listening"
+        if (rawVoiceState === "thinking" || rawVoiceState === "transcribing" || rawVoiceState === "synthesizing" || isBusy) return "thinking"
+        return "idle"
+    }
+
+    // Real audio level (strictly bound to backend.voice input/output level — never faked)
+    readonly property real realAudioLevel: {
+        if (!backend || !backend.voice) return 0.0
+        if (assistantState === "listening") return Math.max(0.0, Math.min(1.0, Number(backend.voice.inputLevel || 0)))
+        if (assistantState === "speaking") return Math.max(0.0, Math.min(1.0, Number(backend.voice.outputLevel || 0)))
+        return 0.0
+    }
+    property real smoothAudio: 0.0
+    Behavior on smoothAudio { NumberAnimation { duration: 75; easing.type: Easing.OutQuad } }
+    onRealAudioLevelChanged: smoothAudio = realAudioLevel
+
+    // State color palette:
+    // idle=sakin mavi, listening=turkuaz, thinking=mor, speaking=parlak mavi+beyaz, muted=kırmızı, error=amber
+    readonly property color primaryColor: {
+        switch (assistantState) {
+        case "listening": return "#14b8a6"
+        case "thinking":  return "#8b5cf6"
+        case "speaking":  return "#60a5fa"
+        case "muted":     return "#ef4444"
+        case "error":     return "#f59e0b"
+        default:          return "#2563eb"
+        }
+    }
+    readonly property color secondaryColor: {
+        switch (assistantState) {
+        case "listening": return "#2dd4bf"
+        case "thinking":  return "#c084fc"
+        case "speaking":  return "#f0f9ff"
+        case "muted":     return "#fca5a5"
+        case "error":     return "#fcd34d"
+        default:          return "#38bdf8"
+        }
+    }
+    readonly property string stateLabelTr: {
+        switch (assistantState) {
+        case "listening": return "Dinliyor"
+        case "thinking":  return "Düşünüyor"
+        case "speaking":  return "Konuşuyor"
+        case "muted":     return "Mikrofon kapalı"
+        case "error":     return "Hata"
+        default:          return (backend && backend.voice && backend.voice.wakeWordListening)
+                                 ? "Beklemede · 'Yaver uyan'"
+                                 : "Beklemede"
+        }
+    }
+
+    // Real live subtitle text (transcript when listening, latest assistant reply when speaking/done)
+    readonly property string subtitleText: {
+        if (!backend) return ""
+        if (assistantState === "listening" && backend.voice && backend.voice.transcript) {
+            return String(backend.voice.transcript)
+        }
+        var msgs = backend.messages || []
+        for (var i = msgs.length - 1; i >= 0; i--) {
+            var m = msgs[i]
+            if (m && m.role === "assistant" && m.text) {
+                var clean = String(m.text).replace(/\s+/g, " ").trim()
+                return clean.length > 220 ? clean.slice(0, 217) + "…" : clean
+            }
+        }
+        return ""
+    }
+
+    // Minimal real clock (updated only when page is visible)
+    property string clockTime: ""
+    property string clockDate: ""
+    function updateClock() {
+        var now = new Date()
+        var hh = ("0" + now.getHours()).slice(-2)
+        var mm = ("0" + now.getMinutes()).slice(-2)
+        clockTime = hh + ":" + mm
+        var months = ["Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık"]
+        clockDate = now.getDate() + " " + months[now.getMonth()] + " " + now.getFullYear()
+    }
+    Timer {
+        interval: 10000
+        running: yaverPage.visible
+        repeat: true
+        triggeredOnStart: true
+        onTriggered: yaverPage.updateClock()
+    }
+    onVisibleChanged: {
+        if (visible) {
+            updateClock()
+            if (backend && backend.refreshLiveWeather) backend.refreshLiveWeather()
+            orbCanvas.requestPaint()
+        }
+    }
+
+    // Deep black & midnight navy cinematic backdrop
+    Rectangle {
+        anchors.fill: parent
+        radius: yaverPage.fullscreenActive ? 0 : 18
+        clip: true
+        gradient: Gradient {
+            GradientStop { position: 0.0; color: "#030712" }
+            GradientStop { position: 0.52; color: "#061024" }
+            GradientStop { position: 1.0; color: "#02040a" }
+        }
+        border.width: yaverPage.fullscreenActive ? 0 : 1
+        border.color: Qt.rgba(yaverPage.secondaryColor.r, yaverPage.secondaryColor.g, yaverPage.secondaryColor.b, 0.18)
+
+        // Top minimal header: Clock + Real Weather + Fullscreen toggle
+        RowLayout {
+            id: topBar
+            anchors.top: parent.top
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.margins: yaverPage.width < 900 ? 18 : 28
+            spacing: 16
+
+            Column {
+                spacing: 2
+                Text {
+                    objectName: "yaverClockTime"
+                    text: yaverPage.clockTime
+                    color: "#f1f5f9"
+                    font.pixelSize: yaverPage.width < 900 ? 22 : 28
+                    font.weight: Font.Light
+                    font.letterSpacing: 1.5
+                }
+                Text {
+                    objectName: "yaverClockDate"
+                    text: yaverPage.clockDate
+                    color: "#94a3b8"
+                    font.pixelSize: 11
+                    font.letterSpacing: 0.6
+                }
+            }
+
+            Item { Layout.fillWidth: true }
+
+            // Real measured weather badge (only shows real data; never fake numbers)
+            RowLayout {
+                objectName: "yaverWeatherBadge"
+                spacing: 8
+                visible: backend && backend.liveWeather && backend.liveWeather.available === true
+                Text {
+                    text: {
+                        var w = backend ? backend.liveWeather : null
+                        if (!w || !w.available) return ""
+                        var t = (w.temp_c !== undefined && w.temp_c !== null) ? (Math.round(Number(w.temp_c)) + "°C") : ""
+                        var parts = []
+                        if (w.location) parts.push(String(w.location))
+                        if (t) parts.push(t)
+                        if (w.condition_tr) parts.push(String(w.condition_tr))
+                        return parts.join(" · ")
+                    }
+                    color: "#cbd5e1"
+                    font.pixelSize: 13
+                    font.weight: Font.Medium
+                }
+            }
+
+            // Fullscreen toggle button
+            Rectangle {
+                objectName: "yaverFullscreenButton"
+                width: 36; height: 36; radius: 18
+                color: fsArea.containsMouse ? "#1e293b" : "#0f172a"
+                border.color: "#334155"
+                LineIcon {
+                    anchors.centerIn: parent
+                    width: 16; height: 16
+                    kind: yaverPage.fullscreenActive ? "close" : "screen"
+                    ink: "#cbd5e1"
+                }
+                MouseArea {
+                    id: fsArea
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: yaverPage.toggleFullscreenRequested()
+                }
+                ToolTip.visible: fsArea.containsMouse
+                ToolTip.text: yaverPage.fullscreenActive ? "Tam ekrandan çık (Esc)" : "Tam ekran"
+            }
+        }
+
+        // Center Stage: Left Audio Waves + 3D Energy Orb + Right Audio Waves
+        Item {
+            id: orbStage
+            anchors.top: topBar.bottom
+            anchors.bottom: subtitleContainer.top
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.margins: 12
+
+            property real phase: 0.0
+            property real animDt: 0.022
+
+            // GPU-layered Canvas rendering the 3D Energy Orb, orbital rings, particles & bilateral real audio waves
+            Canvas {
+                id: orbCanvas
+                objectName: "yaverEnergyOrbCanvas"
+                anchors.fill: parent
+                renderStrategy: Canvas.Threaded
+                layer.enabled: true
+                layer.smooth: true
+
+                onPaint: {
+                    var ctx = getContext("2d")
+                    if (!ctx) return
+                    ctx.reset()
+                    var w = width, h = height
+                    if (w < 40 || h < 40) return
+
+                    var cx = w * 0.5
+                    var cy = h * 0.48
+                    var minDim = Math.min(w, h)
+                    var energy = yaverPage.smoothAudio
+                    var baseR = Math.min(minDim * 0.30, 175) * (1.0 + energy * 0.10)
+                    var t = orbStage.phase
+                    var c1 = yaverPage.primaryColor
+                    var c2 = yaverPage.secondaryColor
+                    var speaking = (yaverPage.assistantState === "speaking")
+
+                    function rgba(col, a) {
+                        return "rgba(" + Math.round(col.r * 255) + "," + Math.round(col.g * 255) + "," + Math.round(col.b * 255) + "," + a.toFixed(3) + ")"
+                    }
+
+                    // 1. Bilateral audio waveforms (left & right of orb) — driven strictly by realAudioLevel
+                    var barCount = w < 640 ? 10 : 18
+                    var barGap = w < 640 ? 7 : 9
+                    var waveStart = baseR * 1.38
+                    var maxWaveH = baseR * 0.72
+                    if (cx - waveStart > barCount * barGap * 0.6) {
+                        for (var side = -1; side <= 1; side += 2) {
+                            for (var b = 0; b < barCount; b++) {
+                                var frac = b / Math.max(1, barCount - 1)
+                                var env = Math.sin((1.0 - frac) * Math.PI * 0.85 + 0.15)
+                                // Zero fake waves when silent: energy == 0 -> tiny calm dot baseline
+                                var amp = energy > 0.008
+                                    ? (0.12 + energy * env * (0.65 + 0.35 * Math.abs(Math.sin(t * 4.5 + b * 0.75 * side))))
+                                    : 0.025
+                                var bh = Math.max(4, amp * maxWaveH)
+                                var bx = cx + side * (waveStart + b * barGap)
+                                var alpha = energy > 0.008 ? (0.35 + (1.0 - frac) * 0.60) : (0.14 + (1.0 - frac) * 0.16)
+                                ctx.fillStyle = speaking && (b % 3 === 0) ? "rgba(240,249,255," + alpha.toFixed(3) + ")" : rgba(c2, alpha)
+                                ctx.beginPath()
+                                ctx.roundedRect(bx - 1.5, cy - bh * 0.5, 3, bh, 1.5, 1.5)
+                                ctx.fill()
+                            }
+                        }
+                    }
+
+                    // 2. Volumetric outer aura
+                    var aura = ctx.createRadialGradient(cx, cy, baseR * 0.25, cx, cy, baseR * 1.75)
+                    aura.addColorStop(0.0, rgba(c2, 0.34 + energy * 0.22))
+                    aura.addColorStop(0.45, rgba(c1, 0.16 + energy * 0.12))
+                    aura.addColorStop(1.0, "rgba(0,0,0,0)")
+                    ctx.fillStyle = aura
+                    ctx.beginPath()
+                    ctx.arc(cx, cy, baseR * 1.75, 0, Math.PI * 2)
+                    ctx.fill()
+
+                    // 3. Three tilted 3D orbital rings
+                    var rings = [
+                        { tilt: -0.38, sy: 0.36, scale: 1.28, speed: 1.0, lw: 1.6, alpha: 0.65 },
+                        { tilt:  0.44, sy: 0.42, scale: 1.18, speed: -0.75, lw: 1.2, alpha: 0.48 },
+                        { tilt:  1.12, sy: 0.30, scale: 1.35, speed: 0.55, lw: 1.0, alpha: 0.32 }
+                    ]
+                    for (var ri = 0; ri < rings.length; ri++) {
+                        var rg = rings[ri]
+                        ctx.save()
+                        ctx.translate(cx, cy)
+                        ctx.rotate(rg.tilt + Math.sin(t * 0.35 + ri) * 0.06)
+                        ctx.scale(1.0, rg.sy)
+                        ctx.beginPath()
+                        ctx.arc(0, 0, baseR * rg.scale, 0, Math.PI * 2)
+                        ctx.strokeStyle = rgba(c1, rg.alpha * 0.45)
+                        ctx.lineWidth = rg.lw
+                        ctx.stroke()
+
+                        // Bright orbiting arc highlight
+                        var a0 = t * rg.speed + ri * 2.1
+                        ctx.beginPath()
+                        ctx.arc(0, 0, baseR * rg.scale, a0, a0 + Math.PI * 0.55)
+                        ctx.strokeStyle = speaking ? "rgba(240,249,255,0.88)" : rgba(c2, rg.alpha + 0.25)
+                        ctx.lineWidth = rg.lw + 0.8
+                        ctx.stroke()
+                        ctx.restore()
+                    }
+
+                    // 4. 3D sphere body (Fresnel rim + dark glass core)
+                    var sphere = ctx.createRadialGradient(
+                        cx - baseR * 0.26, cy - baseR * 0.28, baseR * 0.08,
+                        cx, cy, baseR
+                    )
+                    sphere.addColorStop(0.0, speaking ? "rgba(255,255,255,0.95)" : rgba(c2, 0.90))
+                    sphere.addColorStop(0.32, rgba(c1, 0.68))
+                    sphere.addColorStop(0.74, "rgba(8,18,44,0.86)")
+                    sphere.addColorStop(0.95, rgba(c2, 0.52))
+                    sphere.addColorStop(1.0, rgba(c1, 0.12))
+                    ctx.fillStyle = sphere
+                    ctx.beginPath()
+                    ctx.arc(cx, cy, baseR, 0, Math.PI * 2)
+                    ctx.fill()
+
+                    // 5. 3D Fibonacci particle lattice rotating across the sphere
+                    function project3d(px, py, pz) {
+                        var xr = px * Math.cos(t) - pz * Math.sin(t)
+                        var zr = px * Math.sin(t) + pz * Math.cos(t)
+                        var yr = py * Math.cos(0.24) - zr * Math.sin(0.24)
+                        var zz = py * Math.sin(0.24) + zr * Math.cos(0.24)
+                        var persp = 2.6 / (2.6 - zz * 0.26)
+                        return [cx + xr * baseR * 0.94 * persp, cy + yr * baseR * 0.94 * persp, zz]
+                    }
+
+                    var pCount = minDim < 400 ? 180 : 320
+                    for (var i = 0; i < pCount; i++) {
+                        var py = 1.0 - (i / (pCount - 1)) * 2.0
+                        var pr = Math.sqrt(Math.max(0.0, 1.0 - py * py))
+                        var phi = i * 2.399963229728653
+                        var pt = project3d(Math.cos(phi) * pr, py, Math.sin(phi) * pr)
+                        var depth = (pt[2] + 1.0) * 0.5
+                        var pSize = (0.65 + depth * 1.65) * (1.0 + energy * 0.35)
+                        ctx.fillStyle = (speaking && depth > 0.78)
+                            ? "rgba(255,255,255," + (0.45 + depth * 0.52).toFixed(3) + ")"
+                            : rgba(depth > 0.6 ? c2 : c1, 0.16 + depth * 0.74)
+                        ctx.beginPath()
+                        ctx.arc(pt[0], pt[1], pSize, 0, Math.PI * 2)
+                        ctx.fill()
+                    }
+
+                    // 6. Floating fine ambient particles outside the orb
+                    var floatCount = 22
+                    for (var f = 0; f < floatCount; f++) {
+                        var ang = f * 0.285 * Math.PI + t * (0.22 + (f % 3) * 0.08)
+                        var dist = baseR * (1.16 + (f % 5) * 0.12 + Math.sin(t * 0.8 + f) * 0.04)
+                        var fx = cx + Math.cos(ang) * dist
+                        var fy = cy + Math.sin(ang) * dist * 0.78
+                        var fa = 0.22 + 0.38 * (0.5 + 0.5 * Math.sin(t * 1.4 + f * 1.7))
+                        ctx.fillStyle = rgba(c2, fa)
+                        ctx.beginPath()
+                        ctx.arc(fx, fy, 1.2 + (f % 3) * 0.55, 0, Math.PI * 2)
+                        ctx.fill()
+                    }
+
+                    // 7. Glowing core pulse
+                    var coreR = baseR * (0.28 + energy * 0.14 + Math.sin(t * 2.1) * 0.02)
+                    var coreGrad = ctx.createRadialGradient(cx, cy, 0, cx, cy, coreR)
+                    coreGrad.addColorStop(0.0, "rgba(255,255,255,0.92)")
+                    coreGrad.addColorStop(0.45, rgba(c2, 0.65))
+                    coreGrad.addColorStop(1.0, "rgba(0,0,0,0)")
+                    ctx.fillStyle = coreGrad
+                    ctx.beginPath()
+                    ctx.arc(cx, cy, coreR, 0, Math.PI * 2)
+                    ctx.fill()
+                }
+                onWidthChanged: requestPaint()
+                onHeightChanged: requestPaint()
+                Component.onCompleted: requestPaint()
+            }
+
+            // State indicator pill directly beneath the Energy Orb
+            Row {
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.bottom: parent.bottom
+                anchors.bottomMargin: 6
+                spacing: 8
+                Rectangle {
+                    width: 8; height: 8; radius: 4
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: yaverPage.secondaryColor
+                    Behavior on color { ColorAnimation { duration: 300 } }
+                }
+                Text {
+                    objectName: "yaverStateLabel"
+                    text: yaverPage.stateLabelTr
+                    color: "#e2e8f0"
+                    font.pixelSize: 13
+                    font.weight: Font.Medium
+                    font.letterSpacing: 0.6
+                }
+            }
+
+            // Animation timer — strictly pauses when page is hidden or window minimized/inactive
+            Timer {
+                id: orbTimer
+                interval: (backend && backend.animationQuality === 0) ? 66 : 33
+                running: yaverPage.animate && yaverPage.visible && Qt.application.state === Qt.ApplicationActive
+                repeat: true
+                onTriggered: {
+                    var step = (yaverPage.assistantState === "thinking") ? 0.028
+                             : (yaverPage.assistantState === "speaking") ? (0.018 + yaverPage.smoothAudio * 0.032)
+                             : (yaverPage.assistantState === "listening") ? (0.014 + yaverPage.smoothAudio * 0.024)
+                             : 0.008
+                    orbStage.phase += step
+                    orbCanvas.requestPaint()
+                }
+            }
+        }
+
+        // Optional live speech subtitle
+        Item {
+            id: subtitleContainer
+            anchors.bottom: controlDock.top
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottomMargin: 16
+            height: yaverPage.showSubtitles && yaverPage.subtitleText.length > 0 ? Math.min(72, subtitleTextItem.implicitHeight + 16) : 0
+            clip: true
+            Behavior on height { NumberAnimation { duration: 180 } }
+
+            Text {
+                id: subtitleTextItem
+                objectName: "yaverSubtitleText"
+                anchors.centerIn: parent
+                width: Math.min(parent.width - 64, 720)
+                text: yaverPage.subtitleText
+                color: "#e2e8f0"
+                font.pixelSize: 14
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+                maximumLineCount: 3
+                elide: Text.ElideRight
+            }
+        }
+
+        // Clean bottom floating control dock (Mic, Mute, Stop, Subtitles, Settings)
+        Rectangle {
+            id: controlDock
+            objectName: "yaverControlDock"
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: yaverPage.width < 900 ? 18 : 26
+            height: 58
+            width: dockRow.implicitWidth + 32
+            radius: 29
+            color: "#0b1326"
+            border.color: Qt.rgba(yaverPage.secondaryColor.r, yaverPage.secondaryColor.g, yaverPage.secondaryColor.b, 0.28)
+
+            RowLayout {
+                id: dockRow
+                anchors.centerIn: parent
+                spacing: 12
+
+                // Primary Microphone Listen/Stop button
+                Rectangle {
+                    objectName: "yaverMicButton"
+                    width: 44; height: 44; radius: 22
+                    color: yaverPage.micActive ? yaverPage.primaryColor : "#162038"
+                    border.color: yaverPage.secondaryColor
+                    border.width: yaverPage.micActive ? 2 : 1
+                    LineIcon { anchors.centerIn: parent; width: 20; height: 20; kind: "mic"; ink: "#f8fafc" }
+                    MouseArea {
+                        id: micMouse
+                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            if (!backend || !backend.voice) return
+                            if (!backend.voice.enabled) backend.voice.setEnabled(true)
+                            if (backend.voice.active) backend.voice.stop("explicit_stop", "yaver_page")
+                            else backend.voice.start(true)
+                        }
+                    }
+                    ToolTip.visible: micMouse.containsMouse
+                    ToolTip.text: yaverPage.micActive ? "Dinlemeyi durdur" : "Mikrofonu başlat"
+                }
+
+                // Mute / Unmute toggle
+                Rectangle {
+                    objectName: "yaverMuteButton"
+                    height: 36; radius: 18
+                    implicitWidth: muteLbl.implicitWidth + 24
+                    color: !yaverPage.micEnabled ? "#7f1d1d" : (muteMouse.containsMouse ? "#1e293b" : "#111c33")
+                    border.color: !yaverPage.micEnabled ? "#ef4444" : "#334155"
+                    Text {
+                        id: muteLbl
+                        anchors.centerIn: parent
+                        text: yaverPage.micEnabled ? "Sustur" : "Sesi Aç"
+                        color: "#f1f5f9"
+                        font.pixelSize: 12
+                        font.weight: Font.Medium
+                    }
+                    MouseArea {
+                        id: muteMouse
+                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            if (backend && backend.voice) backend.voice.setEnabled(!backend.voice.enabled)
+                        }
+                    }
+                }
+
+                // Stop / Interrupt button
+                Rectangle {
+                    objectName: "yaverStopButton"
+                    height: 36; radius: 18
+                    implicitWidth: stopLbl.implicitWidth + 24
+                    color: stopMouse.containsMouse ? "#1e293b" : "#111c33"
+                    border.color: "#334155"
+                    opacity: (yaverPage.isBusy || yaverPage.assistantState === "speaking" || yaverPage.micActive) ? 1.0 : 0.45
+                    Text {
+                        id: stopLbl
+                        anchors.centerIn: parent
+                        text: "Durdur"
+                        color: "#f1f5f9"
+                        font.pixelSize: 12
+                        font.weight: Font.Medium
+                    }
+                    MouseArea {
+                        id: stopMouse
+                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            if (!backend) return
+                            if (backend.voice) {
+                                backend.voice.interruptSpeech()
+                                if (backend.voice.active) backend.voice.stop("explicit_stop", "yaver_page")
+                            }
+                            if (backend.busy && backend.cancelTurn) backend.cancelTurn()
+                        }
+                    }
+                }
+
+                // Subtitles toggle
+                Rectangle {
+                    objectName: "yaverSubtitlesButton"
+                    height: 36; radius: 18
+                    implicitWidth: subLbl.implicitWidth + 24
+                    color: yaverPage.showSubtitles ? "#162a4a" : "#111c33"
+                    border.color: yaverPage.showSubtitles ? yaverPage.secondaryColor : "#334155"
+                    Text {
+                        id: subLbl
+                        anchors.centerIn: parent
+                        text: "Altyazı"
+                        color: "#f1f5f9"
+                        font.pixelSize: 12
+                    }
+                    MouseArea {
+                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                        onClicked: yaverPage.showSubtitles = !yaverPage.showSubtitles
+                    }
+                }
+
+                // Settings shortcut
+                Rectangle {
+                    objectName: "yaverSettingsButton"
+                    width: 36; height: 36; radius: 18
+                    color: setMouse.containsMouse ? "#1e293b" : "#111c33"
+                    border.color: "#334155"
+                    LineIcon { anchors.centerIn: parent; width: 16; height: 16; kind: "settings"; ink: "#cbd5e1" }
+                    MouseArea {
+                        id: setMouse
+                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: yaverPage.openVoiceSettingsRequested()
+                    }
+                    ToolTip.visible: setMouse.containsMouse
+                    ToolTip.text: "Ses ve uyandırma ayarları"
+                }
+            }
+        }
+    }
+
+    // Esc exits fullscreen cleanly
+    Shortcut {
+        sequence: "Escape"
+        enabled: yaverPage.visible && yaverPage.fullscreenActive
+        onActivated: yaverPage.toggleFullscreenRequested()
+    }
+}
