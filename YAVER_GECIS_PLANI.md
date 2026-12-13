@@ -1,6 +1,6 @@
 # Yaver Linux — Teknik Geçiş Araştırması ve Plan
 
-**Durum:** Öneri hazır. Bu belge yalnızca plan içerir. Yeni depo oluşturulmadı ve toplu isim değişikliği yapılmadı. Geçişe sahibin onayından sonra başlanacak.
+**Durum:** Uygulandı (14 Aralık 2026, AGY). Bağımsız `~/Projects/yaver-linux` projesi ve açık kaynak `yafes1923/yaver-linux` (GPL-3.0) deposu oluşturuldu; kullanıcı verileri güvenle kopyalanıp doğrulandı; eski `~/Projects/jarvis-linux` geri dönüş için korundu. Ayrıntılar: `SON_RAPOR.md` ve `DEVIR_DURUMU.md`.
 **Tarih:** 13 Aralık 2026.
 **Kaynak:** `local/phase6-handoff-20261213` dalındaki çalışma ağacının taraması (src, tools, packaging, kullanıcı birimleri, istemci kayıtları).
 

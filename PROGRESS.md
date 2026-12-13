@@ -1,0 +1,26 @@
+# Yaver Linux — Geliştirme İlerleme Günlüğü
+
+**Etkin faz:** Faz 6 son kabuller + Yaver Linux geçişi tamamlandı (Faz 7'ye geçilmedi).
+
+## 14 Aralık 2026 · 00.36 TSİ — Yaver Linux Otonom Geçiş, Enerji Küresi Ekranı, "Yaver uyan" ve Açık Kaynak Yayın (AGY)
+
+- **Yedekleme ve geri yükleme doğrulaması:** Geçiş öncesi `~/Yedekler/jarvis-linux/2026-12-13-pre-yaver-transition` altında tam Git paketi (`--all`), çalışma ağacı yaması, izlenmeyen dosyalar, SHA256SUMS ve tüm SQLite veritabanlarının (`PRAGMA integrity_check = ok`) 0600 izinli yedeği alındı; geçici klasörde `src/` birebir doğrulandı. Eski `~/Projects/jarvis-linux` projesi hiç değiştirilmeden korundu.
+- **Test artıkları temizlendi (geri alınabilir):** `jubalh-nudoku`, `Orama-Interactive-Pixelorama`, bunların `.desktop` kayıtları, `~/Belgeler/nudoku*.pdf` ve `tht_tmp_imgs` `gio trash` ile KDE Çöp'e taşındı; `kbuildsycoca6` yenilendi. `JustArchiNET-ArchiSteamFarm` ve kullanıcı dosyalarına dokunulmadı.
+- **Bağımsız Yaver Linux projesi ve tamamen Türkçe adlandırma (`~/Projects/yaver-linux`):**
+  - Python paketi `yaver_linux`, komut `yaver`, masaüstü kimliği `yaver-linux`, servisler `yaver-muhafiz.service` ve `yaver-zamanlayici.service/.timer`, Polkit `org.yaverlinux.{yonetim,muhafiz,paketler}`, D-Bus `org.yaverlinux.*`, MCP `yaver-cekirdek-mcp` / `yaver-bilgisayar-denetimi`.
+  - Görünen bütün arayüz adları Türkçe: **Yaver Linux**, **Yaver**, **Muhafız**, **Tam Yetki**, **Yalnız Öneri / Öneri**, **Çekirdek**.
+  - KWallet okuma yedeği (`yaver-linux` yoksa salt-okunur `jarvis-linux` okuma), bağımsız `.venv` (58 paket, Python 3.14.10) ve özgün GPL-3.0 SVG simgeleri (`assets/yaver-linux.svg`, `yaver-tray-active.svg`).
+- **Kalan otonom hataların kök neden çözümleri:**
+  - `network/budget_status.py`: Yük altındaki aralıklı `budget_status` hatası düzeltildi (SQLite okuma zaman aşımı `0.1 → 0.5 sn`, 6 adımlı kararlı yeniden deneme; 5×7 = 35/35 geçti).
+  - `learning/distiller.py`: `packages.run_user_release` içindeki `output_dir` ve `packages.build_user_release_from_source` içindeki `features` teknik ayrıntılarının öğrenilmiş ders olarak korunması (`packages:sandbox_output_dir`).
+  - `agent/strategy_monitor.py`: Açılış ekranı/bağlantı tıklamasıyla beklenmedik tarayıcıya (Brave/Firefox) geçişte `Yanlış tıklama koruması` uyarısı.
+  - `agent/codex_runtime.py`: Eylem dürüstlüğü (öncesi kanıtlanmayan durum için "önceden vardı" iddiası yasağı) ve kişisel Brave profil/oturum koruması kuralları; sistem istemi bütçesi 36.000 karakter altında korundu.
+  - `audio/pronunciation.py`: "Yaver" ve "Muhafız" Türkçe telaffuzu düzeltildi (eski "Carvis/Gardiyın" kaldırıldı).
+  - `agent/guardian_daemon.py`, `agent/kwin_rules.py`, `agent/desktop_control.py`, `agent/desktop_backend.py`, `memory_store.py`, `desktop_notifications.py`, `app.py`: Yeni ad alanı, odak çözümleme ve test ortamı yan etki koruması düzeltildi.
+- **"Yaver uyan" yerel uyandırma sistemi:** Varsayılan uyandırma komutu `"Yaver uyan"` yapıldı; CC BY-NC-SA 4.0 `hey_jarvis_v0.1.onnx` bağımlılığı tamamen kaldırıldı; Silero VAD v6 + yerel `faster-whisper` (`hotwords='Yaver uyan'`) ile çevrimdışı Piper ses testi geçti. Hoparlörden sesli test yapılmadı.
+- **Özel "Yaver" Enerji Küresi ekranı (`ui/YaverPage.qml`):** Sol menüye `"Yaver"` sayfası eklendi. Derin siyah/lacivert zemin, 3B hisli enerji küresi, yörünge çizgileri, parçacıklar, gerçek ses seviyesine bağlı iki yanlı ses dalgaları, 6 gerçek durum rengi (mavi/turkuaz/mor/parlak mavi-beyaz/kırmızı/amber), minimal saat, gerçek hava durumu, altyazı, alt kontrol çubuğu ve tam ekran desteği. Sayfa gizlenince animasyon durur (**%0,0 boşta CPU**).
+- **Temiz kurulum ve kaldırma:** `kur.sh`, `kaldir.sh`, `tools/install_desktop_entry.py` (SVG + 512×512 PNG, `desktop-file-validate` geçti) ve Türkçe kurulum sihirbazı doğrulandı.
+- **Güvenli veri aktarımı ve servis ayrımı:** `jarvis-guardian.service` ve `jarvis-scheduler.timer` silinmeden durduruldu; tüm SQLite veritabanları `.backup` + `PRAGMA integrity_check = ok` ile kopyalandı; HMAC anahtarı (0600) korundu (**67 hazır beceri + 1 öğrenilmiş = 68 etkin, 73 bölüm, 43 ders, 4 hafıza notu, 50 konuşma, 154 mesaj birebir doğrulandı**). `yaver-muhafiz.service` etkinleştirildi (`active (running)`, 31 MiB RAM).
+- **Gerçek KDE Plasma Wayland kabulü (`.dev/2026-12-14-yaver-accept/`):** 10 sayfanın tamamı **0 QML uyarısı/hatası** ile açıldı; 1920×1080 (beklemede + konuşurken) ve 860×720 küçük pencere ekran görüntüleri alındı; başlangıç PSS **401,96 MiB**, Enerji Küresi aktifken **441,87 MiB / %22,36 CPU**, sayfa değiştirince **%0,0 CPU**, çıkışta **0 artık çocuk süreç**.
+- **Açık kaynak GitHub deposu (`GPL-3.0-or-later`):** `LICENSE`, `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `THIRD_PARTY_NOTICES.md`, `.gitignore` hazırlandı. Sır/kişisel veri/sembolik bağ taraması **0 bulgu** ile geçti. `https://github.com/yafes1923/yaver-linux` herkese açık olarak oluşturuldu ve normal commit/push (`7913e71`) ile yayınlandı.
+- **Tam regresyon:** Toplam **2.369 test**: tek koşuda (`tools/run_tests.py`) **2.363 geçti, 2 başarısız, 4 atlandı** (`731,7 sn`); bu 2 test (`test_memory_real_usage`, `test_pocket_portable_dec7`) bağımsız `unittest` koşusunda **12/12 geçti** (etkin toplam **2.365 başarılı, 0 kalıcı hata, 4 atlanan**).
