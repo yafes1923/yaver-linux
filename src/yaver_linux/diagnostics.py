@@ -461,3 +461,32 @@ def report(info, metrics, events, services, memory_summary=None):
     if memory_summary:
         data['bellek_tanılama'] = memory_summary
     return sanitize('Yaver Linux tanılama raporu\n' + json.dumps(data, ensure_ascii=False, indent=2))
+
+
+class HeapTrimScheduler:
+    """One owned, coalescing trim timer. Repeated requests (conversation switches, new chats, screen
+    share stops) restart the same timer instead of queueing a full gc.collect() + malloc_trim each; the
+    timer dies with its owner and `stop()` closes it, so a closed Controller never trims later."""
+
+    def __init__(self, owner, trim=None):
+        from PySide6.QtCore import QTimer
+        self._trim = trim
+        self._timer = QTimer(owner)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(lambda: (self._trim or trim_native_heap)())
+        self._closed = False
+
+    def schedule(self, delay_ms: int = 250) -> None:
+        if self._closed:
+            return
+        try:
+            self._timer.start(max(0, int(delay_ms)))
+        except RuntimeError:  # owner already deleted
+            self._closed = True
+
+    def stop(self) -> None:
+        self._closed = True
+        try:
+            self._timer.stop()
+        except RuntimeError:
+            pass

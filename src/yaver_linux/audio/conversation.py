@@ -4,13 +4,15 @@ import importlib.util
 import math
 from pathlib import Path
 import time
-from PySide6.QtCore import QObject, Property, Signal, Slot, Qt, QCoreApplication, QMicrophonePermission, QTimer, QUrl
+from PySide6.QtCore import QObject, Property, Signal, Slot, Qt, QCoreApplication, QFileSystemWatcher, QMicrophonePermission, QTimer, QUrl
 from ..jobs import JsonWorker
+from .mixer_state import OutputMixerState, inspect_yaver_output_mixer_state, wireplumber_stream_properties_path
 from .models import stt_files, tts_files, discover_models, local_model_path
 
 
 class VoiceConversation(QObject):
     changed = Signal()
+    levelsChanged = Signal()
     message = Signal(str)
     bargeInDetected = Signal(float)
     wakeWordActivated = Signal(str, float)
@@ -128,9 +130,16 @@ class VoiceConversation(QObject):
         self._wake_capture_timer.setSingleShot(True)
         self._wake_capture_timer.timeout.connect(self._begin_capture)
         self._wake_session = False
+        # Read-only KDE/WirePlumber per-app output mute/volume state (NEVER modifies audio settings)
+        self._mixer_state = OutputMixerState()
+        self._mixer_watcher = QFileSystemWatcher(self)
+        self._mixer_watcher.fileChanged.connect(self._on_mixer_state_file_changed)
+        self._mixer_watcher.directoryChanged.connect(self._on_mixer_state_file_changed)
+        self._attach_mixer_watcher()
         if audio:
             self._wire_audio()
         QTimer.singleShot(0, self.checkModels)
+        QTimer.singleShot(50, self.refreshOutputStreamState)
 
     @Property(str, notify=changed)
     def state(self): return self._state
@@ -182,10 +191,51 @@ class VoiceConversation(QObject):
                 'available':'Mikrofon bağlı · Yaver dinlemiyor', 'missing':'Mikrofon bulunamadı',
                 'denied':'Mikrofon izni reddedildi', 'error':'Mikrofon veya ses servisi hatası'}.get(self._availability, 'Yaver dinlemiyor')
 
-    @Property(float, notify=changed)
+    @Property(float, notify=levelsChanged)
     def inputLevel(self): return self._input_level
-    @Property(float, notify=changed)
+    @Property(float, notify=levelsChanged)
     def outputLevel(self): return self._output_level
+    @Property(bool, notify=changed)
+    def outputStreamMuted(self): return bool(self._mixer_state.muted or self._mixer_state.system_muted)
+    @Property(int, notify=changed)
+    def outputStreamVolumePct(self): return int(self._mixer_state.volume_pct)
+    @Property(str, notify=changed)
+    def outputStreamWarning(self): return str(self._mixer_state.warning_tr or '')
+
+    def _attach_mixer_watcher(self):
+        try:
+            wp_path = wireplumber_stream_properties_path()
+            if wp_path.parent.is_dir():
+                self._mixer_watcher.addPath(str(wp_path.parent))
+            if wp_path.is_file():
+                self._mixer_watcher.addPath(str(wp_path))
+        except Exception:
+            pass
+
+    def _on_mixer_state_file_changed(self, _path=''):
+        if self._closed:
+            return
+        self._attach_mixer_watcher()
+        self.refreshOutputStreamState()
+
+    @Slot()
+    def refreshOutputStreamState(self):
+        """Read-only check of KDE/WirePlumber mute & low-volume state for Yaver's audio output."""
+        if self._closed:
+            return
+        playing = bool(self._state in ('speaking', 'synthesizing') or getattr(self.audio, '_playing', False))
+        worker_pid = getattr(self.audio, 'worker_pid', None)
+        try:
+            state = inspect_yaver_output_mixer_state(
+                check_live=playing,
+                check_system_sink=False,
+                worker_pid=worker_pid,
+            )
+        except Exception:
+            return
+        if state != self._mixer_state:
+            self._mixer_state = state
+            self.changed.emit()
     @Property(str, notify=changed)
     def transcript(self): return self._transcript
 
@@ -441,7 +491,13 @@ class VoiceConversation(QObject):
             return 'Mikrofon izni reddedildi; uyandırma kelimesi durduruldu.'
         if self._active:
             return 'Aktif sesli görüşme sürüyor (uyandırma beklemede).'
-        engine = 'openWakeWord ONNX' if self.wakeWordModelsInstalled else 'Silero VAD + yerel kısa doğrulama'
+        from .wake_word import wakeword_model_status
+        st = wakeword_model_status(self._project_models)
+        engine = (
+            'openWakeWord ONNX'
+            if (st.get('engine') == 'openwakeword_onnx' and bool(st.get('present')))
+            else 'Silero VAD + yerel kısa doğrulama'
+        )
         if self._wake_listening:
             return f"Etkin · 'Yaver uyan' bekleniyor ({engine})."
         return f"Etkin · Hazırlanıyor ({engine})."
@@ -614,7 +670,10 @@ class VoiceConversation(QObject):
             return
         from .wake_word import match_wake_phrase
         matched, remainder = match_wake_phrase(str(result.get('text', '')).strip())
-        self.diagnostic.emit('Yerel uyandırma doğrulandı' if matched else 'Yerel uyandırma eşleşmedi',
+        rejected = bool(result.get('wakeRejected'))
+        matched = matched and not rejected
+        self.diagnostic.emit('Yerel uyandırma doğrulandı' if matched else
+                             ('Yerel uyandırma ikinci çözümlemede reddedildi' if rejected else 'Yerel uyandırma eşleşmedi'),
                              {'seconds': result.get('seconds', 0)})
         if matched:
             score, engine, lat, start = self._wake_pending_meta
@@ -1026,7 +1085,7 @@ class VoiceConversation(QObject):
 
     def reply(self, text, successful=True, voice_turn=False,detailed=False, speak_failure=False):
         if self._closed: return
-        if voice_turn and self.continuous and self._state in ('transcribing', 'stt_permission'):
+        if voice_turn and self.continuous and self._state in ('listening', 'transcribing', 'stt_permission'):
             self._reply_during_recognition = (
                 (text, successful), {'voice_turn': voice_turn, 'detailed': detailed, 'speak_failure': speak_failure},
             )
@@ -1532,9 +1591,12 @@ class VoiceConversation(QObject):
             return
         if self._state not in ('thinking', 'synthesizing', 'speaking'):
             return
+        was_speaking_or_streaming = bool(self._stream_speech_active or self._state in ('speaking', 'synthesizing'))
         self._speaking_announcement = False
         self._finish_greeting(False, 'barge_in')
         self._clear_stream_speech()
+        if was_speaking_or_streaming and self.awaiting_reply:
+            self._mute_reply = True
         self.recovery_timer.stop()
         self.phase_timer.stop()
         self.resume_timer.stop()
@@ -1545,6 +1607,7 @@ class VoiceConversation(QObject):
         self.tts.cancel()
         self.stopOutput.emit()
         self._output_level = 0.0
+        self.levelsChanged.emit()
         self._transcript = ''
         self._set('listening', 'Sözün algılandı · Seni dinliyorum…')
         if self._mic:
@@ -1647,6 +1710,7 @@ class VoiceConversation(QObject):
         if self._state=='thinking' and self.awaiting_reply:
             self.tts.cancel();self.stopOutput.emit()
             self._output_level = 0.0
+            self.levelsChanged.emit()
             self._status='Ses susturuldu · Metin yanıtı bekleniyor, ardından tekrar dinlenecek'
             self.changed.emit();return
         if self._state in ('speaking','synthesizing','relistening','transcribing','stt_permission'):
@@ -1658,6 +1722,7 @@ class VoiceConversation(QObject):
             self.tts.cancel()
             self.stopOutput.emit()
             self._output_level = 0.0
+            self.levelsChanged.emit()
             if continuous and self._full_duplex_active() and self._mic:
                 self.awaiting_reply = False
                 self._pending_pcm = b''
@@ -1681,6 +1746,7 @@ class VoiceConversation(QObject):
         else:
             self.tts.cancel();self.stopOutput.emit()
             self._output_level = 0.0
+            self.levelsChanged.emit()
             self.changed.emit()
 
     def _devices(self, inputs, outputs):
@@ -1726,14 +1792,18 @@ class VoiceConversation(QObject):
         self.changed.emit()
 
     def _input_meter(self, value):
-        self._input_level = value if (self._mic and (self._state == 'listening' or self._full_duplex_active())) else 0
+        new_val = value if (self._mic and (self._state == 'listening' or self._full_duplex_active())) else 0.0
         if self._mic and self._state == 'listening' and value >= max(0.012, self.vadThreshold * 0.85):
             self._last_user_voice_mono = time.monotonic()
-        self.changed.emit()
+        if new_val != self._input_level:
+            self._input_level = new_val
+            self.levelsChanged.emit()
 
     def _output_meter(self, value):
-        self._output_level = value if self._state == 'speaking' else 0
-        self.changed.emit()
+        new_val = value if self._state == 'speaking' else 0.0
+        if new_val != self._output_level:
+            self._output_level = new_val
+            self.levelsChanged.emit()
 
     def _set(self, state, status):
         previous=self._state
@@ -1797,6 +1867,7 @@ class VoiceConversation(QObject):
         self.stopOutput.emit()
         self._mic = False
         self._input_level = self._output_level = 0.0
+        self.levelsChanged.emit()
 
     @Slot()
     def stop(self, reason: str = 'explicit_stop', initiator: str = 'voice'):

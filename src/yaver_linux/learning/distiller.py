@@ -445,8 +445,34 @@ class LearningDistiller:
                 elif res.get("quarantined"):
                     quarantined_ids.append(str(res["id"]))
 
-        # 5. Verified first-attempt success with concrete tool chain -> reusable working_method
-        elif ep.outcome_class == "first_attempt_success" and ep.tool_chain:
+        # 4b. Pure tool-order recovery: files.write_text failed before files.mkdir succeeded -> actionable active rule.
+        if ep.outcome_class == "recovered_success" and ep.superseded_failures:
+            failed_caps_set = {str(f.get("cap") or f.get("capability") or "") for f in ep.superseded_failures if isinstance(f, dict)}
+            ok_caps_set = {str(t.get("cap") or t.get("capability") or "") for t in _verified_tools(ep)}
+            if "files.write_text" in failed_caps_set and "files.mkdir" in ok_caps_set:
+                mk_res = self.store.upsert_lesson(
+                    kind="working_method",
+                    scope_key="files:mkdir_before_write",
+                    title_tr="Alt klasöre dosya yazmadan önce klasör oluşturma",
+                    lesson_tr=(
+                        "Yeni bir alt klasör içine dosya veya taslak yazmadan önce hedef klasörü `files.mkdir` ile oluştur; "
+                        "doğrudan `files.write_text` çağırmak üst klasör yoksa gereksiz hata üretir."
+                    ),
+                    alternative_tr="files.mkdir",
+                    source_origin="recovered_episode",
+                    provider_origin=ep.provider or "shared",
+                    trust_tier="verified_auto",
+                    status="active",
+                    alpha_delta=2.0,
+                    episode_id=episode_id,
+                )
+                if mk_res.get("ok"):
+                    created_ids.append(str(mk_res["id"]))
+                elif mk_res.get("quarantined"):
+                    quarantined_ids.append(str(mk_res["id"]))
+
+        # 5. Verified success (first-attempt OR recovered) with concrete technique/domain pattern -> reusable working_method
+        if ep.outcome_class in ("first_attempt_success", "recovered_success") and ep.tool_chain:
             verified_tools = _verified_tools(ep)
             ok_caps = [
                 str(t.get("cap") or t.get("capability") or "").strip()
@@ -457,7 +483,15 @@ class LearningDistiller:
                             if (t.get("cap") or t.get("capability")) == "browser.verify_preview_images"), None)
             own = _own_experience(ep, verified_tools)
             technique = next((t for t in verified_tools if _verified_technique(t)), None)
-            if unique_caps and (preview or technique or len(unique_caps) >= 2):
+            cap_set_pre = set(unique_caps)
+            has_concrete_recipe = bool(
+                preview
+                or technique
+                or (cap_set_pre & {"packages.install_user_release", "packages.build_user_release_from_source", "packages.update_user_release", "packages.run_user_release"})
+                or (cap_set_pre & {"system.process_network_usage", "system.diagnose_network_dns", "system.network_quality"})
+                or any(c.startswith("kde.") and c != "kde.inspect_desktop" for c in cap_set_pre)
+            )
+            if unique_caps and (has_concrete_recipe or (ep.outcome_class == "first_attempt_success" and len(unique_caps) >= 2)):
                 scope = _extract_domain_scope(ep.goal_signature, ep.domain_tags, verified_tools)
                 _domain_tr_map = {
                     "files": "dosya ve klasör",
@@ -478,7 +512,8 @@ class LearningDistiller:
                 primary_tr = humanize_capability(primary_capability)
                 primary_title = (primary_tr[0].upper() + primary_tr[1:]) if primary_tr else "Doğrulanmış işlem"
                 human_steps = list(dict.fromkeys(
-                    h for h in (humanize_capability(c) for c in unique_caps[:6]) if h and h != "ilgili işlem"
+                    h for h in (humanize_capability(c) for c in unique_caps[:6])
+                    if h and h != "ilgili işlem"
                 ))
                 steps = " → ".join(human_steps[:5])
                 if not preview and not technique and len(human_steps) < 2:

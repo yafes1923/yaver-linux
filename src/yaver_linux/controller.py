@@ -475,6 +475,8 @@ class Controller(QObject):
             self.conversationOpened.emit()
             if not self._busy:
                 self.sendMessage(txt)
+            else:
+                self._provider_error("Yaver şu an başka bir yanıt hazırlıyor; mevcut işlem bitince Muhafız incelemesini tekrar başlatabilirsin.")
         self._automation_bridge.investigationRequested.connect(_on_guardian_investigate)
         from .component_update_bridge import ComponentUpdateBridge
         self._component_updates = ComponentUpdateBridge(
@@ -680,6 +682,11 @@ class Controller(QObject):
         self._memory_timer.timeout.connect(self._sample_memory_diagnostics)
         self._memory_timer.start()
         self._reconnect_timer = QTimer(self)
+        # A spoken command waiting for a provider connection must not keep the orb "thinking" forever.
+        self._deferred_voice_timer = QTimer(self)
+        self._deferred_voice_timer.setSingleShot(True)
+        self._deferred_voice_timer.setInterval(20_000)
+        self._deferred_voice_timer.timeout.connect(self._expire_deferred_voice_command)
         self._reconnect_timer.setSingleShot(True)
         self._reconnect_timer.timeout.connect(self._retry_auto_reconnect)
         self._provider_suspend_timer = QTimer(self)
@@ -734,7 +741,8 @@ class Controller(QObject):
                 try:
                     self.preferences.set(startAtLogin=enabled)
                 except OSError:
-                    set_login_startup(self.startAtLogin, self._alternate_profile)
+                    set_login_startup(self.startAtLogin, self._alternate_profile,
+                                      ledger_dir=getattr(getattr(self._agent, 'guardian', None), 'runtime_dir', None))
                     raise
         except OSError:
             self._desktop_startup_error = 'Otomatik başlangıç ayarı kaydedilemedi.'
@@ -863,8 +871,7 @@ class Controller(QObject):
                     cb()
                 except Exception:
                     pass
-        from .diagnostics import trim_native_heap
-        QTimer.singleShot(250, trim_native_heap)
+        self._schedule_heap_trim(250)
 
     def _component_update_idle(self) -> bool:
         portal_input = self._agent.portal_input
@@ -1584,8 +1591,7 @@ class Controller(QObject):
         elif self._busy and (pending or native_pending):
             if self._assistant_index is not None:self._messages[self._assistant_index]['text']='Ekran paylaşımı durduruldu; analiz iptal edildi.'
             self._completed('interrupted')
-        from .diagnostics import trim_native_heap
-        QTimer.singleShot(300, trim_native_heap)
+        self._schedule_heap_trim(300)
 
     def _watch_authorized(self):
         model=next((m for m in self._models if m.get('id')==self._model),{})
@@ -6070,6 +6076,34 @@ class Controller(QObject):
         ):
             self.connectAntigravityAcp()
 
+    def _expire_deferred_voice_command(self) -> None:
+        if self._closed or not self._deferred_voice_command or self._authenticated:
+            return
+        self._deferred_voice_command = None
+        msg = 'Sağlayıcıya şu an bağlanılamadı; sesli isteğin gönderilmedi. Bağlantı kurulunca yeniden söyleyebilirsin.'
+        self._record('ses', 'Bağlantı beklenirken sesli istek zaman aşımına uğradı; istek gönderilmedi.')
+        self._voice.reply(msg, False, voice_turn=True, speak_failure=True)
+        self._status = msg
+        self.stateChanged.emit()
+
+    def _provider_connection_underway(self) -> bool:
+        """True only while a provider connection/sign-in is really in progress, so a deferred turn is sent later."""
+        if self._authenticated or self.loginPending or self._reconnect_timer.isActive():
+            return True
+        # A server process that already reported a failed sign-in is not progress: only a new attempt
+        # (which resets failure_category) or an interactive login can make the deferred turn sendable.
+        if getattr(self.provider, 'failure_category', '') in ('auth', 'model_auth'):
+            return False
+        if getattr(self.provider, 'stage', 'closed') in ('identity', 'server'):
+            return True
+        if self._chat_provider == 'antigravity_acp':
+            acp = self.acp_provider
+            return bool(getattr(self, '_acp_connect_scheduled', False) or getattr(acp, 'login_pending', False)
+                        or getattr(acp, 'stage', 'closed') in ('identity', 'server'))
+        if self._chat_provider == 'codex':
+            return bool(self.session.desired and (self.session.poll.isActive() or self.session.retry.isActive()))
+        return False
+
     def _retry_auto_reconnect(self) -> None:
         if self._closed or self._authenticated or self._busy or self.loginPending:
             return
@@ -6592,12 +6626,17 @@ class Controller(QObject):
         else:
             self._deferred_typed_command = (query, self._conversation_id, self.provider, self._mode)
             if not self._authenticated and not self.loginPending:
-                if decision.target_provider == 'codex':
-                    self.connectCodex()
-                elif decision.target_provider == 'antigravity_acp':
-                    self.connectAntigravityAcp()
+                if decision.target_provider == 'codex' and self.codex_provider.stage == 'closed':
+                    QTimer.singleShot(0, lambda: self.connectCodex() if (not self._closed and self._chat_provider == 'codex' and self.codex_provider.stage == 'closed') else None)
+                elif decision.target_provider == 'antigravity_acp' and not getattr(self, '_acp_connect_scheduled', False):
+                    self._acp_connect_scheduled = True
+                    QTimer.singleShot(0, self._run_scheduled_acp_connect)
                 elif decision.target_provider == 'openai_api':
-                    self.connectOpenAiApi()
+                    QTimer.singleShot(0, lambda: self.connectOpenAiApi() if (not self._closed and self._chat_provider == 'openai_api' and not self._authenticated) else None)
+            pending = self._deferred_typed_command
+            QTimer.singleShot(60000, lambda p=pending: self._expire_deferred_return(p))
+            QTimer.singleShot(2500, lambda p=pending: self._deferred_wait_needs_login()
+                              and self._expire_deferred_return(p, login_required=True))
         self.stateChanged.emit()
         self.messagesChanged.emit()
         return True
@@ -6652,6 +6691,8 @@ class Controller(QObject):
                 self.connectCodex()
             elif self._chat_provider == 'antigravity_acp':
                 self.connectAntigravityAcp()
+            elif self._chat_provider == 'openai_api':
+                self.connectOpenAiApi()
         pending = self._deferred_typed_command
         QTimer.singleShot(60000, lambda p=pending: self._expire_deferred_return(p))
         # The provider may already be up and signed out (no further status change will come): check shortly.
@@ -7392,12 +7433,12 @@ class Controller(QObject):
         elif short in ('bütün konuşma geçmişini sil','tüm konuşma geçmişini sil','bütün sohbet geçmişini sil','tüm sohbet geçmişini sil','konuşma geçmişini sil','bütün geçmişi sil','tüm geçmişi sil'):
             history_bulk_cmd=True
             if not self._memory.ready or self._memory.busy:local_response='Hafıza ve konuşma geçmişi hazırlanıyor; hazır olduğunda tekrar iste.'
-            elif self._memory.historyCount==0:
+            elif self._memory.totalHistoryCount==0:
                 self._pending_followup=None
                 local_response='Zaten kayıtlı konuşma geçmişi yok. Kalıcı hafıza notların ayrı tutuluyor; hiçbir kayıt silinmedi.'
             else:
                 self._pending_followup=('history',self._conversation_id,time.monotonic(),dict(self._memory._history_scope))
-                local_response=f"Toplam {self._memory.historyCount} kayıtlı konuşma geçmişi silinecek. Kalıcı hafıza notları korunacak. Onaylıyor musun? Evet, sil veya hayır diyebilirsin."
+                local_response=f"Toplam {self._memory.totalHistoryCount} kayıtlı konuşma geçmişi"+(f" ({self._memory.archivedHistoryCount} arşivdeki dahil)" if self._memory.archivedHistoryCount else "")+" silinecek. Kalıcı hafıza notları korunacak. Onaylıyor musun? Evet, sil veya hayır diyebilirsin."
         elif short in ('evet sil','evet','onaylıyorum') and self._pending_followup:
             followup_kind,conversation,created,scope=self._pending_followup;self._pending_followup=None
             history_bulk_cmd = followup_kind=='history'
@@ -7694,6 +7735,7 @@ class Controller(QObject):
                 k in low_q for k in (
                     'neden', 'düzelt', 'onar', 'çöz', 'test et', 'doğrula',
                     'karşılaştır', 'kök neden', 'hipotez', 'nasıl', 'incele ve',
+                    'muhafız güvenlik uyarısını', 'muhafız karantinasındaki', 'kanıtıyla açıkla',
                 )
             )
             if not (read_allowed(self._mode, name) or name in _pkg_actions):
@@ -7971,9 +8013,14 @@ class Controller(QObject):
                     self._provider_idle_timer.stop()
                     self._retry_auto_reconnect()
                     self._hibernated_provider = ''
-                self._status = 'Sağlayıcı uykudan uyandırılıyor; hazır olduğunda isteğin otomatik gönderilecek…'
-                self.stateChanged.emit()
-                return True
+                if self._provider_connection_underway():
+                    self._status = 'Sağlayıcı uykudan uyandırılıyor; hazır olduğunda isteğin otomatik gönderilecek…'
+                    self._deferred_voice_timer.start()
+                    self.stateChanged.emit()
+                    return True
+                # No connection actually started (e.g. the sign-in already failed): a deferred voice command would
+                # wait forever with the orb "thinking". Say that a connection is needed instead.
+                self._deferred_voice_command = None
             msg = (
                 "Bu isteği yanıtlayabilmem için OpenAI API bağlantısı gerekiyor. Aşağıdaki düğmeden bağlandığında isteğin otomatik olarak devam edecektir."
                 if self._chat_provider == 'openai_api'
@@ -7984,7 +8031,10 @@ class Controller(QObject):
                 )
             )
             self._set_auth_required(text, msg)
-            self._provider_error(msg); return False
+            self._provider_error(msg)
+            if self._from_voice:
+                self._voice.reply(msg, False, voice_turn=True, speak_failure=True)
+            return False
         if len(self._messages) >= 100:
             self._provider_error("Bu sohbetin sınırına ulaşıldı. Yeni sohbet başlat."); return False
         if self._runtime is not None and hasattr(self._runtime, "clear_turn_telemetry"):
@@ -7992,7 +8042,7 @@ class Controller(QObject):
         self._turn_mutating_actions = []
         if not self._turn_fallback_active:
             self._turn_fallback_tried = set()
-            if self._maybe_return_to_preferred_provider() and not (self._authenticated and self._models):
+            if model_bound and self._maybe_return_to_preferred_provider() and not (self._authenticated and self._models):
                 return self._defer_turn_until_provider_ready(text)
         self._clear_vision(True,'Yeni istek geldiği için önceki ekran görüntüsü onayı iptal edildi ve bellekten silindi.')
         self._error = ""
@@ -8679,8 +8729,7 @@ class Controller(QObject):
             self._assistant_index = None
             self.messagesChanged.emit()
             self._record("sohbet", "Yeni geçici sohbet başlatıldı.")
-            from .diagnostics import trim_native_heap
-            QTimer.singleShot(150, trim_native_heap)
+            self._schedule_heap_trim(150)
 
     @Slot()
     def dismissError(self):
@@ -9492,12 +9541,32 @@ class Controller(QObject):
                         self._record('görev', f'Görev geçmişi kaydı yazılamadı: {type(exc).__name__}')
                 self._finish_task_context_run(status, answer, rt_records)
                 # Gather real token/continuation/fallback metrics for Smart Learning V2 episodes
-                _usage_raw = getattr(self.provider, 'last_token_usage', None) or getattr(self.provider, '_last_usage', None) or {}
+                _usage_raw = (
+                    getattr(self.provider, 'last_token_usage', None)
+                    or getattr(self.provider, 'last_usage', None)
+                    or getattr(self.provider, '_last_usage', None)
+                    or {}
+                )
                 if not isinstance(_usage_raw, dict):
                     _usage_raw = {}
-                _inp_tok = int(_usage_raw.get('input_tokens') or _usage_raw.get('prompt_tokens') or 0)
-                _cac_tok = int(_usage_raw.get('cached_input_tokens') or _usage_raw.get('cached_tokens') or 0)
-                _out_tok = int(_usage_raw.get('output_tokens') or _usage_raw.get('completion_tokens') or 0)
+                _inp_tok = int(
+                    _usage_raw.get('input_tokens')
+                    or _usage_raw.get('inputTokens')
+                    or _usage_raw.get('prompt_tokens')
+                    or 0
+                )
+                _cac_tok = int(
+                    _usage_raw.get('cached_input_tokens')
+                    or _usage_raw.get('cachedReadTokens')
+                    or _usage_raw.get('cached_tokens')
+                    or 0
+                )
+                _out_tok = int(
+                    _usage_raw.get('output_tokens')
+                    or _usage_raw.get('outputTokens')
+                    or _usage_raw.get('completion_tokens')
+                    or 0
+                )
                 _led_obj = getattr(self, '_turn_ledger', None)
                 _pref_prov = str(self.preferences.values.get('chatProvider', 'codex') or 'codex')
                 _cur_prov = str(getattr(self, '_chat_provider', _pref_prov) or _pref_prov)
@@ -9687,8 +9756,7 @@ class Controller(QObject):
                     self._agent.task_context.delete_conversation(self._conversation_id)
                 except Exception:
                     pass
-        from .diagnostics import trim_native_heap
-        QTimer.singleShot(400, trim_native_heap)
+        self._schedule_heap_trim(400)
         self._arm_provider_idle_hibernate()
 
     def _on_voice_barge_in(self, cut_ms: float = 0.0):
@@ -9887,7 +9955,20 @@ class Controller(QObject):
         self._record('araştırma_tanı',json.dumps(dict(request_id=self._turn_id,**data),ensure_ascii=False,separators=(',',':')))
 
     @Slot()
+    def _schedule_heap_trim(self, delay_ms: int = 250) -> None:
+        sched = getattr(self, '_heap_trim', None)
+        if sched is None:
+            if getattr(self, '_closed', False):
+                return
+            from .diagnostics import HeapTrimScheduler
+            sched = self._heap_trim = HeapTrimScheduler(self)
+        sched.schedule(delay_ms)
+
     def close(self):
+        if getattr(self, '_heap_trim', None) is not None:
+            self._heap_trim.stop()
+        if getattr(self, '_deferred_voice_timer', None) is not None:
+            self._deferred_voice_timer.stop()
         self._network.budget.close()
         self._network.serperBudget.close()
         if self._closed: return

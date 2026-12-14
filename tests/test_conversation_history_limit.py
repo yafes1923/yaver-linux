@@ -67,53 +67,41 @@ class ConversationHistory50LimitTests(unittest.TestCase):
         self.assertIn('href="https://news.example.org/article-48"',
                       message_html(reopened['text'], True, reopened['sources']))
 
-    def test_49_50_51_conversations_evicts_oldest_from_disk_and_preserves_memories(self):
+    def test_49_50_51_conversations_archives_oldest_and_preserves_memories(self):
+        # 2026-12-14: over the limit the oldest conversation is archived (not deleted): it leaves the list but
+        # stays searchable/reopenable; long-term memories are untouched.
         with tempfile.TemporaryDirectory() as td:
             store = MemoryStore(td)
             try:
                 store.configure(enabled=True, history=True, voice=False)
                 mem_id = store.save_memory('CachyOS KDE Plasma kullanıyorum')
-
-                # 1. 49 conversations -> all 49 kept
                 for i in range(1, 50):
                     self.assertTrue(store.append_turn(f'chat-{i:03d}', _turn(f'Mesaj {i}', f'Yanıt {i}')))
                     self.assertEqual(store.last_pruned, [])
-                self.assertEqual(store.history_scope()['count'], 49)
-
-                # 2. 50th conversation -> all 50 kept, none evicted
+                self.assertEqual(store.history_scope()['active'], 49)
                 self.assertTrue(store.append_turn('chat-050', _turn('Mesaj 50', 'Yanıt 50')))
                 self.assertEqual(store.last_pruned, [])
-                self.assertEqual(store.history_scope()['count'], 50)
                 self.assertEqual(len(store.conversations()), 50)
-
-                # 3. 51st conversation -> oldest (chat-001) and ALL its messages permanently deleted from SQLite!
                 self.assertTrue(store.append_turn('chat-051', _turn('Mesaj 51', 'Yanıt 51')))
                 self.assertEqual(store.last_pruned, ['chat-001'])
-                self.assertEqual(store.history_scope()['count'], 50)
-                self.assertEqual(store.history_scope()['messages'], 100)  # 50 * 2 messages, 0 orphans!
-
-                # Verify directly in SQLite that chat-001 and its messages are truly gone from disk
-                self.assertIsNone(store.db.execute('SELECT id FROM conversations WHERE id=?', ('chat-001',)).fetchone())
-                self.assertEqual(store.db.execute('SELECT count(*) FROM messages WHERE conversation=?', ('chat-001',)).fetchone()[0], 0)
-                self.assertEqual(store.open_conversation('chat-001'), [])
-                # Verify newest and 2nd oldest remain intact
+                scope = store.history_scope()
+                self.assertEqual((scope['active'], scope['archived'], scope['messages']), (50, 1, 102))
+                self.assertEqual(store.db.execute('SELECT archived FROM conversations WHERE id=?', ('chat-001',)).fetchone()[0], 1)
+                self.assertEqual(len(store.open_conversation('chat-001')), 2)
                 ids = [c['id'] for c in store.conversations()]
                 self.assertIn('chat-051', ids)
                 self.assertIn('chat-002', ids)
                 self.assertNotIn('chat-001', ids)
-                # Long-term memories MUST be completely untouched!
                 mems = store.memories()
                 self.assertEqual(len(mems), 1)
                 self.assertEqual(mems[0]['id'], mem_id)
             finally:
                 store.close()
-
-            # 4. Restart persistence: fresh MemoryStore sees exact 50 conversations & 1 memory
             reopened = MemoryStore(td)
             try:
-                self.assertEqual(reopened.history_scope()['count'], 50)
+                self.assertEqual(reopened.history_scope()['active'], 50)
                 self.assertEqual(len(reopened.conversations()), 50)
-                self.assertEqual(reopened.open_conversation('chat-001'), [])
+                self.assertEqual(len(reopened.open_conversation('chat-001')), 2)
                 self.assertEqual(len(reopened.open_conversation('chat-051')), 2)
                 self.assertEqual(len(reopened.memories()), 1)
             finally:
@@ -176,7 +164,7 @@ class ConversationHistory50LimitTests(unittest.TestCase):
                 with store.db:
                     for i in range(1, 59):
                         cid = f'legacy-{i:03d}'
-                        store.db.execute('INSERT INTO conversations VALUES(?,?,?)', (cid, f'Eski {i}', f'2026-11-01T10:{i:02d}:00+03:00'))
+                        store.db.execute('INSERT INTO conversations(id,title,updated) VALUES(?,?,?)', (cid, f'Eski {i}', f'2026-11-01T10:{i:02d}:00+03:00'))
                         store.db.execute(
                             'INSERT INTO messages(conversation,role,text,norm,stamp,status,source,sources) VALUES(?,?,?,?,?,?,?,?)',
                             (cid, 'user', f'Eski soru {i}', f'eski soru {i}', '10:00', '', 'typed', '[]'),
@@ -185,8 +173,9 @@ class ConversationHistory50LimitTests(unittest.TestCase):
                 pruned = store.prune_conversations(active_id='legacy-001')
                 self.assertEqual(len(pruned), 8)
                 self.assertNotIn('legacy-001', pruned)
-                self.assertEqual(store.history_scope()['count'], 50)
-                self.assertEqual(store.history_scope()['messages'], 50)
+                self.assertEqual(store.history_scope()['active'], 50)
+                self.assertEqual(store.history_scope()['archived'], 8)
+                self.assertEqual(store.history_scope()['messages'], 58)  # archived, not deleted
             finally:
                 store.close()
 

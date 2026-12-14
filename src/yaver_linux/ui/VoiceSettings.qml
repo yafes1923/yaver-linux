@@ -55,22 +55,18 @@ SurfaceCard {
             checked: backend.voice.wakeWordShowWindow
             onToggled: backend.voice.setWakeWordShowWindow(checked)
         }
-        Flow {
-            visible: backend.voice.wakeWordEnabled && !backend.voice.wakeWordModelsInstalled
-            Layout.fillWidth: true
-            spacing: 8
-            ActionButton {
-                objectName: "installWakeWordModels"
-                text: backend.voice.wakeWordInstalling ? "İndiriliyor…" : "openWakeWord ONNX modellerini kur (~2,6 MB · CC BY-NC-SA 4.0)"
-                enabled: !backend.voice.wakeWordInstalling
-                onClicked: backend.voice.installWakeWordModels()
-            }
-        }
         Text { text: "Asistanın sesi"; color: theme.textSecondary }
         UiCombo { objectName: "assistantVoice"; Layout.fillWidth: true; model: (typeof setupWizard === "undefined" || setupWizard.pocketAvailable) ? ["Erkek · Doğal ses", "Kadın · Doğal ses", "Piper · Yerel ses"] : ["Erkek · Doğal ses (Pocket kurulu değil)", "Kadın · Doğal ses (Pocket kurulu değil)", "Piper · Yerel ses"]; currentIndex: backend.voice.ttsEngine === "piper" ? 2 : backend.voice.pocketVoice.indexOf("female") === 0 ? 1 : 0; onActivated: backend.voice.selectEngine(currentIndex === 2 ? "piper" : "pocket", currentIndex === 1 ? "female_1" : "male_1") }
         RowLayout {
             ActionButton { objectName: "previewAssistantVoice"; text: "Ses önizlemesi"; enabled: backend.voice.canPreview && !backend.voice.active; onClicked: backend.voice.preview() }
             ActionButton { objectName: "stopPreviewSpeech"; text: "Sesi durdur"; quiet: true; visible: backend.voice.state === "speaking" || backend.voice.state === "synthesizing"; onClicked: backend.voice.stopAllSpeech() }
+        }
+        Notice {
+            objectName: "voiceSettingsMixerWarning"
+            visible: Boolean(backend.voice.outputStreamWarning && backend.voice.outputStreamWarning.length > 0)
+            Layout.fillWidth: true
+            tone: "warning"
+            text: backend.voice.outputStreamWarning || ""
         }
         Text { text: "Konuşma hızı"; color: theme.textSecondary }
         UiSlider { id: speed; objectName: "speechRate"; Layout.fillWidth: true; from: 0.7; to: 1.4; value: backend.voice.speechRate; enabled: backend.voice.ttsEngine === "piper"; onMoved: backend.voice.setPlayback(value,backend.voice.volume) }

@@ -1097,8 +1097,13 @@ def _issue_key_for(rule_id: str, evidence: dict[str, Any]) -> str:
         store = _STORE_ALIASES.get(store, store)
         if store:
             return f"{rule_id}:{store}"
-    if rule_id in ("realtime_persistence_event", "realtime_sensitive_file_event"):
-        target = str(evidence.get("target") or evidence.get("path") or "").strip()
+    if rule_id in (
+        "realtime_persistence_event",
+        "realtime_sensitive_file_event",
+        "suspicious_desktop_launcher",
+        "ransomware_note_detected",
+    ) or rule_id.startswith("malware_"):
+        target = str(evidence.get("target") or evidence.get("path") or evidence.get("file") or "").strip()
         if target:
             short = hashlib.sha256(target.encode("utf-8")).hexdigest()[:12]
             return f"{rule_id}:{short}"
@@ -2611,6 +2616,27 @@ class GuardianService:
         self._last_baseline_write_ts = now_m
         self._last_baseline_sig = sig
 
+    def _realtime_reported_persistence_paths(self) -> set[str]:
+        """Exact targets of real-time start-up events recorded in the last 24 hours (any status)."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+        out: set[str] = set()
+        try:
+            with self._lock, self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT evidence_json FROM guardian_issues WHERE rule_id='realtime_persistence_event' AND last_seen>=?",
+                    (cutoff,),
+                ).fetchall()
+            for (raw,) in rows:
+                try:
+                    target = str((json.loads(raw or "{}") or {}).get("target") or "")
+                except (TypeError, ValueError):
+                    continue
+                if target:
+                    out.add(target)
+        except Exception:
+            return set()
+        return out
+
     def _evaluate_persistence(self, prev_pers: dict[str, Any], cur_pers: dict[str, Any], add: Callable[..., None]) -> None:
         """Persistence and sensitive-file changes against the previous baseline (names, digests of
         unit files and stat metadata only; secret contents are never read)."""
@@ -2666,6 +2692,17 @@ class GuardianService:
         except Exception:
             pass
         local_units = new_items("user_units_local")
+        # The real-time monitor already raised (or the owner already handled) a card for these exact paths;
+        # the periodic baseline diff must not open a second card for the same file.
+        seen_rt = self._realtime_reported_persistence_paths()
+        if seen_rt:
+            def _not_seen(items: list[str], base: Path, paths: dict[str, Any] | None = None) -> list[str]:
+                return [n for n in items if str((paths or {}).get(n) or base / n) not in seen_rt]
+            new_auto = _not_seen(new_auto, auto_dir)
+            foreign_units = _not_seen(foreign_units, unit_dir, unit_paths)
+            local_units = _not_seen(local_units, Path.home() / ".local" / "share" / "systemd" / "user")
+            sys_auto = _not_seen(sys_auto, Path("/etc/xdg/autostart"))
+            sys_units = _not_seen(sys_units, Path("/etc/systemd/system"))
         if new_auto or foreign_units or sys_auto or sys_units or local_units:
             parts = []
             for label, items in (("Kullanıcı autostart", new_auto), ("Kullanıcı systemd birimi", foreign_units),
@@ -4009,6 +4046,7 @@ class GuardianService:
                 {"label": "İzlenen yol", "value": str(int(rt.get("watched_paths") or 0))},
                 {"label": "Aktif uyarı", "value": str(len(rt_issues))},
             ],
+            "investigate_card_id": "realtime",
         }
 
         # Privacy: monitored vaults & browser profiles list (no progress bars!) + monitoring vs blocking note
@@ -4029,6 +4067,7 @@ class GuardianService:
                 "Erişen uygulama kimliği çekirdek korumasıyla doğrulanır." if _acc_active
                 else "Normal kullanıcı kipinde yalnız dosya değişikliği görülür; erişen uygulama kimliği için çekirdek koruması gerekir."
             ),
+            "investigate_card_id": "privacy",
         }
 
         # Network: structured port rows (normal connections are NOT threats!)
@@ -4072,7 +4111,7 @@ class GuardianService:
                 f"{untracked_n} paket (CachyOS'a özel/AUR/yerel) Arch güvenlik takipçisinin kapsamı dışındadır; tam güvenlik garantisi verilmez."
                 if untracked_n > 0 else ("" if (vuln_avail and vuln_fresh) else (vulns.get("note_tr") or "Duyuru kaynağı güncel değil; tam kapsam garanti edilmez."))
             ),
-            "investigate_card_id": "vulnerabilities" if (vuln_matched or not vuln_fresh) else "",
+            "investigate_card_id": "vulnerabilities",
         }
 
         app_card["view"] = {
@@ -4093,7 +4132,7 @@ class GuardianService:
                 {"label": "Kimlik doğrulama hatası", "value": f"{len(j.get('auth_failures') or [])} kayıt"},
                 {"label": "Çekirdek koruması (/etc/shadow)", "value": "Etkin" if _acc_active else ("Kurulu ama kapalı" if _acc.get("installed") else "Kısıtlı (kurulu değil)")},
             ],
-            "investigate_card_id": "integrity" if int_issues else "",
+            "investigate_card_id": "integrity",
         }
 
         security_cards = [rt_card, priv_card, app_card, net_card, int_card, vuln_card]
@@ -5319,9 +5358,10 @@ class GuardianService:
         if doc.get("status") not in (None, "quarantined"):
             return {"ok": False, "summary_tr": "Bu öğe artık karantinada değil."}
         deleted: list[str] = []
+        qdir_resolved = qdir.resolve()
         for item in (doc.get("files") or []):
             src = Path(str(item.get("quarantined") or "")).resolve()
-            if src.parent != qdir or src.is_symlink():
+            if src.parent != qdir_resolved or src.is_symlink():
                 continue
             if src.is_file():
                 src.unlink()
@@ -5496,6 +5536,11 @@ class GuardianService:
                         for fp in new_fps:
                             seen_crit_vulns[fp] = now_iso
                         vulns_dirty = True
+                        # A brand-new critical CVE/KEV must re-open even if an earlier critical CVE was dismissed.
+                        conn.execute(
+                            "UPDATE guardian_issues SET status='active', resolved_at='', resolution_tr='', last_seen=? WHERE key=?",
+                            (now_iso, key),
+                        )
                         kind = kind or "new"
                     elif kind == "new":
                         kind = None  # these advisories were already announced
@@ -5506,7 +5551,7 @@ class GuardianService:
                 "SELECT * FROM guardian_issues WHERE status IN ('active', 'acknowledged')"
             ).fetchall():
                 key = row["key"]
-                if key in seen or row["rule_id"] in _STICKY_RULES:
+                if key in seen or row["rule_id"] in _STICKY_RULES or str(row["rule_id"] or "").startswith("rootkit_"):
                     continue
                 if resolve_prefix and not key.startswith(resolve_prefix):
                     continue
@@ -6058,12 +6103,42 @@ class GuardianService:
             )
             changed = cur.rowcount > 0
             conn.commit()
+        if changed:
+            reconcile_guardian_notifications(self.list_issues("active"))
         if changed and callable(self._on_changed):
             try:
                 self._on_changed()
             except Exception:
                 pass
         return {"ok": changed, "summary_tr": "Uyarı kapatıldı (kalıcı izin verilmedi)." if changed else "Aktif uyarı bulunamadı."}
+
+    def dismiss_all_issues(self, domain: str) -> dict[str, Any]:
+        """Close every active alert of one domain ("security" / "health") without granting any permission,
+        deleting files or marking anything safe. Each closed alert re-opens on its own if it worsens."""
+        dom = "health" if str(domain or "") == "health" else "security"
+        keys = [i["key"] for i in self.list_issues("active", limit=1000) if i.get("domain") == dom]
+        now_iso = _now_utc_iso()
+        count = 0
+        with self._lock, self._connect() as conn:
+            for key in keys:
+                cur = conn.execute(
+                    "UPDATE guardian_issues SET status='acknowledged', acknowledged_at=?, acknowledged_severity=severity, "
+                    "resolution_tr='Kullanıcı uyarıyı izin vermeden kapattı.' WHERE key=? AND status='active'",
+                    (now_iso, key),
+                )
+                count += cur.rowcount
+            conn.commit()
+        if count:
+            reconcile_guardian_notifications(self.list_issues("active"))
+        if count and callable(self._on_changed):
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+        label = "uyarı" if dom == "security" else "sorun kaydı"
+        return {"ok": count > 0, "count": count,
+                "summary_tr": (f"{count} {label} kapatıldı (izin verilmedi, dosya silinmedi)." if count
+                               else "Kapatılacak aktif kayıt yok.")}
 
     def block_issue(self, key: str) -> dict[str, Any]:
         """Execute a genuinely supported blocking action (terminate user-owned suspicious PID or quarantine autostart)."""
@@ -6210,10 +6285,27 @@ class GuardianService:
 
     def build_investigation_prompt_for_issue(self, key: str) -> str:
         from .guardian_alerts import build_jarvis_investigation_prompt
-        issue = next((i for i in self.list_issues("all", limit=200) if i.get("key") == key), None)
+        issue = next((i for i in self.list_issues("all", limit=1000) if i.get("key") == key), None)
         if not issue:
             return ""
         return build_jarvis_investigation_prompt(issue)
+
+    def build_investigation_prompt_for_quarantine(self, item_id: str) -> str:
+        item = next((q for q in self.list_quarantine_items() if str(q.get("id") or "") == str(item_id or "")), None)
+        if not item:
+            return ""
+        name = str(item.get("name") or item.get("id") or "karantina öğesi")
+        reason = str(item.get("reason_tr") or "Şüpheli dosya")
+        sha = str(item.get("sha256") or "")[:16]
+        rule_id = str(item.get("rule_id") or "")
+        return (
+            f"Muhafız karantinasındaki «{name}» dosyasını salt okunur incele ve kök nedenini açıkla. "
+            f"Karantina nedeni: {reason}"
+            + (f" (kural: {rule_id})" if rule_id else "")
+            + (f", SHA-256 özeti: {sha}…" if sha else "")
+            + ". Dosyayı çalıştırmadan veya karantinadan çıkarmadan güvenli mi yoksa zararlı mı olabileceğini değerlendir, "
+            "geri yükleme veya kalıcı silme kararında yol göster."
+        )
 
     def build_investigation_prompt_for_card(self, card_id: str) -> str:
         prompts = {
@@ -6221,10 +6313,12 @@ class GuardianService:
             "hardware_errors": "Son 7 günlük AMDGPU, DRM ve KWin sürücü hata kayıtlarını salt okunur incele; gerçek bir sürücü veya donanım sorunu olup olmadığını kök nedenleriyle açıkla.",
             "storage": "Disk sağlığı, SMART verileri ve yüksek disk kullanımını salt okunur incele; gerçek bir sağlık riski varsa güvenli çözüm seçeneklerini sun.",
             "services": "Başarısız sistem ve kullanıcı systemd servislerini salt okunur incele; her başarısız servisin kök nedenini günlüklerden çıkar ve güvenli düzeltme öner.",
-            "network": "Açık dinleyen portları ve özellikle tanınmayan ağ bağlantılarını salt okunur incele; hangi uygulamaya ait olduklarını ve gerçek bir risk oluşturup oluşturmadıklarını raporla.",
-            "suspicious_apps": "Çalışan süreçleri, dış bağlantıları ve son güvenlik bulgularını salt okunur incele; şüpheli bir etkinlik varsa kanıtıyla açıkla.",
-            "integrity": "Sistem bütünlüğü, başlangıç öğeleri ve son kimlik doğrulama hatalarını salt okunur incele; olağandışı bir değişiklik varsa raporla.",
-            "vulnerabilities": "Güvenlik açığı denetimi sonuçlarını, kapsam dışı paketleri ve bekleyen güvenlik güncellemelerini salt okunur özetle; güvenli güncelleme adımlarını belirt.",
+            "network": "Açık dinleyen portları ve özellikle tanınmayan ağ bağlantılarını salt okunur incele; hangi uygulamaya ait olduklarını ve gerçek bir risk oluşturup oluşturmadıklarını kök nedenleriyle raporla.",
+            "suspicious_apps": "Çalışan süreçleri, dış bağlantıları ve son güvenlik bulgularını salt okunur incele ve kök nedenini değerlendir; şüpheli bir etkinlik varsa kanıtıyla açıkla.",
+            "integrity": "Sistem bütünlüğü, başlangıç öğeleri ve son kimlik doğrulama hatalarını salt okunur incele ve kök nedenini doğrula; olağandışı bir değişiklik varsa raporla.",
+            "vulnerabilities": "Güvenlik açığı denetimi sonuçlarını, kapsam dışı paketleri ve bekleyen güvenlik güncellemelerini salt okunur incele ve kök nedenini özetle; güvenli güncelleme adımlarını belirt.",
+            "realtime": "Muhafız gerçek zamanlı koruma modüllerinin (antivirüs, parola/gizlilik, sistem bütünlüğü, ağ izleme) güncel durumunu ve son olayları salt okunur incele ve doğrula; eksik veya dikkat gerektiren noktaları özetle.",
+            "privacy": "Muhafız parola kasası ve tarayıcı profili gizlilik izleme kapsamını salt okunur incele ve doğrula; parola veya gizli dosya içeriği okumadan güvenlik durumunu ve önerilerini özetle.",
         }
         return prompts.get(str(card_id or "").strip(), "")
 

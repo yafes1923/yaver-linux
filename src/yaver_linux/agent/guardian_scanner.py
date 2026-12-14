@@ -541,9 +541,17 @@ class RansomwareBurstTracker:
                 "evidence": {"path": str(p), "target_name": p.name, "target_dir": str(p.parent), "quarantinable": True, "realtime": True},
             }
 
+        _COMPRESSED_OR_MEDIA_EXTS = (
+            ".gz", ".zip", ".xz", ".zst", ".bz2", ".7z", ".rar", ".lz4",
+            ".jpg", ".jpeg", ".png", ".webp", ".avif", ".gif",
+            ".mp4", ".webm", ".mkv", ".mov", ".avi",
+            ".mp3", ".flac", ".ogg", ".opus", ".m4a", ".aac",
+            ".pdf", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp",
+            ".deb", ".rpm", ".appimage", ".whl", ".jar", ".sqlite", ".sqlite3",
+        )
         has_ransom_ext = p.suffix.casefold() in _RANSOM_EXTS
         high_entropy = False
-        if not has_ransom_ext and p.suffix.casefold() not in (".gz", ".zip", ".xz", ".zst", ".jpg", ".png", ".mp4", ".webm", ".mkv"):
+        if not has_ransom_ext and p.suffix.casefold() not in _COMPRESSED_OR_MEDIA_EXTS:
             sample, sz = _safe_read_regular(p, 8192)
             if sample and sz >= 512 and _shannon_entropy(sample) >= 7.75:
                 high_entropy = True

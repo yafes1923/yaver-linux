@@ -314,6 +314,8 @@ def resolve_write_targets(capability: str, params: dict[str, Any] | None, worksp
             if key == "destination" and tgt.is_dir() and isinstance(p.get("source"), str) and p["source"].strip():
                 tgt = tgt / Path(p["source"].strip().rstrip("/")).name
             targets.append(tgt)
+        if capability == "files.rename" and isinstance(p.get("source"), str) and p["source"].strip():
+            targets.append(_policy_path(p["source"].strip(), root))
         if p.get("export_pdf") and not p.get("pdf_path") and isinstance(p.get("path"), str) and p["path"].strip():
             targets.append(_policy_path(p["path"].strip(), root).with_suffix(".pdf"))
         if capability == "office.export_pdf" and not p.get("output_pdf") and isinstance(p.get("source_path"), str) and p["source_path"].strip():

@@ -1,6 +1,140 @@
+# Yaver Linux · Faz 6 Otonom Tamamlama ve Canlı Kabul Raporu · 14 Aralık 2026 · 11.46 TSİ (Antigravity / AGY)
+
+**Faz 6 otonom görevleri tamamlandı; Faz 7'ye geçilmedi.** Claude Code'un 41 dosyadaki bütün değişiklikleri (H1–H6, F1–F11) korundu. Eski `~/Projects/jarvis-linux` projesine, fiziksel ses ayarlarına (`device_worker.py` WirePlumber kaydı) ve Steam arkadaşlık davetlerine dokunulmadı. Bilgisayar kapatılmadı.
+
+## 1. Neler Yapıldı ve Hangi Sorunlar Kök Nedeninden Çözüldü?
+
+| # | Alan | Kök Neden | Düzeltme | Kanıt |
+|---|---|---|---|---|
+| G1 | Tam Yetki V2 | `codex_runtime.py` ret kaydı tanımlanmamış `raw_tool` değişkeniyle `NameError` fırlatıyordu | `tool_name` kullanıldı | `test_root_v2_consistency_dec14` |
+| G2 | Sağlayıcı Değişimi | `controller.py:setChatProvider` `old_runtime.cancel_turn(reason)` çağırırken her iki runtime 0 argüman alıyordu (`TypeError` yutuluyordu) | `CodexAppServerRuntime` ve `YaverToolRuntime` `cancel_turn(reason="")` destekledi | `test_root_v2_consistency_dec14` |
+| G3 | KDE Portal Politikası | `is_root_portal_direct_operation` `desktop_service.portal_session` arıyordu; nesne `desktop_service.desktop_backend.portal_session` içindeydi | İç içe çözümleme eklendi; `control_revoked` ve kayıtlı token canlı okunuyor | `test_root_v2_consistency_dec14`, `02-live-portal-restored.jpg` |
+| G4 | Gereksiz Onaylar | `files.rename` `"source"` kullanırken politika `"path"` bakıyordu; GitHub kullanıcı sürümü tire/Türkçe `İ` eşleşmiyordu; `app_install._wait_for_install` `direct_polkit` geçirmiyordu; `browser.open_local_preview` ağ aracı sayılıyor ve `.local/share/yaver-linux/workspace` reddediliyordu; `portal_input.py` token'ı `Start` öncesi tüketiyordu | 5 kök neden tek tek düzeltildi; zorunlu Polkit/OS sınırları korundu | `test_root_v2_consistency_dec14`, canlı 6 görevde `0` gereksiz onay |
+| G5 | Akıllı Öğrenme V2 | `distiller.py` `recovered_success` turlarında somut yöntemleri (`browser:rendered_draft_quality`, `packages:*`, `kde:*`) atlıyordu; `files.write_text → files.mkdir` sırası öğrenilmiyordu; `plain_turkish.py` 24 yetenek etiketi eksikti; `controller.py` ACP camelCase token anahtarlarını (`inputTokens`/`cachedReadTokens`/`outputTokens`) okumuyordu | `recovered_success` somut yöntem damıtma + `files:mkdir_before_write` + 24 somut Türkçe etiket + ACP camelCase token kaydı | `test_learning_v2_distill_and_tokens_dec14`, `learning_ab_v2_results.json` |
+| G6 | Uyandırma & Barge-in | Pass-2 `vad_filter=True` gürültülü negatifi boş döndürüp kabul ediyordu; kesme işareti (`Yavruyu'nun`) bölünüyordu; `wakeWordStatus` yanlışlıkla `openWakeWord ONNX` yazıyordu; akışlı TTS kesilmesinde eski yanıt `listening` durumunda üstüne konuşabiliyordu | Pass-2 `beam_size=3, vad_filter=False`, kesme işareti ve güven eşiği, `silero_min_prob` duyarlılık bağlantısı, akışlı barge-in koruması, `levelsChanged` sinyal ayrımı | `wake-after-v2.json` (**TPR %95,43, FPR %0,00**), `virtual_voice_e2e.json` (**0,34 ms** barge-in) |
+| G7 | KDE Ses Karıştırıcısı Uyarısı | WirePlumber `device_worker.py` sessiz (`mute: true`, `%4`) olduğunda uygulamada görünür uyarı yoktu | 100% salt-okunur `audio/mixer_state.py` (`QFileSystemWatcher` + canlı `pactl`) + `YaverPage.qml` ve `VoiceSettings.qml` uyarı çubuğu | `04-live-voice-settings-mixer-warning.jpg`, `07-live-orb-v2-fixed-layout.jpg` |
+| G8 | Enerji Küresi V2 | Shader `atan(nr.x, nr.z)` ±π plazma dikişi, ikili `step` dalga sıçraması, kutup yığılması ve `error` kurtarma eksikliği vardı; durum etiketi uyarı çubuğuyla çakışıyordu | 3B alan bükümlü dikişsiz plazma, kapsül SDF+hale gerçek ses dalgaları, `cos(lat)` ağırlığı, `muted` karartma, `error` Yeniden Dene düğmesi, `orbStage` alt yerleşim düzeltmesi; `.qsb` yeniden derlendi | `07-live-orb-v2-fixed-layout.jpg`, `08-live-orb-v2-muted.jpg`, `orb_v2_perf.json` |
+| G9 | Muhafız İnceleme & Kalıcılık | `suspicious_apps` "Yaver ile incele" sıfır-YZ yerel yönlendiriciye takılıyordu; `realtime`/`privacy`/karantina kartlarında düğme yoktu; `Koruma Ayarları` yanlış sekmeye (`4`) gidiyordu; `rootkit_*` yapışkan değildi; aynı kuraldaki 2. zararlı dosya ilkini eziyordu; yeni kritik CVE kapalı uyarıyı yeniden açmıyordu; kapatma masaüstü bildirimini kaldırmıyordu; medya/ofis uzantıları yanlış fidye uyarısı üretebiliyordu | Tüm 6 güvenlik kartı + karantina inceleme gerçek sağlayıcıya yönlendirildi; sekme `3` düzeltildi; `rootkit_*`, dosya başına zararlı anahtarı, yeni kritik CVE yeniden açma, bildirim temizleme, medya/ofis uzantı istisnaları ve `desktop_startup.py` `yaver` yolu düzeltildi | `complex_and_guardian_live.json`, `guardian_and_providers_tail.json`, `test_guardian_steam_provider_v2_dec14` |
+| G10 | Kapalı Zamanlayıcı & Steam | Varsayılan profilde `--profile .../.runtime/actions` `isolate_profile` tetikleyip KWallet/oturum/özetleyiciyi kırıyordu; Steam kapakları sabit `capsule_231x87.jpg` ile 404 veriyordu; `featuredcategories` sonrası `appdetails` çalışmıyordu; biten promosyon takılı kalıyordu | Varsayılan profil tanıma (`app.py`, `automation_summary.py`), karma Steam CDN görsel koruması + `header.jpg` yedeği, `featuredcategories` sonrası `appdetails`, biten promosyon temizliği | `systemctl --user status yaver-zamanlayici.service`, `steam-live.json` |
+| G11 | Sağlayıcı Kurtarma | Codex kota dolunca kapatıldığında `failure_category="model_quota"` temizlenmediği için tercih edilen sağlayıcıya otomatik dönüş kalıcı kilitleniyordu; `_try_auto_fallback` zaman aşımı yoktu; yerel sorgu sağlayıcı dönüşünü tetikleyebiliyordu | `codex.py` + `fallback.py` sıfırlama/süre kontrolü, `_try_auto_fallback` zaman aşımı, `openai_api` erteleme desteği, `model_bound` koruması | `test_guardian_steam_provider_v2_dec14`, `guardian_and_providers_tail.json` |
+
+## 2. Gerçek Test Sonuçları ve Performans Ölçümleri
+
+- **Tam Regresyon (`tools/run_tests.py`, tek koşu):** **2.430 test — 2.426 başarılı, 0 başarısız, 0 hata, 4 atlanan (`510,35 sn`)** (başlangıç referansı: 2.412). Log: `.dev/2026-12-14-agy-phase6/final-regression-green.log`.
+- **"Yaver uyan" (651 örnekli derlem):**
+  - Önceki (F6): TPR `%94,29` (165/175), FPR `%0,21` (1/476), p50 `367 ms`, p95 `730,8 ms`.
+  - **Sonra (V2):** **TPR `%95,43` (167/175)** (`clean 35/35`, `fast 35/35`, `quiet 35/35`, `slow 32/35`, `noisy 30/35`), **FPR `%0,00` (0/476)**, **p50 `361,2 ms`, p95 `715,8 ms`**.
+- **Sanal PipeWire Sesli Kontrol E2E (fiziksel ses değiştirilmedi):** `"Yavaş yavaş uyan"` reddedildi (`0/1`), `"Yaver uyan, saat kaç?"` uyandı (`1/1`, `outputLevel=1.0`, `"Saat 10:43 (TSİ)."`), sistem bilgisi yanıtlandı, konuşma ortasında **barge-in `0,34 ms`** kesmeyle yeni komuta geçti.
+- **Enerji Küresi V2 (gerçek KDE Plasma Wayland, RX 9060 XT):**
+  - Görünür (60 sn ortalama, `1420×968`): **CPU `%1,85`** (en düşük `%1,20`), **GPU `%4,17`**, **PSS `525,0–536,6 MiB`** (referans `%1,79` korundu).
+  - Gizli (`Genel Bakış`, 20 sn): **CPU `%0,40`**, **GPU `%0,0`**, **PSS `519,7 MiB`** (animasyon tamamen duruyor).
+  - Çıkışta artık süreç: **0** (yalnız `yaver-muhafiz.service` ve `yaver-zamanlayici.timer` etkin).
+- **6 Karmaşık Gerçek Görev (Yaver'in kendisi yürüttü, 0 gereksiz onay):**
+  1. Forum rehberi (Wayland+PipeWire, BBCode + HTML + 2 SVG + `browser.open_local_preview` + `browser.verify_preview_images`, yayın yok): **OK** (`191,2 sn`).
+  2. PDF + sunum (`odp`) + seslendirilmiş altyazılı video (`mp4`+`srt`) → içerik değişikliği ("Btrfs zstd") → ZIP (`4` dosya doğrulandı): **OK** (`207,1 sn` + `31,1 sn`).
+  3. GitHub `sharkdp/hyperfine` araştırma → kaynak derleme/kurulum → kum havuzunda çalıştırma → kaldırma ve doğrulama: **OK** (`89,7 sn`, `0` onay kartı).
+  4. KDE Plasma 6.8.4 kişiselleştirme (`kde.set_animation_speed`) → doğrulama → `kde.undo_last_change` geri alma ve doğrulama: **OK** (`34,1 sn`).
+  5. Sistem & ağ teşhisi (DNS `22,7 ms`, `enp7s0` `%0` kayıp / `0,49 ms`, süreç ağı, performans, başarısız servisler): **OK** (`34,1 sn`).
+  6. Yönlendir (`yonlendir-test.txt` `"Yönlendirme başarılı"`), Durdur (`stop_ok=true`), Devam et (`dur-devam-test/a.txt`), Sağlayıcı geçişleri (`Codex gpt-6.1-terra`, `OpenAI API gpt-6-luna` bütçe içi, `Gemini 4 Hydrogen`): **OK**.
+- **Gizlilik / Lisans / Güvenlik Taraması:** 778 dosya tarandı → **0 bulgu**; GPL-3.0-or-later korundu; `jarvis-linux`, `memory.sqlite3`, `learning.sqlite3` (67 hazır beceri) ve WirePlumber ayarları dokunulmadan korundu.
+
+## 3. Öğrenmenin Ölçülebilir Faydası (Canlı A/B — `learning_ab_v2_results.json`)
+
+| Ölçüt | Öğrenme KAPALI (Gemini 4 Hydrogen) | Öğrenme AÇIK · Yeniden Başlatma + Yeni Sohbet (Gemini 4 Hydrogen) | Değişim (Aynı Sağlayıcı) | Çapraz Sağlayıcı (Codex `gpt-6.1-terra` · Öğrenme Öncesi → Sonrası) |
+|---|---|---|---|---|
+| Süre | `155,8 sn` | **`134,9 sn`** | **`-%13,4`** (`-20,9 sn`) | `92,0 sn → 56,5 sn` (**`-%38,6`**) |
+| Giriş Token | `92.900` | **`64.725`** | **`-%30,3`** | `25.680 → 18.450` (**`-%28,2`**) |
+| Önbellek Token | `666.510` | **`356.526`** | **`-%46,5`** | `24.192 → 18.048` (`-%25,4`) |
+| Çıkış Token | `34.586` | **`28.161`** | **`-%18,6`** | `70 → 73` |
+| Araç Çağrısı (Hatalı) | `18` (`3` hatalı, `1` ret) | **`17` (`0` hatalı, `0` ret)** | **0 hata** | `10 (2 hatalı) → 6 (1)` (**`-%40`**) |
+| Ekran Görüntüsü | `0` | `0` | `0` | `2 → 0` (**`-%100`**) |
+| Kullanıcı Müdahalesi | `0` | `0` | `0` | `0 → 0` |
+| Çıktı Kalitesi | 2 görsel, kaynak linki **yok** | **2 görsel, kaynak linki var** | **Yükseldi** | `img_count: 0 → 2`, kaynak linki **var** |
+| Uygulanan Dersler | Yok | **`les-c6760fa3d1`, `les-311d75be62`** | Aktif | **`les-c6760fa3d1`, `les-311d75be62`** (Gemini → Codex) |
+
+## 4. Kalıcı 16 Maddelik Ana Kabul Listesi (Güncel — 14 Aralık 2026 · 11.46 TSİ)
+
+| # | Kabul | Durum | Kök Neden / Düzeltme | Canlı Kanıt | Kalan İş |
+|---|---|---|---|---|---|
+| 1 | Karmaşık görevler | **Tamam (DaVinci hariç)** | Tam Yetki V2 kök nedenleri (G1–G4) giderildi; 6 karmaşık görev gerçek sağlayıcıyla 0 gereksiz onayla geçti | `complex_and_guardian_live.json` | Fiziksel parola gerektiren DaVinci Resolve kurulumu (sahip) |
+| 2 | Akıllı Öğrenme V2 | **Tamam** | `recovered_success` damıtma, `files:mkdir_before_write`, 24 Türkçe etiket, ACP camelCase token kaydı düzeltildi | `learning_ab_v2_results.json` (Gemini `-%13,4` süre / `-%30,3` token; Codex `-%38,6` süre / `-%40` araç), 67 beceri + 4 hafıza korundu | Yok |
+| 3 | Forum rehberleri | **Tamam (yayın yok)** | `browser.open_local_preview` ağ-dışı + varsayılan çalışma alanı düzeltildi | `complex_and_guardian_live.json` (`3_1_forum_guide`, BBCode+HTML+2 SVG, yayın yok) | Yok |
+| 4 | PDF / sunum / video / ZIP | **Tamam** | Uçtan uca üretim + içerik değişikliği + ZIP paketleme canlı doğrulandı | `complex_and_guardian_live.json` (`3_2_media_edit_zip`, 4 dosya ZIP doğrulandı) | Yok |
+| 5 | Modem ve internet | **Kısmi** | Yerel DNS, gecikme, paket kaybı ve süreç ağı canlı teşhis edildi | `complex_and_guardian_live.json` (`3_5_system_network_diag`) | Fiziksel modem parolasıyla salt-okunur hat teşhisi (sahip) |
+| 6 | Steam ve bilgisayar kontrolü | **Kısmi (davetlere dokunulmadı)** | Kalıcı KDE portal yeniden başlatmada onaysız geri yüklendi; Steam izleyici canlı doğrulandı; arkadaşlık davetlerine dokunulmadı | `02-live-portal-restored.jpg`, `steam-live.json` | İsteğe bağlı fiziksel Steam arayüz kabulü (sahip) |
+| 7 | KDE özelleştirme | **Tamam** | Canlı Plasma 6.8.4 `kde.set_animation_speed` + `kde.undo_last_change` doğrulandı | `complex_and_guardian_live.json` (`3_4_kde_personalize_revert`) | Yok |
+| 8 | Yazılım kurulumu (GitHub) | **Tamam (DaVinci hariç)** | `user_release` tire/Türkçe `İ` ve `direct_polkit` düzeltildi; `sharkdp/hyperfine` araştırma/derleme/çalıştırma/kaldırma 0 onayla geçti | `complex_and_guardian_live.json` (`3_3_github_app`) | Fiziksel parola gerektiren DaVinci Resolve (sahip) |
+| 9 | Otomasyon | **Tamam** | Kapalı zamanlayıcı varsayılan profil yalıtımı + Steam CDN kapak/DLC/biten promosyon düzeltildi | `yaver-zamanlayici.service` (`status=0`), `steam-live.json` | Fiziksel hoparlör sesli bildirim onayı (sahip) |
+| 10 | Muhafız | **Tamam** | `suspicious_apps` YZ atlaması, 6 kart + karantina inceleme, `rootkit_*`, dosya başına zararlı anahtarı, yeni CVE yeniden açma, yanlış fidye uyarısı düzeltildi | `complex_and_guardian_live.json`, `guardian_and_providers_tail.json` | İsteğe bağlı Polkit yardımcı kurulumu (sahip parolası) |
+| 11 | Sağlayıcı geçişleri | **Kısmi (kota yenilenmesi doğrulanmadı)** | `cancel_turn(reason)` + Codex kurtarma kilitlenmesi düzeltildi; Codex, bütçe içi OpenAI API, Gemini canlı geçişleri geçti | `guardian_and_providers_tail.json`, `test_guardian_steam_provider_v2_dec14` | Gerçek kota tükenip yenilenince otomatik dönüşün canlı gözlemi (doğal pencere oluşmadı — **doğrulanmadı**) |
+| 12 | Bileşen güncellemeleri | **Tamam** | Kapalı zamanlayıcı bileşen kontrolü `not-due` temiz doğrulandı | `yaver-zamanlayici.service` günlüğü | Yok |
+| 13 | Arayüz + Enerji Küresi | **Tamam** | Dikişsiz 3B GPU shader + kapsül gerçek ses dalgaları + sessiz kırmızı durum + KDE ses karıştırıcısı uyarı çubuğu canlı doğrulandı | `04-live-voice-settings-mixer-warning.jpg`, `07-live-orb-v2-fixed-layout.jpg`, `08-live-orb-v2-muted.jpg` | Sahibin görsel onayı |
+| 14 | Sesli asistan ("Yaver uyan") | **Kısmi (fiziksel ses bekliyor)** | 651 örnek: **TPR %95,43, FPR %0,00, p95 715,8 ms**; sanal PipeWire E2E + `0,34 ms` barge-in + salt-okunur WirePlumber uyarısı | `wake-after-v2.json`, `virtual_voice_e2e.json` | KDE Ses Karıştırıcısı'nda `device_worker.py` sesini açmak ve fiziksel mikrofon/hoparlör kabulü (sahip) |
+| 15 | Performans | **Tamam** | Orb V2 CPU `%1,85` / GPU `%4,17` / PSS `525–536,6 MiB`; gizli CPU `%0,40` / GPU `%0,0`; `0` artık süreç; 2.430 test `0` hata | `orb_v2_perf.json`, `orb_v2_hidden_perf.json`, `final-regression-green.log` | Yok |
+| 16 | GitHub açık kaynak deposu | **Tamam** | 778 dosya gizlilik/lisans/güvenlik taraması `0` bulgu; GPL-3.0-or-later; normal commit/push doğrulandı | `git log -n 1`, `git status` | Yok |
+
+## 5. NELER KALDI?
+
+1. **Sahip (fiziksel ses):** KDE Ses Karıştırıcısı'nda `device_worker.py` (Yaver ses çıkışı) akışının sesini açmak (şu an `mute: true`, `%4`) ve ardından fiziksel mikrofon/hoparlör ile `"Yaver uyan"`, kesme ve ses kalitesi kabulünü yapmak.
+2. **Sahip (fiziksel parola gerektirenler):** DaVinci Resolve kurulumu, modem arayüzü salt-okunur teşhisi ve isteğe bağlı `/usr/lib/yaver-linux` Polkit yardımcıları.
+3. **Doğrulanmadı:** Gerçek kota tükenip yenilenince tercih edilen sağlayıcıya otomatik dönüşün canlı zaman penceresinde gözlenmesi (kilitlenme kök nedeni düzeltilip birim testiyle doğrulandı; canlı oturumda doğal kota yenilenmesi yaşanmadığı için canlı olarak **doğrulanmadı**).
+4. **Görsel onay:** Yenilenen Enerji Küresi V2 ve KDE Ses Karıştırıcısı uyarı çubuğunun sahip tarafından onaylanması.
+
+---
+
+# Yaver Linux · Faz 6 Otonom Geliştirme ve Nihai Kabul · 14 Aralık 2026 · 10.20 TSİ (Claude Code)
+
+Ayrıntı ve tablolar: `CLAUDE_KALITE_RAPORU.md` bölüm 9–11.
+
+**Neler yapıldı:** 11 kök neden düzeltmesi yapıldı (F1–F11).
+- Muhafız düğmeleri, yanlış başlangıç uyarıları, "Tümünü kaldır".
+- Arşivlenen konuşmalar ve geri yüklenen 2 konuşma.
+- "Yaver uyan" ikinci çözümleme.
+- `budget_status` kararsızlığının kök nedeni (sahipsiz trim zamanlayıcıları).
+- GPU shader Enerji Küresi ve erişilebilir orb kontrolleri.
+- Sağlayıcı oturumu kapalıyken takılan sesli komut.
+
+**Önce / sonra:**
+- Uyandırma (651 örnek):
+  - Yanlış uyanma %10,9 → %0,21.
+  - Doğru uyanma %100 → %94,3.
+  - p95 gecikme 394 → 731 ms.
+- Orb:
+  - CPU %14,2 → **30 dk ortalaması %1,79**, GPU %5,3 → %4,5, PSS ~550 → 536–540 MiB (sabit).
+  - Gizliyken CPU %2,2 ve GPU %1.
+  - 1920×1080 ve 820×600 canlı doğrulandı.
+
+**Testler:** Tam regresyon tek koşuda geçti: 2412 test, 0 başarısız, 4 atlanan.
+
+**Gerçek uygulama:** KDE Plasma Wayland'de sahip profili ve ayrı test profili kullanıldı.
+- Sahip profilinde:
+  - Muhafız tek ve toplu kaldırma, karantina ve geri yükleme denendi.
+  - Arşiv konuşması aranıp açıldı.
+  - Orb durumları ve tam ekran denendi.
+- Test profilinde sanal PipeWire mikrofon/hoparlörle (fiziksel hoparlör sessizde):
+  - Uyandırma, yerel saat yanıtı, seslendirme ve barge-in çalıştı.
+  - "Yavaş yavaş uyan" reddedildi.
+
+**Doğrulanamayanlar:** Fiziksel mikrofon/hoparlör ses kalitesi doğrulanmadı. Ayrıca WirePlumber'da Yaver'in ses akışı (`device_worker.py`) sessiz kayıtlı; sahibin açması gerekir.
+
+**NELER KALDI:**
+- Commit/push (deny kuralı).
+- §6 Tam Yetki V2 canlı.
+- §7 Öğrenme A/B.
+- §9 Steam izleyici ve sağlayıcı geri dönüşü.
+- §10 karmaşık görevler.
+- "Yaver ile incele" canlı.
+- DaVinci, modem.
+
+---
+
 # Yaver Linux · Gece Geçiş ve Geliştirme Nihai Raporu · 14 Aralık 2026 · 00.36 TSİ (AGY)
 
 **Faz 6 açık; Faz 7 başlamadı.** Tüm çalışmalar gerçek CachyOS KDE Plasma 6.8 Wayland masaüstünde yürütüldü. Eski `~/Projects/jarvis-linux` projesi ve yerel yedekleri hiç bozulmadan korundu. Bilgisayar kapatılmadı; bağımsız kalite kontrol için Claude devri hazırlanmıştır (`DEVIR_HAZIR.json`).
+
+> **Claude Code (07.55 TSİ güncel):** Sahip profilinde canlı doğrulama yapıldı; H5/H6 eklendi; son tam regresyon 2.378 test, 2.373 başarılı, 1 ilgisiz kararsız test, 4 atlanan. Güncel 16 maddelik liste ve NELER KALDI: `CLAUDE_KALITE_RAPORU.md`.
+>
+> **Claude Code bağımsız kalite kontrolü (01.04 TSİ):** Bu AGY raporunun bazı iddiaları düzeltildi — ayrıntı ve güncel 16 maddelik liste `CLAUDE_KALITE_RAPORU.md` içinde. Özet: 4 hata (H1 otomasyon zamanlayıcısı kurulmamıştı, H2 bileşen keşfi, H3 küre durum önceliği, H4 test çalıştırıcı) düzeltildi; tam regresyon **2.377 test, 2.373 başarılı, 0 başarısız, 4 atlanan**.
 
 ## 1. Özet
 

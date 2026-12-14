@@ -61,7 +61,12 @@ def is_codex_quota_exhausted(provider: Any, now: float | None = None) -> tuple[b
     if provider is None:
         return False, ""
     if getattr(provider, "failure_category", "") == "model_quota":
-        return True, "Codex kota sınırına ulaşıldı."
+        try:
+            reset_at = float(getattr(provider, "_quota_reset_at", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            reset_at = 0.0
+        if reset_at == 0.0 or reset_at > now_ts:
+            return True, "Codex kota sınırına ulaşıldı."
     # Server snapshot from account/rateLimits/read (CodexProvider._quota), valid until its reset time.
     if getattr(provider, "_quota_exhausted", False) is True:
         try:

@@ -167,11 +167,22 @@ Item {
                         clip: true
                         Image {
                             id: cover
+                            property bool triedHeaderFallback: false
                             anchors.fill: parent
                             source: article.resolvedCoverUrl
                             sourceSize.width: 480
                             asynchronous: true
                             fillMode: Image.PreserveAspectCrop
+                            onStatusChanged: {
+                                if (status === Image.Error && !triedHeaderFallback) {
+                                    triedHeaderFallback = true
+                                    var app = /^https:\/\/store[.]steampowered[.]com\/app\/([0-9]{1,12})(?:\/|$)/.exec(String(modelData.url || ""))
+                                    if (app) {
+                                        var fb = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" + app[1] + "/header.jpg"
+                                        if (String(source) !== fb) source = fb
+                                    }
+                                }
+                            }
                         }
                     }
                     // Clean metadata row: source domain + readable Turkish date + campaign/new badge
@@ -535,7 +546,7 @@ Item {
                                 }
                                 Text {
                                     Layout.fillWidth: true
-                                    text: backend.automation.timerStatus.active
+                                    text: (backend.automation.timerStatus.active && !backend.automation.timerStatus.discovery_only)
                                         ? "Açık · Pencere kapalıyken zamanı gelen görevleri otomatik çalıştırır."
                                         : (backend.automation.timerStatus.note_tr || "Kapalı · Yalnız Yaver açıkken çalışır.")
                                     color: theme.muted; font.pixelSize: 12

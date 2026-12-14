@@ -135,7 +135,7 @@ class FasterWhisperSTT:
             self.last_load_seconds=time.perf_counter()-started
         return self.model
 
-    def transcribe(self, pcm, model_path, hints=True, language='tr', extra_hints='', *, wake: bool = False):
+    def transcribe(self, pcm, model_path, hints=True, language='tr', extra_hints='', *, wake: bool = False, bias: bool = True):
         if language not in ('tr','en','auto'):raise ValueError('Desteklenmeyen konuşma dili.')
         self.last_load_seconds = 0
         if not pcm or len(pcm) % 2 or len(pcm) > 640000:
@@ -192,26 +192,30 @@ class FasterWhisperSTT:
         clean_extra = ' '.join(str(extra_hints or '').split())[:80]
         terms = f'{TECHNICAL_TERMS}, {clean_extra}' if (hints and clean_extra) else TECHNICAL_TERMS
         # Language is supplied explicitly. A prose prompt can leak into short/noisy decodes.
+        # wake + bias=False is the confirmation pass: the same wake decode without any prompt/hotword that
+        # could steer similar-sounding speech ("Yavaş uyan", "Yaprak uyan") into the wake phrase.
         if wake:
-            context = 'Bu bir Türkçe görüşmedir. Asistanın uyandırma komutu: Yaver uyan.'
+            context = 'Bu bir Türkçe görüşmedir. Asistanın uyandırma komutu: Yaver uyan.' if bias else None
         else:
             context = 'Yaver.' if hints else None
-        hotwords = 'Yaver uyan' if wake else terms if hints and speech_confirmed else None
+        hotwords = ('Yaver uyan' if bias else None) if wake else terms if hints and speech_confirmed else None
         vad_params = (
             {'threshold': 0.42, 'min_speech_duration_ms': 180, 'min_silence_duration_ms': 400}
             if wake
             else {'threshold': 0.48, 'min_speech_duration_ms': 160, 'min_silence_duration_ms': 450}
         )
-        segments, info = self.model.transcribe(audio, language=None if language=='auto' else language, task='transcribe', beam_size=1 if wake else 5,
-                                            vad_filter=True,
-                                            vad_parameters=vad_params,
+        unbiased_confirm = bool(wake and not bias)
+        segments, info = self.model.transcribe(audio, language=None if language=='auto' else language, task='transcribe',
+                                            beam_size=3 if unbiased_confirm else (1 if wake else 5),
+                                            vad_filter=not unbiased_confirm,
+                                            vad_parameters=None if unbiased_confirm else vad_params,
                                             initial_prompt=context,hotwords=hotwords,
                                             temperature=0.0,compression_ratio_threshold=2.2,
                                             log_prob_threshold=-1.0,no_speech_threshold=0.55,
                                             condition_on_previous_text=False,without_timestamps=True)
         self.last_language=getattr(info,'language',language)
         dur_after_vad = getattr(info, 'duration_after_vad', None)
-        if isinstance(dur_after_vad, (int, float)) and dur_after_vad < 0.18:
+        if not unbiased_confirm and isinstance(dur_after_vad, (int, float)) and dur_after_vad < 0.18:
             self.last_confidence = {
                 'avgLogprob': 0.0, 'noSpeechProb': 1.0, 'compressionRatio': 1.0,
                 'uncertain': True, 'veryLowConfidence': True, 'rms': round(pre_rms, 5), 'segments': 0,
@@ -227,7 +231,9 @@ class FasterWhisperSTT:
             cr = getattr(s, 'compression_ratio', None)
             if isinstance(cr, (int, float)) and cr > 2.2:
                 continue
-            if ns < 0.55 and (not isinstance(lp, (int, float)) or lp >= -1.0):
+            # The unbiased wake confirmation pass only needs the first words' sound shape; Whisper's
+            # no-speech score is unreliable on short noisy bursts there, so it keeps those segments.
+            if (wake and not bias) or (ns < 0.55 and (not isinstance(lp, (int, float)) or lp >= -1.0)):
                 seg_text = str(getattr(s, 'text', '') or '').strip()
                 if seg_text:
                     kept.append(seg_text)

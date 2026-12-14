@@ -381,7 +381,7 @@ Rectangle {
                             toggleObjectName: "toggleGeneralMemory"
                             Layout.fillWidth: true
                             title: "Hafıza ve konuşma geçmişi"
-                            subtitle: "Kalıcı hafıza notları ve son " + backend.memory.maxConversations + " konuşma kaydı"
+                            subtitle: "Kalıcı hafıza notları, son " + backend.memory.maxConversations + " konuşma" + (backend.memory.archivedHistoryCount > 0 ? " ve " + backend.memory.archivedHistoryCount + " arşivlenmiş konuşma" : "")
                             glyph: "clock"
                             expanded: false
 

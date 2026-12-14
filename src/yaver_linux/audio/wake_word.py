@@ -95,6 +95,53 @@ def match_wake_phrase(text: str) -> tuple[bool, str]:
     return False, ""
 
 
+# Second-pass confirmation (2026-12-14). The wake decode is biased towards "Yaver uyan" (prompt + hotword);
+# the same audio decoded without that bias must still *sound* like it: a first word with the "ya…r" shape
+# of "Yaver" (Whisper writes it yavar/yavir/yadır/yarday/yavru…) and, unless "uyan" is fused into it, a next
+# word that can be "uyan" (uyan/uyum/mu ya/bu ya/yan…). Words with other consonants in that slot
+# ("yavaş", "yeter", "yaprak") or another sentence after "Yaver" ("Yaver hazır mısın") are rejected.
+_CONFIRM_FUSED = re.compile(r"(u?yan|uyum|yon|yam)")
+_CONFIRM_NEXT = re.compile(r"^(u|mu|mı|mi|b[uo]|vu|ya|yu|yo|o|an)")
+
+
+def _confirm_tokens(text: str) -> list[str]:
+    s = normalize_wake_text(text)
+    s = re.sub(r"['’`]", "", s)
+    return re.sub(r"[^\wçğıöşü ]+", " ", s).split()
+
+
+def _yaver_shaped(token: str) -> bool:
+    if not token.startswith("ya") or not (3 <= len(token) <= 12):
+        return False
+    head = token[:6]
+    if re.search(r"[şpkgçcfzsh]", token[:5]):
+        return False
+    return "r" in head or bool(re.match(r"^ya[vdy][aeıiu][ydt]", token)) or token.startswith("yavru")
+
+
+def confirm_unbiased_wake(text: str, *, first_confidence: dict[str, Any] | None = None) -> bool:
+    """True when an unbiased decode of a wake burst is consistent with "Yaver uyan". An empty decode
+    defers to the first biased pass only when Pass 1 was acoustically confident."""
+    words = _confirm_tokens(text)
+    if not words:
+        if isinstance(first_confidence, dict) and first_confidence:
+            ns = float(first_confidence.get("noSpeechProb", 0.0) or 0.0)
+            lp = float(first_confidence.get("avgLogprob", 0.0) or 0.0)
+            if ns >= 0.35 or (lp != 0.0 and lp <= -0.65):
+                return False
+        return True
+    first = words[0]
+    if first == "ya" and len(words) > 1 and re.match(r"^(ver|da|bu)", words[1]):
+        if len(words) == 2 or bool(_CONFIRM_NEXT.match(words[2])):
+            return True
+        return False
+    if not _yaver_shaped(first):
+        return False
+    if len(words) == 1 or _CONFIRM_FUSED.search(first[3:]):
+        return True
+    return bool(_CONFIRM_NEXT.match(words[1]))
+
+
 def synthesize_activation_chime(sample_rate: int = 16000) -> tuple[bytes, int]:
     """Generate a subtle, soft 140 ms two-tone activation chime (16 kHz mono int16 PCM)."""
     tones = ((880.0, 0.060), (1174.66, 0.080))  # A5 -> D6 soft ascending cue
@@ -455,7 +502,8 @@ class WakeWordMonitor:
         else:
             chunk_results = [(0.8 if level >= 0.009 else 0.0, level)]
 
-        any_speech = any(prob >= 0.37 and c_rms >= floor for prob, c_rms in chunk_results)
+        silero_min_prob = max(0.25, min(0.55, 0.145 + 0.45 * float(self.sensitivity)))
+        any_speech = any(prob >= silero_min_prob and c_rms >= floor for prob, c_rms in chunk_results)
 
         if any_speech:
             if not self._speech_active:

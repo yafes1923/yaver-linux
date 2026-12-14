@@ -299,7 +299,10 @@ class TestWakeWordEngineAndPipeline(unittest.TestCase):
         self.assertEqual(events[0].kind, "verify_burst")
         self.assertGreater(len(events[0].pcm), 4000)
         if stt is not None:
-            txt = stt.transcribe(events[0].pcm, str(whisper_base), language="tr")
+            # Üretimdeki uyandırma doğrulamasıyla aynı çağrı (conversation._on_wake_word_burst: wake=True →
+            # beam_size=1 + hotwords). wake olmadan ipuçsuz base modeli Piper sesini rastgele "Yaver Wehan"
+            # gibi çözüyor ve test üretim yolunu değil başka bir yolu ölçüyordu (2026-12-14, 4/6 düşme).
+            txt = stt.transcribe(events[0].pcm, str(whisper_base), language="tr", wake=True)
             matched, _ = match_wake_phrase(txt)
             self.assertTrue(matched, f"Local Whisper-base should confirm wake phrase, got: {txt!r}")
 

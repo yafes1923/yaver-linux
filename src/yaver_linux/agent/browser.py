@@ -614,7 +614,9 @@ class BrowserAutomationService:
             resolved = cand.resolve(strict=True)
         except (OSError, RuntimeError):
             raise PolicyError("Önizleme dosyası bulunamadı.") from None
-        allowed_roots = [r for r in (ws, Path.home().resolve()) if r is not None]
+        home_resolved = Path.home().resolve()
+        default_yaver_ws = home_resolved / ".local" / "share" / "yaver-linux" / "workspace"
+        allowed_roots = [r for r in (ws, default_yaver_ws if default_yaver_ws.exists() else None, home_resolved) if r is not None]
         inside = None
         for root in allowed_roots:
             try:

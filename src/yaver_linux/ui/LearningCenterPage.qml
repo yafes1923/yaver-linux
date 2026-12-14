@@ -86,7 +86,7 @@ Item {
         else if (root.pendingActionKind === "archive_all_lessons") lrn.archiveAllLessons()
         else if (root.pendingActionKind === "archive_category") lrn.setCategoryStatus(root.pendingActionTarget, "archived")
         else if (root.pendingActionKind === "reset_desktop") lrn.resetDesktopProfiles()
-        else if (root.pendingActionKind === "reset_guardian") lrn.resetMuhafızProfiles()
+        else if (root.pendingActionKind === "reset_guardian") lrn.resetGuardianProfiles()
     }
 
     function toneColor(name) {

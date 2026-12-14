@@ -1031,13 +1031,14 @@ class CodexAppServerRuntime(AgentRuntime):
             except Exception as exc:
                 self._log("ogrenme_hata", f"Öğrenme bölümü kaydedilemedi: {type(exc).__name__}: {exc}")
 
-    def cancel_turn(self) -> None:
+    def cancel_turn(self, reason: str = "") -> None:
         """Immediately revoke all pending approvals, cancel running tool handles, and interrupt Codex turn."""
+        msg = str(reason or "").strip() or "İşlem kullanıcı tarafından iptal edildi."
         with self._lock:
             self._turn_token += 1
             self._active = False
             self._cancel_running_handles_locked()
-            self._revoke_all_pending_locked("İşlem kullanıcı tarafından iptal edildi.", reply_provider=True)
+            self._revoke_all_pending_locked(msg, reply_provider=True)
         if self._provider is not None and getattr(self._provider, "busy", False):
             self._provider.cancel()
 
@@ -1268,7 +1269,7 @@ class CodexAppServerRuntime(AgentRuntime):
             rec = RuntimeToolRecord(
                 call_id=call_id,
                 capability=cap_name,
-                tool_name=raw_tool,
+                tool_name=tool_name,
                 namespace=namespace,
                 ok=False,
                 summary_tr=formatted[:280],

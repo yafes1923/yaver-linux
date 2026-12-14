@@ -215,8 +215,16 @@ def classify_steam_offer(title: str, snippet: str = "", offer_kind: str = "") ->
     return "base_game", "Ana Oyun"
 
 
-_STEAM_APP_TYPES = {"dlc": ("dlc", "DLC / Ek Paket"), "demo": ("demo", "Demo"), "music": ("dlc", "DLC / Ek Paket"),
-                    "video": ("dlc", "DLC / Ek Paket")}
+_STEAM_APP_TYPES = {
+    "dlc": ("dlc", "DLC / Ek Paket"),
+    "demo": ("demo", "Demo"),
+    "music": ("dlc", "DLC / Ek Paket"),
+    "video": ("dlc", "DLC / Ek Paket"),
+    "mod": ("dlc", "Mod / Ek Paket"),
+    "series": ("dlc", "Video / Seri"),
+    "episode": ("dlc", "Video / Bölüm"),
+    "advertising": ("demo", "Tanıtım"),
+}
 
 
 def steam_app_type(app_id: str, *, timeout: float = 5.0) -> str:
@@ -299,7 +307,11 @@ def search_steam_store_official(
                 continue
             seen_urls.add(app_url)
             item_type, item_type_tr = classify_steam_offer(name, "")
-            image_url = f"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/capsule_231x87.jpg"
+            image_url = (
+                logo.split("?", 1)[0]
+                if logo.startswith("https://") and "steamstatic.com/store_item_assets/steam/apps/" in logo
+                else f"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/header.jpg"
+            )
             hits.append({
                 "title": f"Steam Ücretsiz Promosyon: {name}",
                 "url": app_url,
@@ -318,7 +330,6 @@ def search_steam_store_official(
             })
     except Exception:
         pass
-    _apply_official_steam_types([h for h in hits if h.get("item_type") != "temporary_free"], timeout=min(timeout, 5.0))
 
     # 2. Featured categories: Free Weekend / 100% off spotlights & specials
     try:
@@ -337,7 +348,7 @@ def search_steam_store_official(
                 is_free_promo = (
                     discount >= 100
                     or (final_price == 0 and discount > 0)
-                    or bool(re.search(r"(?i)ücretsiz\s+hafta\s+sonu|free\s+weekend|100%\s*off|ücretsiz\s+oyna", f"{name} {body}"))
+                    or bool(re.search(r"(?i)ücretsiz\s+hafta\s+sonu|free\s+weekend|100%\s*off", f"{name} {body}"))
                 )
                 if not is_free_promo:
                     continue
@@ -378,9 +389,11 @@ def search_steam_store_official(
                     else f"Steam {event_label}: {display_name}"
                 )
                 item_type, item_type_tr = classify_steam_offer(display_name, clean_body, "free_weekend" if is_weekend else "free_event")
+                raw_img = str(it.get("header_image") or it.get("large_capsule_image") or it.get("small_capsule_image") or "").strip()
                 image_url = (
-                    f"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/capsule_231x87.jpg"
-                    if app_id else ""
+                    raw_img.split("?", 1)[0]
+                    if raw_img.startswith("https://") and "steamstatic.com/store_item_assets/steam/apps/" in raw_img
+                    else (f"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/header.jpg" if app_id else "")
                 )
                 hits.append({
                     "title": title_str,
@@ -406,6 +419,7 @@ def search_steam_store_official(
     except Exception:
         pass
 
+    _apply_official_steam_types([h for h in hits if h.get("item_type") != "temporary_free"], timeout=min(timeout, 5.0))
     return hits[:limit]
 
 

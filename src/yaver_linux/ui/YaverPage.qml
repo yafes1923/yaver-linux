@@ -21,7 +21,8 @@ Item {
     readonly property bool isBusy: backend ? Boolean(backend.busy) : false
     readonly property string assistantState: {
         if (rawVoiceState === "error") return "error"
-        if (!micEnabled) return "muted"
+        // Yazılı sohbette ses kapalıyken de Yaver'in çalıştığı gösterilir; "muted" yalnız boşta.
+        if (!micEnabled) return isBusy ? "thinking" : "muted"
         if (rawVoiceState === "speaking") return "speaking"
         if (rawVoiceState === "listening" || rawVoiceState === "relistening") return "listening"
         if (rawVoiceState === "thinking" || rawVoiceState === "transcribing" || rawVoiceState === "synthesizing" || isBusy) return "thinking"
@@ -113,7 +114,7 @@ Item {
         if (visible) {
             updateClock()
             if (backend && backend.refreshLiveWeather) backend.refreshLiveWeather()
-            orbCanvas.requestPaint()
+            if (orbCanvas.visible) orbCanvas.requestPaint()
         }
     }
 
@@ -164,7 +165,7 @@ Item {
             RowLayout {
                 objectName: "yaverWeatherBadge"
                 spacing: 8
-                visible: backend && backend.liveWeather && backend.liveWeather.available === true
+                visible: Boolean(backend && backend.liveWeather && backend.liveWeather.available === true)
                 Text {
                     text: {
                         var w = backend ? backend.liveWeather : null
@@ -186,6 +187,9 @@ Item {
             Rectangle {
                 objectName: "yaverFullscreenButton"
                 width: 36; height: 36; radius: 18
+                Accessible.role: Accessible.Button
+                Accessible.name: yaverPage.fullscreenActive ? "Tam ekrandan çık" : "Tam ekran"
+                Accessible.onPressAction: yaverPage.toggleFullscreenRequested()
                 color: fsArea.containsMouse ? "#1e293b" : "#0f172a"
                 border.color: "#334155"
                 LineIcon {
@@ -210,7 +214,7 @@ Item {
         Item {
             id: orbStage
             anchors.top: topBar.bottom
-            anchors.bottom: subtitleContainer.top
+            anchors.bottom: mixerWarningBanner.top
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.margins: 12
@@ -218,16 +222,37 @@ Item {
             property real phase: 0.0
             property real animDt: 0.022
 
-            // GPU-layered Canvas rendering the 3D Energy Orb, orbital rings, particles & bilateral real audio waves
+            // GPU enerji küresi: tek geçişli fragment gölgelendiricisi (çekirdek, aura, yörüngeler,
+            // parçacıklar ve gerçek ses seviyesine bağlı yan dalgalar). CPU her karede yalnız uniform günceller.
+            ShaderEffect {
+                id: orbShader
+                objectName: "yaverEnergyOrbShader"
+                anchors.fill: parent
+                property real time: orbStage.phase
+                property real energy: yaverPage.smoothAudio
+                property real speaking: yaverPage.assistantState === "speaking" ? 1.0 : 0.0
+                property real busy: yaverPage.assistantState === "thinking" ? 1.0 : 0.0
+                property real bars: width < 640 ? 10 : 18
+                property real muted: yaverPage.assistantState === "muted" ? 1.0 : 0.0
+                property size res: Qt.size(width, height)
+                property color c1: yaverPage.primaryColor
+                property color c2: yaverPage.secondaryColor
+                Behavior on c1 { ColorAnimation { duration: 320 } }
+                Behavior on c2 { ColorAnimation { duration: 320 } }
+                fragmentShader: "shaders/yaver_orb.frag.qsb"
+                visible: status !== ShaderEffect.Error
+            }
+
+            // Yedek: gölgelendirici yüklenemezse (ör. desteklenmeyen grafik arka ucu) eski CPU Canvas çizimi.
             Canvas {
                 id: orbCanvas
                 objectName: "yaverEnergyOrbCanvas"
                 anchors.fill: parent
+                visible: orbShader.status === ShaderEffect.Error
                 renderStrategy: Canvas.Threaded
-                layer.enabled: true
-                layer.smooth: true
 
                 onPaint: {
+                    if (!visible) return
                     var ctx = getContext("2d")
                     if (!ctx) return
                     ctx.reset()
@@ -377,9 +402,9 @@ Item {
                     ctx.arc(cx, cy, coreR, 0, Math.PI * 2)
                     ctx.fill()
                 }
-                onWidthChanged: requestPaint()
-                onHeightChanged: requestPaint()
-                Component.onCompleted: requestPaint()
+                onWidthChanged: if (visible) requestPaint()
+                onHeightChanged: if (visible) requestPaint()
+                onVisibleChanged: if (visible) requestPaint()
             }
 
             // State indicator pill directly beneath the Energy Orb
@@ -414,9 +439,83 @@ Item {
                     var step = (yaverPage.assistantState === "thinking") ? 0.028
                              : (yaverPage.assistantState === "speaking") ? (0.018 + yaverPage.smoothAudio * 0.032)
                              : (yaverPage.assistantState === "listening") ? (0.014 + yaverPage.smoothAudio * 0.024)
+                             : (yaverPage.assistantState === "muted") ? 0.003
                              : 0.008
                     orbStage.phase += step
-                    orbCanvas.requestPaint()
+                    if (orbCanvas.visible) orbCanvas.requestPaint()
+                }
+            }
+        }
+
+        // Read-only KDE/WirePlumber output mute or voice error notice banner
+        Rectangle {
+            id: mixerWarningBanner
+            objectName: "yaverOutputMixerWarning"
+            readonly property string warningText: {
+                if (!backend || !backend.voice) return ""
+                if (yaverPage.assistantState === "error") {
+                    return String(backend.voice.status || "Ses bağlantısında hata oluştu.")
+                }
+                if (yaverPage.micEnabled && backend.voice.outputStreamWarning) {
+                    return String(backend.voice.outputStreamWarning)
+                }
+                return ""
+            }
+            visible: warningText.length > 0
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.bottom: subtitleContainer.top
+            anchors.bottomMargin: visible ? 10 : 0
+            width: Math.min(parent.width - 48, bannerRow.implicitWidth + 28)
+            height: visible ? Math.max(36, bannerRow.implicitHeight + 14) : 0
+            radius: 14
+            color: "#1e1608"
+            border.color: "#f59e0b"
+            border.width: 1
+
+            RowLayout {
+                id: bannerRow
+                anchors.centerIn: parent
+                width: Math.min(yaverPage.width - 76, implicitWidth)
+                spacing: 10
+                Text {
+                    objectName: "yaverOutputMixerWarningText"
+                    Layout.fillWidth: true
+                    text: mixerWarningBanner.warningText
+                    color: "#fde68a"
+                    font.pixelSize: 12
+                    wrapMode: Text.WordWrap
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                }
+                Rectangle {
+                    objectName: "yaverWarningActionBtn"
+                    visible: backend && backend.voice && (yaverPage.assistantState === "error" ? Boolean(backend.voice.canRetry) : true)
+                    Accessible.role: Accessible.Button
+                    Accessible.name: yaverPage.assistantState === "error" ? "Yeniden dene" : "Yenile"
+                    Accessible.onPressAction: activate()
+                    function activate() {
+                        if (!backend || !backend.voice) return
+                        if (yaverPage.assistantState === "error" && backend.voice.retry) backend.voice.retry()
+                        else if (backend.voice.refreshOutputStreamState) backend.voice.refreshOutputStreamState()
+                    }
+                    height: 24
+                    implicitWidth: warnBtnLbl.implicitWidth + 16
+                    radius: 12
+                    color: "#451a03"
+                    border.color: "#f59e0b"
+                    Text {
+                        id: warnBtnLbl
+                        anchors.centerIn: parent
+                        text: yaverPage.assistantState === "error" ? "Yeniden dene" : "Denetle"
+                        color: "#fef3c7"
+                        font.pixelSize: 11
+                        font.weight: Font.Medium
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: parent.activate()
+                    }
                 }
             }
         }
@@ -468,6 +567,19 @@ Item {
                 // Primary Microphone Listen/Stop button
                 Rectangle {
                     objectName: "yaverMicButton"
+                    Accessible.role: Accessible.Button
+                    Accessible.name: yaverPage.micActive ? "Dinlemeyi durdur" : "Mikrofonu başlat"
+                    Accessible.onPressAction: activate()
+                    function activate() {
+                            if (!backend || !backend.voice) return
+                            if (!backend.voice.enabled) backend.voice.setEnabled(true)
+                            if (yaverPage.assistantState === "error" && backend.voice.canRetry && backend.voice.retry) {
+                                backend.voice.retry()
+                                return
+                            }
+                            if (backend.voice.active) backend.voice.stop("explicit_stop", "yaver_page")
+                            else backend.voice.start(true)
+                        }
                     width: 44; height: 44; radius: 22
                     color: yaverPage.micActive ? yaverPage.primaryColor : "#162038"
                     border.color: yaverPage.secondaryColor
@@ -476,12 +588,7 @@ Item {
                     MouseArea {
                         id: micMouse
                         anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                        onClicked: {
-                            if (!backend || !backend.voice) return
-                            if (!backend.voice.enabled) backend.voice.setEnabled(true)
-                            if (backend.voice.active) backend.voice.stop("explicit_stop", "yaver_page")
-                            else backend.voice.start(true)
-                        }
+                        onClicked: parent.activate()
                     }
                     ToolTip.visible: micMouse.containsMouse
                     ToolTip.text: yaverPage.micActive ? "Dinlemeyi durdur" : "Mikrofonu başlat"
@@ -490,6 +597,12 @@ Item {
                 // Mute / Unmute toggle
                 Rectangle {
                     objectName: "yaverMuteButton"
+                    Accessible.role: Accessible.Button
+                    Accessible.name: muteLbl.text
+                    Accessible.onPressAction: activate()
+                    function activate() {
+                            if (backend && backend.voice) backend.voice.setEnabled(!backend.voice.enabled)
+                        }
                     height: 36; radius: 18
                     implicitWidth: muteLbl.implicitWidth + 24
                     color: !yaverPage.micEnabled ? "#7f1d1d" : (muteMouse.containsMouse ? "#1e293b" : "#111c33")
@@ -505,15 +618,24 @@ Item {
                     MouseArea {
                         id: muteMouse
                         anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                        onClicked: {
-                            if (backend && backend.voice) backend.voice.setEnabled(!backend.voice.enabled)
-                        }
+                        onClicked: parent.activate()
                     }
                 }
 
                 // Stop / Interrupt button
                 Rectangle {
                     objectName: "yaverStopButton"
+                    Accessible.role: Accessible.Button
+                    Accessible.name: "Durdur"
+                    Accessible.onPressAction: activate()
+                    function activate() {
+                            if (!backend) return
+                            if (backend.voice) {
+                                backend.voice.interruptSpeech()
+                                if (backend.voice.active) backend.voice.stop("explicit_stop", "yaver_page")
+                            }
+                            if (backend.busy) { if (backend.voice && backend.voice.continuous) backend.cancelCurrentResponse(); else backend.cancelResponse() }
+                        }
                     height: 36; radius: 18
                     implicitWidth: stopLbl.implicitWidth + 24
                     color: stopMouse.containsMouse ? "#1e293b" : "#111c33"
@@ -530,20 +652,17 @@ Item {
                     MouseArea {
                         id: stopMouse
                         anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                        onClicked: {
-                            if (!backend) return
-                            if (backend.voice) {
-                                backend.voice.interruptSpeech()
-                                if (backend.voice.active) backend.voice.stop("explicit_stop", "yaver_page")
-                            }
-                            if (backend.busy && backend.cancelTurn) backend.cancelTurn()
-                        }
+                        onClicked: parent.activate()
                     }
                 }
 
                 // Subtitles toggle
                 Rectangle {
                     objectName: "yaverSubtitlesButton"
+                    Accessible.role: Accessible.Button
+                    Accessible.name: yaverPage.showSubtitles ? "Altyazıyı gizle" : "Altyazıyı göster"
+                    Accessible.onPressAction: activate()
+                    function activate() { yaverPage.showSubtitles = !yaverPage.showSubtitles }
                     height: 36; radius: 18
                     implicitWidth: subLbl.implicitWidth + 24
                     color: yaverPage.showSubtitles ? "#162a4a" : "#111c33"
@@ -557,13 +676,17 @@ Item {
                     }
                     MouseArea {
                         anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                        onClicked: yaverPage.showSubtitles = !yaverPage.showSubtitles
+                        onClicked: parent.activate()
                     }
                 }
 
                 // Settings shortcut
                 Rectangle {
                     objectName: "yaverSettingsButton"
+                    Accessible.role: Accessible.Button
+                    Accessible.name: "Ses ayarları"
+                    Accessible.onPressAction: activate()
+                    function activate() { yaverPage.openVoiceSettingsRequested() }
                     width: 36; height: 36; radius: 18
                     color: setMouse.containsMouse ? "#1e293b" : "#111c33"
                     border.color: "#334155"
@@ -571,7 +694,7 @@ Item {
                     MouseArea {
                         id: setMouse
                         anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                        onClicked: yaverPage.openVoiceSettingsRequested()
+                        onClicked: parent.activate()
                     }
                     ToolTip.visible: setMouse.containsMouse
                     ToolTip.text: "Ses ve uyandırma ayarları"

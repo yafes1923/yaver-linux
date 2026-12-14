@@ -1184,27 +1184,27 @@ UiDialog {
                                     objectName: "wizardMuhafızEnabledSwitch"
                                     text: "Düzenli sistem sağlığı izlemesi (5 dakikada bir, düşük kaynaklı)"
                                     checked: Boolean(wizard.appBackend && wizard.appBackend.automation && wizard.appBackend.automation.guardianEnabled)
-                                    onToggled: if (wizard.appBackend && wizard.appBackend.automation) wizard.appBackend.automation.setMuhafızEnabled(checked)
+                                    onToggled: if (wizard.appBackend && wizard.appBackend.automation) wizard.appBackend.automation.setGuardianEnabled(checked)
                                 }
                                 UiSwitch {
                                     objectName: "wizardMuhafızRealtimeSwitch"
                                     text: "Gerçek zamanlı temel koruma (parola kasası, bütünlük ve ağ)"
                                     checked: Boolean(wizard.appBackend && wizard.appBackend.automation && wizard.appBackend.automation.guardianRealtimeEnabled)
                                     enabled: Boolean(wizard.appBackend && wizard.appBackend.automation && wizard.appBackend.automation.guardianEnabled)
-                                    onToggled: if (wizard.appBackend && wizard.appBackend.automation) wizard.appBackend.automation.setMuhafızRealtimeEnabled(checked)
+                                    onToggled: if (wizard.appBackend && wizard.appBackend.automation) wizard.appBackend.automation.setGuardianRealtimeEnabled(checked)
                                 }
                                 UiSwitch {
                                     objectName: "wizardMuhafızAvRealtimeSwitch"
                                     text: "Anlık antivirüs dosya ve indirme taraması (yeni kurulumda isteğe bağlı)"
                                     checked: Boolean(wizard.appBackend && wizard.appBackend.automation && wizard.appBackend.automation.guardianAntivirusRealtimeEnabled)
                                     enabled: Boolean(wizard.appBackend && wizard.appBackend.automation && wizard.appBackend.automation.guardianEnabled && wizard.appBackend.automation.guardianRealtimeEnabled)
-                                    onToggled: if (wizard.appBackend && wizard.appBackend.automation) wizard.appBackend.automation.setMuhafızAntivirusRealtimeEnabled(checked)
+                                    onToggled: if (wizard.appBackend && wizard.appBackend.automation) wizard.appBackend.automation.setGuardianAntivirusRealtimeEnabled(checked)
                                 }
                                 UiSwitch {
                                     objectName: "wizardDaemonSwitch"
                                     text: "Yaver kapalıyken de koru (kullanıcı systemd hizmeti · Polkit gerekmez)"
                                     checked: Boolean(wizard.daemonStatus.active && wizard.daemonStatus.enabled)
-                                    onToggled: if (wizard.appBackend && wizard.appBackend.automation) wizard.appBackend.automation.setMuhafızContinuousDaemon(checked)
+                                    onToggled: if (wizard.appBackend && wizard.appBackend.automation) wizard.appBackend.automation.setGuardianContinuousDaemon(checked)
                                 }
                                 Rectangle { Layout.fillWidth: true; height: 1; color: theme.borderSubtle }
                                 Text {

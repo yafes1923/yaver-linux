@@ -47,6 +47,8 @@ def is_browser_tool(capability: str) -> bool:
 
 
 def is_network_tool(capability: str) -> bool:
+    if capability == "browser.open_local_preview":
+        return False
     return capability.startswith(("web.", "research.")) or is_browser_tool(capability)
 
 

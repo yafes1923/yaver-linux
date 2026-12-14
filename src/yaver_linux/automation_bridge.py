@@ -1484,6 +1484,12 @@ class AutomationBridge(QObject):
         self.refresh()
 
     @Slot(str)
+    def dismissAllGuardianIssues(self, domain: str) -> None:
+        res = self._guardian.dismiss_all_issues(str(domain or "security"))
+        self._status_message = str(res.get("summary_tr") or "")
+        self.refresh()
+
+    @Slot(str)
     def deleteGuardianHistoryIssue(self, key: str) -> None:
         res = self._guardian.delete_history_issue(str(key))
         self._status_message = str(res.get("summary_tr") or "")
@@ -1526,5 +1532,16 @@ class AutomationBridge(QObject):
             self.changed.emit()
             return
         self._status_message = "Bölüm Yaver sohbetinde gerçek günlük analiziyle incelemeye açılıyor…"
+        self.changed.emit()
+        self.investigationRequested.emit(prompt)
+
+    @Slot(str)
+    def investigateQuarantineItemWithYaver(self, item_id: str) -> None:
+        prompt = self._guardian.build_investigation_prompt_for_quarantine(str(item_id))
+        if not prompt:
+            self._status_message = "İncelenecek karantina öğesi bulunamadı."
+            self.changed.emit()
+            return
+        self._status_message = "Karantina öğesi Yaver sohbetinde incelemeye açılıyor…"
         self.changed.emit()
         self.investigationRequested.emit(prompt)

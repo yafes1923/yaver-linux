@@ -258,6 +258,14 @@ def _directory_listing_only(ev: dict[str, Any]) -> bool:
     return bool(mask & _IN_ISDIR) and not (mask & _INOTIFY_WRITE_BITS)
 
 
+def _display_path(path: str) -> str:
+    """Path shown on alert cards: the home directory is written as ~ (no user name on screen captures)."""
+    if not path:
+        return ""
+    home = str(Path.home())
+    return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
+
+
 def enrich_issue_for_ui(issue: dict[str, Any]) -> dict[str, Any]:
     """Attach plain-Turkish 4-question explanations, honest action buttons, and collapsible technical details."""
     out = dict(issue)
@@ -392,6 +400,7 @@ def enrich_issue_for_ui(issue: dict[str, Any]) -> dict[str, Any]:
         "permission_scope_tr": perm_scope_tr,
         "technical_details_tr": format_technical_details(out, info),
         "actor_name": info["app_name"],
+        "target_path_tr": _display_path(info["target_path"]),
         "actor_exe": info["exe_clean"],
         "actor_scope": info["scope"],
         "actor_scope_tr": friendly_scope_label(info["scope"]),
@@ -455,15 +464,27 @@ def build_jarvis_investigation_prompt(issue: dict[str, Any]) -> str:
     risk = str(enriched.get("risk_tr") or "")
     scope_tr = str(enriched.get("actor_scope_tr") or "")
     actor = str(enriched.get("actor_name") or "")
+    actor_exe = str(enriched.get("actor_exe") or "")
+    target_tr = str(enriched.get("target_path_tr") or "")
+    ev = issue.get("evidence") if isinstance(issue.get("evidence"), dict) else {}
+    port = ev.get("port") or ev.get("local_port") or ""
+    unit = str(ev.get("unit") or ev.get("service") or "")
     parts = [
-        f"Guardian güvenlik uyarısını incele ve bana sade Türkçeyle yol göster: «{title}».",
+        f"Guardian güvenlik uyarısını incele ve kök nedenini bana sade Türkçeyle açıkla: «{title}».",
         f"Özet: {what}",
         f"Risk değerlendirmesi: {risk}",
     ]
     if actor:
-        parts.append(f"İlgili uygulama: {actor} (kapsam: {scope_tr}).")
+        exe_note = f" [{actor_exe}]" if actor_exe else ""
+        parts.append(f"İlgili uygulama: {actor}{exe_note} (kapsam: {scope_tr}).")
+    if target_tr:
+        parts.append(f"Hedef konum: {target_tr}.")
+    if port:
+        parts.append(f"İlgili port: {port}.")
+    if unit:
+        parts.append(f"İlgili birim: {unit}.")
     parts.append(
-        "Salt okunur sistem/süreç/dosya kontrolleriyle bunun meşru bir işlem mi yoksa gerçek bir risk mi olduğunu değerlendir, "
+        "Salt okunur sistem/süreç/dosya kontrolleriyle bunun meşru bir işlem mi yoksa gerçek bir risk mi olduğunu doğrula, "
         "parola veya gizli dosya içeriği okumadan somut ve güvenli çözüm adımlarını öner."
     )
     return " ".join(parts)

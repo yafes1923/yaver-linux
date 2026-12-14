@@ -312,10 +312,10 @@ class SharedLearningRuntimeBridge:
             screenshots_count=sum(r.capability in (
                 "desktop.capture_screen", "desktop.inspect_region", "browser.screenshot",
             ) and r.ok for r in records),
-            input_tokens=int(um.get("input_tokens") or 0),
-            cached_input_tokens=int(um.get("cached_input_tokens") or 0),
+            input_tokens=int(um.get("input_tokens") or um.get("inputTokens") or 0),
+            cached_input_tokens=int(um.get("cached_input_tokens") or um.get("cachedReadTokens") or 0),
             uncached_input_tokens=int(um.get("uncached_input_tokens") or 0),
-            output_tokens=int(um.get("output_tokens") or 0),
+            output_tokens=int(um.get("output_tokens") or um.get("outputTokens") or 0),
             model_calls_count=int(um.get("model_calls_count") or 1),
             ocr_calls_count=ocr_calls,
             failed_calls_count=failed_calls,

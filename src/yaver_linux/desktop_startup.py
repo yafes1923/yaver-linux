@@ -17,7 +17,7 @@ def set_login_startup(enabled: bool, profile: Path | None = None, *, ledger_dir:
     if not enabled:
         entry.unlink(missing_ok=True)
         return
-    launcher = Path(__file__).resolve().parents[2] / "jarvis"
+    launcher = Path(__file__).resolve().parents[2] / "yaver"
     if launcher.is_file() and os.access(launcher, os.X_OK):
         command = (str(launcher), "--autostart")
     else:

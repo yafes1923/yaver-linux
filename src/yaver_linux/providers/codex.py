@@ -1266,6 +1266,7 @@ class CodexProvider(ChatProvider):
         self._quota_remaining_summary = ""
         self._quota_exhausted = False
         self._quota_reset_at = 0.0
+        self.failure_category = ""
         self._last_models_count = 0
         self.buffer = b""
         self._cancel_requested = False

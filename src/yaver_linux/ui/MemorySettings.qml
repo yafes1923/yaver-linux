@@ -27,7 +27,7 @@ SurfaceCard {
         id: eraseAllHistory; objectName: "eraseAllHistoryDialog"; parent: Overlay.overlay; anchors.centerIn: parent; modal: true
         property string reviewedRevision: ""
         property int reviewedCount: 0
-        onAboutToShow: { reviewedRevision = backend.memory.historyRevision; reviewedCount = backend.memory.historyCount }
+        onAboutToShow: { reviewedRevision = backend.memory.historyRevision; reviewedCount = backend.memory.totalHistoryCount }
         title: "Bütün konuşma geçmişi silinsin mi?"
         footer: UiDialogActions {
             ActionButton { text: "Vazgeç"; onClicked: eraseAllHistory.reject() }
@@ -82,16 +82,20 @@ SurfaceCard {
             ActionButton { text: "Yeni not"; onClicked: { editor.memoryId = ""; editor.text = "" } }
             ActionButton { objectName: "clearAllMemories"; text: "Bütün notları sil"; enabled: !backend.memory.busy && !backend.busy; onClicked: eraseAll.open() }
         }
-        Text { objectName: "historyHeader"; text: "Konuşma geçmişi (" + backend.memory.historyCount + " / " + backend.memory.maxConversations + ")"; color: theme.text; font.pixelSize: 17 }
-        Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 12; text: "En fazla " + backend.memory.maxConversations + " konuşma saklanır; 51. konuşma kaydedildiğinde en eski konuşma mesajlarıyla birlikte otomatik temizlenir. Konuşma içindeki mesaj sayısı sınırlandırılmaz." }
-        UiSearchField { objectName: "settingsHistorySearch"; Layout.fillWidth: true; placeholderText: "Konuşma geçmişinde ara"; onAccepted: backend.memory.searchHistory(text) }
+        Text { objectName: "historyHeader"; text: "Konuşma geçmişi (" + backend.memory.historyCount + " / " + backend.memory.maxConversations + (backend.memory.archivedHistoryCount > 0 ? " · " + backend.memory.archivedHistoryCount + " arşivde" : "") + ")"; color: theme.text; font.pixelSize: 17 }
+        Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 12; text: "En fazla " + backend.memory.maxConversations + " konuşma saklanır; 51. konuşma kaydedildiğinde en eski konuşma silinmez, arşive alınır; arşivdekiler aramada bulunur ve açılabilir. Konuşma içindeki mesaj sayısı sınırlandırılmaz." }
+        RowLayout {
+            Layout.fillWidth: true
+            UiSearchField { id: historySearchField; objectName: "settingsHistorySearch"; Layout.fillWidth: true; placeholderText: "Konuşma geçmişinde ara (arşivdekiler dahil)"; onAccepted: backend.memory.searchHistory(text) }
+            ActionButton { objectName: "settingsHistorySearchButton"; text: "Geçmişte ara"; enabled: !backend.memory.busy; onClicked: backend.memory.searchHistory(historySearchField.text) }
+        }
         Text { objectName: "emptyHistory"; visible: backend.memory.ready && !backend.memory.busy && backend.memory.conversations.length === 0; text: "Gösterilecek konuşma kaydı yok"; color: theme.muted }
         ListView {
             objectName: "settingsHistoryList"; Layout.fillWidth: true; Layout.preferredHeight: 180; clip: true; spacing: 8; model: backend.memory.conversations
             ScrollBar.vertical: UiScrollBar {}
             delegate: RowLayout {
                 required property var modelData; width: ListView.view.width
-                Text { Layout.fillWidth: true; textFormat: Text.PlainText; elide: Text.ElideRight; text: modelData.title; color: theme.textSecondary }
+                Text { Layout.fillWidth: true; textFormat: Text.PlainText; elide: Text.ElideRight; text: (modelData.archived ? "Arşivde · " : "") + modelData.title; color: theme.textSecondary }
                 ActionButton { text: "Aç"; enabled: !backend.busy && !backend.memory.busy; onClicked: backend.openConversation(modelData.id) }
                 ActionButton { text: "Sil"; enabled: !backend.busy && !backend.memory.busy; onClicked: { eraseHistory.chatId=modelData.id; eraseHistory.open() } }
             }

@@ -12,6 +12,48 @@ from .providers import FasterWhisperSTT, PiperTTS
 from .models import stt_files
 
 
+
+def stt_request(stt, data):
+    """One local STT request. A wake burst whose biased decode matches "Yaver uyan" is confirmed by a
+    second decode without the wake prompt/hotword (similar-sounding speech is otherwise steered into the
+    wake phrase); an unconfirmed match is returned with `wakeRejected` and the unbiased text."""
+    pcm = base64.b64decode(data['pcm'], validate=True)
+    if len(pcm) > 640_000:
+        raise ValueError('Ses kaydı 20 saniye sınırını aştı.')
+    is_wake = bool(data.get('wake', False))
+    stt_files(data['model'])
+    started = time.perf_counter()
+    text = stt.transcribe(
+        pcm,
+        data['model'],
+        language=data.get('language', 'tr'),
+        # Keep biased vocabulary out of short live utterances.
+        hints=not is_wake and len(pcm) >= 96_000,
+        extra_hints=str(data.get('extraHints') or ''),
+        wake=is_wake,
+    )
+    first_confidence = dict(getattr(stt, 'last_confidence', {}) or {})
+    load_seconds = stt.last_load_seconds
+    result = {}
+    if is_wake:
+        from .wake_word import confirm_unbiased_wake, match_wake_phrase
+        if match_wake_phrase(text)[0]:
+            unbiased = stt.transcribe(pcm, data['model'], language=data.get('language', 'tr'),
+                                      hints=False, wake=True, bias=False)
+            result['unbiasedText'] = unbiased
+            if not confirm_unbiased_wake(unbiased, first_confidence=first_confidence):
+                result['wakeRejected'] = True
+                text = unbiased
+            else:
+                result['wakeRejected'] = False
+    elapsed = time.perf_counter() - started
+    result.update({
+        'text': text, 'modelLoads': stt.model_loads, 'seconds': elapsed,
+        'loadSeconds': load_seconds, 'transcribeSeconds': max(0, elapsed - load_seconds),
+        'audioSeconds': len(pcm) / 32000, 'confidence': first_confidence,
+    })
+    return result
+
 def _trim_heap() -> None:
     gc.collect()
     try:
@@ -74,27 +116,7 @@ def main():
                 model = stt.load(data['model'])
                 result = {'loaded': True, 'model': stt.path, 'turkish': 'tr' in model.supported_languages}
             elif data['op'] == 'stt':
-                pcm = base64.b64decode(data['pcm'], validate=True)
-                if len(pcm) > 640_000:
-                    raise ValueError('Ses kaydı 20 saniye sınırını aştı.')
-                is_wake = bool(data.get('wake', False))
-                stt_files(data['model'])
-                started = time.perf_counter()
-                text = stt.transcribe(
-                    pcm,
-                    data['model'],
-                    language=data.get('language', 'tr'),
-                    # Keep biased vocabulary out of short live utterances.
-                    hints=not is_wake and len(pcm) >= 96_000,
-                    extra_hints=str(data.get('extraHints') or ''),
-                    wake=is_wake,
-                )
-                elapsed = time.perf_counter() - started
-                result = {
-                    'text': text, 'modelLoads': stt.model_loads, 'seconds': elapsed,
-                    'loadSeconds': stt.last_load_seconds, 'transcribeSeconds': max(0, elapsed - stt.last_load_seconds),
-                    'audioSeconds': len(pcm) / 32000, 'confidence': dict(getattr(stt, 'last_confidence', {}) or {}),
-                }
+                result = stt_request(stt, data)
                 if stt.model is not None:
                     _trim_heap()
             elif data['op'] == 'openai_stt':

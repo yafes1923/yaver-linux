@@ -288,7 +288,7 @@ Item {
     }
     function runCardAction(key) {
         if (key === "smart_polkit") backend.automation.runAuthorizedSmartScan()
-        else if (key === "toggle_realtime") backend.automation.setMuhafızRealtimeEnabled(!backend.automation.guardianRealtimeEnabled)
+        else if (key === "toggle_realtime") backend.automation.setGuardianRealtimeEnabled(!backend.automation.guardianRealtimeEnabled)
         else if (key === "investigate_security") backend.automation.runSecurityInvestigation()
     }
     function remediationRelevant() {
@@ -353,11 +353,17 @@ Item {
             Flow {
                 Layout.fillWidth: true
                 spacing: 12
-                visible: Boolean(card.issue.component || card.issue.app_name || card.issue.last_seen_tr || card.issue.first_seen_tr)
+                visible: Boolean(card.issue.component || card.issue.app_name || card.issue.target_path_tr || card.issue.last_seen_tr || card.issue.first_seen_tr)
                 Text {
                     visible: Boolean(card.issue.app_name || card.issue.component)
                     text: "Uygulama / Bileşen: " + String(card.issue.app_name || card.issue.component || "Bilinmiyor")
                     color: t.textSecondary; font.pixelSize: 11; font.weight: Font.Medium; textFormat: Text.PlainText
+                }
+                Text {
+                    visible: Boolean(card.issue.target_path_tr)
+                    text: "Dosya: " + String(card.issue.target_path_tr || "")
+                    color: t.textSecondary; font.pixelSize: 11; textFormat: Text.PlainText
+                    elide: Text.ElideMiddle; width: Math.min(implicitWidth, 520)
                 }
                 Text {
                     visible: Boolean(card.issue.last_seen_tr || card.issue.first_seen_tr)
@@ -434,7 +440,7 @@ Item {
                     enabled: !backend.automation.busy
                     glyph: "shield"
                     text: "Karantinaya al"
-                    onClicked: backend.automation.quarantineMuhafızIssue(card.issue.key)
+                    onClicked: backend.automation.quarantineGuardianIssue(card.issue.key)
                 }
                 ActionButton {
                     objectName: "blockIssue_" + (card.issue.key || "")
@@ -442,7 +448,7 @@ Item {
                     visible: Boolean(card.issue.can_block)
                     enabled: !backend.automation.busy
                     text: "Engelle"
-                    onClicked: backend.automation.blockMuhafızIssue(card.issue.key)
+                    onClicked: backend.automation.blockGuardianIssue(card.issue.key)
                 }
                 ActionButton {
                     objectName: "allowOnceIssue_" + (card.issue.key || "")
@@ -450,7 +456,7 @@ Item {
                     visible: Boolean(card.issue.can_allow_once)
                     enabled: !backend.automation.busy
                     text: "Bir kez izin ver"
-                    onClicked: backend.automation.allowMuhafızIssueOnce(card.issue.key)
+                    onClicked: backend.automation.allowGuardianIssueOnce(card.issue.key)
                 }
                 ActionButton {
                     objectName: "allowAlwaysIssue_" + (card.issue.key || "")
@@ -458,7 +464,7 @@ Item {
                     visible: Boolean(card.issue.can_allow_always)
                     enabled: !backend.automation.busy
                     text: "Her zaman izin ver"
-                    onClicked: backend.automation.allowMuhafızIssueAlways(card.issue.key)
+                    onClicked: backend.automation.allowGuardianIssueAlways(card.issue.key)
                 }
                 ActionButton {
                     objectName: "investigateIssue_" + (card.issue.key || "")
@@ -466,7 +472,7 @@ Item {
                     visible: Boolean(card.issue.can_investigate_jarvis)
                     enabled: !backend.automation.busy
                     text: "Yaver ile incele"
-                    onClicked: backend.automation.investigateMuhafızIssueWithYaver(card.issue.key)
+                    onClicked: backend.automation.investigateGuardianIssueWithYaver(card.issue.key)
                 }
                 ActionButton {
                     objectName: "remediateHealth_" + (card.issue.key || "")
@@ -475,7 +481,7 @@ Item {
                     enabled: !backend.automation.busy
                     glyph: "wrench"
                     text: "Çözümü incele"
-                    onClicked: backend.automation.remediateMuhafızIssue(card.issue.key, false)
+                    onClicked: backend.automation.remediateGuardianIssue(card.issue.key, false)
                 }
                 ActionButton {
                     objectName: "dismissIssue_" + (card.issue.key || "")
@@ -483,7 +489,7 @@ Item {
                     visible: card.issue.status === "active"
                     text: "Uyarıyı kaldır"
                     hint: "Yalnızca uyarıyı kapatır. Sorunu çözmez veya programa izin vermez."
-                    onClicked: backend.automation.dismissMuhafızIssue(card.issue.key)
+                    onClicked: backend.automation.dismissGuardianIssue(card.issue.key)
                 }
                 ActionButton {
                     objectName: "deleteHistoryIssue_" + (card.issue.key || "")
@@ -655,7 +661,7 @@ Item {
                     ActionButton {
                         compact: true; quiet: true
                         text: "Kapat"
-                        onClicked: backend.automation.clearMuhafızRemediation()
+                        onClicked: backend.automation.clearGuardianRemediation()
                     }
                 }
                 Text {
@@ -687,7 +693,7 @@ Item {
                         visible: root.lastRemediation.status === "needs_approval"
                         enabled: !backend.automation.busy
                         text: "Onayla ve uygula"
-                        onClicked: backend.automation.remediateMuhafızIssue(root.lastRemediation.key, true)
+                        onClicked: backend.automation.remediateGuardianIssue(root.lastRemediation.key, true)
                     }
                     ActionButton {
                         objectName: "rollbackRemediationButton"
@@ -695,7 +701,7 @@ Item {
                         visible: Boolean(root.lastRemediation.can_rollback) && root.lastRemediation.status === "resolved"
                         enabled: !backend.automation.busy
                         text: "Geri al"
-                        onClicked: backend.automation.rollbackMuhafızRemediation(root.lastRemediation.id)
+                        onClicked: backend.automation.rollbackGuardianRemediation(root.lastRemediation.id)
                     }
                 }
             }
@@ -856,7 +862,7 @@ Item {
                                     checked: backend.automation.guardianEnabled
                                     Accessible.name: "Otomatik sağlık izleme"
                                     Accessible.description: checked ? "Açık. Kapatmak için tıklayın." : "Kapalı. Açmak için tıklayın."
-                                    onToggled: backend.automation.setMuhafızEnabled(checked)
+                                    onToggled: backend.automation.setGuardianEnabled(checked)
                                 }
                             }
 
@@ -876,7 +882,7 @@ Item {
                                     glyph: "pulse"
                                     enabled: !backend.automation.busy
                                     text: backend.automation.busy ? "Taranıyor…" : "Sağlık Taraması"
-                                    onClicked: backend.automation.runMuhafızScan()
+                                    onClicked: backend.automation.runGuardianScan()
                                 }
 
                                 ActionButton {
@@ -1025,7 +1031,7 @@ Item {
                                     Accessible.description: checked
                                         ? "Açık. Kapatmak için tıklayın."
                                         : "Kapalı. Açmak için tıklayın."
-                                    onToggled: backend.automation.setMuhafızAntivirusRealtimeEnabled(checked)
+                                    onToggled: backend.automation.setGuardianAntivirusRealtimeEnabled(checked)
                                     indicator: Rectangle {
                                         width: 44
                                         height: 24
@@ -1071,7 +1077,7 @@ Item {
                                     text: (backend.automation.busy && !root.securityUpdating) ? "Taranıyor…" : "Akıllı Tarama"
                                     Accessible.name: text
                                     Accessible.onPressAction: { if (enabled) clicked() }
-                                    onClicked: backend.automation.runMuhafızScan()
+                                    onClicked: backend.automation.runGuardianScan()
                                     contentItem: Item {
                                         clip: true
                                         Row {
@@ -1115,7 +1121,7 @@ Item {
                                     text: root.securityUpdating ? "Güncelleniyor…" : "Güvenliği Güncelle"
                                     Accessible.name: text
                                     Accessible.onPressAction: { if (enabled) clicked() }
-                                    onClicked: backend.automation.updateMuhafızSecurity()
+                                    onClicked: backend.automation.updateGuardianSecurity()
                                     contentItem: Item {
                                         clip: true
                                         Row {
@@ -1322,6 +1328,16 @@ Item {
                         glyph: "check"
                         text: root.scanned ? "Ölçülen sağlık alanlarında aktif sorun yok." : "Henüz tarama yapılmadı."
                     }
+                    ActionButton {
+                        objectName: "dismissAllIssues_health"
+                        Layout.alignment: Qt.AlignRight
+                        compact: true; quiet: true
+                        visible: root.byDomain(root.activeIssues, "health").length > 1
+                        enabled: !backend.automation.busy
+                        text: "Tümünü kaldır (" + root.byDomain(root.activeIssues, "health").length + ")"
+                        hint: "Yalnızca bu sekmedeki uyarıları kapatır. Dosya silmez, programa izin vermez; kötüleşen veya yeni olaylar yeniden gösterilir."
+                        onClicked: backend.automation.dismissAllGuardianIssues("health")
+                    }
                     Repeater {
                         model: root.byDomain(root.activeIssues, "health")
                         delegate: IssueCard { required property var modelData; issue: modelData }
@@ -1346,6 +1362,16 @@ Item {
                         visible: root.byDomain(root.activeIssues, "security").length === 0
                         glyph: "shield"
                         text: root.scanned ? "Ölçülen güvenlik alanlarında aktif uyarı yok." : "Henüz tarama yapılmadı."
+                    }
+                    ActionButton {
+                        objectName: "dismissAllIssues_security"
+                        Layout.alignment: Qt.AlignRight
+                        compact: true; quiet: true
+                        visible: root.byDomain(root.activeIssues, "security").length > 1
+                        enabled: !backend.automation.busy
+                        text: "Tümünü kaldır (" + root.byDomain(root.activeIssues, "security").length + ")"
+                        hint: "Yalnızca bu sekmedeki uyarıları kapatır. Dosya silmez, programa izin vermez; kötüleşen veya yeni olaylar yeniden gösterilir."
+                        onClicked: backend.automation.dismissAllGuardianIssues("security")
                     }
                     Repeater {
                         model: root.byDomain(root.activeIssues, "security")
@@ -1383,7 +1409,7 @@ Item {
                                 objectName: "guardianEnableSwitch"
                                 text: "Arka planda düzenli sistem sağlığı denetimi (5 dakikada bir)"
                                 checked: backend.automation.guardianEnabled
-                                onToggled: backend.automation.setMuhafızEnabled(checked)
+                                onToggled: backend.automation.setGuardianEnabled(checked)
                             }
                             UiSwitch {
                                 objectName: "guardianRealtimeSwitch"
@@ -1391,7 +1417,7 @@ Item {
                                 text: "Temel gerçek zamanlı izleme (parola, sistem bütünlüğü, ağ)"
                                 checked: backend.automation.guardianRealtimeEnabled
                                 enabled: backend.automation.guardianEnabled
-                                onToggled: backend.automation.setMuhafızRealtimeEnabled(checked)
+                                onToggled: backend.automation.setGuardianRealtimeEnabled(checked)
                             }
                             UiSwitch {
                                 objectName: "guardianAntivirusRealtimeSwitch"
@@ -1399,7 +1425,7 @@ Item {
                                 text: "Anlık antivirüs dosya ve indirme taraması"
                                 checked: backend.automation.guardianAntivirusRealtimeEnabled
                                 enabled: backend.automation.guardianEnabled && backend.automation.guardianRealtimeEnabled
-                                onToggled: backend.automation.setMuhafızAntivirusRealtimeEnabled(checked)
+                                onToggled: backend.automation.setGuardianAntivirusRealtimeEnabled(checked)
                             }
                             Text {
                                 objectName: "guardianAntivirusRealtimeNote"
@@ -1414,7 +1440,7 @@ Item {
                                 visible: root.scope === "security"
                                 text: "Yaver kapalıyken de koru"
                                 checked: Boolean(root.daemonStatus.active && root.daemonStatus.enabled)
-                                onToggled: backend.automation.setMuhafızContinuousDaemon(checked)
+                                onToggled: backend.automation.setGuardianContinuousDaemon(checked)
                             }
                             Text {
                                 visible: root.scope === "security"
@@ -1425,7 +1451,7 @@ Item {
                                 objectName: "guardianSpokenSwitch"
                                 text: "Kritik olaylarda sesli uyarı ver"
                                 checked: backend.automation.guardianSpokenCritical
-                                onToggled: backend.automation.setMuhafızSpokenCritical(checked)
+                                onToggled: backend.automation.setGuardianSpokenCritical(checked)
                             }
                             ColumnLayout {
                                 id: scanSchedCard
@@ -1464,7 +1490,7 @@ Item {
                                                 var idx = scanSchedCard.quickFreqKeys.indexOf(String(sc.frequency || "daily"))
                                                 return idx >= 0 ? idx : 1
                                             }
-                                            onActivated: backend.automation.setMuhafızScanSchedule("quick", scanSchedCard.quickFreqKeys[currentIndex], quickHourCombo.currentIndex, 0)
+                                            onActivated: backend.automation.setGuardianScanSchedule("quick", scanSchedCard.quickFreqKeys[currentIndex], quickHourCombo.currentIndex, 0)
                                         }
                                         UiCombo {
                                             id: quickHourCombo
@@ -1473,7 +1499,7 @@ Item {
                                             enabled: quickFreqCombo.currentIndex > 0
                                             model: scanSchedCard.hourLabels
                                             currentIndex: Math.max(0, Math.min(23, Number(scanSchedCard.qSched.hour !== undefined ? scanSchedCard.qSched.hour : 13)))
-                                            onActivated: backend.automation.setMuhafızScanSchedule("quick", scanSchedCard.quickFreqKeys[quickFreqCombo.currentIndex], currentIndex, 0)
+                                            onActivated: backend.automation.setGuardianScanSchedule("quick", scanSchedCard.quickFreqKeys[quickFreqCombo.currentIndex], currentIndex, 0)
                                         }
                                     }
                                     Row {
@@ -1490,7 +1516,7 @@ Item {
                                                 var idx = scanSchedCard.fullFreqKeys.indexOf(String(sc.frequency || "weekly"))
                                                 return idx >= 0 ? idx : 1
                                             }
-                                            onActivated: backend.automation.setMuhafızScanSchedule("full", scanSchedCard.fullFreqKeys[currentIndex], fullHourCombo.currentIndex, fullDayCombo.currentIndex)
+                                            onActivated: backend.automation.setGuardianScanSchedule("full", scanSchedCard.fullFreqKeys[currentIndex], fullHourCombo.currentIndex, fullDayCombo.currentIndex)
                                         }
                                         UiCombo {
                                             id: fullDayCombo
@@ -1499,7 +1525,7 @@ Item {
                                             enabled: fullFreqCombo.currentIndex > 0
                                             model: scanSchedCard.weekdayLabels
                                             currentIndex: Math.max(0, Math.min(6, Number(scanSchedCard.fSched.weekday !== undefined ? scanSchedCard.fSched.weekday : 6)))
-                                            onActivated: backend.automation.setMuhafızScanSchedule("full", scanSchedCard.fullFreqKeys[fullFreqCombo.currentIndex], fullHourCombo.currentIndex, currentIndex)
+                                            onActivated: backend.automation.setGuardianScanSchedule("full", scanSchedCard.fullFreqKeys[fullFreqCombo.currentIndex], fullHourCombo.currentIndex, currentIndex)
                                         }
                                         UiCombo {
                                             id: fullHourCombo
@@ -1508,7 +1534,7 @@ Item {
                                             enabled: fullFreqCombo.currentIndex > 0
                                             model: scanSchedCard.hourLabels
                                             currentIndex: Math.max(0, Math.min(23, Number(scanSchedCard.fSched.hour !== undefined ? scanSchedCard.fSched.hour : 21)))
-                                            onActivated: backend.automation.setMuhafızScanSchedule("full", scanSchedCard.fullFreqKeys[fullFreqCombo.currentIndex], currentIndex, fullDayCombo.currentIndex)
+                                            onActivated: backend.automation.setGuardianScanSchedule("full", scanSchedCard.fullFreqKeys[fullFreqCombo.currentIndex], currentIndex, fullDayCombo.currentIndex)
                                         }
                                     }
                                 }
@@ -1544,7 +1570,7 @@ Item {
                                         text: parent.parent.acc.installed ? "Muhafız korumasını güncelle" : "Muhafız korumasını etkinleştir (Polkit onayı)"
                                         primary: !parent.parent.acc.installed
                                         enabled: !backend.automation.guardianAccessBusy
-                                        onClicked: backend.automation.installMuhafızAccessMonitor()
+                                        onClicked: backend.automation.installGuardianAccessMonitor()
                                     }
                                     ActionButton {
                                         objectName: "uninstallAccessMonitor"
@@ -1552,7 +1578,7 @@ Item {
                                         quiet: true
                                         visible: !!parent.parent.acc.installed
                                         enabled: !backend.automation.guardianAccessBusy
-                                        onClicked: backend.automation.uninstallMuhafızAccessMonitor()
+                                        onClicked: backend.automation.uninstallGuardianAccessMonitor()
                                     }
                                 }
                                 Text {
@@ -1580,19 +1606,19 @@ Item {
                                     objectName: "guardianFeedAutoSwitch"
                                     text: "Tehdit veritabanını otomatik güncelle (4 saatte bir)"
                                     checked: root.feedState.auto_update_enabled !== false
-                                    onToggled: backend.automation.setMuhafızFeedAutoUpdate(checked)
+                                    onToggled: backend.automation.setGuardianFeedAutoUpdate(checked)
                                 }
                                 UiSwitch {
                                     objectName: "guardianYaraForgeSwitch"
                                     text: "YARA-Forge kurallarını kullan"
                                     checked: root.feedState.yara_forge_enabled !== false
-                                    onToggled: backend.automation.setMuhafızYaraForgeEnabled(checked)
+                                    onToggled: backend.automation.setGuardianYaraForgeEnabled(checked)
                                 }
                                 UiSwitch {
                                     objectName: "guardianEngineAutoUpdateSwitch"
                                     text: "Tarama motorunu otomatik güncelle"
                                     checked: root.feedState.engine_auto_update_enabled !== false
-                                    onToggled: backend.automation.setMuhafızEngineAutoUpdate(checked)
+                                    onToggled: backend.automation.setGuardianEngineAutoUpdate(checked)
                                 }
                                 Text {
                                     Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 11
@@ -1607,7 +1633,7 @@ Item {
                                         compact: true; quiet: true
                                         enabled: !backend.automation.busy && !root.securityUpdating
                                         text: "Önceki veritabanı sürümüne dön"
-                                        onClicked: backend.automation.rollbackMuhafızFeeds()
+                                        onClicked: backend.automation.rollbackGuardianFeeds()
                                     }
                                 }
                                 Rectangle { Layout.fillWidth: true; height: 1; color: theme.borderSubtle; Layout.topMargin: 4 }
@@ -1686,7 +1712,7 @@ Item {
                                 ActionButton {
                                     objectName: "saveThresholdsButton"
                                     text: "Eşikleri kaydet"
-                                    onClicked: backend.automation.updateMuhafızThresholds(
+                                    onClicked: backend.automation.updateGuardianThresholds(
                                         parseFloat(thrCpu.text || "85"), parseFloat(thrGpu.text || "85"),
                                         parseFloat(thrDisk.text || "85"), parseFloat(thrRam.text || "12"))
                                 }
@@ -1741,7 +1767,7 @@ Item {
                                             enabled: nrThr.text.length > 0 && nrMetric.currentIndex >= 0
                                             onClicked: {
                                                 var m = backend.automation.guardianRuleMetrics[nrMetric.currentIndex]
-                                                backend.automation.createMuhafızRule({
+                                                backend.automation.createGuardianRule({
                                                     title: nrTitle.text, metric: m.key, op: root.ops[nrOp.currentIndex],
                                                     threshold: parseFloat(nrThr.text), sustained_seconds: parseInt(nrSust.text || "0"),
                                                     severity: root.severities[nrSev.currentIndex].key
@@ -1782,7 +1808,7 @@ Item {
                                             Layout.fillWidth: false
                                             checked: modelData.enabled !== false
                                             Accessible.name: "Kural etkin: " + (modelData.title || "")
-                                            onToggled: backend.automation.setMuhafızRuleEnabled(modelData.id, checked)
+                                            onToggled: backend.automation.setGuardianRuleEnabled(modelData.id, checked)
                                         }
                                         ColumnLayout {
                                             Layout.fillWidth: true
@@ -1798,7 +1824,7 @@ Item {
                                         }
                                         ActionButton { compact: true; quiet: true; text: ruleCard.editing ? "Vazgeç" : "Düzenle"; onClicked: root.editingRuleId = ruleCard.editing ? "" : modelData.id }
                                         ActionButton { objectName: "deleteRule_" + modelData.id; compact: true; quiet: true; tone: "danger"; visible: root.deletingRuleId !== modelData.id; text: "Sil"; onClicked: root.deletingRuleId = modelData.id }
-                                        ActionButton { objectName: "confirmDeleteRule_" + modelData.id; compact: true; tone: "danger"; visible: root.deletingRuleId === modelData.id; text: "Evet, sil"; onClicked: { root.deletingRuleId = ""; backend.automation.removeMuhafızRule(modelData.id) } }
+                                        ActionButton { objectName: "confirmDeleteRule_" + modelData.id; compact: true; tone: "danger"; visible: root.deletingRuleId === modelData.id; text: "Evet, sil"; onClicked: { root.deletingRuleId = ""; backend.automation.removeGuardianRule(modelData.id) } }
                                         ActionButton { compact: true; quiet: true; visible: root.deletingRuleId === modelData.id; text: "Vazgeç"; onClicked: root.deletingRuleId = "" }
                                     }
                                     Flow {
@@ -1816,7 +1842,7 @@ Item {
                                                 var ruleId = modelData.id
                                                 var changes = { title: erTitle.text, op: root.ops[erOp.currentIndex], threshold: parseFloat(erThr.text), sustained_seconds: parseInt(erSust.text || "0"), severity: root.severities[erSev.currentIndex].key }
                                                 root.editingRuleId = ""
-                                                backend.automation.updateMuhafızRule(ruleId, changes)
+                                                backend.automation.updateGuardianRule(ruleId, changes)
                                             }
                                         }
                                     }
@@ -1858,7 +1884,7 @@ Item {
                             compact: true; quiet: true; tone: "danger"
                             visible: (root.scoped(root.resolvedIssues).length + root.scoped(root.ackIssues).length + root.scopedLogHistory().length) > 0
                             text: "Geçmişi temizle"
-                            onClicked: clearMuhafızHistoryDialog.open()
+                            onClicked: clearGuardianHistoryDialog.open()
                         }
                     }
                     EmptyState {
@@ -1929,7 +1955,7 @@ Item {
                                         objectName: "deleteHistoryLog_" + (modelData.id || "")
                                         compact: true; quiet: true; tone: "danger"
                                         text: "Sil"
-                                        onClicked: backend.automation.deleteMuhafızHistoryLog(modelData.id)
+                                        onClicked: backend.automation.deleteGuardianHistoryLog(modelData.id)
                                     }
                                 }
                                 Text { Layout.fillWidth: true; text: modelData.measurements_tr || ""; color: theme.textSecondary; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
@@ -2082,6 +2108,13 @@ Item {
                                         onClicked: qCard.evOpen = !qCard.evOpen
                                     }
                                     ActionButton {
+                                        objectName: "investigateQuarantine_" + (modelData.id || "")
+                                        compact: true
+                                        enabled: !backend.automation.busy
+                                        text: "Yaver ile incele"
+                                        onClicked: backend.automation.investigateQuarantineItemWithYaver(modelData.id)
+                                    }
+                                    ActionButton {
                                         objectName: "restoreQuarantine_" + (modelData.id || "")
                                         compact: true; primary: true
                                         visible: Boolean(modelData.can_restore)
@@ -2177,7 +2210,7 @@ Item {
                                         objectName: "revokePerm_" + (modelData.id || "")
                                         compact: true; tone: "danger"
                                         text: "İzni geri al"
-                                        onClicked: backend.automation.revokeMuhafızPermission(modelData.id)
+                                        onClicked: backend.automation.revokeGuardianPermission(modelData.id)
                                     }
                                 }
                                 Text {
@@ -2272,7 +2305,7 @@ Item {
                                         compact: true; quiet: true
                                         enabled: !backend.automation.busy
                                         text: "Günlük Zamanla"
-                                        onClicked: backend.automation.scheduleMuhafızScan("daily", "21:00")
+                                        onClicked: backend.automation.scheduleGuardianScan("daily", "21:00")
                                     }
                                     ActionButton {
                                         objectName: "guardianStopScanBtn"
@@ -3077,7 +3110,7 @@ Item {
                     onClicked: {
                         var cid = String(cardDetailDialog.viewData.investigate_card_id || "")
                         cardDetailDialog.close()
-                        if (cid) backend.automation.investigateMuhafızCardWithYaver(cid)
+                        if (cid) backend.automation.investigateGuardianCardWithYaver(cid)
                     }
                 }
                 ActionButton {
@@ -3087,7 +3120,7 @@ Item {
                     text: "Koruma Ayarları"
                     onClicked: {
                         cardDetailDialog.close()
-                        root.tab = 4
+                        root.tab = 3
                     }
                 }
                 Item { Layout.fillWidth: true }
@@ -3115,7 +3148,7 @@ Item {
         title: "Olay geçmişi kaydını sil"
         onAccepted: {
             if (root.pendingDeleteHistoryKey) {
-                backend.automation.deleteMuhafızHistoryIssue(root.pendingDeleteHistoryKey)
+                backend.automation.deleteGuardianHistoryIssue(root.pendingDeleteHistoryKey)
             }
             root.pendingDeleteHistoryKey = ""
         }
@@ -3128,7 +3161,7 @@ Item {
     }
 
     UiDialog {
-        id: clearMuhafızHistoryDialog
+        id: clearGuardianHistoryDialog
         objectName: "clearMuhafızHistoryDialog"
         anchors.centerIn: Overlay.overlay
         preferredWidth: 480
@@ -3138,7 +3171,7 @@ Item {
         hasActions: true
         confirmText: "Geçmişi temizle"
         title: root.scope === "security" ? "Güvenlik olay geçmişini temizle" : "Sağlık geçmişini temizle"
-        onAccepted: backend.automation.clearMuhafızHistory(root.scope)
+        onAccepted: backend.automation.clearGuardianHistory(root.scope)
         contentItem: Text {
             wrapMode: Text.WordWrap; textFormat: Text.PlainText
             color: theme.textSecondary; font.pixelSize: 13

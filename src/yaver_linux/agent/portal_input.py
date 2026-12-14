@@ -251,7 +251,7 @@ class WaylandPortalInputController(QObject):
         self.stop()
         from PySide6.QtDBus import QDBusConnection, QDBusMessage, QDBusObjectPath, QDBusPendingCallWatcher
         from ..actions.portal import Response
-        from ..actions.screen_restore import portal_app_registered, remote_device_options
+        from ..actions.screen_restore import ensure_portal_app_registered, portal_app_registered, remote_device_options
 
         self._bus = QDBusConnection.sessionBus()
         if not self._bus.isConnected():
@@ -317,9 +317,9 @@ class WaylandPortalInputController(QObject):
             version_call.setArguments([self.REMOTE, "version"])
             values = self._bus.call(version_call, timeout=1000).arguments()
             version = unpack_dbus(values[0]) if values else None
-            if type(version) == int and version >= 2 and portal_app_registered(self._bus):
+            if type(version) == int and version >= 2 and (portal_app_registered(self._bus) or ensure_portal_app_registered(self._bus)):
                 store = self.restore_store
-            options = remote_device_options(version if store else 0, store, input_only=True)
+            options = remote_device_options(version if store else 0, store, input_only=True, consume=False)
             _portal_call("SelectDevices", [QDBusObjectPath(self._session_handle)], options, _on_devices)
 
         def _on_devices(data):

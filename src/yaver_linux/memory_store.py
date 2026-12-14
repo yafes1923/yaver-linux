@@ -292,6 +292,10 @@ class MemoryStore:
                     self.db.execute('PRAGMA user_version=4')
                 version = 4
             with self.db:
+                conv_cols = {row[1] for row in self.db.execute('PRAGMA table_info(conversations)').fetchall()}
+                if conv_cols and 'archived' not in conv_cols:
+                    # Over-limit conversations are archived, never silently deleted (2026-12-14).
+                    self.db.execute('ALTER TABLE conversations ADD COLUMN archived INTEGER NOT NULL DEFAULT 0')
                 self.db.execute('CREATE TABLE IF NOT EXISTS operation_turns (turn TEXT PRIMARY KEY, message INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE)')
                 self.db.execute(
                     'CREATE TABLE IF NOT EXISTS message_export_metadata ('
@@ -705,7 +709,7 @@ class MemoryStore:
         and ALWAYS protects `active_id`. Cascades message deletion via ON DELETE CASCADE."""
         max_keep = self.MAX_CONVERSATIONS if limit is None else max(1, int(limit))
         rows = self.db.execute(
-            'SELECT c.id FROM conversations c '
+            'SELECT c.id FROM conversations c WHERE c.archived=0 '
             'ORDER BY c.updated DESC, '
             'COALESCE((SELECT MAX(m.id) FROM messages m WHERE m.conversation=c.id), 0) DESC, '
             'c.rowid DESC'
@@ -724,7 +728,7 @@ class MemoryStore:
         keep_set = set(keep)
         evict = [cid for cid in ordered if cid not in keep_set]
         for cid in evict:
-            self.db.execute('DELETE FROM conversations WHERE id=?', (cid,))
+            self.db.execute('UPDATE conversations SET archived=1 WHERE id=?', (cid,))
         return evict
 
     def prune_conversations(self, active_id='', limit=None):
@@ -745,7 +749,7 @@ class MemoryStore:
         stamp = datetime.now().astimezone().isoformat(timespec='seconds')
         protected = active_id or conversation
         with self.db:
-            self.db.execute('INSERT INTO conversations VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET updated=excluded.updated', (conversation,messages[0]['text'][:80],stamp))
+            self.db.execute('INSERT INTO conversations(id,title,updated,archived) VALUES(?,?,?,0) ON CONFLICT(id) DO UPDATE SET updated=excluded.updated, archived=0', (conversation,messages[0]['text'][:80],stamp))
             for m in messages:
                 if m['role'] not in ('user','assistant'): raise MemoryError('Konuşma rolü geçersiz.')
                 saved=self.db.execute('INSERT INTO messages(conversation,role,text,norm,stamp,status,source,sources) VALUES(?,?,?,?,?,?,?,?)',
@@ -845,11 +849,13 @@ class MemoryStore:
         return bool(match.rowcount)
 
     def conversations(self, query='', offset=0):
-        return [dict(zip(('id','title','updated'), row)) for row in self.db.execute(
-            'SELECT c.id,c.title,c.updated FROM conversations c '
-            'WHERE instr(jarvis_fold(c.title),?)>0 OR EXISTS(SELECT 1 FROM messages m WHERE m.conversation=c.id AND instr(jarvis_fold(m.text),?)>0) '
-            'ORDER BY c.updated DESC, COALESCE((SELECT MAX(m.id) FROM messages m WHERE m.conversation=c.id), 0) DESC, c.rowid DESC '
-            'LIMIT ? OFFSET ?', (fold(query[:240]),fold(query[:240]),self.MAX_CONVERSATIONS,max(0,int(offset))))]
+        # Without a query only active conversations are listed; a search also finds archived ones.
+        q = fold(str(query or '')[:240])
+        return [{'id': row[0], 'title': row[1], 'updated': row[2], 'archived': bool(row[3])} for row in self.db.execute(
+            'SELECT c.id,c.title,c.updated,c.archived FROM conversations c '
+            'WHERE (?<>\'\' OR c.archived=0) AND (instr(jarvis_fold(c.title),?)>0 OR EXISTS(SELECT 1 FROM messages m WHERE m.conversation=c.id AND instr(jarvis_fold(m.text),?)>0)) '
+            'ORDER BY c.archived ASC, c.updated DESC, COALESCE((SELECT MAX(m.id) FROM messages m WHERE m.conversation=c.id), 0) DESC, c.rowid DESC '
+            'LIMIT ? OFFSET ?', (q,q,q,self.MAX_CONVERSATIONS,max(0,int(offset))))]
 
     def open_conversation(self, ident):
         messages = []
@@ -909,9 +915,11 @@ class MemoryStore:
 
     def history_scope(self):
         import hashlib
-        rows=self.db.execute('SELECT id,title,updated FROM conversations ORDER BY id').fetchall()
+        rows=self.db.execute('SELECT id,title,updated,archived FROM conversations ORDER BY id').fetchall()
         msg_count=self.db.execute('SELECT count(*) FROM messages').fetchone()[0]
-        return {'count':len(rows),'messages':msg_count,'revision':hashlib.sha256(json.dumps([rows,msg_count],ensure_ascii=False).encode()).hexdigest()}
+        archived=sum(1 for r in rows if r[3])
+        return {'count':len(rows),'active':len(rows)-archived,'archived':archived,'messages':msg_count,
+                'revision':hashlib.sha256(json.dumps([[list(r[:3]) for r in rows],msg_count],ensure_ascii=False).encode()).hexdigest()}
 
     def clear_conversations(self, expected=None):
         with self.db:
@@ -1104,8 +1112,12 @@ class MemoryStore:
                 seen_conv_keys.add(ckey)
                 conv_items.append({'type': 'conversation', 'role': role, 'text': text[:700]})
             if tokens:
-                where = ' OR '.join('instr(jarvis_fold(text),?)>0' for _ in tokens)
-                for role, text in self.db.execute('SELECT role,text FROM messages WHERE conversation<>? AND (' + where + ') ORDER BY id DESC LIMIT 4', [conversation, *tokens]):
+                # Another conversation is related only when it shares at least two distinctive words with the
+                # request (one common word such as "oyun" or "hava" must not pull unrelated chats into context).
+                sig = [t for t in tokens if len(t) >= 3] or tokens
+                need = min(2, len(sig))
+                score = ' + '.join('(instr(jarvis_fold(text),?)>0)' for _ in sig)
+                for role, text in self.db.execute('SELECT role,text FROM messages WHERE conversation<>? AND (' + score + ')>=? ORDER BY (' + score + ') DESC, id DESC LIMIT 4', [conversation, *sig, need, *sig]):
                     if memory_copy(role, text) or not guide_preference_applies(text, query):
                         continue
                     if scan_prompt_injection(text).should_quarantine:

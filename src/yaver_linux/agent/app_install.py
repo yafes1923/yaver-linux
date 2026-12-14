@@ -550,7 +550,7 @@ class AppInstallService:
         # "Kurulursa ne değişir, henüz kurma": read-only metadata preview only. No install card,
         # no Polkit prompt, no 150 s wait for an install the user did not ask for.
         if wait_for_result and not preview_only and self.package_service is not None and callable(self.gui_invoke):
-            res_wait = self._wait_for_install(clean, cancel_event)
+            res_wait = self._wait_for_install(clean, cancel_event, direct_polkit=(normalized_mode == "Root"))
             if resolved_from:
                 res_wait["resolved_from"] = resolved_from
             return res_wait
@@ -594,7 +594,7 @@ class AppInstallService:
             ),
         }
 
-    def _wait_for_install(self, package, cancel_event):
+    def _wait_for_install(self, package, cancel_event, *, direct_polkit: bool = False):
         service = self.package_service
         done = threading.Event()
         operation = {}
@@ -610,7 +610,12 @@ class AppInstallService:
                 return False
             service.operationChanged.connect(receive)
             try:
-                if service.prepare("install", package, "pacman"):
+                started_ok = (
+                    service.prepare("install", package, "pacman", direct_polkit=True)
+                    if direct_polkit
+                    else service.prepare("install", package, "pacman")
+                )
+                if started_ok:
                     operation["id"] = service._operation_id
                     return True
             finally:

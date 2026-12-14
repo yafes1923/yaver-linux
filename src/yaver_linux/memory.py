@@ -141,7 +141,7 @@ class MemoryService(QObject):
         self.memory_offset = self.history_offset = 0
         self._closed = False
         self._scope={'count':0,'revision':''}
-        self._history_scope={'count':0,'messages':0,'revision':''}
+        self._history_scope={'count':0,'active':0,'archived':0,'messages':0,'revision':''}
         self.thread = QThread(self)
         self.worker = MemoryWorker(directory)
         self.worker.moveToThread(self.thread)
@@ -173,7 +173,11 @@ class MemoryService(QObject):
     @Property(str,notify=changed)
     def memoryRevision(self):return self._scope['revision']
     @Property(int,notify=changed)
-    def historyCount(self):return self._history_scope['count']
+    def historyCount(self):return int(self._history_scope.get('active',self._history_scope.get('count',0)))
+    @Property(int,notify=changed)
+    def archivedHistoryCount(self):return int(self._history_scope.get('archived',0))
+    @Property(int,notify=changed)
+    def totalHistoryCount(self):return int(self._history_scope.get('count',0))
     @Property(int,constant=True)
     def maxConversations(self):return MemoryStore.MAX_CONVERSATIONS
     @Property(str,notify=changed)
@@ -242,7 +246,7 @@ class MemoryService(QObject):
 
     @Slot()
     def clearConversations(self):
-        if not self.busy and self.ready and self.historyCount==0:
+        if not self.busy and self.ready and self.totalHistoryCount==0:
             self._status='Zaten kayıtlı konuşma geçmişi yok. Kalıcı hafıza notları korunuyor.'
             self.changed.emit();return
         self.contextInvalidated.emit()

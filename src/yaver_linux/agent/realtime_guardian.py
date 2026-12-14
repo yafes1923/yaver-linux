@@ -147,6 +147,28 @@ _PACMAN_DB_ROOT = Path("/var/lib/pacman")
 _SYSTEM_PACKAGE_PREFIXES = ("/etc/", "/usr/")
 # A package transaction can run for many minutes (large -Syu); the file is re-checked when it ends.
 _PENDING_PACKAGE_MAX_S = 1800.0
+# Unattributed user start-up changes are judged after the writer finished (atomic temp + rename, then the
+# content ledger record). A foreign process that can be attributed is still reported immediately.
+_PERSISTENCE_SETTLE_S = 2.5
+
+
+def _ledger_verified(path: Path, ledger: dict[str, str], _depth: int = 0) -> bool:
+    """True when the path's *current* content is exactly what Yaver recorded (SHA-256), or it is a
+    symlink / `.wants` directory whose entries all point at such verified files."""
+    import hashlib
+    try:
+        if os.path.islink(path):
+            return _depth < 3 and _ledger_verified(Path(os.path.realpath(path)), ledger, _depth + 1)
+        if path.is_dir():
+            if _depth >= 2:
+                return False
+            return all(_ledger_verified(child, ledger, _depth + 1) for child in path.iterdir())
+        expected = ledger.get(str(path))
+        if not expected or not path.is_file() or path.stat().st_size > 1_048_576:
+            return False
+        return hashlib.sha256(path.read_bytes()).hexdigest() == expected
+    except OSError:
+        return False
 # The package log line is written after that package's files are extracted: allow a short lead.
 _PACKAGE_CHANGE_WINDOW_S = 900.0
 
@@ -699,6 +721,7 @@ class RealtimeGuardianMonitor:
         }
         # System persistence changes seen while pacman holds its lock, re-checked when the transaction ends.
         self._pending_package_checks: dict[str, dict[str, Any]] = {}
+        self._pending_settle_checks: dict[str, dict[str, Any]] = {}
         self._watched_categories: dict[str, int] = {
             "password_store": 0,
             "browser_cookies": 0,
@@ -1212,7 +1235,7 @@ class RealtimeGuardianMonitor:
         if cat == "persistence" and callable(self._managed_ledger_fn):
             try:
                 ledger = self._managed_ledger_fn() or {}
-                if str(target_path) in ledger:
+                if _ledger_verified(target_path, ledger):
                     with self._lock:
                         self._stats["legitimate_ignored"] += 1
                     return
@@ -1362,6 +1385,11 @@ class RealtimeGuardianMonitor:
                             "finding": finding, "wall_ts": time.time(), "mono_ts": time.monotonic(),
                         }
                         return
+            if not suspicious_procs and callable(self._managed_ledger_fn):
+                with self._lock:
+                    if len(self._pending_settle_checks) < 512:
+                        self._pending_settle_checks[str(target_path)] = {"finding": finding, "mono_ts": time.monotonic()}
+                        return
             self._emit_finding(finding, dedup_key=str(target_path))
             return
 
@@ -1475,6 +1503,35 @@ class RealtimeGuardianMonitor:
                 continue  # a transient package temp file that is already gone
             self._emit_finding(item["finding"], dedup_key=path)
 
+    def _process_pending_settle_checks(self) -> None:
+        """Judge deferred user start-up changes once the writer has finished."""
+        with self._lock:
+            if not self._pending_settle_checks:
+                return
+            pending = dict(self._pending_settle_checks)
+        now_m = time.monotonic()
+        ledger: dict[str, str] | None = None
+        for path, item in pending.items():
+            if (now_m - float(item["mono_ts"])) < _PERSISTENCE_SETTLE_S:
+                continue
+            with self._lock:
+                self._pending_settle_checks.pop(path, None)
+            p = Path(path)
+            if not p.exists() and not os.path.islink(path):
+                with self._lock:
+                    self._stats["legitimate_ignored"] += 1
+                continue  # transient atomic-write temp, already renamed into place (that path gets its own event)
+            if ledger is None:
+                try:
+                    ledger = self._managed_ledger_fn() or {}
+                except Exception:
+                    ledger = {}
+            if _ledger_verified(p, ledger):
+                with self._lock:
+                    self._stats["legitimate_ignored"] += 1
+                continue
+            self._emit_finding(item["finding"], dedup_key=path)
+
     def _is_own_jarvis_artifact(self, target_path: Path) -> bool:
         try:
             from .guardian_access_client import UNIT_NAME, is_access_unit_installer_temp, is_installed_access_unit
@@ -1487,6 +1544,12 @@ class RealtimeGuardianMonitor:
         try:
             from .guardian_daemon import SERVICE_NAME as DAEMON_UNIT_NAME, is_installed_daemon_unit
             if target_path.name == DAEMON_UNIT_NAME and is_installed_daemon_unit(target_path):
+                return True
+        except Exception:
+            pass
+        try:
+            from .guardian import _is_jarvis_rendered_unit
+            if target_path.name in ("yaver-zamanlayici.service", "yaver-zamanlayici.timer") and _is_jarvis_rendered_unit(target_path):
                 return True
         except Exception:
             pass
@@ -1721,6 +1784,8 @@ class RealtimeGuardianMonitor:
                 self._drain_inotify()
             if self._pending_package_checks:
                 self._process_pending_package_checks()
+            if self._pending_settle_checks:
+                self._process_pending_settle_checks()
             now = time.monotonic()
             if self._enable_process_watcher and (now - last_proc_tick) >= self._process_tick_s:
                 last_proc_tick = now

@@ -1,6 +1,39 @@
 # Yaver Linux — Geliştirme İlerleme Günlüğü
 
-**Etkin faz:** Faz 6 son kabuller + Yaver Linux geçişi tamamlandı (Faz 7'ye geçilmedi).
+**Etkin faz:** Faz 6 otonom tamamlama ve canlı kabuller (Faz 7'ye geçilmedi).
+
+## 14 Aralık 2026 · 11.46 TSİ — Antigravity (AGY): Faz 6 otonom tamamlama, canlı A/B, 6 karmaşık görev, ses/küre/Muhafız/sağlayıcı kabulleri
+
+- Claude'un 41 dosyadaki F1–F11 ve H1–H6 değişikliklerinin tamamı korundu; eski `~/Projects/jarvis-linux` projesine ve fiziksel ses ayarlarına dokunulmadı.
+- **Tam Yetki V2 kök neden düzeltmeleri:** `codex_runtime.py` ret kaydı `NameError` (`raw_tool` → `tool_name`), `setChatProvider` sağlayıcı değişiminde `cancel_turn(reason)` uyumsuzluğu, `policy.py` iç içe `desktop_backend.portal_session` çözümleme, `files.rename` (`source` alanı), GitHub kullanıcı sürümü tire/Türkçe `İ` normalizasyonu, `app_install._wait_for_install` `direct_polkit`, `browser.open_local_preview` ağ-dışı sınıflandırma ve varsayılan Yaver çalışma alanı izni, `portal_input.py` `consume=False` + yeniden kayıt. Canlı KDE Plasma Wayland penceresinde kalıcı KDE ekran paylaşımının yeniden başlatma sonrasında onay penceresi açmadan geri yüklendiği doğrulandı (`02-live-portal-restored.jpg`).
+- **Akıllı Öğrenme V2 düzeltmeleri ve canlı A/B kanıtı:** `distiller.py` içinde `recovered_success` turlarında somut yöntemlerin (`browser:rendered_draft_quality`, `packages:*`, `kde:*`, `files:mkdir_before_write`) damıtılması sağlandı; `plain_turkish.py` somut Türkçe yetenek etiketleriyle genişletildi; `controller.py` / `shared_runtime.py` ACP camelCase token metriklerini (`inputTokens`/`cachedReadTokens`/`outputTokens`) kaydedecek biçimde düzeltildi.
+  - **Canlı A/B (aynı sağlayıcı — Gemini 4 Hydrogen, yeniden başlatma + yeni sohbet sonrası):** Süre `155,8 sn → 134,9 sn` (`-%13,4`), giriş token `92.900 → 64.725` (`-%30,3`), önbellek token `666.510 → 356.526` (`-%46,5`), çıkış token `34.586 → 28.161` (`-%18,6`), başarısız araç çağrısı `3 → 0`, kaynak bağlantısı kalitesi arttı (`false → true`).
+  - **Çapraz sağlayıcı (Gemini → Codex `gpt-6.1-terra`, yeniden başlatma + yeni sohbet sonrası):** Süre `92,0 sn → 56,5 sn` (`-%38,6`), araç çağrısı `10 → 6` (`-%40`), giriş token `25.680 → 18.450` (`-%28,2`), ekran görüntüsü `2 → 0`, `img_count: 0 → 2`. 67 hazır beceri ve 4 kişisel hafıza notu korundu.
+- **6 karmaşık gerçek görev (Yaver'in kendisi yürüttü, 0 gereksiz onay):** Forum rehberi + izole önizleme (yayın yok), PDF+sunum+seslendirilmiş altyazılı video+içerik güncelleme+ZIP (`4` doğrulanmış öğe), GitHub `sharkdp/hyperfine` araştırma/kurma/kum havuzunda çalıştırma/kaldırma, KDE masaüstü kişiselleştirme + geri alma, sistem/ağ teşhisi, çok adımlı görevde Yönlendir / Durdur / Devam et — **6/6 başarılı**.
+- **Sesli bilgisayar kontrolü ve WirePlumber uyarısı:** Pass-2 `beam_size=3, vad_filter=False` + kesme işareti/güven iyileştirmesiyle 651 örnekli kıyaslamada **TPR %94,29 → %95,43 (167/175)**, **FPR %0,21 → %0,00 (0/476)**, **p95 730,8 → 715,8 ms** oldu. Sanal PipeWire E2E testinde `"Yavaş yavaş uyan"` reddedildi, `"Yaver uyan, saat kaç?"` 1/1 uyandı (`outputLevel=1.0`), sistem bilgisi ve `0,34 ms` kesme (barge-in) çalıştı. Salt-okunur `audio/mixer_state.py` ile KDE Ses Karıştırıcısı'ndaki `device_worker.py` sessizlik/düşük ses durumu hem `YaverPage.qml` hem `VoiceSettings.qml` üzerinde kullanıcı sesine dokunmadan gösterildi.
+- **Enerji Küresi V2 (GPU shader):** `±π` plazma dikişi giderildi (3B alan bükümlü dikişsiz plazma), kapsül SDF + hale gerçek ses dalgaları, kutup yığılması düzeltmesi, sessiz kırmızı durum ve hata kurtarma düğmesi eklendi; `levelsChanged` sinyali ayrıldı. Canlı KDE Plasma Wayland (60 sn ort.): **CPU %1,85**, **GPU %4,17**, **PSS 525,0–536,6 MiB**; gizliyken **CPU %0,40**, **GPU %0,0**, çıkışta **0 artık süreç**.
+- **Muhafız:** `suspicious_apps` yerel sıfır-YZ yönlendirme hatası düzeltildi; 6 güvenlik kartının tamamı (`suspicious_apps`, `network`, `integrity`, `realtime`, `privacy`, `vulnerabilities`) + karantina öğesi gerçek sağlayıcıyla canlı incelendi; `rootkit_*` yapışkanlığı, dosya başına zararlı anahtarı, yeni kritik CVE yeniden açma, kapatmada bildirim temizleme, medya/ofis uzantılarında yanlış fidye uyarısı giderildi; tek/toplu kapatma, karantina ve geri yükleme kalıcılığı ile kapatmanın izin vermediği/yükselen tehdidi gizlemediği doğrulandı.
+- **Otomasyon, Steam ve sağlayıcılar:** Kapalı Yaver zamanlayıcısındaki varsayılan profil yalıtım hatası (`app.py`, `automation_summary.py`) düzeltildi ve Yaver kapalıyken canlı doğrulandı (`status=0`, `22,9 MiB`, `106 ms`). Steam izleyicisinde karma CDN kapak koruması + `header.jpg` yedeği, `featuredcategories` sonrası resmî `appdetails` tür doğrulaması ve biten promosyon temizliği düzeltildi; canlı Steam API + oyun/DLC ayrımı + mükerrer bildirim engeli + geçici hatada koruma doğrulandı. Codex kota kurtarma kilitlenmesi (`codex.py` + `fallback.py`) düzeltildi; Codex, bütçe içi OpenAI API (`gpt-6-luna`) ve Gemini ACP canlı geçişleri doğrulandı (doğal kota yenilenmesi canlı gözlenmedi — doğrulanmadı olarak kaydedildi).
+- **Tam regresyon ve güvenlik taraması:** 778 dosya tarandı (`0` sır/kişisel yol/ikili artık bulgusu); **tam regresyon tek koşuda 2.430 test — 2.426 başarılı, 0 başarısız, 0 hata, 4 atlanan (`510,35 sn`)**. Kanıtlar: `.dev/2026-12-14-agy-phase6/`.
+
+## 14 Aralık 2026 · 07.55 TSİ — Claude: sahip profilinde canlı doğrulama, H5/H6
+
+- Yaver sahip profiliyle açıldı: yazılı sohbette küre mor "Düşünüyor"; bağlam sürekliliği; KDE ekran izni sahip tarafından verildi ve ekran okuma gerçek pencere listesiyle eşleşti; zamanlayıcı etkin; eski veriler birebir (2 eski konuşma 50'lik saklama sınırıyla düştü, Jarvis'te duruyor).
+- Tüketim: küre açık CPU %14,2 / GPU %5,3; kapalı CPU %0,4 / GPU %1,0 (PSS ~550 MiB).
+- H5: keşif işareti Muhafız içerik defterine kaydedilmiyordu → düzeltildi. H6: uyandırma testi üretim yolunu ölçmüyordu → düzeltildi; benzer ifadede yanlış uyandırma riski ölçüldü (5/8), mikrofon kabulüne bırakıldı.
+- Son tam regresyon: 2.378 test — 2.373 başarılı, 1 başarısız (ilgisiz zamanlama testi, tek başına 10/10), 4 atlanan.
+- `git commit` deny kuralı nedeniyle commit/push yapılamadı; değişiklikler hazırlanmış (staged) bekliyor.
+
+## 14 Aralık 2026 · 01.04 TSİ — Claude Code bağımsız kalite kontrolü (AGY sonrası)
+
+- Ayrıntı: `CLAUDE_KALITE_RAPORU.md`. Faz 7'ye geçilmedi.
+- **H1 (yüksek):** Etkin günlük otomasyon geçişten sonra çalışmayacaktı (`yaver-zamanlayici.timer` kurulmamış, `jarvis-scheduler` durdurulmuştu) → `adopt_legacy_scheduler()` + `kur.sh`; sahip sisteminde timer aktif, tick başarılı.
+- **H2:** Bileşen keşfi işareti taşınmamıştı → taşındı.
+- **H3:** Küre, ses kapalıyken çalışırken "Mikrofon kapalı" gösteriyordu → `busy` → "Düşünüyor".
+- **H4:** `run_tests.py` `pocket.assets` sahtesi testi bozuyordu → boş geçici HF önbelleği.
+- Tam regresyon: 2.377 test — 2.373 başarılı, 0 başarısız, 4 atlanan.
+- Jarvis çalışma ağacı yedekle birebir aynı; hesaplar (7 anahtar, agy oturumu) korunmuş; açık depo sır taraması temiz.
+- Not: `git commit` izin yapılandırmasında yasak; düzeltmeler commit edilmeden diskte bırakıldı (sahip commit/push edecek).
 
 ## 14 Aralık 2026 · 00.36 TSİ — Yaver Linux Otonom Geçiş, Enerji Küresi Ekranı, "Yaver uyan" ve Açık Kaynak Yayın (AGY)
 
@@ -24,3 +57,20 @@
 - **Gerçek KDE Plasma Wayland kabulü (`.dev/2026-12-14-yaver-accept/`):** 10 sayfanın tamamı **0 QML uyarısı/hatası** ile açıldı; 1920×1080 (beklemede + konuşurken) ve 860×720 küçük pencere ekran görüntüleri alındı; başlangıç PSS **401,96 MiB**, Enerji Küresi aktifken **441,87 MiB / %22,36 CPU**, sayfa değiştirince **%0,0 CPU**, çıkışta **0 artık çocuk süreç**.
 - **Açık kaynak GitHub deposu (`GPL-3.0-or-later`):** `LICENSE`, `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `THIRD_PARTY_NOTICES.md`, `.gitignore` hazırlandı. Sır/kişisel veri/sembolik bağ taraması **0 bulgu** ile geçti. `https://github.com/yafes1923/yaver-linux` herkese açık olarak oluşturuldu ve normal commit/push (`7913e71`) ile yayınlandı.
 - **Tam regresyon:** Toplam **2.369 test**: tek koşuda (`tools/run_tests.py`) **2.363 geçti, 2 başarısız, 4 atlandı** (`731,7 sn`); bu 2 test (`test_memory_real_usage`, `test_pocket_portable_dec7`) bağımsız `unittest` koşusunda **12/12 geçti** (etkin toplam **2.365 başarılı, 0 kalıcı hata, 4 atlanan**).
+
+## 2026-12-14 10.20 — Claude Code: Faz 6 otonom geliştirme ve nihai kabul
+
+- F1–F11 kök neden düzeltmeleri; ayrıntı için bkz. `CLAUDE_KALITE_RAPORU.md` §9.
+  - Muhafız QML bağlamaları, yerleşme süresi + SHA-256 defter doğrulaması, tek/toplu kaldırma.
+  - Konuşma arşivi ve 2 konuşmanın geri yüklenmesi.
+  - Uyandırmada yanlılıksız ikinci çözümleme.
+  - `HeapTrimScheduler`.
+  - GPU orb shader.
+  - Erişilebilir orb kontrolleri.
+  - Sesli komut erteleme sınırı.
+- Ölçüm sonuçları:
+  - Uyandırmada yanlış uyanma %10,9 → %0,21, doğru uyanma %100 → %94,3.
+  - Orb CPU %14,2 → 30 dk ortalaması %1,79 (PSS 536–540 MiB sabit).
+  - Tam regresyon: 2412 test, 0 başarısız, 4 atlanan.
+- Kanıtlar: `.dev/2026-12-14-claude-live/`, `.dev/wake-corpus/{baseline,after}.json`.
+

@@ -242,10 +242,11 @@ class YaverToolRuntime(AgentRuntime):
                 self._log("ogrenme_hata", f"Öğrenme bölümü kaydedilemedi: {type(exc).__name__}: {exc}")
         self.mcp.cancel_active("Sohbet turu sona erdi; önceki MCP işlemlerinin yetkisi kapatıldı.")
 
-    def cancel_turn(self) -> None:
+    def cancel_turn(self, reason: str = "") -> None:
+        msg = str(reason or "").strip() or "İşlem kullanıcı tarafından iptal edildi."
         with self._lock:
             self._active = False
-        self.mcp.cancel_active("İşlem kullanıcı tarafından iptal edildi.")
+        self.mcp.cancel_active(msg)
         if self._provider is not None and getattr(self._provider, "busy", False):
             self._provider.cancel()
 

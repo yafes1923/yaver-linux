@@ -302,6 +302,9 @@ def presentation(items, summary):
 if __name__ == "__main__":
     root = Path(sys.argv[1]).resolve()
     isolated = os.environ.get("YAVER_ISOLATED_PROFILE")
-    if isolated and root != Path(isolated).resolve():
-        sys.exit(1)
+    if isolated:
+        iso = Path(isolated).resolve()
+        allowed = {iso, iso.parent} if iso.name == "actions" else {iso}
+        if root not in allowed:
+            sys.exit(1)
     print(worker(root, sys.stdin.read(8192)))

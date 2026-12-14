@@ -153,10 +153,19 @@ def current_results(items, *, previous=False, now=None):
         if not end:
             row["ends_at"] = ""
         app = re.fullmatch(r"https://store[.]steampowered[.]com/app/([0-9]{1,12})(?:/[^?#]*)?(?:[?#].*)?", str(row.get("url") or ""))
-        row["image_url"] = (
-            f"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app[1]}/capsule_231x87.jpg"
-            if app else ""
-        )
+        existing_img = str(row.get("image_url") or "").strip()
+        is_official_steam_cdn = bool(re.match(
+            r"^https://(?:shared\.(?:fastly|akamai)\.steamstatic\.com|cdn\.(?:cloudflare|akamai)\.steamstatic\.com)/store_item_assets/steam/apps/\d+/",
+            existing_img,
+        ))
+        if app:
+            row["image_url"] = (
+                existing_img
+                if is_official_steam_cdn
+                else f"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app[1]}/header.jpg"
+            )
+        else:
+            row["image_url"] = ""
         result.append(row)
     return result
 
@@ -2333,18 +2342,24 @@ class AutomationService:
         else:
             # Completed
             fresh = current_results(structured_items, now=now_dt)[:8]
+            used_previous = False
             if prior_items and fresh and not new_items_count and all(
                 v.get("result_fingerprint") and not v.get("ai_assisted")
                 for v in prev_outputs.values() if isinstance(v, dict)
             ):
-                fresh = []
+                fresh_urls = {str(x.get("url") or "") for x in fresh if x.get("url")}
+                still_active_prior = [p for p in prior_items if str(p.get("url") or "") in fresh_urls]
+                if still_active_prior:
+                    fresh = still_active_prior
+            elif prior_items and not fresh:
+                used_previous = True
             last_res_payload = {
                 "run_id": run_id,
                 "summary": summary,
                 "artifacts": artifacts,
                 "seen_fingerprints": seen_fps,
                 "items": fresh or prior_items,
-                "previous_results": bool(prior_items and not fresh),
+                "previous_results": bool(used_previous),
                 "new_items_count": sum(bool(x.get("is_new")) for x in fresh),
                 "notified": bool(notified),
             }
@@ -2597,7 +2612,13 @@ class AutomationService:
         unit_dir.mkdir(parents=True, exist_ok=True)
         if discovery_only and safe_prefix == "yaver-zamanlayici":
             from ..component_updates import write_file
-            write_file(discovery_marker, str(self.runtime_dir.resolve()) + "\n")
+            marker_text = str(self.runtime_dir.resolve()) + "\n"
+            write_file(discovery_marker, marker_text)
+            try:
+                from .guardian import record_yaver_managed_file
+                record_yaver_managed_file(self.runtime_dir, discovery_marker, marker_text)
+            except Exception:
+                pass
             if preserve_automation and svc_p.is_file() and "--run-due-jobs" in svc_p.read_text(encoding="utf-8"):
                 # The already configured automation service performs discovery on its tick.
                 return self.systemd_timer_status()
@@ -3019,3 +3040,41 @@ def run_due_jobs_cli(runtime_dir: Path) -> int:
                 agent.close()
             except Exception:
                 pass
+
+
+_LEGACY_SCHEDULER_PREFIX = "jarvis-scheduler"
+
+
+def adopt_legacy_scheduler(runtime_dir: Path) -> dict[str, Any]:
+    """Jarvis -> Yaver geçişi: eski `jarvis-scheduler` birimi varken bu profilde etkin otomasyon
+    varsa `yaver-zamanlayici` birimini kur ve eski zamanlayıcıyı durdur (dosyaları geri dönüş için
+    korunur). Yeni birim zaten varsa ona dokunulmaz. Model tarafından çağrılamaz; yalnız kur.sh."""
+    svc = AutomationService(Path(runtime_dir), agent_service=None)
+    unit_dir = svc._systemd_user_dir()
+    discovery = False
+    legacy_marker = unit_dir / "jarvis-component-discovery.enabled"
+    new_marker = unit_dir / "yaver-component-discovery.enabled"
+    if legacy_marker.is_file() and not new_marker.exists():
+        rt = Path(runtime_dir).resolve()
+        profile_root = rt.parent if rt.name == "actions" else rt
+        from ..component_updates import write_file
+        marker_text = str(profile_root) + "\n"
+        write_file(new_marker, marker_text)
+        try:
+            from .guardian import record_yaver_managed_file
+            record_yaver_managed_file(svc.runtime_dir, new_marker, marker_text)
+        except Exception:
+            pass
+        discovery = True
+    if not (unit_dir / f"{_LEGACY_SCHEDULER_PREFIX}.service").is_file():
+        return {"adopted": False, "reason": "no_legacy_unit", "discovery_adopted": discovery}
+    if (unit_dir / _SYSTEMD_TIMER_NAME).is_file() or (unit_dir / _SYSTEMD_SERVICE_NAME).is_file():
+        return {"adopted": False, "reason": "already_installed", "discovery_adopted": discovery}
+    active = [t for t in svc.store.list_tasks(limit=500) if t.get("status") == "active" and t.get("enabled")]
+    if not active:
+        return {"adopted": False, "reason": "no_active_tasks", "discovery_adopted": discovery}
+    if shutil.which("systemctl"):
+        subprocess.run(["systemctl", "--user", "disable", "--now", f"{_LEGACY_SCHEDULER_PREFIX}.timer"],
+                       capture_output=True, timeout=5.0, check=False)
+    status = svc.set_systemd_timer_enabled(True)
+    return {"adopted": True, "active_tasks": len(active), "status": status, "discovery_adopted": discovery}

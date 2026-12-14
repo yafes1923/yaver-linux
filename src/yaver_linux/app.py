@@ -47,7 +47,12 @@ def main() -> int:
     args = parser.parse_args()
     os.umask(0o077)
     project = Path(__file__).resolve().parents[2]
-    if args.profile or args.smoke_test:
+    default_runtime = (project / ".runtime").resolve()
+    is_default_profile = False
+    if args.profile:
+        prof_res = args.profile.resolve()
+        is_default_profile = prof_res in (default_runtime, (default_runtime / "actions").resolve())
+    if (args.profile and not is_default_profile) or args.smoke_test:
         from .credentials import isolate_profile
         isolate_profile(args.profile or project / ".runtime" / "smoke-test")
     if args.guardian_daemon:
@@ -241,8 +246,7 @@ def _run(args, project: Path, runtime: Path) -> int:
         server.newConnection.connect(reopen)
         if not args.smoke_test:
             controller.backgroundResearch.start()
-            from .diagnostics import trim_native_heap
-            QTimer.singleShot(1500, trim_native_heap)
+            controller._schedule_heap_trim(1500)
         if not app_icon.isNull() and hasattr(window, "setIcon"):
             window.setIcon(app_icon)
         if args.screenshot:

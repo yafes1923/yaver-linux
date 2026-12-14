@@ -186,8 +186,23 @@ def user_explicitly_authorized_user_release(
     name_clean = name.strip()
     if len(owner.strip()) < 1 or len(name_clean) < 2:
         return False
-    q_low = q.casefold()
-    if repo.casefold() not in q_low and name_clean.casefold() not in q_low:
+    def _norm_release_token(text: str) -> str:
+        t = str(text or "").replace("İ", "i").replace("I", "i").casefold()
+        t = re.sub(r"[-_./]+", " ", t)
+        return re.sub(r"\s+", " ", t).strip()
+
+    q_low = q.replace("İ", "i").replace("I", "i").casefold()
+    q_norm = _norm_release_token(q)
+    repo_low = repo.casefold()
+    name_low = name_clean.casefold()
+    name_norm = _norm_release_token(name_clean)
+    repo_norm = _norm_release_token(repo)
+    if (
+        repo_low not in q_low
+        and name_low not in q_low
+        and (not name_norm or name_norm not in q_norm)
+        and (not repo_norm or repo_norm not in q_norm)
+    ):
         return False
     if capability in ("packages.install_user_release", "packages.build_user_release_from_source"):
         return bool(_USER_RELEASE_INSTALL_RE.search(q) and not _USER_RELEASE_INSTALL_NEG_RE.search(q))
@@ -212,7 +227,11 @@ def is_root_portal_direct_operation(
         return False
     if desktop_service is not None:
         # Respect explicit user control revocation until user re-enables sharing.
+        # portal_session lives on desktop_backend when caller passes DesktopControlService.
         portal = getattr(desktop_service, "portal_session", None)
+        if portal is None:
+            backend = getattr(desktop_service, "desktop_backend", None)
+            portal = getattr(backend, "portal_session", None) if backend is not None else None
         if portal is not None and getattr(portal, "control_revoked", False):
             return False
         if portal is not None and getattr(portal, "active", False):
@@ -708,7 +727,7 @@ def is_reversible_task_scoped_r2(
         )
 
     if capability == "files.rename":
-        src_raw = str(p.get("path") or "").strip()
+        src_raw = str(p.get("path") or p.get("source") or "").strip()
         if not src_raw:
             return False
         return bool(file_service.is_jarvis_owned_artifact(src_raw, root_override=ws, require_unmodified=True))

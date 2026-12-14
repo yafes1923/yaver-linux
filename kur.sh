@@ -124,6 +124,12 @@ else
   ok "Muhafız kesintisiz koruma: ilk açılış sihirbazından veya Güvenlik → Koruma Ayarları'ndan açılabilir"
 fi
 
+# Eski Jarvis zamanlayıcısını devral: etkin otomasyon varsa yaver-zamanlayici kurulur,
+# jarvis-scheduler durdurulur (dosyaları geri dönüş için korunur).
+if [[ -d "$ROOT/.runtime/actions" ]]; then
+  PYTHONPATH="$ROOT/src" "$VENV/bin/python" -c "from pathlib import Path; from yaver_linux.agent.automation import adopt_legacy_scheduler as a; r=a(Path('$ROOT/.runtime/actions')); print('Zamanlayıcı devri:', 'yapıldı (' + str(r['active_tasks']) + ' etkin görev)' if r['adopted'] else r['reason'])" || warn "Zamanlayıcı devri yapılamadı"
+fi
+
 echo
 echo "Kurulum tamamlandı. Başlat:  YAVER_VENV=\"$VENV\" \"$ROOT/yaver\"   (veya KDE menüsünden Yaver Linux)"
 echo "İlk açılışta Türkçe karşılama sihirbazı sağlayıcıları, sesi ('Yaver uyan'), Muhafız'ı ve izinleri adım adım sorar."
