@@ -191,6 +191,58 @@ def _build_env(src: Path) -> dict[str, str]:
     return env
 
 
+_DESKTOP_SEARCH_DIRS = ("", "etc", "data", "res", "resources", "misc", "dist", "contrib", "share/applications",
+                        "data/applications", "assets", "linux", "packaging")
+
+
+def _adopt_source_desktop_entries(src: Path, dest: Path) -> list[str]:
+    """Projenin kaynak ağacındaki kendi .desktop kaydını (ve simgesini) kuruluma alır.
+
+    Çoğu ``make install`` .desktop dosyasını kurmaz; o zaman Yaver'in genel başlatıcısında dosya argümanı (%F)
+    ve MimeType olmaz ve program dosyayla açılamaz. Yalnız Exec'i derlenen bir ikiliyi gösteren kayıtlar alınır;
+    şablonlar (.desktop.in) ve başka programlara ait kayıtlar alınmaz. Kurulum zaten bir kayıt taşıyorsa dokunulmaz.
+    """
+    appdir = dest / "share" / "applications"
+    if any(dest.glob("share/applications/*.desktop")):
+        return []
+    built = {p.name for p in (dest / "bin").glob("*") if p.is_file() and os.access(p, os.X_OK)}
+    if not built:
+        return []
+    adopted: list[str] = []
+    seen: set[str] = set()
+    for sub in _DESKTOP_SEARCH_DIRS:
+        root = src / sub if sub else src
+        if not root.is_dir():
+            continue
+        for path in sorted(root.glob("*.desktop")):
+            if not path.is_file() or path.is_symlink() or path.name in seen:
+                continue
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")[:65536]
+            except OSError:
+                continue
+            exec_line = next((ln.split("=", 1)[1].strip() for ln in text.splitlines()
+                              if ln.strip().startswith("Exec=")), "")
+            program = Path(exec_line.split()[0].strip('"')).name if exec_line.split() else ""
+            if "[Desktop Entry]" not in text or program not in built:
+                continue
+            appdir.mkdir(parents=True, exist_ok=True)
+            (appdir / path.name).write_text(text, encoding="utf-8")
+            seen.add(path.name)
+            adopted.append(path.name)
+            icon = next((ln.split("=", 1)[1].strip() for ln in text.splitlines() if ln.strip().startswith("Icon=")), "")
+            if icon and "/" not in icon:
+                for ext_name in (".svg", ".png", ".xpm"):
+                    found = [p for p in sorted(src.rglob(icon + ext_name))
+                             if p.is_file() and not p.is_symlink() and len(p.relative_to(src).parts) <= 5]
+                    if found:
+                        icondir = dest / "share" / "icons"
+                        icondir.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(found[0], icondir / found[0].name)
+                        break
+    return adopted
+
+
 def _copy_built_binaries(system: str, src: Path, dest: Path) -> list[str]:
     """Collect executables a build produced when the project has no install step (cargo, plain make)."""
     roots = [src / "target" / "release"] if system == "cargo" else [src, src / "bin", src / "build"]
@@ -214,7 +266,28 @@ def _copy_built_binaries(system: str, src: Path, dest: Path) -> list[str]:
     return copied
 
 
-def build_user_release_from_source(
+def build_user_release_from_source(repo: str, tag: str = "", **kwargs) -> dict[str, Any]:
+    home = kwargs.get("home")
+    base = None
+    existed = True
+    try:
+        base = ext._resolve_installed_repo_base(ext.install_root(home), str(repo or "").strip())
+        existed = base.exists()
+    except Exception:
+        pass
+    try:
+        return _build_user_release_from_source(repo, tag, **kwargs)
+    except BaseException:
+        # Başarısız ilk kurulum, kendi oluşturduğu boş proje klasörünü geride bırakmaz.
+        if base is not None and not existed:
+            try:
+                base.rmdir()
+            except OSError:
+                pass
+        raise
+
+
+def _build_user_release_from_source(
     repo: str,
     tag: str = "",
     *,
@@ -312,6 +385,9 @@ def build_user_release_from_source(
                                            + " | ".join(tail)[:600])
             if system == "cargo":
                 _copy_built_binaries(system, src, dest)
+            adopted = _adopt_source_desktop_entries(src, dest)
+            if adopted:
+                log_parts.append("Projenin kendi masaüstü kaydı kuruluma alındı: " + ", ".join(adopted))
         except Exception:
             if dest.is_dir() and not (dest / ".yaver-release.json").exists():
                 ext._move_to_trash(dest)

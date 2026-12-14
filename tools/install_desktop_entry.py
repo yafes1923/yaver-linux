@@ -13,8 +13,8 @@ PNG_SIZES = (16, 24, 32, 48, 128, 256, 512)
 def _render_png_icons(icon_src: Path, xdg_data: Path, small_icon_src: Path | None = None) -> list[Path]:
     created: list[Path] = []
     png_master = ROOT / 'assets/yaver-linux.png'
-    try:
-        if png_master.is_file():
+    if png_master.is_file():
+        try:
             from PIL import Image
             base = Image.open(png_master).convert('RGBA')
             for sz in PNG_SIZES:
@@ -25,6 +25,39 @@ def _render_png_icons(icon_src: Path, xdg_data: Path, small_icon_src: Path | Non
                 os.chmod(dst, 0o644)
                 created.append(dst)
             return created
+        except Exception:
+            pass
+        try:
+            os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+            from PySide6.QtCore import Qt
+            from PySide6.QtGui import QImage
+            qimg = QImage(str(png_master))
+            if not qimg.isNull():
+                for sz in PNG_SIZES:
+                    out_dir = xdg_data / f'icons/hicolor/{sz}x{sz}/apps'
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    dst = out_dir / 'yaver-linux.png'
+                    qimg.scaled(sz, sz, Qt.KeepAspectRatio, Qt.SmoothTransformation).save(str(dst), 'PNG')
+                    os.chmod(dst, 0o644)
+                    created.append(dst)
+                return created
+        except Exception:
+            pass
+        if shutil.which('ffmpeg'):
+            for sz in PNG_SIZES:
+                out_dir = xdg_data / f'icons/hicolor/{sz}x{sz}/apps'
+                out_dir.mkdir(parents=True, exist_ok=True)
+                dst = out_dir / 'yaver-linux.png'
+                res = subprocess.run(
+                    ['ffmpeg', '-y', '-loglevel', 'error', '-i', str(png_master), '-vf', f'scale={sz}:{sz}:flags=lanczos', str(dst)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
+                if res.returncode == 0 and dst.is_file():
+                    os.chmod(dst, 0o644)
+                    created.append(dst)
+            if created:
+                return created
+    try:
         os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
         from PySide6.QtGui import QGuiApplication, QIcon
         app = QGuiApplication.instance() or QGuiApplication(['yaver-icon-gen'])
@@ -60,7 +93,7 @@ def install_user_desktop(data_home: Path | None = None, exec_path: Path | None =
 
     icon_dst = icons_dir / 'yaver-linux.svg'
     shutil.copy2(icon_src, icon_dst)
-    os.chmod(icon_dst, 0o644)
+    os.chmod(icon_dst, 0o600)
     _render_png_icons(icon_src, xdg_data, small_icon_src=small_icon_src)
 
     # Keep a stable user-local CLI/launcher symlink (~/.local/bin/yaver) when installing to default XDG
@@ -85,14 +118,14 @@ def install_user_desktop(data_home: Path | None = None, exec_path: Path | None =
     content = desktop_src.read_text(encoding='utf-8')
     lines = [
         f'Exec={exec_line}' if line.startswith('Exec=') else
-        'Icon=yaver-linux' if line.startswith('Icon=') else
+        f'Icon={icon_dst}' if line.startswith('Icon=') else
         line
         for line in content.splitlines()
     ]
     lines.append('Path=' + str(ROOT))
     desktop_dst = apps_dir / 'yaver-linux.desktop'
     desktop_dst.write_text('\n'.join(lines) + '\n', encoding='utf-8')
-    os.chmod(desktop_dst, 0o644)
+    os.chmod(desktop_dst, 0o600)
 
     # Refresh desktop & icon caches cleanly (only when installing into user's real XDG data home)
     if data_home is None:

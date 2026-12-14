@@ -44,7 +44,7 @@ ApplicationWindow {
     palette.highlight: theme.accentBorder
     Shortcut { objectName: "stopSpeechShortcut"; sequence: "Ctrl+Shift+Space"; context: Qt.ApplicationShortcut; onActivated: backend.voice.interruptSpeech() }
 
-    // Integrated sleek dark navy/black Wayland-native titlebar (replaces grey SSD bar without altering KDE theme)
+    // Integrated theme-matched Wayland-native titlebar (black in dark theme, warm light in light theme)
     Rectangle {
         id: customTitleBar
         objectName: "customTitleBar"
@@ -52,12 +52,9 @@ ApplicationWindow {
         anchors.top: parent.top
         anchors.left: parent.left
         anchors.right: parent.right
-        height: visible ? 34 : 0
+        height: visible ? 30 : 0
         z: 50
-        gradient: Gradient {
-            GradientStop { position: 0.0; color: "#070d1c" }
-            GradientStop { position: 1.0; color: "#040812" }
-        }
+        color: theme.titleBarBg
         Rectangle {
             anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
             height: 1; color: theme.borderSubtle
@@ -83,17 +80,17 @@ ApplicationWindow {
 
         RowLayout {
             anchors.fill: parent
-            anchors.leftMargin: 12
+            anchors.leftMargin: 10
             anchors.rightMargin: 4
-            spacing: 8
+            spacing: 7
 
             Image {
                 objectName: "titleBarLogo"
-                Layout.preferredWidth: 20
-                Layout.preferredHeight: 20
+                Layout.preferredWidth: 18
+                Layout.preferredHeight: 18
                 source: Qt.resolvedUrl("../../../assets/yaver-linux.png")
-                sourceSize.width: 40
-                sourceSize.height: 40
+                sourceSize.width: 36
+                sourceSize.height: 36
                 fillMode: Image.PreserveAspectFit
                 smooth: true
                 mipmap: true
@@ -101,10 +98,10 @@ ApplicationWindow {
             Text {
                 objectName: "titleBarText"
                 text: "Yaver Linux"
-                color: "#cbd5e1"
+                color: theme.titleBarText
                 font.pixelSize: 12
                 font.weight: Font.Medium
-                font.letterSpacing: 0.4
+                font.letterSpacing: 0.2
             }
             Item { Layout.fillWidth: true }
 
@@ -116,16 +113,16 @@ ApplicationWindow {
                 // Minimize
                 Rectangle {
                     objectName: "winMinimizeBtn"
-                    width: 36; height: 26; radius: 6
-                    color: minMouse.containsMouse ? "#1e293b" : "transparent"
+                    width: 34; height: 24; radius: 4
+                    color: minMouse.containsMouse ? theme.titleBarBtnHover : "transparent"
                     Accessible.role: Accessible.Button
                     Accessible.name: "Pencereyi küçült"
                     Accessible.onPressAction: window.showMinimized()
                     Rectangle {
                         anchors.centerIn: parent
                         anchors.verticalCenterOffset: 2
-                        width: 10; height: 1.5; radius: 1
-                        color: minMouse.containsMouse ? "#f8fafc" : "#94a3b8"
+                        width: 9; height: 1.2; radius: 0.6
+                        color: minMouse.containsMouse ? theme.titleBarIconHover : theme.titleBarIcon
                     }
                     MouseArea {
                         id: minMouse
@@ -137,17 +134,38 @@ ApplicationWindow {
                 // Maximize / Restore
                 Rectangle {
                     objectName: "winMaximizeBtn"
-                    width: 36; height: 26; radius: 6
-                    color: maxMouse.containsMouse ? "#1e293b" : "transparent"
+                    width: 34; height: 24; radius: 4
+                    color: maxMouse.containsMouse ? theme.titleBarBtnHover : "transparent"
                     Accessible.role: Accessible.Button
                     Accessible.name: window.visibility === Window.Maximized ? "Pencereyi eski boyutuna getir" : "Pencereyi büyüt"
                     Accessible.onPressAction: window.visibility === Window.Maximized ? window.showNormal() : window.showMaximized()
-                    Rectangle {
+                    Item {
                         anchors.centerIn: parent
-                        width: 10; height: 10; radius: 2
-                        color: "transparent"
-                        border.width: 1.4
-                        border.color: maxMouse.containsMouse ? "#f8fafc" : "#94a3b8"
+                        width: 9; height: 9
+                        Rectangle {
+                            visible: window.visibility !== Window.Maximized
+                            anchors.fill: parent
+                            radius: 1.5
+                            color: "transparent"
+                            border.width: 1.2
+                            border.color: maxMouse.containsMouse ? theme.titleBarIconHover : theme.titleBarIcon
+                        }
+                        Item {
+                            visible: window.visibility === Window.Maximized
+                            anchors.fill: parent
+                            Rectangle {
+                                x: 2; y: 0; width: 7; height: 7; radius: 1
+                                color: "transparent"
+                                border.width: 1.1
+                                border.color: maxMouse.containsMouse ? theme.titleBarIconHover : theme.titleBarIcon
+                            }
+                            Rectangle {
+                                x: 0; y: 2; width: 7; height: 7; radius: 1
+                                color: maxMouse.containsMouse ? theme.titleBarBtnHover : theme.titleBarBg
+                                border.width: 1.1
+                                border.color: maxMouse.containsMouse ? theme.titleBarIconHover : theme.titleBarIcon
+                            }
+                        }
                     }
                     MouseArea {
                         id: maxMouse
@@ -156,29 +174,30 @@ ApplicationWindow {
                     }
                 }
 
-                // Close (turns red on hover)
+                // Close
                 Rectangle {
                     objectName: "winCloseBtn"
-                    width: 38; height: 26; radius: 6
+                    width: 34; height: 24; radius: 4
                     color: closeMouse.containsMouse ? "#dc2626" : "transparent"
                     Accessible.role: Accessible.Button
                     Accessible.name: "Pencereyi kapat"
                     Accessible.onPressAction: window.close()
-                    Canvas {
+                    Item {
                         anchors.centerIn: parent
-                        width: 10; height: 10
-                        property color strokeColor: closeMouse.containsMouse ? "#ffffff" : "#94a3b8"
-                        onStrokeColorChanged: requestPaint()
-                        onPaint: {
-                            var ctx = getContext("2d")
-                            ctx.clearRect(0, 0, width, height)
-                            ctx.strokeStyle = strokeColor
-                            ctx.lineWidth = 1.5
-                            ctx.lineCap = "round"
-                            ctx.beginPath()
-                            ctx.moveTo(1.5, 1.5); ctx.lineTo(8.5, 8.5)
-                            ctx.moveTo(8.5, 1.5); ctx.lineTo(1.5, 8.5)
-                            ctx.stroke()
+                        width: 9; height: 9
+                        Rectangle {
+                            anchors.centerIn: parent
+                            width: 11; height: 1.25; radius: 0.6
+                            rotation: 45
+                            antialiasing: true
+                            color: closeMouse.containsMouse ? "#ffffff" : theme.titleBarIcon
+                        }
+                        Rectangle {
+                            anchors.centerIn: parent
+                            width: 11; height: 1.25; radius: 0.6
+                            rotation: -45
+                            antialiasing: true
+                            color: closeMouse.containsMouse ? "#ffffff" : theme.titleBarIcon
                         }
                     }
                     MouseArea {
@@ -405,23 +424,15 @@ ApplicationWindow {
         }
     }
 
-    // Subtle 1px outer frame & native Wayland 8-edge resize handles when windowed
-    Rectangle {
-        visible: !window.yaverFullscreen && window.visibility === Window.Windowed
-        anchors.fill: parent
-        color: "transparent"
-        border.width: 1
-        border.color: "#1e293b"
-        z: 90
-    }
+    // Native Wayland 8-edge resize handles when windowed (no blue outer border)
     Item {
         id: waylandResizeHandles
         objectName: "waylandResizeHandles"
         visible: !window.yaverFullscreen && window.visibility === Window.Windowed
         anchors.fill: parent
         z: 100
-        readonly property int edgeSize: 6
-        readonly property int cornerSize: 10
+        readonly property int edgeSize: 5
+        readonly property int cornerSize: 8
 
         MouseArea { anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom; anchors.topMargin: parent.cornerSize; anchors.bottomMargin: parent.cornerSize; width: parent.edgeSize; cursorShape: Qt.SizeHorCursor; onPressed: if (window.startSystemResize) window.startSystemResize(Qt.LeftEdge) }
         MouseArea { anchors.right: parent.right; anchors.top: parent.top; anchors.bottom: parent.bottom; anchors.topMargin: parent.cornerSize; anchors.bottomMargin: parent.cornerSize; width: parent.edgeSize; cursorShape: Qt.SizeHorCursor; onPressed: if (window.startSystemResize) window.startSystemResize(Qt.RightEdge) }

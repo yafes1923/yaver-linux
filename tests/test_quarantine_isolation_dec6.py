@@ -64,6 +64,10 @@ class SiblingAlarmTests(unittest.TestCase):
             with mock.patch("pathlib.Path.home", return_value=home), mock.patch(
                 "yaver_linux.agent.guardian.sample_jarvis_tree_breakdown",
                 return_value=(832.0, 1, {"core_mib": 832.0}),
+            ), mock.patch(
+                # Ana makinede o sırada ffmpeg/Blender çalışıyorsa "rendering" kuralı susturur; test yalıtılmalı.
+                "yaver_linux.agent.guardian.detect_active_workload",
+                return_value={"rendering": False, "heavy_legitimate": False},
             ):
                 g = GuardianService(Path(td) / "rt")
                 g.ingest_realtime_finding({"rule_id": "realtime_persistence_event", "severity": "high",

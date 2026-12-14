@@ -30,7 +30,7 @@ class _ToolRuntimeQtBridge(QObject):
     sourcesUpdated = Signal(list)
     _approvalQueued = Signal(object)
     _approvalDoneQueued = Signal(str, bool, str)
-    _toolQueued = Signal(object)
+    _toolQueued = Signal(object, int)
     _statusQueued = Signal(str)
 
 
@@ -56,6 +56,7 @@ class YaverToolRuntime(AgentRuntime):
         self.events = _ToolRuntimeQtBridge()
         self._lock = threading.RLock()
         self._active = False
+        self._turn_token = 0
         self._active_conversation_id = ""
         self._active_mode = Mode.ADVICE
         self._turn_sources: list[dict[str, str]] = []
@@ -91,6 +92,9 @@ class YaverToolRuntime(AgentRuntime):
         # so turn_sources is guaranteed ready even if provider.completed arrives before QueuedConnection.
         raw = rec.data if isinstance(rec.data, dict) else {}
         with self._lock:
+            if self._turn_token > 0 and not self._active:
+                return
+            tok = self._turn_token
             collect_runtime_sources(self._turn_sources, self._seen_urls, raw, rec.capability)
             for im in (raw.get("images") or []):
                 if isinstance(im, dict):
@@ -109,7 +113,7 @@ class YaverToolRuntime(AgentRuntime):
                         self._seen_files.add(pv)
                         self._turn_files.append(pv)
                         break
-        self.events._toolQueued.emit(rec)
+        self.events._toolQueued.emit(rec, tok)
 
     def bind_provider(self, provider) -> None:
         self._provider = provider
@@ -179,6 +183,7 @@ class YaverToolRuntime(AgentRuntime):
             return False
 
         with self._lock:
+            self._turn_token += 1
             self._active = True
             self._active_mode = request.mode
             self._active_conversation_id = request.conversation_id
@@ -245,6 +250,7 @@ class YaverToolRuntime(AgentRuntime):
     def cancel_turn(self, reason: str = "") -> None:
         msg = str(reason or "").strip() or "İşlem kullanıcı tarafından iptal edildi."
         with self._lock:
+            self._turn_token += 1
             self._active = False
         self.mcp.cancel_active(msg)
         if self._provider is not None and getattr(self._provider, "busy", False):
@@ -264,6 +270,7 @@ class YaverToolRuntime(AgentRuntime):
     def on_conversation_changed(self, conversation_id: str) -> None:
         with self._lock:
             self._active_conversation_id = str(conversation_id or "").strip()
+            self._turn_token += 1
             self._active = False
             self._turn_sources.clear()
             self._seen_urls.clear()
@@ -296,11 +303,15 @@ class YaverToolRuntime(AgentRuntime):
         self._touch_provider_activity(420.0)
         self.events.statusChanged.emit(msg)
 
-    def _emit_tool_on_gui(self, rec: RuntimeToolRecord) -> None:
+    def _emit_tool_on_gui(self, rec: RuntimeToolRecord, tok: int = -1) -> None:
         self._touch_provider_activity(420.0)
-        # Ensure sources/images/files are harvested (idempotent with synchronous _on_mcp_tool_executed)
+        # Drop late queued tool signals belonging to an already-finished or previous turn
         raw = rec.data if isinstance(rec.data, dict) else {}
         with self._lock:
+            if tok >= 0 and tok != self._turn_token:
+                return
+            if self._turn_token > 0 and not self._active:
+                return
             collect_runtime_sources(self._turn_sources, self._seen_urls, raw, rec.capability)
             sources_copy = list(self._turn_sources)
         if sources_copy:

@@ -36,8 +36,16 @@ venv/
 .env.*
 preferences.json
 
-# Geçici devir ve oturum dosyaları
+# Yerel geliştirme raporları, ajan talimatları ve devir kayıtları (yerel diskte korunur)
+AGENTS.md
+CLAUDE.md
+CLAUDE_KALITE_RAPORU.md
+DEVIR_DURUMU.md
 DEVIR_HAZIR.json
+IMPLEMENTATION_PLAN.md
+PROGRESS.md
+SON_RAPOR.md
+YAVER_GECIS_PLANI.md
 *.log
 *.tmp
 *~

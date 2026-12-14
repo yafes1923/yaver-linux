@@ -688,6 +688,7 @@ def embedded_desktop_entry(dest: Path) -> dict[str, str]:
     for pattern in (f"{_APPIMAGE_ROOT}/*.desktop", "*/share/applications/*.desktop", "share/applications/*.desktop",
                     "*.desktop", "*/*.desktop"):
         candidates.extend(p for p in sorted(dest.glob(pattern)) if p.is_file() and _inside(p, dest))
+    hidden: dict[str, str] = {}
     for path in candidates:
         try:
             text = path.read_text(encoding="utf-8", errors="replace")[:65536]
@@ -706,15 +707,19 @@ def embedded_desktop_entry(dest: Path) -> dict[str, str]:
                 if key in ("Name", "GenericName", "Comment", "Icon", "Categories", "Terminal", "Exec", "MimeType",
                            "Keywords", "StartupWMClass", "Type", "NoDisplay"):
                     entry.setdefault(key, value.strip())
-        if entry.get("Type", "Application") != "Application" or entry.get("NoDisplay", "").lower() == "true":
+        if entry.get("Type", "Application") != "Application" or not entry.get("Name"):
             continue
-        if entry.get("Name"):
-            exec_parts = entry.get("Exec", "").split()
-            entry["Exec_program"] = exec_parts[0].strip('"') if exec_parts else ""
-            entry["Exec_codes"] = " ".join(c for c in exec_parts[1:] if c in _DESKTOP_FIELD_CODES)
-            entry["_file"] = str(path)
-            return entry
-    return {}
+        exec_parts = entry.get("Exec", "").split()
+        entry["Exec_program"] = exec_parts[0].strip('"') if exec_parts else ""
+        entry["Exec_codes"] = " ".join(c for c in exec_parts[1:] if c in _DESKTOP_FIELD_CODES)
+        entry["_file"] = str(path)
+        if entry.get("NoDisplay", "").lower() == "true":
+            # Gizli kayıt (ör. yalnız dosyayla açılan görüntüleyiciler) yalnız görünen kayıt yoksa kullanılır;
+            # Exec alan kodu ve MimeType buradan gelir, Yaver'in kendi başlatıcısı menüde görünür kalır.
+            hidden = hidden or entry
+            continue
+        return entry
+    return hidden
 
 
 def _resolve_icon(dest: Path, icon: str) -> str:

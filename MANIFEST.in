@@ -1,9 +1,7 @@
-include README.md ARCHITECTURE.md IMPLEMENTATION_PLAN.md REQUIREMENTS.md SECURITY.md PROGRESS.md
-include NIGHT_REPORT_2026-11-03.md STT_QUALITY_REPORT_2026-11-03.md STABILITY_REPORT_2026-11-03.md
-include CONTROL_PHASE_REPORT_2026-11-03.md
-include DESKTOP_PHASE_REPORT_2026-11-03.md
-include DAILY_USE_FIX_REPORT_2026-11-03.md
-include APPLICATION_DISCOVERY_REPORT_2026-11-03.md
-include jarvis
+include README.md ARCHITECTURE.md REQUIREMENTS.md SECURITY.md CONTRIBUTING.md LICENSE THIRD_PARTY_NOTICES.md
+include yaver kur.sh install.sh kaldir.sh uninstall.sh
+recursive-include assets *.png *.svg
+recursive-include docs/screenshots *.png
+recursive-include packaging *
 recursive-include tests *.py
 recursive-include tools *.py

@@ -218,6 +218,8 @@ class SourceBuildTests(unittest.TestCase):
                                                   runner=lambda *a, **k: self.fail("nothing may run"))
             self.assertIn("cmake", str(ctx.exception))
             self.assertFalse((ext.install_root(home) / "Owner-Proj" / "1.0").exists())
+            # Kurulamayan proje için boş proje klasörü de kalmamalı (canlı testte ~/.local/opt altında kalıyordu).
+            self.assertFalse((ext.install_root(home) / "Owner-Proj").exists())
 
     def test_sandboxed_build_installs_into_user_space(self):
         with tempfile.TemporaryDirectory() as td:
@@ -249,6 +251,58 @@ class SourceBuildTests(unittest.TestCase):
             self.assertEqual(len(manifest["source_sha256"]), 64)
             self.assertTrue((dest / ".jarvis-build.log").is_file())
             self.assertIn("kum havuzunda", res["summary"])
+
+    def test_source_build_adopts_upstream_desktop_entry_for_file_launch(self):
+        # Canlı test (nsxiv): make install .desktop dosyasını kurmuyordu; Yaver'in ürettiği başlatıcıda %F ve
+        # MimeType yoktu, görsel açma isteği MIME eşleşmesi bulunamadığı için engelleniyordu.
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            src_archive = _tar_gz({
+                "proj-1.0/Makefile": b"all:\n",
+                "proj-1.0/etc/proj.desktop": ("[Desktop Entry]\nType=Application\nName=Proj Viewer\n"
+                                              "Exec=proj %F\nIcon=proj\nMimeType=image/png;image/jpeg;\n").encode(),
+                "proj-1.0/etc/proj.desktop.in": b"[Desktop Entry]\nName=@NAME@\nExec=@BIN@\n",
+                "proj-1.0/etc/other.desktop": b"[Desktop Entry]\nType=Application\nName=Other\nExec=other\n",
+                "proj-1.0/icon/proj.png": b"\x89PNG",
+            })
+            read = lambda url, limit: (json.dumps({"tag_name": "1.0", "html_url": "h"}).encode()
+                                       if "api.github.com" in url else src_archive)
+
+            def runner(argv, **kw):
+                inner = argv[argv.index("--") + 1:]
+                if inner[:2] == ["make", "install"]:
+                    dest = Path(argv[argv.index("--bind", argv.index("--bind") + 1) + 1])
+                    (dest / "bin").mkdir(parents=True, exist_ok=True)
+                    (dest / "bin" / "proj").write_bytes(b"\x7fELF")
+                    (dest / "bin" / "proj").chmod(0o755)
+                return _done()
+
+            res = sb.build_user_release_from_source("Owner/Proj", read=read, home=home, runner=runner,
+                                                    which=lambda t: "/usr/bin/" + t)
+            self.assertTrue(res["ok"])
+            dest = ext.install_root(home) / "Owner-Proj" / "1.0"
+            apps = sorted(p.name for p in (dest / "share" / "applications").glob("*"))
+            self.assertEqual(apps, ["proj.desktop"])  # .in şablonu ve başka ikiliye ait kayıt alınmaz
+            entry = ext.embedded_desktop_entry(dest)
+            self.assertEqual(entry["Name"], "Proj Viewer")
+            self.assertEqual(entry["Exec_codes"], "%F")
+            self.assertIn("image/png", entry["MimeType"])
+            self.assertTrue(ext._resolve_icon(dest, entry["Icon"]).endswith("proj.png"))
+
+    def test_hidden_upstream_entry_still_supplies_file_codes_and_mime(self):
+        # nsxiv'in resmî kaydı NoDisplay=true taşır (dosyasız açılmaz); %F ve MimeType yine de kullanılmalı.
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td)
+            apps = dest / "share" / "applications"
+            apps.mkdir(parents=True)
+            (apps / "viewer.desktop").write_text("[Desktop Entry]\nType=Application\nName=Viewer\nExec=viewer %F\n"
+                                                 "MimeType=image/png;\nNoDisplay=true\nIcon=viewer\n", encoding="utf-8")
+            entry = ext.embedded_desktop_entry(dest)
+            self.assertEqual(entry.get("Exec_codes"), "%F")
+            self.assertIn("image/png", entry.get("MimeType", ""))
+            (apps / "a-shown.desktop").write_text("[Desktop Entry]\nType=Application\nName=Shown\nExec=shown\n",
+                                                  encoding="utf-8")
+            self.assertEqual(ext.embedded_desktop_entry(dest)["Name"], "Shown")  # görünen kayıt önceliklidir
 
     def test_escaping_link_in_source_is_refused(self):
         with tempfile.TemporaryDirectory() as td:

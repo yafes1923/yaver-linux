@@ -30,7 +30,10 @@ class QtTests(unittest.TestCase):
     def setUpClass(cls):cls.app=QCoreApplication.instance() or QCoreApplication([])
     def wait(self,predicate):
         deadline=time.monotonic()+5
-        while not predicate() and time.monotonic()<deadline:QTest.qWait(10)
+        while not predicate() and time.monotonic()<deadline:
+            QTest.qWait(1)
+            if not predicate():
+                time.sleep(0.005)
         self.assertTrue(predicate())
 
 

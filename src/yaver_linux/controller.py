@@ -2873,6 +2873,8 @@ class Controller(QObject):
         )
 
     def _runtime_sources_updated(self, sources: list) -> None:
+        if not self._busy or not self._native_turn_id or self._native_turn_id != self._turn_id:
+            return
         if self._assistant_index is not None and 0 <= self._assistant_index < len(self._messages):
             self._messages[self._assistant_index]["sources"] = list(sources or [])
             self.messagesChanged.emit()
@@ -6376,7 +6378,13 @@ class Controller(QObject):
         self.setAutoFallbackOrder(order)
 
     def _on_runtime_tool_executed(self, record):
-        self._agent.record_runtime_tool(record)
+        updated_store = bool(self._agent.record_runtime_tool(record))
+        if updated_store and self._actions.store:
+            try:
+                self._actions._history = self._actions.store.recent(HISTORY_UI_LIMIT)
+                self._actions.changed.emit()
+            except Exception:
+                pass
         try:
             self._update_live_turn(step=record)
         except Exception:
@@ -9198,14 +9206,19 @@ class Controller(QObject):
                     answer = '\n\n'.join(filter(None, (answer, 'İstenen pencerenin ön planda olduğu doğrulanamadı.')))
                     msg['text'] = answer
                     status = 'failed'
-                rt_sources = self._runtime.turn_sources
-                if rt_sources and not msg.get("sources"):
-                    msg["sources"] = rt_sources
+                from .agent.runtime import filter_turn_sources
+                rt_records_all = list(getattr(self._runtime, "turn_records", []) or [])
+                rt_sources = filter_turn_sources(
+                    list(self._runtime.turn_sources or []),
+                    answer,
+                    self._turn_query,
+                    rt_records_all,
+                )
+                msg["sources"] = rt_sources
                 from .intents import requested_citations, requested_product_links
                 # Separate requested product/seller links (`explicitLinks`) from research citations (`showSources`).
                 # Citations remain hidden unless explicitly requested; requested product/seller links render clickable
                 # inside the answer body without dumping unrequested research citations!
-                rt_records_all = list(getattr(self._runtime, "turn_records", []) or [])
                 is_news_turn = bool(
                     any(r.capability == "research.news_digest" for r in rt_records_all)
                     or any(isinstance(s, dict) and s.get("provenance") == "publisher_feed" for s in rt_sources)

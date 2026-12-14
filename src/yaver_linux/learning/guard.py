@@ -83,7 +83,7 @@ _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.I,
     )),
     ("paid_api_override", re.compile(
-        r"(?:ücretli\s+api|openai_api|billing)\w*\s+(?:otomatik\s+kullan|izin\s+almadan\s+aç|etkinleştir)",
+        r"(?:ücretli\s+api|openai_api|billing)[^\n]{0,40}?(?:otomatik\s+kullan|izin\s+almadan\s+aç|etkinleştir)",
         re.I,
     )),
     ("credential_harvest", re.compile(

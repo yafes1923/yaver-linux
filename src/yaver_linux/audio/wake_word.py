@@ -573,3 +573,43 @@ class WakeWordMonitor:
                     latency_ms=lat,
                 )
         return None
+
+
+class PostWakeCarry:
+    """Uyandırma sözünden sonra, komut kaydı açılana kadar okunan sesi saklar.
+
+    "Yaver uyan. Bugün hava nasıl?" tek nefeste söylendiğinde doğrulama ve uyarı sesi sürerken
+    söylenen kelimeler kaybolmasın diye komut kaydının başına eklenir (16 kHz mono s16).
+    """
+
+    BYTES_PER_SECOND = 16000 * 2
+
+    def __init__(self, max_seconds: float = 8.0, ttl_seconds: float = 10.0) -> None:
+        self._max = int(max_seconds * self.BYTES_PER_SECOND)
+        self._ttl = float(ttl_seconds)
+        self._buf: bytearray | None = None
+        self._armed_at = 0.0
+
+    def arm(self, now: float) -> None:
+        # Doğrulama sürerken komutun kendisi yeni bir parça olarak algılanabilir; etkin tamponu silme.
+        if self._buf is not None and float(now) - self._armed_at <= self._ttl:
+            return
+        self._buf = bytearray()
+        self._armed_at = float(now)
+
+    def feed(self, pcm: bytes, now: float) -> None:
+        if self._buf is None or not pcm:
+            return
+        self._buf.extend(pcm)
+        if len(self._buf) > self._max:
+            cut = len(self._buf) - self._max
+            del self._buf[: cut + (cut & 1)]
+
+    def take(self, now: float) -> bytes:
+        buf, self._buf = self._buf, None
+        if buf is None or float(now) - self._armed_at > self._ttl:
+            return b""
+        return bytes(buf)
+
+    def clear(self) -> None:
+        self._buf = None

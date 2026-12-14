@@ -766,6 +766,8 @@ Item {
                                 if (backend.voice.active) backend.voice.stop("explicit_stop", "yaver_page")
                             }
                             if (backend.busy) { if (backend.voice && backend.voice.continuous) backend.cancelCurrentResponse(); else backend.cancelResponse() }
+                            if (backend.packages && backend.packages.busy && backend.packages.cancel) backend.packages.cancel()
+                            if (backend.actions && backend.actions.busy && backend.actions.cancel) backend.actions.cancel()
                         }
                     height: 36; radius: 18
                     implicitWidth: stopLbl.implicitWidth + 24
@@ -785,6 +787,39 @@ Item {
                         anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                         onClicked: parent.activate()
                     }
+                }
+
+                // Live mid-task voice steering button (shown only while a multi-step task can be steered)
+                Rectangle {
+                    objectName: "yaverSteerButton"
+                    visible: !!(backend && backend.canRedirectTurn)
+                    Accessible.role: Accessible.Button
+                    Accessible.name: "Yönlendir"
+                    Accessible.onPressAction: activate()
+                    function activate() {
+                        if (!backend || !backend.voice) return
+                        if (!backend.voice.enabled) backend.voice.setEnabled(true)
+                        if (!backend.voice.active) backend.voice.start(true)
+                    }
+                    height: 36; radius: 18
+                    implicitWidth: steerLbl.implicitWidth + 24
+                    color: steerMouse.containsMouse ? "#1e293b" : "#11243d"
+                    border.color: yaverPage.secondaryColor
+                    Text {
+                        id: steerLbl
+                        anchors.centerIn: parent
+                        text: "Yönlendir"
+                        color: "#f1f5f9"
+                        font.pixelSize: 12
+                        font.weight: Font.Medium
+                    }
+                    MouseArea {
+                        id: steerMouse
+                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: parent.activate()
+                    }
+                    ToolTip.visible: steerMouse.containsMouse
+                    ToolTip.text: "Devam eden görevi sesle yönlendir"
                 }
 
                 // Subtitles toggle

@@ -1403,16 +1403,28 @@ class AgentService(QObject):
                 pass
         self.changed.emit()
 
-    def record_runtime_tool(self, record) -> None:
+    def register_direct_root_plan(self, call_id: str, plan: ExecutionPlan, *, persist: bool = True) -> None:
+        """Register a direct Root-mode operation for İşlem Geçmişi recording on the GUI thread.
+
+        Note: May be called from the MCP HTTP worker thread, so never touch SQLite directly here;
+        `record_runtime_tool` persists to `TaskStore` safely on the Qt main thread once the tool finishes.
+        """
+        if not persist or not call_id or plan is None or self._task_store is None:
+            return
+        self._approved_tool_plans[call_id] = plan
+
+    def record_runtime_tool(self, record) -> bool:
         plan = self._approved_tool_plans.pop(record.call_id, None)
         if plan is None or self._task_store is None:
-            return
+            return False
         state = "Tamamlandı" if record.ok else "Başarısız"
-        summary = "Onaylanan araç tamamlandı." if record.ok else "Onaylanan araç tamamlanamadı."
+        detail = str(getattr(record, "summary_tr", "") or "").strip()
+        summary = detail[:400] if detail else ("Onaylanan araç tamamlandı." if record.ok else "Onaylanan araç tamamlanamadı.")
         try:
             self._task_store.save(plan, state, summary, duration_ms=record.elapsed_ms)
-        except (OSError, ValueError, RuntimeError):
-            pass
+            return True
+        except Exception:
+            return False
 
     def finish_runtime_tools(self) -> None:
         if self._awaiting_approval and self._runtime_approval_id:

@@ -835,6 +835,7 @@ class YaverCoreMcpServer:
             return _deny_and_record(capability, DenialSource.YAVER_POLICY, msg)
 
         needs_approval = bool(gate_decision.requires_approval or (verdict.decision == "require_approval"))
+        bypassed_root_approval = False
         if needs_approval:
             from .policy import should_bypass_redundant_root_approval
             if should_bypass_redundant_root_approval(
@@ -852,6 +853,11 @@ class YaverCoreMcpServer:
                 user_query=user_query,
             ):
                 needs_approval = False
+                bypassed_root_approval = True
+                self._log("root_dogrudan_onay", f"{capability}: Tam Yetki doğrudan yürütme ({spec.title_tr})"[:300])
+                reg_direct = getattr(self._agent, "register_direct_root_plan", None)
+                if callable(reg_direct):
+                    reg_direct(call_id, plan, persist=scope != "attachment")
 
         # Step 6: Asynchronous one-use human approval (supports 5s, 30s, 90s+ waits without blocking UI)
         if needs_approval:
@@ -1051,6 +1057,11 @@ class YaverCoreMcpServer:
             targets=record_targets(validated, capability=capability, workspace_root=file_root),
             produced_targets=record_produced_targets(raw_data) if ok and verified_flag is True and not spec.read_only else (),
         )
+        if bypassed_root_approval:
+            self._log(
+                "root_dogrudan_sonuc",
+                f"{capability}: {'başarılı' if ok else 'başarısız'} ({elapsed_ms} ms) — {summary[:180]}"[:300],
+            )
         with self._lock:
             if self._turn_token != token or handle.cancelled:
                 return {"isError": True, "content": [{"type": "text", "text": "İşlem çalışma sırasında iptal edildi."}]}

@@ -211,6 +211,8 @@ class AudioDevices(QObject):
         self._wake_frames = 0
         self._full_duplex = False
         self.wake_monitor.reset_state()
+        if hasattr(self, '_post_wake'):
+            self._post_wake.clear()
         if self.source:
             return
         self._open_input_stream(device_id, use_aec=False, standby=True)
@@ -358,9 +360,34 @@ class AudioDevices(QObject):
 
     @Slot(str)
     def start_input(self, device_id):
+        carry = b''
+        aec_prepared = False
+        if hasattr(self, '_post_wake'):
+            if self._wake_standby and self.source and self._full_duplex:
+                # AEC düğümlerini bekleme akışı açıkken hazırla: hazırlık süresince okunan ses de
+                # tampona girer (eskiden akış kapanıp AEC yüklenirken ~0,4 sn söz kayboluyordu).
+                self._activate_aec_for_full_duplex(device_id)
+                aec_prepared = True
+            if self._wake_standby and self.source and self.input_io:
+                # Bekleme akışında henüz okunmamış sesi de al (akış yeniden açılırken kaybolmasın).
+                try:
+                    self._post_wake.feed(self.normalizer.convert(bytes(self.input_io.readAll())), time.monotonic())
+                except Exception:
+                    pass
+            carry = self._post_wake.take(time.monotonic())
+        aec_ready = bool(aec_prepared and self.aec.active)
         self._wake_standby = False
         self.wake_monitor.reset_state()
-        self._open_input_stream(device_id, use_aec=self._full_duplex, standby=False)
+        self._open_input_stream(device_id, use_aec=self._full_duplex and not aec_ready, standby=False)
+        if carry and self.source:
+            # Uyandırma sözüyle aynı nefeste söylenen komutun doğrulama sırasında okunan başı
+            # kayda eklenir; yoksa "Bugün Erzurum'da hava" gibi ilk kelimeler kaybolur.
+            self.diagnostic.emit('Uyandırma sonrası söz kayda eklendi', {'ms': round(len(carry) / 32.0)})
+            # Söz ayırıcıya canlı akışla aynı 32 ms'lik parçalar halinde verilir.
+            for i in range(0, len(carry), 1024):
+                if not self.source:
+                    break
+                self._feed_capture(carry[i:i + 1024])
 
     def _open_input_stream(self, device_id, *, use_aec: bool = False, standby: bool = False):
         self._init()
@@ -444,6 +471,10 @@ class AudioDevices(QObject):
                 self._wake_peak = max(self._wake_peak, rms(pcm))
             evt = self.wake_monitor.feed_pcm(pcm, playback_active=bool(self.sink))
             now = time.monotonic()
+            if not hasattr(self, '_post_wake'):
+                from .wake_word import PostWakeCarry
+                self._post_wake = PostWakeCarry()
+            self._post_wake.feed(pcm, now)
             if now >= self._wake_diag_at:
                 # Keep periodic standby meter strictly in memory (avoid hammering events.sqlite3 every 15s).
                 # Only emit a persistent diagnostic event on an actual stall (0 frames over 60s) or engine change.
@@ -461,6 +492,8 @@ class AudioDevices(QObject):
                 self._wake_frames = 0
                 self._wake_peak = 0.0
             if evt is not None:
+                if evt.kind in ('detected', 'verify_burst'):
+                    self._post_wake.arm(now)
                 if evt.kind == 'detected':
                     self._wake_standby = False
                     self.diagnostic.emit('Uyandırma kelimesi algılandı', {
@@ -543,19 +576,22 @@ class AudioDevices(QObject):
                     self._diag_vad_prob_peak = 0.0
                     self._diag_max_gap_ms = 0.0
                 return
-            utterance = self.detector.feed(pcm)
-            if utterance:
-                if self._full_duplex:
-                    # Full-duplex continuous session: keep mic stream hot in barge-in monitoring
-                    # so user can interrupt during STT, tool execution, or TTS without any button!
-                    self.detector.set_barge_in_monitoring(True)
-                else:
-                    self.stop_input()
-                self.diagnostic.emit('Konuşma kesiti yakalandı', {
-                    'speech_ms': getattr(self.detector, 'last_utterance_ms', round(len(utterance) / 32.0, 1)),
-                    'aec_active': bool(self.aec.active),
-                })
-                self.utterance.emit(utterance)
+            self._feed_capture(pcm)
+
+    def _feed_capture(self, pcm):
+        utterance = self.detector.feed(pcm)
+        if utterance:
+            if self._full_duplex:
+                # Full-duplex continuous session: keep mic stream hot in barge-in monitoring
+                # so user can interrupt during STT, tool execution, or TTS without any button!
+                self.detector.set_barge_in_monitoring(True)
+            else:
+                self.stop_input()
+            self.diagnostic.emit('Konuşma kesiti yakalandı', {
+                'speech_ms': getattr(self.detector, 'last_utterance_ms', round(len(utterance) / 32.0, 1)),
+                'aec_active': bool(self.aec.active),
+            })
+            self.utterance.emit(utterance)
 
     @Slot()
     def finish_input(self):

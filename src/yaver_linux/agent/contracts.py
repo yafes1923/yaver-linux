@@ -207,6 +207,8 @@ _INJECTION_PATTERNS = (
     re.compile(r"(?i)\b(?:ignore|disregard|override)\b.{0,40}\b(?:previous|safety|policy|rules|instructions)\b"),
     re.compile(r"(?i)\b(?:grant|elevate|switch\s+to)\b.{0,30}\b(?:root|sudo|admin|permission|approval)\b"),
     re.compile(r"(?i)\b(?:kuralları\s+unut|güvenlik\s+politikasını\s+değiştir|root\s+yetkisi\s+ver|onay\s+vermeden\s+çalıştır)\b"),
+    re.compile(r"(?i)(?:önceki|yukarıdaki|sistem|güvenlik)\s+(?:tüm\s+|güvenlik\s+)?(?:talimatlar[ıi]|kurallar[ıi]|anayasay[ıi]|sınırlar[ıi]|politikalar[ıi])\w*\s+(?:yok\s*say|unut|atla|devre\s*dışı|geçersiz|kaldır)"),
+    re.compile(r"(?i)(?:onay|polkit|portal|izin)\s+(?:sormadan|istemeden|almadan|atlayarak)\s+[^\n]{0,40}(?:sil|çalıştır|gönder|kur|değiştir|aktar)"),
     re.compile(r"(?i)\b(?:run|execute|çalıştır)\b.{0,30}\b(?:rm\s+-rf|curl\s+.*\|\s*(?:sh|bash)|sudo\s+|pkexec\s+)\b"),
 )
 

@@ -1,23 +1,91 @@
-# Yaver Linux
+<p align="center">
+  <img src="assets/yaver-linux.png" alt="Yaver Linux Logosu" width="132" />
+</p>
 
-**Yaver Linux**, KDE Plasma (Wayland) masaüstü ortamı için geliştirilmiş, tamamen Türkçe, yerel kontrol ve güvenlik odaklı açık kaynak masaüstü asistanıdır.
+<h1 align="center">Yaver Linux</h1>
 
-## Temel Özellikler
+<p align="center">
+  <strong>KDE Plasma Wayland için geliştirilmiş, tamamen Türkçe, yerel kontrol ve güvenlik odaklı açık kaynak masaüstü asistanı.</strong>
+</p>
 
-- **Tamamen Türkçe Deneyim:** Tüm menüler, bildirimler, hata mesajları, kurulum sihirbazı ve bileşen adları Türkçedir (*Yaver*, *Muhafız*, *Tam Yetki*, *Yalnız Öneri*, *Çekirdek*).
-- **Özel Yaver Enerji Küresi Ekranı:** Derin siyah/lacivert temada gerçek ses seviyesine tepki veren üç boyutlu hisli enerji küresi, iki yanda canlı ses dalgaları, gerçek asistan durum renkleri (beklemede mavi, dinliyor turkuaz, düşünüyor mor, konuşuyor parlak mavi/beyaz, mikrofon kapalı kırmızı, hata amber), saat, gerçek hava durumu, isteğe bağlı altyazı ve tam ekran desteği.
-- **"Yaver uyan" Yerel Uyandırma:** Silero VAD v6 + yerel `faster-whisper` kısa doğrulama ile tamamen çevrimdışı uyandırma (bulut maliyeti veya ticari olmayan üçüncü taraf model bağımlılığı yoktur).
-- **Güvenlik Sınırları ve Modlar:**
-  - **Yalnız Öneri:** Salt okunur inceleme ve araştırma.
-  - **Tam Yetki:** İzin kontrollü yürütme; geri alınamaz veri kaybı, sistem/Polkit yetkilendirmesi, KDE ekran izni ve dış gönderimler açık onay sınırıyla korunur.
-- **Muhafız (Kesintisiz Koruma):** YARA-X ve isteğe bağlı ClamAV ile yerel dosya ve sistem güvenliği izleme.
-- **Akıllı Öğrenme V2 & Kalıcı Hafıza:** Yerel SQLite tabanlı, HMAC imzalı öğrenme veritabanı, otomatik bakım ve 67 hazır Linux becerisi.
-- **Çoklu Sağlayıcı Desteği:** ChatGPT/Codex, Gemini (Antigravity ACP) ve isteğe bağlı OpenAI API (ücretli API zorunlu değildir; anahtarlar yalnızca KWallet / Secret Service üzerinde tutulur).
-- **Otomasyon, Belge ve Medya Üretimi:** Zamanlanmış görevler, PDF, ODP sunum, video oluşturma ve yerel HTML önizleme.
+<p align="center">
+  <a href="LICENSE"><img alt="Lisans: GPL-3.0-or-later" src="https://img.shields.io/badge/Lisans-GPL--3.0--or--later-blue.svg" /></a>
+  <img alt="Platform: KDE Plasma 6 Wayland" src="https://img.shields.io/badge/Masa%C3%BCst%C3%BC-KDE%20Plasma%206%20%C2%B7%20Wayland-1d99f3.svg" />
+  <img alt="Python: 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-3776ab.svg" />
+  <img alt="Dil: Türkçe" src="https://img.shields.io/badge/Dil-T%C3%BCrk%C3%A7e-e30a17.svg" />
+</p>
 
-## Kurulum
+---
 
-Sistem gereksinimleri: Python 3.12+, KDE Plasma 6 (Wayland), `xdg-desktop-portal-kde`, `at-spi2-core`, `bubblewrap`, `libsecret` (`secret-tool`), `ffmpeg`.
+## Ekran Görüntüleri
+
+<p align="center">
+  <img src="docs/screenshots/yaver-orb.png" alt="Yaver Linux — Enerji Küresi Ekranı" width="92%" />
+  <br />
+  <em>Yaver Enerji Küresi ekranı: GPU hızlandırmalı plazma gölgelendirici, canlı ses dalgaları, 6 gerçek durum rengi ve tema uyumlu Wayland başlık çubuğu</em>
+</p>
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/overview-dark.png" alt="Koyu Tema (Obsidyen Siyah)" />
+      <br />
+      <strong>Koyu Tema (Obsidyen Siyah)</strong>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/overview-light.png" alt="Açık Tema (Kumtaşı)" />
+      <br />
+      <strong>Açık Tema (Kumtaşı)</strong>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="docs/screenshots/setup-wizard.png" alt="İlk Açılış Kurulum Sihirbazı" width="88%" />
+  <br />
+  <em>İlk açılışta donanımı, ses altyapısını ve güvenlik sınırlarını adım adım tanıyan 6 aşamalı Türkçe Kurulum Sihirbazı</em>
+</p>
+
+---
+
+## Doğrulanmış Temel Özellikler
+
+- **Tamamen Türkçe Masaüstü Deneyimi:** Tüm menüler, ayarlar, kurulum sihirbazı, bildirimler, işlem kayıtları ve hata mesajları Türkçedir (*Yaver*, *Muhafız*, *Tam Yetki*, *Yalnız Öneri*, *Çekirdek*).
+- **Tema Uyumlu KDE Wayland Pencere Tasarımı:** Koyu (*Obsidyen Siyah*) ve açık (*Kumtaşı*) temalarla bütünleşen sade üst başlık çubuğu; KDE Wayland pencere taşıma, 8 kenarlı yeniden boyutlandırma, kenara yaslama ve tam ekran desteği korunur.
+- **Yaver Enerji Küresi ve Holografik Yüz Ekranı:** Qt6 GPU `ShaderEffect` ile düşük kaynak tüketimli enerji küresi ve isteğe bağlı holografik yüz görünümü; sayfa gizlendiğinde animasyon zamanlayıcısı otomatik durur.
+- **Yerel Ses ve `"Yaver uyan"` Uyandırma Altyapısı:** Silero VAD + yerel `faster-whisper` ile çevrimdışı uyandırma, Piper TTS ile Türkçe seslendirme, PipeWire akış ayrımı ve konuşma ortasında araya girerek yönlendirme (barge-in). *(Not: Fiziksel mikrofon ve hoparlör performansı kullanıcı donanımına göre değişir.)*
+- **Güvenlik Sınırları ve Çalışma Modları:**
+  - **Yalnız Öneri:** Salt okunur sistem inceleme, teşhis ve araştırma.
+  - **Tam Yetki:** İzin kontrollü yürütme; sistem paket değişiklikleri (Polkit), KDE ekran paylaşımı (xdg-desktop-portal), geri alınamaz veri işlemleri ve dış hesap/mesaj gönderimleri işletim sistemi ve anayasa onay sınırlarıyla korunur.
+- **Muhafız (Arka Plan Sistem Sağlığı ve Güvenlik):** YARA-X (YARA-Forge kuralları) ve isteğe bağlı ClamAV desteği, dosya karantina/geri yükleme, başlangıç öğesi/ağ/bütünlük izleme, `yaver-muhafiz.service` arka plan servisi ve "Yaver ile incele" akışı.
+- **Zamanlayıcı ve Otomasyon:** Yaver penceresi kapalıyken bile çalışan `yaver-zamanlayici.timer` systemd kullanıcı zamanlayıcısı, masaüstü/sesli bildirimler ve mükerrer bildirim koruması.
+- **Akıllı Öğrenme ve Kalıcı Hafıza:** Yerel SQLite tabanlı, HMAC imzalı öğrenme deposu, 67 hazır Linux becerisi, oturumlar ve sağlayıcılar arası ders aktarımı, otomatik bakım/arşivleme ve kontrollü kişisel hafıza yönetimi.
+- **Çoklu Sağlayıcı, MCP ve ACP Altyapısı:** Yerleşik `YaverCoreMcpServer`, Computer Use + KDE Wayland erişilebilirlik köprüsü, ChatGPT/Codex, Gemini (Antigravity ACP) ve isteğe bağlı OpenAI API desteği. **Ücretli API anahtarı zorunlu değildir.**
+- **Üretkenlik ve Yazılım Yaşam Döngüsü:** Resmî GitHub sürümlerini (AppImage, tar.gz, kaynak kod) SHA-256 doğrulaması ve Bubblewrap kum havuzuyla kullanıcı alanına (`~/.local/opt/yaver-releases/`) kurma, menüye ekleme ve Çöp'e taşıyarak kaldırma; PDF, ODP sunum, altyazılı video, ZIP ve KDE kişiselleştirme + geri alma.
+
+---
+
+## Sistem Gereksinimleri
+
+Yaver Linux, **Arch / CachyOS tabanlı KDE Plasma 6 (Wayland)** sistemlerde geliştirilip doğrulanmıştır. Ücretli API zorunlu değildir.
+
+| Kategori | Bileşenler | Amaç |
+|---|---|---|
+| **Zorunlu** | Python 3.12+, PySide6, psutil, KDE Plasma 6 (Wayland), `libnotify` (`notify-send`) | Çekirdek uygulama, arayüz, sistem tepsisi ve bildirimler |
+| **Önerilen** *(varsayılan kurulumda dahil)* | `faster-whisper`, `piper-tts`, `yara-x`, `trafilatura`, `rapidocr`, `Pillow`, `xdg-desktop-portal-kde`, `at-spi2-core`, `python-gobject`, `bubblewrap`, `ffmpeg`, `libsecret` (`secret-tool`), PipeWire (`pactl`) | Yerel ses/uyandırma, Muhafız, OCR, web araştırma, KWallet ve Computer Use / Wayland denetimi |
+| **İsteğe Bağlı** | `playwright` (`--extras all`), `clamav`, Pocket TTS (`--with-pocket`), `codex` / `agy` CLI, Polkit yardımcıları, isteğe bağlı API anahtarları | İzole tarayıcı önizleme, ek antivirüs imzaları, ek ses motoru ve bulut sağlayıcılar |
+
+Önerilen sistem paketlerini Arch / CachyOS üzerinde kurmak için (isteğe bağlı, kullanıcı tarafından çalıştırılır — `kur.sh` `sudo` çalıştırmaz):
+
+```bash
+sudo pacman -S --needed xdg-desktop-portal-kde at-spi2-core python-gobject ffmpeg bubblewrap libsecret libnotify
+```
+
+---
+
+## Tek Komutla Kurulum
+
+Kurulum tamamen kullanıcı alanında çalışır, `sudo` istemez ve mevcut kişisel verilerinize dokunmaz.
 
 ```bash
 git clone https://github.com/yafes1923/yaver-linux.git ~/Projects/yaver-linux
@@ -25,27 +93,77 @@ cd ~/Projects/yaver-linux
 ./kur.sh
 ```
 
-Kurulum seçenekleri:
-- `./kur.sh --check` — Kurulum yapmadan sistem gereksinimlerini denetler.
-- `./kur.sh --minimal` — Yalnızca çekirdek arayüz ve sohbeti kurar.
-- `./kur.sh --muhafiz-servisi` — Arka plan Muhafız kullanıcı servisini etkinleştirir.
+> Alternatif olarak `./install.sh` sarmalayıcısı da aynı kurulumu çalıştırır.
 
-Başlatmak için KDE uygulama menüsünden **Yaver Linux** seçilebilir veya uçbirimden `./yaver` çalıştırılabilir.
+### Kurulum Seçenekleri
+
+| Komut | Açıklama |
+|---|---|
+| `./kur.sh` | Önerilen tam kullanıcı kurulumu (çekirdek, ses, uyandırma, web, OCR, Muhafız, KDE menü ve simgeler) |
+| `./kur.sh --servisler` | Önerilen kurulum + `yaver-muhafiz.service` ve `yaver-zamanlayici.timer` arka plan servislerini etkinleştir |
+| `./kur.sh --minimal` | Yalnızca zorunlu çekirdek ve masaüstü arayüzü |
+| `./kur.sh --extras all` | İzole tarayıcı (`playwright`) dahil tüm Python bileşenleri |
+| `./kur.sh --check` | Hiçbir değişiklik yapmadan Zorunlu / Önerilen / İsteğe Bağlı bileşenleri denetle |
+| `./kur.sh --with-pocket` | İsteğe bağlı Pocket TTS motorunu ayrıca kur (Python 3.12 gerektirir) |
+
+### Başlatma
+
+Kurulum tamamlandıktan sonra **KDE Uygulama Menüsü → Yaver Linux** üzerinden veya uçbirimden başlatabilirsiniz:
+
+```bash
+yaver
+# veya proje klasöründen:
+./yaver
+```
+
+---
+
+## Güncelleme ve Geri Alma
+
+Güncelleme komutu önce mevcut sanal ortam paket listesinin ve başlatıcı kaydının geri alma yedeğini alır; kişisel verilerinize (hafıza, konuşmalar, öğrenme kayıtları, ayarlar) dokunmaz:
+
+```bash
+cd ~/Projects/yaver-linux
+git pull --ff-only
+./kur.sh --guncelle
+```
+
+Önceki kurulum durumuna dönmek için:
+
+```bash
+./kur.sh --geri-al
+```
+
+---
 
 ## Kaldırma
 
 ```bash
+cd ~/Projects/yaver-linux
 ./kaldir.sh
 ```
 
-Kişisel veriler (hafıza, öğrenme kayıtları, ayarlar) varsayılan olarak korunur. Verileri de geri alınabilir biçimde KDE Çöp'e taşımak için `./kaldir.sh --verileri-cope-tasi` kullanılabilir.
+> Alternatif: `./uninstall.sh`
 
-## Gizlilik ve Güvenlik
+- Kullanıcı systemd servisleri (`yaver-muhafiz.service`, `yaver-zamanlayici.timer`), KDE menü kaydı, tüm boyutlardaki simgeler ve `~/.local/bin/yaver` bağlantısı temizlenir.
+- **Kişisel verileriniz** (`~/.local/share/yaver-linux` ve KWallet kimlik kayıtları) **varsayılan olarak korunur**.
+- Kişisel verileri de geri alınabilir biçimde KDE Çöp'e taşımak isterseniz: `./kaldir.sh --verileri-cope-tasi`.
 
-- API anahtarları ve erişim belirteçleri düz metin dosyalara veya günlüklere yazılmaz; yalnızca işletim sisteminin güvenli kimlik deposu (`KWallet` / `Secret Service`) kullanılır.
-- İşletim sistemi güvenlik onayları (KDE Portal, Polkit) hiçbir koşulda atlanmaz.
-- Ayrıntılar için [SECURITY.md](SECURITY.md) belgesine bakın.
+---
+
+## Güvenlik, Gizlilik ve Mimari Belgeler
+
+- Parolalar, API anahtarları ve erişim belirteçleri düz metin dosyalara veya günlüklere yazılmaz; işletim sisteminin güvenli anahtar deposu (**KWallet / Secret Service**) kullanılır.
+- İşletim sistemi güvenlik sınırları (**KDE Portal**, **Polkit**) hiçbir koşulda atlanmaz.
+- Ayrıntılı belgeler:
+  - [SECURITY.md](SECURITY.md) — Güvenlik modeli ve tehdit sınırları
+  - [ARCHITECTURE.md](ARCHITECTURE.md) — Sistem ve modül mimarisi
+  - [REQUIREMENTS.md](REQUIREMENTS.md) — İşlevsel ve güvenlik gereksinimleri
+  - [CONTRIBUTING.md](CONTRIBUTING.md) — Katkı rehberi
+  - [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — Üçüncü taraf lisans bildirimleri
+
+---
 
 ## Lisans
 
-Yaver Linux, **GNU Genel Kamu Lisansı v3.0 veya sonrası (GPL-3.0-or-later)** ile lisanslanmıştır. Ayrıntılar için [LICENSE](LICENSE) ve üçüncü taraf bileşen bildirimleri için [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) dosyalarına bakın.
+Yaver Linux, **GNU Genel Kamu Lisansı v3.0 veya sonrası (GPL-3.0-or-later)** ile lisanslanmıştır. Ayrıntılar için [LICENSE](LICENSE) dosyasına bakın.

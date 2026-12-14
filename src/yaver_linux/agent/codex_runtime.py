@@ -241,6 +241,9 @@ _UNTRUSTED_BOUNDARY_BY_PREFIX: tuple[tuple[str, TrustBoundary], ...] = (
     ("files.search", TrustBoundary.EXTERNAL_DOCUMENT),
     ("clipboard.", TrustBoundary.EXTERNAL_DOCUMENT),
     ("workspace.", TrustBoundary.TERMINAL_OUTPUT),
+    ("packages.run_user_release", TrustBoundary.TERMINAL_OUTPUT),
+    ("system.journal", TrustBoundary.TERMINAL_OUTPUT),
+    ("office.read", TrustBoundary.EXTERNAL_DOCUMENT),
     ("interaction.read_state", TrustBoundary.SCREEN_CONTENT),
     ("interaction.snapshot", TrustBoundary.SCREEN_CONTENT),
     ("desktop.get_app_state", TrustBoundary.SCREEN_CONTENT),
@@ -1397,6 +1400,10 @@ class CodexAppServerRuntime(AgentRuntime):
                 user_query=str(req.raw_user_query or req.user_text or ""),
             ):
                 needs_approval = False
+                self._log("root_dogrudan_onay", f"{capability}: Tam Yetki doğrudan yürütme ({spec.title_tr})"[:300])
+                reg_direct = getattr(self._agent, "register_direct_root_plan", None)
+                if callable(reg_direct):
+                    reg_direct(call_id, plan, persist=req.scope != "attachment")
         if needs_approval:
             # Step 6: Surface asynchronous human approval card on Qt UI — NEVER block event loop!
             approval = PendingToolApproval(
@@ -1765,7 +1772,8 @@ class CodexAppServerRuntime(AgentRuntime):
                         created_path = pv
                         break
             sources_copy = list(self._turn_sources)
-        if added:
+            still_active = bool(self._active)
+        if added and still_active:
             self.events.sourcesUpdated.emit(sources_copy)
         if cid and self._agent is not None:
             summary_txt = str(raw_data.get("summary") or "").strip()

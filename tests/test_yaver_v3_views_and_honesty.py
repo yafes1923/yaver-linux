@@ -100,6 +100,17 @@ class YaverV3ViewsAndHonestyTests(unittest.TestCase):
         self.assertIn("winMaximizeBtn", main_qml)
         self.assertIn("winCloseBtn", main_qml)
         self.assertIn("#dc2626", main_qml)
+        # Theme-integrated titlebar: no hardcoded navy gradient or blue outer window border
+        self.assertIn("theme.titleBarBg", main_qml)
+        self.assertIn("theme.titleBarText", main_qml)
+        self.assertIn("theme.titleBarIcon", main_qml)
+        self.assertNotIn("#070d1c", main_qml)
+        self.assertNotIn("#040812", main_qml)
+        self.assertNotIn("#1e293b", main_qml)
+        theme_qml = (root / "src" / "yaver_linux" / "ui" / "Theme.qml").read_text(encoding="utf-8")
+        self.assertIn("titleBarBg", theme_qml)
+        self.assertIn("#080808", theme_qml)
+        self.assertIn("#E7DFD0", theme_qml)
 
 
 if __name__ == "__main__":

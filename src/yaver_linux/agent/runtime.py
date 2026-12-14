@@ -78,10 +78,27 @@ def _is_irrelevant_source_url(url: str, hostname: str) -> bool:
     return False
 
 
+_SOURCE_HARVEST_CAPABILITIES = frozenset({
+    "research.news_digest",
+    "web.read_page",
+    "web.read_pages",
+    "web.search",
+    "hosted_web_search",
+    "browser.navigate",
+    "browser.read_content",
+    "browser.discover_elements",
+    "desktop.open_url",
+    "packages.discover_external_sources",
+    "packages.discover_sources",
+})
+
+
 def collect_runtime_sources(
     target: list[dict[str, str]], seen: set[str], data: dict[str, Any], capability: str,
 ) -> bool:
     """Add distinct verified sources, excluding raw extracted webpage hyperlinks and junk links."""
+    if str(capability or "").strip() not in _SOURCE_HARVEST_CAPABILITIES:
+        return False
     from urllib.parse import urlsplit
     from ..presentation import canonical_source_url
     from ..time_format import source_timestamp
@@ -168,6 +185,74 @@ def collect_runtime_sources(
             target.append(row)
             changed = True
     return changed
+
+
+_SOURCE_STOPWORDS = frozenset({
+    "ve", "veya", "ile", "icin", "için", "bir", "bu", "su", "şu", "da", "de", "mi", "mu", "mı", "mü",
+    "gibi", "daha", "en", "olan", "olarak", "kadar", "sonra", "once", "önce", "uzerinde", "üzerinde",
+    "linux", "yaver", "uygulama", "kur", "kurulum", "arastir", "araştır", "goster", "göster", "hakkinda",
+    "hakkında", "the", "and", "for", "with", "from", "that", "this", "http", "https", "www", "com", "org", "net",
+})
+
+
+def filter_turn_sources(
+    sources: list[dict[str, str]],
+    answer: str,
+    query: str,
+    records: list[Any] | tuple[Any, ...] = (),
+) -> list[dict[str, str]]:
+    """Keep only sources actually relevant to the current turn's answer and query.
+
+    Preserves all verified page_read / publisher_feed / browser_page sources and any source
+    explicitly mentioned by URL or domain in the answer. Filters out unvisited exploratory
+    `search_lead` results that have no lexical connection to the query/answer.
+    """
+    if not sources:
+        return []
+    import unicodedata
+    from urllib.parse import urlsplit
+
+    def _fold_tokens(text: str) -> set[str]:
+        norm = unicodedata.normalize("NFKD", str(text or "").casefold().replace("ı", "i"))
+        plain = "".join(c for c in norm if not unicodedata.combining(c))
+        toks = set(re.findall(r"[a-z0-9]{3,}", plain))
+        return toks - _SOURCE_STOPWORDS
+
+    ans_low = str(answer or "").casefold()
+    context_tokens = _fold_tokens(f"{query} {answer}")
+    has_direct_sources = any(
+        isinstance(s, dict) and s.get("provenance") in ("publisher_feed", "page_read", "browser_page")
+        for s in sources
+    )
+
+    kept: list[dict[str, str]] = []
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        url = str(src.get("url") or "").strip()
+        if not url:
+            continue
+        prov = str(src.get("provenance") or "").strip()
+        host = (urlsplit(url).hostname or "").casefold().removeprefix("www.")
+        # Always keep verified read/feed/browser sources or URLs/domains explicitly cited in the answer
+        if prov in ("publisher_feed", "page_read", "browser_page"):
+            kept.append(src)
+            continue
+        if url.casefold() in ans_low or (host and len(host) >= 4 and host in ans_low):
+            kept.append(src)
+            continue
+        # Exploratory search_lead: drop if unrelated to query+answer, especially when direct sources exist
+        src_tokens = _fold_tokens(
+            f"{src.get('title', '')} {src.get('domain', '')} {src.get('snippet', '')} {urlsplit(url).path}"
+        )
+        overlap = src_tokens & context_tokens
+        if has_direct_sources:
+            if len(overlap) >= 2:
+                kept.append(src)
+        else:
+            if overlap or not context_tokens:
+                kept.append(src)
+    return kept
 
 
 @dataclass

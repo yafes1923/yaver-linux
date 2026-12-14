@@ -95,11 +95,11 @@ vec3 rotX(vec3 v, float a) {
 
 // Plazma sıcaklık renk rampası: karanlık çekirdek -> c1 yoğun plazma -> c2 parlak damar -> beyaz kor
 vec3 plasmaPalette(float t, vec3 col1, vec3 col2, vec3 whiteHot) {
-    t = clamp(t, 0.0, 1.35);
+    t = clamp(t, 0.0, 1.60);
     vec3 deep = col1 * 0.10;
     vec3 mid = mix(deep, col1 * 1.15, smoothstep(0.06, 0.48, t));
-    vec3 bright = mix(mid, col2 * 1.25, smoothstep(0.42, 0.86, t));
-    return mix(bright, whiteHot, smoothstep(0.84, 1.28, t));
+    vec3 bright = mix(mid, mix(col1, col2, 0.60) * 1.30, smoothstep(0.42, 0.86, t));
+    return mix(bright, whiteHot, smoothstep(1.05, 1.60, t) * 0.70);
 }
 
 void main() {
@@ -107,8 +107,9 @@ void main() {
     vec2 center = vec2(res.x * 0.5, res.y * 0.48);
     float minDim = min(res.x, res.y);
     float calmDim = mix(1.0, 0.68, muted);
-    float speedMul = (1.0 + busy * 0.65 + energy * 0.85) * mix(1.0, 0.35, muted);
-    float R = min(minDim * 0.285, 172.0) * (1.0 + energy * 0.085);
+    // Sakin, ağır hareket: hız ses düzeyiyle sıçramaz; düşünürken yalnız hafif artar.
+    float speedMul = (1.0 + busy * 0.35) * mix(1.0, 0.45, muted);
+    float R = min(minDim * 0.30, 250.0) * (1.0 + energy * 0.06);
     vec2 p = (px - center) / R;
     float r = length(p);
     float pxu = 1.0 / R;
@@ -127,109 +128,79 @@ void main() {
     col += atmoCol * atmo;
     alpha = max(alpha, atmo * 0.92);
 
-    // 2) Yüzeyden dışarı taşan organik koronal plazma hareketleri (r > 0.92)
-    if (r > 0.88 && r < 1.78) {
+    // 2) Çepere yapışık, kürenin kendi renginde kıvrılan koronal alev dilleri
+    if (r > 0.90 && r < 1.70) {
         vec2 dir2 = p / max(r, 0.0001);
-        float dr = max(0.0, r - 0.96);
-        float flareReach = 3.55 - energy * 1.10 - busy * 0.35;
-        float tFlow = time * 0.42 * speedMul;
-
-        // İki katmanlı kıvrımlı korona alevleri
-        vec3 baseCoord = vec3(dir2 * 2.65, dr * 1.95 - tFlow);
-        vec3 warpVec = vec3(
-            softFbm(baseCoord * 1.25 + vec3(0.0, 2.3, tFlow * 0.5)) - 0.5,
-            softFbm(baseCoord * 1.25 + vec3(4.1, 0.0, -tFlow * 0.4)) - 0.5,
-            softFbm(baseCoord * 1.10 + vec3(1.7, 5.2, tFlow * 0.3)) - 0.5
+        float dr = r - 1.0;
+        float tFlow = time * 0.30 * speedMul;
+        vec3 q = vec3(dir2 * 3.1, dr * 2.4 - tFlow);
+        vec3 w = vec3(
+            softFbm(q + vec3(0.0, 2.3, tFlow * 0.4)) - 0.5,
+            softFbm(q + vec3(4.1, 0.0, -tFlow * 0.3)) - 0.5,
+            0.0
         );
-        float f1 = ridgedFbm(baseCoord + warpVec * 1.35);
-        float f2 = ridgedFbm(vec3(dir2 * 4.4, dr * 2.6 - tFlow * 1.35) - warpVec * 0.95);
-        float flareField = f1 * 0.65 + f2 * 0.45;
-
-        // Çeperde yoğun, dışa doğru kıvrılarak incelen plazma dilleri
-        float radialEnv = exp(-dr * flareReach) * smoothstep(1.72, 1.02, r);
-        float wisp = smoothstep(0.42 + dr * 0.38, 0.92, flareField) * radialEnv;
-        float fineTongue = pow(clamp(flareField * radialEnv * 1.35, 0.0, 1.2), 2.1);
-        float flareIntensity = (wisp * 1.15 + fineTongue * 0.72) * (0.92 + energy * 0.55) * calmDim;
-
-        vec3 flareCol = plasmaPalette(flareIntensity * 0.95 + (1.0 - dr) * 0.35, col1, col2, whiteHot);
-        float outMask = smoothstep(0.92, 1.01, r);
-        col += flareCol * flareIntensity * outMask;
-        alpha = max(alpha, clamp(flareIntensity * outMask * 0.95, 0.0, 1.0));
+        float f = ridgedFbm(q + w * 1.7);
+        float g = ridgedFbm(vec3(dir2 * 6.5, dr * 4.2 - tFlow * 1.5) + w * 1.2);
+        // Alev yüksekliği çeper boyunca doğal biçimde değişir
+        float height = 0.12 + 0.34 * smoothstep(0.30, 0.80, softFbm(vec3(dir2 * 2.2, tFlow * 0.35 + 3.0)));
+        height *= 1.0 + energy * 0.35;
+        float env = 1.0 - smoothstep(-0.02, height + 0.02, dr);
+        float tongue = pow(clamp(f * 1.15, 0.0, 1.2), 2.4) + pow(clamp(g, 0.0, 1.0), 3.4) * 0.70;
+        float flame = tongue * env * smoothstep(0.94, 1.0, r) * (0.95 + energy * 0.45) * calmDim;
+        float hotness = clamp(flame * 0.9 + (1.0 - clamp(dr / height, 0.0, 1.0)) * 0.35, 0.0, 1.0);
+        vec3 fc = mix(col1 * 1.15, mix(col1, col2, 0.55) * 1.25, smoothstep(0.30, 0.95, hotness));
+        col += fc * flame * 1.75;
+        alpha = max(alpha, clamp(flame * 1.45, 0.0, 1.0));
     }
 
-    // 3) İnce enerji eksen çizgileri ve korona ışık kırılımları (referanstaki zarif ışık eksenleri)
-    float axisFade = exp(-max(r - 0.96, 0.0) * 2.8) * smoothstep(1.62, 0.98, r);
-    float horizStreak = exp(-abs(p.y) * (88.0 - energy * 24.0)) * smoothstep(0.88, 1.05, abs(p.x)) * axisFade;
-    float vertStreak = exp(-abs(p.x) * (95.0 - energy * 24.0)) * smoothstep(0.88, 1.05, abs(p.y)) * axisFade;
-    float streakEnergy = (horizStreak + vertStreak * 0.85) * (0.42 + energy * 0.45) * calmDim;
-    col += hot * streakEnergy;
+    // 3) İnce ışık eksenleri (referanstaki zarif yatay/dikey kırılımlar)
+    float axisFade = exp(-max(r - 0.98, 0.0) * 2.6) * (1.0 - smoothstep(0.98, 1.65, r));
+    float horizStreak = exp(-abs(p.y) * 110.0) * smoothstep(0.90, 1.05, abs(p.x)) * axisFade;
+    float vertStreak = exp(-abs(p.x) * 120.0) * smoothstep(0.90, 1.05, abs(p.y)) * axisFade;
+    float streakEnergy = (horizStreak + vertStreak * 0.8) * (0.30 + energy * 0.30) * calmDim;
+    col += col2 * streakEnergy;
     alpha = max(alpha, clamp(streakEnergy, 0.0, 1.0));
 
-    // 4) Küre gövdesi: 3 derinlik katmanlı hacimsel organik plazma damarları + parlak dış enerji çeperi
-    float sphereMask = smoothstep(1.01, 1.0 - 2.5 * pxu, r);
+    // 4) Küre gövdesi: karanlık çekirdek üzerinde ince, parlak organik enerji damarları
+    float sphereMask = 1.0 - smoothstep(1.0 - 2.5 * pxu, 1.004, r);
     if (sphereMask > 0.0) {
         float z = sqrt(max(0.0, 1.0 - min(r * r, 1.0)));
         vec3 n = vec3(p, z);
-        float spinY = time * 0.28 * speedMul;
-        float spinX = sin(time * 0.19) * 0.22;
-        vec3 nr = rotX(rotY(n, spinY), spinX);
-        float tPlasma = time * 0.26 * speedMul;
-
-        // 3B hacimsel paralaks: dış kabuk, orta plazma katmanı ve derin iç çekirdek damarları
-        vec3 pOuter = nr * 2.35 + vec3(tPlasma * 0.65, -tPlasma * 0.45, tPlasma * 0.35);
-        vec3 wOuter = vec3(
-            softFbm(pOuter * 1.15 + vec3(1.2, 3.4, 0.0)) - 0.5,
-            softFbm(pOuter * 1.15 + vec3(5.1, 0.7, 2.2)) - 0.5,
-            softFbm(pOuter * 1.15 + vec3(2.8, 4.9, 1.1)) - 0.5
+        float spinY = time * 0.16 * speedMul;
+        vec3 nr = rotX(rotY(n, spinY), 0.22 * sin(time * 0.07));
+        float tp = time * 0.14 * speedMul;
+        vec3 q = nr * 3.4 + vec3(0.0, tp * 0.6, -tp * 0.4);
+        vec3 w = vec3(
+            softFbm(q + vec3(1.2, 3.4, 0.0)) - 0.5,
+            softFbm(q + vec3(5.1, 0.7, 2.2)) - 0.5,
+            softFbm(q + vec3(2.8, 4.9, 1.1)) - 0.5
         );
-        float shellOuter = ridgedFbm(pOuter + wOuter * 1.65);
-
-        // Orta katman: görüş doğrultusunda hafif derinlik kaydırması (gerçek 3B derinlik hissi)
-        vec3 nMid = normalize(vec3(p * 0.86, sqrt(max(0.02, 1.0 - dot(p * 0.86, p * 0.86)))));
-        vec3 nrMid = rotX(rotY(nMid, -spinY * 0.62 + 1.1), -spinX * 0.7);
-        vec3 pMid = nrMid * 3.10 + vec3(-tPlasma * 0.50, tPlasma * 0.55, -tPlasma * 0.40);
-        float shellMid = ridgedFbm(pMid + wOuter * 1.10);
-
-        // Derin iç çekirdek: koyu boşluklar ve kıvılcımlı iç damarlar
-        vec3 nrCore = rotY(n, spinY * 0.35 + 2.4);
-        float shellCore = ridgedFbm(nrCore * 4.2 + vec3(0.0, tPlasma * 0.75, -tPlasma * 0.30));
-
-        // Keskin organik enerji damarları (karanlık boşluklar + parlak ince filamanlar)
-        float veinsOuter = pow(clamp(shellOuter, 0.0, 1.2), 2.15);
-        float veinsMid = pow(clamp(shellMid, 0.0, 1.2), 2.45);
-        float veinsCore = pow(clamp(shellCore, 0.0, 1.2), 3.10);
-
-        // Merkeze doğru derin karanlık hacim, kenara doğru yoğunlaşan enerji
-        float centerDepth = mix(0.42, 1.0, pow(r, 1.45));
-        float volumetric = (veinsOuter * 0.68 + veinsMid * 0.52 * (0.45 + 0.55 * z) + veinsCore * 0.38 * z) * centerDepth;
-        volumetric *= (0.95 + energy * 0.55 + busy * 0.14);
-
-        // İnce iç enerji halkası detayı (referanstaki merkez halka vurgusu)
-        float innerRing = exp(-pow((r - 0.44) * 32.0, 2.0)) * 0.14 * (0.6 + 0.4 * shellOuter);
-        float coreRing = exp(-pow((r - 0.11) * 44.0, 2.0)) * (0.26 + energy * 0.28);
-
-        // Parlak dış enerji çeperi (Fresnel + organik incelikli korona sınırı)
-        float fresnel = pow(1.0 - z, 3.15);
-        float sharpRim = exp(-pow((r - 0.985) * 42.0, 2.0)) * (0.68 + 0.55 * shellOuter);
-
-        vec3 bodyCol = plasmaPalette(volumetric + innerRing, col1, col2, whiteHot) * calmDim;
-        bodyCol += mix(col2, whiteHot, 0.42 + speaking * 0.30) * (fresnel * 0.85 + sharpRim * 0.92 + coreRing) * (0.90 + energy * 0.45) * calmDim;
-
-        // Hafif doğal 3B üst-sol atmosferik yansıma
-        vec3 L = normalize(vec3(-0.32, -0.44, 0.84));
-        float spec = pow(max(dot(n, L), 0.0), 18.0) * 0.22 * (0.5 + 0.5 * shellOuter);
-        bodyCol += whiteHot * spec * calmDim;
-
-        col = mix(col, bodyCol, sphereMask * 0.96);
+        // İki ölçekli keskin filamanlar: geniş kıvrımlı damarlar + ince kılcal damarlar
+        float r1 = ridgedFbm(q * 1.35 + w * 2.0);
+        float r2 = ridgedFbm(nr * 7.6 + w * 1.4 + vec3(tp * 0.5, 0.0, tp * 0.3));
+        float fil = pow(clamp(r1, 0.0, 1.2), 3.0) * 1.10 + pow(clamp(r2, 0.0, 1.2), 4.2) * 0.85;
+        // Damarların arkasında hafif parlayan benekli gaz
+        float gas = softFbm(q * 0.9 - w * 0.8 + 7.3);
+        // Merkez karanlık, kenara doğru yoğunlaşan enerji (referanstaki gibi)
+        float limb = mix(0.55, 1.0, pow(r, 1.8));
+        float heat = (fil * 1.05 + smoothstep(0.30, 0.72, gas) * 0.42 + 0.06) * limb;
+        heat *= 0.95 + energy * 0.45 + busy * 0.10;
+        vec3 bodyCol = plasmaPalette(heat, col1, col2, whiteHot);
+        // Çeper içinde kalın parlak enerji kuşağı
+        float edgeGlow = smoothstep(0.70, 1.0, r);
+        bodyCol += mix(col1, col2, 0.45) * pow(edgeGlow, 2.6) * 0.70;
+        float rimBand = exp(-pow((r - 0.982) * 24.0, 2.0));
+        bodyCol += mix(mix(col1, col2, 0.65), whiteHot, 0.12 + speaking * 0.30) * rimBand * (0.80 + 0.40 * r1);
+        bodyCol *= calmDim;
+        col = mix(col, bodyCol, sphereMask * 0.97);
         alpha = max(alpha, sphereMask * 0.98);
     }
 
-    // Dış çeperin hemen üzerinde ince, plazmayla bütünleşik parlayan taç çizgisi
-    float rimNoise = 0.65 + 0.55 * softFbm(vec3(p * 3.8, time * 0.35 * speedMul));
-    float outerShellGlow = exp(-pow((r - 0.994) * 58.0, 2.0)) * rimNoise * (0.68 + energy * 0.42) * calmDim;
-    col += mix(col2, whiteHot, 0.52 + speaking * 0.28) * outerShellGlow;
+    // Çeperin hemen dışında plazmayla bütünleşik yumuşak taç ışıması
+    float rimNoise = 0.70 + 0.50 * softFbm(vec3(p * 3.8, time * 0.22 * speedMul));
+    float outerShellGlow = exp(-pow((r - 1.0) * 30.0, 2.0)) * rimNoise * (0.55 + energy * 0.35) * calmDim;
+    col += mix(col1, col2, 0.7) * outerShellGlow;
     alpha = max(alpha, clamp(outerShellGlow, 0.0, 1.0));
-
     // 5) Konuşma / dinleme sırasında iki yana yayılan gerçek ses seviyesine bağlı enerji dalgaları
     float gap = bars < 14.0 ? 7.0 : 9.0;
     float waveStart = R * 1.48;
@@ -243,10 +214,10 @@ void main() {
                 float frac = b / max(1.0, bars - 1.0);
                 float env = sin((1.0 - frac) * PI * 0.85 + 0.15);
                 float live = smoothstep(0.004, 0.035, energy);
-                float waveHarmonic = 0.65 * abs(sin(time * 5.2 + b * 0.85 * side))
-                                   + 0.35 * abs(sin(time * 8.7 - b * 1.45 * side));
+                // Yükseklik gerçek ses düzeyini izler; harmonik yalnız çubuklar arası doğal farklılık verir.
+                float waveHarmonic = 0.70 + 0.30 * sin(time * 1.6 + b * 0.85 * side);
                 float amp = mix(0.022, 0.085 + energy * env * (0.48 + 0.52 * waveHarmonic), live);
-                float bh = max(3.5, amp * R * 0.72);
+                float bh = max(3.5, amp * R * 0.52);
                 float capHalfY = max(0.5, bh * 0.5 - 1.35);
                 float dy = max(0.0, abs(px.y - center.y) - capHalfY);
                 float capDist = length(vec2(inBar, dy)) - 1.35;
@@ -265,12 +236,12 @@ void main() {
     for (int f = 0; f < 14; f++) {
         float ff = float(f);
         float m3 = mod(ff, 3.0);
-        float ang = ff * 0.448 * PI + time * (0.18 + m3 * 0.06) * speedMul;
-        float dist = 1.24 + mod(ff, 5.0) * 0.11 + sin(time * 0.9 + ff) * 0.04;
+        float ang = ff * 0.448 * PI + time * (0.07 + m3 * 0.025) * speedMul;
+        float dist = 1.30 + mod(ff, 5.0) * 0.11 + sin(time * 0.35 + ff) * 0.03;
         vec2 fp = vec2(cos(ang) * dist, sin(ang) * dist * 0.86);
         float s = (0.95 + m3 * 0.40) * pxu;
         float d2 = dot(p - fp, p - fp) / (s * s);
-        float fa = (0.16 + 0.32 * (0.5 + 0.5 * sin(time * 1.5 + ff * 1.9))) * exp(-d2) * calmDim;
+        float fa = (0.10 + 0.22 * (0.5 + 0.5 * sin(time * 0.6 + ff * 1.9))) * exp(-d2) * calmDim;
         col += hot * fa;
         alpha = max(alpha, fa);
     }

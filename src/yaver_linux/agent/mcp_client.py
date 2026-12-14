@@ -12,6 +12,8 @@ Features:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -69,6 +71,9 @@ class McpServerConfig:
     env_overrides: tuple[tuple[str, str], ...] = ()
     idle_timeout_s: float = 0.0
     description_tr: str = ""
+    expected_sha256: str = ""
+    expected_version: str = ""
+    source_url: str = ""
 
     def validate(self) -> None:
         if not SERVER_NAME_RE.fullmatch(self.name):
@@ -76,6 +81,10 @@ class McpServerConfig:
         cmd_path = Path(self.command)
         if not cmd_path.is_absolute() or not cmd_path.is_file():
             raise PolicyError(f"MCP sunucu yürütülebiliri mutlak ve mevcut bir dosya olmalıdır: {self.command}")
+        if self.expected_sha256 and not re.fullmatch(r"[0-9a-fA-F]{64}", self.expected_sha256.strip()):
+            raise PolicyError("MCP sunucu SHA-256 özeti 64 karakterlik geçerli onaltılık değer olmalıdır.")
+        if self.source_url and not str(self.source_url).strip().startswith("https://"):
+            raise PolicyError("MCP sunucu kaynak adresi yalnızca https:// olabilir.")
         if any(not isinstance(a, str) or "\x00" in a for a in self.args):
             raise PolicyError("MCP sunucu argümanları geçersiz.")
         if not 1.0 <= self.timeout_s <= 60.0:
@@ -116,6 +125,9 @@ class McpServerConfig:
             "env_overrides": {k: v for k, v in self.env_overrides},
             "idle_timeout_s": self.idle_timeout_s,
             "description_tr": self.description_tr,
+            "expected_sha256": self.expected_sha256,
+            "expected_version": self.expected_version,
+            "source_url": self.source_url,
         }
 
 
@@ -194,6 +206,24 @@ class McpStdioClient:
             if not self.config.enabled:
                 self._last_error = f"MCP sunucusu '{self.config.name}' kullanıcı yapılandırmasında devre dışı."
                 raise PolicyError(self._last_error)
+            # Supply-chain integrity: verify pinned executable SHA-256 BEFORE spawning subprocess
+            if self.config.expected_sha256:
+                want = self.config.expected_sha256.strip().lower()
+                h = hashlib.sha256()
+                try:
+                    with open(self.config.command, "rb") as fh:
+                        for chunk in iter(lambda: fh.read(1 << 16), b""):
+                            h.update(chunk)
+                except OSError as exc:
+                    self._last_error = redact_mcp_text(f"MCP sunucu ikilisi okunamadı: {exc}")
+                    raise PolicyError(self._last_error) from None
+                got = h.hexdigest().lower()
+                if not hmac.compare_digest(got, want):
+                    self._last_error = (
+                        f"MCP sunucusu '{self.config.name}' SHA-256 bütünlük doğrulaması başarısız; "
+                        "sunucu başlatılmadı."
+                    )
+                    raise PolicyError(self._last_error)
             env = {k: os.environ[k] for k in self.config.env_allowlist if k in os.environ and k not in FORBIDDEN_ENV_KEYS}
             for k, v in self.config.env_overrides:
                 env[k] = v
@@ -239,6 +269,13 @@ class McpStdioClient:
                 if not isinstance(init_result, dict):
                     raise last_exc or McpClientError("MCP initialize yanıtı geçersiz.")
                 self._server_info = dict(init_result.get("serverInfo") or {})
+                if self.config.expected_version:
+                    got_ver = str(self._server_info.get("version") or "").strip()
+                    if got_ver != self.config.expected_version.strip():
+                        raise PolicyError(
+                            f"MCP sunucusu '{self.config.name}' sürüm uyuşmazlığı "
+                            f"(beklenen: {self.config.expected_version}, gelen: {got_ver or 'yok'}); bağlantı kapatıldı."
+                        )
                 self._server_capabilities = dict(init_result.get("capabilities") or {})
                 self._notify_locked("notifications/initialized", {})
                 self._connected = True
@@ -541,6 +578,9 @@ class McpManager:
                     ) if isinstance(entry.get("env_overrides"), dict) else (),
                     idle_timeout_s=float(entry.get("idle_timeout_s", 0.0)),
                     description_tr=str(entry.get("description_tr", "")),
+                    expected_sha256=str(entry.get("expected_sha256", "")),
+                    expected_version=str(entry.get("expected_version", "")),
+                    source_url=str(entry.get("source_url", "")),
                 )
                 cfg.validate()
                 self._configs[cfg.name] = cfg

@@ -203,6 +203,10 @@ def _run(args, project: Path, runtime: Path) -> int:
     engine.addImageProvider('attachment-preview',controller.attachmentImages)
     engine.rootContext().setContextProperty("backend", controller)
     engine.rootContext().setContextProperty("learning", controller.learning)
+    from .ui.holographic_face import face_reference_url, FACE_REFERENCE_ANCHORS
+    engine.rootContext().setContextProperty(
+        "yaverFaceReference", face_reference_url(runtime / 'personal' if isolated else data_directory()))
+    engine.rootContext().setContextProperty("yaverFaceAnchors", list(FACE_REFERENCE_ANCHORS))
     from .setup_wizard import SetupWizardBridge
     setup_wizard = SetupWizardBridge(
         controller.preferences,
