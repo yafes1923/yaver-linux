@@ -80,7 +80,7 @@ Item {
         }
     }
 
-    // Real live subtitle text (transcript when listening, latest assistant reply when speaking/done)
+    // Real live subtitle text (sanitized natural Turkish — zero jarvis-weather/JSON/Markdown)
     readonly property string subtitleText: {
         if (!backend) return ""
         if (assistantState === "listening" && backend.voice && backend.voice.transcript) {
@@ -89,9 +89,22 @@ Item {
         var msgs = backend.messages || []
         for (var i = msgs.length - 1; i >= 0; i--) {
             var m = msgs[i]
-            if (m && m.role === "assistant" && m.text) {
-                var clean = String(m.text).replace(/\s+/g, " ").trim()
-                return clean.length > 220 ? clean.slice(0, 217) + "…" : clean
+            if (m && m.role === "assistant") {
+                var raw = ""
+                if (yaverPage.isBusy && m.progressText && String(m.progressText).trim().length > 0) {
+                    raw = String(m.progressText)
+                } else if (m.text && String(m.text).trim().length > 0) {
+                    raw = String(m.text)
+                }
+                if (raw.length > 0) {
+                    if (backend.voice && backend.voice.cleanSubtitle) {
+                        var cleaned = String(backend.voice.cleanSubtitle(raw) || "")
+                        if (cleaned.length > 0) return cleaned
+                    } else {
+                        var clean = raw.replace(/```[\s\S]*?```/g, " ").replace(/\s+/g, " ").trim()
+                        if (clean.length > 0) return clean.length > 220 ? clean.slice(0, 217) + "…" : clean
+                    }
+                }
             }
         }
         return ""
@@ -545,11 +558,14 @@ Item {
                 running: yaverPage.animate && yaverPage.visible && Qt.application.state === Qt.ApplicationActive
                 repeat: true
                 onTriggered: {
-                    var step = (yaverPage.assistantState === "thinking") ? 0.028
-                             : (yaverPage.assistantState === "speaking") ? (0.018 + yaverPage.smoothAudio * 0.032)
-                             : (yaverPage.assistantState === "listening") ? (0.014 + yaverPage.smoothAudio * 0.024)
-                             : (yaverPage.assistantState === "muted") ? 0.003
-                             : 0.008
+                    // Sakin, ağır akış: durumlar arasında küçük hız farkı; ses düzeyi hızı değil
+                    // yalnız dalga/çene genliğini sürer (ses yokken konuşma hareketi oluşmaz).
+                    var step = (yaverPage.assistantState === "thinking") ? 0.011
+                             : (yaverPage.assistantState === "speaking") ? 0.009
+                             : (yaverPage.assistantState === "listening") ? 0.008
+                             : (yaverPage.assistantState === "muted") ? 0.0035
+                             : 0.0065
+                    if (orbTimer.interval > 40) step *= 2.0
                     orbStage.phase += step
                     if (orbCanvas.visible) orbCanvas.requestPaint()
                 }

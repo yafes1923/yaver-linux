@@ -283,6 +283,11 @@ class VoiceConversation(QObject):
         if self._transcript:
             self._transcript = ''
             self.changed.emit()
+
+    @Slot(str, result=str)
+    def cleanSubtitle(self, text):
+        from .providers import clean_subtitle_text
+        return clean_subtitle_text(str(text or ''), max_chars=220)
     @Property('QVariantList', notify=changed)
     def inputs(self): return [{'id': '', 'name': 'Sistem varsayılanı'}] + self._inputs
     @Property('QVariantList', notify=changed)

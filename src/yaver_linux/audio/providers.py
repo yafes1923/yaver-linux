@@ -291,10 +291,92 @@ class FasterWhisperSTT:
         return text
 
 
+_TECHNICAL_META_RE = re.compile(
+    r'^\s*(?:veri zamanı|erişim(?: zamanı)?|tarama(?: zamanı)?|sorgu zamanı|'
+    r'yayın(?:/güncelleme|/sayfa| tarihi)?|güncelleme|istenen|kaynak(?:lar)?|kaynakça|'
+    r'tool(?:_call|_result)?|stdout|stderr|exit_?code|json|jarvis-[a-z0-9_-]+|yaver-[a-z0-9_-]+)\s*:',
+    re.I,
+)
+_JSON_OBJECT_RE = re.compile(r'\{[^{}]*"[^"\n]{1,64}"\s*:[^{}]*\}', re.S)
+_JSON_ARRAY_RE = re.compile(r'\[\s*\{.*?\}\s*\]', re.S)
+_FENCED_UI_OR_DATA_RE = re.compile(
+    r'```(?:jarvis-[a-z0-9_-]*|yaver-[a-z0-9_-]*|json|yaml|yml|xml|toml|csv|tsv|html|tool[a-z0-9_-]*)\b.*?```',
+    re.I | re.S,
+)
+
+
+def strip_technical_output(text: str, *, keep_code_placeholder: bool = False, strip_iso_dates: bool = False) -> str:
+    """Common output sanitizer for ALL tools and providers: removes fenced widget/JSON/code
+    blocks (closed or streaming-unclosed), raw JSON tool payloads, XML tool tags, Markdown
+    syntax, tables, URLs, and internal metadata lines."""
+    if not text:
+        return ''
+    s = str(text)
+    # 1) Markdown links -> label text; Markdown images -> remove
+    s = re.sub(r'!\[[^\]]*\]\([^)]+\)', ' ', s)
+    s = re.sub(r'\[([^\]]+)\]\((?:https?|file)://[^)]+\)', r'\1', s)
+    # 2) Strip internal UI widget / data fenced blocks first (never announce as "code block")
+    s = _FENCED_UI_OR_DATA_RE.sub(' ', s)
+    # 3) Strip remaining closed fenced blocks
+    s = re.sub(r'```.*?```', ' Kod bloğu ekranda gösteriliyor. ' if keep_code_placeholder else ' ', s, flags=re.S)
+    # 4) Strip unclosed streaming fenced blocks (e.g., ```jarvis-weather\n{... still streaming)
+    s = re.sub(r'```[^\n]*.*$', ' ', s, flags=re.S)
+    # 5) Strip XML/tool tags
+    s = re.sub(r'<(?:tool_call|tool_result|function_call|function_response|system|antml:[a-z_]+)[^>]*>.*?</(?:tool_call|tool_result|function_call|function_response|system|antml:[a-z_]+)>', ' ', s, flags=re.I | re.S)
+    # 6) Strip raw JSON arrays/objects with key:value structure (iteratively for nested JSON)
+    s = _JSON_ARRAY_RE.sub(' ', s)
+    for _ in range(4):
+        nxt = _JSON_OBJECT_RE.sub(' ', s)
+        if nxt == s:
+            break
+        s = nxt
+    # Strip dangling partial JSON fragments like `{"location": "Erzurum", ...`
+    s = re.sub(r'\{\s*"[^"\n]{1,64}"\s*:[^\n]*$', ' ', s, flags=re.M)
+    # 7) Strip bare internal widget/tool identifiers & raw URLs
+    s = re.sub(r'\b(?:jarvis|yaver)-(?:weather|chart|flow|card|widget|table|map|json)\b', ' ', s, flags=re.I)
+    s = re.sub(r'https?://\S+', ' ' if not keep_code_placeholder else ' kaynak bağlantısı ', s)
+    # 8) Filter line-by-line: drop Markdown table rules, raw JSON lines, and technical metadata lines
+    lines = []
+    for raw_line in s.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if _TECHNICAL_META_RE.match(line):
+            continue
+        if re.match(r'^\|?[\s:-]+\|[\s|:-]*$', line):
+            continue
+        if line.startswith('|') and line.endswith('|') and line.count('|') >= 3:
+            # Convert simple table row cells into clean comma-separated text only if short, else skip
+            cells = [c.strip() for c in line.strip('|').split('|') if c.strip()]
+            if not cells or all(re.match(r'^[-:]+$', c) for c in cells):
+                continue
+            line = ', '.join(cells)
+        if line in ('{', '}', '[', ']', '},', '],'):
+            continue
+        # Remove Markdown heading/quote/list prefixes
+        line = re.sub(r'^(?:#{1,6}\s+|>\s+|[-*•]\s+|\d+\.\s+)', '', line)
+        if strip_iso_dates:
+            line = re.sub(r'\b\d{4}-\d{2}-\d{2}(?:T[\d:.+Z-]+)?\b', '', line)
+        else:
+            line = re.sub(r'\b\d{4}-\d{2}-\d{2}T[\d:.+Z-]+\b', '', line)
+        line = re.sub(r'[*_~`#]', '', line)
+        line = re.sub(r'\s+', ' ', line).strip()
+        if line:
+            lines.append(line)
+    return re.sub(r'\s+', ' ', ' '.join(lines)).strip()
+
+
+def clean_subtitle_text(text: str, max_chars: int = 220) -> str:
+    """Clean, natural Turkish subtitle text for YaverPage (zero JSON, zero widget tags, zero Markdown)."""
+    clean = strip_technical_output(text, keep_code_placeholder=False, strip_iso_dates=True)
+    if len(clean) > max_chars:
+        clean = clean[: max(20, max_chars - 3)].rsplit(' ', 1)[0].rstrip('.,;:') + '…'
+    return clean
+
+
 def spoken_text(text):
     from .pronunciation import apply_pronunciation_lexicon, load_pronunciation_dictionary
-    text = re.sub(r'```.*?```', ' Kod bloğu ekranda gösteriliyor. ', text, flags=re.S)
-    text = re.sub(r'https?://\S+', ' kaynak bağlantısı ', text)
+    text = strip_technical_output(text, keep_code_placeholder=True, strip_iso_dates=False)
     for word, pronunciation in {'CPU': 'işlemci', 'GPU': 'ekran kartı', 'RAM': 'bellek', 'SSD': 'es es di', 'RPM': 'devir bölü dakika', '°C': ' derece'}.items():
         text = text.replace(word, pronunciation)
     text = re.sub(r'[*_#`]', '', text).strip()
@@ -303,16 +385,10 @@ def spoken_text(text):
 
 
 def speech_summary(text,detailed=False):
-    """At most three short sentences, without reading UI source/time metadata."""
-    text=re.sub(r'\[([^\]]+)\]\(https?://[^)]+\)',r'\1',text)
-    text=re.sub(r'```.*?```','',text,flags=re.S)
-    text=re.sub(r'https?://\S+','',text)
-    lines=[]
-    for line in text.splitlines():
-        if re.match(r'\s*(?:veri zamanı|erişim(?: zamanı)?|tarama(?: zamanı)?|sorgu zamanı|yayın(?:/güncelleme|/sayfa| tarihi)?|güncelleme|istenen|kaynak(?:lar)?|kaynakça)\s*:',line,re.I):continue
-        line=re.sub(r'\b\d{4}-\d{2}-\d{2}(?:T[\d:.+Z-]+)?\b','',line)
-        if line.strip():lines.append(line.strip())
-    clean=spoken_text(' '.join(lines))
+    """At most three short sentences, without reading UI source/time metadata or raw JSON."""
+    clean = spoken_text(strip_technical_output(text, keep_code_placeholder=False, strip_iso_dates=True))
+    if not clean:
+        return ''
     sentences=re.split(r'(?<=[.!?])\s+',clean)
     count,limit=(8,1400) if detailed else (3,320)
     opening=' '.join(sentences[:count])

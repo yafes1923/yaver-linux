@@ -9836,12 +9836,21 @@ class Controller(QObject):
             if self._pending_vision:
                 self._voice.reply('Ekran görüntüsünün gönderim onayını bekliyorum.',True,voice_turn=True)
                 return
-        # If an earlier turn/tool was still winding down during full-duplex barge-in, cancel cleanly
-        # while keeping the continuous voice conversation alive!
-        if self._busy or self._agent.busy:
+        # Natural voice continuation command ("devam et" / "sürdür")
+        if cleaned_stop in ('devam', 'devam et', 'sürdür', 'surdur', 'kaldığın yerden devam et'):
+            if self._busy or self._agent.busy:
+                self._voice.clearTranscript()
+                self._voice.reply('Görev zaten devam ediyor.', True, voice_turn=True)
+                return
+            text = 'Önceki görevde kaldığın yerden devam et ve sonucu doğrula.'
+        # Live mid-task voice steering: if a multi-step task is actively running and supports
+        # safe redirection, steer it in-place without losing completed steps or permissions.
+        if (self._busy or self._agent.busy) and not self.canRedirectTurn:
             self._cancel_active_turn(keep_voice_session=True, reason='voice_supersede')
             if self._voice.active:
                 self._voice.await_command_reply()
+        elif self.canRedirectTurn:
+            self._record('ses', f'Canlı görev sesli yönlendirmesi iletiliyor: {text[:120]}')
         self._from_voice = True
         try:
             if not self.sendMessage(text):
