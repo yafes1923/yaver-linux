@@ -11,7 +11,8 @@ from ..diagnostics import sanitize
 
 
 def main():
-    app=QCoreApplication([])
+    app=QCoreApplication(['Yaver Linux'])
+    app.setApplicationName('Yaver Linux')
     audio=AudioDevices()
     output_lock=threading.Lock()
     def send(event, **data):
@@ -62,6 +63,7 @@ def main():
                 elif op=='start': audio.start_input(request['device'])
                 elif op=='stop_input': audio.stop_input()
                 elif op=='stop_output': audio.stop_output()
+                elif op=='set_output_volume': audio.set_output_volume(float(request.get('volume', 1.0)))
                 elif op=='finish': audio.finish_input()
                 elif op=='play': audio.play(base64.b64decode(request['pcm'],validate=True),int(request['rate']),request['device'],float(request['volume']),keep_input=bool(request.get('keep_input',False)),epoch=int(request.get('epoch',0)))
                 else: raise ValueError

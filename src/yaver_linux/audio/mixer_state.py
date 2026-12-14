@@ -15,11 +15,13 @@ from typing import Any
 
 
 _STREAM_MATCH_TOKENS = (
-    "device_worker.py",
-    "yaver-linux",
+    "yaver linux — ses çıkışı",
     "yaver linux",
+    "yaver-linux",
     "yaver_linux",
 )
+
+_LEGACY_UNMUTE_TOKENS = _STREAM_MATCH_TOKENS + ("device_worker.py",)
 
 
 @dataclass(frozen=True)
@@ -122,8 +124,10 @@ def parse_wireplumber_stream_properties(text: str) -> OutputMixerState | None:
                 stream_label=label,
             ),
         )
-        # Prefer device_worker.py match or any muted/low-volume match
-        if best is None or "device_worker.py" in key_low or (candidate.muted and not best.muted):
+        # Prefer specific "Yaver Linux — Ses Çıkışı" stream or any muted/low-volume match
+        is_exact = "ses çıkışı" in key_low
+        best_is_exact = best is not None and "ses çıkışı" in best.stream_label.casefold()
+        if best is None or (is_exact and not best_is_exact) or (is_exact == best_is_exact and candidate.muted and not best.muted):
             best = candidate
     return best
 
@@ -261,4 +265,80 @@ def inspect_yaver_output_mixer_state(
                 stream_label=wp_state.stream_label if wp_state else "device_worker.py",
             ),
         )
-    return wp_state or OutputMixerState()
+    return wp_state or OutputMixerState(stream_label="Yaver Linux — Ses Çıkışı")
+
+
+def unmute_yaver_output_stream(
+    *,
+    worker_pid: int | None = None,
+    stream_properties_path: Path | None = None,
+    timeout_s: float = 0.5,
+) -> dict[str, Any]:
+    """Unmute and restore ONLY Yaver's own PipeWire/WirePlumber output stream.
+
+    Strictly scoped to Yaver's own output streams; NEVER modifies other applications
+    or the system's physical master volume.
+    """
+    unmuted_live: list[int] = []
+    cleaned_wp_keys: list[str] = []
+
+    if shutil.which("pactl"):
+        try:
+            proc = subprocess.run(
+                ["pactl", "--format=json", "list", "sink-inputs"],
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                items = json.loads(proc.stdout)
+                if isinstance(items, list):
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        props = item.get("properties") if isinstance(item.get("properties"), dict) else {}
+                        combined = f"{props.get('media.name', '')} {props.get('application.name', '')} {props.get('node.name', '')}".casefold()
+                        pid_str = str(props.get("application.process.id") or "")
+                        matched = (
+                            (worker_pid is not None and pid_str.isdigit() and int(pid_str) == int(worker_pid))
+                            or any(tok in combined for tok in _LEGACY_UNMUTE_TOKENS)
+                        )
+                        if not matched:
+                            continue
+                        idx = item.get("index")
+                        if idx is None:
+                            continue
+                        subprocess.run(["pactl", "set-sink-input-mute", str(idx), "0"], capture_output=True, timeout=timeout_s, check=False)
+                        subprocess.run(["pactl", "set-sink-input-volume", str(idx), "100%"], capture_output=True, timeout=timeout_s, check=False)
+                        unmuted_live.append(int(idx))
+        except Exception:
+            pass
+
+    path = stream_properties_path or wireplumber_stream_properties_path()
+    try:
+        if path.is_file():
+            raw_lines = path.read_text(encoding="utf-8", errors="ignore").splitlines(keepends=True)
+            new_lines: list[str] = []
+            changed = False
+            for raw in raw_lines:
+                stripped = raw.strip()
+                if stripped.startswith("Output/Audio:") and "=" in stripped:
+                    key = stripped.split("=", 1)[0]
+                    if any(tok in key.casefold() for tok in _LEGACY_UNMUTE_TOKENS):
+                        cleaned_wp_keys.append(key)
+                        changed = True
+                        continue
+                new_lines.append(raw)
+            if changed:
+                tmp = path.with_suffix(".yaver-tmp")
+                tmp.write_text("".join(new_lines), encoding="utf-8")
+                tmp.replace(path)
+    except OSError:
+        pass
+
+    return {
+        "ok": True,
+        "unmuted_live_sink_inputs": unmuted_live,
+        "cleaned_wireplumber_keys": cleaned_wp_keys,
+    }

@@ -16,7 +16,7 @@ DEFAULTS = {'selectedMode':'Sadece Öneri','selectedModel':'','chatProvider':'co
             'voiceResponseLength':'short','textResponseLength':'balanced',
             'searchProvider':'auto','searchRoutingMode':'','searchProviderOrder':[],'searchDisabledProviders':[],
             'tavilyConfigured':False,'tavilySearchMode':'basic',
-            'speechRate': 0.95, 'volume': 0.8, 'spokenReplies': True, 'spokenTaskCompletions': True, 'spokenAutomationNotifications': True, 'spokenSecurityAlerts': True,
+            'speechRate': 0.95, 'volume': 0.8, 'voiceOutputMuted': False, 'spokenReplies': True, 'spokenTaskCompletions': True, 'spokenAutomationNotifications': True, 'spokenSecurityAlerts': True,
             'vadSilenceMs': 1200, 'vadThreshold': 0.018,
             'wakeWordEnabled': False, 'wakeWordSensitivity': 0.50, 'wakeWordChime': True, 'wakeWordShowWindow': True,
             'startAtLogin': False, 'startInBackground': False, 'closeToTray': False,

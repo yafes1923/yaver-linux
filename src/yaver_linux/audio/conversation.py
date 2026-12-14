@@ -6,7 +6,12 @@ from pathlib import Path
 import time
 from PySide6.QtCore import QObject, Property, Signal, Slot, Qt, QCoreApplication, QFileSystemWatcher, QMicrophonePermission, QTimer, QUrl
 from ..jobs import JsonWorker
-from .mixer_state import OutputMixerState, inspect_yaver_output_mixer_state, wireplumber_stream_properties_path
+from .mixer_state import (
+    OutputMixerState,
+    inspect_yaver_output_mixer_state,
+    unmute_yaver_output_stream,
+    wireplumber_stream_properties_path,
+)
 from .models import stt_files, tts_files, discover_models, local_model_path
 
 
@@ -196,11 +201,45 @@ class VoiceConversation(QObject):
     @Property(float, notify=levelsChanged)
     def outputLevel(self): return self._output_level
     @Property(bool, notify=changed)
+    def outputMuted(self): return bool(self.preferences.values.get('voiceOutputMuted', False))
+    @Property(bool, notify=changed)
     def outputStreamMuted(self): return bool(self._mixer_state.muted or self._mixer_state.system_muted)
     @Property(int, notify=changed)
     def outputStreamVolumePct(self): return int(self._mixer_state.volume_pct)
     @Property(str, notify=changed)
     def outputStreamWarning(self): return str(self._mixer_state.warning_tr or '')
+    @Property(str, notify=changed)
+    def outputConnectionStatus(self):
+        dev_name = 'Sistem varsayılanı'
+        if self.output_id:
+            match = next((d.get('name') for d in self._outputs if d.get('id') == self.output_id), None)
+            dev_name = str(match) if match else 'Seçili çıkış cihazı'
+        elif self._outputs:
+            default_name = ''
+            try:
+                import shutil, subprocess
+                if shutil.which('pactl'):
+                    sink_id = subprocess.run(['pactl', 'get-default-sink'], capture_output=True, text=True, timeout=0.25, check=False).stdout.strip()
+                    if sink_id:
+                        sink_hex = sink_id.encode('utf-8').hex()
+                        match = next((d.get('name') for d in self._outputs if d.get('id') == sink_hex or sink_id in bytes.fromhex(str(d.get('id') or '')).decode('utf-8', errors='ignore')), None)
+                        if match:
+                            default_name = str(match)
+            except Exception:
+                default_name = ''
+            dev_name = f"Sistem varsayılanı ({default_name or self._outputs[0].get('name', 'Hoparlör')})"
+        vol_pct = int(round(max(0.0, min(1.0, float(self.volume))) * 100))
+        if self.outputMuted:
+            return f"Sessizde · {dev_name} · Ses %{vol_pct} (uygulamada kapatıldı)"
+        if self._mixer_state.muted:
+            return f"KDE Karıştırıcıda sessizde · {dev_name} · Düzey %{self._mixer_state.volume_pct}"
+        if self._mixer_state.system_muted:
+            return f"Sistem çıkışı sessizde · {dev_name}"
+        if self._state == 'speaking':
+            return f"Konuşuyor · {dev_name} · Ses %{vol_pct} · PipeWire akışı etkin"
+        if not self._outputs and self.audio is None:
+            return f"Hazır · {dev_name} · Ses %{vol_pct} · Açık"
+        return f"Bağlı · {dev_name} · Ses %{vol_pct} · Açık"
 
     def _attach_mixer_watcher(self):
         try:
@@ -742,7 +781,45 @@ class VoiceConversation(QObject):
 
     @Slot(float,float)
     def setPlayback(self,rate,volume):
-        self.preferences.set(speechRate=max(.7,min(1.4,rate)),volume=max(0.,min(1.,volume)))
+        clamped_rate = max(.7, min(1.4, float(rate)))
+        clamped_vol = max(0., min(1., float(volume)))
+        self.preferences.set(speechRate=clamped_rate, volume=clamped_vol)
+        if self.audio is not None and hasattr(self.audio, 'set_output_volume'):
+            try:
+                self.audio.set_output_volume(0.0 if self.outputMuted else clamped_vol)
+            except Exception:
+                pass
+        self.changed.emit()
+
+    @Slot(bool)
+    def setOutputMuted(self, muted):
+        want_muted = bool(muted)
+        self.preferences.set(voiceOutputMuted=want_muted)
+        if want_muted:
+            self.stopAllSpeech()
+            if self.audio is not None and hasattr(self.audio, 'set_output_volume'):
+                try:
+                    self.audio.set_output_volume(0.0)
+                except Exception:
+                    pass
+        else:
+            worker_pid = getattr(self.audio, 'worker_pid', None) if self.audio is not None else None
+            unmute_yaver_output_stream(worker_pid=worker_pid)
+            if self.audio is not None and hasattr(self.audio, 'set_output_volume'):
+                try:
+                    self.audio.set_output_volume(self.volume)
+                except Exception:
+                    pass
+            self.refreshOutputStreamState()
+        self.changed.emit()
+
+    @Slot()
+    def unmuteSystemOutputStream(self):
+        worker_pid = getattr(self.audio, 'worker_pid', None) if self.audio is not None else None
+        unmute_yaver_output_stream(worker_pid=worker_pid)
+        if self.outputMuted:
+            self.preferences.set(voiceOutputMuted=False)
+        self.refreshOutputStreamState()
         self.changed.emit()
 
     @Property(bool, notify=changed)
@@ -1136,6 +1213,10 @@ class VoiceConversation(QObject):
             self._resume_after_turn()
 
     def _speak(self, text,detailed=False):
+        if self.outputMuted:
+            self._finish_greeting(False, 'output_muted')
+            self._resume_after_turn()
+            return
         from .providers import speech_summary
         text=speech_summary(text,detailed or self.voiceResponseLength=='detailed')
         self._ensure_audio()
@@ -1157,6 +1238,8 @@ class VoiceConversation(QObject):
     def preview(self):
         if self._active:
             return
+        if self.outputMuted or self.outputStreamMuted:
+            self.setOutputMuted(False)
         self.stop()
         try:
             self._preflight(recording=False)
@@ -1189,7 +1272,7 @@ class VoiceConversation(QObject):
 
     def start_stream_speech(self, *, voice_turn: bool = False) -> bool:
         """Arm incremental streaming speech playback for the active response turn."""
-        if self._closed or self._mute_reply:
+        if self._closed or self._mute_reply or self.outputMuted:
             return False
         if not self.spokenReplies:
             return False

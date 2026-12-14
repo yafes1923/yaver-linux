@@ -36,6 +36,8 @@ class AudioProcess(QObject):
         env=QProcessEnvironment.systemEnvironment()
         env.insert('QT_QPA_PLATFORM','offscreen')
         env.insert('MALLOC_ARENA_MAX','2')
+        env.insert('PULSE_PROP_application.name','Yaver Linux')
+        env.insert('PULSE_PROP_application.icon_name','yaver-linux')
         self.process.setProcessEnvironment(env)
         self.process.started.connect(self._flush)
         self.process.readyReadStandardOutput.connect(self._read)
@@ -184,6 +186,9 @@ class AudioProcess(QObject):
     def stop_output(self):
         self._playing=False
         if self.process.state()!=QProcess.ProcessState.NotRunning: self._send({'op':'stop_output'})
+    def set_output_volume(self, volume):
+        if self._playing and self.process.state()==QProcess.ProcessState.Running:
+            self._send({'op':'set_output_volume','volume':max(0.0,min(1.0,float(volume)))})
     def play(self, pcm, rate, device, volume, *, keep_input=False, epoch=0):
         self._playing=True; self.idle_timer.stop()
         self._send({'op':'play','pcm':base64.b64encode(pcm).decode(),'rate':rate,'device':device,'volume':volume,'keep_input':bool(keep_input),'epoch':int(epoch or 0)})

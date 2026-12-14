@@ -57,16 +57,59 @@ SurfaceCard {
         }
         Text { text: "Asistanın sesi"; color: theme.textSecondary }
         UiCombo { objectName: "assistantVoice"; Layout.fillWidth: true; model: (typeof setupWizard === "undefined" || setupWizard.pocketAvailable) ? ["Erkek · Doğal ses", "Kadın · Doğal ses", "Piper · Yerel ses"] : ["Erkek · Doğal ses (Pocket kurulu değil)", "Kadın · Doğal ses (Pocket kurulu değil)", "Piper · Yerel ses"]; currentIndex: backend.voice.ttsEngine === "piper" ? 2 : backend.voice.pocketVoice.indexOf("female") === 0 ? 1 : 0; onActivated: backend.voice.selectEngine(currentIndex === 2 ? "piper" : "pocket", currentIndex === 1 ? "female_1" : "male_1") }
+        Text { text: "Ses çıkış aygıtı"; color: theme.textSecondary; font.weight: Font.Medium }
         RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+            UiCombo { id: output; objectName: "voiceOutputDevice"; Layout.fillWidth: true; model: backend.voice.outputs; currentIndex: indexOfValue(backend.voice.outputDevice); textRole: "name"; valueRole: "id"; onActivated: backend.voice.selectOutputDevice(currentValue || "") }
+            ActionButton { objectName: "refreshAudioDevicesBtn"; text: "Yenile"; quiet: true; onClicked: backend.voice.refreshDevices() }
+        }
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 10
+            Text { text: "Ses düzeyi · %" + Math.round(volume.value * 100); color: theme.textSecondary; Layout.minimumWidth: 112 }
+            UiSlider { id: volume; objectName: "voiceOutputVolume"; from: 0; to: 1; stepSize: 0.05; value: backend.voice.volume; Layout.fillWidth: true; onMoved: backend.voice.setPlayback(speed.value, value) }
+            ActionButton {
+                objectName: "voiceOutputMuteToggle"
+                text: (backend.voice.outputMuted || backend.voice.outputStreamMuted) ? "Sesi aç" : "Sessize al"
+                quiet: !(backend.voice.outputMuted || backend.voice.outputStreamMuted)
+                onClicked: {
+                    if (backend.voice.outputMuted || backend.voice.outputStreamMuted) {
+                        backend.voice.unmuteSystemOutputStream()
+                    } else {
+                        backend.voice.setOutputMuted(true)
+                    }
+                }
+            }
+        }
+        Text {
+            objectName: "voiceOutputConnectionStatus"
+            Layout.fillWidth: true
+            wrapMode: Text.WordWrap
+            text: backend.voice.outputConnectionStatus || ""
+            color: (backend.voice.outputMuted || backend.voice.outputStreamMuted) ? theme.warning : theme.accentSoft
+            font.pixelSize: 12
+        }
+        RowLayout {
+            spacing: 8
             ActionButton { objectName: "previewAssistantVoice"; text: "Ses önizlemesi"; enabled: backend.voice.canPreview && !backend.voice.active; onClicked: backend.voice.preview() }
             ActionButton { objectName: "stopPreviewSpeech"; text: "Sesi durdur"; quiet: true; visible: backend.voice.state === "speaking" || backend.voice.state === "synthesizing"; onClicked: backend.voice.stopAllSpeech() }
         }
-        Notice {
-            objectName: "voiceSettingsMixerWarning"
+        RowLayout {
             visible: Boolean(backend.voice.outputStreamWarning && backend.voice.outputStreamWarning.length > 0)
             Layout.fillWidth: true
-            tone: "warning"
-            text: backend.voice.outputStreamWarning || ""
+            spacing: 8
+            Notice {
+                objectName: "voiceSettingsMixerWarning"
+                Layout.fillWidth: true
+                tone: "warning"
+                text: backend.voice.outputStreamWarning || ""
+            }
+            ActionButton {
+                objectName: "unmuteYaverMixerBtn"
+                text: "Yaver sesini aç"
+                onClicked: backend.voice.unmuteSystemOutputStream()
+            }
         }
         Text { text: "Konuşma hızı"; color: theme.textSecondary }
         UiSlider { id: speed; objectName: "speechRate"; Layout.fillWidth: true; from: 0.7; to: 1.4; value: backend.voice.speechRate; enabled: backend.voice.ttsEngine === "piper"; onMoved: backend.voice.setPlayback(value,backend.voice.volume) }
@@ -118,12 +161,11 @@ SurfaceCard {
                 ActionButton { text: "Whisper kaynağını aç"; onClicked: backend.openSource("https://huggingface.co/Systran/faster-whisper-base") }
                 ActionButton { text: "Piper kaynağını aç"; onClicked: backend.openSource("https://huggingface.co/rhasspy/piper-voices/tree/main/tr/tr_TR/dfki/medium") }
             }
-            GridLayout {
+            RowLayout {
                 Layout.fillWidth: true
-                columns: width >= 520 ? 3 : 1
+                spacing: 8
+                Text { text: "Mikrofon aygıtı"; color: theme.textSecondary }
                 UiCombo { id: input; objectName: "voiceInputDevice"; Layout.fillWidth: true; model: backend.voice.inputs; currentIndex: indexOfValue(backend.voice.inputDevice); textRole: "name"; valueRole: "id"; onActivated: backend.voice.selectInputDevice(currentValue || "") }
-                UiCombo { id: output; objectName: "voiceOutputDevice"; Layout.fillWidth: true; model: backend.voice.outputs; currentIndex: indexOfValue(backend.voice.outputDevice); textRole: "name"; valueRole: "id"; onActivated: backend.voice.selectOutputDevice(currentValue || "") }
-                ActionButton { text: "Cihazları yenile"; onClicked: backend.voice.refreshDevices() }
             }
             Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: backend.voice.microphoneStatus; color: theme.muted }
             Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: backend.voice.setupStatus; color: theme.warning }
@@ -152,10 +194,6 @@ SurfaceCard {
             }
             UiProgress { Layout.fillWidth: true; from: 0; to: 1; value: backend.voice.inputLevel }
             Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: "Mikrofon seviyesi yalnızca dinlerken gösterilir. Sesli görüşmede konuşma bölümleri en fazla 20 saniye işlenir. Yanıt bittikten sonra mikrofonun yeniden açılması için kısa bir ses sönme aralığı bırakılır. Görüşmeyi bitirerek mikrofonu kapatabilirsin."; color: theme.muted; font.pixelSize: 11 }
-            RowLayout {
-                Text { text: "Ses düzeyi · %" + Math.round(volume.value * 100); color: theme.textSecondary }
-                UiSlider { id: volume; from: 0; to: 1; value: backend.voice.volume; Layout.fillWidth: true; onMoved: backend.voice.setPlayback(speed.value, value) }
-            }
             UiCheck { id: spoken; visible: false; checked: backend.voice.speechPreferences.spokenReplies }
             GridLayout {
                 Layout.fillWidth: true

@@ -19,6 +19,9 @@ Item {
     readonly property string rawVoiceState: (backend && backend.voice) ? String(backend.voice.state || "idle") : "idle"
     readonly property bool micEnabled: (backend && backend.voice) ? Boolean(backend.voice.enabled) : false
     readonly property bool micActive: (backend && backend.voice) ? Boolean(backend.voice.microphoneActive) : false
+    readonly property bool outputMuted: (backend && backend.voice) ? Boolean(backend.voice.outputMuted) : false
+    readonly property bool streamMuted: (backend && backend.voice) ? Boolean(backend.voice.outputStreamMuted) : false
+    readonly property bool isOutputSilent: !micEnabled || outputMuted || streamMuted
     readonly property bool isBusy: backend ? Boolean(backend.busy) : false
     readonly property string assistantState: {
         if (rawVoiceState === "error") return "error"
@@ -27,6 +30,7 @@ Item {
         if (rawVoiceState === "speaking") return "speaking"
         if (rawVoiceState === "listening" || rawVoiceState === "relistening") return "listening"
         if (rawVoiceState === "thinking" || rawVoiceState === "transcribing" || rawVoiceState === "synthesizing" || isBusy) return "thinking"
+        if (outputMuted || streamMuted) return "muted"
         return "idle"
     }
 
@@ -68,7 +72,7 @@ Item {
         case "listening": return "Dinliyor"
         case "thinking":  return "Düşünüyor"
         case "speaking":  return "Konuşuyor"
-        case "muted":     return "Mikrofon kapalı"
+        case "muted":     return !yaverPage.micEnabled ? "Mikrofon kapalı" : "Ses kapalı"
         case "error":     return "Hata"
         default:          return (backend && backend.voice && backend.voice.wakeWordListening)
                                  ? "Beklemede · 'Yaver uyan'"
@@ -596,12 +600,12 @@ Item {
                     objectName: "yaverWarningActionBtn"
                     visible: backend && backend.voice && (yaverPage.assistantState === "error" ? Boolean(backend.voice.canRetry) : true)
                     Accessible.role: Accessible.Button
-                    Accessible.name: yaverPage.assistantState === "error" ? "Yeniden dene" : "Yenile"
+                    Accessible.name: yaverPage.assistantState === "error" ? "Yeniden dene" : "Sesi Aç"
                     Accessible.onPressAction: activate()
                     function activate() {
                         if (!backend || !backend.voice) return
                         if (yaverPage.assistantState === "error" && backend.voice.retry) backend.voice.retry()
-                        else if (backend.voice.refreshOutputStreamState) backend.voice.refreshOutputStreamState()
+                        else if (backend.voice.unmuteSystemOutputStream) backend.voice.unmuteSystemOutputStream()
                     }
                     height: 24
                     implicitWidth: warnBtnLbl.implicitWidth + 16
@@ -611,7 +615,7 @@ Item {
                     Text {
                         id: warnBtnLbl
                         anchors.centerIn: parent
-                        text: yaverPage.assistantState === "error" ? "Yeniden dene" : "Denetle"
+                        text: yaverPage.assistantState === "error" ? "Yeniden dene" : "Sesi Aç"
                         color: "#fef3c7"
                         font.pixelSize: 11
                         font.weight: Font.Medium
@@ -699,23 +703,29 @@ Item {
                     ToolTip.text: yaverPage.micActive ? "Dinlemeyi durdur" : "Mikrofonu başlat"
                 }
 
-                // Mute / Unmute toggle
+                // Mute / Unmute real audio output toggle
                 Rectangle {
                     objectName: "yaverMuteButton"
                     Accessible.role: Accessible.Button
                     Accessible.name: muteLbl.text
                     Accessible.onPressAction: activate()
                     function activate() {
-                            if (backend && backend.voice) backend.voice.setEnabled(!backend.voice.enabled)
+                        if (!backend || !backend.voice) return
+                        if (yaverPage.isOutputSilent) {
+                            if (!yaverPage.micEnabled) backend.voice.setEnabled(true)
+                            backend.voice.unmuteSystemOutputStream()
+                        } else {
+                            backend.voice.setOutputMuted(true)
                         }
+                    }
                     height: 36; radius: 18
                     implicitWidth: muteLbl.implicitWidth + 24
-                    color: !yaverPage.micEnabled ? "#7f1d1d" : (muteMouse.containsMouse ? "#1e293b" : "#111c33")
-                    border.color: !yaverPage.micEnabled ? "#ef4444" : "#334155"
+                    color: yaverPage.isOutputSilent ? "#7f1d1d" : (muteMouse.containsMouse ? "#1e293b" : "#111c33")
+                    border.color: yaverPage.isOutputSilent ? "#ef4444" : "#334155"
                     Text {
                         id: muteLbl
                         anchors.centerIn: parent
-                        text: yaverPage.micEnabled ? "Sustur" : "Sesi Aç"
+                        text: yaverPage.isOutputSilent ? "Sesi Aç" : "Sustur"
                         color: "#f1f5f9"
                         font.pixelSize: 12
                         font.weight: Font.Medium

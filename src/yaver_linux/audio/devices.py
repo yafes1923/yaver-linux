@@ -4,7 +4,7 @@ import math
 import sys
 import subprocess
 import time
-from PySide6.QtCore import QObject, Signal, Slot, QBuffer, QByteArray, QIODevice, QTimer, QEventLoop
+from PySide6.QtCore import QCoreApplication, QObject, Signal, Slot, QBuffer, QByteArray, QIODevice, QTimer, QEventLoop
 from .aec import PipeWireEchoCanceller, decode_qt_device_id
 from .vad import rms, VoiceDetector
 from .wake_word import WakeWordMonitor
@@ -400,6 +400,8 @@ class AudioDevices(QObject):
             self.failed.emit('Mikrofonun ses biçimi desteklenmiyor.')
             return
         self.normalizer = PcmNormalizer(fmt.sampleRate(), fmt.channelCount(), kinds[fmt.sampleFormat()])
+        if QCoreApplication.instance() is not None:
+            QCoreApplication.setApplicationName('Yaver Linux — Mikrofon')
         self.source = QAudioSource(device, fmt, self)
         # Qt 6.12 exposes QAudio::State on this signal but PySide cannot always
         # marshal that legacy enum. A zero-argument Qt slot avoids conversion;
@@ -627,6 +629,8 @@ class AudioDevices(QObject):
         self.output_buffer = QBuffer(self)
         self.output_buffer.setData(QByteArray(pcm))
         self.output_buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+        if QCoreApplication.instance() is not None:
+            QCoreApplication.setApplicationName('Yaver Linux — Ses Çıkışı')
         self.sink = QAudioSink(device, fmt, self)
         self.active_output = bytes(device.id()).hex()
         self.sink.setVolume(volume)
@@ -660,7 +664,19 @@ class AudioDevices(QObject):
             frame_width=2*self.playback_channels
             offset = int(self.sink.processedUSecs() * self.playback_rate / 1_000_000) * frame_width
             frame = self.playback_pcm[offset:offset + self.playback_rate // 25 * frame_width]
-            self.outputLevel.emit(min(1, rms(frame) * self.output_volume * 5))
+            if self.output_volume <= 0.0001:
+                self.outputLevel.emit(0.0)
+            else:
+                self.outputLevel.emit(min(1, rms(frame) * self.output_volume * 5))
+
+    @Slot(float)
+    def set_output_volume(self, volume: float):
+        vol = max(0.0, min(1.0, float(volume)))
+        self.output_volume = vol
+        if self.sink:
+            self.sink.setVolume(vol)
+        if vol <= 0.0001:
+            self.outputLevel.emit(0.0)
 
     def _output_snapshot(self):
         return {'state':self.sink.state().name if self.sink else 'none',
