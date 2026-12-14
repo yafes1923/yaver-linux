@@ -262,7 +262,7 @@ ColumnLayout {
                 primary: backend.voice.continuous
                 enabled: backend.voice.canStop || (!backend.busy && backend.voice.canRecord)
                 onClicked: backend.voice.continuous ? backend.endVoiceConversation() : backend.voice.canStop ? backend.voice.interruptSpeech() : backend.voice.start(true)
-                hint: backend.voice.continuous ? "Sesli görüşmeyi kapat" : backend.voice.canStop ? "Yalnız seslendirmeyi durdur (yanıt/görev devam eder)" : (backend.voice.displayState + (backend.voice.state === "error" ? " · " + backend.voice.status : ""))
+                hint: backend.voice.continuous ? "Sesli görüşmeyi kapat (aktif görev yazılı olarak devam eder)" : backend.voice.canStop ? "Yalnız seslendirmeyi durdur (yanıt/görev devam eder)" : (backend.voice.displayState + (backend.voice.state === "error" ? " · " + backend.voice.status : ""))
             }
             // Single canonical Öneri / Root selector in the compact header (zero duplication across views)
             ModeSelector {

@@ -138,6 +138,10 @@ _USER_CORRECTION_RE = re.compile(
     r"\bbundan\s+sonra\b.{3,160}\b(?:kullan|yap|tercih\s+et|göster|yaz|ekle|ver|hazırla|sun|sırala|ayır|başla|bitir|olsun|uygula|seç|kontrol\s+et)\w*\b|"
     r"\bbir\s+dahaki\s+sefere\b.{3,160}\b(?:kullan|yap|tercih\s+et|göster|yaz|ekle|ver|hazırla|sun|sırala|olsun)\w*\b|"
     r"\bbunu\s+(?:kural|tercih|yöntem|çalışma\s+tercihi)\s+olarak\s+(?:öğren|kaydet|hatırla)\w*\b|"
+    r"\b(?:forum\s+rehber\w*|rehber\w*|konular\w*|sunum\w*|pdf\w*)\s*(?:de|da|inde|ında|lerde|larda)\b.{3,180}\b(?:m[üu]mk[üu]n\s+oldu[gğ]unca|her\s+zaman|daima|t[üu]rk[çc]e|renkli|emojisiz|olsun|kullan\w*|ekle\w*|yap\w*)\b|"
+    r"\bm[üu]mk[üu]n\s+oldu[gğ]unca\b.{2,120}\b(?:t[üu]rk[çc]e|renkli|emojisiz|olsun|kullan\w*|se[çc]\w*|yap\w*)\b|"
+    r"\b(?:her\s+zaman|daima)\b.{2,120}\b(?:t[üu]rk[çc]e|renkli|emojisiz|olsun|kullan\w*|ekle\w*|yap\w*|tercih\s+et\w*)\b|"
+    r"\b(?:ba[şs]l[ıi]k\w*\s+renkli|renkli\s+ba[şs]l[ıi]k\w*|t[üu]rk[çc]e\s+(?:g[öo]rsel|resim|[sş]ema)|emojisiz)\b.{0,100}\b(?:olsun|kullan\w*|yap\w*|ekle\w*|istiyorum)\b|"
     r"\bdoğrusu\s*[:\-])",
     re.I,
 )

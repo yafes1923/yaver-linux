@@ -8717,8 +8717,14 @@ class Controller(QObject):
 
     @Slot()
     def endVoiceConversation(self):
-        """Explicitly terminate the active continuous voice session from the header button."""
-        self._cancel_active_turn(keep_voice_session=False, reason='ui_end_voice_button')
+        """End ONLY the active voice conversation (mic/TTS/continuous mode); keep any running task alive in text."""
+        self._voice_turn = False
+        self._cancel_pending_voice_announce = False
+        if self._voice is not None:
+            self._voice.stop(reason='ui_end_voice_button', initiator='controller_cancel')
+        if self._busy:
+            self._record('ses', 'Sesli görüşme kapatıldı; aktif görev yazılı olarak devam ediyor.')
+            self.changed.emit()
 
     @Slot()
     def cancelCurrentResponse(self):

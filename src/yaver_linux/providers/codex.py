@@ -58,6 +58,10 @@ class CodexProvider(ChatProvider):
         self._thread_tool_fingerprints = {}
         self._thread_ws_modes = {}
         self._thread_completed_turns = {}
+        self._compacting_scopes: dict[str, float] = {}
+        self._last_send_payload: dict | None = None
+        self._reused_existing_thread = False
+        self._fresh_thread_retry_done = False
         self._dynamic_tool_handler = None
         self._active_turn_has_dynamic_tools = False
         self._in_flight_tool_req_ids = set()
@@ -674,7 +678,14 @@ class CodexProvider(ChatProvider):
         tid = self._threads.get(scope_key, "")
         if not tid:
             return False
-        self._request("thread/compact/start", {"threadId": tid}, callback or (lambda _: None), timeout=30, optional=True)
+        self._compacting_scopes[scope_key] = time.monotonic()
+
+        def _done(res):
+            self._compacting_scopes.pop(scope_key, None)
+            if callable(callback):
+                callback(res)
+
+        self._request("thread/compact/start", {"threadId": tid}, _done, timeout=30, optional=True)
         return True
 
     def steer_turn(self, text: str, scope="chat", *, on_result=None) -> bool:
@@ -735,12 +746,30 @@ class CodexProvider(ChatProvider):
         web_search_mode="disabled",
         turn_context="",
         recovery_context="",
+        _is_fresh_retry=False,
     ):
         self.last_failure='';self.failure_category=''
         if not self.ready or not self.authenticated:
             self._fail("Sohbet için ChatGPT hesabınla giriş yap."); return
         if self.busy:
             return
+        if not _is_fresh_retry:
+            self._fresh_thread_retry_done = False
+            self._last_send_payload = {
+                "text": text,
+                "model": model,
+                "image_url": image_url,
+                "image_urls": list(image_urls or []),
+                "scope": scope,
+                "reasoning_effort": reasoning_effort,
+                "output_schema": output_schema,
+                "dynamic_tools": list(dynamic_tools) if isinstance(dynamic_tools, (list, tuple)) else None,
+                "developer_instructions": developer_instructions,
+                "base_instructions": base_instructions,
+                "web_search_mode": web_search_mode,
+                "turn_context": turn_context,
+                "recovery_context": recovery_context,
+            }
         all_images = []
         for candidate in ([image_url] if image_url else []) + list(image_urls or []):
             if candidate and candidate not in all_images:
@@ -763,6 +792,15 @@ class CodexProvider(ChatProvider):
         tool_fp = hashlib.sha256(
             json.dumps({"tools": dyn_list, "dev": dev_instr, "base": base_instr, "ws": ws_mode}, sort_keys=True, ensure_ascii=False).encode("utf-8")
         ).hexdigest()[:24] if (dyn_list or dev_instr or base_instr or ws_mode != "disabled") else ""
+        compact_ts = self._compacting_scopes.get(scope_key, 0.0)
+        if compact_ts and (time.monotonic() - compact_ts) < 30.0:
+            # Avoid colliding with an in-flight thread/compact/start: rotate cleanly to a fresh thread with recovery_context.
+            self._compacting_scopes.pop(scope_key, None)
+            self._threads.pop(scope_key, None)
+            self._thread_models.pop(scope_key, None)
+            self._thread_tool_fingerprints.pop(scope_key, None)
+            self._thread_ws_modes.pop(scope_key, None)
+            self._thread_completed_turns.pop(scope_key, None)
         existing_thread = self._threads.get(scope_key, "")
         existing_model = self._thread_models.get(scope_key, "")
         existing_fp = self._thread_tool_fingerprints.get(scope_key, "")
@@ -779,6 +817,7 @@ class CodexProvider(ChatProvider):
         }
         self.requested_model=model
         need_new_thread = (not existing_thread) or (model != existing_model) or (tool_fp != existing_fp)
+        self._reused_existing_thread = not need_new_thread
         if (need_new_thread or not self._thread_completed_turns.get(scope_key)) and recovery_context:
             turn_ctx = '\n\n'.join(part for part in (turn_ctx, recovery_context) if part)
         if need_new_thread:
@@ -997,6 +1036,8 @@ class CodexProvider(ChatProvider):
                                 )
                         elif method == "turn/steer":
                             callback(None)
+                        elif method == "thread/compact/start":
+                            callback(None)
                     elif method in {"initialize", "account/read"}:
                         self._abort(self._error_text(method, data["error"]))
                     else:
@@ -1080,14 +1121,54 @@ class CodexProvider(ChatProvider):
             status = params.get("turn", {}).get("status", "failed")
             if status=='completed' and not self._text.strip():
                 self._fail('Model boş yanıt döndürdü. İşlem tamamlanamadı.');return
+            completed_scope = self._active_scope or "chat"
             if status=='failed':
                 from .failure import model_failure
-                self.failure_category,self.last_failure=model_failure(params.get('turn',{}).get('error') or {})
+                raw_err = params.get('turn',{}).get('error') or {}
+                self.failure_category,self.last_failure=model_failure(raw_err)
                 if self.failure_category == 'model_quota':
                     self.last_failure = self._enrich_quota_message(self.last_failure)
                     if self.ready and self.authenticated:
                         self._request("account/rateLimits/read", {}, self._quota, optional=True)
-            completed_scope = self._active_scope or "chat"
+                if self.failure_category in ('unknown', 'context_overflow', 'thread_state', 'malformed_response'):
+                    # Never leave a poisoned or over-context thread handle behind for subsequent chats.
+                    self._threads.pop(completed_scope, None)
+                    self._thread_models.pop(completed_scope, None)
+                    self._thread_tool_fingerprints.pop(completed_scope, None)
+                    self._thread_ws_modes.pop(completed_scope, None)
+                    self._thread_completed_turns.pop(completed_scope, None)
+                    self._compacting_scopes.pop(completed_scope, None)
+                    if (
+                        self._reused_existing_thread
+                        and not self._text.strip()
+                        and not self._fresh_thread_retry_done
+                        and not self._cancel_requested
+                        and isinstance(self._last_send_payload, dict)
+                    ):
+                        self._fresh_thread_retry_done = True
+                        self.busy = False
+                        self._active_turn_has_dynamic_tools = False
+                        self._in_flight_tool_req_ids.clear()
+                        self.turn_id = ""
+                        self._active_thread_id = ""
+                        retry_args = dict(self._last_send_payload)
+                        self.send(
+                            retry_args["text"],
+                            retry_args["model"],
+                            retry_args["image_url"],
+                            retry_args["image_urls"],
+                            scope=retry_args["scope"],
+                            reasoning_effort=retry_args["reasoning_effort"],
+                            output_schema=retry_args["output_schema"],
+                            dynamic_tools=retry_args["dynamic_tools"],
+                            developer_instructions=retry_args["developer_instructions"],
+                            base_instructions=retry_args["base_instructions"],
+                            web_search_mode=retry_args["web_search_mode"],
+                            turn_context=retry_args["turn_context"],
+                            recovery_context=retry_args["recovery_context"],
+                            _is_fresh_retry=True,
+                        )
+                        return
             if status == "completed" and self._threads.get(completed_scope):
                 self._thread_completed_turns[completed_scope] = self._thread_completed_turns.get(completed_scope, 0) + 1
             self.busy = False

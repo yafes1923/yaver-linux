@@ -252,6 +252,15 @@ def model_failure(error) -> tuple[str, str]:
             'Güvenli bağlantı kurulamadı (TLS). İşlem tamamlanamadı.',
         ),
         (
+            'thread_state',
+            (
+                'compacting', 'compaction', 'thread_not_found', 'thread not found',
+                'conversation not found', 'active turn', 'turn in progress',
+                'already running', 'stream closed', 'unexpected eof', 'disconnected',
+            ),
+            'Sohbet oturumu sıkıştırma veya geçici bağlantı kopması nedeniyle kesildi. Temiz oturumla tekrar denenebilir.',
+        ),
+        (
             'network',
             ('network is unreachable', 'connection refused', 'connection reset', 'connection aborted', 'broken pipe'),
             'Model sunucusuna bağlantı kurulamadı. İnternet bağlantını kontrol et.',

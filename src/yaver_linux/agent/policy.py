@@ -114,16 +114,26 @@ _SOCIAL_MESSAGE_REQUEST_RE = re.compile(
     r"(?i)\b(?:mesaj\w*\s+(?:g[öo]nder\w*|yolla\w*|at\w*|yaz\s+ve\s+g[öo]nder\w*)|send\s+(?:a\s+)?message|dm\s+(?:at\w*|g[öo]nder\w*))\b"
 )
 _SOCIAL_FORUM_PUBLISH_RE = re.compile(
-    r"(?i)\b(?:foruma\s+(?:payla[sş]\w*|yay[ıi]nla\w*|yay[ıi]mla\w*|g[öo]nder\w*)|konuyu\s+(?:yay[ıi]nla\w*|yay[ıi]mla\w*|payla[sş]\w*)|"
-    r"g[öo]nderiyi\s+(?:yay[ıi]nla\w*|yay[ıi]mla\w*|payla[sş]\w*)|yorum\w*\s+(?:yay[ıi]nla\w*|g[öo]nder\w*|payla[sş]\w*)|"
-    r"publish\s+(?:post|thread|topic))\b"
+    r"(?i)\b(?:"
+    r"foruma\s+(?:payla[sş]\w*|yay[ıi]nla\w*|yay[ıi]mla\w*|g[öo]nder\w*)|"
+    r"forumda\w*\s+.{0,48}?(?:konu\w*\s+(?:a[çc]\w*|d[üu]zenle\w*|payla[sş]\w*|yay[ıi]nla\w*|g[üu]ncelle\w*)|payla[sş]\w*|yay[ıi]nla\w*)|"
+    r"(?:bir\s+)?konu(?:\s+daha)?\s+(?:a[çc]\w*|payla[sş]\w*|yay[ıi]nla\w*)|"
+    r"konuyu\s+(?:yay[ıi]nla\w*|yay[ıi]mla\w*|payla[sş]\w*|d[üu]zenle\w*|g[üu]ncelle\w*|a[çc]\w*)|"
+    r"(?:bu\s+[sş]ekilde|[öo]yle|hemen|[sş]imdi)\s+(?:payla[sş]\w*|yay[ıi]nla\w*|g[öo]nder\w*)|"
+    r"g[öo]nderiyi\s+(?:yay[ıi]nla\w*|yay[ıi]mla\w*|payla[sş]\w*)|"
+    r"yorum\w*\s+(?:yay[ıi]nla\w*|g[öo]nder\w*|payla[sş]\w*)|"
+    r"publish\s+(?:post|thread|topic)|post\s+(?:thread|topic)"
+    r")\b"
 )
 _SOCIAL_NEVER_BYPASS_RE = re.compile(
     r"(?i)\b(?:delete\s+account|hesab[ıi]\s+sil|change\s+password|[sş]ifre\s+de[gğ]i[sş]tir)\b"
 )
 _ACTION_FRIEND_RE = re.compile(r"(?i)\b(?:add\s+(?:as\s+)?friend|send\s+friend|arkada[sş]\s+(?:olarak\s+)?ekle|arkada[sş]l[ıi]k\s+iste[gğ]i)\b")
 _ACTION_MESSAGE_RE = re.compile(r"(?i)\b(?:send\s+message|mesaj\s+g[öo]nder|send\s+email|e-?posta\s+g[öo]nder)\b")
-_ACTION_PUBLISH_RE = re.compile(r"(?i)\b(?:publish|yay[ıi]mla|yay[ıi]nla|post\s+comment|yorum\s+g[öo]nder|tweet)\b")
+_ACTION_PUBLISH_RE = re.compile(
+    r"(?i)\b(?:publish|yay[ıi]mla|yay[ıi]nla|payla[sş]\w*|post\s+(?:comment|thread|topic)|"
+    r"konu\s*a[çc]|konuyu\s*a[çc]|konu\s*olu[sş]tur|yorum\s+g[öo]nder|kaydet|save|tweet)\b"
+)
 
 
 def _flatten_param_text(value) -> list[str]:
@@ -599,6 +609,35 @@ _SENSITIVE_BROWSER_INTERACTION_RE = re.compile(
 _SENSITIVE_BROWSER_VALUE_RE = re.compile(
     r"(?i)(?:password|parola|[sş]ifre|passphrase|\botp\b|\b2fa\b|credit\s*card|kredi\s+kart[ıi]|\bcvv\b|\biban\b)"
 )
+
+
+_USER_BROWSER_UPLOAD_INTENT_RE = re.compile(
+    r"(?i)\b(?:resim\w*|g[öo]rsel\w*|foto[gğ]raf\w*|dosya\w*|ek\w*)\s+.{0,48}?(?:y[üu]kle\w*|ekle\w*|upload)|"
+    r"(?:y[üu]kle\w*|upload)\s+.{0,32}?(?:resim\w*|g[öo]rsel\w*|link\w*)"
+)
+_HARD_BLOCKED_BROWSER_CONTROL_RE = re.compile(
+    r"(?i)(?:delete|\bsil\b|kald[ıi]r|remove|destroy|"
+    r"\blogin\b|log[-_ ]?in|sign[-_ ]?in|sign[-_ ]?up|giri[sş]|kay[ıi]t|register|"
+    r"password|parola|[sş]ifre|passphrase|otp|2fa|"
+    r"checkout|payment|[öo]deme|sat[ıi]n|\bbuy\b|order|sipari[sş]|sepete\s*ekle|add[-_ ]?to[-_ ]?cart)"
+)
+
+
+def is_authorized_isolated_browser_upload_or_submit(capability: str, params: dict | None, user_query: str) -> bool:
+    """Allow user-authorized image/file upload or upload-confirm clicks in Yaver's isolated browser
+    when the user explicitly asked to upload images/files, while staying fail-closed on auth/payment/delete."""
+    if capability not in ("browser.upload_file", "browser.click_element") or not isinstance(params, dict):
+        return False
+    q = str(user_query or "").strip()
+    if not q or not _USER_BROWSER_UPLOAD_INTENT_RE.search(q):
+        return False
+    control_blob = " ".join(
+        str(params.get(k) or "")
+        for k in ("selector", "label", "option", "text")
+    ).strip()
+    if control_blob and _HARD_BLOCKED_BROWSER_CONTROL_RE.search(control_blob):
+        return False
+    return True
 
 
 def is_routine_isolated_browser_interaction(capability: str, params: dict | None) -> bool:

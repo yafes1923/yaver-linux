@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from contextlib import nullcontext
 from pathlib import Path
 import threading
@@ -203,6 +204,7 @@ class DesktopBackendAdapter:
         self._last_mutation_mono: float = 0.0
         self._last_target_app: str = ""
         self._last_target_window_id: int | None = None
+        self._last_observed_window_title: dict[int, str] = {}
         self._last_focus_error: str = ""
         self._last_scroll_app: str = ""
         self._scroll_ticks_per_viewport: dict[str, float] = {}
@@ -214,6 +216,35 @@ class DesktopBackendAdapter:
 
     def set_invalidation_callback(self, cb) -> None:
         self._observer_invalidate_cb = cb
+
+    @staticmethod
+    def _is_multitab_browser(app_id: str) -> bool:
+        low = str(app_id or "").casefold()
+        return any(tok in low for tok in ("brave", "chromium", "chrome", "firefox", "vivaldi", "opera", "edge", "librewolf", "zen"))
+
+    @staticmethod
+    def _normalize_tab_title(title: str) -> str:
+        s = str(title or "").strip()
+        # Strip harmless unread badges "(3) " or dirty-editor markers "* " / "• "
+        s = re.sub(r"^(?:\(\d+\+?\)\s*|[*•●]\s*)+", "", s).strip()
+        return re.sub(r"\s+", " ", s).casefold()
+
+    @staticmethod
+    def _is_data_or_submit_key(key: str) -> bool:
+        norm = re.sub(r"\s+", "", str(key or "").casefold())
+        return norm in {
+            "return", "enter", "kp_enter",
+            "ctrl+v", "control+v", "ctrl+shift+v", "control+shift+v", "shift+insert",
+            "ctrl+return", "ctrl+enter", "control+return", "control+enter",
+        }
+
+    def record_observed_window_title(self, win: dict[str, Any] | None) -> None:
+        if not isinstance(win, dict):
+            return
+        wid = win.get("window_id")
+        title = str(win.get("title") or "").strip()
+        if isinstance(wid, int) and title:
+            self._last_observed_window_title[wid] = title
 
     def record_observed_window(self, epoch: int, window_fingerprint: str) -> None:
         self._last_observed_epoch = int(epoch)
@@ -245,6 +276,7 @@ class DesktopBackendAdapter:
                 "overview_size": tuple(overview_size) if overview_size else None,
                 "focused_window": dict(focused_window) if isinstance(focused_window, dict) else {},
             }
+        self.record_observed_window_title(focused_window)
 
     def clear_raw_frame_cache(self) -> None:
         """Immediately wipe any cached raw frame and crop coordinate transform from RAM."""
@@ -892,6 +924,7 @@ class DesktopBackendAdapter:
                             self._last_target_app = resolved_app
                             obs_wid = observed.get("window_id")
                             self._last_target_window_id = int(obs_wid) if isinstance(obs_wid, int) else None
+                            self.record_observed_window_title(observed)
                         return True, observed
                 if idx + 1 < attempts:
                     time.sleep(0.06)
@@ -1992,20 +2025,21 @@ class DesktopBackendAdapter:
 
     def _run_portal_input(
         self, action, *, app_id: str, window_id: int | None = None, cancel_event=None, text: str = "", coordinates=False,
-        expected_epoch=None, expected_fingerprint="",
+        expected_epoch=None, expected_fingerprint="", expected_title_contains: str = "", guard_tab_drift: bool = False,
     ) -> dict[str, Any]:
         try:
             with DesktopInputLease():
                 return self._dispatch_portal_input(
                     action, app_id=app_id, window_id=window_id, cancel_event=cancel_event, text=text, coordinates=coordinates,
                     expected_epoch=expected_epoch, expected_fingerprint=expected_fingerprint,
+                    expected_title_contains=expected_title_contains, guard_tab_drift=guard_tab_drift,
                 )
         except OSError:
             return {"ok": False, "verified": False, "error": "Masaüstü girdisi başka bir istemciye ait veya güvenli kilit açılamadı."}
 
     def _dispatch_portal_input(
         self, action, *, app_id: str, window_id: int | None = None, cancel_event=None, text: str = "", coordinates=False,
-        expected_epoch=None, expected_fingerprint="",
+        expected_epoch=None, expected_fingerprint="", expected_title_contains: str = "", guard_tab_drift: bool = False,
     ) -> dict[str, Any]:
         """After Yaver approval, use the exact KDE session handle held by this process."""
         def failed(message):
@@ -2105,6 +2139,31 @@ class DesktopBackendAdapter:
         if isinstance(verified_win.get("window_id"), int):
             self._last_target_window_id = int(verified_win["window_id"])
         focused_win = verified_win
+        cur_title = str(focused_win.get("title") or "").strip()
+        exp_sub = str(expected_title_contains or "").strip()
+        if exp_sub and exp_sub.casefold() not in cur_title.casefold():
+            return {
+                **failed(
+                    f"Hedef sekme veya pencere başlığı uyuşmuyor (beklenen: '{exp_sub[:60]}', şu an odakta: '{cur_title[:80]}'); "
+                    "yanlış sekmeye veya pencereye veri gönderilmedi."
+                ),
+                "input_sent": False,
+                "focus_drift": True,
+                "actual_title": cur_title[:120],
+            }
+        if guard_tab_drift and self._is_multitab_browser(app_id) and isinstance(focused_win.get("window_id"), int):
+            prev_title = self._last_observed_window_title.get(int(focused_win["window_id"]), "")
+            if prev_title and cur_title and self._normalize_tab_title(prev_title) != self._normalize_tab_title(cur_title):
+                return {
+                    **failed(
+                        f"Hedef tarayıcı sekmesi değişti (beklenen: '{prev_title[:80]}', şu an odakta: '{cur_title[:80]}'); "
+                        "yanlış sekmeye metin veya tuş gönderilmedi. Önce doğru sekmeye geçip tekrar gözlemle."
+                    ),
+                    "input_sent": False,
+                    "tab_drift": True,
+                    "expected_title": prev_title[:120],
+                    "actual_title": cur_title[:120],
+                }
         if coordinates:
             fresh, reason = self.validate_coordinates_fresh(
                 expected_epoch=expected_epoch, expected_window_fingerprint=expected_fingerprint,
@@ -2980,7 +3039,7 @@ class DesktopBackendAdapter:
             coordinates=bool(x is not None and y is not None),
         )
 
-    def portal_type_text(self, *, text: str, html: str = "", sanitize_symbols: bool = False, app_id="", cancel_event=None):
+    def portal_type_text(self, *, text: str, html: str = "", sanitize_symbols: bool = False, app_id="", expected_title_contains: str = "", cancel_event=None):
         if len(text) > 8000:
             return {"ok": False, "verified": False, "error": "Tek bir KDE girdi isteği en fazla 8.000 karakter içerebilir."}
         eff_app = self._resolve_target_app(app_id)
@@ -2990,6 +3049,7 @@ class DesktopBackendAdapter:
         return self._run_portal_input(
             lambda p: p.execute_action("type_text", payload, cancel_event=cancel_event),
             app_id=eff_app, cancel_event=cancel_event, text=f"{text}\n{html}" if html else text,
+            expected_title_contains=expected_title_contains, guard_tab_drift=True,
         )
 
     def portal_paste_image(self, *, path: str, app_id: str, window_id: int,
@@ -3017,10 +3077,10 @@ class DesktopBackendAdapter:
             lambda portal: portal.paste_png(
                 payload, target_app=app_id, window_id=window_id, cancel_event=cancel_event,
             ),
-            app_id=app_id, window_id=window_id, cancel_event=cancel_event,
+            app_id=app_id, window_id=window_id, cancel_event=cancel_event, guard_tab_drift=True,
         )
 
-    def portal_press_key(self, *, key: str, app_id="", observe_title=False, cancel_event=None):
+    def portal_press_key(self, *, key: str, app_id="", observe_title=False, expected_title_contains: str = "", cancel_event=None):
         from ..safety_constitution import is_dangerous_shortcut
         if is_dangerous_shortcut(key):
             return {"ok": False, "verified": False, "blocked_by_policy": True,
@@ -3033,7 +3093,19 @@ class DesktopBackendAdapter:
                 before.update(self.focused_target(eff_app, fresh=True))
             portal.send_shortcut(key, target_app=eff_app)
 
-        result = self._run_portal_input(send, app_id=eff_app, cancel_event=cancel_event)
+        guard_drift = self._is_data_or_submit_key(key)
+        result = self._run_portal_input(
+            send, app_id=eff_app, cancel_event=cancel_event,
+            expected_title_contains=expected_title_contains, guard_tab_drift=guard_drift,
+        )
+        if not guard_drift and isinstance(result, dict) and result.get("ok"):
+            # Navigation shortcuts (e.g. Ctrl+Tab, Ctrl+L) intentionally change the active tab title.
+            try:
+                fw_after = self.focused_window(cancel_event=cancel_event, fresh=True)
+                if fw_after.get("ok") and isinstance(fw_after.get("window"), dict):
+                    self.record_observed_window_title(fw_after["window"])
+            except Exception:
+                pass
         if isinstance(result, dict):
             result.setdefault("key", str(key)[:40])
         if not result.get("ok") or not before:

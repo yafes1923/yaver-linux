@@ -65,7 +65,7 @@ ApplicationWindow {
             id: titleDragArea
             objectName: "titleDragArea"
             anchors.fill: parent
-            anchors.rightMargin: windowControlsRow.width + 6
+            anchors.rightMargin: windowControlsRow.width + (window.visibility === Window.Maximized ? 0 : 6)
             acceptedButtons: Qt.LeftButton
             onPressed: function(mouse) {
                 if (mouse.button === Qt.LeftButton && window.startSystemMove) {
@@ -81,7 +81,7 @@ ApplicationWindow {
         RowLayout {
             anchors.fill: parent
             anchors.leftMargin: 10
-            anchors.rightMargin: 4
+            anchors.rightMargin: window.visibility === Window.Maximized ? 0 : 4
             spacing: 7
 
             Image {
@@ -107,12 +107,14 @@ ApplicationWindow {
 
             Row {
                 id: windowControlsRow
-                spacing: 2
-                Layout.alignment: Qt.AlignVCenter
+                spacing: window.visibility === Window.Maximized ? 0 : 2
+                Layout.fillHeight: window.visibility === Window.Maximized
+                Layout.alignment: window.visibility === Window.Maximized ? Qt.AlignTop : Qt.AlignVCenter
 
                 // Minimize
                 Rectangle {
                     objectName: "winMinimizeBtn"
+                    anchors.verticalCenter: parent.verticalCenter
                     width: 34; height: 24; radius: 4
                     color: minMouse.containsMouse ? theme.titleBarBtnHover : "transparent"
                     Accessible.role: Accessible.Button
@@ -134,6 +136,7 @@ ApplicationWindow {
                 // Maximize / Restore
                 Rectangle {
                     objectName: "winMaximizeBtn"
+                    anchors.verticalCenter: parent.verticalCenter
                     width: 34; height: 24; radius: 4
                     color: maxMouse.containsMouse ? theme.titleBarBtnHover : "transparent"
                     Accessible.role: Accessible.Button
@@ -174,10 +177,12 @@ ApplicationWindow {
                     }
                 }
 
-                // Close
+                // Close (Fitts's Law: flush to exact top-right pixel when maximized)
                 Rectangle {
                     objectName: "winCloseBtn"
-                    width: 34; height: 24; radius: 4
+                    width: window.visibility === Window.Maximized ? 40 : 34
+                    height: window.visibility === Window.Maximized ? customTitleBar.height : 24
+                    radius: window.visibility === Window.Maximized ? 0 : 4
                     color: closeMouse.containsMouse ? "#dc2626" : "transparent"
                     Accessible.role: Accessible.Button
                     Accessible.name: "Pencereyi kapat"

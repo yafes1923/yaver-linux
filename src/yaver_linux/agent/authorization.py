@@ -41,9 +41,11 @@ MAX_AUDIT_ROWS = 1000
 MAX_SCOPES_RETAINED = 120
 
 _CONTINUATION_QUERY_RE = re.compile(
-    r"(?i)^\s*(?:devam(?:\s+et|\s+edelim)?|kald[ıi][gğ][ıi]n\s+yerden\s+devam(?:\s+et)?|"
-    r"tamam(?:,\s*|\s+)(?:devam(?:\s+et)?|tekrar\s+dene|yeniden\s+dene|a[çc]|yap|hadi)?|"
-    r"s[üu]rd[üu]r|bitir|tamamla|"
+    r"(?i)^\s*(?:devam(?:\s+et|\s+edelim|\s+et\s+art[ıi]k)?|kald[ıi][gğ][ıi]n\s+yerden\s+devam(?:\s+et)?|"
+    r"tamam(?:,\s*|\s+)(?:devam(?:\s+et)?|tekrar\s+dene|yeniden\s+dene|a[çc]|yap|hadi|payla[sş]|yay[ıi]nla|bitir)?|"
+    r"s[üu]rd[üu]r|bitir(?:\s+[sş]unu|\s+art[ıi]k)?|tamamla(?:\s+[sş]unu|\s+art[ıi]k)?|"
+    r"(?:yav\s+|ya\s+|art[ıi]k\s+)?hadi(?:\s+(?:bitir|tamamla|devam(?:\s+et)?|yap|payla[sş]|yay[ıi]nla|a[çc]))(?:\s+(?:[sş]unu|bunu|art[ıi]k|deli\s+etme\s+beni|l[üu]tfen)){0,3}|"
+    r"niye\s+durdun|neden\s+durdun|[sş]imdi\s+(?:payla[sş]|yay[ıi]nla|bitir|devam(?:\s+et)?)|"
     r"tekrar(?:\s+dene|\s+yap|\s+dener\s+misin)?|yeniden(?:\s+dene|\s+yap|\s+ba[şs]lat)?|"
     r"bir\s+daha\s+dene|"
     r"ge[çc]tim(?:\s+a[çc]|\s+devam(?:\s+et)?|\s+tekrar\s+dene|\s+yap)?|"
@@ -619,6 +621,7 @@ class AuthorizationEngine:
             PERSONAL_MEMORY_CAPABILITIES,
             _YAVER_OWNED_REVISABLE_CAPABILITIES,
             are_all_write_targets_jarvis_owned,
+            is_authorized_isolated_browser_upload_or_submit,
             is_reversible_task_scoped_r2,
             is_root_portal_direct_operation,
             is_routine_direct_root_operation,
@@ -949,7 +952,10 @@ class AuthorizationEngine:
         if (
             allow_root
             and verdict.decision == "allow"
-            and is_routine_isolated_browser_interaction(cap, params)
+            and (
+                is_routine_isolated_browser_interaction(cap, params)
+                or is_authorized_isolated_browser_upload_or_submit(cap, params, effective_query)
+            )
         ):
             return _finish(
                 "allow_direct_root",

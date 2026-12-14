@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any
 
 from .auto_curator import LearningAutoCurator
@@ -93,10 +94,41 @@ class SharedLearningRuntimeBridge:
                                             require_relevance=True)
         from ..memory_store import guide_preference_applies
         lessons = [les for les in lessons if guide_preference_applies(les["lesson_tr"], clean_query)]
+        # Always recall active standing user preferences (`user_correction`) whose domain applies
+        # (e.g. "forum rehberlerinde Türkçe görsel ve renkli başlık kullan" when opening a new topic).
+        try:
+            standing_prefs = self.store.list_lessons(status="active", kind="user_correction", limit=12)
+        except Exception:
+            standing_prefs = []
+        seen_ids = {str(les.get("id") or "") for les in lessons}
+        prioritized_prefs: list[dict[str, Any]] = []
+        q_low = clean_query.casefold()
+        is_content_or_forum_q = bool(
+            re.search(
+                r"\b(?:forum\w*|konu\w*|rehber\w*|tht|turkhackteam|techolay|sunum\w*|pdf\w*|g[öo]rsel\w*|resim\w*|[sş]ema\w*|ba[şs]l[ıi]k\w*|makale\w*|yaz[ıi]\w*|d[üu]zenle\w*|payla[sş]\w*)\b",
+                q_low,
+            )
+        )
+        for pref in standing_prefs:
+            pid = str(pref.get("id") or "")
+            if not pid or pid in seen_ids:
+                continue
+            p_text = str(pref.get("lesson_tr") or "")
+            p_low = p_text.casefold()
+            pref_is_forum_or_visual = bool(
+                re.search(r"\b(?:forum\w*|rehber\w*|konu\w*|g[öo]rsel\w*|resim\w*|[sş]ema\w*|ba[şs]l[ıi]k\w*|renkli|emojisiz|t[üu]rk[çc]e)\b", p_low)
+            )
+            if not (pref_is_forum_or_visual and is_content_or_forum_q):
+                continue
+            if guide_preference_applies(p_text, clean_query):
+                prioritized_prefs.append(pref)
+                seen_ids.add(pid)
+        if prioritized_prefs:
+            lessons = prioritized_prefs[:3] + list(lessons)
         if not settings["cross_provider_sync"]:
             lessons = [
                 les for les in lessons
-                if les.get("provider_origin") in (provider, "shared")
+                if les.get("provider_origin") in (provider, "shared") or les.get("kind") == "user_correction"
             ]
 
         matched_skills = self.skills.match_skills_for_query(clean_query, limit=skill_limit)
