@@ -53,6 +53,8 @@ ColumnLayout {
             var tier = compat.tier_tr ? (" · " + compat.tier_tr) : ""
             return envLabel + " · Bütünlük doğrulaması, yerel yedek ve otomatik geri dönüş" + tier
         }
+        if (row.id === "codex" && updates.service && updates.service.codexInstallMethodLabel)
+            return updates.service.codexInstallMethodLabel + " · Sürüm ve çalışma testiyle doğrulanır, başarısız olursa geri alınır"
         if (row.update_reason_tr) return String(row.update_reason_tr)
         if (row.ownership_kind === "system_pacman" || row.owner === "pacman")
             return "CachyOS/Arch sistem paketi (pacman) · Arch'ta tek paket (kısmi) güncelleme sistemi bozabileceği için burada güncellenmez; Yazılım Bilgileri → Sistem güncellemesi ile tam sistem güncellemesinin parçası olarak güncellenir"
@@ -95,16 +97,19 @@ ColumnLayout {
                 }
                 ActionButton {
                     objectName: "bulkUpdateComponents"
-                    text: "Tüm uygunları güncelle (" + (updates.service ? updates.service.eligibleVenvUpdateCount : 0) + ")"
+                    text: {
+                        var n = updates.service ? updates.service.totalUpdatableCount : 0
+                        return n > 0 ? ("Tümünü güncelle ve doğrula (" + n + ")") : "Tümünü güncelle ve doğrula"
+                    }
                     primary: true
-                    visible: updates.service && updates.service.managedActions && updates.service.eligibleVenvUpdateCount > 0
-                    enabled: visible && !updates.service.busy
-                    onClicked: updates.service.updateAllEligible()
+                    visible: updates.service && updates.service.managedActions
+                    enabled: visible && !updates.service.busy && (updates.service.totalUpdatableCount > 0)
+                    onClicked: updates.service.updateAllAndVerify()
                 }
                 ActionButton {
                     objectName: "checkComponentUpdates"
                     text: updates.service && updates.service.busy ? "Kontrol ediliyor…" : "Güncellemeleri kontrol et"
-                    primary: !(updates.service && updates.service.managedActions && updates.service.eligibleVenvUpdateCount > 0)
+                    primary: !(updates.service && updates.service.managedActions && updates.service.totalUpdatableCount > 0)
                     enabled: updates.service && !updates.service.busy
                     onClicked: updates.service.check()
                 }
@@ -114,6 +119,34 @@ ColumnLayout {
                 visible: text.length > 0
                 text: updates.service ? updates.service.message : ""
                 color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+            }
+            ColumnLayout {
+                objectName: "componentBulkProgress"
+                Layout.fillWidth: true
+                spacing: 4
+                visible: updates.service && updates.service.progressItems && updates.service.progressItems.length > 0
+                Repeater {
+                    model: updates.service ? updates.service.progressItems : []
+                    delegate: RowLayout {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Text {
+                            text: modelData.state === "ok" ? "✓" : modelData.state === "failed" ? "!" : modelData.state === "running" ? "…" : "•"
+                            color: modelData.state === "ok" ? theme.success : modelData.state === "failed" ? theme.danger : theme.accent
+                            font.pixelSize: 12; font.weight: Font.Bold
+                        }
+                        Text {
+                            text: String(modelData.label || "")
+                            color: theme.text; font.pixelSize: 12; font.weight: Font.Medium
+                        }
+                        Text {
+                            Layout.fillWidth: true
+                            text: String(modelData.detail || "")
+                            color: theme.muted; font.pixelSize: 11; elide: Text.ElideRight
+                        }
+                    }
+                }
             }
             Notice {
                 objectName: "componentRestartNotice"

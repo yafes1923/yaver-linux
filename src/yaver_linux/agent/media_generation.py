@@ -36,6 +36,14 @@ from ..security import PolicyError
 
 IMAGE_PRESETS: dict[str, dict[str, Any]] = {
     "square": {"label_tr": "Kare (1024×1024)", "aspect": "1:1", "hint": "square 1:1 composition"},
+    "infographic": {
+        "label_tr": "İnfografik / Şema (16:9)",
+        "aspect": "16:9",
+        "hint": (
+            "clean 16:9 editorial technical infographic with generous spacing, sharp legible typography, "
+            "no overlapping or clipped labels, balanced visual hierarchy"
+        ),
+    },
     "youtube_thumbnail": {
         "label_tr": "YouTube Kapak Görseli (16:9)",
         "aspect": "16:9",
@@ -55,6 +63,54 @@ IMAGE_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 SUPPORTED_IMAGE_FORMATS = ("png", "jpeg", "webp")
+
+_VISUAL_REQUEST_RE = re.compile(
+    r"(?i)\b(?:g[öo]rsel\w*|resim\w*|infografik\w*|[sş]ema\w*|diyagram\w*|poster\w*|afi[sş]\w*|"
+    r"kapak\w*|ill[üu]strasyon\w*|kart\s+g[öo]rsel\w*|grafik\w*|thumbnail|banner|diagram|infographic)\b"
+)
+_EXPLICIT_SVG_OR_CODE_RE = re.compile(
+    r"(?i)\b(?:svg|vekt[öo]r\w*|vector|html\s+dosya\w*|mermaid|graphviz|dot\s+kod\w*|kaynak\s+kod\w*)\b"
+)
+
+
+def should_block_silent_svg_fallback(capability: str, params: dict[str, Any] | None, user_query: str) -> str:
+    """Block silent hand-coded `.svg` fallback via `files.write_text` when the user asked for a visual
+    (image, infographic, diagram, poster, cover, illustration) without explicitly requesting SVG/code."""
+    if capability != "files.write_text" or not isinstance(params, dict):
+        return ""
+    raw_path = str(params.get("path") or "").strip().casefold()
+    raw_content = str(params.get("content") or "").lstrip()[:160].casefold()
+    is_svg = raw_path.endswith(".svg") or raw_content.startswith("<svg")
+    if not is_svg:
+        return ""
+    q = str(user_query or "").strip()
+    if not q or _EXPLICIT_SVG_OR_CODE_RE.search(q):
+        return ""
+    if _VISUAL_REQUEST_RE.search(q):
+        return (
+            "Kullanıcı SVG veya vektör kod istemedi; görsel, infografik, şema, poster veya kapak üretimi için "
+            "`files.write_text` ile elle SVG yazma — varsayılan olarak gerçek yapay zekâ görsel üretim aracı "
+            "`media.generate_image` (ve gerekirse `media.edit_image`) kullan."
+        )
+    return ""
+
+
+def _build_vision_preview_data_url(image_path: Path, *, max_side: int = 1280) -> tuple[str, list[int]]:
+    """Validate saved image with Pillow and return a compact JPEG data URL for mandatory visual QA."""
+    import io
+    from PIL import Image
+
+    with Image.open(image_path) as img:
+        w, h = img.size
+        if w < 128 or h < 128:
+            raise RuntimeError(f"Üretilen görsel boyutu çok küçük ({w}×{h}).")
+        rgb = img.convert("RGB")
+        if max(w, h) > max_side:
+            rgb.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        rgb.save(buf, format="JPEG", quality=82, optimize=True)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        return f"data:image/jpeg;base64,{b64}", [int(w), int(h)]
 
 
 @dataclass
@@ -469,6 +525,10 @@ class MediaGenerationService:
                     final_path = _convert_image_format(raw_path, dest_path, fmt)
                     size_bytes = final_path.stat().st_size
                     file_uri = final_path.resolve().as_uri()
+                    try:
+                        preview_data_url, dims = _build_vision_preview_data_url(final_path)
+                    except Exception:
+                        preview_data_url, dims = "", []
                     return {
                         "ok": True,
                         "verified": True,
@@ -478,8 +538,11 @@ class MediaGenerationService:
                         "absolute_path": str(final_path),
                         "format": fmt,
                         "preset": preset_key,
+                        "dimensions": dims,
                         "size_bytes": size_bytes,
                         "revised_prompt": revised[:400],
+                        **({"image_data_url": preview_data_url} if preview_data_url else {}),
+                        "qa_required": True,
                         "images": [
                             {
                                 "image_url": file_uri,
@@ -493,7 +556,10 @@ class MediaGenerationService:
                         ],
                         "summary": (
                             f"Özgün görsel üretildi ve kaydedildi: {final_path.name} "
-                            f"({preset_meta['label_tr']}, {fmt.upper()}, {size_bytes // 1024} KiB · {provider_label})."
+                            f"({preset_meta['label_tr']}, {fmt.upper()}, {size_bytes // 1024} KiB · {provider_label}). "
+                            "Görevi bitirmeden önce eklenen görsel önizlemesini mutlaka incele: Türkçe yazım hatası, "
+                            "üst üste binme, taşma, kesilme veya okunabilirlik kusuru varsa `media.edit_image` ile düzelt "
+                            "veya yeniden üret; görsel temizse kullanıcıya sun (sohbette otomatik gösterilir)."
                         ),
                     }
                 except InterruptedError:
@@ -567,6 +633,10 @@ class MediaGenerationService:
                     final_path = _convert_image_format(raw_path, dest_path, fmt)
                     size_bytes = final_path.stat().st_size
                     file_uri = final_path.resolve().as_uri()
+                    try:
+                        preview_data_url, dims = _build_vision_preview_data_url(final_path)
+                    except Exception:
+                        preview_data_url, dims = "", []
                     return {
                         "ok": True,
                         "verified": True,
@@ -576,8 +646,11 @@ class MediaGenerationService:
                         "path": str(final_path),
                         "absolute_path": str(final_path),
                         "format": fmt,
+                        "dimensions": dims,
                         "size_bytes": size_bytes,
                         "revised_prompt": revised[:400],
+                        **({"image_data_url": preview_data_url} if preview_data_url else {}),
+                        "qa_required": True,
                         "images": [
                             {
                                 "image_url": file_uri,
@@ -589,7 +662,10 @@ class MediaGenerationService:
                                 "generated": True,
                             }
                         ],
-                        "summary": f"Görsel düzenlendi ve yeni dosya olarak kaydedildi (orijinal korundu): {final_path.name} ({size_bytes // 1024} KiB).",
+                        "summary": (
+                            f"Görsel düzenlendi ve yeni dosya olarak kaydedildi (orijinal korundu): {final_path.name} ({size_bytes // 1024} KiB). "
+                            "Eklenen önizlemede Türkçe yazım, taşma, kesilme ve okunabilirliği doğrula."
+                        ),
                     }
                 except InterruptedError:
                     return {"ok": False, "verified": False, "cancelled": True, "error": "Görsel düzenleme iptal edildi."}
@@ -623,8 +699,11 @@ class MediaGenerationService:
                 name="media.generate_image",
                 title_tr="Yapay zekâ ile özgün görsel üret",
                 description_tr=(
-                    "Mevcut ChatGPT Plus (Codex) veya Google AI Pro (Nano Banana) aboneliğiyle Türkçe metinden "
-                    "özgün PNG/JPEG/WEBP görsel (YouTube/forum kapağı, PDF/sunum illüstrasyonu) üretir ve kaydeder."
+                    "BÜTÜN görsel, resim, infografik, şema, diyagram, poster, afiş, YouTube/forum kapağı ve "
+                    "PDF/sunum illüstrasyonu isteklerinde VARSAYILAN araçtır. Mevcut ChatGPT Plus (Codex) veya "
+                    "Google AI Pro (Nano Banana) aboneliğiyle özgün PNG/JPEG/WEBP görsel üretir, sohbet içinde "
+                    "gösterir ve kalite kontrolü için önizleme döndürür. Kullanıcı açıkça SVG/kod istemedikçe "
+                    "asla elle SVG yazma."
                 ),
                 category="media",
                 risk=RiskLevel.LOW,

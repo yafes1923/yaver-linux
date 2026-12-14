@@ -49,6 +49,8 @@ class SharedLearningRuntimeBridge:
         distiller: LearningDistiller | None = None,
         skills: SkillCompiler | None = None,
         desktop_profiler: DesktopMethodProfiler | None = None,
+        memory_notes_getter=None,
+        contract_store=None,
     ) -> None:
         self.store = store
         self._previous_turn: tuple[str, str] | None = None
@@ -57,6 +59,8 @@ class SharedLearningRuntimeBridge:
         self.desktop_profiler = desktop_profiler or DesktopMethodProfiler(store)
         self.curator = LearningAutoCurator(store, skills=self.skills)
         self.observation = LearningObservationTracker(store)
+        self.memory_notes_getter = memory_notes_getter
+        self.contract_store = contract_store
 
     def stable_provider_catalog_fingerprint(self, *, provider: str, mode: str, capabilities: list[str]) -> str:
         """Compute session-stable prompt-cache key (MUST NOT depend on dynamic learning rows)."""
@@ -72,6 +76,7 @@ class SharedLearningRuntimeBridge:
         provider: str,
         user_query: str,
         app_id: str = "",
+        conversation_id: str = "",
         context_pressure_high: bool = False,
         lesson_limit: int = 4,
         skill_limit: int = 3,
@@ -149,13 +154,52 @@ class SharedLearningRuntimeBridge:
                 }]
 
         block = self.store.guard.wrap_advisory_context(lessons, matched_skills, max_chars=budget)
+
+        # Unified Active Preferences & Task Contract Layer (merges memory.sqlite3 + learning.sqlite3)
+        contract_criteria: list[dict[str, Any]] = []
+        contract_block = ""
+        try:
+            from ..agent.preference_contract import resolve_active_preferences
+            mem_notes = list(self.memory_notes_getter() or []) if callable(self.memory_notes_getter) else []
+            contract = resolve_active_preferences(
+                conversation_id=conversation_id,
+                user_query=clean_query,
+                memory_notes=mem_notes,
+                learning_lessons=lessons,
+                skills=matched_skills,
+            )
+            if contract.criteria:
+                contract_criteria = [
+                    {"criterion_id": c.criterion_id, "kind": c.kind, "description_tr": c.description_tr}
+                    for c in contract.criteria
+                ]
+                if self.contract_store is not None and conversation_id:
+                    self.contract_store.save_contract(contract)
+            elif self.contract_store is not None and conversation_id:
+                persisted = self.contract_store.load_criteria(conversation_id)
+                if persisted:
+                    contract.criteria = persisted
+                    contract_criteria = [
+                        {"criterion_id": c.criterion_id, "kind": c.kind, "description_tr": c.description_tr}
+                        for c in persisted
+                    ]
+            if contract.personal_preferences or contract.criteria:
+                contract_block = contract.to_prompt_block(max_chars=max(600, budget))
+        except Exception:
+            contract_block = ""
+
+        combined_block = "\n\n".join(part for part in (contract_block, block) if part).strip()
+        if len(combined_block) > budget + 600:
+            combined_block = (contract_block or block)[: budget + 600]
+
         return {
             "provider": provider,
-            "injected": bool(block),
-            "turn_context_block": block,
+            "injected": bool(combined_block),
+            "turn_context_block": combined_block,
             "lesson_ids": [les["id"] for les in lessons if not str(les["id"]).startswith("prior:")],
             "skill_slugs": [sk["slug"] for sk in matched_skills],
-            "chars": len(block),
+            "contract_criteria": contract_criteria,
+            "chars": len(combined_block),
         }
 
     def on_turn_completed(self, episode: EpisodeInput) -> dict[str, Any]:

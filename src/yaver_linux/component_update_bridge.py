@@ -4,9 +4,66 @@ from __future__ import annotations
 from datetime import datetime
 import os
 from pathlib import Path
+import re
+import shutil
+import subprocess
 import threading
 
 from PySide6.QtCore import QObject, Property, QTimer, Qt, Signal, Slot
+
+
+def detect_codex_install_method(codex_bin: Path | None = None) -> dict[str, str]:
+    """Auto-detect how Codex CLI is installed without touching accounts/auth/config."""
+    resolved = codex_bin
+    if resolved is None:
+        found = shutil.which("codex")
+        resolved = Path(found) if found else None
+    if resolved is None or not resolved.exists():
+        return {"method": "missing", "binary": "", "current_link": "", "prev_target": "", "label_tr": "Kurulu değil"}
+
+    # Check standalone layout: ~/.local/bin/codex -> ~/.codex/packages/standalone/current/bin/codex
+    try:
+        link_chain = resolved
+        if link_chain.is_symlink():
+            first_target = Path(os.readlink(link_chain))
+            if not first_target.is_absolute():
+                first_target = (link_chain.parent / first_target)
+            for parent in (first_target, *first_target.parents):
+                if parent.name == "current" and parent.is_symlink() and (parent.parent / "releases").is_dir():
+                    return {
+                        "method": "standalone_codex",
+                        "binary": str(resolved),
+                        "current_link": str(parent),
+                        "prev_target": os.readlink(parent),
+                        "label_tr": "Codex bağımsız kurulumu (`codex update` + sembolik bağlantı yedeği)",
+                    }
+    except OSError:
+        pass
+
+    real = str(resolved.resolve())
+    if "node_modules" in real or "/npm/" in real:
+        return {
+            "method": "npm_global",
+            "binary": str(resolved),
+            "current_link": "",
+            "prev_target": "",
+            "label_tr": "npm genel paketi (`npm install -g @openai/codex@latest`)",
+        }
+    if real.startswith("/usr/bin/"):
+        return {
+            "method": "pacman",
+            "binary": str(resolved),
+            "current_link": "",
+            "prev_target": "",
+            "label_tr": "Sistem paketi (pacman · tam sistem güncellemesiyle güncellenir)",
+        }
+    return {
+        "method": "external",
+        "binary": str(resolved),
+        "current_link": "",
+        "prev_target": "",
+        "label_tr": "Haricî kurulum (`codex update`)",
+    }
 
 from .computer_use import INSTALL
 from .component_updates import (PERFORMANCE_METHOD, ComponentUpdates, component_state_lock,
@@ -80,6 +137,9 @@ class ComponentUpdateBridge(QObject):
         self._browser_backup = {}
         self._venv_backups = []
         self._restart_required: list[str] = []
+        self._progress_text = ""
+        self._progress_items: list[dict[str, str]] = []
+        self._progress_signal_connected = False
         self._completed.connect(self._finish, Qt.ConnectionType.QueuedConnection)
         self._auto_tick_timer = QTimer(self)
         self._auto_tick_timer.setSingleShot(True)
@@ -189,6 +249,35 @@ class ComponentUpdateBridge(QObject):
         return bool(self._allowed and installed and base and installed != base
                     and (self._browser_updates.root / "backup-manifest.json").is_file())
 
+    @Property(str, notify=changed)
+    def progressText(self):
+        return self._progress_text
+
+    @Property("QVariantList", notify=changed)
+    def progressItems(self):
+        return list(self._progress_items)
+
+    def _codex_row(self):
+        return next((row for row in self.rows if row.get("id") == "codex"), {})
+
+    @Property(bool, notify=changed)
+    def codexCandidateReady(self):
+        if not self._allowed:
+            return False
+        row = self._codex_row()
+        if not row or row.get("stale"):
+            return False
+        inst = version_key(row.get("installed"))
+        avail = version_key(row.get("available"))
+        if not (inst and avail and avail > inst):
+            return False
+        info = detect_codex_install_method()
+        return info["method"] in ("standalone_codex", "npm_global", "external")
+
+    @Property(str, notify=changed)
+    def codexInstallMethodLabel(self):
+        return detect_codex_install_method().get("label_tr", "")
+
     @Property(int, notify=changed)
     def eligibleVenvUpdateCount(self):
         if not self._allowed:
@@ -196,6 +285,17 @@ class ComponentUpdateBridge(QObject):
         return sum(
             1 for r in self.rows
             if r.get("venv_managed") and (r.get("compatibility") or {}).get("eligible")
+        )
+
+    @Property(int, notify=changed)
+    def totalUpdatableCount(self):
+        if not self._allowed:
+            return 0
+        return (
+            (1 if self.candidateReady else 0)
+            + (1 if self.browserCandidateReady else 0)
+            + (1 if self.codexCandidateReady else 0)
+            + int(self.eligibleVenvUpdateCount)
         )
 
     def _component_label(self, component_id: str) -> str:
@@ -240,6 +340,165 @@ class ComponentUpdateBridge(QObject):
         self._note_restart(lbl, bool(res.get("restart_required")))
         suffix = " Değişikliğin etkinleşmesi için Yaver'i yeniden başlatın." if res.get("restart_required") else ""
         return f"{lbl} önceki sürüme ({restored}) geri yüklendi ve doğrulandı.{suffix}"
+
+    def _set_progress(self, text: str, items: list[dict[str, str]] | None = None) -> None:
+        self._progress_text = str(text or "")
+        if items is not None:
+            self._progress_items = [dict(it) for it in items]
+        self._message = self._progress_text or self._message
+        QTimer.singleShot(0, self.changed.emit)
+
+    @staticmethod
+    def _verify_codex_runtime(codex_bin: str) -> str:
+        """Real zero-quota runtime verification: --version and app-server --help must succeed."""
+        v_proc = subprocess.run([codex_bin, "--version"], capture_output=True, text=True, timeout=15)
+        if v_proc.returncode != 0:
+            raise ValueError("Codex CLI sürüm doğrulaması başarısız oldu.")
+        m = re.search(r"(\d+\.\d+\.\d+)", v_proc.stdout + " " + v_proc.stderr)
+        if not m:
+            raise ValueError("Codex CLI geçerli sürüm bildirmedi.")
+        srv_proc = subprocess.run([codex_bin, "app-server", "--help"], capture_output=True, text=True, timeout=15)
+        if srv_proc.returncode != 0:
+            raise ValueError("Codex CLI app-server çalışma testi başarısız oldu.")
+        return m.group(1)
+
+    def _rollback_codex_symlink(self, current_link: str, prev_target: str, codex_bin: str) -> bool:
+        if not current_link or not prev_target or not Path(prev_target).exists():
+            return False
+        tmp_link = Path(f"{current_link}.rollback-{os.getpid()}")
+        try:
+            if tmp_link.exists() or tmp_link.is_symlink():
+                tmp_link.unlink()
+            os.symlink(prev_target, tmp_link)
+            os.replace(tmp_link, current_link)
+            self._verify_codex_runtime(codex_bin)
+            return True
+        except Exception:
+            if tmp_link.is_symlink():
+                try:
+                    tmp_link.unlink()
+                except OSError:
+                    pass
+            return False
+
+    def _update_codex_and_verify(self) -> str:
+        info = detect_codex_install_method()
+        method = info["method"]
+        codex_bin = info["binary"]
+        if method not in ("standalone_codex", "npm_global", "external") or not codex_bin:
+            raise ValueError("Codex CLI bu kurulum yöntemiyle otomatik güncellenemiyor.")
+        row = self._codex_row()
+        old_ver = self._verify_codex_runtime(codex_bin)
+        current_link = info.get("current_link", "")
+        prev_target = info.get("prev_target", "")
+        cmd = ["npm", "install", "-g", "@openai/codex@latest"] if method == "npm_global" else [codex_bin, "update"]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            if proc.returncode != 0:
+                raise ValueError("Codex CLI güncelleme komutu başarısız oldu.")
+            new_ver = self._verify_codex_runtime(codex_bin)
+            if version_key(new_ver) < version_key(old_ver):
+                raise ValueError(f"Sürüm düşürme algılandı ({old_ver} → {new_ver}).")
+        except Exception as exc:
+            rolled = self._rollback_codex_symlink(current_link, prev_target, codex_bin)
+            self._service._record(
+                component="Codex CLI",
+                old=old_ver,
+                new=str(row.get("available") or ""),
+                outcome="Geri alındı" if rolled else "Güncelleme başarısız",
+                error=str(exc),
+            )
+            raise ValueError(
+                f"Codex CLI güncellenemedi; önceki sürüm ({old_ver}) geri yüklendi."
+                if rolled
+                else f"Codex CLI güncellenemedi ({exc})."
+            )
+        if row:
+            row.update(
+                installed=new_ver,
+                status="Kurulum doğrulandı" if version_key(new_ver) >= version_key(row.get("available")) else "Yeni sürüm var",
+                stale=False,
+            )
+        self._service._record(component="Codex CLI", old=old_ver, new=new_ver, outcome="Güncellendi ve doğrulandı")
+        self._service.save()
+        return f"Codex CLI güncellendi ve doğrulandı ({old_ver} → {new_ver})."
+
+    @Slot()
+    def updateCodex(self):
+        if not self._allowed:
+            return
+        if not self._idle():
+            self._message = "Aktif bir görev sürerken bileşen güncellemesi başlatılmaz."
+            self.changed.emit()
+            return
+        if self.codexCandidateReady:
+            self._run("Codex CLI yedekleniyor, güncelleniyor ve doğrulanıyor…", self._update_codex_and_verify, changing=True)
+
+    @Slot()
+    def updateAllAndVerify(self):
+        """Update and verify all pending supported components (Computer Use, Playwright/Chromium, Codex CLI, venv)."""
+        if not self._allowed:
+            return
+        if not self._idle():
+            self._message = "Aktif bir görev sürerken bileşen güncellemesi başlatılmaz."
+            self.changed.emit()
+            return
+        if self.totalUpdatableCount <= 0:
+            self._message = "Güncellenecek uyumlu bileşen bulunamadı."
+            self.changed.emit()
+            return
+        self._run(
+            "Desteklenen bileşenler yedeklenip sırayla güncelleniyor ve doğrulanıyor…",
+            self._update_all_and_verify_worker,
+            changing=True,
+        )
+
+    def _update_all_and_verify_worker(self) -> str:
+        plan: list[tuple[str, str]] = []
+        if self.candidateReady:
+            plan.append(("computer-use", "Computer Use Linux"))
+        if self.browserCandidateReady:
+            plan.append(("playwright", "Playwright / Chromium"))
+        if self.codexCandidateReady:
+            plan.append(("codex", "Codex CLI"))
+        if self.eligibleVenvUpdateCount > 0:
+            plan.append(("venv", f"Python ortamı paketleri ({self.eligibleVenvUpdateCount})"))
+
+        items = [{"id": cid, "label": lbl, "state": "pending", "detail": "Bekliyor"} for cid, lbl in plan]
+        self._set_progress(f"0/{len(plan)} bileşen hazırlanıyor…", items)
+
+        updated: list[str] = []
+        failed: list[str] = []
+        for idx, (cid, lbl) in enumerate(plan):
+            if not self._idle():
+                items[idx].update(state="skipped", detail="Aktif görev nedeniyle ertelendi")
+                self._set_progress("Aktif görev başladığı için kalan bileşenler ertelendi.", items)
+                break
+            items[idx].update(state="running", detail="Güncelleniyor ve doğrulanıyor…")
+            self._set_progress(f"{idx + 1}/{len(plan)} · {lbl} güncelleniyor ve doğrulanıyor…", items)
+            try:
+                if cid == "computer-use":
+                    msg = self._install(automatic=False, accept_tradeoff=False)
+                elif cid == "playwright":
+                    msg = self._switch_browser(False, automatic=False, accept_tradeoff=False)
+                elif cid == "codex":
+                    msg = self._update_codex_and_verify()
+                else:
+                    msg = self._update_venv_bulk()
+                items[idx].update(state="ok", detail=msg[:120])
+                updated.append(lbl)
+            except Exception as exc:
+                items[idx].update(state="failed", detail=str(exc)[:140])
+                failed.append(f"{lbl}: {exc}")
+            self._set_progress(f"{idx + 1}/{len(plan)} tamamlandı · {lbl}", items)
+
+        self._service.save()
+        if failed and not updated:
+            raise ValueError(" | ".join(failed)[:220])
+        restart_note = " Bazı bileşenler için Yaver'i yeniden başlatın." if self._restart_required else ""
+        if failed:
+            return f"{len(updated)} bileşen güncellenip doğrulandı, {len(failed)} bileşen önceki sürümde korundu.{restart_note}"
+        return f"Tüm desteklenen bileşenler ({len(updated)}/{len(plan)}) güncellendi ve doğrulandı.{restart_note}"
 
     @Slot()
     def updateAllEligible(self):

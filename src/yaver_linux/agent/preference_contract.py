@@ -1,0 +1,444 @@
+"""Yaver Linux — Birleşik Etkin Tercih Katmanı ve Kalıcı Görev Sözleşmesi (Genel Ajan Mimarisi).
+
+Genel ilkeler (tüm görev türleri için ortak: belge, PDF, sunum, görsel, masaüstü, web/forum, geliştirme):
+- İki veritabanındaki (`memory.sqlite3` + `learning.sqlite3`) ilgili kullanıcı tercihlerini tek bir
+  etkin tercih katmanında birleştirir; mevcut kayıtları asla silmez veya bozmaz.
+- Kişisel tercihler (`personal_preference`), öğrenilmiş yöntemler (`working_method`) ve doğrulanmış
+  beceriler (`verified_skill`) kesin biçimde ayrılır.
+- Çelişkili ve tekrarlanan kayıtlar yönetilir; güncel kullanıcı talimatı çelişen eski tercihe bu turda
+  üstün gelir (eski kayıt veritabanından silinmez).
+- Etkin kişisel tercihler, `CompletionLedger` tarafından izlenen somut kabul kriterlerine dönüştürülür
+  ve konuşma bazında diskte (`0600`) saklanır; böylece kısa devam turları, sağlayıcı geçişi
+  (Codex ↔ Gemini ACP), bağlam sıkışması ve yeniden başlatmada kriterler kaybolmaz.
+- Güvenlik ve yetkilendirme sınırlarını asla genişletmez (yalnız kalite ve tercih uyumu).
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import threading
+import time
+from typing import Any
+
+
+@dataclass(frozen=True)
+class ActivePreference:
+    id: str
+    source_db: str  # "memory" | "learning"
+    category: str   # "personal_preference" | "working_method" | "verified_skill"
+    text: str
+    domain_tags: tuple[str, ...] = ()
+    updated_at: float = 0.0
+    overridden_by_current_turn: bool = False
+    override_reason: str = ""
+
+
+@dataclass(frozen=True)
+class TaskContractCriterion:
+    criterion_id: str
+    kind: str  # "visual_language" | "heading_color" | "no_emoji" | "visual_layout" | "shell_preference" | "general_preference"
+    description_tr: str
+    source_pref_id: str = ""
+    satisfied: bool = False
+    evidence_tr: str = ""
+
+
+@dataclass
+class TaskContract:
+    conversation_id: str
+    goal_summary: str
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+    personal_preferences: list[ActivePreference] = field(default_factory=list)
+    working_methods: list[ActivePreference] = field(default_factory=list)
+    verified_skills: list[ActivePreference] = field(default_factory=list)
+    criteria: list[TaskContractCriterion] = field(default_factory=list)
+    overridden_notes: list[str] = field(default_factory=list)
+
+    def to_prompt_block(self, *, max_chars: int = 1400) -> str:
+        """Build a concise, strictly separated, general-purpose pre-execution contract block."""
+        lines: list[str] = []
+        active_prefs = [p for p in self.personal_preferences if not p.overridden_by_current_turn]
+        if not active_prefs and not self.working_methods and not self.verified_skills:
+            return ""
+
+        lines.append(
+            '<YAVER_TASK_CONTRACT trust="user_preferences_and_methods" '
+            'note="Kişisel tercihler zorunlu kalite kriteridir; güncel talimat çelişen eski tercihe üstündür. '
+            'Yetki sınırlarını genişletmez.">'
+        )
+        if active_prefs:
+            lines.append("[ETKİN KULLANICI TERCİHLERİ — GÖREV BAŞINDA PLANLA VE ÇIKTIDA DOĞRULA]")
+            for p in active_prefs[:5]:
+                lines.append(f"- [tercih:{p.source_db}] {p.text[:220]}")
+            lines.append(
+                "[UYGULAMA İLKESİ] Metin, görsel ve biçimi tek planda hazırla; sonradan sona görsel yamama. "
+                "Tercih dilinde görsel için `media.generate_image` kullan; hedef editör HTML stilini silerse "
+                "desteklenen yerel biçimlendirmeye (BBCode/Markdown/araç çubuğu) geç ve önizlemede doğrula."
+            )
+        if self.overridden_notes:
+            lines.append("[BU TURDA GÜNCEL TALİMATLA GEÇERSİZ KILINAN ESKİ TERCİHLER]")
+            for note in self.overridden_notes[:2]:
+                lines.append(f"- {note[:160]}")
+        if self.working_methods:
+            lines.append("[ÖĞRENİLMİŞ YÖNTEMLER]")
+            for m in self.working_methods[:3]:
+                lines.append(f"- [yöntem] {m.text[:200]}")
+        if self.verified_skills:
+            lines.append("[DOĞRULANMIŞ BECERİLER]")
+            for sk in self.verified_skills[:3]:
+                lines.append(f"- [beceri] {sk.text[:160]}")
+        lines.append("</YAVER_TASK_CONTRACT>")
+
+        out = "\n".join(lines)
+        if len(out) > max_chars:
+            out = out[: max_chars - 24].rstrip() + "\n</YAVER_TASK_CONTRACT>"
+        return out
+
+
+# General domain/attribute classifiers (NOT forum-only: applies to docs, PDF, slides, visuals, desktop, shell, etc.)
+_VISUAL_OR_CONTENT_QUERY_RE = re.compile(
+    r"(?i)\b(?:forum\w*|konu\w*|rehber\w*|makale\w*|belge\w*|rapor\w*|sunum\w*|slayt\w*|pdf\w*|"
+    r"g[öo]rsel\w*|resim\w*|infografik\w*|[sş]ema\w*|diyagram\w*|poster\w*|kapak\w*|yaz[ıi]\w*|"
+    r"taslak\w*|d[üu]zenle\w*|olu[sş]tur\w*|haz[ıi]rla\w*|yay[ıi]nla\w*|payla[sş]\w*|tht|turkhackteam)\b"
+)
+_SHELL_OR_CMD_QUERY_RE = re.compile(
+    r"(?i)\b(?:komut\w*|terminal\w*|kabuk|shell|bash|fish|zsh|paket\w*|pacman|systemd|script|betik)\b"
+)
+_PREF_VISUAL_LANG_TR_RE = re.compile(
+    r"(?i)(?:t[üu]rk[çc]e.{0,45}(?:g[öo]rsel|resim|[sş]ema|diyagram|infografik)|"
+    r"(?:g[öo]rsel|resim|[sş]ema|diyagram|infografik).{0,60}t[üu]rk[çc]e)"
+)
+_PREF_HEADING_COLOR_RE = re.compile(
+    r"(?i)(?:ba[şs]l[ıi]k\w*.{0,35}renk\w*|renkli\s+ba[şs]l[ıi]k\w*)"
+)
+_PREF_NO_EMOJI_RE = re.compile(r"(?i)\b(?:emojisiz|emoji\s+kullanma\w*|emoji\s+olma\w*)\b")
+_PREF_VISUAL_LAYOUT_RE = re.compile(
+    r"(?i)(?:g[öo]rsel\w*.{0,45}(?:ayn[ıi]\s+boyut|dengeli|aralar[ıi]na|b[öo]l[üu]m)|"
+    r"dengeli\s+yerle[sş]im|tutarl[ıi]\s+boyut)"
+)
+_PREF_SHELL_RE = re.compile(r"(?i)\b(?:fish\s+kabuğ|fish\s+shell|komut\s+tercihi)\b")
+
+# Explicit current-turn override detectors (current user instruction always wins over older standing preference)
+_OVERRIDE_ENGLISH_VISUAL_RE = re.compile(
+    r"(?i)\b(?:ingilizce\s+(?:g[öo]rsel|resim|[sş]ema|infografik|olsun)|english\s+(?:image|diagram|infographic|only))\b"
+)
+_OVERRIDE_NO_COLOR_RE = re.compile(
+    r"(?i)\b(?:renksiz\s+(?:ba[şs]l[ıi]k|olsun)|siyah\s+beyaz\s+olsun|renk\s+kullanma\w*)\b"
+)
+_OVERRIDE_ALLOW_EMOJI_RE = re.compile(r"(?i)\b(?:bol\s+emoji|emoji\s+(?:ekle|kullan|olsun))\b")
+_OVERRIDE_BASH_SHELL_RE = re.compile(r"(?i)\b(?:bash\s+(?:olarak|uyumlu|komutu)|posix\s+sh)\b")
+
+
+def _norm_dedup_key(text: str) -> str:
+    s = re.sub(r"[^a-z0-9çğıöşü]+", " ", str(text or "").casefold()).strip()
+    return hashlib.sha1(s.encode("utf-8")).hexdigest()[:16]
+
+
+def _preference_applies_to_query(pref_text: str, user_query: str) -> bool:
+    """General relevance filter so personal preferences apply across matching domains without bloating greetings."""
+    q = str(user_query or "").strip()
+    if len(q) < 4:
+        return False
+    p = str(pref_text or "").strip()
+    if not p:
+        return False
+    if _PREF_SHELL_RE.search(p):
+        return bool(_SHELL_OR_CMD_QUERY_RE.search(q))
+    if (
+        _PREF_VISUAL_LANG_TR_RE.search(p)
+        or _PREF_HEADING_COLOR_RE.search(p)
+        or _PREF_NO_EMOJI_RE.search(p)
+        or _PREF_VISUAL_LAYOUT_RE.search(p)
+        or re.search(r"(?i)\b(?:forum\w*|rehber\w*|g[öo]rsel\w*|resim\w*|[sş]ema\w*|sunum\w*|pdf\w*|belge\w*)\b", p)
+    ):
+        return bool(_VISUAL_OR_CONTENT_QUERY_RE.search(q))
+    # Factual personal facts (OS, DE, car) are not workflow formatting contracts
+    if re.search(r"(?i)^(?:arabam|i[sş]letim\s+sistemi|masa[üu]st[üu]\s+ortam[ıi])\b", p):
+        return False
+    return False
+
+
+def _check_current_turn_override(pref_text: str, user_query: str) -> str:
+    if _PREF_VISUAL_LANG_TR_RE.search(pref_text) and _OVERRIDE_ENGLISH_VISUAL_RE.search(user_query):
+        return "Güncel talimat İngilizce görsel istediği için Türkçe görsel tercihi bu turda devre dışı."
+    if _PREF_HEADING_COLOR_RE.search(pref_text) and _OVERRIDE_NO_COLOR_RE.search(user_query):
+        return "Güncel talimat renksiz biçim istediği için renkli başlık tercihi bu turda devre dışı."
+    if _PREF_NO_EMOJI_RE.search(pref_text) and _OVERRIDE_ALLOW_EMOJI_RE.search(user_query):
+        return "Güncel talimat emoji istediği için emojisiz tercihi bu turda devre dışı."
+    if _PREF_SHELL_RE.search(pref_text) and _OVERRIDE_BASH_SHELL_RE.search(user_query):
+        return "Güncel talimat bash/POSIX istediği için fish kabuğu tercihi bu turda devre dışı."
+    return ""
+
+
+def _build_criteria_from_preferences(prefs: list[ActivePreference]) -> list[TaskContractCriterion]:
+    criteria: list[TaskContractCriterion] = []
+    seen_kinds: set[str] = set()
+    for p in prefs:
+        if p.overridden_by_current_turn:
+            continue
+        t = p.text
+        if _PREF_VISUAL_LANG_TR_RE.search(t) and "visual_language" not in seen_kinds:
+            seen_kinds.add("visual_language")
+            criteria.append(
+                TaskContractCriterion(
+                    criterion_id="pref:visual_language_tr",
+                    kind="visual_language",
+                    description_tr="Şema ve yazılı görseller Türkçe olmalı (hazır İngilizce görsel yerine Türkçe üretim/kaynak kullan).",
+                    source_pref_id=p.id,
+                )
+            )
+        if _PREF_HEADING_COLOR_RE.search(t) and "heading_color" not in seen_kinds:
+            seen_kinds.add("heading_color")
+            criteria.append(
+                TaskContractCriterion(
+                    criterion_id="pref:heading_color",
+                    kind="heading_color",
+                    description_tr="Başlıklar hedef belgede/editörde gerçekten renkli ve gövde metninden ayrışır olmalı.",
+                    source_pref_id=p.id,
+                )
+            )
+        if _PREF_NO_EMOJI_RE.search(t) and "no_emoji" not in seen_kinds:
+            seen_kinds.add("no_emoji")
+            criteria.append(
+                TaskContractCriterion(
+                    criterion_id="pref:no_emoji",
+                    kind="no_emoji",
+                    description_tr="Anlatım emojisiz ve profesyonel olmalı.",
+                    source_pref_id=p.id,
+                )
+            )
+        if _PREF_VISUAL_LAYOUT_RE.search(t) and "visual_layout" not in seen_kinds:
+            seen_kinds.add("visual_layout")
+            criteria.append(
+                TaskContractCriterion(
+                    criterion_id="pref:visual_layout",
+                    kind="visual_layout",
+                    description_tr="Görseller tutarlı boyutta ve metnin ilgili bölümleri arasına dengeli yerleştirilmeli (sona yığılmamalı).",
+                    source_pref_id=p.id,
+                )
+            )
+        if _PREF_SHELL_RE.search(t) and "shell_preference" not in seen_kinds:
+            seen_kinds.add("shell_preference")
+            criteria.append(
+                TaskContractCriterion(
+                    criterion_id="pref:shell_fish",
+                    kind="shell_preference",
+                    description_tr="Linux komutları fish kabuğu sözdizimine uygun verilmeli.",
+                    source_pref_id=p.id,
+                )
+            )
+    return criteria
+
+
+def resolve_active_preferences(
+    *,
+    conversation_id: str,
+    user_query: str,
+    memory_notes: list[dict[str, Any]] | None = None,
+    learning_lessons: list[dict[str, Any]] | None = None,
+    skills: list[dict[str, Any]] | None = None,
+) -> TaskContract:
+    """Merge relevant active preferences from memory.sqlite3 + learning.sqlite3 cleanly without mutating DBs."""
+    personal_raw: list[ActivePreference] = []
+    methods_raw: list[ActivePreference] = []
+    skills_raw: list[ActivePreference] = []
+    overridden_notes: list[str] = []
+
+    # 1. Personal preferences from memory.sqlite3
+    for row in (memory_notes or []):
+        txt = str(row.get("text") or "").strip()
+        if not txt or not _preference_applies_to_query(txt, user_query):
+            continue
+        ov = _check_current_turn_override(txt, user_query)
+        if ov:
+            overridden_notes.append(ov)
+        personal_raw.append(
+            ActivePreference(
+                id=f"mem:{row.get('id', '')}",
+                source_db="memory",
+                category="personal_preference",
+                text=txt,
+                updated_at=float(row.get("updated_ts") or 0.0),
+                overridden_by_current_turn=bool(ov),
+                override_reason=ov,
+            )
+        )
+
+    # 2. User corrections & working methods from learning.sqlite3
+    for les in (learning_lessons or []):
+        kind = str(les.get("kind") or "working_method")
+        txt = str(les.get("lesson_tr") or "").strip()
+        if not txt:
+            continue
+        if kind == "user_correction":
+            if not _preference_applies_to_query(txt, user_query):
+                continue
+            ov = _check_current_turn_override(txt, user_query)
+            if ov:
+                overridden_notes.append(ov)
+            personal_raw.append(
+                ActivePreference(
+                    id=f"les:{les.get('id', '')}",
+                    source_db="learning",
+                    category="personal_preference",
+                    text=txt,
+                    updated_at=float(les.get("updated_at") or les.get("created_at") or 0.0),
+                    overridden_by_current_turn=bool(ov),
+                    override_reason=ov,
+                )
+            )
+        else:
+            methods_raw.append(
+                ActivePreference(
+                    id=f"les:{les.get('id', '')}",
+                    source_db="learning",
+                    category="working_method",
+                    text=txt,
+                    updated_at=float(les.get("updated_at") or les.get("created_at") or 0.0),
+                )
+            )
+
+    # 3. Verified skills
+    for sk in (skills or []):
+        title = str(sk.get("title_tr") or sk.get("slug") or "").strip()
+        desc = str(sk.get("description_tr") or "").strip()
+        if title:
+            skills_raw.append(
+                ActivePreference(
+                    id=f"skill:{sk.get('slug', '')}",
+                    source_db="learning",
+                    category="verified_skill",
+                    text=f"{title}: {desc}" if desc else title,
+                )
+            )
+
+    # Deduplicate personal preferences (prefer newest / most specific)
+    dedup_personal: list[ActivePreference] = []
+    seen_keys: set[str] = set()
+    for p in sorted(personal_raw, key=lambda x: x.updated_at, reverse=True):
+        k = _norm_dedup_key(p.text)
+        if k in seen_keys:
+            continue
+        seen_keys.add(k)
+        dedup_personal.append(p)
+
+    criteria = _build_criteria_from_preferences(dedup_personal)
+    # Also promote verifiable visual/heading requirements from active working methods (e.g. les-5ddd493a5b)
+    # only if the user's query explicitly requests a content/visual creation task and no override exists.
+    if _VISUAL_OR_CONTENT_QUERY_RE.search(user_query):
+        method_criteria = _build_criteria_from_preferences(methods_raw)
+        existing_kinds = {c.kind for c in criteria}
+        for mc in method_criteria:
+            if mc.kind not in existing_kinds and not _check_current_turn_override(mc.description_tr, user_query):
+                criteria.append(mc)
+                existing_kinds.add(mc.kind)
+
+    return TaskContract(
+        conversation_id=str(conversation_id or ""),
+        goal_summary=str(user_query or "").strip()[:240],
+        personal_preferences=dedup_personal,
+        working_methods=methods_raw[:4],
+        verified_skills=skills_raw[:3],
+        criteria=criteria,
+        overridden_notes=overridden_notes,
+    )
+
+
+class TaskContractStore:
+    """Lightweight 0600 JSON persistence so active TaskContract criteria survive continuation turns,
+    provider switches (Codex <-> Gemini ACP), context compaction, and app restarts."""
+
+    MAX_CONVERSATIONS = 40
+
+    def __init__(self, path: Path | None) -> None:
+        self.path = Path(path) if path is not None else None
+        self._lock = threading.RLock()
+        self._cache: dict[str, dict[str, Any]] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if self.path is None or not self.path.is_file():
+            return
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                self._cache = raw
+        except (OSError, json.JSONDecodeError):
+            self._cache = {}
+
+    def _save(self) -> None:
+        if self.path is None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # Retain only the newest MAX_CONVERSATIONS entries
+        if len(self._cache) > self.MAX_CONVERSATIONS:
+            ordered = sorted(
+                self._cache.items(),
+                key=lambda kv: float((kv[1] or {}).get("updated_at") or 0.0),
+                reverse=True,
+            )[: self.MAX_CONVERSATIONS]
+            self._cache = dict(ordered)
+        tmp = self.path.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(self._cache, fh, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.path)
+            os.chmod(self.path, 0o600)
+        except OSError:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+
+    def save_contract(self, contract: TaskContract) -> None:
+        cid = str(contract.conversation_id or "").strip()
+        if not cid or not contract.criteria:
+            return
+        with self._lock:
+            self._cache[cid] = {
+                "conversation_id": cid,
+                "goal_summary": contract.goal_summary,
+                "created_at": contract.created_at,
+                "updated_at": time.time(),
+                "criteria": [asdict(c) for c in contract.criteria],
+            }
+            self._save()
+
+    def load_criteria(self, conversation_id: str) -> list[TaskContractCriterion]:
+        cid = str(conversation_id or "").strip()
+        if not cid:
+            return []
+        with self._lock:
+            rec = self._cache.get(cid)
+            if not isinstance(rec, dict):
+                return []
+            out: list[TaskContractCriterion] = []
+            for item in (rec.get("criteria") or []):
+                if isinstance(item, dict) and item.get("criterion_id"):
+                    out.append(
+                        TaskContractCriterion(
+                            criterion_id=str(item["criterion_id"]),
+                            kind=str(item.get("kind") or "general_preference"),
+                            description_tr=str(item.get("description_tr") or ""),
+                            source_pref_id=str(item.get("source_pref_id") or ""),
+                            satisfied=bool(item.get("satisfied", False)),
+                            evidence_tr=str(item.get("evidence_tr") or ""),
+                        )
+                    )
+            return out
+
+    def clear_conversation(self, conversation_id: str) -> None:
+        cid = str(conversation_id or "").strip()
+        if not cid:
+            return
+        with self._lock:
+            if cid in self._cache:
+                self._cache.pop(cid, None)
+                self._save()

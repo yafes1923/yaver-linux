@@ -847,6 +847,14 @@ class YaverCoreMcpServer:
         )
         needs_approval = bool(gate_decision.requires_approval or (verdict.decision == "require_approval"))
         bypassed_root_approval = False
+        # Guard against silent hand-coded SVG fallback when the user asked for an AI visual/infographic/poster.
+        if capability == "files.write_text":
+            from .media_generation import should_block_silent_svg_fallback
+            svg_redirect = should_block_silent_svg_fallback(
+                capability, validated, str(self._user_query or "")
+            )
+            if svg_redirect:
+                return {"ok": False, "error": svg_redirect, "use_capability": "media.generate_image"}
         auth_decision = None
         if isinstance(auth_engine, AuthorizationEngine):
             auth_decision = auth_engine.authorize(

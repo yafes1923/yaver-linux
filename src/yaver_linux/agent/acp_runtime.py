@@ -360,6 +360,7 @@ class AntigravityAcpRuntime(YaverToolRuntime):
                 adv = self._agent.learning_bridge.build_per_turn_advisory_context(
                     provider="antigravity_acp",
                     user_query=request.raw_user_query or request.user_text,
+                    conversation_id=request.conversation_id,
                 )
                 if adv.get("injected") and adv.get("turn_context_block"):
                     turn_ctx_parts.append(str(adv["turn_context_block"]))
@@ -400,6 +401,7 @@ class OpenAIApiRuntime(YaverToolRuntime):
                 adv = self._agent.learning_bridge.build_per_turn_advisory_context(
                     provider="openai_api",
                     user_query=request.raw_user_query or request.user_text,
+                    conversation_id=request.conversation_id,
                 )
                 if adv.get("injected") and adv.get("turn_context_block"):
                     turn_ctx_parts.append(str(adv["turn_context_block"]))

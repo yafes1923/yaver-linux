@@ -513,6 +513,11 @@ class Controller(QObject):
         self._app_update_manager = AppUpdateManager(**_upd_kwargs)
         if hasattr(self._agent, "auth_engine") and self._agent.auth_engine is not None:
             self._agent.auth_engine.mandatory_update_active_fn = lambda: self._app_update_manager.is_mandatory_restriction_active
+        if hasattr(self._agent, "learning_bridge") and self._agent.learning_bridge is not None:
+            from .agent.preference_contract import TaskContractStore
+            self._task_contract_store = TaskContractStore(runtime / "agent" / "task-contracts.json")
+            self._agent.learning_bridge.contract_store = self._task_contract_store
+            self._agent.learning_bridge.memory_notes_getter = lambda: list(getattr(self._memory, "_memories", None) or getattr(self._memory, "memories", None) or [])
         self._app_updates = AppUpdateBridge(
             self._app_update_manager,
             active_task_check=lambda: bool(self._busy or self._packages.busy or getattr(self._component_updates, "changing", False)),
@@ -9442,6 +9447,14 @@ class Controller(QObject):
                     if getattr(self, '_turn_ledger', None) is None:
                         self._turn_ledger = CompletionLedger(
                             user_prompt=getattr(self, '_turn_goal', '') or self._turn_query)
+                    _tc_store = getattr(self, '_task_contract_store', None)
+                    if _tc_store is not None and self._conversation_id:
+                        _persisted_crit = _tc_store.load_criteria(self._conversation_id)
+                        if _persisted_crit:
+                            self._turn_ledger.attach_contract_criteria([
+                                {"criterion_id": c.criterion_id, "kind": c.kind, "description_tr": c.description_tr}
+                                for c in _persisted_crit
+                            ])
                     cont_dec = self._turn_ledger.evaluate(
                         round_text if round_text is not None else answer,
                         [record for record in rt_records if record not in turn_outcome.superseded],

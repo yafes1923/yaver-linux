@@ -918,6 +918,7 @@ class CodexAppServerRuntime(AgentRuntime):
                 adv = self._agent.learning_bridge.build_per_turn_advisory_context(
                     provider="codex",
                     user_query=request.raw_user_query or request.user_text,
+                    conversation_id=request.conversation_id,
                     context_pressure_high=pressure,
                 )
                 if adv.get("injected") and adv.get("turn_context_block"):
@@ -1390,6 +1391,19 @@ class CodexAppServerRuntime(AgentRuntime):
             getattr(getattr(self._agent, "portal_input", None), "active", False) and mode is Mode.ROOT
         )
         needs_approval = bool(gate_decision.requires_approval or (verdict.decision == "require_approval"))
+        # Guard against silent hand-coded SVG fallback when the user asked for an AI visual/infographic/poster.
+        if capability == "files.write_text":
+            from .media_generation import should_block_silent_svg_fallback
+            svg_redirect = should_block_silent_svg_fallback(
+                capability, validated, str(req.raw_user_query or req.user_text or "")
+            )
+            if svg_redirect:
+                self._provider.reply_tool_call(
+                    req_id,
+                    success=False,
+                    content_items=[{"type": "inputText", "text": json.dumps({"ok": False, "error": svg_redirect, "use_capability": "media.generate_image"}, ensure_ascii=False)}],
+                )
+                return
         auth_decision = None
         if isinstance(auth_engine, AuthorizationEngine):
             auth_decision = auth_engine.authorize(

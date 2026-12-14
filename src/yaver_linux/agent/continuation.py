@@ -569,6 +569,17 @@ class CompletionLedger:
     resumed: int = 0
     last_reason: str = ""
     user_hints: list[str] = field(default_factory=list)
+    contract_criteria: list[dict[str, Any]] = field(default_factory=list)
+
+    def attach_contract_criteria(self, criteria: list[dict[str, Any]] | None) -> None:
+        if not criteria:
+            return
+        existing = {str(c.get("criterion_id") or "") for c in self.contract_criteria}
+        for c in criteria:
+            cid = str(c.get("criterion_id") or "")
+            if cid and cid not in existing:
+                self.contract_criteria.append(dict(c))
+                existing.add(cid)
 
     def resume(self, instruction: str = "") -> "CompletionLedger":
         """The user said "devam"/"bir daha dene": the same task continues with everything learned so far.
@@ -588,6 +599,7 @@ class CompletionLedger:
         nxt.resumed = self.resumed + 1
         nxt.last_reason = self.last_reason
         nxt.user_hints = list(self.user_hints)
+        nxt.contract_criteria = [dict(c) for c in self.contract_criteria]
         m = _CONTINUE_COMMAND_RE.match(str(instruction or "").strip())
         hint = (m.group("hint") if m else "") or ""
         if hint.strip():
@@ -622,6 +634,22 @@ class CompletionLedger:
 
     def evaluate(self, latest_text: str, rt_records: list[Any], **kwargs: Any) -> ContinuationDecision:
         decision = self._evaluate(latest_text, rt_records, **kwargs)
+        # Deterministic preference-contract check (general across all domains: visual language, excessive screenshot loop)
+        if self.contract_criteria and rt_records:
+            caps = [str(getattr(r, "capability", "") or "") for r in rt_records]
+            has_img_gen = any(c in ("media.generate_image", "media.edit_image") and getattr(r, "ok", False) for c, r in zip(caps, rt_records))
+            used_web_imgs = any(c == "web.search_images" and getattr(r, "ok", False) for c, r in zip(caps, rt_records))
+            drafted = any(c in _DRAFTING_CAPABILITIES and getattr(r, "ok", False) for c, r in zip(caps, rt_records))
+            for crit in self.contract_criteria:
+                cid = str(crit.get("criterion_id") or "")
+                if crit.get("kind") == "visual_language":
+                    if has_img_gen:
+                        self.met[cid] = str(crit.get("description_tr") or "Türkçe görsel üretildi")
+                        self.open.pop(cid, None)
+                    elif used_web_imgs and drafted and cid not in self.met:
+                        self.open[cid] = str(crit.get("description_tr") or "Türkçe görsel tercihi yerine hazır web görseli kullanıldı.")
+            if caps.count("desktop.capture_screen") >= 10 and not has_img_gen:
+                self.stagnant = max(self.stagnant, 1)
         self.last_reason = decision.reason
         return decision
 

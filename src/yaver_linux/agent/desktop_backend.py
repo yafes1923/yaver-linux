@@ -3046,11 +3046,25 @@ class DesktopBackendAdapter:
         payload = {"text": text, "target_app": eff_app, "sanitize_symbols": bool(sanitize_symbols)}
         if html:
             payload["html"] = str(html)
-        return self._run_portal_input(
+        res = self._run_portal_input(
             lambda p: p.execute_action("type_text", payload, cancel_event=cancel_event),
             app_id=eff_app, cancel_event=cancel_event, text=f"{text}\n{html}" if html else text,
             expected_title_contains=expected_title_contains, guard_tab_drift=True,
         )
+        if (
+            isinstance(res, dict)
+            and res.get("ok")
+            and html
+            and self._is_multitab_browser(eff_app)
+            and ("style=" in html.casefold() or "<img" in html.casefold())
+        ):
+            res["format_transfer_hint"] = (
+                "Tarayıcı zengin metin editörleri yapıştırılan HTML içindeki `style=\"color:...\"` veya `width=...` "
+                "özniteliklerini güvenlik temizleyicisiyle silebilir. Önizlemede renk ve görsel boyutlarının "
+                "gerçekten korunduğunu doğrula; korunduysa devam et, silindiyse editörün kendi biçimlendirme "
+                "yöntemine (BBCode/Markdown/araç çubuğu) geç."
+            )
+        return res
 
     def portal_paste_image(self, *, path: str, app_id: str, window_id: int,
                            workspace_root: str, file_service, cancel_event=None):
