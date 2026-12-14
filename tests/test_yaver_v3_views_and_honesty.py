@@ -89,7 +89,7 @@ class YaverV3ViewsAndHonestyTests(unittest.TestCase):
         tray = (root / "src" / "yaver_linux" / "assets" / "yaver-tray-active.svg").read_text(encoding="utf-8")
         main_qml = (root / "src" / "yaver_linux" / "ui" / "Main.qml").read_text(encoding="utf-8")
         self.assertIn("<svg", logo)
-        self.assertIn("yGrad", logo)
+        self.assertIn("rightRibbonGrad", logo)
         self.assertIn("<svg", tray)
         self.assertIn("FramelessWindowHint", main_qml)
         self.assertIn("customTitleBar", main_qml)

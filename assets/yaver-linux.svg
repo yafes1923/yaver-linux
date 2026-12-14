@@ -1,48 +1,88 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
   <defs>
-    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0b1d3e"/>
-      <stop offset="55%" stop-color="#061026"/>
-      <stop offset="100%" stop-color="#030712"/>
-    </linearGradient>
-    <radialGradient id="aura" cx="50%" cy="46%" r="48%">
-      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.34"/>
-      <stop offset="52%" stop-color="#2563eb" stop-opacity="0.16"/>
-      <stop offset="100%" stop-color="#030712" stop-opacity="0"/>
+    <radialGradient id="bgGrad" cx="50%" cy="44%" r="65%">
+      <stop offset="0%" stop-color="#0a1938"/>
+      <stop offset="60%" stop-color="#050d22"/>
+      <stop offset="100%" stop-color="#020612"/>
     </radialGradient>
-    <linearGradient id="ringGrad" x1="12%" y1="8%" x2="88%" y2="92%">
-      <stop offset="0%" stop-color="#67e8f9"/>
-      <stop offset="50%" stop-color="#38bdf8"/>
-      <stop offset="100%" stop-color="#2563eb"/>
+
+    <radialGradient id="softGlow" cx="54%" cy="46%" r="44%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.28"/>
+      <stop offset="55%" stop-color="#2563eb" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#020612" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Left upper ribbon arm: crisp ice-white fading to cool slate-blue -->
+    <linearGradient id="leftArmGrad" x1="15%" y1="10%" x2="80%" y2="95%">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="52%" stop-color="#cbd5e1"/>
+      <stop offset="100%" stop-color="#3b82f6"/>
     </linearGradient>
-    <linearGradient id="yGrad" x1="20%" y1="12%" x2="80%" y2="90%">
-      <stop offset="0%" stop-color="#a5f3fc"/>
-      <stop offset="45%" stop-color="#22d3ee"/>
-      <stop offset="100%" stop-color="#2563eb"/>
+
+    <!-- Lower stem ribbon fold: deep shadow under fold fading to luminous silver-blue -->
+    <linearGradient id="stemGrad" x1="55%" y1="5%" x2="35%" y2="95%">
+      <stop offset="0%" stop-color="#1e3a8a"/>
+      <stop offset="42%" stop-color="#60a5fa"/>
+      <stop offset="82%" stop-color="#dbeafe"/>
+      <stop offset="100%" stop-color="#f8fafc"/>
     </linearGradient>
-    <radialGradient id="coreGlow" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#f0fdfa"/>
-      <stop offset="45%" stop-color="#67e8f9"/>
-      <stop offset="100%" stop-color="#2563eb" stop-opacity="0"/>
+
+    <!-- Sweeping right-to-bottom front ribbon: luminous white -> electric cyan -> turquoise -->
+    <linearGradient id="rightRibbonGrad" x1="12%" y1="88%" x2="88%" y2="12%">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="38%" stop-color="#e0f2fe"/>
+      <stop offset="68%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#06f6ff"/>
+    </linearGradient>
+
+    <!-- Top-left tapered orbital swoosh -->
+    <linearGradient id="arcTopGrad" x1="0%" y1="85%" x2="90%" y2="5%">
+      <stop offset="0%" stop-color="#1d4ed8" stop-opacity="0.0"/>
+      <stop offset="35%" stop-color="#2563eb" stop-opacity="0.9"/>
+      <stop offset="72%" stop-color="#22d3ee" stop-opacity="1.0"/>
+      <stop offset="100%" stop-color="#67e8f9" stop-opacity="0.0"/>
+    </linearGradient>
+
+    <!-- Bottom-right tapered orbital swoosh -->
+    <linearGradient id="arcBotGrad" x1="5%" y1="90%" x2="95%" y2="10%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.0"/>
+      <stop offset="45%" stop-color="#06b6d4" stop-opacity="0.95"/>
+      <stop offset="80%" stop-color="#38bdf8" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#2563eb" stop-opacity="0.0"/>
+    </linearGradient>
+
+    <!-- 4-point AI spark gradient -->
+    <radialGradient id="sparkGrad" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ecfeff"/>
+      <stop offset="55%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#0284c7"/>
     </radialGradient>
   </defs>
 
-  <!-- Deep midnight navy rounded squircle backdrop -->
-  <rect x="6" y="6" width="244" height="244" rx="58" fill="url(#bgGrad)"/>
-  <rect x="6" y="6" width="244" height="244" rx="58" fill="none" stroke="#1e3a6e" stroke-width="3" opacity="0.7"/>
-  <circle cx="128" cy="126" r="108" fill="url(#aura)"/>
+  <!-- Deep midnight navy rounded squircle -->
+  <rect x="4" y="4" width="248" height="248" rx="56" fill="url(#bgGrad)"/>
+  <rect x="4" y="4" width="248" height="248" rx="56" fill="none" stroke="#172d59" stroke-width="2.5" opacity="0.75"/>
+  <circle cx="130" cy="126" r="102" fill="url(#softGlow)"/>
 
-  <!-- Precision energy orbital ring (split open at top for dynamic AI energy feel) -->
-  <path d="M 193 66 A 88 88 0 1 1 63 66" fill="none" stroke="url(#ringGrad)" stroke-width="10" stroke-linecap="round" opacity="0.92"/>
-  <path d="M 86 48 A 88 88 0 0 1 170 48" fill="none" stroke="#38bdf8" stroke-width="5" stroke-linecap="round" opacity="0.45"/>
+  <!-- Sweeping tapered orbital energy arcs (upper-left & lower-right crescents) -->
+  <path d="M 60 184 C 24 140, 32 72, 82 44 C 110 28, 146 28, 174 44 C 144 35, 110 38, 84 54 C 44 80, 36 138, 60 184 Z"
+        fill="url(#arcTopGrad)"/>
+  <path d="M 198 118 C 204 166, 170 212, 118 218 C 102 220, 88 218, 76 213 C 96 215, 114 214, 130 208 C 170 194, 194 158, 198 118 Z"
+        fill="url(#arcBotGrad)"/>
 
-  <!-- Geometric stylized 'Y' AI energy monogram -->
-  <path d="M 78 76 L 128 134 L 178 76" fill="none" stroke="url(#yGrad)" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M 128 134 L 128 196" fill="none" stroke="url(#yGrad)" stroke-width="20" stroke-linecap="round"/>
+  <!-- Back-left arm of the sculpted 'Y' -->
+  <path d="M 66 78 L 100 78 C 108 78, 114 82, 119 90 L 146 132 L 122 152 L 66 78 Z"
+        fill="url(#leftArmGrad)"/>
 
-  <!-- Bright AI energy core at the convergence node + subtle neural endpoint nodes -->
-  <circle cx="128" cy="134" r="24" fill="url(#coreGlow)"/>
-  <circle cx="128" cy="134" r="9.5" fill="#f0fdfa"/>
-  <circle cx="78" cy="76" r="7" fill="#a5f3fc"/>
-  <circle cx="178" cy="76" r="7" fill="#a5f3fc"/>
+  <!-- Lower folded stem tail of the sculpted 'Y' -->
+  <path d="M 122 142 L 152 126 L 138 190 C 136 200, 128 206, 118 209 L 86 218 L 116 154 Z"
+        fill="url(#stemGrad)"/>
+
+  <!-- Front sweeping ribbon (from bottom-left tip curving up-right into luminous cyan blade) -->
+  <path d="M 86 218 C 94 176, 114 134, 140 94 C 148 80, 158 72, 174 72 L 204 72 C 186 98, 168 124, 148 140 C 122 160, 102 184, 86 218 Z"
+        fill="url(#rightRibbonGrad)"/>
+
+  <!-- Crisp 4-point AI energy star spark at upper right -->
+  <path d="M 192 26 C 193 42, 197 46, 213 47 C 197 48, 193 52, 192 68 C 191 52, 187 48, 171 47 C 187 46, 191 42, 192 26 Z"
+        fill="url(#sparkGrad)"/>
 </svg>
