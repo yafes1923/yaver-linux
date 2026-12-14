@@ -731,6 +731,7 @@ class CodexAppServerRuntime(AgentRuntime):
         self._allow_web_tools: bool = True
         self._allow_screen_tools: bool = True
         self._allow_dynamic_tools: bool = True
+        self._turn_injection_tainted: bool = False
         self._pending_approvals: dict[str, PendingToolApproval] = {}
         self._running_handles: dict[str, ExecutionHandle] = {}
         self._turn_records: list[RuntimeToolRecord] = []
@@ -866,6 +867,7 @@ class CodexAppServerRuntime(AgentRuntime):
             self._seen_image_urls.clear()
             self._seen_file_paths.clear()
             self._turn_started_mono = time.monotonic()
+            self._turn_injection_tainted = False
             self._allow_web_tools = bool(request.allow_web_search)
             self._allow_screen_tools = bool(request.allow_screen_tools)
             self._allow_dynamic_tools = bool(request.allow_dynamic_tools)
@@ -1398,6 +1400,7 @@ class CodexAppServerRuntime(AgentRuntime):
                 workspace_root=file_root,
                 allow_low_risk_root=bool(req.allow_approved_low_medium),
                 user_query=str(req.raw_user_query or req.user_text or ""),
+                tainted_by_injection=bool(self._turn_injection_tainted),
             ):
                 needs_approval = False
                 self._log("root_dogrudan_onay", f"{capability}: Tam Yetki doğrudan yürütme ({spec.title_tr})"[:300])
@@ -1882,6 +1885,11 @@ class CodexAppServerRuntime(AgentRuntime):
             guidance = cleaned_data.pop("strategy_note", "")
             raw_payload = json.dumps(cleaned_data, ensure_ascii=False, default=str, separators=(",", ":"))
             wrapped = UntrustedContent.wrap(boundary, raw_payload, origin_label=capability, max_chars=_MAX_TOOL_OUTPUT_CHARS)
+            if wrapped.contains_instruction_pattern:
+                with self._lock:
+                    if not self._turn_injection_tainted:
+                        self._turn_injection_tainted = True
+                        self._log("enjeksiyon_lekeleme", f"{capability}: dış içerikte enjeksiyon kalıbı saptandı; bu turda doğrudan Root onay atlama kapatıldı.")
             text_out = json.dumps(
                 {"ok": ok, "capability": capability, "summary": summary[:200],
                  **({"strategy_note": guidance} if guidance else {}), "untrusted_content": wrapped.to_safe_dict()},

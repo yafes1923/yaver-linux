@@ -97,7 +97,7 @@ def install_user_desktop(data_home: Path | None = None, exec_path: Path | None =
     _render_png_icons(icon_src, xdg_data, small_icon_src=small_icon_src)
 
     # Keep a stable user-local CLI/launcher symlink (~/.local/bin/yaver) when installing to default XDG
-    if data_home is None and exec_path is None:
+    if data_home is None:
         try:
             local_bin = Path.home() / '.local/bin'
             local_bin.mkdir(parents=True, exist_ok=True)
@@ -128,7 +128,7 @@ def install_user_desktop(data_home: Path | None = None, exec_path: Path | None =
     os.chmod(desktop_dst, 0o600)
 
     # Refresh desktop & icon caches cleanly (only when installing into user's real XDG data home)
-    if data_home is None:
+    if data_home is None and os.environ.get('YAVER_ISOLATED_TEST') != '1':
         for cmd in (
             ['update-desktop-database', str(apps_dir)],
             ['gtk-update-icon-cache', '-f', '-t', str(xdg_data / 'icons/hicolor')],

@@ -125,6 +125,21 @@ class ReferenceFaceTests(unittest.TestCase):
         self.assertNotIn("holographic-face.", tracked)
         self.assertFalse(list((ROOT / "src").rglob("holographic-face.*")))
 
+    def test_bundled_original_face_asset_available_for_fresh_installs(self) -> None:
+        probe = (
+            "from yaver_linux.ui.holographic_face import bundled_face_source_url, BUNDLED_FACE_ASSET;"
+            "print(bundled_face_source_url())"
+        )
+        env = dict(os.environ, PYTHONPATH=str(ROOT / "src"))
+        out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=env)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        url = out.stdout.strip()
+        self.assertTrue(url.startswith("file://"))
+        self.assertIn("yaver-face-constellation.png", url)
+        # QML prefers local owner reference first, then falls back to bundled original GPL-3.0 asset
+        qml = (UI / "HolographicFaceView.qml").read_text(encoding="utf-8")
+        self.assertIn("referenceSource !== \"\" ? referenceSource : defaultSource", qml)
+
 
 if __name__ == "__main__":
     unittest.main()

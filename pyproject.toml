@@ -47,4 +47,4 @@ yaver = "yaver_linux.app:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-yaver_linux = ["ui/*.qml", "ui/shaders/*.frag", "ui/shaders/*.qsb", "assets/*.svg", "learning/catalog/*.json"]
+yaver_linux = ["ui/*.qml", "ui/shaders/*.frag", "ui/shaders/*.qsb", "assets/*.svg", "assets/*.png", "learning/catalog/*.json"]

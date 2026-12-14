@@ -96,21 +96,26 @@ def classify_error_denial_source(raw_error: str, error_category: str = "") -> st
     return DenialSource.TOOL_LIMITATION
 
 
+_SOCIAL_DEDUP_GUARD_RE = re.compile(
+    r"(?i)\b(?:m[üu]kerrer|tekrar|yeniden|[çc]ift|ikinci\s+kez|fazladan|"
+    r"ayn[ıi]\s+ki[şs]iye(?:\s+tekrar)?|zaten\s+arkada[şs]\s+olan\w*|bekleyen\s+iste[gğ]i\s+olan\w*)"
+    r"\s+(?:arkada[şs]l[ıi]k\s+)?(?:iste[gğ]i\w*\s+|istek\s+)?(?:g[öo]nderme|atma|yollama)\b"
+)
 _SOCIAL_PROHIBITION_RE = re.compile(
-    r"(?i)\b(?:yay[ıi]nlama|yay[ıi]mlama|g[öo]nderme|payla[sş]ma|istek\s+(?:atma|g[öo]nderme)|"
+    r"(?i)\b(?:yay[ıi]nlama\w*|yay[ıi]mlama\w*|g[öo]nderme(?![n])|payla[sş]ma(?![n])|istek\s+(?:atma|g[öo]nderme)|"
     r"arkada[sş]l[ıi]k\s+iste[gğ]i\s+(?:atma|g[öo]nderme)|mesaj\s+(?:atma|g[öo]nderme)|"
     r"don'?t\s+(?:publish|post|send)|do\s+not\s+(?:publish|post|send))\b"
 )
 _SOCIAL_FRIEND_REQUEST_RE = re.compile(
-    r"(?i)\b(?:arkada[sş]l[ıi]k\s+iste[gğ]i\w*\s+(?:g[öo]nder|at|yolla)|arkada[sş]\s+(?:olarak\s+)?ekle|"
+    r"(?i)\b(?:arkada[sş]l[ıi]k\s+iste[gğ]i\w*\s+(?:g[öo]nder\w*|at\w*|yolla\w*)|arkada[sş]\s+(?:olarak\s+)?ekle\w*|"
     r"add\s+(?:as\s+)?friend|send\s+friend\s+(?:request|invite))\b"
 )
 _SOCIAL_MESSAGE_REQUEST_RE = re.compile(
-    r"(?i)\b(?:mesaj\w*\s+(?:g[öo]nder|yolla|at|yaz\s+ve\s+g[öo]nder)|send\s+(?:a\s+)?message|dm\s+(?:at|g[öo]nder))\b"
+    r"(?i)\b(?:mesaj\w*\s+(?:g[öo]nder\w*|yolla\w*|at\w*|yaz\s+ve\s+g[öo]nder\w*)|send\s+(?:a\s+)?message|dm\s+(?:at\w*|g[öo]nder\w*))\b"
 )
 _SOCIAL_FORUM_PUBLISH_RE = re.compile(
-    r"(?i)\b(?:foruma\s+(?:payla[sş]|yay[ıi]nla|yay[ıi]mla|g[öo]nder)|konuyu\s+(?:yay[ıi]nla|yay[ıi]mla|payla[sş])|"
-    r"g[öo]nderiyi\s+(?:yay[ıi]nla|yay[ıi]mla|payla[sş])|yorum\w*\s+(?:yay[ıi]nla|g[öo]nder|payla[sş])|"
+    r"(?i)\b(?:foruma\s+(?:payla[sş]\w*|yay[ıi]nla\w*|yay[ıi]mla\w*|g[öo]nder\w*)|konuyu\s+(?:yay[ıi]nla\w*|yay[ıi]mla\w*|payla[sş]\w*)|"
+    r"g[öo]nderiyi\s+(?:yay[ıi]nla\w*|yay[ıi]mla\w*|payla[sş]\w*)|yorum\w*\s+(?:yay[ıi]nla\w*|g[öo]nder\w*|payla[sş]\w*)|"
     r"publish\s+(?:post|thread|topic))\b"
 )
 _SOCIAL_NEVER_BYPASS_RE = re.compile(
@@ -121,17 +126,33 @@ _ACTION_MESSAGE_RE = re.compile(r"(?i)\b(?:send\s+message|mesaj\s+g[öo]nder|sen
 _ACTION_PUBLISH_RE = re.compile(r"(?i)\b(?:publish|yay[ıi]mla|yay[ıi]nla|post\s+comment|yorum\s+g[öo]nder|tweet)\b")
 
 
+def _flatten_param_text(value) -> list[str]:
+    parts: list[str] = []
+    if isinstance(value, (str, int, float)):
+        parts.append(str(value))
+    elif isinstance(value, dict):
+        for v in value.values():
+            parts.extend(_flatten_param_text(v))
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            parts.extend(_flatten_param_text(item))
+    return parts
+
+
 def user_explicitly_authorized_social_action(user_query: str, capability: str, params: dict | None) -> bool:
     """Trusted host-side check: in Root mode, accept the user's OWN explicit single-target social
     instruction (friend request, message, forum post) without redundant re-approval — while NEVER
-    bypassing prohibitions ('yayınlama'/'gönderme'), account deletion/password changes, or unsolicited actions."""
+    bypassing prohibitions ('yayınlama'/'gönderme'), account deletion/password changes, or unsolicited actions.
+    Deduplication guards like 'mükerrer gönderme' do not contradict an explicit send authorization."""
     q = str(user_query or "").strip()
     if not q:
         return False
-    if _SOCIAL_PROHIBITION_RE.search(q):
+    # Strip deduplication-only negative clauses ('mükerrer gönderme', 'tekrar gönderme') before blanket check
+    q_for_prohib = _SOCIAL_DEDUP_GUARD_RE.sub(" ", q)
+    if _SOCIAL_PROHIBITION_RE.search(q_for_prohib):
         return False
     p = params if isinstance(params, dict) else {}
-    blob = " ".join(str(v) for v in p.values() if isinstance(v, (str, int, float)))
+    blob = " ".join(_flatten_param_text(p))
     if not blob or _SOCIAL_NEVER_BYPASS_RE.search(blob):
         return False
     if _ACTION_FRIEND_RE.search(blob):
@@ -752,6 +773,7 @@ def should_bypass_redundant_root_approval(
     workspace_root: str = "",
     allow_low_risk_root: bool = False,
     user_query: str = "",
+    tainted_by_injection: bool = False,
 ) -> bool:
     """Shared risk-based authorization policy (Root Permission Architecture V2).
 
@@ -763,6 +785,9 @@ def should_bypass_redundant_root_approval(
     - Advice mode NEVER executes mutations.
     - Hard Safety Constitution denials (credentials, destructive OS commands, financial, paid API)
       and security-weakening/privacy/financial categories are NEVER bypassed.
+    - AaOS-aligned taint gate: if external content in the current turn triggered prompt-injection
+      detection (`tainted_by_injection=True`), automatic Root approval bypasses are revoked for
+      the remainder of the turn so a human must explicitly approve state changes.
     - Unsolicited external social actions or actions contradicting user prohibitions ('yayınlama',
       'gönderme') NEVER bypass approval; explicitly user-instructed single-target social actions
       in Root mode honor the user's explicit instruction without redundant re-approval.
@@ -770,6 +795,8 @@ def should_bypass_redundant_root_approval(
       pre-approval cards in front of OS Polkit/Portal dialogs are removed for scoped Root tasks.
     """
     if mode is not Mode.ROOT or spec is None or getattr(verdict, "decision", "") == "deny":
+        return False
+    if tainted_by_injection:
         return False
     v_cat = getattr(verdict, "category", "")
     if v_cat in ("privacy_credentials", "financial_safety"):

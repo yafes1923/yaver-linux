@@ -220,6 +220,7 @@ class YaverCoreMcpServer:
         self._allow_dynamic_tools = True
         self._allow_screen_tools = True
         self._allow_approved_low_medium: bool = False
+        self._turn_injection_tainted: bool = False
 
         self._waiters: dict[str, _PendingMcpWaiter] = {}
         self._running_handles: dict[str, ExecutionHandle] = {}
@@ -316,6 +317,7 @@ class YaverCoreMcpServer:
             self._allow_dynamic_tools = bool(allow_dynamic_tools)
             self._allow_screen_tools = bool(allow_screen_tools)
             self._allow_approved_low_medium = bool(allow_approved_low_medium)
+            self._turn_injection_tainted = False
             self._user_query = str(user_query or "")[:800]
             self._turn_records.clear()
             self._turn_verified_actions.clear()
@@ -851,6 +853,7 @@ class YaverCoreMcpServer:
                 workspace_root=file_root,
                 allow_low_risk_root=bool(allow_low_med),
                 user_query=user_query,
+                tainted_by_injection=bool(self._turn_injection_tainted),
             ):
                 needs_approval = False
                 bypassed_root_approval = True
@@ -1103,6 +1106,11 @@ class YaverCoreMcpServer:
             guidance = cleaned.pop("strategy_note", "")
             raw_payload = json.dumps(cleaned, ensure_ascii=False, default=self._json_tool_value, separators=(",", ":"))
             wrapped = UntrustedContent.wrap(boundary, raw_payload, origin_label=capability, max_chars=_MAX_TOOL_OUTPUT_CHARS)
+            if wrapped.contains_instruction_pattern:
+                with self._lock:
+                    if not self._turn_injection_tainted:
+                        self._turn_injection_tainted = True
+                        self._log("enjeksiyon_lekeleme", f"{capability}: dış içerikte enjeksiyon kalıbı saptandı; bu turda doğrudan Root onay atlama kapatıldı.")
             structured = {
                 "ok": ok,
                 "capability": capability,

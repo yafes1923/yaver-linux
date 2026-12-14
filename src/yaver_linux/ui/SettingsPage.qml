@@ -317,7 +317,7 @@ Rectangle {
                                     id: briefingName
                                     objectName: "startupBriefingName"
                                     text: backend.addressName
-                                    placeholderText: "Örn. Enes"
+                                    placeholderText: "Örn. Deniz"
                                     maximumLength: 60
                                     Layout.fillWidth: true
                                 }

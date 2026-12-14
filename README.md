@@ -99,12 +99,16 @@ cd ~/Projects/yaver-linux
 
 | Komut | Açıklama |
 |---|---|
-| `./kur.sh` | Önerilen tam kullanıcı kurulumu (çekirdek, ses, uyandırma, web, OCR, Muhafız, KDE menü ve simgeler) |
-| `./kur.sh --servisler` | Önerilen kurulum + `yaver-muhafiz.service` ve `yaver-zamanlayici.timer` arka plan servislerini etkinleştir |
-| `./kur.sh --minimal` | Yalnızca zorunlu çekirdek ve masaüstü arayüzü |
+| `./kur.sh` | Varsayılan eksiksiz kullanıcı kurulumu (Yaver çekirdeği, masaüstü uygulaması, Muhafız, Zamanlayıcı, ses/uyandırma, web, OCR, Computer Use/KDE Wayland köprüsü, yerleşik MCP/ACP, KDE menü ve simgeler) |
+| `./kur.sh --no-services` | Önerilen kurulumu yapar; `yaver-muhafiz.service` ve `yaver-zamanlayici.timer` arka plan servislerini şimdilik etkinleştirmez |
+| `./kur.sh --minimal` | Yalnızca zorunlu çekirdek ve masaüstü arayüzü (ek özellik ve arka plan servisi olmadan) |
 | `./kur.sh --extras all` | İzole tarayıcı (`playwright`) dahil tüm Python bileşenleri |
 | `./kur.sh --check` | Hiçbir değişiklik yapmadan Zorunlu / Önerilen / İsteğe Bağlı bileşenleri denetle |
 | `./kur.sh --with-pocket` | İsteğe bağlı Pocket TTS motorunu ayrıca kur (Python 3.12 gerektirir) |
+
+> **Ücretli API zorunlu değildir:** Yerel ses, Muhafız, Zamanlayıcı ve temel masaüstü araçları ücretli API anahtarı olmadan çalışır.
+>
+> **İsteğe Bağlı Ayrıcalıklı Polkit Yardımcıları:** `kur.sh` hiçbir zaman `sudo` çalıştırmaz ve tüm bileşenleri kullanıcı alanına kurar. Yalnızca Polkit onaylı sistem paketi güncelleme veya sistem servisi yönetimi yapmak isterseniz `packaging/` altındaki Polkit ilke dosyalarını (`org.yaverlinux.*.policy` / `PKGBUILD`) kendi yönetici yetkinizle `/usr/lib/yaver-linux` altına kurabilirsiniz.
 
 ### Başlatma
 

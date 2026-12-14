@@ -749,6 +749,9 @@ class HolographicFaceItem(QQuickItem):
 FACE_REFERENCE_NAMES = ("holographic-face.png", "holographic-face.webp", "holographic-face.jpg")
 # Referans görselde sol göz x, sağ göz x, göz y, dudak çizgisi y (uv)
 FACE_REFERENCE_ANCHORS = (0.376, 0.612, 0.411, 0.651)
+# Depodaki özgün GPL-3.0 prosedürel takımyıldız yüz dokusu odakları (tools/generate_holographic_face.py)
+BUNDLED_FACE_ASSET = "yaver-face-constellation.png"
+BUNDLED_FACE_ANCHORS = (0.382, 0.618, 0.411, 0.651)
 
 
 def face_reference_url(data_dir) -> str:
@@ -761,4 +764,15 @@ def face_reference_url(data_dir) -> str:
         path = folder / name
         if path.is_file() and path.stat().st_size > 0:
             return QUrl.fromLocalFile(str(path)).toString()
+    return ""
+
+
+def bundled_face_source_url() -> str:
+    """Yeni kurulumlar için depodaki özgün GPL-3.0 Holografik Yüz dokusunun file:// adresini döndürür."""
+    from pathlib import Path
+    from PySide6.QtCore import QUrl
+
+    asset = Path(__file__).resolve().parents[1] / "assets" / BUNDLED_FACE_ASSET
+    if asset.is_file() and asset.stat().st_size > 0:
+        return QUrl.fromLocalFile(str(asset)).toString()
     return ""

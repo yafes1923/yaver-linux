@@ -20,12 +20,14 @@ Item {
     Behavior on c2 { ColorAnimation { duration: 320 } }
 
     readonly property string referenceSource: (typeof yaverFaceReference === "string") ? yaverFaceReference : ""
-    readonly property bool referenceReady: referenceSource !== "" && refImage.status === Image.Ready
+    readonly property string defaultSource: (typeof yaverFaceDefaultSource === "string") ? yaverFaceDefaultSource : ""
+    readonly property string activeSource: referenceSource !== "" ? referenceSource : defaultSource
+    readonly property bool referenceReady: activeSource !== "" && refImage.status === Image.Ready
                                            && faceShader.status !== ShaderEffect.Error
 
     Image {
         id: refImage
-        source: face.referenceSource
+        source: face.activeSource
         visible: false
         asynchronous: true
         smooth: true
@@ -55,7 +57,7 @@ Item {
 
     Loader {
         anchors.fill: parent
-        active: !face.referenceReady && (face.referenceSource === "" || refImage.status === Image.Error || faceShader.status === ShaderEffect.Error)
+        active: !face.referenceReady && (face.activeSource === "" || refImage.status === Image.Error || faceShader.status === ShaderEffect.Error)
         sourceComponent: HolographicFace {
             time: face.time; energy: face.energy; speaking: face.speaking; busy: face.busy
             listening: face.listening; muted: face.muted; c1: face.c1; c2: face.c2

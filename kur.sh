@@ -2,9 +2,9 @@
 # Yaver Linux — eksiksiz tek komutla güvenli kurulum, güncelleme ve geri alma (sudo çalıştırmaz).
 #
 # Kullanım:
-#   ./kur.sh                     # önerilen tam kullanıcı kurulumu (çekirdek + ses + uyandırma + web + OCR + Muhafız + KDE menü)
-#   ./kur.sh --servisler         # önerilen kurulum + Muhafız ve Zamanlayıcı arka plan servislerini etkinleştir
-#   ./kur.sh --minimal           # yalnız zorunlu çekirdek ve masaüstü arayüzü
+#   ./kur.sh                     # önerilen eksiksiz kullanıcı kurulumu (çekirdek + ses + uyandırma + web + OCR + Muhafız + Zamanlayıcı + KDE menü + Computer Use köprüsü)
+#   ./kur.sh --no-services       # arka plan systemd servislerini etkinleştirmeden kur
+#   ./kur.sh --minimal           # yalnız zorunlu çekirdek ve masaüstü arayüzü (arka plan servisleri kapalı)
 #   ./kur.sh --guncelle          # sürüm yedeği alarak güvenli güncelleme (kişisel veriler korunur)
 #   ./kur.sh --geri-al           # son güncelleme öncesindeki paket ve başlatıcı durumuna geri dön
 #   ./kur.sh --check             # hiçbir şey kurmadan Zorunlu / Önerilen / İsteğe Bağlı bileşenleri denetle
@@ -12,10 +12,11 @@
 # Seçenekler:
 #   --venv DIR              Sanal ortam yeri (varsayılan: <proje>/.venv). Var olan ortam korunur.
 #   --extras LİSTE          voice,web,ocr,browser,guardian (virgülle) veya "all"
-#   --minimal               Yalnız zorunlu çekirdek (ek özellik kurma)
+#   --minimal               Yalnız zorunlu çekirdek (ek özellik ve arka plan servisi kurma)
 #   --with-pocket           İsteğe bağlı Pocket TTS'yi ~/.local/share/yaver-linux/pocket-tts altına kur (~1 GB)
-#   --muhafiz-servisi       Yaver kapalıyken Muhafız korumasını (systemd kullanıcı birimi) etkinleştir
-#   --servisler             Muhafız ve Zamanlayıcı (yaver-muhafiz.service + yaver-zamanlayici.timer) servislerini etkinleştir
+#   --servisler             Muhafız ve Zamanlayıcı servislerini etkinleştir (varsayılan olarak açıktır)
+#   --no-services           Muhafız ve Zamanlayıcı arka plan servislerini kurulumda etkinleştirme
+#   --muhafiz-servisi       Yalnız Muhafız kullanıcı servisini etkinleştir
 #   --guncelle | --update   Önce geri alma yedeği al, ardından paketleri, modelleri ve menü kaydını güncelle
 #   --geri-al | --rollback  Son güncelleme yedeğine geri dön (kullanıcı verilerine dokunmaz)
 #   --no-desktop            KDE menü ve simge kaydını oluşturma
@@ -23,29 +24,31 @@
 #   --check                 Yalnız sistem ve bileşen denetimi
 #
 # Ücretli API zorunlu değildir; mevcut kullanıcı verisi (hafıza, konuşmalar, ayarlar) hiçbir koşulda silinmez.
+# Sistem geneli ayrıcalıklı Polkit yardımcıları (/usr/lib/yaver-linux) isteğe bağlıdır; kur.sh sudo çalıştırmaz.
 # Eski Jarvis Linux kurulumuna ve verilerine dokunulmaz.
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 VENV="$ROOT/.venv"
 EXTRAS="voice,web,ocr,guardian"
-WITH_POCKET=0; MUHAFIZ_SERVICE=0; SCHEDULER_SERVICE=0; DESKTOP=1; MODELS=1; CHECK_ONLY=0
+WITH_POCKET=0; MUHAFIZ_SERVICE=1; SCHEDULER_SERVICE=1; DESKTOP=1; MODELS=1; CHECK_ONLY=0
 UPDATE_MODE=0; ROLLBACK_MODE=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --venv) VENV="$(realpath -m -- "$2")"; shift 2 ;;
     --extras) EXTRAS="$2"; shift 2 ;;
-    --minimal) EXTRAS=""; shift ;;
+    --minimal) EXTRAS=""; MUHAFIZ_SERVICE=0; SCHEDULER_SERVICE=0; shift ;;
     --with-pocket) WITH_POCKET=1; shift ;;
     --muhafiz-servisi|--guardian-service) MUHAFIZ_SERVICE=1; shift ;;
     --servisler|--all-services) MUHAFIZ_SERVICE=1; SCHEDULER_SERVICE=1; shift ;;
+    --no-services|--servis-yok) MUHAFIZ_SERVICE=0; SCHEDULER_SERVICE=0; shift ;;
     --guncelle|--update) UPDATE_MODE=1; shift ;;
     --geri-al|--rollback) ROLLBACK_MODE=1; shift ;;
     --no-desktop) DESKTOP=0; shift ;;
     --no-models) MODELS=0; shift ;;
     --check) CHECK_ONLY=1; shift ;;
-    -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
     *) echo "Bilinmeyen seçenek: $1 (--help)" >&2; exit 2 ;;
   esac
 done
@@ -122,10 +125,11 @@ command -v pactl >/dev/null 2>&1 && ok "PipeWire/PulseAudio ses denetimi (pactl)
 [[ -f "$ROOT/.tools/computer-use/current" ]] && ok "Computer Use ikilisi ($(cat "$ROOT/.tools/computer-use/current"))" || info "Computer Use ikilisi ilk kullanımda veya Ayarlar → Bileşen Güncellemeleri'nden yönetilir"
 ok "Yerleşik MCP çekirdek sunucusu (YaverCoreMcpServer) dahil"
 
-info "[İsteğe Bağlı] Sağlayıcı CLI'ları, ClamAV ve ek motorlar (ücretli API zorunlu değildir)"
+info "[İsteğe Bağlı] Sağlayıcı CLI'ları, ClamAV, Polkit yardımcıları ve ek motorlar (ücretli API zorunlu değildir)"
 have_pkg "clamav" && ok "clamav (Muhafız ek imza motoru)" || { info "clamav kurulu değil (isteğe bağlı; YARA-Forge yerleşiktir)"; SUGGEST_OPT+=(clamav); }
 command -v codex >/dev/null 2>&1 && ok "Codex CLI algılandı (ChatGPT aboneliği ile)" || info "Codex CLI yok (isteğe bağlı)"
 command -v agy >/dev/null 2>&1 && ok "Antigravity ACP (agy) algılandı (Google AI Pro ile)" || info "Antigravity ACP yok (isteğe bağlı; yerel/ücretsiz kullanım da mümkündür)"
+[[ -d "/usr/lib/yaver-linux" ]] && ok "Ayrıcalıklı Polkit yardımcıları kurulu (/usr/lib/yaver-linux)" || info "Ayrıcalıklı Polkit yardımcıları yok (isteğe bağlı; yalnız sistem güncelleme/yönetim görevleri için packaging/polkit üzerinden kurulur)"
 
 if [[ ${#SUGGEST_REC[@]} -gt 0 ]]; then
   echo; echo "  Önerilen sistem paketleri (kendin çalıştır; Yaver sudo kullanmaz):"
@@ -146,7 +150,11 @@ if [[ $UPDATE_MODE -eq 1 && -x "$VENV/bin/python" ]]; then
   STAMP="$(date +%Y%m%d-%H%M%S)"
   CUR_SNAP="$SNAP_DIR/$STAMP"
   mkdir -p "$CUR_SNAP"
-  "$VENV/bin/python" -m pip freeze > "$CUR_SNAP/requirements.txt" 2>/dev/null || true
+  if command -v uv >/dev/null 2>&1; then
+    uv pip freeze --python "$VENV/bin/python" > "$CUR_SNAP/requirements.txt" 2>/dev/null || true
+  else
+    "$VENV/bin/python" -m pip freeze > "$CUR_SNAP/requirements.txt" 2>/dev/null || true
+  fi
   git -C "$ROOT" rev-parse HEAD > "$CUR_SNAP/git_head.txt" 2>/dev/null || true
   [[ -f "$DATA_HOME/applications/yaver-linux.desktop" ]] && cp -f "$DATA_HOME/applications/yaver-linux.desktop" "$CUR_SNAP/yaver-linux.desktop"
   ln -sfn "$CUR_SNAP" "$SNAP_DIR/latest"
@@ -204,8 +212,13 @@ fi
 
 step "6/7 Muhafız güvenlik ve Zamanlayıcı arka plan servisleri"
 if [[ "${YAVER_ISOLATED_TEST:-0}" == "1" ]]; then
-  info "İzole test ortamı: ana sistem systemd servislerine dokunulmadı"
+  UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  mkdir -p "$UNIT_DIR"
+  [[ $MUHAFIZ_SERVICE -eq 1 ]] && printf '[Unit]\nDescription=Yaver Muhafiz (izole test)\n' > "$UNIT_DIR/yaver-muhafiz.service"
+  [[ $SCHEDULER_SERVICE -eq 1 ]] && printf '[Unit]\nDescription=Yaver Zamanlayici (izole test)\n' > "$UNIT_DIR/yaver-zamanlayici.timer"
+  ok "İzole test ortamı: servis birimleri yalıtılmış dizine yazıldı ($UNIT_DIR); ana sistem systemd servislerine dokunulmadı"
 else
+  mkdir -p -m 700 "$ROOT/.runtime/actions"
   if [[ $MUHAFIZ_SERVICE -eq 1 ]]; then
     if systemctl --user is-active --quiet jarvis-guardian.service 2>/dev/null; then
       systemctl --user disable --now jarvis-guardian.service 2>/dev/null || true
@@ -213,10 +226,12 @@ else
     fi
     PYTHONPATH="$ROOT/src" "$VENV/bin/python" -c "from pathlib import Path; from yaver_linux.agent.guardian_daemon import install_daemon_service as i; print('  ✓ Muhafız:', i(Path('$ROOT/.runtime'))['status']['label_tr'])"
   else
-    info "Muhafız arka plan koruması: ilk açılış sihirbazından veya './kur.sh --servisler' ile açılabilir"
+    info "Muhafız arka plan servisi atlandı (--no-services); ilk açılış sihirbazından veya './kur.sh --servisler' ile açılabilir"
   fi
-  if [[ $SCHEDULER_SERVICE -eq 1 && -d "$ROOT/.runtime/actions" ]]; then
+  if [[ $SCHEDULER_SERVICE -eq 1 ]]; then
     PYTHONPATH="$ROOT/src" "$VENV/bin/python" -c "from pathlib import Path; from yaver_linux.agent.automation import install_systemd_timer as t; r=t(Path('$ROOT/.runtime/actions')); print('  ✓ Zamanlayıcı:', r.get('message_tr', 'etkin'))" || warn "Zamanlayıcı servisi etkinleştirilemedi"
+  else
+    info "Zamanlayıcı arka plan servisi atlandı (--no-services)"
   fi
   if [[ -d "$ROOT/.runtime/actions" ]]; then
     PYTHONPATH="$ROOT/src" "$VENV/bin/python" -c "from pathlib import Path; from yaver_linux.agent.automation import adopt_legacy_scheduler as a; r=a(Path('$ROOT/.runtime/actions')); print('  · Zamanlayıcı devri:', 'yapıldı (' + str(r['active_tasks']) + ' etkin görev)' if r['adopted'] else r['reason'])" || warn "Zamanlayıcı devri yapılamadı"
@@ -224,7 +239,12 @@ else
 fi
 
 step "7/7 Kurulum doğrulaması"
-PYTHONPATH="$ROOT/src" "$VENV/bin/python" -c "import yaver_linux; print('  ✓ yaver_linux çekirdeği doğrulandı')"
+if [[ "${YAVER_SKIP_PIP:-0}" == "1" ]]; then
+  PYTHONPATH="$ROOT/src" "$VENV/bin/python" -c "import yaver_linux; print('  ✓ yaver_linux çekirdeği doğrulandı (test modu)')"
+else
+  PYTHONPATH="$ROOT/src" "$VENV/bin/python" -c "import yaver_linux, yaver_linux.agent.guardian, yaver_linux.agent.automation, yaver_linux.agent.yaver_core_mcp, yaver_linux.agent.desktop_backend, yaver_linux.agent.desktop_control; print('  ✓ Yaver çekirdeği, Muhafız, Zamanlayıcı, MCP ve Computer Use modülleri doğrulandı')"
+fi
+[[ -x "$ROOT/tools/yaver-bilgisayar-denetimi" ]] && ok "Computer Use başlatıcısı hazır (tools/yaver-bilgisayar-denetimi)"
 [[ -f "$DATA_HOME/applications/yaver-linux.desktop" || $DESKTOP -eq 0 ]] && ok "Başlatıcı hazır"
 
 echo
