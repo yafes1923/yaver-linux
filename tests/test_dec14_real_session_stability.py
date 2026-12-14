@@ -238,7 +238,7 @@ class Dec14RealSessionStabilityTests(unittest.TestCase):
         ctrl._busy = True
         ctrl._voice = MagicMock()
         ctrl._record = MagicMock()
-        ctrl.changed = MagicMock()
+        ctrl.stateChanged = MagicMock()
         ctrl._cancel_active_turn = MagicMock()
 
         ctrl.endVoiceConversation()
@@ -282,6 +282,35 @@ class Dec14RealSessionStabilityTests(unittest.TestCase):
             # Casual greeting 'hey' MUST NOT be bloated by forum preferences
             adv_hey = rt.build_per_turn_advisory_context(provider="codex", user_query="hey")
             self.assertNotIn("şema", adv_hey["turn_context_block"].casefold())
+
+    def test_voice_approval_alert_speaks_once_without_repeating(self):
+        ctrl = Controller.__new__(Controller)
+        ctrl._voice_turn = True
+        ctrl._voice = MagicMock()
+        ctrl._voice.continuous = True
+        ctrl._desktop_window = None
+        ctrl.preferences = MagicMock()
+        ctrl.preferences.values = {"desktopNotifications": False}
+
+        approval = MagicMock()
+        approval.approval_id = "apr-unique-42"
+        approval.title_tr = "Dosya silme"
+
+        ctrl._notify_pending_approval(approval)
+        ctrl._notify_pending_approval(approval)
+
+        ctrl._voice.reply.assert_called_once()
+        spoken_msg = ctrl._voice.reply.call_args[0][0]
+        self.assertIn("Dosya silme", spoken_msg)
+        self.assertIn("açık onayınız gerekiyor", spoken_msg)
+
+    def test_partial_news_verification_uses_partial_not_failed_in_controller(self):
+        src = Path("/home/enes/Projects/yaver-linux/src/yaver_linux/controller.py").read_text(encoding="utf-8")
+        self.assertIn("status = 'partial'", src)
+        self.assertNotIn(
+            "answer += '\\n\\nBazı maddelerin doğrudan makale bağlantısı ve yayın tarihi doğrulanamadı.'\n                            status = 'failed'",
+            src,
+        )
 
 
 if __name__ == "__main__":

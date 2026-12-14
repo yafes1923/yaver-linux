@@ -4100,13 +4100,27 @@ class Controller(QObject):
         return bool(win is not None and hasattr(win, 'isActive') and win.isActive())
 
     def _notify_pending_approval(self, approval) -> None:
-        """One KDE notification per approval when the owner is in another window: the turn is
-        paused on them. The body names the step only (no paths/arguments: it may show on the lock screen)."""
+        """One voice alert (when voice session active) + one KDE notification (when unfocused) per approval."""
+        approval_id = str(getattr(approval, 'approval_id', '') or '')
+        if not approval_id:
+            return
+        # Natural Turkish voice alert ONCE per approval when voice conversation is active (never repeats).
+        voice_obj = getattr(self, '_voice', None)
+        if voice_obj is not None and (bool(getattr(voice_obj, 'continuous', False)) or bool(getattr(self, '_voice_turn', False))):
+            voice_seen = self.__dict__.setdefault('_approval_voice_notices_sent', set())
+            if approval_id not in voice_seen:
+                voice_seen.add(approval_id)
+                if len(voice_seen) > 200:
+                    voice_seen.clear()
+                step_label = str(getattr(approval, 'title_tr', '') or 'Bu işlem').strip()
+                try:
+                    voice_obj.reply(f"{step_label} için ekranda açık onayınız gerekiyor.", True, voice_turn=True)
+                except Exception:
+                    pass
         if not self.preferences.values.get('desktopNotifications', True) or self._jarvis_window_focused():
             return
-        approval_id = str(getattr(approval, 'approval_id', '') or '')
         seen = self.__dict__.setdefault('_approval_notices_sent', set())
-        if not approval_id or approval_id in seen:
+        if approval_id in seen:
             return
         seen.add(approval_id)
         if len(seen) > 200:
@@ -8724,7 +8738,7 @@ class Controller(QObject):
             self._voice.stop(reason='ui_end_voice_button', initiator='controller_cancel')
         if self._busy:
             self._record('ses', 'Sesli görüşme kapatıldı; aktif görev yazılı olarak devam ediyor.')
-            self.changed.emit()
+            self.stateChanged.emit()
 
     @Slot()
     def cancelCurrentResponse(self):
@@ -9570,14 +9584,22 @@ class Controller(QObject):
                             selected_sources = list(matched_by_url.values())
                             msg['sources'] = selected_sources
                         if status == 'completed' and sections and not all_sections_verified:
-                            answer += '\n\nBazı maddelerin doğrudan makale bağlantısı ve yayın tarihi doğrulanamadı.'
-                            status = 'failed'
+                            # Partial verification MUST NOT turn a normal news digest into a red 'failed' card;
+                            # clearly flag unverified items as partial while preserving verified sources.
+                            answer += (
+                                '\n\nNot: Bazı maddelerin doğrudan makale bağlantısı ve yayın tarihi doğrulanamadı; '
+                                'yalnızca bağlantısı doğrulanan maddeler kesin bilgi olarak değerlendirilmelidir.'
+                            )
+                            status = 'partial'
                         elif status == 'completed' and not sections and not selected_sources and rt_sources:
-                            # If a news query yielded no dated direct article URLs at all, mark incomplete honestly
+                            # If a news query yielded no dated direct article URLs at all, mark partial honestly
                             dated_direct = [s for s in rt_sources if s.get('published') and s.get('url')]
                             if not dated_direct:
-                                answer += '\n\nBu haberler için doğrulanmış doğrudan makale bağlantısı ve yayın tarihi bulunamadı.'
-                                status = 'failed'
+                                answer += (
+                                    '\n\nNot: Bu haberler için doğrulanmış doğrudan makale bağlantısı ve yayın tarihi bulunamadı; '
+                                    'alternatif kaynaklardan doğrulanmadan kesin bilgi olarak değerlendirilmemelidir.'
+                                )
+                                status = 'partial'
                     msg['text'] = answer
                     if not is_news_turn and msg.get('sources'):
                         from .rich_content import order_sources_by_citation
