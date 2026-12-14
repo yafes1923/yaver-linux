@@ -3,20 +3,43 @@ import argparse
 import os
 from pathlib import Path
 import shutil
-import stat
+import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[1]
+PNG_SIZES = (48, 128, 256, 512)
+
+
+def _render_png_icons(icon_src: Path, xdg_data: Path) -> list[Path]:
+    created: list[Path] = []
+    try:
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QGuiApplication, QIcon
+        app = QGuiApplication.instance() or QGuiApplication(['yaver-icon-gen'])
+        icon = QIcon(str(icon_src))
+        if icon.isNull():
+            return created
+        for sz in PNG_SIZES:
+            out_dir = xdg_data / f'icons/hicolor/{sz}x{sz}/apps'
+            out_dir.mkdir(parents=True, exist_ok=True)
+            dst = out_dir / 'yaver-linux.png'
+            pm = icon.pixmap(sz, sz)
+            if not pm.isNull():
+                pm.save(str(dst), 'PNG')
+                os.chmod(dst, 0o644)
+                created.append(dst)
+    except Exception:
+        pass
+    return created
 
 
 def install_user_desktop(data_home: Path | None = None, exec_path: Path | None = None) -> tuple[Path, Path]:
     xdg_data = data_home or Path(os.environ.get('XDG_DATA_HOME', '') or (Path.home() / '.local/share'))
     apps_dir = xdg_data / 'applications'
     icons_dir = xdg_data / 'icons/hicolor/scalable/apps'
-    icons_png_dir = xdg_data / 'icons/hicolor/512x512/apps'
     apps_dir.mkdir(parents=True, exist_ok=True)
     icons_dir.mkdir(parents=True, exist_ok=True)
-    icons_png_dir.mkdir(parents=True, exist_ok=True)
 
     icon_src = ROOT / 'assets/yaver-linux.svg'
     desktop_src = ROOT / 'packaging/yaver-linux.desktop'
@@ -25,19 +48,22 @@ def install_user_desktop(data_home: Path | None = None, exec_path: Path | None =
 
     icon_dst = icons_dir / 'yaver-linux.svg'
     shutil.copy2(icon_src, icon_dst)
-    os.chmod(icon_dst, 0o600)
+    os.chmod(icon_dst, 0o644)
+    _render_png_icons(icon_src, xdg_data)
 
-    # Also write a 512x512 PNG fallback for environments expecting raster hicolor icons
-    icon_png_dst = icons_png_dir / 'yaver-linux.png'
-    try:
-        from PySide6.QtGui import QImage
-        from PySide6.QtCore import Qt
-        img = QImage(str(icon_src))
-        if not img.isNull():
-            img.scaled(512, 512, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation).save(str(icon_png_dst), 'PNG')
-            os.chmod(icon_png_dst, 0o600)
-    except Exception:
-        pass
+    # Keep a stable user-local CLI/launcher symlink (~/.local/bin/yaver) when installing to default XDG
+    if data_home is None and exec_path is None:
+        try:
+            local_bin = Path.home() / '.local/bin'
+            local_bin.mkdir(parents=True, exist_ok=True)
+            link_path = local_bin / 'yaver'
+            target_launcher = (ROOT / 'yaver').absolute()
+            if link_path.is_symlink() or not link_path.exists():
+                if link_path.is_symlink():
+                    link_path.unlink()
+                link_path.symlink_to(target_launcher)
+        except OSError:
+            pass
 
     # The project launcher resolves its own directory and venv, so updates to
     # src/ are used immediately even when KDE starts it from another directory.
@@ -47,14 +73,25 @@ def install_user_desktop(data_home: Path | None = None, exec_path: Path | None =
     content = desktop_src.read_text(encoding='utf-8')
     lines = [
         f'Exec={exec_line}' if line.startswith('Exec=') else
-        f'Icon={icon_dst}' if line.startswith('Icon=') else
+        'Icon=yaver-linux' if line.startswith('Icon=') else
         line
         for line in content.splitlines()
     ]
     lines.append('Path=' + str(ROOT))
     desktop_dst = apps_dir / 'yaver-linux.desktop'
     desktop_dst.write_text('\n'.join(lines) + '\n', encoding='utf-8')
-    os.chmod(desktop_dst, 0o600)
+    os.chmod(desktop_dst, 0o644)
+
+    # Refresh desktop & icon caches cleanly (only when installing into user's real XDG data home)
+    if data_home is None:
+        for cmd in (
+            ['update-desktop-database', str(apps_dir)],
+            ['gtk-update-icon-cache', '-f', '-t', str(xdg_data / 'icons/hicolor')],
+            ['kbuildsycoca6', '--noincremental'],
+        ):
+            if shutil.which(cmd[0]):
+                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
     return desktop_dst, icon_dst
 
 

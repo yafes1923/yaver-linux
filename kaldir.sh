@@ -26,11 +26,18 @@ done
 systemctl --user daemon-reload 2>/dev/null || true
 echo "  ✓ Kullanıcı servisleri ve zamanlayıcıları durduruldu."
 
-# 2. KDE menü ve simge kayıtlarını kaldır
+# 2. KDE menü, otomatik başlatma, kullanıcı bağlantısı ve simge kayıtlarını kaldır
 rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/applications/yaver-linux.desktop"
+rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/yaver-linux.desktop"
 rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps/yaver-linux.svg"
+for sz in 48x48 128x128 256x256 512x512; do
+  rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/$sz/apps/yaver-linux.png"
+done
+[[ -L "$HOME/.local/bin/yaver" ]] && rm -f "$HOME/.local/bin/yaver"
+update-desktop-database "${XDG_DATA_HOME:-$HOME/.local/share}/applications" 2>/dev/null || true
+gtk-update-icon-cache -f -t "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor" 2>/dev/null || true
 kbuildsycoca6 --noincremental 2>/dev/null || true
-echo "  ✓ KDE uygulama menüsü kaydı kaldırıldı."
+echo "  ✓ KDE uygulama menüsü ve simge kayıtları kaldırıldı."
 
 # 3. Kişisel veriler (varsayılan olarak korunur)
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/yaver-linux"
