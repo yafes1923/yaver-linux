@@ -7,24 +7,25 @@ import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PNG_SIZES = (48, 128, 256, 512)
+PNG_SIZES = (16, 24, 32, 48, 128, 256, 512)
 
 
-def _render_png_icons(icon_src: Path, xdg_data: Path) -> list[Path]:
+def _render_png_icons(icon_src: Path, xdg_data: Path, small_icon_src: Path | None = None) -> list[Path]:
     created: list[Path] = []
     try:
         os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
-        from PySide6.QtCore import Qt
         from PySide6.QtGui import QGuiApplication, QIcon
         app = QGuiApplication.instance() or QGuiApplication(['yaver-icon-gen'])
-        icon = QIcon(str(icon_src))
-        if icon.isNull():
+        icon_large = QIcon(str(icon_src))
+        icon_small = QIcon(str(small_icon_src)) if (small_icon_src and small_icon_src.is_file()) else icon_large
+        if icon_large.isNull():
             return created
         for sz in PNG_SIZES:
             out_dir = xdg_data / f'icons/hicolor/{sz}x{sz}/apps'
             out_dir.mkdir(parents=True, exist_ok=True)
             dst = out_dir / 'yaver-linux.png'
-            pm = icon.pixmap(sz, sz)
+            chosen = icon_small if sz <= 32 else icon_large
+            pm = chosen.pixmap(sz, sz)
             if not pm.isNull():
                 pm.save(str(dst), 'PNG')
                 os.chmod(dst, 0o644)
@@ -42,6 +43,7 @@ def install_user_desktop(data_home: Path | None = None, exec_path: Path | None =
     icons_dir.mkdir(parents=True, exist_ok=True)
 
     icon_src = ROOT / 'assets/yaver-linux.svg'
+    small_icon_src = ROOT / 'assets/yaver-linux-small.svg'
     desktop_src = ROOT / 'packaging/yaver-linux.desktop'
     if not icon_src.is_file() or not desktop_src.is_file():
         raise FileNotFoundError('assets/yaver-linux.svg veya packaging/yaver-linux.desktop bulunamadı.')
@@ -49,7 +51,7 @@ def install_user_desktop(data_home: Path | None = None, exec_path: Path | None =
     icon_dst = icons_dir / 'yaver-linux.svg'
     shutil.copy2(icon_src, icon_dst)
     os.chmod(icon_dst, 0o644)
-    _render_png_icons(icon_src, xdg_data)
+    _render_png_icons(icon_src, xdg_data, small_icon_src=small_icon_src)
 
     # Keep a stable user-local CLI/launcher symlink (~/.local/bin/yaver) when installing to default XDG
     if data_home is None and exec_path is None:

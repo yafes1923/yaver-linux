@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <radialGradient id="bgS" cx="50%" cy="45%" r="65%">
+      <stop offset="0%" stop-color="#10345c"/>
+      <stop offset="100%" stop-color="#051326"/>
+    </radialGradient>
+    <linearGradient id="goldS" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f5d77f"/>
+      <stop offset="100%" stop-color="#d4af37"/>
+    </linearGradient>
+    <linearGradient id="furS" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#f3d8a8"/>
+      <stop offset="100%" stop-color="#b88d55"/>
+    </linearGradient>
+    <linearGradient id="beakS" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#ea580c"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Deep navy squircle (ultra-clean for 16-32px) -->
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#bgS)" stroke="#14b8a6" stroke-width="2" stroke-opacity="0.75"/>
+
+  <!-- Bold Tux head silhouette -->
+  <ellipse cx="32" cy="39" rx="19" ry="18" fill="#0f172a"/>
+  <!-- Bright white face mask -->
+  <path d="M 17 39 C 17 29, 25 27, 32 32 C 39 27, 47 29, 47 39 C 47 49, 40 55, 32 56 C 24 55, 17 49, 17 39 Z" fill="#f8fafc"/>
+
+  <!-- Crisp eyes -->
+  <ellipse cx="25.5" cy="38" rx="3.6" ry="4.4" fill="#0f172a"/>
+  <ellipse cx="38.5" cy="38" rx="3.6" ry="4.4" fill="#0f172a"/>
+  <circle cx="26.7" cy="36.5" r="1.4" fill="#ffffff"/>
+  <circle cx="39.7" cy="36.5" r="1.4" fill="#ffffff"/>
+
+  <!-- Bold smiling orange beak -->
+  <path d="M 24 44 Q 32 39 40 44 Q 32 52 24 44 Z" fill="url(#beakS)" stroke="#7c2d12" stroke-width="1"/>
+
+  <!-- Turquoise börk dome -->
+  <path d="M 16 25 C 18 11, 46 11, 48 25 Z" fill="#0d8a81" stroke="#2dd4bf" stroke-width="1.2"/>
+  <circle cx="32" cy="10" r="2.6" fill="url(#goldS)"/>
+
+  <!-- Warm fur brim -->
+  <path d="M 10 28 C 10 20, 20 18, 32 18 C 44 18, 54 20, 54 28 C 53 32, 49 33, 46 30 C 40 27, 24 27, 18 30 C 15 33, 11 32, 10 28 Z" fill="url(#furS)" stroke="#8c673a" stroke-width="1.2"/>
+
+  <!-- Gold crescent medallion -->
+  <circle cx="32" cy="22" r="5.2" fill="#0b2545" stroke="url(#goldS)" stroke-width="1.5"/>
+  <circle cx="32" cy="22" r="2.2" fill="#f5d77f"/>
+</svg>

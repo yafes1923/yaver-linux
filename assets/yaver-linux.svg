@@ -1,88 +1,86 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
   <defs>
-    <radialGradient id="bgGrad" cx="50%" cy="44%" r="65%">
-      <stop offset="0%" stop-color="#0a1938"/>
-      <stop offset="60%" stop-color="#050d22"/>
-      <stop offset="100%" stop-color="#020612"/>
+    <radialGradient id="bgNavy" cx="50%" cy="42%" r="65%">
+      <stop offset="0%" stop-color="#10345c"/>
+      <stop offset="62%" stop-color="#0b2545"/>
+      <stop offset="100%" stop-color="#051326"/>
     </radialGradient>
-
-    <radialGradient id="softGlow" cx="54%" cy="46%" r="44%">
-      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.28"/>
-      <stop offset="55%" stop-color="#2563eb" stop-opacity="0.12"/>
-      <stop offset="100%" stop-color="#020612" stop-opacity="0"/>
-    </radialGradient>
-
-    <!-- Left upper ribbon arm: crisp ice-white fading to cool slate-blue -->
-    <linearGradient id="leftArmGrad" x1="15%" y1="10%" x2="80%" y2="95%">
-      <stop offset="0%" stop-color="#f8fafc"/>
-      <stop offset="52%" stop-color="#cbd5e1"/>
-      <stop offset="100%" stop-color="#3b82f6"/>
+    <linearGradient id="goldGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f5d77f"/>
+      <stop offset="50%" stop-color="#d4af37"/>
+      <stop offset="100%" stop-color="#9e7b1b"/>
     </linearGradient>
-
-    <!-- Lower stem ribbon fold: deep shadow under fold fading to luminous silver-blue -->
-    <linearGradient id="stemGrad" x1="55%" y1="5%" x2="35%" y2="95%">
-      <stop offset="0%" stop-color="#1e3a8a"/>
-      <stop offset="42%" stop-color="#60a5fa"/>
-      <stop offset="82%" stop-color="#dbeafe"/>
-      <stop offset="100%" stop-color="#f8fafc"/>
+    <linearGradient id="turqGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2dd4bf"/>
+      <stop offset="55%" stop-color="#14b8a6"/>
+      <stop offset="100%" stop-color="#0d7a72"/>
     </linearGradient>
-
-    <!-- Sweeping right-to-bottom front ribbon: luminous white -> electric cyan -> turquoise -->
-    <linearGradient id="rightRibbonGrad" x1="12%" y1="88%" x2="88%" y2="12%">
-      <stop offset="0%" stop-color="#f8fafc"/>
-      <stop offset="38%" stop-color="#e0f2fe"/>
-      <stop offset="68%" stop-color="#38bdf8"/>
-      <stop offset="100%" stop-color="#06f6ff"/>
+    <linearGradient id="furGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#f3d8a8"/>
+      <stop offset="65%" stop-color="#d4ad76"/>
+      <stop offset="100%" stop-color="#a8804e"/>
     </linearGradient>
-
-    <!-- Top-left tapered orbital swoosh -->
-    <linearGradient id="arcTopGrad" x1="0%" y1="85%" x2="90%" y2="5%">
-      <stop offset="0%" stop-color="#1d4ed8" stop-opacity="0.0"/>
-      <stop offset="35%" stop-color="#2563eb" stop-opacity="0.9"/>
-      <stop offset="72%" stop-color="#22d3ee" stop-opacity="1.0"/>
-      <stop offset="100%" stop-color="#67e8f9" stop-opacity="0.0"/>
+    <linearGradient id="beakGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#ea580c"/>
     </linearGradient>
-
-    <!-- Bottom-right tapered orbital swoosh -->
-    <linearGradient id="arcBotGrad" x1="5%" y1="90%" x2="95%" y2="10%">
-      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.0"/>
-      <stop offset="45%" stop-color="#06b6d4" stop-opacity="0.95"/>
-      <stop offset="80%" stop-color="#38bdf8" stop-opacity="0.9"/>
-      <stop offset="100%" stop-color="#2563eb" stop-opacity="0.0"/>
+    <linearGradient id="bodyDark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#263547"/>
+      <stop offset="100%" stop-color="#0f172a"/>
     </linearGradient>
-
-    <!-- 4-point AI spark gradient -->
-    <radialGradient id="sparkGrad" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#ecfeff"/>
-      <stop offset="55%" stop-color="#22d3ee"/>
-      <stop offset="100%" stop-color="#0284c7"/>
-    </radialGradient>
   </defs>
 
-  <!-- Deep midnight navy rounded squircle -->
-  <rect x="4" y="4" width="248" height="248" rx="56" fill="url(#bgGrad)"/>
-  <rect x="4" y="4" width="248" height="248" rx="56" fill="none" stroke="#172d59" stroke-width="2.5" opacity="0.75"/>
-  <circle cx="130" cy="126" r="102" fill="url(#softGlow)"/>
+  <!-- Deep navy rounded squircle with subtle turquoise edge -->
+  <rect x="6" y="6" width="244" height="244" rx="56" fill="url(#bgNavy)" stroke="#14b8a6" stroke-width="3.5" stroke-opacity="0.72"/>
 
-  <!-- Sweeping tapered orbital energy arcs (upper-left & lower-right crescents) -->
-  <path d="M 60 184 C 24 140, 32 72, 82 44 C 110 28, 146 28, 174 44 C 144 35, 110 38, 84 54 C 44 80, 36 138, 60 184 Z"
-        fill="url(#arcTopGrad)"/>
-  <path d="M 198 118 C 204 166, 170 212, 118 218 C 102 220, 88 218, 76 213 C 96 215, 114 214, 130 208 C 170 194, 194 158, 198 118 Z"
-        fill="url(#arcBotGrad)"/>
+  <!-- Outer circular & 8-point Seljuk star geometric frame -->
+  <circle cx="128" cy="132" r="96" fill="none" stroke="url(#turqGrad)" stroke-width="5" opacity="0.9"/>
+  <circle cx="128" cy="132" r="88" fill="none" stroke="url(#goldGrad)" stroke-width="3" opacity="0.85"/>
+  <g fill="none" stroke="url(#goldGrad)" stroke-width="4" stroke-linejoin="miter" opacity="0.92">
+    <rect x="64" y="68" width="128" height="128" rx="4"/>
+    <rect x="64" y="68" width="128" height="128" rx="4" transform="rotate(45 128 132)" stroke="url(#turqGrad)" stroke-width="3.5"/>
+  </g>
+  <!-- Dark interior medallion behind penguin for crisp contrast -->
+  <circle cx="128" cy="132" r="80" fill="#071930"/>
 
-  <!-- Back-left arm of the sculpted 'Y' -->
-  <path d="M 66 78 L 100 78 C 108 78, 114 82, 119 90 L 146 132 L 122 152 L 66 78 Z"
-        fill="url(#leftArmGrad)"/>
+  <!-- Top crescent emblem on frame -->
+  <path d="M 128 22 A 13 13 0 1 0 128 48 A 10 10 0 1 1 128 22 Z" transform="rotate(-90 128 35)" fill="url(#goldGrad)"/>
 
-  <!-- Lower folded stem tail of the sculpted 'Y' -->
-  <path d="M 122 142 L 152 126 L 138 190 C 136 200, 128 206, 118 209 L 86 218 L 116 154 Z"
-        fill="url(#stemGrad)"/>
+  <!-- Tux penguin torso + turquoise Seljuk kaftan -->
+  <path d="M 68 202 C 68 158, 92 140, 128 140 C 164 140, 188 158, 188 202 C 172 214, 152 220, 128 220 C 104 220, 84 214, 68 202 Z" fill="url(#bodyDark)"/>
+  <!-- Turquoise kaftan vest -->
+  <path d="M 78 198 C 80 162, 98 148, 128 148 C 158 148, 176 162, 178 198 C 164 210, 146 216, 128 216 C 110 216, 92 210, 78 198 Z" fill="url(#turqGrad)"/>
+  <!-- Kaftan gold lapel V-trim & vertical sash -->
+  <path d="M 96 150 L 128 184 L 160 150" fill="none" stroke="url(#goldGrad)" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="128" y1="184" x2="128" y2="216" stroke="url(#goldGrad)" stroke-width="6.5"/>
+  <!-- Subtle Seljuk geometric motif on kaftan -->
+  <path d="M 142 182 L 154 174 L 160 184 L 148 192 Z" fill="none" stroke="#f5d77f" stroke-width="2.2" opacity="0.9"/>
+  <!-- Polite folded flipper (Yaver salute) -->
+  <path d="M 70 198 C 72 174, 96 168, 126 172 C 138 174, 142 184, 134 191 C 118 200, 90 202, 70 198 Z" fill="url(#bodyDark)" stroke="#334155" stroke-width="2"/>
 
-  <!-- Front sweeping ribbon (from bottom-left tip curving up-right into luminous cyan blade) -->
-  <path d="M 86 218 C 94 176, 114 134, 140 94 C 148 80, 158 72, 174 72 L 204 72 C 186 98, 168 124, 148 140 C 122 160, 102 184, 86 218 Z"
-        fill="url(#rightRibbonGrad)"/>
+  <!-- Penguin head -->
+  <ellipse cx="128" cy="118" rx="40" ry="38" fill="url(#bodyDark)"/>
+  <!-- Crisp white face mask -->
+  <path d="M 98 118 C 98 98, 114 94, 128 104 C 142 94, 158 98, 158 118 C 158 139, 144 152, 128 154 C 112 152, 98 139, 98 118 Z" fill="#f8fafc"/>
 
-  <!-- Crisp 4-point AI energy star spark at upper right -->
-  <path d="M 192 26 C 193 42, 197 46, 213 47 C 197 48, 193 52, 192 68 C 191 52, 187 48, 171 47 C 187 46, 191 42, 192 26 Z"
-        fill="url(#sparkGrad)"/>
+  <!-- Friendly expressive eyes -->
+  <ellipse cx="114" cy="116" rx="7.5" ry="9.5" fill="#0f172a"/>
+  <ellipse cx="142" cy="116" rx="7.5" ry="9.5" fill="#0f172a"/>
+  <circle cx="116.5" cy="112.5" r="2.8" fill="#ffffff"/>
+  <circle cx="144.5" cy="112.5" r="2.8" fill="#ffffff"/>
+
+  <!-- Smiling orange beak -->
+  <path d="M 113 128 Q 128 118 143 128 Q 128 143 113 128 Z" fill="url(#beakGrad)" stroke="#7c2d12" stroke-width="1.8" stroke-linejoin="round"/>
+  <path d="M 116 128 Q 128 134 140 128" fill="none" stroke="#7c2d12" stroke-width="1.8" stroke-linecap="round"/>
+
+  <!-- Turkic Börk dome (deep teal/navy) -->
+  <path d="M 94 90 C 98 62, 158 62, 162 90 Z" fill="#0f4c5c" stroke="#14b8a6" stroke-width="2"/>
+  <!-- Top finial on börk -->
+  <circle cx="128" cy="60" r="5" fill="url(#goldGrad)"/>
+  <!-- Warm fur brim of the börk -->
+  <path d="M 82 96 C 80 80, 102 74, 128 74 C 154 74, 176 80, 174 96 C 172 104, 164 106, 158 101 C 146 93, 110 93, 98 101 C 92 106, 84 104, 82 96 Z" fill="url(#furGrad)" stroke="#8c673a" stroke-width="2"/>
+  <!-- Gold crescent & star medallion on front of börk -->
+  <circle cx="128" cy="83" r="11" fill="#0b2545" stroke="url(#goldGrad)" stroke-width="2.5"/>
+  <path d="M 128 76 A 6.5 6.5 0 1 0 128 89 A 5 5 0 1 1 128 76 Z" transform="rotate(-90 128 82.5)" fill="url(#goldGrad)"/>
+  <polygon points="128,77 129.2,80.2 132.5,80.2 129.8,82.1 130.8,85.2 128,83.3 125.2,85.2 126.2,82.1 123.5,80.2 126.8,80.2" fill="#f5d77f"/>
 </svg>

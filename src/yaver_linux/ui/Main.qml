@@ -91,7 +91,7 @@ ApplicationWindow {
                 objectName: "titleBarLogo"
                 Layout.preferredWidth: 18
                 Layout.preferredHeight: 18
-                source: Qt.resolvedUrl("../../../assets/yaver-linux.svg")
+                source: Qt.resolvedUrl("../../../assets/yaver-linux-small.svg")
                 sourceSize.width: 36
                 sourceSize.height: 36
                 fillMode: Image.PreserveAspectFit
