@@ -86,12 +86,11 @@ class YaverV3ViewsAndHonestyTests(unittest.TestCase):
     def test_original_svg_logo_and_integrated_dark_wayland_titlebar(self) -> None:
         root = Path(__file__).resolve().parents[1]
         logo = (root / "assets" / "yaver-linux.svg").read_text(encoding="utf-8")
-        small_logo = (root / "assets" / "yaver-linux-small.svg").read_text(encoding="utf-8")
+        png_logo = root / "assets" / "yaver-linux.png"
         tray = (root / "src" / "yaver_linux" / "assets" / "yaver-tray-active.svg").read_text(encoding="utf-8")
         main_qml = (root / "src" / "yaver_linux" / "ui" / "Main.qml").read_text(encoding="utf-8")
         self.assertIn("<svg", logo)
-        self.assertIn("turqGrad", logo)
-        self.assertIn("<svg", small_logo)
+        self.assertTrue(png_logo.is_file())
         self.assertIn("<svg", tray)
         self.assertIn("FramelessWindowHint", main_qml)
         self.assertIn("customTitleBar", main_qml)

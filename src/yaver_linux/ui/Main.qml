@@ -89,13 +89,14 @@ ApplicationWindow {
 
             Image {
                 objectName: "titleBarLogo"
-                Layout.preferredWidth: 18
-                Layout.preferredHeight: 18
-                source: Qt.resolvedUrl("../../../assets/yaver-linux-small.svg")
-                sourceSize.width: 36
-                sourceSize.height: 36
+                Layout.preferredWidth: 20
+                Layout.preferredHeight: 20
+                source: Qt.resolvedUrl("../../../assets/yaver-linux.png")
+                sourceSize.width: 40
+                sourceSize.height: 40
                 fillMode: Image.PreserveAspectFit
                 smooth: true
+                mipmap: true
             }
             Text {
                 objectName: "titleBarText"
@@ -203,16 +204,17 @@ ApplicationWindow {
             RowLayout {
                 Layout.topMargin: 12; spacing: 12
                 Rectangle {
-                    width: window.height < 850 ? 40 : 50; height: width; radius: 12; color: theme.background; border.color: theme.accentBorder; clip: true
+                    width: window.height < 850 ? 44 : 52; height: width; radius: 12; color: "transparent"; border.width: 0; clip: true
                     Image {
                         id: sidebarLogo
                         objectName: "sidebarLogo"
-                        anchors.fill: parent; anchors.margins: 2
-                        source: Qt.resolvedUrl("../../../assets/yaver-linux.svg")
-                        sourceSize.width: 100
-                        sourceSize.height: 100
+                        anchors.fill: parent
+                        source: Qt.resolvedUrl("../../../assets/yaver-linux.png")
+                        sourceSize.width: 104
+                        sourceSize.height: 104
                         fillMode: Image.PreserveAspectFit
                         smooth: true
+                        mipmap: true
                     }
                     Text {
                         objectName: "sidebarLogoFallback"

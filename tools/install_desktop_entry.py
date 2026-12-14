@@ -12,20 +12,30 @@ PNG_SIZES = (16, 24, 32, 48, 128, 256, 512)
 
 def _render_png_icons(icon_src: Path, xdg_data: Path, small_icon_src: Path | None = None) -> list[Path]:
     created: list[Path] = []
+    png_master = ROOT / 'assets/yaver-linux.png'
     try:
+        if png_master.is_file():
+            from PIL import Image
+            base = Image.open(png_master).convert('RGBA')
+            for sz in PNG_SIZES:
+                out_dir = xdg_data / f'icons/hicolor/{sz}x{sz}/apps'
+                out_dir.mkdir(parents=True, exist_ok=True)
+                dst = out_dir / 'yaver-linux.png'
+                base.resize((sz, sz), Image.Resampling.LANCZOS).save(dst, 'PNG', optimize=True)
+                os.chmod(dst, 0o644)
+                created.append(dst)
+            return created
         os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
         from PySide6.QtGui import QGuiApplication, QIcon
         app = QGuiApplication.instance() or QGuiApplication(['yaver-icon-gen'])
         icon_large = QIcon(str(icon_src))
-        icon_small = QIcon(str(small_icon_src)) if (small_icon_src and small_icon_src.is_file()) else icon_large
         if icon_large.isNull():
             return created
         for sz in PNG_SIZES:
             out_dir = xdg_data / f'icons/hicolor/{sz}x{sz}/apps'
             out_dir.mkdir(parents=True, exist_ok=True)
             dst = out_dir / 'yaver-linux.png'
-            chosen = icon_small if sz <= 32 else icon_large
-            pm = chosen.pixmap(sz, sz)
+            pm = icon_large.pixmap(sz, sz)
             if not pm.isNull():
                 pm.save(str(dst), 'PNG')
                 os.chmod(dst, 0o644)
