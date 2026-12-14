@@ -83,6 +83,23 @@ class YaverV3ViewsAndHonestyTests(unittest.TestCase):
         self.assertIn("side_effect_app", src)
         self.assertIn("side_effect_warning", src)
 
+    def test_original_svg_logo_and_integrated_dark_wayland_titlebar(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        logo = (root / "assets" / "yaver-linux.svg").read_text(encoding="utf-8")
+        tray = (root / "src" / "yaver_linux" / "assets" / "yaver-tray-active.svg").read_text(encoding="utf-8")
+        main_qml = (root / "src" / "yaver_linux" / "ui" / "Main.qml").read_text(encoding="utf-8")
+        self.assertIn("<svg", logo)
+        self.assertIn("yGrad", logo)
+        self.assertIn("<svg", tray)
+        self.assertIn("FramelessWindowHint", main_qml)
+        self.assertIn("customTitleBar", main_qml)
+        self.assertIn("startSystemMove", main_qml)
+        self.assertIn("startSystemResize", main_qml)
+        self.assertIn("winMinimizeBtn", main_qml)
+        self.assertIn("winMaximizeBtn", main_qml)
+        self.assertIn("winCloseBtn", main_qml)
+        self.assertIn("#dc2626", main_qml)
+
 
 if __name__ == "__main__":
     unittest.main()

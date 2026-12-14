@@ -6,6 +6,7 @@ import QtQuick.Window
 ApplicationWindow {
     id: window
     Theme { id: theme }
+    flags: Qt.Window | Qt.FramelessWindowHint
     width: 1420; height: 940
     minimumWidth: 760; minimumHeight: 700
     property bool backgroundLaunch: false
@@ -43,12 +44,158 @@ ApplicationWindow {
     palette.highlight: theme.accentBorder
     Shortcut { objectName: "stopSpeechShortcut"; sequence: "Ctrl+Shift+Space"; context: Qt.ApplicationShortcut; onActivated: backend.voice.interruptSpeech() }
 
+    // Integrated sleek dark navy/black Wayland-native titlebar (replaces grey SSD bar without altering KDE theme)
+    Rectangle {
+        id: customTitleBar
+        objectName: "customTitleBar"
+        visible: !window.yaverFullscreen
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        height: visible ? 34 : 0
+        z: 50
+        gradient: Gradient {
+            GradientStop { position: 0.0; color: "#070d1c" }
+            GradientStop { position: 1.0; color: "#040812" }
+        }
+        Rectangle {
+            anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+            height: 1; color: theme.borderSubtle
+        }
+
+        // Native Wayland window drag & double-click maximize/restore area
+        MouseArea {
+            id: titleDragArea
+            objectName: "titleDragArea"
+            anchors.fill: parent
+            anchors.rightMargin: windowControlsRow.width + 6
+            acceptedButtons: Qt.LeftButton
+            onPressed: function(mouse) {
+                if (mouse.button === Qt.LeftButton && window.startSystemMove) {
+                    window.startSystemMove()
+                }
+            }
+            onDoubleClicked: {
+                if (window.visibility === Window.Maximized) window.showNormal()
+                else window.showMaximized()
+            }
+        }
+
+        RowLayout {
+            anchors.fill: parent
+            anchors.leftMargin: 12
+            anchors.rightMargin: 4
+            spacing: 8
+
+            Image {
+                objectName: "titleBarLogo"
+                Layout.preferredWidth: 18
+                Layout.preferredHeight: 18
+                source: Qt.resolvedUrl("../../../assets/yaver-linux.svg")
+                sourceSize.width: 36
+                sourceSize.height: 36
+                fillMode: Image.PreserveAspectFit
+                smooth: true
+            }
+            Text {
+                objectName: "titleBarText"
+                text: "Yaver Linux"
+                color: "#cbd5e1"
+                font.pixelSize: 12
+                font.weight: Font.Medium
+                font.letterSpacing: 0.4
+            }
+            Item { Layout.fillWidth: true }
+
+            Row {
+                id: windowControlsRow
+                spacing: 2
+                Layout.alignment: Qt.AlignVCenter
+
+                // Minimize
+                Rectangle {
+                    objectName: "winMinimizeBtn"
+                    width: 36; height: 26; radius: 6
+                    color: minMouse.containsMouse ? "#1e293b" : "transparent"
+                    Accessible.role: Accessible.Button
+                    Accessible.name: "Pencereyi küçült"
+                    Accessible.onPressAction: window.showMinimized()
+                    Rectangle {
+                        anchors.centerIn: parent
+                        anchors.verticalCenterOffset: 2
+                        width: 10; height: 1.5; radius: 1
+                        color: minMouse.containsMouse ? "#f8fafc" : "#94a3b8"
+                    }
+                    MouseArea {
+                        id: minMouse
+                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: window.showMinimized()
+                    }
+                }
+
+                // Maximize / Restore
+                Rectangle {
+                    objectName: "winMaximizeBtn"
+                    width: 36; height: 26; radius: 6
+                    color: maxMouse.containsMouse ? "#1e293b" : "transparent"
+                    Accessible.role: Accessible.Button
+                    Accessible.name: window.visibility === Window.Maximized ? "Pencereyi eski boyutuna getir" : "Pencereyi büyüt"
+                    Accessible.onPressAction: window.visibility === Window.Maximized ? window.showNormal() : window.showMaximized()
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: 10; height: 10; radius: 2
+                        color: "transparent"
+                        border.width: 1.4
+                        border.color: maxMouse.containsMouse ? "#f8fafc" : "#94a3b8"
+                    }
+                    MouseArea {
+                        id: maxMouse
+                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: window.visibility === Window.Maximized ? window.showNormal() : window.showMaximized()
+                    }
+                }
+
+                // Close (turns red on hover)
+                Rectangle {
+                    objectName: "winCloseBtn"
+                    width: 38; height: 26; radius: 6
+                    color: closeMouse.containsMouse ? "#dc2626" : "transparent"
+                    Accessible.role: Accessible.Button
+                    Accessible.name: "Pencereyi kapat"
+                    Accessible.onPressAction: window.close()
+                    Canvas {
+                        anchors.centerIn: parent
+                        width: 10; height: 10
+                        property color strokeColor: closeMouse.containsMouse ? "#ffffff" : "#94a3b8"
+                        onStrokeColorChanged: requestPaint()
+                        onPaint: {
+                            var ctx = getContext("2d")
+                            ctx.clearRect(0, 0, width, height)
+                            ctx.strokeStyle = strokeColor
+                            ctx.lineWidth = 1.5
+                            ctx.lineCap = "round"
+                            ctx.beginPath()
+                            ctx.moveTo(1.5, 1.5); ctx.lineTo(8.5, 8.5)
+                            ctx.moveTo(8.5, 1.5); ctx.lineTo(1.5, 8.5)
+                            ctx.stroke()
+                        }
+                    }
+                    MouseArea {
+                        id: closeMouse
+                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: window.close()
+                    }
+                }
+            }
+        }
+    }
+
     Rectangle {
         id: sidebar; objectName: "navigationPanel"
         visible: backend.navigationOpen && !window.yaverFullscreen
         width: (backend.navigationOpen && !window.yaverFullscreen) ? (window.width < 950 ? 180 : Math.max(210,Math.min(244, window.width * .17))) : 0
         clip: true
-        anchors.top: parent.top; anchors.bottom: parent.bottom; anchors.left: parent.left
+        anchors.top: customTitleBar.bottom; anchors.bottom: parent.bottom; anchors.left: parent.left
         color: theme.sidebar
         Rectangle { width: 1; anchors.right: parent.right; height: parent.height; color: theme.borderSubtle }
         ColumnLayout {
@@ -157,10 +304,10 @@ ApplicationWindow {
 
     ColumnLayout {
         id: workspace
-        anchors.left: sidebar.right; anchors.right: parent.right; anchors.top: parent.top; anchors.bottom: parent.bottom
+        anchors.left: sidebar.right; anchors.right: parent.right; anchors.top: customTitleBar.bottom; anchors.bottom: parent.bottom
         anchors.leftMargin: window.yaverFullscreen ? 0 : (window.width < 950 ? 16 : 26)
         anchors.rightMargin: window.yaverFullscreen ? 0 : (window.width < 950 ? 16 : 26)
-        anchors.topMargin: window.yaverFullscreen ? 0 : 24
+        anchors.topMargin: window.yaverFullscreen ? 0 : 18
         anchors.bottomMargin: window.yaverFullscreen ? 0 : 14
         spacing: window.yaverFullscreen ? 0 : (window.height < 850 ? 10 : 16)
         Loader {
@@ -254,5 +401,33 @@ ApplicationWindow {
             text: "Yaver normal kullanıcı olarak çalışmaya devam eder. Paket değişiklikleri ve kritik sistem işlemleri için ayrıca onay vermen gerekir. Sistem yetkilendirmesi gerekirse şifreni yalnızca sistemin kendi penceresine gir."
             wrapMode: Text.WordWrap; color: theme.textSecondary; font.pixelSize: 13
         }
+    }
+
+    // Subtle 1px outer frame & native Wayland 8-edge resize handles when windowed
+    Rectangle {
+        visible: !window.yaverFullscreen && window.visibility === Window.Windowed
+        anchors.fill: parent
+        color: "transparent"
+        border.width: 1
+        border.color: "#1e293b"
+        z: 90
+    }
+    Item {
+        id: waylandResizeHandles
+        objectName: "waylandResizeHandles"
+        visible: !window.yaverFullscreen && window.visibility === Window.Windowed
+        anchors.fill: parent
+        z: 100
+        readonly property int edgeSize: 6
+        readonly property int cornerSize: 10
+
+        MouseArea { anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom; anchors.topMargin: parent.cornerSize; anchors.bottomMargin: parent.cornerSize; width: parent.edgeSize; cursorShape: Qt.SizeHorCursor; onPressed: if (window.startSystemResize) window.startSystemResize(Qt.LeftEdge) }
+        MouseArea { anchors.right: parent.right; anchors.top: parent.top; anchors.bottom: parent.bottom; anchors.topMargin: parent.cornerSize; anchors.bottomMargin: parent.cornerSize; width: parent.edgeSize; cursorShape: Qt.SizeHorCursor; onPressed: if (window.startSystemResize) window.startSystemResize(Qt.RightEdge) }
+        MouseArea { anchors.top: parent.top; anchors.left: parent.left; anchors.right: parent.right; anchors.leftMargin: parent.cornerSize; anchors.rightMargin: parent.cornerSize; height: parent.edgeSize; cursorShape: Qt.SizeVerCursor; onPressed: if (window.startSystemResize) window.startSystemResize(Qt.TopEdge) }
+        MouseArea { anchors.bottom: parent.bottom; anchors.left: parent.left; anchors.right: parent.right; anchors.leftMargin: parent.cornerSize; anchors.rightMargin: parent.cornerSize; height: parent.edgeSize; cursorShape: Qt.SizeVerCursor; onPressed: if (window.startSystemResize) window.startSystemResize(Qt.BottomEdge) }
+        MouseArea { anchors.left: parent.left; anchors.top: parent.top; width: parent.cornerSize; height: parent.cornerSize; cursorShape: Qt.SizeFDiagCursor; onPressed: if (window.startSystemResize) window.startSystemResize(Qt.LeftEdge | Qt.TopEdge) }
+        MouseArea { anchors.right: parent.right; anchors.top: parent.top; width: parent.cornerSize; height: parent.cornerSize; cursorShape: Qt.SizeBDiagCursor; onPressed: if (window.startSystemResize) window.startSystemResize(Qt.RightEdge | Qt.TopEdge) }
+        MouseArea { anchors.left: parent.left; anchors.bottom: parent.bottom; width: parent.cornerSize; height: parent.cornerSize; cursorShape: Qt.SizeBDiagCursor; onPressed: if (window.startSystemResize) window.startSystemResize(Qt.LeftEdge | Qt.BottomEdge) }
+        MouseArea { anchors.right: parent.right; anchors.bottom: parent.bottom; width: parent.cornerSize; height: parent.cornerSize; cursorShape: Qt.SizeFDiagCursor; onPressed: if (window.startSystemResize) window.startSystemResize(Qt.RightEdge | Qt.BottomEdge) }
     }
 }
