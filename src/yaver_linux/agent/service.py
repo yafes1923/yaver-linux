@@ -26,6 +26,7 @@ from .mcp_client import McpManager
 from .media_control import MprisMediaService
 from .observation import UnifiedObserver
 from .operational_memory import OperationalMemoryStore
+from .authorization import AuthorizationEngine, AuthorizationRequest, AuthorizationDecision
 from .policy import PermissionGate
 from .portal_input import WaylandPortalInputController
 from .registry import CapabilityRegistry
@@ -70,7 +71,9 @@ class AgentService(QObject):
         self.runtime_dir = Path(runtime_dir)
         self._memory_service = memory_service
         self.registry = CapabilityRegistry()
+        self.auth_engine = AuthorizationEngine(db_path=self.runtime_dir / "authorization.sqlite3")
         self.gate = PermissionGate(self.registry)
+        self.gate._auth_engine = self.auth_engine
         self.files = FileOperationService(
             base_root=workspace_root,
             state_dir=self.runtime_dir,
@@ -1535,9 +1538,34 @@ class AgentService(QObject):
         """Return safely preserved interrupted tasks (never auto-replayed)."""
         return self.task_context.list_interrupted(conversation_id=conversation_id)
 
+    def begin_task_scope(
+        self,
+        *,
+        conversation_id: str,
+        user_query: str,
+        mode: Mode | None = None,
+        origin: TrustBoundary = TrustBoundary.USER,
+        provider: str = "",
+    ):
+        """Merkezi Tam Yetki V3 görev kapsamı başlatır veya devam turunda korur."""
+        eff_mode = mode if mode is not None else self._mode
+        return self.auth_engine.begin_task_scope(
+            conversation_id=conversation_id,
+            user_query=user_query,
+            mode=eff_mode,
+            origin=origin,
+            provider=provider,
+        )
+
+    def mark_injection_tainted(self, conversation_id: str, reason: str, *, provider: str = "") -> None:
+        """Dış içerikte prompt-injection saptandığında merkezi yetki kapsamını lekeler."""
+        self.auth_engine.mark_tainted(conversation_id, reason, provider=provider)
+
     def set_mode(self, mode: Mode) -> None:
         if self._mode != mode:
             self.gate.clear()
+            if mode is Mode.ADVICE:
+                self.auth_engine.revoke_elevated_grants("mode_downgrade")
             # Switching to Advice IMMEDIATELY terminates physical desktop control authorization.
             # Switching back to Root NEVER silently re-enables an observation-only session.
             if mode is Mode.ADVICE and (self.portal_input.active or self.portal_input.pending):

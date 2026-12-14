@@ -774,6 +774,9 @@ def should_bypass_redundant_root_approval(
     allow_low_risk_root: bool = False,
     user_query: str = "",
     tainted_by_injection: bool = False,
+    auth_engine=None,
+    provider: str = "",
+    desktop_control_active: bool = False,
 ) -> bool:
     """Shared risk-based authorization policy (Root Permission Architecture V2).
 
@@ -798,6 +801,29 @@ def should_bypass_redundant_root_approval(
         return False
     if tainted_by_injection:
         return False
+    from .authorization import AuthorizationEngine, AuthorizationRequest
+    if isinstance(auth_engine, AuthorizationEngine):
+        dec = auth_engine.authorize(
+            AuthorizationRequest(
+                capability=capability,
+                params=params if isinstance(params, dict) else {},
+                mode=mode,
+                spec=spec,
+                origin=TrustBoundary.USER,
+                conversation_id=conversation_id,
+                provider=provider,
+                workspace_root=workspace_root,
+                user_query=user_query,
+                allow_low_risk_root=bool(allow_low_risk_root),
+                tainted_by_injection=bool(tainted_by_injection),
+                file_service=file_service,
+                desktop_service=desktop_service,
+                admin_service=admin_service,
+                desktop_control_active=bool(desktop_control_active),
+                verdict=verdict,
+            )
+        )
+        return bool(dec.outcome in ("allow", "allow_direct_root"))
     v_cat = getattr(verdict, "category", "")
     if v_cat in ("privacy_credentials", "financial_safety"):
         return False
@@ -990,6 +1016,7 @@ class PermissionGate:
         self._admin_service = admin_service
         self._file_service = file_service
         self._desktop_service = desktop_service
+        self._auth_engine = None
         self._approvals: dict[str, ApprovalRecord] = {}
 
     def clear(self) -> None:

@@ -54,6 +54,7 @@ from .contracts import (
     SchemaValidationError,
     StepResult,
     StepState,
+    TrustBoundary,
     UntrustedContent,
 )
 from .executor import ExecutionHandle
@@ -221,6 +222,7 @@ class YaverCoreMcpServer:
         self._allow_screen_tools = True
         self._allow_approved_low_medium: bool = False
         self._turn_injection_tainted: bool = False
+        self._provider_name: str = "mcp_core"
 
         self._waiters: dict[str, _PendingMcpWaiter] = {}
         self._running_handles: dict[str, ExecutionHandle] = {}
@@ -301,6 +303,7 @@ class YaverCoreMcpServer:
         scope: str = "chat",
         allow_browser_tools: bool = True,
         user_query: str = "",
+        provider_name: str = "mcp_core",
     ) -> int:
         with self._lock:
             self._revoke_all_waiters_locked("Yeni tur başlatıldığı için önceki bekleyen onaylar iptal edildi.")
@@ -318,6 +321,7 @@ class YaverCoreMcpServer:
             self._allow_screen_tools = bool(allow_screen_tools)
             self._allow_approved_low_medium = bool(allow_approved_low_medium)
             self._turn_injection_tainted = False
+            self._provider_name = str(provider_name or "mcp_core")[:64]
             self._user_query = str(user_query or "")[:800]
             self._turn_records.clear()
             self._turn_verified_actions.clear()
@@ -836,9 +840,50 @@ class YaverCoreMcpServer:
             self._log("mcp_yetki_engel", f"{capability}: {msg}")
             return _deny_and_record(capability, DenialSource.YAVER_POLICY, msg)
 
+        from .authorization import AuthorizationEngine, AuthorizationRequest
+        auth_engine = getattr(self._agent, "auth_engine", None)
+        desktop_ctrl_active = bool(
+            getattr(getattr(self._agent, "portal_input", None), "active", False) and mode is Mode.ROOT
+        )
         needs_approval = bool(gate_decision.requires_approval or (verdict.decision == "require_approval"))
         bypassed_root_approval = False
-        if needs_approval:
+        auth_decision = None
+        if isinstance(auth_engine, AuthorizationEngine):
+            auth_decision = auth_engine.authorize(
+                AuthorizationRequest(
+                    capability=capability,
+                    params=validated,
+                    mode=mode,
+                    spec=spec,
+                    origin=TrustBoundary.USER,
+                    conversation_id=cid,
+                    provider=self._provider_name or "mcp_core",
+                    workspace_root=file_root,
+                    user_query=user_query,
+                    allow_low_risk_root=bool(allow_low_med),
+                    tainted_by_injection=bool(self._turn_injection_tainted),
+                    file_service=getattr(self._agent, "files", None),
+                    desktop_service=getattr(self._agent, "desktop", None),
+                    admin_service=getattr(self._agent, "system_admin", None),
+                    desktop_control_active=desktop_ctrl_active,
+                    verdict=verdict,
+                )
+            )
+            if not auth_decision.allowed:
+                msg = auth_decision.suggestion_preview_tr or auth_decision.user_reason_tr or "Merkezi yetki motoru bu işlemi reddetti."
+                self._log("mcp_yetki_engel", f"{capability} [{auth_decision.rule_id}]: {auth_decision.technical_reason}"[:300])
+                return _deny_and_record(capability, DenialSource.YAVER_POLICY, msg)
+            needs_approval = bool(auth_decision.requires_approval)
+            if auth_decision.direct_root:
+                bypassed_root_approval = True
+                self._log(
+                    "root_dogrudan_onay",
+                    f"{capability} [{auth_decision.rule_id}] scope={auth_decision.scope_id or '-'}: {auth_decision.technical_reason}"[:300],
+                )
+                reg_direct = getattr(self._agent, "register_direct_root_plan", None)
+                if callable(reg_direct):
+                    reg_direct(call_id, plan, persist=scope != "attachment")
+        elif needs_approval:
             from .policy import should_bypass_redundant_root_approval
             if should_bypass_redundant_root_approval(
                 capability,
@@ -854,6 +899,7 @@ class YaverCoreMcpServer:
                 allow_low_risk_root=bool(allow_low_med),
                 user_query=user_query,
                 tainted_by_injection=bool(self._turn_injection_tainted),
+                desktop_control_active=desktop_ctrl_active,
             ):
                 needs_approval = False
                 bypassed_root_approval = True
@@ -1107,10 +1153,15 @@ class YaverCoreMcpServer:
             raw_payload = json.dumps(cleaned, ensure_ascii=False, default=self._json_tool_value, separators=(",", ":"))
             wrapped = UntrustedContent.wrap(boundary, raw_payload, origin_label=capability, max_chars=_MAX_TOOL_OUTPUT_CHARS)
             if wrapped.contains_instruction_pattern:
+                cid_taint = ""
                 with self._lock:
+                    cid_taint = str(self._conversation_id or "")
                     if not self._turn_injection_tainted:
                         self._turn_injection_tainted = True
                         self._log("enjeksiyon_lekeleme", f"{capability}: dış içerikte enjeksiyon kalıbı saptandı; bu turda doğrudan Root onay atlama kapatıldı.")
+                mark_fn = getattr(self._agent, "mark_injection_tainted", None)
+                if callable(mark_fn) and cid_taint:
+                    mark_fn(cid_taint, f"{capability}: dış içerikte enjeksiyon kalıbı saptandı.", provider=self._provider_name or "mcp_core")
             structured = {
                 "ok": ok,
                 "capability": capability,

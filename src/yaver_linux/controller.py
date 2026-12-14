@@ -440,6 +440,8 @@ class Controller(QObject):
             parent=self,
         )
         self._agent.bind_controller(self)
+        if hasattr(self._agent, 'auth_engine'):
+            self._agent.auth_engine._audit_callback = self._record
         self._agent.changed.connect(self.stateChanged)
         if hasattr(self._agent, 'started'):
             self._agent.started.connect(self._agent_started)
@@ -3211,6 +3213,15 @@ class Controller(QObject):
                 recovery_context=recovery_context,
                 raw_user_query=str(self._turn_query or ""),
             )
+            if hasattr(self._agent, "begin_task_scope"):
+                from .agent.contracts import TrustBoundary as _TB
+                self._agent.begin_task_scope(
+                    conversation_id=self._conversation_id,
+                    user_query=str(self._turn_query or ""),
+                    mode=self._mode,
+                    origin=_TB.USER,
+                    provider=self._chat_provider,
+                )
             self._native_turn_id = self._turn_id
             if self._runtime.start_turn(req):
                 return

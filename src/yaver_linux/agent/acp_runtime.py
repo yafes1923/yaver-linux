@@ -216,6 +216,7 @@ class YaverToolRuntime(AgentRuntime):
             allow_approved_low_medium=request.allow_approved_low_medium,
             scope=request.scope,
             user_query=self._active_turn_query,
+            provider_name=self._active_provider_name,
         )
 
         self._send_turn(request, token)

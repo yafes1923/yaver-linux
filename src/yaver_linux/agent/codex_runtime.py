@@ -516,7 +516,7 @@ def build_base_instructions() -> str:
         "Tarayıcı editöründe önce DOM/AT-SPI. Zengin metni `desktop_type_text(html=...)` ile sun; `html_offered` önizleme kanıtı değildir. "
         "Paylaşım etkin ama kare gelmiyorsa yeniden paylaşım onayı isteme. "
         "Biçim kaybolursa araç çubuğu ve klavye kullan. Görsel için dosya seçici veya `desktop.paste_image` keşfet. Başlıkları ve görselleri tamamlayıp tüm taslağı görsel olarak doğrula. "
-        "Dış gönderimli isteği tüm görevi baştan reddetme; istenen gönderimde `purpose`ta düğmeyi adlandır, Yaver onay kartı ister. "
+        "Dış gönderimli isteği tüm görevi baştan reddetme; istenen gönderimde `purpose`ta düğmeyi adlandır, Tam Yetki V3 merkezi motoru kapsamı denetler (kapsam içi doğrudan yürütülür, kapsam dışı onay ister). "
         "Giriş, CAPTCHA, hız sınırını aşma. "
         "'Devam et' isteme; yalnız gerçek izin/CAPTCHA/kota/iptal engelinde dur. "
         "Onay kartlı araçta `exec` sürerse turu bitirme, `wait` ile bekle.\n"
@@ -1384,8 +1384,52 @@ class CodexAppServerRuntime(AgentRuntime):
             self._log("yetki_engel", f"{capability}: {gate_decision.reason_tr}")
             return
 
+        from .authorization import AuthorizationEngine, AuthorizationRequest
+        auth_engine = getattr(self._agent, "auth_engine", None)
+        desktop_ctrl_active = bool(
+            getattr(getattr(self._agent, "portal_input", None), "active", False) and mode is Mode.ROOT
+        )
         needs_approval = bool(gate_decision.requires_approval or (verdict.decision == "require_approval"))
-        if needs_approval:
+        auth_decision = None
+        if isinstance(auth_engine, AuthorizationEngine):
+            auth_decision = auth_engine.authorize(
+                AuthorizationRequest(
+                    capability=capability,
+                    params=validated,
+                    mode=mode,
+                    spec=spec,
+                    origin=TrustBoundary.USER,
+                    conversation_id=req.conversation_id,
+                    provider="codex",
+                    workspace_root=file_root,
+                    user_query=str(req.raw_user_query or req.user_text or ""),
+                    allow_low_risk_root=bool(req.allow_approved_low_medium),
+                    tainted_by_injection=bool(self._turn_injection_tainted),
+                    file_service=getattr(self._agent, "files", None),
+                    desktop_service=getattr(self._agent, "desktop", None),
+                    admin_service=getattr(self._agent, "system_admin", None),
+                    desktop_control_active=desktop_ctrl_active,
+                    verdict=verdict,
+                )
+            )
+            if not auth_decision.allowed:
+                _record_denial(
+                    capability,
+                    DenialSource.YAVER_POLICY,
+                    auth_decision.suggestion_preview_tr or auth_decision.user_reason_tr or "Merkezi yetki motoru bu işlemi reddetti.",
+                )
+                self._log("yetki_engel", f"{capability} [{auth_decision.rule_id}]: {auth_decision.technical_reason}"[:300])
+                return
+            needs_approval = bool(auth_decision.requires_approval)
+            if auth_decision.direct_root:
+                self._log(
+                    "root_dogrudan_onay",
+                    f"{capability} [{auth_decision.rule_id}] scope={auth_decision.scope_id or '-'}: {auth_decision.technical_reason}"[:300],
+                )
+                reg_direct = getattr(self._agent, "register_direct_root_plan", None)
+                if callable(reg_direct):
+                    reg_direct(call_id, plan, persist=req.scope != "attachment")
+        elif needs_approval:
             from .policy import should_bypass_redundant_root_approval
             if should_bypass_redundant_root_approval(
                 capability,
@@ -1401,6 +1445,7 @@ class CodexAppServerRuntime(AgentRuntime):
                 allow_low_risk_root=bool(req.allow_approved_low_medium),
                 user_query=str(req.raw_user_query or req.user_text or ""),
                 tainted_by_injection=bool(self._turn_injection_tainted),
+                desktop_control_active=desktop_ctrl_active,
             ):
                 needs_approval = False
                 self._log("root_dogrudan_onay", f"{capability}: Tam Yetki doğrudan yürütme ({spec.title_tr})"[:300])
@@ -1886,10 +1931,15 @@ class CodexAppServerRuntime(AgentRuntime):
             raw_payload = json.dumps(cleaned_data, ensure_ascii=False, default=str, separators=(",", ":"))
             wrapped = UntrustedContent.wrap(boundary, raw_payload, origin_label=capability, max_chars=_MAX_TOOL_OUTPUT_CHARS)
             if wrapped.contains_instruction_pattern:
+                cid_taint = ""
                 with self._lock:
+                    cid_taint = str(getattr(self._current_request, "conversation_id", "") or "")
                     if not self._turn_injection_tainted:
                         self._turn_injection_tainted = True
                         self._log("enjeksiyon_lekeleme", f"{capability}: dış içerikte enjeksiyon kalıbı saptandı; bu turda doğrudan Root onay atlama kapatıldı.")
+                mark_fn = getattr(self._agent, "mark_injection_tainted", None)
+                if callable(mark_fn) and cid_taint:
+                    mark_fn(cid_taint, f"{capability}: dış içerikte enjeksiyon kalıbı saptandı.", provider="codex")
             text_out = json.dumps(
                 {"ok": ok, "capability": capability, "summary": summary[:200],
                  **({"strategy_note": guidance} if guidance else {}), "untrusted_content": wrapped.to_safe_dict()},
