@@ -1044,13 +1044,22 @@ class DesktopBackendAdapter:
             ),
         }
 
-    def screen_share(self, action: str, *, cancel_event=None, automatic=True) -> dict[str, Any]:
+    def screen_share(
+        self,
+        action: str,
+        *,
+        cancel_event=None,
+        automatic=True,
+        require_control: bool = False,
+    ) -> dict[str, Any]:
         portal = self.portal_session
         if portal is None:
             raise PolicyError("KDE ekran paylaşımı kullanılamıyor.")
         if action == "status":
             return {"ok": True, "verified": True, "active": portal.active, "pending": portal.pending,
                     "input_active": bool(getattr(self.portal_input, "active", False)),
+                    "control_active": bool(getattr(portal, "control_active", False)),
+                    "observation_only": bool(getattr(portal, "observation_only", not getattr(portal, "control_active", False))),
                     "frame_verified": bool(getattr(portal, "frame_verified", False)),
                     "summary": portal.status}
         if action == "stop" and self._screen_stop:
@@ -1063,9 +1072,24 @@ class DesktopBackendAdapter:
             raise PolicyError("Ekran paylaşımı bu modda veya gizlilik ayarları nedeniyle başlatılamadı.")
         if getattr(portal, "control_revoked", False):
             raise PolicyError("Kullanıcı masaüstü kontrolünü durdurdu. Paylaşımı yeniden Yaver arayüzünden başlatabilir.")
-        started = not (portal.active or portal.pending)
+        # Tam Yetki modunda mevcut oturum yalnız gözlem (observation_only / control_active=False)
+        # ise otomatik olarak birleşik KDE RemoteDesktop + ScreenCast kontrol oturumuna yükselt!
+        is_obs_only = bool(
+            portal.active
+            and not getattr(portal, "control_active", False)
+            and not bool(getattr(self.portal_input, "active", False) and getattr(self.portal_input, "_shared_session", False))
+        )
+        needs_control_upgrade = bool(
+            is_obs_only and (require_control or (self._input_allowed is not None and self._input_allowed()))
+        )
+        started = (not (portal.active or portal.pending)) or needs_control_upgrade
         if started:
-            self._on_gui(lambda: self._screen_start(automatic))
+            def _invoke_start():
+                try:
+                    self._screen_start(automatic, upgrade_to_control=needs_control_upgrade)
+                except TypeError:
+                    self._screen_start(automatic)
+            self._on_gui(_invoke_start)
         # A repeated start while the same KDE dialog is still open must not stack another long wait.
         wait_s = float(self._portal_consent_wait_s) if started else min(5.0, float(self._portal_consent_wait_s))
         deadline = time.monotonic() + wait_s
@@ -1082,13 +1106,25 @@ class DesktopBackendAdapter:
             # Leave the owner's KDE dialog open: closing it here would discard a late
             # "Allow + remember" and its restore token. The share starts when the owner answers.
             return {"ok": False, "verified": False, "authorization_required": True, "pending": True,
+                    "requires_portal_consent": True,
                     "do_not_retry": True,
-                    "summary": ("KDE ekran paylaşımı izni penceresi hâlâ açık ve sahibinin yanıtını bekliyor. "
-                                "İzni yeniden isteme (desktop_screen_share_start çağırma): aynı pencere geçerli. "
-                                "Bu sırada pencere içeriğini ekran paylaşımı gerektirmeyen desktop_get_app_state "
-                                "(erişilebilirlik ağacı) ile oku; paylaşımın açılıp açılmadığını yalnız "
-                                "desktop_screen_share_status ile denetle.")}
-        return {"ok": portal.active, "verified": portal.active, "summary": portal.status}
+                    "summary": ("KDE ekran paylaşımı ve kontrol izni penceresi hâlâ açık; sahibinin yanıtını bekliyor. "
+                                "İzni yeniden isteme: aynı pencere geçerli. Onay verildikten sonra görev otomatik devam eder.")}
+        if require_control and portal.active and getattr(portal, "control_active", False) and self.portal_input is not None:
+            # Qt controlChanged sinyalinin portal_input.attach_shared_session() işlemini tamamlaması için kısa bekleme
+            attach_deadline = time.monotonic() + 0.8
+            while not self.portal_input.active and time.monotonic() < attach_deadline:
+                time.sleep(0.02)
+        if require_control:
+            ctrl_ok = bool(portal.active and (getattr(portal, "control_active", False) or getattr(self.portal_input, "active", False)))
+            return {
+                "ok": ctrl_ok,
+                "verified": ctrl_ok,
+                "control_active": ctrl_ok,
+                "requires_portal_consent": not ctrl_ok,
+                "summary": portal.status,
+            }
+        return {"ok": portal.active, "verified": portal.active, "control_active": bool(getattr(portal, "control_active", False)), "summary": portal.status}
 
     @staticmethod
     def _sleep_cancelable(seconds: float, cancel_event=None) -> bool:
@@ -1991,14 +2027,17 @@ class DesktopBackendAdapter:
         if coordinates and not getattr(portal, "_shared_session", False):
             if getattr(self.portal_session, "control_revoked", False):
                 return failed("Fiziksel kontrol kapatıldı; koordinat için yeni açık KDE izni gerekli.")
-            shared = self.screen_share("start", cancel_event=cancel_event, automatic=False)
+            shared = self.screen_share("start", cancel_event=cancel_event, automatic=False, require_control=True)
             if not shared.get("ok") or not getattr(portal, "_shared_session", False):
-                return failed(shared.get("summary") or "Koordinat için birleşik KDE ekran ve fiziksel kontrol izni gerekli.")
-        # Reuse the combined session when possible. The input-only fallback has its own token.
+                return {
+                    **failed(shared.get("summary") or "Koordinat için birleşik KDE ekran ve fiziksel kontrol izni gerekli."),
+                    "requires_portal_consent": True,
+                }
+        # Reuse or automatically upgrade an observation-only ScreenCast session to unified RemoteDesktop control.
         if (not portal.active and self.portal_session is not None
                 and not getattr(self.portal_session, "control_revoked", False)):
             try:
-                self.screen_share("start", cancel_event=cancel_event, automatic=False)
+                self.screen_share("start", cancel_event=cancel_event, automatic=False, require_control=True)
             except PolicyError:
                 pass
         if not portal.active and getattr(self.portal_session, "pending", False):
@@ -3356,12 +3395,12 @@ class DesktopBackendAdapter:
                 "summary": "KDE RemoteDesktop Portal izin penceresi zaten açık; kullanıcının onaylaması bekleniyor.",
             }
         # Prefer the ONE unified RemoteDesktop+ScreenCast portal session (reusing saved remote-desktop.json
-        # restore token!) so Root mode NEVER stacks a second separate input-only KDE prompt.
+        # restore token!) and automatically upgrade any existing observation-only ScreenCast session!
         if self.portal_session is not None:
-            unified = self.screen_share("start", automatic=False)
-            if pi.active or unified.get("ok"):
+            unified = self.screen_share("start", automatic=False, require_control=True)
+            if pi.active or getattr(self.portal_session, "pending", False):
                 return {
-                    "ok": True,
+                    "ok": bool(pi.active),
                     "verified": bool(pi.active),
                     "portal_input_active": bool(pi.active),
                     "portal_input_pending": bool(getattr(self.portal_session, "pending", False)),

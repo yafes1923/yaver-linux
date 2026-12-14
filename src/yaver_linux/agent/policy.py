@@ -404,6 +404,8 @@ LOW_RISK_ROOT_AUTONOMOUS_CAPABILITIES = frozenset({
     "video.tts_export",
     "video.render_motion_graphic",
     "video.render_timeline",
+    "media.generate_image",
+    "media.edit_image",
     "automation.create_task",
     "automation.control_task",
 })

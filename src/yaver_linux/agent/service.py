@@ -234,6 +234,11 @@ class AgentService(QObject):
             preferences_getter=preferences_getter,
             file_service=self.files,
         )
+        from .media_generation import MediaGenerationService
+        self.media_generation = MediaGenerationService(
+            workspace_root_getter=lambda: Path(self._workspace_root) if self._workspace_root else (self.runtime_dir.parent / "workspace"),
+            preferences_getter=preferences_getter,
+        )
         from .guardian import GuardianService
         from .automation import AutomationService
         auto_dir = (
@@ -271,6 +276,7 @@ class AgentService(QObject):
         self.browser.register_capabilities(self.registry)
         self.media.register_capabilities(self.registry)
         self.video_studio.register_capabilities(self.registry)
+        self.media_generation.register_capabilities(self.registry)
         self.automation.register_capabilities(self.registry)
         self.guardian.register_capabilities(self.registry)
         self.documents.register_capabilities(self.registry)

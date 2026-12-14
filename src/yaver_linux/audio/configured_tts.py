@@ -107,6 +107,10 @@ class ConfiguredTTSSynthesizer:
         self.language = str(language or self.values.get("defaultLanguage") or "tr").strip().lower() or "tr"
         self.preferred_engine = str(self.values.get("ttsEngine") or "pocket").strip().lower()
         self.pocket_voice = str(self.values.get("pocketVoice") or "male_1").strip() or "male_1"
+        self.chirp3_voice = str(self.values.get("chirp3Voice") or "tr-TR-Chirp3-HD-Charon").strip()
+        self.chirp3_monthly_limit = int(self.values.get("chirp3MonthlyLimit", 950000) or 950000)
+        self.chirp3_allow_paid = bool(self.values.get("chirp3AllowPaidOverage", False))
+        self._chirp3_failed: bool = False
         pref_rate = float(self.values.get("speechRate", 0.95) or 0.95)
         self.speed = max(0.7, min(1.4, float(speed if speed is not None else pref_rate)))
         self.volume = max(0.1, min(1.0, float(self.values.get("volume", 0.9) or 0.9)))
@@ -256,7 +260,32 @@ class ConfiguredTTSSynthesizer:
         spoken = self.normalize(display_text)
         if not spoken:
             raise ValueError("Seslendirilecek metin boş.")
-        if self.preferred_engine == "pocket" and not self._pocket_failed:
+        if self.preferred_engine == "chirp3" and not self._chirp3_failed:
+            try:
+                from .chirp3 import Chirp3QuotaStore, GoogleChirp3TTSClient
+                iso = os.environ.get("YAVER_ISOLATED_PROFILE", "").strip()
+                qdb = Path(iso).resolve() / "chirp3-usage.sqlite3" if iso else (
+                    Path(__file__).resolve().parents[3] / ".runtime" / "chirp3-usage.sqlite3"
+                )
+                client = GoogleChirp3TTSClient(
+                    Chirp3QuotaStore(qdb),
+                    monthly_limit=self.chirp3_monthly_limit,
+                    allow_paid_overage=self.chirp3_allow_paid,
+                )
+                pcm, sr = client.synthesize(
+                    spoken,
+                    voice_id=self.chirp3_voice,
+                    speaking_rate=self.speed,
+                    cancel_event=cancel_event,
+                )
+                self.last_engine = "chirp3"
+                self.last_voice = self.chirp3_voice
+                return pcm, sr, spoken
+            except Exception:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise
+                self._chirp3_failed = True
+        if self.preferred_engine in ("pocket", "chirp3") and not self._pocket_failed:
             try:
                 pcm, sr = self._synthesize_pocket(spoken, cancel_event=cancel_event)
                 return pcm, sr, spoken

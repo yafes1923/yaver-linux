@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory() as temporary:
         assert item('messageHistory').property('count') == 0
         window.setProperty('page',window.property('settingsIndex'))
         settings=item('settingsPage');settings.setProperty('currentCategory',2)
-        assert item('settingsCategory').property('count')==7
+        assert item('settingsCategory').property('count')==8
         assert not item('advancedVoiceSettings').isVisible()
         assert item('assistantVoice').isVisible()
         assert item('previewAssistantVoice').isVisible()
@@ -52,6 +52,8 @@ with tempfile.TemporaryDirectory() as temporary:
         assert not item('reduceMotion').isVisible()
         settings.setProperty('currentCategory',6)
         assert item('componentUpdatesPage').isVisible()
+        settings.setProperty('currentCategory',7)
+        assert item('aboutSettingsPage').isVisible()
         backend.memory.saveMemory('','KDE Plasma kullanıyorum')
         later(check_memory)
     def check_memory():

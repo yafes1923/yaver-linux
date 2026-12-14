@@ -1,9 +1,10 @@
-"""Warm Pocket subprocess + independent Piper fallback; stale replies cannot speak."""
+"""Warm Pocket subprocess + Google Chirp 3 HD worker + independent Piper fallback; stale replies cannot speak."""
 import json
 import time
 from pathlib import Path
 from PySide6.QtCore import QObject, Signal, QProcess
 from ..jobs import JsonWorker
+from .chirp3 import CHIRP3_DEFAULT_MONTHLY_LIMIT_CHARS, CHIRP3_DEFAULT_VOICE, sanitize_chirp3_voice_id
 from .pocket import assets
 from .providers import spoken_text
 
@@ -64,38 +65,94 @@ class PocketJob(JsonWorker):
 class SpeechSynthesis(QObject):
     result=Signal(dict);failed=Signal(str);diagnostic=Signal(str,dict)
 
-    def __init__(self,preferences,parent=None,pocket=None,piper=None,clock=None):
+    def __init__(self,preferences,parent=None,pocket=None,piper=None,chirp3=None,clock=None):
         super().__init__(parent)
         self.preferences=preferences
         self.pocket=pocket or PocketJob(self, idle_ms=25_000)
         self.piper=piper or JsonWorker('yaver_linux.audio.worker',self,idle_ms=30_000)
+        self.chirp3=chirp3 or JsonWorker('yaver_linux.audio.chirp3_worker',self,idle_ms=45_000)
         self.pocket.result.connect(self._pocket_result)
         self.pocket.failed.connect(self._fallback)
         self.piper.result.connect(self._piper_result)
         self.piper.failed.connect(self._failed)
+        self.chirp3.result.connect(self._chirp3_result)
+        self.chirp3.failed.connect(self._chirp3_fallback)
         self.busy=False;self.request=None;self.engine='';self._pocket_unavailable=False
+        self._chirp3_unavailable=False;self._chirp3_retry_after=0.0;self._chirp3_last_error=''
+        self._chirp3_req_id=0
         self.clock=clock or time.monotonic
         self._retry_after=0;self._restart_attempts=0
+
+    def _quota_db_path(self) -> str:
+        pref_path = getattr(self.preferences, 'path', None)
+        if pref_path is not None:
+            return str(Path(pref_path).parent / 'chirp3-usage.sqlite3')
+        return str(Path(__file__).resolve().parents[3] / '.runtime' / 'chirp3-usage.sqlite3')
 
     def submit(self,request,**kwargs):
         if self.busy: return False
         self.busy=True;self.request=dict(request)
         selected=self.preferences.values.get('ttsEngine','pocket')
+        if selected=='chirp3' and self._chirp3_unavailable and self.clock()>=self._chirp3_retry_after:
+            self._chirp3_unavailable=False
+        if selected=='chirp3' and not self._chirp3_unavailable:
+            self.engine='chirp3'
+            self._chirp3_req_id+=1
+            voice_override = request.get('chirp3Voice') or self.preferences.values.get('chirp3Voice', CHIRP3_DEFAULT_VOICE)
+            payload = {
+                'op': 'tts',
+                'id': self._chirp3_req_id,
+                'text': spoken_text(request['text']),
+                'voice': sanitize_chirp3_voice_id(voice_override),
+                'speed': float(request.get('speed', self.preferences.values.get('speechRate', 0.95))),
+                'monthlyLimit': int(self.preferences.values.get('chirp3MonthlyLimit', CHIRP3_DEFAULT_MONTHLY_LIMIT_CHARS)),
+                'allowPaidOverage': bool(self.preferences.values.get('chirp3AllowPaidOverage', False)),
+                'quotaDb': self._quota_db_path(),
+            }
+            if self.chirp3.submit(payload, timeout=25000) is False:
+                self._chirp3_fallback('Google Chirp 3 HD işçisi meşgul; yerel sese geçiliyor.')
+            return True
         if selected=='pocket' and self._pocket_unavailable and self._restart_attempts<2 and self.clock()>=self._retry_after:
             self._restart_attempts+=1;self._pocket_unavailable=False
             self.diagnostic.emit('Pocket TTS kontrollü yeniden başlatılıyor',{'attempt':self._restart_attempts})
         if selected=='pocket' and not self._pocket_unavailable:
-            self.engine='pocket'
-            try:
-                python,model=assets(self.preferences.values)
-                self.pocket.command=[python,str(Path(__file__).with_name('pocket_worker.py'))]
-                if self.pocket.submit(dict(request,model=model,text=spoken_text(request['text']),
-                                        voice=self.preferences.values.get('pocketVoice','male_1'))) is False:
-                    self._fallback('Pocket TTS meşgul.')
-            except (ValueError,OSError): self._fallback('Pocket TTS yerel ortamı hazır değil.')
+            self._submit_pocket()
         else:
             self.engine='piper';self._submit_piper()
         return True
+
+    def _submit_pocket(self):
+        self.engine='pocket'
+        try:
+            python,model=assets(self.preferences.values)
+            self.pocket.command=[python,str(Path(__file__).with_name('pocket_worker.py'))]
+            if self.pocket.submit(dict(self.request,model=model,text=spoken_text(self.request['text']),
+                                    voice=self.preferences.values.get('pocketVoice','male_1'))) is False:
+                self._fallback('Pocket TTS meşgul.')
+        except (ValueError,OSError): self._fallback('Pocket TTS yerel ortamı hazır değil.')
+
+    def _chirp3_fallback(self,message):
+        if not self.busy or self.engine!='chirp3': return
+        self._chirp3_unavailable=True
+        self._chirp3_last_error=str(message or 'Google Chirp 3 HD kullanılamadı.')
+        self._chirp3_retry_after=self.clock()+60
+        self.diagnostic.emit(f'{self._chirp3_last_error} Otomatik yerel sese geçildi.',{'fallback':'local'})
+        if not self._pocket_unavailable:
+            self._submit_pocket()
+        else:
+            self.engine='piper';self._submit_piper()
+
+    def _chirp3_result(self,value):
+        if not self.busy or self.engine!='chirp3': return
+        if value.get('cancelled'):
+            self.busy=False;self.request=None
+            return
+        if value.get('error'):
+            self._chirp3_fallback(str(value.get('error')))
+            return
+        self._chirp3_unavailable=False
+        self._chirp3_last_error=''
+        self._complete(dict(value,engine='chirp3'))
 
     def _fallback(self,message):
         if not self.busy or self.engine!='pocket': return
@@ -128,14 +185,16 @@ class SpeechSynthesis(QObject):
         self.busy=False;self.request=None
         self.pocket.cancel()
         if getattr(self.piper,'busy',False): self.piper.cancel()
+        if getattr(self.chirp3,'busy',False): self.chirp3.cancel()
 
     def reset(self):
         self.cancel();self._pocket_unavailable=False;self._restart_attempts=0;self._retry_after=0
+        self._chirp3_unavailable=False;self._chirp3_retry_after=0.0;self._chirp3_last_error=''
 
     def schedule_idle_unload(self, delay_ms: int = 15_000) -> None:
         """Arm a shorter idle retirement when no active voice session is running."""
         d = max(1_000, int(delay_ms))
-        for worker in (self.pocket, self.piper):
+        for worker in (self.pocket, self.piper, self.chirp3):
             if (
                 isinstance(worker, JsonWorker)
                 and not worker._closed
@@ -145,11 +204,12 @@ class SpeechSynthesis(QObject):
                 worker.idle_timer.start(d)
 
     def release_idle(self):
-        for worker in (self.piper, self.pocket):
+        for worker in (self.piper, self.pocket, self.chirp3):
             if isinstance(worker, JsonWorker):
                 worker.release_idle()
 
     def close(self):
         self.cancel();self.pocket.shutdown()
-        if hasattr(self.piper,'close'): self.piper.close()
-        else: self.piper.cancel()
+        for worker in (self.piper, self.chirp3):
+            if hasattr(worker,'close'): worker.close()
+            else: worker.cancel()

@@ -9,6 +9,7 @@ _MANAGED_SERVICES = {
     'tavily-search': 'tavilyConfigured',
     'openai-stt': 'sttApiConfigured',
     'openai-api': 'openaiApiConfigured',
+    'google-cloud-tts': 'chirp3ApiConfigured',
 }
 
 
@@ -54,6 +55,8 @@ class IntegrationSettings(QObject):
     def sttConfigured(self): return self.preferences.values.get('sttApiConfigured',False)
     @Property(bool,notify=changed)
     def openaiApiConfigured(self): return self.preferences.values.get('openaiApiConfigured',False)
+    @Property(bool,notify=changed)
+    def chirp3ApiConfigured(self): return self.preferences.values.get('chirp3ApiConfigured',False)
     @Slot(str,str)
     def saveKey(self,service,key):
         if self._busy or service not in _MANAGED_SERVICES: return

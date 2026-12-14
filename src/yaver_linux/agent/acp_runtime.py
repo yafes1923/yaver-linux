@@ -99,13 +99,14 @@ class YaverToolRuntime(AgentRuntime):
             for im in (raw.get("images") or []):
                 if isinstance(im, dict):
                     iurl = str(im.get("image_url") or "").strip()
-                    if iurl.startswith("https://") and iurl not in self._seen_images and len(self._turn_images) < 4:
+                    if (iurl.startswith("https://") or (iurl.startswith("file://") and im.get("generated"))) and iurl not in self._seen_images and len(self._turn_images) < 4:
                         self._seen_images.add(iurl)
                         self._turn_images.append(dict(im))
             if rec.ok and rec.capability in (
                 "office.export_pdf", "office.create_document", "office.create_spreadsheet", "office.create_presentation",
                 "files.write_text", "files.export_to_user_folder",
                 "video.render_timeline", "video.render_motion_graphic", "video.tts_export", "video.record_screen",
+                "media.generate_image", "media.edit_image",
             ):
                 for pk in ("pdf_path", "created_path", "absolute_path", "last_file", "path", "output_path", "destination", "file_path", "exported_path"):
                     pv = str(raw.get(pk) or "").strip()

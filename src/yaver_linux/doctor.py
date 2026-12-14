@@ -142,7 +142,11 @@ def run_yaver_doctor(
     )
     screen_active = bool(getattr(controller, "screenActive", False)) if controller is not None else False
     screen_allowed = bool(getattr(controller, "screenSharingAllowed", True)) if controller is not None else True
-    restore_tok = (rt_dir / "screen-portal" / "restore.json").is_file()
+    portal_dir = rt_dir / "screen-portal"
+    rd_tok = (portal_dir / "remote-desktop.json").is_file()
+    sc_tok = (portal_dir / "screencast.json").is_file()
+    in_tok = (portal_dir / "input-only.json").is_file()
+    restore_tok = bool(rd_tok or sc_tok or in_tok)
     if not portal_kde and not os.environ.get("WAYLAND_DISPLAY"):
         checks.append(DoctorCheck(
             id="kde_portal_screen",

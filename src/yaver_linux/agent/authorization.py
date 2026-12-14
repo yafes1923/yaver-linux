@@ -36,15 +36,26 @@ from ..safety_constitution import ConstitutionVerdict, assess_step_constitution
 from ..security import Mode
 from .contracts import RiskLevel, TrustBoundary
 
-DEFAULT_SCOPE_TTL_SECONDS = 1800.0  # 30 dakika duvar saati geçerliliği
+DEFAULT_SCOPE_TTL_SECONDS = 0.0  # 0.0 = görev yaşam döngüsüne bağlı (sabit 30 dk kesintisi yok)
 MAX_AUDIT_ROWS = 1000
 MAX_SCOPES_RETAINED = 120
 
 _CONTINUATION_QUERY_RE = re.compile(
     r"(?i)^\s*(?:devam(?:\s+et|\s+edelim)?|kald[ıi][gğ][ıi]n\s+yerden\s+devam(?:\s+et)?|"
-    r"tamam(?:,\s*|\s+)devam(?:\s+et)?|s[üu]rd[üu]r|bitir|tamamla|"
+    r"tamam(?:,\s*|\s+)(?:devam(?:\s+et)?|tekrar\s+dene|yeniden\s+dene|a[çc]|yap|hadi)?|"
+    r"s[üu]rd[üu]r|bitir|tamamla|"
+    r"tekrar(?:\s+dene|\s+yap|\s+dener\s+misin)?|yeniden(?:\s+dene|\s+yap|\s+ba[şs]lat)?|"
+    r"bir\s+daha\s+dene|"
+    r"ge[çc]tim(?:\s+a[çc]|\s+devam(?:\s+et)?|\s+tekrar\s+dene|\s+yap)?|"
+    r"tam\s+yetkiye\s+ge[çc]tim(?:\s+a[çc]|\s+devam(?:\s+et)?|\s+tekrar\s+dene)?|"
+    r"tam\s+yetkiyi\s+a[çc]t[ıi]m(?:\s+devam(?:\s+et)?|\s+tekrar\s+dene)?|"
+    r"izin\s+verdim(?:\s+devam(?:\s+et)?|\s+tekrar\s+dene)?|"
+    r"izni\s+verdim(?:\s+devam(?:\s+et)?|\s+tekrar\s+dene)?|"
+    r"onaylad[ıi]m(?:\s+devam(?:\s+et)?|\s+tekrar\s+dene)?|"
+    r"kde\s+ekran\s+ve\s+denetim\s+iznini\s+verdim;?\s+az\s+[öo]nceki\s+g[öo]reve\s+kald[ıi][gğ][ıi]n\s+yerden\s+devam(?:\s+et)?|"
+    r"hadi|ba[şs]la|a[çc]|olur|evet(?:\s+devam(?:\s+et)?|\s+tekrar\s+dene)?|"
     r"önceki\s+g[öo]revde\s+kald[ıi][gğ][ıi]n\s+yerden\s+devam(?:\s+et)?(?:\s+ve\s+sonucu\s+do[gğ]rula)?|"
-    r"continue|resume|go\s+on|proceed)\s*[.!?\u2026]*\s*$"
+    r"continue|resume|go\s+on|proceed|retry|try\s+again)\s*[.!?\u2026]*\s*$"
 )
 _LOCAL_DEVICE_INTENT_RE = re.compile(
     r"(?i)\b(?:modem|y[öo]nlendirici|router|192\.168\.\d+\.\d+|10\.0\.0\.\d+|yerel\s+cihaz\s+aray[üu]z[üu])\b"
@@ -108,7 +119,8 @@ class TaskAuthorizationScope:
     def is_valid(self, now: float, *, mode: Mode, conversation_id: str = "") -> bool:
         if self.revoked:
             return False
-        if now > self.expires_at:
+        # expires_at == 0.0 -> görev yaşam döngüsüne bağlı (sabit 30 dk zaman aşımı yok).
+        if self.expires_at > 0.0 and now > self.expires_at:
             return False
         if mode is not Mode.ROOT or self.mode != Mode.ROOT.value:
             return False
@@ -405,6 +417,8 @@ class AuthorizationEngine:
         self._audit_callback = audit_callback
         self._lock = threading.RLock()
         self._scopes_by_conversation: dict[str, TaskAuthorizationScope] = {}
+        self._last_user_instruction_by_conversation: dict[str, str] = {}
+        self.mandatory_update_active_fn: Callable[[], bool] | None = None
 
     def _emit_log(self, kind: str, detail: str) -> None:
         cb = self._audit_callback
@@ -468,28 +482,40 @@ class AuthorizationEngine:
         now = self.clock()
 
         with self._lock:
+            if cid and q and not is_continuation_instruction(q):
+                self._last_user_instruction_by_conversation[cid] = q[:800]
+
             existing = self.active_scope(cid, mode=mode)
-            # Devam turları ("devam et", "kaldığın yerden devam et") aktif, süresi dolmamış,
-            # iptal edilmemiş görev kapsamını korur (ve lekeli ise lekeli kalır!).
+            # Devam / tekrar deneme turları ("devam et", "tekrar dene", "geçtim aç", "izin verdim")
+            # aktif, iptal edilmemiş görev kapsamını korur (ve lekeli ise lekeli kalır!).
             if existing is not None and (not q or is_continuation_instruction(q)):
                 return existing
 
             if mode is not Mode.ROOT or not q:
                 return None
 
-            domains, prohibitions, hints = self._derive_domains_and_prohibitions(q)
+            effective_instruction = q
+            if is_continuation_instruction(q) and cid:
+                # Örneğin görev Sadece Öneri modunda verilip sonra Tam Yetki'ye geçilerek "geçtim aç"
+                # veya "tekrar dene" dendiyse güvenilir son kullanıcı görev talimatını devral.
+                prior = self._last_user_instruction_by_conversation.get(cid, "").strip()
+                if prior:
+                    effective_instruction = prior
+
+            domains, prohibitions, hints = self._derive_domains_and_prohibitions(effective_instruction)
             ttl = float(ttl_seconds if ttl_seconds is not None else self.default_ttl_seconds)
+            expires_at = (now + max(30.0, ttl)) if ttl > 0.0 else 0.0
             scope = TaskAuthorizationScope(
                 scope_id=f"scope-{uuid.uuid4().hex[:10]}",
                 conversation_id=cid or "default",
                 mode=mode.value,
-                instruction_text=q[:800],
-                instruction_summary_tr=(q[:140] + ("…" if len(q) > 140 else "")),
+                instruction_text=effective_instruction[:800],
+                instruction_summary_tr=(effective_instruction[:140] + ("…" if len(effective_instruction) > 140 else "")),
                 allowed_domains=domains,
                 prohibitions=prohibitions,
                 target_hints=hints,
                 created_at=now,
-                expires_at=now + max(30.0, ttl),
+                expires_at=expires_at,
                 provider_origin=str(provider or ""),
             )
             self._scopes_by_conversation[scope.conversation_id] = scope
@@ -711,6 +737,20 @@ class AuthorizationEngine:
                 "Bu görevde dış içerikte şüpheli talimat kalıbı saptandığı için işlem açık onayınıza sunuldu.",
             )
 
+        # Aşama 4b: Doğrulanmış imzalı ZORUNLU uygulama güncellemesi kısıtı (çevrimdışıysa veya imzasızsa asla tetiklenmez;
+        # güvenli kurtarma, geri alma, ayarlar ve salt-okunur erişim her zaman açıktır).
+        if callable(self.mandatory_update_active_fn):
+            try:
+                if self.mandatory_update_active_fn() is True:
+                    return _finish(
+                        "require_approval",
+                        "mandatory_update_restriction",
+                        f"verified mandatory app update restricted automatic Root mutation capability={cap}",
+                        "İmzası doğrulanmış zorunlu güvenlik güncellemesi bekleniyor; yüksek riskli işlemler güncelleme tamamlanana kadar kısıtlandı (kurtarma ve geri alma erişimi açık).",
+                    )
+            except Exception:
+                pass
+
         # Aşama 5: Tam Yetki V3 — Kapsamlı, Tutarlı Root Karar Hattı
         allow_root = bool(req.allow_low_risk_root or mode is Mode.ROOT)
         eff_root = req.workspace_root or str(getattr(req.file_service, "root", "") or "")
@@ -837,18 +877,32 @@ class AuthorizationEngine:
             )
 
         # 5g. Yetkili olağan masaüstü kontrolü ve geri alınabilir KDE kişiselleştirme
+        # Tam Yetki modunda kullanıcı açıkça kontrolü iptal etmediyse (control_revoked=False) ve
+        # Anayasa/Leke/Dış-etkileşim kapılarından geçildiyse, Yaver gereksiz R2 onay kartı çıkarmaz;
+        # tek fiziksel izin sınırı KDE'nin gerçek OS RemoteDesktop Portal ekranıdır.
         if (
             allow_root
             and verdict.decision == "allow"
-            and req.desktop_control_active
             and cap in ORDINARY_AUTHORIZED_DESKTOP_CAPABILITIES
         ):
-            return _finish(
-                "allow_direct_root",
-                "root_v3_authorized_desktop",
-                f"active KDE portal desktop control capability={cap}",
-                "Etkin KDE masaüstü kontrol izni kapsamında işlem yürütülüyor.",
-            )
+            portal_sess = getattr(req.desktop_service, "portal_session", None)
+            if portal_sess is None and req.desktop_service is not None:
+                db_obj = getattr(req.desktop_service, "desktop_backend", None)
+                portal_sess = getattr(db_obj, "portal_session", None)
+            control_revoked = bool(getattr(portal_sess, "control_revoked", False))
+            if not control_revoked:
+                rule = "root_v3_authorized_desktop" if req.desktop_control_active else "root_v3_portal_controlled_desktop"
+                tech = (
+                    f"active KDE portal desktop control capability={cap}"
+                    if req.desktop_control_active
+                    else f"Root mode delegated desktop control to OS KDE RemoteDesktop Portal capability={cap}"
+                )
+                return _finish(
+                    "allow_direct_root",
+                    rule,
+                    tech,
+                    "Tam Yetki kapsamında masaüstü/tarayıcı etkileşimi yürütülüyor (gerekirse yalnızca KDE izin ekranı açılır).",
+                )
         if allow_root and verdict.decision == "allow" and cap in ORDINARY_REVERSIBLE_KDE_CAPABILITIES:
             return _finish(
                 "allow_direct_root",

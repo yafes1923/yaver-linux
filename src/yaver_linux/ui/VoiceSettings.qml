@@ -56,7 +56,119 @@ SurfaceCard {
             onToggled: backend.voice.setWakeWordShowWindow(checked)
         }
         Text { text: "Asistanın sesi"; color: theme.textSecondary }
-        UiCombo { objectName: "assistantVoice"; Layout.fillWidth: true; model: (typeof setupWizard === "undefined" || setupWizard.pocketAvailable) ? ["Erkek · Doğal ses", "Kadın · Doğal ses", "Piper · Yerel ses"] : ["Erkek · Doğal ses (Pocket kurulu değil)", "Kadın · Doğal ses (Pocket kurulu değil)", "Piper · Yerel ses"]; currentIndex: backend.voice.ttsEngine === "piper" ? 2 : backend.voice.pocketVoice.indexOf("female") === 0 ? 1 : 0; onActivated: backend.voice.selectEngine(currentIndex === 2 ? "piper" : "pocket", currentIndex === 1 ? "female_1" : "male_1") }
+        UiCombo {
+            objectName: "assistantVoice"
+            Layout.fillWidth: true
+            model: (typeof setupWizard === "undefined" || setupWizard.pocketAvailable)
+                ? ["Erkek · Doğal ses (Yerel Pocket)", "Kadın · Doğal ses (Yerel Pocket)", "Piper · Yerel ses", "Google Chirp 3 HD · Doğal Türkçe (Bulut · İsteğe bağlı)"]
+                : ["Erkek · Doğal ses (Pocket kurulu değil)", "Kadın · Doğal ses (Pocket kurulu değil)", "Piper · Yerel ses", "Google Chirp 3 HD · Doğal Türkçe (Bulut · İsteğe bağlı)"]
+            currentIndex: backend.voice.ttsEngine === "chirp3" ? 3 : (backend.voice.ttsEngine === "piper" ? 2 : (backend.voice.pocketVoice.indexOf("female") === 0 ? 1 : 0))
+            onActivated: {
+                if (currentIndex === 3) backend.voice.selectEngine("chirp3", backend.voice.pocketVoice)
+                else backend.voice.selectEngine(currentIndex === 2 ? "piper" : "pocket", currentIndex === 1 ? "female_1" : "male_1")
+            }
+        }
+        // Google Chirp 3 HD doğal ses yapılandırma ve kota koruma kartı
+        Rectangle {
+            objectName: "chirp3SettingsCard"
+            visible: backend.voice.ttsEngine === "chirp3"
+            Layout.fillWidth: true
+            implicitHeight: chirp3Col.implicitHeight + 24
+            radius: 10
+            color: theme.surfaceAlt
+            border.color: backend.voice.chirp3QuotaReached ? theme.warning : theme.borderSubtle
+            ColumnLayout {
+                id: chirp3Col
+                anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 12
+                spacing: 8
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 8
+                    Text { text: "Google Cloud Chirp 3 HD (Türkçe Erkek Sesler)"; color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold; Layout.fillWidth: true }
+                    Text {
+                        objectName: "chirp3AuthBadge"
+                        text: backend.integrations.chirp3ApiConfigured ? "● API anahtarı kayıtlı" : "○ İsteğe bağlı (anahtar yok · yerel yedek)"
+                        color: backend.integrations.chirp3ApiConfigured ? theme.success : theme.muted
+                        font.pixelSize: 11
+                    }
+                }
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 8
+                    UiCombo {
+                        id: chirp3VoiceSelector
+                        objectName: "chirp3VoiceSelector"
+                        Layout.fillWidth: true
+                        model: backend.voice.chirp3Voices
+                        textRole: "label"
+                        valueRole: "id"
+                        currentIndex: Math.max(0, indexOfValue(backend.voice.chirp3Voice))
+                        onActivated: backend.voice.selectChirp3Voice(currentValue || "tr-TR-Chirp3-HD-Charon")
+                    }
+                    ActionButton {
+                        objectName: "refreshChirp3VoicesBtn"
+                        text: "API'den keşfet"
+                        quiet: true
+                        onClicked: backend.voice.refreshChirp3Voices()
+                    }
+                    ActionButton {
+                        objectName: "previewChirp3VoiceBtn"
+                        text: "Önizle"
+                        enabled: !backend.voice.active
+                        onClicked: backend.voice.previewChirp3Voice(chirp3VoiceSelector.currentValue || backend.voice.chirp3Voice)
+                    }
+                }
+                Text {
+                    objectName: "chirp3DiscoveryStatusText"
+                    Layout.fillWidth: true; wrapMode: Text.WordWrap; font.pixelSize: 11; color: theme.muted
+                    text: backend.voice.chirp3DiscoveryStatus
+                }
+                Text {
+                    objectName: "chirp3UsageSummaryText"
+                    Layout.fillWidth: true; wrapMode: Text.WordWrap; font.pixelSize: 12
+                    color: backend.voice.chirp3QuotaReached ? theme.warning : theme.textSecondary
+                    text: backend.voice.chirp3UsageSummary
+                }
+                UiProgress {
+                    objectName: "chirp3UsageProgress"
+                    Layout.fillWidth: true; from: 0; to: 1; value: backend.voice.chirp3UsageRatio
+                }
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 8
+                    SettingInput {
+                        id: chirp3KeyInput
+                        objectName: "chirp3ApiKeyInput"
+                        Layout.fillWidth: true
+                        maximumLength: 512
+                        echoMode: TextInput.Password
+                        placeholderText: "Google Cloud TTS API anahtarı (KWallet'ta güvenle saklanır)"
+                        selectByMouse: true
+                    }
+                    ActionButton {
+                        objectName: "saveChirp3KeyBtn"
+                        text: "Kaydet"
+                        enabled: !backend.integrations.busy && chirp3KeyInput.text.length >= 8
+                        onClicked: { backend.integrations.saveKey("google-cloud-tts", chirp3KeyInput.text); chirp3KeyInput.clear() }
+                    }
+                    ActionButton {
+                        objectName: "clearChirp3KeyBtn"
+                        text: "Kaldır"
+                        quiet: true
+                        enabled: backend.integrations.chirp3ApiConfigured && !backend.integrations.busy
+                        onClicked: backend.integrations.clearKey("google-cloud-tts")
+                    }
+                }
+                UiCheck {
+                    objectName: "chirp3AllowPaidOverageCheck"
+                    text: "Aylık yerel sınır (950.000 karakter) dolunca ücretli Google Cloud kullanımına izin ver (varsayılan kapalı)"
+                    checked: backend.voice.chirp3AllowPaidOverage
+                    onToggled: backend.voice.setChirp3QuotaPolicy(backend.voice.chirp3MonthlyLimit, checked)
+                }
+                Text {
+                    objectName: "chirp3BillingNoticeText"
+                    Layout.fillWidth: true; wrapMode: Text.WordWrap; font.pixelSize: 11; color: theme.subtle
+                    text: backend.voice.chirp3BillingNotice
+                }
+            }
+        }
         Text { text: "Ses çıkış aygıtı"; color: theme.textSecondary; font.weight: Font.Medium }
         RowLayout {
             Layout.fillWidth: true
@@ -112,8 +224,8 @@ SurfaceCard {
             }
         }
         Text { text: "Konuşma hızı"; color: theme.textSecondary }
-        UiSlider { id: speed; objectName: "speechRate"; Layout.fillWidth: true; from: 0.7; to: 1.4; value: backend.voice.speechRate; enabled: backend.voice.ttsEngine === "piper"; onMoved: backend.voice.setPlayback(value,backend.voice.volume) }
-        Text { visible: backend.voice.ttsEngine !== "piper"; text: "Bu ses doğal hızında çalışır."; color: theme.muted }
+        UiSlider { id: speed; objectName: "speechRate"; Layout.fillWidth: true; from: 0.7; to: 1.4; value: backend.voice.speechRate; enabled: backend.voice.ttsEngine === "piper" || backend.voice.ttsEngine === "chirp3"; onMoved: backend.voice.setPlayback(value,backend.voice.volume) }
+        Text { visible: backend.voice.ttsEngine === "pocket"; text: "Pocket TTS doğal hızında çalışır; hız ayarı Piper ve Google Chirp 3 HD motorlarında etkindir."; color: theme.muted }
         Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: backend.voice.microphoneStatus; color: theme.muted }
         Text { text: "Ne seslendirilsin?"; color: theme.textSecondary; font.bold: true }
         Repeater {
@@ -145,7 +257,7 @@ SurfaceCard {
         ColumnLayout {
             objectName: "advancedVoiceSettings"; visible: detailed.checked; Layout.fillWidth: true; spacing: 12
             Text { text: "Konuşma motoru"; color: theme.textSecondary }
-            UiCombo { objectName: "ttsEngineSelector"; Layout.fillWidth: true; model: ["Pocket TTS Turkish · Varsayılan", "Piper · Yedek"]; currentIndex: backend.voice.ttsEngine === "piper" ? 1 : 0; onActivated: backend.voice.selectEngine(currentIndex === 0 ? "pocket" : "piper",backend.voice.pocketVoice) }
+            UiCombo { objectName: "ttsEngineSelector"; Layout.fillWidth: true; model: ["Pocket TTS Turkish · Varsayılan", "Piper · Yedek", "Google Chirp 3 HD · Doğal Bulut"]; currentIndex: backend.voice.ttsEngine === "chirp3" ? 2 : (backend.voice.ttsEngine === "piper" ? 1 : 0); onActivated: backend.voice.selectEngine(currentIndex === 2 ? "chirp3" : (currentIndex === 0 ? "pocket" : "piper"), backend.voice.pocketVoice) }
             UiCombo { objectName: "pocketVoiceSelector"; Layout.fillWidth: true; visible: backend.voice.ttsEngine === "pocket"; model: ["male_1", "male_2", "male_3", "female_1", "female_2", "female_3"]; currentIndex: Math.max(0,model.indexOf(backend.voice.pocketVoice)); onActivated: backend.voice.selectEngine("pocket",currentText) }
             Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: backend.voice.engineStatus; color: theme.muted }
             Text { text: "Konuşma tanıma motoru"; color: theme.textSecondary }

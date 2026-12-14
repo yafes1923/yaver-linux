@@ -11,6 +11,9 @@ from .providers.fallback import DEFAULT_FALLBACK_ORDER, normalize_fallback_order
 DEFAULTS = {'selectedMode':'Sadece Öneri','selectedModel':'','chatProvider':'codex','acpModel':'','acpAutoConnect':True,'codexEffort':'','acpEffort':'','openaiApiEffort':'','manualDisconnect':{},'accountLabels':{},'accountProfiles':{},'autoFallbackEnabled':False,'autoFallbackOrder':list(DEFAULT_FALLBACK_ORDER),'autoFallbackAllowPaidApi':False,'openaiApiConfigured':False,'openaiApiAutoConnect':True,'openaiApiModel':'','openaiApiBudgetUsd':4.84,'theme':'obsidian','rememberSession': False, 'autoConnect': False, 'sttModel': '', 'ttsModel': '',
             'ttsEngine': 'pocket', 'pocketPython': '', 'setupCompleted': False,
             'pocketModel': '', 'pocketVoice': 'male_1',
+            'chirp3Voice': 'tr-TR-Chirp3-HD-Charon', 'chirp3ApiConfigured': False,
+            'chirp3MonthlyLimit': 950000, 'chirp3AllowPaidOverage': False,
+            'mediaAllowPaidApi': False, 'mediaMonthlyBudgetUsd': 2.0,
             'sttEngine':'local','sttApiConfigured':False,'braveConfigured':False,'serperConfigured':False,'exaConfigured':False,'exaSearchMode':'lite',
             'sttLanguage':'tr','sttFallbackModel':'',
             'voiceResponseLength':'short','textResponseLength':'balanced',
@@ -92,6 +95,12 @@ class Preferences:
         if self.values.get('startupBriefingFrequency') not in ('once_daily', 'morning_and_evening', 'every_start'):
             self.values['startupBriefingFrequency'] = 'once_daily'
         self.values['wakeWordSensitivity'] = round(max(0.25, min(0.85, float(self.values.get('wakeWordSensitivity', 0.50)))), 2)
+        if self.values.get('ttsEngine') not in ('pocket', 'piper', 'chirp3'):
+            self.values['ttsEngine'] = 'pocket'
+        self.values['chirp3MonthlyLimit'] = max(1000, min(10_000_000, int(self.values.get('chirp3MonthlyLimit', 950000))))
+        self.values['chirp3AllowPaidOverage'] = bool(self.values.get('chirp3AllowPaidOverage', False))
+        self.values['mediaAllowPaidApi'] = bool(self.values.get('mediaAllowPaidApi', False))
+        self.values['mediaMonthlyBudgetUsd'] = self._clean_budget_usd(self.values.get('mediaMonthlyBudgetUsd', 2.0))
         self._validate_search_order(self.values)
         self._validate_background(self.values)
         if isinstance(loaded_data, dict):
@@ -213,6 +222,12 @@ class Preferences:
         if updated['openaiApiBudgetUsd'] <= 0.0:
             updated['autoFallbackAllowPaidApi'] = False
         updated['wakeWordSensitivity'] = round(max(0.25, min(0.85, float(updated.get('wakeWordSensitivity', 0.50)))), 2)
+        if updated.get('ttsEngine') not in ('pocket', 'piper', 'chirp3'):
+            updated['ttsEngine'] = 'pocket'
+        updated['chirp3MonthlyLimit'] = max(1000, min(10_000_000, int(updated.get('chirp3MonthlyLimit', 950000))))
+        updated['chirp3AllowPaidOverage'] = bool(updated.get('chirp3AllowPaidOverage', False))
+        updated['mediaAllowPaidApi'] = bool(updated.get('mediaAllowPaidApi', False))
+        updated['mediaMonthlyBudgetUsd'] = self._clean_budget_usd(updated.get('mediaMonthlyBudgetUsd', 2.0))
         self._validate_search_order(updated)
         self._validate_background(updated)
         if updated == self.values and self.path.is_file() and not self._disk_needs_sync:

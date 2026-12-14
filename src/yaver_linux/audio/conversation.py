@@ -141,6 +141,15 @@ class VoiceConversation(QObject):
         self._mixer_watcher.fileChanged.connect(self._on_mixer_state_file_changed)
         self._mixer_watcher.directoryChanged.connect(self._on_mixer_state_file_changed)
         self._attach_mixer_watcher()
+        # Google Chirp 3 HD optional cloud TTS state (voice catalog, usage & discovery)
+        from .chirp3 import CURATED_TR_MALE_VOICES
+        self._chirp3_voices: list[dict] = [dict(v) for v in CURATED_TR_MALE_VOICES]
+        self._chirp3_discovery_status = 'Türkçe erkek Chirp 3 HD ses kataloğu hazır.'
+        self._chirp3_usage_cache: dict = {}
+        self._chirp3_meta_worker = JsonWorker('yaver_linux.audio.chirp3_worker', self, idle_ms=30_000)
+        self._chirp3_meta_worker.result.connect(self._on_chirp3_meta_result)
+        self._chirp3_meta_worker.failed.connect(self._on_chirp3_meta_failed)
+        self._refresh_chirp3_usage_sync()
         if audio:
             self._wire_audio()
         QTimer.singleShot(0, self.checkModels)
@@ -347,7 +356,129 @@ class VoiceConversation(QObject):
     @Property(str, notify=changed)
     def pocketVoice(self): return self.preferences.values.get('pocketVoice','male_1')
     @Property(str, notify=changed)
+    def chirp3Voice(self):
+        from .chirp3 import CHIRP3_DEFAULT_VOICE, sanitize_chirp3_voice_id
+        return sanitize_chirp3_voice_id(self.preferences.values.get('chirp3Voice', CHIRP3_DEFAULT_VOICE))
+    @Property('QVariantList', notify=changed)
+    def chirp3Voices(self): return list(self._chirp3_voices)
+    @Property(int, notify=changed)
+    def chirp3MonthlyLimit(self): return int(self.preferences.values.get('chirp3MonthlyLimit', 950000))
+    @Property(bool, notify=changed)
+    def chirp3AllowPaidOverage(self): return bool(self.preferences.values.get('chirp3AllowPaidOverage', False))
+    @Property(str, notify=changed)
+    def chirp3BillingNotice(self):
+        from .chirp3 import CHIRP3_BILLING_NOTICE_TR
+        return CHIRP3_BILLING_NOTICE_TR
+    @Property(str, notify=changed)
+    def chirp3DiscoveryStatus(self): return self._chirp3_discovery_status
+    @Property(float, notify=changed)
+    def chirp3UsageRatio(self):
+        pct = float(self._chirp3_usage_cache.get('percent_used') or 0.0)
+        return max(0.0, min(1.0, pct / 100.0))
+    @Property(bool, notify=changed)
+    def chirp3QuotaReached(self): return bool(self._chirp3_usage_cache.get('limit_reached', False))
+    @Property(str, notify=changed)
+    def chirp3UsageSummary(self):
+        u = self._chirp3_usage_cache or {}
+        used = int(u.get('chars_used') or 0)
+        limit = int(u.get('limit_chars') or self.chirp3MonthlyLimit)
+        month = str(u.get('month') or '')
+        rem = max(0, limit - used)
+        overage = ' · Ücretli aşım AÇIK' if self.chirp3AllowPaidOverage else ' · Sınırda yerel sese geçer'
+        return f"Bu ay ({month}): {used:,} / {limit:,} karakter (kalan: {rem:,} · resmî ücretsiz kota 1.000.000){overage}".replace(',', '.')
+
+    def _chirp3_quota_db_path(self) -> Path:
+        pref_path = getattr(self.preferences, 'path', None)
+        if pref_path is not None:
+            return Path(pref_path).parent / 'chirp3-usage.sqlite3'
+        return Path(__file__).resolve().parents[3] / '.runtime' / 'chirp3-usage.sqlite3'
+
+    def _refresh_chirp3_usage_sync(self):
+        try:
+            from .chirp3 import Chirp3QuotaStore
+            store = Chirp3QuotaStore(self._chirp3_quota_db_path())
+            self._chirp3_usage_cache = store.get_usage(monthly_limit=self.chirp3MonthlyLimit)
+        except Exception:
+            self._chirp3_usage_cache = {
+                'month': '',
+                'chars_used': 0,
+                'limit_chars': self.chirp3MonthlyLimit,
+                'remaining_chars': self.chirp3MonthlyLimit,
+                'percent_used': 0.0,
+                'limit_reached': False,
+            }
+
+    def _on_chirp3_meta_result(self, data):
+        if isinstance(data.get('usage'), dict):
+            self._chirp3_usage_cache = dict(data['usage'])
+        voices = data.get('voices')
+        if isinstance(voices, list) and voices:
+            self._chirp3_voices = voices
+            api_cnt = sum(1 for v in voices if v.get('source') == 'api')
+            if api_cnt > 0:
+                self._chirp3_discovery_status = f"Google Cloud API üzerinden {api_cnt} Türkçe erkek Chirp 3 HD sesi doğrulandı."
+            else:
+                self._chirp3_discovery_status = "API erişimi yok veya kimlik doğrulanmadı; yerleşik Türkçe erkek Chirp 3 HD ses listesi gösteriliyor."
+        elif data.get('error'):
+            self._chirp3_discovery_status = str(data['error'])
+        self.changed.emit()
+
+    def _on_chirp3_meta_failed(self, msg):
+        self._chirp3_discovery_status = f"Ses keşfi tamamlanamadı ({msg}); yerel liste korunuyor."
+        self.changed.emit()
+
+    @Slot()
+    def refreshChirp3Voices(self):
+        self._chirp3_discovery_status = 'Google Cloud API üzerinden Türkçe erkek Chirp 3 HD sesleri keşfediliyor…'
+        self.changed.emit()
+        self._chirp3_meta_worker.submit({
+            'op': 'voices',
+            'id': int(time.monotonic() * 1000) & 0x7FFFFFFF,
+            'quotaDb': str(self._chirp3_quota_db_path()),
+            'monthlyLimit': self.chirp3MonthlyLimit,
+            'allowPaidOverage': self.chirp3AllowPaidOverage,
+        }, timeout=12000)
+
+    @Slot(str)
+    def selectChirp3Voice(self, voice_id):
+        from .chirp3 import sanitize_chirp3_voice_id
+        vid = sanitize_chirp3_voice_id(voice_id)
+        try:
+            self.preferences.set(chirp3Voice=vid)
+        except OSError:
+            self._error('Chirp 3 HD ses seçimi kaydedilemedi.')
+            return
+        self.changed.emit()
+
+    @Slot(int, bool)
+    def setChirp3QuotaPolicy(self, monthly_limit, allow_paid_overage):
+        try:
+            self.preferences.set(
+                chirp3MonthlyLimit=max(1000, min(10_000_000, int(monthly_limit))),
+                chirp3AllowPaidOverage=bool(allow_paid_overage),
+            )
+        except OSError:
+            self._error('Chirp 3 HD kota tercihi kaydedilemedi.')
+            return
+        self._refresh_chirp3_usage_sync()
+        self.changed.emit()
+
+    @Slot(str)
+    def previewChirp3Voice(self, voice_id):
+        from .chirp3 import sanitize_chirp3_voice_id
+        vid = sanitize_chirp3_voice_id(voice_id)
+        self.selectChirp3Voice(vid)
+        if self.ttsEngine != 'chirp3':
+            self.selectEngine('chirp3', self.pocketVoice)
+        self.preview()
+
+    @Property(str, notify=changed)
     def engineStatus(self):
+        if self.ttsEngine=='chirp3':
+            if getattr(self.tts,'_chirp3_unavailable',False):
+                return f"Google Chirp 3 HD geçici kullanılamadı ({getattr(self.tts,'_chirp3_last_error','')}) · Otomatik yerel yedek etkin"
+            short = self.chirp3Voice.rsplit('-', 1)[-1]
+            return f"Google Chirp 3 HD · {short} · Akışlı doğal Türkçe ses · Çevrimdışı/kota yedeği açık"
         if self.ttsEngine=='piper': return 'Piper seçili · Yerel CPU üretimi'
         if getattr(self.tts,'_pocket_unavailable',False): return 'Bu oturumda Pocket TTS kullanılamadı · Piper yedeği etkin'
         from .pocket import assets
@@ -358,17 +489,24 @@ class VoiceConversation(QObject):
     def _synthesis_diagnostic(self,message,data):
         self.diagnostic.emit(message,data)
         if self._state=='synthesizing': self._status=message+' · Mikrofon kapalı'
+        self._refresh_chirp3_usage_sync()
         self.changed.emit()
 
     @Slot(str,str)
     def selectEngine(self,engine,voice):
         from .pocket import VOICES
-        if engine not in ('pocket','piper') or voice not in VOICES: return
+        if engine not in ('pocket','piper','chirp3'): return
+        if engine == 'pocket' and voice not in VOICES: return
         if self.active: self._error('Ses motoru değişti; Yeniden dene ile devam edebilirsin.')
         else: self.stop()
-        try: self.preferences.set(ttsEngine=engine,pocketVoice=voice)
+        try:
+            if engine == 'chirp3':
+                self.preferences.set(ttsEngine='chirp3')
+            else:
+                self.preferences.set(ttsEngine=engine,pocketVoice=voice if voice in VOICES else self.pocketVoice)
         except OSError: self._error('Ses motoru tercihi kaydedilemedi.');return
         if hasattr(self.tts,'reset'): self.tts.reset()
+        self._refresh_chirp3_usage_sync()
         self.checkModels()
     @Property(float, notify=changed)
     def speechRate(self): return self.preferences.values['speechRate']
@@ -1469,6 +1607,9 @@ class VoiceConversation(QObject):
     def _synthesized(self, result):
         if self._closed:
             return
+        if isinstance(result, dict) and isinstance(result.get('usage'), dict):
+            self._chirp3_usage_cache = dict(result['usage'])
+            self.changed.emit()
         if self._stream_speech_active and self._stream_tts_in_flight:
             self._stream_tts_in_flight = False
             try:
@@ -2023,6 +2164,7 @@ class VoiceConversation(QObject):
         self.stop(reason='app_shutdown', initiator='voice_close')
         self._closed = True
         self._wake_stt.close()
+        if hasattr(self._chirp3_meta_worker, 'close'): self._chirp3_meta_worker.close()
         if hasattr(self.stt,'close'): self.stt.close()
         else: self.stt.cancel()
         if hasattr(self.api_stt,'close'): self.api_stt.close()

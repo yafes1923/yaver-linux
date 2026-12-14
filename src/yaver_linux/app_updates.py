@@ -1,0 +1,1012 @@
+"""Yaver Linux — GitHub Releases tabanlı, imzalı ve güvenli uygulama güncelleme sistemi.
+
+Temel ilkeler:
+- Sistem (pacman) ve bileşen (`ComponentUpdates`) güncellemelerinden tamamen ayrıdır.
+- Yalnızca yayınlanmış kararlı sürümleri (`X.Y.Z`) değerlendirir; her `main` commit'ini
+  veya ön sürümü güncelleme olarak sunmaz.
+- Normal, Önemli ve Zorunlu güncelleme türlerini destekler.
+- Zorunlu güncelleme YALNIZCA güncelleme sunucusundan bağımsız güven köküyle Ed25519
+  imzası doğrulanmış manifesto ile belirlenir.
+- İnternet yokken veya GitHub erişilemiyorken kullanıcıyı uygulamadan asla kilitlemez;
+  güvenli kurtarma ve geri alma erişimini her koşulda korur.
+- Aktif görev çalışırken güncelleme başlatmaz.
+- Hesapları, ayarları, hafızayı, öğrenme verilerini ve kullanıcı dosyalarını kesinlikle korur.
+- Başarısız veya yarıda kesilen güncellemede otomatik güvenli geri dönüş yapar.
+- Bilgisayarı asla yeniden başlatmaz; yalnız Yaver uygulamasını yeniden başlatır.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+from typing import Any, Callable, Mapping
+from urllib.error import URLError
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
+
+from . import __version__ as APP_VERSION
+from .release_trust_root import (
+    TRUSTED_RELEASE_PUBLIC_KEYS,
+    sha256_file,
+    verify_manifest_signature,
+)
+
+GITHUB_REPO = "yafes1923/yaver-linux"
+GITHUB_LATEST_RELEASE_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+GITHUB_RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
+MANIFEST_ASSET_NAME = "yaver-release-manifest.json"
+MANIFEST_SIG_ASSET_NAME = "yaver-release-manifest.json.sig"
+
+ALLOWED_RELEASE_HOSTS = frozenset({
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "raw.githubusercontent.com",
+})
+
+MAX_MANIFEST_BYTES = 512 * 1024        # 512 KiB
+MAX_SIGNATURE_BYTES = 8 * 1024         # 8 KiB
+MAX_ARCHIVE_BYTES = 250 * 1024 * 1024  # 250 MiB
+
+_SEMVER_RE = re.compile(
+    r"^v?(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)"
+    r"(?:-(?P<pre>[0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
+)
+
+UPDATE_LEVEL_LABELS_TR = {
+    "normal": "Normal Güncelleme",
+    "important": "Önemli Güncelleme",
+    "mandatory": "Zorunlu Güncelleme",
+}
+
+# Kullanıcı verilerini içeren ve güncelleme/geri alma sırasında ASLA dokunulmayacak yollar.
+PROTECTED_USER_PATHS = frozenset({
+    ".runtime",
+    ".models",
+    ".playwright-browsers",
+    ".dev",
+    ".git",
+    ".venv",
+    ".tools",
+})
+
+# Uygulama güncellemesi sırasında yedeklenip atomik güncellenecek proje kök girdileri.
+MANAGED_APP_ENTRIES = (
+    "src",
+    "assets",
+    "tools",
+    "packaging",
+    "pyproject.toml",
+    "MANIFEST.in",
+    "kur.sh",
+    "kaldir.sh",
+    "install.sh",
+    "uninstall.sh",
+    "yaver",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+)
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def parse_semver(version: str) -> tuple[int, int, int, str] | None:
+    m = _SEMVER_RE.match(str(version or "").strip())
+    if not m:
+        return None
+    return (
+        int(m.group("major")),
+        int(m.group("minor")),
+        int(m.group("patch")),
+        str(m.group("pre") or ""),
+    )
+
+
+def is_stable_semver(version: str) -> bool:
+    parsed = parse_semver(version)
+    return bool(parsed is not None and not parsed[3])
+
+
+def is_newer_stable(candidate: str, current: str) -> bool:
+    cand = parse_semver(candidate)
+    curr = parse_semver(current)
+    if cand is None or curr is None:
+        return False
+    if cand[3]:
+        # Ön sürümler kararlı güncelleme kanalına dağıtılmaz.
+        return False
+    return cand[:3] > curr[:3]
+
+
+@dataclass
+class AppReleaseInfo:
+    current_version: str = APP_VERSION
+    available_version: str = ""
+    update_available: bool = False
+    level: str = "normal"  # "normal" | "important" | "mandatory"
+    level_label_tr: str = "Normal Güncelleme"
+    published_at: str = ""
+    notes_tr: str = ""
+    release_url: str = GITHUB_RELEASES_PAGE_URL
+    archive_name: str = ""
+    archive_url: str = ""
+    archive_sha256: str = ""
+    archive_size: int = 0
+    manifest_url: str = ""
+    signature_url: str = ""
+    sbom_url: str = ""
+    key_id: str = ""
+    signature_verified: bool = False
+    mandatory_verified: bool = False
+    offline: bool = False
+    checked_at: str = ""
+    error: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class AppUpdateResult:
+    ok: bool
+    rolled_back: bool = False
+    previous_version: str = ""
+    new_version: str = ""
+    backup_dir: str = ""
+    restart_required: bool = False
+    message_tr: str = ""
+    error: str = ""
+
+
+def _validate_download_url(url: str, *, allow_local_test_urls: bool = False) -> str:
+    parsed = urlparse(str(url or "").strip())
+    if allow_local_test_urls and parsed.scheme in ("http", "https", "file"):
+        if parsed.scheme in ("http", "https") and parsed.hostname in ("127.0.0.1", "localhost", "::1"):
+            return url
+        if parsed.scheme == "file":
+            return url
+    if parsed.scheme != "https" or parsed.hostname not in ALLOWED_RELEASE_HOSTS:
+        raise ValueError(f"Güncelleme indirme adresi güvenilir kaynak listesinde değil: {parsed.hostname or url}")
+    return url
+
+
+def _default_fetch_bytes(
+    url: str,
+    *,
+    limit: int = MAX_MANIFEST_BYTES,
+    timeout: float = 10.0,
+    allow_local_test_urls: bool = False,
+) -> bytes:
+    safe = _validate_download_url(url, allow_local_test_urls=allow_local_test_urls)
+    req = Request(
+        safe,
+        headers={
+            "User-Agent": f"Yaver-Linux/{APP_VERSION} (app-updater)",
+            "Accept": "application/vnd.github+json, application/octet-stream, application/json",
+        },
+    )
+    with urlopen(req, timeout=timeout) as resp:
+        final_url = resp.geturl()
+        _validate_download_url(final_url, allow_local_test_urls=allow_local_test_urls)
+        data = resp.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("Güncelleme kaynağı boyut sınırını aştı.")
+    return data
+
+
+def _default_download_file(
+    url: str,
+    dest: Path,
+    *,
+    max_bytes: int = MAX_ARCHIVE_BYTES,
+    timeout: float = 20.0,
+    allow_local_test_urls: bool = False,
+    progress_cb: Callable[[int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> int:
+    safe = _validate_download_url(url, allow_local_test_urls=allow_local_test_urls)
+    req = Request(
+        safe,
+        headers={"User-Agent": f"Yaver-Linux/{APP_VERSION} (app-updater)"},
+    )
+    total = 0
+    downloaded = 0
+    with urlopen(req, timeout=timeout) as resp:
+        _validate_download_url(resp.geturl(), allow_local_test_urls=allow_local_test_urls)
+        cl = resp.headers.get("Content-Length")
+        if cl and cl.isdigit():
+            total = int(cl)
+            if total > max_bytes:
+                raise ValueError("Güncelleme paketi izin verilen maksimum boyutu aşıyor.")
+        with dest.open("wb") as fh:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("Güncelleme indirme işlemi kullanıcı tarafından iptal edildi.")
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                downloaded += len(chunk)
+                if downloaded > max_bytes:
+                    raise ValueError("Güncelleme paketi boyut sınırını aştı.")
+                fh.write(chunk)
+                if progress_cb is not None:
+                    progress_cb(downloaded, total)
+    return downloaded
+
+
+def _safe_extract_tarball(archive_path: Path, dest_dir: Path) -> Path:
+    """Path traversal, symlink/hardlink ve cihaz düğümü saldırılarına karşı güvenli tar.gz çıkarımı."""
+    dest_resolved = dest_dir.resolve()
+    with tarfile.open(archive_path, "r:gz") as tf:
+        members = tf.getmembers()
+        if not members or len(members) > 20_000:
+            raise ValueError("Güncelleme arşivi boş veya dosya sayısı sınırını aşıyor.")
+        total_uncompressed = 0
+        for member in members:
+            name = member.name
+            if not name or name.startswith("/") or ".." in Path(name).parts:
+                raise ValueError(f"Arşivde güvensiz dosya yolu saptandı: {name}")
+            if member.issym() or member.islnk() or member.isdev():
+                raise ValueError(f"Arşivde izin verilmeyen sembolik bağlantı/özel düğüm var: {name}")
+            target = (dest_resolved / name).resolve()
+            try:
+                target.relative_to(dest_resolved)
+            except ValueError as exc:
+                raise ValueError(f"Arşiv hedef dizin dışına taşmaya çalışıyor: {name}") from exc
+            total_uncompressed += max(0, int(member.size))
+            if total_uncompressed > 600 * 1024 * 1024:
+                raise ValueError("Açılan arşiv toplam boyut sınırını aşıyor.")
+        for member in members:
+            if member.isdir():
+                (dest_resolved / member.name).mkdir(parents=True, exist_ok=True)
+            elif member.isfile():
+                out_path = dest_resolved / member.name
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                src = tf.extractfile(member)
+                if src is None:
+                    continue
+                with src, out_path.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                mode = member.mode & 0o755
+                if mode:
+                    os.chmod(out_path, mode)
+
+    # Eğer tüm dosyalar tek bir üst klasör (ör. yaver-linux-0.2.0/) altındaysa onu kök olarak seç.
+    top_entries = [p for p in dest_resolved.iterdir() if p.name != "__MACOSX"]
+    if len(top_entries) == 1 and top_entries[0].is_dir() and (top_entries[0] / "pyproject.toml").is_file():
+        return top_entries[0]
+    return dest_resolved
+
+
+def _read_version_from_source_tree(root: Path) -> str:
+    init_py = root / "src" / "yaver_linux" / "__init__.py"
+    if init_py.is_file():
+        m = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', init_py.read_text(encoding="utf-8"))
+        if m:
+            return m.group(1).strip()
+    pyproject = root / "pyproject.toml"
+    if pyproject.is_file():
+        m = re.search(r'^version\s*=\s*["\']([^"\']+)["\']', pyproject.read_text(encoding="utf-8"), re.M)
+        if m:
+            return m.group(1).strip()
+    return ""
+
+
+class AppUpdateManager:
+    """Yaver Linux uygulama sürüm denetimi, imza doğrulaması, yedekleme, kurulum ve geri alma yöneticisi."""
+
+    def __init__(
+        self,
+        *,
+        app_root: Path | None = None,
+        state_dir: Path | None = None,
+        current_version: str | None = None,
+        release_api_url: str = GITHUB_LATEST_RELEASE_URL,
+        trusted_public_keys: Mapping[str, str] | None = None,
+        allow_local_test_urls: bool = False,
+        fetch_bytes_fn: Callable[..., bytes] | None = None,
+        download_file_fn: Callable[..., int] | None = None,
+        post_install_hook: Callable[[Path, str], None] | None = None,
+        run_kur_sh: bool = True,
+    ) -> None:
+        self.app_root = Path(app_root).resolve() if app_root is not None else Path(__file__).resolve().parents[2]
+        default_state = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local" / "state"))) / "yaver-linux"
+        self.state_dir = Path(state_dir).resolve() if state_dir is not None else default_state
+        self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.state_path = self.state_dir / "app-updates.json"
+        self.backups_dir = self.state_dir / "app-update-backups"
+        self.current_version = str(current_version or _read_version_from_source_tree(self.app_root) or APP_VERSION)
+        self.release_api_url = str(release_api_url or GITHUB_LATEST_RELEASE_URL)
+        self.trusted_public_keys = (
+            dict(TRUSTED_RELEASE_PUBLIC_KEYS)
+            if trusted_public_keys is None
+            else dict(trusted_public_keys)
+        )
+        self.allow_local_test_urls = bool(allow_local_test_urls)
+        self._fetch_bytes = fetch_bytes_fn or _default_fetch_bytes
+        self._download_file = download_file_fn or _default_download_file
+        self._post_install_hook = post_install_hook
+        self.run_kur_sh = bool(run_kur_sh)
+        self._lock = threading.RLock()
+        self.state = self._load_state()
+
+    def _load_state(self) -> dict[str, Any]:
+        default = {
+            "last_check": {},
+            "history": [],
+            "last_backup": {},
+            "dismissed_version": "",
+        }
+        try:
+            if self.state_path.is_file():
+                data = json.loads(self.state_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    default.update(data)
+        except Exception:
+            pass
+        return default
+
+    def _save_state(self) -> None:
+        self.state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp = self.state_path.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(self.state, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        tmp.replace(self.state_path)
+
+    def _append_history(self, entry: dict[str, Any]) -> None:
+        hist = list(self.state.get("history") or [])
+        hist.insert(0, dict(entry, timestamp=utc_now_iso()))
+        self.state["history"] = hist[:40]
+        self._save_state()
+
+    @property
+    def last_release_info(self) -> AppReleaseInfo:
+        raw = self.state.get("last_check")
+        if isinstance(raw, dict) and raw:
+            valid = {k: v for k, v in raw.items() if k in AppReleaseInfo.__dataclass_fields__}
+            info = AppReleaseInfo(**valid)
+            info.current_version = self.current_version
+            return info
+        return AppReleaseInfo(current_version=self.current_version)
+
+    @property
+    def is_mandatory_restriction_active(self) -> bool:
+        """Zorunlu güncelleme kısıtlaması YALNIZCA imzası doğrulanmış canlı zorunlu sürümde aktiftir.
+
+        İnternet yokken veya doğrulanmamış manifestoda ASLA kilitleme yapmaz.
+        """
+        info = self.last_release_info
+        if info.offline:
+            return False
+        return bool(
+            info.update_available
+            and info.signature_verified
+            and info.mandatory_verified
+            and info.level == "mandatory"
+            and is_newer_stable(info.available_version, self.current_version)
+        )
+
+    def has_rollback_backup(self) -> bool:
+        bk = self.state.get("last_backup") or {}
+        bdir = Path(str(bk.get("backup_dir") or ""))
+        return bool(bdir and bdir.is_dir() and (bdir / "backup-meta.json").is_file())
+
+    def last_backup_version(self) -> str:
+        bk = self.state.get("last_backup") or {}
+        return str(bk.get("previous_version") or "")
+
+    def dismiss_version(self, version: str) -> None:
+        with self._lock:
+            self.state["dismissed_version"] = str(version or "").strip()
+            self._save_state()
+
+    def check_for_updates(self, *, timeout: float = 8.0) -> AppReleaseInfo:
+        """GitHub Releases üzerinde yeni kararlı ve imzalı sürümü denetler.
+
+        Ağ erişilemezse çevrimdışı durum döndürür ve uygulamayı kilitlemez.
+        """
+        checked_at = utc_now_iso()
+        with self._lock:
+            self.current_version = str(_read_version_from_source_tree(self.app_root) or self.current_version)
+
+        try:
+            raw = self._fetch_bytes(
+                self.release_api_url,
+                limit=MAX_MANIFEST_BYTES,
+                timeout=timeout,
+                allow_local_test_urls=self.allow_local_test_urls,
+            )
+            payload = json.loads(raw.decode("utf-8"))
+        except (URLError, TimeoutError, OSError) as exc:
+            info = AppReleaseInfo(
+                current_version=self.current_version,
+                offline=True,
+                checked_at=checked_at,
+                error=f"Güncelleme sunucusuna ulaşılamadı (çevrimdışı çalışma korunuyor): {exc}",
+            )
+            with self._lock:
+                self.state["last_check"] = info.to_dict()
+                self._save_state()
+            return info
+        except Exception as exc:
+            info = AppReleaseInfo(
+                current_version=self.current_version,
+                checked_at=checked_at,
+                error=f"Sürüm bilgisi okunamadı: {exc}",
+            )
+            with self._lock:
+                self.state["last_check"] = info.to_dict()
+                self._save_state()
+            return info
+
+        # GitHub Releases API boş veya henüz sürüm yayınlanmamış olabilir
+        if not isinstance(payload, dict) or payload.get("draft") or payload.get("prerelease"):
+            info = AppReleaseInfo(
+                current_version=self.current_version,
+                checked_at=checked_at,
+                notes_tr="Henüz yeni bir kararlı sürüm yayınlanmadı.",
+            )
+            with self._lock:
+                self.state["last_check"] = info.to_dict()
+                self._save_state()
+            return info
+
+        tag = str(payload.get("tag_name") or "").strip()
+        ver_str = tag.lstrip("vV")
+        if not is_stable_semver(ver_str):
+            info = AppReleaseInfo(
+                current_version=self.current_version,
+                checked_at=checked_at,
+                error=f"Kararlı semantik sürüm biçimi doğrulanamadı ({tag or 'boş'}).",
+            )
+            with self._lock:
+                self.state["last_check"] = info.to_dict()
+                self._save_state()
+            return info
+
+        release_url = str(payload.get("html_url") or GITHUB_RELEASES_PAGE_URL)
+        published_at = str(payload.get("published_at") or "")[:19]
+        body_notes = str(payload.get("body") or "").strip()
+
+        if not is_newer_stable(ver_str, self.current_version):
+            info = AppReleaseInfo(
+                current_version=self.current_version,
+                available_version=ver_str,
+                update_available=False,
+                published_at=published_at,
+                notes_tr=body_notes,
+                release_url=release_url,
+                checked_at=checked_at,
+            )
+            with self._lock:
+                self.state["last_check"] = info.to_dict()
+                self._save_state()
+            return info
+
+        assets = {
+            str(a.get("name") or ""): str(a.get("browser_download_url") or "")
+            for a in (payload.get("assets") or [])
+            if isinstance(a, dict)
+        }
+        manifest_url = assets.get(MANIFEST_ASSET_NAME, "")
+        sig_url = assets.get(MANIFEST_SIG_ASSET_NAME, "")
+        if not manifest_url or not sig_url:
+            info = AppReleaseInfo(
+                current_version=self.current_version,
+                available_version=ver_str,
+                update_available=False,
+                published_at=published_at,
+                notes_tr=body_notes,
+                release_url=release_url,
+                checked_at=checked_at,
+                signature_verified=False,
+                mandatory_verified=False,
+                error="Sürüm manifestosu veya kriptografik imza dosyası eksik; güncelleme güvenlik nedeniyle reddedildi.",
+            )
+            with self._lock:
+                self.state["last_check"] = info.to_dict()
+                self._save_state()
+            return info
+
+        try:
+            manifest_bytes = self._fetch_bytes(
+                manifest_url,
+                limit=MAX_MANIFEST_BYTES,
+                timeout=timeout,
+                allow_local_test_urls=self.allow_local_test_urls,
+            )
+            sig_bytes = self._fetch_bytes(
+                sig_url,
+                limit=MAX_SIGNATURE_BYTES,
+                timeout=timeout,
+                allow_local_test_urls=self.allow_local_test_urls,
+            )
+            manifest = json.loads(manifest_bytes.decode("utf-8"))
+        except (URLError, TimeoutError, OSError) as exc:
+            info = AppReleaseInfo(
+                current_version=self.current_version,
+                offline=True,
+                checked_at=checked_at,
+                error=f"Sürüm manifestosu indirilemedi (çevrimdışı çalışma korunuyor): {exc}",
+            )
+            with self._lock:
+                self.state["last_check"] = info.to_dict()
+                self._save_state()
+            return info
+        except Exception as exc:
+            info = AppReleaseInfo(
+                current_version=self.current_version,
+                available_version=ver_str,
+                update_available=False,
+                checked_at=checked_at,
+                error=f"Sürüm manifestosu geçersiz: {exc}",
+            )
+            with self._lock:
+                self.state["last_check"] = info.to_dict()
+                self._save_state()
+            return info
+
+        key_id = str(manifest.get("key_id") or "").strip()
+        sig_ok, sig_detail = verify_manifest_signature(
+            manifest_bytes,
+            sig_bytes,
+            key_id=key_id,
+            trusted_keys=self.trusted_public_keys,
+        )
+        if not sig_ok:
+            info = AppReleaseInfo(
+                current_version=self.current_version,
+                available_version=ver_str,
+                update_available=False,
+                published_at=published_at,
+                release_url=release_url,
+                manifest_url=manifest_url,
+                signature_url=sig_url,
+                key_id=key_id,
+                signature_verified=False,
+                mandatory_verified=False,
+                checked_at=checked_at,
+                error=sig_detail,
+            )
+            with self._lock:
+                self.state["last_check"] = info.to_dict()
+                self._save_state()
+            return info
+
+        m_ver = str(manifest.get("version") or "").strip().lstrip("vV")
+        if m_ver != ver_str or not is_newer_stable(m_ver, self.current_version):
+            info = AppReleaseInfo(
+                current_version=self.current_version,
+                available_version=ver_str,
+                update_available=False,
+                checked_at=checked_at,
+                signature_verified=False,
+                mandatory_verified=False,
+                error="Manifesto sürümü ile sürüm etiketi uyuşmuyor; güncelleme reddedildi.",
+            )
+            with self._lock:
+                self.state["last_check"] = info.to_dict()
+                self._save_state()
+            return info
+
+        level = str(manifest.get("update_level") or "normal").strip().lower()
+        if level not in UPDATE_LEVEL_LABELS_TR:
+            level = "normal"
+
+        archive_info = manifest.get("archive") if isinstance(manifest.get("archive"), dict) else {}
+        archive_name = str(archive_info.get("filename") or "").strip()
+        archive_sha256 = str(archive_info.get("sha256") or "").strip().lower()
+        archive_size = int(archive_info.get("size") or 0)
+        archive_url = assets.get(archive_name, "") or str(archive_info.get("url") or "").strip()
+        sbom_info = manifest.get("sbom") if isinstance(manifest.get("sbom"), dict) else {}
+        sbom_url = assets.get(str(sbom_info.get("filename") or ""), "")
+        notes_tr = str(manifest.get("notes_tr") or body_notes or "").strip()
+
+        if not archive_name or not archive_url or not re.fullmatch(r"[0-9a-f]{64}", archive_sha256):
+            info = AppReleaseInfo(
+                current_version=self.current_version,
+                available_version=ver_str,
+                update_available=False,
+                checked_at=checked_at,
+                signature_verified=False,
+                mandatory_verified=False,
+                error="İmzalı manifestoda geçerli paket dosyası veya SHA-256 özeti eksik.",
+            )
+            with self._lock:
+                self.state["last_check"] = info.to_dict()
+                self._save_state()
+            return info
+
+        info = AppReleaseInfo(
+            current_version=self.current_version,
+            available_version=m_ver,
+            update_available=True,
+            level=level,
+            level_label_tr=UPDATE_LEVEL_LABELS_TR[level],
+            published_at=str(manifest.get("published_at") or published_at)[:19],
+            notes_tr=notes_tr,
+            release_url=release_url,
+            archive_name=archive_name,
+            archive_url=archive_url,
+            archive_sha256=archive_sha256,
+            archive_size=archive_size,
+            manifest_url=manifest_url,
+            signature_url=sig_url,
+            sbom_url=sbom_url,
+            key_id=sig_detail,
+            signature_verified=True,
+            mandatory_verified=(level == "mandatory"),
+            offline=False,
+            checked_at=checked_at,
+            error="",
+        )
+        with self._lock:
+            self.state["last_check"] = info.to_dict()
+            self._save_state()
+        return info
+
+    def _create_app_backup(self, previous_version: str) -> Path:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        backup_dir = self.backups_dir / f"{stamp}-v{previous_version}"
+        files_dir = backup_dir / "files"
+        files_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+        backed_up: list[str] = []
+        for entry in MANAGED_APP_ENTRIES:
+            if entry in PROTECTED_USER_PATHS:
+                continue
+            src = self.app_root / entry
+            if not src.exists():
+                continue
+            dst = files_dir / entry
+            if src.is_dir():
+                shutil.copytree(
+                    src,
+                    dst,
+                    symlinks=False,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".runtime", ".dev"),
+                )
+            else:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+            backed_up.append(entry)
+
+        meta = {
+            "previous_version": previous_version,
+            "created_at": utc_now_iso(),
+            "app_root": str(self.app_root),
+            "entries": backed_up,
+        }
+        (backup_dir / "backup-meta.json").write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        # Eski yedekleri makul sayıda tut (en son 3 yedek).
+        all_bks = sorted(
+            [p for p in self.backups_dir.iterdir() if p.is_dir() and (p / "backup-meta.json").is_file()],
+            key=lambda p: p.name,
+            reverse=True,
+        )
+        for old in all_bks[3:]:
+            shutil.rmtree(old, ignore_errors=True)
+        return backup_dir
+
+    def _restore_from_backup(self, backup_dir: Path) -> str:
+        meta_path = backup_dir / "backup-meta.json"
+        if not meta_path.is_file():
+            raise FileNotFoundError("Geri alma yedeği üstverisi bulunamadı.")
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        files_dir = backup_dir / "files"
+        entries = list(meta.get("entries") or [])
+        for entry in entries:
+            if entry in PROTECTED_USER_PATHS:
+                continue
+            src = files_dir / entry
+            dst = self.app_root / entry
+            if not src.exists():
+                continue
+            if dst.is_dir():
+                shutil.rmtree(dst)
+            elif dst.exists() or dst.is_symlink():
+                dst.unlink()
+            if src.is_dir():
+                shutil.copytree(src, dst, symlinks=False)
+            else:
+                shutil.copy2(src, dst)
+        restored_ver = str(meta.get("previous_version") or _read_version_from_source_tree(self.app_root))
+        self.current_version = restored_ver
+        return restored_ver
+
+    def _apply_extracted_tree(self, staged_root: Path) -> None:
+        for entry in MANAGED_APP_ENTRIES:
+            if entry in PROTECTED_USER_PATHS:
+                continue
+            src = staged_root / entry
+            if not src.exists():
+                continue
+            dst = self.app_root / entry
+            if dst.is_dir():
+                shutil.rmtree(dst)
+            elif dst.exists() or dst.is_symlink():
+                dst.unlink()
+            if src.is_dir():
+                shutil.copytree(src, dst, symlinks=False)
+            else:
+                shutil.copy2(src, dst)
+
+    def install_update(
+        self,
+        release_info: AppReleaseInfo | None = None,
+        *,
+        progress_cb: Callable[[float, str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        active_task_check: Callable[[], bool] | None = None,
+    ) -> AppUpdateResult:
+        """Doğrulanmış sürümü tek tıkla indirir, doğrular, yedekler, kurar; hatada otomatik geri alır."""
+        def _prog(pct: float, msg: str) -> None:
+            if callable(progress_cb):
+                try:
+                    progress_cb(max(0.0, min(1.0, float(pct))), msg)
+                except Exception:
+                    pass
+
+        if callable(active_task_check) and active_task_check():
+            return AppUpdateResult(
+                ok=False,
+                previous_version=self.current_version,
+                error="Aktif görev çalışırken güncelleme başlatılmaz. Görev tamamlandıktan sonra yeniden deneyin.",
+            )
+
+        info = release_info or self.last_release_info
+        if not info.update_available or not info.signature_verified:
+            return AppUpdateResult(
+                ok=False,
+                previous_version=self.current_version,
+                error="İmzası doğrulanmış geçerli bir güncelleme bulunamadı; kurulum güvenlik nedeniyle engellendi.",
+            )
+
+        with self._lock:
+            prev_ver = self.current_version
+            backup_dir: Path | None = None
+            swapped = False
+            try:
+                with tempfile.TemporaryDirectory(prefix="yaver-update-stage-") as td:
+                    os.chmod(td, 0o700)
+                    stage = Path(td)
+                    archive_path = stage / info.archive_name
+
+                    _prog(0.05, f"Sürüm {info.available_version} indiriliyor…")
+
+                    def _dl_prog(done: int, total: int) -> None:
+                        ratio = (done / total) if total > 0 else 0.5
+                        _prog(0.05 + 0.35 * min(1.0, ratio), f"İndiriliyor ({done // 1024} KiB)…")
+
+                    self._download_file(
+                        info.archive_url,
+                        archive_path,
+                        max_bytes=MAX_ARCHIVE_BYTES,
+                        allow_local_test_urls=self.allow_local_test_urls,
+                        progress_cb=_dl_prog,
+                        cancel_event=cancel_event,
+                    )
+
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("Güncelleme indirme sonrasında iptal edildi.")
+
+                    _prog(0.45, "SHA-256 bütünlük ve imza doğrulanıyor…")
+                    actual_sha = sha256_file(archive_path)
+                    if actual_sha.lower() != info.archive_sha256.lower():
+                        raise ValueError(
+                            f"Paket SHA-256 doğrulaması başarısız (beklenen: {info.archive_sha256[:12]}…, "
+                            f"ölçülen: {actual_sha[:12]}…)."
+                        )
+
+                    _prog(0.55, "Paket güvenli biçimde açılıyor ve doğrulanıyor…")
+                    extract_dir = stage / "extracted"
+                    extract_dir.mkdir(mode=0o700)
+                    staged_root = _safe_extract_tarball(archive_path, extract_dir)
+                    extracted_ver = _read_version_from_source_tree(staged_root)
+                    if extracted_ver != info.available_version:
+                        raise ValueError(
+                            f"Arşiv içindeki sürüm ({extracted_ver or 'yok'}) imzalı manifesto sürümüyle "
+                            f"({info.available_version}) uyuşmuyor."
+                        )
+
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("Güncelleme kurulum öncesi iptal edildi.")
+
+                    _prog(0.65, "Mevcut sürüm yedekleniyor (kullanıcı verileri korunuyor)…")
+                    backup_dir = self._create_app_backup(prev_ver)
+                    self.state["last_backup"] = {
+                        "previous_version": prev_ver,
+                        "target_version": info.available_version,
+                        "backup_dir": str(backup_dir),
+                        "created_at": utc_now_iso(),
+                    }
+                    self._save_state()
+
+                    _prog(0.75, f"Yaver Linux {info.available_version} kuruluyor…")
+                    self._apply_extracted_tree(staged_root)
+                    swapped = True
+
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("Güncelleme kurulum sırasında yarıda kesildi; otomatik geri dönülüyor.")
+
+                    if self.run_kur_sh and (self.app_root / "kur.sh").is_file():
+                        _prog(0.84, "kur.sh güncelleme ve bağımlılık doğrulaması çalışıyor…")
+                        env = dict(os.environ)
+                        env.setdefault("YAVER_SKIP_PIP", "0")
+                        res = subprocess.run(
+                            ["bash", str(self.app_root / "kur.sh"), "--guncelle", "--no-models", "--no-desktop", "--no-services"],
+                            cwd=str(self.app_root),
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=180,
+                            check=False,
+                        )
+                        if res.returncode != 0:
+                            raise RuntimeError(f"kur.sh güncelleme adımı başarısız oldu: {res.stderr.strip()[:260]}")
+
+                    _prog(0.92, "Kurulum sonrası bütünlük ve açılış doğrulaması yapılıyor…")
+                    if callable(self._post_install_hook):
+                        self._post_install_hook(self.app_root, info.available_version)
+                    else:
+                        self._verify_installed_import(info.available_version)
+
+                    self.current_version = info.available_version
+                    self.state["last_check"] = AppReleaseInfo(
+                        current_version=info.available_version,
+                        available_version=info.available_version,
+                        update_available=False,
+                        checked_at=utc_now_iso(),
+                    ).to_dict()
+                    self._append_history({
+                        "action": "update",
+                        "ok": True,
+                        "from_version": prev_ver,
+                        "to_version": info.available_version,
+                        "level": info.level,
+                        "backup_dir": str(backup_dir),
+                    })
+                    _prog(1.0, f"Yaver Linux {info.available_version} kuruldu. Uygulama yeniden başlatılmaya hazır.")
+                    return AppUpdateResult(
+                        ok=True,
+                        rolled_back=False,
+                        previous_version=prev_ver,
+                        new_version=info.available_version,
+                        backup_dir=str(backup_dir),
+                        restart_required=True,
+                        message_tr=(
+                            f"Yaver Linux {prev_ver} → {info.available_version} sürümüne güvenle güncellendi. "
+                            "Hesaplarınız, hafızanız ve ayarlarınız korundu. Değişikliklerin etkinleşmesi için "
+                            "yalnızca Yaver uygulaması yeniden başlatılacak (bilgisayar yeniden başlatılmaz)."
+                        ),
+                    )
+            except Exception as exc:
+                rolled_back = False
+                rb_note = ""
+                if swapped and backup_dir is not None and backup_dir.is_dir():
+                    _prog(0.95, "Güncelleme başarısız oldu; önceki sürüme otomatik güvenli geri dönüş yapılıyor…")
+                    try:
+                        restored = self._restore_from_backup(backup_dir)
+                        rolled_back = True
+                        rb_note = f" Önceki sürüm ({restored}) otomatik geri yüklendi; kullanıcı verileri korundu."
+                    except Exception as rb_exc:
+                        rb_note = f" Otomatik geri alma sırasında ek hata: {rb_exc}"
+                self._append_history({
+                    "action": "update_failed",
+                    "ok": False,
+                    "rolled_back": rolled_back,
+                    "from_version": prev_ver,
+                    "to_version": info.available_version,
+                    "error": str(exc)[:240],
+                })
+                return AppUpdateResult(
+                    ok=False,
+                    rolled_back=rolled_back,
+                    previous_version=prev_ver,
+                    new_version=prev_ver,
+                    backup_dir=str(backup_dir or ""),
+                    restart_required=False,
+                    message_tr=f"Güncelleme tamamlanamadı.{rb_note}",
+                    error=f"{exc}{rb_note}",
+                )
+
+    def _verify_installed_import(self, expected_version: str) -> None:
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(self.app_root / "src")
+        res = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                f"import yaver_linux; assert yaver_linux.__version__ == {expected_version!r}, yaver_linux.__version__",
+            ],
+            cwd=str(self.app_root),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"Kurulum sonrası sürüm doğrulaması başarısız: {res.stderr.strip()[:220]}")
+
+    def rollback_last_update(self) -> AppUpdateResult:
+        """Son uygulama güncelleme yedeğine güvenli geri dönüş yapar (çevrimdışında da çalışır)."""
+        with self._lock:
+            bk = self.state.get("last_backup") or {}
+            bdir = Path(str(bk.get("backup_dir") or ""))
+            if not bdir.is_dir() or not (bdir / "backup-meta.json").is_file():
+                return AppUpdateResult(
+                    ok=False,
+                    previous_version=self.current_version,
+                    error="Geri alınacak uygulama güncelleme yedeği bulunamadı.",
+                )
+            prev_before_rb = self.current_version
+            try:
+                restored = self._restore_from_backup(bdir)
+                self._append_history({
+                    "action": "rollback",
+                    "ok": True,
+                    "from_version": prev_before_rb,
+                    "to_version": restored,
+                    "backup_dir": str(bdir),
+                })
+                return AppUpdateResult(
+                    ok=True,
+                    rolled_back=True,
+                    previous_version=prev_before_rb,
+                    new_version=restored,
+                    backup_dir=str(bdir),
+                    restart_required=True,
+                    message_tr=(
+                        f"Yaver Linux {restored} sürümüne güvenle geri döndürüldü. "
+                        "Hesaplarınız, hafızanız, öğrenme verileriniz ve ayarlarınız korundu."
+                    ),
+                )
+            except Exception as exc:
+                return AppUpdateResult(
+                    ok=False,
+                    rolled_back=False,
+                    previous_version=prev_before_rb,
+                    error=f"Geri alma tamamlanamadı: {exc}",
+                )
+
+
+def spawn_application_restart(app_root: Path, *, profile: Path | None = None, delay_seconds: float = 0.8) -> None:
+    """Bilgisayarı yeniden başlatmadan YALNIZCA Yaver Linux uygulamasını temiz yeniden başlatır."""
+    launcher = app_root / "yaver"
+    args = [str(launcher)] if launcher.is_file() and os.access(launcher, os.X_OK) else [sys.executable, "-m", "yaver_linux"]
+    if profile is not None:
+        args += ["--profile", str(profile)]
+    helper_code = (
+        "import subprocess, time, sys\n"
+        f"time.sleep({max(0.2, float(delay_seconds)):.2f})\n"
+        "subprocess.Popen(sys.argv[1:], start_new_session=True)\n"
+    )
+    subprocess.Popen(
+        [sys.executable, "-c", helper_code, *args],
+        cwd=str(app_root),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )

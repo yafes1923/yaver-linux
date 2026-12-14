@@ -51,7 +51,8 @@ Rectangle {
                 {title: "Görünüm", subtitle: "Tema seçimi, animasyon kalitesi ve küre tercihleri", glyph: "layers"},
                 {title: "İnternet", subtitle: "Arama sağlayıcı önceliği, kotalar ve bağlantı ayarları", glyph: "globe"},
                 {title: "Gizlilik ve Güvenlik", subtitle: "İzinler, veri saklama tercihleri, çalışma modu koruması ve yerel tanılama", glyph: "shield"},
-                {title: "Bileşen Güncellemeleri", subtitle: "Kurulu sürümler, karşılaştırma ve geri dönüş", glyph: "layers"}
+                {title: "Bileşen Güncellemeleri", subtitle: "Kurulu sürümler, karşılaştırma ve geri dönüş", glyph: "layers"},
+                {title: "Hakkında", subtitle: "Sürüm bilgisi, uygulama güncellemeleri, lisans ve geri bildirim", glyph: "info"}
             ]
             property int currentIndex: 0
             readonly property int count: categories.length
@@ -1291,6 +1292,12 @@ Rectangle {
                         visible: category.currentIndex === 6 && !!backend.componentUpdates
                         Layout.fillWidth: true
                         service: backend.componentUpdates
+                    }
+
+                    // 7. Hakkında (menünün en altı)
+                    AboutSettings {
+                        visible: category.currentIndex === 7
+                        Layout.fillWidth: true
                     }
                 }
             }

@@ -22,7 +22,10 @@ class ImageService(QObject):
     @Slot(str,str,result='QVariantMap')
     def resolve(self,url,request_id=''):
         if self.closed:return {'error':'Görsel hizmeti kapalı.'}
-        try:url=safe_url(url)
+        raw = str(url or '').strip()
+        if raw.startswith('file://'):
+            return self._resolve_local_generated(raw, request_id)
+        try:url=safe_url(raw)
         except ValueError:return {'error':'Güvenli olmayan görsel adresi yüklenmedi.'}
         now=time.monotonic()
         self._prune_cache(now)
@@ -33,6 +36,29 @@ class ImageService(QObject):
             if len(self.queue)>=12:return {'error':'Görsel kuyruğu dolu.'}
             self.queue.append(job);self._next()
         return {}
+
+    @staticmethod
+    def _resolve_local_generated(file_uri: str, request_id: str) -> dict:
+        import base64, io
+        from pathlib import Path
+        from urllib.parse import unquote, urlparse
+        try:
+            p = Path(unquote(urlparse(file_uri).path)).resolve()
+            if not p.is_file() or p.is_symlink() or p.suffix.lower() not in ('.png', '.jpg', '.jpeg', '.webp'):
+                return {'error': 'Yerel görsel dosyası doğrulanamadı.', 'request_id': request_id}
+            if p.stat().st_size > 16 * 1024 * 1024:
+                return {'error': 'Yerel görsel boyutu önizleme sınırını aşıyor.', 'request_id': request_id}
+            from PIL import Image
+            with Image.open(p) as im:
+                im.thumbnail((720, 480))
+                if im.mode in ('RGBA', 'LA', 'P'):
+                    im = im.convert('RGB')
+                buf = io.BytesIO()
+                im.save(buf, format='JPEG', quality=84)
+            data_url = 'data:image/jpeg;base64,' + base64.b64encode(buf.getvalue()).decode('ascii')
+            return {'data': data_url, 'request_id': request_id}
+        except Exception:
+            return {'error': 'Yerel görsel önizlemesi hazırlanamadı.', 'request_id': request_id}
 
     def _next(self):
         if self.current or not self.queue or self.closed:return

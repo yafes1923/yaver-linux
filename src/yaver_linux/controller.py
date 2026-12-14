@@ -417,6 +417,8 @@ class Controller(QObject):
         self._desktop_tasks=DesktopTasks(self._actions,lambda:self._mode,self,portal=ScreenShareSession(self,presence=screen_session_available,restore_store=ScreenRestoreStore(runtime/'screen-portal')))
         if hasattr(self._desktop_tasks.portal, 'visionReadyChanged'):
             self._desktop_tasks.portal.visionReadyChanged.connect(self._on_portal_vision_ready_changed)
+        if hasattr(self._desktop_tasks.portal, 'controlChanged'):
+            self._desktop_tasks.portal.controlChanged.connect(self._on_portal_control_ready_changed)
         self._desktop_tasks.screen_allowed=lambda:self.screenSharingAllowed
         from .actions.desktop import WindowControl,KdeWindowBridge
         self._window_bridge=KdeWindowBridge()
@@ -432,7 +434,11 @@ class Controller(QObject):
             package_service=self._packages,
             preferences_getter=lambda: dict(self.preferences.values),
             search_broker=self._network.tool_search_broker(),
-            screen_start=lambda automatic: self.startScreenShare(choose_in_portal=True, enable_automatic=automatic),
+            screen_start=lambda automatic, upgrade_to_control=False: self.startScreenShare(
+                choose_in_portal=True,
+                enable_automatic=automatic,
+                upgrade_to_control=upgrade_to_control,
+            ),
             screen_stop=self.stopScreenShare,
             screen_allowed=lambda: self.screenSharingAllowed,
             memory_service=self._memory,
@@ -488,6 +494,42 @@ class Controller(QObject):
         )
         self._automation_bridge.schedulerTick.connect(self._component_updates.tick)
         self._automation_bridge._maintenance_active = lambda: self._component_updates.changing
+        from .app_updates import AppUpdateManager, GITHUB_LATEST_RELEASE_URL
+        from .app_update_bridge import AppUpdateBridge
+        from .about_info import AboutBridge
+        _upd_kwargs = {"state_dir": runtime / "app-updates"}
+        if alternate_profile is not None:
+            _test_url = os.environ.get("YAVER_APP_UPDATE_TEST_API_URL", "").strip()
+            _test_pk = os.environ.get("YAVER_APP_UPDATE_TEST_PUBKEY", "").strip()
+            _test_root = os.environ.get("YAVER_APP_UPDATE_TEST_ROOT", "").strip()
+            if _test_url:
+                _upd_kwargs["release_api_url"] = _test_url
+                _upd_kwargs["allow_local_test_urls"] = True
+                _upd_kwargs["run_kur_sh"] = False
+            if _test_pk and Path(_test_pk).is_file():
+                _upd_kwargs["trusted_public_keys"] = {"yaver-test-key": Path(_test_pk).read_text(encoding="utf-8")}
+            if _test_root and Path(_test_root).is_dir():
+                _upd_kwargs["app_root"] = Path(_test_root)
+        self._app_update_manager = AppUpdateManager(**_upd_kwargs)
+        if hasattr(self._agent, "auth_engine") and self._agent.auth_engine is not None:
+            self._agent.auth_engine.mandatory_update_active_fn = lambda: self._app_update_manager.is_mandatory_restriction_active
+        self._app_updates = AppUpdateBridge(
+            self._app_update_manager,
+            active_task_check=lambda: bool(self._busy or self._packages.busy or getattr(self._component_updates, "changing", False)),
+            profile_path=alternate_profile,
+            parent=self,
+        )
+        self._about = AboutBridge(
+            app_root=self._app_update_manager.app_root,
+            provider_getter=lambda: self._chat_provider,
+            tts_engine_getter=lambda: str(self.preferences.values.get("ttsEngine", "pocket")),
+            version_getter=lambda: self._app_update_manager.current_version,
+            parent=self,
+        )
+        self._app_updates.changed.connect(self._about.changed)
+        from .desktop_notifications import desktop_side_effects_allowed as _dsa
+        if auto_connect and _dsa():
+            self._app_updates.schedule_startup_check(4500)
         from .desktop_notifications import create_qt_notification_router
         self._notification_router = create_qt_notification_router(
             self._handle_notification_activated,
@@ -1148,6 +1190,10 @@ class Controller(QObject):
     def learning(self): return self._learning
     @Property(QObject, constant=True)
     def componentUpdates(self): return self._component_updates
+    @Property(QObject, constant=True)
+    def appUpdates(self): return self._app_updates
+    @Property(QObject, constant=True)
+    def about(self): return self._about
     @Property(QObject,constant=True)
     def packages(self):return self._packages
     @Property(QObject,constant=True)
@@ -1399,41 +1445,72 @@ class Controller(QObject):
         if self._pending_vision_resume and self.screenActive and getattr(self._desktop_tasks.portal, 'frame_verified', False):
             QTimer.singleShot(80, self._resume_pending_vision_task)
 
+    def _on_portal_control_ready_changed(self, active, _handle='', _devices=0, _bus=None):
+        self.stateChanged.emit()
+        if active and self._pending_vision_resume and self._mode == Mode.ROOT:
+            QTimer.singleShot(120, self._resume_pending_vision_task)
+
     def _arm_consent_resume(self, status, *, voice_turn=False):
-        """A desktop task ended while the owner's KDE consent dialog was still open: once the owner
-        allows it (and a frame is verified), continue the task in the same conversation. Bounded to
-        10 minutes so a much later approval does not start work unexpectedly."""
+        """A desktop task ended while the owner's KDE consent dialog was open: once the owner
+        allows it, continue the task automatically without asking the user to re-type the command."""
         if status == 'completed' or self._stream_cancelled:
             return
-        if not getattr(self._desktop_tasks.portal, 'pending', False):
+        portal = getattr(getattr(self, '_desktop_tasks', None), 'portal', None)
+        portal_input = getattr(getattr(self, '_agent', None), 'portal_input', None)
+        portal_pending = bool(getattr(portal, 'pending', False))
+        input_pending = bool(getattr(portal_input, 'pending', False))
+        if not (portal_pending or input_pending):
             return
         records = list(getattr(self, '_turn_prior_records', []) or []) + list(
             getattr(getattr(self, '_runtime', None), 'turn_records', []) or [])
-        if not any(str(getattr(r, 'capability', '')).startswith('desktop.') and not getattr(r, 'ok', True)
-                   for r in records):
+        had_consent_blocker = any(
+            str(getattr(r, 'capability', '')).startswith(('desktop.', 'interaction.'))
+            and (
+                not getattr(r, 'ok', True)
+                or (isinstance(getattr(r, 'data', None), dict) and (
+                    r.data.get('requires_portal_consent') or r.data.get('authorization_required') or r.data.get('pending')
+                ))
+            )
+            for r in records
+        )
+        if not had_consent_blocker:
             return
+        cur_mode = getattr(self, '_mode', Mode.ADVICE)
         self._pending_vision_resume = {
             'conversation_id': self._conversation_id,
             'query': 'KDE ekran ve denetim iznini verdim; az önceki göreve kaldığın yerden devam et.',
             'voice': bool(voice_turn),
+            'require_control': bool(cur_mode == Mode.ROOT),
             'expires_at': time.monotonic() + 600,
         }
 
     def _resume_pending_vision_task(self):
         pending = self._pending_vision_resume
-        if not pending or self._closed or self._busy or self.screenPending:
+        portal = getattr(getattr(self, '_desktop_tasks', None), 'portal', None)
+        portal_input = getattr(getattr(self, '_agent', None), 'portal_input', None)
+        screen_pending = bool(getattr(portal, 'pending', False))
+        screen_active = bool(getattr(portal, 'active', False))
+        if not pending or self._closed or self._busy or screen_pending or bool(getattr(portal_input, 'pending', False)):
             return
         if (pending.get('conversation_id') != self._conversation_id
                 or time.monotonic() > float(pending.get('expires_at') or float('inf'))):
             self._pending_vision_resume = None
             return
-        if not (self.screenActive and getattr(self._desktop_tasks.portal, 'frame_verified', False)):
-            return
+        require_ctrl = bool(pending.get('require_control', False)) and self._mode == Mode.ROOT
+        if require_ctrl:
+            ctrl_ready = bool(getattr(portal_input, 'active', False) or getattr(portal, 'control_active', False))
+            if not ctrl_ready:
+                return
+            if screen_active and not getattr(portal, 'frame_verified', False):
+                return
+        else:
+            if not (screen_active and getattr(portal, 'frame_verified', False)):
+                return
         self._pending_vision_resume = None
         query = str(pending.get('query') or '').strip()
         if not query:
             return
-        self._record('ekran', 'Ekran paylaşımı doğrulandı; bekleyen görsel görev otomatik sürdürülüyor.')
+        self._record('ekran', 'KDE ekran ve kontrol izni doğrulandı; yarım kalan görev otomatik sürdürülüyor.')
         self._from_voice = bool(pending.get('voice', False))
         try:
             self.sendMessage(query)
@@ -1491,22 +1568,36 @@ class Controller(QObject):
 
     @Slot()
     @Slot(str)
-    def startScreenShare(self, monitor_name='', *, choose_in_portal=False, enable_automatic=True):
+    def startScreenShare(self, monitor_name='', *, choose_in_portal=False, enable_automatic=True, upgrade_to_control=False):
         if not self.screenSharingAllowed:
             self._desktop_tasks.portal.status='Ekran paylaşımı gizlilik ayarlarında kapalı.'
             self.stateChanged.emit();return
-        if self.screenPending or self.screenActive:return
+        if self.screenPending:
+            return
+        portal = self._desktop_tasks.portal
+        can_upgrade_obs = bool(
+            self.screenActive
+            and self._mode == Mode.ROOT
+            and not getattr(portal, 'control_active', False)
+            and (upgrade_to_control or not getattr(portal, 'control_revoked', False))
+        )
+        if self.screenActive and not can_upgrade_obs:
+            return
+        if can_upgrade_obs:
+            self._record('güvenlik', 'Yalnız gözlem ekran paylaşımı algılandı; Tam Yetki için KDE RemoteDesktop kontrol oturumuna yükseltiliyor.')
         # If user clicks 'Ekran paylaş' directly while a proactive vision offer is pending, promote it to auto-resume!
         if self._pending_vision_offer and self._pending_vision_offer.get('conversation_id') == self._conversation_id:
             self._pending_vision_resume = dict(self._pending_vision_offer)
             self._pending_vision_offer = None
         chosen = str(monitor_name or '').strip()
-        if not chosen and not choose_in_portal:
+        if not chosen:
             try:
                 monitors = list(self._monitor_detector() or [])
             except Exception:
                 monitors = []
-            if len(monitors) > 1:
+            if len(monitors) == 1:
+                chosen = str(monitors[0].get('name') or '')
+            elif len(monitors) > 1 and not choose_in_portal:
                 self._pending_monitor_choice = monitors
                 listing = '\n'.join(
                     f"• {m.get('index', i + 1)}. {m.get('name', 'Ekran')} ({m.get('width', '?')}×{m.get('height', '?')})"
@@ -1522,8 +1613,6 @@ class Controller(QObject):
                     self._append_local_assistant_reply(question)
                 self.stateChanged.emit()
                 return
-            if len(monitors) == 1:
-                chosen = str(monitors[0].get('name') or '')
         self._pending_monitor_choice = []
         self._screen_auto_epoch=None
         self._desktop_tasks.requestPortal(chosen)
@@ -3213,7 +3302,7 @@ class Controller(QObject):
                 recovery_context=recovery_context,
                 raw_user_query=str(self._turn_query or ""),
             )
-            if hasattr(self._agent, "begin_task_scope"):
+            if hasattr(self._agent, "begin_task_scope") and getattr(self, "_turn_continuation_round", 0) == 0:
                 from .agent.contracts import TrustBoundary as _TB
                 self._agent.begin_task_scope(
                     conversation_id=self._conversation_id,
@@ -5911,6 +6000,11 @@ class Controller(QObject):
         if mode == Mode.ADVICE:
             self._stop_screen_watch()
             self._screen_auto_epoch = None
+            # Tam Yetki kapatıldığında fiziksel masaüstü kontrolünü anında durdur (gözlem ayrı kalır).
+            if getattr(self._agent.portal_input, '_shared_session', False):
+                self._agent.portal_input.detach_shared_session('Tam Yetki kapatıldığı için fiziksel kontrol durduruldu.')
+            elif self._agent.portal_input.active or self._agent.portal_input.pending:
+                self._agent.portal_input.stop()
         self._clear_vision(True,'Çalışma modu değiştiği için bekleyen ekran görüntüsü bellekten silindi.')
         self._actions.set_mode(mode)
         self._agent.set_mode(mode)
@@ -10055,6 +10149,8 @@ class Controller(QObject):
             self._automation_bridge.close()
         if hasattr(self, "_component_updates"):
             self._component_updates.close()
+        if hasattr(self, "_app_updates"):
+            self._app_updates.close()
         if hasattr(self, "_notification_router") and self._notification_router is not None:
             self._notification_router.close()
         self._agent.close()
