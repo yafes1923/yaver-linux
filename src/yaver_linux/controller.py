@@ -727,6 +727,22 @@ class Controller(QObject):
         return self.preferences.values['closeToTray']
 
     @Property(str, notify=preferencesChanged)
+    def yaverViewMode(self):
+        val = str(self.preferences.values.get('yaverViewMode', 'orb') or 'orb').strip().lower()
+        return 'face' if val == 'face' else 'orb'
+
+    @Slot(str)
+    def setYaverViewMode(self, mode):
+        clean = 'face' if str(mode or '').strip().lower() == 'face' else 'orb'
+        if clean == self.yaverViewMode:
+            return
+        try:
+            self.preferences.set(yaverViewMode=clean)
+        except OSError:
+            pass
+        self.preferencesChanged.emit()
+
+    @Property(str, notify=preferencesChanged)
     def desktopStartupError(self):
         return self._desktop_startup_error
 

@@ -11,6 +11,7 @@ Item {
     property bool animate: true
     property bool fullscreenActive: false
     property bool showSubtitles: true
+    readonly property string viewMode: (backend && backend.yaverViewMode === "face") ? "face" : "orb"
     signal toggleFullscreenRequested()
     signal openVoiceSettingsRequested()
 
@@ -161,6 +162,84 @@ Item {
 
             Item { Layout.fillWidth: true }
 
+            // Persistent view switcher: Enerji Küresi | Holografik Yüz (never interrupts voice)
+            Rectangle {
+                id: viewSwitcher
+                objectName: "yaverViewSwitcher"
+                height: 34
+                width: viewSwitcherRow.implicitWidth + 8
+                radius: 17
+                color: "#0b1326"
+                border.color: Qt.rgba(yaverPage.secondaryColor.r, yaverPage.secondaryColor.g, yaverPage.secondaryColor.b, 0.28)
+                border.width: 1
+
+                RowLayout {
+                    id: viewSwitcherRow
+                    anchors.centerIn: parent
+                    spacing: 4
+
+                    Rectangle {
+                        objectName: "yaverViewOrbBtn"
+                        Accessible.role: Accessible.Button
+                        Accessible.name: "Enerji Küresi"
+                        Accessible.onPressAction: activate()
+                        function activate() {
+                            if (backend && backend.setYaverViewMode) backend.setYaverViewMode("orb")
+                        }
+                        height: 26
+                        implicitWidth: orbModeLbl.implicitWidth + 18
+                        radius: 13
+                        color: yaverPage.viewMode === "orb" ? Qt.rgba(yaverPage.primaryColor.r, yaverPage.primaryColor.g, yaverPage.primaryColor.b, 0.35) : "transparent"
+                        border.color: yaverPage.viewMode === "orb" ? yaverPage.secondaryColor : "transparent"
+                        border.width: yaverPage.viewMode === "orb" ? 1 : 0
+                        Text {
+                            id: orbModeLbl
+                            anchors.centerIn: parent
+                            text: "Enerji Küresi"
+                            color: yaverPage.viewMode === "orb" ? "#f8fafc" : "#94a3b8"
+                            font.pixelSize: 12
+                            font.weight: yaverPage.viewMode === "orb" ? Font.DemiBold : Font.Normal
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: parent.activate()
+                        }
+                    }
+
+                    Rectangle {
+                        objectName: "yaverViewFaceBtn"
+                        Accessible.role: Accessible.Button
+                        Accessible.name: "Holografik Yüz"
+                        Accessible.onPressAction: activate()
+                        function activate() {
+                            if (backend && backend.setYaverViewMode) backend.setYaverViewMode("face")
+                        }
+                        height: 26
+                        implicitWidth: faceModeLbl.implicitWidth + 18
+                        radius: 13
+                        color: yaverPage.viewMode === "face" ? Qt.rgba(yaverPage.primaryColor.r, yaverPage.primaryColor.g, yaverPage.primaryColor.b, 0.35) : "transparent"
+                        border.color: yaverPage.viewMode === "face" ? yaverPage.secondaryColor : "transparent"
+                        border.width: yaverPage.viewMode === "face" ? 1 : 0
+                        Text {
+                            id: faceModeLbl
+                            anchors.centerIn: parent
+                            text: "Holografik Yüz"
+                            color: yaverPage.viewMode === "face" ? "#f8fafc" : "#94a3b8"
+                            font.pixelSize: 12
+                            font.weight: yaverPage.viewMode === "face" ? Font.DemiBold : Font.Normal
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: parent.activate()
+                        }
+                    }
+                }
+            }
+
+            Item { Layout.fillWidth: true }
+
             // Real measured weather badge (only shows real data; never fake numbers)
             RowLayout {
                 objectName: "yaverWeatherBadge"
@@ -222,33 +301,58 @@ Item {
             property real phase: 0.0
             property real animDt: 0.022
 
-            // GPU enerji küresi: tek geçişli fragment gölgelendiricisi (çekirdek, aura, yörüngeler,
-            // parçacıklar ve gerçek ses seviyesine bağlı yan dalgalar). CPU her karede yalnız uniform günceller.
-            ShaderEffect {
-                id: orbShader
-                objectName: "yaverEnergyOrbShader"
+            // İkinci görünüm: GPU SceneGraph Holografik Yüz (gizliyken aktif değildir — kaynak temizlenir)
+            Loader {
+                id: faceLoader
+                objectName: "yaverHolographicFaceLoader"
                 anchors.fill: parent
-                property real time: orbStage.phase
-                property real energy: yaverPage.smoothAudio
-                property real speaking: yaverPage.assistantState === "speaking" ? 1.0 : 0.0
-                property real busy: yaverPage.assistantState === "thinking" ? 1.0 : 0.0
-                property real bars: width < 640 ? 10 : 18
-                property real muted: yaverPage.assistantState === "muted" ? 1.0 : 0.0
-                property size res: Qt.size(width, height)
-                property color c1: yaverPage.primaryColor
-                property color c2: yaverPage.secondaryColor
-                Behavior on c1 { ColorAnimation { duration: 320 } }
-                Behavior on c2 { ColorAnimation { duration: 320 } }
-                fragmentShader: "shaders/yaver_orb.frag.qsb"
-                visible: status !== ShaderEffect.Error
+                active: yaverPage.viewMode === "face"
+                visible: active
+                source: "HolographicFaceView.qml"
+                onLoaded: {
+                    if (!item) return
+                    item.time = Qt.binding(function() { return orbStage.phase })
+                    item.energy = Qt.binding(function() { return yaverPage.smoothAudio })
+                    item.speaking = Qt.binding(function() { return yaverPage.assistantState === "speaking" ? 1.0 : 0.0 })
+                    item.busy = Qt.binding(function() { return yaverPage.assistantState === "thinking" ? 1.0 : 0.0 })
+                    item.listening = Qt.binding(function() { return yaverPage.assistantState === "listening" ? 1.0 : 0.0 })
+                    item.muted = Qt.binding(function() { return yaverPage.assistantState === "muted" ? 1.0 : 0.0 })
+                    item.c1 = Qt.binding(function() { return yaverPage.primaryColor })
+                    item.c2 = Qt.binding(function() { return yaverPage.secondaryColor })
+                }
             }
 
-            // Yedek: gölgelendirici yüklenemezse (ör. desteklenmeyen grafik arka ucu) eski CPU Canvas çizimi.
-            Canvas {
-                id: orbCanvas
-                objectName: "yaverEnergyOrbCanvas"
+            // Birinci görünüm: GPU enerji küresi + yedek Canvas (yalnız viewMode === "orb" iken görünür)
+            Item {
+                id: orbViewContainer
                 anchors.fill: parent
-                visible: orbShader.status === ShaderEffect.Error
+                visible: yaverPage.viewMode === "orb"
+
+                ShaderEffect {
+                    id: orbShader
+                    objectName: "yaverEnergyOrbShader"
+                    anchors.fill: parent
+                    property real time: orbStage.phase
+                    property real energy: yaverPage.smoothAudio
+                    property real speaking: yaverPage.assistantState === "speaking" ? 1.0 : 0.0
+                    property real busy: yaverPage.assistantState === "thinking" ? 1.0 : 0.0
+                    property real bars: width < 640 ? 10 : 18
+                    property real muted: yaverPage.assistantState === "muted" ? 1.0 : 0.0
+                    property size res: Qt.size(width, height)
+                    property color c1: yaverPage.primaryColor
+                    property color c2: yaverPage.secondaryColor
+                    Behavior on c1 { ColorAnimation { duration: 320 } }
+                    Behavior on c2 { ColorAnimation { duration: 320 } }
+                    fragmentShader: "shaders/yaver_orb.frag.qsb"
+                    visible: status !== ShaderEffect.Error
+                }
+
+                // Yedek: gölgelendirici yüklenemezse (ör. desteklenmeyen grafik arka ucu) eski CPU Canvas çizimi.
+                Canvas {
+                    id: orbCanvas
+                    objectName: "yaverEnergyOrbCanvas"
+                    anchors.fill: parent
+                    visible: orbShader.status === ShaderEffect.Error
                 renderStrategy: Canvas.Threaded
 
                 onPaint: {
@@ -405,6 +509,7 @@ Item {
                 onWidthChanged: if (visible) requestPaint()
                 onHeightChanged: if (visible) requestPaint()
                 onVisibleChanged: if (visible) requestPaint()
+                }
             }
 
             // State indicator pill directly beneath the Energy Orb

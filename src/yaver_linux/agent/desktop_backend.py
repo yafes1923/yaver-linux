@@ -2309,6 +2309,34 @@ class DesktopBackendAdapter:
                            if remains else "Tıklama gönderildi ancak pencerenin kapandığı doğrulanamadı.")
                 return dict(result, ok=False, postcondition_failed=True, expected_window_close=True,
                             window_id=target_wid, summary=message, error=message)
+            # Post-click side-effect guard: detect unexpected focus jump to another app
+            # (e.g., accidentally clicking an external link/banner that opens or focuses a browser).
+            try:
+                ok_fw, fw = self._call_mcp_json("focused_window", {}, cancel_event=cancel_event)
+                if ok_fw and isinstance(fw, dict):
+                    post_wid = fw.get("window_id")
+                    post_app = str(fw.get("app_id") or fw.get("wm_class") or "").strip()
+                    post_title = str(fw.get("title") or "").strip()
+                    same_app = (
+                        not post_app
+                        or not eff_app
+                        or post_app.lower() == eff_app.lower()
+                        or eff_app.lower() in post_app.lower()
+                        or post_app.lower() in eff_app.lower()
+                    )
+                    if post_wid and post_wid != target_wid and not same_app:
+                        warn = (
+                            f"Tıklama sonrası odak beklenmedik biçimde '{post_app}' penceresine geçti"
+                            f"{f' ({post_title})' if post_title else ''}; yanlış bağlantıya/öğeye tıklanmış olabilir. "
+                            "Yan etkiyi kontrol etmeden işlemi başarılı sayma."
+                        )
+                        result["unexpected_focus_change"] = True
+                        result["side_effect_app"] = post_app
+                        result["side_effect_window_title"] = post_title
+                        result["side_effect_warning"] = warn
+                        result["summary"] = f"{result['summary']} UYARI: {warn}"
+            except Exception:
+                pass
             return result
         return self._run_portal_input(
             click, app_id=eff_app, window_id=window_id, cancel_event=cancel_event, coordinates=True,

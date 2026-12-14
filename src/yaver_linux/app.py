@@ -195,6 +195,9 @@ def _run(args, project: Path, runtime: Path) -> int:
                             alternate_profile=runtime if getattr(args, "profile", None) is not None else None,
                             startup_greeting_allowed=not args.smoke_test,
                             automatic_startup=automatic)
+    from PySide6.QtQml import qmlRegisterType
+    from .ui.holographic_face import HolographicFaceItem
+    qmlRegisterType(HolographicFaceItem, "YaverUi", 1, 0, "HolographicFace")
     engine = QQmlApplicationEngine()
     engine.addImageProvider('screen-preview',controller.visionImages)
     engine.addImageProvider('attachment-preview',controller.attachmentImages)

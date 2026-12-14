@@ -24,7 +24,7 @@ DEFAULTS = {'selectedMode':'Sadece Öneri','selectedModel':'','chatProvider':'co
             'animationQuality': 1, 'addressName': '', 'weatherPlace': {}, 'savedLocation':'', 'locationUseAllowed':True,
             'navigationOpen':True,'backgroundResearchEnabled':True,'backgroundResearchInterval':60,
             'backgroundResearchDisabledCategories':[],
-            'reducedMotion':False,'orbPaused':False,'orbPanelOpen':False,'shareMetrics':False,'screenSharingAllowed':True,'desktopNotifications':True,'voiceEnabled':True,'defaultLanguage':'tr',
+            'reducedMotion':False,'orbPaused':False,'orbPanelOpen':False,'yaverViewMode':'orb','shareMetrics':False,'screenSharingAllowed':True,'desktopNotifications':True,'voiceEnabled':True,'defaultLanguage':'tr',
             'startupBriefingEnabled':False,'startupBriefingFrequency':'once_daily',
             'startupBriefingWeather':True,'startupBriefingNews':True,'startupBriefingSecurity':True,
             'startupBriefingSystemHealth':True,'startupBriefingUpdates':True,'startupBriefingTasks':True,
@@ -63,6 +63,8 @@ class Preferences:
             self.values['chatProvider']='codex'
         if self.values['theme'] not in ('obsidian', 'classic_blue', 'sandstone'):
             self.values['theme']='obsidian'
+        if self.values.get('yaverViewMode') not in ('orb', 'face'):
+            self.values['yaverViewMode'] = 'orb'
         for ek in ('codexEffort', 'acpEffort', 'openaiApiEffort'):
             if self.values.get(ek) not in ('', 'low', 'medium', 'high'):
                 self.values[ek] = ''
