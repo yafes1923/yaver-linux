@@ -213,6 +213,8 @@ class DesktopBackendAdapter:
         self._task_context_store = None
         self._conversation_id_getter = None
         self._recovery_restart_cooldown: dict[str, float] = {}
+        self._yaver_showcase_navigator = None
+        self._default_workspace_getter = None
 
     def set_invalidation_callback(self, cb) -> None:
         self._observer_invalidate_cb = cb
@@ -2051,7 +2053,15 @@ class DesktopBackendAdapter:
         if blocked:
             return failed(blocked)
         if self._app_id_aliases(app_id) & {"yaver", "yaverlinux", "yaver-linux"}:
-            return failed(_SELF_INPUT_REFUSAL)
+            return {
+                **failed(_SELF_INPUT_REFUSAL),
+                "input_sent": False,
+                "alternative_tool": "desktop.navigate_yaver_showcase",
+                "alternative_hint": (
+                    "Yaver'in kendi arayüzünü tanıtım/gösterim için gezmek istiyorsan fiziksel tıklama yerine "
+                    "salt-okunur `desktop.navigate_yaver_showcase(page=...)` aracını kullan."
+                ),
+            }
         if not app_id or portal is None:
             return failed("Fiziksel girdi için doğrulanabilir bir hedef uygulama belirt.")
         if self._input_allowed is not None and not self._input_allowed():
@@ -2133,7 +2143,15 @@ class DesktopBackendAdapter:
             w_now = fw_now.get("window") if fw_now.get("ok") else None
             if isinstance(w_now, dict) and (w_now.get("pid") == os.getpid()
                                             or str(w_now.get("app_id") or "").casefold() == "yaver-linux"):
-                return {**failed(_SELF_INPUT_REFUSAL), "input_sent": False}
+                return {
+                    **failed(_SELF_INPUT_REFUSAL),
+                    "input_sent": False,
+                    "alternative_tool": "desktop.navigate_yaver_showcase",
+                    "alternative_hint": (
+                        "Odakta Yaver penceresi var; Yaver'in kendi sayfalarını tanıtmak için "
+                        "`desktop.navigate_yaver_showcase(page=...)` kullan veya başka uygulamayı hedefle."
+                    ),
+                }
             return {**failed("Hedef uygulama şu anda odakta değil; yanlış pencereye girdi gönderilmedi."), "input_sent": False}
         self._last_target_app = app_id
         if isinstance(verified_win.get("window_id"), int):
@@ -2433,6 +2451,13 @@ class DesktopBackendAdapter:
                         result["side_effect_window_title"] = post_title
                         result["side_effect_warning"] = warn
                         result["summary"] = f"{result['summary']} UYARI: {warn}"
+                    else:
+                        pre_title = str(target.get("title") or "").strip()
+                        if post_title and pre_title and post_title != pre_title:
+                            result["state_changed"] = True
+                            result["title_before"] = pre_title[:120]
+                            result["title_after"] = post_title[:120]
+                        result["focus_verified"] = True
             except Exception:
                 pass
             return result
@@ -3066,33 +3091,177 @@ class DesktopBackendAdapter:
             )
         return res
 
+    def _resolve_safe_image_transfer_path(self, *, path: str, workspace_root: str, file_service) -> Path:
+        """Resolve an image path safely across active workspace, Yaver default workspace (uretilen-gorseller),
+        or task-created user paths without ever allowing symlinks or sensitive/system credential paths."""
+        raw = str(path or "").strip()
+        if not raw or any(ch in raw for ch in ("\x00", "\r", "\n")):
+            raise PolicyError("Geçersiz görsel dosya yolu.")
+        cand = Path(raw).expanduser()
+        candidate_roots: list[Path] = []
+        if workspace_root:
+            candidate_roots.append(Path(workspace_root).expanduser().resolve())
+        if callable(self._default_workspace_getter):
+            try:
+                dw = self._default_workspace_getter()
+                if dw:
+                    candidate_roots.append(Path(dw).expanduser().resolve())
+            except Exception:
+                pass
+        if file_service is not None:
+            for attr in ("workspace_root", "default_workspace", "root"):
+                val = getattr(file_service, attr, None)
+                if val:
+                    try:
+                        candidate_roots.append(Path(val).expanduser().resolve())
+                    except Exception:
+                        pass
+        home_ws = (Path.home() / ".local" / "share" / "yaver-linux" / "workspace").resolve()
+        if home_ws.exists():
+            candidate_roots.append(home_ws)
+        # Deduplicate while preserving priority order
+        seen: set[Path] = set()
+        roots: list[Path] = []
+        for r in candidate_roots:
+            if r not in seen:
+                seen.add(r)
+                roots.append(r)
+
+        # 1) Try file_service.resolve_safe_path against each known workspace root first
+        if file_service is not None:
+            for root in roots:
+                try:
+                    return file_service.resolve_safe_path(
+                        raw, must_exist=True, allow_dir=False, root_override=root,
+                    )
+                except Exception:
+                    continue
+
+        # 2) Absolute path inside an allowed root or user's home (excluding sensitive/system paths)
+        if not cand.is_absolute():
+            for root in roots:
+                joined = root / cand
+                if joined.exists():
+                    cand = joined
+                    break
+        if not cand.is_absolute():
+            raise PolicyError(
+                "Görsel dosyası etkin veya varsayılan çalışma alanında bulunamadı; dosyanın tam yolunu belirt."
+            )
+        if cand.is_symlink():
+            raise PolicyError("Sembolik bağlantı görselleri panoya yapıştırılamaz.")
+        try:
+            resolved = cand.resolve(strict=True)
+        except OSError:
+            raise PolicyError("Görsel dosyası bulunamadı.") from None
+        low = str(resolved).casefold()
+        blocked_tokens = (
+            "/.ssh/", "/.gnupg/", "/.aws/", "/.kube/", "/.pki/", "/.codex/",
+            "/.gemini/", "/keyrings/", "/kwalletd/", "/etc/", "/proc/", "/sys/",
+            "/.env", "id_rsa", "id_ed25519", "credentials", "secrets", "shadow", "passwd",
+        )
+        if any(tok in low for tok in blocked_tokens):
+            raise PolicyError("Hassas veya kimlik bilgisi dizinindeki dosya görsel olarak aktarılamaz.")
+        home_resolved = Path.home().resolve()
+        allowed_bases = list(roots) + [home_resolved]
+        if not any(resolved == b or b in resolved.parents for b in allowed_bases):
+            raise PolicyError("Görsel yapıştırma yalnızca çalışma alanı veya kullanıcı klasöründeki dosyalara izin verir.")
+        if not resolved.is_file():
+            raise PolicyError("Hedef normal bir görsel dosyası değil.")
+        return resolved
+
     def portal_paste_image(self, *, path: str, app_id: str, window_id: int,
                            workspace_root: str, file_service, cancel_event=None):
         import io
         from PIL import Image
 
-        if not workspace_root or file_service is None:
-            raise PolicyError("Görsel yapıştırmak için etkin çalışma alanı gerekiyor.")
-        file_path = file_service.resolve_safe_path(
-            path, must_exist=True, allow_dir=False, root_override=Path(workspace_root),
+        file_path = self._resolve_safe_image_transfer_path(
+            path=path, workspace_root=workspace_root, file_service=file_service,
         )
-        if file_path.suffix.lower() != ".png":
-            raise PolicyError("Görsel yapıştırma yalnız PNG dosyasını destekler.")
-        limit = 8 * 1024 * 1024
+        suffix = file_path.suffix.lower()
+        if suffix not in (".png", ".jpg", ".jpeg", ".webp"):
+            raise PolicyError("Görsel yapıştırma PNG, JPEG veya WEBP dosyalarını destekler.")
+        limit = 16 * 1024 * 1024
         with file_path.open("rb") as source:
-            payload = source.read(limit + 1)
-        if len(payload) > limit:
-            raise PolicyError("PNG dosyası 8 MiB sınırını aşıyor.")
-        with Image.open(io.BytesIO(payload), formats=["PNG"]) as image:
+            raw_payload = source.read(limit + 1)
+        if len(raw_payload) > limit:
+            raise PolicyError("Görsel dosyası 16 MiB sınırını aşıyor.")
+        with Image.open(io.BytesIO(raw_payload)) as image:
             if max(image.size) > 4096 or getattr(image, "is_animated", False):
-                raise PolicyError("Yalnız 4096 pikseli aşmayan tek kare PNG kullanılabilir.")
-            image.verify()
-        return self._run_portal_input(
+                raise PolicyError("Yalnız 4096 pikseli aşmayan tek kare görseller yapıştırılabilir.")
+            if suffix == ".png":
+                image.verify()
+                payload = raw_payload
+            else:
+                rgb = image.convert("RGBA") if image.mode in ("RGBA", "LA", "P") else image.convert("RGB")
+                buf = io.BytesIO()
+                rgb.save(buf, format="PNG")
+                payload = buf.getvalue()
+        if len(payload) > 16 * 1024 * 1024:
+            raise PolicyError("Dönüştürülen PNG dosyası 16 MiB sınırını aşıyor.")
+        res = self._run_portal_input(
             lambda portal: portal.paste_png(
                 payload, target_app=app_id, window_id=window_id, cancel_event=cancel_event,
             ),
             app_id=app_id, window_id=window_id, cancel_event=cancel_event, guard_tab_drift=True,
         )
+        if isinstance(res, dict) and res.get("ok"):
+            res.setdefault("source_format", suffix.lstrip("."))
+            res.setdefault("transferred_format", "png")
+            res.setdefault("source_path", str(file_path))
+            res.setdefault("verified_clipboard_paste", True)
+            res["verification_hint"] = (
+                "Görsel panodan yapıştırıldı; ancak hedef uygulamada gerçekten yüklendiğini/göründüğünü "
+                "önizleme veya ekran görüntüsüyle bağımsız doğrula. Hedef editör pano yapıştırmasını "
+                "kabul etmiyorsa yerel dosya yükleme (`browser.upload_file` / dosya ekle düğmesi) kullan."
+            )
+        return res
+
+    _ALLOWED_SHOWCASE_PAGES: frozenset[str] = frozenset({
+        "yaver", "chat", "overview", "system", "health", "security",
+        "automations", "automation", "learning", "software", "hardware", "activity", "logs",
+    })
+
+    def navigate_yaver_showcase(self, *, page: str, privacy_mask: bool = False) -> dict[str, Any]:
+        """Safely switch Yaver's own window between read-only showcase pages (NEVER settings, approvals, or mode)."""
+        target = str(page or "").strip().casefold()
+        if target not in self._ALLOWED_SHOWCASE_PAGES:
+            return {
+                "ok": False,
+                "verified": False,
+                "blocked_by_policy": True,
+                "error": (
+                    f"'{target}' sayfası salt-okunur vitrin gezintisi kapsamında değil. "
+                    f"İzin verilen sayfalar: {', '.join(sorted(self._ALLOWED_SHOWCASE_PAGES))} "
+                    "(Ayarlar, onay kartları ve mod değişimi yalnız kullanıcıya aittir)."
+                ),
+            }
+        nav = self._yaver_showcase_navigator
+        if not callable(nav):
+            return {
+                "ok": False,
+                "verified": False,
+                "error": "Yaver arayüz vitrin gezintisi şu an bağlı değil.",
+            }
+        try:
+            res = self._on_gui(lambda: nav(target, bool(privacy_mask)))
+            if isinstance(res, dict) and res.get("ok"):
+                return {
+                    "ok": True,
+                    "verified": True,
+                    "page": target,
+                    "privacy_mask": bool(privacy_mask),
+                    "state_changed": True,
+                    "summary": f"Yaver arayüzü salt-okunur '{target}' sayfasına geçti (ayar/mod/onay değiştirilmedi).",
+                }
+            return {
+                "ok": False,
+                "verified": False,
+                "page": target,
+                "error": str((res or {}).get("error") if isinstance(res, dict) else "Sayfa geçişi doğrulanamadı."),
+            }
+        except Exception as exc:
+            return {"ok": False, "verified": False, "page": target, "error": f"Sayfa geçişi başarısız: {exc}"}
 
     def portal_press_key(self, *, key: str, app_id="", observe_title=False, expected_title_contains: str = "", cancel_event=None):
         from ..safety_constitution import is_dangerous_shortcut
@@ -4163,8 +4332,8 @@ class DesktopBackendAdapter:
             ),
             CapabilitySpec(
                 name="desktop.paste_image",
-                title_tr="Odaktaki düzenleyiciye PNG yapıştır",
-                description_tr="Dosya seçici sunmayan editöre çalışma alanındaki PNG'yi yetkili KDE panosundan verir. Hedef pencere kimliği gerekir. Önizlemeden doğrula.",
+                title_tr="Odaktaki düzenleyiciye görsel yapıştır",
+                description_tr="Çalışma alanındaki veya üretilen PNG/JPEG/WEBP görselini yetkili KDE panosundan odaktaki uygulamaya yapıştırır. Hedef pencere kimliği gerekir. Yapıştırma sonrası hedef uygulamada göründüğünü doğrula.",
                 category="desktop",
                 risk=RiskLevel.MEDIUM,
                 read_only=False,
@@ -4184,6 +4353,33 @@ class DesktopBackendAdapter:
                     path=p["path"], app_id=p["app_id"], window_id=p["window_id"],
                     workspace_root=ctx.get("workspace_root") or "", file_service=file_service,
                     cancel_event=h.cancel_event,
+                ),
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.navigate_yaver_showcase",
+                title_tr="Yaver vitrin sayfasına geç",
+                description_tr="Yaver'i tanıtım için salt-okunur sayfalara geçirir (ayar/onay/mod kapalı).",
+                category="desktop",
+                risk=RiskLevel.LOW,
+                read_only=True,
+                reversible=True,
+                requires_approval_in_root=False,
+                input_schema={
+                    "type": "object",
+                    "required": ["page"],
+                    "properties": {
+                        "page": {
+                            "type": "string",
+                            "enum": ["yaver", "chat", "system", "security", "automations", "learning", "software", "hardware", "activity"],
+                        },
+                        "privacy_mask": {"type": "boolean"},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.navigate_yaver_showcase(
+                    page=str(p["page"]),
+                    privacy_mask=bool(p.get("privacy_mask", False)),
                 ),
                 source="desktop_backend",
             ),

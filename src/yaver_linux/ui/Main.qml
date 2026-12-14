@@ -467,6 +467,11 @@ ApplicationWindow {
         target: backend
         function onVoiceSetupRequested() { window.page=window.settingsIndex; settingsPage.currentCategory=2 }
         function onConversationOpened() { window.page=0 }
+        function onShowcasePageRequested(idx) {
+            if (idx >= 0 && idx < window.settingsIndex) {
+                window.page = idx
+            }
+        }
         function onNotificationNavigateRequested(pageKey, detailId) {
             var idx = window.pageKeys.indexOf(pageKey)
             if (idx >= 0) window.page = idx

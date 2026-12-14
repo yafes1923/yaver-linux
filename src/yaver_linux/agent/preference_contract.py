@@ -63,7 +63,7 @@ class TaskContract:
         """Build a concise, strictly separated, general-purpose pre-execution contract block."""
         lines: list[str] = []
         active_prefs = [p for p in self.personal_preferences if not p.overridden_by_current_turn]
-        if not active_prefs and not self.working_methods and not self.verified_skills:
+        if not active_prefs and not self.working_methods and not self.verified_skills and not self.criteria:
             return ""
 
         lines.append(
@@ -71,14 +71,19 @@ class TaskContract:
             'note="Kişisel tercihler zorunlu kalite kriteridir; güncel talimat çelişen eski tercihe üstündür. '
             'Yetki sınırlarını genişletmez.">'
         )
-        if active_prefs:
-            lines.append("[ETKİN KULLANICI TERCİHLERİ — GÖREV BAŞINDA PLANLA VE ÇIKTIDA DOĞRULA]")
+        if active_prefs or any(c.kind == "visual_coverage" for c in self.criteria):
+            lines.append("[ETKİN KULLANICI TERCİHLERİ VE İÇERİK KRİTERLERİ — GÖREV BAŞINDA PLANLA VE DOĞRULA]")
             for p in active_prefs[:5]:
                 lines.append(f"- [tercih:{p.source_db}] {p.text[:220]}")
+            for c in self.criteria:
+                if c.kind == "visual_coverage":
+                    lines.append(f"- [kapsam] {c.description_tr[:240]}")
             lines.append(
-                "[UYGULAMA İLKESİ] Metin, görsel ve biçimi tek planda hazırla; sonradan sona görsel yamama. "
-                "Tercih dilinde görsel için `media.generate_image` kullan; hedef editör HTML stilini silerse "
-                "desteklenen yerel biçimlendirmeye (BBCode/Markdown/araç çubuğu) geç ve önizlemede doğrula."
+                "[UYGULAMA İLKESİ] Metin, bölüm bazlı görsel/medya planı ve biçimi tek planda hazırla; "
+                "sonradan sona görsel yamama. İçeriğin kapsamına göre hangi bölümlerde özgün görsel/şema "
+                "(`media.generate_image`), hangilerinde güvenilir kaynak görseli (`web.search_images`) veya "
+                "gerçek ekran görüntüsü/GIF gerektiğini kendin değerlendir; son çıktıyı bütünsel denetle. "
+                "Hedef editör HTML stilini silerse yerel biçimlendirmeye (BBCode/Markdown/araç çubuğu) geç."
             )
         if self.overridden_notes:
             lines.append("[BU TURDA GÜNCEL TALİMATLA GEÇERSİZ KILINAN ESKİ TERCİHLER]")
@@ -173,6 +178,38 @@ def _check_current_turn_override(pref_text: str, user_query: str) -> str:
     if _PREF_SHELL_RE.search(pref_text) and _OVERRIDE_BASH_SHELL_RE.search(user_query):
         return "Güncel talimat bash/POSIX istediği için fish kabuğu tercihi bu turda devre dışı."
     return ""
+
+
+_MULTI_SECTION_VISUAL_QUERY_RE = re.compile(
+    r"(?i)(?:"
+    r"(?:bölüm\w*\s+ara\w*|konu\s+boyunca|ilgili\s+bölüm\w*|açıklayıcı\s+görsel\w*|teknik\s+şema\w*|"
+    r"ekran\s+görüntü\w*|slayt\w*|sunum\w*|kapsamlı\s+(?:rehber|rapor|belge|pdf|makale|konu|video))|"
+    r"(?:görsel\w*.*(?:şema|ekran|gif|kapak|yerleştir)|kapak.*(?:şema|görsel|ekran))"
+    r")"
+)
+
+
+def _build_criteria_from_query(user_query: str) -> list[TaskContractCriterion]:
+    """Derive general, non-fixed-count visual/media coverage criteria directly from the user's current request
+    across all content types (forum, PDF, presentation, video, documents)."""
+    q = str(user_query or "").strip()
+    if len(q) < 12:
+        return []
+    if _VISUAL_OR_CONTENT_QUERY_RE.search(q) and _MULTI_SECTION_VISUAL_QUERY_RE.search(q):
+        return [
+            TaskContractCriterion(
+                criterion_id="query:visual_coverage",
+                kind="visual_coverage",
+                description_tr=(
+                    "İçeriğin kapsamına ve bölüm yapısına göre hangi bölümlerde özgün görsel/şema "
+                    "(`media.generate_image`), gerçek ekran görüntüsü, güvenilir kaynak görseli (`web.search_images`) "
+                    "veya uygunsa GIF gerektiğini kendin planla; yalnızca kapak + tek görselle yetinme ve "
+                    "son çıktıda eksik görselli bölümleri bütünsel olarak tamamla."
+                ),
+                source_pref_id="query:current",
+            )
+        ]
+    return []
 
 
 def _build_criteria_from_preferences(prefs: list[ActivePreference]) -> list[TaskContractCriterion]:
@@ -328,11 +365,15 @@ def resolve_active_preferences(
         dedup_personal.append(p)
 
     criteria = _build_criteria_from_preferences(dedup_personal)
+    existing_kinds = {c.kind for c in criteria}
+    for qc in _build_criteria_from_query(user_query):
+        if qc.kind not in existing_kinds:
+            criteria.append(qc)
+            existing_kinds.add(qc.kind)
     # Also promote verifiable visual/heading requirements from active working methods (e.g. les-5ddd493a5b)
     # only if the user's query explicitly requests a content/visual creation task and no override exists.
     if _VISUAL_OR_CONTENT_QUERY_RE.search(user_query):
         method_criteria = _build_criteria_from_preferences(methods_raw)
-        existing_kinds = {c.kind for c in criteria}
         for mc in method_criteria:
             if mc.kind not in existing_kinds and not _check_current_turn_override(mc.description_tr, user_query):
                 criteria.append(mc)

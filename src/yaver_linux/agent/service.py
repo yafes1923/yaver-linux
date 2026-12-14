@@ -124,6 +124,7 @@ class AgentService(QObject):
 
         )
         self.portal_input.focused_target = self.desktop_backend.focused_target
+        self.desktop_backend._default_workspace_getter = lambda: str(self.workspace_root or (self.runtime_dir / "workspace"))
         self.interaction.portal_action_handler = self.desktop_backend.portal_action
         self.desktop.desktop_backend = self.desktop_backend
         self.browser = BrowserAutomationService(

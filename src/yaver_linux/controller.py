@@ -248,6 +248,7 @@ class Controller(QObject):
     voiceSetupRequested = Signal()
     conversationOpened = Signal()
     notificationNavigateRequested = Signal(str, str)
+    showcasePageRequested = Signal(int)
     telemetryIntervalChanged = Signal(int)
     startupBriefingChanged = Signal()
     _startupBriefingReady = Signal(dict)
@@ -446,6 +447,27 @@ class Controller(QObject):
             parent=self,
         )
         self._agent.bind_controller(self)
+        from .providers.model_discovery import ModelDiscoveryService
+        self._model_discovery = ModelDiscoveryService(
+            runtime / "model-discovery-cache.json",
+            audit_callback=self._record,
+        )
+        if hasattr(self._agent, 'media_generation') and self._agent.media_generation is not None:
+            self._agent.media_generation._discovery_service = self._model_discovery
+        if hasattr(self._agent, 'desktop_backend') and self._agent.desktop_backend is not None:
+            _SHOWCASE_INDEX_MAP = {
+                "chat": 0, "overview": 0, "yaver": 1, "system": 2, "health": 2,
+                "security": 3, "automations": 4, "automation": 4, "learning": 5,
+                "software": 6, "hardware": 7, "activity": 8, "logs": 8,
+            }
+            def _navigate_yaver_showcase(page: str, privacy_mask: bool = False) -> dict:
+                key = str(page or "").strip().casefold()
+                idx = _SHOWCASE_INDEX_MAP.get(key)
+                if idx is None or idx >= 9:
+                    return {"ok": False, "error": "Yalnız salt-okunur vitrin sayfalarına geçilebilir."}
+                self.showcasePageRequested.emit(idx)
+                return {"ok": True, "page": key, "index": idx, "privacy_mask": bool(privacy_mask)}
+            self._agent.desktop_backend._yaver_showcase_navigator = _navigate_yaver_showcase
         if hasattr(self._agent, 'auth_engine'):
             self._agent.auth_engine._audit_callback = self._record
         self._agent.changed.connect(self.stateChanged)
@@ -9063,6 +9085,16 @@ class Controller(QObject):
             self.stateChanged.emit();return
         ids = {m.get('id') for m in models}
         preferred = self._model or self._saved_model
+        prov_name = str(self.preferences.values.get("chatProvider") or "codex")
+        if hasattr(self, "_model_discovery") and self._model_discovery is not None:
+            try:
+                self._model_discovery.update_from_live_models(
+                    prov_name,
+                    models,
+                    user_preferred=self._saved_model or "",
+                )
+            except Exception:
+                pass
         if preferred and preferred in ids:
             self._model = preferred
             self._model_unavailable_warning = ""
@@ -9078,7 +9110,9 @@ class Controller(QObject):
             self._record("uyarı", self._model_unavailable_warning)
             self._watch_portal_changed()
             self.stateChanged.emit();return
-        default = next((m["id"] for m in models if m["default"]), "")
+        from .providers.model_discovery import select_best_compatible_model
+        picked = select_best_compatible_model(models, user_preferred=self._saved_model or "")
+        default = str(picked.get("model_id") or "") or next((m["id"] for m in models if m.get("default")), "")
         self._model = default or (models[0]["id"] if models else "")
         self._model_unavailable_warning = ""
         self._watch_portal_changed()

@@ -121,6 +121,19 @@ class MediaCapabilitiesReport:
     direct_generative_video: bool
     ffmpeg_video_studio: bool
     summary_tr: str
+    gif_generation: bool = False
+    codex_verified: bool = False
+    agy_verified: bool = False
+    probe_source: str = "protocol_discovery"
+
+
+def _sha256_file(path: Path) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def probe_subscription_media_capabilities(
@@ -128,30 +141,71 @@ def probe_subscription_media_capabilities(
     preferences_values: dict[str, Any] | None = None,
     codex_binary: str | None = None,
     agy_binary: str | None = None,
+    discovery_service=None,
+    probe_live: bool = False,
 ) -> MediaCapabilitiesReport:
-    """Mevcut yerel abonelik CLI'larının gerçek medya üretim yeteneklerini raporlar."""
+    """Mevcut abonelik sağlayıcılarının GERÇEK protokol tabanlı medya üretim yeteneklerini raporlar.
+
+    CLI dosyasının varlığı gerçek yetenek kanıtı sayılmaz; yalnızca doğrulanmış protokol keşfi
+    (önbellekli veya canlı `model_discovery`) yetenekleri True olarak bildirir.
+    """
+    from ..providers.model_discovery import probe_codex_protocol, probe_agy_protocol
+
     prefs = preferences_values or {}
     codex_bin = codex_binary if codex_binary is not None else (shutil.which("codex") or "")
     agy_bin = agy_binary if agy_binary is not None else (shutil.which("agy") or "")
     ffmpeg_ok = bool(shutil.which("ffmpeg"))
     paid_ok = bool(prefs.get("mediaAllowPaidApi", False))
 
-    codex_img = bool(codex_bin and Path(codex_bin).is_file())
-    agy_img = bool(agy_bin and Path(agy_bin).is_file())
-    # Ampirik doğrulama: Codex CLI ve AGY ACP protokollerinde doğrudan üretken video (Sora/Veo) yok.
-    direct_video = False
+    codex_state = None
+    agy_state = None
+    if discovery_service is not None:
+        codex_state = discovery_service.get_state("codex")
+        agy_state = discovery_service.get_state("antigravity_acp")
+        if probe_live:
+            if codex_state is None or not discovery_service.is_fresh("codex"):
+                codex_state = discovery_service.refresh_provider("codex", force=True)
+            if agy_state is None or not discovery_service.is_fresh("antigravity_acp"):
+                agy_state = discovery_service.refresh_provider("antigravity_acp", force=True)
+    elif probe_live:
+        if codex_bin and Path(codex_bin).is_file():
+            codex_state = probe_codex_protocol(codex_bin=codex_bin)
+        if agy_bin and Path(agy_bin).is_file():
+            agy_state = probe_agy_protocol(agy_bin=agy_bin)
 
-    parts = []
-    if codex_img:
-        parts.append("ChatGPT Plus (Codex CLI) yerleşik görsel üretimi/düzenleme destekliyor")
-    if agy_img:
-        parts.append("Google AI Pro (Antigravity CLI · Nano Banana) yerleşik görsel üretimi/düzenleme destekliyor")
-    if not parts:
-        parts.append("Etkin abonelik tabanlı yapay zekâ görsel üreticisi algılanmadı")
-    parts.append(
-        "Doğrudan üretken video (Sora/Veo) mevcut abonelik bağlantılarında sunulmuyor; "
-        + ("mevcut FFmpeg + seslendirme + altyazı Video Stüdyosu etkin." if ffmpeg_ok else "FFmpeg bulunamadı.")
+    codex_verified = bool(codex_state and codex_state.verified)
+    agy_verified = bool(agy_state and agy_state.verified)
+    codex_img = bool(codex_verified and codex_state.image_generation)
+    agy_img = bool(agy_verified and agy_state.image_generation)
+    direct_video = bool(
+        (codex_verified and codex_state.video_generation)
+        or (agy_verified and agy_state.video_generation)
     )
+    gif_gen = bool(
+        (codex_verified and codex_state.gif_generation)
+        or (agy_verified and agy_state.gif_generation)
+    )
+
+    parts: list[str] = []
+    if codex_img:
+        parts.append("ChatGPT Plus (Codex protokolü doğrulandı) yerleşik görsel üretimi/düzenleme destekliyor")
+    elif codex_bin and Path(codex_bin).is_file():
+        parts.append("Codex CLI kurulu ancak protokol üzerinden görsel üretim yeteneği henüz doğrulanmadı")
+    if agy_img:
+        parts.append("Google AI Pro (Antigravity ACP doğrulandı · Nano Banana) yerleşik görsel üretimi/düzenleme destekliyor")
+    elif agy_bin and Path(agy_bin).is_file():
+        parts.append("Antigravity CLI kurulu ancak ACP oturumu/görsel yeteneği henüz doğrulanmadı")
+    if not parts:
+        parts.append("Doğrulanmış abonelik tabanlı yapay zekâ görsel üreticisi algılanmadı")
+    if direct_video:
+        parts.append("Sağlayıcı protokolü doğrudan üretken video desteğini bildiriyor")
+    else:
+        parts.append(
+            "Doğrudan üretken video (Sora/Veo) mevcut doğrulanmış abonelik protokollerinde sunulmuyor; "
+            + ("mevcut FFmpeg + seslendirme + altyazı Video Stüdyosu etkin." if ffmpeg_ok else "FFmpeg bulunamadı.")
+        )
+    if gif_gen:
+        parts.append("Doğrudan üretken GIF desteği protokolde doğrulandı.")
     return MediaCapabilitiesReport(
         codex_image_generation=codex_img,
         agy_image_generation=agy_img,
@@ -159,6 +213,10 @@ def probe_subscription_media_capabilities(
         direct_generative_video=direct_video,
         ffmpeg_video_studio=ffmpeg_ok,
         summary_tr=" · ".join(parts),
+        gif_generation=gif_gen,
+        codex_verified=codex_verified,
+        agy_verified=agy_verified,
+        probe_source="live_protocol" if probe_live else ("cached_protocol" if (codex_state or agy_state) else "unverified"),
     )
 
 
@@ -310,17 +368,60 @@ def _generate_via_codex_subscription(
                         out.write_bytes(raw)
                         return out, revised
 
-        # Fallback: look for newly generated image file inside work_dir
-        for p in sorted(work_dir.glob("*"), key=lambda x: x.stat().st_mtime, reverse=True):
-            if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") and not p.name.startswith("source_input"):
-                return p, revised
-        raise RuntimeError("Codex yerleşik görsel üretimi bir görsel dosyası döndürmedi.")
+        # Strict provenance: ONLY accept verified output from a real `imageGeneration` protocol item.
+        # Never guess from arbitrary files in work_dir without a completed imageGeneration item.
+        raise RuntimeError(
+            "Codex yerleşik `imageGeneration` protokol öğesi geçerli bir görsel çıktısı döndürmedi."
+        )
     finally:
         proc.terminate()
         try:
             proc.wait(timeout=3)
         except Exception:
             proc.kill()
+
+
+def _is_strict_agy_image_generator_call(tool_call: dict[str, Any]) -> bool:
+    """Strictly verify that an AGY ACP permission request is specifically invoking the `image-generator` subagent.
+    Never rely on broad title substring matching like `'image' in title`."""
+    if not isinstance(tool_call, dict):
+        return False
+    # Check structured tool name / kind / rawInput fields
+    name = str(tool_call.get("name") or tool_call.get("toolName") or "").strip().casefold()
+    raw_in = tool_call.get("rawInput") or tool_call.get("arguments") or tool_call.get("input") or {}
+    if isinstance(raw_in, str):
+        try:
+            raw_in = json.loads(raw_in)
+        except ValueError:
+            raw_in = {}
+    if not isinstance(raw_in, dict):
+        raw_in = {}
+    sub_type = str(
+        raw_in.get("TypeName") or raw_in.get("typeName") or raw_in.get("type_name") or raw_in.get("subagent") or ""
+    ).strip().casefold()
+    if name == "invoke_subagent" and sub_type == "image-generator":
+        return True
+    # Some ACP versions expose toolCallId/title with exact structured subagent name
+    title = str(tool_call.get("title") or "").strip().casefold()
+    if title.startswith("invoke_subagent") and "image-generator" in title:
+        return True
+    return False
+
+
+def _select_agy_permission_option(options: list[dict[str, Any]], *, allow: bool) -> str | None:
+    """Choose an explicit allow_once or reject option; NEVER fall back to an arbitrary last option."""
+    if not isinstance(options, list):
+        return None
+    if allow:
+        for o in options:
+            if str(o.get("kind") or "") == "allow_once":
+                return str(o.get("optionId") or "") or None
+        return None
+    for preferred_kind in ("reject_once", "reject_always", "deny", "cancel"):
+        for o in options:
+            if str(o.get("kind") or "") == preferred_kind:
+                return str(o.get("optionId") or "") or None
+    return None
 
 
 def _generate_via_agy_subscription(
@@ -336,6 +437,9 @@ def _generate_via_agy_subscription(
     agy_bin = shutil.which("agy")
     if not agy_bin:
         raise RuntimeError("Antigravity CLI (`agy`) bulunamadı.")
+    started_at = time.time()
+    input_hash = _sha256_file(input_image) if (input_image is not None and input_image.is_file()) else ""
+    image_subagent_invoked = False
 
     proc = subprocess.Popen(
         [agy_bin, "acp", "--stdio", "--disable-telemetry"],
@@ -351,6 +455,7 @@ def _generate_via_agy_subscription(
             proc.stdin.flush()
 
         def wait_id(target_id: int, timeout: float = 60.0):
+            nonlocal image_subagent_invoked
             assert proc.stdout is not None
             deadline = time.monotonic() + timeout
             seen_paths: list[str] = []
@@ -371,25 +476,21 @@ def _generate_via_agy_subscription(
                     continue
                 if msg.get("method") == "session/request_permission":
                     tc = (msg.get("params") or {}).get("toolCall") or {}
-                    title = str(tc.get("title") or "").lower()
                     opts = (msg.get("params") or {}).get("options") or []
-                    # YALNIZCA image-generator subagent'ına izin ver; rastgele kabuk/dosya işlemlerini reddet!
-                    allow_subagent = "invoke_subagent" in title or "image" in title
-                    chosen = None
-                    for o in opts:
-                        kind = str(o.get("kind") or "")
-                        if allow_subagent and kind == "allow_once":
-                            chosen = o.get("optionId")
-                            break
-                        if not allow_subagent and kind in ("reject_once", "reject_always"):
-                            chosen = o.get("optionId")
-                            break
-                    if chosen is None and opts:
-                        chosen = opts[-1].get("optionId")
-                    send({"jsonrpc": "2.0", "id": msg["id"], "result": {"outcome": {"outcome": "selected", "optionId": chosen}}})
+                    # Strict verification: ONLY allow `invoke_subagent` specifically targeting `image-generator`!
+                    allow_subagent = _is_strict_agy_image_generator_call(tc)
+                    if allow_subagent:
+                        image_subagent_invoked = True
+                    chosen = _select_agy_permission_option(opts, allow=allow_subagent)
+                    if chosen is not None:
+                        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"outcome": {"outcome": "selected", "optionId": chosen}}})
+                    else:
+                        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"outcome": {"outcome": "cancelled"}}})
                 elif msg.get("method") == "session/update":
                     upd = (msg.get("params") or {}).get("update") or {}
                     txt = json.dumps(upd, ensure_ascii=False)
+                    if "image-generator" in txt.casefold():
+                        image_subagent_invoked = True
                     for m in re.finditer(r"(/[^\s\"'<>]+?\.(?:png|jpe?g|webp))", txt, re.I):
                         cand = m.group(1)
                         if Path(cand).is_file() and cand not in seen_paths:
@@ -421,14 +522,20 @@ def _generate_via_agy_subscription(
             )
         send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {"sessionId": sid, "prompt": [{"type": "text", "text": instr}]}})
         _, paths = wait_id(3, timeout=timeout_s)
+        if not image_subagent_invoked:
+            raise RuntimeError("Antigravity `image-generator` alt ajanı çağrılmadı; doğrulanmamış dosya kabul edilmedi.")
         for p_str in reversed(paths):
             p = Path(p_str)
-            if p.is_file() and (input_image is None or p.resolve() != input_image.resolve()):
-                return p, prompt
-        for p in sorted(work_dir.glob("*"), key=lambda x: x.stat().st_mtime, reverse=True):
-            if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
-                return p, prompt
-        raise RuntimeError("Antigravity Nano Banana görsel üreticisi geçerli bir dosya döndürmedi.")
+            if not p.is_file() or p.is_symlink():
+                continue
+            if input_image is not None and p.resolve() == input_image.resolve():
+                continue
+            if p.stat().st_mtime + 2.0 < started_at:
+                continue
+            if input_hash and _sha256_file(p) == input_hash:
+                continue
+            return p, prompt
+        raise RuntimeError("Antigravity Nano Banana görsel üreticisi geçerli ve yeni bir görsel dosyası döndürmedi.")
     finally:
         proc.terminate()
         try:
@@ -447,11 +554,13 @@ class MediaGenerationService:
         preferences_getter: Callable[[], dict[str, Any]] | None = None,
         codex_generator: Callable[..., tuple[Path, str]] | None = None,
         agy_generator: Callable[..., tuple[Path, str]] | None = None,
+        discovery_service=None,
     ) -> None:
         self._workspace_root_getter = workspace_root_getter
         self._preferences_getter = preferences_getter or (lambda: {})
         self._codex_gen = codex_generator or _generate_via_codex_subscription
         self._agy_gen = agy_generator or _generate_via_agy_subscription
+        self._discovery_service = discovery_service
 
     def _resolve_output_dir(self) -> Path:
         root = Path(self._workspace_root_getter()).expanduser().resolve()
@@ -525,10 +634,11 @@ class MediaGenerationService:
                     final_path = _convert_image_format(raw_path, dest_path, fmt)
                     size_bytes = final_path.stat().st_size
                     file_uri = final_path.resolve().as_uri()
-                    try:
-                        preview_data_url, dims = _build_vision_preview_data_url(final_path)
-                    except Exception:
-                        preview_data_url, dims = "", []
+                    # Mandatory image integrity & preview verification: NEVER return verified=True if preview fails!
+                    preview_data_url, dims = _build_vision_preview_data_url(final_path)
+                    if not preview_data_url or not dims:
+                        raise RuntimeError("Üretilen görsel önizleme doğrulamasından geçemedi.")
+                    out_sha = _sha256_file(final_path)
                     return {
                         "ok": True,
                         "verified": True,
@@ -540,8 +650,14 @@ class MediaGenerationService:
                         "preset": preset_key,
                         "dimensions": dims,
                         "size_bytes": size_bytes,
+                        "provenance": {
+                            "tool_id": "codex.imageGeneration" if prov == "codex" else "agy.image-generator",
+                            "provider": prov,
+                            "sha256": out_sha,
+                            "verified_ai_output": True,
+                        },
                         "revised_prompt": revised[:400],
-                        **({"image_data_url": preview_data_url} if preview_data_url else {}),
+                        "image_data_url": preview_data_url,
                         "qa_required": True,
                         "images": [
                             {
@@ -633,10 +749,11 @@ class MediaGenerationService:
                     final_path = _convert_image_format(raw_path, dest_path, fmt)
                     size_bytes = final_path.stat().st_size
                     file_uri = final_path.resolve().as_uri()
-                    try:
-                        preview_data_url, dims = _build_vision_preview_data_url(final_path)
-                    except Exception:
-                        preview_data_url, dims = "", []
+                    # Mandatory image integrity & preview verification: NEVER return verified=True if preview fails!
+                    preview_data_url, dims = _build_vision_preview_data_url(final_path)
+                    if not preview_data_url or not dims:
+                        raise RuntimeError("Düzenlenen görsel önizleme doğrulamasından geçemedi.")
+                    out_sha = _sha256_file(final_path)
                     return {
                         "ok": True,
                         "verified": True,
@@ -648,8 +765,14 @@ class MediaGenerationService:
                         "format": fmt,
                         "dimensions": dims,
                         "size_bytes": size_bytes,
+                        "provenance": {
+                            "tool_id": "codex.imageGeneration" if prov == "codex" else "agy.image-generator",
+                            "provider": prov,
+                            "sha256": out_sha,
+                            "verified_ai_output": True,
+                        },
                         "revised_prompt": revised[:400],
-                        **({"image_data_url": preview_data_url} if preview_data_url else {}),
+                        "image_data_url": preview_data_url,
                         "qa_required": True,
                         "images": [
                             {
@@ -679,15 +802,23 @@ class MediaGenerationService:
             "summary": "Görsel düzenleme tamamlanamadı; orijinal dosya değiştirilmedi.",
         }
 
-    def video_capabilities(self) -> dict[str, Any]:
-        """Üretken video erişimini dürüstçe raporlar ve yerel FFmpeg Video Stüdyosu yeteneklerini döndürür."""
-        rep = probe_subscription_media_capabilities(preferences_values=self._preferences_getter())
+    def video_capabilities(self, *, probe_live: bool = False) -> dict[str, Any]:
+        """Üretken medya/video erişimini gerçek protokol keşfiyle dürüstçe raporlar ve FFmpeg Video Stüdyosu durumunu döndürür."""
+        rep = probe_subscription_media_capabilities(
+            preferences_values=self._preferences_getter(),
+            discovery_service=self._discovery_service,
+            probe_live=probe_live,
+        )
         return {
             "ok": True,
             "verified": True,
             "direct_generative_video": rep.direct_generative_video,
+            "gif_generation": rep.gif_generation,
             "codex_image_generation": rep.codex_image_generation,
             "agy_image_generation": rep.agy_image_generation,
+            "codex_verified": rep.codex_verified,
+            "agy_verified": rep.agy_verified,
+            "probe_source": rep.probe_source,
             "ffmpeg_video_studio": rep.ffmpeg_video_studio,
             "paid_api_enabled": rep.paid_api_enabled,
             "summary": rep.summary_tr,

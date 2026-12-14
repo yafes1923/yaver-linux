@@ -582,10 +582,14 @@ class BrowserAutomationService:
         if any(tok in low for tok in blocked_tokens):
             raise PolicyError("Hassas veya kimlik bilgisi içeren dosya tarayıcıya yüklenemez.")
         if ws is not None:
-            try:
-                resolved.relative_to(ws)
-            except ValueError:
-                raise PolicyError(f"Tarayıcı dosya yüklemesi yalnızca aktif çalışma alanı ({ws}) içindeki dosyalara izin verir.")
+            default_yaver_ws = (Path.home() / ".local" / "share" / "yaver-linux" / "workspace").resolve()
+            allowed_roots = [ws]
+            if default_yaver_ws.exists() and default_yaver_ws not in allowed_roots:
+                allowed_roots.append(default_yaver_ws)
+            if self.workspace_root and self.workspace_root not in allowed_roots:
+                allowed_roots.append(self.workspace_root)
+            if not any(resolved == root or root in resolved.parents for root in allowed_roots):
+                raise PolicyError(f"Tarayıcı dosya yüklemesi yalnızca aktif çalışma alanı ({ws}) veya Yaver üretim klasöründeki dosyalara izin verir.")
         if not resolved.is_file():
             raise PolicyError("Yüklenecek hedef normal bir dosya değil.")
         size = resolved.stat().st_size

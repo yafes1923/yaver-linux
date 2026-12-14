@@ -478,6 +478,19 @@ def build_dynamic_research_agenda(
             priority=72,
             tags=("self_code", "performance"),
         ),
+        DynamicResearchPlan(
+            key="provider_models_media_and_protocol_updates",
+            category="provider_capabilities",
+            title_tr="Yapay zekâ sağlayıcı model sürümleri, medya yetenekleri ve protokol değişiklikleri",
+            rationale_tr="Codex CLI, Antigravity ACP ve MCP protokollerindeki yeni kararlı model, görsel/video yetenekleri ve güvenlik değişiklikleri taranıyor.",
+            source_urls=(
+                ("github_release", "OpenAI Codex CLI sürümleri", "https://api.github.com/repos/openai/codex/releases/latest"),
+                ("github_release", "Model Context Protocol (MCP) sürümleri", "https://api.github.com/repos/modelcontextprotocol/specification/releases/latest"),
+            ),
+            expected_benefit_tr="Yeni kararlı model ve medya yeteneklerinin abonelik içinde güvenle keşfedilmesini sağlar",
+            priority=76,
+            tags=("models", "media", "protocol", "codex", "acp"),
+        ),
     ])
 
     # Diversify: penalize categories used in the most recent runs so consecutive research covers varied areas!

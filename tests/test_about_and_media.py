@@ -32,7 +32,7 @@ from yaver_linux.security import Mode
 
 def _create_tiny_png(path: Path) -> Path:
     from PIL import Image
-    img = Image.new("RGBA", (64, 64), (20, 120, 220, 255))
+    img = Image.new("RGBA", (256, 256), (20, 120, 220, 255))
     img.save(path, format="PNG")
     return path
 

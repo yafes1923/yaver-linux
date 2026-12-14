@@ -1513,7 +1513,7 @@ class VideoStudioService:
         if probe.get("has_audio") and max_db is not None and max_db > -0.05:
             warnings.append(f"Ses kırpılma (clipping) riski ({max_db} dB).")
 
-        # 2. Extract 6-frame storyboard PNG (3x2 grid) — NEVER overwrite an existing user file in read-only verify_output
+        # 2. Extract 6-frame storyboard PNG (3x2 grid) + real visual scene-change analysis
         sb_path = (
             self._resolve_ws_path(storyboard_path, ws, must_exist=False)
             if storyboard_path
@@ -1523,8 +1523,11 @@ class VideoStudioService:
         if can_write_sb:
             sb_path.parent.mkdir(parents=True, exist_ok=True)
         image_data_url = ""
+        scene_changes = 0
+        mean_scene_diff = 0.0
+        static_screen_detected = False
         try:
-            from PIL import Image, ImageDraw
+            from PIL import Image, ImageChops, ImageDraw, ImageStat
             ratios = (0.08, 0.24, 0.40, 0.56, 0.72, 0.88)
             tiles: list[tuple[float, Image.Image]] = []
             with tempfile.TemporaryDirectory(prefix="jarvis-sb-") as td:
@@ -1539,6 +1542,27 @@ class VideoStudioService:
                     if rc_f == 0 and frame_p.is_file():
                         with Image.open(frame_p) as im:
                             tiles.append((ts, im.convert("RGB")))
+            if len(tiles) >= 2:
+                # Measure real visual content transitions across upper 78% of frame (excluding bottom subtitle strip)
+                diffs: list[float] = []
+                for idx in range(len(tiles) - 1):
+                    a = tiles[idx][1]
+                    b = tiles[idx + 1][1].resize(a.size)
+                    crop_h = max(32, int(a.height * 0.78))
+                    diff_img = ImageChops.difference(a.crop((0, 0, a.width, crop_h)), b.crop((0, 0, b.width, crop_h)))
+                    stat = ImageStat.Stat(diff_img)
+                    mad = sum(stat.mean) / max(1, len(stat.mean))
+                    diffs.append(mad)
+                    if mad >= 2.2:
+                        scene_changes += 1
+                mean_scene_diff = round(sum(diffs) / max(1, len(diffs)), 2)
+                if dur >= 8.0 and scene_changes == 0 and mean_scene_diff < 1.2:
+                    static_screen_detected = True
+                    warnings.append(
+                        f"Video boyunca gerçek ekran/menü değişimi algılanmadı (ort. kare farkı={mean_scene_diff}, "
+                        "sahne geçişi=0). Teknik olarak geçerli MP4 oluşması yeterli değildir; arayüz gezintisiyle "
+                        "başarısız sahneyi yeniden çek ve doğrula."
+                    )
             if tiles:
                 tw, th = tiles[0][1].size
                 grid = Image.new("RGB", (tw * 3, th * 2), (11, 14, 20))
@@ -1587,7 +1611,7 @@ class VideoStudioService:
                             del stt_inst
                             gc.collect()
 
-        passed = bool(probe.get("has_video") and dur > 0.5 and not black_intervals)
+        passed = bool(probe.get("has_video") and dur > 0.5 and not black_intervals and not static_screen_detected)
         res: dict[str, Any] = {
             "ok": True,
             "verified": passed,
@@ -1600,11 +1624,16 @@ class VideoStudioService:
             "long_silence_gaps": len(silence_durs),
             "mean_volume_db": mean_db,
             "max_volume_db": max_db,
+            "scene_changes": scene_changes,
+            "mean_scene_diff": mean_scene_diff,
+            "static_screen_detected": static_screen_detected,
             "warnings": warnings,
             "speech_excerpt": speech_excerpt,
             "summary": (
-                f"Video doğrulandı: {vid.name} ({probe.get('width')}x{probe.get('height')}, {probe.get('fps')} fps, "
-                f"{dur:.1f} sn, ses={probe.get('audio_codec') or 'yok'}, ort={mean_db} dB, siyah={len(black_intervals)})."
+                f"Video {'doğrulandı' if passed else 'doğrulanamadı (hareketsiz ekran veya kusur tespit edildi)'}: "
+                f"{vid.name} ({probe.get('width')}x{probe.get('height')}, {probe.get('fps')} fps, "
+                f"{dur:.1f} sn, ses={probe.get('audio_codec') or 'yok'}, ort={mean_db} dB, "
+                f"siyah={len(black_intervals)}, sahne_geçişi={scene_changes}, ort_fark={mean_scene_diff})."
             ),
         }
         if image_data_url:

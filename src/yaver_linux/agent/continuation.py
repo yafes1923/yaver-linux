@@ -20,6 +20,27 @@ from .turn_outcome import declared_partial
 MAX_AUTONOMOUS_CONTINUATION_ROUNDS = 2
 HARD_MAX_CONTINUATION_ROUNDS = 6
 
+# Placeholder / uncleaned draft artifacts that mean the task is NOT complete
+_PLACEHOLDER_ARTIFACT_RE = re.compile(
+    r"(?i)(?:"
+    r"\b[A-Z0-9_]{3,}_(?:BURAYA|HERE|PLACEHOLDER)\b|"
+    r"yer\s+tutucu(?:lar)?\s+(?:kaldı|duruyor|silinmedi|temizlenmedi)|"
+    r"eski\s+etiket(?:ler)?\s+(?:kaldı|duruyor|silinmedi|temizlenmedi)|"
+    r"önizleme(?:ler|si)?\s+(?:yapılmadı|incelenmedi|kontrol\s+edilmedi|doğrulanmadı)"
+    r")"
+)
+
+# Recoverable parameter/config PolicyErrors that are NOT hard security/consent boundaries
+_RECOVERABLE_TOOL_ERROR_RE = re.compile(
+    r"(?i)(?:"
+    r"etkin\s+çalışma\s+alanı\s+gerekiyor|"
+    r"kurulu\s+uygulama\s+bulamadım|"
+    r"yalnız\s+png\s+dosyasını\s+destekler|"
+    r"dosya\s+bulunamadı|"
+    r"geçersiz\s+parametre"
+    r")"
+)
+
 # Hard external/permission blockers where stopping IS mandatory
 _HARD_BLOCKER_RE = re.compile(
     r"(?:"
@@ -380,6 +401,29 @@ def collect_open_criteria(
     elif declared_partial(text):
         out.append(Criterion("text:partial", "Önceki yanıtta kullanıcının istediği sonucun bir bölümü eksik bildirildi.", "text"))
 
+    placeholder_matches = _PLACEHOLDER_ARTIFACT_RE.findall(text)
+    if placeholder_matches:
+        ph_clean = list(dict.fromkeys(m.strip() for m in placeholder_matches if m.strip()))[:3]
+        out.append(Criterion(
+            "artifact:placeholder",
+            f"Taslakta temizlenmemiş yer tutucu, eski etiket veya doğrulanmamış önizleme var: {', '.join(ph_clean)}",
+            "artifact",
+        ))
+
+    latest_video_verify = next(
+        (r for r in reversed(rt_records) if getattr(r, "capability", "") == "video.verify_output"),
+        None,
+    )
+    if latest_video_verify is not None:
+        vdata = getattr(latest_video_verify, "data", None)
+        if isinstance(vdata, dict) and (vdata.get("static_screen_detected") or getattr(latest_video_verify, "verified", None) is False):
+            out.append(Criterion(
+                "video:static_or_unverified",
+                "Üretilen videoda sahne/menü değişimi doğrulanmadı veya hareketsiz ekran tespit edildi; "
+                "gerçek arayüz gezintisiyle yeniden çek ve doğrula.",
+                "video",
+            ))
+
     latest_preview = next(
         (r for r in reversed(rt_records) if getattr(r, "capability", "") == "browser.verify_preview_images"),
         None,
@@ -485,6 +529,10 @@ _METHOD_FAMILIES: tuple[tuple[str, tuple[str, ...]], ...] = (
      "`desktop_open_url`)", ("web.read_page", "web.read_pages", "desktop.open_url", "browser.navigate")),
     ("hedef öğeyi metniyle bul (`browser_discover_elements` / ekranda bölge yakınlaştırma `desktop_inspect_region` "
      "zoom)", ("browser.discover_elements",)),
+    ("görsel/dosya aktarımı için alternatif yol dene (`desktop_paste_image`, `browser_upload_file`, "
+     "yerel dosya yükleme veya editörün ek dosya mekanizması)", ("desktop.paste_image", "browser.upload_file")),
+    ("Yaver'in kendi arayüzünü tanıtım/gösterim amacıyla salt-okunur gezmek için `desktop_navigate_yaver_showcase` kullan "
+     "(fiziksel tıklama Yaver'in kendi penceresinde güvenlik gereği kapalıdır)", ("desktop.navigate_yaver_showcase",)),
 )
 
 
@@ -520,14 +568,19 @@ def _stopping_blocker(rt_records: list[Any]) -> bool:
 
 
 def _policy_limited(rec: Any) -> bool:
-    """A tool call that Yaver's security policy refused, or whose result the policy deliberately limited."""
+    """A tool call that Yaver's security policy refused, or whose result the policy deliberately limited.
+    Recoverable parameter/workspace/not-found PolicyErrors are NOT hard security boundaries."""
+    summary = str(getattr(rec, "summary_tr", "") or "")
+    if _RECOVERABLE_TOOL_ERROR_RE.search(summary):
+        return False
     data = getattr(rec, "data", None)
     if isinstance(data, dict):
+        if data.get("recoverable_error") is True:
+            return False
         if data.get("policy_limited") is True:
             return True
         if data.get("denial_source") == "yaver_policy":
             return True
-    summary = str(getattr(rec, "summary_tr", "") or "")
     if not getattr(rec, "ok", False) and (
         summary.startswith("PolicyError")
         or ": PolicyError:" in summary
@@ -633,23 +686,79 @@ class CompletionLedger:
         )
 
     def evaluate(self, latest_text: str, rt_records: list[Any], **kwargs: Any) -> ContinuationDecision:
-        decision = self._evaluate(latest_text, rt_records, **kwargs)
-        # Deterministic preference-contract check (general across all domains: visual language, excessive screenshot loop)
+        # Pre-check general preference/content contract criteria so they participate in ContinuationDecision!
+        contract_open_extra: dict[str, str] = {}
         if self.contract_criteria and rt_records:
             caps = [str(getattr(r, "capability", "") or "") for r in rt_records]
-            has_img_gen = any(c in ("media.generate_image", "media.edit_image") and getattr(r, "ok", False) for c, r in zip(caps, rt_records))
-            used_web_imgs = any(c == "web.search_images" and getattr(r, "ok", False) for c, r in zip(caps, rt_records))
-            drafted = any(c in _DRAFTING_CAPABILITIES and getattr(r, "ok", False) for c, r in zip(caps, rt_records))
+            img_gen_count = sum(
+                1 for c, r in zip(caps, rt_records)
+                if c in ("media.generate_image", "media.edit_image") and getattr(r, "ok", False)
+            )
+            web_img_count = sum(
+                1 for c, r in zip(caps, rt_records)
+                if c == "web.search_images" and getattr(r, "ok", False)
+            )
+            has_img_gen = img_gen_count > 0
+            used_web_imgs = web_img_count > 0
+            drafted = any(
+                c in _DRAFTING_CAPABILITIES or c in ("office.export_pdf", "presentation.create", "video.render_timeline")
+                for c, r in zip(caps, rt_records) if getattr(r, "ok", False)
+            )
+            # Count distinct visual assets prepared for multi-section content (generated + trusted web/downloaded images)
+            downloaded_imgs = sum(
+                1 for c, r in zip(caps, rt_records)
+                if c == "web.download_file" and getattr(r, "ok", False)
+                and any(str(t).lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")) for t in (getattr(r, "targets", ()) or ()))
+            )
+            total_visual_assets = img_gen_count + web_img_count + downloaded_imgs
             for crit in self.contract_criteria:
                 cid = str(crit.get("criterion_id") or "")
-                if crit.get("kind") == "visual_language":
+                kind = str(crit.get("kind") or "")
+                if kind == "visual_language":
                     if has_img_gen:
                         self.met[cid] = str(crit.get("description_tr") or "Türkçe görsel üretildi")
                         self.open.pop(cid, None)
                     elif used_web_imgs and drafted and cid not in self.met:
-                        self.open[cid] = str(crit.get("description_tr") or "Türkçe görsel tercihi yerine hazır web görseli kullanıldı.")
+                        contract_open_extra[cid] = str(crit.get("description_tr") or "Türkçe görsel tercihi yerine hazır web görseli kullanıldı.")
+                elif kind == "visual_coverage":
+                    # Holistic non-fixed-count check: if a multi-section content piece was drafted with only a cover
+                    # or minimal visuals (<= 2 assets) and no holistic multi-section visual audit was completed yet,
+                    # prompt the agent to evaluate which sections benefit from additional visuals/diagrams/screenshots.
+                    if drafted and total_visual_assets <= 2 and self.rounds == 0 and cid not in self.met:
+                        contract_open_extra[cid] = (
+                            "Çok bölümlü içerik üretildi ancak görsel kapsamı yetersiz görünüyor "
+                            f"(yalnız {total_visual_assets} görsel kaynağı kullanıldı). İçeriğin bölümlerini bütünsel "
+                            "olarak değerlendir: hangi bölümlerde özgün teknik şema/görsel (`media.generate_image`), "
+                            "hangilerinde güvenilir kaynak görseli (`web.search_images`) veya ekran görüntüsü/GIF "
+                            "faydalı olacaksa kendin karar verip tamamla."
+                        )
+                    elif total_visual_assets > 2:
+                        self.met[cid] = "Bölüm bazlı görsel ve medya kapsamı tamamlandı."
+                        self.open.pop(cid, None)
             if caps.count("desktop.capture_screen") >= 10 and not has_img_gen:
                 self.stagnant = max(self.stagnant, 1)
+
+        decision = self._evaluate(latest_text, rt_records, **kwargs)
+        if contract_open_extra:
+            for k, v in contract_open_extra.items():
+                self.open[k] = v
+            if not decision.should_continue and decision.reason == "complete":
+                budget = compute_dynamic_continuation_budget(
+                    self.user_prompt, rt_records, kwargs.get("plan_items"),
+                    remaining_quota_pct=kwargs.get("remaining_quota_pct"),
+                    base_rounds=max(1, int(kwargs.get("max_rounds", MAX_AUTONOMOUS_CONTINUATION_ROUNDS))),
+                )
+                if self.rounds < budget:
+                    self.rounds += 1
+                    decision = ContinuationDecision(
+                        True,
+                        reason="incomplete_without_blocker",
+                        detected_issues=list(self.open.values()),
+                        continuation_prompt=self._prompt(self.open, False, False, budget),
+                        effective_max_rounds=budget,
+                        strategy_switch_required=False,
+                        progress_made=True,
+                    )
         self.last_reason = decision.reason
         return decision
 
@@ -759,10 +868,21 @@ class CompletionLedger:
             base_rounds=max(1, int(max_rounds)))
         repeated = [t for k, t in current.items() if k in previous_open]
         progress = self.rounds == 0 or bool(closed) or new_state_evidence > 0
+        # Dynamic extension: when real verified progress is still being made and quota is healthy,
+        # do not stop prematurely on a small fixed round limit (still capped by HARD_MAX_CONTINUATION_ROUNDS).
+        if progress and self.stagnant == 0 and (remaining_quota_pct is None or float(remaining_quota_pct) >= 20.0):
+            budget = min(HARD_MAX_CONTINUATION_ROUNDS, max(budget, self.rounds + 2))
         if not progress:
             self.stagnant += 1
         else:
             self.stagnant = 0
+        # Detect repeated identical tool failures within the same round so the next round switches strategy immediately.
+        fail_counts: dict[str, int] = {}
+        for r in rt_records[max(0, len(rt_records) - max(1, new_actions)):]:
+            if not getattr(r, "ok", True) and getattr(r, "capability", ""):
+                fkey = f"{getattr(r, 'capability', '')}|{str(getattr(r, 'summary_tr', '') or '')[:60]}"
+                fail_counts[fkey] = fail_counts.get(fkey, 0) + 1
+        repeated_tool_failure = any(cnt >= 2 for cnt in fail_counts.values())
         if self.rounds > 0 and new_actions <= 0 and repeated:
             # The agent answered again without trying anything: it is telling us it cannot proceed.
             return ContinuationDecision(False, reason="no_new_action", detected_issues=list(current.values()),
@@ -776,7 +896,7 @@ class CompletionLedger:
             return ContinuationDecision(False, reason="budget_exhausted", detected_issues=list(current.values()),
                                         effective_max_rounds=budget, progress_made=progress,
                                         repeated_issues=repeated)
-        switch = self.stagnant >= 1 or bool(repeated)
+        switch = self.stagnant >= 1 or bool(repeated) or repeated_tool_failure
         for k in current:
             self.attempted_open[k] = self.attempted_open.get(k, 0) + 1
         self.rounds += 1
