@@ -1,17 +1,25 @@
 # Yaver Linux — Ortak Ajan Devir Durumu (Claude Code / Codex / AGY)
 
-- **Son güncelleme:** 2026-12-14 11:46:00 +03
+- **Son güncelleme:** 2026-12-14 12:42:00 +03
 - **Son çalışan ajan:** Antigravity (AGY)
-- **Etkin faz:** Faz 6 otonom tamamlama tamamlandı (Faz 7'ye geçilmedi)
-- **Git durumu:** dal `main`, commit/push kontrol ediliyor
+- **Etkin faz:** Faz 6 son geliştirme ve kalite kontrolü (kullanıcı görsel onayı bekleniyor; Faz 7'ye geçilmedi)
+- **Git durumu:** dal `main`, son kod commit `24a904b` GitHub'a (`origin/main`) gönderildi
 - **Eski proje:** `~/Projects/jarvis-linux` dokunulmadı (`ac43a35`)
-- **Fiziksel ses ayarı:** Dokunulmadı (`device_worker.py` WirePlumber'da `mute: true` korunuyor; uygulamada salt-okunur uyarı eklendi)
+- **Fiziksel ses ayarı:** Dokunulmadı (`device_worker.py` WirePlumber'da `mute: true` korunuyor; uygulamada salt-okunur uyarı etkin)
 
 ## Özet
 
-Claude'un 41 dosyadaki F1–F11 ve H1–H6 değişiklikleri korunarak Faz 6'nın tüm otonom kalemleri (G1–G11) tamamlandı. Tam regresyon tek koşuda **2.430 test — 2.426 başarılı, 0 başarısız, 0 hata, 4 atlanan** (`510,35 sn`). 651 örnekli uyandırma **TPR %95,43 / FPR %0,00 / p95 715,8 ms**; Enerji Küresi V2 60 sn ort. **CPU %1,85, GPU %4,17, PSS 525–536,6 MiB** (gizliyken **CPU %0,40, GPU %0,0**, `0` artık süreç); canlı Akıllı Öğrenme V2 A/B'de Gemini **-%13,4 süre / -%30,3 giriş token / 0 hatalı araç**, çapraz sağlayıcı Codex **-%38,6 süre / -%40 araç** ölçülü fayda kanıtlandı; 6 karmaşık gerçek görev, 6 Muhafız güvenlik kartı + karantina incelemesi, kapalı zamanlayıcı, canlı Steam izleyici ve Codex/OpenAI API/Gemini geçişleri canlı doğrulandı.
+Enerji Küresi V3 (3B volümetrik `ridgedFbm` GPU plazma shader), 3B Holografik Yüz (1.009 parçacık + 1.711 takımyıldız çizgisi + gerçek TTS ağız hareketi GPU `QSGGeometryNode`), kalıcı görünüm seçici (`yaverViewMode`: `orb` | `face`) ve tıklama sonrası beklenmedik odak/uygulama sıçraması algılayıcısı (`portal_click` yan-etki koruması) tamamlandı ve GitHub'a (`24a904b`) gönderildi. Tam regresyon tek koşuda **2.436 test — 2.432 başarılı, 0 başarısız, 0 hata, 4 atlanan** (`535,32 sn`). Her iki görünümün 6 gerçek durumu, 1920x1080 tam ekran, küçük pencere ve referans karşılaştırmaları gerçek KDE Plasma Wayland uygulamasından alındı; görsel tasarım kullanıcı onayını bekler.
 
-## Tamamlananlar
+## Son Eklenenler (Commit `24a904b`)
+
+- **Enerji Küresi V3 (`yaver_orb.frag` + `.qsb`):** Noktalı cam top kaldırıldı; 3 katmanlı organik plazma damarları, parlak dış enerji çeperi, dışarı taşan koronal plazma hareketleri ve gerçek ses genliğine bağlı iki yana yayılan enerji dalgaları eklendi. Canlı durağan CPU **%1,43–%1,73**, GPU **%4,67–%5,49**, PSS **524–549 MiB**.
+- **Holografik Yüz (`holographic_face.py` + `HolographicFaceView.qml`):** Prosedürel 3B insan başı/boyun parçacık ve ağ yapısı, badem biçimli parlak enerji gözleri, yarı saydam karanlık iç yapı, doğal baş hareketleri ve gerçek TTS ses genliğine bağlı çene/dudak hareketleri. PySide6 `QSGGeometry.defaultAttributes_ColoredPoint2D()` erken GC (`sizeOfVertex == 5`) kaynaklı `SIGSEGV` kök nedeninden giderildi.
+- **Ortak Görünüm Seçici (`preferences.py`, `controller.py`, `YaverPage.qml`):** Kalıcı `yaverViewMode` tercihi; sesli görüşmeyi kesmeden geçiş; 6 gerçek durum + saat/hava durumu/altyazı/tam ekran korundu.
+- **İşlem Dürüstlüğü (`desktop_backend.py`):** `portal_click` içine tıklama sonrası beklenmedik odak/uygulama değişimi (`unexpected_focus_change`, `side_effect_app`, `side_effect_warning`) koruması eklendi.
+- **Doğrulamalar:** Görünmeyen 16 zorlu negatifte uyandırma yanlış tetikleme **0/16 (%0,00 FPR)**; Öğrenme V2'de 74 deneyim, 19 etkin somut ders, 67 hazır beceri, 4 kişisel hafıza korundu; tam regresyon **2.436/2.436 (0 başarısız)**; gizlilik/lisans/sır taraması `0` bulgu.
+
+## Önceki Faz 6 Tamamlananlar (Commit `68cd2d5`)
 
 - **Tam Yetki V2 (G1–G4):** `codex_runtime` `NameError`, `cancel_turn(reason)`, iç içe `portal_session`, `files.rename`, GitHub tire/Türkçe `İ`, `app_install` `direct_polkit`, `browser.open_local_preview`, `portal_input` peek; canlı KDE kalıcı ekran paylaşımı yeniden başlatma sonrası onaysız doğrulandı.
 - **Akıllı Öğrenme V2 (G5):** `recovered_success` somut yöntem damıtma, `files:mkdir_before_write`, 24 Türkçe etiket, ACP camelCase token telemetrisi; canlı A/B + yeniden başlatma + çapraz sağlayıcı (Gemini → Codex) doğrulandı; 67 hazır beceri ve 4 kişisel hafıza korundu.

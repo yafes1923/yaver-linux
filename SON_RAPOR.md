@@ -1,8 +1,20 @@
-# Yaver Linux · Faz 6 Otonom Tamamlama ve Canlı Kabul Raporu · 14 Aralık 2026 · 11.46 TSİ (Antigravity / AGY)
+# Yaver Linux · Faz 6 Son Geliştirme ve Kalite Kontrolü Raporu · 14 Aralık 2026 · 12.42 TSİ (Antigravity / AGY)
 
-**Faz 6 otonom görevleri tamamlandı; Faz 7'ye geçilmedi.** Claude Code'un 41 dosyadaki bütün değişiklikleri (H1–H6, F1–F11) korundu. Eski `~/Projects/jarvis-linux` projesine, fiziksel ses ayarlarına (`device_worker.py` WirePlumber kaydı) ve Steam arkadaşlık davetlerine dokunulmadı. Bilgisayar kapatılmadı.
+**Faz 6 son geliştirme ve kalite kontrolü tamamlandı; görsel tasarım kullanıcı onayını beklemektedir; Faz 7'ye geçilmedi.** Son kod commit'i **`24a904b`** GitHub `origin/main` dalına gönderildi (referans görselleri, ekran görüntüleri, kişisel veriler ve `.dev`/`.runtime` depoya eklenmedi). Eski `~/Projects/jarvis-linux` projesine, fiziksel ses ayarlarına (`device_worker.py` WirePlumber kaydı) ve Steam arkadaşlık davetlerine dokunulmadı. Bilgisayar kapatılmadı.
 
-## 1. Neler Yapıldı ve Hangi Sorunlar Kök Nedeninden Çözüldü?
+## 0. Son Güncelleme Özeti (Commit `24a904b`)
+
+- **Enerji Küresi V3 (`src/yaver_linux/ui/shaders/yaver_orb.frag` + `.qsb`):** Noktalı cam top görünümü tamamen kaldırıldı; 3 derinlik katmanlı `ridgedFbm` organik plazma damarları, karanlık hacimli iç yapı, parlak dış enerji çeperi, yüzeyden dışarı taşan koronal plazma hareketleri ve konuşma/dinleme anında gerçek ses genliğine bağlı iki yana yayılan enerji dalgaları özgün GPU shader ile oluşturuldu.
+- **Holografik Yüz (`src/yaver_linux/ui/holographic_face.py` + `HolographicFaceView.qml`):** 1.009 prosedürel 3B yüz/boyun parçacığı, 1.711 ince takımyıldız bağlantı çizgisi, 110 çevre parçacığı, badem biçimli parlak enerji gözleri, yarı saydam karanlık iç yapı, doğal baş hareketleri ve gerçek TTS ses genliğine bağlı çene/dudak hareketleri doğrudan GPU `QSGGeometryNode` ile çizildi. PySide6 `QSGGeometry.defaultAttributes_ColoredPoint2D()` geçici nesnesinin erken GC'ye düşmesiyle oluşan `sizeOfVertex() == 5` / `SIGSEGV` kök nedeninden giderildi (`self._sg_attr` + `sizeOfVertex == 12` koruması).
+- **Ortak Görünüm Seçici (`preferences.py`, `controller.py`, `YaverPage.qml`):** Kalıcı `yaverViewMode` (`orb` | `face`) seçimi eklendi; görünüm değiştirmek sesli görüşmeyi kesmez; 6 gerçek çalışma durumu (`idle`, `listening`, `thinking`, `speaking`, `muted`, `error`), saat, hava durumu, altyazı, mikrofon/sustur/durdur ve 1920x1080 tam ekran korundu.
+- **İşlem Dürüstlüğü (`desktop_backend.py`):** `portal_click` içine tıklama sonrası beklenmedik odak/uygulama sıçramasını yakalayan `unexpected_focus_change` / `side_effect_warning` koruması eklendi.
+- **Tam Regresyon & Tarama:** `tools/run_tests.py` tek koşuda **2.436 test — 2.432 başarılı, 0 başarısız, 0 hata, 4 atlanan (`535,32 sn`)**; gizlilik/lisans/sır taraması temiz (`0` bulgu).
+- **Performans & Doğrulamalar:** Enerji Küresi V3 canlı KDE Plasma Wayland durağan CPU **%1,43–%1,73**, GPU **%4,67–%5,49**, PSS **524–549 MiB** (sızıntı yok); 16 görünmeyen zorlu negatifte uyandırma yanlış tetikleme **0/16 (%0,00 FPR)**; 74 öğrenme deneyimi, 19 etkin somut ders, 67 hazır beceri ve 4 kişisel hafıza korundu.
+- **Dürüstçe Engellenen / Kalan Maddeler:** Kullanıcı görsel tasarımı onayı; gerçek TurkHackTeam/Techolay forum editörü (`techolay.net/sosyal/` otomatik istemcilere `HTTP/2 403` Cloudflare/anti-bot döndürüyor, THT oturumlu hesap gerektiriyor — anti-bot aşılmadı, taslaklara dokunulmadı, yayın yapılmadı); fiziksel parola gerektiren DaVinci Resolve, modem arayüzü ve Polkit yardımcıları; canlı doğal kota yenilenmesi ve fiziksel mikrofon/hoparlör testi; her iki görünümde kesintisiz 15 dakikalık ek oturum (Enerji Küresi V3 9. dakikada kullanıcı pencereyi kapattığında temiz kapandı).
+
+---
+
+## 1. Önceki Faz 6 (Commit `68cd2d5`) — Neler Yapıldı ve Hangi Sorunlar Kök Nedeninden Çözüldü?
 
 | # | Alan | Kök Neden | Düzeltme | Kanıt |
 |---|---|---|---|---|

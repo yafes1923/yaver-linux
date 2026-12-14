@@ -1,6 +1,21 @@
 # Yaver Linux — Geliştirme İlerleme Günlüğü
 
-**Etkin faz:** Faz 6 otonom tamamlama ve canlı kabuller (Faz 7'ye geçilmedi).
+**Etkin faz:** Faz 6 son geliştirme ve kalite kontrolü (kullanıcı görsel onayı bekleniyor; Faz 7'ye geçilmedi).
+
+## 14 Aralık 2026 · 12.40 TSİ — Antigravity (AGY): Enerji Küresi V3, 3B Holografik Yüz, görünüm seçici, tıklama yan-etki koruması ve tam regresyon (`24a904b`)
+
+- **Enerji Küresi V3 (Referansa sadık GPU shader — `yaver_orb.frag` + `.qsb`):** Noktalı cam top görünümü tamamen kaldırıldı; 3 derinlik katmanlı `ridgedFbm` organik plazma damarları, karanlık hacimli iç yapı, parlak dış enerji çeperi, yüzeyden dışarı taşan koronal plazma hareketleri ve konuşma/dinleme anında gerçek ses genliğine bağlı iki yana yayılan enerji dalgaları özgün GLSL shader ile oluşturuldu.
+- **Holografik Yüz (İkinci görünüm — `holographic_face.py` + `HolographicFaceView.qml`):** 1.009 prosedürel 3B yüz/boyun parçacığı, 1.711 ince takımyıldız bağlantı çizgisi, 110 çevre parçacığı, badem biçimli parlak enerji gözleri, yarı saydam karanlık iç yapı, doğal baş hareketleri ve gerçek TTS ses genliğine bağlı çene/dudak hareketleri doğrudan Qt6 `QSGGeometryNode` ile GPU üzerinde çizildi.
+  - **Çözülen kritik kök neden (`SIGSEGV`):** PySide6'da `QSGGeometry.defaultAttributes_ColoredPoint2D()` geçici nesnesinin erken GC'ye düşmesi nedeniyle `sizeOfVertex() == 5` (12 bayt yerine) dönüp `QSGBatchRenderer::uploadBatch` içinde bellek taşmasına yol açan hata, `self._sg_attr` kalıcı referansı ve `sizeOfVertex() == 12` korumasıyla kök nedeninden giderildi.
+- **Ortak görünüm ve kalıcılık (`preferences.py`, `controller.py`, `YaverPage.qml`):** `yaverViewMode` (`orb` | `face`) kalıcı tercihi ve erişilebilir üst çubuk seçicisi eklendi; görünüm değişimi sesli görüşmeyi kesmez; 6 gerçek durum (`idle`, `listening`, `thinking`, `speaking`, `muted`, `error`), saat, hava durumu, altyazı, mikrofon/sustur/durdur ve 1920x1080 tam ekran korundu.
+- **İşlem dürüstlüğü ve masaüstü kontrolü (`desktop_backend.py`):** `portal_click` içine tıklama sonrası beklenmedik odak/uygulama sıçraması algılayıcısı (`unexpected_focus_change`, `side_effect_app`, `side_effect_warning`) eklendi (Pixelorama tarzı yanlış bağlantı/tarayıcı açılma yan etkisini yakalar).
+- **Görsel kalite, performans ve doğrulamalar:**
+  - Gerçek KDE Plasma Wayland uygulamasında her iki görünüm için 6 durum, 1920x1080 tam ekran, küçük pencere (880x700) ekran görüntüleri ve konuşma/dinleme klipleri alındı; referans görsellerle yan yana karşılaştırıldı (görsel tasarım kullanıcı onayını bekler).
+  - Canlı Enerji Küresi V3 uzun süreli ölçüm (kullanıcı 9. dakikada pencereyi kapatana dek 540 sn): durağan CPU **%1,43–%1,73** (ort. `%2,98`), GPU **%4,67–%5,49**, PSS **525–549 MiB** (sızıntı yok, 33 iş parçacığı, 48 FD); yeniden açılan canlı Yaver sürecinde (`PID 926168`): PSS **524,4 MiB**, GPU **%5**.
+  - Görünmeyen 16 zorlu negatif Türkçe cümlede uyandırma yanlış tetikleme **0/16 (%0,00 FPR)**; 651 örnekli ana kıyaslama (TPR %95,43, FPR %0,00) korundu.
+  - Öğrenme V2 denetimi: 74 deneyim, 19 etkin somut ders, 18 arşivli, 67 hazır beceri ve 4 kişisel hafıza notu korundu; kalıcı KDE portal belirteci (`remote-desktop.json`), `yaver-muhafiz.service` ve `yaver-zamanlayici.timer` etkin.
+  - Gerçek forum editörü denetimi: Brave kullanıcı profili/oturumları bozulmadan incelendi; `techolay.net/sosyal/` otomatik istemcilere `HTTP/2 403` (anti-bot/Cloudflare) döndürdüğü, `turkhackteam.org` editör önizlemesi oturumlu forum hesabı gerektirdiği için dürüstçe engellenen madde olarak kaydedildi (anti-bot aşılmadı, taslak üzerine yazılmadı, yayın yapılmadı).
+  - **Tam regresyon:** `tools/run_tests.py` tek koşuda **2.436 test — 2.432 başarılı, 0 başarısız, 0 hata, 4 atlanan (`535,32 sn`)**. Gizlilik/lisans/sır taraması temiz (`0` bulgu); commit `24a904b` normal `git push origin main` ile GitHub'a gönderildi (referans görselleri ve ekran görüntüleri depoya eklenmedi).
 
 ## 14 Aralık 2026 · 11.46 TSİ — Antigravity (AGY): Faz 6 otonom tamamlama, canlı A/B, 6 karmaşık görev, ses/küre/Muhafız/sağlayıcı kabulleri
 
