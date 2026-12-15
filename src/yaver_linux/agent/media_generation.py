@@ -136,6 +136,70 @@ def compute_image_similarity(path_a: Path, path_b: Path) -> dict[str, Any]:
         "warning_tr": warning_tr,
     }
 
+
+_RAPIDOCR_ENGINE = None
+
+
+def evaluate_generated_image_qa(
+    image_path: Path,
+    *,
+    prompt: str = "",
+    section_title: str = "",
+    run_ocr: bool = True,
+) -> dict[str, Any]:
+    """Run real pixel + optional RapidOCR automated quality evaluation on a generated image."""
+    import math
+    from PIL import Image, ImageStat
+
+    warnings_tr: list[str] = []
+    with Image.open(image_path) as img:
+        w, h = img.size
+        gray = img.convert("L")
+        stat = ImageStat.Stat(gray)
+        contrast_std = round(float(stat.stddev[0]) if stat.stddev else 0.0, 2)
+        if contrast_std < 18.0:
+            warnings_tr.append(f"Görsel kontrastı çok düşük ({contrast_std}); boş veya okunaksız olabilir.")
+        if w < 400 or h < 240:
+            warnings_tr.append(f"Görsel çözünürlüğü düşük ({w}×{h}); metin okunabilirliği zayıf olabilir.")
+
+    ocr_executed = False
+    ocr_lines: list[str] = []
+    if run_ocr:
+        global _RAPIDOCR_ENGINE
+        try:
+            if _RAPIDOCR_ENGINE is None:
+                from rapidocr import RapidOCR
+                _RAPIDOCR_ENGINE = RapidOCR()
+            res = _RAPIDOCR_ENGINE(str(image_path))
+            txts = getattr(res, "txts", None)
+            if txts:
+                ocr_lines = [str(t).strip() for t in txts if str(t).strip()]
+            ocr_executed = True
+        except Exception:
+            ocr_executed = False
+
+    joined_ocr = " ".join(ocr_lines).strip()
+    ref_tokens = {
+        tok for tok in re.findall(r"[a-zA-ZçğıöşüÇĞİÖŞÜ0-9]{4,}", f"{prompt} {section_title}".casefold())
+    }
+    ocr_tokens = {
+        tok for tok in re.findall(r"[a-zA-ZçğıöşüÇĞİÖŞÜ0-9]{4,}", joined_ocr.casefold())
+    }
+    relevance_hits = len(ref_tokens & ocr_tokens) if (ref_tokens and ocr_tokens) else 0
+    if ocr_executed and ref_tokens and ocr_lines and relevance_hits == 0:
+        warnings_tr.append("Görseldeki OCR metni istenen konu/bölüm anahtar sözcükleriyle eşleşmedi; bölüm ilişkisini denetle.")
+
+    return {
+        "passed": len(warnings_tr) == 0,
+        "dimensions": [int(w), int(h)],
+        "contrast_std": contrast_std,
+        "ocr_executed": ocr_executed,
+        "detected_text_count": len(ocr_lines),
+        "detected_text_sample": joined_ocr[:180],
+        "section_relevance_hits": relevance_hits,
+        "warnings_tr": warnings_tr,
+    }
+
 SUPPORTED_IMAGE_FORMATS = ("png", "jpeg", "webp")
 
 _VISUAL_REQUEST_RE = re.compile(
@@ -783,6 +847,15 @@ class MediaGenerationService:
                     if len(self._recent_generated) > 12:
                         self._recent_generated = self._recent_generated[-12:]
                     diversity_warning = str((worst_sim or {}).get("warning_tr") or "")
+                    automated_qa = evaluate_generated_image_qa(
+                        final_path,
+                        prompt=clean_prompt,
+                        section_title=section_title,
+                        run_ocr=bool(dims and max(dims) >= 512),
+                    )
+                    qa_warnings = list(automated_qa.get("warnings_tr") or [])
+                    if diversity_warning:
+                        qa_warnings.insert(0, diversity_warning)
                     return {
                         "ok": True,
                         "verified": True,
@@ -804,6 +877,8 @@ class MediaGenerationService:
                             "max_dhash_similarity": float((worst_sim or {}).get("dhash_similarity", 0.0)),
                             "max_color_similarity": float((worst_sim or {}).get("color_similarity", 0.0)),
                             "diversity_warning_tr": diversity_warning,
+                            "automated_qa": automated_qa,
+                            "warnings_tr": qa_warnings,
                             "semantic_qa_checklist_tr": [
                                 "Anlamsal benzerlik: Önceki görsellerle aynı fikir/kompozisyonu tekrarlıyor mu?",
                                 "Bilgi değeri: İlgili bölümün somut bilgisini net biçimde açıklıyor mu?",

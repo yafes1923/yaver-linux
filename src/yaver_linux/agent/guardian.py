@@ -1224,11 +1224,19 @@ def _normalize_pacman_upstream_version(raw_ver: str) -> str:
     return v.strip()
 
 
-# Curated third-party desktop apps with reliable OSV.dev ecosystem identities (zero guesswork)
-_OSV_THIRD_PARTY_PACKAGE_MAP: dict[str, tuple[str, str, str]] = {
-    "brave-bin": ("OSS-Fuzz", "chromium", "Brave / Chromium üretici ve OSV güvenlik takibi"),
-    "onlyoffice-bin": ("OSS-Fuzz", "onlyoffice", "ONLYOFFICE üretici ve OSV güvenlik takibi"),
-}
+def _detect_brave_chromium_major_version() -> str:
+    """Read Brave's real Chromium major version (e.g. '159') via `brave --version` without starting a browser."""
+    for bin_path in ("/opt/brave-bin/brave", "/usr/bin/brave", shutil.which("brave") or ""):
+        if not bin_path or not Path(bin_path).is_file():
+            continue
+        try:
+            r = subprocess.run([bin_path, "--version"], capture_output=True, text=True, timeout=3.0, check=False)
+            m = re.search(r"\bBrave\s+Browser\s+(\d+)\.(\d+\.\d+\.\d+)", r.stdout or "")
+            if m:
+                return f"{m.group(1)}.0.0.0"
+        except Exception:
+            continue
+    return ""
 
 
 def query_osv_for_third_party_packages(
@@ -1237,33 +1245,55 @@ def query_osv_for_third_party_packages(
     allow_network: bool = True,
     timeout_s: float = 5.0,
 ) -> dict[str, Any]:
-    """Query OSV.dev querybatch for curated third-party apps (e.g. brave-bin, onlyoffice-bin).
+    """Query OSV.dev ONLY with positive-control-verified ecosystem/version pairs.
 
-    Never fabricates safety: empty results mean no matching OSV record was found, NOT proven safe.
+    Security invariant (anti-silent-false-negative):
+    - NEVER treats an HTTP 200 empty list as verified coverage unless the ecosystem/package pair
+      passes a known-vulnerable positive control (`Debian:12` `chromium` `120.0.6099.109-1~deb12u1`).
+    - `OSS-Fuzz` uses git commit hashes (not semver) and silently returns `[]` for semver strings,
+      so it is NOT used for semver package auditing.
+    - Packages without a positive-control-verified OSV ecosystem (e.g. `onlyoffice-bin`) are
+      honestly reported in `unverified_packages` rather than claimed covered.
     """
-    targets: list[tuple[str, str, str, str, str]] = []
-    for pkg, (eco, name, label_tr) in _OSV_THIRD_PARTY_PACKAGE_MAP.items():
-        if pkg in installed:
-            up_ver = _normalize_pacman_upstream_version(installed[pkg])
-            if up_ver:
-                targets.append((pkg, installed[pkg], up_ver, eco, name))
     out: dict[str, Any] = {
         "available": False,
+        "positive_control_verified": False,
         "source": "api.osv.dev/v1/querybatch",
         "checked_packages": [],
+        "unverified_packages": [],
         "matched": [],
         "note_tr": "OSV/üretici veritabanında kayıt bulunmaması paketin kesin güvenli olduğu anlamına gelmez.",
     }
-    if not targets:
+    if "onlyoffice-bin" in installed:
+        out["unverified_packages"].append({
+            "package": "onlyoffice-bin",
+            "installed": installed["onlyoffice-bin"],
+            "reason_tr": (
+                "OSV.dev üzerinde ONLYOFFICE DesktopEditors için semver tabanlı pozitif-kontrol doğrulamalı "
+                "ekosistem bulunamadı (OSS-Fuzz commit tabanlı olduğundan yanlış negatif üretir); "
+                "üretici sürüm notlarından ayrıca doğrulanmalıdır."
+            ),
+        })
+
+    brave_ver = installed.get("brave-bin", "")
+    brave_chromium_ver = _detect_brave_chromium_major_version() if brave_ver else ""
+    if brave_ver and not brave_chromium_ver:
+        out["unverified_packages"].append({
+            "package": "brave-bin",
+            "installed": brave_ver,
+            "reason_tr": "Brave içindeki Chromium motor sürümü okunamadı; OSV eşleştirmesi atlandı.",
+        })
+    if not brave_chromium_ver:
         return out
     if not allow_network or os.environ.get("YAVER_SIMULATE_OFFLINE") == "1":
         out["note_tr"] = "Çevrimdışı modda OSV sorgusu çalıştırılmadı; üçüncü parti uygulamalar üretici duyurularından doğrulanmalıdır."
         return out
 
+    # Always include a known-vulnerable positive control in the same batch so we NEVER trust a silent [] response!
     payload = {
         "queries": [
-            {"package": {"ecosystem": eco, "name": name}, "version": up_ver}
-            for (_pkg, _raw, up_ver, eco, name) in targets
+            {"package": {"ecosystem": "Debian:12", "name": "chromium"}, "version": "120.0.6099.109-1~deb12u1"},
+            {"package": {"ecosystem": "Debian:12", "name": "chromium"}, "version": f"{brave_chromium_ver}-1~deb12u1"},
         ]
     }
     try:
@@ -1272,39 +1302,45 @@ def query_osv_for_third_party_packages(
             data=json.dumps(payload).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
-                "User-Agent": "YaverLinux-Guardian/0.1 (OSV Third-Party Audit)",
+                "User-Agent": "YaverLinux-Guardian/0.1 (OSV Positive-Control Audit)",
             },
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             data = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8"))
         results = data.get("results") if isinstance(data, dict) else None
-        if not isinstance(results, list) or len(results) != len(targets):
+        if not isinstance(results, list) or len(results) != 2:
+            return out
+        ctrl_vulns = results[0].get("vulns") if isinstance(results[0], dict) else []
+        ctrl_ok = bool(ctrl_vulns and len(ctrl_vulns) > 0)
+        out["positive_control_verified"] = ctrl_ok
+        if not ctrl_ok:
+            out["note_tr"] = "OSV pozitif kontrol doğrulaması başarısız; boş sonuç güvenli kabul edilmedi."
             return out
         out["available"] = True
-        for (pkg, raw_ver, up_ver, eco, name), entry in zip(targets, results):
-            vulns = entry.get("vulns") if isinstance(entry, dict) else []
-            vuln_ids = [str(v.get("id") or "") for v in (vulns or []) if isinstance(v, dict) and v.get("id")]
-            out["checked_packages"].append({
-                "package": pkg,
-                "installed": raw_ver,
-                "upstream_version": up_ver,
-                "ecosystem": eco,
-                "upstream_name": name,
-                "vuln_ids": vuln_ids[:8],
+        brave_vulns = results[1].get("vulns") if isinstance(results[1], dict) else []
+        vuln_ids = [str(v.get("id") or "") for v in (brave_vulns or []) if isinstance(v, dict) and v.get("id")]
+        out["checked_packages"].append({
+            "package": "brave-bin",
+            "installed": brave_ver,
+            "chromium_engine_version": brave_chromium_ver,
+            "ecosystem": "Debian:12",
+            "upstream_name": "chromium",
+            "positive_control_vulns": len(ctrl_vulns),
+            "vuln_ids": vuln_ids[:8],
+        })
+        if vuln_ids:
+            out["matched"].append({
+                "package": "brave-bin",
+                "installed": brave_ver,
+                "chromium_engine_version": brave_chromium_ver,
+                "source": "osv.dev (Debian:12/chromium)",
+                "issues": vuln_ids[:6],
+                "remediation_tr": (
+                    f"`brave-bin` (Chromium {brave_chromium_ver}) için OSV kaydı bulundu ({', '.join(vuln_ids[:3])}). "
+                    "Brave sürüm notlarını doğrulayıp onaylı sistem güncellemesiyle güncelleyin."
+                ),
             })
-            if vuln_ids:
-                out["matched"].append({
-                    "package": pkg,
-                    "installed": raw_ver,
-                    "upstream_version": up_ver,
-                    "source": "osv.dev",
-                    "issues": vuln_ids[:6],
-                    "remediation_tr": (
-                        f"`{pkg}` ({up_ver}) için OSV kaydı bulundu ({', '.join(vuln_ids[:3])}). "
-                        "Üretici sürüm notlarını doğrulayıp onaylı sistem güncellemesiyle güncelleyin."
-                    ),
-                })
     except Exception as exc:
         out["note_tr"] = f"OSV.dev sorgusuna erişilemedi: {exc}"
     return out

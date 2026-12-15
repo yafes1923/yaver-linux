@@ -22,6 +22,7 @@ from yaver_linux.agent.media_generation import (
     MediaGenerationService,
     VISUAL_STYLE_PALETTES,
     compute_image_similarity,
+    evaluate_generated_image_qa,
 )
 from yaver_linux.agent.preference_contract import resolve_active_preferences
 from yaver_linux.agent.visual_transfer import (

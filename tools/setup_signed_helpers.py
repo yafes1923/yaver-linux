@@ -13,6 +13,8 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -52,6 +54,24 @@ def detect_default_gpg_fingerprint(*, gnupg_home: Path | None = None) -> str:
     return ""
 
 
+_FPR_RE = re.compile(r"^[A-Fa-f0-9]{16,40}$")
+_REPO_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
+
+
+def validate_gpg_fingerprint(fpr: str) -> str:
+    clean = str(fpr or "").strip()
+    if not _FPR_RE.fullmatch(clean):
+        raise ValueError("Geçersiz GPG parmak izi biçimi (16–40 hex karakter beklenir).")
+    return clean
+
+
+def validate_repo_name(name: str) -> str:
+    clean = str(name or "").strip()
+    if not _REPO_NAME_RE.fullmatch(clean):
+        raise ValueError("Geçersiz yerel depo adı.")
+    return clean
+
+
 def build_privileged_apply_script(
     *,
     stage_dir: Path,
@@ -61,24 +81,41 @@ def build_privileged_apply_script(
     repo_name: str = REPO_NAME,
     migrate_legacy_jarvis: bool = True,
 ) -> str:
-    """Generate one auditable root shell script (run ONLY with owner Polkit/sudo authorization)."""
+    """Generate one auditable root shell script (run ONLY with owner Polkit/sudo authorization).
+
+    Security hardening:
+    - Validates GPG fingerprint & repo name against strict allowlists.
+    - Quotes every shell path with `shlex.quote`.
+    - Copies ONLY verified signed `.pkg.tar.*`, `.sig`, `.db*`, and `.files*` artifacts into `/var/lib/yaver-repo`
+      (NEVER copies the apply script or temporary files into the pacman repo).
+    - Preserves `SigLevel = Required` and never disables or breaks the old `jarvis-linux` project.
+    """
+    fpr = validate_gpg_fingerprint(gpg_fingerprint)
+    rname = validate_repo_name(repo_name)
+    q_pub = shlex.quote(str(pubkey_path.resolve()))
+    q_fpr = shlex.quote(fpr)
+    q_stage = shlex.quote(str(stage_dir.resolve()))
+    q_repo = shlex.quote(str(repo_dir))
+    q_conf = shlex.quote(str(PACMAN_CONF))
+    q_pkg = shlex.quote(HELPER_PKG)
     lines = [
         "#!/usr/bin/env bash",
         "set -euo pipefail",
+        "umask 022",
         "",
         "# 1. Import and locally sign owner public GPG key in pacman keyring",
-        f'pacman-key --add "{pubkey_path}"',
-        f'pacman-key --lsign-key "{gpg_fingerprint}"',
+        f"pacman-key --add {q_pub}",
+        f"pacman-key --lsign-key {q_fpr}",
         "",
-        "# 2. Install root-owned signed local repository",
-        f'install -dm755 -o root -g root "{repo_dir}"',
-        f'cp -a "{stage_dir}/." "{repo_dir}/"',
-        f'chown -R root:root "{repo_dir}"',
-        f'chmod 0755 "{repo_dir}"',
+        "# 2. Install root-owned signed local repository (artifacts only — never scripts)",
+        f"install -dm755 -o root -g root {q_repo}",
+        f"find {q_stage} -maxdepth 1 -type f \\( -name 'yaver-linux-helpers-*.pkg.tar.*' -o -name '{rname}.db*' -o -name '{rname}.files*' \\) -exec install -m644 -o root -g root {{}} {q_repo}/ \\;",
+        f"chown -R root:root {q_repo}",
+        f"chmod 0755 {q_repo}",
         "",
         "# 3. Idempotently register [yaver-local] with SigLevel = Required in /etc/pacman.conf",
-        f'if ! grep -q "^\\[{repo_name}\\]$" "{PACMAN_CONF}"; then',
-        f'  printf "\\n[{repo_name}]\\nSigLevel = Required\\nServer = file://{repo_dir}\\n" >> "{PACMAN_CONF}"',
+        f"if ! grep -q '^\\[{rname}\\]$' {q_conf}; then",
+        f"  printf '\\n[{rname}]\\nSigLevel = Required\\nServer = file://{repo_dir}\\n' >> {q_conf}",
         "fi",
         "",
         "# 4. Create Snapper pre-snapshot if root config exists",
@@ -89,7 +126,7 @@ def build_privileged_apply_script(
         "fi",
         "",
         "# 5. Sync signed local repo and install/upgrade yaver-linux-helpers",
-        f'pacman -Sy --noconfirm "{HELPER_PKG}"',
+        f"pacman -Sy --needed --noconfirm {q_pkg}",
         "",
         "# 6. Create Snapper post-snapshot linked to pre-snapshot",
         'if [[ -n "${PRE_SNAP}" ]]; then',
@@ -100,7 +137,7 @@ def build_privileged_apply_script(
     if migrate_legacy_jarvis:
         lines.extend([
             "",
-            "# 7. Verify new Yaver helpers and report legacy Jarvis coexistence cleanly",
+            "# 7. Verify new Yaver helpers without touching legacy jarvis-linux",
             "/usr/lib/yaver-linux/management-helper --check",
             "/usr/lib/yaver-linux/admin-helper --check",
         ])
@@ -117,7 +154,8 @@ def prepare_signed_helper_stage(
     pkgrel: str = "",
 ) -> dict:
     """Build, sign, verify, and export public key (NEVER private key) into an isolated stage dir."""
-    stage_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+    stage_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(stage_dir, 0o700)
     build_res = build_signed_package_and_repo(
         repo_root=repo_root,
         output_repo_dir=stage_dir,
