@@ -71,7 +71,12 @@ YAVER_HELPER_REPO_DIR = Path("/var/lib/yaver-repo")
 def check_helper_repository() -> None:
     """Require the project repository and its signed local source for this package."""
     if YAVER_HELPER_REPO not in config("--repo-list"):
-        raise PackageError("Yaver yetkili yardımcıları için imzalı yaver-local deposu yapılandırılmamış.")
+        raise PackageError(
+            "Yaver yetkili yardımcıları için imzalı yaver-local deposu yapılandırılmamış. "
+            "İmza doğrulaması kapatılmadan önce `tools/build_signed_helper_repo.py` ile imzalı yerel depo "
+            "oluşturulup `/etc/pacman.conf` içinde `SigLevel = Required` ile tanımlanmalıdır "
+            "(ön-denetim aşamasında durdurulduğu için sistem değişikliği ve snapshot yapılmadı)."
+        )
     signature = config("-r", YAVER_HELPER_REPO, "SigLevel")
     if not signature_level(signature) & (1 << 10) or "DatabaseOptional" in signature:
         raise PackageError("Yaver yerel deposu hem paket hem depo veritabanı imzasını zorunlu kılmalı.")
@@ -81,6 +86,59 @@ def check_helper_repository() -> None:
     if not YAVER_HELPER_REPO_DIR.is_dir():
         raise PackageError("İmzalı Yaver depo dizini /var/lib/yaver-repo bulunamadı.")
     trusted_system_path(str(YAVER_HELPER_REPO_DIR))
+
+
+def helper_repository_status() -> dict:
+    """Read-only diagnostic of signed `yaver-local` repo, legacy Jarvis helpers, and Snapper readiness."""
+    repo_configured = False
+    repo_valid = False
+    repo_error = ""
+    try:
+        repo_configured = YAVER_HELPER_REPO in config("--repo-list")
+        check_helper_repository()
+        repo_valid = True
+    except PackageError as exc:
+        repo_error = str(exc)
+
+    pkg_installed = False
+    pkg_version = ""
+    import shutil as _shutil
+    if _shutil.which("pacman"):
+        r = subprocess.run(["pacman", "-Q", YAVER_HELPER_PACKAGE], capture_output=True, text=True, timeout=3, check=False)
+        if r.returncode == 0 and r.stdout.strip():
+            pkg_installed = True
+            parts = r.stdout.strip().split()
+            pkg_version = parts[1] if len(parts) > 1 else ""
+
+    legacy_dir = Path("/usr/lib/jarvis-linux")
+    legacy_helpers = sorted(
+        name for name in ("management-helper", "admin-helper", "guardian-access-monitor")
+        if (legacy_dir / name).is_file()
+    )
+    snapper_configs = sorted(
+        p.name for p in Path("/etc/snapper/configs").iterdir() if p.is_file()
+    ) if Path("/etc/snapper/configs").is_dir() else []
+
+    remediation_tr = ""
+    if not repo_valid:
+        remediation_tr = (
+            "İmzalı `yaver-local` deposu hazır değil; imza kontrolü zayıflatılmadı ve sistem değişikliği yapılmadı. "
+            "Kurulum/güncelleme için `python tools/build_signed_helper_repo.py --print-bootstrap-steps` "
+            "ve `docs/YETKILI_YARDIMCILAR.md` adımlarını izleyin."
+        )
+    return {
+        "repo_name": YAVER_HELPER_REPO,
+        "repo_dir": str(YAVER_HELPER_REPO_DIR),
+        "repo_configured": repo_configured,
+        "ready": repo_valid,
+        "error_tr": repo_error,
+        "package_name": YAVER_HELPER_PACKAGE,
+        "package_installed": pkg_installed,
+        "package_version": pkg_version,
+        "legacy_jarvis_helpers": legacy_helpers,
+        "snapper_configs": snapper_configs,
+        "remediation_tr": remediation_tr,
+    }
 
 
 class Alpm:

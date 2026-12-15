@@ -22,6 +22,11 @@ SOCKET_PATH = Path("/run/yaver-muhafiz-erisim/events.sock")
 CONFIG_PATH = Path("/etc/yaver-linux/guardian-access.json")
 UNIT_NAME = "yaver-muhafiz-erisim.service"
 MONITOR_PATH = Path("/usr/lib/yaver-linux/guardian-access-monitor")
+# Verified root-owned legacy Jarvis coexistence paths (used read-only only when Yaver unit is not yet installed)
+_LEGACY_SOCKET_PATH = Path("/run/jarvis-guardian-access/events.sock")
+_LEGACY_UNIT_NAME = "jarvis-guardian-access.service"
+_LEGACY_MONITOR_PATH = Path("/usr/lib/jarvis-linux/guardian-access-monitor")
+_LEGACY_UNIT_PATH = Path("/etc/systemd/system") / _LEGACY_UNIT_NAME
 # World-readable; the config directory may be root-only (pkexec umask), so it cannot decide installed-ness.
 UNIT_PATH = Path("/etc/systemd/system") / UNIT_NAME
 _INSTALLER = Path(__file__).resolve().parents[3] / "tools" / "install_guardian_access_monitor.py"
@@ -263,19 +268,82 @@ def installed_monitor_outdated() -> bool:
     return _OUTDATED_CACHE[sig]
 
 
+def _verified_legacy_monitor_ready() -> tuple[bool, bool]:
+    """Return (installed, active) for the root-owned legacy Jarvis access monitor without weakening checks."""
+    import stat as _stat
+    try:
+        m_st = _LEGACY_MONITOR_PATH.lstat()
+        u_st = _LEGACY_UNIT_PATH.lstat()
+        installed = (
+            _stat.S_ISREG(m_st.st_mode) and m_st.st_uid == _ROOT_UID and (m_st.st_mode & 0o022) == 0
+            and _stat.S_ISREG(u_st.st_mode) and u_st.st_uid == _ROOT_UID and (u_st.st_mode & 0o022) == 0
+        )
+    except OSError:
+        return False, False
+    if not installed:
+        return False, False
+    try:
+        s_st = _LEGACY_SOCKET_PATH.lstat()
+        active = (
+            _stat.S_ISSOCK(s_st.st_mode)
+            and s_st.st_uid == os.getuid()
+            and (s_st.st_mode & 0o077) == 0
+        )
+    except OSError:
+        active = False
+    return installed, active
+
+
+def resolve_active_socket_path(preferred: Path = SOCKET_PATH) -> Path:
+    """Return the active verified monitor socket (canonical Yaver first, verified root-owned legacy fallback)."""
+    if preferred != SOCKET_PATH:
+        return preferred
+    if SOCKET_PATH.exists():
+        return SOCKET_PATH
+    _leg_inst, leg_active = _verified_legacy_monitor_ready()
+    if leg_active:
+        return _LEGACY_SOCKET_PATH
+    return SOCKET_PATH
+
+
 def monitor_status() -> dict[str, Any]:
     installed = MONITOR_PATH.is_file() and UNIT_PATH.is_file()
     active = SOCKET_PATH.exists()
     outdated = installed and installed_monitor_outdated()
+    if installed or active:
+        return {
+            "installed": installed,
+            "active": active,
+            "outdated": outdated,
+            "legacy_service": False,
+            "socket_path": str(SOCKET_PATH),
+            "label_tr": ("Guardian çekirdek koruması etkin, ancak sürümü güncel değil — yeniden kurarak güncelleyebilirsiniz"
+                         if active and outdated else
+                         "Guardian çekirdek koruması etkin (anlık dosya erişim kimliği izleniyor)" if active else
+                         "Guardian çekirdek koruması kurulu ancak şu an çalışmıyor"),
+        }
+    leg_installed, leg_active = _verified_legacy_monitor_ready()
+    if leg_installed or leg_active:
+        return {
+            "installed": leg_installed,
+            "active": leg_active,
+            "outdated": True,
+            "legacy_service": True,
+            "socket_path": str(_LEGACY_SOCKET_PATH),
+            "label_tr": (
+                "Guardian çekirdek koruması etkin (eski Jarvis servisi üzerinden anlık erişim kimliği izleniyor — "
+                "Yaver servisine yükseltilebilir)"
+                if leg_active else
+                "Eski Jarvis çekirdek koruması kurulu ancak çalışmıyor (Yaver servisine yükseltin)"
+            ),
+        }
     return {
-        "installed": installed,
-        "active": active,
-        "outdated": outdated,
-        "label_tr": ("Guardian çekirdek koruması etkin, ancak sürümü güncel değil — yeniden kurarak güncelleyebilirsiniz"
-                     if active and outdated else
-                     "Guardian çekirdek koruması etkin (anlık dosya erişim kimliği izleniyor)" if active else
-                     "Guardian çekirdek koruması kurulu ancak şu an çalışmıyor" if installed else
-                     "Guardian çekirdek koruması kurulu değil (yalnız değişiklik ve açık tutan süreç görülür)"),
+        "installed": False,
+        "active": False,
+        "outdated": False,
+        "legacy_service": False,
+        "socket_path": str(SOCKET_PATH),
+        "label_tr": "Guardian çekirdek koruması kurulu değil (yalnız değişiklik ve açık tutan süreç görülür)",
     }
 
 
@@ -291,7 +359,7 @@ class AccessEventClient:
                 self.last_seen = float(state_file.read_text(encoding="utf-8").strip() or 0)
             except (OSError, ValueError):
                 self.last_seen = 0.0
-        self.socket_path = socket_path
+        self.socket_path = resolve_active_socket_path(socket_path)
         self.evaluate = evaluate
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None

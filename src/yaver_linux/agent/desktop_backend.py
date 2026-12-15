@@ -3212,10 +3212,22 @@ class DesktopBackendAdapter:
             # The portal can prove delivery of Ctrl+V, never editor acceptance.
             res["verified"] = False
             res["image_offered"] = True
+            res["transfer_pipeline"] = {
+                "generated": True,
+                "transferred": True,
+                "embedded": False,
+                "preview_verified": False,
+                "next_fallback_methods": [
+                    "desktop.file_dialog_select",
+                    "browser.upload_file",
+                    "external_url_with_consent",
+                ],
+            }
             res["verification_hint"] = (
                 "Görsel panodan yapıştırıldı; ancak hedef uygulamada gerçekten yüklendiğini/göründüğünü "
                 "önizleme veya ekran görüntüsüyle bağımsız doğrula. Hedef editör pano yapıştırmasını "
-                "kabul etmiyorsa yerel dosya yükleme (`browser.upload_file` / dosya ekle düğmesi) kullan."
+                "kabul etmiyorsa aynı Ctrl+V işlemini tekrarlama; yerel dosya yükleme (`browser.upload_file` / "
+                "`desktop.file_dialog_select`) veya kullanıcı izniyle desteklenen URL yerleştirme yoluna geç."
             )
         return res
 

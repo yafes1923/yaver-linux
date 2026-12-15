@@ -52,10 +52,11 @@ def build_signed_package_and_repo(
         bd = Path(build_dir)
         pkgbuild_dst = bd / "PKGBUILD"
         text = pkgbuild_src.read_text(encoding="utf-8")
+        import re as _re
         if pkgver:
-            text = text.replace("pkgver=0.4.0", f"pkgver={pkgver}", 1)
+            text = _re.sub(r"^pkgver=.*$", f"pkgver={pkgver}", text, count=1, flags=_re.MULTILINE)
         if pkgrel:
-            text = text.replace("pkgrel=1", f"pkgrel={pkgrel}", 1)
+            text = _re.sub(r"^pkgrel=.*$", f"pkgrel={pkgrel}", text, count=1, flags=_re.MULTILINE)
         pkgbuild_dst.write_text(text, encoding="utf-8")
 
         mk_cmd = ["makepkg", "-f", "--sign", "--key", gpg_key.strip(), "--cleanbuild", "--clean"]
@@ -108,14 +109,88 @@ def build_signed_package_and_repo(
         }
 
 
+def verify_signed_repo(
+    *,
+    repo_dir: Path,
+    repo_name: str = "yaver-local",
+    gnupg_home: Path | None = None,
+) -> dict:
+    """Verify GPG signatures on both the `yaver-linux-helpers` package(s) and repo DB."""
+    if not repo_dir.is_dir():
+        raise FileNotFoundError(f"Depo dizini bulunamadı: {repo_dir}")
+    env = dict(os.environ)
+    if gnupg_home is not None:
+        env["GNUPGHOME"] = str(gnupg_home.resolve())
+    db_path = repo_dir / f"{repo_name}.db.tar.gz"
+    db_sig = Path(str(db_path) + ".sig")
+    if not db_path.is_file() or not db_sig.is_file():
+        raise RuntimeError(f"İmzalı depo veritabanı veya .sig eksik: {db_path}")
+    ver_db = subprocess.run(["gpg", "--verify", str(db_sig), str(db_path)], env=env, capture_output=True, text=True, timeout=20, check=False)
+    if ver_db.returncode != 0:
+        raise RuntimeError(f"Depo DB imza doğrulaması başarısız: {ver_db.stderr.strip()}")
+    pkgs = sorted(p for p in repo_dir.glob("yaver-linux-helpers-*.pkg.tar.*") if not p.name.endswith(".sig"))
+    if not pkgs:
+        raise RuntimeError("Depoda yaver-linux-helpers paketi bulunamadı.")
+    verified_pkgs = []
+    for pkg in pkgs:
+        sig = Path(str(pkg) + ".sig")
+        if not sig.is_file():
+            raise RuntimeError(f"Paket imzası eksik: {sig}")
+        vr = subprocess.run(["gpg", "--verify", str(sig), str(pkg)], env=env, capture_output=True, text=True, timeout=20, check=False)
+        if vr.returncode != 0:
+            raise RuntimeError(f"Paket imza doğrulaması başarısız ({pkg.name}): {vr.stderr.strip()}")
+        verified_pkgs.append({"name": pkg.name, "sha256": sha256_file(pkg)})
+    return {
+        "ok": True,
+        "repo_dir": str(repo_dir),
+        "repo_db": str(db_path),
+        "verified_packages": verified_pkgs,
+        "signature_verified": True,
+    }
+
+
+def format_bootstrap_instructions(gpg_key: str = "<GPG_PARMAK_IZI>", repo_dir: str = "/var/lib/yaver-repo") -> str:
+    return (
+        "# Yaver Linux — İmzalı yaver-local Yerel Depo Kurulum Adımları (Sahip Yetkisiyle)\n"
+        "# İmza zorunluluğu (SigLevel = Required) asla zayıflatılmaz.\n\n"
+        f"1. İmzalı paket ve depo veritabanını üret:\n"
+        f"   python tools/build_signed_helper_repo.py --output-repo /tmp/yaver-repo-stage --gpg-key {gpg_key}\n\n"
+        f"2. Genel GPG anahtarını pacman anahtarlığına ekle ve yerel olarak güven:\n"
+        f"   gpg --armor --export {gpg_key} > /tmp/yaver-owner.pub\n"
+        f"   sudo pacman-key --add /tmp/yaver-owner.pub\n"
+        f"   sudo pacman-key --lsign-key {gpg_key}\n\n"
+        f"3. Root sahipli depo dizinine taşı:\n"
+        f"   sudo install -dm755 -o root -g root {repo_dir}\n"
+        f"   sudo cp -a /tmp/yaver-repo-stage/* {repo_dir}/\n"
+        f"   sudo chown -R root:root {repo_dir}\n\n"
+        f"4. /etc/pacman.conf sonuna ekle:\n"
+        f"   [yaver-local]\n"
+        f"   SigLevel = Required\n"
+        f"   Server = file://{repo_dir}\n\n"
+        f"5. Depoyu eşitle ve Snapper ön-anlık görüntüsüyle kur / güncelle / geri al:\n"
+        f"   sudo pacman -Sy yaver-linux-helpers\n"
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build & GPG-sign yaver-linux-helpers Arch/CachyOS package and repo DB.")
-    parser.add_argument("--output-repo", type=Path, required=True, help="Output directory for signed package & repo DB")
-    parser.add_argument("--gpg-key", required=True, help="GPG key fingerprint/ID for package & repo signing")
+    parser.add_argument("--output-repo", type=Path, help="Output directory for signed package & repo DB")
+    parser.add_argument("--gpg-key", help="GPG key fingerprint/ID for package & repo signing")
     parser.add_argument("--repo-name", default="yaver-local")
     parser.add_argument("--pkgver", default="")
     parser.add_argument("--pkgrel", default="")
+    parser.add_argument("--verify-repo", type=Path, help="Verify signatures of an existing signed local repo")
+    parser.add_argument("--print-bootstrap-steps", action="store_true", help="Print auditable owner setup steps")
     args = parser.parse_args()
+    if args.print_bootstrap_steps:
+        print(format_bootstrap_instructions(gpg_key=args.gpg_key or "<GPG_PARMAK_IZI>"))
+        return 0
+    if args.verify_repo is not None:
+        res = verify_signed_repo(repo_dir=args.verify_repo, repo_name=args.repo_name)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    if not args.output_repo or not args.gpg_key:
+        parser.error("--output-repo ve --gpg-key gereklidir (veya --verify-repo / --print-bootstrap-steps kullanın).")
     root = Path(__file__).resolve().parents[1]
     res = build_signed_package_and_repo(
         repo_root=root,

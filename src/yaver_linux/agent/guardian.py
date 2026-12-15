@@ -1242,6 +1242,10 @@ def check_arch_package_vulnerabilities(
         "installed_count": 0,
         "cachyos_specific_count": 0,
         "arch_tracked_count": 0,
+        "mapped_upstream_count": 0,
+        "uncertain_coverage_count": 0,
+        "untracked_distro_count": 0,
+        "untracked_package_details": [],
         "advisory_age_hours": None,
         "advisory_fresh": False,
         "matched": [],
@@ -1280,9 +1284,74 @@ def check_arch_package_vulnerabilities(
         cachy_pkgs = sorted(p for p in installed if p not in arch_names)
     else:
         cachy_pkgs = sorted(p for p in installed if "cachyos" in p.lower())
-    out["cachyos_specific_count"] = len(cachy_pkgs)
-    out["untracked_packages"] = cachy_pkgs[:60]
-    out["arch_tracked_count"] = max(0, len(installed) - len(cachy_pkgs))
+
+    # Safe upstream source-package mapping for CachyOS kernels (preserves CachyOS patch awareness)
+    _UPSTREAM_KERNEL_MAP: dict[str, str] = {
+        "linux-cachyos": "linux",
+        "linux-cachyos-headers": "linux-headers",
+        "linux-cachyos-lts": "linux-lts",
+        "linux-cachyos-lts-headers": "linux-lts-headers",
+        "linux-cachyos-bore": "linux",
+        "linux-cachyos-bore-headers": "linux-headers",
+        "linux-cachyos-eevdf": "linux",
+        "linux-cachyos-eevdf-headers": "linux-headers",
+    }
+    _VENDOR_OSV_APPS: dict[str, str] = {
+        "brave-bin": "Brave / Chromium güvenlik duyuruları ve OSV/NVD takibi gerektirir (Arch takipçisinde yok).",
+        "onlyoffice-bin": "ONLYOFFICE üretici güvenlik duyuruları ve OSV/NVD takibi gerektirir (Arch takipçisinde yok).",
+        "google-chrome": "Google Chrome / Chromium üretici duyuruları ve OSV/NVD takibi gerektirir.",
+        "visual-studio-code-bin": "Microsoft VS Code üretici duyuruları ve OSV/NVD takibi gerektirir.",
+    }
+    mapped_upstream: dict[str, str] = {}
+    uncertain_details: list[dict[str, str]] = []
+    untracked_details: list[dict[str, str]] = []
+    for pkg in cachy_pkgs:
+        ver = str(installed.get(pkg) or "")
+        if pkg in _UPSTREAM_KERNEL_MAP:
+            mapped_upstream[pkg] = _UPSTREAM_KERNEL_MAP[pkg]
+            untracked_details.append({
+                "name": pkg,
+                "version": ver,
+                "coverage_status": "mapped_upstream",
+                "mapped_to": _UPSTREAM_KERNEL_MAP[pkg],
+                "reason_tr": f"CachyOS çekirdek paketi; üst kaynak '{_UPSTREAM_KERNEL_MAP[pkg]}' sürüm çizgisiyle eşleştirilerek denetlenir (CachyOS yama farkları not edilir).",
+            })
+        elif pkg in _VENDOR_OSV_APPS:
+            entry = {
+                "name": pkg,
+                "version": ver,
+                "coverage_status": "vendor_or_osv_needed",
+                "mapped_to": "",
+                "reason_tr": _VENDOR_OSV_APPS[pkg],
+            }
+            uncertain_details.append(entry)
+            untracked_details.append(entry)
+        else:
+            is_distro_cfg = pkg.startswith("cachyos-") or any(
+                k in pkg for k in ("-theme", "-config", "-settings", "-wallpapers", "-mirrorlist", "-keyring", "plymouth", "limine-", "fish-", "zsh-", "oh-my-zsh", "chwd")
+            )
+            untracked_details.append({
+                "name": pkg,
+                "version": ver,
+                "coverage_status": "distro_config_uncovered" if is_distro_cfg else "uncertain_third_party",
+                "mapped_to": "",
+                "reason_tr": (
+                    "CachyOS dağıtım/yapılandırma/tema paketi; Arch güvenlik takipçisinde karşılığı yok (kayıt olmaması kesin güvenli anlamına gelmez)."
+                    if is_distro_cfg else
+                    "Üçüncü parti veya özel depo/AUR paketi; Arch güvenlik takipçisi dışında (OSV/NVD veya üretici duyurusu gerekir)."
+                ),
+            })
+            if not is_distro_cfg:
+                uncertain_details.append(untracked_details[-1])
+
+    remaining_untracked = [p for p in cachy_pkgs if p not in mapped_upstream]
+    out["cachyos_specific_count"] = len(remaining_untracked)
+    out["mapped_upstream_count"] = len(mapped_upstream)
+    out["uncertain_coverage_count"] = len(uncertain_details)
+    out["untracked_distro_count"] = max(0, len(remaining_untracked) - len(uncertain_details))
+    out["untracked_packages"] = remaining_untracked[:60]
+    out["untracked_package_details"] = untracked_details[:80]
+    out["arch_tracked_count"] = max(0, len(installed) - len(remaining_untracked))
 
     advisories: list[dict[str, Any]] | None = advisories_override
     if advisories_override is not None:
@@ -1331,6 +1400,18 @@ def check_arch_package_vulnerabilities(
     out["available"] = True
     matched: list[dict[str, Any]] = []
     unaffected_critical: list[dict[str, Any]] = []
+    upstream_to_installed: dict[str, list[tuple[str, str]]] = {}
+    for c_pkg, u_pkg in mapped_upstream.items():
+        if c_pkg in installed:
+            upstream_to_installed.setdefault(u_pkg, []).append((c_pkg, installed[c_pkg]))
+
+    def _strip_kernel_pkgrel(v: str) -> str:
+        base = str(v or "").split("-", 1)[0]
+        for marker in (".arch", ".cachyos", ".lqx", ".zen"):
+            if marker in base:
+                base = base.split(marker, 1)[0]
+        return base
+
     for adv in advisories:
         if not isinstance(adv, dict):
             continue
@@ -1349,40 +1430,53 @@ def check_arch_package_vulnerabilities(
         checked_reasons: list[str] = []
         for pkg in pkgs:
             pkg_s = str(pkg)
-            inst_ver = installed.get(pkg_s)
-            if not inst_ver:
+            candidates: list[tuple[str, str, bool]] = []
+            if pkg_s in installed:
+                candidates.append((pkg_s, installed[pkg_s], False))
+            for c_name, c_ver in upstream_to_installed.get(pkg_s, ()):
+                candidates.append((c_name, c_ver, True))
+            if not candidates:
                 if sev_low == "critical":
                     checked_reasons.append(f"{pkg_s} kurulu değil")
                 continue
-            is_vuln = False
-            if fixed_ver:
-                if _vercmp(inst_ver, fixed_ver) < 0:
-                    is_vuln = True
-                elif sev_low == "critical":
-                    checked_reasons.append(f"{pkg_s} {inst_ver} >= {fixed_ver} (düzeltilmiş)")
-            elif status == "vulnerable":
-                if not affected_ver or _vercmp(inst_ver, affected_ver) <= 0:
-                    is_vuln = True
-                elif sev_low == "critical":
-                    checked_reasons.append(f"{pkg_s} {inst_ver} etkilenen sürümün üzerinde")
-            if is_vuln:
-                any_affected_in_adv = True
-                remediation_tr = (
-                    f"Arch/CachyOS güvenliği için kısmi güncelleme yerine onaylı tam sistem güncellemesiyle `{pkg_s}` paketini {fixed_ver} veya üstüne yükseltin (otomatik kurulum yapılmaz)."
-                    if fixed_ver
-                    else f"`{pkg_s}` için henüz düzeltme sürümü yayınlanmadı; ilgili servisi kısıtlayın veya güncel duyuruyu izleyin."
-                )
-                matched.append({
-                    "package": pkg_s,
-                    "installed": inst_ver,
-                    "fixed": fixed_ver or "henüz yok",
-                    "severity": severity,
-                    "avg": adv_name,
-                    "issues": issues,
-                    "type": adv_type,
-                    "applicability": "affected",
-                    "remediation_tr": remediation_tr,
-                })
+            for cand_pkg, inst_ver, is_cachy_kernel in candidates:
+                cmp_inst = _strip_kernel_pkgrel(inst_ver) if is_cachy_kernel else inst_ver
+                cmp_fixed = _strip_kernel_pkgrel(fixed_ver) if (is_cachy_kernel and fixed_ver) else fixed_ver
+                cmp_aff = _strip_kernel_pkgrel(affected_ver) if (is_cachy_kernel and affected_ver) else affected_ver
+                is_vuln = False
+                if cmp_fixed:
+                    if _vercmp(cmp_inst, cmp_fixed) < 0:
+                        is_vuln = True
+                    elif sev_low == "critical":
+                        checked_reasons.append(f"{cand_pkg} {inst_ver} >= {fixed_ver} (düzeltilmiş)")
+                elif status == "vulnerable":
+                    if not cmp_aff or _vercmp(cmp_inst, cmp_aff) <= 0:
+                        is_vuln = True
+                    elif sev_low == "critical":
+                        checked_reasons.append(f"{cand_pkg} {inst_ver} etkilenen sürümün üzerinde")
+                if is_vuln:
+                    any_affected_in_adv = True
+                    cachy_note = (
+                        f" (CachyOS çekirdek eşleştirmesi: üst kaynak `{pkg_s}`; CachyOS yama setini doğrulayın.)"
+                        if is_cachy_kernel else ""
+                    )
+                    remediation_tr = (
+                        f"Arch/CachyOS güvenliği için kısmi güncelleme yerine onaylı tam sistem güncellemesiyle `{cand_pkg}` paketini {fixed_ver} veya üstüne yükseltin (otomatik kurulum yapılmaz).{cachy_note}"
+                        if fixed_ver
+                        else f"`{cand_pkg}` için henüz düzeltme sürümü yayınlanmadı; ilgili servisi kısıtlayın veya güncel duyuruyu izleyin.{cachy_note}"
+                    )
+                    matched.append({
+                        "package": cand_pkg,
+                        "installed": inst_ver,
+                        "fixed": fixed_ver or "henüz yok",
+                        "severity": severity,
+                        "avg": adv_name,
+                        "issues": issues,
+                        "type": adv_type,
+                        "applicability": "affected",
+                        "mapped_upstream": pkg_s if is_cachy_kernel else "",
+                        "remediation_tr": remediation_tr,
+                    })
         if sev_low == "critical" and not any_affected_in_adv and checked_reasons:
             unaffected_critical.append({
                 "avg": adv_name,

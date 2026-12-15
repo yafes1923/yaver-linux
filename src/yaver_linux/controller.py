@@ -6441,7 +6441,19 @@ class Controller(QObject):
         if self._mode is not Mode.ROOT:
             self._provider_error('Yetkili yardımcıları güncellemek için önce Root moduna geç.')
             return
-        from .actions.native_alpm import YAVER_HELPER_PACKAGE
+        from .actions.native_alpm import YAVER_HELPER_PACKAGE, helper_repository_status
+        st = helper_repository_status()
+        if not st.get('ready'):
+            legacy = st.get('legacy_jarvis_helpers') or []
+            legacy_note = f" Mevcut eski Jarvis yardımcıları algılandı ({', '.join(legacy)})." if legacy else ""
+            msg = (
+                f"{st.get('error_tr') or 'İmzalı yaver-local deposu yapılandırılmamış.'}"
+                f"{legacy_note} {st.get('remediation_tr') or ''}"
+            ).strip()
+            self._record('paket', f'Yetkili yardımcı ön-denetimi durduruldu (sistem/snapshot değişmedi): {msg[:240]}')
+            self._provider_error(msg)
+            self.stateChanged.emit()
+            return
         self._packages.prepare('install', YAVER_HELPER_PACKAGE, 'pacman', direct_polkit=False)
         self.stateChanged.emit()
 

@@ -62,6 +62,88 @@ IMAGE_PRESETS: dict[str, dict[str, Any]] = {
     "portrait": {"label_tr": "Dikey (3:4)", "aspect": "3:4", "hint": "vertical 3:4 portrait composition"},
 }
 
+VISUAL_STYLE_PALETTES: dict[str, str] = {
+    "editorial_light": (
+        "bright warm-white editorial magazine layout with charcoal typography, crisp thin rules, "
+        "subtle sage/amber accents (NO dark navy background, NO glowing cyan icons)"
+    ),
+    "technical_blueprint": (
+        "clean light-slate technical engineering diagram on off-white grid paper with cobalt/terracotta "
+        "callouts and numbered step arrows (distinct from dark-mode infographics)"
+    ),
+    "warm_illustration": (
+        "modern flat-vector editorial illustration with warm sand, olive, burnt-orange and deep-plum "
+        "tones, storytelling scene instead of repetitive icon boxes"
+    ),
+    "comparison_matrix": (
+        "structured side-by-side comparison card on soft neutral ivory background with distinct left/right "
+        "color-coded columns (forest green vs warm crimson) and scannable Turkish badges"
+    ),
+    "workflow_timeline": (
+        "horizontal step-by-step diagnostic pipeline on crisp light-gray canvas with bold numbered nodes, "
+        "real command-output callouts and clear visual flow"
+    ),
+    "dark_studio": (
+        "high-contrast charcoal-graphite studio visual with warm gold and crisp white typography "
+        "(avoid repetitive navy+turquoise cliché)"
+    ),
+}
+
+_STYLE_ROTATION_ORDER: tuple[str, ...] = (
+    "editorial_light",
+    "technical_blueprint",
+    "warm_illustration",
+    "comparison_matrix",
+    "workflow_timeline",
+    "dark_studio",
+)
+
+
+def compute_image_similarity(path_a: Path, path_b: Path) -> dict[str, Any]:
+    """Fast Pillow perceptual dHash + RGB color-histogram similarity check (zero external ML deps)."""
+    import math
+    from PIL import Image
+
+    def _dhash(img: Image.Image) -> int:
+        g = img.convert("L").resize((9, 8), Image.Resampling.LANCZOS)
+        px = list(g.get_flattened_data() if hasattr(g, "get_flattened_data") else g.getdata())
+        bits = 0
+        for row in range(8):
+            off = row * 9
+            for col in range(8):
+                bits = (bits << 1) | (1 if px[off + col] > px[off + col + 1] else 0)
+        return bits
+
+    def _rgb_hist(img: Image.Image) -> list[float]:
+        small = img.convert("RGB").resize((64, 64), Image.Resampling.LANCZOS)
+        hist = small.histogram()
+        # 3 channels * 256 bins -> downsample to 3 * 16 bins for palette comparison
+        binned = [float(sum(hist[i : i + 16])) for i in range(0, 768, 16)]
+        norm = math.sqrt(sum(v * v for v in binned)) or 1.0
+        return [v / norm for v in binned]
+
+    with Image.open(path_a) as ia, Image.open(path_b) as ib:
+        ha, hb = _dhash(ia), _dhash(ib)
+        hamming = bin(ha ^ hb).count("1")
+        dhash_sim = round(1.0 - (hamming / 64.0), 3)
+        ca, cb = _rgb_hist(ia), _rgb_hist(ib)
+        color_sim = round(sum(x * y for x, y in zip(ca, cb)), 3)
+
+    too_similar = bool(dhash_sim >= 0.84 or (dhash_sim >= 0.72 and color_sim >= 0.90))
+    warning_tr = ""
+    if too_similar:
+        warning_tr = (
+            f"Üretilen görsel önceki görselle aşırı benzer ({path_b.name}: yapı={dhash_sim:.2f}, renk={color_sim:.2f}). "
+            "Farklı kompozisyon, renk paleti veya görsel türüyle yeniden üret."
+        )
+    return {
+        "compared_with": path_b.name,
+        "dhash_similarity": dhash_sim,
+        "color_similarity": color_sim,
+        "too_similar": too_similar,
+        "warning_tr": warning_tr,
+    }
+
 SUPPORTED_IMAGE_FORMATS = ("png", "jpeg", "webp")
 
 _VISUAL_REQUEST_RE = re.compile(
@@ -561,6 +643,21 @@ class MediaGenerationService:
         self._codex_gen = codex_generator or _generate_via_codex_subscription
         self._agy_gen = agy_generator or _generate_via_agy_subscription
         self._discovery_service = discovery_service
+        self._recent_generated: list[dict[str, Any]] = []
+
+    def _choose_diverse_style(self, requested_style: str = "", *, role: str = "") -> tuple[str, str]:
+        req = str(requested_style or "").strip().lower()
+        if req in VISUAL_STYLE_PALETTES:
+            return req, VISUAL_STYLE_PALETTES[req]
+        used = [str(item.get("style_palette") or "") for item in self._recent_generated[-4:]]
+        if role == "cover" and "editorial_light" not in used:
+            return "editorial_light", VISUAL_STYLE_PALETTES["editorial_light"]
+        for cand in _STYLE_ROTATION_ORDER:
+            if cand not in used:
+                return cand, VISUAL_STYLE_PALETTES[cand]
+        idx = len(self._recent_generated) % len(_STYLE_ROTATION_ORDER)
+        key = _STYLE_ROTATION_ORDER[idx]
+        return key, VISUAL_STYLE_PALETTES[key]
 
     def _resolve_output_dir(self) -> Path:
         root = Path(self._workspace_root_getter()).expanduser().resolve()
@@ -589,6 +686,11 @@ class MediaGenerationService:
         filename: str = "",
         transparent_background: bool = False,
         provider: str = "auto",
+        role: str = "",
+        visual_type: str = "",
+        style_palette: str = "",
+        section_title: str = "",
+        previous_image_paths: list[str] | None = None,
         cancel_event=None,
     ) -> dict[str, Any]:
         """Türkçe metinden mevcut abonelikler (Codex / Antigravity Nano Banana) üzerinden özgün görsel üretir."""
@@ -603,7 +705,29 @@ class MediaGenerationService:
         if fmt not in SUPPORTED_IMAGE_FORMATS:
             fmt = "png"
 
-        full_prompt = f"{clean_prompt}\nComposition/format guidance: {preset_meta['hint']}."
+        role_clean = str(role or "").strip().lower()
+        vtype_clean = str(visual_type or "").strip().lower()
+        chosen_style_key, chosen_style_hint = self._choose_diverse_style(style_palette, role=role_clean)
+
+        diversity_bits = [f"Composition/format guidance: {preset_meta['hint']}."]
+        diversity_bits.append(f"Visual style & color palette: {chosen_style_hint}.")
+        if role_clean == "cover":
+            diversity_bits.append(
+                "Role: Comprehensive cover visual that introduces the whole topic with concise, scannable Turkish key highlights."
+            )
+        elif role_clean in ("section", "sub_visual", "explainer") or section_title:
+            sec_note = f" for section '{section_title.strip()[:80]}'" if section_title else ""
+            diversity_bits.append(
+                f"Role: Focused explanatory sub-visual{sec_note} illustrating concrete details, NOT a generic cover repeat."
+            )
+        if vtype_clean:
+            diversity_bits.append(f"Visual type: {vtype_clean}.")
+        if self._recent_generated:
+            prev_styles = ", ".join(dict.fromkeys(str(x.get("style_palette") or "") for x in self._recent_generated[-3:] if x.get("style_palette")))
+            diversity_bits.append(
+                f"Anti-repetition requirement: Make composition, background color, and visual structure clearly distinct from earlier visuals (previously used styles: {prev_styles or 'previous'}; never repeat identical dark-navy + turquoise icon templates)."
+            )
+        full_prompt = clean_prompt + "\n" + " ".join(diversity_bits)
         out_dir = self._resolve_output_dir()
         ext = "jpg" if fmt == "jpeg" else fmt
         stem = _slugify_filename(filename or clean_prompt)
@@ -639,6 +763,32 @@ class MediaGenerationService:
                     if not preview_data_url or not dims:
                         raise RuntimeError("Üretilen görsel önizleme doğrulamasından geçemedi.")
                     out_sha = _sha256_file(final_path)
+                    compare_paths: list[Path] = []
+                    for prev in (previous_image_paths or []):
+                        pp = Path(str(prev)).expanduser()
+                        if pp.is_file() and pp.resolve() != final_path.resolve():
+                            compare_paths.append(pp)
+                    for rec in self._recent_generated[-4:]:
+                        pp = Path(str(rec.get("path") or ""))
+                        if pp.is_file() and pp.resolve() != final_path.resolve() and pp not in compare_paths:
+                            compare_paths.append(pp)
+                    sim_results: list[dict[str, Any]] = []
+                    for pp in compare_paths[:4]:
+                        try:
+                            sim_results.append(compute_image_similarity(final_path, pp))
+                        except Exception:
+                            pass
+                    worst_sim = max(sim_results, key=lambda x: (x.get("too_similar", False), x.get("dhash_similarity", 0.0)), default=None)
+                    self._recent_generated.append({
+                        "path": str(final_path),
+                        "style_palette": chosen_style_key,
+                        "role": role_clean or "general",
+                        "visual_type": vtype_clean or preset_key,
+                        "section_title": str(section_title or "")[:80],
+                    })
+                    if len(self._recent_generated) > 12:
+                        self._recent_generated = self._recent_generated[-12:]
+                    diversity_warning = str((worst_sim or {}).get("warning_tr") or "")
                     return {
                         "ok": True,
                         "verified": True,
@@ -650,6 +800,29 @@ class MediaGenerationService:
                         "preset": preset_key,
                         "dimensions": dims,
                         "size_bytes": size_bytes,
+                        "visual_qa": {
+                            "role": role_clean or "general",
+                            "visual_type": vtype_clean or preset_key,
+                            "style_palette": chosen_style_key,
+                            "section_title": str(section_title or "")[:80],
+                            "similarity_checked": bool(sim_results),
+                            "too_similar": bool((worst_sim or {}).get("too_similar", False)),
+                            "max_dhash_similarity": float((worst_sim or {}).get("dhash_similarity", 0.0)),
+                            "max_color_similarity": float((worst_sim or {}).get("color_similarity", 0.0)),
+                            "diversity_warning_tr": diversity_warning,
+                        },
+                        "transfer_pipeline": {
+                            "generated": True,
+                            "transferred": False,
+                            "embedded": False,
+                            "preview_verified": False,
+                            "recommended_methods": [
+                                "browser.upload_file",
+                                "desktop.file_dialog_select",
+                                "desktop.paste_image",
+                                "external_url_with_consent",
+                            ],
+                        },
                         "provenance": {
                             "tool_id": "codex.imageGeneration" if prov == "codex" else "agy.image-generator",
                             "provider": prov,
@@ -672,10 +845,10 @@ class MediaGenerationService:
                         ],
                         "summary": (
                             f"Özgün görsel üretildi ve kaydedildi: {final_path.name} "
-                            f"({preset_meta['label_tr']}, {fmt.upper()}, {size_bytes // 1024} KiB · {provider_label}). "
-                            "Görevi bitirmeden önce eklenen görsel önizlemesini mutlaka incele: Türkçe yazım hatası, "
-                            "üst üste binme, taşma, kesilme veya okunabilirlik kusuru varsa `media.edit_image` ile düzelt "
-                            "veya yeniden üret; görsel temizse kullanıcıya sun (sohbette otomatik gösterilir)."
+                            f"({preset_meta['label_tr']}, stil={chosen_style_key}, {fmt.upper()}, {size_bytes // 1024} KiB · {provider_label}). "
+                            + (f"UYARI: {diversity_warning} " if diversity_warning else "")
+                            + "Görevi bitirmeden önce eklenen görsel önizlemesini incele (benzerlik, okunabilirlik, bilgi değeri, "
+                            "Türkçe yazım ve bölümle ilişki); hedef editöre aktar, yerleştiğini ve gerçek önizlemede göründüğünü ayrı ayrı doğrula."
                         ),
                     }
                 except InterruptedError:
@@ -830,11 +1003,9 @@ class MediaGenerationService:
                 name="media.generate_image",
                 title_tr="Yapay zekâ ile özgün görsel üret",
                 description_tr=(
-                    "BÜTÜN görsel, resim, infografik, şema, diyagram, poster, afiş, YouTube/forum kapağı ve "
-                    "PDF/sunum illüstrasyonu isteklerinde VARSAYILAN araçtır. Mevcut ChatGPT Plus (Codex) veya "
-                    "Google AI Pro (Nano Banana) aboneliğiyle özgün PNG/JPEG/WEBP görsel üretir, sohbet içinde "
-                    "gösterir ve kalite kontrolü için önizleme döndürür. Kullanıcı açıkça SVG/kod istemedikçe "
-                    "asla elle SVG yazma."
+                    "Görsel, infografik, şema, poster, kapak ve illüstrasyon üretiminde varsayılan araç. "
+                    "Mevcut abonelikle (Codex/Nano Banana) özgün PNG/JPEG/WEBP üretir, kalite önizlemesi döndürür. "
+                    "Açıkça SVG istenmedikçe elle SVG yazma."
                 ),
                 category="media",
                 risk=RiskLevel.LOW,
@@ -851,6 +1022,10 @@ class MediaGenerationService:
                         "filename": {"type": "string", "maxLength": 80},
                         "transparent_background": {"type": "boolean"},
                         "provider": {"type": "string", "enum": ["auto", "codex", "antigravity_acp"]},
+                        "role": {"type": "string", "maxLength": 24},
+                        "visual_type": {"type": "string", "maxLength": 48},
+                        "style_palette": {"type": "string", "maxLength": 32},
+                        "section_title": {"type": "string", "maxLength": 120},
                     },
                     "additionalProperties": False,
                 },
@@ -861,6 +1036,10 @@ class MediaGenerationService:
                     filename=p.get("filename", ""),
                     transparent_background=bool(p.get("transparent_background", False)),
                     provider=p.get("provider", "auto"),
+                    role=p.get("role", ""),
+                    visual_type=p.get("visual_type", ""),
+                    style_palette=p.get("style_palette", ""),
+                    section_title=p.get("section_title", ""),
                     cancel_event=h.cancel_event,
                 ),
                 source="media_generation",

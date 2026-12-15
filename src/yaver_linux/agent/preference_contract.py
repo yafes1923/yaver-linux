@@ -83,7 +83,12 @@ class TaskContract:
                 if c.kind == "visual_coverage":
                     lines.append(f"- [kapsam] {c.description_tr[:240]}")
             if any(c.kind.startswith("visual_") for c in self.criteria):
-                lines.append("[UYGULAMA İLKESİ] Görselleri ilgili bölümlere yerleştir ve hedefte doğrula.")
+                lines.append(
+                    "[GÖRSEL PLANLAMA VE AKTARIM] Üretmeden önce her bölüm için amaç, görsel türü "
+                    "(kapak, teknik şema, karşılaştırma, gerçek ekran görüntüsü, illüstrasyon, GIF) ve farklı renk/kompozisyon planla; "
+                    "tek tip lacivert+turkuaz şablonu tekrarlama; kapsamlı rehberi 2 yüzeysel görselle bitirme; "
+                    "üretim → aktarım → hedefe yerleşme → gerçek önizleme aşamalarını ayrı ayrı doğrula."
+                )
         if self.overridden_notes:
             lines.append("[BU TURDA GÜNCEL TALİMATLA GEÇERSİZ KILINAN ESKİ TERCİHLER]")
             for note in self.overridden_notes[:2]:
@@ -123,7 +128,12 @@ _PREF_HEADING_COLOR_RE = re.compile(
 _PREF_NO_EMOJI_RE = re.compile(r"(?i)\b(?:emojisiz|emoji\s+kullanma\w*|emoji\s+olma\w*)\b")
 _PREF_VISUAL_LAYOUT_RE = re.compile(
     r"(?i)(?:g[öo]rsel\w*.{0,45}(?:ayn[ıi]\s+boyut|dengeli|aralar[ıi]na|b[öo]l[üu]m)|"
-    r"dengeli\s+yerle[sş]im|tutarl[ıi]\s+boyut)"
+    r"dengeli\s+yerle[sş]im|tutarl[ıi]\s+boyut|ilgili\s+b[öo]l[üu]mler)"
+)
+_PREF_VISUAL_DIVERSITY_RE = re.compile(
+    r"(?i)(?:ilk\s+g[öo]rsel.{0,80}(?:kapsaml[ıi]|genel\s+bak[ıi][sş]|kapak)|"
+    r"(?:sonraki|alt)\s+g[öo]rsel\w*.{0,80}(?:b[öo]l[üu]m|a[çc][ıi]klay[ıi]c[ıi]|benzer\s+olma|tek\s+tip)|"
+    r"tek\s+tip\s+tasar[ıi]m\w*\s+olma|birbirine.{0,30}benzer\w*\s+olma)"
 )
 _PREF_SHELL_RE = re.compile(r"(?i)\b(?:fish\s+(?:kabu[ğk]\w*|shell)|komut\s+tercihi.{0,50}fish)\b")
 
@@ -316,6 +326,19 @@ def _build_criteria_from_preferences(prefs: list[ActivePreference]) -> list[Task
                     criterion_id="pref:visual_layout",
                     kind="visual_layout",
                     description_tr="Görseller tutarlı boyutta ve metnin ilgili bölümleri arasına dengeli yerleştirilmeli (sona yığılmamalı).",
+                    source_pref_id=p.id,
+                )
+            )
+        if _PREF_VISUAL_DIVERSITY_RE.search(t) and "visual_diversity" not in seen_kinds:
+            seen_kinds.add("visual_diversity")
+            criteria.append(
+                TaskContractCriterion(
+                    criterion_id="pref:visual_diversity",
+                    kind="visual_diversity",
+                    description_tr=(
+                        "İlk görsel konuyu kısa bilgilerle kapsamlı tanıtan özgün kapak olmalı; "
+                        "alt görseller ilgili bölümleri açıklamalı ve önceki görsellerle benzer tek tip tasarımlar üretilmemeli."
+                    ),
                     source_pref_id=p.id,
                 )
             )
