@@ -1214,6 +1214,102 @@ def _stat_mtime_ns(path: Path) -> int:
         return 0
 
 
+def _normalize_pacman_upstream_version(raw_ver: str) -> str:
+    """Strip Arch epoch ('1:') and pkgrel ('-1') to obtain clean upstream version for OSV/vendor matching."""
+    v = str(raw_ver or "").strip()
+    if ":" in v:
+        v = v.split(":", 1)[1]
+    if "-" in v:
+        v = v.split("-", 1)[0]
+    return v.strip()
+
+
+# Curated third-party desktop apps with reliable OSV.dev ecosystem identities (zero guesswork)
+_OSV_THIRD_PARTY_PACKAGE_MAP: dict[str, tuple[str, str, str]] = {
+    "brave-bin": ("OSS-Fuzz", "chromium", "Brave / Chromium üretici ve OSV güvenlik takibi"),
+    "onlyoffice-bin": ("OSS-Fuzz", "onlyoffice", "ONLYOFFICE üretici ve OSV güvenlik takibi"),
+}
+
+
+def query_osv_for_third_party_packages(
+    installed: dict[str, str],
+    *,
+    allow_network: bool = True,
+    timeout_s: float = 5.0,
+) -> dict[str, Any]:
+    """Query OSV.dev querybatch for curated third-party apps (e.g. brave-bin, onlyoffice-bin).
+
+    Never fabricates safety: empty results mean no matching OSV record was found, NOT proven safe.
+    """
+    targets: list[tuple[str, str, str, str, str]] = []
+    for pkg, (eco, name, label_tr) in _OSV_THIRD_PARTY_PACKAGE_MAP.items():
+        if pkg in installed:
+            up_ver = _normalize_pacman_upstream_version(installed[pkg])
+            if up_ver:
+                targets.append((pkg, installed[pkg], up_ver, eco, name))
+    out: dict[str, Any] = {
+        "available": False,
+        "source": "api.osv.dev/v1/querybatch",
+        "checked_packages": [],
+        "matched": [],
+        "note_tr": "OSV/üretici veritabanında kayıt bulunmaması paketin kesin güvenli olduğu anlamına gelmez.",
+    }
+    if not targets:
+        return out
+    if not allow_network or os.environ.get("YAVER_SIMULATE_OFFLINE") == "1":
+        out["note_tr"] = "Çevrimdışı modda OSV sorgusu çalıştırılmadı; üçüncü parti uygulamalar üretici duyurularından doğrulanmalıdır."
+        return out
+
+    payload = {
+        "queries": [
+            {"package": {"ecosystem": eco, "name": name}, "version": up_ver}
+            for (_pkg, _raw, up_ver, eco, name) in targets
+        ]
+    }
+    try:
+        req = urllib.request.Request(
+            "https://api.osv.dev/v1/querybatch",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "YaverLinux-Guardian/0.1 (OSV Third-Party Audit)",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            data = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8"))
+        results = data.get("results") if isinstance(data, dict) else None
+        if not isinstance(results, list) or len(results) != len(targets):
+            return out
+        out["available"] = True
+        for (pkg, raw_ver, up_ver, eco, name), entry in zip(targets, results):
+            vulns = entry.get("vulns") if isinstance(entry, dict) else []
+            vuln_ids = [str(v.get("id") or "") for v in (vulns or []) if isinstance(v, dict) and v.get("id")]
+            out["checked_packages"].append({
+                "package": pkg,
+                "installed": raw_ver,
+                "upstream_version": up_ver,
+                "ecosystem": eco,
+                "upstream_name": name,
+                "vuln_ids": vuln_ids[:8],
+            })
+            if vuln_ids:
+                out["matched"].append({
+                    "package": pkg,
+                    "installed": raw_ver,
+                    "upstream_version": up_ver,
+                    "source": "osv.dev",
+                    "issues": vuln_ids[:6],
+                    "remediation_tr": (
+                        f"`{pkg}` ({up_ver}) için OSV kaydı bulundu ({', '.join(vuln_ids[:3])}). "
+                        "Üretici sürüm notlarını doğrulayıp onaylı sistem güncellemesiyle güncelleyin."
+                    ),
+                })
+    except Exception as exc:
+        out["note_tr"] = f"OSV.dev sorgusuna erişilemedi: {exc}"
+    return out
+
+
 def check_arch_package_vulnerabilities(
     cache_path: Path,
     *,
@@ -1243,9 +1339,12 @@ def check_arch_package_vulnerabilities(
         "cachyos_specific_count": 0,
         "arch_tracked_count": 0,
         "mapped_upstream_count": 0,
+        "vendor_app_count": 0,
+        "other_third_party_count": 0,
         "uncertain_coverage_count": 0,
         "untracked_distro_count": 0,
         "untracked_package_details": [],
+        "osv_third_party": {},
         "advisory_age_hours": None,
         "advisory_fresh": False,
         "matched": [],
@@ -1303,7 +1402,8 @@ def check_arch_package_vulnerabilities(
         "visual-studio-code-bin": "Microsoft VS Code üretici duyuruları ve OSV/NVD takibi gerektirir.",
     }
     mapped_upstream: dict[str, str] = {}
-    uncertain_details: list[dict[str, str]] = []
+    vendor_app_details: list[dict[str, str]] = []
+    other_third_party_details: list[dict[str, str]] = []
     untracked_details: list[dict[str, str]] = []
     for pkg in cachy_pkgs:
         ver = str(installed.get(pkg) or "")
@@ -1312,9 +1412,12 @@ def check_arch_package_vulnerabilities(
             untracked_details.append({
                 "name": pkg,
                 "version": ver,
-                "coverage_status": "mapped_upstream",
+                "coverage_status": "upstream_mapped_partial",
                 "mapped_to": _UPSTREAM_KERNEL_MAP[pkg],
-                "reason_tr": f"CachyOS çekirdek paketi; üst kaynak '{_UPSTREAM_KERNEL_MAP[pkg]}' sürüm çizgisiyle eşleştirilerek denetlenir (CachyOS yama farkları not edilir).",
+                "reason_tr": (
+                    f"CachyOS çekirdek paketi; üst kaynak '{_UPSTREAM_KERNEL_MAP[pkg]}' sürüm çizgisiyle kısmi eşleştirilir. "
+                    "Dağıtıma özgü CachyOS yamaları ve sürüm farkları nedeniyle tam Arch kapsamıyla özdeş değildir."
+                ),
             })
         elif pkg in _VENDOR_OSV_APPS:
             entry = {
@@ -1324,13 +1427,13 @@ def check_arch_package_vulnerabilities(
                 "mapped_to": "",
                 "reason_tr": _VENDOR_OSV_APPS[pkg],
             }
-            uncertain_details.append(entry)
+            vendor_app_details.append(entry)
             untracked_details.append(entry)
         else:
             is_distro_cfg = pkg.startswith("cachyos-") or any(
                 k in pkg for k in ("-theme", "-config", "-settings", "-wallpapers", "-mirrorlist", "-keyring", "plymouth", "limine-", "fish-", "zsh-", "oh-my-zsh", "chwd")
             )
-            untracked_details.append({
+            entry = {
                 "name": pkg,
                 "version": ver,
                 "coverage_status": "distro_config_uncovered" if is_distro_cfg else "uncertain_third_party",
@@ -1338,20 +1441,26 @@ def check_arch_package_vulnerabilities(
                 "reason_tr": (
                     "CachyOS dağıtım/yapılandırma/tema paketi; Arch güvenlik takipçisinde karşılığı yok (kayıt olmaması kesin güvenli anlamına gelmez)."
                     if is_distro_cfg else
-                    "Üçüncü parti veya özel depo/AUR paketi; Arch güvenlik takipçisi dışında (OSV/NVD veya üretici duyurusu gerekir)."
+                    "Üçüncü parti veya özel depo/AUR paketi; güvenilir güvenlik beslemesi yok, kapsam dışı bırakıldı (kayıt olmaması kesin güvenli anlamına gelmez)."
                 ),
-            })
+            }
+            untracked_details.append(entry)
             if not is_distro_cfg:
-                uncertain_details.append(untracked_details[-1])
+                other_third_party_details.append(entry)
 
-    remaining_untracked = [p for p in cachy_pkgs if p not in mapped_upstream]
-    out["cachyos_specific_count"] = len(remaining_untracked)
+    # Keep arch_tracked_count strictly for native Arch packages; report upstream-mapped CachyOS kernels separately
+    # so partial upstream kernel matching is NEVER conflated with full Arch security coverage!
+    uncertain_details = vendor_app_details + other_third_party_details
+    out["cachyos_specific_count"] = len(cachy_pkgs)
     out["mapped_upstream_count"] = len(mapped_upstream)
+    out["vendor_app_count"] = len(vendor_app_details)
+    out["other_third_party_count"] = len(other_third_party_details)
     out["uncertain_coverage_count"] = len(uncertain_details)
-    out["untracked_distro_count"] = max(0, len(remaining_untracked) - len(uncertain_details))
-    out["untracked_packages"] = remaining_untracked[:60]
+    out["untracked_distro_count"] = max(0, len(cachy_pkgs) - len(mapped_upstream) - len(uncertain_details))
+    out["untracked_packages"] = cachy_pkgs[:60]
     out["untracked_package_details"] = untracked_details[:80]
-    out["arch_tracked_count"] = max(0, len(installed) - len(remaining_untracked))
+    out["arch_tracked_count"] = max(0, len(installed) - len(cachy_pkgs))
+    out["osv_third_party"] = query_osv_for_third_party_packages(installed, allow_network=allow_network)
 
     advisories: list[dict[str, Any]] | None = advisories_override
     if advisories_override is not None:

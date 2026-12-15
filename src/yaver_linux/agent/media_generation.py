@@ -62,6 +62,8 @@ IMAGE_PRESETS: dict[str, dict[str, Any]] = {
     "portrait": {"label_tr": "Dikey (3:4)", "aspect": "3:4", "hint": "vertical 3:4 portrait composition"},
 }
 
+# Optional visual style suggestions (NOT mandatory or cyclic templates — Yaver is free to design
+# original layouts tailored to the topic, audience, and message of each visual).
 VISUAL_STYLE_PALETTES: dict[str, str] = {
     "editorial_light": (
         "bright warm-white editorial magazine layout with charcoal typography, crisp thin rules, "
@@ -69,7 +71,7 @@ VISUAL_STYLE_PALETTES: dict[str, str] = {
     ),
     "technical_blueprint": (
         "clean light-slate technical engineering diagram on off-white grid paper with cobalt/terracotta "
-        "callouts and numbered step arrows (distinct from dark-mode infographics)"
+        "callouts and numbered step arrows"
     ),
     "warm_illustration": (
         "modern flat-vector editorial illustration with warm sand, olive, burnt-orange and deep-plum "
@@ -77,26 +79,16 @@ VISUAL_STYLE_PALETTES: dict[str, str] = {
     ),
     "comparison_matrix": (
         "structured side-by-side comparison card on soft neutral ivory background with distinct left/right "
-        "color-coded columns (forest green vs warm crimson) and scannable Turkish badges"
+        "color-coded columns and scannable Turkish badges"
     ),
     "workflow_timeline": (
         "horizontal step-by-step diagnostic pipeline on crisp light-gray canvas with bold numbered nodes, "
         "real command-output callouts and clear visual flow"
     ),
     "dark_studio": (
-        "high-contrast charcoal-graphite studio visual with warm gold and crisp white typography "
-        "(avoid repetitive navy+turquoise cliché)"
+        "high-contrast charcoal-graphite studio visual with warm gold and crisp white typography"
     ),
 }
-
-_STYLE_ROTATION_ORDER: tuple[str, ...] = (
-    "editorial_light",
-    "technical_blueprint",
-    "warm_illustration",
-    "comparison_matrix",
-    "workflow_timeline",
-    "dark_studio",
-)
 
 
 def compute_image_similarity(path_a: Path, path_b: Path) -> dict[str, Any]:
@@ -645,19 +637,12 @@ class MediaGenerationService:
         self._discovery_service = discovery_service
         self._recent_generated: list[dict[str, Any]] = []
 
-    def _choose_diverse_style(self, requested_style: str = "", *, role: str = "") -> tuple[str, str]:
+    def _resolve_optional_style(self, requested_style: str = "") -> tuple[str, str]:
+        """Resolve an optional style palette ONLY if requested; never force a cyclic template."""
         req = str(requested_style or "").strip().lower()
         if req in VISUAL_STYLE_PALETTES:
             return req, VISUAL_STYLE_PALETTES[req]
-        used = [str(item.get("style_palette") or "") for item in self._recent_generated[-4:]]
-        if role == "cover" and "editorial_light" not in used:
-            return "editorial_light", VISUAL_STYLE_PALETTES["editorial_light"]
-        for cand in _STYLE_ROTATION_ORDER:
-            if cand not in used:
-                return cand, VISUAL_STYLE_PALETTES[cand]
-        idx = len(self._recent_generated) % len(_STYLE_ROTATION_ORDER)
-        key = _STYLE_ROTATION_ORDER[idx]
-        return key, VISUAL_STYLE_PALETTES[key]
+        return "custom_original", ""
 
     def _resolve_output_dir(self) -> Path:
         root = Path(self._workspace_root_getter()).expanduser().resolve()
@@ -707,10 +692,16 @@ class MediaGenerationService:
 
         role_clean = str(role or "").strip().lower()
         vtype_clean = str(visual_type or "").strip().lower()
-        chosen_style_key, chosen_style_hint = self._choose_diverse_style(style_palette, role=role_clean)
+        chosen_style_key, chosen_style_hint = self._resolve_optional_style(style_palette)
 
         diversity_bits = [f"Composition/format guidance: {preset_meta['hint']}."]
-        diversity_bits.append(f"Visual style & color palette: {chosen_style_hint}.")
+        if chosen_style_hint:
+            diversity_bits.append(f"Optional visual style direction: {chosen_style_hint}.")
+        else:
+            diversity_bits.append(
+                "Visual direction: Choose an original color palette, layout, and visual metaphor tailored "
+                "specifically to this topic, target audience, and message (avoid generic dark-navy + turquoise icon clichés)."
+            )
         if role_clean == "cover":
             diversity_bits.append(
                 "Role: Comprehensive cover visual that introduces the whole topic with concise, scannable Turkish key highlights."
@@ -718,14 +709,17 @@ class MediaGenerationService:
         elif role_clean in ("section", "sub_visual", "explainer") or section_title:
             sec_note = f" for section '{section_title.strip()[:80]}'" if section_title else ""
             diversity_bits.append(
-                f"Role: Focused explanatory sub-visual{sec_note} illustrating concrete details, NOT a generic cover repeat."
+                f"Role: Focused explanatory sub-visual{sec_note} illustrating concrete details with a distinct composition, NOT a cover repeat."
             )
         if vtype_clean:
             diversity_bits.append(f"Visual type: {vtype_clean}.")
         if self._recent_generated:
-            prev_styles = ", ".join(dict.fromkeys(str(x.get("style_palette") or "") for x in self._recent_generated[-3:] if x.get("style_palette")))
+            prev_briefs = "; ".join(
+                f"{x.get('role','general')}:{x.get('section_title') or x.get('visual_type') or x.get('style_palette','')}"
+                for x in self._recent_generated[-4:]
+            )
             diversity_bits.append(
-                f"Anti-repetition requirement: Make composition, background color, and visual structure clearly distinct from earlier visuals (previously used styles: {prev_styles or 'previous'}; never repeat identical dark-navy + turquoise icon templates)."
+                f"Anti-repetition requirement: Make visual metaphor, composition, color palette, and structure clearly distinct from earlier visuals in this task ({prev_briefs})."
             )
         full_prompt = clean_prompt + "\n" + " ".join(diversity_bits)
         out_dir = self._resolve_output_dir()
@@ -810,6 +804,13 @@ class MediaGenerationService:
                             "max_dhash_similarity": float((worst_sim or {}).get("dhash_similarity", 0.0)),
                             "max_color_similarity": float((worst_sim or {}).get("color_similarity", 0.0)),
                             "diversity_warning_tr": diversity_warning,
+                            "semantic_qa_checklist_tr": [
+                                "Anlamsal benzerlik: Önceki görsellerle aynı fikir/kompozisyonu tekrarlıyor mu?",
+                                "Bilgi değeri: İlgili bölümün somut bilgisini net biçimde açıklıyor mu?",
+                                "Kompozisyon ve okunabilirlik: Taşma, kesilme, üst üste binme veya küçük okunaksız yazı var mı?",
+                                "Türkçe yazım: Tüm başlık ve etiketlerde Türkçe karakterler ve imla doğru mu?",
+                                "Bölümle ilişki: Yerleştirileceği bölümle doğrudan bağlantılı mı?",
+                            ],
                         },
                         "transfer_pipeline": {
                             "generated": True,

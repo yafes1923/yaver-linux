@@ -13,7 +13,10 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 from yaver_linux.actions.native_alpm import helper_repository_status
-from yaver_linux.agent.guardian import check_arch_package_vulnerabilities
+from yaver_linux.agent.guardian import (
+    check_arch_package_vulnerabilities,
+    query_osv_for_third_party_packages,
+)
 from yaver_linux.agent.guardian_access_client import monitor_status, resolve_active_socket_path
 from yaver_linux.agent.media_generation import (
     MediaGenerationService,
@@ -21,6 +24,12 @@ from yaver_linux.agent.media_generation import (
     compute_image_similarity,
 )
 from yaver_linux.agent.preference_contract import resolve_active_preferences
+from yaver_linux.agent.visual_transfer import (
+    is_direct_https_image_url,
+    list_external_image_hosts,
+    plan_visual_transfer,
+    strip_image_metadata_for_upload,
+)
 
 
 def _make_sample_png(path: Path, *, bg: tuple[int, int, int], shape: str) -> Path:
@@ -82,18 +91,44 @@ class VisualDiversityAndTransferTests(unittest.TestCase):
                 visual_type="workflow_diagram",
             )
             self.assertTrue(r1["ok"] and r2["ok"])
-            self.assertNotEqual(r1["visual_qa"]["style_palette"], r2["visual_qa"]["style_palette"])
-            self.assertIn(r1["visual_qa"]["style_palette"], VISUAL_STYLE_PALETTES)
-            self.assertIn(r2["visual_qa"]["style_palette"], VISUAL_STYLE_PALETTES)
+            # When no style_palette is forced, Yaver designs freely ("custom_original") instead of cyclic templates!
+            self.assertEqual(r1["visual_qa"]["style_palette"], "custom_original")
+            self.assertEqual(r2["visual_qa"]["style_palette"], "custom_original")
+            self.assertGreaterEqual(len(r2["visual_qa"]["semantic_qa_checklist_tr"]), 5)
             self.assertTrue(r2["visual_qa"]["similarity_checked"])
             self.assertFalse(r2["visual_qa"]["too_similar"])
             self.assertIn("Anti-repetition requirement", prompts_seen[1])
+            # Optional style_palette still works when explicitly requested
+            r3 = svc.generate_image(prompt="Karşılaştırma", style_palette="comparison_matrix")
+            self.assertEqual(r3["visual_qa"]["style_palette"], "comparison_matrix")
             # Generation alone NEVER claims transferred/embedded/preview_verified!
             tp = r2["transfer_pipeline"]
             self.assertTrue(tp["generated"])
             self.assertFalse(tp["transferred"])
             self.assertFalse(tp["embedded"])
             self.assertFalse(tp["preview_verified"])
+
+    def test_visual_transfer_pipeline_metadata_strip_and_url_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "with_meta.png"
+            from PIL import PngImagePlugin
+            img = Image.new("RGB", (256, 144), color=(120, 140, 160))
+            meta = PngImagePlugin.PngInfo()
+            meta.add_text("Author", "secret-local-author")
+            img.save(src, format="PNG", pnginfo=meta)
+
+            clean = strip_image_metadata_for_upload(src, Path(td) / "out")
+            with Image.open(clean) as c_img:
+                self.assertNotIn("Author", c_img.info)
+
+        hosts = list_external_image_hosts()
+        self.assertGreaterEqual(len(hosts), 4)
+        plan_no_consent = plan_visual_transfer(external_upload_authorized=False)
+        self.assertEqual(plan_no_consent["stages"], ["generated", "transferred", "embedded", "preview_verified"])
+        self.assertTrue(plan_no_consent["ordered_methods"][-1]["requires_external_consent"])
+        self.assertTrue(is_direct_https_image_url("https://files.catbox.moe/demo.png"))
+        self.assertFalse(is_direct_https_image_url("file:///etc/passwd"))
+        self.assertFalse(is_direct_https_image_url("https://127.0.0.1/img.png"))
 
 
 class SavedPreferenceRecallTests(unittest.TestCase):
@@ -177,9 +212,12 @@ class GuardianAndHelpersTests(unittest.TestCase):
             self.assertIn("linux-cachyos-lts", matched_pkgs)
             self.assertEqual(res["mapped_upstream_count"], 2)
             details_by_name = {d["name"]: d for d in res["untracked_package_details"]}
-            self.assertEqual(details_by_name["linux-cachyos"]["coverage_status"], "mapped_upstream")
+            self.assertEqual(details_by_name["linux-cachyos"]["coverage_status"], "upstream_mapped_partial")
             self.assertEqual(details_by_name["cachyos-kde-settings"]["coverage_status"], "distro_config_uncovered")
             self.assertIn("kesin güvenli", details_by_name["cachyos-kde-settings"]["reason_tr"])
+            osv_off = query_osv_for_third_party_packages(installed, allow_network=False)
+            self.assertFalse(osv_off["available"])
+            self.assertIn("üretici duyurularından", osv_off["note_tr"])
 
     def test_helper_repository_status_never_weakens_siglevel(self) -> None:
         st = helper_repository_status()

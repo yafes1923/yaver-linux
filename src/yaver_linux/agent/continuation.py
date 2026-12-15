@@ -552,8 +552,11 @@ _METHOD_FAMILIES: tuple[tuple[str, tuple[str, ...]], ...] = (
      "`desktop_open_url`)", ("web.read_page", "web.read_pages", "desktop.open_url", "browser.navigate")),
     ("hedef öğeyi metniyle bul (`browser_discover_elements` / ekranda bölge yakınlaştırma `desktop_inspect_region` "
      "zoom)", ("browser.discover_elements",)),
-    ("görsel/dosya aktarımı için alternatif yol dene (`desktop_paste_image`, `browser_upload_file`, "
-     "yerel dosya yükleme veya editörün ek dosya mekanizması)", ("desktop.paste_image", "browser.upload_file")),
+    ("görsel/dosya aktarımı için alternatif yol dene (aynı başarısız yapıştırmayı tekrarlama: `browser_upload_file`, "
+     "`desktop_file_dialog_select`, `desktop_paste_image` veya kullanıcı izniyle doğrulanmış harici görsel URL'si)",
+     ("desktop.paste_image", "browser.upload_file", "desktop.file_dialog_select")),
+    ("görsel kalite/çeşitlilik uyarısında farklı kompozisyon ve görsel türüyle yeniden üret (`media_generate_image` / `media_edit_image`)",
+     ("media.generate_image", "media.edit_image")),
     ("Yaver'in kendi arayüzünü tanıtım/gösterim amacıyla salt-okunur gezmek için `desktop_navigate_yaver_showcase` kullan "
      "(fiziksel tıklama Yaver'in kendi penceresinde güvenlik gereği kapalıdır)", ("desktop.navigate_yaver_showcase",)),
 )
