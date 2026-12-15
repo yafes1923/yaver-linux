@@ -919,7 +919,12 @@ class YaverCoreMcpServer:
         # Step 6: Asynchronous one-use human approval (supports 5s, 30s, 90s+ waits without blocking UI)
         if needs_approval:
             target_hint = ", ".join(affected_paths[:2]) or str(validated.get("app") or validated.get("target") or validated.get("unit") or "").strip()
-            gate_reason = str(gate_decision.reason_tr or "")
+            if auth_decision is not None and auth_decision.requires_approval and auth_decision.user_reason_tr:
+                gate_reason = str(auth_decision.user_reason_tr or "")
+                approval_rule_id = auth_decision.rule_id
+            else:
+                gate_reason = str(gate_decision.reason_tr or "")
+                approval_rule_id = ""
             # The gate reason already opens with the step title; do not repeat it on the card.
             if gate_reason.startswith(spec.title_tr):
                 gate_reason = gate_reason[len(spec.title_tr):].lstrip(" —-:")
@@ -945,14 +950,15 @@ class YaverCoreMcpServer:
                 mode_required=Mode.ROOT,
                 ttl_seconds=self._approval_ttl_s,
                 persist_details=scope != "attachment",
+                rule_id=approval_rule_id,
             )
             waiter = _PendingMcpWaiter(approval=approval)
             with self._lock:
                 if self._turn_token != token or self._mode is not Mode.ROOT:
                     return {"isError": True, "content": [{"type": "text", "text": "Tur veya mod değiştiği için onay isteği iptal edildi."}]}
                 self._waiters[approval.approval_id] = waiter
-            # Diagnosable audit trail: capability + gate reason only (never tool arguments).
-            self._log("mcp_onay_istendi", f"{capability}: {gate_decision.reason_tr or verdict.reason_tr}"[:300])
+            # Diagnosable audit trail: capability + authoritative reason only (never tool arguments).
+            self._log("mcp_onay_istendi", f"{capability} [{approval_rule_id or 'policy'}]: {gate_reason or verdict.reason_tr}"[:300])
             if callable(self._on_approval_required):
                 try:
                     self._on_approval_required(approval)
@@ -1160,7 +1166,7 @@ class YaverCoreMcpServer:
             guidance = cleaned.pop("strategy_note", "")
             raw_payload = json.dumps(cleaned, ensure_ascii=False, default=self._json_tool_value, separators=(",", ":"))
             wrapped = UntrustedContent.wrap(boundary, raw_payload, origin_label=capability, max_chars=_MAX_TOOL_OUTPUT_CHARS)
-            if wrapped.contains_instruction_pattern:
+            if wrapped.contains_runtime_injection and capability != "desktop.capture_screen":
                 cid_taint = ""
                 with self._lock:
                     cid_taint = str(self._conversation_id or "")

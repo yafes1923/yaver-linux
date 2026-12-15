@@ -259,11 +259,12 @@ class HumanAgentCollaborationTests(unittest.TestCase):
                     title_tr="Dosyayı Masaüstüne aktar", summary_tr="Masaüstüne kopyalanacak.",
                     risk=RiskLevel.MEDIUM, params={}, plan=plan, digest=plan.digest, mode_required=Mode.ROOT,
                 )
-                with patch.object(ctrl._voice, "speak_live_guidance", return_value=True) as mock_speak_ap:
+                with patch.object(ctrl._voice, "notify_approval_speech", return_value=True) as mock_speak_ap:
                     ctrl._present_chat_runtime_approval(ap)
                     self.assertIn("Onay bekleniyor", ctrl._messages[ctrl._assistant_index]["progressText"])
                     mock_speak_ap.assert_called_once()
-                    self.assertIn("onayını bekliyorum", mock_speak_ap.call_args.args[0])
+                    self.assertEqual(mock_speak_ap.call_args.args[0], "p1")
+                    self.assertIn("onayını bekliyorum", mock_speak_ap.call_args.args[1])
 
                 ctrl._resolve_chat_runtime_approval("p1", True, "Onaylandı.")
                 self.assertEqual(ctrl._messages[ctrl._assistant_index]["progressText"], "")

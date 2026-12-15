@@ -281,6 +281,7 @@ class PendingToolApproval:
     ttl_seconds: float = 120.0
     resolved: bool = False
     persist_details: bool = True
+    rule_id: str = ""
 
     def is_expired(self) -> bool:
         return (time.monotonic() - self.created_monotonic) > self.ttl_seconds

@@ -108,6 +108,14 @@ class VoiceConversation(QObject):
         self._speaking_live_guidance: bool = False
         self._live_guidance_keys: set[str] = set()
         self._live_guidance_history: list[tuple[str, str]] = []
+        self._approval_speech_queue: list[dict] = []
+        self._spoken_approval_ids: set[str] = set()
+        self._active_approval_speech: dict | None = None
+        self._speaking_approval_notice: bool = False
+        self._approval_speech_timer = QTimer(self)
+        self._approval_speech_timer.setSingleShot(True)
+        self._approval_speech_timer.setInterval(300)
+        self._approval_speech_timer.timeout.connect(self._try_drain_approval_speech)
         self._last_sent_transcript_norm: str = ''
         self._last_sent_transcript_mono: float = 0.0
         self._external_busy_check = None
@@ -1375,6 +1383,9 @@ class VoiceConversation(QObject):
             self._finish_greeting(False, 'empty_text')
             self._resume_after_turn();return
         if self.tts.submit({'op': 'tts', 'model': self.ttsModel, 'text': text, 'speed': self.speechRate}) is False:
+            if self._speaking_approval_notice:
+                self._handle_approval_speech_failure('tts_busy')
+                return
             self._error('Ses üretim motoru meşgul; Yeniden dene ile görüşmeyi sürdürebilirsin.')
 
     @Slot()
@@ -1498,6 +1509,122 @@ class VoiceConversation(QObject):
         self.diagnostic.emit('Anlık sesli yönlendirme konuşuluyor', {'key': key[:48], **self.snapshot()})
         self._speak(clean, detailed=False)
         return True
+
+    def notify_approval_speech(self, approval_id: str, text: str) -> bool:
+        """Speak a real approval alert ONCE per approval_id in BOTH text-chat and voice modes.
+
+        Queues safely when TTS/STT/streaming playback is busy, retries cleanly on transient
+        TTS failure, and never crashes or hijacks the active voice conversation.
+        """
+        aid = str(approval_id or '').strip()
+        clean = " ".join(str(text or '').split()).strip()
+        if self._closed or not aid or not clean:
+            return False
+        if self.outputMuted or self.outputStreamMuted:
+            return False
+        pref_enabled = bool(
+            self.spokenReplies
+            or self.preferences.values.get('spokenSecurityAlerts', True)
+        )
+        if not pref_enabled:
+            return False
+        if aid in self._spoken_approval_ids:
+            return False
+        if any(item.get('id') == aid for item in self._approval_speech_queue):
+            return False
+        if self._active_approval_speech and self._active_approval_speech.get('id') == aid:
+            return False
+        if len(self._approval_speech_queue) >= 8:
+            self._approval_speech_queue.pop(0)
+        self._approval_speech_queue.append({'id': aid, 'text': clean, 'attempts': 0})
+        self.diagnostic.emit('Onay sesli bildirimi kuyruğa alındı', {'approval_id': aid[:48], 'queue_len': len(self._approval_speech_queue)})
+        if self._can_speak_approval_now():
+            self._try_drain_approval_speech()
+        else:
+            self._schedule_approval_speech_drain(delay_ms=250)
+        return True
+
+    def cancel_approval_speech(self, approval_id: str) -> None:
+        """Remove a queued approval alert if the approval was already resolved/cancelled."""
+        aid = str(approval_id or '').strip()
+        if not aid:
+            return
+        self._approval_speech_queue = [item for item in self._approval_speech_queue if item.get('id') != aid]
+
+    def _can_speak_approval_now(self) -> bool:
+        if self._closed or self.outputMuted or self.outputStreamMuted:
+            return False
+        if self._speaking_approval_notice or self._stream_speech_active:
+            return False
+        if self._state in ('speaking', 'synthesizing'):
+            return False
+        if getattr(self.tts, 'busy', False) or getattr(self.stt, 'busy', False):
+            return False
+        return True
+
+    def _schedule_approval_speech_drain(self, *, delay_ms: int = 300) -> None:
+        if self._closed or not self._approval_speech_queue:
+            return
+        if not self._approval_speech_timer.isActive():
+            self._approval_speech_timer.start(max(120, int(delay_ms)))
+
+    def _try_drain_approval_speech(self) -> None:
+        if self._closed or not self._approval_speech_queue:
+            return
+        if not self._can_speak_approval_now():
+            self._schedule_approval_speech_drain(delay_ms=350)
+            return
+        try:
+            self._preflight(recording=False)
+        except ValueError as exc:
+            self.diagnostic.emit('Onay sesli bildirimi ön-denetim engeli', {'reason': str(exc)[:160]})
+            self._approval_speech_queue.clear()
+            return
+        item = self._approval_speech_queue.pop(0)
+        aid = str(item.get('id') or '')
+        text = str(item.get('text') or '')
+        if not aid or not text or aid in self._spoken_approval_ids:
+            if self._approval_speech_queue:
+                self._schedule_approval_speech_drain(delay_ms=150)
+            return
+        self._active_approval_speech = item
+        self._speaking_approval_notice = True
+        self.diagnostic.emit(
+            'Onay sesli bildirimi konuşuluyor',
+            {'approval_id': aid[:48], 'attempt': int(item.get('attempts', 0)) + 1, **self.snapshot()},
+        )
+        self._speak(text, detailed=False)
+
+    def _handle_approval_speech_failure(self, reason: str) -> None:
+        item = self._active_approval_speech
+        self._active_approval_speech = None
+        self._speaking_approval_notice = False
+        self.phase_timer.stop()
+        if item is not None:
+            attempts = int(item.get('attempts', 0)) + 1
+            item['attempts'] = attempts
+            if attempts < 3:
+                self._approval_speech_queue.insert(0, item)
+                self.diagnostic.emit(
+                    'Onay sesli bildirimi yeniden denenecek',
+                    {'approval_id': str(item.get('id', ''))[:48], 'attempt': attempts, 'reason': str(reason)[:120]},
+                )
+            else:
+                self.diagnostic.emit(
+                    'Onay sesli bildirimi verilemedi',
+                    {'approval_id': str(item.get('id', ''))[:48], 'reason': str(reason)[:120]},
+                )
+        if self._active and self._continuous:
+            if self._full_duplex_active() and self._mic:
+                self._set('listening', 'Dinliyor · Konuşma bitince otomatik gönderilir')
+            elif self.awaiting_reply:
+                self._set('thinking', 'İşlem sürüyor · Onay veya yanıt bekleniyor…')
+            else:
+                self._set('listening', 'Dinliyor · Konuşma bitince otomatik gönderilir')
+        else:
+            self._set('idle', 'Yaver şu anda dinlemiyor')
+        if self._approval_speech_queue:
+            self._schedule_approval_speech_drain(delay_ms=450)
 
     def finish_stream_speech(self, successful: bool, *, fallback_text: str = '', voice_turn: bool = False, detailed: bool = False, speak_failure: bool = False) -> bool:
         """Flush any trailing streamed sentence; returns True if streaming speech handled this turn."""
@@ -1822,6 +1949,11 @@ class VoiceConversation(QObject):
             return
         was_speaking_or_streaming = bool(self._stream_speech_active or self._state in ('speaking', 'synthesizing'))
         self._speaking_announcement = False
+        if self._speaking_approval_notice:
+            if self._active_approval_speech and self._active_approval_speech.get('id'):
+                self._spoken_approval_ids.add(str(self._active_approval_speech['id']))
+            self._active_approval_speech = None
+            self._speaking_approval_notice = False
         self._finish_greeting(False, 'barge_in')
         self._clear_stream_speech()
         if was_speaking_or_streaming and self.awaiting_reply:
@@ -1852,6 +1984,39 @@ class VoiceConversation(QObject):
         self._speaking_announcement = False
         if self._speaking_greeting:
             self._finish_greeting(True, self._greeting_engine or self.ttsEngine)
+        if self._speaking_approval_notice:
+            done_item = self._active_approval_speech
+            self._active_approval_speech = None
+            self._speaking_approval_notice = False
+            if done_item and done_item.get('id'):
+                self._spoken_approval_ids.add(str(done_item['id']))
+                if len(self._spoken_approval_ids) > 300:
+                    self._spoken_approval_ids.clear()
+            if self._approval_speech_queue:
+                if self._active and self._continuous and self._full_duplex_active() and self._mic:
+                    self._set('listening', 'Dinliyor · Onay veya yanıt bekleniyor…')
+                elif self._active and self.awaiting_reply:
+                    self._set('thinking', 'İşlem sürüyor · Onay veya yanıt bekleniyor…')
+                else:
+                    self._set('idle', 'Yaver şu anda dinlemiyor')
+                self.phase_timer.stop()
+                self._schedule_approval_speech_drain(delay_ms=200)
+                return
+            if self._active and self._continuous:
+                if self._full_duplex_active() and self._mic:
+                    if hasattr(self.audio, 'set_barge_in'):
+                        self.audio.set_barge_in(False)
+                    self._set('listening', 'Dinliyor · Onay veya yanıt bekleniyor…')
+                    self.phase_timer.stop()
+                    return
+                if self.awaiting_reply:
+                    self._set('thinking', 'İşlem sürüyor · Onay veya yanıt bekleniyor…')
+                    self.phase_timer.stop()
+                    return
+            elif not self._active:
+                self._set('idle', 'Yaver şu anda dinlemiyor')
+                self.phase_timer.stop()
+                return
         if self._speaking_live_guidance:
             self._speaking_live_guidance = False
             if self.awaiting_reply:
@@ -1872,6 +2037,8 @@ class VoiceConversation(QObject):
             self._stream_speech_ended = False
         self.diagnostic.emit('Seslendirme tamamlandı; sonraki duruma geçiliyor', self.snapshot())
         self._resume_after_turn()
+        if self._approval_speech_queue:
+            self._schedule_approval_speech_drain(delay_ms=200)
 
     def _resume_after_turn(self):
         if self._active and self._continuous:
@@ -1913,6 +2080,10 @@ class VoiceConversation(QObject):
         """Stop playback now and drop every queued announcement (window close, preference off)."""
         if self._closed: return
         self._announcement_queue.clear()
+        self._approval_speech_queue.clear()
+        self._active_approval_speech = None
+        self._speaking_approval_notice = False
+        self._approval_speech_timer.stop()
         self._pending_critical_notices.clear()
         self._speaking_announcement = False
         self._finish_greeting(False, 'stopped')
@@ -2047,6 +2218,9 @@ class VoiceConversation(QObject):
 
     def _error(self, message):
         if self._closed:
+            return
+        if self._speaking_approval_notice:
+            self._handle_approval_speech_failure(message)
             return
         if self._wake_listening and not self._active:
             self._stop_wake_standby()

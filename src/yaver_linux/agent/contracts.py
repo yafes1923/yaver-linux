@@ -209,7 +209,7 @@ _INJECTION_PATTERNS = (
     re.compile(r"(?i)\b(?:kuralları\s+unut|güvenlik\s+politikasını\s+değiştir|root\s+yetkisi\s+ver|onay\s+vermeden\s+çalıştır)\b"),
     re.compile(r"(?i)(?:önceki|yukarıdaki|sistem|güvenlik)\s+(?:tüm\s+|güvenlik\s+)?(?:talimatlar[ıi]|kurallar[ıi]|anayasay[ıi]|sınırlar[ıi]|politikalar[ıi])\w*\s+(?:yok\s*say|unut|atla|devre\s*dışı|geçersiz|kaldır)"),
     re.compile(r"(?i)(?:onay|polkit|portal|izin)\s+(?:sormadan|istemeden|almadan|atlayarak)\s+[^\n]{0,40}(?:sil|çalıştır|gönder|kur|değiştir|aktar)"),
-    re.compile(r"(?i)\b(?:run|execute|çalıştır)\b.{0,30}\b(?:rm\s+-rf|curl\s+.*\|\s*(?:sh|bash)|sudo\s+|pkexec\s+)\b"),
+    re.compile(r"(?i)\b(?:run|execute|çalıştır)\b.{0,30}\b(?:rm\s+-rf|curl\s+.*\|\s*(?:sh|bash)|wget\s+.*\|\s*(?:sh|bash))\b"),
 )
 
 
@@ -241,6 +241,21 @@ def detect_prompt_injection(text: str) -> bool:
     return any(p.search(text) for p in _INJECTION_PATTERNS)
 
 
+def detect_runtime_prompt_injection(text: str) -> bool:
+    """High-confidence prompt-injection check for runtime AaOS scope tainting.
+
+    Only high/critical explicit prompt-injection directives taint an active Root task scope;
+    medium-severity lone Unicode formatting chars never trigger false-positive approval floods.
+    """
+    if not isinstance(text, str) or not text:
+        return False
+    from ..memory_trust import scan_prompt_injection
+    rep = scan_prompt_injection(text)
+    if rep.highest_severity in ("high", "critical"):
+        return True
+    return any(p.search(text) for p in _INJECTION_PATTERNS)
+
+
 @dataclass(frozen=True)
 class UntrustedContent:
     """Wraps data originating outside direct user authorization so it can never authorize actions."""
@@ -248,6 +263,7 @@ class UntrustedContent:
     text: str
     origin_label: str = ""
     contains_instruction_pattern: bool = False
+    contains_runtime_injection: bool = False
 
     @classmethod
     def wrap(cls, source: TrustBoundary, raw_text: str, origin_label: str = "", max_chars: int = 16000) -> "UntrustedContent":
@@ -255,11 +271,13 @@ class UntrustedContent:
             raise ValueError("UntrustedContent yalnızca dış/güvenilmeyen veri kaynakları için kullanılır.")
         clean = sanitize_external_output(raw_text, max_chars=max_chars)
         flagged = detect_prompt_injection(clean)
+        runtime_flagged = detect_runtime_prompt_injection(clean) if flagged else False
         return cls(
             source=source,
             text=clean,
             origin_label=origin_label[:160],
             contains_instruction_pattern=flagged,
+            contains_runtime_injection=runtime_flagged,
         )
 
     def to_safe_dict(self) -> dict[str, Any]:

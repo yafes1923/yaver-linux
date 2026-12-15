@@ -1353,14 +1353,17 @@ def spoken_collaboration_notice(
     *,
     kind: str = "polkit",
     address_name: str = "",
+    capability: str = "",
+    summary_tr: str = "",
 ) -> str:
-    """Build a concise, natural spoken Turkish guidance sentence for voice mode (never asks for passwords)."""
+    """Build a concise, natural spoken Turkish guidance sentence for voice & text approval alerts (never asks for passwords)."""
     clean_detail = " ".join(str(detail or "").split()).strip()
+    clean_summary = " ".join(str(summary_tr or "").split()).strip()
+    cap = str(capability or "").strip()
     name = " ".join(str(address_name or "").split()).strip()
     prefix = f"{name}, " if name and len(name) <= 32 else ""
-    if kind == "polkit":
-        if clean_detail:
-            # Strip parenthetical technical tag for smoother speech while keeping clear Polkit guidance.
+    if kind == "polkit" or cap in _POLKIT_PROGRESS_CAPABILITIES:
+        if clean_detail and ("kde" in clean_detail.casefold() or "pencere" in clean_detail.casefold()):
             spoken = clean_detail.replace("(Polkit)", "").replace("  ", " ").strip()
             if prefix and spoken:
                 first_word = spoken.split(None, 1)[0]
@@ -1369,14 +1372,24 @@ def spoken_collaboration_notice(
                     spoken = lead + spoken[1:]
                 return f"{prefix}{spoken}"
             return spoken
-        return (
-            f"{prefix}bu işlem için sistem yetkilendirmesi gerekiyor. "
-            "Açılan KDE penceresinden onay verebilirsin; parolanı sesle söyleme."
-        )
+        if clean_detail and "parola" not in clean_detail.casefold():
+            spoken = clean_detail.replace("(Polkit)", "").replace("  ", " ").strip()
+            return f"{prefix}devam etmek için sistem parolanızı girmeniz gerekiyor. {spoken}"
+        return f"{prefix}devam etmek için sistem parolanızı girmeniz gerekiyor."
     if kind == "approval":
+        combined_low = f"{clean_detail} {clean_summary}".casefold()
+        if cap in ("files.delete", "files.delete_permanent") or (
+            "kalıcı" in combined_low and "sil" in combined_low
+        ):
+            return f"{prefix}bu işlem dosyaların kalıcı olarak silinmesine neden olabilir. Onaylıyor musunuz?"
+        ask_phrase = "onayını bekliyorum" if prefix else "onayınızı bekliyorum"
+        if cap in ("files.trash", "files.trash_batch"):
+            return f"{prefix}dosya silme işlemi için {ask_phrase}."
+        if "parola" in combined_low or "polkit" in combined_low or "yetkilendirme" in combined_low:
+            return f"{prefix}devam etmek için sistem parolanızı girmeniz gerekiyor."
         if clean_detail:
-            return f"{prefix}{clean_detail} için ekranda onayını bekliyorum."
-        return f"{prefix}bu işlem için ekranda onayını bekliyorum."
+            return f"{prefix}{clean_detail} için {ask_phrase}."
+        return f"{prefix}bu işlem için {ask_phrase}."
     return clean_detail
 
 

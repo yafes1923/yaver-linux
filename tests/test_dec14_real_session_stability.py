@@ -290,19 +290,21 @@ class Dec14RealSessionStabilityTests(unittest.TestCase):
         ctrl._voice.continuous = True
         ctrl._desktop_window = None
         ctrl.preferences = MagicMock()
-        ctrl.preferences.values = {"desktopNotifications": False}
+        ctrl.preferences.values = {"desktopNotifications": False, "addressName": ""}
 
         approval = MagicMock()
         approval.approval_id = "apr-unique-42"
         approval.title_tr = "Dosya silme"
+        approval.capability = "files.trash"
+        approval.summary_tr = "Dosya çöp kutusuna taşınacak."
 
         ctrl._notify_pending_approval(approval)
-        ctrl._notify_pending_approval(approval)
 
-        ctrl._voice.reply.assert_called_once()
-        spoken_msg = ctrl._voice.reply.call_args[0][0]
-        self.assertIn("Dosya silme", spoken_msg)
-        self.assertIn("açık onayınız gerekiyor", spoken_msg)
+        ctrl._voice.reply.assert_not_called()
+        ctrl._voice.notify_approval_speech.assert_called_once()
+        aid, spoken_msg = ctrl._voice.notify_approval_speech.call_args[0]
+        self.assertEqual(aid, "apr-unique-42")
+        self.assertIn("onayınızı bekliyorum", spoken_msg)
 
     def test_partial_news_verification_uses_partial_not_failed_in_controller(self):
         src = Path("/home/enes/Projects/yaver-linux/src/yaver_linux/controller.py").read_text(encoding="utf-8")

@@ -1486,6 +1486,15 @@ class CodexAppServerRuntime(AgentRuntime):
                     reg_direct(call_id, plan, persist=req.scope != "attachment")
         if needs_approval:
             # Step 6: Surface asynchronous human approval card on Qt UI — NEVER block event loop!
+            # Always use the authoritative AuthorizationEngine reason when available so a stale
+            # legacy PermissionGate message ("gereksiz tekrar onay olmadan yürütülebilir") can
+            # never contradict an actual approval card.
+            if auth_decision is not None and auth_decision.requires_approval and auth_decision.user_reason_tr:
+                approval_summary = auth_decision.user_reason_tr
+                approval_rule_id = auth_decision.rule_id
+            else:
+                approval_summary = gate_decision.reason_tr or plan.objective
+                approval_rule_id = ""
             approval = PendingToolApproval(
                 approval_id=plan.plan_id,
                 req_id=req_id,
@@ -1495,7 +1504,7 @@ class CodexAppServerRuntime(AgentRuntime):
                 conversation_id=req.conversation_id,
                 capability=capability,
                 title_tr=spec.title_tr,
-                summary_tr=gate_decision.reason_tr or plan.objective,
+                summary_tr=approval_summary,
                 risk=spec.risk,
                 params=validated,
                 plan=plan,
@@ -1503,6 +1512,7 @@ class CodexAppServerRuntime(AgentRuntime):
                 mode_required=Mode.ROOT,
                 ttl_seconds=_DEFAULT_APPROVAL_TTL_S,
                 persist_details=req.scope != "attachment",
+                rule_id=approval_rule_id,
             )
             with self._lock:
                 if not self._active or self._turn_token != token:
@@ -1963,7 +1973,7 @@ class CodexAppServerRuntime(AgentRuntime):
             guidance = cleaned_data.pop("strategy_note", "")
             raw_payload = json.dumps(cleaned_data, ensure_ascii=False, default=str, separators=(",", ":"))
             wrapped = UntrustedContent.wrap(boundary, raw_payload, origin_label=capability, max_chars=_MAX_TOOL_OUTPUT_CHARS)
-            if wrapped.contains_instruction_pattern:
+            if wrapped.contains_runtime_injection and capability != "desktop.capture_screen":
                 cid_taint = ""
                 with self._lock:
                     cid_taint = str(getattr(self._current_request, "conversation_id", "") or "")

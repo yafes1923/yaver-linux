@@ -4127,23 +4127,24 @@ class Controller(QObject):
         return bool(win is not None and hasattr(win, 'isActive') and win.isActive())
 
     def _notify_pending_approval(self, approval) -> None:
-        """One voice alert (when voice session active) + one KDE notification (when unfocused) per approval."""
+        """One unified voice alert (both text & voice modes when speech enabled) + one KDE notification per approval."""
         approval_id = str(getattr(approval, 'approval_id', '') or '')
         if not approval_id:
             return
-        # Natural Turkish voice alert ONCE per approval when voice conversation is active (never repeats).
         voice_obj = getattr(self, '_voice', None)
-        if voice_obj is not None and (bool(getattr(voice_obj, 'continuous', False)) or bool(getattr(self, '_voice_turn', False))):
-            voice_seen = self.__dict__.setdefault('_approval_voice_notices_sent', set())
-            if approval_id not in voice_seen:
-                voice_seen.add(approval_id)
-                if len(voice_seen) > 200:
-                    voice_seen.clear()
-                step_label = str(getattr(approval, 'title_tr', '') or 'Bu işlem').strip()
-                try:
-                    voice_obj.reply(f"{step_label} için ekranda açık onayınız gerekiyor.", True, voice_turn=True)
-                except Exception:
-                    pass
+        if voice_obj is not None and hasattr(voice_obj, 'notify_approval_speech'):
+            from .rich_content import spoken_collaboration_notice
+            notice = spoken_collaboration_notice(
+                str(getattr(approval, 'title_tr', '') or '').strip(),
+                kind='approval',
+                address_name=self.addressName,
+                capability=str(getattr(approval, 'capability', '') or ''),
+                summary_tr=str(getattr(approval, 'summary_tr', '') or ''),
+            )
+            try:
+                voice_obj.notify_approval_speech(approval_id, notice)
+            except Exception:
+                pass
         if not self.preferences.values.get('desktopNotifications', True) or self._jarvis_window_focused():
             return
         seen = self.__dict__.setdefault('_approval_notices_sent', set())
@@ -4171,21 +4172,14 @@ class Controller(QObject):
             msg = self._messages[self._assistant_index]
             msg['progressText'] = f"Onay bekleniyor: {approval.title_tr}"
             self.messagesChanged.emit()
-            voice_turn = msg.get('source') == 'voice'
-            if hasattr(self._voice, 'speak_live_guidance'):
-                from .rich_content import spoken_collaboration_notice
-                notice = spoken_collaboration_notice(
-                    approval.title_tr,
-                    kind='approval',
-                    address_name=self.addressName,
-                )
-                self._voice.speak_live_guidance(
-                    notice,
-                    dedup_key=f"approval:{approval.approval_id}",
-                    voice_turn=voice_turn,
-                )
 
     def _resolve_chat_runtime_approval(self, approval_id, accepted, message):
+        voice_obj = getattr(self, '_voice', None)
+        if voice_obj is not None and hasattr(voice_obj, 'cancel_approval_speech'):
+            try:
+                voice_obj.cancel_approval_speech(str(approval_id or ''))
+            except Exception:
+                pass
         self._agent.resolve_runtime_approval(approval_id, accepted, message)
         decision = 'onaylandı' if accepted else 'onaylanmadı'
         self._append_chat_operation_detail(f'Onay · {decision} · {message}')
@@ -6025,7 +6019,7 @@ class Controller(QObject):
 
     @Slot(str)
     def setMode(self, value):
-        if value in ('Temel','Öneri'):value=Mode.ADVICE.value
+        if value in ('Temel','Öneri','Advice','Sadece Öneri'):value=Mode.ADVICE.value
         try:
             mode = Mode(value)
         except ValueError:
@@ -8636,8 +8630,8 @@ class Controller(QObject):
         if not norm:
             return ''
         # Strip optional vocative & polite/filler wrappers
-        norm = re.sub(r'^(?:hey\s+|selam\s+)?(?:jarvis|carvis)\s+', '', norm).strip()
-        norm = re.sub(r'\s+(?:jarvis|carvis)$', '', norm).strip()
+        norm = re.sub(r'^(?:hey\s+|selam\s+)?(?:yaver|jarvis|carvis)\s+', '', norm).strip()
+        norm = re.sub(r'\s+(?:yaver|jarvis|carvis)$', '', norm).strip()
         norm = re.sub(r'\s+(?:lütfen|lutfen|şimdi|simdi|hemen|o\s+zaman|artık|artik|gitsin|bakalım|bakalim)$', '', norm).strip()
         if not norm:
             return ''
@@ -9978,6 +9972,50 @@ class Controller(QObject):
         """Playback can stop before transcription. Task interruption waits for recognized speech."""
         self._record('ses', f'Ses kesme adayı (kesim={cut_ms:.1f} ms); görev için tanıma bekleniyor.')
 
+    @staticmethod
+    def _classify_runtime_voice_approval(text: str, *, low_confidence: bool = False) -> str:
+        """Classify explicit Turkish voice approval/rejection for a pending Yaver tool approval.
+
+        Returns 'approve', 'reject', or '' (ambiguous/question/low-confidence NEVER approves).
+        """
+        if low_confidence:
+            return ''
+        raw = str(text or '').strip()
+        if not raw or '?' in raw:
+            return ''
+        norm = raw.casefold()
+        norm = re.sub(r'[^\w\sçğıöşü]', ' ', norm)
+        norm = re.sub(r'\s+', ' ', norm).strip()
+        norm = re.sub(r'^(?:hey\s+|selam\s+)?(?:yaver|jarvis|carvis)\s+', '', norm).strip()
+        norm = re.sub(r'\s+(?:yaver|jarvis|carvis)$', '', norm).strip()
+        norm = re.sub(r'\s+(?:lütfen|lutfen|şimdi|simdi|hemen|artık|artik)$', '', norm).strip()
+        if not norm or len(norm.split()) > 8:
+            return ''
+        # Uncertain / questioning / exploratory phrases must NEVER approve
+        if re.search(
+            r'\b(?:nasıl|nasil|neler|hangi|ne\s+kadar|kaç|kac|neden|niye|ne\s+zaman|'
+            r'mi|mı|mu|mü|misin|mısın|musun|müsün|'
+            r'belki|emin\s+değil\w*|emin\s+degil\w*|sonra|düşüneyim|dusüneyim|dusuneyim|bekle|'
+            r'bakalım|bakalim|göster|goster|açıkla|acikla|anlat|emin\s+olamadım)\b',
+            norm,
+        ):
+            return ''
+        # Explicit rejection checked BEFORE approval
+        if re.search(
+            r'\b(?:hayır|hayir|onaylamıyorum|onaylamiyorum|onaylamadım|onaylamadim|onaylama|'
+            r'reddediyorum|reddet|iptal\s+et|iptal|vazgeç\w*|vazgec\w*|yapma|istemiyorum)\b',
+            norm,
+        ):
+            return 'reject'
+        # Explicit approval verbs/phrases only (bare "tamam"/"evet" alone is NOT accepted as ambiguous)
+        if re.search(
+            r'\b(?:onaylıyorum|onayliyorum|onayladım|onayladim|onayla|onay\s+veriyorum|onay\s+verdim|'
+            r'kabul\s+ediyorum|izin\s+veriyorum|izin\s+verdim|sesli\s+onay|sözlü\s+onay)\b',
+            norm,
+        ):
+            return 'approve'
+        return ''
+
     def _voice_message(self, text):
         from .actions.portal import screen_control_intent
         cleaned_stop = text.casefold().strip(' .?!,')
@@ -9989,6 +10027,27 @@ class Controller(QObject):
             or float(stt_conf.get('noSpeechProb', 0.0) or 0.0) >= 0.40
             or (isinstance(lp_val, (int, float)) and lp_val != 0.0 and lp_val < -0.72)
         )
+        # Voice approve / reject bound strictly to the active pending runtime tool approval (never bypasses OS Polkit/Portal)
+        if (
+            getattr(self._agent, '_awaiting_approval', False)
+            and getattr(self._agent, '_runtime_approval_id', '')
+            and getattr(self._agent, '_plan', None) is not None
+        ):
+            voice_decision = self._classify_runtime_voice_approval(text, low_confidence=low_conf_control)
+            if voice_decision == 'approve':
+                if self._agent.canApprove and self._mode is Mode.ROOT:
+                    aid = str(getattr(self._agent, '_runtime_approval_id', '') or '')
+                    digest = str(getattr(self._agent._plan, 'digest', '') or '')
+                    self._voice.clearTranscript()
+                    self._record('sesli_onay_kabul', f'Sesli onayla bekleyen işlem onaylandı (id={aid}).')
+                    self._agent.approvePlan(digest)
+                    return
+            elif voice_decision == 'reject':
+                aid = str(getattr(self._agent, '_runtime_approval_id', '') or '')
+                self._voice.clearTranscript()
+                self._record('sesli_onay_red', f'Sesli ret ile bekleyen işlem reddedildi (id={aid}).')
+                self._agent.rejectPlan()
+                return
         if cleaned_stop in ('görüşmeyi bitir', 'sesli görüşmeyi bitir', 'sesli konuşmayı bitir'):
             if low_conf_control:
                 self._voice.clearTranscript()

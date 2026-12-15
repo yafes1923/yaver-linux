@@ -117,7 +117,7 @@ _SOCIAL_FORUM_PUBLISH_RE = re.compile(
     r"(?i)\b(?:"
     r"foruma\s+(?:payla[sş]\w*|yay[ıi]nla\w*|yay[ıi]mla\w*|g[öo]nder\w*)|"
     r"forumda\w*\s+.{0,48}?(?:konu\w*\s+(?:a[çc]\w*|d[üu]zenle\w*|payla[sş]\w*|yay[ıi]nla\w*|g[üu]ncelle\w*)|payla[sş]\w*|yay[ıi]nla\w*)|"
-    r"(?:bir\s+)?konu(?:\s+daha)?\s+(?:a[çc]\w*|payla[sş]\w*|yay[ıi]nla\w*)|"
+    r"(?:bir\s+)?konu(?:su|yu)?(?:\s+daha)?\s+(?:a[çc]\w*|payla[sş]\w*|yay[ıi]nla\w*|d[üu]zenle\w*|g[üu]ncelle\w*)|"
     r"konuyu\s+(?:yay[ıi]nla\w*|yay[ıi]mla\w*|payla[sş]\w*|d[üu]zenle\w*|g[üu]ncelle\w*|a[çc]\w*)|"
     r"(?:bu\s+[sş]ekilde|[öo]yle|hemen|[sş]imdi)\s+(?:payla[sş]\w*|yay[ıi]nla\w*|g[öo]nder\w*)|"
     r"g[öo]nderiyi\s+(?:yay[ıi]nla\w*|yay[ıi]mla\w*|payla[sş]\w*)|"

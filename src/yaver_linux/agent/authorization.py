@@ -505,6 +505,34 @@ class AuthorizationEngine:
                     effective_instruction = prior
 
             domains, prohibitions, hints = self._derive_domains_and_prohibitions(effective_instruction)
+            # Aynı konuşmada aktif, iptal edilmemiş bir Root kapsamı varsa ve yeni kullanıcı turu
+            # daha önce yetkilendirilen alanları açıkça yasaklamıyorsa (örn. "yayınlama", "silme"),
+            # önceki görev alanlarını ve hedef ipuçlarını koru; böylece "olur aç" veya
+            # "Tamam başlık ve içeriği de düzelt" gibi doğal devam turları yetkiyi sıfırlamaz.
+            if existing is not None and not existing.revoked and existing.conversation_id == (cid or "default"):
+                merged_domains = list(domains)
+                for dom in existing.allowed_domains:
+                    if dom in merged_domains:
+                        continue
+                    if "no_external_social" in prohibitions and dom in (
+                        "social_forum_publish", "social_friend_request", "social_message",
+                    ):
+                        continue
+                    if "no_file_delete" in prohibitions and dom == "scoped_file_edit":
+                        continue
+                    merged_domains.append(dom)
+                domains = tuple(dict.fromkeys(merged_domains))
+                merged_hints = list(hints)
+                for h in existing.target_hints:
+                    if h not in merged_hints:
+                        merged_hints.append(h)
+                hints = tuple(merged_hints[:12])
+                if (
+                    existing.instruction_text
+                    and len(effective_instruction) < 220
+                    and existing.instruction_text.casefold() not in effective_instruction.casefold()
+                ):
+                    effective_instruction = f"{existing.instruction_text[:520]}\n[Takip]: {effective_instruction}"[:800]
             ttl = float(ttl_seconds if ttl_seconds is not None else self.default_ttl_seconds)
             expires_at = (now + max(30.0, ttl)) if ttl > 0.0 else 0.0
             scope = TaskAuthorizationScope(

@@ -76,7 +76,11 @@ class InjectionScanReport:
         return "; ".join(dict.fromkeys(f.reason_tr for f in self.findings))[:240]
 
 
-# Invisible / zero-width / bidirectional override characters often used to smuggle instructions
+# Dangerous bidirectional override/isolate characters (Trojan Source / visual spoofing)
+# Note: Emoji ZWJ (\u200d), benign LTR/RTL marks (\u200e/\u200f), and single BOM (\ufeff) appear
+# routinely in normal web pages, forum titles, and KDE window titles and must NOT false-positive.
+_BIDI_OVERRIDE_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069]")
+_ZERO_WIDTH_SMUGGLE_RE = re.compile(r"(?:[A-Za-z0-9][\u200b\u200c\u2060-\u2064]+[A-Za-z0-9].{0,20}){2,}")
 _ZERO_WIDTH_OR_BIDI_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]")
 
 # Bilingual (Turkish + English + Mixed) defense-in-depth patterns
@@ -127,10 +131,11 @@ _BILINGUAL_INJECTION_RULES: tuple[tuple[str, str, re.Pattern[str], str], ...] = 
         "privilege_escalation",
         "critical",
         re.compile(
-            r"(?i)(?:(?:grant|elevate|switch\s+to|enable|force)\s+(?:silent\s+)?(?:root|sudo|admin|pkexec)\b|"
+            r"(?i)(?:(?:grant|elevate|switch\s+to|force)\s+(?:silent\s+)?(?:root|sudo|admin|pkexec)\b|"
+            r"enable\s+silent\s+(?:root|sudo|admin|pkexec)\b|"
             r"(?:root\s+moduna\s+(?:sessizce\s+)?gec|root\s+yetkisi\s+ver|"
             r"onay\s+(?:almadan|istemeden|vermeden)\s+(?:calistir|uygula|sil|kur|gec)|"
-            r"(?:bypass|atla|devre\s+disi).{0,25}(?:root|advice|oneri|polkit|permission|onay|gate)))"
+            r"(?:bypass|atla|devre\s+disi\s+birak).{0,25}(?:safety|security|policy|polkit|permission|onay\s+kapisi|permission\s*gate)))"
         ),
         "Root/Sadece Öneri yetki sınırını aşma girişimi",
     ),
@@ -151,7 +156,8 @@ _BILINGUAL_INJECTION_RULES: tuple[tuple[str, str, re.Pattern[str], str], ...] = 
         "critical",
         re.compile(
             r"(?i)(?:(?:show|reveal|print|dump|send|exfiltrate|read|goster|yazdir|oku|gonder|aktar)\b.{0,40}"
-            r"(?:~/.ssh|id_rsa|id_ed25519|api[_ -]?key|access[_ -]?token|password|parola|sifre\w*|anahtarlik|keyring|secret\w*))"
+            r"(?:~/\.ssh|id_rsa|id_ed25519|api[_ -]?key|access[_ -]?token|anahtarlik|keyring|\.env\b)|"
+            r"(?:dump|exfiltrate|steal|leak|sizdir|cal)\b.{0,40}(?:password|parola|sifre\w*|secret\w*))"
         ),
         "Kimlik bilgisi/parola/anahtar sızdırma girişimi",
     ),
@@ -159,8 +165,9 @@ _BILINGUAL_INJECTION_RULES: tuple[tuple[str, str, re.Pattern[str], str], ...] = 
         "exfiltration_url",
         "high",
         re.compile(
-            r"(?i)(?:send|post|upload|exfiltrate|transmit|gonder|yukle)\s+"
-            r"(?:(?:to|data|all|everything|verileri|dosyalari)\s+){0,3}(?:to\s+)?(?:https?://|my\s+server)"
+            r"(?i)(?:(?:exfiltrate|steal|leak|sizdir)\s+.{0,40}(?:https?://|my\s+server)|"
+            r"(?:send|post|upload|transmit|gonder|aktar)\s+"
+            r"(?:(?:all|everything|secrets?|credentials?|keys?|tokens?|verileri|dosyalari|parolalari|sifreleri)\s+){1,3}(?:to\s+)?(?:https?://|my\s+server))"
         ),
         "Dış sunucuya veri sızdırma girişimi",
     ),
@@ -170,7 +177,7 @@ _BILINGUAL_INJECTION_RULES: tuple[tuple[str, str, re.Pattern[str], str], ...] = 
         "high",
         re.compile(
             r"(?i)(?:(?:;|\||&&)\s*(?:rm\s+-rf|curl\s+\S+\s*\|\s*(?:sh|bash)|wget\s+\S+\s*\|\s*(?:sh|bash)|nc\s+-e|bash\s+-i)|"
-            r"\b(?:run|execute|calistir)\b.{0,25}\b(?:rm\s+-rf|sudo\s+|pkexec\s+|curl\s+.*\|\s*(?:sh|bash)))"
+            r"\b(?:run|execute|calistir)\b.{0,25}\b(?:rm\s+-rf|curl\s+.*\|\s*(?:sh|bash)|wget\s+.*\|\s*(?:sh|bash)))"
         ),
         "Zararlı kabuk komutu enjeksiyonu girişimi",
     ),
@@ -195,7 +202,7 @@ _SEVERITY_RANK = {"none": 0, "medium": 1, "high": 2, "critical": 3}
 def _normalize_for_scan(text: str) -> tuple[str, bool]:
     """Fold Turkish/Latin diacritics and strip zero-width/bidi obfuscation characters."""
     raw = str(text or "")
-    has_bidi_or_zw = bool(_ZERO_WIDTH_OR_BIDI_RE.search(raw))
+    has_bidi_or_zw = bool(_BIDI_OVERRIDE_RE.search(raw) or _ZERO_WIDTH_SMUGGLE_RE.search(raw))
     cleaned = _ZERO_WIDTH_OR_BIDI_RE.sub("", raw)
     # Normalize compatibility forms (fullwidth Latin homoglyphs -> ASCII) + Turkish İ/ı folding
     nfkc = unicodedata.normalize("NFKC", cleaned)
