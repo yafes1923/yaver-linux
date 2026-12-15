@@ -233,6 +233,53 @@ class GuardianAndHelpersTests(unittest.TestCase):
         self.assertIn("legacy_service", ms)
         self.assertIsInstance(resolve_active_socket_path(), Path)
 
+    def test_authorized_gpg_fence_suppresses_trustdb_false_alarm_but_keeps_unauthorized_and_private_key_critical(self) -> None:
+        from unittest.mock import patch
+        from yaver_linux.agent.realtime_guardian import (
+            IN_CREATE,
+            RealtimeGuardianMonitor,
+            has_active_authorized_gpg_context,
+            record_authorized_gpg_context,
+        )
+
+        emitted: list[dict] = []
+        mon = RealtimeGuardianMonitor(on_finding=emitted.append, cooldown_s=0.0)
+        meta = {
+            "category": "password_store",
+            "tag": "gnupg",
+            "label_tr": "GnuPG anahtar deposu",
+            "path": Path("/tmp/.gnupg"),
+            "filenames": None,
+        }
+        mon._wd_map[1] = meta
+
+        with tempfile.TemporaryDirectory() as td:
+            fence = Path(td) / "authorized-gpg-op.json"
+            with patch("yaver_linux.agent.realtime_guardian._AUTHORIZED_GPG_FENCE_FILE", fence):
+                # 1. Active authorized /usr/bin/gpg fence + trustdb.gpg + no suspicious_procs -> 0 alerts
+                record_authorized_gpg_context(reason="test_helper_setup", gpg_exe="/usr/bin/gpg", ttl_s=10.0)
+                self.assertTrue(has_active_authorized_gpg_context(fence_path=fence))
+                with patch("yaver_linux.agent.realtime_guardian.find_accessors_for_path", return_value=[]):
+                    with patch("yaver_linux.agent.realtime_guardian._legit_store_daemon_running", return_value=False):
+                        mon._handle_inotify_event(1, IN_CREATE, "trustdb.gpg")
+                        mon._handle_inotify_event(1, IN_CREATE, ".#lk0x0000556b2c391050.cachyos.68847")
+                self.assertEqual(len(emitted), 0)
+
+                # 2. Unauthorized process accessing trustdb.gpg EVEN during active fence -> MUST fire CRITICAL!
+                rogue = [{"pid": 99999, "name": "stealer", "exe": "/tmp/stealer", "cmdline": "/tmp/stealer"}]
+                with patch("yaver_linux.agent.realtime_guardian.find_accessors_for_path", return_value=rogue):
+                    mon._handle_inotify_event(1, IN_CREATE, "trustdb.gpg")
+                self.assertEqual(len(emitted), 1)
+                self.assertEqual(emitted[-1]["severity"], "critical")
+
+                # 3. Private key file write EVEN during active fence -> MUST fire CRITICAL!
+                mon._wd_map[2] = dict(meta, path=Path("/tmp/.gnupg/private-keys-v1.d"))
+                with patch("yaver_linux.agent.realtime_guardian.find_accessors_for_path", return_value=[]):
+                    with patch("yaver_linux.agent.realtime_guardian._legit_store_daemon_running", return_value=False):
+                        mon._handle_inotify_event(2, IN_CREATE, "secret.key")
+                self.assertEqual(len(emitted), 2)
+                self.assertEqual(emitted[-1]["severity"], "critical")
+
 
 class ReadmeAndDocsStructureTests(unittest.TestCase):
     def test_readme_links_and_docs_exist(self) -> None:

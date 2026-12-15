@@ -31,10 +31,24 @@ PACMAN_CONF = Path("/etc/pacman.conf")
 HELPER_PKG = "yaver-linux-helpers"
 
 
+def _mark_authorized_gpg(reason: str) -> None:
+    try:
+        repo_root = Path(__file__).resolve().parents[1]
+        src_dir = str(repo_root / "src")
+        if src_dir not in sys.path:
+            sys.path.insert(0, src_dir)
+        from yaver_linux.agent.realtime_guardian import record_authorized_gpg_context
+        record_authorized_gpg_context(reason=reason, gpg_exe=shutil.which("gpg") or "/usr/bin/gpg", ttl_s=15.0)
+    except Exception:
+        pass
+
+
 def detect_default_gpg_fingerprint(*, gnupg_home: Path | None = None) -> str:
     """Return the first available secret GPG key fingerprint (public ID only; never touches private key material)."""
     if not shutil.which("gpg"):
         return ""
+    if gnupg_home is None:
+        _mark_authorized_gpg("detect_default_gpg_fingerprint")
     env = dict(os.environ)
     if gnupg_home is not None:
         env["GNUPGHOME"] = str(gnupg_home.resolve())
@@ -156,6 +170,8 @@ def prepare_signed_helper_stage(
     """Build, sign, verify, and export public key (NEVER private key) into an isolated stage dir."""
     stage_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(stage_dir, 0o700)
+    if gnupg_home is None:
+        _mark_authorized_gpg("prepare_signed_helper_stage")
     build_res = build_signed_package_and_repo(
         repo_root=repo_root,
         output_repo_dir=stage_dir,

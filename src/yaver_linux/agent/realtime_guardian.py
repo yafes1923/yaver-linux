@@ -78,6 +78,50 @@ _TRUSTED_SYSTEM_BIN_PREFIXES = (
 _TRANSIENT_STORE_TEMP_RE = re.compile(
     r"(?i)^(?:\.#lk[0-9a-f]+\..*|\.temp-[a-z0-9_-]+|.*\.temp-[a-z0-9_-]+|.*\.tmp|.*\.lock|.*\.new|.*\.bak|.*-journal|.*-wal|.*-shm|.*\.lck|~.*)$"
 )
+# Non-secret GnuPG metadata/lock files initialized on normal `/usr/bin/gpg` invocation
+# (NEVER includes private-keys-v1.d/* or secring.gpg — those ALWAYS remain critical!)
+_GNUPG_METADATA_NONSECRET_NAMES = frozenset({
+    "trustdb.gpg", "pubring.kbx", "pubring.gpg", "common.conf", "gpg.conf", "random_seed", "tofu.db",
+})
+_AUTHORIZED_GPG_FENCE_FILE = Path(__file__).resolve().parents[3] / ".runtime" / "actions" / "authorized-gpg-op.json"
+
+
+def record_authorized_gpg_context(*, reason: str, gpg_exe: str = "/usr/bin/gpg", ttl_s: float = 15.0) -> None:
+    """Record a short-lived, process-verified Yaver-authorized GPG operation fence (never a blanket allowlist)."""
+    try:
+        exe_real = str(Path(gpg_exe).resolve())
+        if not exe_real.startswith(("/usr/bin/gpg", "/bin/gpg")):
+            return
+        _AUTHORIZED_GPG_FENCE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "pid": os.getpid(),
+            "ppid": os.getppid(),
+            "exe": exe_real,
+            "reason": str(reason or "")[:120],
+            "expires_at": time.time() + max(2.0, min(30.0, float(ttl_s))),
+        }
+        import json as _json
+        fd = os.open(str(_AUTHORIZED_GPG_FENCE_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            _json.dump(payload, fh)
+    except OSError:
+        pass
+
+
+def has_active_authorized_gpg_context(*, fence_path: Path | None = None) -> bool:
+    """Return True only while a verified Yaver-authorized /usr/bin/gpg task fence is active and unexpired."""
+    p = fence_path or _AUTHORIZED_GPG_FENCE_FILE
+    try:
+        st = p.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o077) != 0:
+            return False
+        import json as _json
+        data = _json.loads(p.read_text(encoding="utf-8"))
+        exe = str(data.get("exe") or "")
+        exp = float(data.get("expires_at") or 0.0)
+        return exe.startswith(("/usr/bin/gpg", "/bin/gpg")) and exp >= time.time()
+    except Exception:
+        return False
 
 _SUSPICIOUS_PROC_DIRS = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/")
 _ODD_PORTS = {
@@ -1306,6 +1350,21 @@ class RealtimeGuardianMonitor:
                         self._stats["legitimate_ignored"] += 1
                     return
                 if not is_write and tag != "synthetic_test":
+                    return
+                if (
+                    cat == "password_store"
+                    and tag == "gnupg"
+                    and is_write
+                    and (name in _GNUPG_METADATA_NONSECRET_NAMES or is_transient_store_temp_file(name))
+                    and "private-keys" not in str(target_path)
+                    and "secring" not in name.lower()
+                    and has_active_authorized_gpg_context()
+                ):
+                    # Authorized Yaver /usr/bin/gpg operation (e.g. signed helper setup/verify) initializing
+                    # trustdb.gpg or GnuPG dotlock (.#lk*) — short-lived gpg exits before inotify /proc scan.
+                    # Real unauthorized processes (suspicious_procs non-empty) and private-keys-v1.d are NEVER ignored!
+                    with self._lock:
+                        self._stats["legitimate_ignored"] += 1
                     return
                 if (
                     cat == "password_store"
