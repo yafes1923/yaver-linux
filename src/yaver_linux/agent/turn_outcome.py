@@ -125,7 +125,7 @@ def failed_observation(record: RuntimeToolRecord) -> bool:
 
 # The model's own declaration that part of the request was not done (defined in the base
 # instructions), including common first-person statements that execution did not finish.
-_DECLARED_PARTIAL_RE = re.compile(r"(?m)^\s*(?:[*_]{1,2})?Kısmi sonuç\s*:|(?i:\b(?:uygulayamadım|düzeltemedim|tamamlayamadım|doğrulayamadım)\b)")
+_DECLARED_PARTIAL_RE = re.compile(r"(?m)^\s*(?:[*_]{1,2})?Kısmi sonuç\s*:|(?i:\b(?:uygulayamadım|düzeltemedim|tamamlayamadım|doğrulayamadım|doğrulamadım|doğrulanamadı)\b)")
 
 
 def declared_partial(answer: str) -> bool:
@@ -244,6 +244,10 @@ def assess_turn_outcome(
             continue
         if r.ok:
             if r.verified is True:
+                continue
+            if r.capability == "desktop.paste_image" and data_r.get("image_offered"):
+                # A later unrelated UI observation cannot prove image insertion.
+                unresolved.append(r)
                 continue
             if fam == "file" and targets:
                 unresolved.append(r)

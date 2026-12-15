@@ -1279,6 +1279,8 @@ class AgentService(QObject):
                                 "type": "object",
                                 "properties": {
                                     "step": {"type": "string", "maxLength": 160},
+                                    "verify_with": {"type": "string", "maxLength": 96,
+                                                    "description": "Sonucu doğrulayan Yaver yetenek adı. Bu alan araç çalıştırmaz."},
                                     "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "blocked", "skipped"]},
                                 },
                                 "required": ["step", "status"],

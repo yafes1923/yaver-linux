@@ -592,10 +592,10 @@ class YaverCoreMcpServer:
                     "name": flat,
                     "description": compact_tool_description(spec),
                     "inputSchema": _portable_mcp_schema(compact_tool_schema(spec.input_schema)),
-                    "annotations": {
-                        "readOnlyHint": bool(spec.read_only),
-                        "destructiveHint": bool(int(spec.risk.value) >= 2),
-                    },
+                    # MCP defaults readOnlyHint to false and destructiveHint to
+                    # true. The latter is inapplicable to read-only tools.
+                    "annotations": ({"readOnlyHint": True} if spec.read_only else
+                                    {"destructiveHint": int(spec.risk.value) >= 2}),
                 })
             else:
                 deferred_count += 1

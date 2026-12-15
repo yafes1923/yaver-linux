@@ -1317,8 +1317,12 @@ class LearningStore:
                 continue
             seen_stems.add(stem_key)
             raw_tokens.append(tok)
-            if len(raw_tokens) >= 28:
-                break
+        # Alternate ends so final constraints survive both the term cap and
+        # later expansion into stem and synonym forms.
+        if len(raw_tokens) > 32:
+            raw_tokens = [t for pair in zip(raw_tokens[:32], reversed(raw_tokens[-32:]))
+                          for t in pair]
+            raw_tokens = list(dict.fromkeys(raw_tokens))
         if not raw_tokens:
             return []
 
@@ -1340,7 +1344,7 @@ class LearningStore:
                 if len(c) >= 2 and c not in seen_t:
                     seen_t.add(c)
                     word_terms.append(f'"{c}"*')
-        word_expr = " OR ".join(word_terms[:48])
+        word_expr = " OR ".join(word_terms[:96])
 
         tri_tokens: list[str] = []
         seen_tri: set[str] = set()

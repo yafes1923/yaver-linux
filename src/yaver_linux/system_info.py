@@ -319,6 +319,41 @@ def _collect_gpu_renderer_identities() -> list[dict]:
     return identities
 
 
+def _installed_ram_bytes() -> int | None:
+    """Sum public firmware slot sizes only when the entire array is accounted for."""
+    cmd = ['/usr/bin/udevadm', 'info', '--query=property', '--path=/sys/devices/virtual/dmi/id']
+    count_key = 'MEMORY_ARRAY_NUM_DEVICES'
+    ok, raw = _run_readonly_cmd(cmd + ['--property=' + count_key], timeout_s=1.0)
+    key, _, value = raw.strip().partition('=')
+    if not ok or key != count_key or not value.isdecimal() or len(value) > 3:
+        return None
+    count = int(value)
+    if not 1 <= count <= 256:
+        return None
+    # Never query identifiers, vendors, serial numbers or asset tags.
+    slots = [f'MEMORY_DEVICE_{i}_' for i in range(count)]
+    fields = [prefix + suffix for prefix in slots for suffix in ('SIZE', 'PRESENT')]
+    ok, raw = _run_readonly_cmd(cmd + ['--property=' + ','.join(fields)], timeout_s=1.0)
+    if not ok:
+        return None
+    props = {}
+    for line in raw.splitlines():
+        key, _, value = line.partition('=')
+        if key not in fields or key in props or not value.isdecimal() or len(value) > 20:
+            return None
+        props[key] = int(value)
+    total = 0
+    for prefix in slots:
+        present = props.get(prefix + 'PRESENT')
+        size = props.get(prefix + 'SIZE', 0)
+        if present == 0 and not size:
+            continue
+        if present not in (None, 1) or not size or size % (1024 ** 2):
+            return None
+        total += size
+    return total or None
+
+
 def collect_hardware_and_system_inventory(
     *,
     include_usb: bool = True,
@@ -443,6 +478,11 @@ def collect_hardware_and_system_inventory(
         'source': '/proc/meminfo (psutil)',
         'collected_at': collected_at,
     }
+
+    installed = _installed_ram_bytes()
+    if installed and installed >= vm.total:
+        ram['installed_gib'] = round(installed / (1024 ** 3), 3)
+        ram['installed_source'] = 'udev (SMBIOS)'
 
     # Storage devices
     disks = disk_inventory()

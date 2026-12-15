@@ -84,6 +84,8 @@ class SharedLearningRuntimeBridge:
         """Build bounded per-turn advisory text for ANY provider (`codex`, `antigravity_acp`, etc.)."""
         settings = self.store.get_settings()
         if not settings["enabled"] or settings["observe_only"]:
+            if self.contract_store is not None and conversation_id:
+                self.contract_store.clear_conversation(conversation_id)
             return {
                 "provider": provider,
                 "injected": False,
@@ -99,44 +101,49 @@ class SharedLearningRuntimeBridge:
                                             require_relevance=True)
         from ..memory_store import guide_preference_applies
         lessons = [les for les in lessons if guide_preference_applies(les["lesson_tr"], clean_query)]
-        # Always recall active standing user preferences (`user_correction`) whose domain applies
-        # (e.g. "forum rehberlerinde Türkçe görsel ve renkli başlık kullan" when opening a new topic).
+        # Always recall active standing user preferences (`user_correction`) and relevant quality
+        # `working_method` lessons whose domain applies (e.g. visual/preview quality on content tasks).
         try:
             standing_prefs = self.store.list_lessons(status="active", kind="user_correction", limit=12)
         except Exception:
             standing_prefs = []
         seen_ids = {str(les.get("id") or "") for les in lessons}
         prioritized_prefs: list[dict[str, Any]] = []
-        q_low = clean_query.casefold()
-        is_content_or_forum_q = bool(
-            re.search(
-                r"\b(?:forum\w*|konu\w*|rehber\w*|tht|turkhackteam|techolay|sunum\w*|pdf\w*|g[öo]rsel\w*|resim\w*|[sş]ema\w*|ba[şs]l[ıi]k\w*|makale\w*|yaz[ıi]\w*|d[üu]zenle\w*|payla[sş]\w*)\b",
-                q_low,
-            )
+        from ..agent.preference_contract import (
+            _check_current_turn_override, _preference_applies_to_query, shares_topic,
         )
         for pref in standing_prefs:
             pid = str(pref.get("id") or "")
-            if not pid or pid in seen_ids:
-                continue
-            p_text = str(pref.get("lesson_tr") or "")
-            p_low = p_text.casefold()
-            pref_is_forum_or_visual = bool(
-                re.search(r"\b(?:forum\w*|rehber\w*|konu\w*|g[öo]rsel\w*|resim\w*|[sş]ema\w*|ba[şs]l[ıi]k\w*|renkli|emojisiz|t[üu]rk[çc]e)\b", p_low)
-            )
-            if not (pref_is_forum_or_visual and is_content_or_forum_q):
-                continue
-            if guide_preference_applies(p_text, clean_query):
+            text = str(pref.get("lesson_tr") or "")
+            if (pid and pid not in seen_ids and _preference_applies_to_query(text, clean_query)
+                    and guide_preference_applies(text, clean_query)):
                 prioritized_prefs.append(pref)
                 seen_ids.add(pid)
+        try:
+            quality_methods = self.store.list_lessons(status="active", kind="working_method", limit=24)
+        except Exception:
+            quality_methods = []
+        for method in quality_methods:
+            mid = str(method.get("id") or "")
+            text = str(method.get("lesson_tr") or "")
+            if (mid and mid not in seen_ids and guide_preference_applies(text, clean_query)
+                    and (shares_topic(text, clean_query) or _preference_applies_to_query(text, clean_query))):
+                prioritized_prefs.append(method)
+                break
         if prioritized_prefs:
-            lessons = prioritized_prefs[:3] + list(lessons)
+            lessons = prioritized_prefs[:4] + list(lessons)
         if not settings["cross_provider_sync"]:
             lessons = [
                 les for les in lessons
                 if les.get("provider_origin") in (provider, "shared") or les.get("kind") == "user_correction"
             ]
 
-        matched_skills = self.skills.match_skills_for_query(clean_query, limit=skill_limit)
+        # Do not reintroduce a superseded instruction through the parallel
+        # learning advisory after excluding it from the preference contract.
+        lessons = [row for row in lessons
+                   if not _check_current_turn_override(str(row.get("lesson_tr") or ""), clean_query)]
+        matched_skills = [sk for sk in self.skills.match_skills_for_query(clean_query, limit=skill_limit)
+                          if not _check_current_turn_override(str(sk.get("description_tr") or ""), clean_query)]
         budget = self.PRESSURE_CHAR_BUDGET if context_pressure_high else self.NORMAL_CHAR_BUDGET
 
         if app_id and settings["desktop_profiling"]:
@@ -168,21 +175,18 @@ class SharedLearningRuntimeBridge:
                 learning_lessons=lessons,
                 skills=matched_skills,
             )
-            if contract.criteria:
-                contract_criteria = [
-                    {"criterion_id": c.criterion_id, "kind": c.kind, "description_tr": c.description_tr}
-                    for c in contract.criteria
-                ]
-                if self.contract_store is not None and conversation_id:
+            if self.contract_store is not None and conversation_id:
+                kinds = {c.kind for c in contract.criteria}
+                contract.criteria.extend(c for c in self.contract_store.continuing_criteria(conversation_id, clean_query)
+                                         if c.kind not in kinds)
+                if contract.criteria:
                     self.contract_store.save_contract(contract)
-            elif self.contract_store is not None and conversation_id:
-                persisted = self.contract_store.load_criteria(conversation_id)
-                if persisted:
-                    contract.criteria = persisted
-                    contract_criteria = [
-                        {"criterion_id": c.criterion_id, "kind": c.kind, "description_tr": c.description_tr}
-                        for c in persisted
-                    ]
+                else:
+                    self.contract_store.clear_conversation(conversation_id)
+            contract_criteria = [
+                {"criterion_id": c.criterion_id, "kind": c.kind, "description_tr": c.description_tr}
+                for c in contract.criteria
+            ]
             if contract.personal_preferences or contract.criteria:
                 contract_block = contract.to_prompt_block(max_chars=max(600, budget))
         except Exception:

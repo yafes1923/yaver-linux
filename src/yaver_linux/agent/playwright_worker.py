@@ -24,6 +24,24 @@ import threading
 from typing import Callable
 from urllib.parse import urljoin, urlparse
 
+# Detect candidate controls, never probe them with user data. Browser events can
+# be delegated to ancestors, so absence of an inline handler proves nothing.
+_TRANSFER_SURFACE = """() => {
+    const usable = el => !el.matches(':disabled') && !el.closest('[inert]');
+    const visible = el => usable(el) && el.checkVisibility(
+        {visibilityProperty:true, opacityProperty:true});
+    const files = Array.from(document.querySelectorAll('input[type=file]')).filter(usable);
+    const imageFiles = files.filter(el => !el.accept.trim() ||
+        el.accept.toLowerCase().split(',').some(x =>
+            /^(image[/]|[.](png|jpe?g|webp|gif|avif)$|[*][/][*]$)/.test(x.trim())));
+    const count = selector => Array.from(document.querySelectorAll(selector)).filter(visible).length;
+    return {image_file_inputs: imageFiles.length, visible_image_file_inputs: imageFiles.filter(visible).length,
+            url_inputs: count('input[type=url]:not([readonly])'),
+            editable_regions: count('[contenteditable=true], [contenteditable=""], [contenteditable=plaintext-only]'),
+            paste_handler_hints: count('[onpaste]'), drop_handler_hints: count('[ondrop]')};
+}"""
+
+
 _FINANCIAL_URL_RE = re.compile(
     r"(?i)(?:/checkout\b|/payment\b|/billing\b|/purchase\b|/buy\b|/cart/checkout|"
     r"store\.steampowered\.com/(?:checkout|cart|account/registerkey)|"
@@ -1229,6 +1247,7 @@ def main() -> int:
             "nav_generation": meta["nav_generation"],
             "title": page.title() or "",
             "url": page.url or "",
+            "transfer_candidates": page.evaluate(_TRANSFER_SURFACE),
             "snapshot": str(snap or "")[: max(500, min(16000, int(max_chars)))],
         }
 

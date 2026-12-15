@@ -3209,7 +3209,9 @@ class DesktopBackendAdapter:
             res.setdefault("source_format", suffix.lstrip("."))
             res.setdefault("transferred_format", "png")
             res.setdefault("source_path", str(file_path))
-            res.setdefault("verified_clipboard_paste", True)
+            # The portal can prove delivery of Ctrl+V, never editor acceptance.
+            res["verified"] = False
+            res["image_offered"] = True
             res["verification_hint"] = (
                 "Görsel panodan yapıştırıldı; ancak hedef uygulamada gerçekten yüklendiğini/göründüğünü "
                 "önizleme veya ekran görüntüsüyle bağımsız doğrula. Hedef editör pano yapıştırmasını "

@@ -712,7 +712,10 @@ class SystemOpsService:
             + f" [kaynak: {mb.get('source', '/sys/class/dmi/id')}]",
             f"• BIOS / UEFI: {bios.get('display', 'Doğrulanamadı')} · Sürüm: {bios.get('version') or 'bilinmiyor'} · Tarih: {bios.get('date') or 'bilinmiyor'} · Kip: {bios.get('boot_mode', '?')} [kaynak: {bios.get('source', '/sys/class/dmi/id')}]",
             f"• Ekran Kartı (GPU): {'; '.join(gpu_lines) if gpu_lines else 'Doğrulanamadı'}",
-            f"• Bellek (RAM): {ram.get('usable_gib', '?')} GiB kullanılabilir toplam (kullanılan {ram.get('used_gib', '?')} GiB / %{ram.get('used_percent', '?')}, boş {ram.get('available_gib', '?')} GiB; Swap {ram.get('swap_used_gib', 0)}/{ram.get('swap_total_gib', 0)} GiB). Fiziksel DIMM modül/üretici/parça numarası/DDR/MHz bilgisi ayrıcalıksız sysfs'te yok; Root modunda onaylı `system.privileged_hardware_info(target=\"ram_dmi\")` ile salt okunur dmidecode sorgulanabilir.",
+            "• Bellek (RAM): "
+            + (f"Takılı toplam {ram['installed_gib']} GiB (udev/SMBIOS). " if 'installed_gib' in ram
+               else "Takılı toplam doğrulanamadı. ")
+            + f"İşletim sisteminin gördüğü {ram.get('usable_gib', '?')} GiB kullanılabilir toplam (kullanılan {ram.get('used_gib', '?')} GiB / %{ram.get('used_percent', '?')}, boş {ram.get('available_gib', '?')} GiB; Swap {ram.get('swap_used_gib', 0)}/{ram.get('swap_total_gib', 0)} GiB). Fiziksel DIMM modül/üretici/parça numarası/DDR/MHz bilgisi ayrıcalıksız sysfs'te yok; Root modunda onaylı `system.privileged_hardware_info(target=\"ram_dmi\")` ile salt okunur dmidecode sorgulanabilir.",
             f"• Depolama: {'; '.join(disk_lines) if disk_lines else 'Doğrulanamadı'}",
             f"• İşletim Sistemi / Masaüstü: {os_info.get('distribution', '?')} · Çekirdek {os_info.get('kernel', '?')} · {os_info.get('desktop', '?')} ({os_info.get('plasmaVersion', '?')}) · Oturum: {os_info.get('session', '?')}",
         ]

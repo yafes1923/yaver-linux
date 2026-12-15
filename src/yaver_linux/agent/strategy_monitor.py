@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import re
 from typing import Any
 
 
@@ -276,7 +277,11 @@ class TurnStrategyMonitor:
                 if status not in ("pending", "in_progress", "completed", "blocked", "skipped"):
                     status = "pending"
                 if title:
-                    cleaned_steps.append({"step": title, "status": status})
+                    entry = {"step": title, "status": status}
+                    verifier = str(item.get("verify_with") or "").strip()
+                    if re.fullmatch(r"[a-z][a-z0-9_]*[.][a-z][a-z0-9_]*", verifier) and len(verifier) <= 96:
+                        entry["verify_with"] = verifier
+                    cleaned_steps.append(entry)
             self.plan_steps = cleaned_steps
         if isinstance(hypotheses, list):
             cleaned_hyps: list[dict[str, str]] = []

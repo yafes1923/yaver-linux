@@ -184,7 +184,11 @@ class Phase6UxLanguageTests(unittest.TestCase):
                 "published_at": "2026-12-08T10:00:00Z",
                 "html_url": "https://github.com/agent-sh/computer-use-linux/releases/tag/v0.7.68",
             }
-            rs = AutonomousResearchService(store, fetcher=lambda _u: fake_payload)
+            # Keep the upgrade scenario independent of the installed workstation version.
+            current = Path(tmp) / ".tools" / "computer-use" / "current"
+            current.parent.mkdir(parents=True)
+            current.write_text("v0.7.67", encoding="utf-8")
+            rs = AutonomousResearchService(store, repo_root=Path(tmp), fetcher=lambda _u: fake_payload)
             try:
                 # 1. Insert 3 legacy duplicate pause rows directly into SQLite (like owner's existing DB)
                 now = time.time()
@@ -222,6 +226,8 @@ class Phase6UxLanguageTests(unittest.TestCase):
                     force_manual=True,
                 )
                 self.assertTrue(ok_run["ok"])
+                self.assertTrue(ok_run["novel_gain"])
+                self.assertTrue(ok_run["learned_lesson_ids"])
 
                 bridge = LearningCenterBridge(store, researcher=rs)
                 # Real research strictly separated from guard checks!

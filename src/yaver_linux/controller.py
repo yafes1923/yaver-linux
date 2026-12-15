@@ -539,7 +539,7 @@ class Controller(QObject):
             from .agent.preference_contract import TaskContractStore
             self._task_contract_store = TaskContractStore(runtime / "agent" / "task-contracts.json")
             self._agent.learning_bridge.contract_store = self._task_contract_store
-            self._agent.learning_bridge.memory_notes_getter = lambda: list(getattr(self._memory, "_memories", None) or getattr(self._memory, "memories", None) or [])
+            self._agent.learning_bridge.memory_notes_getter = lambda: list(self._memory.memories) if self._memory.enabled else []
         self._app_updates = AppUpdateBridge(
             self._app_update_manager,
             active_task_check=lambda: bool(self._busy or self._packages.busy or getattr(self._component_updates, "changing", False)),
@@ -9282,6 +9282,8 @@ class Controller(QObject):
                 user_corrections=self._turn_redirections,
                 verified_actions=self._runtime.turn_verified_actions if self._native_turn_id == self._turn_id else [],
                 pending_collaboration=pending_collab,
+                completed_subtasks=ledger.verified_subtasks() if ledger and not private_result else None,
+                pending_subgoals=list(ledger.open.values()) if ledger and not private_result else None,
             )
         except Exception as exc:
             self._record('görev_bağlamı_hata', f'Görev bağlamı sonuçlandırılamadı ({type(exc).__name__}).')
@@ -9566,10 +9568,14 @@ class Controller(QObject):
                             workspace_root=attachment_workspace,
                         )
                         return
-                    if cont_dec.reason in ('budget_exhausted', 'stagnated') and cont_dec.detected_issues:
+                    if cont_dec.reason in ('plan_blocked', 'authorization_boundary') and cont_dec.detected_issues:
+                        status = 'failed' if no_tool_succeeded else 'partial'
+                    if cont_dec.reason in ('budget_exhausted', 'stagnated', 'no_new_action') and cont_dec.detected_issues:
                         note_prefix = (
-                            'Not: İki turda ilerleme olmadığı için durdum; karşılanamayan kriterler: '
-                            if cont_dec.reason == 'stagnated'
+                            'Kota tükendi. Tamamlanan adımları yinelemeden devam etmek için kalan ölçütler — '
+                            if rem_quota == 0 else
+                            'Yeni ilerleme doğrulanamadı. Kalan ölçütler — '
+                            if cont_dec.reason in ('stagnated', 'no_new_action')
                             else 'Not: Tamamlama turu sınırına ulaşıldı; karşılanamayan kriterler: '
                         )
                         answer = '\n\n'.join(filter(None, (

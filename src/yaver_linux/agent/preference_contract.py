@@ -15,6 +15,7 @@ Genel ilkeler (tüm görev türleri için ortak: belge, PDF, sunum, görsel, mas
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -71,20 +72,18 @@ class TaskContract:
             'note="Kişisel tercihler zorunlu kalite kriteridir; güncel talimat çelişen eski tercihe üstündür. '
             'Yetki sınırlarını genişletmez.">'
         )
-        if active_prefs or any(c.kind == "visual_coverage" for c in self.criteria):
+        if active_prefs or any(c.kind in ("visual_coverage", "explicit_replace_draft", "target_preview") for c in self.criteria):
             lines.append("[ETKİN KULLANICI TERCİHLERİ VE İÇERİK KRİTERLERİ — GÖREV BAŞINDA PLANLA VE DOĞRULA]")
+            for c in self.criteria:
+                if c.kind in ("explicit_replace_draft", "target_preview"):
+                    lines.append(f"- [açık-talimat] {c.description_tr[:260]}")
             for p in active_prefs[:5]:
                 lines.append(f"- [tercih:{p.source_db}] {p.text[:220]}")
             for c in self.criteria:
                 if c.kind == "visual_coverage":
                     lines.append(f"- [kapsam] {c.description_tr[:240]}")
-            lines.append(
-                "[UYGULAMA İLKESİ] Metin, bölüm bazlı görsel/medya planı ve biçimi tek planda hazırla; "
-                "sonradan sona görsel yamama. İçeriğin kapsamına göre hangi bölümlerde özgün görsel/şema "
-                "(`media.generate_image`), hangilerinde güvenilir kaynak görseli (`web.search_images`) veya "
-                "gerçek ekran görüntüsü/GIF gerektiğini kendin değerlendir; son çıktıyı bütünsel denetle. "
-                "Hedef editör HTML stilini silerse yerel biçimlendirmeye (BBCode/Markdown/araç çubuğu) geç."
-            )
+            if any(c.kind.startswith("visual_") for c in self.criteria):
+                lines.append("[UYGULAMA İLKESİ] Görselleri ilgili bölümlere yerleştir ve hedefte doğrula.")
         if self.overridden_notes:
             lines.append("[BU TURDA GÜNCEL TALİMATLA GEÇERSİZ KILINAN ESKİ TERCİHLER]")
             for note in self.overridden_notes[:2]:
@@ -119,14 +118,14 @@ _PREF_VISUAL_LANG_TR_RE = re.compile(
     r"(?:g[öo]rsel|resim|[sş]ema|diyagram|infografik).{0,60}t[üu]rk[çc]e)"
 )
 _PREF_HEADING_COLOR_RE = re.compile(
-    r"(?i)(?:ba[şs]l[ıi]k\w*.{0,35}renk\w*|renkli\s+ba[şs]l[ıi]k\w*)"
+    r"(?i)(?:ba[şs]l[ıi]k\w*.{0,35}ren[kg]\w*|renkli\s+ba[şs]l[ıi]k\w*)"
 )
 _PREF_NO_EMOJI_RE = re.compile(r"(?i)\b(?:emojisiz|emoji\s+kullanma\w*|emoji\s+olma\w*)\b")
 _PREF_VISUAL_LAYOUT_RE = re.compile(
     r"(?i)(?:g[öo]rsel\w*.{0,45}(?:ayn[ıi]\s+boyut|dengeli|aralar[ıi]na|b[öo]l[üu]m)|"
     r"dengeli\s+yerle[sş]im|tutarl[ıi]\s+boyut)"
 )
-_PREF_SHELL_RE = re.compile(r"(?i)\b(?:fish\s+kabuğ|fish\s+shell|komut\s+tercihi)\b")
+_PREF_SHELL_RE = re.compile(r"(?i)\b(?:fish\s+(?:kabu[ğk]\w*|shell)|komut\s+tercihi.{0,50}fish)\b")
 
 # Explicit current-turn override detectors (current user instruction always wins over older standing preference)
 _OVERRIDE_ENGLISH_VISUAL_RE = re.compile(
@@ -136,12 +135,27 @@ _OVERRIDE_NO_COLOR_RE = re.compile(
     r"(?i)\b(?:renksiz\s+(?:ba[şs]l[ıi]k|olsun)|siyah\s+beyaz\s+olsun|renk\s+kullanma\w*)\b"
 )
 _OVERRIDE_ALLOW_EMOJI_RE = re.compile(r"(?i)\b(?:bol\s+emoji|emoji\s+(?:ekle|kullan|olsun))\b")
-_OVERRIDE_BASH_SHELL_RE = re.compile(r"(?i)\b(?:bash\s+(?:olarak|uyumlu|komutu)|posix\s+sh)\b")
+_OVERRIDE_BASH_SHELL_RE = re.compile(r"(?i)\b(?:bash\s+(?:olarak|uyumlu|komutu|sözdizimi\w*)|posix\s+sh)\b")
 
 
 def _norm_dedup_key(text: str) -> str:
     s = re.sub(r"[^a-z0-9çğıöşü]+", " ", str(text or "").casefold()).strip()
     return hashlib.sha1(s.encode("utf-8")).hexdigest()[:16]
+
+
+def shares_topic(left: str, right: str) -> bool:
+    """Use distinct concepts, not multiple inflections of the same word."""
+    from ..learning.turkish_nlp import tokenize_turkish, turkish_light_stem, expand_turkish_query_synonyms
+    def concepts(text):
+        return {turkish_light_stem(t) for t in tokenize_turkish(text) if len(t) >= 4}
+    left_terms = concepts(left)
+    right_terms = concepts(right)
+    direct = left_terms & right_terms
+    if not direct:
+        return False
+    # A single cluster of synonyms does not constitute two distinct topics.
+    related = {turkish_light_stem(t) for t in expand_turkish_query_synonyms(" ".join(sorted(right_terms - direct)))}
+    return len(direct | (left_terms & related)) >= 2
 
 
 def _preference_applies_to_query(pref_text: str, user_query: str) -> bool:
@@ -153,7 +167,7 @@ def _preference_applies_to_query(pref_text: str, user_query: str) -> bool:
     if not p:
         return False
     if _PREF_SHELL_RE.search(p):
-        return bool(_SHELL_OR_CMD_QUERY_RE.search(q))
+        return bool(_SHELL_OR_CMD_QUERY_RE.search(q)) or shares_topic(p, q)
     if (
         _PREF_VISUAL_LANG_TR_RE.search(p)
         or _PREF_HEADING_COLOR_RE.search(p)
@@ -161,7 +175,7 @@ def _preference_applies_to_query(pref_text: str, user_query: str) -> bool:
         or _PREF_VISUAL_LAYOUT_RE.search(p)
         or re.search(r"(?i)\b(?:forum\w*|rehber\w*|g[öo]rsel\w*|resim\w*|[sş]ema\w*|sunum\w*|pdf\w*|belge\w*)\b", p)
     ):
-        return bool(_VISUAL_OR_CONTENT_QUERY_RE.search(q))
+        return bool(_VISUAL_OR_CONTENT_QUERY_RE.search(q)) or shares_topic(p, q)
     # Factual personal facts (OS, DE, car) are not workflow formatting contracts
     if re.search(r"(?i)^(?:arabam|i[sş]letim\s+sistemi|masa[üu]st[üu]\s+ortam[ıi])\b", p):
         return False
@@ -183,33 +197,79 @@ def _check_current_turn_override(pref_text: str, user_query: str) -> str:
 _MULTI_SECTION_VISUAL_QUERY_RE = re.compile(
     r"(?i)(?:"
     r"(?:bölüm\w*\s+ara\w*|konu\s+boyunca|ilgili\s+bölüm\w*|açıklayıcı\s+görsel\w*|teknik\s+şema\w*|"
-    r"ekran\s+görüntü\w*|slayt\w*|sunum\w*|kapsamlı\s+(?:rehber|rapor|belge|pdf|makale|konu|video))|"
+    r"ekran\s+görüntü\w*|slayt\w*|sunum\w*|"
+    r"(?:kapsamlı|detaylı|profesyonel|derinlemesine)(?:[^.\n]{0,45})\b(?:rehber\w*|rapor\w*|belge\w*|pdf\w*|makale\w*|konu\w*|video\w*))|"
     r"(?:görsel\w*.*(?:şema|ekran|gif|kapak|yerleştir)|kapak.*(?:şema|görsel|ekran))"
+    r")"
+)
+
+# General explicit current-turn directive: user explicitly authorizes clearing/deleting/replacing an existing draft
+_EXPLICIT_CLEAR_DRAFT_RE = re.compile(
+    r"(?i)(?:"
+    r"(?:tasla[kğ]\w*|mevcut\s+(?:tasla[kğ]\w*|konu\w*|içeri[kğ]\w*)|eski\s+(?:tasla[kğ]\w*|konu\w*|içeri[kğ]\w*))[^.\n]{0,45}"
+    r"\b(?:sil\b|temizle\b|kaldır\b|at\b|üzerine\s+yaz\b|değiştir\b)|"
+    r"\b(?:sil|temizle|üzerine\s+yaz)\b[^.\n]{0,35}(?:tasla[kğ]\w*|eski\s+konu\w*)"
+    r")"
+)
+
+# General explicit current-turn directive: user explicitly asks to verify a live/real preview in a target app/editor
+_EXPLICIT_TARGET_PREVIEW_RE = re.compile(
+    r"(?i)(?:"
+    r"(?:gerçek|canlı|forumda\w*|editörde\w*|tarayıcıda\w*)[^.\n]{0,35}önizleme\w*[^.\n]{0,30}(?:doğrula\w*|kontrol\s+et\w*|bak\w*|incele\w*|gör\w*)|"
+    r"önizleme\w*[^.\n]{0,30}(?:gerçek\w*|canlı\w*)[^.\n]{0,30}(?:doğrula\w*|kontrol\s+et\w*)"
     r")"
 )
 
 
 def _build_criteria_from_query(user_query: str) -> list[TaskContractCriterion]:
-    """Derive general, non-fixed-count visual/media coverage criteria directly from the user's current request
-    across all content types (forum, PDF, presentation, video, documents)."""
+    """Derive general, non-fixed-count visual/media coverage and explicit current-turn directives
+    directly from the user's request across all content types (forum, PDF, presentation, video, documents)."""
     q = str(user_query or "").strip()
     if len(q) < 12:
         return []
+    out: list[TaskContractCriterion] = []
+    if (_EXPLICIT_CLEAR_DRAFT_RE.search(q)
+            and not re.search(r"(?i)\b(?:silme|koru|dokunma|değiştirme|temizleme|kaldırma|yazma)\w*|[?]", q)):
+        out.append(
+            TaskContractCriterion(
+                criterion_id="query:explicit_replace_draft",
+                kind="explicit_replace_draft",
+                description_tr=(
+                    "Taslağı değiştirmeden önce güncel talimatta açıkça sil/temizle/üzerine yaz isteği ve "
+                    "hedefin kesinliğini doğrula. Alıntı, olumsuzluk veya belirsizlik yetki vermez. "
+                    "Güvenlik ve onay sınırlarını koru."
+                ),
+                source_pref_id="query:current",
+            )
+        )
+    if _EXPLICIT_TARGET_PREVIEW_RE.search(q):
+        out.append(
+            TaskContractCriterion(
+                criterion_id="query:target_preview",
+                kind="target_preview",
+                description_tr=(
+                    "Kullanıcı hedef ortamda gerçek önizlemenin doğrulanmasını açıkça istedi: "
+                    "yalnız yerel dosya yazmakla yetinme; içeriği ve görselleri hedef editöre yerleştir, "
+                    "gerçek önizlemeyi aç ve görsel olarak doğrula (yayınlama/gönderme yapma)."
+                ),
+                source_pref_id="query:current",
+            )
+        )
     if _VISUAL_OR_CONTENT_QUERY_RE.search(q) and _MULTI_SECTION_VISUAL_QUERY_RE.search(q):
-        return [
+        out.append(
             TaskContractCriterion(
                 criterion_id="query:visual_coverage",
                 kind="visual_coverage",
                 description_tr=(
                     "İçeriğin kapsamına ve bölüm yapısına göre hangi bölümlerde özgün görsel/şema "
                     "(`media.generate_image`), gerçek ekran görüntüsü, güvenilir kaynak görseli (`web.search_images`) "
-                    "veya uygunsa GIF gerektiğini kendin planla; yalnızca kapak + tek görselle yetinme ve "
+                    "veya uygunsa GIF gerektiğini kendin planla; yalnızca metin/ASCII veya tek şemayla yetinme ve "
                     "son çıktıda eksik görselli bölümleri bütünsel olarak tamamla."
                 ),
                 source_pref_id="query:current",
             )
-        ]
-    return []
+        )
+    return out
 
 
 def _build_criteria_from_preferences(prefs: list[ActivePreference]) -> list[TaskContractCriterion]:
@@ -272,6 +332,25 @@ def _build_criteria_from_preferences(prefs: list[ActivePreference]) -> list[Task
     return criteria
 
 
+def _active_personal_note(row: dict[str, Any], conversation_id: str) -> bool:
+    """Handle both UI and storage representations. Research cannot set preferences."""
+    from ..memory_trust import scan_prompt_injection
+    tier = row.get("trustTier", row.get("trust_tier"))
+    scope = row.get("scopeType", row.get("scope_type")) or "global"
+    if scope != "global" and not (scope == "conversation" and conversation_id
+                                  and row.get("scopeId", row.get("scope_id")) == conversation_id):
+        return False
+    if (row.get("quarantined") or row.get("supersededBy") or row.get("superseded_by")
+            or tier not in (None, "user_confirmed", "auto_extracted")):
+        return False
+    now = datetime.now().astimezone().isoformat(timespec="seconds")
+    start = row.get("validFrom") or row.get("valid_from")
+    end = row.get("validUntil") or row.get("valid_until")
+    if (start and str(start) > now) or (end and str(end) <= now):
+        return False
+    return not scan_prompt_injection(str(row.get("text") or "")).should_quarantine
+
+
 def resolve_active_preferences(
     *,
     conversation_id: str,
@@ -289,6 +368,8 @@ def resolve_active_preferences(
     # 1. Personal preferences from memory.sqlite3
     for row in (memory_notes or []):
         txt = str(row.get("text") or "").strip()
+        if not _active_personal_note(row, conversation_id):
+            continue
         if not txt or not _preference_applies_to_query(txt, user_query):
             continue
         ov = _check_current_turn_override(txt, user_query)
@@ -329,7 +410,7 @@ def resolve_active_preferences(
                     override_reason=ov,
                 )
             )
-        else:
+        elif not _check_current_turn_override(txt, user_query):
             methods_raw.append(
                 ActivePreference(
                     id=f"les:{les.get('id', '')}",
@@ -364,9 +445,9 @@ def resolve_active_preferences(
         seen_keys.add(k)
         dedup_personal.append(p)
 
-    criteria = _build_criteria_from_preferences(dedup_personal)
+    criteria = _build_criteria_from_query(user_query)
     existing_kinds = {c.kind for c in criteria}
-    for qc in _build_criteria_from_query(user_query):
+    for qc in _build_criteria_from_preferences(dedup_personal):
         if qc.kind not in existing_kinds:
             criteria.append(qc)
             existing_kinds.add(qc.kind)
@@ -451,6 +532,18 @@ class TaskContractStore:
                 "criteria": [asdict(c) for c in contract.criteria],
             }
             self._save()
+
+    def continuing_criteria(self, conversation_id: str, query: str) -> list[TaskContractCriterion]:
+        """Only retain quality constraints, never carry authority across user turns."""
+        from .task_context import is_task_continuation
+        with self._lock:
+            previous = self._cache.get(conversation_id) or {}
+            goal = str(previous.get("goal_summary") or "")
+        if not goal or not (is_task_continuation(query) or shares_topic(goal, query)
+                            or re.match(r"(?i)^\s*(?:e\s+)?(?:doğrula|kontrol et|incele)\b", query)):
+            return []
+        return [c for c in self.load_criteria(conversation_id)
+                if c.kind != "explicit_replace_draft" and not _check_current_turn_override(c.description_tr, query)]
 
     def load_criteria(self, conversation_id: str) -> list[TaskContractCriterion]:
         cid = str(conversation_id or "").strip()

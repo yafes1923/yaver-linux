@@ -795,6 +795,7 @@ class BrowserAutomationService:
             "backend": self._active_backend,
             "title": res.get("title", ""),
             "url": res.get("url", ""),
+            "transfer_candidates": res.get("transfer_candidates", {}),
             "snapshot": wrapped.text,
             "untrusted": wrapped,
             "instruction_pattern_detected": wrapped.contains_instruction_pattern,

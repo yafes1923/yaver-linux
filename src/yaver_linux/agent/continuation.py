@@ -158,12 +158,12 @@ def compute_dynamic_continuation_budget(
     if remaining_quota_pct is not None:
         try:
             q = float(remaining_quota_pct)
-            if q <= 5.0:
+            if q <= 0.0:
                 return 0
             if q < 15.0:
-                cap = min(cap, 1)
-            elif q < 30.0:
                 cap = min(cap, 3)
+            elif q < 30.0:
+                cap = min(cap, 4)
         except (TypeError, ValueError):
             pass
 
@@ -378,10 +378,22 @@ def collect_open_criteria(
     plan_items: list[dict[str, Any]] | None = None,
     unresolved_items: list[dict[str, Any]] | None = None,
     user_prompt: str = "",
+    *,
+    verified_steps: dict[str, str] | None = None,
 ) -> tuple[list[Criterion], bool, bool]:
     """Return (open criteria, recoverable web failure, plan blocked) from the *latest* evidence only."""
     out: list[Criterion] = []
     has_blocked_plan = False
+    # Bind each declared completion to a separate verified result. A plan
+    # update is a claim, never evidence and never permission to run a tool.
+    requested = {str(step["verify_with"]) for step in plan_items or []
+                 if isinstance(step, dict) and step.get("verify_with")}
+    evidence = {}
+    for record in rt_records if requested else ():
+        cap = getattr(record, "capability", "")
+        if (cap in requested and cap != "task.update_plan" and getattr(record, "ok", False)
+                and getattr(record, "verified", None) is True and not getattr(record, "denied", False)):
+            evidence.setdefault(cap, set()).add(_fingerprint(record))
     for item in (plan_items or []):
         if not isinstance(item, dict):
             continue
@@ -389,6 +401,17 @@ def collect_open_criteria(
         title = str(item.get("title") or item.get("step") or "").strip()
         if st == "blocked":
             has_blocked_plan = True
+            if title:
+                out.append(Criterion("plan:" + title.casefold()[:120], f"Engellenen plan adımı: {title}", "plan"))
+        elif st == "completed" and title and item.get("verify_with"):
+            cap = str(item["verify_with"])
+            if evidence.get(cap):
+                evidence[cap].pop()
+                if verified_steps is not None:
+                    verified_steps["plan:" + title.casefold()[:120]] = title
+            else:
+                out.append(Criterion("plan:" + title.casefold()[:120],
+                                     f"Plan adımının kanıtı eksik ({cap}): {title}", "plan"))
         elif st in ("pending", "in_progress") and title:
             out.append(Criterion("plan:" + re.sub(r"\s+", " ", title.casefold())[:120],
                                  f"Tamamlanmamış plan adımı: {title}", "plan"))
@@ -591,8 +614,10 @@ def _policy_limited(rec: Any) -> bool:
 
 
 def _fingerprint(rec: Any) -> str:
-    digest = str(getattr(rec, "arguments_digest", "") or "")
-    targets = tuple(str(t) for t in (getattr(rec, "targets", ()) or ()))
+    raw_digest = getattr(rec, "arguments_digest", "")
+    digest = raw_digest if isinstance(raw_digest, str) else ""
+    raw_targets = getattr(rec, "targets", ())
+    targets = tuple(str(t) for t in raw_targets) if isinstance(raw_targets, (tuple, list)) else ()
     return f"{getattr(rec, 'capability', '')}|{digest}|{'|'.join(targets)}"
 
 
@@ -623,6 +648,7 @@ class CompletionLedger:
     last_reason: str = ""
     user_hints: list[str] = field(default_factory=list)
     contract_criteria: list[dict[str, Any]] = field(default_factory=list)
+    checked_steps: dict[str, str] = field(default_factory=dict)
 
     def attach_contract_criteria(self, criteria: list[dict[str, Any]] | None) -> None:
         if not criteria:
@@ -643,6 +669,7 @@ class CompletionLedger:
         """
         nxt = CompletionLedger(user_prompt=self.user_prompt)
         nxt.met = dict(self.met)
+        nxt.checked_steps = dict(self.checked_steps)
         nxt.open = dict(self.open)
         nxt.evidence = dict(self.evidence)
         nxt.denied = set(self.denied)
@@ -660,6 +687,12 @@ class CompletionLedger:
         if self.last_reason in ("no_new_action", "stagnated"):
             nxt.stagnant = 1
         return nxt
+
+    def verified_subtasks(self) -> list[str]:
+        """Never serialize a vanished defect message as a completed operation."""
+        return [value for key, value in self.checked_steps.items() if key not in self.open] + [
+            value for key, value in self.met.items() if key == "query:target_preview" and key not in self.open
+        ]
 
     def untried_methods(self) -> list[str]:
         return [label for label, caps in _METHOD_FAMILIES if not any(c in self.tried_caps for c in caps)]
@@ -711,6 +744,25 @@ class CompletionLedger:
                 and any(str(t).lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")) for t in (getattr(r, "targets", ()) or ()))
             )
             total_visual_assets = img_gen_count + web_img_count + downloaded_imgs
+            # Input delivery and screenshots alone do not prove that the
+            # requested target rendered the content. Invalidate after edits.
+            last_edit = max((i for i, (cap, r) in enumerate(zip(caps, rt_records))
+                             if cap in {"desktop.paste_image", "desktop.type_text", "desktop.set_value",
+                                        "browser.fill_input", "browser.upload_file", "interaction.enter_text"}
+                             and getattr(r, "ok", False)), default=-1)
+            preview = next((r for r in reversed(rt_records[last_edit + 1:])
+                            if getattr(r, "capability", "") == "browser.verify_preview_images"), None)
+            preview_data = getattr(preview, "data", None) or {}
+            edit_data = (getattr(rt_records[last_edit], "data", None) or {}) if last_edit >= 0 else {}
+            post_edit_visual_verified = (
+                last_edit >= 0 and caps[last_edit].startswith("browser.")
+                and getattr(preview, "ok", False) and getattr(preview, "verified", None) is True
+                and preview_data.get("preview_visible") is True
+                and bool(edit_data.get("tab_id")) and edit_data["tab_id"] == preview_data.get("tab_id")
+                and edit_data.get("nav_generation") is not None
+                and edit_data["nav_generation"] == preview_data.get("nav_generation")
+                and not preview_data.get("unverified_indexes")
+            )
             for crit in self.contract_criteria:
                 cid = str(crit.get("criterion_id") or "")
                 kind = str(crit.get("kind") or "")
@@ -724,7 +776,7 @@ class CompletionLedger:
                     # Holistic non-fixed-count check: if a multi-section content piece was drafted with only a cover
                     # or minimal visuals (<= 2 assets) and no holistic multi-section visual audit was completed yet,
                     # prompt the agent to evaluate which sections benefit from additional visuals/diagrams/screenshots.
-                    if drafted and total_visual_assets <= 2 and self.rounds == 0 and cid not in self.met:
+                    if drafted and total_visual_assets <= 2 and cid not in self.met:
                         contract_open_extra[cid] = (
                             "Çok bölümlü içerik üretildi ancak görsel kapsamı yetersiz görünüyor "
                             f"(yalnız {total_visual_assets} görsel kaynağı kullanıldı). İçeriğin bölümlerini bütünsel "
@@ -735,30 +787,22 @@ class CompletionLedger:
                     elif total_visual_assets > 2:
                         self.met[cid] = "Bölüm bazlı görsel ve medya kapsamı tamamlandı."
                         self.open.pop(cid, None)
+                elif kind == "target_preview":
+                    if post_edit_visual_verified and not _PLACEHOLDER_ARTIFACT_RE.search(str(latest_text or "")):
+                        self.met[cid] = "Hedef editörde içerik yerleştirildi ve gerçek önizleme görsel olarak doğrulandı."
+                        self.open.pop(cid, None)
+                    elif last_edit >= 0 or cid not in self.met:
+                        self.met.pop(cid, None)
+                        contract_open_extra[cid] = str(
+                            crit.get("description_tr")
+                            or "İçerik hedef editöre yerleştirilip gerçek önizleme henüz görsel olarak doğrulanmadı."
+                        )
             if caps.count("desktop.capture_screen") >= 10 and not has_img_gen:
                 self.stagnant = max(self.stagnant, 1)
 
-        decision = self._evaluate(latest_text, rt_records, **kwargs)
-        if contract_open_extra:
-            for k, v in contract_open_extra.items():
-                self.open[k] = v
-            if not decision.should_continue and decision.reason == "complete":
-                budget = compute_dynamic_continuation_budget(
-                    self.user_prompt, rt_records, kwargs.get("plan_items"),
-                    remaining_quota_pct=kwargs.get("remaining_quota_pct"),
-                    base_rounds=max(1, int(kwargs.get("max_rounds", MAX_AUTONOMOUS_CONTINUATION_ROUNDS))),
-                )
-                if self.rounds < budget:
-                    self.rounds += 1
-                    decision = ContinuationDecision(
-                        True,
-                        reason="incomplete_without_blocker",
-                        detected_issues=list(self.open.values()),
-                        continuation_prompt=self._prompt(self.open, False, False, budget),
-                        effective_max_rounds=budget,
-                        strategy_switch_required=False,
-                        progress_made=True,
-                    )
+        # One decision path for contract and tool gaps, including zero quota,
+        # denied operations, stagnation and pending approvals.
+        decision = self._evaluate(latest_text, rt_records, contract_gaps=contract_open_extra, **kwargs)
         self.last_reason = decision.reason
         return decision
 
@@ -767,6 +811,7 @@ class CompletionLedger:
         latest_text: str,
         rt_records: list[Any],
         *,
+        contract_gaps: dict[str, str],
         plan_items: list[dict[str, Any]] | None = None,
         unresolved_items: list[dict[str, Any]] | None = None,
         is_read_only=None,
@@ -817,23 +862,32 @@ class CompletionLedger:
             if cap == "desktop.hover":
                 # A pointer move without new card contents is not task progress.
                 observation = not bool((getattr(r, "data", None) or {}).get("hover_changed"))
-            if not observation:
+            if not observation and cap != "task.update_plan":
                 new_state_evidence += 1
 
         found, web_recoverable, plan_blocked = collect_open_criteria(
-            text, rt_records, plan_items, unresolved_items, self.user_prompt)
+            text, rt_records, plan_items, unresolved_items, self.user_prompt,
+            verified_steps=self.checked_steps)
         if plan_blocked:
-            return ContinuationDecision(False, reason="plan_blocked", blocker_detected=True)
+            self.open.update({c.key: c.title for c in found})
+            self.open.update(contract_gaps)
+            return ContinuationDecision(False, reason="plan_blocked", blocker_detected=True,
+                                        detected_issues=list(self.open.values()))
         # Criteria come only from the latest state, so whatever is open now is genuinely open.
         current = {c.key: c.title for c in found}
+        current.update(contract_gaps)
         closed = [k for k in self.open if k not in current]
         for k in closed:
-            self.met[k] = self.open[k]
+            self.met[k] = self.checked_steps.get(k, self.open[k])
         for k in current:
             self.met.pop(k, None)
         previous_open = dict(self.open)
         self.open = current
 
+        if declared_partial(text) and re.search(
+                r"(?i)\b(?:root|yönetici|yükseltilmiş)\s+(?:modu|yetkisi|izni)\w*", text):
+            return ContinuationDecision(False, reason="authorization_boundary", blocker_detected=True,
+                                        detected_issues=list(current.values()))
         if _HARD_BLOCKER_RE.search(text):
             return ContinuationDecision(False, reason="text_blocker", blocker_detected=True,
                                         detected_issues=list(current.values()))
@@ -867,10 +921,19 @@ class CompletionLedger:
             self.user_prompt, rt_records, plan_items, remaining_quota_pct=remaining_quota_pct,
             base_rounds=max(1, int(max_rounds)))
         repeated = [t for k, t in current.items() if k in previous_open]
-        progress = self.rounds == 0 or bool(closed) or new_state_evidence > 0
-        # Dynamic extension: when real verified progress is still being made and quota is healthy,
+        progress = (self.rounds == 0 or new_state_evidence > 0
+                    or any(k in self.checked_steps for k in closed))
+        # Reserve the remaining critical quota for verified progress. A repeated
+        # gap with no new state change must not consume another provider round.
+        if (remaining_quota_pct is not None and 0 < float(remaining_quota_pct) <= 3
+                and repeated and not progress):
+            return ContinuationDecision(False, reason="stagnated", detected_issues=list(current.values()),
+                                        effective_max_rounds=budget, progress_made=False,
+                                        repeated_issues=repeated)
+        # Dynamic extension: when real verified progress is still being made and quota is not critically depleted,
         # do not stop prematurely on a small fixed round limit (still capped by HARD_MAX_CONTINUATION_ROUNDS).
-        if progress and self.stagnant == 0 and (remaining_quota_pct is None or float(remaining_quota_pct) >= 20.0):
+        if (budget and progress and self.stagnant == 0 and not self.denied
+                and (remaining_quota_pct is None or float(remaining_quota_pct) >= 30.0)):
             budget = min(HARD_MAX_CONTINUATION_ROUNDS, max(budget, self.rounds + 2))
         if not progress:
             self.stagnant += 1
@@ -916,6 +979,9 @@ class CompletionLedger:
 
     def _prompt(self, current: dict[str, str], switch: bool, web_recoverable: bool, budget: int) -> str:
         open_lines = "\n".join(f"- {t}" for t in current.values())
+        if "desktop.paste_image" in self.tried_caps or "browser.upload_file" in self.tried_caps:
+            open_lines += ("\nAktarım yapılmış olabilir. Önce hedefi yeniden oku, aynı dosyayı tekrar gönderme. "
+                           "Hedef ve veri için açık izin olmadan yükleme veya başka hizmete aktarma.")
         met_lines = "\n".join(f"- {t}" for t in list(self.met.values())[-8:]) or "- (henüz yok)"
         evidence_lines = "\n".join(f"- {v}" for v in list(self.evidence.values())[-8:] if v) or "- (yok)"
         untried = self.untried_methods()
