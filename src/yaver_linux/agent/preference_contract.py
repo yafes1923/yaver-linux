@@ -84,10 +84,13 @@ class TaskContract:
                     lines.append(f"- [kapsam] {c.description_tr[:240]}")
             if any(c.kind.startswith("visual_") for c in self.criteria):
                 lines.append(
-                    "[GÖRSEL PLANLAMA VE AKTARIM] Üretmeden önce her bölüm için amaç, görsel türü "
-                    "(kapak, teknik şema, karşılaştırma, gerçek ekran görüntüsü, illüstrasyon, GIF) ve farklı renk/kompozisyon planla; "
-                    "tek tip lacivert+turkuaz şablonu tekrarlama; kapsamlı rehberi 2 yüzeysel görselle bitirme; "
-                    "üretim → aktarım → hedefe yerleşme → gerçek önizleme aşamalarını ayrı ayrı doğrula."
+                    "[GÖRSEL PLANLAMA VE AKTARIM] Kapsamlı teknik rehberlerde yüzeysel kısa taslak yazma; "
+                    "her ana bölüm için derinlikli açıklama, gerçek komutlar ve doğrulanmış kaynak bağlantıları ekle. "
+                    "Başlıkları forum/editörün desteklediği renkli ve kalın biçimle (XenForo/BBCode'da `[SIZE=5][B][COLOR=#0ea5e9]...[/COLOR][/B][/SIZE]`, emojisiz) yaz. "
+                    "Üretmeden önce konunun kapsamına uygun görsel planı yap (1 bilgilendirici kapak + her ana teknik sütun için farklı stil/palet/türde bölüm görselleri); "
+                    "tek tip şablonu tekrarlama, tüm görselleri konu sonunda toplama — ilgili bölümlerin arasına yerleştir. "
+                    "Yerel dosya yükleme veya pano yapıştırma hedef editörde çalışmazsa aynı yöntemi tekrarlama; `media_transfer_image(path=..., mode='external_host')` ile "
+                    "EXIF temizlenmiş doğrulanmış HTTPS `[IMG]...[/IMG]` üret ve gerçek önizlemede tüm görsellerin yüklendiğini doğrula."
                 )
         if self.overridden_notes:
             lines.append("[BU TURDA GÜNCEL TALİMATLA GEÇERSİZ KILINAN ESKİ TERCİHLER]")

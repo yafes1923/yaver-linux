@@ -192,3 +192,124 @@ def is_direct_https_image_url(url: str) -> bool:
     if not host or host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local"):
         return False
     return True
+
+
+_ALLOWED_UPLOAD_HOSTS: dict[str, dict[str, str]] = {
+    "catbox": {
+        "endpoint": "https://catbox.moe/user/api.php",
+        "expected_host": "files.catbox.moe",
+        "label": "Catbox.moe",
+    },
+    "litterbox": {
+        "endpoint": "https://litterbox.catbox.moe/resources/internals/api.php",
+        "expected_host": "litter.catbox.moe",
+        "label": "Litterbox (72 saat geçici)",
+    },
+}
+
+
+def verify_https_image_reachable(url: str, *, timeout_s: float = 10.0) -> dict[str, Any]:
+    """Verify via lightweight HTTPS HEAD/GET that an external image URL actually serves image/* bytes."""
+    import urllib.request
+
+    if not is_direct_https_image_url(url):
+        return {"ok": False, "status": 0, "content_type": "", "error": "Geçersiz veya güvensiz HTTPS görsel adresi."}
+    for method in ("HEAD", "GET"):
+        try:
+            req = urllib.request.Request(
+                url,
+                method=method,
+                headers={"User-Agent": "Yaver-Linux/visual-transfer", "Range": "bytes=0-64"} if method == "GET" else {"User-Agent": "Yaver-Linux/visual-transfer"},
+            )
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                status = int(getattr(resp, "status", 200) or 200)
+                ctype = str(resp.headers.get("Content-Type") or "").lower()
+                if 200 <= status < 300 and ("image/" in ctype or url.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif"))):
+                    return {"ok": True, "status": status, "content_type": ctype, "error": ""}
+        except Exception as exc:
+            if method == "GET":
+                return {"ok": False, "status": 0, "content_type": "", "error": str(exc)[:140]}
+    return {"ok": False, "status": 0, "content_type": "", "error": "Görsel URL'si doğrulanamadı."}
+
+
+def _multipart_encode(fields: dict[str, str], file_field: str, filename: str, content_type: str, data: bytes) -> tuple[bytes, str]:
+    import uuid
+    boundary = f"----YaverBoundary{uuid.uuid4().hex}"
+    chunks: list[bytes] = []
+    for k, v in fields.items():
+        chunks.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode("utf-8"))
+    chunks.append(
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; filename=\"{filename}\"\r\n"
+        f"Content-Type: {content_type}\r\n\r\n".encode("utf-8")
+    )
+    chunks.append(data)
+    chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
+def upload_image_to_external_host(
+    src_path: Path,
+    *,
+    work_dir: Path,
+    host_id: str = "catbox",
+    timeout_s: float = 30.0,
+) -> dict[str, Any]:
+    """Strip ALL EXIF/metadata locally and upload a permitted image to an allowlisted host, returning a verified HTTPS URL."""
+    import urllib.request
+
+    clean_path = strip_image_metadata_for_upload(src_path, work_dir)
+    data = clean_path.read_bytes()
+    if len(data) > 20 * 1024 * 1024:
+        raise ValueError("Görsel boyutu 20 MiB sınırını aşıyor.")
+
+    suffix = clean_path.suffix.lower()
+    ctype = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}.get(suffix, "image/png")
+    order = [host_id] + [k for k in _ALLOWED_UPLOAD_HOSTS if k != host_id]
+    errors: list[str] = []
+
+    for hid in order:
+        meta = _ALLOWED_UPLOAD_HOSTS.get(hid)
+        if not meta:
+            continue
+        fields = {"reqtype": "fileupload"}
+        if hid == "litterbox":
+            fields["time"] = "72h"
+        body, content_hdr = _multipart_encode(fields, "fileToUpload", f"yaver-visual{suffix}", ctype, data)
+        try:
+            req = urllib.request.Request(
+                meta["endpoint"],
+                data=body,
+                method="POST",
+                headers={"Content-Type": content_hdr, "User-Agent": "Yaver-Linux/visual-transfer"},
+            )
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                raw_url = resp.read(2048).decode("utf-8", "replace").strip()
+            if not is_direct_https_image_url(raw_url):
+                errors.append(f"{hid}: geçersiz URL döndü ({raw_url[:80]})")
+                continue
+            check = verify_https_image_reachable(raw_url, timeout_s=10.0)
+            if not check.get("ok"):
+                errors.append(f"{hid}: URL erişim doğrulaması başarısız ({check.get('error')})")
+                continue
+            return {
+                "ok": True,
+                "host_id": hid,
+                "host_label": meta["label"],
+                "url": raw_url,
+                "bbcode": f"[IMG]{raw_url}[/IMG]",
+                "markdown": f"![]({raw_url})",
+                "local_clean_path": str(clean_path),
+                "exif_stripped": True,
+                "reachable": True,
+                "content_type": check.get("content_type", ctype),
+                "transfer_pipeline": {
+                    "generated": True,
+                    "transferred": True,
+                    "embedded": False,
+                    "preview_verified": False,
+                },
+            }
+        except Exception as exc:
+            errors.append(f"{hid}: {str(exc)[:120]}")
+
+    raise RuntimeError("Harici görsel aktarımı başarısız: " + " | ".join(errors))

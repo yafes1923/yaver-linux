@@ -72,7 +72,7 @@ class VisualDiversityAndTransferTests(unittest.TestCase):
                 prompts_seen.append(full_prompt)
                 call_idx["n"] += 1
                 out = work_dir / f"gen_{call_idx['n']}.png"
-                if call_idx["n"] == 1:
+                if "kapak" in full_prompt.lower():
                     _make_sample_png(out, bg=(245, 242, 235), shape="boxes")
                 else:
                     _make_sample_png(out, bg=(235, 240, 248), shape="diagonal")

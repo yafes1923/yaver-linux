@@ -106,7 +106,7 @@ class YaverToolRuntime(AgentRuntime):
                 "office.export_pdf", "office.create_document", "office.create_spreadsheet", "office.create_presentation",
                 "files.write_text", "files.export_to_user_folder",
                 "video.render_timeline", "video.render_motion_graphic", "video.tts_export", "video.record_screen",
-                "media.generate_image", "media.edit_image",
+                "media.generate_image", "media.edit_image", "media.transfer_image",
             ):
                 for pk in ("pdf_path", "created_path", "absolute_path", "last_file", "path", "output_path", "destination", "file_path", "exported_path"):
                     pv = str(raw.get(pk) or "").strip()

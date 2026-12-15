@@ -164,6 +164,7 @@ def evaluate_generated_image_qa(
 
     ocr_executed = False
     ocr_lines: list[str] = []
+    clipped_text_count = 0
     if run_ocr:
         global _RAPIDOCR_ENGINE
         try:
@@ -172,11 +173,27 @@ def evaluate_generated_image_qa(
                 _RAPIDOCR_ENGINE = RapidOCR()
             res = _RAPIDOCR_ENGINE(str(image_path))
             txts = getattr(res, "txts", None)
+            boxes = getattr(res, "boxes", None)
             if txts:
                 ocr_lines = [str(t).strip() for t in txts if str(t).strip()]
+            if boxes is not None:
+                margin = 3.0
+                for box in boxes:
+                    try:
+                        xs = [float(pt[0]) for pt in box]
+                        ys = [float(pt[1]) for pt in box]
+                        if min(xs) < margin or min(ys) < margin or max(xs) > (w - margin) or max(ys) > (h - margin):
+                            clipped_text_count += 1
+                    except Exception:
+                        continue
             ocr_executed = True
         except Exception:
             ocr_executed = False
+
+    if clipped_text_count > 0:
+        warnings_tr.append(
+            f"Görsel kenarlarında taşan/kesilen metin algılandı ({clipped_text_count} bölge); daha geniş kenar boşluğuyla yeniden üret."
+        )
 
     joined_ocr = " ".join(ocr_lines).strip()
     ref_tokens = {
@@ -186,7 +203,7 @@ def evaluate_generated_image_qa(
         tok for tok in re.findall(r"[a-zA-ZçğıöşüÇĞİÖŞÜ0-9]{4,}", joined_ocr.casefold())
     }
     relevance_hits = len(ref_tokens & ocr_tokens) if (ref_tokens and ocr_tokens) else 0
-    if ocr_executed and ref_tokens and ocr_lines and relevance_hits == 0:
+    if ocr_executed and ref_tokens and len(ocr_tokens) >= 2 and relevance_hits == 0:
         warnings_tr.append("Görseldeki OCR metni istenen konu/bölüm anahtar sözcükleriyle eşleşmedi; bölüm ilişkisini denetle.")
 
     return {
@@ -195,6 +212,7 @@ def evaluate_generated_image_qa(
         "contrast_std": contrast_std,
         "ocr_executed": ocr_executed,
         "detected_text_count": len(ocr_lines),
+        "clipped_text_count": clipped_text_count,
         "detected_text_sample": joined_ocr[:180],
         "section_relevance_hits": relevance_hits,
         "warnings_tr": warnings_tr,
@@ -793,144 +811,171 @@ class MediaGenerationService:
         dest_path = out_dir / f"{stem}-{stamp}-{uuid.uuid4().hex[:4]}.{ext}"
 
         errors: list[str] = []
+        max_qa_retries = 1
         for prov in self._preferred_provider_order(provider):
-            with tempfile.TemporaryDirectory(prefix="yaver-img-gen-") as td:
-                os.chmod(td, 0o700)
-                try:
-                    if prov == "codex":
-                        raw_path, revised = self._codex_gen(
-                            full_prompt,
-                            work_dir=Path(td),
-                            transparent_background=bool(transparent_background),
-                            cancel_event=cancel_event,
+            attempt_prompt = full_prompt
+            for attempt_idx in range(max_qa_retries + 1):
+                with tempfile.TemporaryDirectory(prefix="yaver-img-gen-") as td:
+                    os.chmod(td, 0o700)
+                    try:
+                        if prov == "codex":
+                            raw_path, revised = self._codex_gen(
+                                attempt_prompt,
+                                work_dir=Path(td),
+                                transparent_background=bool(transparent_background),
+                                cancel_event=cancel_event,
+                            )
+                            provider_label = "ChatGPT Plus (Codex yerleşik görsel üretimi)"
+                        else:
+                            raw_path, revised = self._agy_gen(
+                                attempt_prompt,
+                                work_dir=Path(td),
+                                transparent_background=bool(transparent_background),
+                                cancel_event=cancel_event,
+                            )
+                            provider_label = "Google AI Pro (Antigravity · Nano Banana)"
+                        attempt_dest = (
+                            dest_path if attempt_idx == 0
+                            else dest_path.with_name(f"{dest_path.stem}-r{attempt_idx}{dest_path.suffix}")
                         )
-                        provider_label = "ChatGPT Plus (Codex yerleşik görsel üretimi)"
-                    else:
-                        raw_path, revised = self._agy_gen(
-                            full_prompt,
-                            work_dir=Path(td),
-                            transparent_background=bool(transparent_background),
-                            cancel_event=cancel_event,
+                        final_path = _convert_image_format(raw_path, attempt_dest, fmt)
+                        size_bytes = final_path.stat().st_size
+                        file_uri = final_path.resolve().as_uri()
+                        # Mandatory image integrity & preview verification: NEVER return verified=True if preview fails!
+                        preview_data_url, dims = _build_vision_preview_data_url(final_path)
+                        if not preview_data_url or not dims:
+                            raise RuntimeError("Üretilen görsel önizleme doğrulamasından geçemedi.")
+                        out_sha = _sha256_file(final_path)
+                        compare_paths: list[Path] = []
+                        for prev in (previous_image_paths or []):
+                            pp = Path(str(prev)).expanduser()
+                            if pp.is_file() and pp.resolve() != final_path.resolve():
+                                compare_paths.append(pp)
+                        for rec in self._recent_generated[-4:]:
+                            pp = Path(str(rec.get("path") or ""))
+                            if pp.is_file() and pp.resolve() != final_path.resolve() and pp not in compare_paths:
+                                compare_paths.append(pp)
+                        sim_results: list[dict[str, Any]] = []
+                        for pp in compare_paths[:4]:
+                            try:
+                                sim_results.append(compute_image_similarity(final_path, pp))
+                            except Exception:
+                                pass
+                        worst_sim = max(sim_results, key=lambda x: (x.get("too_similar", False), x.get("dhash_similarity", 0.0)), default=None)
+                        diversity_warning = str((worst_sim or {}).get("warning_tr") or "")
+                        automated_qa = evaluate_generated_image_qa(
+                            final_path,
+                            prompt=clean_prompt,
+                            section_title=section_title,
+                            run_ocr=bool(dims and max(dims) >= 512),
                         )
-                        provider_label = "Google AI Pro (Antigravity · Nano Banana)"
-                    final_path = _convert_image_format(raw_path, dest_path, fmt)
-                    size_bytes = final_path.stat().st_size
-                    file_uri = final_path.resolve().as_uri()
-                    # Mandatory image integrity & preview verification: NEVER return verified=True if preview fails!
-                    preview_data_url, dims = _build_vision_preview_data_url(final_path)
-                    if not preview_data_url or not dims:
-                        raise RuntimeError("Üretilen görsel önizleme doğrulamasından geçemedi.")
-                    out_sha = _sha256_file(final_path)
-                    compare_paths: list[Path] = []
-                    for prev in (previous_image_paths or []):
-                        pp = Path(str(prev)).expanduser()
-                        if pp.is_file() and pp.resolve() != final_path.resolve():
-                            compare_paths.append(pp)
-                    for rec in self._recent_generated[-4:]:
-                        pp = Path(str(rec.get("path") or ""))
-                        if pp.is_file() and pp.resolve() != final_path.resolve() and pp not in compare_paths:
-                            compare_paths.append(pp)
-                    sim_results: list[dict[str, Any]] = []
-                    for pp in compare_paths[:4]:
-                        try:
-                            sim_results.append(compute_image_similarity(final_path, pp))
-                        except Exception:
-                            pass
-                    worst_sim = max(sim_results, key=lambda x: (x.get("too_similar", False), x.get("dhash_similarity", 0.0)), default=None)
-                    self._recent_generated.append({
-                        "path": str(final_path),
-                        "style_palette": chosen_style_key,
-                        "role": role_clean or "general",
-                        "visual_type": vtype_clean or preset_key,
-                        "section_title": str(section_title or "")[:80],
-                    })
-                    if len(self._recent_generated) > 12:
-                        self._recent_generated = self._recent_generated[-12:]
-                    diversity_warning = str((worst_sim or {}).get("warning_tr") or "")
-                    automated_qa = evaluate_generated_image_qa(
-                        final_path,
-                        prompt=clean_prompt,
-                        section_title=section_title,
-                        run_ocr=bool(dims and max(dims) >= 512),
-                    )
-                    qa_warnings = list(automated_qa.get("warnings_tr") or [])
-                    if diversity_warning:
-                        qa_warnings.insert(0, diversity_warning)
-                    return {
-                        "ok": True,
-                        "verified": True,
-                        "provider": prov,
-                        "provider_label": provider_label,
-                        "path": str(final_path),
-                        "absolute_path": str(final_path),
-                        "format": fmt,
-                        "preset": preset_key,
-                        "dimensions": dims,
-                        "size_bytes": size_bytes,
-                        "visual_qa": {
+                        qa_warnings = list(automated_qa.get("warnings_tr") or [])
+                        if diversity_warning:
+                            qa_warnings.insert(0, diversity_warning)
+                        too_sim = bool((worst_sim or {}).get("too_similar", False))
+                        qa_passed = bool(automated_qa.get("passed", True)) and not too_sim
+                        if not qa_passed and attempt_idx < max_qa_retries:
+                            # Automatically regenerate once with explicit corrective visual guidance
+                            correction = "; ".join(qa_warnings[:3])
+                            attempt_prompt = (
+                                full_prompt
+                                + f"\nMandatory QA retry correction: Previous draft had issues ({correction}). "
+                                "Create a clearly distinct composition, different color palette, generous >=10% outer margins, "
+                                "crisp legible Turkish text with zero edge clipping or overlap."
+                            )
+                            continue
+                        self._recent_generated.append({
+                            "path": str(final_path),
+                            "style_palette": chosen_style_key,
                             "role": role_clean or "general",
                             "visual_type": vtype_clean or preset_key,
-                            "style_palette": chosen_style_key,
                             "section_title": str(section_title or "")[:80],
-                            "similarity_checked": bool(sim_results),
-                            "too_similar": bool((worst_sim or {}).get("too_similar", False)),
-                            "max_dhash_similarity": float((worst_sim or {}).get("dhash_similarity", 0.0)),
-                            "max_color_similarity": float((worst_sim or {}).get("color_similarity", 0.0)),
-                            "diversity_warning_tr": diversity_warning,
-                            "automated_qa": automated_qa,
-                            "warnings_tr": qa_warnings,
-                            "semantic_qa_checklist_tr": [
-                                "Anlamsal benzerlik: Önceki görsellerle aynı fikir/kompozisyonu tekrarlıyor mu?",
-                                "Bilgi değeri: İlgili bölümün somut bilgisini net biçimde açıklıyor mu?",
-                                "Kompozisyon ve okunabilirlik: Taşma, kesilme, üst üste binme veya küçük okunaksız yazı var mı?",
-                                "Türkçe yazım: Tüm başlık ve etiketlerde Türkçe karakterler ve imla doğru mu?",
-                                "Bölümle ilişki: Yerleştirileceği bölümle doğrudan bağlantılı mı?",
-                            ],
-                        },
-                        "transfer_pipeline": {
-                            "generated": True,
-                            "transferred": False,
-                            "embedded": False,
-                            "preview_verified": False,
-                            "recommended_methods": [
-                                "browser.upload_file",
-                                "desktop.file_dialog_select",
-                                "desktop.paste_image",
-                                "external_url_with_consent",
-                            ],
-                        },
-                        "provenance": {
-                            "tool_id": "codex.imageGeneration" if prov == "codex" else "agy.image-generator",
+                        })
+                        if len(self._recent_generated) > 12:
+                            self._recent_generated = self._recent_generated[-12:]
+                        return {
+                            "ok": True,
+                            "verified": qa_passed,
+                            "qa_passed": qa_passed,
+                            "retried": attempt_idx > 0,
+                            "attempts": attempt_idx + 1,
                             "provider": prov,
-                            "sha256": out_sha,
-                            "verified_ai_output": True,
-                        },
-                        "revised_prompt": revised[:400],
-                        "image_data_url": preview_data_url,
-                        "qa_required": True,
-                        "images": [
-                            {
-                                "image_url": file_uri,
-                                "local_path": str(final_path),
-                                "source_url": file_uri,
-                                "title": clean_prompt[:90],
-                                "rights": f"Özgün yapay zekâ görseli · {provider_label}",
-                                "domain": "Yerel dosya",
+                            "provider_label": provider_label,
+                            "path": str(final_path),
+                            "absolute_path": str(final_path),
+                            "format": fmt,
+                            "preset": preset_key,
+                            "dimensions": dims,
+                            "size_bytes": size_bytes,
+                            "visual_qa": {
+                                "role": role_clean or "general",
+                                "visual_type": vtype_clean or preset_key,
+                                "style_palette": chosen_style_key,
+                                "section_title": str(section_title or "")[:80],
+                                "similarity_checked": bool(sim_results),
+                                "too_similar": too_sim,
+                                "max_dhash_similarity": float((worst_sim or {}).get("dhash_similarity", 0.0)),
+                                "max_color_similarity": float((worst_sim or {}).get("color_similarity", 0.0)),
+                                "diversity_warning_tr": diversity_warning,
+                                "automated_qa": automated_qa,
+                                "qa_passed": qa_passed,
+                                "retried": attempt_idx > 0,
+                                "warnings_tr": qa_warnings,
+                                "semantic_qa_checklist_tr": [
+                                    "Anlamsal benzerlik: Önceki görsellerle aynı fikir/kompozisyonu tekrarlıyor mu?",
+                                    "Bilgi değeri: İlgili bölümün somut bilgisini net biçimde açıklıyor mu?",
+                                    "Kompozisyon ve okunabilirlik: Taşma, kesilme, üst üste binme veya küçük okunaksız yazı var mı?",
+                                    "Türkçe yazım: Tüm başlık ve etiketlerde Türkçe karakterler ve imla doğru mu?",
+                                    "Bölümle ilişki: Yerleştirileceği bölümle doğrudan bağlantılı mı?",
+                                ],
+                            },
+                            "transfer_pipeline": {
                                 "generated": True,
-                            }
-                        ],
-                        "summary": (
-                            f"Özgün görsel üretildi ve kaydedildi: {final_path.name} "
-                            f"({preset_meta['label_tr']}, stil={chosen_style_key}, {fmt.upper()}, {size_bytes // 1024} KiB · {provider_label}). "
-                            + (f"UYARI: {diversity_warning} " if diversity_warning else "")
-                            + "Görevi bitirmeden önce eklenen görsel önizlemesini incele (benzerlik, okunabilirlik, bilgi değeri, "
-                            "Türkçe yazım ve bölümle ilişki); hedef editöre aktar, yerleştiğini ve gerçek önizlemede göründüğünü ayrı ayrı doğrula."
-                        ),
-                    }
-                except InterruptedError:
-                    return {"ok": False, "verified": False, "cancelled": True, "error": "Görsel üretimi iptal edildi."}
-                except Exception as exc:
-                    errors.append(f"{prov}: {exc}")
+                                "transferred": False,
+                                "embedded": False,
+                                "preview_verified": False,
+                                "recommended_methods": [
+                                    "browser.upload_file",
+                                    "desktop.file_dialog_select",
+                                    "desktop.paste_image",
+                                    "media.transfer_image",
+                                ],
+                            },
+                            "provenance": {
+                                "tool_id": "codex.imageGeneration" if prov == "codex" else "agy.image-generator",
+                                "provider": prov,
+                                "sha256": out_sha,
+                                "verified_ai_output": True,
+                            },
+                            "revised_prompt": revised[:400],
+                            "image_data_url": preview_data_url,
+                            "qa_required": True,
+                            "images": [
+                                {
+                                    "image_url": file_uri,
+                                    "local_path": str(final_path),
+                                    "source_url": file_uri,
+                                    "title": clean_prompt[:90],
+                                    "rights": f"Özgün yapay zekâ görseli · {provider_label}",
+                                    "domain": "Yerel dosya",
+                                    "generated": True,
+                                }
+                            ],
+                            "summary": (
+                                f"Özgün görsel üretildi ve kaydedildi: {final_path.name} "
+                                f"({preset_meta['label_tr']}, stil={chosen_style_key}, {fmt.upper()}, {size_bytes // 1024} KiB · {provider_label}"
+                                + (f", QA denemesi={attempt_idx + 1}" if attempt_idx > 0 else "")
+                                + "). "
+                                + (f"UYARI: {'; '.join(qa_warnings[:2])} " if qa_warnings else "Otomatik kalite ve benzerlik denetiminden geçti. ")
+                                + "Hedef editöre aktar (`desktop.file_dialog_select` / `desktop.paste_image` / `media.transfer_image`), "
+                                "bölüm arasına yerleştir ve gerçek önizlemede göründüğünü doğrula."
+                            ),
+                        }
+                    except InterruptedError:
+                        return {"ok": False, "verified": False, "cancelled": True, "error": "Görsel üretimi iptal edildi."}
+                    except Exception as exc:
+                        errors.append(f"{prov}: {exc}")
+                        break
 
         return {
             "ok": False,
@@ -1051,6 +1096,77 @@ class MediaGenerationService:
             "summary": "Görsel düzenleme tamamlanamadı; orijinal dosya değiştirilmedi.",
         }
 
+    def transfer_image(
+        self,
+        *,
+        path: str = "",
+        url: str = "",
+        mode: str = "external_host",
+        host_id: str = "catbox",
+    ) -> dict[str, Any]:
+        """Prepare a local generated image (EXIF-stripped) or transfer to an allowlisted external host / verify HTTPS URL."""
+        from .visual_transfer import (
+            strip_image_metadata_for_upload,
+            upload_image_to_external_host,
+            verify_https_image_reachable,
+        )
+
+        m = str(mode or "external_host").strip().lower()
+        if m == "verify_url":
+            check = verify_https_image_reachable(url)
+            if not check.get("ok"):
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "url": url,
+                    "error": check.get("error") or "Görsel URL'si doğrulanamadı.",
+                    "summary": f"Görsel URL'si doğrulanamadı: {check.get('error')}",
+                }
+            return {
+                "ok": True,
+                "verified": True,
+                "url": url,
+                "bbcode": f"[IMG]{url}[/IMG]",
+                "markdown": f"![]({url})",
+                "content_type": check.get("content_type", ""),
+                "transfer_pipeline": {
+                    "generated": True,
+                    "transferred": True,
+                    "embedded": False,
+                    "preview_verified": False,
+                },
+                "summary": f"HTTPS görsel adresi doğrulandı ({check.get('content_type') or 'image'}): {url}",
+            }
+
+        src = Path(str(path or "").strip()).expanduser().resolve()
+        if not src.is_file() or src.is_symlink():
+            return {"ok": False, "verified": False, "error": f"Görsel dosyası bulunamadı: {src}"}
+
+        out_dir = self._resolve_output_dir() / "transfer-clean"
+        if m == "prepare_local":
+            clean_path = strip_image_metadata_for_upload(src, out_dir)
+            return {
+                "ok": True,
+                "verified": True,
+                "local_clean_path": str(clean_path),
+                "exif_stripped": True,
+                "transfer_pipeline": {
+                    "generated": True,
+                    "transferred": False,
+                    "embedded": False,
+                    "preview_verified": False,
+                },
+                "summary": f"EXIF temizlenmiş yerel görsel aktarıma hazır: {clean_path.name}",
+            }
+
+        res = upload_image_to_external_host(src, work_dir=out_dir, host_id=str(host_id or "catbox"))
+        res["verified"] = True
+        res["summary"] = (
+            f"EXIF temizlenmiş görsel {res['host_label']} üzerine aktarıldı ve erişimi doğrulandı: {res['url']} "
+            f"(BBCode: {res['bbcode']}). Şimdi ilgili bölüm arasına yerleştir ve gerçek önizlemede göründüğünü doğrula."
+        )
+        return res
+
     def video_capabilities(self, *, probe_live: bool = False) -> dict[str, Any]:
         """Üretken medya/video erişimini gerçek protokol keşfiyle dürüstçe raporlar ve FFmpeg Video Stüdyosu durumunu döndürür."""
         rep = probe_subscription_media_capabilities(
@@ -1151,6 +1267,39 @@ class MediaGenerationService:
                     transparent_background=bool(p.get("transparent_background", False)),
                     provider=p.get("provider", "auto"),
                     cancel_event=h.cancel_event,
+                ),
+                source="media_generation",
+            ),
+            CapabilitySpec(
+                name="media.transfer_image",
+                title_tr="Görseli hedef editöre aktarmaya hazırla veya doğrulanmış URL üret",
+                description_tr=(
+                    "Üretilen yerel görselin EXIF/meta verisini temizleyip hedef editöre aktarılabilir hâle getirir. "
+                    "`mode='prepare_local'` yerel yükleme/pano için temiz kopya verir; `mode='external_host'` "
+                    "yerleşik yükleme/yapıştırma desteklemeyen editörler için izinli harici servise yükleyip "
+                    "doğrulanmış HTTPS URL ve BBCode (`[IMG]...[/IMG]`) döndürür; `mode='verify_url'` güvenilir "
+                    "kaynak görsel/GIF URL'sini doğrular."
+                ),
+                category="media",
+                risk=RiskLevel.LOW,
+                read_only=False,
+                reversible=True,
+                idempotent=False,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "maxLength": 500},
+                        "url": {"type": "string", "maxLength": 1000},
+                        "mode": {"type": "string", "enum": ["prepare_local", "external_host", "verify_url"]},
+                        "host_id": {"type": "string", "enum": ["catbox", "litterbox"]},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.transfer_image(
+                    path=str(p.get("path") or ""),
+                    url=str(p.get("url") or ""),
+                    mode=str(p.get("mode") or "external_host"),
+                    host_id=str(p.get("host_id") or "catbox"),
                 ),
                 source="media_generation",
             ),

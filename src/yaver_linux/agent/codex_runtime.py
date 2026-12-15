@@ -93,6 +93,7 @@ CORE_TOP_LEVEL_CAPABILITIES: frozenset[str] = frozenset({
     "web.read_pages",
     "media.generate_image",
     "media.edit_image",
+    "media.transfer_image",
     "research.news_digest",
     "research.ai_benchmarks",
     "weather.forecast",
@@ -222,7 +223,7 @@ _NAMESPACE_MAP: dict[str, tuple[str, str]] = {
     "desktop": ("desktop_extra", "Ek KDE Wayland pencere, erişilebilirlik (AT-SPI) ve fiziksel giriş araçları."),
     "documents": ("documents", "PDF, DOCX, arşiv (ZIP/TAR) ve belge okuma/dönüştürme araçları."),
     "archive": ("documents", "PDF, DOCX, arşiv (ZIP/TAR) ve belge okuma/dönüştürme araçları."),
-    "media": ("media", "Üretken görsel üretimi/düzenlemesi (media.generate_image, media.edit_image) ve MPRIS medya oynatıcı denetim araçları."),
+    "media": ("media", "Üretken görsel üretimi/düzenlemesi/aktarımı (media.generate_image, media.edit_image, media.transfer_image) ve MPRIS medya oynatıcı denetim araçları."),
     "video": ("video", "Yerel video üretimi (KDE Wayland ekran kaydı, TTS seslendirme/altyazı, hareketli grafik/kapak, FFmpeg kurgu/MP4, kalite doğrulama)."),
     "automation": ("automation", "Zamanlanmış, yinelenen, koşullu ve çok adımlı kalıcı görevler ile Yaver Guardian izleme araçları."),
     "security": ("automation", "Zamanlanmış, yinelenen, koşullu ve çok adımlı kalıcı görevler ile Yaver Guardian izleme araçları."),
@@ -525,12 +526,13 @@ def build_base_instructions() -> str:
         "Mevcut taslakta kullanıcı bu turda açıkça sil/temizle/üzerine yaz dediyse o talimatı doğrudan uygula (AT-SPI/DOM yoksa yedekleme yüzünden durma; istersen Ctrl+A/Ctrl+C/`clipboard_read` ile hızlı yerel yedek al). Açık silme talimatı yoksa önce DOM/AT-SPI veya klavye+pano (`Ctrl+A`, `Ctrl+C`, `clipboard_read` → `files_write_text`) ile yedekle, doğrula ve devam et. "
         "Diskteki düzenleme pencere içeriğini kanıtlamaz; açık pencereyle karşılaştır, dış değişiklikte kaydedilmemiş düzenlemeleri koru. "
         "Güvenli Yeniden Yükle ile aynı hedefte metni yeniden oku; benzer başlıklı başka pencereyi kanıt sayma. "
-        "Tarayıcı editöründe önce DOM/AT-SPI. Zengin metni `desktop_type_text(html=...)` ile sun; `html_offered` önizleme kanıtı değildir. "
+        "Tarayıcı editöründe önce DOM/AT-SPI. Zengin metni `desktop_type_text(html=...)` veya XenForo/BBCode editörlerinde doğrudan BBCode (`[SIZE=5][B][COLOR=#0ea5e9]Başlık[/COLOR][/B][/SIZE]`, `[CODE=bash]...[/CODE]`, `[IMG]https://...[/IMG]`, `[URL=...]...[/URL]`) ile sun; `html_offered` önizleme kanıtı değildir. "
         "Paylaşım etkin ama kare gelmiyorsa yeniden paylaşım onayı isteme. "
         "Biçim kaybolursa araç çubuğu/BBCode/klavye kullan. Görsel için hedefi incele. İzole tarayıcıda browser_aria_snapshot transfer_candidates yalnız ipucudur. "
-        "Pano, dosya seçici, desteklenen bırakma alanı veya izinli mevcut HTTPS görsel adresini değerlendir. "
+        "Pano, dosya seçici (`desktop_file_dialog_select`), desteklenen bırakma alanı veya izinli harici aktarım (`media_transfer_image` → EXIF temizlenmiş doğrulanmış HTTPS `[IMG]...[/IMG]`) yollarını hedef editörün yeteneğine göre dinamik seç. "
+        "Bir aktarım yöntemi başarısız olursa aynı yöntemi tekrarlama, anında çalışan alternatife geç. Görselleri konu sonunda toplama; ilgili bölümlerin arasına yerleştir. "
         "Dosya seçimi, bırakma ve yapıştırma anında yükleme başlatabilir. Hedef ve veri için izin olmadan aktarma, "
-        "izinsiz harici barındırmaya yükleme. Pano sunumu veya dosya seçimi yerleşim kanıtı sayılmaz. "
+        "izinsiz harici barındırmaya yükleme. Pano sunumu veya dosya seçimi yerleşim kanıtı sayılmaz; gerçek önizlemede doğrula. "
         "Önizlemede browser_verify_preview_images ile sayı ve yüklemeyi denetle. Başlıkları ve görselleri tamamlayıp tüm taslağı görsel olarak doğrula. "
         "Yaver tanıtımında salt-okunur `desktop_navigate_yaver_showcase` kullan. "
         "Dış gönderimde `purpose`ta düğmeyi adlandır; Tam Yetki V3 kapsamı denetler (kapsam içi yürütülür, kapsam dışı onay ister). "
@@ -1853,7 +1855,7 @@ class CodexAppServerRuntime(AgentRuntime):
                 "office.export_pdf", "office.create_document", "office.create_spreadsheet", "office.create_presentation",
                 "files.write_text", "files.patch_text", "files.export_to_user_folder", "web.download_file",
                 "video.render_timeline", "video.render_motion_graphic", "video.tts_export", "video.record_screen",
-                "media.generate_image", "media.edit_image",
+                "media.generate_image", "media.edit_image", "media.transfer_image",
             ):
                 for pk in ("pdf_path", "created_path", "absolute_path", "last_file", "path", "output_path", "destination", "file_path", "exported_path"):
                     pv = str(raw_data.get(pk) or "").strip()

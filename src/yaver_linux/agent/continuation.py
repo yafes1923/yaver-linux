@@ -553,8 +553,8 @@ _METHOD_FAMILIES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("hedef öğeyi metniyle bul (`browser_discover_elements` / ekranda bölge yakınlaştırma `desktop_inspect_region` "
      "zoom)", ("browser.discover_elements",)),
     ("görsel/dosya aktarımı için alternatif yol dene (aynı başarısız yapıştırmayı tekrarlama: `browser_upload_file`, "
-     "`desktop_file_dialog_select`, `desktop_paste_image` veya kullanıcı izniyle doğrulanmış harici görsel URL'si)",
-     ("desktop.paste_image", "browser.upload_file", "desktop.file_dialog_select")),
+     "`desktop_file_dialog_select`, `desktop_paste_image` veya izinli harici aktarım `media_transfer_image`)",
+     ("desktop.paste_image", "browser.upload_file", "desktop.file_dialog_select", "media.transfer_image")),
     ("görsel kalite/çeşitlilik uyarısında farklı kompozisyon ve görsel türüyle yeniden üret (`media_generate_image` / `media_edit_image`)",
      ("media.generate_image", "media.edit_image")),
     ("Yaver'in kendi arayüzünü tanıtım/gösterim amacıyla salt-okunur gezmek için `desktop_navigate_yaver_showcase` kullan "
@@ -872,10 +872,18 @@ class CompletionLedger:
             text, rt_records, plan_items, unresolved_items, self.user_prompt,
             verified_steps=self.checked_steps)
         if plan_blocked:
-            self.open.update({c.key: c.title for c in found})
-            self.open.update(contract_gaps)
-            return ContinuationDecision(False, reason="plan_blocked", blocker_detected=True,
-                                        detected_issues=list(self.open.values()))
+            # If the agent marked a plan step blocked on round 0 WITHOUT any hard system/security blocker
+            # (no Polkit/CAPTCHA/login/quota/tool denial), allow ONE autonomous strategy-switch continuation
+            # instead of abandoning the task with open criteria!
+            has_hard_block = bool(_HARD_BLOCKER_RE.search(text))
+            if not has_hard_block and self.rounds == 0 and (found or contract_gaps):
+                plan_blocked = False
+                self._force_strategy_switch = True
+            else:
+                self.open.update({c.key: c.title for c in found})
+                self.open.update(contract_gaps)
+                return ContinuationDecision(False, reason="plan_blocked", blocker_detected=True,
+                                            detected_issues=list(self.open.values()))
         # Criteria come only from the latest state, so whatever is open now is genuinely open.
         current = {c.key: c.title for c in found}
         current.update(contract_gaps)
