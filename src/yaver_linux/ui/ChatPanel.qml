@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Dialogs
 import QtQuick.Layouts
+import QtQuick.Window
 
 Rectangle {
     id: panel; objectName: "chatPanel"
@@ -771,15 +772,31 @@ Rectangle {
             }
         }
         Rectangle {
+            id: composerFrame
             objectName: "composerFrame"
-            Layout.fillWidth: true; implicitHeight: Math.max(66, Math.min(150, composer.contentHeight + 22)); radius: 18
+            readonly property real hostWindowHeight: panel.Window.window && panel.Window.window.height > 0
+                ? panel.Window.window.height
+                : panel.height
+            readonly property real minComposerHeight: 66
+            readonly property real maxComposerHeight: Math.max(minComposerHeight, Math.floor(hostWindowHeight * 0.40))
+            readonly property real contentNeededHeight: Math.ceil(
+                composer.contentHeight + composer.topPadding + composer.bottomPadding + 18
+            )
+            readonly property bool isOverflowing: contentNeededHeight > maxComposerHeight
+            Layout.fillWidth: true
+            Layout.minimumHeight: minComposerHeight
+            Layout.maximumHeight: maxComposerHeight
+            Layout.preferredHeight: Math.max(minComposerHeight, Math.min(maxComposerHeight, contentNeededHeight))
+            implicitHeight: Layout.preferredHeight
+            radius: 18
             color: theme.inputBg; border.color: composer.activeFocus ? theme.accent : theme.border
             RowLayout {
                 anchors.fill: parent; anchors.margins: 9; spacing: 8
                 Button {
                     id: attachButton
                     objectName: "attachFileButton"
-                    Layout.alignment: Qt.AlignVCenter
+                    Layout.alignment: Qt.AlignBottom
+                    Layout.bottomMargin: 5
                     implicitWidth: 38; implicitHeight: 38
                     enabled: !backend.busy
                     background: Rectangle {
@@ -800,14 +817,58 @@ Rectangle {
                     onClicked: attachDialog.open()
                 }
                 UiScrollView {
+                    id: composerScroll
+                    objectName: "composerScrollView"
                     Layout.fillWidth: true; Layout.fillHeight: true
+                    clip: true
+                    rightPadding: composerFrame.isOverflowing ? 12 : 0
+                    contentWidth: availableWidth
+                    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                    ScrollBar.vertical.policy: composerFrame.isOverflowing ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+                    function ensureCursorVisible() {
+                        var flick = composerScroll.contentItem
+                        if (!flick || flick.contentY === undefined)
+                            return
+                        var viewH = composerScroll.availableHeight
+                        if (viewH <= 0)
+                            return
+                        var totalH = Math.max(flick.contentHeight || 0, composer.implicitHeight || 0)
+                        var maxY = Math.max(0, totalH - viewH)
+                        if (maxY <= 0 || composer.text.length === 0) {
+                            if (flick.contentY !== 0)
+                                flick.contentY = 0
+                            return
+                        }
+                        var rect = composer.cursorRectangle
+                        var top = rect.y - 6
+                        var bottom = rect.y + rect.height + 6
+                        if (top < flick.contentY) {
+                            flick.contentY = Math.max(0, top)
+                        } else if (bottom > flick.contentY + viewH) {
+                            flick.contentY = Math.min(maxY, bottom - viewH)
+                        } else if (flick.contentY > maxY) {
+                            flick.contentY = maxY
+                        }
+                    }
+                    Component.onCompleted: {
+                        if (contentItem && contentItem.boundsBehavior !== undefined) {
+                            contentItem.boundsBehavior = Flickable.StopAtBounds
+                            contentItem.flickableDirection = Flickable.VerticalFlick
+                        }
+                    }
+                    onAvailableHeightChanged: Qt.callLater(ensureCursorVisible)
+                    onAvailableWidthChanged: Qt.callLater(ensureCursorVisible)
                     SettingArea {
                         id: composer; objectName: "messageComposer"
+                        width: composerScroll.availableWidth
                         Accessible.name: "Mesaj yazma kutusu"
                         placeholderText: backend.attachments.pendingCount > 0 ? "Ekler hakkında bir soru yaz veya doğrudan gönder…" : "Yaver'e bir şey sor…"
                         placeholderTextColor: theme.subtle; color: theme.text; font.pixelSize: 13
-                        wrapMode: TextEdit.Wrap; selectByMouse: true
+                        wrapMode: TextEdit.Wrap; selectByMouse: true; selectByKeyboard: true
                         background: null
+                        onCursorRectangleChanged: Qt.callLater(composerScroll.ensureCursorVisible)
+                        onTextChanged: Qt.callLater(composerScroll.ensureCursorVisible)
+                        onActiveFocusChanged: if (activeFocus) Qt.callLater(composerScroll.ensureCursorVisible)
                         Keys.onPressed: function(event) {
                             if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_V) {
                                 if (backend.pasteClipboardImage()) {
@@ -823,6 +884,8 @@ Rectangle {
                     }
                 }
                 ActionButton {
+                    Layout.alignment: Qt.AlignBottom
+                    Layout.bottomMargin: 5
                     readonly property bool canChooseMonitor: backend.screenNeedsMonitorChoice && composer.text.trim().length > 0
                     readonly property bool canRedirect: backend.canRedirectTurn && composer.text.trim().length > 0
                     text: canRedirect ? "Yönlendir" : backend.busy && !canChooseMonitor ? "Yanıtı durdur" : "Gönder"
