@@ -243,7 +243,8 @@ class GuardianAndHelpersTests(unittest.TestCase):
         )
 
         emitted: list[dict] = []
-        mon = RealtimeGuardianMonitor(on_finding=emitted.append, cooldown_s=0.0)
+        mon = RealtimeGuardianMonitor(on_finding=emitted.append)
+        mon._cooldown_s = 0.0
         meta = {
             "category": "password_store",
             "tag": "gnupg",

@@ -76,7 +76,7 @@ _TRUSTED_SYSTEM_BIN_PREFIXES = (
 )
 
 _TRANSIENT_STORE_TEMP_RE = re.compile(
-    r"(?i)^(?:\.#lk[0-9a-f]+\..*|\.temp-[a-z0-9_-]+|.*\.temp-[a-z0-9_-]+|.*\.tmp|.*\.lock|.*\.new|.*\.bak|.*-journal|.*-wal|.*-shm|.*\.lck|~.*)$"
+    r"(?i)^(?:\.#lk(?:0x)?[0-9a-f]+\..*|\.temp-[a-z0-9_-]+|.*\.temp-[a-z0-9_-]+|.*\.tmp|.*\.lock|.*\.new|.*\.bak|.*-journal|.*-wal|.*-shm|.*\.lck|~.*)$"
 )
 # Non-secret GnuPG metadata/lock files initialized on normal `/usr/bin/gpg` invocation
 # (NEVER includes private-keys-v1.d/* or secring.gpg — those ALWAYS remain critical!)
