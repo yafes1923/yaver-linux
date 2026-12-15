@@ -278,6 +278,26 @@ class ComponentUpdateBridge(QObject):
     def codexInstallMethodLabel(self):
         return detect_codex_install_method().get("label_tr", "")
 
+    def set_app_update_manager(self, manager) -> None:
+        self._service.app_update_manager = manager
+
+    @Property("QVariantMap", notify=changed)
+    def gpgKeyHealth(self):
+        row = next((r for r in self.rows if r.get("id") == "yaver-helpers"), None)
+        if row and isinstance(row.get("gpg_health"), dict):
+            return dict(row["gpg_health"])
+        return {}
+
+    @Property(int, notify=changed)
+    def eligibleCentralUpdateCount(self):
+        if not self._allowed:
+            return 0
+        from .central_update_providers import CENTRAL_COMPONENT_IDS
+        return sum(
+            1 for r in self.rows
+            if r.get("id") in CENTRAL_COMPONENT_IDS and bool(r.get("updatable"))
+        )
+
     @Property(int, notify=changed)
     def eligibleVenvUpdateCount(self):
         if not self._allowed:
@@ -292,7 +312,8 @@ class ComponentUpdateBridge(QObject):
         if not self._allowed:
             return 0
         return (
-            (1 if self.candidateReady else 0)
+            int(self.eligibleCentralUpdateCount)
+            + (1 if self.candidateReady else 0)
             + (1 if self.browserCandidateReady else 0)
             + (1 if self.codexCandidateReady else 0)
             + int(self.eligibleVenvUpdateCount)
@@ -302,15 +323,72 @@ class ComponentUpdateBridge(QObject):
         row = next((r for r in self.rows if r.get("id") == component_id), None)
         return str((row or {}).get("label") or component_id)
 
+    def _update_central_one(self, component_id: str) -> str:
+        from .central_update_providers import (
+            update_guardian_feeds_atomic,
+            update_muhafiz_erisim_service,
+            update_yaver_helpers_signed,
+        )
+        lbl = self._component_label(component_id)
+        row = next((r for r in self.rows if r.get("id") == component_id), {})
+        old_v = str(row.get("installed") or "")
+        try:
+            if component_id == "yaver-app":
+                mgr = self._service.app_update_manager
+                if mgr is None:
+                    raise ValueError("Ana uygulama güncelleme yöneticisi hazır değil.")
+                info = mgr.check_for_updates(allow_network=True)
+                if not (info.update_available and info.signature_verified):
+                    raise ValueError("Yayımlanmış ve imzası doğrulanmış yeni bir Yaver sürümü bulunamadı.")
+                res = mgr.download_and_apply_update(info)
+                if not res.ok:
+                    raise ValueError(res.error or res.message_tr or "Uygulama güncellenemedi; önceki sürüm korundu.")
+                self._note_restart("Yaver Linux", bool(res.restart_required))
+                msg = res.message_tr or f"Yaver Linux güncellendi ({res.old_version} → {res.new_version})."
+                new_v = res.new_version or info.available_version
+            elif component_id == "yaver-helpers":
+                msg = update_yaver_helpers_signed()
+                new_v = str(row.get("available") or "")
+            elif component_id == "yaver-muhafiz-erisim":
+                repo_root = Path(__file__).resolve().parents[2]
+                msg = update_muhafiz_erisim_service(repo_root, self._service.profile)
+                new_v = "v1"
+            elif component_id == "guardian-feeds":
+                msg = update_guardian_feeds_atomic(self._service.profile)
+                new_v = "güncel"
+            else:
+                raise ValueError(f"Desteklenmeyen merkezi bileşen: {component_id}")
+        except Exception as exc:
+            self._service._record(component=lbl, old=old_v, new=str(row.get("available") or ""), outcome="Güncelleme başarısız", error=str(exc))
+            self._service.refresh_installed_state(save=True)
+            raise
+        self._service._record(component=lbl, old=old_v, new=new_v, outcome="Güncellendi ve doğrulandı")
+        self._service.refresh_installed_state(save=True)
+        return msg
+
     @Slot(str)
     def updateComponent(self, component_id):
-        if self._allowed and self._idle():
-            lbl = self._component_label(str(component_id))
+        if not self._allowed:
+            return
+        if not self._idle():
+            self._message = "Aktif bir görev sürerken bileşen güncellemesi başlatılmaz."
+            self.changed.emit()
+            return
+        cid = str(component_id)
+        lbl = self._component_label(cid)
+        from .central_update_providers import CENTRAL_COMPONENT_IDS
+        if cid in CENTRAL_COMPONENT_IDS:
             self._run(
-                f"{lbl} yedekleniyor, doğrulanıyor ve güncelleniyor…",
-                lambda: self._update_venv_one(str(component_id)),
+                f"{lbl} doğrulanıyor ve güncelleniyor…",
+                lambda: self._update_central_one(cid),
                 changing=True,
             )
+            return
+        self._run(
+            f"{lbl} yedekleniyor, doğrulanıyor ve güncelleniyor…",
+            lambda: self._update_venv_one(cid),
+            changing=True,
+        )
 
     def _note_restart(self, label: str, required: bool) -> None:
         if required and label and label not in self._restart_required:
@@ -325,13 +403,33 @@ class ComponentUpdateBridge(QObject):
 
     @Slot(str)
     def rollbackComponent(self, component_id):
-        if self._allowed and self._idle():
-            lbl = self._component_label(str(component_id))
-            self._run(
-                f"{lbl} önceki yedeğe geri döndürülüyor…",
-                lambda: self._rollback_venv_one(str(component_id)),
-                changing=True,
-            )
+        if not self._allowed:
+            return
+        if not self._idle():
+            self._message = "Aktif bir görev sürerken geri alma başlatılmaz."
+            self.changed.emit()
+            return
+        cid = str(component_id)
+        lbl = self._component_label(cid)
+        if cid == "yaver-app":
+            def _rb_app():
+                mgr = self._service.app_update_manager
+                if mgr is None or not mgr.has_rollback_backup:
+                    raise ValueError("Yaver Linux için geri alma yedeği bulunamadı.")
+                res = mgr.rollback_last_update()
+                if not res.ok:
+                    raise ValueError(res.error or res.message_tr or "Geri alma başarısız oldu.")
+                self._note_restart("Yaver Linux", bool(res.restart_required))
+                self._service._record(component="Yaver Linux", old=res.old_version, new=res.new_version, outcome="Geri alındı")
+                self._service.refresh_installed_state(save=True)
+                return res.message_tr or "Yaver Linux önceki sürüme geri alındı."
+            self._run(f"{lbl} önceki sürüme geri döndürülüyor…", _rb_app, changing=True)
+            return
+        self._run(
+            f"{lbl} önceki yedeğe geri döndürülüyor…",
+            lambda: self._rollback_venv_one(cid),
+            changing=True,
+        )
 
     def _rollback_venv_one(self, component_id):
         lbl = self._component_label(str(component_id))
@@ -454,7 +552,15 @@ class ComponentUpdateBridge(QObject):
         )
 
     def _update_all_and_verify_worker(self) -> str:
+        from .central_update_providers import CENTRAL_COMPONENT_IDS
         plan: list[tuple[str, str]] = []
+        # Safe order: security feeds -> access monitor -> signed helpers -> external tools -> venv -> main app last
+        central_order = ("guardian-feeds", "yaver-muhafiz-erisim", "yaver-helpers", "yaver-app")
+        rows_by_id = {r.get("id"): r for r in self.rows}
+        for cid in ("guardian-feeds", "yaver-muhafiz-erisim", "yaver-helpers"):
+            r = rows_by_id.get(cid)
+            if r and r.get("updatable"):
+                plan.append((cid, str(r.get("label") or cid)))
         if self.candidateReady:
             plan.append(("computer-use", "Computer Use Linux"))
         if self.browserCandidateReady:
@@ -463,6 +569,9 @@ class ComponentUpdateBridge(QObject):
             plan.append(("codex", "Codex CLI"))
         if self.eligibleVenvUpdateCount > 0:
             plan.append(("venv", f"Python ortamı paketleri ({self.eligibleVenvUpdateCount})"))
+        app_row = rows_by_id.get("yaver-app")
+        if app_row and app_row.get("updatable"):
+            plan.append(("yaver-app", str(app_row.get("label") or "Yaver Linux")))
 
         items = [{"id": cid, "label": lbl, "state": "pending", "detail": "Bekliyor"} for cid, lbl in plan]
         self._set_progress(f"0/{len(plan)} bileşen hazırlanıyor…", items)
@@ -477,7 +586,9 @@ class ComponentUpdateBridge(QObject):
             items[idx].update(state="running", detail="Güncelleniyor ve doğrulanıyor…")
             self._set_progress(f"{idx + 1}/{len(plan)} · {lbl} güncelleniyor ve doğrulanıyor…", items)
             try:
-                if cid == "computer-use":
+                if cid in CENTRAL_COMPONENT_IDS:
+                    msg = self._update_central_one(cid)
+                elif cid == "computer-use":
                     msg = self._install(automatic=False, accept_tradeoff=False)
                 elif cid == "playwright":
                     msg = self._switch_browser(False, automatic=False, accept_tradeoff=False)
@@ -557,25 +668,12 @@ class ComponentUpdateBridge(QObject):
         self._run("Kurulu sürümler çalışma ortamından okunuyor…", self._refresh_installed)
 
     def _refresh_installed(self):
-        if not self._service.state.get("rows"):
-            self._service.state["rows"] = inventory(
-                self._service.root, self._preferences(),
-                playwright_root=self._browser_updates.root,
-                python_exe=self._service.python_exe,
-            )
-            self._service.save()
-        else:
-            self._service.refresh_installed_state(self._preferences(), save=True)
+        self._service.refresh_installed_state(self._preferences(), save=True)
         self._synced_runtime = True
         return "Kurulu bileşen sürümleri çalışma ortamından doğrulandı."
 
     def _inventory(self):
-        self._service.state["rows"] = inventory(
-            self._service.root, self._preferences(),
-            playwright_root=self._browser_updates.root,
-            python_exe=self._service.python_exe,
-        )
-        self._service.save()
+        self._service.refresh_installed_state(self._preferences(), save=True)
         self._synced_runtime = True
         return "Kurulu bileşenler okundu."
 
@@ -824,12 +922,15 @@ class ComponentUpdateBridge(QObject):
                     if not self._loaded_backups or changing:
                         self._browser_backup = self._browser_updates.backup_summary()
                     self._loaded_backups = True
-            except (OSError, ValueError, KeyError, TimeoutError, RuntimeError) as exc:
+            except Exception as exc:
                 outcome = component_failure_message(exc)
                 if not isinstance(exc, ValueError) or isinstance(exc, (UnicodeError,)):
                     self._log("bileşen_güncelleme_teknik", f"{type(exc).__name__}: {exc}")
-                self._service.state["backups"] = self._service.backup_list()
-                self._venv_backups = self._service.venv_backup_summary()
+                try:
+                    self._service.state["backups"] = self._service.backup_list()
+                    self._venv_backups = self._service.venv_backup_summary()
+                except Exception:
+                    pass
             if not self._closed:
                 self._completed.emit(outcome)
         threading.Thread(target=execute, name="jarvis-component-update", daemon=True).start()

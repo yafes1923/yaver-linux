@@ -533,6 +533,7 @@ class Controller(QObject):
             if _test_root and Path(_test_root).is_dir():
                 _upd_kwargs["app_root"] = Path(_test_root)
         self._app_update_manager = AppUpdateManager(**_upd_kwargs)
+        self._component_updates.set_app_update_manager(self._app_update_manager)
         if hasattr(self._agent, "auth_engine") and self._agent.auth_engine is not None:
             self._agent.auth_engine.mandatory_update_active_fn = lambda: self._app_update_manager.is_mandatory_restriction_active
         if hasattr(self._agent, "learning_bridge") and self._agent.learning_bridge is not None:

@@ -600,7 +600,7 @@ class ComponentUpdates:
     """Catalog discovery and the versioned Computer Use binary transaction."""
 
     def __init__(self, profile, *, root=INSTALL, reader=fetch, tester=probe_binary, idle=lambda: True,
-                 playwright_root=None, python_exe=None):
+                 playwright_root=None, python_exe=None, app_update_manager=None):
         self.profile = Path(profile)
         self.root = Path(root)
         self.playwright_root = playwright_root
@@ -608,6 +608,7 @@ class ComponentUpdates:
         self.reader = reader
         self.tester = tester
         self.idle = idle
+        self.app_update_manager = app_update_manager
         self.state_path = self.profile / "component-updates.json"
         self.journal = self.root / "transaction.json"
         self.backups = self.root / "backups"
@@ -731,6 +732,26 @@ class ComponentUpdates:
             "update_reason_tr": reason_tr,
         }
 
+    def _central_platform_rows(self, *, allow_network: bool = False) -> list[dict]:
+        """Collect unified status rows for Yaver main app, signed helpers, access monitor, and security feeds."""
+        from .central_update_providers import (
+            inspect_guardian_feeds_component,
+            inspect_muhafiz_erisim_component,
+            inspect_yaver_app_component,
+            inspect_yaver_helpers_component,
+        )
+        stamp = utc()
+        rows = [
+            inspect_yaver_app_component(self.app_update_manager, allow_network=allow_network),
+            inspect_yaver_helpers_component(check_gpg=True),
+            inspect_muhafiz_erisim_component(),
+            inspect_guardian_feeds_component(self.profile, allow_network=allow_network),
+        ]
+        for r in rows:
+            if not r.get("checked"):
+                r["checked"] = stamp
+        return rows
+
     def refresh_installed_state(self, values=None, *, save=True):
         """Fast, local, zero-network sync of REAL installed versions, ownership, compatibility & backups.
         Heals stale cached component-updates.json without waiting for a daily check."""
@@ -775,10 +796,11 @@ class ComponentUpdates:
                 compat = assess_venv_compatibility(cid, row.get("installed", ""), "", python_exe=self.python_exe)
                 has_venv_bk = bool(self.venv_updater.list_backups(cid)) if row.get("venv_managed") else False
                 merged.append({**row, "compatibility": compat, "has_backup": has_venv_bk})
-        self.state["rows"] = merged
+        central = self._central_platform_rows(allow_network=False)
+        self.state["rows"] = central + merged
         if save:
             self.save()
-        return merged
+        return self.state["rows"]
 
     def venv_backup_summary(self):
         """Return list of local verified `.venv` wheel backups for UI display."""
@@ -842,7 +864,9 @@ class ComponentUpdates:
                           else "Kaynak doğrulanamadı veya çevrimdışı")
                 return {**row, **cached, "status": status, "checked": stamp, "stale": True}
         with ThreadPoolExecutor(max_workers=6, thread_name_prefix="jarvis-release") as pool:
-            self.state["rows"] = list(pool.map(discover, rows))
+            discovered = list(pool.map(discover, rows))
+        central = self._central_platform_rows(allow_network=True)
+        self.state["rows"] = central + discovered
         self._chromium_release(stamp)
         self.state["day"] = datetime.now().date().isoformat()
         self.state["last_check"] = stamp

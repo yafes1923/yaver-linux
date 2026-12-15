@@ -33,16 +33,25 @@ ColumnLayout {
         return latest ? new Date(latest).toLocaleString(Qt.locale("tr_TR"), "d MMMM yyyy HH:mm") : ""
     }
     function hasUpdate(row) {
-        return String(row.status || "").indexOf("Yeni sürüm") === 0
+        if (Boolean(row.central_managed))
+            return Boolean(row.updatable)
+        return (String(row.status || "").indexOf("Yeni sürüm") === 0
+                || String(row.status || "").indexOf("Zorunlu güvenlik") === 0)
             && ((row.compatibility || ({})).tier !== "blocked_compat")
     }
     function statusColor(row) {
+        if (Boolean(row.mandatory) || String(row.status || "").indexOf("Zorunlu güvenlik") === 0) return theme.danger
         if (String(row.status || "").indexOf("Uyumsuz") === 0 || ((row.compatibility || ({})).tier === "blocked_compat")) return theme.warning
         if (updates.hasUpdate(row)) return theme.accent
-        if (row.stale || String(row.status || "").indexOf("doğrulanamadı") >= 0 || String(row.status || "").indexOf("eski") >= 0) return theme.warning
+        if (row.stale || String(row.status || "").indexOf("doğrulanamadı") >= 0 || String(row.status || "").indexOf("eski") >= 0 || String(row.status || "").indexOf("süresi dolmuş") >= 0) return theme.warning
         return theme.muted
     }
     function supportText(row) {
+        if (row.central_managed) {
+            var src = row.source_label ? ("Kaynak: " + String(row.source_label)) : ""
+            var note = row.update_reason_tr ? String(row.update_reason_tr) : ""
+            return src && note ? (src + " · " + note) : (src || note)
+        }
         if (row.id === "computer-use") return "Yaver ikili yöneticisi · SHA-256 doğrulama, yedek ve geri dönüşle korunur"
         if (row.id === "playwright") return "Yaver sürüm alanı · yalıtılmış tarayıcı doğrulaması, yedek ve geri dönüş var"
         if (row.venv_managed) {
@@ -149,6 +158,13 @@ ColumnLayout {
                 }
             }
             Notice {
+                objectName: "componentGpgNotice"
+                Layout.fillWidth: true
+                visible: Boolean(updates.service && updates.service.gpgKeyHealth && updates.service.gpgKeyHealth.warning_tr)
+                tone: (updates.service && updates.service.gpgKeyHealth && (updates.service.gpgKeyHealth.status === "expired" || updates.service.gpgKeyHealth.status === "revoked")) ? "danger" : "warning"
+                text: updates.service && updates.service.gpgKeyHealth ? String(updates.service.gpgKeyHealth.warning_tr || "") : ""
+            }
+            Notice {
                 objectName: "componentRestartNotice"
                 Layout.fillWidth: true
                 visible: updates.service && updates.service.restartRequiredComponents && updates.service.restartRequiredComponents.length > 0
@@ -191,21 +207,42 @@ ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 10
                     Text {
-                        Layout.preferredWidth: Math.min(220, component.width * 0.3)
+                        Layout.preferredWidth: Math.min(175, component.width * 0.24)
                         text: component.modelData.label || ""
                         color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold; elide: Text.ElideRight
                     }
                     Text {
                         Layout.fillWidth: true
+                        Layout.minimumWidth: 110
                         text: "Kurulu " + (component.modelData.installed || "—") + "  →  " + (component.modelData.stale ? "son görülen " : "")
                             + (component.modelData.available || "—")
                         color: theme.textSecondary; font.pixelSize: 12; elide: Text.ElideRight; textFormat: Text.PlainText
                     }
                     Text {
                         objectName: "componentStatus_" + component.modelData.id
-                        Layout.maximumWidth: component.width * 0.34
+                        Layout.maximumWidth: component.width * 0.28
                         text: component.modelData.status || ""
                         color: updates.statusColor(component.modelData); font.pixelSize: 12; elide: Text.ElideRight; textFormat: Text.PlainText
+                    }
+                    ActionButton {
+                        objectName: "updateCentral_" + component.modelData.id
+                        compact: true; primary: true
+                        text: Boolean(component.modelData.mandatory) ? "Zorunlu güncelle" : "Güncelle"
+                        visible: Boolean(component.modelData.central_managed)
+                            && Boolean(component.modelData.updatable)
+                            && updates.service && updates.service.managedActions
+                        enabled: visible && !updates.service.busy
+                        onClicked: updates.service.updateComponent(component.modelData.id)
+                    }
+                    ActionButton {
+                        objectName: "rollbackCentral_" + component.modelData.id
+                        compact: true; quiet: true
+                        text: "Önceki sürüme dön"
+                        visible: component.modelData.id === "yaver-app"
+                            && Boolean(component.modelData.has_backup)
+                            && updates.service && updates.service.managedActions
+                        enabled: visible && !updates.service.busy
+                        onClicked: updates.service.rollbackComponent(component.modelData.id)
                     }
                     ActionButton {
                         objectName: "updateVenv_" + component.modelData.id
