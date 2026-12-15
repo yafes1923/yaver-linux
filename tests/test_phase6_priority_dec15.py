@@ -226,6 +226,25 @@ class GuardianAndHelpersTests(unittest.TestCase):
         self.assertEqual(st["package_name"], "yaver-linux-helpers")
         self.assertIn("remediation_tr", st)
 
+    def test_setup_signed_helpers_script_creates_db_symlinks_and_keeps_siglevel_required(self) -> None:
+        import sys as _sys
+        tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
+        if tools_dir not in _sys.path:
+            _sys.path.insert(0, tools_dir)
+        from setup_signed_helpers import build_privileged_apply_script
+
+        script = build_privileged_apply_script(
+            stage_dir=Path("/tmp/yaver-stage-test"),
+            pubkey_path=Path("/tmp/yaver-stage-test/pub.asc"),
+            gpg_fingerprint="0123456789ABCDEF0123456789ABCDEF01234567",
+        )
+        self.assertIn("SigLevel = Required", script)
+        self.assertIn("ln -sfn yaver-local.db.tar.gz /var/lib/yaver-repo/yaver-local.db", script)
+        self.assertIn("ln -sfn yaver-local.db.tar.gz.sig /var/lib/yaver-repo/yaver-local.db.sig", script)
+        self.assertIn("ln -sfn yaver-local.files.tar.gz /var/lib/yaver-repo/yaver-local.files", script)
+        self.assertIn("ln -sfn yaver-local.files.tar.gz.sig /var/lib/yaver-repo/yaver-local.files.sig", script)
+        self.assertIn("chown -hR root:root /var/lib/yaver-repo", script)
+
     def test_access_monitor_status_shape(self) -> None:
         ms = monitor_status()
         self.assertIn("installed", ms)
