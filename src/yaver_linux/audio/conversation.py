@@ -20,6 +20,7 @@ class VoiceConversation(QObject):
     levelsChanged = Signal()
     message = Signal(str)
     bargeInDetected = Signal(float)
+    speechPreWarmRequested = Signal()
     wakeWordActivated = Signal(str, float)
     startInput = Signal(str)
     stopInput = Signal()
@@ -100,6 +101,7 @@ class VoiceConversation(QObject):
         self.phase_timer.timeout.connect(self._phase_timeout)
         self._announcement_queue: list[tuple[str, str]] = []
         self._last_user_voice_mono: float = 0.0
+        self._last_prewarm_mono: float = 0.0
         self._speaking_announcement: bool = False
         self._speaking_greeting: bool = False
         self._greeting_engine: str = ''
@@ -1183,6 +1185,7 @@ class VoiceConversation(QObject):
         req = {'op': 'stt', 'model': self.sttModel, 'language':self.sttLanguage,'pcm': base64.b64encode(pcm).decode()}
         if extra_hints:
             req['extraHints'] = extra_hints
+        self._maybe_emit_speech_prewarm()
         if self.stt.submit(req) is False:
             self._stt_error('Yerel tanıma motoru meşgul; kayıt gönderilmedi.')
 
@@ -2191,10 +2194,17 @@ class VoiceConversation(QObject):
         self.diagnostic.emit('Mikrofon etkinliği değişti', self.snapshot())
         self.changed.emit()
 
+    def _maybe_emit_speech_prewarm(self) -> None:
+        now = time.monotonic()
+        if (now - self._last_prewarm_mono) >= 3.0 and not self._closed:
+            self._last_prewarm_mono = now
+            self.speechPreWarmRequested.emit()
+
     def _input_meter(self, value):
         new_val = value if (self._mic and (self._state == 'listening' or self._full_duplex_active())) else 0.0
         if self._mic and self._state == 'listening' and value >= max(0.012, self.vadThreshold * 0.85):
             self._last_user_voice_mono = time.monotonic()
+            self._maybe_emit_speech_prewarm()
         if new_val != self._input_level:
             self._input_level = new_val
             self.levelsChanged.emit()

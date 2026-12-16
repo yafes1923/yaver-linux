@@ -541,8 +541,9 @@ class WaylandPortalInputController(QObject):
                 f"(x={left}..{left + width}, y={top}..{top + height}) dışında olduğu için engellendi."
             )
 
-    def move_pointer_absolute(self, x: int, y: int, *, target_app: str) -> None:
-        self._guard_absolute_point(x, y, self._guard_target(target_app))
+    def move_pointer_absolute(self, x: int, y: int, *, target_app: str, verified_window: dict | None = None) -> None:
+        win = verified_window if (isinstance(verified_window, dict) and verified_window) else self._guard_target(target_app)
+        self._guard_absolute_point(x, y, win)
         from PySide6.QtDBus import QDBusMessage, QDBusObjectPath
         msg = QDBusMessage.createMethodCall(self.SERVICE, self.PATH, self.REMOTE, "NotifyPointerMotionAbsolute")
         msg.setArguments([QDBusObjectPath(self._session_handle), {}, _dbus_uint32(self._stream_node), float(x), float(y)])
@@ -550,14 +551,15 @@ class WaylandPortalInputController(QObject):
         if reply.type() == QDBusMessage.MessageType.ErrorMessage:
             self.stop()
             raise PolicyError(f"Portal fare konumunu reddetti; girdi oturumu kapatıldı ({reply.errorName()}).")
-        time.sleep(0.025)
+        time.sleep(0.01)
 
     def set_pointer_button(
         self, button: str, pressed: bool, *, target_app: str = "",
         window_id: int | None = None, point: tuple[int, int] | None = None,
+        verified_window: dict | None = None,
     ) -> None:
         if pressed:
-            window = self._guard_target(target_app)
+            window = verified_window if (isinstance(verified_window, dict) and verified_window) else self._guard_target(target_app)
             if window_id is not None and str(window.get("window_id")) != str(window_id):
                 raise PolicyError("Fare düğmesine basılmadan önce hedef pencere odağını kaybetti.")
             if point is not None:
@@ -576,11 +578,14 @@ class WaylandPortalInputController(QObject):
     def click_pointer(
         self, button: str = "left", *, target_app: str = "",
         window_id: int | None = None, point: tuple[int, int] | None = None,
+        verified_window: dict | None = None,
     ) -> None:
-        self.set_pointer_button(button, True, target_app=target_app, window_id=window_id, point=point)
-        time.sleep(0.035)
+        self.set_pointer_button(
+            button, True, target_app=target_app, window_id=window_id, point=point, verified_window=verified_window
+        )
+        time.sleep(0.016)
         self.set_pointer_button(button, False, target_app=target_app)
-        time.sleep(0.03)
+        time.sleep(0.01)
 
     def scroll_pointer(self, steps: int = 1, *, axis: int = 0, target_app: str = "", cancel_event=None) -> int:
         """Scroll efficiently via XDG RemoteDesktop Portal NotifyPointerAxisDiscrete (axis=0 vertical, 1 horizontal).
@@ -616,10 +621,10 @@ class WaylandPortalInputController(QObject):
             delivered += abs(chunk)
             if remaining > 0:
                 if cancel_event is not None:
-                    if cancel_event.wait(0.01):
+                    if cancel_event.wait(0.004):
                         break
                 else:
-                    time.sleep(0.01)
+                    time.sleep(0.004)
         return delivered
 
     def send_keysym(self, keysym: int, *, target_app: str = "") -> None:
@@ -667,7 +672,7 @@ class WaylandPortalInputController(QObject):
                     self.stop()
                     raise PolicyError(f"Portal kısayol olayı reddedildi; oturum kapatıldı ({rep.errorMessage()}).")
                 pressed.append(sym)
-                time.sleep(0.025)
+                time.sleep(0.012)
         finally:
             for sym in reversed(pressed):
                 try:
@@ -871,7 +876,7 @@ class WaylandPortalInputController(QObject):
             if not self.focused_target or not self.focused_target(target_app, fresh=True, window_id=window_id):
                 return {"ok": False, "verified": False, "summary": "Görsel yapıştırılmadan önce hedef pencere odağı değişti."}
             self.send_shortcut("ctrl+v", target_app=target_app)
-            time.sleep(0.35)
+            time.sleep(0.18)
             return {"ok": True, "verified": False, "image_offered": True,
                     "summary": "PNG panodan odaktaki editöre sunuldu. Eklendiğini gerçek önizlemeden doğrula."}
         except (OSError, subprocess.SubprocessError):
@@ -921,7 +926,7 @@ class WaylandPortalInputController(QObject):
                             input=encode_payload(items), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             timeout=1.5, check=False,
                         )
-                        time.sleep(0.08)
+                        time.sleep(0.03)
                         prepared = clipboard_has(mime, payload) and clipboard_has(plain_type, plain)
                     except (OSError, subprocess.SubprocessError):
                         pass
@@ -934,7 +939,7 @@ class WaylandPortalInputController(QObject):
                         if wl_paste:
                             _restore_clipboard(wl_copy, wl_paste, snapshot, payload, mime)
                         return ""
-                    time.sleep(0.08)
+                    time.sleep(0.03)
                     if html and not clipboard_has(mime, payload):
                         return ""
             except (OSError, subprocess.SubprocessError):
@@ -944,7 +949,7 @@ class WaylandPortalInputController(QObject):
             try:
                 self.send_shortcut("ctrl+v", target_app=target_app)
                 # Let browser editors read the selection before the previous contents return.
-                time.sleep(0.28)
+                time.sleep(0.20 if (html and len(payload) > 8192) else 0.12)
                 return "clipboard_html_paste" if html else "clipboard_paste"
             except PolicyError:
                 raise
@@ -963,9 +968,9 @@ class WaylandPortalInputController(QObject):
         except Exception:
             return ""
         try:
-            time.sleep(0.08)
+            time.sleep(0.035)
             self.send_shortcut("ctrl+v", target_app=target_app)
-            time.sleep(0.35)
+            time.sleep(0.18)
             return "klipper_paste"
         except Exception:
             return ""

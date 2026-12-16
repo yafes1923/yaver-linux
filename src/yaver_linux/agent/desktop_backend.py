@@ -1360,6 +1360,7 @@ class DesktopBackendAdapter:
         wait_ms: int = 0,
         wait_for_stable: bool = False,
         detail: str = "balanced",
+        changed_only: bool = False,
         progress_tr: str = "",
         wait_after_seq: int | None = None,
         auto_recover: bool = True,
@@ -1369,6 +1370,8 @@ class DesktopBackendAdapter:
         try:
             from ..actions.portal import prepare_vision_image
             from ..actions.screen_watch import signature as frame_signature, different as frames_different
+            with self._lock:
+                prev_raw_entry = dict(self._last_raw_frame) if isinstance(self._last_raw_frame, dict) else None
             acq = self._acquire_authorized_raw_frame(
                 fresh=bool(fresh or (self._last_mutation_mono and (time.monotonic() - self._last_mutation_mono) < 1.5)),
                 wait_ms=wait_ms,
@@ -1548,6 +1551,62 @@ class DesktopBackendAdapter:
             self._last_capture_sig = sig
             self._last_capture_scope = scope
 
+            # Changed-region bounding box detection against previous raw frame (same generation)
+            changed_region: dict[str, Any] = {"changed": bool(frame_changed)}
+            prev_raw_bytes = (
+                prev_raw_entry.get("raw_bytes")
+                if isinstance(prev_raw_entry, dict)
+                and prev_raw_entry.get("generation") == acq["generation"]
+                and isinstance(prev_raw_entry.get("raw_bytes"), (bytes, bytearray))
+                else None
+            )
+            if prev_raw_bytes and frame_changed:
+                try:
+                    from .visual_perception import detect_changed_bbox
+                    bb = detect_changed_bbox(bytes(prev_raw_bytes), raw_img, pad_px=24)
+                    if isinstance(bb, dict) and bb.get("changed"):
+                        area_ratio = round(
+                            (int(bb["width"]) * int(bb["height"])) / float(max(1, orig_w * orig_h)),
+                            3,
+                        )
+                        changed_region = {**bb, "area_ratio": area_ratio}
+                except Exception:
+                    pass
+
+            # Optional changed-region crop mode: when caller requests changed_only=True and <30% changed,
+            # send ONLY the crisp localized crop instead of a full-screen frame to save vision tokens.
+            crop_delivered = False
+            if (
+                changed_only
+                and changed_region.get("changed")
+                and float(changed_region.get("area_ratio", 1.0)) <= 0.30
+                and int(changed_region.get("width", 0)) >= 32
+                and int(changed_region.get("height", 0)) >= 32
+            ):
+                try:
+                    from .visual_perception import inspect_region_from_frame
+                    cropped = inspect_region_from_frame(
+                        raw_img,
+                        region={
+                            "x": float(changed_region["x"]),
+                            "y": float(changed_region["y"]),
+                            "width": float(changed_region["width"]),
+                            "height": float(changed_region["height"]),
+                        },
+                        coordinate_space="original",
+                        logical_size=log_size,
+                        monitor_position=mon_pos,
+                        zoom=1.25,
+                        enhance="none",
+                    )
+                    if isinstance(cropped, dict) and (cropped.get("image_data_url") or cropped.get("data_url")):
+                        data_url = str(cropped.get("image_data_url") or cropped.get("data_url"))
+                        img_w = int(cropped.get("width") or img_w)
+                        img_h = int(cropped.get("height") or img_h)
+                        crop_delivered = True
+                except Exception:
+                    pass
+
             scale_x = round(log_size[0] / img_w, 4) if (log_size and img_w > 0) else round(orig_w / max(1, img_w), 4)
             scale_y = round(log_size[1] / img_h, 4) if (log_size and img_h > 0) else round(orig_h / max(1, img_h), 4)
 
@@ -1587,6 +1646,8 @@ class DesktopBackendAdapter:
                     "bounds": focused_info.get("bounds") or {},
                 } if focused_info else {},
                 "frame_changed_vs_previous": frame_changed,
+                "changed_region": changed_region,
+                "changed_only_crop_delivered": crop_delivered,
                 "mean_pixel_delta": mean_delta,
                 "view_health": view_health,
                 "blank_view_detected": not bool(view_health.get("healthy", True)),
@@ -2351,11 +2412,181 @@ class DesktopBackendAdapter:
 
         return ""
 
+    def wait_for_screen_change(
+        self,
+        *,
+        timeout_ms: int = 2500,
+        min_delta: float = 1.6,
+        settle_ms: int = 100,
+        return_crop: bool = True,
+        detail: str = "compact",
+        cancel_event=None,
+    ) -> dict[str, Any]:
+        """Dynamic PipeWire visual change wait: returns immediately when the screen visibly updates
+        and settles, eliminating blind fixed sleeps and redundant polling round-trips."""
+        from .visual_perception import detect_changed_bbox, frames_visual_diff, inspect_region_from_frame
+        from ..actions.portal import prepare_vision_image
+
+        t0 = time.monotonic()
+        portal = self.portal_session
+        if ((self._screen_allowed is not None and not self._screen_allowed())
+                or portal is None or not getattr(portal, "active", False)):
+            return {
+                "ok": False, "verified": False, "authorization_required": True,
+                "error": "Etkin kullanıcı onaylı KDE ekran paylaşımı oturumu yok; ekran değişimi izlenemedi.",
+                "summary": "Ekran değişimi beklenemedi: etkin KDE ekran paylaşımı yok.",
+            }
+        # Baseline frame: reuse fresh cached frame if recent (<1.5s), else acquire current frame
+        with self._lock:
+            cached = dict(self._last_raw_frame) if isinstance(self._last_raw_frame, dict) else None
+        if cached is not None and (time.monotonic() - float(cached.get("ts_mono") or 0.0)) <= 1.5:
+            base_raw = bytes(cached["raw_bytes"])
+            base_seq = int(cached.get("seq") or 0)
+            log_size = cached.get("logical_size")
+            mon_pos = tuple(cached.get("monitor_pos") or (0, 0))
+            focused_info = dict(cached.get("focused_window") or {})
+        else:
+            acq0 = self._acquire_authorized_raw_frame(fresh=False, wait_ms=0, cancel_event=cancel_event)
+            if not acq0.get("ok"):
+                return acq0
+            base_raw = bytes(acq0["raw_bytes"])
+            base_seq = int(acq0.get("frame_seq") or 0)
+            log_size = acq0.get("logical_size")
+            mon_pos = tuple(acq0.get("monitor_pos") or (0, 0))
+            focused_info = dict(acq0.get("focused_info") or {})
+
+        clamped_timeout = max(120, min(8000, int(timeout_ms or 2500)))
+        clamped_delta = max(0.4, min(40.0, float(min_delta or 1.6)))
+        clamped_settle = max(0, min(600, int(settle_ms or 100)))
+        deadline = t0 + (clamped_timeout / 1000.0)
+
+        changed = False
+        latest_raw = base_raw
+        latest_seq = base_seq
+        latest_ts = time.monotonic()
+        best_delta = 0.0
+        samples = 0
+
+        while time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                return {"ok": False, "verified": False, "cancelled": True, "summary": "Ekran değişimi beklemesi iptal edildi."}
+            rem = max(0.02, deadline - time.monotonic())
+            nxt = (
+                portal.latest_frame(
+                    max_age_s=0.6,
+                    wait_after_seq=latest_seq if latest_seq > 0 else None,
+                    wait_timeout_s=min(0.06, rem),
+                    cancel=cancel_event,
+                )
+                if hasattr(portal, "latest_frame")
+                else None
+            )
+            if nxt is None:
+                if not self._sleep_cancelable(min(0.035, rem), cancel_event):
+                    return {"ok": False, "verified": False, "cancelled": True, "summary": "Ekran değişimi beklemesi iptal edildi."}
+                continue
+            n_seq, n_ts, n_raw = nxt
+            samples += 1
+            if n_seq == latest_seq:
+                continue
+            delta = frames_visual_diff(base_raw, n_raw)
+            latest_raw, latest_seq, latest_ts = n_raw, n_seq, n_ts
+            if delta >= clamped_delta:
+                changed = True
+                best_delta = delta
+                if clamped_settle > 0 and time.monotonic() < deadline:
+                    if not self._sleep_cancelable(min(clamped_settle / 1000.0, max(0.0, deadline - time.monotonic())), cancel_event):
+                        return {"ok": False, "verified": False, "cancelled": True, "summary": "Ekran değişimi beklemesi iptal edildi."}
+                    if hasattr(portal, "latest_frame"):
+                        settled_fr = portal.latest_frame(max_age_s=0.5, wait_after_seq=None, wait_timeout_s=0.05, cancel=cancel_event)
+                        if settled_fr is not None:
+                            latest_seq, latest_ts, latest_raw = settled_fr
+                            best_delta = max(best_delta, frames_visual_diff(base_raw, latest_raw))
+                break
+
+        elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
+        changed_region: dict[str, Any] = {"changed": changed}
+        out_img_url = ""
+        img_w = 0
+        img_h = 0
+        crop_used = False
+        if changed:
+            bb = detect_changed_bbox(base_raw, latest_raw, pad_px=24)
+            if isinstance(bb, dict) and bb.get("changed"):
+                orig = bb.get("original_size") or [1, 1]
+                area_ratio = round((int(bb["width"]) * int(bb["height"])) / float(max(1, int(orig[0]) * int(orig[1]))), 3)
+                changed_region = {**bb, "area_ratio": area_ratio}
+            if return_crop and changed_region.get("changed") and float(changed_region.get("area_ratio", 1.0)) <= 0.35:
+                try:
+                    crop_res = inspect_region_from_frame(
+                        latest_raw,
+                        region={
+                            "x": float(changed_region["x"]),
+                            "y": float(changed_region["y"]),
+                            "width": float(changed_region["width"]),
+                            "height": float(changed_region["height"]),
+                        },
+                        coordinate_space="original",
+                        logical_size=log_size,
+                        monitor_position=mon_pos,
+                        zoom=1.25,
+                        enhance="none",
+                    )
+                    if isinstance(crop_res, dict) and (crop_res.get("image_data_url") or crop_res.get("data_url")):
+                        out_img_url = str(crop_res.get("image_data_url") or crop_res.get("data_url"))
+                        img_w = int(crop_res.get("width") or 0)
+                        img_h = int(crop_res.get("height") or 0)
+                        crop_used = True
+                except Exception:
+                    pass
+            if return_crop and not out_img_url:
+                try:
+                    prep = prepare_vision_image(latest_raw, detail=detail)
+                    out_img_url = str(prep.get("data_url") or "")
+                    img_w = int(prep.get("width") or 0)
+                    img_h = int(prep.get("height") or 0)
+                except Exception:
+                    pass
+            self.cache_raw_frame(
+                latest_raw,
+                seq=latest_seq,
+                ts_mono=latest_ts,
+                generation=int(getattr(portal, "generation", 0) or 0),
+                logical_size=log_size,
+                monitor_pos=mon_pos,
+                overview_size=(img_w, img_h) if img_w and img_h else None,
+                focused_window=focused_info,
+            )
+
+        res: dict[str, Any] = {
+            "ok": True,
+            "verified": bool(changed),
+            "changed": bool(changed),
+            "elapsed_ms": elapsed_ms,
+            "samples": samples,
+            "mean_pixel_delta": round(best_delta, 2),
+            "changed_region": changed_region,
+            "crop_delivered": crop_used,
+            "frame_seq": latest_seq,
+            "summary": (
+                f"Ekran değişimi {elapsed_ms} ms içinde algılandı (delta={round(best_delta, 2)}"
+                + (f", değişen bölge={changed_region.get('width')}×{changed_region.get('height')}" if changed_region.get("width") else "")
+                + ")."
+                if changed
+                else f"{elapsed_ms} ms içinde anlamlı ekran değişimi algılanmadı (delta={round(best_delta, 2)})."
+            ),
+        }
+        if out_img_url:
+            res["image_data_url"] = out_img_url
+            res["width"] = img_w
+            res["height"] = img_h
+        return res
+
     def portal_click(self, *, x: int, y: int, button="left", click_count=1, app_id="",
                      window_id: int | None = None,
                      coordinate_space: str = "logical",
                      expected_observation_epoch=None, expected_window_fingerprint="",
-                     expected_window_closed=False, cancel_event=None):
+                     expected_window_closed=False, verify_post_focus: bool = True, cancel_event=None):
         eff_app = self._resolve_target_app(app_id)
         def _checked_focus(expected_wid=None):
             if expected_wid is not None:
@@ -2383,7 +2614,7 @@ class DesktopBackendAdapter:
             lx, ly = self._to_logical_xy(x, y, coordinate_space)
             if not _point_in_window(target, lx, ly, portal):
                 raise PolicyError("Fare hareketinden önce hedef pencerenin konumu doğrulanamadı.")
-            portal.move_pointer_absolute(lx, ly, target_app=eff_app)
+            portal.move_pointer_absolute(lx, ly, target_app=eff_app, verified_window=target)
             for _ in range(click_count):
                 if cancel_event and cancel_event.is_set():
                     raise PolicyError("Tıklama iptal edildi.")
@@ -2394,8 +2625,10 @@ class DesktopBackendAdapter:
                     raise PolicyError(
                         "Tıklama öncesi pencere odağı veya konumu değişti; yanlış pencereye tıklanması engellendi."
                     )
-                portal.click_pointer(button, target_app=eff_app, window_id=target_wid, point=(lx, ly))
-            time.sleep(0.06)
+                portal.click_pointer(
+                    button, target_app=eff_app, window_id=target_wid, point=(lx, ly), verified_window=live_win
+                )
+            time.sleep(0.02)
             result = {
                 "ok": True,
                 "verified": False,
@@ -2409,7 +2642,7 @@ class DesktopBackendAdapter:
             }
             if expected_window_closed:
                 remains = None
-                for _ in range(3):
+                for _ in range(4):
                     if cancel_event and cancel_event.is_set():
                         break
                     ok, snapshot = self._call_mcp_json("list_windows", {}, cancel_event=cancel_event)
@@ -2420,46 +2653,46 @@ class DesktopBackendAdapter:
                             return dict(result, verified=True, window_closed=True, window_id=target_wid,
                                         summary=result["summary"].split(" Uygulama sonucunu", 1)[0]
                                         + " Hedef pencere KWin listesinden kalktı.")
-                    time.sleep(.15)
+                    time.sleep(.07)
                 message = ("Tıklama gönderildi ancak hedef pencere KWin listesinde duruyor."
                            if remains else "Tıklama gönderildi ancak pencerenin kapandığı doğrulanamadı.")
                 return dict(result, ok=False, postcondition_failed=True, expected_window_close=True,
                             window_id=target_wid, summary=message, error=message)
             # Post-click side-effect guard: detect unexpected focus jump to another app
-            # (e.g., accidentally clicking an external link/banner that opens or focuses a browser).
-            try:
-                ok_fw, fw = self._call_mcp_json("focused_window", {}, cancel_event=cancel_event)
-                if ok_fw and isinstance(fw, dict):
-                    post_wid = fw.get("window_id")
-                    post_app = str(fw.get("app_id") or fw.get("wm_class") or "").strip()
-                    post_title = str(fw.get("title") or "").strip()
-                    same_app = (
-                        not post_app
-                        or not eff_app
-                        or post_app.lower() == eff_app.lower()
-                        or eff_app.lower() in post_app.lower()
-                        or post_app.lower() in eff_app.lower()
-                    )
-                    if post_wid and post_wid != target_wid and not same_app:
-                        warn = (
-                            f"Tıklama sonrası odak beklenmedik biçimde '{post_app}' penceresine geçti"
-                            f"{f' ({post_title})' if post_title else ''}; yanlış bağlantıya/öğeye tıklanmış olabilir. "
-                            "Yan etkiyi kontrol etmeden işlemi başarılı sayma."
+            if verify_post_focus:
+                try:
+                    ok_fw, fw = self._call_mcp_json("focused_window", {}, cancel_event=cancel_event)
+                    if ok_fw and isinstance(fw, dict):
+                        post_wid = fw.get("window_id")
+                        post_app = str(fw.get("app_id") or fw.get("wm_class") or "").strip()
+                        post_title = str(fw.get("title") or "").strip()
+                        same_app = (
+                            not post_app
+                            or not eff_app
+                            or post_app.lower() == eff_app.lower()
+                            or eff_app.lower() in post_app.lower()
+                            or post_app.lower() in eff_app.lower()
                         )
-                        result["unexpected_focus_change"] = True
-                        result["side_effect_app"] = post_app
-                        result["side_effect_window_title"] = post_title
-                        result["side_effect_warning"] = warn
-                        result["summary"] = f"{result['summary']} UYARI: {warn}"
-                    else:
-                        pre_title = str(target.get("title") or "").strip()
-                        if post_title and pre_title and post_title != pre_title:
-                            result["state_changed"] = True
-                            result["title_before"] = pre_title[:120]
-                            result["title_after"] = post_title[:120]
-                        result["focus_verified"] = True
-            except Exception:
-                pass
+                        if post_wid and post_wid != target_wid and not same_app:
+                            warn = (
+                                f"Tıklama sonrası odak beklenmedik biçimde '{post_app}' penceresine geçti"
+                                f"{f' ({post_title})' if post_title else ''}; yanlış bağlantıya/öğeye tıklanmış olabilir. "
+                                "Yan etkiyi kontrol etmeden işlemi başarılı sayma."
+                            )
+                            result["unexpected_focus_change"] = True
+                            result["side_effect_app"] = post_app
+                            result["side_effect_window_title"] = post_title
+                            result["side_effect_warning"] = warn
+                            result["summary"] = f"{result['summary']} UYARI: {warn}"
+                        else:
+                            pre_title = str(target.get("title") or "").strip()
+                            if post_title and pre_title and post_title != pre_title:
+                                result["state_changed"] = True
+                                result["title_before"] = pre_title[:120]
+                                result["title_after"] = post_title[:120]
+                            result["focus_verified"] = True
+                except Exception:
+                    pass
             return result
         return self._run_portal_input(
             click, app_id=eff_app, window_id=window_id, cancel_event=cancel_event, coordinates=True,
@@ -2963,9 +3196,9 @@ class DesktopBackendAdapter:
                 if cancel_event is not None and cancel_event.is_set():
                     break
 
-                # Wait for live compositor frame update (~120-260ms instead of blind 350ms + 700ms subprocess)
+                # Wait dynamically for live compositor frame update (~40-150ms instead of fixed 220ms sleep)
                 if cur_before_raw is not None:
-                    if not self._sleep_cancelable(0.22, cancel_event):
+                    if not self._sleep_cancelable(0.05, cancel_event):
                         break
                     after_seq, after_raw = self._grab_live_frame_raw(
                         wait_after_seq=cur_before_seq if cur_before_seq > 0 else None,
@@ -3446,17 +3679,18 @@ class DesktopBackendAdapter:
         self,
         *,
         steps: list[dict[str, Any]],
-        delay_ms: int = 80,
+        delay_ms: int = 20,
         stop_on_error: bool = True,
         cancel_event=None,
     ) -> dict[str, Any]:
-        """Execute up to 12 sequential desktop steps in a single tool call through Yaver's own
-        Portal-only input & safety-constitution guards, cutting multi-step LLM round-trips and tokens."""
+        """Execute up to 16 sequential verified desktop steps in a single tool call under ONE
+        atomic DesktopInputLease and Yaver's Portal + safety-constitution guards, cutting serial
+        LLM round-trips and vision token inflation dramatically."""
         from ..safety_constitution import assess_step_constitution
         from ..security import Mode
 
-        if not isinstance(steps, list) or not 1 <= len(steps) <= 12:
-            return {"ok": False, "verified": False, "error": "1 ile 12 arasında adım gereklidir."}
+        if not isinstance(steps, list) or not 1 <= len(steps) <= 16:
+            return {"ok": False, "verified": False, "error": "1 ile 16 arasında adım gereklidir."}
 
         def cancelled():
             return {"ok": False, "verified": False, "steps": results, "error": "Toplu masaüstü adımı iptal edildi."}
@@ -3467,162 +3701,245 @@ class DesktopBackendAdapter:
             time.sleep(seconds)
             return False
 
+        t_batch_start = time.monotonic()
         gap_s = max(0.0, min(2.0, int(delay_ms or 0) / 1000.0))
         results: list[dict[str, Any]] = []
         last_screenshot: dict[str, Any] | None = None
         last_snapshot_id = ""
         all_ok = True
-        for idx, step in enumerate(steps):
-            if cancel_event and cancel_event.is_set():
-                return cancelled()
-            if not isinstance(step, dict):
-                results.append({"index": idx, "ok": False, "error": "Geçersiz adım biçimi."})
-                all_ok = False
-                if stop_on_error:
-                    break
-                continue
-            if "sleep_ms" in step and not step.get("action"):
-                ms = max(0, min(5000, int(step.get("sleep_ms") or 0)))
-                if wait(ms / 1000.0):
+        has_physical = any(
+            isinstance(s, dict) and str(s.get("action") or s.get("tool") or "").strip().lower() in (
+                "click", "type_text", "press_key", "scroll", "hover", "paste_image"
+            )
+            for s in steps
+        )
+        # Hold single-agent DesktopInputLease across the entire physical batch so no sibling agent
+        # can interleave mouse/keyboard events between steps!
+        lease_ctx = DesktopInputLease() if has_physical else None
+        if lease_ctx is not None:
+            try:
+                lease_ctx.__enter__()
+            except OSError:
+                return {
+                    "ok": False, "verified": False,
+                    "error": "Masaüstü girdisi başka bir istemciye veya ajana ait; toplu adım başlatılmadı.",
+                }
+        try:
+            for idx, step in enumerate(steps):
+                if cancel_event and cancel_event.is_set():
                     return cancelled()
-                results.append({"index": idx, "action": "sleep_ms", "ok": True, "verified": True, "ms": ms})
-                continue
-            action = str(step.get("action") or step.get("tool") or "").strip().lower()
-            args = dict(step.get("args") or {})
-            cap_map = {
-                "focus_app": "desktop.focus_app",
-                "activate_window": "desktop.focus_app",
-                "get_app_state": "desktop.get_app_state",
-                "get_tree_page": "desktop.get_tree_page",
-                "click": "desktop.click",
-                "type_text": "desktop.type_text",
-                "press_key": "desktop.press_key",
-                "scroll": "desktop.scroll",
-                "capture_screen": "desktop.capture_screen",
-            }
-            cap_name = cap_map.get(action, "")
-            if not cap_name:
-                results.append({"index": idx, "action": action, "ok": False, "error": f"Desteklenmeyen toplu adım: {action}"})
-                all_ok = False
-                if stop_on_error:
+                if not isinstance(step, dict):
+                    results.append({"index": idx, "ok": False, "error": "Geçersiz adım biçimi."})
+                    all_ok = False
+                    if stop_on_error:
+                        break
+                    continue
+                if "sleep_ms" in step and not step.get("action"):
+                    ms = max(0, min(5000, int(step.get("sleep_ms") or 0)))
+                    if wait(ms / 1000.0):
+                        return cancelled()
+                    results.append({"index": idx, "action": "sleep_ms", "ok": True, "verified": True, "ms": ms})
+                    continue
+                action = str(step.get("action") or step.get("tool") or "").strip().lower()
+                args = dict(step.get("args") or {})
+                cap_map = {
+                    "focus_app": "desktop.focus_app",
+                    "activate_window": "desktop.focus_app",
+                    "get_app_state": "desktop.get_app_state",
+                    "get_tree_page": "desktop.get_tree_page",
+                    "perform_action": "desktop.perform_action",
+                    "set_value": "desktop.set_value",
+                    "click": "desktop.click",
+                    "hover": "desktop.hover",
+                    "type_text": "desktop.type_text",
+                    "press_key": "desktop.press_key",
+                    "scroll": "desktop.scroll",
+                    "wait_for_change": "desktop.wait_for_change",
+                    "capture_screen": "desktop.capture_screen",
+                }
+                cap_name = cap_map.get(action, "")
+                if not cap_name:
+                    results.append({"index": idx, "action": action, "ok": False, "error": f"Desteklenmeyen toplu adım: {action}"})
+                    all_ok = False
+                    if stop_on_error:
+                        break
+                    continue
+                verdict = assess_step_constitution(cap_name, args, mode=Mode.ROOT)
+                if verdict.decision != "allow":
+                    results.append({"index": idx, "action": action, "ok": False, "blocked_by_policy": True, "error": verdict.reason_tr})
+                    all_ok = False
                     break
-                continue
-            verdict = assess_step_constitution(cap_name, args, mode=Mode.ROOT)
-            if verdict.decision != "allow":
-                results.append({"index": idx, "action": action, "ok": False, "blocked_by_policy": True, "error": verdict.reason_tr})
-                all_ok = False
-                break
-            if action not in ("get_tree_page", "capture_screen"):
-                last_snapshot_id = ""
-            if action in ("focus_app", "activate_window"):
-                r = self.activate_window(
-                    app_id=str(args.get("app_id") or ""),
-                    title=str(args.get("title") or ""),
-                    pid=args.get("pid"),
-                    window_id=args.get("window_id"),
-                    cancel_event=cancel_event,
-                )
-            elif action == "get_app_state":
-                app_name = str(args.get("app_name") or args.get("app_id") or "").strip()
-                pid = args.get("pid") if type(args.get("pid")) is int else None
-                window_id = args.get("window_id") if type(args.get("window_id")) is int else None
-                if app_name or (pid or 0) > 0 or (window_id or 0) > 0:
-                    r = self.get_app_state(
-                        app_name=app_name,
-                        pid=pid,
-                        window_id=window_id,
-                        max_tree_bytes=2048,
+                if action not in ("get_tree_page", "capture_screen", "wait_for_change"):
+                    last_snapshot_id = ""
+                is_last_step = (idx == len(steps) - 1)
+                if action in ("focus_app", "activate_window"):
+                    r = self.activate_window(
+                        app_id=str(args.get("app_id") or ""),
+                        title=str(args.get("title") or ""),
+                        pid=args.get("pid"),
+                        window_id=args.get("window_id"),
                         cancel_event=cancel_event,
                     )
-                else:
-                    r = {"ok": False, "error": "Toplu arayüz gözlemi için app_id, pid veya window_id belirt."}
-                if r.get("ok"):
-                    last_snapshot_id = str(r.get("snapshot_id") or "")
-            elif action == "get_tree_page":
-                query = str(args.get("query") or "").strip()
-                role = str(args.get("role") or "").strip()
-                if last_snapshot_id and (query or role):
-                    r = self.get_tree_page(snapshot_id=last_snapshot_id, query=query, role=role,
-                                           cancel_event=cancel_event)
-                else:
-                    r = {"ok": False, "error": "Sayfa araması için aynı çağrıda taze get_app_state ve query veya role gerekli."}
-            elif action == "click":
-                r = self.portal_click(
-                    x=int(args["x"]),
-                    y=int(args["y"]),
-                    button=str(args.get("button") or "left"),
-                    click_count=max(1, min(3, int(args.get("click_count", args.get("count", 1))))),
-                    coordinate_space=str(args.get("coordinate_space") or "logical"),
-                    app_id=str(args.get("app_id") or ""),
-                    window_id=args.get("window_id") if type(args.get("window_id")) is int else None,
-                    cancel_event=cancel_event,
-                )
-            elif action == "type_text":
-                r = self.portal_type_text(
-                    text=str(args.get("text") or ""),
-                    html=str(args.get("html") or ""),
-                    sanitize_symbols=bool(args.get("sanitize_symbols", False)),
-                    app_id=str(args.get("app_id") or ""),
-                    cancel_event=cancel_event,
-                )
-            elif action == "press_key":
-                r = self.portal_press_key(
-                    key=str(args.get("key") or ""),
-                    app_id=str(args.get("app_id") or ""),
-                    cancel_event=cancel_event,
-                )
-            elif action == "scroll":
-                r = self.portal_scroll(
-                    direction=str(args.get("direction") or "down"),
-                    intensity=str(args.get("intensity") or "normal"),
-                    x=args.get("x"),
-                    y=args.get("y"),
-                    app_id=str(args.get("app_id") or ""),
-                    coordinate_space=str(args.get("coordinate_space") or "logical"),
-                    cancel_event=cancel_event,
-                )
-            else:  # capture_screen
-                r = self.capture_authorized_screen(
-                    fresh=bool(args.get("fresh", True)),
-                    detail=str(args.get("detail") or "compact"),
-                    cancel_event=cancel_event,
-                )
-                if r.get("ok"):
-                    last_screenshot = r
-            ok_step = bool(r.get("ok"))
-            entry = {
-                "index": idx,
-                "action": action,
-                "ok": ok_step,
-                "verified": bool(ok_step and r.get("verified")),
-                "summary": str(r.get("summary") or r.get("error") or "")[:240],
-            }
-            if action in ("get_app_state", "get_tree_page") and ok_step:
-                observation = r.get("untrusted")
-                if isinstance(observation, UntrustedContent):
-                    entry["observation"] = UntrustedContent.wrap(
-                        observation.source, observation.text, observation.origin_label, max_chars=2048,
-                    ).to_safe_dict()
-                entry["snapshot_id"] = r.get("snapshot_id", "")
-            results.append(entry)
-            if cancel_event and cancel_event.is_set():
-                return cancelled()
-            if not ok_step:
-                all_ok = False
-                if stop_on_error:
-                    break
-            if gap_s > 0 and idx + 1 < len(steps) and wait(gap_s):
-                return cancelled()
+                elif action == "get_app_state":
+                    app_name = str(args.get("app_name") or args.get("app_id") or "").strip()
+                    pid = args.get("pid") if type(args.get("pid")) is int else None
+                    window_id = args.get("window_id") if type(args.get("window_id")) is int else None
+                    if app_name or (pid or 0) > 0 or (window_id or 0) > 0:
+                        r = self.get_app_state(
+                            app_name=app_name,
+                            pid=pid,
+                            window_id=window_id,
+                            max_tree_bytes=2048,
+                            cancel_event=cancel_event,
+                        )
+                    else:
+                        r = {"ok": False, "error": "Toplu arayüz gözlemi için app_id, pid veya window_id belirt."}
+                    if r.get("ok"):
+                        last_snapshot_id = str(r.get("snapshot_id") or "")
+                elif action == "get_tree_page":
+                    query = str(args.get("query") or "").strip()
+                    role = str(args.get("role") or "").strip()
+                    if last_snapshot_id and (query or role):
+                        r = self.get_tree_page(snapshot_id=last_snapshot_id, query=query, role=role,
+                                               cancel_event=cancel_event)
+                    else:
+                        r = {"ok": False, "error": "Sayfa araması için aynı çağrıda taze get_app_state ve query veya role gerekli."}
+                elif action == "perform_action":
+                    r = self.perform_semantic_action(
+                        target_id=str(args.get("target_id") or ""),
+                        action_name=str(args.get("action_name") or "click"),
+                        cancel_event=cancel_event,
+                    )
+                elif action == "set_value":
+                    r = self.set_semantic_value(
+                        target_id=str(args.get("target_id") or ""),
+                        value=str(args.get("value") or ""),
+                        cancel_event=cancel_event,
+                    )
+                elif action == "click":
+                    r = self.portal_click(
+                        x=int(args["x"]),
+                        y=int(args["y"]),
+                        button=str(args.get("button") or "left"),
+                        click_count=max(1, min(3, int(args.get("click_count", args.get("count", 1))))),
+                        coordinate_space=str(args.get("coordinate_space") or "logical"),
+                        app_id=str(args.get("app_id") or ""),
+                        window_id=args.get("window_id") if type(args.get("window_id")) is int else None,
+                        expected_window_closed=bool(args.get("expected_window_closed", False)),
+                        verify_post_focus=is_last_step or bool(args.get("expected_window_closed", False)),
+                        cancel_event=cancel_event,
+                    )
+                elif action == "hover":
+                    r = self.portal_hover(
+                        x=int(args["x"]),
+                        y=int(args["y"]),
+                        wait_ms=int(args.get("wait_ms", 300) or 300),
+                        capture_change=bool(args.get("capture_change", True)),
+                        app_id=str(args.get("app_id") or ""),
+                        coordinate_space=str(args.get("coordinate_space") or "logical"),
+                        cancel_event=cancel_event,
+                    )
+                    if r.get("ok") and r.get("image_data_url"):
+                        last_screenshot = r
+                elif action == "type_text":
+                    r = self.portal_type_text(
+                        text=str(args.get("text") or ""),
+                        html=str(args.get("html") or ""),
+                        sanitize_symbols=bool(args.get("sanitize_symbols", False)),
+                        app_id=str(args.get("app_id") or ""),
+                        expected_title_contains=str(args.get("expected_title_contains") or ""),
+                        cancel_event=cancel_event,
+                    )
+                elif action == "press_key":
+                    r = self.portal_press_key(
+                        key=str(args.get("key") or ""),
+                        app_id=str(args.get("app_id") or ""),
+                        observe_title=bool(args.get("observe_title", False)),
+                        expected_title_contains=str(args.get("expected_title_contains") or ""),
+                        cancel_event=cancel_event,
+                    )
+                elif action == "scroll":
+                    r = self.portal_scroll(
+                        direction=str(args.get("direction") or "down"),
+                        intensity=str(args.get("intensity") or "normal"),
+                        pages=int(args.get("pages", 1) or 1),
+                        steps=int(args["steps"]) if isinstance(args.get("steps"), int) else None,
+                        x=args.get("x"),
+                        y=args.get("y"),
+                        app_id=str(args.get("app_id") or ""),
+                        coordinate_space=str(args.get("coordinate_space") or "logical"),
+                        cancel_event=cancel_event,
+                    )
+                elif action == "wait_for_change":
+                    r = self.wait_for_screen_change(
+                        timeout_ms=int(args.get("timeout_ms", 2000) or 2000),
+                        min_delta=float(args.get("min_delta", 1.6) or 1.6),
+                        settle_ms=int(args.get("settle_ms", 100) or 100),
+                        return_crop=bool(args.get("return_crop", is_last_step)),
+                        detail=str(args.get("detail") or "compact"),
+                        cancel_event=cancel_event,
+                    )
+                    if r.get("ok") and r.get("image_data_url"):
+                        last_screenshot = r
+                else:  # capture_screen
+                    r = self.capture_authorized_screen(
+                        fresh=bool(args.get("fresh", True)),
+                        detail=str(args.get("detail") or "compact"),
+                        changed_only=bool(args.get("changed_only", False)),
+                        cancel_event=cancel_event,
+                    )
+                    if r.get("ok"):
+                        last_screenshot = r
+                ok_step = bool(r.get("ok"))
+                entry = {
+                    "index": idx,
+                    "action": action,
+                    "ok": ok_step,
+                    "verified": bool(ok_step and r.get("verified")),
+                    "summary": str(r.get("summary") or r.get("error") or "")[:240],
+                }
+                if r.get("unexpected_focus_change"):
+                    entry["unexpected_focus_change"] = True
+                if action in ("get_app_state", "get_tree_page") and ok_step:
+                    observation = r.get("untrusted")
+                    if isinstance(observation, UntrustedContent):
+                        entry["observation"] = UntrustedContent.wrap(
+                            observation.source, observation.text, observation.origin_label, max_chars=2048,
+                        ).to_safe_dict()
+                    entry["snapshot_id"] = r.get("snapshot_id", "")
+                results.append(entry)
+                if cancel_event and cancel_event.is_set():
+                    return cancelled()
+                if not ok_step or r.get("unexpected_focus_change"):
+                    all_ok = ok_step and all_ok
+                    if stop_on_error:
+                        break
+                if gap_s > 0 and idx + 1 < len(steps) and wait(gap_s):
+                    return cancelled()
+        finally:
+            if lease_ctx is not None:
+                lease_ctx.__exit__(None, None, None)
+        elapsed_ms = int(round((time.monotonic() - t_batch_start) * 1000.0))
         out: dict[str, Any] = {
             "ok": all_ok,
-            "verified": all_ok and all(step.get("verified") for step in results),
+            "verified": all_ok and (
+                all(step.get("verified") for step in results)
+                or (last_screenshot is not None and bool(last_screenshot.get("ok")))
+            ),
             "step_count": len(results),
+            "elapsed_ms": elapsed_ms,
             "steps": results,
-            "summary": f"Toplu masaüstü dizisi ({sum(1 for x in results if x.get('ok'))}/{len(results)} başarılı): "
+            "summary": f"Toplu masaüstü dizisi ({sum(1 for x in results if x.get('ok'))}/{len(results)} başarılı, {elapsed_ms} ms): "
                        + " → ".join(f"{x.get('action')}({'ok' if x.get('ok') else 'hata'})" for x in results),
         }
-        if last_screenshot and last_screenshot.get("image_url"):
-            out["image_url"] = last_screenshot["image_url"]
+        if last_screenshot:
+            img_data = last_screenshot.get("image_data_url") or last_screenshot.get("image_url")
+            if img_data:
+                out["image_data_url"] = img_data
+                out["image_url"] = img_data
+                for k in ("width", "height", "frame_signature", "changed_region", "frame_changed_vs_previous"):
+                    if k in last_screenshot:
+                        out[k] = last_screenshot[k]
         return out
 
     def close(self) -> None:
@@ -3854,7 +4171,7 @@ class DesktopBackendAdapter:
             CapabilitySpec(
                 name="desktop.run_batch",
                 title_tr="Ardışık güvenli masaüstü adımlarını tek çağrıda yürüt",
-                description_tr="Root onayıyla en fazla 12 masaüstü adımı yürütür. Her adımı {action, args} veya {sleep_ms} olarak ver. Girdiden sonra app_id, pid veya window_id ile get_app_state çağır. Aynı dizide ardından get_tree_page ile query veya role üzerinden sonucu ara. Fiziksel girdi tek başına doğrulanmış sonuç sayılmaz.",
+                description_tr="En fazla 16 doğrulanabilir masaüstü adımını tek araç çağrısında ve tek girdi kilidi altında yürütür (tıkla+kısayol+yaz+kaydır+wait_for_change+capture_screen veya AT-SPI perform_action/set_value). Model gidiş-gelişlerini ve gereksiz ekran görüntülerini azaltmak için çoklu arayüz adımlarında tercih et.",
                 category="desktop",
                 risk=RiskLevel.MEDIUM,
                 read_only=False,
@@ -3868,11 +4185,11 @@ class DesktopBackendAdapter:
                         "steps": {
                             "type": "array",
                             "minItems": 1,
-                            "maxItems": 12,
+                            "maxItems": 16,
                             "items": {
                                 "type": "object",
                                 "properties": {
-                                    "action": {"type": "string", "enum": ["focus_app", "activate_window", "get_app_state", "get_tree_page", "click", "type_text", "press_key", "scroll", "capture_screen"]},
+                                    "action": {"type": "string", "enum": ["focus_app", "activate_window", "get_app_state", "get_tree_page", "perform_action", "set_value", "click", "hover", "type_text", "press_key", "scroll", "wait_for_change", "capture_screen"]},
                                     "args": {
                                         "type": "object",
                                         "properties": {
@@ -3883,19 +4200,34 @@ class DesktopBackendAdapter:
                                             "window_id": {"type": "integer", "minimum": 1},
                                             "query": {"type": "string", "maxLength": 120},
                                             "role": {"type": "string", "maxLength": 60},
+                                            "target_id": {"type": "string", "maxLength": 160},
+                                            "action_name": {"type": "string", "maxLength": 60},
+                                            "value": {"type": "string", "maxLength": 8000},
                                             "x": {"type": "integer", "minimum": -32768, "maximum": 32768},
                                             "y": {"type": "integer", "minimum": -32768, "maximum": 32768},
                                             "button": {"type": "string", "enum": ["left", "right", "middle"]},
                                             "click_count": {"type": "integer", "minimum": 1, "maximum": 3},
                                             "count": {"type": "integer", "minimum": 1, "maximum": 3},
                                             "coordinate_space": {"type": "string", "enum": ["logical", "global", "image", "crop"]},
+                                            "expected_window_closed": {"type": "boolean"},
                                             "text": {"type": "string", "maxLength": 8000},
                                             "html": {"type": "string", "maxLength": 250000},
                                             "sanitize_symbols": {"type": "boolean"},
+                                            "expected_title_contains": {"type": "string", "maxLength": 160},
+                                            "observe_title": {"type": "boolean"},
                                             "key": {"type": "string", "minLength": 1, "maxLength": 40},
                                             "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
                                             "intensity": {"type": "string", "enum": ["small", "normal", "fast", "very_fast", "browse"]},
+                                            "pages": {"type": "integer", "minimum": 1, "maximum": 10},
+                                            "steps": {"type": "integer", "minimum": 1, "maximum": 120},
+                                            "wait_ms": {"type": "integer", "minimum": 0, "maximum": 2500},
+                                            "timeout_ms": {"type": "integer", "minimum": 120, "maximum": 8000},
+                                            "min_delta": {"type": "number", "minimum": 0.4, "maximum": 40.0},
+                                            "settle_ms": {"type": "integer", "minimum": 0, "maximum": 600},
+                                            "return_crop": {"type": "boolean"},
+                                            "capture_change": {"type": "boolean"},
                                             "fresh": {"type": "boolean"},
+                                            "changed_only": {"type": "boolean"},
                                             "detail": {"type": "string", "enum": ["balanced", "compact", "high"]},
                                         },
                                         "additionalProperties": False,
@@ -3912,8 +4244,37 @@ class DesktopBackendAdapter:
                 },
                 handler=lambda p, ctx, h: self.portal_run_batch(
                     steps=list(p.get("steps") or []),
-                    delay_ms=int(p.get("delay_ms", 80) or 0),
+                    delay_ms=int(p.get("delay_ms", 20) or 0),
                     stop_on_error=bool(p.get("stop_on_error", True)),
+                    cancel_event=h.cancel_event,
+                ),
+                source="desktop_backend",
+            ),
+            CapabilitySpec(
+                name="desktop.wait_for_change",
+                title_tr="Dinamik ekran değişimini bekle (sabit bekleme olmadan)",
+                description_tr="PipeWire ekran akışını izleyerek ekranda anlamlı görsel değişim oluşup oturduğu anda döner; sabit beklemeleri ve tekrarlı ekran görüntüsü sorgularını kaldırır.",
+                category="desktop",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                idempotent=True,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "timeout_ms": {"type": "integer", "minimum": 120, "maximum": 8000},
+                        "min_delta": {"type": "number", "minimum": 0.4, "maximum": 40.0},
+                        "settle_ms": {"type": "integer", "minimum": 0, "maximum": 600},
+                        "return_crop": {"type": "boolean"},
+                        "detail": {"type": "string", "enum": ["compact", "balanced", "high"]},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.wait_for_screen_change(
+                    timeout_ms=int(p.get("timeout_ms", 2500) or 2500),
+                    min_delta=float(p.get("min_delta", 1.6) or 1.6),
+                    settle_ms=int(p.get("settle_ms", 100) or 100),
+                    return_crop=bool(p.get("return_crop", True)),
+                    detail=str(p.get("detail", "compact") or "compact"),
                     cancel_event=h.cancel_event,
                 ),
                 source="desktop_backend",
@@ -3921,7 +4282,7 @@ class DesktopBackendAdapter:
             CapabilitySpec(
                 name="desktop.capture_screen",
                 title_tr="Yetkili ekran paylaşımından yüksek netlikte güncel kare ve isteğe bağlı OCR al",
-                description_tr="Etkin KDE ekran paylaşımından yüksek netlikte genel görünüm karesi alır. Sayfa yüklenmesi sonrası taze kare için fresh=true, wait_ms veya wait_for_stable=true kullanılabilir. Küçük sayılar/rozetler için desktop.inspect_region kullan.",
+                description_tr="Etkin KDE ekran paylaşımından yüksek netlikte genel görünüm karesi alır. Sayfa yüklenmesi sonrası taze kare için fresh=true, wait_ms veya wait_for_stable=true; yalnızca değişen küçük bölge için changed_only=true kullanılabilir. Küçük sayılar/rozetler için desktop.inspect_region kullan.",
                 category="desktop",
                 risk=RiskLevel.READ_ONLY,
                 read_only=True,
@@ -3933,6 +4294,7 @@ class DesktopBackendAdapter:
                         "fresh": {"type": "boolean"},
                         "wait_ms": {"type": "integer", "minimum": 0, "maximum": 3000},
                         "wait_for_stable": {"type": "boolean"},
+                        "changed_only": {"type": "boolean"},
                         "detail": {"type": "string", "enum": ["balanced", "high", "compact"]},
                         "progress_tr": {"type": "string", "maxLength": 140},
                     },
@@ -3944,6 +4306,7 @@ class DesktopBackendAdapter:
                     wait_ms=int(p.get("wait_ms", 0) or 0),
                     wait_for_stable=bool(p.get("wait_for_stable", False)),
                     detail=str(p.get("detail", "balanced") or "balanced"),
+                    changed_only=bool(p.get("changed_only", False)),
                     progress_tr=str(p.get("progress_tr", "") or ""),
                     cancel_event=h.cancel_event,
                 ),

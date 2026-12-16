@@ -13,6 +13,7 @@ import threading
 import time
 
 _input_thread = threading.local()
+_inproc_input_lock = threading.Lock()
 
 PROJECT = Path(__file__).resolve().parents[2]
 INSTALL = PROJECT / ".tools" / "computer-use"
@@ -56,44 +57,58 @@ class DesktopInputLease:
     def __init__(self, *, wait_seconds=0):
         self.fd: int | None = None
         self.wait_seconds = wait_seconds
+        self._inproc_acquired = False
 
     def __enter__(self):
         if getattr(_input_thread, "active", False):
             return self
-        runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
-        info = runtime.stat()
-        if info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise PermissionError("Masaüstü oturumu çalışma dizini güvenilir değil.")
-        fd = os.open(runtime / "jarvis-desktop-input.lock",
-                     os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        # Enforce strict single-agent physical input ownership across both threads and processes.
+        if not _inproc_input_lock.acquire(blocking=bool(self.wait_seconds), timeout=max(0.0, float(self.wait_seconds)) if self.wait_seconds else -1):
+            raise BlockingIOError("Masaüstü girdisi şu anda başka bir ajan iş parçacığı tarafından kullanılıyor.")
+        self._inproc_acquired = True
         try:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-                raise PermissionError("Masaüstü girdi kilidi güvenilir değil.")
-            deadline = time.monotonic() + self.wait_seconds
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError as exc:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        if not self.wait_seconds:
-                            raise
-                        raise BlockingIOError("Masaüstü girdi oturumunun bitmesi bekleniyor.") from exc
-                    time.sleep(min(remaining, 0.05))
+            runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+            info = runtime.stat()
+            if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise PermissionError("Masaüstü oturumu çalışma dizini güvenilir değil.")
+            fd = os.open(runtime / "jarvis-desktop-input.lock",
+                         os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                    raise PermissionError("Masaüstü girdi kilidi güvenilir değil.")
+                deadline = time.monotonic() + self.wait_seconds
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError as exc:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            if not self.wait_seconds:
+                                raise
+                            raise BlockingIOError("Masaüstü girdi oturumunun bitmesi bekleniyor.") from exc
+                        time.sleep(min(remaining, 0.05))
+            except BaseException:
+                os.close(fd)
+                raise
+            self.fd = fd
+            _input_thread.active = True
+            return self
         except BaseException:
-            os.close(fd)
+            if self._inproc_acquired:
+                self._inproc_acquired = False
+                _inproc_input_lock.release()
             raise
-        self.fd = fd
-        _input_thread.active = True
-        return self
 
     def __exit__(self, *_):
         if self.fd is not None:
             os.close(self.fd)
             self.fd = None
             _input_thread.active = False
+        if self._inproc_acquired:
+            self._inproc_acquired = False
+            _inproc_input_lock.release()
 
 
 def qt_editable_matches(node: dict, identity: str, original: str) -> bool:

@@ -425,9 +425,12 @@ class YaverCoreMcpServer:
                 if extra_headers:
                     for hk, hv in extra_headers.items():
                         self.send_header(hk, hv)
-                self.end_headers()
-                if body:
-                    self.wfile.write(body)
+                try:
+                    self.end_headers()
+                    if body:
+                        self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
 
             def _check_auth_and_peer(self) -> bool:
                 peer_ip = str(self.client_address[0] if self.client_address else "")
@@ -1341,6 +1344,8 @@ class YaverCoreMcpServer:
         is_action = (not spec.read_only) or capability in (
             "desktop.launch_app", "desktop.close_app", "desktop.focus_app", "desktop.open_path",
             "desktop.open_url", "desktop.click", "desktop.type_text", "desktop.press_key",
+            "desktop.run_batch", "desktop.perform_action", "desktop.set_value",
+            "media.generate_image", "media.generate_images_batch", "media.transfer_image",
             "files.write_text", "files.patch_text", "files.mkdir", "files.copy", "files.move",
             "files.trash", "files.trash_batch", "files.export_to_user_folder", "browser.click_element", "browser.fill_input", "browser.upload_file",
             "office.create_document", "office.export_pdf", "office.create_spreadsheet", "office.create_presentation",

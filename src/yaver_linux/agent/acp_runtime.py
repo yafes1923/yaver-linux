@@ -246,7 +246,11 @@ class YaverToolRuntime(AgentRuntime):
                     usage_metrics=usage_metrics,
                 )
             except Exception as exc:
-                self._log("ogrenme_hata", f"Öğrenme bölümü kaydedilemedi: {type(exc).__name__}: {exc}")
+                if callable(self._on_log):
+                    try:
+                        self._on_log("ogrenme_hata", f"Öğrenme bölümü kaydedilemedi: {type(exc).__name__}: {exc}")
+                    except Exception:
+                        pass
         self.mcp.cancel_active("Sohbet turu sona erdi; önceki MCP işlemlerinin yetkisi kapatıldı.")
 
     def cancel_turn(self, reason: str = "") -> None:

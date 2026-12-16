@@ -381,6 +381,9 @@ class Controller(QObject):
         self._voice.message.connect(self._voice_message)
         if hasattr(self._voice, 'bargeInDetected'):
             self._voice.bargeInDetected.connect(self._on_voice_barge_in)
+        if hasattr(self._voice, 'speechPreWarmRequested'):
+            self._voice.speechPreWarmRequested.connect(self._on_voice_speculative_prewarm)
+        self._last_speculative_prewarm_mono: float = 0.0
         self._voice._external_busy_check = lambda: bool(self._busy)
         self._voice.diagnostic.connect(self._voice_diagnostic)
         from .operation_notifications import OperationNotificationManager
@@ -8042,6 +8045,39 @@ class Controller(QObject):
                         }
                     except (ValueError, PolicyError):
                         agent_draft = None
+        if (
+            local_route is None
+            and local_response is None
+            and agent_draft is None
+            and action_intent is None
+            and not note
+            and not forget
+            and not recall
+        ):
+            try:
+                from .agent.local_fast_path import classify_desktop_fast_path, execute_desktop_fast_path
+                portal_obj = getattr(getattr(self, '_desktop_tasks', None), 'portal', None)
+                desktop_ctrl_active = bool(
+                    self._mode is Mode.ROOT
+                    and portal_obj is not None
+                    and getattr(portal_obj, 'active', False)
+                    and getattr(portal_obj, 'control_active', False)
+                )
+                fp_route = classify_desktop_fast_path(
+                    text,
+                    mode_is_root=(self._mode is Mode.ROOT),
+                    desktop_control_active=desktop_ctrl_active,
+                )
+                if fp_route is not None:
+                    fp_out = execute_desktop_fast_path(fp_route, self._agent)
+                    if fp_out is not None:
+                        local_response, local_spoken_override, fp_meta = fp_out
+                        self._record(
+                            'hizli_yerel_yol',
+                            f"{fp_meta.get('capability', fp_route.kind)}: 0-LLM yerel yürütme ({fp_meta.get('elapsed_ms', 0)} ms).",
+                        )
+            except Exception:
+                pass
         if hasattr(self._voice, 'reset_turn_mute'):
             self._voice.reset_turn_mute()
         lowered_text = text.strip().casefold().replace('i̇', 'i').strip('.?!')
@@ -9981,9 +10017,83 @@ class Controller(QObject):
         self._schedule_heap_trim(400)
         self._arm_provider_idle_hibernate()
 
+    def _on_voice_speculative_prewarm(self):
+        """Safe, strictly read-only speculative pre-preparation while the user is speaking.
+
+        Never executes actions, never calls a model, never starts new screen sharing, and never
+        analyzes idle screens. Only warms already-authorized read-only state (focused window cache,
+        idle-paused PipeWire buffer if sharing is already active, and hibernated provider wake).
+        """
+        if self._closed:
+            return
+        now = time.monotonic()
+        if (now - self._last_speculative_prewarm_mono) < 2.5:
+            return
+        self._last_speculative_prewarm_mono = now
+        t0 = time.monotonic()
+        warmed: list[str] = []
+        # 1. Wake hibernated provider connection asynchronously so first-token latency drops
+        if getattr(self, '_provider_hibernated', False) and not self._busy:
+            try:
+                wake_fn = getattr(self, '_wake_hibernated_provider', None)
+                if callable(wake_fn):
+                    wake_fn()
+                    warmed.append('provider_wake')
+            except Exception:
+                pass
+        # 2. Pre-warm read-only KWin focused_window cache in a daemon thread (zero UI blocking)
+        try:
+            db = getattr(getattr(self._agent, 'desktop', None), 'desktop_backend', None)
+            if db is not None and getattr(db, '_client', None) is not None:
+                import threading as _th
+                _th.Thread(
+                    target=lambda: db.focused_window(fresh=True),
+                    name='yaver-voice-prewarm-focus',
+                    daemon=True,
+                ).start()
+                warmed.append('focused_window')
+        except Exception:
+            pass
+        # 3. Wake already-authorized idle-paused PipeWire live stream ONLY if user already enabled sharing
+        try:
+            portal_obj = getattr(getattr(self, '_desktop_tasks', None), 'portal', None)
+            if portal_obj is not None and getattr(portal_obj, 'active', False):
+                live = getattr(portal_obj, '_live_stream', None)
+                if live is not None and getattr(live, 'idle_paused', False):
+                    live.start()
+                    warmed.append('pipewire_wake')
+        except Exception:
+            pass
+        if warmed:
+            ms = round((time.monotonic() - t0) * 1000.0, 2)
+            self._record('ses_on_hazirlik', f'Konuşma sırasında salt-okunur ön hazırlık ({", ".join(warmed)}, {ms} ms).')
+
     def _on_voice_barge_in(self, cut_ms: float = 0.0):
         """Playback can stop before transcription. Task interruption waits for recognized speech."""
         self._record('ses', f'Ses kesme adayı (kesim={cut_ms:.1f} ms); görev için tanıma bekleniyor.')
+
+    @staticmethod
+    def _is_unsafe_uncertain_voice_command(text: str, *, low_confidence: bool = False) -> bool:
+        """Block destructive, mutating, or irreversible voice commands when STT confidence is low
+        or the utterance is visibly incomplete/truncated."""
+        from .memory_store import fold
+        raw = str(text or '').strip()
+        if not raw:
+            return False
+        folded = fold(raw).strip(' .?!,;')
+        # Detect destructive / irreversible / mutating / external-action verbs in Turkish
+        risky_re = re.compile(
+            r'\b(?:sil\w*|kaldir\w*|temizle\w*|bosalt\w*|bicimlendir\w*|format\w*|sifirla\w*|'
+            r'yayinla\w*|paylas\w*|gonder\w*|kur\b|yukle\w*|guncelle\w*|degistir\w*|'
+            r'kapat\w*|yeniden\s+baslat|bilgisayari\s+kapat|cop\w*|ez\b|ustune\s+yaz|tüm\s+dosya|tum\s+dosya)\b'
+        )
+        has_risky = bool(risky_re.search(folded))
+        if low_confidence and has_risky:
+            return True
+        # Incomplete / truncated fragment ending in dangling connector + risky verb (even without low_conf flag)
+        if has_risky and re.search(r'\b(?:ve|ile|icin|ama|fakat|sonra|ya da|veya|su|bu|o|tum|butun)$', folded):
+            return True
+        return False
 
     @staticmethod
     def _classify_runtime_voice_approval(text: str, *, low_confidence: bool = False) -> str:
@@ -10061,6 +10171,8 @@ class Controller(QObject):
                 self._record('sesli_onay_red', f'Sesli ret ile bekleyen işlem reddedildi (id={aid}).')
                 self._agent.rejectPlan()
                 return
+        # Normalize leading wake/address prefix so "Yaver durdur" / "Hey Yaver dur" match instantaneously
+        cleaned_stop = re.sub(r'^(?:hey\s+|selam\s+)?(?:yaver|jarvis|carvis)\s+', '', cleaned_stop).strip(' .?!,:')
         if cleaned_stop in ('görüşmeyi bitir', 'sesli görüşmeyi bitir', 'sesli konuşmayı bitir'):
             if low_conf_control:
                 self._voice.clearTranscript()
@@ -10069,11 +10181,13 @@ class Controller(QObject):
                 return
             self._cancel_active_turn(reason='voice_end_session')
             return
-        # Immediate zero-LLM-latency stop command during voice barge-in or scrolling
+        # Immediate zero-LLM-latency stop command during voice barge-in, batch execution, or scrolling
         if cleaned_stop in (
-            'dur', 'dur dur', 'tamam dur', 'dur artık', 'dur artik', 'dur bi',
-            'iptal', 'iptal et', 'bekle', 'yeter', 'kes', 'sus',
-            'görevi durdur', 'işlemi durdur', 'kaydırmayı durdur', 'kaydirmayi durdur',
+            'dur', 'durdur', 'dur dur', 'tamam dur', 'dur artık', 'dur artik', 'dur bi',
+            'iptal', 'iptal et', 'işlemi iptal et', 'islemi iptal et', 'görevi iptal et', 'gorevi iptal et',
+            'bekle', 'yeter', 'kes', 'sus',
+            'görevi durdur', 'gorevi durdur', 'işlemi durdur', 'islemi durdur',
+            'kaydırmayı durdur', 'kaydirmayi durdur',
         ):
             self._voice.clearTranscript()
             if stt_conf.get('veryLowConfidence') or float(stt_conf.get('noSpeechProb', 0.0) or 0.0) >= 0.48:
@@ -10098,6 +10212,31 @@ class Controller(QObject):
                 return
             self._voice.reply('Dinliyorum.', True, voice_turn=True)
             return
+        # Safety gate: NEVER execute destructive/mutating/irreversible voice commands on low-confidence or truncated STT!
+        if self._is_unsafe_uncertain_voice_command(text, low_confidence=low_conf_control):
+            self._voice.clearTranscript()
+            self._record(
+                'ses_dusuk_guven_engel',
+                'Eksik veya düşük güvenilirlikli sesli komut nedeniyle riskli/geri dönüşü olmayan işlem engellendi.',
+            )
+            self._voice.reply(
+                'Sesiniz net anlaşılamadı; güvenlik gereği bu işlemi başlatmadım. Lütfen komutu açıkça tekrar eder misiniz?',
+                True,
+                voice_turn=True,
+            )
+            return
+        # Explicit voice redirection prefix ("Yönlendir: ..." / "Yaver yönlendir ...")
+        m_steer = re.match(
+            r'^(?:(?:hey\s+)?(?:yaver|jarvis)\s+)?(?:yönlendir|yonlendir)\s*[:,]?\s+(.+)$',
+            text.strip(),
+            re.I,
+        )
+        if m_steer:
+            steered = m_steer.group(1).strip()
+            if steered:
+                text = steered
+                if self._busy or self._agent.busy:
+                    self._record('ses', f'Açık sesli yönlendirme komutu anında uygulanıyor: {text[:120]}')
         control=screen_control_intent(text)
         task_stop=cleaned_stop in ('masaüstü kontrolünü durdur',)
         # Noise or a late transcript must not interrupt the accepted visual

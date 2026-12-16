@@ -206,7 +206,7 @@ def inspect_yaver_app_component(app_manager: Any | None, *, allow_network: bool 
     installed = str(getattr(app_manager, "current_version", "") or APP_VERSION)
     info = None
     if app_manager is not None:
-        info = app_manager.check_for_updates(allow_network=allow_network) if allow_network else app_manager.last_release_info
+        info = app_manager.check_for_updates() if allow_network else app_manager.last_release_info
 
     available = installed
     status = "Güncel"

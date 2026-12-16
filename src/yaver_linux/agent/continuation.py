@@ -555,8 +555,8 @@ _METHOD_FAMILIES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("görsel/dosya aktarımı için alternatif yol dene (aynı başarısız yapıştırmayı tekrarlama: `browser_upload_file`, "
      "`desktop_file_dialog_select`, `desktop_paste_image` veya izinli harici aktarım `media_transfer_image`)",
      ("desktop.paste_image", "browser.upload_file", "desktop.file_dialog_select", "media.transfer_image")),
-    ("görsel kalite/çeşitlilik uyarısında farklı kompozisyon ve görsel türüyle yeniden üret (`media_generate_image` / `media_edit_image`)",
-     ("media.generate_image", "media.edit_image")),
+    ("görsel kalite/çeşitlilik uyarısında farklı kompozisyon ve görsel türüyle yeniden üret (`media_generate_image` / `media_generate_images_batch` / `media_edit_image`)",
+     ("media.generate_image", "media.generate_images_batch", "media.edit_image")),
     ("Yaver'in kendi arayüzünü tanıtım/gösterim amacıyla salt-okunur gezmek için `desktop_navigate_yaver_showcase` kullan "
      "(fiziksel tıklama Yaver'in kendi penceresinde güvenlik gereği kapalıdır)", ("desktop.navigate_yaver_showcase",)),
 )
@@ -726,10 +726,17 @@ class CompletionLedger:
         contract_open_extra: dict[str, str] = {}
         if self.contract_criteria and rt_records:
             caps = [str(getattr(r, "capability", "") or "") for r in rt_records]
-            img_gen_count = sum(
-                1 for c, r in zip(caps, rt_records)
-                if c in ("media.generate_image", "media.edit_image") and getattr(r, "ok", False)
-            )
+            img_gen_count = 0
+            for c, r in zip(caps, rt_records):
+                if c in ("media.generate_image", "media.edit_image") and getattr(r, "ok", False):
+                    img_gen_count += 1
+                elif c == "media.generate_images_batch":
+                    rdata = getattr(r, "data", None)
+                    gen_n = int(rdata.get("generated_count") or 0) if isinstance(rdata, dict) else 0
+                    if gen_n > 0:
+                        img_gen_count += gen_n
+                    elif getattr(r, "ok", False):
+                        img_gen_count += 1
             web_img_count = sum(
                 1 for c, r in zip(caps, rt_records)
                 if c == "web.search_images" and getattr(r, "ok", False)

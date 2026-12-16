@@ -242,11 +242,27 @@ class DesktopRegistry:
   except (PolicyError,OSError,ValueError,configparser.Error) as exc:result['reason']=str(exc) if isinstance(exc,PolicyError) else 'Uygulama programı veya metaverisi okunamadı.'
   result['noDisplay']=entry.get('NoDisplay','false').lower()=='true'
   return result
+ def _roots_mtime_stamp(self):
+  stamp=[]
+  for root in self.roots:
+   try:
+    st=root.stat()
+    stamp.append((str(root),st.st_mtime_ns,st.st_ctime_ns))
+   except OSError:
+    stamp.append((str(root),0,0))
+  return tuple(stamp)
  def discover(self):
+  import time
+  now=time.monotonic()
+  stamp=self._roots_mtime_stamp()
+  cached=getattr(self,'_discover_cache',None)
+  if cached is not None and cached[0]==stamp and (now-cached[1])<=30.0:
+   return [dict(item) for item in cached[2]]
   result=[]
   for identity,path in self._paths():
    try:result.append(self.load(identity,path))
    except (OSError,ValueError,KeyError,configparser.Error):continue
+  self._discover_cache=(stamp,now,[dict(item) for item in result])
   return result
  def match(self,query):
   rows=self.discover();normalized=normalize_name(query);forms=query_forms(query)

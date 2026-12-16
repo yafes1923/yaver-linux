@@ -639,17 +639,86 @@ class BrowserAutomationService:
             raise PolicyError("Önizleme dosyası boş olmamalı ve 2 MiB sınırını aşmamalı.")
         return resolved
 
+    _LOCAL_PREVIEW_IMG_MIMES = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+    }
+
+    def _inline_local_preview_images(self, html: str, *, base_dir: Path) -> tuple[str, int]:
+        """Safely inline relative workspace images into isolated preview HTML as data: URLs.
+
+        Strict security boundary: relative paths only (no file://, no symlinks, no dot-dirs,
+        no traversal outside base_dir, owner-owned regular files <= 4 MiB each, max 8 images).
+        `file://` stays strictly disabled in Playwright.
+        """
+        import base64
+        import re
+        base_resolved = base_dir.resolve()
+        inlined = 0
+        total_bytes = 0
+
+        def _repl(match: re.Match[str]) -> str:
+            nonlocal inlined, total_bytes
+            prefix, quote, raw_src, suffix_q = match.group(1), match.group(2), match.group(3), match.group(4)
+            src = raw_src.strip()
+            if (
+                not src
+                or inlined >= 8
+                or src.startswith(("http://", "https://", "data:", "file:", "//", "/"))
+                or any(ch in src for ch in ("\x00", "\r", "\n", "\\"))
+            ):
+                return match.group(0)
+            cand = base_resolved / src
+            if cand.is_symlink():
+                return match.group(0)
+            mime = self._LOCAL_PREVIEW_IMG_MIMES.get(cand.suffix.lower())
+            if not mime:
+                return match.group(0)
+            try:
+                res_img = cand.resolve(strict=True)
+                rel = res_img.relative_to(base_resolved)
+            except (OSError, RuntimeError, ValueError):
+                return match.group(0)
+            if any(part.startswith(".") for part in rel.parts):
+                return match.group(0)
+            try:
+                st = res_img.stat()
+                if not res_img.is_file() or st.st_uid != os.getuid():
+                    return match.group(0)
+                if st.st_size <= 0 or st.st_size > 4 * 1024 * 1024 or (total_bytes + st.st_size) > 16 * 1024 * 1024:
+                    return match.group(0)
+                raw = res_img.read_bytes()
+            except OSError:
+                return match.group(0)
+            total_bytes += len(raw)
+            inlined += 1
+            b64 = base64.b64encode(raw).decode("ascii")
+            return f"{prefix}{quote}data:{mime};base64,{b64}{suffix_q}"
+
+        out_html = re.sub(
+            r'(<img\b[^>]*?\bsrc\s*=\s*)(["\'])([^"\']+)(\2)',
+            _repl,
+            html,
+            flags=re.IGNORECASE,
+        )
+        return out_html, inlined
+
     def open_local_preview(
         self, file_path: str, *, workspace_root: str | Path | None = None, timeout_s: float = 15.0, cancel_event=None,
     ) -> dict[str, Any]:
         """Load a user's local HTML draft preview into the isolated tab as content (never a file:// page).
 
-        Remote images keep going through the worker's SSRF route guard; the page gets no file access.
+        Remote images keep going through the worker's SSRF route guard; verified relative local images
+        in the same workspace folder are safely inlined as data URLs so Playwright renders them without
+        ever enabling file:// access.
         """
         resolved = self._validate_local_preview_path(file_path, workspace_root=workspace_root)
         if self._resolve_backend() != "playwright":
             return {"ok": False, "verified": False, "error": "Yerel önizleme için izole Playwright tarayıcısı gerekli."}
         html = resolved.read_text(encoding="utf-8", errors="replace")
+        html, inlined_count = self._inline_local_preview_images(html, base_dir=resolved.parent)
         t0 = time.monotonic()
         res = self._call(
             "set_content", {"html": html, "timeout_ms": int(timeout_s * 1000)},
@@ -668,11 +737,15 @@ class BrowserAutomationService:
             "path": str(resolved),
             "title": str(res.get("title") or ""),
             "image_count": images,
+            "inlined_local_images": inlined_count,
             "tab_id": res.get("tab_id", ""),
             "nav_generation": res.get("nav_generation", 0),
             "duration_ms": elapsed_ms,
-            "summary": (f"Yerel önizleme izole tarayıcıda açıldı: {resolved.name} ({images} görsel, {elapsed_ms} ms). "
-                        "Görselleri browser.verify_preview_images ile denetle."),
+            "summary": (
+                f"Yerel önizleme izole tarayıcıda açıldı: {resolved.name} ({images} görsel"
+                + (f", {inlined_count} yerel görsel gömüldü" if inlined_count else "")
+                + f", {elapsed_ms} ms). Görselleri browser.verify_preview_images ile denetle."
+            ),
         }
 
     def upload_file(

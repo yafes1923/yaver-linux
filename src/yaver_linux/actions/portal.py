@@ -220,11 +220,11 @@ class LivePipeWireStream:
  wipes the RAM buffer when stop() is called.
  """
 
- def __init__(self,fd,node,*,serial=None,fps=2,binary='/usr/bin/gst-launch-1.0',process_factory=None,autostart=True,idle_pause_s=10.0):
+ def __init__(self,fd,node,*,serial=None,fps=10,binary='/usr/bin/gst-launch-1.0',process_factory=None,autostart=True,idle_pause_s=10.0):
   self._source_fd=int(fd) if isinstance(fd,int) else -1
   self._node=node
   self._serial=serial
-  self._fps=max(1,min(int(fps or 2),10))
+  self._fps=max(1,min(int(fps or 10),15))
   self._binary=str(binary or '/usr/bin/gst-launch-1.0')
   self._process_factory=process_factory
   self._idle_pause_s=max(0.0,float(idle_pause_s or 0.0))
@@ -282,7 +282,8 @@ class LivePipeWireStream:
   enc=['video/x-raw,format=Y444','!','avenc_mjpeg','pass=quant','quantizer=2'] if y444 else ['avenc_mjpeg','pass=quant','quantizer=2']
   return [
    self._binary,'-q','-e',
-   'pipewiresrc',f'fd={dup_fd}',target,'always-copy=true',
+   'pipewiresrc',f'fd={dup_fd}',target,'always-copy=true','max-buffers=2',
+   '!','queue','max-size-buffers=2','leaky=downstream',
    '!','videorate','drop-only=true',
    '!',f'video/x-raw,framerate={self._fps}/1',
    '!','videoconvert',

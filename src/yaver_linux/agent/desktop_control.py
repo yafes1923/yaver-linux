@@ -432,6 +432,39 @@ class DesktopControlService:
         out.sort(key=lambda r: (not r["active"], r["minimized"], r["pid"]))
         return out
 
+    def _has_kwin_backend(self) -> bool:
+        if self.desktop_backend is None:
+            return False
+        try:
+            if hasattr(self.desktop_backend, "backend_status"):
+                st = self.desktop_backend.backend_status()
+                return bool(st.get("binary_verified") or st.get("mcp_connected"))
+            return hasattr(self.desktop_backend, "list_windows")
+        except Exception:
+            return False
+
+    def _bridge_ready(self) -> bool:
+        bridge = self.window_bridge
+        if bridge is None or getattr(bridge, "_load_failed", False):
+            return False
+        if getattr(bridge, "_model", None) is not None:
+            return True
+        # When native KWin backend (`computer-use-linux`, ~35ms, thread-safe) is available,
+        # avoid spawning a nested QQmlApplicationEngine(TasksModel) from worker threads, which
+        # can stall the Qt GUI thread on KDE Plasma 6.8 Wayland.
+        if self._has_kwin_backend():
+            return False
+        try:
+            return self._on_gui(lambda: bridge._ensure_model()) is not None
+        except TimeoutError:
+            try:
+                bridge._load_failed = True
+            except Exception:
+                pass
+            return False
+        except Exception:
+            return False
+
     def _matching_windows(
         self,
         target_id: str,
@@ -443,7 +476,7 @@ class DesktopControlService:
     ) -> list[dict[str, Any]]:
         bridge = self.window_bridge
         verified: list[dict[str, Any]] = []
-        if bridge is not None:
+        if bridge is not None and self._bridge_ready():
             def _query():
                 if bridge._ensure_model() is None:
                     return []
@@ -479,23 +512,9 @@ class DesktopControlService:
         )
 
     def _has_window_backend(self) -> bool:
-        if self.window_bridge is not None:
-            try:
-                if self._on_gui(lambda: self.window_bridge._ensure_model()) is not None:
-                    return True
-            except Exception:
-                pass
-        if self.desktop_backend is not None:
-            try:
-                if hasattr(self.desktop_backend, "backend_status"):
-                    st = self.desktop_backend.backend_status()
-                    if st.get("binary_verified") or st.get("mcp_connected"):
-                        return True
-                elif hasattr(self.desktop_backend, "list_windows"):
-                    return True
-            except Exception:
-                pass
-        return False
+        if self._has_kwin_backend():
+            return True
+        return self._bridge_ready()
 
     def is_running(self, app_query: str) -> dict[str, Any]:
         resolved_res = self.desktop_registry.resolution(app_query)
@@ -648,9 +667,7 @@ class DesktopControlService:
 
         # Fast path: already running -> activate or reuse immediately without spawning duplicate instances!
         t_win = time.monotonic()
-        bridge_ready = bool(
-            self.window_bridge is not None and self._on_gui(lambda: self.window_bridge._ensure_model()) is not None
-        )
+        bridge_ready = self._bridge_ready()
         kwin_ready = self._has_window_backend()
         wm_class = str(target.get("startupWmClass") or "")
         existing_windows = (
@@ -1225,9 +1242,7 @@ class DesktopControlService:
             }
 
         # Actionability 1: Fresh observation of matching windows & user processes
-        bridge_ready = bool(
-            self.window_bridge is not None and self._on_gui(lambda: self.window_bridge._ensure_model()) is not None
-        )
+        bridge_ready = self._bridge_ready()
         matching_wins = self._matching_windows(target["id"], target["program"]) if self._has_window_backend() else []
         pids = self._running_processes_for(target["program"])
 
@@ -1276,11 +1291,13 @@ class DesktopControlService:
                 self._on_gui(lambda: self.window_bridge.request_close(proof["window"]))
                 deadline = time.monotonic() + max(0.4, float(settle_timeout_s))
                 closed = False
+                poll_step = 0.03
                 while time.monotonic() < deadline:
                     if bool(self._on_gui(lambda: self.window_bridge.is_closed(proof))):
                         closed = True
                         break
-                    time.sleep(0.12)
+                    time.sleep(poll_step)
+                    poll_step = min(0.10, poll_step + 0.02)
                 if closed:
                     return {
                         "ok": True,
@@ -1344,27 +1361,28 @@ class DesktopControlService:
             if proc.uids().real != os.getuid() or not application_process(proc, target["program"]):
                 raise PolicyError("Süreç kimliği doğrulanamadı; kapatma reddedildi.")
             # 1) Prefer cooperative Qt/KDE/Freedesktop D-Bus quit (respects unsaved prompts!)
-            try:
+            # Dispatch QtDBus sessionBus calls on the Qt GUI thread to avoid cross-thread deadlocks.
+            def _send_dbus_quit() -> bool:
                 from PySide6.QtDBus import QDBusConnection, QDBusMessage
                 bus = QDBusConnection.sessionBus()
-                if bus.isConnected():
-                    app_id_clean = str(target.get("id") or "").removesuffix(".desktop")
-                    dbus_targets: list[tuple[str, str, str, str]] = [
-                        (f"org.kde.{prog_name}-{target_pid}", "/MainApplication", "org.qtproject.Qt.QCoreApplication", "quit"),
-                        (f"org.kde.{prog_name}", "/MainApplication", "org.qtproject.Qt.QCoreApplication", "quit"),
-                    ]
-                    if app_id_clean and "." in app_id_clean:
-                        obj_path = "/" + app_id_clean.replace(".", "/")
-                        dbus_targets.append((app_id_clean, "/MainApplication", "org.qtproject.Qt.QCoreApplication", "quit"))
-                        dbus_targets.append((app_id_clean, obj_path, "org.freedesktop.Application", "ActivateAction"))
-                    for svc_name, obj_path, iface, meth in dbus_targets:
-                        if meth == "ActivateAction":
-                            continue
-                        msg = QDBusMessage.createMethodCall(svc_name, obj_path, iface, meth)
-                        rep = bus.call(msg, timeout=1000)
-                        if rep.type() != QDBusMessage.MessageType.ErrorMessage:
-                            dbus_quit_sent = True
-                            break
+                if not bus.isConnected():
+                    return False
+                app_id_clean = str(target.get("id") or "").removesuffix(".desktop")
+                dbus_targets: list[tuple[str, str, str, str]] = [
+                    (f"org.kde.{prog_name}-{target_pid}", "/MainApplication", "org.qtproject.Qt.QCoreApplication", "quit"),
+                    (f"org.kde.{prog_name}", "/MainApplication", "org.qtproject.Qt.QCoreApplication", "quit"),
+                ]
+                if app_id_clean and "." in app_id_clean:
+                    dbus_targets.append((app_id_clean, "/MainApplication", "org.qtproject.Qt.QCoreApplication", "quit"))
+                for svc_name, obj_path, iface, meth in dbus_targets:
+                    msg = QDBusMessage.createMethodCall(svc_name, obj_path, iface, meth)
+                    rep = bus.call(msg, timeout=800)
+                    if rep.type() != QDBusMessage.MessageType.ErrorMessage:
+                        return True
+                return False
+
+            try:
+                dbus_quit_sent = bool(self._on_gui(_send_dbus_quit))
             except Exception:
                 dbus_quit_sent = False
             # 2) Only if D-Bus quit unavailable, send polite SIGTERM (NEVER SIGKILL/killall)
@@ -1373,6 +1391,7 @@ class DesktopControlService:
             # Actionability 6: Bounded Playwright-style settling verification (both process AND KWin window gone!)
             deadline = time.monotonic() + max(0.5, float(settle_timeout_s))
             closed = False
+            poll_step = 0.03
             while time.monotonic() < deadline:
                 proc_gone = not psutil.pid_exists(target_pid)
                 if proc_gone:
@@ -1380,7 +1399,8 @@ class DesktopControlService:
                     if not any(int(w.get("pid") or 0) == target_pid for w in rem_wins):
                         closed = True
                         break
-                time.sleep(0.12)
+                time.sleep(poll_step)
+                poll_step = min(0.10, poll_step + 0.02)
         except psutil.NoSuchProcess:
             closed = True
         if not closed:

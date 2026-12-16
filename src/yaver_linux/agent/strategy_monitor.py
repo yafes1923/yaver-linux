@@ -334,6 +334,11 @@ class TurnStrategyMonitor:
         if not isinstance(raw_data, dict):
             return False
         if capability == "desktop.capture_screen" and raw_data.get("frame_changed_vs_previous") is False:
+            # Even if JPEG/PNG re-encoding shifted the byte hash slightly, a perceptually unchanged
+            # frame for the same window after we already sent a visual image adds zero new info.
+            if self.visual_images_sent > 0 and not raw_data.get("force_image"):
+                self.deduplicated_images += 1
+                return True
             sig = str(raw_data.get("frame_signature") or "").strip()
         elif capability == "desktop.inspect_region" and raw_data.get("crop_image_digest"):
             sig = "crop:" + str(raw_data["crop_image_digest"])
@@ -359,7 +364,7 @@ class TurnStrategyMonitor:
 
     def should_compact_after_turn(self) -> bool:
         """Return True after heavy multi-step or visual turns so provider context stays lean."""
-        return len(self.capabilities) >= 18 or self.visual_images_sent >= 8
+        return len(self.capabilities) >= 14 or self.visual_images_sent >= 5
 
     # Inputs that naturally repeat (list/page navigation, scrolling) get a much higher ceiling.
     _NAV_KEYS = frozenset({

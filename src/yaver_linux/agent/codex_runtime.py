@@ -92,6 +92,7 @@ CORE_TOP_LEVEL_CAPABILITIES: frozenset[str] = frozenset({
     "web.read_page",
     "web.read_pages",
     "media.generate_image",
+    "media.generate_images_batch",
     "media.edit_image",
     "media.transfer_image",
     "research.news_digest",
@@ -122,12 +123,17 @@ CORE_TOP_LEVEL_CAPABILITIES: frozenset[str] = frozenset({
     "desktop.focused_window",
     "desktop.activate_window",
     "desktop.get_app_state",
+    "desktop.get_tree_page",
+    "desktop.perform_action",
+    "desktop.set_value",
     "desktop.launch_app",
+    "desktop.close_app",
     "desktop.focus_app",
     "desktop.open_path",
     "desktop.screenshot",
     "desktop.open_url",
     "desktop.capture_screen",
+    "desktop.wait_for_change",
     "desktop.inspect_region",
     "desktop.hover",
     "desktop.click",
@@ -135,8 +141,12 @@ CORE_TOP_LEVEL_CAPABILITIES: frozenset[str] = frozenset({
     "desktop.type_text",
     "desktop.paste_image",
     "desktop.press_key",
+    "desktop.run_batch",
+    "kde.inspect_desktop",
     # Safe SSRF-protected browser automation
     "browser.navigate",
+    "browser.open_local_preview",
+    "browser.verify_preview_images",
     "browser.aria_snapshot",
     "browser.discover_elements",
     "browser.read_content",
@@ -149,7 +159,7 @@ CORE_TOP_LEVEL_CAPABILITIES: frozenset[str] = frozenset({
 })
 
 SCREEN_TOOL_CAPABILITIES = frozenset({
-    "desktop.capture_screen", "desktop.inspect_region", "desktop.hover", "desktop.screenshot",
+    "desktop.capture_screen", "desktop.wait_for_change", "desktop.inspect_region", "desktop.hover", "desktop.screenshot",
     "desktop.screen_share_start", "desktop.screen_share_status", "desktop.screen_share_stop",
     "desktop.request_control_permission",
 })
@@ -512,9 +522,14 @@ def build_base_instructions() -> str:
         "Link/kaynak istenmedikçe gövdede kaynak listesi, `[Kaynak N]` veya ham URL gösterme (varsayılan olarak gizli). "
         "Haber özetinde '### 1. Başlık', Türkçe özet ve yayın tarihi ver; İngilizce RSS başlıklarını veya açıklamalarını çevirmeden bırakma, "
         "'bu gelişmeyi paylaştı' gibi dolgu yazma; açıklama yetersizse en fazla 2-3 makaleyi `web_read_pages` ile oku. Hava durumunda doğrudan `weather_forecast` kullan.\n"
-        "MASAÜSTÜ (YEREL + AT-SPI ÖNCELİKLİ): Ekran gerekmeyen işlerde paylaşım başlatma; önce yerel araçlar ve "
-        "AT-SPI (`desktop_list_windows`, `desktop_get_app_state`, `desktop_extra`) kullan. "
-        "Görsel gerekince `desktop_screen_share_start`, `desktop_capture_screen`, `desktop_hover` çağır. "
+        "MASAÜSTÜ (HIZLI + AT-SPI + TOPLU İŞLEM ÖNCELİKLİ): Ekran gerekmeyen işlerde paylaşım başlatma; önce yerel araçlar, "
+        "AT-SPI (`desktop_list_windows`, `desktop_get_app_state`, `desktop_get_tree_page`, `desktop_perform_action`, `desktop_set_value`), "
+        "KDE D-Bus (`kde_inspect_desktop`) ve Playwright (`browser_*`) kullan. "
+        "Öngörülebilir çok adımlı arayüz dizilerini (tıkla+kısayol+yaz+kaydır+`wait_for_change`+`capture_screen`) ayrı ayrı değil "
+        "tek `desktop_run_batch` çağrısında birleştir; gereksiz sabit bekleme yerine `wait_for_change` kullan; çok görselli rehberlerde "
+        "görselleri `media_generate_images_batch` ile paralel üret. "
+        "Görsel gerekince `desktop_screen_share_start`, `desktop_capture_screen`, `desktop_wait_for_change`, `desktop_hover` çağır; "
+        "yalnızca ekran değiştiğinde, hedef belirsizleştiğinde veya riskli işlem doğrulamasında yeniden görüntü al. "
         "Gerekirse `desktop_launch_app` aç. Zaman aşımında alternatifleri otonom değerlendir (`browser_*`, `desktop_open_url`). HTTPS linkler tıklanabilir kalsın. "
         "`browser_*` kullanıcı oturumu taşımaz: giriş duvarında kısmi bitirme; kullanıcının tarayıcısında (`desktop_open_url`) veya uygulamasında ekran paylaşımıyla sürdür, onun adına giriş yapma/parola yazma. "
         "KDE: önce `kde_inspect_desktop`/`kde_widget_settings`/`kde_discover_widgets` oku. Estetik/alternatif isteğinde değiştirmeden gerçek seçenekleri sun (widget ayarları, kurulu alternatifler, `kde_research_personalization` ile Store Plasma 6 widget’ları: özellik/puan/uyum) ve seçimi bekle. "

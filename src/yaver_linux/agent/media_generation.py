@@ -1167,6 +1167,113 @@ class MediaGenerationService:
         )
         return res
 
+    def generate_images_batch(
+        self,
+        *,
+        items: list[dict[str, Any]],
+        provider: str = "auto",
+        auto_transfer_host: str = "",
+        cancel_event=None,
+    ) -> dict[str, Any]:
+        """Generate 1..4 distinct original visuals IN PARALLEL using existing subscriptions,
+        running full QA/anti-repetition checks and optional EXIF-stripped external transfer."""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        if not isinstance(items, list) or not 1 <= len(items) <= 4:
+            raise PolicyError("Toplu görsel üretimi 1 ile 4 arasında öğe kabul eder.")
+
+        t0 = time.monotonic()
+        # Pre-compute sibling diversity notes so parallel workers never produce duplicate styles
+        sibling_tags = [
+            f"{str(it.get('role') or 'visual').strip()}:{str(it.get('section_title') or it.get('visual_type') or it.get('filename') or f'img{i+1}')[:48]}"
+            for i, it in enumerate(items)
+            if isinstance(it, dict)
+        ]
+
+        def _run_one(idx: int, spec: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            if cancel_event is not None and cancel_event.is_set():
+                return idx, {"ok": False, "verified": False, "cancelled": True, "error": "Görsel üretimi iptal edildi."}
+            base_prompt = str(spec.get("prompt") or "").strip()
+            other_tags = [t for j, t in enumerate(sibling_tags) if j != idx]
+            if other_tags:
+                base_prompt = (
+                    f"{base_prompt}\n[Paralel çeşitlilik kuralı: Bu görsel {idx+1}/{len(items)} numaralıdır; "
+                    f"diğer görsellerden ({'; '.join(other_tags)}) tamamen farklı renk paleti, düzen ve görsel metafor kullan.]"
+                )
+            try:
+                res = self.generate_image(
+                    prompt=base_prompt,
+                    preset=str(spec.get("preset") or "landscape_16_9"),
+                    output_format=str(spec.get("output_format") or "png"),
+                    filename=str(spec.get("filename") or ""),
+                    transparent_background=bool(spec.get("transparent_background", False)),
+                    provider=str(spec.get("provider") or provider or "auto"),
+                    role=str(spec.get("role") or ""),
+                    visual_type=str(spec.get("visual_type") or ""),
+                    style_palette=str(spec.get("style_palette") or ""),
+                    section_title=str(spec.get("section_title") or ""),
+                    cancel_event=cancel_event,
+                )
+                if auto_transfer_host and res.get("ok") and res.get("absolute_path"):
+                    try:
+                        tr = self.transfer_image(
+                            path=str(res["absolute_path"]),
+                            mode="external_host",
+                            host_id=str(auto_transfer_host),
+                        )
+                        if tr.get("ok") and tr.get("url"):
+                            res["transfer"] = {
+                                "ok": True,
+                                "url": tr["url"],
+                                "bbcode": tr.get("bbcode", f"[IMG]{tr['url']}[/IMG]"),
+                                "markdown": tr.get("markdown", f"![]({tr['url']})"),
+                                "host_label": tr.get("host_label", auto_transfer_host),
+                            }
+                    except Exception as tr_exc:
+                        res["transfer"] = {"ok": False, "error": str(tr_exc)[:180]}
+                return idx, res
+            except Exception as exc:
+                return idx, {"ok": False, "verified": False, "error": str(exc)[:240]}
+
+        ordered: list[dict[str, Any] | None] = [None] * len(items)
+        workers = min(3, len(items))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="yaver-img-batch") as pool:
+            futs = [pool.submit(_run_one, i, it) for i, it in enumerate(items)]
+            for fut in as_completed(futs):
+                idx, r = fut.result()
+                ordered[idx] = r
+
+        results = [r if isinstance(r, dict) else {"ok": False, "error": "Bilinmeyen sonuç."} for r in ordered]
+        ok_count = sum(1 for r in results if r.get("ok"))
+        elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
+
+        # Keep response compact (strip base64 previews from batch list; keep paths, QA, URLs, and 1st preview)
+        compact_items: list[dict[str, Any]] = []
+        first_preview = ""
+        for i, r in enumerate(results):
+            if not first_preview and r.get("image_data_url"):
+                first_preview = str(r["image_data_url"])
+            item_clean = {k: v for k, v in r.items() if k not in ("image_data_url", "images")}
+            item_clean["index"] = i
+            compact_items.append(item_clean)
+
+        out: dict[str, Any] = {
+            "ok": ok_count == len(items),
+            "verified": ok_count == len(items) and all(r.get("verified") for r in results),
+            "parallel_workers": workers,
+            "generated_count": ok_count,
+            "requested_count": len(items),
+            "elapsed_ms": elapsed_ms,
+            "items": compact_items,
+            "paths": [str(r.get("absolute_path") or "") for r in results if r.get("ok") and r.get("absolute_path")],
+            "summary": (
+                f"Paralel görsel üretimi tamamlandı ({ok_count}/{len(items)} özgün görsel, {elapsed_ms} ms, {workers} paralel işçi)."
+            ),
+        }
+        if first_preview:
+            out["image_data_url"] = first_preview
+        return out
+
     def video_capabilities(self, *, probe_live: bool = False) -> dict[str, Any]:
         """Üretken medya/video erişimini gerçek protokol keşfiyle dürüstçe raporlar ve FFmpeg Video Stüdyosu durumunu döndürür."""
         rep = probe_subscription_media_capabilities(
@@ -1214,9 +1321,9 @@ class MediaGenerationService:
                         "filename": {"type": "string", "maxLength": 80},
                         "transparent_background": {"type": "boolean"},
                         "provider": {"type": "string", "enum": ["auto", "codex", "antigravity_acp"]},
-                        "role": {"type": "string", "maxLength": 24},
-                        "visual_type": {"type": "string", "maxLength": 48},
-                        "style_palette": {"type": "string", "maxLength": 32},
+                        "role": {"type": "string", "maxLength": 48},
+                        "visual_type": {"type": "string", "maxLength": 96},
+                        "style_palette": {"type": "string", "maxLength": 160},
                         "section_title": {"type": "string", "maxLength": 120},
                     },
                     "additionalProperties": False,
@@ -1232,6 +1339,58 @@ class MediaGenerationService:
                     visual_type=p.get("visual_type", ""),
                     style_palette=p.get("style_palette", ""),
                     section_title=p.get("section_title", ""),
+                    cancel_event=h.cancel_event,
+                ),
+                source="media_generation",
+            ),
+            CapabilitySpec(
+                name="media.generate_images_batch",
+                title_tr="Birden fazla özgün görseli paralel olarak tek seferde üret",
+                description_tr=(
+                    "2–4 adet farklı özgün görseli (ör. kapak + bölüm şemaları) mevcut abonelikle paralel olarak tek çağrıda "
+                    "üretir ve her birinde RapidOCR + kenar taşması kalite denetimi yapar; isteğe bağlı olarak EXIF temizleyip "
+                    "doğrulanmış HTTPS URL (`auto_transfer_host='catbox'`) de döndürür. Çok görselli rehberlerde seri üretim yerine bunu kullan."
+                ),
+                category="media",
+                risk=RiskLevel.LOW,
+                read_only=False,
+                reversible=True,
+                idempotent=False,
+                input_schema={
+                    "type": "object",
+                    "required": ["items"],
+                    "properties": {
+                        "items": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 4,
+                            "items": {
+                                "type": "object",
+                                "required": ["prompt"],
+                                "properties": {
+                                    "prompt": {"type": "string", "minLength": 3, "maxLength": 2000},
+                                    "preset": {"type": "string", "enum": list(IMAGE_PRESETS.keys())},
+                                    "output_format": {"type": "string", "enum": ["png", "jpeg", "jpg", "webp"]},
+                                    "filename": {"type": "string", "maxLength": 80},
+                                    "transparent_background": {"type": "boolean"},
+                                    "provider": {"type": "string", "enum": ["auto", "codex", "antigravity_acp"]},
+                                    "role": {"type": "string", "maxLength": 24},
+                                    "visual_type": {"type": "string", "maxLength": 48},
+                                    "style_palette": {"type": "string", "maxLength": 32},
+                                    "section_title": {"type": "string", "maxLength": 120},
+                                },
+                                "additionalProperties": False,
+                            },
+                        },
+                        "provider": {"type": "string", "enum": ["auto", "codex", "antigravity_acp"]},
+                        "auto_transfer_host": {"type": "string", "enum": ["", "catbox", "litterbox"]},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.generate_images_batch(
+                    items=list(p.get("items") or []),
+                    provider=str(p.get("provider", "auto") or "auto"),
+                    auto_transfer_host=str(p.get("auto_transfer_host", "") or ""),
                     cancel_event=h.cancel_event,
                 ),
                 source="media_generation",
