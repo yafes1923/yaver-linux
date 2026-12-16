@@ -1193,50 +1193,55 @@ class MediaGenerationService:
         def _run_one(idx: int, spec: dict[str, Any]) -> tuple[int, dict[str, Any]]:
             if cancel_event is not None and cancel_event.is_set():
                 return idx, {"ok": False, "verified": False, "cancelled": True, "error": "Görsel üretimi iptal edildi."}
-            base_prompt = str(spec.get("prompt") or "").strip()
-            other_tags = [t for j, t in enumerate(sibling_tags) if j != idx]
-            if other_tags:
-                base_prompt = (
-                    f"{base_prompt}\n[Paralel çeşitlilik kuralı: Bu görsel {idx+1}/{len(items)} numaralıdır; "
-                    f"diğer görsellerden ({'; '.join(other_tags)}) tamamen farklı renk paleti, düzen ve görsel metafor kullan.]"
-                )
-            try:
-                res = self.generate_image(
-                    prompt=base_prompt,
-                    preset=str(spec.get("preset") or "landscape_16_9"),
-                    output_format=str(spec.get("output_format") or "png"),
-                    filename=str(spec.get("filename") or ""),
-                    transparent_background=bool(spec.get("transparent_background", False)),
-                    provider=str(spec.get("provider") or provider or "auto"),
-                    role=str(spec.get("role") or ""),
-                    visual_type=str(spec.get("visual_type") or ""),
-                    style_palette=str(spec.get("style_palette") or ""),
-                    section_title=str(spec.get("section_title") or ""),
-                    cancel_event=cancel_event,
-                )
-                if auto_transfer_host and res.get("ok") and res.get("absolute_path"):
-                    try:
-                        tr = self.transfer_image(
-                            path=str(res["absolute_path"]),
-                            mode="external_host",
-                            host_id=str(auto_transfer_host),
-                        )
-                        if tr.get("ok") and tr.get("url"):
-                            res["transfer"] = {
-                                "ok": True,
-                                "url": tr["url"],
-                                "bbcode": tr.get("bbcode", f"[IMG]{tr['url']}[/IMG]"),
-                                "markdown": tr.get("markdown", f"![]({tr['url']})"),
-                                "host_label": tr.get("host_label", auto_transfer_host),
-                            }
-                    except Exception as tr_exc:
-                        res["transfer"] = {"ok": False, "error": str(tr_exc)[:180]}
-                return idx, res
-            except Exception as exc:
-                return idx, {"ok": False, "verified": False, "error": str(exc)[:240]}
+            budget = getattr(self, "resource_budget", None)
+            from contextlib import nullcontext
+            slot_cm = budget.acquire("image", cancel_event=cancel_event) if budget is not None else nullcontext()
+            with slot_cm:
+                base_prompt = str(spec.get("prompt") or "").strip()
+                other_tags = [t for j, t in enumerate(sibling_tags) if j != idx]
+                if other_tags:
+                    base_prompt = (
+                        f"{base_prompt}\n[Paralel çeşitlilik kuralı: Bu görsel {idx+1}/{len(items)} numaralıdır; "
+                        f"diğer görsellerden ({'; '.join(other_tags)}) tamamen farklı renk paleti, düzen ve görsel metafor kullan.]"
+                    )
+                try:
+                    res = self.generate_image(
+                        prompt=base_prompt,
+                        preset=str(spec.get("preset") or "infographic"),
+                        output_format=str(spec.get("output_format") or "png"),
+                        filename=str(spec.get("filename") or ""),
+                        transparent_background=bool(spec.get("transparent_background", False)),
+                        provider=str(spec.get("provider") or provider or "auto"),
+                        role=str(spec.get("role") or ""),
+                        visual_type=str(spec.get("visual_type") or ""),
+                        style_palette=str(spec.get("style_palette") or ""),
+                        section_title=str(spec.get("section_title") or ""),
+                        cancel_event=cancel_event,
+                    )
+                    if auto_transfer_host and res.get("ok") and res.get("absolute_path"):
+                        try:
+                            tr = self.transfer_image(
+                                path=str(res["absolute_path"]),
+                                mode="external_host",
+                                host_id=str(auto_transfer_host),
+                            )
+                            if tr.get("ok") and tr.get("url"):
+                                res["transfer"] = {
+                                    "ok": True,
+                                    "url": tr["url"],
+                                    "bbcode": tr.get("bbcode", f"[IMG]{tr['url']}[/IMG]"),
+                                    "markdown": tr.get("markdown", f"![]({tr['url']})"),
+                                    "host_label": tr.get("host_label", auto_transfer_host),
+                                }
+                        except Exception as tr_exc:
+                            res["transfer"] = {"ok": False, "error": str(tr_exc)[:180]}
+                    return idx, res
+                except Exception as exc:
+                    return idx, {"ok": False, "verified": False, "error": str(exc)[:240]}
 
         ordered: list[dict[str, Any] | None] = [None] * len(items)
-        workers = min(3, len(items))
+        budget = getattr(self, "resource_budget", None)
+        workers = budget.recommended_image_workers(len(items)) if budget is not None else min(3, len(items))
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="yaver-img-batch") as pool:
             futs = [pool.submit(_run_one, i, it) for i, it in enumerate(items)]
             for fut in as_completed(futs):
@@ -1374,9 +1379,9 @@ class MediaGenerationService:
                                     "filename": {"type": "string", "maxLength": 80},
                                     "transparent_background": {"type": "boolean"},
                                     "provider": {"type": "string", "enum": ["auto", "codex", "antigravity_acp"]},
-                                    "role": {"type": "string", "maxLength": 24},
-                                    "visual_type": {"type": "string", "maxLength": 48},
-                                    "style_palette": {"type": "string", "maxLength": 32},
+                                    "role": {"type": "string", "maxLength": 48},
+                                    "visual_type": {"type": "string", "maxLength": 96},
+                                    "style_palette": {"type": "string", "maxLength": 160},
                                     "section_title": {"type": "string", "maxLength": 120},
                                 },
                                 "additionalProperties": False,

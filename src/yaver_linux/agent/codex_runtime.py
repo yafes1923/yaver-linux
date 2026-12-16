@@ -112,6 +112,7 @@ CORE_TOP_LEVEL_CAPABILITIES: frozenset[str] = frozenset({
     "packages.prepare_system_update",
     # Planning, memory & Yaver settings
     "task.update_plan",
+    "agent.delegate_subtasks",
     "memory.save_note",
     "memory.update_note",
     "memory.delete_note",
@@ -528,6 +529,7 @@ def build_base_instructions() -> str:
         "Öngörülebilir çok adımlı arayüz dizilerini (tıkla+kısayol+yaz+kaydır+`wait_for_change`+`capture_screen`) ayrı ayrı değil "
         "tek `desktop_run_batch` çağrısında birleştir; gereksiz sabit bekleme yerine `wait_for_change` kullan; çok görselli rehberlerde "
         "görselleri `media_generate_images_batch` ile paralel üret. "
+        "ÇOKLU AJAN DAĞITIMI (GENEL AMAÇLI): Yalnızca 2+ gerçekten bağımsız iş kolu içeren karmaşık görevlerde (ör. eş zamanlı kaynak araştırması + görsel üretimi + içerik hazırlama + bağımsız kalite denetimi) `agent_delegate_subtasks` ile en fazla 2 eş zamanlı alt ajan çalıştır; basit tek adımlı işlerde alt ajan açma. "
         "Görsel gerekince `desktop_screen_share_start`, `desktop_capture_screen`, `desktop_wait_for_change`, `desktop_hover` çağır; "
         "yalnızca ekran değiştiğinde, hedef belirsizleştiğinde veya riskli işlem doğrulamasında yeniden görüntü al. "
         "Gerekirse `desktop_launch_app` aç. Zaman aşımında alternatifleri otonom değerlendir (`browser_*`, `desktop_open_url`). HTTPS linkler tıklanabilir kalsın. "

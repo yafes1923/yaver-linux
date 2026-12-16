@@ -627,6 +627,7 @@ class Controller(QObject):
                                    'openai_api': self._openai_runtime}
         self._runtime = self._provider_runtimes[self._chat_provider]
         self._agent.bind_runtime(self._runtime)
+        self._bind_multi_agent_context()
         portal_input = getattr(self._agent, 'portal_input', None)
         if portal_input is not None:
             portal_input.self_input_block_reason = self._approval_pending_reason
@@ -6139,6 +6140,9 @@ class Controller(QObject):
         self._runtime = self._provider_runtimes[provider_id]
         self._runtime.bind_provider(self.provider)
         self._agent.bind_runtime(self._runtime)
+        if hasattr(self._agent, 'multi_agent') and self._agent.multi_agent is not None:
+            self._agent.multi_agent.on_provider_switched(provider_id)
+        self._bind_multi_agent_context()
         if hasattr(self._runtime, "on_mode_changed"):
             self._runtime.on_mode_changed(self._mode)
         if not preserve_conversation and hasattr(self._runtime, "on_conversation_changed"):
@@ -6587,8 +6591,25 @@ class Controller(QObject):
         if is_mutating and tool not in self._turn_mutating_actions:
             self._turn_mutating_actions.append(tool)
 
+    def _bind_multi_agent_context(self) -> None:
+        ma = getattr(self._agent, 'multi_agent', None)
+        if ma is None:
+            return
+        mcp_srv = getattr(self._runtime, 'mcp', None)
+        if mcp_srv is None:
+            mcp_srv = getattr(self._acp_runtime, 'mcp', None)
+        ma.bind_context(
+            provider=self._chat_provider,
+            model=str(getattr(self, '_model', '') or ''),
+            mcp_server=mcp_srv,
+            openai_provider=getattr(self, 'openai_provider', None),
+            on_activity_changed=lambda _acts: QTimer.singleShot(0, self._update_live_turn),
+            on_operation_log=self._record,
+        )
+
     def _begin_live_turn(self, title):
         """Show the running task in İşlem Kayıtları from its first second (memory only)."""
+        self._bind_multi_agent_context()
         self._live_turn = {
             'id': f'turn-{self._turn_id}', 'title': ' '.join(str(title or 'Sohbet görevi').split())[:220],
             'started_at': datetime.now(timezone.utc).isoformat(timespec='seconds'), 'started_mono': time.monotonic(),
@@ -6611,17 +6632,27 @@ class Controller(QObject):
             raw = []
         for r in list(getattr(self, '_turn_prior_records', []) or []) + raw:
             records.append({'capability': str(getattr(r, 'capability', '') or getattr(r, 'tool_name', '') or '')[:80],
+                            'agent_name': str(getattr(r, 'agent_name', '') or '')[:64],
                             'ok': bool(getattr(r, 'ok', True)), 'verified': getattr(r, 'verified', None),
                             'elapsed_ms': int(getattr(r, 'elapsed_ms', 0) or 0),
                             'summary': str(getattr(r, 'summary_tr', '') or '')[:200]})
         if step is not None and not records:
             records.append({'capability': str(getattr(step, 'capability', '') or '')[:80],
+                            'agent_name': str(getattr(step, 'agent_name', '') or '')[:64],
                             'ok': bool(getattr(step, 'ok', True)), 'verified': getattr(step, 'verified', None),
                             'elapsed_ms': int(getattr(step, 'elapsed_ms', 0) or 0),
                             'summary': str(getattr(step, 'summary_tr', '') or '')[:200]})
         status = str(getattr(self, '_status', '') or '')
+        subagents = []
+        ma = getattr(self._agent, 'multi_agent', None)
+        if ma is not None:
+            try:
+                subagents = ma.live_activities()
+            except Exception:
+                subagents = []
         lt.update(
             records=records[-40:],
+            subagents=subagents,
             provider_turns=int(getattr(self, '_turn_continuation_round', 0) or 0) + 1,
             elapsed_ms=int((time.monotonic() - float(lt.get('started_mono') or time.monotonic())) * 1000),
             waiting=status if any(k in status.lower() for k in ('bekl', 'uyand', 'onay', 'kota', 'yeniden')) else '',
@@ -7500,6 +7531,8 @@ class Controller(QObject):
                 if self.provider.steer_turn(steer_note, scope='chat', on_result=steering_result):
                     self._turn_redirections.append(text)
                     self._note_user_method_hint(text)
+                    if hasattr(self._agent, 'multi_agent') and self._agent.multi_agent is not None:
+                        self._agent.multi_agent.broadcast_redirection(text)
                     try:
                         self._agent.task_context.record_user_correction(self._conversation_id, text)
                     except Exception:
@@ -7532,6 +7565,8 @@ class Controller(QObject):
             try:
                 self._agent.task_context.record_user_correction(self._conversation_id, text)
                 self._note_user_method_hint(text)
+                if hasattr(self._agent, 'multi_agent') and self._agent.multi_agent is not None:
+                    self._agent.multi_agent.broadcast_redirection(text)
             except Exception:
                 pass
             scope = (self._conversation_id, self.provider, self._mode, self._from_voice, self._turn_id)
@@ -8869,6 +8904,8 @@ class Controller(QObject):
         if self._actions.busy:self._actions.cancel()
         if hasattr(self, "_runtime") and self._runtime is not None and self._runtime.active:
             self._runtime.cancel_turn()
+        if hasattr(self._agent, 'multi_agent') and self._agent.multi_agent is not None:
+            self._agent.multi_agent.cancel_all(f'Görev iptal edildi ({reason}).')
         if self._agent.busy or self._agent.active:self._agent.cancel()
         if self._opening_request:
             self._opening_request = None

@@ -166,6 +166,8 @@ class TaskStore:
    conn.close()
   return out
  def _write(self,identity,metadata,state,result,limit=4000):
+  if self.db is None:
+   return
   stamp=datetime.now(timezone.utc).isoformat()
   meta_json=json.dumps(metadata,ensure_ascii=False)
   clean_result=sanitize(result)[:limit]

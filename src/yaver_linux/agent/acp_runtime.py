@@ -246,11 +246,16 @@ class YaverToolRuntime(AgentRuntime):
                     usage_metrics=usage_metrics,
                 )
             except Exception as exc:
-                if callable(self._on_log):
+                if callable(self._on_operation_log):
                     try:
-                        self._on_log("ogrenme_hata", f"Öğrenme bölümü kaydedilemedi: {type(exc).__name__}: {exc}")
+                        self._on_operation_log("ogrenme_hata", f"Öğrenme bölümü kaydedilemedi: {type(exc).__name__}: {exc}")
                     except Exception:
                         pass
+        if self._agent is not None and hasattr(self._agent, "multi_agent"):
+            try:
+                self._agent.multi_agent.cancel_all("Sohbet turu sona erdi; alt ajan süreçleri temizlendi.")
+            except Exception:
+                pass
         self.mcp.cancel_active("Sohbet turu sona erdi; önceki MCP işlemlerinin yetkisi kapatıldı.")
 
     def cancel_turn(self, reason: str = "") -> None:
@@ -258,6 +263,11 @@ class YaverToolRuntime(AgentRuntime):
         with self._lock:
             self._turn_token += 1
             self._active = False
+        if self._agent is not None and hasattr(self._agent, "multi_agent"):
+            try:
+                self._agent.multi_agent.cancel_all(msg)
+            except Exception:
+                pass
         self.mcp.cancel_active(msg)
         if self._provider is not None and getattr(self._provider, "busy", False):
             self._provider.cancel()

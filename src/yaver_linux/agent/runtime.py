@@ -332,6 +332,8 @@ class RuntimeToolRecord:
     produced_targets: tuple[str, ...] = ()
     # Digest of the arguments without location keys (see tool_intent_digest).
     intent_digest: str = ""
+    # Human-readable Turkish agent identity ("" for Ana Ajan, or e.g. "Alt ajan · Araştırmacı").
+    agent_name: str = ""
 
 
 @dataclass

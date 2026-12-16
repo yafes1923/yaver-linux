@@ -236,10 +236,18 @@ class AgentService(QObject):
             file_service=self.files,
         )
         from .media_generation import MediaGenerationService
+        from .multi_agent import MultiAgentOrchestrator, SharedResourceBudget
+        self.resource_budget = SharedResourceBudget(
+            max_concurrent_subagents=2,
+            max_concurrent_image_workers=3,
+            max_total_workers=4,
+        )
         self.media_generation = MediaGenerationService(
             workspace_root_getter=lambda: Path(self._workspace_root) if self._workspace_root else (self.runtime_dir.parent / "workspace"),
             preferences_getter=preferences_getter,
         )
+        self.media_generation.resource_budget = self.resource_budget
+        self.multi_agent = MultiAgentOrchestrator(self, budget=self.resource_budget)
         from .guardian import GuardianService
         from .automation import AutomationService
         auto_dir = (
@@ -278,6 +286,7 @@ class AgentService(QObject):
         self.media.register_capabilities(self.registry)
         self.video_studio.register_capabilities(self.registry)
         self.media_generation.register_capabilities(self.registry)
+        self.multi_agent.register_capabilities(self.registry)
         self.automation.register_capabilities(self.registry)
         self.guardian.register_capabilities(self.registry)
         self.documents.register_capabilities(self.registry)
@@ -1964,6 +1973,8 @@ class AgentService(QObject):
     @Slot()
     def cancel(self) -> None:
         self.gate.clear()
+        if hasattr(self, "multi_agent") and self.multi_agent is not None:
+            self.multi_agent.cancel_all("Kullanıcı işlemi durdurdu.")
         if self._runtime is not None and self._runtime.active:
             self._runtime.cancel_turn()
             self.finish_runtime_tools()

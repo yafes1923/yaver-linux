@@ -226,6 +226,7 @@ class YaverCoreMcpServer:
 
         self._waiters: dict[str, _PendingMcpWaiter] = {}
         self._running_handles: dict[str, ExecutionHandle] = {}
+        self._subagent_tokens: dict[str, dict[str, Any]] = {}
         self._turn_records: list[tuple[str, str, RuntimeToolRecord]] = []
         self._turn_verified_actions: list[dict[str, Any]] = []
         self._turn_active_target: dict[str, Any] = {}
@@ -362,6 +363,7 @@ class YaverCoreMcpServer:
         with self._lock:
             self._turn_active = False
             self._turn_token += 1
+            self._subagent_tokens.clear()
             self._cancel_running_handles_locked()
             self._revoke_all_waiters_locked(reason)
 
@@ -432,25 +434,29 @@ class YaverCoreMcpServer:
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     return
 
-            def _check_auth_and_peer(self) -> bool:
+            def _check_auth_and_peer(self) -> str | None:
                 peer_ip = str(self.client_address[0] if self.client_address else "")
                 if peer_ip not in ("127.0.0.1", "::1"):
                     self._send_json(403, {"error": "Forbidden: loopback only"})
-                    return False
+                    return None
                 auth_hdr = str(self.headers.get("Authorization") or "")
                 expected = f"Bearer {outer._bearer_token}"
-                if not secrets.compare_digest(auth_hdr, expected):
-                    self._send_json(401, {"error": "Unauthorized"})
-                    return False
-                return True
+                if secrets.compare_digest(auth_hdr, expected):
+                    return ""
+                if auth_hdr.startswith("Bearer "):
+                    cand = auth_hdr[7:].strip()
+                    if cand and outer._is_valid_subagent_token(cand):
+                        return cand
+                self._send_json(401, {"error": "Unauthorized"})
+                return None
 
             def do_GET(self) -> None:
-                if not self._check_auth_and_peer():
+                if self._check_auth_and_peer() is None:
                     return
                 self._send_json(405, {"error": "SSE stream not enabled; use POST JSON-RPC"})
 
             def do_DELETE(self) -> None:
-                if not self._check_auth_and_peer():
+                if self._check_auth_and_peer() is None:
                     return
                 self._send_json(200, {"ok": True})
 
@@ -458,7 +464,8 @@ class YaverCoreMcpServer:
                 if self.path.split("?", 1)[0] != "/mcp":
                     self._send_json(404, {"error": "Not found"})
                     return
-                if not self._check_auth_and_peer():
+                sub_tok = self._check_auth_and_peer()
+                if sub_tok is None:
                     return
                 try:
                     clen = int(self.headers.get("Content-Length") or "0")
@@ -478,7 +485,7 @@ class YaverCoreMcpServer:
                     self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
                     return
 
-                resp = outer.handle_jsonrpc(msg)
+                resp = outer.handle_jsonrpc(msg, subagent_token=sub_tok or None)
                 if resp is None:
                     self._send_json(202, None, extra_headers={"Mcp-Session-Id": outer._mcp_session_id})
                     return
@@ -508,16 +515,69 @@ class YaverCoreMcpServer:
         if thr is not None:
             thr.join(timeout=2.0)
 
+    # ---- Per-Subagent Scoped Tokens (Multi-Agent Least Privilege) ----
+
+    def register_subagent_token(
+        self,
+        agent_label: str,
+        *,
+        allowed_capabilities: frozenset[str] | None = None,
+        allow_mutations: bool = False,
+    ) -> str:
+        tok = f"sub-{secrets.token_urlsafe(24)}"
+        with self._lock:
+            self._subagent_tokens[tok] = {
+                "agent_label": str(agent_label or "Alt ajan")[:64],
+                "allowed_capabilities": frozenset(allowed_capabilities) if allowed_capabilities is not None else None,
+                "allow_mutations": bool(allow_mutations),
+                "turn_token": self._turn_token,
+            }
+        return tok
+
+    def revoke_subagent_token(self, token: str) -> None:
+        if not token:
+            return
+        with self._lock:
+            self._subagent_tokens.pop(token, None)
+
+    def revoke_all_subagent_tokens(self) -> None:
+        with self._lock:
+            self._subagent_tokens.clear()
+
+    def _is_valid_subagent_token(self, candidate: str) -> bool:
+        with self._lock:
+            for existing in self._subagent_tokens:
+                if secrets.compare_digest(candidate, existing):
+                    return True
+        return False
+
+    def _get_subagent_scope(self, token: str | None) -> dict[str, Any] | None:
+        if not token:
+            return None
+        with self._lock:
+            for existing, meta in self._subagent_tokens.items():
+                if secrets.compare_digest(token, existing):
+                    return dict(meta)
+        return None
+
+    def build_dynamic_tools_for_subagent(self, subagent_token: str) -> list[dict[str, Any]]:
+        tools, _ = self._build_mcp_tools(strict=True, subagent_token=subagent_token)
+        return [
+            {"name": t["name"], "description": t["description"], "inputSchema": t["inputSchema"]}
+            for t in tools
+            if t["name"] not in ("yaver_discover_tools", "yaver_call_deferred_tool")
+        ]
+
     # ---- MCP JSON-RPC 2.0 Dispatch ----
 
-    def handle_jsonrpc(self, msg: dict[str, Any]) -> dict[str, Any] | None:
+    def handle_jsonrpc(self, msg: dict[str, Any], *, subagent_token: str | None = None) -> dict[str, Any] | None:
         req_id = msg.get("id")
         method = str(msg.get("method") or "")
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
 
         # Notifications have no id
         if req_id is None:
-            if method == "notifications/cancelled":
+            if method == "notifications/cancelled" and not subagent_token:
                 self.cancel_active("İstemci MCP iptal bildirimi gönderdi.")
             return None
 
@@ -538,7 +598,7 @@ class YaverCoreMcpServer:
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
         if method == "tools/list":
-            tools, _ = self._build_mcp_tools(strict=False)
+            tools, _ = self._build_mcp_tools(strict=bool(subagent_token), subagent_token=subagent_token)
             return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
 
         if method == "tools/call":
@@ -552,12 +612,18 @@ class YaverCoreMcpServer:
                     "id": req_id,
                     "result": {"isError": True, "content": [{"type": "text", "text": "Araç argümanları JSON nesnesi olmalıdır."}]},
                 }
-            res = self._handle_tool_call(tname, targs)
+            res = self._handle_tool_call(tname, targs, subagent_token=subagent_token)
             return {"jsonrpc": "2.0", "id": req_id, "result": res}
 
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
-    def _build_mcp_tools(self, *, strict: bool = True, include_schemas: bool = True) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    def _build_mcp_tools(
+        self,
+        *,
+        strict: bool = True,
+        include_schemas: bool = True,
+        subagent_token: str | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, str]]:
         """Build tool list + call lookup.
 
         strict=True  -> per-turn authorization view (mode + web/screen/dynamic flags).
@@ -575,9 +641,19 @@ class YaverCoreMcpServer:
         lookup: dict[str, str] = {}
         deferred_count = 0
 
+        sub_scope = self._get_subagent_scope(subagent_token)
+        sub_allowed = sub_scope.get("allowed_capabilities") if sub_scope else None
+        sub_allow_mut = bool(sub_scope.get("allow_mutations", False)) if sub_scope else True
         from .policy import PERSONAL_MEMORY_CAPABILITIES
         safe_advice_extra = PERSONAL_MEMORY_CAPABILITIES | frozenset({"automation.create_task", "automation.control_task"})
         for spec in specs:
+            if sub_scope is not None:
+                if spec.name == "agent.delegate_subtasks":
+                    continue
+                if sub_allowed is not None and spec.name not in sub_allowed:
+                    continue
+                if not sub_allow_mut and (not spec.read_only or spec.risk != RiskLevel.READ_ONLY):
+                    continue
             if mode is Mode.ADVICE and (not spec.read_only or spec.risk != RiskLevel.READ_ONLY) and spec.name not in safe_advice_extra:
                 continue
             if (not allow_web and is_network_tool(spec.name)) or (not allow_browser and is_browser_tool(spec.name)):
@@ -589,7 +665,7 @@ class YaverCoreMcpServer:
             lookup[spec.name] = spec.name
             if not include_schemas:
                 continue
-            if spec.name in CORE_TOP_LEVEL_CAPABILITIES:
+            if spec.name in CORE_TOP_LEVEL_CAPABILITIES or sub_scope is not None:
                 from .codex_runtime import compact_tool_description, compact_tool_schema
                 tools.append({
                     "name": flat,
@@ -603,7 +679,7 @@ class YaverCoreMcpServer:
             else:
                 deferred_count += 1
 
-        if not include_schemas:
+        if not include_schemas or sub_scope is not None:
             return tools, lookup
         # Deferred discovery keeps the advertised catalog small.
         tools.append({
@@ -715,11 +791,31 @@ class YaverCoreMcpServer:
         spec = self._agent.registry.get(cap) if self._agent is not None else None
         return bool(spec is not None and spec.read_only)
 
-    def call_tool(self, tool_name: str, args: dict[str, Any], *, turn_token: int) -> dict[str, Any]:
-        return self._handle_tool_call(tool_name, args, turn_token=turn_token)
+    def call_tool(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        turn_token: int | None,
+        subagent_token: str | None = None,
+    ) -> dict[str, Any]:
+        return self._handle_tool_call(tool_name, args, turn_token=turn_token, subagent_token=subagent_token)
 
-    def _handle_tool_call(self, tool_name: str, raw_args: dict[str, Any], *, turn_token: int | None = None) -> dict[str, Any]:
+    def _handle_tool_call(
+        self,
+        tool_name: str,
+        raw_args: dict[str, Any],
+        *,
+        turn_token: int | None = None,
+        subagent_token: str | None = None,
+    ) -> dict[str, Any]:
+        sub_scope = self._get_subagent_scope(subagent_token) if subagent_token else None
+        if subagent_token and sub_scope is None:
+            return {"isError": True, "content": [{"type": "text", "text": "Alt ajan yetki belirteci artık geçerli değil."}]}
+        agent_label = str(sub_scope.get("agent_label") or "") if sub_scope else ""
         if tool_name == "yaver_discover_tools":
+            if sub_scope is not None:
+                return {"isError": True, "content": [{"type": "text", "text": "Alt ajan kapsam dışı araç keşfi yapamaz."}]}
             with self._lock:
                 if self._turn_active and (turn_token is None or turn_token == self._turn_token):
                     return self._discover_deferred(raw_args)
@@ -770,6 +866,7 @@ class YaverCoreMcpServer:
                 denied=True,
                 verified=False,
                 data={"ok": False, "denial_source": source, "policy_limited": bool(policy_limited)},
+                agent_name=agent_label,
             )
             # Same (conversation, turn, record) shape as _record_tool: a bare record here crashed
             # turn_records and dropped the whole turn completion (2026-12-14).
@@ -791,6 +888,15 @@ class YaverCoreMcpServer:
         spec = self._agent.registry.get(capability)
         if spec is None:
             return _deny_and_record(capability, DenialSource.TOOL_LIMITATION, f"Kayıtlı olmayan yetenek: {capability}", policy_limited=False)
+
+        if sub_scope is not None:
+            if capability == "agent.delegate_subtasks":
+                return _deny_and_record(capability, DenialSource.YAVER_POLICY, "Alt ajan yeni alt ajan başlatamaz (özyineleme engeli).")
+            sub_allowed = sub_scope.get("allowed_capabilities")
+            if sub_allowed is not None and capability not in sub_allowed:
+                return _deny_and_record(capability, DenialSource.YAVER_POLICY, f"{agent_label} profili '{capability}' aracına yetkili değil.")
+            if not sub_scope.get("allow_mutations", False) and (not spec.read_only or spec.risk != RiskLevel.READ_ONLY):
+                return _deny_and_record(capability, DenialSource.YAVER_POLICY, f"{agent_label} salt okunur kapsamda; '{capability}' engellendi.")
 
         # Defense-in-depth mode & web boundary check
         from .policy import PERSONAL_MEMORY_CAPABILITIES
@@ -1020,6 +1126,8 @@ class YaverCoreMcpServer:
                 "workspace_root": ws_root,
                 "mode": mode,
                 "conversation_id": cid,
+                "turn_id": tid,
+                "agent_name": agent_label,
                 "allow_approved_low_medium": allow_low_med,
                 "allow_web_tools": allow_web,
             }
@@ -1118,6 +1226,7 @@ class YaverCoreMcpServer:
             verified=verified_flag,
             data=compact_record_data(raw_data),
             arguments_digest=tool_arguments_digest(validated),
+            agent_name=agent_label,
             intent_digest=tool_intent_digest(validated),
             arguments_bytes=len(json.dumps(validated, ensure_ascii=False, separators=(",", ":")).encode("utf-8")),
             targets=record_targets(validated, capability=capability, workspace_root=file_root),

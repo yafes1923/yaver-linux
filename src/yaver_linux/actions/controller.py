@@ -245,6 +245,7 @@ _SCREEN_TOOL_MARKERS = ('screenshot', 'screen_capture', 'visual', 'observe_scree
 def format_live_turn(live):
     """User-facing row for the task that is running right now, built only from measured values."""
     records = list(live.get('records') or ())
+    subagents = list(live.get('subagents') or ())
     tools = len(records)
     shots = sum(1 for r in records if any(m in str(r.get('capability') or '').lower() for m in _SCREEN_TOOL_MARKERS))
     failures = sum(1 for r in records if not r.get('ok', True))
@@ -253,9 +254,19 @@ def format_live_turn(live):
     elapsed_ms = max(0, int(live.get('elapsed_ms') or 0))
     waiting = str(live.get('waiting') or '').strip()
     last = records[-1] if records else None
-    if last is not None:
+    if subagents:
+        parts = []
+        for sa in subagents[:4]:
+            lbl = str(sa.get('role') or sa.get('agent_label') or sa.get('id') or 'Alt ajan').strip()
+            st = str(sa.get('state') or 'çalışıyor').strip()
+            det = _first_line(sa.get('detail_tr') or '', 60)
+            parts.append(f"[{lbl}] {st}" + (f": {det}" if det and st == 'çalışıyor' else ''))
+        note = "Çoklu ajan: " + " · ".join(parts)
+    elif last is not None:
         mark = 'başarısız' if not last.get('ok', True) else ('doğrulandı' if last.get('verified') is True else 'tamamlandı')
-        note = f"Son adım: {last.get('capability')} — {mark}"
+        who = str(last.get('agent_name') or '').strip()
+        prefix = f"[{who}] " if who else ""
+        note = f"Son adım: {prefix}{last.get('capability')} — {mark}"
         if not last.get('ok', True) and last.get('summary'):
             note += f" ({_first_line(last.get('summary'), 120)})"
     else:
@@ -267,6 +278,13 @@ def format_live_turn(live):
     tech = [f'Geçen süre: {format_duration_ms(elapsed_ms)}', f'Sağlayıcı turu: {provider_turns}',
             f'Araç çağrısı: {tools} (başarısız: {failures}, doğrulanan: {verified})',
             f'Ekran görüntüsü/görsel gözlem çağrısı: {shots}']
+    if subagents:
+        tech.append(f"Aktif / kayıtlı alt ajan sayısı: {len(subagents)}")
+        for sa in subagents[:6]:
+            lbl = str(sa.get('agent_label') or sa.get('role') or sa.get('id') or 'Alt ajan')
+            st = str(sa.get('state') or '')
+            det = _first_line(sa.get('detail_tr') or '', 120)
+            tech.append(f"  ↳ {lbl} [{st}]" + (f" — {det}" if det else ""))
     if live.get('provider'):
         tech.append(f"Sağlayıcı: {live.get('provider')}" + (f" · Model: {live.get('model')}" if live.get('model') else ''))
     if live.get('quota'):
@@ -276,7 +294,8 @@ def format_live_turn(live):
         if r.get('verified') is True:
             mark += ', doğrulandı'
         ms = r.get('elapsed_ms')
-        tech.append(f"• {r.get('capability')} — {mark}" + (f' ({ms} ms)' if ms else ''))
+        who = str(r.get('agent_name') or '').strip() or 'Ana ajan'
+        tech.append(f"• [{who}] {r.get('capability')} — {mark}" + (f' ({ms} ms)' if ms else ''))
     row = format_task_entry({'id': live.get('id'), 'action': 'agent.turn', 'state': 'Çalışıyor',
                              'description': live.get('title') or 'Sohbet görevi', 'title': live.get('title') or '',
                              'time': live.get('started_at') or ''})
