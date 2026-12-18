@@ -160,3 +160,36 @@ class RegionTests(unittest.TestCase):
         result = self.host.wait_for_screen_change(settle_ms=0)
         self.assertFalse(result['ok'])
         self.assertNotIn('image_data_url', result)
+
+
+class PortalPacingTests(unittest.TestCase):
+    def test_fast_click_preserves_button_order_and_hold(self):
+        from yaver_linux.agent.portal_input import WaylandPortalInputController
+        portal = WaylandPortalInputController()
+        events = Mock()
+        with patch.object(portal, 'set_pointer_button', events.button), \
+                patch('yaver_linux.agent.portal_input.time.sleep', events.sleep):
+            portal.click_pointer('left', settle=False)
+        self.assertEqual([entry[0] for entry in events.mock_calls], ['button', 'sleep', 'button'])
+        self.assertEqual(events.mock_calls[0].args, ('left', True))
+        self.assertEqual(events.mock_calls[1].args, (0.016,))
+        self.assertEqual(events.mock_calls[2].args, ('left', False))
+
+    def test_fast_single_key_still_releases_and_modifiers_remain_paced(self):
+        from PySide6.QtDBus import QDBusMessage
+        from yaver_linux.agent.portal_input import WaylandPortalInputController
+        portal = WaylandPortalInputController()
+        portal._guard_target = Mock()
+        portal._session_handle = '/org/freedesktop/portal/desktop/session/test'
+        portal._bus = Mock()
+        portal._bus.call.return_value.type.return_value = QDBusMessage.MessageType.ReplyMessage
+        with patch('yaver_linux.agent.portal_input.time.sleep') as sleep, \
+                patch("yaver_linux.agent.portal_input._dbus_uint32", side_effect=int):
+            portal.send_shortcut('Escape', target_app='fixture', pace_single_key=False)
+            sleep.assert_not_called()
+            msgs = [entry.args[0] for entry in portal._bus.call.call_args_list]
+            self.assertEqual(len(msgs), 2)
+            self.assertEqual(msgs[0].arguments()[2], msgs[1].arguments()[2])
+            self.assertEqual([msg.arguments()[3] for msg in msgs], [1, 0])
+            portal.send_shortcut('Ctrl+F', target_app='fixture', pace_single_key=False)
+            self.assertEqual(sleep.call_count, 2)

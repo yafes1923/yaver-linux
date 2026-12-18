@@ -580,14 +580,15 @@ class WaylandPortalInputController(QObject):
     def click_pointer(
         self, button: str = "left", *, target_app: str = "",
         window_id: int | None = None, point: tuple[int, int] | None = None,
-        verified_window: dict | None = None,
+        verified_window: dict | None = None, settle: bool = True,
     ) -> None:
         self.set_pointer_button(
             button, True, target_app=target_app, window_id=window_id, point=point, verified_window=verified_window
         )
         time.sleep(0.016)
         self.set_pointer_button(button, False, target_app=target_app)
-        time.sleep(0.01)
+        if settle:
+            time.sleep(0.01)
 
     def scroll_pointer(self, steps: int = 1, *, axis: int = 0, target_app: str = "", cancel_event=None) -> int:
         """Scroll efficiently via XDG RemoteDesktop Portal NotifyPointerAxisDiscrete (axis=0 vertical, 1 horizontal).
@@ -643,7 +644,7 @@ class WaylandPortalInputController(QObject):
                 self.stop()
                 raise PolicyError(f"Portal klavye olayı reddedildi; oturum kapatıldı ({rep.errorMessage()}).")
 
-    def send_shortcut(self, combo: str, *, target_app: str = "") -> None:
+    def send_shortcut(self, combo: str, *, target_app: str = "", pace_single_key: bool = True) -> None:
         """Send a safe modifier+key shortcut (e.g. 'ctrl+a', 'ctrl+s', 'ctrl+z') via RemoteDesktop Portal."""
         from ..safety_constitution import is_dangerous_shortcut
         shortcut = str(combo or "").strip().casefold()
@@ -674,7 +675,8 @@ class WaylandPortalInputController(QObject):
                     self.stop()
                     raise PolicyError(f"Portal kısayol olayı reddedildi; oturum kapatıldı ({rep.errorMessage()}).")
                 pressed.append(sym)
-                time.sleep(0.012)
+                if pace_single_key or len(syms) > 1:
+                    time.sleep(0.012)
         finally:
             for sym in reversed(pressed):
                 try:

@@ -2732,6 +2732,10 @@ class DesktopBackendAdapter:
             gx, gy = lx + pos[0], ly + pos[1]
             return left <= gx < left + width and top <= gy < top + height
 
+        # Single clicks have synchronous Portal replies and independent result verification.
+        # Keep hold time and multi-click pacing. Only omit the trailing idle delays.
+        fast_single = getattr(self, "input_engine", "v1") == "v2" and click_count == 1 and not expected_window_closed
+
         def click(portal):
             target = _checked_focus(window_id)
             target_wid = window_id if window_id is not None else target.get("window_id")
@@ -2752,9 +2756,11 @@ class DesktopBackendAdapter:
                         "Tıklama öncesi pencere odağı veya konumu değişti; yanlış pencereye tıklanması engellendi."
                     )
                 portal.click_pointer(
-                    button, target_app=eff_app, window_id=target_wid, point=(lx, ly), verified_window=live_win
+                    button, target_app=eff_app, window_id=target_wid, point=(lx, ly), verified_window=live_win,
+                    **({"settle": False} if fast_single else {}),
                 )
-            time.sleep(0.02)
+            if not fast_single:
+                time.sleep(0.02)
             result = {
                 "ok": True,
                 "verified": False,
@@ -3648,7 +3654,10 @@ class DesktopBackendAdapter:
         def send(portal):
             if observe_title:
                 before.update(self.focused_target(eff_app, fresh=True))
-            portal.send_shortcut(key, target_app=eff_app)
+            if getattr(self, "input_engine", "v1") == "v2":
+                portal.send_shortcut(key, target_app=eff_app, pace_single_key=False)
+            else:
+                portal.send_shortcut(key, target_app=eff_app)
 
         guard_drift = self._is_data_or_submit_key(key)
         result = self._run_portal_input(
