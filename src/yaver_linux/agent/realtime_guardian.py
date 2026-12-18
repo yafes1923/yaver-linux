@@ -81,7 +81,7 @@ _TRANSIENT_STORE_TEMP_RE = re.compile(
 # Non-secret GnuPG metadata/lock files initialized on normal `/usr/bin/gpg` invocation
 # (NEVER includes private-keys-v1.d/* or secring.gpg — those ALWAYS remain critical!)
 _GNUPG_METADATA_NONSECRET_NAMES = frozenset({
-    "trustdb.gpg", "pubring.kbx", "pubring.gpg", "common.conf", "gpg.conf", "random_seed", "tofu.db",
+    "trustdb.gpg", "pubring.kbx", "pubring.gpg", "tofu.db",
 })
 _AUTHORIZED_GPG_FENCE_FILE = Path(__file__).resolve().parents[3] / ".runtime" / "actions" / "authorized-gpg-op.json"
 
@@ -90,10 +90,15 @@ def record_authorized_gpg_context(*, reason: str, gpg_exe: str = "/usr/bin/gpg",
     """Record a short-lived, process-verified Yaver-authorized GPG operation fence (never a blanket allowlist)."""
     try:
         exe_real = str(Path(gpg_exe).resolve())
-        if not exe_real.startswith(("/usr/bin/gpg", "/bin/gpg")):
+        if exe_real != "/usr/bin/gpg":
             return
         _AUTHORIZED_GPG_FENCE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        binary = os.stat(exe_real)
+        if binary.st_uid != 0 or binary.st_mode & 0o022 or not stat.S_ISREG(binary.st_mode):
+            return
         payload = {
+            "issuer_start": Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19],
+            "binary": [binary.st_dev, binary.st_ino],
             "pid": os.getpid(),
             "ppid": os.getppid(),
             "exe": exe_real,
@@ -101,7 +106,7 @@ def record_authorized_gpg_context(*, reason: str, gpg_exe: str = "/usr/bin/gpg",
             "expires_at": time.time() + max(2.0, min(30.0, float(ttl_s))),
         }
         import json as _json
-        fd = os.open(str(_AUTHORIZED_GPG_FENCE_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd = os.open(str(_AUTHORIZED_GPG_FENCE_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             _json.dump(payload, fh)
     except OSError:
@@ -119,7 +124,15 @@ def has_active_authorized_gpg_context(*, fence_path: Path | None = None) -> bool
         data = _json.loads(p.read_text(encoding="utf-8"))
         exe = str(data.get("exe") or "")
         exp = float(data.get("expires_at") or 0.0)
-        return exe.startswith(("/usr/bin/gpg", "/bin/gpg")) and exp >= time.time()
+        now = time.time()
+        if exe != "/usr/bin/gpg" or not now <= exp <= now + 30.0:
+            return False
+        binary = os.stat(exe)
+        issuer = Path("/proc") / str(int(data["pid"]))
+        return (binary.st_uid == 0 and not binary.st_mode & 0o022
+                and data["binary"] == [binary.st_dev, binary.st_ino]
+                and issuer.stat().st_uid == os.getuid()
+                and data["issuer_start"] == (issuer / "stat").read_text().rsplit(")", 1)[1].split()[19])
     except Exception:
         return False
 
@@ -376,14 +389,24 @@ def find_accessors_for_path(target_path: Path, *, exclude_pids: set[int] | None 
             exe = ""
             comm = ""
             try:
-                exe = os.readlink(f"/proc/{pid}/exe").replace(" (deleted)", "")
+                exe = os.readlink(f"/proc/{pid}/exe")
             except OSError:
                 pass
             try:
                 comm = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="ignore").strip()
             except OSError:
                 pass
+            identity = {}
+            try:
+                fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+                identity = {"ppid": int(fields[1]), "start_ticks": int(fields[19]),
+                            "uid": os.stat(f"/proc/{pid}").st_uid}
+                if binary_id := _exe_identity(pid):
+                    identity.update(exe_dev=binary_id[0], exe_ino=binary_id[1])
+            except (OSError, IndexError, ValueError):
+                pass
             hits.append({
+                **identity,
                 "pid": pid,
                 "name": comm or (Path(exe).name if exe else f"pid-{pid}"),
                 "exe": exe,
@@ -412,6 +435,16 @@ def is_legitimate_accessor(category: str, tag: str, proc_info: dict[str, Any]) -
         return False
     if category == "password_store":
         allowed = _LEGIT_PASSWORD_APPS.get(tag, frozenset())
+        if tag == "gnupg":
+            if exe_base not in allowed or exe != f"/usr/bin/{exe_base}":
+                return False
+            try:
+                binary = os.stat(exe)
+            except OSError:
+                return False
+            return (binary.st_uid == 0 and not binary.st_mode & 0o022
+                    and ("exe_ino" not in proc_info or (binary.st_dev, binary.st_ino)
+                         == (proc_info.get("exe_dev"), proc_info["exe_ino"])))
         return bool(candidates & allowed)
     if category == "browser_cookies":
         allowed = _LEGIT_BROWSER_APPS.get(tag, frozenset())
@@ -423,6 +456,10 @@ def is_legitimate_accessor(category: str, tag: str, proc_info: dict[str, Any]) -
 
 def _legit_store_daemon_running(tag: str) -> bool:
     """Check whether a verified system keyring/wallet daemon for `tag` is currently running."""
+    # An unrelated gpg-agent can be resident all day. It cannot attest
+    # an anonymous write or retroactively resolve an earlier finding.
+    if tag == "gnupg":
+        return False
     allowed = _LEGIT_PASSWORD_APPS.get(tag, frozenset())
     if not allowed:
         return False
@@ -1332,7 +1369,7 @@ class RealtimeGuardianMonitor:
                     return
                 # Follow-up unattributed close/attrib/sibling write within 2s of a verified legitimate owning process
                 # (e.g. short-lived /usr/bin/ssh-keygen finishing id_ed25519 + id_ed25519.pub and exiting before IN_CLOSE_WRITE)
-                if tag != "synthetic_test":
+                if tag not in ("synthetic_test", "gnupg"):
                     with self._lock:
                         recent_p = self._recent_legit_paths.get(t_key, 0.0)
                         recent_d = self._recent_legit_dirs.get(d_key, 0.0)
@@ -1349,13 +1386,17 @@ class RealtimeGuardianMonitor:
                     with self._lock:
                         self._stats["legitimate_ignored"] += 1
                     return
-                if not is_write and tag != "synthetic_test":
+                if (not is_write and tag != "synthetic_test"
+                        and not (tag == "gnupg" and ("private-keys" in str(target_path)
+                                                     or name.lower() == "secring.gpg"))):
                     return
                 if (
                     cat == "password_store"
                     and tag == "gnupg"
                     and is_write
-                    and (name in _GNUPG_METADATA_NONSECRET_NAMES or is_transient_store_temp_file(name))
+                    and (name in _GNUPG_METADATA_NONSECRET_NAMES
+                         or name in {"trustdb.gpg.lock", "pubring.kbx.lock", "pubring.gpg.lock"}
+                         or re.fullmatch(r"\.#lk0x[0-9a-f]+\.[^/]+\.[0-9]+x?", name))
                     and "private-keys" not in str(target_path)
                     and "secring" not in name.lower()
                     and has_active_authorized_gpg_context()
@@ -1412,7 +1453,8 @@ class RealtimeGuardianMonitor:
                         "realtime": True,
                     },
                     "possible_cause_tr": (
-                        "İzinli tarayıcı/anahtarlık dışındaki bir süreç hassas depo dosyasına erişti (dosya içeriği okunmadı)."
+                        "İzinli uygulamalar dışında bir süreç dosyayı açık tutuyordu. Olayı başlattığı kanıtlanmadı."
+                        if actor else "Dosya olayı gözlendi. Erişen süreç ve yetkisi belirlenemedi."
                     ),
                     "confidence": "yüksek" if actor is not None else "orta",
                     "recommended_action_tr": (

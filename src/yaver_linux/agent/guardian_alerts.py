@@ -283,7 +283,7 @@ def enrich_issue_for_ui(issue: dict[str, Any]) -> dict[str, Any]:
     perm_scope_tr = ""
     if rid in ("realtime_password_access", "realtime_cookie_access"):
         if not info["exe"]:
-            what = f"{store_label} üzerinde beklenmeyen bir erişim kaydedildi, ancak açan program kimliği okunamadan kapandı."
+            what = f"{store_label} için beklenmeyen bir dosya olayı kaydedildi. İşlemi yapan uygulama belirlenemedi."
             risk = "Bu tek başına kesin bir saldırı kanıtı değildir (şüpheli olay); yedekleme veya sistem komutu kaynaklı olabilir."
             rec = "Bu saatte kendi başlattığınız bir işlem varsa uyarıyı kapatın; yoksa Yaver ile inceleyip son kayıtları denetleyin."
         elif _directory_listing_only(ev):
@@ -291,7 +291,11 @@ def enrich_issue_for_ui(issue: dict[str, Any]) -> dict[str, Any]:
             risk = "Düşük risk: dosya araması veya yedekleme gibi araçlar klasörleri bu şekilde gezer; çerez veya parola içeriği okunmadı."
             rec = "Bu saatte bir arama/yedekleme işlemi başlattıysanız uyarıyı kapatın; tanımıyorsanız Yaver ile inceleyin."
         else:
-            what = f"Beklenmeyen bir uygulama ({app_label}) {store_label} alanına erişti."
+            if ev.get("event_mask") and ev.get("source") != "fanotify":
+                what = (f"Denetim sırasında {app_label} uygulamasında bu dosya açıktı. "
+                        "Dosya olayını hangi uygulamanın başlattığı kesinleşmedi.")
+            else:
+                what = f"Beklenmeyen bir uygulama ({app_label}) {store_label} alanına erişti."
             risk = (
                 "Kayıtlı parolalar, oturum çerezleri veya kimlik anahtarları bu deponun dışındaki bir uygulama tarafından okunabilir (şüpheli erişim; kesin zararlı olduğu doğrulanmadı)."
                 if not info["package"] else

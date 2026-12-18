@@ -5698,13 +5698,34 @@ class GuardianService:
                     # One issue per rule, but each distinct accessor (store + program) is remembered and alerts once.
                     ev = dict(f.get("evidence") or {})
                     fp = _actor_fingerprint(rid, ev)
-                    prev = conn.execute("SELECT status, evidence_json FROM guardian_issues WHERE key = ?", (key,)).fetchone()
+                    prev = conn.execute(
+                        "SELECT status, evidence_json, last_seen, notified_severity FROM guardian_issues WHERE key = ?",
+                        (key,),
+                    ).fetchone()
                     seen_fps: list[str] = []
                     if prev is not None and prev["status"] == "active":
                         try:
-                            seen_fps = list((json.loads(prev["evidence_json"] or "{}") or {}).get("seen_actors") or [])
+                            prior = json.loads(prev["evidence_json"] or "{}") or {}
                         except ValueError:
-                            seen_fps = []
+                            prior = {}
+                        seen_fps = list(prior.get("seen_actors") or [])
+                        # A writer normally disappears from /proc before CLOSE_WRITE.
+                        # Keep that observation separate, without inventing a new
+                        # actor or replacing the notified write's process evidence.
+                        if rid == "realtime_password_access" and not ev.get("accessors"):
+                            from .realtime_guardian import IN_CLOSE_WRITE, IN_CREATE, IN_MODIFY
+                            if (ev.get("event_mask") == IN_CLOSE_WRITE
+                                    and prev["notified_severity"] == "critical"
+                                    and prior.get("accessors") and not prior.get("anonymous_close_at")
+                                    and (prior.get("event_mask") or 0) & (IN_CREATE | IN_MODIFY)
+                                    and all(ev.get(k) and ev[k] == prior.get(k) for k in ("tag", "target_dir", "target_name"))
+                                    and 0 <= now_ts - _iso_to_ts(prev["last_seen"]) <= 5):
+                                prior["anonymous_close_at"] = now_iso
+                                conn.execute(
+                                    "UPDATE guardian_issues SET evidence_json=?, last_seen=?, occurrences=occurrences+1 WHERE key=?",
+                                    (json.dumps(prior, ensure_ascii=False), now_iso, key),
+                                )
+                                continue
                         new_actor = bool(fp) and fp not in seen_fps
                     if fp and fp not in seen_fps:
                         seen_fps.append(fp)

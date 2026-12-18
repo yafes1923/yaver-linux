@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -38,6 +39,33 @@ def _mark_authorized_gpg(reason: str) -> None:
         pass
 
 
+def _public_keybox_snapshot(home: Path, scratch: Path) -> bool:
+    """Keep GPG's dotlocks and trustdb writes out of the monitored user store.
+
+    Only the default public KBX layout is portable. Preserve GPG's own lookup
+    for custom configuration, keyboxd and legacy keyrings.
+    """
+    if any((home / name).exists() for name in (
+        "common.conf", "gpg.conf", "options", "public-keys.d", "pubring.gpg",
+    )):
+        return False
+    keybox = home / "pubring.kbx"
+    try:
+        fd = os.open(keybox, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return True
+    with os.fdopen(fd, "rb") as src:
+        before = os.fstat(fd)
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                or before.st_nlink != 1 or before.st_size > 64 * 1024 * 1024):
+            raise OSError("Unsafe public keybox")
+        with (scratch / "pubring.kbx").open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+        if os.fstat(fd).st_ctime_ns != before.st_ctime_ns:
+            raise OSError("Public keybox changed during inspection")
+    return True
+
+
 def check_gpg_key_health(
     fingerprint: str | None = None,
     *,
@@ -57,8 +85,6 @@ def check_gpg_key_health(
             "label_tr": "GPG aracı sistemde bulunamadı",
             "warning_tr": "İmzalı paket doğrulaması için `gnupg` kurulu olmalıdır.",
         }
-    if gnupg_home is None:
-        _mark_authorized_gpg("check_gpg_key_health")
     env = dict(os.environ)
     if gnupg_home is not None:
         env["GNUPGHOME"] = str(Path(gnupg_home).resolve())
@@ -66,7 +92,14 @@ def check_gpg_key_health(
     if fingerprint and fingerprint.strip():
         cmd.append(fingerprint.strip())
     try:
-        r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=10, check=False)
+        home = Path(env.get("GNUPGHOME") or Path.home() / ".gnupg")
+        with tempfile.TemporaryDirectory(prefix="yaver-public-gpg-") as td:
+            if _public_keybox_snapshot(home, Path(td)):
+                env["GNUPGHOME"] = td
+                cmd[1:1] = ["--no-options", "--no-autostart", "--batch"]
+            elif gnupg_home is None:
+                _mark_authorized_gpg("check_gpg_key_health")
+            r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=10, check=False)
     except (OSError, subprocess.SubprocessError):
         return {
             "ok": False,
