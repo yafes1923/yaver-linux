@@ -35,12 +35,14 @@ class _FakePortal:
         self._on_move = on_move
         self._on_click = on_click
 
-    def move_pointer_absolute(self, x: int, y: int, *, target_app: str):
+    def move_pointer_absolute(self, x: int, y: int, *, target_app: str, verified_window=None):
+        assert verified_window and verified_window.get("window_id")
         self.moves.append((x, y, target_app))
         if callable(self._on_move):
             self._on_move(x, y, target_app)
 
-    def click_pointer(self, button: str = "left", *, target_app: str = "", window_id=None, point=None):
+    def click_pointer(self, button: str = "left", *, target_app: str = "", window_id=None, point=None, verified_window=None):
+        assert verified_window and verified_window.get("window_id") == window_id
         self.clicks.append((button, target_app))
         if callable(self._on_click):
             self._on_click(button, target_app)

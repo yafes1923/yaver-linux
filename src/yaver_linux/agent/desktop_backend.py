@@ -491,8 +491,10 @@ class DesktopBackendAdapter:
         window_id: int | None = None,
     ) -> dict[str, Any]:
         """Verify current KWin focus before delivering input to an approved application."""
+        return self._match_focused_target(self.focused_window(fresh=fresh), app_id, window_id)
+
+    def _match_focused_target(self, focus: dict, app_id: str, window_id: int | None) -> dict:
         from ..safety_constitution import is_sensitive_or_financial_window
-        focus = self.focused_window(fresh=fresh)
         window = focus.get("window", {}) if focus.get("ok") else {}
         if not isinstance(window, dict) or not window:
             return {}
@@ -902,8 +904,10 @@ class DesktopBackendAdapter:
             w_wid = obs.get("window_id")
             w_app = str(obs.get("app_id") or obs.get("wm_class") or "").casefold()
             w_title = str(obs.get("title") or "").casefold()
-            if window_id is not None:
-                return str(w_wid) == str(window_id)
+            if obs.get("hidden") or obs.get("minimized") or obs.get("focused") is False:
+                return False
+            if window_id is not None and str(w_wid) != str(window_id):
+                return False
             want_self = bool(app_id and (self._app_id_aliases(app_id) & {"yaver", "yaverlinux", "yaver-linux"}))
             app_ok = (not app_id) or bool(self._app_id_aliases(app_id) & self._app_id_aliases(w_app)) or (
                 want_self and (str(w_pid) == str(os.getpid()) or "yaver" in w_title)
@@ -936,6 +940,19 @@ class DesktopBackendAdapter:
         ok = False
         data: dict[str, Any] = {}
         try:
+            # A recent match is only a hint. Require a new KWin observation
+            # before skipping activation, and only for an exact window.
+            cached = self._focused_cache
+            if (window_id is not None and cached and time.monotonic() - cached[0] <= 0.30
+                    and _focus_matches(cached[1].get("window") or {})):
+                matched, observed = _verify_fresh_focus(1)
+                if matched:
+                    return {
+                        "ok": True, "verified": True, "focus_verified": True,
+                        "observed_focused_window": observed, "backend": backend_used,
+                        "data": {"already_focused": True},
+                        "summary": "Hedef pencerenin zaten odakta olduğu doğrulandı.",
+                    }
             ok, data = self._call_mcp_json("activate_window", args, cancel_event=cancel_event)
             self._notify_desktop_mutation("activate_window")
             focus_verified = False
@@ -983,6 +1000,8 @@ class DesktopBackendAdapter:
         check_focused: bool = True,
         check_game: bool = True,
         require_portal_input_active: bool = False,
+        semantic: bool = False,
+        focus_result: dict | None = None,
         cancel_event=None,
     ) -> str | None:
         """Fail-closed pre-flight security guard before semantic or physical input mutations."""
@@ -1023,6 +1042,25 @@ class DesktopBackendAdapter:
                 return f"Tam ekran oyun ({game}) etkinken fiziksel fare/klavye girdisi güvenlik nedeniyle ertelendi."
         if check_focused:
             fw = self.focused_window(cancel_event=cancel_event, fresh=True)
+            if semantic:
+                # Use this same fresh observation for both the self-input
+                # prohibition and the sensitive-window checks below.
+                observed = fw.get("window") if fw.get("ok") else None
+                if not isinstance(observed, dict) or not observed:
+                    return "Odak doğrulanamadı, erişilebilirlik girdisi durduruldu."
+                own_ids = {"yaver", "yaverlinux", "yaver-linux"}
+                actual = {str(observed.get(key) or "").casefold().removesuffix(".desktop")
+                          for key in ("app_id", "wm_class")}
+                # A hyphen prefix alone is ambiguous. Only disambiguate a
+                # different process with an exact, non-self application ID.
+                exact_external = (type(observed.get("pid")) is int and observed["pid"] > 0
+                                  and low_app in actual and low_app not in own_ids)
+                if (observed.get("pid") == os.getpid()
+                        or any(name.rsplit(".", 1)[-1] in own_ids for name in actual)
+                        or (self._app_id_aliases(app_id) & own_ids and not exact_external)):
+                    return "Yaver'in kendi penceresine erişilebilirlik eylemi gönderilemez; onay ve ayarlar yalnız kullanıcıya aittir."
+            if focus_result is not None:
+                focus_result.update(fw)
             if portal_target and not (fw.get("ok") and isinstance(fw.get("window"), dict)):
                 return "Odaktaki pencere doğrulanamadı; KDE dosya penceresine girdi gönderilmedi."
             if fw.get("ok") and isinstance(fw.get("window"), dict):
@@ -1969,18 +2007,6 @@ class DesktopBackendAdapter:
     def resize_window(self, *, width: int, height: int, **target) -> dict[str, Any]:
         return self.set_window_state(action="resize", width=width, height=height, **target)
 
-    def _semantic_target_is_jarvis(self, app_id: str, cancel_event=None) -> bool:
-        """Yaver's own window (chat, approval cards, settings) never takes accessibility actions
-        from Yaver's agent: approving, changing mode or settings stays a physical user act."""
-        if self._app_id_aliases(app_id) & {"yaver", "yaverlinux", "yaver-linux"}:
-            return True
-        if app_id:
-            return False
-        fw = self.focused_window(cancel_event=cancel_event, fresh=True)
-        w = fw.get("window") if fw.get("ok") else None
-        return isinstance(w, dict) and (w.get("pid") == os.getpid()
-                                        or str(w.get("app_id") or "").casefold() == "yaver-linux")
-
     def perform_semantic_action(
         self,
         *,
@@ -1992,9 +2018,7 @@ class DesktopBackendAdapter:
         role: str = "",
         cancel_event=None,
     ) -> dict[str, Any]:
-        err = self._guard_input_target(app_id=app_id, check_focused=True, check_game=False, cancel_event=cancel_event)
-        if not err and self._semantic_target_is_jarvis(app_id, cancel_event):
-            err = "Yaver'in kendi penceresine erişilebilirlik eylemi gönderilemez; onay ve ayarlar yalnız kullanıcıya aittir."
+        err = self._guard_input_target(app_id=app_id, check_focused=True, check_game=False, semantic=True, cancel_event=cancel_event)
         if err:
             return {"ok": False, "verified": False, "error": err, "summary": err}
         args: dict[str, Any] = {"action": str(action or "click")}
@@ -2010,11 +2034,12 @@ class DesktopBackendAdapter:
             args["role"] = role
         try:
             ok, data = self._call_mcp_json("perform_action", args, cancel_event=cancel_event)
+            ok = ok and bool(data.get("ok", True))
             if ok:
                 self._notify_desktop_mutation(f"perform_semantic_action:{action}")
             return {
                 "ok": ok,
-                "verified": ok,
+                "verified": ok and bool(data.get("verified", True)),
                 "backend": "computer_use_linux_mcp",
                 "data": data,
                 "summary": f"Semantik eylem uygulandı ({action})." if ok else f"Semantik eylem başarısız: {data.get('error', '')}",
@@ -2033,9 +2058,7 @@ class DesktopBackendAdapter:
         role: str = "",
         cancel_event=None,
     ) -> dict[str, Any]:
-        err = self._guard_input_target(app_id=app_id, text=value, check_focused=True, check_game=False, cancel_event=cancel_event)
-        if not err and self._semantic_target_is_jarvis(app_id, cancel_event):
-            err = "Yaver'in kendi penceresine erişilebilirlik eylemi gönderilemez; onay ve ayarlar yalnız kullanıcıya aittir."
+        err = self._guard_input_target(app_id=app_id, text=value, check_focused=True, check_game=False, semantic=True, cancel_event=cancel_event)
         if err:
             return {"ok": False, "verified": False, "error": err, "summary": err}
         args: dict[str, Any] = {"value": str(value)}
@@ -2074,6 +2097,7 @@ class DesktopBackendAdapter:
                     if any(qt_editable_matches(node, identity, value) for node in nodes):
                         data.update(ok=True, verified=True, message="AT-SPI metni doğrulandı (Qt paragraf ayraçları eşdeğer).")
                 ok = ok and bool(data.get("ok", True))
+            ok = ok and bool(data.get("ok", True))
             if ok:
                 self._notify_desktop_mutation("set_semantic_value")
             return {
@@ -2186,20 +2210,23 @@ class DesktopBackendAdapter:
             focused_win = self._ensure_target_focused(app_id, window_id=window_id, cancel_event=cancel_event) or {"app_id": app_id}
         else:
             focused_win = self._ensure_target_focused(app_id, cancel_event=cancel_event) or {"app_id": app_id}
-        blocked = self._guard_input_target(app_id=app_id, text=text, cancel_event=cancel_event)
+        # The final security guard already obtains a fresh focus snapshot.
+        # Validate the exact target against that same observation before dispatch.
+        focus_result = {}
+        blocked = self._guard_input_target(app_id=app_id, text=text, cancel_event=cancel_event,
+                                           focus_result=focus_result)
         if blocked:
             return failed(blocked)
-        # Input goes only to the approved target while it is verifiably focused right now. When focus moved
-        # (e.g. back to Yaver' own window with its approval cards and Root dialog), nothing is sent.
-        verified_win = (
-            self.focused_target(app_id, fresh=True, window_id=window_id)
-            if window_id is not None
-            else self.focused_target(app_id, fresh=True)
-        )
+        if self._last_focus_error:
+            return {**failed(self._last_focus_error), "input_sent": False}
+        if focus_result:
+            verified_win = self._match_focused_target(focus_result, app_id, window_id)
+        elif window_id is not None:
+            verified_win = self.focused_target(app_id, fresh=True, window_id=window_id)
+        else:
+            verified_win = self.focused_target(app_id, fresh=True)
         if not verified_win:
             # Nothing was sent: these refusals change no state, so a later successful input replaces them.
-            if self._last_focus_error:
-                return {**failed(self._last_focus_error), "input_sent": False}
             fw_now = self.focused_window(cancel_event=cancel_event, fresh=True)
             w_now = fw_now.get("window") if fw_now.get("ok") else None
             if isinstance(w_now, dict) and (w_now.get("pid") == os.getpid()
@@ -3706,10 +3733,11 @@ class DesktopBackendAdapter:
         results: list[dict[str, Any]] = []
         last_screenshot: dict[str, Any] | None = None
         last_snapshot_id = ""
+        last_tree = {}
         all_ok = True
         has_physical = any(
             isinstance(s, dict) and str(s.get("action") or s.get("tool") or "").strip().lower() in (
-                "click", "type_text", "press_key", "scroll", "hover", "paste_image"
+                "click", "type_text", "press_key", "scroll", "hover", "paste_image", "set_value", "perform_action"
             )
             for s in steps
         )
@@ -3726,6 +3754,7 @@ class DesktopBackendAdapter:
                 }
         try:
             for idx, step in enumerate(steps):
+                prior_tree, last_tree = last_tree, {}
                 if cancel_event and cancel_event.is_set():
                     return cancelled()
                 if not isinstance(step, dict):
@@ -3796,6 +3825,8 @@ class DesktopBackendAdapter:
                         r = {"ok": False, "error": "Toplu arayüz gözlemi için app_id, pid veya window_id belirt."}
                     if r.get("ok"):
                         last_snapshot_id = str(r.get("snapshot_id") or "")
+                        if r.get("verified") and last_snapshot_id:
+                            last_tree = r
                 elif action == "get_tree_page":
                     query = str(args.get("query") or "").strip()
                     role = str(args.get("role") or "").strip()
@@ -3804,18 +3835,28 @@ class DesktopBackendAdapter:
                                                cancel_event=cancel_event)
                     else:
                         r = {"ok": False, "error": "Sayfa araması için aynı çağrıda taze get_app_state ve query veya role gerekli."}
-                elif action == "perform_action":
-                    r = self.perform_semantic_action(
-                        target_id=str(args.get("target_id") or ""),
-                        action_name=str(args.get("action_name") or "click"),
-                        cancel_event=cancel_event,
-                    )
-                elif action == "set_value":
-                    r = self.set_semantic_value(
-                        target_id=str(args.get("target_id") or ""),
-                        value=str(args.get("value") or ""),
-                        cancel_event=cancel_event,
-                    )
+                elif action in ("perform_action", "set_value"):
+                    # Consume only the preceding observation. Never interpret
+                    # an old index, partial tree or fuzzy match as a selector.
+                    state = prior_tree.get("state") or {}
+                    target = str(args.get("target_id") or "").strip()
+                    role = str(args.get("role") or "").strip()
+                    nodes = state.get("accessibility_tree") or []
+                    matches = [
+                        node for node in nodes if isinstance(node, dict) and target
+                        and target in (node.get("name"), node.get("object_ref"))
+                        and (not role or role == node.get("role"))
+                    ]
+                    if (state.get("accessibility_tree_partial") or state.get("accessibility_tree_truncated")
+                            or len(matches) != 1 or type(matches[0].get("index")) is not int):
+                        r = {"ok": False, "error": "Önceki get_app_state içinde tek ve kesin bir hedef bulunamadı."}
+                    else:
+                        selector = dict(snapshot_id=prior_tree["snapshot_id"], element_index=matches[0]["index"],
+                                        app_id=str(args.get("app_id") or ""), cancel_event=cancel_event)
+                        if action == "perform_action":
+                            r = self.perform_semantic_action(action=str(args.get("action_name") or "click"), **selector)
+                        else:
+                            r = self.set_semantic_value(value=str(args.get("value") or ""), **selector)
                 elif action == "click":
                     r = self.portal_click(
                         x=int(args["x"]),
@@ -3911,7 +3952,7 @@ class DesktopBackendAdapter:
                 if cancel_event and cancel_event.is_set():
                     return cancelled()
                 if not ok_step or r.get("unexpected_focus_change"):
-                    all_ok = ok_step and all_ok
+                    all_ok = False
                     if stop_on_error:
                         break
                 if gap_s > 0 and idx + 1 < len(steps) and wait(gap_s):
@@ -3922,10 +3963,7 @@ class DesktopBackendAdapter:
         elapsed_ms = int(round((time.monotonic() - t_batch_start) * 1000.0))
         out: dict[str, Any] = {
             "ok": all_ok,
-            "verified": all_ok and (
-                all(step.get("verified") for step in results)
-                or (last_screenshot is not None and bool(last_screenshot.get("ok")))
-            ),
+            "verified": all_ok and all(step.get("verified") for step in results),
             "step_count": len(results),
             "elapsed_ms": elapsed_ms,
             "steps": results,
@@ -4171,7 +4209,7 @@ class DesktopBackendAdapter:
             CapabilitySpec(
                 name="desktop.run_batch",
                 title_tr="Ardışık güvenli masaüstü adımlarını tek çağrıda yürüt",
-                description_tr="En fazla 16 doğrulanabilir masaüstü adımını tek araç çağrısında ve tek girdi kilidi altında yürütür (tıkla+kısayol+yaz+kaydır+wait_for_change+capture_screen veya AT-SPI perform_action/set_value). Model gidiş-gelişlerini ve gereksiz ekran görüntülerini azaltmak için çoklu arayüz adımlarında tercih et.",
+                description_tr="En fazla 16 doğrulanabilir masaüstü adımını tek araç çağrısında ve tek girdi kilidi altında yürütür (tıkla+kısayol+yaz+kaydır+wait_for_change+capture_screen veya AT-SPI perform_action/set_value). Her set_value veya perform_action öncesinde get_app_state kullan. target_id tam erişilebilir ad veya object_ref olmalı. Sonucu hedefli gözlemle doğrula.",
                 category="desktop",
                 risk=RiskLevel.MEDIUM,
                 read_only=False,
