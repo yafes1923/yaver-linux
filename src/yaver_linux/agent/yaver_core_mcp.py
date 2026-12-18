@@ -183,6 +183,10 @@ class _PendingMcpWaiter:
     denial_reason: str = ""
 
 
+class DelegationResumeBlocked(Exception):
+    """Fixed, display-safe explanation. Never include parameters or tool results."""
+
+
 class YaverCoreMcpServer:
     """In-process private loopback Streamable HTTP MCP server wrapping Yaver's AgentService."""
 
@@ -213,6 +217,7 @@ class YaverCoreMcpServer:
         self._turn_id: str = ""
         self._turn_token: int = 0
         self._delegation_resumed = False
+        self._reply_stats: dict[str, int] = {}
         self._turn_active = False
         self._turn_lookup: dict[str, str] = {}
         self._scope = "chat"
@@ -259,49 +264,108 @@ class YaverCoreMcpServer:
                 if isinstance(entry, tuple) and len(entry) == 3 and entry[0] == cid and entry[1] == tid
             ]
 
-    def take_delegation_checkpoint(self, token: int) -> str:
-        """Resume only a quiescent, read-only turn. Never replay a side effect."""
+    def _note_parent_reply(self, turn: int, delegation: bool, payload: dict, size: int) -> None:
+        with self._lock:
+            if turn != self._turn_token:
+                return
+            stats = self._reply_stats
+            stats["replies"] = stats.get("replies", 0) + 1
+            stats["last_bytes"] = size
+            stats["max_bytes"] = max(size, stats.get("max_bytes", 0))
+            stats["total_bytes"] = stats.get("total_bytes", 0) + size
+            result = payload.get("result") or {}
+            stats["last_error"] = int(bool(payload.get("error") or result.get("isError")))
+            stats["last_parts"] = len(result.get("content") or [])
+            stats["last_at"] = time.monotonic_ns()
+            if delegation:
+                stats["wave_bytes"] = size
+                stats["wave_error"] = stats["last_error"]
+                stats["wave_at"] = stats["last_at"]
+                stats["after_wave"] = 0
+            elif "wave_at" in stats:
+                stats["after_wave"] += 1
+
+    def record_acp_diagnostic(self, fields: dict) -> None:
+        """Only counters and fixed protocol labels. Never log payloads or session IDs."""
+        with self._lock:
+            records = self.turn_records
+            waves = [r for r in records if r.capability == "agent.delegate_subtasks" and not r.denied]
+            if not waves and fields.get("event") == "baseline":
+                return
+            stats = dict(self._reply_stats, records=len(records), waves=len(waves),
+                         last_wave_ms=waves[-1].elapsed_ms if waves else 0,
+                         pending=len(self._running_handles), approvals=len(self._waiters))
+            for key in ("last", "wave"):
+                stamp = stats.pop(key + "_at", None)
+                if stamp is not None:
+                    stats[key + "_age_ms"] = (time.monotonic_ns() - stamp) // 1_000_000
+        self._log("acp_protokol", json.dumps({**fields, **stats}, separators=(",", ":")))
+
+    def _resume_blocker(self, token: int) -> str:
+        if not self._turn_active or self._turn_token != token:
+            return "Görev veya yetki kapsamı değişti."
+        if self._running_handles or self._waiters:
+            return "Devam eden işlem veya bekleyen onay var."
+        if self._turn_injection_tainted:
+            return "Şüpheli dış içerik nedeniyle otomatik devam engellendi."
+        if self._turn_verified_actions:
+            return "Doğrulanmış işlemi tekrar çalıştırma riski var."
+        return ""
+
+    def can_send_continuation(self, token: int, record_count: int) -> bool:
+        with self._lock:
+            return (self._delegation_resumed and not self._resume_blocker(token)
+                    and len(self.turn_records) == record_count)
+
+    def take_delegation_checkpoint(self, token: int) -> tuple[str, int]:
+        """Return sanitized evidence and its record count, or explain why resuming is unsafe."""
         from .policy import DenialSource
 
         with self._lock:
-            if (not self._turn_active or self._turn_token != token or self._running_handles
-                    or self._waiters or self._turn_injection_tainted or self._delegation_resumed
-                    or self._turn_verified_actions):
-                return ""
+            reason = self._resume_blocker(token)
+            if reason or self._delegation_resumed:
+                raise DelegationResumeBlocked(reason or "Bu görevde kurtarma zaten denendi.")
             results = []
             last_verified = False
-            for rec in self.turn_records:
+            records = self.turn_records
+            if not records:
+                raise DelegationResumeBlocked("Henüz bir araç sonucu alınmadı. İstek yinelenmedi.")
+            for rec in records:
                 if rec.denied and rec.data.get("denial_source") == DenialSource.TOOL_LIMITATION:
                     continue  # Invalid arguments rejected before dispatch.
                 if rec.denied or not self.is_read_only_tool(rec.capability):
-                    return ""
+                    raise DelegationResumeBlocked("Reddedilmiş veya durumu değiştirebilen işlem var.")
                 if rec.capability == "agent.delegate_subtasks":
                     rows = rec.data.get("results")
                     if not isinstance(rows, list) or not rows or rec.data.get("cancelled"):
-                        return ""
+                        raise DelegationResumeBlocked("Alt görev sonucu eksik veya iptal edildi.")
                     last_verified = rec.ok and rec.verified is True
                     if not last_verified and not rec.data.get("partial"):
-                        return ""
+                        raise DelegationResumeBlocked("Alt görev sonucu doğrulanmadı.")
                     # A later wave may have retried a timed-out branch. Preserve
                     # failures as gaps, never include unfinished text as evidence.
                     for row in rows:
                         if not isinstance(row, dict):
-                            return ""
+                            raise DelegationResumeBlocked("Alt görev verisi geçersiz.")
                         if row.get("ok") is not True:
                             results.append({"id": row.get("id"), "ok": False})
                             continue
-                        result = {k: row[k] for k in ("id", "role", "summary", "ok") if k in row}
+                        if not isinstance(row.get("sources", []), list) or not isinstance(row.get("artifacts", []), list):
+                            raise DelegationResumeBlocked("Alt görev kaynak veya dosya listesi geçersiz.")
+                        result = {k: row[k] for k in ("id", "role", "summary", "ok", "artifacts") if k in row}
                         result["urls"] = [s["url"] for s in row.get("sources", [])
                                           if isinstance(s, dict) and s.get("url")]
                         results.append(result)
-            if not results or not last_verified:
-                return ""
+            if not last_verified or not any(r.get("ok") for r in results):
+                raise DelegationResumeBlocked("Aktarılabilecek doğrulanmış alt görev sonucu yok.")
             raw = json.dumps(results, ensure_ascii=False, separators=(",", ":"))
             wrapped = UntrustedContent.wrap(TrustBoundary.MODEL_OUTPUT, raw, "agent.delegate_subtasks")
-            if len(raw) > 16000 or wrapped.contains_runtime_injection:
-                return ""
+            if len(raw) > 16000 or len(wrapped.text) > 16000:
+                raise DelegationResumeBlocked("Alt görev kanıtları güvenli aktarım sınırını aşıyor.")
+            if wrapped.contains_runtime_injection:
+                raise DelegationResumeBlocked("Alt görev verisinde şüpheli talimat algılandı.")
             self._delegation_resumed = True
-            return json.dumps(wrapped.to_safe_dict(), ensure_ascii=False)
+            return json.dumps(wrapped.to_safe_dict(), ensure_ascii=False), len(records)
 
     def clear_turn_records(self) -> None:
         with self._lock:
@@ -360,6 +424,7 @@ class YaverCoreMcpServer:
             self._turn_id = str(turn_id or "").strip()
             self._turn_active = True
             self._delegation_resumed = False
+            self._reply_stats.clear()
             self._scope = scope
             self._workspace_root = str(workspace_root or getattr(self._agent, "workspace_root", "") or "")
             self._allow_web_tools = bool(allow_web_tools)
@@ -466,6 +531,9 @@ class YaverCoreMcpServer:
 
             def _send_json(self, code: int, payload: dict[str, Any] | None, *, extra_headers: dict[str, str] | None = None) -> None:
                 body = b"" if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                if getattr(self, "parent_tool", False) and payload:
+                    self.parent_tool = False
+                    outer._note_parent_reply(self.turn, self.delegation, payload, len(body))
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
@@ -507,6 +575,7 @@ class YaverCoreMcpServer:
                 self._send_json(200, {"ok": True})
 
             def do_POST(self) -> None:
+                self.parent_tool = False
                 if self.path.split("?", 1)[0] != "/mcp":
                     self._send_json(404, {"error": "Not found"})
                     return
@@ -531,6 +600,12 @@ class YaverCoreMcpServer:
                     self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
                     return
 
+                # Measure the actual serialized parent MCP envelope, not the
+                # compact runtime record. A socket write does not prove receipt.
+                self.parent_tool = msg.get("method") == "tools/call" and not sub_tok
+                params = msg.get("params")
+                self.delegation = isinstance(params, dict) and params.get("name") == "agent_delegate_subtasks"
+                self.turn = outer._turn_token
                 resp = outer.handle_jsonrpc(msg, subagent_token=sub_tok or None)
                 if resp is None:
                     self._send_json(202, None, extra_headers={"Mcp-Session-Id": outer._mcp_session_id})

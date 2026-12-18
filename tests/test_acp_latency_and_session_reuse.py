@@ -234,6 +234,79 @@ class AcpLatencyAndSessionReuseTests(unittest.TestCase):
         self.assertEqual(self.prov._text, text)
         self.assertEqual(self.fake.methods().count("session/new"), 1)
 
+    def test_400_before_tools_reports_stage_without_replay_or_raw_data(self):
+        self._connect()
+        log = []
+        self.rt.mcp._on_operation_log = lambda key, text: log.append((key, text))
+        self.assertTrue(self.rt.start_turn(RuntimeTurnRequest(
+            conversation_id="c1", turn_id="pre", user_text="private-request",
+            mode=Mode.ROOT, workspace_root=str(self.ws), model="gemini-3.8-flash-medium")))
+        self.fake.answer_pending(text=self._banner)
+        self.assertIn("araç sonucu alınmadı", self.prov.last_failure)
+        self.assertEqual(self.fake.methods().count("session/new"), 1)
+        self.assertFalse(self.prov.session_id)
+        detail = next(msg for key, msg in log if key == "acp_protokol")
+        self.assertIn('"records":0', detail)
+        self.assertIn('"event":"inline"', detail)
+        for secret in ("private-request", "sid-1", self.rt.mcp.bearer_token, str(self.ws)):
+            self.assertNotIn(secret, detail)
+
+    def test_400_warm_contract_sources_and_artifacts_survive_rotation(self):
+        self._connect()
+        self._turn("İlk tur")
+        self.assertTrue(self.rt.start_turn(RuntimeTurnRequest(
+            conversation_id="c1", turn_id="d", user_text="Kalanı bitir", recovery_context="Önceki ölçüt",
+            developer_context="Yayımlama", mode=Mode.ROOT, workspace_root=str(self.ws),
+            model="gemini-3.8-flash-medium")))
+        self.assertNotIn("Önceki ölçüt", self.fake.prompts()[-1])
+        self.rt.mcp._record_tool(RuntimeToolRecord(
+            call_id="wave", capability="agent.delegate_subtasks", tool_name="agent_delegate_subtasks",
+            namespace="mcp_core", ok=True, verified=True, summary_tr="1/1", data={"results": [
+                {"ok": True, "summary": "Sonuç", "artifacts": ["rapor.md"],
+                 "sources": [{"url": "https://example.org/report"}]}]}), conversation_id="c1", turn_id="d")
+        self.fake.answer_pending(text=self._banner)
+        self.fake.answer_pending()
+        prompt = self.fake.prompts()[-1]
+        for part in ("Önceki ölçüt", "Yayımlama", "rapor.md", "https://example.org/report", "Kalanı bitir"):
+            self.assertIn(part, prompt)
+        self.fake.answer_pending(text="Bitti.")
+
+    def test_changed_turn_while_new_session_pending_blocks_prompt(self):
+        self._start_delegation()
+        self.fake.answer_pending(text=self._banner)
+        self.rt.mcp.on_conversation_changed("başka")
+        self.fake.answer_pending()
+        self.assertEqual(len(self.fake.prompts()), 1)
+        self.assertIn("kapsamı değişti", self.prov.last_failure)
+
+    def test_stale_session_cannot_authorize_or_receive_recovery(self):
+        self._start_delegation()
+        self.fake.answer_pending(text=self._banner)
+        self.prov._dispatch({"method": "session/request_permission", "id": 999, "params": {
+            "sessionId": "sid-1", "toolCall": {"mcpServer": "yaver_core"},
+            "options": [{"kind": "allow_once", "optionId": "yes"}]}})
+        self.assertEqual(self.fake.sent[-1]["result"]["outcome"]["outcome"], "cancelled")
+        self.fake.sessions = 0
+        self.fake.answer_pending()
+        self.assertEqual(len(self.fake.prompts()), 1)
+        self.assertIn("farklı bir oturum", self.prov.last_failure)
+
+    def test_oversize_checkpoint_stops_instead_of_truncating(self):
+        rec = self._start_delegation()
+        rec.data["results"][0]["summary"] = "ü" * 16001
+        self.fake.answer_pending(text=self._banner)
+        self.assertIn("sınırını", self.prov.last_failure)
+        self.assertEqual(len(self.fake.prompts()), 1)
+
+    def test_400_after_progress_cannot_become_success(self):
+        self._start_delegation()
+        self.prov._dispatch({"method": "session/update", "params": {
+            "sessionId": "sid-1", "update": {"sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "Belgeleri inceliyorum."}}}})
+        self.fake.answer_pending(text=self._banner)
+        self.assertIn("Kısmi yanıt", self.prov.last_failure)
+        self.assertFalse(self.prov.busy)
+
     def test_01_connect_session_is_reused_by_first_turn_even_when_turn_flags_differ(self):
         self._connect()
         self._turn("selam", screen=False, web=True)

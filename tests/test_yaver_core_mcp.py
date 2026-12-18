@@ -73,6 +73,34 @@ class YaverCoreMcpPrototypeTests(unittest.TestCase):
         self.svc.close()
         self._tmp.cleanup()
 
+    def test_protocol_counters_match_http_body_and_reset_per_turn(self):
+        self.mcp.configure_turn(mode=Mode.ADVICE, conversation_id="a")
+        code, response = _post_mcp(self.url, self.token, {
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "files_read_text", "arguments": {"path": "eksik.md"}}})
+        self.assertEqual(code, 200)
+        stats = self.mcp._reply_stats
+        self.assertEqual(stats["last_bytes"], len(json.dumps(response, ensure_ascii=False).encode()))
+        self.assertEqual(stats["replies"], 1)
+        self.assertTrue(all(type(v) is int for v in stats.values()))
+        self.mcp.configure_turn(mode=Mode.ADVICE, conversation_id="b")
+        self.assertFalse(self.mcp._reply_stats)
+
+    def test_parent_reply_diagnostics_distinguish_post_delegation_activity(self):
+        logs = []
+        self.mcp._on_operation_log = lambda key, text: logs.append((key, text))
+        turn = self.mcp.configure_turn(mode=Mode.ROOT, conversation_id="a")
+        payload = {"result": {"content": [{"type": "text", "text": "private_value"}]}}
+        self.mcp._note_parent_reply(turn, True, payload, 4100)
+        self.mcp._note_parent_reply(turn, False, payload, 240)
+        self.mcp._note_parent_reply(turn - 1, False, payload, 9900)
+        self.mcp.record_acp_diagnostic({"event": "rpc_error"})
+        diag = json.loads(logs[-1][1])
+        self.assertEqual((diag["wave_bytes"], diag["last_bytes"], diag["after_wave"]), (4100, 240, 1))
+        self.assertGreaterEqual(diag["wave_age_ms"], diag["last_age_ms"])
+        self.assertNotIn("private_value", logs[-1][1])
+        self.assertNotIn("wave_at", diag)
+
     def test_01_auth_and_initialize_and_mode_scoped_discovery(self):
         # Missing or invalid bearer token MUST be rejected with 401
         code_no_auth, _ = _post_mcp(self.url, "", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
