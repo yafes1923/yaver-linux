@@ -85,14 +85,13 @@ def char_to_xkb_keysym(ch: str) -> int:
 def detect_active_fullscreen_game() -> str:
     """Detect whether a known fullscreen game process is running so intrusive input tests defer cleanly."""
     uid = os.getuid()
-    for proc in psutil.process_iter(["name", "uids"]):
+    # The owner matters only for candidate game executables. Read process names
+    # on every guard, and check the UID of any match before returning it.
+    for proc in psutil.process_iter():
         try:
-            inf = proc.info
-            if not inf.get("uids") or inf["uids"].real != uid:
-                continue
-            pname = str(inf.get("name") or "").casefold()
-            if pname in ACTIVE_GAME_BINARIES:
-                return pname
+            name = proc.name().casefold()
+            if name in ACTIVE_GAME_BINARIES and proc.uids().real == uid:
+                return name
         except (psutil.Error, OSError):
             continue
     return ""

@@ -157,6 +157,13 @@ class FocusScope:
                 and config.is_tool_permitted("focused_window")
                 and assess_step_constitution(f"mcp.{config.name}.focused_window", {}, mode=Mode.ROOT).decision == "allow")
 
+    def unchanged_after_input(self):
+        """Return the bound window only if KWin confirms it again after input."""
+        if not self.bound:
+            return {}
+        result = self.observe(lambda: {})
+        return result.get("window", {}) if result.get("backend") == "kwin_v2" else {}
+
     def observe(self, read_mcp):
         refused = {"ok": False, "verified": False, "window": {}, "summary": "Güncel KWin odağı doğrulanamadı."}
         if self.stopped or (self.cancel and self.cancel.is_set()):

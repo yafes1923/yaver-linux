@@ -65,6 +65,22 @@ class FocusTests(unittest.TestCase):
         self.assertEqual(self.host._read_focus.call_count, 2)
         self.probe.read.assert_called_once()
 
+    def test_post_input_requires_new_receipt_and_reads_mcp_on_focus_drift(self):
+        other = dict(self.window, title='Another window', window_id=913)
+        with self.scope():
+            self.assertTrue(self.host.focused_target(self.app))
+            self.assertEqual(self.host._focus_after_input(self.cancel), self.window)
+            self.host._read_focus.assert_called_once()
+            owner, payload = self.receipt
+            self.probe.read.return_value = owner, [*payload[:3], 'Another window', *payload[4:]]
+            self.host._read_focus.return_value = dict(ok=True, window=other)
+            self.assertEqual(self.host._focus_after_input(self.cancel), other)
+            self.assertFalse(self.host.focused_target(self.app))
+            self.assertEqual(self.host._read_focus.call_count, 2)
+            self.cancel.set()
+            self.assertEqual(self.host._focus_after_input(self.cancel), {})
+            self.assertEqual(self.host._read_focus.call_count, 2)
+
     def test_lock_and_revocation_do_not_fall_back(self):
         self.probe.read.side_effect = LockedSession()
         with self.scope():
@@ -193,3 +209,23 @@ class PortalPacingTests(unittest.TestCase):
             self.assertEqual([msg.arguments()[3] for msg in msgs], [1, 0])
             portal.send_shortcut('Ctrl+F', target_app='fixture', pace_single_key=False)
             self.assertEqual(sleep.call_count, 2)
+
+class GameProtectionTests(unittest.TestCase):
+    def test_game_scan_checks_uid_of_matching_processes_on_each_call(self):
+        from yaver_linux.agent.portal_input import detect_active_fullscreen_game
+        ordinary = Mock()
+        ordinary.name.return_value = 'editor'
+        foreign = Mock()
+        foreign.name.return_value = 'fixture-game'
+        foreign.uids.return_value.real = os.getuid() + 1
+        owner = Mock()
+        owner.name.return_value = 'FIXTURE-GAME'
+        owner.uids.return_value.real = os.getuid()
+        with patch('yaver_linux.agent.portal_input.ACTIVE_GAME_BINARIES', {'fixture-game'}), \
+                patch('yaver_linux.agent.portal_input.psutil.process_iter',
+                      side_effect=[[ordinary, foreign, owner], [ordinary, foreign]]):
+            self.assertEqual(detect_active_fullscreen_game(), 'fixture-game')
+            self.assertEqual(detect_active_fullscreen_game(), '')
+        ordinary.uids.assert_not_called()
+        self.assertEqual(foreign.uids.call_count, 2)
+        owner.uids.assert_called_once()

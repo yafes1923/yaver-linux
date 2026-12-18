@@ -445,6 +445,20 @@ class DesktopBackendAdapter:
             return scope.observe(lambda: self._read_focus(cancel_event=cancel_event, fresh=True))
         return self._read_focus(cancel_event=cancel_event, fresh=fresh)
 
+    def _focus_after_input(self, cancel_event=None):
+        """Use a new KWin receipt, or inspect the new target through MCP."""
+        if cancel_event is not None and cancel_event.is_set():
+            return {}
+        scope = getattr(getattr(self, "_focus_scope", None), "current", None)
+        if scope is not None:
+            window = scope.unchanged_after_input()
+            if window:
+                return window
+        if cancel_event is not None and cancel_event.is_set():
+            return {}
+        result = self._read_focus(cancel_event=cancel_event, fresh=True)
+        return result.get("window", {}) if result.get("ok") else {}
+
     def _read_focus(self, *, cancel_event=None, fresh=False):
         cached = self._focused_cache
         now = time.monotonic()
@@ -2793,8 +2807,8 @@ class DesktopBackendAdapter:
             # Post-click side-effect guard: detect unexpected focus jump to another app
             if verify_post_focus:
                 try:
-                    ok_fw, fw = self._call_mcp_json("focused_window", {}, cancel_event=cancel_event)
-                    if ok_fw and isinstance(fw, dict):
+                    fw = self._focus_after_input(cancel_event)
+                    if fw:
                         post_wid = fw.get("window_id")
                         post_app = str(fw.get("app_id") or fw.get("wm_class") or "").strip()
                         post_title = str(fw.get("title") or "").strip()
@@ -3650,16 +3664,23 @@ class DesktopBackendAdapter:
                     "error": f"Tehlikeli sistem kısayolu ({key}) fiziksel klavye ile gönderilemez."}
         eff_app = self._resolve_target_app(app_id)
         before = {}
+        post = {}
+        v2 = getattr(self, "input_engine", "v1") == "v2"
+        guard_drift = self._is_data_or_submit_key(key)
 
         def send(portal):
             if observe_title:
                 before.update(self.focused_target(eff_app, fresh=True))
-            if getattr(self, "input_engine", "v1") == "v2":
+            if v2:
                 portal.send_shortcut(key, target_app=eff_app, pace_single_key=False)
+                if not guard_drift:
+                    try:
+                        post.update(self._focus_after_input(cancel_event))
+                    except Exception:
+                        pass
             else:
                 portal.send_shortcut(key, target_app=eff_app)
 
-        guard_drift = self._is_data_or_submit_key(key)
         result = self._run_portal_input(
             send, app_id=eff_app, window_id=window_id, cancel_event=cancel_event,
             expected_title_contains=expected_title_contains, guard_tab_drift=guard_drift,
@@ -3667,9 +3688,9 @@ class DesktopBackendAdapter:
         if not guard_drift and isinstance(result, dict) and result.get("ok"):
             # Navigation shortcuts (e.g. Ctrl+Tab, Ctrl+L) intentionally change the active tab title.
             try:
-                fw_after = self.focused_window(cancel_event=cancel_event, fresh=True)
-                if fw_after.get("ok") and isinstance(fw_after.get("window"), dict):
-                    self.record_observed_window_title(fw_after["window"])
+                after = post if v2 else self._focus_after_input(cancel_event)
+                if after:
+                    self.record_observed_window_title(after)
             except Exception:
                 pass
         if isinstance(result, dict):
