@@ -16,7 +16,7 @@ import hashlib
 import json
 import os
 import re
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 import threading
 import time
@@ -140,6 +140,19 @@ _INPUT_PURPOSE_DESC_TR = (
     "zorunlu: Yaver onay kartı gösterir."
 )
 
+def _select_input_engine() -> str:
+    """Limit automatic selection to the tested native KDE Wayland GUI."""
+    override = os.environ.get("YAVER_INPUT_ENGINE")
+    if override is not None:
+        return "v2" if override == "v2" else "v1"
+    if ("KDE" not in os.environ.get("XDG_CURRENT_DESKTOP", "").upper().split(":")
+            or os.environ.get("XDG_SESSION_TYPE") != "wayland"):
+        return "v1"
+    from PySide6.QtGui import QGuiApplication
+    app = QGuiApplication.instance()
+    return "v2" if isinstance(app, QGuiApplication) and app.platformName() == "wayland" else "v1"
+
+
 class DesktopBackendAdapter:
     # A human reads and answers the KDE consent dialog; never discard a slow approval.
     _portal_consent_wait_s: float = 120.0
@@ -164,6 +177,8 @@ class DesktopBackendAdapter:
         input_allowed=None,
 
     ) -> None:
+        self.input_engine = _select_input_engine()
+        self._focus_scope = threading.local()
         self._managed_binary = binary_path is None and expected_sha256 is None
         try:
             self.binary_version, managed_path, managed_digest = active_binary()
@@ -383,6 +398,7 @@ class DesktopBackendAdapter:
             pid = self.worker_pid
             note = self._verify_note
         return {
+            "input_engine": self.input_engine,
             "primary_backend": "computer_use_linux_mcp" if ready else "native_qtdbus_fallback",
             "pinned_version": self.binary_version,
             "binary_path": str(self.binary_path),
@@ -424,6 +440,12 @@ class DesktopBackendAdapter:
         return True, {"text": raw_txt, **({"_image_data_url": res["image_data_url"]} if res.get("image_data_url") else {})}
 
     def focused_window(self, *, cancel_event=None, fresh: bool = False) -> dict[str, Any]:
+        scope = getattr(getattr(self, "_focus_scope", None), "current", None)
+        if scope is not None:
+            return scope.observe(lambda: self._read_focus(cancel_event=cancel_event, fresh=True))
+        return self._read_focus(cancel_event=cancel_event, fresh=fresh)
+
+    def _read_focus(self, *, cancel_event=None, fresh=False):
         cached = self._focused_cache
         now = time.monotonic()
         if not fresh and cached is not None and (now - cached[0]) <= 0.30:
@@ -491,7 +513,10 @@ class DesktopBackendAdapter:
         window_id: int | None = None,
     ) -> dict[str, Any]:
         """Verify current KWin focus before delivering input to an approved application."""
-        return self._match_focused_target(self.focused_window(fresh=fresh), app_id, window_id)
+        pinned = getattr(getattr(self, "_focus_scope", None), "window_id", None)
+        if pinned is not None and window_id not in (None, pinned):
+            return {}
+        return self._match_focused_target(self.focused_window(fresh=fresh), app_id, pinned or window_id)
 
     def _match_focused_target(self, focus: dict, app_id: str, window_id: int | None) -> dict:
         from ..safety_constitution import is_sensitive_or_financial_window
@@ -2128,12 +2153,31 @@ class DesktopBackendAdapter:
         except Exception as exc:
             return {"ok": False, "verified": False, "error": str(exc)[:240]}
 
+    @contextmanager
+    def _input_focus_scope(self, app_id, window_id, cancel_event):
+        local = getattr(self, "_focus_scope", None)
+        if local is None:
+            yield
+            return
+        scope = None
+        if self.input_engine == "v2":
+            from .input_v2 import FocusScope
+            scope = FocusScope(self, cancel_event, app_id, window_id)
+        previous = getattr(local, "current", None), getattr(local, "window_id", None)
+        local.current, local.window_id = scope, window_id
+        try:
+            yield
+        finally:
+            local.current, local.window_id = previous
+            if scope:
+                scope.close()
+
     def _run_portal_input(
         self, action, *, app_id: str, window_id: int | None = None, cancel_event=None, text: str = "", coordinates=False,
         expected_epoch=None, expected_fingerprint="", expected_title_contains: str = "", guard_tab_drift: bool = False,
     ) -> dict[str, Any]:
         try:
-            with DesktopInputLease():
+            with DesktopInputLease(), self._input_focus_scope(app_id, window_id, cancel_event):
                 return self._dispatch_portal_input(
                     action, app_id=app_id, window_id=window_id, cancel_event=cancel_event, text=text, coordinates=coordinates,
                     expected_epoch=expected_epoch, expected_fingerprint=expected_fingerprint,
@@ -2466,6 +2510,7 @@ class DesktopBackendAdapter:
         min_delta: float = 1.6,
         settle_ms: int = 100,
         return_crop: bool = True,
+        region: list[int] | None = None,
         detail: str = "compact",
         cancel_event=None,
     ) -> dict[str, Any]:
@@ -2483,10 +2528,18 @@ class DesktopBackendAdapter:
                 "error": "Etkin kullanıcı onaylı KDE ekran paylaşımı oturumu yok; ekran değişimi izlenemedi.",
                 "summary": "Ekran değişimi beklenemedi: etkin KDE ekran paylaşımı yok.",
             }
+        generation = getattr(portal, "generation", 0)
+
+        def still_authorized():
+            return (portal.active and not getattr(portal, "locked", False)
+                    and getattr(portal, "generation", 0) == generation
+                    and (self._screen_allowed is None or self._screen_allowed())
+                    and not (cancel_event and cancel_event.is_set()))
+
         # Baseline frame: reuse fresh cached frame if recent (<1.5s), else acquire current frame
         with self._lock:
             cached = dict(self._last_raw_frame) if isinstance(self._last_raw_frame, dict) else None
-        if cached is not None and (time.monotonic() - float(cached.get("ts_mono") or 0.0)) <= 1.5:
+        if cached is not None and cached.get("generation", 0) == generation and (time.monotonic() - float(cached.get("ts_mono") or 0.0)) <= 1.5:
             base_raw = bytes(cached["raw_bytes"])
             base_seq = int(cached.get("seq") or 0)
             log_size = cached.get("logical_size")
@@ -2507,6 +2560,18 @@ class DesktopBackendAdapter:
         clamped_settle = max(0, min(600, int(settle_ms or 100)))
         deadline = t0 + (clamped_timeout / 1000.0)
 
+        if region is not None:
+            if (not isinstance(region, list) or len(region) != 4 or not all(type(v) is int for v in region)
+                    or not log_size or len(log_size) != 2 or min(region[:2]) < 0 or min(region[2:]) < 1
+                    or region[0] + region[2] > log_size[0] or region[1] + region[3] > log_size[1]):
+                return {"ok": False, "verified": False, "summary": "İzleme alanı ekran sınırları dışında."}
+        if region is not None or getattr(self, "input_engine", "v1") == "v2":
+            from .visual_perception import visual_comparator
+            compare = visual_comparator(base_raw, region=region, logical_size=log_size)
+        else:
+            def compare(raw):
+                return frames_visual_diff(base_raw, raw)
+
         changed = False
         latest_raw = base_raw
         latest_seq = base_seq
@@ -2517,6 +2582,8 @@ class DesktopBackendAdapter:
         while time.monotonic() < deadline:
             if cancel_event is not None and cancel_event.is_set():
                 return {"ok": False, "verified": False, "cancelled": True, "summary": "Ekran değişimi beklemesi iptal edildi."}
+            if not still_authorized():
+                return {"ok": False, "verified": False, "summary": "Paylaşım değişti veya izleme durduruldu."}
             rem = max(0.02, deadline - time.monotonic())
             nxt = (
                 portal.latest_frame(
@@ -2534,9 +2601,9 @@ class DesktopBackendAdapter:
                 continue
             n_seq, n_ts, n_raw = nxt
             samples += 1
-            if n_seq == latest_seq:
+            if n_seq <= latest_seq:
                 continue
-            delta = frames_visual_diff(base_raw, n_raw)
+            delta = compare(n_raw)
             latest_raw, latest_seq, latest_ts = n_raw, n_seq, n_ts
             if delta >= clamped_delta:
                 changed = True
@@ -2548,16 +2615,26 @@ class DesktopBackendAdapter:
                         settled_fr = portal.latest_frame(max_age_s=0.5, wait_after_seq=None, wait_timeout_s=0.05, cancel=cancel_event)
                         if settled_fr is not None:
                             latest_seq, latest_ts, latest_raw = settled_fr
-                            best_delta = max(best_delta, frames_visual_diff(base_raw, latest_raw))
+                            settled_delta = compare(latest_raw)
+                            if region is not None and settled_delta < clamped_delta:
+                                changed = False
+                                best_delta = 0.0
+                                continue
+                            best_delta = max(best_delta, settled_delta)
                 break
 
+        if not still_authorized():
+            return {"ok": False, "verified": False, "summary": "Paylaşım değişti veya izleme durduruldu."}
         elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
         changed_region: dict[str, Any] = {"changed": changed}
         out_img_url = ""
         img_w = 0
         img_h = 0
         crop_used = False
-        if changed:
+        if region is not None:
+            # A scoped wait reports the monitored area only, never an unrelated full-frame crop.
+            changed_region["monitored_logical_region"] = list(region)
+        elif changed:
             bb = detect_changed_bbox(base_raw, latest_raw, pad_px=24)
             if isinstance(bb, dict) and bb.get("changed"):
                 orig = bb.get("original_size") or [1, 1]
@@ -2594,6 +2671,8 @@ class DesktopBackendAdapter:
                     img_h = int(prep.get("height") or 0)
                 except Exception:
                     pass
+            if not still_authorized():
+                return {"ok": False, "verified": False, "summary": "Paylaşım değişti veya izleme durduruldu."}
             self.cache_raw_frame(
                 latest_raw,
                 seq=latest_seq,
@@ -2755,6 +2834,7 @@ class DesktopBackendAdapter:
         capture_change: bool = True,
         run_ocr: bool = False,
         app_id: str = "",
+        window_id: int | None = None,
         coordinate_space: str = "logical",
         progress_tr: str = "",
         cancel_event=None,
@@ -2795,7 +2875,7 @@ class DesktopBackendAdapter:
 
         moved = self._run_portal_input(
             hover,
-            app_id=eff_app,
+            app_id=eff_app, window_id=window_id,
             cancel_event=cancel_event,
             coordinates=True,
         )
@@ -3557,7 +3637,7 @@ class DesktopBackendAdapter:
         except Exception as exc:
             return {"ok": False, "verified": False, "page": target, "error": f"Sayfa geçişi başarısız: {exc}"}
 
-    def portal_press_key(self, *, key: str, app_id="", observe_title=False, expected_title_contains: str = "", cancel_event=None):
+    def portal_press_key(self, *, key: str, app_id="", window_id: int | None = None, observe_title=False, expected_title_contains: str = "", cancel_event=None):
         from ..safety_constitution import is_dangerous_shortcut
         if is_dangerous_shortcut(key):
             return {"ok": False, "verified": False, "blocked_by_policy": True,
@@ -3572,7 +3652,7 @@ class DesktopBackendAdapter:
 
         guard_drift = self._is_data_or_submit_key(key)
         result = self._run_portal_input(
-            send, app_id=eff_app, cancel_event=cancel_event,
+            send, app_id=eff_app, window_id=window_id, cancel_event=cancel_event,
             expected_title_contains=expected_title_contains, guard_tab_drift=guard_drift,
         )
         if not guard_drift and isinstance(result, dict) and result.get("ok"):
@@ -3892,6 +3972,7 @@ class DesktopBackendAdapter:
                     )
                 elif action == "hover":
                     r = self.portal_hover(
+                        window_id=args.get("window_id"),
                         x=int(args["x"]),
                         y=int(args["y"]),
                         wait_ms=int(args.get("wait_ms", 300) or 300),
@@ -3913,6 +3994,7 @@ class DesktopBackendAdapter:
                     )
                 elif action == "press_key":
                     r = self.portal_press_key(
+                        window_id=args.get("window_id"),
                         key=str(args.get("key") or ""),
                         app_id=str(args.get("app_id") or ""),
                         observe_title=bool(args.get("observe_title", False)),
@@ -3935,7 +4017,8 @@ class DesktopBackendAdapter:
                     r = self.wait_for_screen_change(
                         timeout_ms=int(args.get("timeout_ms", 2000) or 2000),
                         min_delta=float(args.get("min_delta", 1.6) or 1.6),
-                        settle_ms=int(args.get("settle_ms", 100) or 100),
+                        settle_ms=int(args.get("settle_ms", 100)),
+                        region=args.get("region"),
                         return_crop=bool(args.get("return_crop", is_last_step)),
                         detail=str(args.get("detail") or "compact"),
                         cancel_event=cancel_event,
@@ -4284,6 +4367,8 @@ class DesktopBackendAdapter:
                                             "timeout_ms": {"type": "integer", "minimum": 120, "maximum": 8000},
                                             "min_delta": {"type": "number", "minimum": 0.4, "maximum": 40.0},
                                             "settle_ms": {"type": "integer", "minimum": 0, "maximum": 600},
+                                            "region": {"type": "array", "minItems": 4, "maxItems": 4,
+                                                       "items": {"type": "integer", "minimum": 0}},
                                             "return_crop": {"type": "boolean"},
                                             "capture_change": {"type": "boolean"},
                                             "fresh": {"type": "boolean"},
@@ -4324,6 +4409,9 @@ class DesktopBackendAdapter:
                         "timeout_ms": {"type": "integer", "minimum": 120, "maximum": 8000},
                         "min_delta": {"type": "number", "minimum": 0.4, "maximum": 40.0},
                         "settle_ms": {"type": "integer", "minimum": 0, "maximum": 600},
+                        "region": {"type": "array", "minItems": 4, "maxItems": 4,
+                                   "items": {"type": "integer", "minimum": 0},
+                                   "description": "Yalnız bu mantıksal ekran alanını izle [x, y, genişlik, yükseklik]. Görsel döndürmez."},
                         "return_crop": {"type": "boolean"},
                         "detail": {"type": "string", "enum": ["compact", "balanced", "high"]},
                     },
@@ -4332,7 +4420,8 @@ class DesktopBackendAdapter:
                 handler=lambda p, ctx, h: self.wait_for_screen_change(
                     timeout_ms=int(p.get("timeout_ms", 2500) or 2500),
                     min_delta=float(p.get("min_delta", 1.6) or 1.6),
-                    settle_ms=int(p.get("settle_ms", 100) or 100),
+                    settle_ms=int(p.get("settle_ms", 100)),
+                    region=p.get("region"),
                     return_crop=bool(p.get("return_crop", True)),
                     detail=str(p.get("detail", "compact") or "compact"),
                     cancel_event=h.cancel_event,
@@ -4642,6 +4731,7 @@ class DesktopBackendAdapter:
                         "wait_ms": {"type": "integer", "minimum": 100, "maximum": 2500},
                         "capture_change": {"type": "boolean"},
                         "run_ocr": {"type": "boolean"},
+                        "window_id": {"type": "integer", "minimum": 1},
                         "app_id": {"type": "string", "maxLength": 120},
                         "coordinate_space": {"type": "string", "enum": ["logical", "global", "image", "crop"]},
                         "progress_tr": {"type": "string", "maxLength": 140},
@@ -4654,6 +4744,7 @@ class DesktopBackendAdapter:
                     wait_ms=int(p.get("wait_ms", 450) or 450),
                     capture_change=bool(p.get("capture_change", True)),
                     run_ocr=bool(p.get("run_ocr", False)),
+                    window_id=p.get("window_id"),
                     app_id=str(p.get("app_id", "")),
                     coordinate_space=str(p.get("coordinate_space", "logical")),
                     progress_tr=str(p.get("progress_tr", "") or ""),
@@ -4834,6 +4925,7 @@ class DesktopBackendAdapter:
                     "required": ["key"],
                     "properties": {
                         "key": {"type": "string", "minLength": 1, "maxLength": 40},
+                        "window_id": {"type": "integer", "minimum": 1},
                         "app_id": {"type": "string", "maxLength": 120},
                         "observe_title": {"type": "boolean", "description": "Ölçek gibi bir değer pencere başlığındaysa önceki ve sonraki başlığı gözle."},
                         "purpose": {"type": "string", "maxLength": 160, "description": _INPUT_PURPOSE_DESC_TR},
@@ -4842,6 +4934,7 @@ class DesktopBackendAdapter:
                 },
                 handler=lambda p, ctx, h: self.portal_press_key(
                     key=str(p["key"]),
+                    window_id=p.get("window_id"),
                     app_id=str(p.get("app_id", "")),
                     observe_title=bool(p.get("observe_title", False)),
                     cancel_event=h.cancel_event,

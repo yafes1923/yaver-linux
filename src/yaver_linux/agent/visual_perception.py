@@ -569,15 +569,37 @@ def verify_crop_with_ocr(
     }
 
 
-def frames_visual_diff(raw_a: bytes, raw_b: bytes) -> float:
-    """Fast mean absolute pixel delta [0..255] between two raw frames for stability/change detection."""
+def _visual_sample(raw: bytes, region=None, logical_size=None):
+    with Image.open(io.BytesIO(raw)) as frame:
+        if region is not None:
+            x, y, w, h = region
+            width, height = logical_size
+            sx, sy = frame.width / width, frame.height / height
+            box = (round(x*sx), round(y*sy), round((x+w)*sx), round((y+h)*sy))
+            return frame.crop(box).convert("L").resize((128, 72), Image.Resampling.BILINEAR)
+        return frame.convert("L").resize((128, 72), Image.Resampling.BILINEAR)
+
+
+def visual_comparator(raw_a: bytes, *, region=None, logical_size=None):
+    """Decode the authorized reference only once for this wait. No global frame cache."""
     try:
-        ia = Image.open(io.BytesIO(raw_a)).convert("L").resize((128, 72), Image.Resampling.BILINEAR)
-        ib = Image.open(io.BytesIO(raw_b)).convert("L").resize((128, 72), Image.Resampling.BILINEAR)
-        diff = ImageChops.difference(ia, ib).tobytes()
-        return round(sum(diff) / float(max(1, len(diff))), 2)
+        reference = _visual_sample(raw_a, region, logical_size)
     except Exception:
-        return -1.0
+        return lambda _: -1.0
+
+    def compare(raw_b: bytes) -> float:
+        try:
+            diff = ImageChops.difference(reference, _visual_sample(raw_b, region, logical_size)).tobytes()
+            return round(sum(diff) / float(max(1, len(diff))), 2)
+        except Exception:
+            return -1.0
+
+    return compare
+
+
+def frames_visual_diff(raw_a: bytes, raw_b: bytes) -> float:
+    """Mean absolute pixel delta [0..255] between two raw frames."""
+    return visual_comparator(raw_a)(raw_b)
 
 
 def detect_changed_bbox(
