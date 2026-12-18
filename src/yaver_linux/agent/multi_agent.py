@@ -978,7 +978,7 @@ class MultiAgentOrchestrator:
         started_mono: float,
     ) -> SubtaskOutcome:
         """Yalıtılmış Bubblewrap `agy acp --stdio` alt ajan işçisi; tüm araçlar `yaver_core` MCP'den geçer."""
-        from ..providers.antigravity_acp import AntigravityAcpProvider, find_agy_binary
+        from ..providers.antigravity_acp import AntigravityAcpProvider, find_agy_binary, is_invalid_argument_banner
 
         agy_bin = find_agy_binary()
         with tempfile.TemporaryDirectory(prefix="yaver-sub-acp-") as td:
@@ -1110,6 +1110,9 @@ class MultiAgentOrchestrator:
                     raise RuntimeError(err_msg)
 
                 summary = "".join(text_chunks).strip()
+                if is_invalid_argument_banner(summary):
+                    text_chunks.clear()
+                    raise RuntimeError("Gemini alt ajan isteğini geçersiz buldu (400).")
                 if not summary:
                     summary = "Alt görev tamamlandı (ek metin döndürülmedi)."
                 h_sources, h_artifacts = self._harvest_subagent_evidence(mcp, spec.agent_label)

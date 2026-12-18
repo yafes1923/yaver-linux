@@ -387,6 +387,7 @@ class AntigravityAcpRuntime(YaverToolRuntime):
             request.model,
             image_urls=list(request.image_urls),
             developer_instructions=dev_instr,
+            mcp_turn_token=token,
             base_instructions=base_instr,
             turn_context="\n".join(p for p in turn_ctx_parts if p),
             **({"recovery_context": request.recovery_context} if request.recovery_context else {}),

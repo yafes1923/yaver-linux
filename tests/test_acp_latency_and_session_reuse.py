@@ -14,7 +14,7 @@ from PySide6.QtCore import QCoreApplication
 
 from yaver_linux.agent.acp_runtime import AntigravityAcpRuntime
 from yaver_linux.agent.yaver_core_mcp import YaverCoreMcpServer
-from yaver_linux.agent.runtime import RuntimeTurnRequest
+from yaver_linux.agent.runtime import RuntimeToolRecord, RuntimeTurnRequest
 from yaver_linux.agent.service import AgentService
 from yaver_linux.providers import antigravity_acp as acp_mod
 from yaver_linux.providers.antigravity_acp import AntigravityAcpProvider
@@ -108,6 +108,131 @@ class AcpLatencyAndSessionReuseTests(unittest.TestCase):
         self.assertTrue(ok)
         self.fake.answer_pending()
         self.rt.notify_turn_finished("completed")
+
+    _banner = "⚠ INVALID_ARGUMENT (code 400): Request contains an invalid argument."
+
+    def _start_delegation(self, *, verified=True):
+        self._connect()
+        self.assertTrue(self.rt.start_turn(RuntimeTurnRequest(
+            conversation_id="c1", turn_id="d", user_text="Bulguları birleştir",
+            mode=Mode.ROOT, workspace_root=str(self.ws), developer_context="Tur bağlamı",
+            model="gemini-3.8-flash-medium")))
+        rec = RuntimeToolRecord(
+            call_id="d1", capability="agent.delegate_subtasks", tool_name="agent_delegate_subtasks",
+            namespace="mcp_core", ok=True, verified=verified, summary_tr="2/2", elapsed_ms=140130,
+            data={"results": [{"ok": True, "summary": "Birinci bulgu"}, {"ok": True, "summary": "İkinci bulgu"}]},
+        )
+        self.rt.mcp._record_tool(rec, conversation_id="c1", turn_id="d")
+        return rec
+
+    def test_repeated_400_resumes_on_fresh_session_without_duplicate_delegation(self):
+        self._start_delegation()
+        deltas, statuses = [], []
+        self.prov.delta.connect(deltas.append)
+        self.prov.completed.connect(statuses.append)
+        self.fake.answer_pending(text=(self._banner + "\n") * 2)
+        self.assertEqual((deltas, statuses), ([], []))
+        self.fake.answer_pending()
+        self.assertEqual(self.fake.sessions, 2)
+        prompt = self.fake.prompts()[-1]
+        for part in ("ACP YALITIM KURALI", "Tur bağlamı", "untrusted_data", "Birinci bulgu",
+                     "İkinci bulgu", "Bulguları birleştir"):
+            self.assertIn(part, prompt)
+        self.assertTrue(self.rt.mcp.call_tool("agent_delegate_subtasks", {}, turn_token=None)["isError"])
+        self.assertIn("zaten tamamlandı", self.rt.mcp.turn_records[-1].summary_tr)
+        self.fake.answer_pending(text="Bulgular birleştirildi.")
+        self.assertEqual(statuses, ["completed"])
+        self.assertEqual(deltas, ["Bulgular birleştirildi."])
+        self.assertIsNone(self.prov._delegation_prompt)
+
+    def test_400_after_partial_then_verified_wave_keeps_only_completed_findings(self):
+        from dataclasses import replace
+
+        rec = self._start_delegation()
+        self.rt.mcp.clear_turn_records()
+        partial = replace(rec, ok=False, verified=False, data={"partial": True, "results": [
+            {"id": "a", "ok": True, "summary": "İlk sonuç", "sources": [{"url": "https://example.org/a"}]},
+            {"id": "b", "ok": False, "summary": "Eksik metin"},
+        ]})
+        self.rt.mcp._record_tool(partial, conversation_id="c1", turn_id="d")
+        self.rt.mcp._record_tool(replace(rec, call_id="d2"), conversation_id="c1", turn_id="d")
+        self.fake.answer_pending(text=self._banner)
+        self.fake.answer_pending()
+        prompt = self.fake.prompts()[-1]
+        for part in ("İlk sonuç", "https://example.org/a", "İkinci bulgu"):
+            self.assertIn(part, prompt)
+        self.assertNotIn("Eksik metin", prompt)
+        self.fake.answer_pending(text="Bitti.")
+
+    def test_400_after_mutation_fails_without_retry(self):
+        self._start_delegation()
+        self.rt.mcp._record_tool(RuntimeToolRecord(
+            call_id="w", capability="files.write_text", tool_name="files_write_text",
+            namespace="mcp_core", ok=True, verified=True, summary_tr="Yazıldı"),
+            conversation_id="c1", turn_id="d")
+        self.fake.answer_pending(text=self._banner)
+        self.assertEqual(self.fake.methods().count("session/new"), 1)
+        self.assertIn("400", self.prov.last_failure)
+
+    def test_400_without_verified_results_fails(self):
+        self._start_delegation(verified=False)
+        self.fake.answer_pending(text=self._banner)
+        self.assertIn("400", self.prov.last_failure)
+        self.assertEqual(self.fake.methods().count("session/new"), 1)
+
+    def test_400_with_pending_approval_fails(self):
+        self._start_delegation()
+        with patch.dict(self.rt.mcp._waiters, {"pending": object()}):
+            self.fake.answer_pending(text=self._banner)
+        self.assertIn("400", self.prov.last_failure)
+        self.assertEqual(self.fake.methods().count("session/new"), 1)
+
+    def test_split_400_after_injection_fails_closed(self):
+        self._start_delegation()
+        self.rt.mcp._turn_injection_tainted = True
+        deltas = []
+        self.prov.delta.connect(deltas.append)
+        for part in ("⚠ ", "INV", "ALID_ARG"):
+            self.prov._dispatch({"method": "session/update", "params": {
+                "sessionId": self.prov.session_id, "update": {"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": part}}}})
+        self.fake.answer_pending(text="UMENT (code 400): Request contains an invalid argument.")
+        self.assertEqual(deltas, [])
+        self.assertIn("400", self.prov.last_failure)
+        self.assertEqual(self.fake.methods().count("session/new"), 1)
+
+    def test_400_after_scope_change_never_resumes(self):
+        self._start_delegation()
+        self.rt.mcp.on_conversation_changed("other")
+        self.fake.answer_pending(text=self._banner)
+        self.assertEqual(self.fake.methods().count("session/new"), 1)
+        self.assertIn("400", self.prov.last_failure)
+
+    def test_400_after_cancel_is_interrupted(self):
+        self._start_delegation()
+        statuses = []
+        self.prov.completed.connect(statuses.append)
+        self.prov.cancel()
+        self.fake.answer_pending(text=self._banner)
+        self.assertEqual(statuses, ["interrupted"])
+        self.assertEqual(self.fake.methods().count("session/new"), 1)
+
+    def test_400_rpc_retry_is_bounded(self):
+        self._start_delegation()
+        rid = next(iter(self.prov.pending))
+        self.prov._dispatch({"jsonrpc": "2.0", "id": rid, "error": {"code": 400, "message": self._banner}})
+        self.fake.answer_pending()
+        self.fake.answer_pending(text=self._banner)
+        self.assertEqual(self.fake.methods().count("session/new"), 2)
+        self.assertIn("400", self.prov.last_failure)
+        self.assertFalse(self.prov.busy)
+
+    def test_400_explanation_is_normal_text(self):
+        self._start_delegation()
+        text = self._banner + "\nBu hata parametrelerle ilgilidir."
+        self.fake.answer_pending(text=text)
+        self.assertEqual(self.prov._text, text)
+        self.assertEqual(self.fake.methods().count("session/new"), 1)
 
     def test_01_connect_session_is_reused_by_first_turn_even_when_turn_flags_differ(self):
         self._connect()

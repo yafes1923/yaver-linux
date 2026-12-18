@@ -212,6 +212,7 @@ class YaverCoreMcpServer:
         self._conversation_id: str = ""
         self._turn_id: str = ""
         self._turn_token: int = 0
+        self._delegation_resumed = False
         self._turn_active = False
         self._turn_lookup: dict[str, str] = {}
         self._scope = "chat"
@@ -257,6 +258,50 @@ class YaverCoreMcpServer:
                 entry[2] for entry in self._turn_records
                 if isinstance(entry, tuple) and len(entry) == 3 and entry[0] == cid and entry[1] == tid
             ]
+
+    def take_delegation_checkpoint(self, token: int) -> str:
+        """Resume only a quiescent, read-only turn. Never replay a side effect."""
+        from .policy import DenialSource
+
+        with self._lock:
+            if (not self._turn_active or self._turn_token != token or self._running_handles
+                    or self._waiters or self._turn_injection_tainted or self._delegation_resumed
+                    or self._turn_verified_actions):
+                return ""
+            results = []
+            last_verified = False
+            for rec in self.turn_records:
+                if rec.denied and rec.data.get("denial_source") == DenialSource.TOOL_LIMITATION:
+                    continue  # Invalid arguments rejected before dispatch.
+                if rec.denied or not self.is_read_only_tool(rec.capability):
+                    return ""
+                if rec.capability == "agent.delegate_subtasks":
+                    rows = rec.data.get("results")
+                    if not isinstance(rows, list) or not rows or rec.data.get("cancelled"):
+                        return ""
+                    last_verified = rec.ok and rec.verified is True
+                    if not last_verified and not rec.data.get("partial"):
+                        return ""
+                    # A later wave may have retried a timed-out branch. Preserve
+                    # failures as gaps, never include unfinished text as evidence.
+                    for row in rows:
+                        if not isinstance(row, dict):
+                            return ""
+                        if row.get("ok") is not True:
+                            results.append({"id": row.get("id"), "ok": False})
+                            continue
+                        result = {k: row[k] for k in ("id", "role", "summary", "ok") if k in row}
+                        result["urls"] = [s["url"] for s in row.get("sources", [])
+                                          if isinstance(s, dict) and s.get("url")]
+                        results.append(result)
+            if not results or not last_verified:
+                return ""
+            raw = json.dumps(results, ensure_ascii=False, separators=(",", ":"))
+            wrapped = UntrustedContent.wrap(TrustBoundary.MODEL_OUTPUT, raw, "agent.delegate_subtasks")
+            if len(raw) > 16000 or wrapped.contains_runtime_injection:
+                return ""
+            self._delegation_resumed = True
+            return json.dumps(wrapped.to_safe_dict(), ensure_ascii=False)
 
     def clear_turn_records(self) -> None:
         with self._lock:
@@ -314,6 +359,7 @@ class YaverCoreMcpServer:
             self._conversation_id = str(conversation_id or "").strip()
             self._turn_id = str(turn_id or "").strip()
             self._turn_active = True
+            self._delegation_resumed = False
             self._scope = scope
             self._workspace_root = str(workspace_root or getattr(self._agent, "workspace_root", "") or "")
             self._allow_web_tools = bool(allow_web_tools)
@@ -873,6 +919,9 @@ class YaverCoreMcpServer:
             self._record_tool(rec_d, conversation_id=cid, turn_id=tid)
             return {"isError": True, "content": [{"type": "text", "text": formatted}]}
 
+        if capability == "agent.delegate_subtasks" and self._delegation_resumed:
+            return _deny_and_record(capability, DenialSource.TOOL_LIMITATION,
+                                    "Alt görevler zaten tamamlandı veya denendi. Aktarılan sonuçlardan devam et.")
         if not capability and screen_share_live(self._agent):
             # The owner granted a KDE share during this turn: observation tools become usable now.
             capability = next((c for c in SCREEN_TOOL_CAPABILITIES
