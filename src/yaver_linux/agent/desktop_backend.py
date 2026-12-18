@@ -1117,6 +1117,25 @@ class DesktopBackendAdapter:
             ),
         }
 
+    def can_reuse_control_share(self) -> bool:
+        portal, pi = self.portal_session, self.portal_input
+        return bool(
+            portal and portal.active and not portal.pending and not portal.locked
+            and portal.control_active and not portal.control_revoked and portal.handle
+            and pi and pi.active and getattr(pi, "_shared_session", False)
+            and getattr(pi, "_session_handle", None) == portal.handle
+            and self._screen_allowed and self._screen_allowed()
+            and self._input_allowed and self._input_allowed()
+        )
+
+    def _start_share_step(self, context, handle):
+        if context.get("reuse_share_only"):
+            # A prior step or the user may have closed the session since plan validation.
+            if not self.can_reuse_control_share():
+                raise PolicyError("Yetkili paylaşım sona erdi. Yeni paylaşım için açık izin gerekli.")
+            return {"ok": True, "verified": True, "control_active": True, "summary": self.portal_session.status}
+        return self.screen_share("start", cancel_event=handle.cancel_event)
+
     def screen_share(
         self,
         action: str,
@@ -1145,15 +1164,14 @@ class DesktopBackendAdapter:
             raise PolicyError("Ekran paylaşımı bu modda veya gizlilik ayarları nedeniyle başlatılamadı.")
         if getattr(portal, "control_revoked", False):
             raise PolicyError("Kullanıcı masaüstü kontrolünü durdurdu. Paylaşımı yeniden Yaver arayüzünden başlatabilir.")
-        # Tam Yetki modunda mevcut oturum yalnız gözlem (observation_only / control_active=False)
-        # ise otomatik olarak birleşik KDE RemoteDesktop + ScreenCast kontrol oturumuna yükselt!
+        # A repeated observation request never requires a broader device grant.
         is_obs_only = bool(
             portal.active
             and not getattr(portal, "control_active", False)
             and not bool(getattr(self.portal_input, "active", False) and getattr(self.portal_input, "_shared_session", False))
         )
         needs_control_upgrade = bool(
-            is_obs_only and (require_control or (self._input_allowed is not None and self._input_allowed()))
+            is_obs_only and require_control
         )
         started = (not (portal.active or portal.pending)) or needs_control_upgrade
         if started:
@@ -2166,9 +2184,11 @@ class DesktopBackendAdapter:
         if (not portal.active and self.portal_session is not None
                 and not getattr(self.portal_session, "control_revoked", False)):
             try:
-                self.screen_share("start", cancel_event=cancel_event, automatic=False, require_control=True)
-            except PolicyError:
-                pass
+                shared = self.screen_share("start", cancel_event=cancel_event, automatic=False, require_control=True)
+            except PolicyError as exc:
+                return failed(str(exc))
+            if not portal.active and not getattr(self.portal_session, "pending", False):
+                return {**failed(shared.get("summary") or "Birleşik KDE izni alınamadı."), "do_not_retry": True}
         if not portal.active and getattr(self.portal_session, "pending", False):
             # One consent dialog at a time: never stack a separate RemoteDesktop prompt on top.
             return failed("KDE ekran paylaşımı ve denetim izni penceresi hâlâ açık; sahibinin onayı bekleniyor, "
@@ -4034,6 +4054,8 @@ class DesktopBackendAdapter:
                         if pi.active else "Birleşik KDE izin penceresi açıldı; kullanıcı onayı bekleniyor."
                     ),
                 }
+            # A denial or failed attachment must not trigger a second, input-only dialog.
+            return {**unified, "ok": False, "verified": False, "do_not_retry": True}
         try:
             from ..security import Mode
             self._on_gui(lambda: pi.request_session(Mode.ROOT, explicit_gesture=True))
@@ -4062,7 +4084,7 @@ class DesktopBackendAdapter:
                 description_tr="Kullanıcı paylaşım istediğinde mevcut KDE izin ve geçerli geri yükleme akışını açar; izin sonuçlanınca aynı görev sürer.",
                 category="desktop", risk=RiskLevel.MEDIUM, read_only=False, requires_approval_in_root=True,
                 input_schema={"type": "object", "additionalProperties": False},
-                handler=lambda p, ctx, h: self.screen_share("start", cancel_event=h.cancel_event),
+                handler=lambda p, ctx, h: self._start_share_step(ctx, h),
                 source="desktop_backend",
             ),
             CapabilitySpec(

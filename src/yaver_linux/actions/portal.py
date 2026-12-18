@@ -625,7 +625,7 @@ class Response(QObject):
  def response(self,code,values):
   if self.done:return
   self.done=True;self.owner.disconnect_request(self)
-  try:self.callback(unpack_dbus(values) if code==0 else {'error':True})
+  try:self.callback(unpack_dbus(values) if code==0 else {'error':True, 'cancelled':code==1})
   except Exception:
    self.owner.last_error='Portal yanıtı işlenemedi; oturum güvenli biçimde kapatıldı.';self.owner.closed()
   finally:self.deleteLater()

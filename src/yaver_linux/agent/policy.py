@@ -1103,6 +1103,12 @@ class PermissionGate:
         any_mutation = False
         needs_root_approval = False
         desktop_auth_active = evaluate_auth_hook_fail_closed(self._desktop_control_authorized_fn)
+        authorized_desktop = ORDINARY_AUTHORIZED_DESKTOP_CAPABILITIES
+        if (mode is Mode.ROOT and desktop_auth_active
+                and any(s.capability == "desktop.screen_share_start" for s in plan.steps)):
+            backend = getattr(self._desktop_service, "desktop_backend", None)
+            if evaluate_auth_hook_fail_closed(getattr(backend, "can_reuse_control_share", None)):
+                authorized_desktop = authorized_desktop | {"desktop.screen_share_start"}
         step_summaries: list[str] = []
         plan_ws = str(getattr(plan, "workspace_root", "") or "") or str(getattr(self._file_service, "root", "") or "")
         from ..safety_constitution import assess_step_constitution
@@ -1152,7 +1158,7 @@ class PermissionGate:
             ordinary_desktop_exempt = (
                 mode is Mode.ROOT
                 and desktop_auth_active
-                and step.capability in ORDINARY_AUTHORIZED_DESKTOP_CAPABILITIES
+                and step.capability in authorized_desktop
                 and step_verdict.decision == "allow"
             )
             ordinary_kde_exempt = (
@@ -1220,7 +1226,7 @@ class PermissionGate:
                 const_verdict.decision == "allow"
                 and all(
                     (self.registry.get(s.capability) and self.registry.get(s.capability).read_only)
-                    or (desktop_auth_active and s.capability in ORDINARY_AUTHORIZED_DESKTOP_CAPABILITIES)
+                    or (desktop_auth_active and s.capability in authorized_desktop)
                     or s.capability in ORDINARY_REVERSIBLE_KDE_CAPABILITIES
                     for s in plan.steps
                 )

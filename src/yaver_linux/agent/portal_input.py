@@ -248,6 +248,8 @@ class WaylandPortalInputController(QObject):
         require_normal_user()
         if mode is Mode.ADVICE or not explicit_gesture or not self.presence():
             raise PolicyError("Fiziksel girdi portal oturumu yalnızca Root modunda ve açık kullanıcı isteğiyle başlatılabilir.")
+        if self.active or self.pending:
+            return
         self.stop()
         from PySide6.QtDBus import QDBusConnection, QDBusMessage, QDBusObjectPath, QDBusPendingCallWatcher
         from ..actions.portal import Response

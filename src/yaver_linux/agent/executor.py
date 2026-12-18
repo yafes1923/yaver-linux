@@ -295,6 +295,8 @@ class AgentExecutor:
         skipped_ids: list[str] = []
         remaining_ids: list[str] = [s.step_id for s in plan.steps]
         context: dict[str, Any] = {"step_outputs": {}, "artifacts": {}, "workspace_root": plan.workspace_root}
+        if not decision.requires_approval and any(s.capability == "desktop.screen_share_start" for s in plan.steps):
+            context["reuse_share_only"] = True
         deadline = started + self.max_task_timeout_s
         timed_out_global = False
 

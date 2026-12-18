@@ -187,13 +187,13 @@ class ScreenCastTransport(QtPortalTransport):
         if store is None:
             return False
         streams = unpack_dbus(data.get('streams', []))
-        if (not isinstance(streams, (list, tuple)) or len(streams) < 1
+        if (not isinstance(streams, (list, tuple)) or len(streams) != 1
                 or not isinstance(streams[0], (list, tuple)) or len(streams[0]) != 2
-                or not isinstance(streams[0][1], dict) or streams[0][1].get('source_type') not in (1, 2, None)):
+                or not isinstance(streams[0][1], dict) or streams[0][1].get('source_type') not in (1, None)):
             return False
         devices = unpack_dbus(data.get('devices', 0))
         devices_int = devices if type(devices) == int else 0
-        if combined and (devices_int & 3) != 3:
+        if combined and devices_int != 3:
             return False
         if not combined and devices_int != 0:
             return False
@@ -318,6 +318,9 @@ class ScreenCastTransport(QtPortalTransport):
 
         def created(data):
             if data.get('error'):
+                if data.get('cancelled'):
+                    callback(data)
+                    return
                 # Graceful fallback to observation-only ScreenCast if RemoteDesktop portal is unavailable
                 self._begin_screencast_only(callback, locked, unified_fallback=True)
                 return
@@ -342,6 +345,9 @@ class ScreenCastTransport(QtPortalTransport):
 
         def devices_selected(data):
             if data.get('error'):
+                if data.get('cancelled'):
+                    callback(data)
+                    return
                 self._begin_screencast_only(callback, locked, unified_fallback=True)
                 return
             self.call('org.freedesktop.DBus.Properties', 'Get', [self.SCREEN, 'version'], sc_version_known)
@@ -501,15 +507,24 @@ class ScreenShareSession(PortalSession):
                               'tek kullanımlık izin anahtarı tükenmesin diye ikinci paylaşım başlatılmadı.')
         if self.transport is None:
             self.transport = ScreenCastTransport(self, self.restore_store)
+        monitor = str(monitor_name or '')
+        same_scope = mode == self._requested_mode and (not monitor or monitor == self._selected_monitor)
+        if same_scope and not self.control_revoked:
+            if self.pending:
+                return
+            if self.active and not self.locked and (mode == Mode.ADVICE or self.control_active):
+                return
+
+        # Stop before setting the new scope. stop() clears control flags and detaches input.
+        self.stop()
         self._requested_mode = mode
-        self._selected_monitor = str(monitor_name or '')
+        self._selected_monitor = monitor
         self.control_active = False
         self.control_devices = 0
         self.control_revoked = False
         self.unified_session = (mode == Mode.ROOT)
         self.observation_only = (mode == Mode.ADVICE)
 
-        self.stop()
         self.pending = True
         self.generation += 1
         epoch = self.generation
