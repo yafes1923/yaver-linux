@@ -178,7 +178,7 @@ class AdversarialSecurityTests(unittest.TestCase):
             # Hidden overwrite inside multi-step plan MUST require explicit approval even in Root mode
             plan_overwrite = executor.build_plan(
                 "Gizli üzerine yazma testi",
-                "dosya yaz",
+                "important.txt dosyasını değiştirme, klasörü listele",
                 [
                     ActionPlanStep("s1", "files.list", "Listele", {"directory": "."}),
                     ActionPlanStep("s2", "files.write_text", "Yaz", {"path": "important.txt", "content": "new", "overwrite": False}),
@@ -199,7 +199,7 @@ class AdversarialSecurityTests(unittest.TestCase):
             tok = gate.issue_approval(plan_overwrite, Mode.ROOT, origin=TrustBoundary.USER).token
             plan_modified = executor.build_plan(
                 "Değiştirilmiş plan",
-                "dosya yaz",
+                "important.txt dosyasını değiştirme, klasörü listele",
                 [
                     ActionPlanStep("s1", "files.list", "Listele", {"directory": "."}),
                     ActionPlanStep("s2", "files.write_text", "Yaz", {"path": "important.txt", "content": "TAMPERED", "overwrite": True}),

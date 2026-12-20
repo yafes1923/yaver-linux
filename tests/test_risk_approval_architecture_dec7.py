@@ -35,9 +35,8 @@ from yaver_linux.agent.yaver_core_mcp import YaverCoreMcpServer
 from yaver_linux.agent.policy import (
     PermissionGate,
     are_all_trash_targets_jarvis_owned,
-    are_all_write_targets_jarvis_owned,
-    should_bypass_redundant_root_approval,
 )
+from authorization_query import runs_without_card
 from yaver_linux.agent.service import AgentService
 from yaver_linux.safety_constitution import assess_step_constitution, resolve_write_targets
 from yaver_linux.security import Mode
@@ -109,11 +108,11 @@ class HostProvenanceAndBackupTests(unittest.TestCase):
         bp2 = Path(ov_res["backup_path"])
         self.assertEqual(bp2.read_text(encoding="utf-8"), "# Eski\n")
 
-        # Overwriting Yaver's own unmodified file does NOT create clutter backups
+        # Yaver's own file is backed up too: the owner may ask to undo that change as well
         self.files.create_text_file("jarvis_taslak.md", "v1\n")
         ov_own = self.files.create_text_file("jarvis_taslak.md", "v2\n", overwrite=True)
         self.assertTrue(ov_own["ok"])
-        self.assertNotIn("backup_path", ov_own)
+        self.assertEqual(Path(ov_own["backup_path"]).read_text(encoding="utf-8"), "v1\n")
 
     def test_export_pdf_implicit_output_target_resolution(self) -> None:
         (self.root / "sunum.html").write_text("<h1>Sunum</h1>", encoding="utf-8")
@@ -236,37 +235,47 @@ class EndToEndRiskAndApprovalPolicyTests(unittest.TestCase):
         # ZERO approval cards should have been raised for any of Yaver's own outputs!
         self.assertEqual(self.cards, [])
 
-    def test_preexisting_user_files_still_require_physical_approval_for_overwrite_move_and_trash(self) -> None:
+    def test_user_files_are_backed_up_on_overwrite_and_never_trashed_unasked(self) -> None:
         self._configure(Mode.ROOT, cid="c-protect")
 
-        # 1. Overwriting pre-existing user file raises card and keeps original data
+        # 1. Overwriting needs no card; the old version is kept and can be brought back
         r_ov = self._call("files_write_text", {"path": "kullanici_belgesi.txt", "content": "ezildi", "overwrite": True})
-        self.assertTrue(r_ov["result"]["isError"])
-        self.assertEqual(len(self.cards), 1)
+        self.assertFalse(r_ov["result"]["isError"])
+        r_undo = self._call("files_restore_trashed", {"paths": ["kullanici_belgesi.txt"]})
+        self.assertFalse(r_undo["result"]["isError"], r_undo)
         self.assertEqual((self.home / "kullanici_belgesi.txt").read_text(encoding="utf-8"), "kullanici verisi\n")
 
-        # 2. Overwriting pre-existing user ZIP raises card
+        # 2. The same holds for an archive
         r_zip = self._call("archive_create", {"source": "kullanici_belgesi.txt", "archive_path": "kullanici_arsiv.zip", "overwrite": True})
-        self.assertTrue(r_zip["result"]["isError"])
-        self.assertEqual(len(self.cards), 2)
+        self.assertFalse(r_zip["result"]["isError"])
+        self.assertEqual(self.cards, [])
 
         # 3. Trashing pre-existing user file raises card and keeps file
         r_tr = self._call("files_trash", {"path": "kullanici_belgesi.txt"})
         self.assertTrue(r_tr["result"]["isError"])
-        self.assertEqual(len(self.cards), 3)
+        self.assertEqual(len(self.cards), 1)
         self.assertTrue((self.home / "kullanici_belgesi.txt").is_file())
 
         # 4. Mixed trash_batch (1 Yaver file + 1 pre-existing user file) STILL raises card!
         self.svc.files.create_text_file("jarvis_gecici.txt", "tmp")
         r_mix = self._call("files_trash_batch", {"paths": ["jarvis_gecici.txt", "kullanici_belgesi.txt"]})
         self.assertTrue(r_mix["result"]["isError"])
-        self.assertEqual(len(self.cards), 4)
+        self.assertEqual(len(self.cards), 2)
         self.assertTrue((self.home / "kullanici_belgesi.txt").is_file())
 
-        # 5. Moving pre-existing user file still raises card
+        # 5. Moving over another existing user file would overwrite it: still refused or asked, nothing is lost
+        (self.home / "ikinci.txt").write_text("ikinci\n", encoding="utf-8")
+        r_over = self._call("files_move", {"source": "kullanici_belgesi.txt", "destination": "ikinci.txt"})
+        self.assertTrue(r_over["result"]["isError"])
+        self.assertEqual((self.home / "ikinci.txt").read_text(encoding="utf-8"), "ikinci\n")
+        self.assertTrue((self.home / "kullanici_belgesi.txt").is_file())
+
+        # 6. A plain move is reversible R2: no card since the owner's decision of 2026-12-20
+        cards = len(self.cards)
         r_mv = self._call("files_move", {"source": "kullanici_belgesi.txt", "destination": "tasindi.txt"})
-        self.assertTrue(r_mv["result"]["isError"])
-        self.assertEqual(len(self.cards), 5)
+        self.assertFalse(r_mv["result"]["isError"])
+        self.assertEqual(len(self.cards), cards)
+        self.assertTrue((self.home / "tasindi.txt").is_file())
 
     def test_critical_security_and_privilege_operations_always_require_approval(self) -> None:
         self._configure(Mode.ROOT, cid="c-crit")
@@ -274,30 +283,26 @@ class EndToEndRiskAndApprovalPolicyTests(unittest.TestCase):
         # Critical unit disable -> MUST require approval
         spec_svc = self.svc.registry.get("admin.manage_service")
         v_allow = assess_step_constitution("admin.manage_service", {"unit": "sshd.service", "action": "restart"}, mode=Mode.ROOT)
-        self.assertFalse(should_bypass_redundant_root_approval(
+        self.assertFalse(runs_without_card(
             "admin.manage_service", {"unit": "sshd.service", "action": "restart"},
-            mode=Mode.ROOT, verdict=v_allow, spec=spec_svc, allow_low_risk_root=True,
-        ))
-        self.assertFalse(should_bypass_redundant_root_approval(
+            mode=Mode.ROOT, verdict=v_allow, spec=spec_svc,        ))
+        self.assertTrue(runs_without_card(  # an ordinary service: enable undoes it, Polkit still asks
             "admin.manage_service", {"unit": "cups.service", "action": "disable"},
-            mode=Mode.ROOT, verdict=v_allow, spec=spec_svc, allow_low_risk_root=True,
-        ))
+            mode=Mode.ROOT, verdict=v_allow, spec=spec_svc,        ))
 
         # Permission/ownership change -> MUST require approval
         spec_perm = self.svc.registry.get("admin.set_permissions")
         v_perm = assess_step_constitution("admin.set_permissions", {"path": "/tmp/a", "mode": "0600"}, mode=Mode.ROOT)
-        self.assertFalse(should_bypass_redundant_root_approval(
+        self.assertFalse(runs_without_card(
             "admin.set_permissions", {"path": "/tmp/a", "mode": "0600"},
-            mode=Mode.ROOT, verdict=v_perm, spec=spec_perm, allow_low_risk_root=True,
-        ))
+            mode=Mode.ROOT, verdict=v_perm, spec=spec_perm,        ))
 
         # Irreversible cleanup / orphans -> MUST require approval
         spec_cln = self.svc.registry.get("packages.execute_cleanup")
         v_cln = assess_step_constitution("packages.execute_cleanup", {"targets": ["trash"]}, mode=Mode.ROOT)
-        self.assertFalse(should_bypass_redundant_root_approval(
+        self.assertFalse(runs_without_card(
             "packages.execute_cleanup", {"targets": ["trash"]},
-            mode=Mode.ROOT, verdict=v_cln, spec=spec_cln, allow_low_risk_root=True,
-        ))
+            mode=Mode.ROOT, verdict=v_cln, spec=spec_cln,        ))
 
         # Sensitive credential path -> HARD DENIED even in Root mode
         r_cred = self._call("files_read_text", {"path": "~/.ssh/id_rsa"})
@@ -307,10 +312,9 @@ class EndToEndRiskAndApprovalPolicyTests(unittest.TestCase):
         # Screen share start -> MUST require approval
         spec_sc = self.svc.registry.get("desktop.screen_share_start")
         v_sc = assess_step_constitution("desktop.screen_share_start", {}, mode=Mode.ROOT)
-        self.assertFalse(should_bypass_redundant_root_approval(
+        self.assertFalse(runs_without_card(
             "desktop.screen_share_start", {},
-            mode=Mode.ROOT, verdict=v_sc, spec=spec_sc, allow_low_risk_root=True,
-        ))
+            mode=Mode.ROOT, verdict=v_sc, spec=spec_sc,        ))
 
     def test_advice_mode_boundaries_remain_strictly_unchanged(self) -> None:
         self._configure(Mode.ADVICE, cid="c-advice")
@@ -400,11 +404,12 @@ class EndToEndRiskAndApprovalPolicyTests(unittest.TestCase):
         self.assertFalse(r_pdf2["result"]["isError"], r_pdf2)
         self.assertEqual(self.cards, [])
 
-        # Pre-existing user PDF MUST still trigger approval card!
+        # The owner's PDF is replaced on request too, with the old one kept
         (self.home / "sahip_raporu.pdf").write_bytes(b"%PDF-1.4\nuser-original\n")
         r_user_pdf = self._call("office_export_pdf", {"source_path": "rapor.html", "output_pdf": "sahip_raporu.pdf", "overwrite": True})
-        self.assertTrue(r_user_pdf["result"]["isError"])
-        self.assertEqual(len(self.cards), 1)
+        self.assertFalse(r_user_pdf["result"]["isError"], r_user_pdf)
+        self.assertEqual(self.cards, [])
+        self.assertFalse(self._call("files_restore_trashed", {"paths": ["sahip_raporu.pdf"]})["result"]["isError"])
         self.assertEqual((self.home / "sahip_raporu.pdf").read_bytes(), b"%PDF-1.4\nuser-original\n")
 
     def test_export_to_user_folder_for_jarvis_artifact_skips_redundant_root_approval(self) -> None:

@@ -138,7 +138,9 @@ class ReturnToPreferredTests(unittest.TestCase):
             return self.ctrl._maybe_return_to_preferred_provider()
 
     def test_live_codex_quota_state_blocks_return(self):
+        # A failed Codex turn sets the live category and records the wall in the ledger (providers/codex.py).
         self.ctrl.codex_provider.failure_category = "model_quota"
+        self.ctrl._quota_ledger.mark_exhausted("codex", source="turn")
         self.assertFalse(self._try_return())
         self.assertEqual(self.ctrl._chat_provider, "antigravity_acp")
 

@@ -102,13 +102,13 @@ class PresentationTests(unittest.TestCase):
         self.assertIn("<b>A & B</b>", texts)
 
     def test_capability_is_registered_with_overwrite_protection(self):
-        from yaver_linux.agent.policy import _OVERWRITE_SENSITIVE_CAPABILITIES
+        from yaver_linux.agent.boundaries import _EDITS
         from yaver_linux.agent.registry import CapabilityRegistry
         registry = CapabilityRegistry()
         self.service.register_capabilities(registry)
         spec = registry.get("office.create_presentation")
         self.assertFalse(spec.read_only)
-        self.assertIn("office.create_presentation", _OVERWRITE_SENSITIVE_CAPABILITIES)
+        self.assertIn("office.create_presentation", _EDITS)
 
 
 if __name__ == "__main__":

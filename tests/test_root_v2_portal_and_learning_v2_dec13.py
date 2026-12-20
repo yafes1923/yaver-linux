@@ -7,10 +7,12 @@ import os
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
+from authorization_query import no_boundary
 from yaver_linux.actions.screen_restore import ScreenRestoreStore, remote_device_options
 from yaver_linux.agent.continuation import CompletionLedger, _policy_limited
 from yaver_linux.agent.contracts import CapabilitySpec, RiskLevel
@@ -19,17 +21,13 @@ from yaver_linux.agent.desktop_control import DesktopControlService
 from yaver_linux.agent.files import FileOperationService
 from yaver_linux.agent.policy import (
     DenialSource,
-    ORDINARY_AUTHORIZED_DESKTOP_CAPABILITIES,
-    ORDINARY_REVERSIBLE_KDE_CAPABILITIES,
     classify_error_denial_source,
     format_denial_tr,
     is_root_portal_direct_operation,
-    is_routine_direct_root_operation,
-    is_routine_isolated_browser_interaction,
-    should_bypass_redundant_root_approval,
     user_explicitly_authorized_social_action,
     user_explicitly_authorized_user_release,
 )
+from authorization_query import runs_without_card
 from yaver_linux.agent.turn_outcome import assess_turn_outcome, failed_observation
 from yaver_linux.controller import _agent_opened_share_to_close
 from yaver_linux.learning.distiller import EpisodeInput, LearningDistiller
@@ -89,27 +87,27 @@ class RootPermissionV2Tests(unittest.TestCase):
 
     def test_root_v2_removes_redundant_approvals_while_preserving_hard_limits(self) -> None:
         # desktop.run_batch and kde.apply_window_rule included
-        self.assertIn("desktop.run_batch", ORDINARY_AUTHORIZED_DESKTOP_CAPABILITIES)
-        self.assertIn("kde.apply_window_rule", ORDINARY_REVERSIBLE_KDE_CAPABILITIES)
+        self.assertTrue(no_boundary("desktop.run_batch", {}))
+        self.assertTrue(no_boundary("kde.apply_window_rule", {}))
         # admin.apply_dropin for sysctl/udev/modprobe with empty unit -> proceeds directly to Polkit
-        self.assertTrue(is_routine_direct_root_operation("admin.apply_dropin", {"kind": "sysctl", "unit": ""}))
-        self.assertTrue(is_routine_direct_root_operation("packages.update_user_release", {"repo": "a/b", "check_only": True}))
-        self.assertFalse(is_routine_direct_root_operation("packages.update_user_release", {"repo": "a/b", "check_only": False}))
-        self.assertTrue(is_routine_direct_root_operation("packages.run_user_release", {"repo": "a/b"}))
-        self.assertTrue(is_routine_direct_root_operation(
+        self.assertTrue(no_boundary("admin.apply_dropin", {"kind": "sysctl", "unit": ""}))
+        self.assertTrue(no_boundary("packages.update_user_release", {"repo": "a/b", "check_only": True}))
+        self.assertFalse(no_boundary("packages.update_user_release", {"repo": "a/b", "check_only": False}))
+        self.assertTrue(no_boundary("packages.run_user_release", {"repo": "a/b"}))
+        self.assertTrue(no_boundary(
             "system.service_lifecycle", {"scope": "user", "action": "restart", "unit": "my-app.service"}
         ))
-        self.assertFalse(is_routine_direct_root_operation(
+        self.assertFalse(no_boundary(
             "system.service_lifecycle", {"scope": "system", "action": "stop", "unit": "sshd.service"}
         ))
         # Isolated browser search for "dosya silme rehberi" is routine; password/submit stays gated
-        self.assertTrue(is_routine_isolated_browser_interaction(
+        self.assertTrue(no_boundary(
             "browser.fill_input", {"selector": "input[name=q]", "value": "linux dosya silme rehberi"}
         ))
-        self.assertFalse(is_routine_isolated_browser_interaction(
+        self.assertFalse(no_boundary(
             "browser.fill_input", {"selector": "input[name=q]", "value": "my password 123"}
         ))
-        self.assertFalse(is_routine_isolated_browser_interaction(
+        self.assertFalse(no_boundary(
             "browser.click_element", {"selector": "button[type=submit]", "label": "Yayınla"}
         ))
         # Portal direct in Root mode when user_query present, blocked when control_revoked
@@ -414,7 +412,8 @@ class SmartLearningV2Tests(unittest.TestCase):
         src_db = self.store.db_path
         self.store.close()
         src_db.replace(db_sub)
-        res = run_due_research_headless(rt_root, force_manual=False, allow_network=False)
+        with patch("yaver_linux.learning.maintenance.check_system_idle", return_value=(True, "")):
+            res = run_due_research_headless(rt_root, force_manual=False, allow_network=False)
         self.assertTrue((res.get("maintenance") or {}).get("ok"), res)
         self.assertEqual((res.get("maintenance") or {}).get("status"), "completed")
 

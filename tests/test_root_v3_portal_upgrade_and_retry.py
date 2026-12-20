@@ -138,9 +138,7 @@ class RootV3PortalUpgradeAndRetryTests(unittest.TestCase):
                         conversation_id="conv-tht",
                         provider="codex",
                         user_query="tekrar dene",
-                        allow_low_risk_root=True,
                         desktop_service=desk,
-                        desktop_control_active=False,
                     )
                 )
                 self.assertEqual(dec.outcome, "allow_direct_root", f"{cap}: {dec}")
@@ -158,12 +156,12 @@ class RootV3PortalUpgradeAndRetryTests(unittest.TestCase):
                     conversation_id="conv-tht",
                     provider="codex",
                     user_query="tekrar dene",
-                    allow_low_risk_root=True,
                     desktop_service=desk,
-                    desktop_control_active=False,
                 )
             )
-            self.assertEqual(dec_rev.outcome, "require_approval")
+            # 2026-12-19: the backend refuses input while the owner's stop holds, so an approval card could
+            # never lead to input; the turn is refused plainly instead (no useless Yaver approval).
+            self.assertEqual((dec_rev.outcome, dec_rev.rule_id), ("deny", "root_v3_user_stopped_control"))
 
     def test_observation_only_session_automatically_upgrades_to_remote_desktop_in_root(self) -> None:
         portal = _DummyPortalSession(active=True, control_active=False, observation_only=True)

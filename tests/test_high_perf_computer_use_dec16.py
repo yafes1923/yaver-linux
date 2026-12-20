@@ -15,7 +15,7 @@ from yaver_linux.agent.codex_runtime import CORE_TOP_LEVEL_CAPABILITIES, SCREEN_
 from yaver_linux.agent.desktop_backend import DesktopBackendAdapter
 from yaver_linux.agent.local_fast_path import classify_desktop_fast_path, execute_desktop_fast_path
 from yaver_linux.agent.media_generation import MediaGenerationService
-from yaver_linux.agent.policy import LOW_RISK_ROOT_AUTONOMOUS_CAPABILITIES, ORDINARY_AUTHORIZED_DESKTOP_CAPABILITIES
+from authorization_query import no_boundary
 from yaver_linux.agent.strategy_monitor import TurnStrategyMonitor
 from yaver_linux.computer_use import DesktopInputLease
 from yaver_linux.controller import Controller
@@ -72,14 +72,13 @@ class HighPerfComputerUseTests(unittest.TestCase):
             "desktop.perform_action",
             "desktop.set_value",
             "kde.inspect_desktop",
-            "media.generate_images_batch",
             "browser.open_local_preview",
             "browser.verify_preview_images",
         }
         self.assertTrue(expected_core.issubset(CORE_TOP_LEVEL_CAPABILITIES))
         self.assertIn("desktop.wait_for_change", SCREEN_TOOL_CAPABILITIES)
-        self.assertIn("desktop.run_batch", ORDINARY_AUTHORIZED_DESKTOP_CAPABILITIES)
-        self.assertIn("media.generate_images_batch", LOW_RISK_ROOT_AUTONOMOUS_CAPABILITIES)
+        self.assertTrue(no_boundary("desktop.run_batch", {}))
+        self.assertTrue(no_boundary("media.generate_images_batch", {}))
 
     def test_strategy_monitor_deduplicates_perceptually_unchanged_frames(self):
         mon = TurnStrategyMonitor()

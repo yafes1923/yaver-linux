@@ -194,6 +194,7 @@ class VisualPerceptionPipelineTests(unittest.TestCase):
         portal.locked = False
         portal.generation = 7
         portal.streams = [(42, {"logical_size": (1920, 1080), "position": (0, 0)})]
+        portal.settled_frame.return_value = None
         portal.live_frame_seq.return_value = 3
         portal.latest_frame.return_value = (3, time.monotonic(), busy_png)
 

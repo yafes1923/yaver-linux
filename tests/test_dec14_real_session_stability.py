@@ -39,7 +39,7 @@ class _FakePortal:
         self.calls.append((action, payload))
         return {"ok": True, "verified": True}
 
-    def send_shortcut(self, key, target_app=""):
+    def send_shortcut(self, key, target_app="", pace_single_key=True):
         self.calls.append(("shortcut", key))
 
     def paste_png(self, payload, target_app="", window_id=None, cancel_event=None):
@@ -135,8 +135,6 @@ class Dec14RealSessionStabilityTests(unittest.TestCase):
                     conversation_id=cid,
                     provider="codex",
                     user_query="yav hadi bitir şunu deli etme beni",
-                    allow_low_risk_root=True,
-                    desktop_control_active=True,
                 )
             )
             self.assertEqual(dec_click.outcome, "allow_direct_root")
@@ -156,7 +154,6 @@ class Dec14RealSessionStabilityTests(unittest.TestCase):
                     conversation_id=cid,
                     provider="codex",
                     user_query="yav hadi bitir şunu deli etme beni",
-                    allow_low_risk_root=True,
                 )
             )
             self.assertEqual(dec_up.outcome, "allow_direct_root")
@@ -179,8 +176,6 @@ class Dec14RealSessionStabilityTests(unittest.TestCase):
                     conversation_id=cid_preview,
                     provider="codex",
                     user_query="Ama konuyu paylaşma, sadece ön izle.",
-                    allow_low_risk_root=True,
-                    desktop_control_active=True,
                 )
             )
             self.assertEqual(dec_blocked.outcome, "require_approval")
@@ -307,7 +302,7 @@ class Dec14RealSessionStabilityTests(unittest.TestCase):
         self.assertIn("onayınızı bekliyorum", spoken_msg)
 
     def test_partial_news_verification_uses_partial_not_failed_in_controller(self):
-        src = Path("/home/enes/Projects/yaver-linux/src/yaver_linux/controller.py").read_text(encoding="utf-8")
+        src = (Path(__file__).resolve().parents[1] / "src/yaver_linux/controller.py").read_text(encoding="utf-8")
         self.assertIn("status = 'partial'", src)
         self.assertNotIn(
             "answer += '\\n\\nBazı maddelerin doğrudan makale bağlantısı ve yayın tarihi doğrulanamadı.'\n                            status = 'failed'",

@@ -68,6 +68,22 @@ class DecisionEvidenceTests(unittest.TestCase):
         self.assertTrue(ledger.evaluate("Bitti", rows).should_continue)
         self.assertIn("query:target_preview", ledger.open)
 
+    def test_paste_is_settled_when_the_same_image_went_in_another_way(self):
+        """2026-12-20, live: the image was visible in the forum preview, yet the first paste kept the turn "partial"."""
+        from dataclasses import replace
+        from yaver_linux.agent.strategy_monitor import compact_record_data
+        hosted = compact_record_data({"ok": True, "verified": True, "url": "https://h.example/a.png",
+                                      "bbcode": "[IMG]https://h.example/a.png[/IMG]"})
+        paste = replace(record("desktop.paste_image", False, image_offered=True), targets=("/ws/a.png",))
+        look = record("desktop.capture_screen")
+        def run(data, target="/ws/a.png", after=(look,)):
+            moved = replace(record("media.transfer_image", digest="b"), targets=(target,), data=data)
+            return assess_turn_outcome([paste, moved, *after], is_read_only=lambda cap: cap.endswith("capture_screen"))
+        self.assertEqual(run(hosted).status, "completed")
+        self.assertEqual(run(hosted, target="/ws/b.png").unresolved, [paste])
+        self.assertEqual(run(hosted, after=()).unresolved, [paste])
+        self.assertEqual(run({"ok": True}).unresolved, [paste])  # only prepared locally
+
     def test_preview_must_follow_edit_on_same_document(self):
         rows = [record("browser.fill_input", tab_id="page", nav_generation=1)]
         ledger = preview_task()

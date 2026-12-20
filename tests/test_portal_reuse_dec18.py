@@ -105,7 +105,7 @@ class PortalReuseTests(unittest.TestCase):
         b._screen_start.assert_called_once_with(False, upgrade_to_control=True)
         b.portal_input.request_session.assert_not_called()
 
-    def test_gate_requires_same_live_handle_and_rechecks_at_execution(self):
+    def test_gate_leaves_consent_to_kde_but_respects_a_stopped_share(self):
         b = self.backend()
         registry = CapabilityRegistry()
         b.register_capabilities(registry)
@@ -115,11 +115,11 @@ class PortalReuseTests(unittest.TestCase):
         plan = ExecutionPlan('p', 'Paylaşım', 'Paylaşım', Mode.ROOT.value, (step,),
                              RiskLevel.MEDIUM, time.monotonic())
         p = self.share
-        self.assertTrue(gate.evaluate(plan, Mode.ROOT).requires_approval)
+        self.assertFalse(gate.evaluate(plan, Mode.ROOT).requires_approval)  # KDE shows its own window
         p.active = p.control_active = True
         p.locked = False
         p.handle = '/other'
-        self.assertTrue(gate.evaluate(plan, Mode.ROOT).requires_approval)
+        self.assertFalse(gate.evaluate(plan, Mode.ROOT).requires_approval)
         p.handle = '/fixture'
         self.assertFalse(gate.evaluate(plan, Mode.ROOT).requires_approval)
         p.disable_control()

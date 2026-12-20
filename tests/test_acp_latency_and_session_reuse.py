@@ -234,7 +234,7 @@ class AcpLatencyAndSessionReuseTests(unittest.TestCase):
         self.assertEqual(self.prov._text, text)
         self.assertEqual(self.fake.methods().count("session/new"), 1)
 
-    def test_400_before_tools_reports_stage_without_replay_or_raw_data(self):
+    def test_400_before_tools_replays_once_without_logging_raw_data(self):
         self._connect()
         log = []
         self.rt.mcp._on_operation_log = lambda key, text: log.append((key, text))
@@ -242,8 +242,10 @@ class AcpLatencyAndSessionReuseTests(unittest.TestCase):
             conversation_id="c1", turn_id="pre", user_text="private-request",
             mode=Mode.ROOT, workspace_root=str(self.ws), model="gemini-3.8-flash-medium")))
         self.fake.answer_pending(text=self._banner)
-        self.assertIn("araç sonucu alınmadı", self.prov.last_failure)
-        self.assertEqual(self.fake.methods().count("session/new"), 1)
+        self.fake.answer_pending()
+        self.fake.answer_pending(text=self._banner)
+        self.assertIn("Tek kurtarma denemesi", self.prov.last_failure)
+        self.assertEqual(self.fake.methods().count("session/new"), 2)
         self.assertFalse(self.prov.session_id)
         detail = next(msg for key, msg in log if key == "acp_protokol")
         self.assertIn('"records":0', detail)

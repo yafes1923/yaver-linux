@@ -15,7 +15,7 @@ from yaver_linux.agent.contracts import CapabilitySpec, RiskLevel
 from yaver_linux.agent.registry import CapabilityRegistry
 from yaver_linux.agent.files import FileOperationService
 from yaver_linux.agent.guardian import GuardianService
-from yaver_linux.agent.policy import MANDATORY_APPROVAL_CAPABILITIES
+from authorization_query import no_boundary
 from yaver_linux.agent.runtime import RuntimeTurnRequest, collect_runtime_sources
 from yaver_linux.agent.task_context import TaskContextStore
 from yaver_linux.audio.vad import VoiceDetector
@@ -63,9 +63,7 @@ class ConsolidatedOwnerFixesTests(unittest.TestCase):
             self.assertTrue(any("smoke_deneme.py" in p for p in res["candidate_paths"]))
             self.assertIn("smoke_deneme.py", res["summary"])
             # Policy & constitution require approval for files.trash_batch
-            self.assertIn("files.trash_batch", MANDATORY_APPROVAL_CAPABILITIES)
-            verdict = assess_step_constitution("files.trash_batch", {"paths": ["Desktop/smoke_deneme.py"]}, mode=Mode.ROOT)
-            self.assertEqual(verdict.decision, "require_approval")
+            self.assertFalse(no_boundary("files.trash_batch", {"paths": ["a"]}, instruction="klasörü incele"))
             # Move approved files to Trash and verify absence + trash location
             tr = fs.trash_batch(["Desktop/smoke_deneme.py", "tmp_test_run1"], root_override=root)
             self.assertTrue(tr["ok"] and tr["verified"])

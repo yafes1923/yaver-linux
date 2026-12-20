@@ -160,15 +160,20 @@ class TamYetkiPermanentFixTests(unittest.TestCase):
                 self.assertEqual(s_next.expires_at, 0.0)
 
             # All ordinary desktop/editor/media actions MUST require ZERO approvals across both providers
+            from yaver_linux.agent.files import FileOperationService
+            files = FileOperationService(Path(td))
+            made, photo = Path(td) / "img.png", Path(td) / "tatil.png"
+            made.write_bytes(b"uretilen"), photo.write_bytes(b"ozel")
+            files.record_jarvis_artifact(made, capability="media.generate_image", conversation_id="c-tht")
             ordinary_ops = [
                 ("desktop.focus_app", RiskLevel.LOW, {"app": "brave"}),
                 ("desktop.activate_window", RiskLevel.LOW, {"window_id": "w1"}),
                 ("desktop.open_url", RiskLevel.LOW, {"url": "https://www.turkhackteam.org"}),
                 ("desktop.click", RiskLevel.MEDIUM, {"x": 400, "y": 300}),
                 ("desktop.type_text", RiskLevel.MEDIUM, {"text": "Linux Güvenlik Rehberi"}),
-                ("desktop.press_key", RiskLevel.MEDIUM, {"key": "Ctrl+v"}),
-                ("desktop.paste_image", RiskLevel.MEDIUM, {"path": "/tmp/img.png"}),
-                ("desktop.file_dialog_select", RiskLevel.LOW, {"path": "/tmp/img.png"}),
+                ("desktop.press_key", RiskLevel.MEDIUM, {"key": "Ctrl+End"}),  # an unasked Ctrl+V: test_clipboard_privacy_dec20
+                ("desktop.paste_image", RiskLevel.MEDIUM, {"path": str(made)}),
+                ("desktop.file_dialog_select", RiskLevel.LOW, {"path": str(made)}),
                 ("media.generate_image", RiskLevel.LOW, {"prompt": "Linux güvenlik infografiği"}),
             ]
             for cap, risk, params in ordinary_ops:
@@ -182,12 +187,16 @@ class TamYetkiPermanentFixTests(unittest.TestCase):
                             conversation_id="c-tht",
                             provider=prov,
                             user_query="devam et",
-                            allow_low_risk_root=True,
-                            desktop_control_active=True,
+                            file_service=files,
                         )
                     )
                     self.assertTrue(dec.allowed, f"{cap} ({prov}) denied: {dec}")
                     self.assertFalse(dec.requires_approval, f"Unexpected approval for {cap} ({prov}): {dec}")
+            # A private photo is not part of the guide
+            self.assertTrue(engine.authorize(AuthorizationRequest(
+                capability="desktop.paste_image", params={"path": str(photo)}, mode=Mode.ROOT,
+                spec=self._spec("desktop.paste_image", risk=RiskLevel.MEDIUM), conversation_id="c-tht", provider="codex",
+                user_query="devam et", file_service=files)).requires_approval)
 
             # Explicit new prohibition ("yayınlama") immediately strips social_forum_publish
             s_prohib = engine.begin_task_scope(
@@ -210,7 +219,6 @@ class TamYetkiPermanentFixTests(unittest.TestCase):
                     conversation_id="c-tht",
                     provider="codex",
                     user_query="devam et",
-                    allow_low_risk_root=True,
                 )
             )
             self.assertTrue(d_trash.requires_approval)

@@ -16,7 +16,7 @@ from yaver_linux.actions.portal import LivePipeWireStream
 from yaver_linux.agent.codex_runtime import CORE_TOP_LEVEL_CAPABILITIES, build_base_instructions
 from yaver_linux.agent.contracts import RiskLevel
 from yaver_linux.agent.yaver_core_mcp import YaverCoreMcpServer
-from yaver_linux.agent.policy import should_bypass_redundant_root_approval
+from authorization_query import runs_without_card
 from yaver_linux.agent.system_ops import SystemOpsService
 from yaver_linux.audio.devices import PcmNormalizer
 from yaver_linux.controller import Controller
@@ -60,7 +60,10 @@ class Item2IdleResourceTests(unittest.TestCase):
         joined = " ".join(cmd)
         self.assertNotIn("keepalive-time=250", joined)
         self.assertNotIn("resend-last=true", joined)
-        self.assertIn("framerate=2/1", joined)
+        # Computer Use V2/V3 raised the old 2 fps default on purpose; the rate stays capped and callers can lower it.
+        self.assertIn("framerate=10/1", joined)
+        capped = " ".join(LivePipeWireStream(99, "node-1", serial=123, fps=60, autostart=False)._build_command(99, y444=True))
+        self.assertIn("framerate=15/1", capped)
         self.assertFalse(stream.idle_paused)
 
     def test_vectorized_pcm_normalizer_handles_silence_and_stereo_cleanly(self):
@@ -214,15 +217,13 @@ class Item4AuthCancellationAndPackageCardTests(unittest.TestCase):
     def test_direct_polkit_dispatch_cancel_and_operation_card_consistency(self):
         from types import SimpleNamespace
         allow_v = SimpleNamespace(decision="allow", category="general")
-        spec_med = SimpleNamespace(risk=RiskLevel.MEDIUM)
-        self.assertTrue(should_bypass_redundant_root_approval(
+        spec_med = SimpleNamespace(risk=RiskLevel.MEDIUM, reversible=True, read_only=False)
+        self.assertTrue(runs_without_card(
             "system.privileged_hardware_info", {"target": "ram_dmi"},
-            mode=Mode.ROOT, verdict=allow_v, spec=spec_med, allow_low_risk_root=True,
-        ))
-        self.assertFalse(should_bypass_redundant_root_approval(
+            mode=Mode.ROOT, verdict=allow_v, spec=spec_med,        ))
+        self.assertFalse(runs_without_card(
             "system.privileged_hardware_info", {"target": "ram_dmi"},
-            mode=Mode.ADVICE, verdict=allow_v, spec=spec_med, allow_low_risk_root=True,
-        ))
+            mode=Mode.ADVICE, verdict=allow_v, spec=spec_med,        ))
 
         # Immediate cancellation returns authorization_cancelled cleanly
         ops = SystemOpsService()

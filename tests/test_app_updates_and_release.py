@@ -124,6 +124,7 @@ class AppUpdatesAndReleaseTests(unittest.TestCase):
                     output_dir=serve_dir,
                     key_id="test-key-1",
                     base_download_url=srv.base_url,
+                    allow_empty_trust_root=True,
                 )
                 # Verify CycloneDX SBOM structure
                 sbom = json.loads(Path(bundle["sbom"]).read_text(encoding="utf-8"))
@@ -208,6 +209,7 @@ class AppUpdatesAndReleaseTests(unittest.TestCase):
                     output_dir=serve_dir,
                     key_id="test-key-1",
                     base_download_url=srv.base_url,
+                    allow_empty_trust_root=True,
                 )
                 # Tamper the signature!
                 (serve_dir / MANIFEST_SIG_ASSET_NAME).write_text("AAAA" * 22 + "\n", encoding="ascii")
@@ -260,6 +262,7 @@ class AppUpdatesAndReleaseTests(unittest.TestCase):
                     output_dir=serve_dir,
                     key_id="test-key-1",
                     base_download_url=srv.base_url,
+                    allow_empty_trust_root=True,
                 )
                 latest_json = {
                     "tag_name": "v0.2.5",
@@ -319,6 +322,106 @@ class AppUpdatesAndReleaseTests(unittest.TestCase):
             info = mgr.check_for_updates(timeout=1.0)
             self.assertTrue(info.offline)
             self.assertFalse(mgr.is_mandatory_restriction_active)
+
+    def test_security_hardening_rules_reject_empty_trust_root_bad_level_fallback_and_secrets(self) -> None:
+        import base64
+        import tarfile
+        from yaver_linux.release_trust_root import canonical_manifest_bytes, sign_ed25519_bytes
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            priv, pub = generate_ed25519_keypair(base / "k" / "priv.pem", base / "k" / "pub.pem")
+            pub_pem = pub.read_text(encoding="utf-8")
+            app_root = _make_mini_app_tree(base / "app", "0.1.0")
+            # Sensitive files inside src/ MUST never enter release tarball
+            (app_root / "src" / "yaver_linux" / ".env").write_text("API_KEY=secret\n", encoding="utf-8")
+            (app_root / "src" / "yaver_linux" / "preferences.json").write_text('{"secret":1}\n', encoding="utf-8")
+            (app_root / "src" / "yaver_linux" / "state.db").write_bytes(b"SQLITE")
+            (app_root / "src" / "yaver_linux" / "k.hmac_key").write_bytes(b"HMAC")
+
+            # 1. allow_empty_trust_root=False blocks empty trust root key
+            with self.assertRaises(ValueError):
+                prepare_release_bundle(
+                    repo_root=app_root,
+                    version="0.4.0",
+                    level="normal",
+                    notes_tr="Test",
+                    private_key_path=priv,
+                    public_key_path=pub,
+                    output_dir=base / "blocked-out",
+                    key_id="test-empty-key",
+                    allow_empty_trust_root=False,
+                )
+
+            # 2. Secret files excluded from archive
+            serve_dir = base / "serve"
+            serve_dir.mkdir()
+            with _LocalReleaseServer(serve_dir) as srv:
+                bundle = prepare_release_bundle(
+                    repo_root=app_root,
+                    version="0.4.0",
+                    level="normal",
+                    notes_tr="Test",
+                    private_key_path=priv,
+                    public_key_path=pub,
+                    output_dir=serve_dir,
+                    key_id="test-key-1",
+                    base_download_url=srv.base_url,
+                    allow_empty_trust_root=True,
+                )
+                with tarfile.open(bundle["archive"], "r:gz") as tf:
+                    names = tf.getnames()
+                for forbidden in (".env", "preferences.json", "state.db", "k.hmac_key"):
+                    self.assertFalse(any(n.endswith("/" + forbidden) for n in names), f"Leaked {forbidden}")
+
+                # 3. archive.url fallback rejected when archive asset is missing from release assets
+                latest_missing_asset = {
+                    "tag_name": "v0.4.0",
+                    "draft": False,
+                    "prerelease": False,
+                    "html_url": f"{srv.base_url}/releases/tag/v0.4.0",
+                    "assets": [
+                        {"name": MANIFEST_ASSET_NAME, "browser_download_url": f"{srv.base_url}/{MANIFEST_ASSET_NAME}"},
+                        {"name": MANIFEST_SIG_ASSET_NAME, "browser_download_url": f"{srv.base_url}/{MANIFEST_SIG_ASSET_NAME}"},
+                    ],
+                }
+                (serve_dir / "latest.json").write_text(json.dumps(latest_missing_asset), encoding="utf-8")
+                mgr = AppUpdateManager(
+                    app_root=app_root,
+                    state_dir=base / "state-fallback",
+                    release_api_url=f"{srv.base_url}/latest.json",
+                    trusted_public_keys={"test-key-1": pub_pem},
+                    allow_local_test_urls=True,
+                    run_kur_sh=False,
+                )
+                info_no_asset = mgr.check_for_updates()
+                self.assertFalse(info_no_asset.update_available)
+
+                # 4. Unknown update_level rejected fail-closed even with valid signature
+                manifest_obj = json.loads((serve_dir / MANIFEST_ASSET_NAME).read_text(encoding="utf-8"))
+                manifest_obj["update_level"] = "critical_unknown"
+                canon = canonical_manifest_bytes(manifest_obj)
+                (serve_dir / MANIFEST_ASSET_NAME).write_text(json.dumps(manifest_obj, ensure_ascii=False), encoding="utf-8")
+                (serve_dir / MANIFEST_SIG_ASSET_NAME).write_text(
+                    base64.b64encode(sign_ed25519_bytes(canon, priv)).decode("ascii") + "\n",
+                    encoding="ascii",
+                )
+                latest_bad_level = {
+                    "tag_name": "v0.4.0",
+                    "draft": False,
+                    "prerelease": False,
+                    "html_url": f"{srv.base_url}/releases/tag/v0.4.0",
+                    "assets": [
+                        {"name": Path(bundle["archive"]).name, "browser_download_url": f"{srv.base_url}/{Path(bundle['archive']).name}"},
+                        {"name": MANIFEST_ASSET_NAME, "browser_download_url": f"{srv.base_url}/{MANIFEST_ASSET_NAME}"},
+                        {"name": MANIFEST_SIG_ASSET_NAME, "browser_download_url": f"{srv.base_url}/{MANIFEST_SIG_ASSET_NAME}"},
+                    ],
+                }
+                (serve_dir / "latest.json").write_text(json.dumps(latest_bad_level), encoding="utf-8")
+                info_bad_level = mgr.check_for_updates()
+                self.assertFalse(info_bad_level.update_available)
+                self.assertFalse(info_bad_level.signature_verified)
+                self.assertIn("tanınmayan güncelleme türü", info_bad_level.error)
 
 
 if __name__ == "__main__":

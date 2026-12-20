@@ -31,7 +31,7 @@ class DailyFixesTests(unittest.TestCase):
       for _ in range(300):
        if not b.busy:break
        QTest.qWait(10)
-      self.assertFalse(b.busy);self.assertIn('toplam',b.messages[-1]['text']);self.assertIn('boş',b.messages[-1]['text'])
+      self.assertFalse(b.busy);self.assertIn('toplam',b.messages[-1]['details']);self.assertIn('boş',b.messages[-1]['text'])
       cloud.assert_not_called()
     finally:b.close()
  def test_six_user_commands_route_through_controller_in_each_mode(self):

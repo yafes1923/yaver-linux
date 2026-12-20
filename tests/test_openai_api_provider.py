@@ -364,7 +364,8 @@ class OpenAIApiProviderTests(unittest.TestCase):
                 ctrl.setMode('Root')
                 ctrl._agent.set_workspace_root(workspace)
                 core = ctrl._openai_runtime.mcp
-                token = core.configure_turn(mode=Mode.ROOT, conversation_id=ctrl._conversation_id, turn_id='approval')
+                token = core.configure_turn(mode=Mode.ROOT, conversation_id=ctrl._conversation_id, turn_id='approval',
+                                            user_query='ornek.txt dosyasını değiştirme, önce incele')
                 pending = worker.submit(core.call_tool, 'files_write_text',
                                         {'path': 'ornek.txt', 'content': 'changed', 'overwrite': True},
                                         turn_token=token)

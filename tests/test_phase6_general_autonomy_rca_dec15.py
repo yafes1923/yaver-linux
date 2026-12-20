@@ -158,7 +158,8 @@ class GeneralAutonomyRcaTests(unittest.TestCase):
             self.assertIn(cap, CORE_TOP_LEVEL_CAPABILITIES)
 
     def test_base_instructions_honor_explicit_draft_delete_and_clipboard_fallback(self) -> None:
-        instr = build_base_instructions()
+        from yaver_linux.agent.domain_guides import guides_for
+        instr = guides_for("desktop.get_app_state", set())
         self.assertIn("açıkça sil/temizle/üzerine yaz", instr)
         self.assertIn("clipboard_read", instr)
 

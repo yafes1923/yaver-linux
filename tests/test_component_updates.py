@@ -25,7 +25,7 @@ class ComponentUpdateTests(unittest.TestCase):
         env = patch.dict(os.environ, XDG_RUNTIME_DIR=str(runtime))
         env.start()
         self.addCleanup(env.stop)
-        self.old, self.new = "v0.7.62", "v0.7.67"
+        self.old, self.new = "v0.7.67", "v0.7.68"
         digests = {}
         for tag, data in ((self.old, b"harmless test v1"), (self.new, b"harmless test v2")):
             path = self.install / tag / "computer-use-linux"
@@ -140,10 +140,46 @@ class ComponentUpdateTests(unittest.TestCase):
             raise OSError("offline")
         self.service.reader = unavailable
         with patch.object(updates, "CATALOG", updates.CATALOG[:1]):
-            rows = self.service.check()
-        self.assertEqual(rows[0]["available"], self.new)
-        self.assertTrue(rows[0]["stale"])
-        self.assertIn("çevrimdışı", rows[0]["status"])
+            row = next(r for r in self.service.check() if r["id"] == "computer-use")
+        self.assertEqual(row["available"], self.new)
+        self.assertTrue(row["stale"])
+        self.assertIn("çevrimdışı", row["status"])
+
+    def test_first_install_selects_only_the_reviewed_build(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            profile, root = Path(tmp) / "p", Path(tmp) / "cu"
+            profile.mkdir(mode=0o700)
+            service = updates.ComponentUpdates(profile, root=root, reader=lambda *_a, **_k: b"sahte", tester=lambda _p: {})
+            self.assertTrue(service.first_install_available())
+            with self.assertRaises(ValueError):
+                service.install_first()
+            self.assertFalse((root / "current").exists())
+            (root / "current").write_text("bozuk")
+            self.assertFalse(service.first_install_available())
+            with self.assertRaises(ValueError):
+                service.install_first()
+
+    def test_setup_and_doctor_see_the_selected_build(self):
+        from yaver_linux import setup_wizard
+        from yaver_linux.computer_use import INSTALL
+        if not (INSTALL / "current").is_file():
+            self.skipTest("Bu kopyada Computer Use kurulu değil")
+        self.assertTrue(setup_wizard._computer_use_ready(INSTALL.parents[1])[0])
+
+    def test_unreviewed_build_is_not_offered(self):
+        from yaver_linux.component_update_bridge import computer_use_candidate_ready
+        row = {"id": "computer-use", "installed": self.old, "ownership_kind": "jarvis_binary"}
+        row.update(self.service._evaluate_row_status(row, "v9.9.9"))
+        self.assertIn("incelemede", row["status"])
+        self.assertFalse(computer_use_candidate_ready({**row, "digest": "0" * 64}))
+
+    def test_screen_lists_only_components_that_matter(self):
+        rows = [{"id": "codex", "ownership_kind": "external_cli"}, {"id": "qt", "ownership_kind": "system_pacman", "status": "Yeni sürüm var"},
+                {"id": "whisper-models", "ownership_kind": "bundled"}, {"id": "numpy", "ownership_kind": "jarvis_venv", "compatibility": {"eligible": False}},
+                {"id": "av", "ownership_kind": "jarvis_venv", "compatibility": {"eligible": True}},
+                {"id": "pocket-tts", "ownership_kind": "not_installed"}]
+        self.assertEqual([r["id"] for r in updates.visible_rows(rows)], ["codex", "av"])
 
     def test_headless_discovery_notifies_once_and_leaves_active_version_unchanged(self):
         self.service.set_policy("automatic", True)

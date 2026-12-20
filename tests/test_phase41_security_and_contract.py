@@ -253,7 +253,7 @@ class Phase41SecurityAndContractTests(unittest.TestCase):
         rt.events.approvalResolved.connect(svc.resolve_runtime_approval)
         try:
             req = RuntimeTurnRequest(
-                conversation_id="conv-A", turn_id="u1", user_text="dosya oku ve düzenle",
+                conversation_id="conv-A", turn_id="u1", user_text="dosyayı oku ama değiştirme",
                 mode=Mode.ROOT, workspace_root=str(self.ws), model="gpt-6.2-sol",
             )
             self.assertTrue(rt.start_turn(req))

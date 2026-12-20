@@ -19,7 +19,7 @@ from yaver_linux.agent.desktop_backend import DesktopBackendAdapter
 from yaver_linux.agent.desktop_control import DesktopControlService
 from yaver_linux.agent.files import FileOperationService
 from yaver_linux.agent.generated_app import GeneratedApplicationService
-from yaver_linux.agent.policy import should_bypass_redundant_root_approval
+from authorization_query import runs_without_card
 from yaver_linux.agent.runtime import collect_runtime_sources
 from yaver_linux.agent.visual_perception import analyze_frame_health
 from yaver_linux.audio.conversation import VoiceConversation
@@ -161,14 +161,14 @@ class RootAuthorizationTests(unittest.TestCase):
             from yaver_linux.agent.contracts import CapabilitySpec, RiskLevel
             from types import SimpleNamespace
 
-            v_approve = SimpleNamespace(decision="require_approval", allowed=False, requires_approval=True, risk=RiskLevel.LOW)
+            v_approve = SimpleNamespace(decision="allow", allowed=True, requires_approval=False, risk=RiskLevel.LOW)
             spec_low = CapabilitySpec(
                 name="files.patch_text", title_tr="t", description_tr="d", category="files",
                 risk=RiskLevel.LOW, read_only=False, input_schema={}, handler=lambda *a: {},
             )
             # In Root mode, revising a file Yaver created in this conversation needs ZERO redundant approval
             self.assertTrue(
-                should_bypass_redundant_root_approval(
+                runs_without_card(
                     "files.patch_text",
                     {"path": str(root / "arac_bakim_rota.py")},
                     mode=Mode.ROOT,
@@ -176,29 +176,27 @@ class RootAuthorizationTests(unittest.TestCase):
                     spec=spec_low,
                     file_service=fops,
                     conversation_id="conv-1",
-                    allow_low_risk_root=False,
                 )
             )
             # Direct user-requested Root turn: verify_gui_app / desktop.open_path bypass,
-            # while files.patch_text on an unowned pre-existing file MUST retain explicit approval (Dec 8 H1 hardening).
+            # while a file the owner said not to touch still asks.
             v_allow = SimpleNamespace(decision="allow", allowed=True, requires_approval=False, risk=RiskLevel.LOW)
+            (root / "other.py").write_text("x", encoding="utf-8")
             self.assertFalse(
-                should_bypass_redundant_root_approval(
+                runs_without_card(
                     "files.patch_text", {"path": str(root / "other.py")}, mode=Mode.ROOT,
-                    verdict=v_approve, spec=spec_low, allow_low_risk_root=True,
-                ),
+                    verdict=v_approve, spec=spec_low, user_query="dosyaları değiştirme, sadece incele"),
             )
             for cap in ("system.verify_gui_app", "desktop.open_path"):
                 self.assertTrue(
-                    should_bypass_redundant_root_approval(
+                    runs_without_card(
                         cap, {"path": str(root / "other.py")}, mode=Mode.ROOT,
-                        verdict=v_allow, spec=spec_low, allow_low_risk_root=True,
-                    ),
+                        verdict=v_allow, spec=spec_low,                    ),
                     cap,
                 )
             # files.revise_created_text requires file_service + matching conversation_id
             self.assertTrue(
-                should_bypass_redundant_root_approval(
+                runs_without_card(
                     "files.revise_created_text",
                     {"path": str(root / "arac_bakim_rota.py")},
                     mode=Mode.ROOT,
@@ -206,12 +204,11 @@ class RootAuthorizationTests(unittest.TestCase):
                     spec=spec_low,
                     file_service=fops,
                     conversation_id="conv-1",
-                    allow_low_risk_root=True,
                 )
             )
             # Advice mode NEVER bypasses
             self.assertFalse(
-                should_bypass_redundant_root_approval(
+                runs_without_card(
                     "files.patch_text",
                     {"path": str(root / "arac_bakim_rota.py")},
                     mode=Mode.ADVICE,
@@ -219,7 +216,6 @@ class RootAuthorizationTests(unittest.TestCase):
                     spec=spec_low,
                     file_service=fops,
                     conversation_id="conv-1",
-                    allow_low_risk_root=True,
                 )
             )
             # Destructive / privileged / sensitive operations NEVER bypass
@@ -227,13 +223,12 @@ class RootAuthorizationTests(unittest.TestCase):
                 name="files.trash", title_tr="t", description_tr="d", category="files",
                 risk=RiskLevel.CRITICAL, read_only=False, input_schema={}, handler=lambda *a: {},
             )
-            v_high = SimpleNamespace(decision="require_approval", allowed=False, requires_approval=True, risk=RiskLevel.CRITICAL)
+            v_high = SimpleNamespace(decision="require_approval", allowed=False, requires_approval=True, risk=RiskLevel.CRITICAL, reason_tr="Kritik.")
             for critical_cap in ("files.trash", "files.move", "packages.prepare_install", "system.run_command"):
                 self.assertFalse(
-                    should_bypass_redundant_root_approval(
+                    runs_without_card(
                         critical_cap, {}, mode=Mode.ROOT,
-                        verdict=v_high, spec=spec_high, allow_low_risk_root=True,
-                    ),
+                        verdict=v_high, spec=spec_high,                    ),
                     critical_cap,
                 )
 
@@ -745,16 +740,14 @@ class RealDesktopRecoveryAndContextTests(unittest.TestCase):
         )
         v_allow = SimpleNamespace(decision="allow", risk=RiskLevel.LOW)
         self.assertTrue(
-            should_bypass_redundant_root_approval(
+            runs_without_card(
                 "desktop.stop_generated_app", {"path": "app.py"},
-                mode=Mode.ROOT, verdict=v_allow, spec=spec, allow_low_risk_root=True,
-            )
+                mode=Mode.ROOT, verdict=v_allow, spec=spec,            )
         )
         self.assertFalse(
-            should_bypass_redundant_root_approval(
+            runs_without_card(
                 "desktop.stop_generated_app", {"path": "app.py"},
-                mode=Mode.ADVICE, verdict=v_allow, spec=spec, allow_low_risk_root=True,
-            )
+                mode=Mode.ADVICE, verdict=v_allow, spec=spec,            )
         )
 
 

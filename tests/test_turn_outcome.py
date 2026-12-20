@@ -25,6 +25,43 @@ def rec(i, cap, ok=True, verified=None, denied=False, data=None, digest="", targ
              produced_targets=tuple(produced), intent_digest=intent)
 
 
+class ScriptCheckTests(unittest.TestCase):
+    """2026-12-19 live: a sample failed without its sensor, then passed in a test run that included it."""
+    CAP = "system.verify_python_script"
+
+    def status(self, first, second):
+        return assess([rec(1, self.CAP, ok=False, verified=False, targets=first),
+                       rec(2, self.CAP, verified=True, targets=second)]).status
+
+    def test_only_a_passing_run_of_the_same_script_settles_it(self):
+        self.assertEqual(self.status(("/w/a.py",), ("/w/test_a.py", "/w/a.py")), "completed")
+        self.assertEqual(self.status(("/w/a.py",), ("/w/a.py",)), "completed")
+        self.assertNotEqual(self.status(("/w/a.py",), ("/w/b.py",)), "completed")
+        self.assertNotEqual(self.status(("/w/test_a.py", "/w/a.py"), ("/w/a.py",)), "completed")
+
+    def test_support_files_are_recorded(self):
+        self.assertEqual(record_targets({"path": "t.py", "support_files": [{"path": "a.py", "expected_sha256": "0" * 64}]}, capability=self.CAP, workspace_root="/w"),
+                         ("/w/t.py", "/w/a.py"))
+
+
+class RefusedWriteTests(unittest.TestCase):
+    """2026-12-20 live: the first folder did not exist, the same file was then written and verified elsewhere."""
+
+    def status(self, first, second, **later):
+        return assess([rec(1, "files.write_text", ok=False, verified=False, targets=(first,)),
+                       rec(2, "files.write_text", **{"verified": True, "targets": (second,), **later})]).status
+
+    def test_same_name_written_elsewhere_settles_it(self):
+        self.assertEqual(self.status("/yok/a/rehber.html", "/w/rehber.html"), "completed")
+
+    def test_another_file_or_an_unverified_write_does_not(self):
+        self.assertNotEqual(self.status("/yok/a/rehber.html", "/w/baska.html"), "completed")
+        self.assertNotEqual(self.status("/yok/a/rehber.html", "/w/rehber.html", verified=None), "completed")
+
+    def test_a_file_left_at_the_failed_path_stays_open(self):
+        self.assertNotEqual(self.status(__file__, "/w/" + __file__.rsplit("/", 1)[1]), "completed")
+
+
 class IncompleteStatusTests(unittest.TestCase):
     """2026-12-13 live (acceptance 10): measured speed, latency, DNS and loss (all verified read-only), but the
     approval to open the modem page expired; the turn showed "Tamamlanamadı" as if nothing had been done."""
@@ -213,7 +250,7 @@ class TurnOutcomeTests(unittest.TestCase):
     def test_notes_tell_partial_failed_and_unverified_apart(self):
         partial = assess([rec(1, "files.write_text", verified=True, targets=["a.txt"]),
                           rec(2, "files.write_text", ok=False, targets=["/etc/a.txt"])])
-        self.assertEqual(partial.note_tr(), "Kısmi sonuç: 1 işlem tamamlandı; 1 işlem yapılamadı.")
+        self.assertEqual(partial.note_tr(), "Kısmi sonuç: 1 işlem tamamlandı; dosya yazma yapılamadı.")
         self.assertEqual(assess([rec(1, "files.write_text", ok=False)]).note_tr(),
                          "İşlem tamamlanamadı; hiçbir adım başarılı olmadı.")
         self.assertEqual(assess([rec(1, "files.write_text", verified=False)]).note_tr(),
@@ -227,7 +264,7 @@ class TurnOutcomeTests(unittest.TestCase):
             rec(2, "office.create_document", verified=True, targets=["jarvis-kabul-5b/ilk-yardim.pdf"]),
         ])
         self.assertEqual(out.status, "failed")
-        self.assertEqual(out.note_tr(), "Kısmi sonuç: 1 işlem tamamlandı; 1 işlem yapılamadı.")
+        self.assertEqual(out.note_tr(), "Kısmi sonuç: 1 işlem tamamlandı; belge oluşturma yapılamadı.")
 
     def test_partial_coverage_of_a_failed_attempt_does_not_compensate(self):
         out = assess([

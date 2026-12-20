@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
+from authorization_query import no_boundary
 from yaver_linux.agent.continuation import assess_turn_completion
 from yaver_linux.agent.web_research import WebResearchToolService
 
@@ -180,7 +181,7 @@ class RecoverableResearchAutonomyTests(unittest.TestCase):
 
     def test_routine_isolated_browser_clicks_skip_root_r2_while_sensitive_actions_stay_gated(self):
         from yaver_linux.agent.contracts import CapabilitySpec, RiskLevel
-        from yaver_linux.agent.policy import is_routine_isolated_browser_interaction, should_bypass_redundant_root_approval
+        from authorization_query import runs_without_card
         from yaver_linux.safety_constitution import ConstitutionVerdict
         from yaver_linux.security import Mode
 
@@ -197,26 +198,24 @@ class RecoverableResearchAutonomyTests(unittest.TestCase):
         allow_v = ConstitutionVerdict("allow")
 
         # Low-risk browsing (product link, cookie dismiss, search button) skips redundant R2 in Root
-        self.assertTrue(is_routine_isolated_browser_interaction("browser.click_element", {"selector": "a.product-card"}))
+        self.assertTrue(no_boundary("browser.click_element", {"selector": "a.product-card"}))
         self.assertTrue(
-            should_bypass_redundant_root_approval(
+            runs_without_card(
                 "browser.click_element",
                 {"selector": "button.cookie-reject"},
                 mode=Mode.ROOT,
                 verdict=allow_v,
                 spec=spec,
-                allow_low_risk_root=True,
             )
         )
         # Advice mode NEVER skips
         self.assertFalse(
-            should_bypass_redundant_root_approval(
+            runs_without_card(
                 "browser.click_element",
                 {"selector": "a.product-card"},
                 mode=Mode.ADVICE,
                 verdict=allow_v,
                 spec=spec,
-                allow_low_risk_root=True,
             )
         )
         # Sensitive / publish / auth / financial / destructive selectors ALWAYS stay gated
@@ -230,13 +229,12 @@ class RecoverableResearchAutonomyTests(unittest.TestCase):
             "button.delete-account",
         ):
             self.assertFalse(
-                should_bypass_redundant_root_approval(
+                runs_without_card(
                     "browser.click_element",
                     {"selector": bad_sel},
                     mode=Mode.ROOT,
                     verdict=allow_v,
                     spec=spec,
-                    allow_low_risk_root=True,
                 ),
                 msg=f"Expected {bad_sel} to remain approval-gated",
             )
@@ -270,6 +268,7 @@ class RecoverableResearchAutonomyTests(unittest.TestCase):
         self.assertEqual(spec.risk, RiskLevel.MEDIUM)
         self.assertTrue(spec.requires_approval_in_root)
 
+        backend.focused_target = Mock(return_value={"app_id": "org.kde.systemsettings", "title": "Ayarlar"})
         backend.portal_click = Mock(return_value={"ok": True, "verified": False})
         backend.get_app_state = Mock(return_value={
             "ok": True, "verified": True, "snapshot_id": "updated",

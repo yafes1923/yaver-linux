@@ -202,6 +202,9 @@ class Phase4TokenAndResourceOptimizationTests(unittest.TestCase):
 
     def test_ephemeral_codex_login_is_not_put_to_sleep(self):
         """2026-12-13 live: sleeping an isolated-profile Codex app-server dropped the fresh in-memory login."""
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])  # a timer cannot run without an event loop
+        self.addCleanup(lambda: app)
         with tempfile.TemporaryDirectory(prefix="jarvis-hib-") as td:
             p = Path(td)
             ctrl = Controller(p, auto_connect=True, memory_directory=p / "personal")

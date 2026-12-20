@@ -92,7 +92,8 @@ class Dec2OwnerFindingsTests(unittest.TestCase):
 
         base = build_base_instructions()
         self.assertIn("otonom değerlendir", base)
-        self.assertIn("tamamlayıp tüm taslağı görsel olarak doğrula", base)
+        from yaver_linux.agent.domain_guides import guides_for
+        self.assertIn("tamamlayıp tüm taslağı görsel olarak doğrula", guides_for("desktop.open_url", set()))
 
         # TurnStrategyMonitor clears earlier web.search failure once desktop browser fallback succeeds
         mon = TurnStrategyMonitor()

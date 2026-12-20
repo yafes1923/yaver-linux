@@ -4,7 +4,7 @@ import json
 import os
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -91,6 +91,8 @@ class Phase68AutomationAndUiFixesTests(unittest.TestCase):
 
     def test_failed_notification_does_not_burn_seen_fingerprints_and_success_deduplicates(self) -> None:
         with tempfile.TemporaryDirectory() as td:
+            # Relative on purpose: an offer whose end has passed is dropped from the results.
+            ends_at = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat(timespec="minutes")
             fake_hits = [
                 {
                     "title": "Call of Juarez: Gunslinger",
@@ -98,7 +100,7 @@ class Phase68AutomationAndUiFixesTests(unittest.TestCase):
                     "snippet": "Steam üzerinde şu an ücretsiz (%100 indirim)",
                     "source": "Steam Mağaza",
                     "item_type": "base_game",
-                    "ends_at": "2026-12-20T13:40+03:00",
+                    "ends_at": ends_at,
                     "item_type_label_tr": "Ana Oyun",
                     "image_url": "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/204450/capsule_231x87.jpg",
                 },
@@ -163,7 +165,7 @@ class Phase68AutomationAndUiFixesTests(unittest.TestCase):
             self.assertEqual(t_after_fail["last_result"].get("seen_fingerprints", []), [])
             self.assertEqual(len(t_after_fail["last_result"]["items"]), 2)
             self.assertEqual(t_after_fail["last_result"]["items"][0]["item_type"], "base_game")
-            self.assertEqual(t_after_fail["last_result"]["items"][0]["ends_at"], "2026-12-20T13:40+03:00")
+            self.assertEqual(t_after_fail["last_result"]["items"][0]["ends_at"], ends_at)
             self.assertEqual(t_after_fail["last_result"]["items"][1]["item_type"], "dlc")
 
             # 2nd run: notification delivery succeeds -> notifies and saves seen_fingerprints

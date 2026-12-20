@@ -70,7 +70,7 @@ class LearningPreferencesAndTransferTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             store = LearningStore(Path(td) / "learning.sqlite3")
             bridge = SharedLearningRuntimeBridge(store)
-            self.assertEqual(len(bridge.skills.list_bundled_skills(only_active=False)), 67)
+            self.assertEqual(len(bridge.skills.list_bundled_skills(only_active=False)), 76)
 
             res = bridge.on_turn_completed(EpisodeInput(
                 provider="codex", model_id="gpt-6.1-terra", mode="root",

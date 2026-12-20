@@ -67,7 +67,7 @@ class OverwriteApprovalTests(WriteTargetResolutionTests):
         self.assertFalse(params["overwrite"])
         self.assertEqual(v.decision, "allow", v.reason_tr)
 
-    def test_real_overwrite_still_requires_approval(self):
+    def test_real_overwrite_is_allowed_because_the_old_version_is_kept(self):
         for cap, p in (
             ("office.create_document", {"path": "~/mevcut.pdf", "title": "t", "content": "c", "overwrite": True}),
             ("files.write_text", {"path": "Belgeler/rapor.txt", "content": "y", "overwrite": True}),
@@ -75,17 +75,17 @@ class OverwriteApprovalTests(WriteTargetResolutionTests):
         ):
             params, v = self._verdict(cap, p)
             self.assertTrue(params["overwrite"], cap)
-            self.assertEqual(v.decision, "require_approval", cap)
+            self.assertEqual(v.decision, "allow", cap)
 
     def test_existing_file_without_overwrite_keeps_its_protection(self):
         params, v = self._verdict("files.write_text", {"path": "Belgeler/rapor.txt", "content": "y"})
-        self.assertEqual(v.decision, "require_approval")
+        self.assertEqual(v.decision, "allow")  # the tool refuses without overwrite=true; nothing to ask
 
-    def test_deletion_and_existing_file_patch_protections_are_unchanged(self):
-        self.assertEqual(assess_step_constitution("files.trash", {"path": "mevcut.pdf"}, mode=Mode.ROOT).decision,
-                         "require_approval")
-        self.assertEqual(assess_step_constitution("files.patch_text", {"path": "Belgeler/rapor.txt"}, mode=Mode.ROOT).decision,
-                         "require_approval")
+    def test_deleting_asks_when_nobody_asked_for_it_and_editing_does_not(self):
+        from authorization_query import no_boundary
+        self.assertFalse(no_boundary("files.trash", {"path": "mevcut.pdf"}, instruction="belgeyi incele"))
+        self.assertTrue(no_boundary("files.trash", {"path": "mevcut.pdf"}, instruction="mevcut.pdf dosyasını sil"))
+        self.assertTrue(no_boundary("files.patch_text", {"path": "Belgeler/rapor.txt"}, instruction="raporu düzelt"))
 
 
 class AcpEndToEndOverwriteTests(unittest.TestCase):
@@ -125,11 +125,12 @@ class AcpEndToEndOverwriteTests(unittest.TestCase):
         self.assertEqual(self.cards, [])
         self.assertEqual((self.home / "yeni-not.txt").read_text(encoding="utf-8"), "merhaba\n")
 
-    def test_existing_file_overwrite_raises_card_and_keeps_data(self):
+    def test_existing_file_overwrite_needs_no_card_and_keeps_the_old_version(self):
         body = self._call("files_write_text", {"path": "eski.txt", "content": "yeni\n", "overwrite": True})
-        self.assertTrue(body["result"]["isError"])
-        self.assertEqual(len(self.cards), 1)
-        self.assertEqual((self.home / "eski.txt").read_text(encoding="utf-8"), "eski\n")
+        self.assertFalse(body["result"]["isError"])
+        self.assertEqual(len(self.cards), 0)
+        self.assertEqual((self.home / "eski.txt").read_text(encoding="utf-8"), "yeni\n")
+        self.assertIn("eski\n", [p.read_text(encoding="utf-8") for p in Path(self._tmp.name).rglob("*eski.txt")])
 
 
 if __name__ == "__main__":

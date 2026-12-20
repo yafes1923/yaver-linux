@@ -46,14 +46,14 @@ class VideoStudioTests(unittest.TestCase):
             names_root = {t["capability"] for t in disc_root.get("tools", [])}
             self.assertEqual(
                 names_root,
-                {"video.record_screen", "video.tts_export", "video.render_motion_graphic", "video.render_timeline", "video.verify_output"},
+                {"video.find_projects", "video.record_screen", "video.tts_export", "video.render_motion_graphic", "video.render_timeline", "video.verify_output"},
             )
 
             # Advice mode exposes ONLY read-only video.verify_output
             mcp._mode = Mode.ADVICE
             disc_adv = mcp._discover_deferred({"category": "video"}).get("structuredContent", {})
             names_adv = {t["capability"] for t in disc_adv.get("tools", [])}
-            self.assertEqual(names_adv, {"video.verify_output"})
+            self.assertEqual(names_adv, {"video.find_projects", "video.verify_output"})
 
     def test_2_workspace_sandboxing_and_record_screen_portal_fail_closed(self):
         with tempfile.TemporaryDirectory(prefix="jarvis-vid-sec-") as td:

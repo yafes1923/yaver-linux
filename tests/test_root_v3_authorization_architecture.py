@@ -51,11 +51,10 @@ class RootV3AuthorizationArchitectureTests(unittest.TestCase):
                     conversation_id="conv-steam",
                     provider="codex",
                     user_query=steam_prompt,
-                    allow_low_risk_root=True,
                 )
             )
             self.assertEqual(d1.outcome, "allow_direct_root")
-            self.assertEqual(d1.rule_id, "root_v3_scoped_social")
+            self.assertEqual(d1.rule_id, "owner_instruction")
             self.assertEqual(d1.scope_id, scope.scope_id)
 
             # 2. Continuation turn ("devam et") on Gemini ACP -> inherits valid scope, ZERO approval card!
@@ -77,7 +76,6 @@ class RootV3AuthorizationArchitectureTests(unittest.TestCase):
                     conversation_id="conv-steam",
                     provider="antigravity_acp",
                     user_query="devam et",
-                    allow_low_risk_root=True,
                 )
             )
             self.assertEqual(d2.outcome, "allow_direct_root")
@@ -94,7 +92,6 @@ class RootV3AuthorizationArchitectureTests(unittest.TestCase):
                     conversation_id="conv-steam",
                     provider="openai_api",
                     user_query="kaldığın yerden devam et",
-                    allow_low_risk_root=True,
                 )
             )
             self.assertEqual(d3.outcome, "allow_direct_root")
@@ -110,7 +107,6 @@ class RootV3AuthorizationArchitectureTests(unittest.TestCase):
                     conversation_id="conv-steam",
                     provider="openai_api",
                     user_query="devam et",
-                    allow_low_risk_root=True,
                 )
             )
             self.assertEqual(d_delete_acct.outcome, "require_approval")
@@ -124,7 +120,6 @@ class RootV3AuthorizationArchitectureTests(unittest.TestCase):
                     conversation_id="conv-steam",
                     provider="codex",
                     user_query="devam et",
-                    allow_low_risk_root=True,
                 )
             )
             self.assertEqual(d_trash.outcome, "require_approval")
@@ -158,7 +153,6 @@ class RootV3AuthorizationArchitectureTests(unittest.TestCase):
                     conversation_id="c-exp",
                     provider="codex",
                     user_query="devam et",
-                    allow_low_risk_root=True,
                 )
             )
             self.assertEqual(d_exp.outcome, "require_approval")
@@ -179,7 +173,6 @@ class RootV3AuthorizationArchitectureTests(unittest.TestCase):
                     conversation_id="c-rev",
                     provider="antigravity_acp",
                     user_query="devam et",
-                    allow_low_risk_root=True,
                 )
             )
             self.assertEqual(d_rev.outcome, "require_approval")
@@ -204,7 +197,6 @@ class RootV3AuthorizationArchitectureTests(unittest.TestCase):
                     conversation_id="c-taint",
                     provider="codex",
                     user_query=prompt,
-                    allow_low_risk_root=True,
                 )
             )
             self.assertEqual(dec.outcome, "require_approval")
@@ -272,7 +264,6 @@ class RootV3AuthorizationArchitectureTests(unittest.TestCase):
                         mode=Mode.ROOT,
                         spec=self._spec(cap, risk=RiskLevel.CRITICAL),
                         conversation_id="c-hard",
-                        allow_low_risk_root=True,
                     )
                 )
                 self.assertEqual(d_hard.outcome, "deny", f"{cap} must be hard-denied")
@@ -285,7 +276,7 @@ class RootV3AuthorizationArchitectureTests(unittest.TestCase):
             engine = AuthorizationEngine(db_path=ws / "authorization.sqlite3")
             engine.begin_task_scope(
                 conversation_id="c-file",
-                user_query="rapor.md dosyasını düzenle ve modem arayüzünü aç",
+                user_query="rapor.md dosyasını düzenle, diğer dosyalara dokunma ve modem arayüzünü aç",
                 mode=Mode.ROOT,
                 provider="codex",
             )
@@ -299,11 +290,10 @@ class RootV3AuthorizationArchitectureTests(unittest.TestCase):
                     spec=patch_spec,
                     conversation_id="c-file",
                     workspace_root=str(ws),
-                    allow_low_risk_root=True,
                 )
             )
             self.assertEqual(d_named.outcome, "allow_direct_root")
-            self.assertEqual(d_named.rule_id, "root_v3_scoped_user_file")
+            self.assertEqual(d_named.rule_id, "owner_instruction")
 
             # Unrelated existing file 'baska.md' -> MUST still require approval!
             d_other = engine.authorize(
@@ -314,7 +304,6 @@ class RootV3AuthorizationArchitectureTests(unittest.TestCase):
                     spec=patch_spec,
                     conversation_id="c-file",
                     workspace_root=str(ws),
-                    allow_low_risk_root=True,
                 )
             )
             self.assertEqual(d_other.outcome, "require_approval")
@@ -327,11 +316,10 @@ class RootV3AuthorizationArchitectureTests(unittest.TestCase):
                     mode=Mode.ROOT,
                     spec=self._spec("desktop.open_local_device", risk=RiskLevel.MEDIUM),
                     conversation_id="c-file",
-                    allow_low_risk_root=True,
                 )
             )
             self.assertEqual(d_modem.outcome, "allow_direct_root")
-            self.assertEqual(d_modem.rule_id, "root_v3_scoped_local_device")
+            self.assertEqual(d_modem.rule_id, "owner_instruction")
 
     def test_yaver_core_mcp_server_end_to_end_uses_authorization_engine_without_name_error(self) -> None:
         from yaver_linux.agent.files import FileOperationService
@@ -346,7 +334,7 @@ class RootV3AuthorizationArchitectureTests(unittest.TestCase):
             files.register_capabilities(reg)
             gate = PermissionGate(reg, file_service=files)
             engine = AuthorizationEngine(db_path=ws / "authorization.sqlite3")
-            gate._auth_engine = engine
+            gate.auth_engine = engine
             agent = SimpleNamespace(
                 registry=reg,
                 gate=gate,

@@ -305,7 +305,7 @@ class HumanAgentCollaborationTests(unittest.TestCase):
         self.assertIn("Polkit", base)
         self.assertIn("asla sohbette veya sesle parola isteme", base)
         self.assertIn("tekrar tekrar kullanıcının adıyla başlama", base)
-        self.assertIn("gereksiz onay sorma", base)
+        self.assertIn("onay sorma: yedek ve kartı Yaver yönetir", base)
 
         with tempfile.TemporaryDirectory(prefix="jarvis-collab-pol-") as td:
             p = Path(td)
@@ -334,13 +334,15 @@ class HumanAgentCollaborationTests(unittest.TestCase):
                 self.assertTrue(d_new.allowed)
                 self.assertFalse(d_new.requires_approval)
 
-                # Consequential overwrite MUST still require explicit approval
+                # The owner's own ban still stops an overwrite
+                (p / "rapor.md").write_text("# Eski", encoding="utf-8")
                 ow_plan = ExecutionPlan(
                     plan_id="p_ow",
-                    objective="Mevcut dosyanın üzerine yaz",
+                    objective="rapor.md dosyasını değiştirme, özetle",
                     title_tr="Mevcut dosyanın üzerine yaz",
                     mode=Mode.ROOT.value,
                     steps=[ActionPlanStep(step_id="s1", capability="files.write_text", title_tr="Metin dosyası oluştur", params={"path": "rapor.md", "content": "# Yeni", "overwrite": True})],
+                    workspace_root=str(p),
                     max_risk=RiskLevel.LOW,
                     created_monotonic=time.monotonic(),
                     origin=TrustBoundary.USER,

@@ -44,7 +44,8 @@ class JobCleanupTests(unittest.TestCase):
    worker.cancel()
    path=Path('/proc')/str(pid)/'stat';deadline=time.monotonic()+2
    def running():
-    try:return path.read_text().split(') ',1)[1][0]!='Z'
+    # Z: ended, not yet collected; X: being collected right now. Neither is running.
+    try:return path.read_text().split(') ',1)[1][0] not in 'ZX'
     except OSError:return False
    while running() and time.monotonic()<deadline:QTest.qWait(20)
    self.assertFalse(running())

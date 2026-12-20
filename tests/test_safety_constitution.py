@@ -107,7 +107,7 @@ class PermanentSafetyConstitutionTests(unittest.TestCase):
 
             plan_ow = executor.build_plan(
                 "Üzerine yaz",
-                "Test",
+                "valuable.txt dosyasını değiştirme, sadece incele",
                 [ActionPlanStep("s1", "files.write_text", "Dosyaya yaz", {"path": "valuable.txt", "content": "yeni", "overwrite": True})],
                 Mode.ROOT,
                 workspace_root=td,
@@ -149,16 +149,17 @@ class PermanentSafetyConstitutionTests(unittest.TestCase):
                 workspace_root=td,
             )
             rec = gate.issue_approval(plan_a, Mode.ROOT, origin=TrustBoundary.USER)
+            (Path(td) / "b.txt").write_text("2", encoding="utf-8")
             plan_b = executor.build_plan(
                 "Plan B",
-                "B",
-                [ActionPlanStep("s1", "files.write_text", "B yaz", {"path": "b.txt", "content": "2", "overwrite": True})],
+                "b.txt dosyasını incele",
+                [ActionPlanStep("s1", "files.trash", "B sil", {"path": "b.txt"})],
                 Mode.ROOT,
                 workspace_root=td,
             )
             out_b = executor.execute_plan(plan_b, Mode.ROOT, approval_token=rec.token)
             self.assertEqual(out_b.state, ExecutionState.DENIED)
-            self.assertFalse((Path(td) / "b.txt").exists())
+            self.assertTrue((Path(td) / "b.txt").exists())
 
     def test_new_host_diagnostics_processes_journal_since_and_disk_hogs(self):
         ops = SystemOpsService()

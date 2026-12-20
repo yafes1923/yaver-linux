@@ -11,7 +11,6 @@ from yaver_linux.agent.browser import BrowserAutomationService
 from yaver_linux.agent.codex_runtime import CodexAppServerRuntime
 from yaver_linux.agent.acp_runtime import AntigravityAcpRuntime
 from yaver_linux.agent.policy import (
-    is_reversible_task_scoped_r2,
     is_root_portal_direct_operation,
     user_explicitly_authorized_user_release,
 )
@@ -80,17 +79,8 @@ class RootV2ConsistencyTests(unittest.TestCase):
             self.assertEqual(state, "existing")
             self.assertEqual(targets, [p])
 
-            fake_fs = SimpleNamespace(
-                is_jarvis_owned_artifact=lambda raw, root_override=None, require_unmodified=True: raw == str(p)
-            )
-            self.assertTrue(
-                is_reversible_task_scoped_r2(
-                    "files.rename",
-                    {"source": str(p), "new_name": "yeni.txt"},
-                    file_service=fake_fs,
-                    workspace_root=td,
-                )
-            )
+            from authorization_query import no_boundary
+            self.assertTrue(no_boundary("files.rename", {"source": str(p), "new_name": "yeni.txt"}, instruction="adını yeni yap"))
 
     def test_local_preview_not_network_tool_and_allows_default_yaver_workspace(self):
         self.assertFalse(is_network_tool("browser.open_local_preview"))

@@ -17,16 +17,14 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
+from authorization_query import no_boundary
 from yaver_linux.actions.helper_status import inspect_helper
 from yaver_linux.actions.native_alpm import digest
 from yaver_linux.actions.package_policy import is_routine_polkit_package_review, make_review
 from yaver_linux.actions.packages import PackageService
 from yaver_linux.agent.codex_runtime import model_tool_payload
 from yaver_linux.agent.contracts import RiskLevel
-from yaver_linux.agent.policy import (
-    is_routine_direct_root_operation,
-    should_bypass_redundant_root_approval,
-)
+from authorization_query import runs_without_card
 from yaver_linux.agent.runtime import collect_runtime_sources
 from yaver_linux.agent.strategy_monitor import compact_record_data
 from yaver_linux.audio.providers import FasterWhisperSTT
@@ -37,21 +35,21 @@ from yaver_linux.security import Mode
 
 class GlobalRootAuthorizationTests(unittest.TestCase):
     def test_safe_cache_cleanup_direct_while_trash_and_orphans_require_approval(self):
-        self.assertTrue(is_routine_direct_root_operation("packages.execute_cleanup", {"targets": ["pacman_cache"], "keep_versions": 2}))
-        self.assertTrue(is_routine_direct_root_operation("packages.execute_cleanup", {"targets": ["pacman_cache", "user_cache"], "keep_versions": 3}))
-        self.assertFalse(is_routine_direct_root_operation("packages.execute_cleanup", {"targets": ["trash"], "keep_versions": 2}))
-        self.assertFalse(is_routine_direct_root_operation("packages.execute_cleanup", {"targets": ["pacman_cache", "orphans"], "keep_versions": 2}))
-        self.assertFalse(is_routine_direct_root_operation("packages.execute_cleanup", {"targets": ["pacman_cache"], "keep_versions": 1}))
+        self.assertTrue(no_boundary("packages.execute_cleanup", {"targets": ["pacman_cache"], "keep_versions": 2}))
+        self.assertTrue(no_boundary("packages.execute_cleanup", {"targets": ["pacman_cache", "user_cache"], "keep_versions": 3}))
+        self.assertFalse(no_boundary("packages.execute_cleanup", {"targets": ["trash"], "keep_versions": 2}))
+        self.assertFalse(no_boundary("packages.execute_cleanup", {"targets": ["pacman_cache", "orphans"], "keep_versions": 2}))
+        self.assertFalse(no_boundary("packages.execute_cleanup", {"targets": ["pacman_cache"], "keep_versions": 1}))
 
     def test_reversible_non_critical_admin_direct_while_critical_and_permissions_require_approval(self):
-        self.assertTrue(is_routine_direct_root_operation("admin.manage_service", {"unit": "cups.service", "action": "restart"}))
-        self.assertFalse(is_routine_direct_root_operation("admin.manage_service", {"unit": "cups.service", "action": "disable"}))
-        self.assertFalse(is_routine_direct_root_operation("admin.manage_service", {"unit": "sshd.service", "action": "restart"}))
-        self.assertFalse(is_routine_direct_root_operation("admin.manage_service", {"unit": "polkit.service", "action": "restart"}))
-        self.assertTrue(is_routine_direct_root_operation("admin.apply_dropin", {"unit": "cups.service"}))
-        self.assertFalse(is_routine_direct_root_operation("admin.apply_dropin", {"unit": "systemd-journald.service"}))
-        self.assertTrue(is_routine_direct_root_operation("admin.set_sysctl", {"key": "vm.swappiness", "value": "10"}))
-        self.assertFalse(is_routine_direct_root_operation("admin.set_permissions", {"path": "/etc/foo"}))
+        self.assertTrue(no_boundary("admin.manage_service", {"unit": "cups.service", "action": "restart"}))
+        self.assertTrue(no_boundary("admin.manage_service", {"unit": "cups.service", "action": "disable"}))  # undone by enable
+        self.assertFalse(no_boundary("admin.manage_service", {"unit": "sshd.service", "action": "restart"}))
+        self.assertFalse(no_boundary("admin.manage_service", {"unit": "polkit.service", "action": "restart"}))
+        self.assertTrue(no_boundary("admin.apply_dropin", {"unit": "cups.service"}))
+        self.assertFalse(no_boundary("admin.apply_dropin", {"unit": "systemd-journald.service"}))
+        self.assertTrue(no_boundary("admin.set_sysctl", {"key": "vm.swappiness", "value": "10"}))
+        self.assertFalse(no_boundary("admin.set_permissions", {"path": "/etc/foo"}))
 
         fake_admin = SimpleNamespace(
             inspect_rollback_target=lambda oid: (
@@ -62,26 +60,23 @@ class GlobalRootAuthorizationTests(unittest.TestCase):
                 else {"found": False, "reversible": False, "critical": False}
             )
         )
-        self.assertTrue(is_routine_direct_root_operation("admin.rollback", {"op_id": "op-rev-1"}, admin_service=fake_admin))
-        self.assertFalse(is_routine_direct_root_operation("admin.rollback", {"op_id": "op-crit-1"}, admin_service=fake_admin))
-        self.assertFalse(is_routine_direct_root_operation("admin.rollback", {"op_id": "unknown"}, admin_service=fake_admin))
+        self.assertTrue(no_boundary("admin.rollback", {"op_id": "op-rev-1"}, admin_service=fake_admin))
+        self.assertFalse(no_boundary("admin.rollback", {"op_id": "op-crit-1"}, admin_service=fake_admin))
+        self.assertFalse(no_boundary("admin.rollback", {"op_id": "unknown"}, admin_service=fake_admin))
 
     def test_should_bypass_enforces_advice_mode_and_constitution(self):
         allow_v = SimpleNamespace(decision="allow", category="general")
-        deny_v = SimpleNamespace(decision="deny", category="privacy_credentials")
-        spec = SimpleNamespace(risk=RiskLevel.MEDIUM)
-        self.assertTrue(should_bypass_redundant_root_approval(
+        deny_v = SimpleNamespace(decision="deny", category="privacy_credentials", reason_tr="Yasak.")
+        spec = SimpleNamespace(risk=RiskLevel.MEDIUM, reversible=False, read_only=False)
+        self.assertTrue(runs_without_card(
             "packages.execute_cleanup", {"targets": ["pacman_cache"], "keep_versions": 2},
-            mode=Mode.ROOT, verdict=allow_v, spec=spec, allow_low_risk_root=True,
-        ))
-        self.assertFalse(should_bypass_redundant_root_approval(
+            mode=Mode.ROOT, verdict=allow_v, spec=spec,        ))
+        self.assertFalse(runs_without_card(
             "packages.execute_cleanup", {"targets": ["pacman_cache"], "keep_versions": 2},
-            mode=Mode.ADVICE, verdict=allow_v, spec=spec, allow_low_risk_root=True,
-        ))
-        self.assertFalse(should_bypass_redundant_root_approval(
+            mode=Mode.ADVICE, verdict=allow_v, spec=spec,        ))
+        self.assertFalse(runs_without_card(
             "packages.execute_cleanup", {"targets": ["pacman_cache"], "keep_versions": 2},
-            mode=Mode.ROOT, verdict=deny_v, spec=spec, allow_low_risk_root=True,
-        ))
+            mode=Mode.ROOT, verdict=deny_v, spec=spec,        ))
 
     def test_routine_polkit_package_review_boundaries(self):
         upd = make_review("update", "", "Root", [{"name": "linux", "old": "6.12", "new": "6.13", "source": "core", "operation": "install", "download": 100, "installed_size": 100, "identity": ""}])

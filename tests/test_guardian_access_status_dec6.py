@@ -27,8 +27,18 @@ class StatusTests(unittest.TestCase):
             d = Path(d)
             (d / "monitor").write_text("")
             with mock.patch.multiple(gc, MONITOR_PATH=d / "monitor", UNIT_PATH=d / "none.service",
-                                     SOCKET_PATH=d / "none.sock"):
+                                     SOCKET_PATH=d / "none.sock",
+                                     # This machine may really run the older service; the test must not see it.
+                                     _verified_legacy_monitor_ready=lambda: (False, False)):
                 self.assertFalse(gc.monitor_status()["installed"])
+
+    def test_older_service_is_reported_as_older(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            with mock.patch.multiple(gc, MONITOR_PATH=d / "yok", UNIT_PATH=d / "none.service", SOCKET_PATH=d / "none.sock",
+                                     _verified_legacy_monitor_ready=lambda: (True, True)):
+                st = gc.monitor_status()
+        self.assertTrue(st["legacy_service"]); self.assertTrue(st["outdated"])
 
 
 if __name__ == "__main__":

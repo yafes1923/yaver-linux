@@ -165,7 +165,6 @@ class AboutAndMediaTests(unittest.TestCase):
                     params={"path": "a.txt", "content": "hi"},
                     mode=Mode.ROOT,
                     spec=spec_mut,
-                    allow_low_risk_root=True,
                 )
             )
             self.assertEqual(dec_mut.outcome, "require_approval")

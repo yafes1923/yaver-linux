@@ -190,7 +190,7 @@ class ClipboardPasteTests(unittest.TestCase):
 
 
 class ControlPermissionGateTests(unittest.TestCase):
-    def test_control_request_needs_no_card_only_while_control_is_authorized(self):
+    def test_control_request_needs_no_card_because_kde_asks_itself(self):
         import time
         from yaver_linux.agent.contracts import ActionPlanStep, ExecutionPlan
         from yaver_linux.agent.desktop_backend import DesktopBackendAdapter
@@ -205,10 +205,8 @@ class ControlPermissionGateTests(unittest.TestCase):
                              steps=(ActionPlanStep(step_id="s1", capability=spec.name, title_tr=spec.title_tr, params={}),),
                              max_risk=spec.risk, created_monotonic=time.monotonic(), ttl_seconds=120)
         active = PermissionGate(registry, desktop_control_authorized_fn=lambda: True).evaluate(plan, Mode.ROOT)
-        inactive = PermissionGate(registry, desktop_control_authorized_fn=lambda: False).evaluate(plan, Mode.ROOT)
         self.assertTrue(active.allowed)
         self.assertFalse(active.requires_approval)
-        self.assertTrue(inactive.requires_approval)
 
 
 class PortalTokenLeaseTests(unittest.TestCase):
@@ -423,7 +421,8 @@ class ApprovalAuditLogTests(unittest.TestCase):
         from yaver_linux.security import Mode
         from tests.test_yaver_core_mcp import _post_mcp
         self._server(ttl=0.4)
-        self.mcp.configure_turn(mode=Mode.ROOT, conversation_id="c1", workspace_root=str(self.ws))
+        self.mcp.configure_turn(mode=Mode.ROOT, conversation_id="c1", workspace_root=str(self.ws),
+                                user_query="config.ini dosyasını değiştirme, önce incele")
         code, body = _post_mcp(self.url, self.mcp.bearer_token, {
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "files_patch_text",

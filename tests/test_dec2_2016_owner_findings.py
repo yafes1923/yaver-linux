@@ -89,6 +89,8 @@ class Item2And3NewsDefaultHiddenAndQualityTests(unittest.TestCase):
     def test_base_instructions_hide_news_sources_by_default_and_forbid_filler(self):
         txt = build_base_instructions()
         self.assertIn("varsayılan olarak gizli", txt)
+        from yaver_linux.agent.domain_guides import guides_for
+        txt = guides_for("web.search", set())
         self.assertIn("bu gelişmeyi paylaştı", txt)
         self.assertIn("İngilizce RSS başlıklarını veya açıklamalarını çevirmeden bırakma", txt)
 
@@ -149,7 +151,8 @@ class Item4GlobalHardwareInterpretationTests(unittest.TestCase):
         self.assertTrue(any("garanti" in c.casefold() for c in ssd_res["interpretation_cautions"]))
         self.assertTrue(any("unsafe_shutdowns=19" in c for c in ssd_res["interpretation_cautions"]))
 
-        instr = build_base_instructions()
+        from yaver_linux.agent.domain_guides import guides_for
+        instr = guides_for("system.hardware_inventory", set())
         self.assertIn("MT/s", instr)
         self.assertIn("unsafe_shutdowns", instr)
 

@@ -201,7 +201,8 @@ class YaverCoreMcpPrototypeTests(unittest.TestCase):
         self.assertTrue(bad_args["result"]["isError"])
 
     def test_04_approval_lifecycle_denial_downgrade_cross_conv_and_verifier(self):
-        self.mcp.configure_turn(mode=Mode.ROOT, conversation_id="conv-1", workspace_root=str(self.ws))
+        ban = "config.ini dosyasını değiştirme, önce incele"  # the owner's own words make the card appear
+        self.mcp.configure_turn(mode=Mode.ROOT, conversation_id="conv-1", workspace_root=str(self.ws), user_query=ban)
 
         # 4a. Delayed approval + IndependentOutcomeVerifier + one-use consumption
         result_box: dict = {}
@@ -248,7 +249,7 @@ class YaverCoreMcpPrototypeTests(unittest.TestCase):
         self.assertEqual((self.ws / "config.ini").read_text(encoding="utf-8"), "port=9000\n")
 
         # 4c. Conversation switch revokes pending approval immediately
-        self.mcp.configure_turn(mode=Mode.ROOT, conversation_id="conv-1", workspace_root=str(self.ws))
+        self.mcp.configure_turn(mode=Mode.ROOT, conversation_id="conv-1", workspace_root=str(self.ws), user_query=ban)
         box3: dict = {}
         def _run_patch3():
             box3["resp"] = _post_mcp(self.url, self.token, {

@@ -26,9 +26,8 @@ class AutoOpenAndDiagnosticsTests(unittest.TestCase):
         self.assertIn('desktop.open', SAFE_AUTO_OPEN_ACTIONS)
         self.assertIn('browser.open', SAFE_AUTO_OPEN_ACTIONS)
         self.assertIn('steam.start', SAFE_AUTO_OPEN_ACTIONS)
-        self.assertNotIn('desktop.close', SAFE_AUTO_OPEN_ACTIONS)
-        self.assertNotIn('desktop.focus', SAFE_AUTO_OPEN_ACTIONS)
-        self.assertNotIn('folder.create', SAFE_AUTO_OPEN_ACTIONS)
+        for action in ('desktop.close', 'desktop.focus', 'folder.create', 'reminder.schedule'):
+            self.assertIn(action, SAFE_AUTO_OPEN_ACTIONS)
         self.assertNotIn('package.install', SAFE_AUTO_OPEN_ACTIONS)
         self.assertNotIn('package.remove', SAFE_AUTO_OPEN_ACTIONS)
         self.assertNotIn('system.update', SAFE_AUTO_OPEN_ACTIONS)
@@ -159,16 +158,16 @@ class AutoOpenAndDiagnosticsTests(unittest.TestCase):
                     self.assertIn('Öneri modunda açma/kapatma/odaklama yapılmaz', b.messages[-1]['text'])
                     cloud.assert_not_called()
 
-                # Step 5: Risky actions (desktop.close) NEVER benefit from auto-open.
+                # Step 5: closing an app the owner named is as direct as opening it.
                 b.setMode('Root')
                 b.setAutoOpenApps(True)
                 with patch.object(b.actions.window_control, 'snapshot', return_value={'window': '1', 'pid': 100}), \
                      patch.object(b.actions.registry, 'verify', return_value=True), \
-                     patch.object(b.actions.window_control, 'close') as closer:
+                     patch.object(b.actions, 'presence', return_value=True), \
+                     patch.object(b.actions.window_control, 'close', return_value='Dolphin kapatıldı.') as closer:
                     self.assertTrue(b.sendMessage("Dolphin'i kapat"))
                     b.actions.worker.result.emit({'id': b.actions.request_id, 'target': target_payload})
-                    self.assertEqual(b.actions.state, 'Onay bekliyor')
-                    closer.assert_not_called()
+                    closer.assert_called_once()
             finally:
                 b.close()
 

@@ -125,14 +125,14 @@ class FocusTests(unittest.TestCase):
 
         with patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "KDE", "XDG_SESSION_TYPE": "wayland"}, clear=True):
             with patch("PySide6.QtGui.QGuiApplication", Gui):
-                self.assertEqual(_select_input_engine(), "v2")
+                self.assertEqual(_select_input_engine(), "v3")
                 os.environ["XDG_SESSION_TYPE"] = "x11"
                 self.assertEqual(_select_input_engine(), "v1")
                 os.environ.update(XDG_SESSION_TYPE="wayland", XDG_CURRENT_DESKTOP="GNOME")
                 self.assertEqual(_select_input_engine(), "v1")
 
     def test_engine_selection(self):
-        for setting, expected in [('v1', 'v1'), ('v2', 'v2'), ('invalid', 'v1')]:
+        for setting, expected in [('v1', 'v1'), ('v2', 'v2'), ('v3', 'v3'), ('invalid', 'v1')]:
             with patch.dict(os.environ, YAVER_INPUT_ENGINE=setting):
                 self.assertEqual(DesktopBackendAdapter().input_engine, expected)
 

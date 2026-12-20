@@ -29,10 +29,7 @@ from yaver_linux.agent.documents import ArchiveAndDocumentService
 from yaver_linux.agent.files import FileOperationService
 from yaver_linux.agent.guardian_alerts import _can_quarantine_file
 from yaver_linux.agent.guardian_daemon import render_daemon_unit
-from yaver_linux.agent.policy import (
-    LOW_RISK_ROOT_AUTONOMOUS_CAPABILITIES,
-    should_bypass_redundant_root_approval,
-)
+from authorization_query import runs_without_card
 from yaver_linux.agent.registry import CapabilitySpec, RiskLevel
 from yaver_linux.agent.task_context import TaskContextStore
 from yaver_linux.computer_use_mcp import purge_expired_trashed_captures
@@ -139,7 +136,7 @@ class SystemSecurityAndSsdAuditFixesTests(unittest.TestCase):
         finally:
             prov.close()
 
-    def test_sec_h1_patch_text_never_bypasses_approval_on_existing_user_file(self):
+    def test_sec_h1_patch_text_keeps_the_old_version_and_obeys_a_ban(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             files = FileOperationService(root, state_dir=root / "state")
@@ -154,17 +151,20 @@ class SystemSecurityAndSsdAuditFixesTests(unittest.TestCase):
             )
             params = {"path": str(user_file), "old_text": "x = 1", "new_text": "x = 2"}
             verdict = assess_step_constitution("files.patch_text", params, mode=Mode.ROOT, workspace_root=str(root))
-            bypass = should_bypass_redundant_root_approval(
+            bypass = runs_without_card(
                 "files.patch_text",
                 params,
                 mode=Mode.ROOT,
                 spec=spec,
                 verdict=verdict,
-                allow_low_risk_root=True,
                 file_service=files,
                 workspace_root=str(root),
             )
-            self.assertFalse(bypass)
+            self.assertTrue(bypass)
+            self.assertFalse(runs_without_card("files.patch_text", params, mode=Mode.ROOT, spec=spec, verdict=verdict,
+                                               file_service=files, workspace_root=str(root), user_query="kodu değiştirme, sadece incele"))
+            done = files.patch_text_file(str(user_file), "x = 1", "x = 2")
+            self.assertEqual(Path(done["backup_path"]).read_text(encoding="utf-8"), "x = 1\n")
 
     def test_sec_h2_admin_policy_blocks_udev_brace_systemd_exec_and_etc_perms(self):
         # Udev {program} qualifier bypass blocked
@@ -188,7 +188,6 @@ class SystemSecurityAndSsdAuditFixesTests(unittest.TestCase):
         self.assertTrue(is_critical_unit("yaver-muhafiz-erisim.service"))
 
     def test_sec_h5_guardian_disable_requires_approval(self):
-        self.assertNotIn("guardian.configure", LOW_RISK_ROOT_AUTONOMOUS_CAPABILITIES)
         v1 = assess_step_constitution("guardian.configure", {"enabled": False}, mode=Mode.ROOT)
         self.assertEqual(v1.decision, "require_approval")
         v2 = assess_step_constitution("guardian.configure", {"realtime_enabled": False}, mode=Mode.ROOT)

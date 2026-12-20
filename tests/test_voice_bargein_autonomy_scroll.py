@@ -315,7 +315,7 @@ class RootModeAutonomyAndSafetyTests(unittest.TestCase):
         return ExecutionPlan(
             plan_id="p1",
             title_tr=spec.title_tr,
-            objective=cap_id,
+            objective="durumu incele",
             mode=mode.value,
             steps=(ActionPlanStep(step_id="s1", capability=cap_id, title_tr=spec.title_tr, params=params),),
             max_risk=spec.risk,
@@ -347,9 +347,8 @@ class RootModeAutonomyAndSafetyTests(unittest.TestCase):
 
     def test_sensitive_and_destructive_actions_still_require_explicit_root_approval(self):
         for cap_id, params in [
-            ("files.write_text", {"path": "/tmp/mevcut.txt", "content": "ez", "overwrite": True}),
             ("files.trash", {"path": "/tmp/sil.txt"}),
-            ("system.privileged_hardware_info", {}),
+            ("files.trash_batch", {"paths": ["/tmp/a.txt", "/tmp/b.txt"]}),
         ]:
             dec = self.gate.evaluate(self._plan(cap_id, params, mode=Mode.ROOT), Mode.ROOT)
             self.assertTrue(dec.requires_approval, f"{cap_id} must require explicit approval in Root mode: {dec.reason_tr}")
@@ -419,21 +418,31 @@ class AdaptiveScrollingAndDisplacementTests(unittest.TestCase):
             (2, _make_striped_page_jpg(scroll_offset_y=45)),   # too small -> triggers local adaptation!
             (3, _make_striped_page_jpg(scroll_offset_y=420)),  # strong movement verified!
         ]
-        idx = {"i": 0}
 
-        def next_raw(*args, **kwargs):
-            val = frames[min(idx["i"], len(frames) - 1)]
-            idx["i"] += 1
-            return val
+        def next_raw(*args, **kwargs):  # the page moves when a burst is sent, not when it is looked at
+            return frames[min(portal.scroll_pointer.call_count, len(frames) - 1)]
 
-        with patch.object(adapter, "_ensure_target_focused", return_value=win), \
-             patch.object(adapter, "_guard_input_target", return_value=None), \
-             patch.object(adapter, "focused_target", return_value=win), \
-             patch.object(adapter, "focused_window", return_value={"ok": True, "window": win}), \
-             patch.object(adapter, "validate_coordinates_fresh", return_value=(True, "")), \
-             patch.object(adapter, "_grab_live_frame_raw", side_effect=next_raw), \
-             patch("yaver_linux.agent.desktop_backend.time.sleep", return_value=None):
-            res = adapter.portal_scroll(direction="down", intensity="fast", app_id="brave", capture_after=False)
+        def scroll(raw, **kw):
+            with patch.object(adapter, "_ensure_target_focused", return_value=win), \
+                 patch.object(adapter, "_guard_input_target", return_value=None), \
+                 patch.object(adapter, "focused_target", return_value=win), \
+                 patch.object(adapter, "focused_window", return_value={"ok": True, "window": win}), \
+                 patch.object(adapter, "validate_coordinates_fresh", return_value=(True, "")), \
+                 patch.object(adapter, "_grab_live_frame_raw", side_effect=raw), \
+                 patch("yaver_linux.agent.desktop_backend.time.sleep", return_value=None):
+                return adapter.portal_scroll(direction="down", app_id="brave", capture_after=False, **kw)
+
+        # 0. The page starts to move only after the first look (smooth scrolling): it still counts as moved
+        looks = {"n": 0}
+
+        def late_raw(*args, **kwargs):
+            looks["n"] += 1
+            return frames[0] if looks["n"] < 5 else (9, frames[2][1])
+
+        late = scroll(late_raw, steps=14)
+        self.assertTrue(late["displacement_verified"], late["summary"])
+        portal.scroll_pointer.reset_mock()
+        res = scroll(next_raw, intensity="fast")
 
         self.assertTrue(res["ok"])
         self.assertTrue(res["verified"])

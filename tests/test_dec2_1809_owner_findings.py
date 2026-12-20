@@ -13,6 +13,7 @@ from unittest.mock import patch
 from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer
 from PySide6.QtGui import QGuiApplication
 
+from authorization_query import no_boundary
 from yaver_linux.actions.catalog import (
     _clean_package_token,
     is_conversational_package_ref,
@@ -22,10 +23,7 @@ from yaver_linux.actions.catalog import (
 from yaver_linux.agent.acp_runtime import AntigravityAcpRuntime
 from yaver_linux.agent.contracts import RiskLevel
 from yaver_linux.agent.yaver_core_mcp import YaverCoreMcpServer
-from yaver_linux.agent.policy import (
-    is_routine_direct_root_operation,
-    should_bypass_redundant_root_approval,
-)
+from authorization_query import runs_without_card
 from yaver_linux.agent.runtime import RuntimeToolRecord
 from yaver_linux.agent.system_ops import SystemOpsService, run_safe_argv
 from yaver_linux.controller import Controller
@@ -51,51 +49,49 @@ def _pump(ms: int = 40) -> None:
 class Item1PrivilegedReadOnlyHardwareAndSyncTests(unittest.TestCase):
     def test_scoped_read_only_privileged_hardware_bypasses_redundant_jarvis_card_in_root_only(self):
         allow_v = SimpleNamespace(decision="allow", category="general")
-        deny_v = SimpleNamespace(decision="deny", category="privacy_credentials")
-        spec = SimpleNamespace(risk=RiskLevel.MEDIUM)
+        deny_v = SimpleNamespace(decision="deny", category="privacy_credentials", reason_tr="Yasak.")
+        spec = SimpleNamespace(risk=RiskLevel.MEDIUM, reversible=True, read_only=False)
 
         for target in ("ram_dmi", "smart_nvme", "snapper_snapshots"):
             self.assertTrue(
-                is_routine_direct_root_operation("system.privileged_hardware_info", {"target": target}),
+                no_boundary("system.privileged_hardware_info", {"target": target}),
                 target,
             )
             self.assertTrue(
-                should_bypass_redundant_root_approval(
+                runs_without_card(
                     "system.privileged_hardware_info",
                     {"target": target},
                     mode=Mode.ROOT,
                     verdict=allow_v,
                     spec=spec,
-                    allow_low_risk_root=True,
                 ),
                 target,
             )
             # Advice mode NEVER bypasses
             self.assertFalse(
-                should_bypass_redundant_root_approval(
+                runs_without_card(
                     "system.privileged_hardware_info",
                     {"target": target},
                     mode=Mode.ADVICE,
                     verdict=allow_v,
                     spec=spec,
-                    allow_low_risk_root=True,
                 ),
             )
             # Constitution denial NEVER bypasses
             self.assertFalse(
-                should_bypass_redundant_root_approval(
+                runs_without_card(
                     "system.privileged_hardware_info",
                     {"target": target},
                     mode=Mode.ROOT,
                     verdict=deny_v,
                     spec=spec,
-                    allow_low_risk_root=True,
                 ),
             )
 
         # Missing or unknown target fails closed!
-        self.assertFalse(is_routine_direct_root_operation("system.privileged_hardware_info", {}))
-        self.assertFalse(is_routine_direct_root_operation("system.privileged_hardware_info", {"target": "arbitrary"}))
+        from yaver_linux.agent.system_ops import SystemOpsService
+        with self.assertRaises(Exception):
+            SystemOpsService().inspect_privileged_hardware_info(target="arbitrary")
 
     def test_mcp_approval_timeout_synchronizes_resolution_callback_so_card_never_lingers(self):
         with tempfile.TemporaryDirectory() as td:

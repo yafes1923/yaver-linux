@@ -90,7 +90,7 @@ class Phase68ReadySkillLibraryTests(unittest.TestCase):
         lib = BundledSkillLibrary(env_profile=env)
         self.assertGreaterEqual(lib.count, 50)
         self.assertLessEqual(lib.count, 100)
-        self.assertEqual(lib.count, 67)
+        self.assertEqual(lib.count, 76)
         self.assertEqual(len(lib.catalog_sha256), 64)
 
         by_cat: dict[str, int] = {}
@@ -98,7 +98,7 @@ class Phase68ReadySkillLibraryTests(unittest.TestCase):
         for sk in adapted:
             by_cat[sk["category"]] = by_cat.get(sk["category"], 0) + 1
         for cat in CATEGORY_ORDER:
-            expected_n = 11 if cat == "desktop_customization" else 8
+            expected_n = {"desktop_customization": 11, "documents_files_code": 9}.get(cat, 8)
             self.assertEqual(by_cat.get(cat, 0), expected_n, f"Category {cat} should have {expected_n} verified skills")
 
         # Validate every capability and local_r0 schema against the real AgentService registry
@@ -184,7 +184,7 @@ class Phase68ReadySkillLibraryTests(unittest.TestCase):
             try:
                 # Zero prior episodes or learned skills, yet clean install immediately serves bundled skills!
                 self.assertEqual(len(shared.skills.list_skills(only_active=True)), 0)
-                self.assertEqual(len(shared.skills.list_bundled_skills(only_active=True)), 67)
+                self.assertEqual(len(shared.skills.list_bundled_skills(only_active=True)), 76)
 
                 # Both Codex and Gemini ACP get identical bounded advisory context from turn 1
                 adv_codex = shared.build_per_turn_advisory_context(
@@ -366,13 +366,13 @@ class Phase68ReadySkillLibraryTests(unittest.TestCase):
             shared = SharedLearningRuntimeBridge(store)
             bridge = LearningCenterBridge(store, skills=shared.skills)
             try:
-                # Initially: 67 Hazır Beceriler, 0 Sonradan Öğrenilenler
-                self.assertEqual(len(bridge.bundledSkillsList), 67)
+                # Initially: 76 Hazır Beceriler, 0 Sonradan Öğrenilenler
+                self.assertEqual(len(bridge.bundledSkillsList), 76)
                 self.assertEqual(len(bridge.learnedSkillsList), 0)
-                self.assertEqual(bridge.counts["skills_bundled_total"], 67)
-                self.assertEqual(bridge.counts["skills_bundled_active"], 67)
+                self.assertEqual(bridge.counts["skills_bundled_total"], 76)
+                self.assertEqual(bridge.counts["skills_bundled_active"], 76)
                 self.assertEqual(bridge.counts["skills_learned_total"], 0)
-                self.assertEqual(len(bridge.skillCategories), 9)  # Tümü + 8 categories
+                self.assertEqual(len(bridge.skillCategories), 10)  # Tümü + 9 categories
 
                 # Category filter works
                 bridge.setSkillCategoryFilter("windows_alternatives")
@@ -387,9 +387,9 @@ class Phase68ReadySkillLibraryTests(unittest.TestCase):
 
                 # Toggle bundled skill off/on updates counts
                 bridge.setSkillEnabled("win_alt_photo_graphics", False)
-                self.assertEqual(bridge.counts["skills_bundled_active"], 66)
+                self.assertEqual(bridge.counts["skills_bundled_active"], 75)
                 bridge.setSkillEnabled("win_alt_photo_graphics", True)
-                self.assertEqual(bridge.counts["skills_bundled_active"], 67)
+                self.assertEqual(bridge.counts["skills_bundled_active"], 76)
 
                 # Add a learned skill -> appears ONLY in Sonradan Öğrenilenler, never mixed with Hazır Beceriler
                 res = shared.skills.create_candidate_skill(
@@ -403,7 +403,7 @@ class Phase68ReadySkillLibraryTests(unittest.TestCase):
                 )
                 self.assertTrue(res["ok"])
                 bridge.refresh()
-                self.assertEqual(len(bridge.bundledSkillsList), 67)
+                self.assertEqual(len(bridge.bundledSkillsList), 76)
                 self.assertEqual(len(bridge.learnedSkillsList), 1)
                 self.assertEqual(bridge.learnedSkillsList[0]["origin"], "learned")
                 self.assertEqual(bridge.counts["skills_learned_total"], 1)

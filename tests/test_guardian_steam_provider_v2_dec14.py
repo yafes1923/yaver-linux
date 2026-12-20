@@ -66,7 +66,7 @@ class GuardianSteamProviderV2Tests(unittest.TestCase):
             {
                 "title": "Steam Ücretsiz Promosyon: Game A",
                 "url": "https://store.steampowered.com/app/4355450/",
-                "image_url": "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/4355450/abc123/capsule_sm_120.jpg",
+                "image_url": "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/4355450/abc123/header.jpg",
             },
             {
                 "title": "Steam Ücretsiz Promosyon: Game B",

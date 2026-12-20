@@ -23,6 +23,9 @@ class FakeClipboard:
             if t in self.offers:
                 return subprocess.CompletedProcess(argv, 0, self.offers[t], b"")
             return subprocess.CompletedProcess(argv, 1, b"", b"no")
+        if argv == ["wl-copy", "--clear"]:
+            self.offers = {}
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
         if argv[0] == "wl-copy":
             t = argv[argv.index("--type") + 1]
             self.copies.append((t, input, "--sensitive" in argv))
@@ -46,6 +49,21 @@ class ClipboardRestoreTests(unittest.TestCase):
             cb.offers = dict(user_copies_meanwhile)
         _restore_clipboard("wl-copy", "wl-paste", snap, ours, "text/plain;charset=utf-8", run=cb.run)
         return cb
+
+    def test_nothing_of_ours_stays_when_the_clipboard_was_empty(self):
+        self.assertEqual(self.roundtrip({}).offers, {})
+
+    def test_our_own_leftover_is_not_taken_for_the_owners_secret(self):
+        from yaver_linux.agent import portal_input as pi
+        hint = {"x-kde-passwordManagerHint": b"secret"}
+        pi._OWN_PAYLOADS.append(pi._payload_digest("Yaver metni".encode()))
+        self.assertTrue(_snapshot_clipboard("wl-paste", run=FakeClipboard({"text/plain": "Yaver metni".encode(), **hint}).run)["own"])
+        cb = self.roundtrip({"text/plain": "Yaver metni".encode(), **hint})
+        self.assertEqual(cb.offers, {})
+        # A real password-manager entry is still the owner's: recognised as sensitive and given back with its hint.
+        cb = self.roundtrip({"text/plain": b"sahibin-parolasi", **hint})
+        self.assertEqual(cb.offers.get("text/plain"), b"sahibin-parolasi")
+        self.assertIn("x-kde-passwordManagerHint", cb.offers)
 
     def test_image_is_restored_as_image(self):
         png = b"\x89PNG\r\n\x1a\n" + b"0" * 64

@@ -8,6 +8,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -149,7 +150,9 @@ class TestPhase6AutonomyMediaDiscovery(unittest.TestCase):
         self.assertTrue(bad_res.get("blocked_by_policy"))
 
         # Physical input to Yaver's own window is STILL refused, with helpful alternative_tool
-        refusal = backend._dispatch_portal_input(lambda p: None, app_id="yaver-linux")
+        # A game that happens to be running on the test machine is refused earlier, with its own reason.
+        with patch("yaver_linux.agent.portal_input.detect_active_fullscreen_game", return_value=""):
+            refusal = backend._dispatch_portal_input(lambda p: None, app_id="yaver-linux")
         self.assertFalse(refusal.get("ok"))
         self.assertEqual(refusal.get("alternative_tool"), "desktop.navigate_yaver_showcase")
 

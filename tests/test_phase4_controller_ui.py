@@ -106,7 +106,7 @@ class TestPhase4ControllerUI(unittest.TestCase):
         plan_trash = ExecutionPlan(
             plan_id="trash-root-1",
             title_tr="Çöp kutusuna taşı",
-            objective="sahip_notu.txt çöp kutusuna taşı",
+            objective="sahip_notu.txt dosyasını incele",
             mode=Mode.ROOT.value,
             steps=(ActionPlanStep("s1", "files.trash", "Çöp kutusuna taşı", {"path": str(user_file)}),),
             max_risk=RiskLevel.MEDIUM,
@@ -146,7 +146,7 @@ class TestPhase4ControllerUI(unittest.TestCase):
         plan_trash = ExecutionPlan(
             plan_id="trash-cancel-1",
             title_tr="Çöp kutusuna taşı",
-            objective="demo.txt çöp kutusuna taşı",
+            objective="demo.txt dosyasını incele",
             mode=Mode.ROOT.value,
             steps=(ActionPlanStep("s1", "files.trash", "Çöp kutusuna taşı", {"path": "demo.txt"}),),
             max_risk=RiskLevel.MEDIUM,

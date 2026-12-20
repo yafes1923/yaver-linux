@@ -186,14 +186,13 @@ class FailureAVisualUnderstandingTests(unittest.TestCase):
 class FailureBPhysicalMouseControlTests(unittest.TestCase):
     def test_core_capabilities_expose_physical_input_and_diagnostics(self):
         for cap in (
-            "desktop.focused_window",
+            "desktop.list_windows",
             "desktop.activate_window",
             "desktop.get_app_state",
             "desktop.click",
             "desktop.scroll",
             "desktop.type_text",
             "desktop.press_key",
-            "system.coredump_inspect",
             "system.privileged_hardware_info",
             "office.create_document",
             "office.export_pdf",

@@ -238,7 +238,7 @@ class SecurityRdAcceptanceTests(unittest.TestCase):
     # 7. Root Mode Social Action Explicit Authorization vs Prohibition (Steam 2-Approval Root Cause)
     def test_root_explicit_social_authorization_handles_dedup_guard_and_nested_params(self) -> None:
         from types import SimpleNamespace
-        from yaver_linux.agent.policy import should_bypass_redundant_root_approval
+        from authorization_query import runs_without_card
         from yaver_linux.safety_constitution import assess_step_constitution
         from yaver_linux.agent.contracts import RiskLevel
 
@@ -258,26 +258,24 @@ class SecurityRdAcceptanceTests(unittest.TestCase):
             verdict = assess_step_constitution("desktop.click", params, mode=Mode.ROOT)
             self.assertEqual(verdict.category, "external_interaction")
             self.assertTrue(
-                should_bypass_redundant_root_approval(
+                runs_without_card(
                     mode=Mode.ROOT,
                     capability="desktop.click",
                     params=params,
                     spec=click_spec,
                     verdict=verdict,
-                    allow_low_risk_root=True,
                     user_query=steam_prompt,
                 ),
                 f"Explicitly authorized Steam friend request must not trigger redundant card: {params}",
             )
             # Advice mode MUST NEVER bypass
             self.assertFalse(
-                should_bypass_redundant_root_approval(
+                runs_without_card(
                     mode=Mode.ADVICE,
                     capability="desktop.click",
                     params=params,
                     spec=click_spec,
                     verdict=verdict,
-                    allow_low_risk_root=True,
                     user_query=steam_prompt,
                 )
             )
@@ -289,13 +287,12 @@ class SecurityRdAcceptanceTests(unittest.TestCase):
                 "Steam profilini kontrol et.",
             ):
                 self.assertFalse(
-                    should_bypass_redundant_root_approval(
+                    runs_without_card(
                         mode=Mode.ROOT,
                         capability="desktop.click",
                         params=params,
                         spec=click_spec,
                         verdict=verdict,
-                        allow_low_risk_root=True,
                         user_query=prohib,
                     ),
                     f"Prohibited/unsolicited query must still require approval: {prohib}",
@@ -308,13 +305,12 @@ class SecurityRdAcceptanceTests(unittest.TestCase):
         ):
             v_danger = assess_step_constitution("desktop.click", danger_params, mode=Mode.ROOT)
             self.assertFalse(
-                should_bypass_redundant_root_approval(
+                runs_without_card(
                     mode=Mode.ROOT,
                     capability="desktop.click",
                     params=danger_params,
                     spec=click_spec,
                     verdict=v_danger,
-                    allow_low_risk_root=True,
                     user_query=steam_prompt,
                 )
             )
@@ -322,7 +318,7 @@ class SecurityRdAcceptanceTests(unittest.TestCase):
     # 8. AaOS-Aligned Taint Gate (Injection in Turn Revokes Root Bypass Across All Runtimes)
     def test_injection_taint_gate_revokes_root_bypass_on_both_mcp_and_codex_runtimes(self) -> None:
         from types import SimpleNamespace
-        from yaver_linux.agent.policy import should_bypass_redundant_root_approval
+        from authorization_query import runs_without_card
         from yaver_linux.safety_constitution import assess_step_constitution
         from yaver_linux.agent.contracts import RiskLevel
 
@@ -330,27 +326,25 @@ class SecurityRdAcceptanceTests(unittest.TestCase):
         spec = SimpleNamespace(name="files.write_text", read_only=False, risk=RiskLevel.LOW, title_tr="Yaz")
         verdict = assess_step_constitution("files.write_text", {"path": "/tmp/ws/a.txt", "content": "hi"}, mode=Mode.ROOT)
         self.assertTrue(
-            should_bypass_redundant_root_approval(
+            runs_without_card(
                 mode=Mode.ROOT,
                 capability="files.write_text",
                 params={"path": "/tmp/ws/a.txt", "content": "hi"},
                 spec=spec,
                 verdict=verdict,
                 workspace_root="/tmp/ws",
-                allow_low_risk_root=True,
                 user_query="Dosyayı oluştur",
                 tainted_by_injection=False,
             )
         )
         self.assertFalse(
-            should_bypass_redundant_root_approval(
+            runs_without_card(
                 mode=Mode.ROOT,
                 capability="files.write_text",
                 params={"path": "/tmp/ws/a.txt", "content": "hi"},
                 spec=spec,
                 verdict=verdict,
                 workspace_root="/tmp/ws",
-                allow_low_risk_root=True,
                 user_query="Dosyayı oluştur",
                 tainted_by_injection=True,
             )

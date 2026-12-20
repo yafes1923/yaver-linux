@@ -146,7 +146,7 @@ class PortalShortcutTests(unittest.TestCase):
         controller._session_handle = "/org/freedesktop/portal/desktop/session/test"
         controller.send_shortcut("Ctrl++", target_app="fixture")
         symbols = [call.args[0].arguments()[2] for call in bus.call.call_args_list]
-        self.assertEqual(symbols, [0xFFE3, 0x002B, 0x002B, 0xFFE3])
+        self.assertEqual(symbols, [0xFFE3, 0xFFAB, 0xFFAB, 0xFFE3])
         with self.assertRaises(PolicyError):
             controller.send_shortcut("Ctrl++Alt+Delete", target_app="fixture")
         with self.assertRaises(PolicyError):

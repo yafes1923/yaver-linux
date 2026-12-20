@@ -162,7 +162,7 @@ class CodexRuntimeSecurityTests(unittest.TestCase):
     def test_mutating_tool_requires_approval_then_executes_once_and_non_replayable(self):
         self.svc.set_mode(Mode.ROOT)
         req = RuntimeTurnRequest(
-            conversation_id="conv-1", turn_id="u1", user_text="portu 9090 yap",
+            conversation_id="conv-1", turn_id="u1", user_text="portu değiştirme, önce incele",
             mode=Mode.ROOT, workspace_root=str(self.ws), model="gpt-6.2-sol",
         )
         self.assertTrue(self.rt.start_turn(req))
@@ -191,7 +191,7 @@ class CodexRuntimeSecurityTests(unittest.TestCase):
     def test_mode_downgrade_and_conversation_switch_revoke_pending_approval(self):
         self.svc.set_mode(Mode.ROOT)
         req = RuntimeTurnRequest(
-            conversation_id="conv-1", turn_id="u1", user_text="portu değiştir",
+            conversation_id="conv-1", turn_id="u1", user_text="portu değiştirme, önce incele",
             mode=Mode.ROOT, workspace_root=str(self.ws), model="gpt-6.2-sol",
         )
         self.assertTrue(self.rt.start_turn(req))
@@ -208,7 +208,7 @@ class CodexRuntimeSecurityTests(unittest.TestCase):
     def test_cancel_revokes_pending_and_prevents_stale_execution(self):
         self.svc.set_mode(Mode.ROOT)
         req = RuntimeTurnRequest(
-            conversation_id="conv-1", turn_id="u1", user_text="portu değiştir",
+            conversation_id="conv-1", turn_id="u1", user_text="portu değiştirme, önce incele",
             mode=Mode.ROOT, workspace_root=str(self.ws), model="gpt-6.2-sol",
         )
         self.assertTrue(self.rt.start_turn(req))

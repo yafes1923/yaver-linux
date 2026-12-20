@@ -21,7 +21,8 @@ from yaver_linux.actions.package_policy import (
     request_valid,
 )
 from yaver_linux.agent.contracts import ActionPlanStep, ExecutionPlan, RiskLevel, TrustBoundary
-from yaver_linux.agent.policy import PermissionGate, should_bypass_redundant_root_approval
+from yaver_linux.agent.policy import PermissionGate
+from authorization_query import runs_without_card
 from yaver_linux.agent.registry import CapabilityRegistry
 from yaver_linux.agent.system_admin import SystemAdminService
 from yaver_linux.agent.system_ops import SystemOpsService
@@ -81,14 +82,13 @@ class TestSharedRiskBasedAuthorization(unittest.TestCase):
         spec = self.registry.get("admin.rollback")
         verdict = assess_step_constitution("admin.rollback", {"op_id": "pwr-abc1234567"}, mode=Mode.ROOT)
         self.assertTrue(
-            should_bypass_redundant_root_approval(
+            runs_without_card(
                 "admin.rollback",
                 {"op_id": "pwr-abc1234567"},
                 mode=Mode.ROOT,
                 verdict=verdict,
                 spec=spec,
                 admin_service=self.admin,
-                allow_low_risk_root=True,
             )
         )
 
@@ -115,14 +115,13 @@ class TestSharedRiskBasedAuthorization(unittest.TestCase):
         spec = self.registry.get("admin.rollback")
         verdict = assess_step_constitution("admin.rollback", {"op_id": "drp-9999999999"}, mode=Mode.ROOT)
         self.assertFalse(
-            should_bypass_redundant_root_approval(
+            runs_without_card(
                 "admin.rollback",
                 {"op_id": "drp-9999999999"},
                 mode=Mode.ROOT,
                 verdict=verdict,
                 spec=spec,
                 admin_service=self.admin,
-                allow_low_risk_root=True,
             )
         )
 

@@ -95,7 +95,7 @@ class TestPhase4AgentFoundation(unittest.TestCase):
                 title_tr="Değiştir",
                 description_tr="Onaylı değişiklik",
                 category="test",
-                risk=RiskLevel.MEDIUM,
+                risk=RiskLevel.CRITICAL,
                 read_only=False,
                 idempotent=False,
                 requires_approval_in_root=True,

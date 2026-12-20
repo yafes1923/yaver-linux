@@ -91,6 +91,88 @@ class LearningV2DistillAndTokensTests(unittest.TestCase):
             finally:
                 st.close()
 
+    def test_diverse_complex_workflows_distill_and_transfer_across_restarts_and_providers(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "learning.sqlite3"
+            st = LearningStore(db)
+            try:
+                d = LearningDistiller(st)
+                # 1. Belge/dönüştürme + doğrulama
+                r_doc = d.ingest_turn(EpisodeInput(
+                    provider="codex",
+                    model_id="m",
+                    mode="root",
+                    goal_signature="Toplantı notunu docx ve pdf belgesine dönüştür",
+                    domain_tags=["office", "files"],
+                    tool_chain=[
+                        {"cap": "files.read_text", "ok": True, "verified": True, "read_only": True, "params": {"path": "a.md"}},
+                        {"cap": "office.create_document", "ok": True, "verified": True, "read_only": False},
+                        {"cap": "office.export_pdf", "ok": True, "verified": True, "read_only": False},
+                    ],
+                    outcome_class="first_attempt_success",
+                    verified=True,
+                    had_untrusted_input=False,
+                ))
+                self.assertTrue(r_doc["ok"])
+                # 2. Sistem tanılama
+                r_sys = d.ingest_turn(EpisodeInput(
+                    provider="codex",
+                    model_id="m",
+                    mode="root",
+                    goal_signature="Sistem performansını ve günlük kayıtlarını tanıla",
+                    domain_tags=["system"],
+                    tool_chain=[
+                        {"cap": "system.diagnose_performance", "ok": True, "verified": True, "read_only": True},
+                        {"cap": "system.journal_query", "ok": True, "verified": True, "read_only": True},
+                    ],
+                    outcome_class="first_attempt_success",
+                    verified=True,
+                    had_untrusted_input=False,
+                ))
+                self.assertTrue(r_sys["ok"])
+                # 3. Güvenli tekrarlı aday terfisi (alpha >= 3 -> active)
+                for _ in range(2):
+                    d.ingest_turn(EpisodeInput(
+                        provider="codex",
+                        model_id="m",
+                        mode="root",
+                        goal_signature="Araştırma yapıp belge yaz",
+                        domain_tags=["web", "office"],
+                        tool_chain=[
+                            {"cap": "web.search", "ok": True, "verified": True, "read_only": True},
+                            {"cap": "web.read_pages", "ok": True, "verified": True, "read_only": True},
+                            {"cap": "office.create_document", "ok": True, "verified": True, "read_only": False},
+                        ],
+                        outcome_class="first_attempt_success",
+                        verified=True,
+                        had_untrusted_input=True,
+                    ))
+            finally:
+                st.close()
+
+            # Uygulama yeniden açılışı ve sağlayıcı değişimi (codex -> antigravity_acp)
+            st2 = LearningStore(db)
+            try:
+                bridge2 = SharedLearningRuntimeBridge(st2)
+                adv_doc = bridge2.build_per_turn_advisory_context(
+                    provider="antigravity_acp",
+                    user_query="Bütçe özetini docx belgesine dönüştür",
+                    conversation_id="yeni-sohbet-1",
+                )
+                self.assertTrue(adv_doc["injected"], adv_doc)
+                adv_sys = bridge2.build_per_turn_advisory_context(
+                    provider="antigravity_acp",
+                    user_query="Sistem performans ve günlük sorununu tanıla",
+                    conversation_id="yeni-sohbet-2",
+                )
+                self.assertTrue(adv_sys["injected"], adv_sys)
+                active_scopes = {l["scope_key"] for l in st2.list_lessons(status="active")}
+                self.assertIn("office:document_convert_verify", active_scopes)
+                self.assertIn("system:diagnostic_verification_workflow", active_scopes)
+                self.assertIn("research:web_to_document_workflow", active_scopes)
+            finally:
+                st2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

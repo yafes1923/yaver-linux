@@ -147,13 +147,13 @@ class ConfigureWidgetTests(unittest.TestCase):
         self.assertIn(("Appearance", "dateDisplayFormat", 2), self.fake.writes)
 
     def test_capability_registered_as_reversible(self):
-        from yaver_linux.agent.policy import ORDINARY_REVERSIBLE_KDE_CAPABILITIES
+        from authorization_query import no_boundary
         from yaver_linux.agent.registry import CapabilityRegistry
         reg = CapabilityRegistry()
         self.s.register_capabilities(reg)
         self.assertIsNotNone(reg.get("kde.configure_widget"))
         self.assertIsNotNone(reg.get("kde.widget_settings"))
-        self.assertIn("kde.configure_widget", ORDINARY_REVERSIBLE_KDE_CAPABILITIES)
+        self.assertTrue(no_boundary("kde.configure_widget", {}))
 
 
 class AppearanceUndoTests(unittest.TestCase):
