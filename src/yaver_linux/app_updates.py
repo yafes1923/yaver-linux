@@ -86,14 +86,22 @@ MANAGED_APP_ENTRIES = (
     "assets",
     "tools",
     "packaging",
+    "docs",
     "pyproject.toml",
     "MANIFEST.in",
+    "lib_yaver_paths.sh",
     "kur.sh",
     "kaldir.sh",
     "install.sh",
     "uninstall.sh",
     "yaver",
     "README.md",
+    "CHANGELOG.md",
+    "SUPPORT.md",
+    "SECURITY.md",
+    "CONTRIBUTING.md",
+    "ARCHITECTURE.md",
+    "REQUIREMENTS.md",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
 )
@@ -607,13 +615,25 @@ class AppUpdateManager:
 
         level = str(manifest.get("update_level") or "normal").strip().lower()
         if level not in UPDATE_LEVEL_LABELS_TR:
-            level = "normal"
+            info = AppReleaseInfo(
+                current_version=self.current_version,
+                available_version=ver_str,
+                update_available=False,
+                checked_at=checked_at,
+                signature_verified=False,
+                mandatory_verified=False,
+                error=f"Manifestoda tanınmayan güncelleme türü ({level}); güvenlik nedeniyle reddedildi.",
+            )
+            with self._lock:
+                self.state["last_check"] = info.to_dict()
+                self._save_state()
+            return info
 
         archive_info = manifest.get("archive") if isinstance(manifest.get("archive"), dict) else {}
         archive_name = str(archive_info.get("filename") or "").strip()
         archive_sha256 = str(archive_info.get("sha256") or "").strip().lower()
         archive_size = int(archive_info.get("size") or 0)
-        archive_url = assets.get(archive_name, "") or str(archive_info.get("url") or "").strip()
+        archive_url = assets.get(archive_name, "")  # Yalnız bu sürümün kendi GitHub Release varlığı kabul edilir
         sbom_info = manifest.get("sbom") if isinstance(manifest.get("sbom"), dict) else {}
         sbom_url = assets.get(str(sbom_info.get("filename") or ""), "")
         notes_tr = str(manifest.get("notes_tr") or body_notes or "").strip()
@@ -741,14 +761,29 @@ class AppUpdateManager:
             if not src.exists():
                 continue
             dst = self.app_root / entry
-            if dst.is_dir():
-                shutil.rmtree(dst)
-            elif dst.exists() or dst.is_symlink():
-                dst.unlink()
             if src.is_dir():
-                shutil.copytree(src, dst, symlinks=False)
+                tmp_new = self.app_root / f".{entry}.yaver-new"
+                tmp_old = self.app_root / f".{entry}.yaver-old"
+                for stale in (tmp_new, tmp_old):
+                    if stale.is_dir():
+                        shutil.rmtree(stale)
+                    elif stale.exists() or stale.is_symlink():
+                        stale.unlink()
+                shutil.copytree(src, tmp_new, symlinks=False)
+                if dst.exists() or dst.is_symlink():
+                    os.replace(dst, tmp_old)
+                try:
+                    os.replace(tmp_new, dst)
+                except Exception:
+                    if tmp_old.exists() and not dst.exists():
+                        os.replace(tmp_old, dst)
+                    raise
+                if tmp_old.is_dir():
+                    shutil.rmtree(tmp_old, ignore_errors=True)
             else:
-                shutil.copy2(src, dst)
+                tmp_file = dst.with_name(f".{dst.name}.yaver-new")
+                shutil.copy2(src, tmp_file)
+                os.replace(tmp_file, dst)
 
     def install_update(
         self,

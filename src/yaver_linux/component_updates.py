@@ -72,7 +72,7 @@ CATALOG = (
     Component("piper-models", "Piper sesleri", "Yerel Türkçe ses ağırlıkları",
               "https://huggingface.co/rhasspy/piper-voices", dependencies="Piper"),
     Component("pocket-tts", "Pocket TTS", "Ayrı ses ortamındaki yerel ses sentezi",
-              "pocket-tts", "pypi", "pocket-tts", "Ayrı Python ortamı ve Türkçe ses modeli"),
+              "pocket-tts", "pypi", "pocket-tts", "Ayrı Python ortamı, pocket-tts-turkish ve Türkçe ses modeli"),
     Component("pocket-models", "Pocket TTS modelleri", "Ayrı ses ortamındaki model ağırlıkları",
               "https://huggingface.co/wite-tech/pocket-tts-turkish", dependencies="Pocket TTS"),
     Component("PySide6", "PySide6", "QML ve Qt Python bağları", "PySide6", "pypi", "PySide6",
@@ -109,6 +109,28 @@ PYTHON_DEPS_PURPOSES = {
 }
 PYTHON_DEPS = tuple(PYTHON_DEPS_PURPOSES.keys())
 CATALOG += tuple(Component(p, p, PYTHON_DEPS_PURPOSES[p], p, "pypi", p) for p in PYTHON_DEPS)
+
+
+# Rows the owner can act on or must know about. The rest follow a parent (models, the browser build), come with the
+# distribution, or are libraries Yaver keeps current itself; those appear only while they need attention.
+PRIMARY_COMPONENTS = frozenset({
+    "yaver-app", "yaver-helpers", "yaver-muhafiz-erisim", "guardian-feeds", "computer-use", "playwright", "codex", "agy",
+    "faster-whisper", "piper-tts", "pocket-tts", "PySide6",
+})
+
+
+def needs_attention(row):
+    """A supporting component is shown while the owner can update it or its check failed."""
+    if row.get("central_managed"):
+        return bool(row.get("updatable"))
+    if row.get("ownership_kind") == "system_pacman" or row.get("ownership_kind") == "bundled":
+        return False  # updated with the system, or together with the component it belongs to
+    return bool((row.get("compatibility") or {}).get("eligible"))
+
+
+def visible_rows(rows):
+    return [row for row in rows if (row.get("id") in PRIMARY_COMPONENTS and row.get("ownership_kind") != "not_installed")
+            or needs_attention(row)]
 
 
 def utc():
@@ -357,11 +379,18 @@ def inventory(root=INSTALL, values=None, *, playwright_root=None, python_exe=Non
         elif key == "pocket-tts":
             ownership_kind = "separate_venv"
             pocket_py = _resolve_pocket_python(values)
+            has_turkish_pkg = False
             if pocket_py:
                 sites = list(pocket_py.parent.parent.glob("lib/python*/site-packages"))
-                distributions = metadata.distributions(name="pocket-tts", path=[str(p) for p in sites])
+                site_strs = [str(p) for p in sites]
+                distributions = metadata.distributions(name="pocket-tts", path=site_strs)
                 installed = next((str(dist.version) for dist in distributions), "")
-            owner = "Ayrı ses ortamı (.venv)" if installed else "Kurulu değil veya sürüm okunamadı"
+                tr_dists = metadata.distributions(name="pocket-tts-turkish", path=site_strs)
+                has_turkish_pkg = any(True for _ in tr_dists)
+            if installed and not has_turkish_pkg:
+                owner = "Ayrı ses ortamı (.venv · pocket-tts-turkish eksik)"
+            else:
+                owner = "Ayrı ses ortamı (.venv)" if installed else "Kurulu değil veya sürüm okunamadı"
         elif key == "playwright":
             ownership_kind = "jarvis_overlay"
             from .playwright_updates import ROOT, baseline_site, read_active
@@ -695,6 +724,9 @@ class ComponentUpdates:
             # Upstream is ahead, but Arch/CachyOS repositories do not ship it yet: nothing to install now,
             # and a partial/foreign install would break the rolling system.
             status = "Üst kaynakta yeni sürüm var; dağıtım deposuna henüz gelmedi"
+        elif available_v > installed_v and row["id"] == "computer-use" and avail not in DIGESTS:
+            # Yaver installs only reviewed builds; offering this one would end in a digest error.
+            status = f"{avail} incelemede; kurulu sürüm kullanılıyor"
         elif available_v > installed_v:
             status = "Yeni sürüm var"
         elif available_v < installed_v:
@@ -1077,9 +1109,33 @@ class ComponentUpdates:
             self.save()
             self.prune()
 
+    def first_install_available(self):
+        """True only when no version was ever selected; an unreadable or damaged selector is not a fresh install."""
+        return not os.path.lexists(self.root / "current") and platform.machine() == "x86_64"
+
+    def install_first(self):
+        """Fetch the newest build this Yaver version reviewed. Only an explicit user action calls this."""
+        tag = max(DIGESTS, key=version_key)
+        with DesktopInputLease():
+            if not self.first_install_available():
+                raise ValueError("Computer Use için daha önce seçilmiş bir sürüm var; ilk kurulum yapılmadı.")
+            if not self.idle():
+                raise BlockingIOError("Etkin iş bitene kadar kurulum bekliyor.")
+            if self.root.is_symlink():
+                raise ValueError("Yönetilen kurulum dizini geçersiz.")
+            self.root.mkdir(parents=True, mode=0o700, exist_ok=True)
+            _, path = self.prepare({"available": tag, "digest": DIGESTS[tag],
+                                    "asset": f"https://github.com/agent-sh/computer-use-linux/releases/download/{tag}/{ASSET}"})
+            self.tester(path)
+            write_file(self.root / "current", tag + "\n")
+            self._record(old="", new=tag, action="first_install", outcome="Kuruldu ve doğrulandı")
+            self._row().update(installed=tag, status="Kurulum doğrulandı")
+            self.save()
+        return tag
+
     def install(self, *, automatic=False, accept_tradeoff=False):
         row = self._row()
-        if automatic and (row.get("available") == "v0.7.68" or row.get("prerelease") or any(
+        if automatic and (row.get("prerelease") or any(
                 note.startswith(("Güvenlik", "Kritik", "Geriye uyumsuz", "Uyumluluk", "Portal"))
                 for note in row.get("highlights", []))):
             raise ValueError("Bu sürüm açık kullanıcı onayı gerektirir.")

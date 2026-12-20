@@ -73,7 +73,12 @@ EXCLUDED_NAMES = frozenset({
     "dist",
     "build",
 })
-EXCLUDED_SUFFIXES = (".pyc", ".pyo", ".pem", ".key", ".p12", ".sqlite3", ".sqlite3-wal", ".sqlite3-shm")
+EXCLUDED_SUFFIXES = (
+    ".pyc", ".pyo", ".pem", ".key", ".p12", ".pfx", ".jks",
+    ".sqlite3", ".sqlite3-wal", ".sqlite3-shm",
+    ".db", ".db-wal", ".db-shm", ".hmac_key", ".cookies",
+)
+EXCLUDED_FILENAMES = frozenset({".env", "preferences.json", "cookies.txt"})
 
 
 def _parse_pyproject_dependencies(pyproject_path: Path) -> list[str]:
@@ -178,7 +183,7 @@ def build_release_archive(
                 rel = file_path.relative_to(repo_root)
                 if any(part in EXCLUDED_NAMES for part in rel.parts):
                     continue
-                if file_path.name.endswith(EXCLUDED_SUFFIXES):
+                if file_path.name in EXCLUDED_FILENAMES or file_path.name.startswith(".env.") or file_path.name.endswith(EXCLUDED_SUFFIXES):
                     continue
                 raw = file_path.read_bytes()
                 rel_posix = rel.as_posix()
@@ -208,6 +213,7 @@ def prepare_release_bundle(
     output_dir: Path,
     key_id: str = "yaver-release-2026-primary",
     base_download_url: str = "",
+    allow_empty_trust_root: bool = False,
 ) -> dict:
     version = str(version or "").strip().lstrip("vV")
     if not is_stable_semver(version):
@@ -222,6 +228,14 @@ def prepare_release_bundle(
     except ValueError as exc:
         if "Git deposu içinde" in str(exc):
             raise
+
+    if not allow_empty_trust_root:
+        from yaver_linux.release_trust_root import TRUSTED_RELEASE_PUBLIC_KEYS
+        if not str(TRUSTED_RELEASE_PUBLIC_KEYS.get(key_id) or "").strip():
+            raise ValueError(
+                f"Güvenlik engeli: release_trust_root.py içindeki TRUSTED_RELEASE_PUBLIC_KEYS[{key_id!r}] boş! "
+                "Gerçek sürüm öncesi açık Ed25519 anahtarını gömün (yalnız test için allow_empty_trust_root=True)."
+            )
 
     output_dir.mkdir(parents=True, exist_ok=True)
     archive_name = f"yaver-linux-{version}.tar.gz"
@@ -334,6 +348,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--public-key", type=Path, help="Doğrulama için Ed25519 açık anahtarı (.pem)")
     parser.add_argument("--key-id", default="yaver-release-2026-primary", help="Güven kökü anahtar kimliği")
     parser.add_argument("--output-dir", type=Path, help="Çıktı dizini (varsayılan: .dev/release-staging/v<sürüm>)")
+    parser.add_argument("--allow-empty-trust-root", action="store_true", help="Yalnız test için boş güven köküyle paketlemeye izin ver")
     args = parser.parse_args(argv)
 
     if args.generate_keypair:
@@ -371,6 +386,7 @@ def main(argv: list[str] | None = None) -> int:
         public_key_path=args.public_key,
         output_dir=out_dir,
         key_id=args.key_id,
+        allow_empty_trust_root=bool(args.allow_empty_trust_root),
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     print("\nNot: Gerçek git tag veya GitHub Release otomatik oluşturulmadı.")

@@ -1,0 +1,26 @@
+name: Özellik Önerisi
+description: Yaver Linux için yeni bir özellik veya iyileştirme önerin.
+title: "[Öneri] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Hangi sorunu çözüyor?
+      description: Günlük kullanımda karşılaştığınız ihtiyacı kısaca açıklayın.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Önerilen Çözüm
+      description: Özelliğin nasıl çalışmasını istersiniz?
+    validations:
+      required: true
+  - type: checkboxes
+    id: principles
+    attributes:
+      label: Temel İlkeler Kontrolü
+      options:
+        - label: Ücretli API zorunluluğu getirmiyor.
+        - label: Kullanıcı gizliliği ve güvenlik sınırlarıyla (Yalnız Öneri / Tam Yetki / Polkit) uyumlu.

@@ -1,21 +1,21 @@
-# Maintainer: Yaver Linux Owner
-# Native Arch/CachyOS package for Yaver Linux scoped privileged helpers.
-# Installs root-owned zipapps and Polkit policies; never weakens pacman signature verification.
+# Maintainer: Yaver Linux (yafes1923)
+# Arch/CachyOS paketi — kapsamlı Polkit yetkili yardımcıları.
+# pacman imza zorunluluğu (SigLevel = Required) asla zayıflatılmaz.
 
 pkgname=yaver-linux-helpers
-pkgver=0.4.0
+pkgver=0.1.0  # İlk kararlı sürümde pyproject.toml ile eşitlenecek (ör. 1.0.0)
 pkgrel=1
-pkgdesc="Scoped Polkit privileged helpers (package management and system administration) for Yaver Linux"
+pkgdesc="Yaver Linux için kapsamlı Polkit yetkili yardımcıları (paket ve sistem yönetimi)"
 arch=('any')
 url="https://github.com/yafes1923/yaver-linux"
-license=('custom')
+license=('GPL-3.0-or-later')
 depends=('python>=3.12' 'polkit' 'pacman' 'snapper')
 optdepends=(
-  'snap-pac: native pre-update snapshot integration'
-  'limine-snapper-sync: Limine boot recovery verification'
-  'power-profiles-daemon: user-scope power profile management'
+  'snap-pac: güncelleme öncesi otomatik anlık görüntü entegrasyonu'
+  'limine-snapper-sync: Limine açılış kurtarma doğrulaması'
+  'power-profiles-daemon: kullanıcı alanı güç profili yönetimi'
 )
-# Built from local verified source tree via YAVER_SRC_ROOT (default: parent of packaging/).
+# Yerel doğrulanmış kaynak ağacından YAVER_SRC_ROOT üzerinden derlenir (varsayılan: packaging/ üst dizini).
 source=()
 sha256sums=()
 

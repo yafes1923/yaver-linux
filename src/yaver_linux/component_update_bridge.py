@@ -67,7 +67,7 @@ def detect_codex_install_method(codex_bin: Path | None = None) -> dict[str, str]
 
 from .computer_use import INSTALL
 from .component_updates import (PERFORMANCE_METHOD, ComponentUpdates, component_state_lock,
-                                important_updates, inventory, utc, version_key)
+                                important_updates, inventory, utc, version_key, visible_rows)
 from .plain_turkish import humanize_error
 from .playwright_updates import ROOT as PLAYWRIGHT_ROOT, VERSION_RE, PlaywrightUpdates, _version_key
 
@@ -164,6 +164,10 @@ class ComponentUpdateBridge(QObject):
         return self._service.state["rows"]
 
     @Property("QVariantList", notify=changed)
+    def visibleRows(self):
+        return visible_rows(self._service.state["rows"])
+
+    @Property("QVariantList", notify=changed)
     def history(self):
         return self._service.state["history"]
 
@@ -194,6 +198,18 @@ class ComponentUpdateBridge(QObject):
     @Property(bool, notify=changed)
     def candidateReady(self):
         return self._allowed and computer_use_candidate_ready(self._service._row())
+
+    @Property(bool, notify=changed)
+    def firstInstallReady(self):
+        return self._allowed and self._service.first_install_available()
+
+    @Slot()
+    def installFirst(self):
+        if self.firstInstallReady and self._idle():
+            self._run("Masaüstü denetimi indiriliyor ve doğrulanıyor…", self._install_first, changing=True)
+
+    def _install_first(self):
+        return f"Masaüstü denetimi {self._service.install_first()} kuruldu ve doğrulandı."
 
     @Property(str, notify=changed)
     def browserUpdateReason(self):

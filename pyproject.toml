@@ -4,18 +4,23 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "yaver-linux"
-version = "0.1.0"
+version = "0.1.0"  # İlk kararlı sürümde tools/yaver_release_pipeline.py ile 1.0.0'a eşitlenecek
 license = {text = "GPL-3.0-or-later"}
 description = "Yaver Linux — Türkçe, yerel kontrol odaklı açık kaynak KDE masaüstü asistanı"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
     "PySide6>=6.8,<7",
     "psutil>=6,<8",
+    # 10 çekirdek/ajan modülü (attachments, documents, files, media_generation, vb.) ve CI testleri kullanır
+    "Pillow>=10.0",
+    # ui/holographic_face.py (app.py başlangıcında yüklenir) doğrudan kullanır
+    "numpy>=2.0",
+    # venv_updater.py doğrudan kullanır
+    "packaging>=24",
 ]
 
 [project.optional-dependencies]
-# Core GUI and research run without optional extras; optional features degrade gracefully.
-# Note: AT-SPI2 / PyGObject (`gi`) is provided by the distro package (`python-gobject`) on Linux.
+# Not: AT-SPI2 / PyGObject (`gi`) dağıtım paketinden (`python-gobject`) gelir.
 voice = [
     "faster-whisper>=1.2,<2",
     "piper-tts>=1.3,<2",
@@ -32,9 +37,14 @@ ocr = [
 web = [
     "trafilatura>=1.12",
 ]
-# Guardian file scanning engine (YARA-Forge rules). ClamAV is a distro package (pacman -S clamav), not a pip one.
+# Muhafız dosya tarama motoru ve YARA-Forge Ed25519 imza doğrulaması.
+# ClamAV bir sistem paketidir (pacman -S clamav), pip paketi değildir.
 guardian = [
     "yara-x>=1.0,<2",
+    "cryptography>=42",
+]
+chirp3 = [
+    "google-cloud-texttospeech>=2.20",
 ]
 all = [
     "yaver-linux[voice,browser,ocr,web,guardian]",

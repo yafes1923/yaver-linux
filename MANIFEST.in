@@ -1,7 +1,18 @@
-include README.md ARCHITECTURE.md REQUIREMENTS.md SECURITY.md CONTRIBUTING.md LICENSE THIRD_PARTY_NOTICES.md
-include yaver kur.sh install.sh kaldir.sh uninstall.sh
+include README.md ARCHITECTURE.md REQUIREMENTS.md SECURITY.md CONTRIBUTING.md CHANGELOG.md SUPPORT.md LICENSE THIRD_PARTY_NOTICES.md
+include yaver kur.sh install.sh kaldir.sh uninstall.sh lib_yaver_paths.sh
 recursive-include assets *.png *.svg
+recursive-include docs *.md
 recursive-include docs/screenshots *.png
 recursive-include packaging *
 recursive-include tests *.py
 recursive-include tools *.py
+include tools/yaver-bilgisayar-denetimi
+prune .agents
+prune .codex
+prune .claude
+prune .org-hazirlik
+prune .dev
+prune .runtime
+prune .tools
+prune .models
+prune .venv

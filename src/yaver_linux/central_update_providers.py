@@ -455,15 +455,18 @@ def inspect_guardian_feeds_component(runtime_dir: Path, *, allow_network: bool =
     st = mgr.get_state()
     feeds = st.get("feeds") or {}
     enabled_feeds = [
-        meta for meta in feeds.values()
-        if isinstance(meta, dict) and str(meta.get("status") or "") not in ("disabled", "skipped")
+        meta for name, meta in feeds.items()
+        if isinstance(meta, dict) and (name != "yara_forge_core" or st.get("yara_forge_enabled", True)) and str(meta.get("status") or "") not in (
+            "disabled", "skipped", "optional_key_required", "not_installed", "not_checked")
     ]
     total = len(enabled_feeds) or len(feeds) or 6
     fresh = sum(1 for meta in enabled_feeds if str(meta.get("status") or "") == "ok")
     stale_count = max(0, total - fresh)
     latest_ts = str(st.get("last_success_at") or st.get("last_attempt_at") or "")
 
-    due = bool(mgr.is_update_due() or stale_count > 0 or fresh == 0)
+    # The background service renews these on its own; only a real failure or delay asks for the owner's attention.
+    late = mgr.overdue_tr()
+    due = bool(late or stale_count > 0 or fresh == 0)
     installed = f"{fresh}/{total} kaynak" + (f" · {latest_ts[:10]}" if latest_ts else "")
     available = f"{total}/{total} güncel" if due else installed
     status = "Yeni sürüm var" if due else "Güncel"
@@ -485,7 +488,7 @@ def inspect_guardian_feeds_component(runtime_dir: Path, *, allow_network: bool =
         "has_backup": bool(st.get("has_previous_backup", True)),
         "stale": stale_count > 0 and fresh == 0,
         "checked": latest_ts,
-        "highlights": ["Güvenlik: Tehdit ve CVE veritabanı yenilenmeye hazır."] if due else [],
+        "highlights": [late or f"Güvenlik: {stale_count} kaynak yenilenemedi; saatlik yeniden deneniyor."] if due else [],
         "source_label": "Arch Security Tracker, CISA KEV, URLhaus, ThreatFox, Feodo, OpenPhish",
         "update_reason_tr": "Atomik güncelleme, öz-test ve hata durumunda otomatik geri alma · Yeniden başlatma gerektirmez",
         "url": "https://security.archlinux.org/",
@@ -594,6 +597,12 @@ def update_guardian_feeds_atomic(runtime_dir: Path) -> str:
     res = GuardianFeedManager(runtime_dir).update_feeds(force=True, allow_network=True)
     if not res.get("ok") and not res.get("offline_fallback"):
         raise ValueError(str(res.get("error_tr") or "Güvenlik veritabanları güncellenemedi; önceki sürüm korundu."))
-    updated_n = int(res.get("updated_count") or 0)
-    unchanged_n = int(res.get("unchanged_count") or 0)
-    return f"Güvenlik Veritabanları doğrulandı ({updated_n} güncellendi, {unchanged_n} güncel)."
+    if res.get("skipped") or res.get("offline"):
+        raise ValueError("Güvenlik veritabanları şimdi yenilenmedi (anahtarlık kilitli veya ağ kapalı); önceki sürüm korundu.")
+    rows = [r for r in res.get("source_results") or [] if isinstance(r, dict)]
+    failed = [str(r.get("label_tr") or r.get("id")) for r in rows if r.get("status") == "failed"]
+    if rows and len(failed) == len(rows):
+        raise ValueError("Hiçbir güvenlik kaynağına ulaşılamadı; önceki sürüm korundu.")
+    done = sum(1 for r in rows if r.get("status") == "ok")
+    return f"Güvenlik veritabanları yenilendi ve doğrulandı ({done}/{len(rows)} kaynak)." + (
+        f" Yenilenemeyen: {', '.join(failed)}; eski verisi korunuyor." if failed else "")

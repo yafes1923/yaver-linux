@@ -22,7 +22,7 @@ venv/
 .cache/
 .pytest_cache/
 
-# Veritabanları, anahtarlar ve gizli/kişisel dosyalar
+# Veritabanları, anahtarlar, sertifikalar ve gizli/kişisel dosyalar
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm
@@ -32,11 +32,23 @@ venv/
 *.hmac_key
 *.key
 *.pem
+*.p12
+*.pfx
+*.jks
+client_secret*.json
+*service-account*.json
+*.cookies
+cookies.txt
+storage_state*.json
 .env
 .env.*
 preferences.json
 
 # Yerel geliştirme raporları, ajan talimatları ve devir kayıtları (yerel diskte korunur)
+.agents/
+.codex/
+.claude/
+.org-hazirlik/
 AGENTS.md
 CLAUDE.md
 CLAUDE_KALITE_RAPORU.md

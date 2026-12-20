@@ -1,0 +1,47 @@
+name: Hata Bildirimi
+description: Yaver Linux'ta karşılaştığınız bir sorunu bildirin.
+title: "[Hata] "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Lütfen **API anahtarı, parola, kişisel belge veya özel dosya yolu** eklemeyin.
+        Güvenlik açığı bildirmek için lütfen herkese açık Issue yerine `SECURITY.md` yönergelerini kullanın.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Sorunun Özeti
+      description: Ne oldu ve ne olmasını bekliyordunuz?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Tekrarlama Adımları
+      placeholder: |
+        1. ...
+        2. ...
+        3. Görülen hata ...
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Dağıtım, Masaüstü ve Python Sürümü
+      placeholder: "Örn. CachyOS · KDE Plasma 6.8 (Wayland) · Python 3.14"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Yaver Linux Sürümü / Commit
+      placeholder: "Örn. v1.0.0"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Anonimleştirilmiş Hata Çıktısı (İsteğe Bağlı)
+      description: Kişisel yol (`/home/...`), kullanıcı adı ve anahtarları temizleyerek yapıştırın.
+      render: text

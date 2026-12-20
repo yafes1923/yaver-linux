@@ -55,10 +55,11 @@ MANUAL_GUIDED_VENV_PACKAGES = frozenset({
     "faster-whisper",
     "playwright",
     "pocket-tts",
+    "pocket-tts-turkish",
 })
 
 # Packages managed in a dedicated separate virtualenv (e.g. Pocket TTS voice environment)
-SEPARATE_VENV_PACKAGES = frozenset({"pocket-tts"})
+SEPARATE_VENV_PACKAGES = frozenset({"pocket-tts", "pocket-tts-turkish"})
 
 # Packages whose C-extensions / Qt runtime are actively loaded by the GUI process itself
 GUI_RUNTIME_PACKAGES = frozenset({"PySide6", "shiboken6"})
@@ -82,6 +83,7 @@ _MODULE_IMPORT_NAMES: dict[str, tuple[str, ...]] = {
     "certifi": ("certifi",),
     "yara-x": ("yara_x",),
     "pocket-tts": ("pocket_tts",),
+    "pocket-tts-turkish": ("pocket_tts_turkish",),
 }
 
 ALL_UPDATABLE_VENV_PACKAGES = LOW_RISK_AUTO_PACKAGES | MANUAL_GUIDED_VENV_PACKAGES
@@ -125,6 +127,7 @@ _SMOKE_IMPORTS: dict[str, str] = {
         "print(m.version('yara-x'))"
     ),
     "pocket-tts": "import pocket_tts; print(getattr(pocket_tts, '__name__', 'pocket_tts'))",
+    "pocket-tts-turkish": "import pocket_tts_turkish; print(getattr(pocket_tts_turkish, '__name__', 'pocket_tts_turkish'))",
 }
 
 
