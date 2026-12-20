@@ -1,6 +1,6 @@
 # Computer Use V2 · KDE Plasma Wayland
 
-Yerel KDE Plasma Wayland arayüzünde V2 varsayılandır. Diğer oturumlarda ve tanınmayan ayar değerlerinde V1 seçilir. Yaver başlarken `YAVER_INPUT_ENGINE=v2 yaver` ile KWin üzerinden yeniden doğrulamayı, `YAVER_INPUT_ENGINE=v1 yaver` ile önceki yolu seçebilirsiniz. Değişken yalnızca başlatılan sürece uygulanır. Motor seçimi kullanıcıya izin vermez ve Portal kaydı oluşturmaz.
+19 Aralık 2026 itibarıyla yerel KDE Plasma Wayland varsayılanı V3'tür (bkz. `COMPUTER_USE_V3.md`); V2 `YAVER_INPUT_ENGINE=v2` ile yedek olarak kalır. Bu belge V2'nin 18 Aralık durumunu anlatır. Önceden: Yerel KDE Plasma Wayland arayüzünde V2 varsayılandı. Diğer oturumlarda ve tanınmayan ayar değerlerinde V1 seçilir. Yaver başlarken `YAVER_INPUT_ENGINE=v2 yaver` ile KWin üzerinden yeniden doğrulamayı, `YAVER_INPUT_ENGINE=v1 yaver` ile önceki yolu seçebilirsiniz. Değişken yalnızca başlatılan sürece uygulanır. Motor seçimi kullanıcıya izin vermez ve Portal kaydı oluşturmaz.
 
 ## İşleyiş
 

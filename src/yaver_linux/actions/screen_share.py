@@ -404,6 +404,11 @@ class ScreenCastTransport(QtPortalTransport):
         watcher.finished.connect(lock_known)
 
 
+# 4 fps made every frame request wait for the next 250 ms slot. Measured 2026-12-20 at 12 fps: still screen
+# 225 -> 1 ms, changing screen 142 -> 46 ms, for ~6 % of one core while frames are read (idle: paused).
+LIVE_FPS = 12
+
+
 class FrameJob(QThread):
     result = Signal(int, dict)
 
@@ -606,7 +611,7 @@ class ScreenShareSession(PortalSession):
                     self.fd,
                     self.streams[0][0],
                     serial=self.streams[0][1].get('pipewire-serial'),
-                    fps=4,
+                    fps=LIVE_FPS,
                     binary=self.frames.binary,
                 )
             except Exception:
@@ -767,7 +772,7 @@ class ScreenShareSession(PortalSession):
                     self.fd,
                     self.streams[0][0],
                     serial=self.streams[0][1].get('pipewire-serial'),
-                    fps=4,
+                    fps=LIVE_FPS,
                     binary=self.frames.binary,
                 )
                 got = self._live_stream.latest_frame(max_age_s=1.5, wait_timeout_s=1.4)
@@ -780,6 +785,21 @@ class ScreenShareSession(PortalSession):
                 pass
         self.mark_frame_verified(False, 'PipeWire akışı kurtarılamadı; yeniden ekran paylaşımı izni gerekebilir.')
         return False
+
+    def lift_user_revocation(self) -> bool:
+        """A new owner instruction in Root mode ends the previous turn's "Kontrolü durdur" decision.
+
+        The stop stays binding for the rest of the turn in which it was pressed; it no longer outlives that
+        task for the whole process lifetime (which turned every later desktop step into an approval card).
+        """
+        if not self.control_revoked:
+            return False
+        self.control_revoked = False
+        try:
+            self.changed.emit()
+        except Exception:
+            pass
+        return True
 
     def disable_control(self, reason: str = 'Fiziksel kontrol durduruldu', *, user_initiated: bool = True) -> None:
         """Immediately disable physical control while preserving observation-only screen share if active.
@@ -816,6 +836,13 @@ class ScreenShareSession(PortalSession):
     def live_frame_seq(self) -> int:
         stream = getattr(self, '_live_stream', None)
         return int(stream.seq) if stream is not None else 0
+
+    def settled_frame(self, *, cancel=None):
+        """The buffered frame if the shared screen is still and it is current; None otherwise."""
+        stream = getattr(self, '_live_stream', None)
+        if not self.active or self.locked or self.fd < 0 or stream is None:
+            return None
+        return stream.settled_frame(cancel=cancel)
 
     def latest_frame(self, *, max_age_s: float = 1.0, wait_after_seq: int | None = None, wait_timeout_s: float = 0.45, cancel=None):
         """Return (seq, ts_mono, raw_bytes) from the continuous local PipeWire buffer if running."""

@@ -56,7 +56,7 @@ SurfaceCard {
             onToggled: backend.voice.setWakeWordShowWindow(checked)
         }
         Text { text: "Asistanın sesi"; color: theme.textSecondary }
-        UiCombo {
+        UiCombo { label: "Asistanın sesi"
             objectName: "assistantVoice"
             Layout.fillWidth: true
             model: (typeof setupWizard === "undefined" || setupWizard.pocketAvailable)
@@ -93,7 +93,7 @@ SurfaceCard {
                 }
                 RowLayout {
                     Layout.fillWidth: true; spacing: 8
-                    UiCombo {
+                    UiCombo { label: "Chirp 3 sesi"
                         id: chirp3VoiceSelector
                         objectName: "chirp3VoiceSelector"
                         Layout.fillWidth: true
@@ -173,7 +173,7 @@ SurfaceCard {
         RowLayout {
             Layout.fillWidth: true
             spacing: 8
-            UiCombo { id: output; objectName: "voiceOutputDevice"; Layout.fillWidth: true; model: backend.voice.outputs; currentIndex: indexOfValue(backend.voice.outputDevice); textRole: "name"; valueRole: "id"; onActivated: backend.voice.selectOutputDevice(currentValue || "") }
+            UiCombo { label: "Ses çıkış aygıtı"; id: output; objectName: "voiceOutputDevice"; Layout.fillWidth: true; model: backend.voice.outputs; currentIndex: indexOfValue(backend.voice.outputDevice); textRole: "name"; valueRole: "id"; onActivated: backend.voice.selectOutputDevice(currentValue || "") }
             ActionButton { objectName: "refreshAudioDevicesBtn"; text: "Yenile"; quiet: true; onClicked: backend.voice.refreshDevices() }
         }
         RowLayout {
@@ -257,14 +257,14 @@ SurfaceCard {
         ColumnLayout {
             objectName: "advancedVoiceSettings"; visible: detailed.checked; Layout.fillWidth: true; spacing: 12
             Text { text: "Konuşma motoru"; color: theme.textSecondary }
-            UiCombo { objectName: "ttsEngineSelector"; Layout.fillWidth: true; model: ["Pocket TTS Turkish · Varsayılan", "Piper · Yedek", "Google Chirp 3 HD · Doğal Bulut"]; currentIndex: backend.voice.ttsEngine === "chirp3" ? 2 : (backend.voice.ttsEngine === "piper" ? 1 : 0); onActivated: backend.voice.selectEngine(currentIndex === 2 ? "chirp3" : (currentIndex === 0 ? "pocket" : "piper"), backend.voice.pocketVoice) }
-            UiCombo { objectName: "pocketVoiceSelector"; Layout.fillWidth: true; visible: backend.voice.ttsEngine === "pocket"; model: ["male_1", "male_2", "male_3", "female_1", "female_2", "female_3"]; currentIndex: Math.max(0,model.indexOf(backend.voice.pocketVoice)); onActivated: backend.voice.selectEngine("pocket",currentText) }
+            UiCombo { label: "Konuşma motoru"; objectName: "ttsEngineSelector"; Layout.fillWidth: true; model: ["Pocket TTS Turkish · Varsayılan", "Piper · Yedek", "Google Chirp 3 HD · Doğal Bulut"]; currentIndex: backend.voice.ttsEngine === "chirp3" ? 2 : (backend.voice.ttsEngine === "piper" ? 1 : 0); onActivated: backend.voice.selectEngine(currentIndex === 2 ? "chirp3" : (currentIndex === 0 ? "pocket" : "piper"), backend.voice.pocketVoice) }
+            UiCombo { label: "Pocket sesi"; objectName: "pocketVoiceSelector"; Layout.fillWidth: true; visible: backend.voice.ttsEngine === "pocket"; model: ["male_1", "male_2", "male_3", "female_1", "female_2", "female_3"]; currentIndex: Math.max(0,model.indexOf(backend.voice.pocketVoice)); onActivated: backend.voice.selectEngine("pocket",currentText) }
             Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: backend.voice.engineStatus; color: theme.muted }
             Text { text: "Konuşma tanıma motoru"; color: theme.textSecondary }
-            UiCombo { objectName: "sttEngineSelector"; Layout.fillWidth: true; model: ["Yerel · Whisper", "OpenAI API · Her kayıtta ücret/onay", "Otomatik · Önce yerel, bulut için açık onay"]; currentIndex: backend.voice.sttEngine === "openai" ? 1 : backend.voice.sttEngine === "auto" ? 2 : 0; onActivated: backend.voice.selectSttEngine(["local","openai","auto"][currentIndex]) }
+            UiCombo { label: "Konuşma tanıma motoru"; objectName: "sttEngineSelector"; Layout.fillWidth: true; model: ["Yerel · Whisper", "OpenAI API · Her kayıtta ücret/onay", "Otomatik · Önce yerel, bulut için açık onay"]; currentIndex: backend.voice.sttEngine === "openai" ? 1 : backend.voice.sttEngine === "auto" ? 2 : 0; onActivated: backend.voice.selectSttEngine(["local","openai","auto"][currentIndex]) }
             Text { text: "Yerel STT modeli ve dil"; color: theme.textSecondary }
-            UiCombo { id: sttModelChoice; objectName: "sttModelSelector"; Layout.fillWidth: true; model: backend.voice.sttModels; textRole: "name"; valueRole: "id"; currentIndex: backend.voice.sttModelIndex; displayText: currentIndex < 0 ? "Özel model yolu: " + backend.voice.sttModel : currentText }
-            UiCombo { id: sttLanguageChoice; objectName: "sttLanguageSelector"; Layout.fillWidth: true; model: ["Türkçe · tr (önerilen)", "Otomatik dil algılama", "İngilizce · en"]; currentIndex: backend.voice.sttLanguage === "auto" ? 1 : backend.voice.sttLanguage === "en" ? 2 : 0 }
+            UiCombo { label: "Konuşma tanıma modeli"; id: sttModelChoice; objectName: "sttModelSelector"; Layout.fillWidth: true; model: backend.voice.sttModels; textRole: "name"; valueRole: "id"; currentIndex: backend.voice.sttModelIndex; displayText: currentIndex < 0 ? "Özel model yolu: " + backend.voice.sttModel : currentText }
+            UiCombo { label: "Konuşma tanıma dili"; id: sttLanguageChoice; objectName: "sttLanguageSelector"; Layout.fillWidth: true; model: ["Türkçe · tr (önerilen)", "Otomatik dil algılama", "İngilizce · en"]; currentIndex: backend.voice.sttLanguage === "auto" ? 1 : backend.voice.sttLanguage === "en" ? 2 : 0 }
             ActionButton { text: "STT modelini ve dili uygula"; enabled: sttModelChoice.currentIndex >= 0; onClicked: backend.voice.selectSttModel(sttModelChoice.currentValue,["tr","auto","en"][sttLanguageChoice.currentIndex]) }
             Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: "Mikrofon yalnızca başlattığın görüşmede açılır. Ses bu cihazda çözümlenir; metin seçili modele gönderilir. Cevap sırasında mikrofon kapalıdır. Model indirme ve ücretli bulut ses hizmeti otomatik açılmaz."; color: theme.muted; font.pixelSize: 12 }
             Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.textSecondary; text: "Pocket TTS mevcut Python 3.12 ortamında ve yerel önbellekte çalışır; male_1 nötr ses varsayılandır. Whisper çok dilli yerel klasörü okur. Piper dfki medium yedek olarak korunur. Pocket model kartı CC BY 4.0, Piper ses veri kaynağı CC BY-NC-SA 4.0 bildirir; modeller uygulama paketine eklenmez ve otomatik indirilmez." }
@@ -277,7 +277,7 @@ SurfaceCard {
                 Layout.fillWidth: true
                 spacing: 8
                 Text { text: "Mikrofon aygıtı"; color: theme.textSecondary }
-                UiCombo { id: input; objectName: "voiceInputDevice"; Layout.fillWidth: true; model: backend.voice.inputs; currentIndex: indexOfValue(backend.voice.inputDevice); textRole: "name"; valueRole: "id"; onActivated: backend.voice.selectInputDevice(currentValue || "") }
+                UiCombo { label: "Mikrofon aygıtı"; id: input; objectName: "voiceInputDevice"; Layout.fillWidth: true; model: backend.voice.inputs; currentIndex: indexOfValue(backend.voice.inputDevice); textRole: "name"; valueRole: "id"; onActivated: backend.voice.selectInputDevice(currentValue || "") }
             }
             Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: backend.voice.microphoneStatus; color: theme.muted }
             Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: backend.voice.setupStatus; color: theme.warning }
@@ -311,9 +311,9 @@ SurfaceCard {
                 Layout.fillWidth: true
                 columns: width >= 540 ? 4 : 2
                 Text { text: "Sesli yanıt"; color: theme.textSecondary }
-                UiCombo { id: voiceLength; objectName: "voiceResponseLength"; Layout.fillWidth: true; model: ["Kısa · 1–3 cümle", "Ayrıntılı"]; currentIndex: backend.voice.voiceResponseLength === "detailed" ? 1 : 0 }
+                UiCombo { label: "Sesli yanıt uzunluğu"; id: voiceLength; objectName: "voiceResponseLength"; Layout.fillWidth: true; model: ["Kısa · 1–3 cümle", "Ayrıntılı"]; currentIndex: backend.voice.voiceResponseLength === "detailed" ? 1 : 0 }
                 Text { text: "Yazılı yanıt"; color: theme.textSecondary }
-                UiCombo { id: textLength; objectName: "textResponseLength"; Layout.fillWidth: true; model: ["Dengeli", "Kısa", "Ayrıntılı"]; currentIndex: ["balanced","short","detailed"].indexOf(backend.voice.textResponseLength) }
+                UiCombo { label: "Yazılı yanıt uzunluğu"; id: textLength; objectName: "textResponseLength"; Layout.fillWidth: true; model: ["Dengeli", "Kısa", "Ayrıntılı"]; currentIndex: ["balanced","short","detailed"].indexOf(backend.voice.textResponseLength) }
             }
             RowLayout {
                 ActionButton {

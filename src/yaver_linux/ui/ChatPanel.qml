@@ -213,16 +213,33 @@ Rectangle {
             id: history; objectName: "messageHistory"
             Layout.fillWidth: true; Layout.fillHeight: true
             clip: true; spacing: 10; model: backend.chatModel
-            cacheBuffer: 20000
+            cacheBuffer: 4000
             property bool followTail: true
             property bool _autoScrolling: false
+            property bool _tailChanged: false
+            property bool _earlierGrew: false
             boundsBehavior: Flickable.StopAtBounds
             Timer {
                 id: followTimer
-                interval: 16
+                interval: 40
                 repeat: false
                 onTriggered: {
+                    const tail = history._tailChanged
+                    const earlier = history._earlierGrew
+                    history._tailChanged = false
+                    history._earlierGrew = false
                     if (!history.followTail || history.moving || history.count <= 0) return
+                    if (!tail) {
+                        if (!earlier) {
+                            if (history.atYEnd) return
+                        } else {
+                            // An earlier row grew: reposition only when that really pushed the end out of view.
+                            if (history.count > 1 && history.atYEnd) {
+                                history.forceLayout()
+                            }
+                            if (history.atYEnd) return
+                        }
+                    }
                     history._autoScrolling = true
                     history.positionViewAtIndex(history.count - 1, ListView.End)
                     Qt.callLater(history._clearAutoScroll)
@@ -237,12 +254,16 @@ Rectangle {
                 }
             }
             ScrollBar.vertical: UiScrollBar { }
-            onCountChanged: followLatest()
-            // Follow real growth only: the last message getting taller (streaming, cards loading). contentHeight
+            onCountChanged: { _tailChanged = true; followLatest() }
+            // Follow real growth only: a message getting taller (streaming, or an earlier answer's pictures arriving
+            // after the next turn began, which left the newest messages below the view). contentHeight
             // itself is an estimate from the delegates that exist, so it changes whenever positioning creates a
             // different set of them; following it looped forever on reopened chats (2026-12-13, ~9 GB).
             function tailGrew(row) {
-                if (row === count - 1 && !_autoScrolling) followLatest()
+                if (_autoScrolling) return
+                if (row === count - 1) _tailChanged = true
+                else _earlierGrew = true
+                followLatest()
             }
             onMovementStarted: {
                 followTimer.stop()
@@ -259,8 +280,8 @@ Rectangle {
                 readonly property real chatLeftInset: availableWidth >= 820 ? 34 : (availableWidth >= 600 ? 18 : 6)
                 readonly property real chatRightInset: availableWidth >= 820 ? 18 : 6
                 readonly property real contentSpan: Math.max(220, availableWidth - chatLeftInset - chatRightInset)
-                readonly property real maxUserWidth: availableWidth < 560 ? contentSpan * 0.88 : Math.min(contentSpan * 0.68, 620)
-                readonly property real maxAssistantWidth: availableWidth < 560 ? contentSpan : Math.min(contentSpan * 0.94, 980)
+                readonly property real maxUserWidth: availableWidth < 560 ? contentSpan * 0.88 : Math.min(contentSpan * 0.68, 900)
+                readonly property real maxAssistantWidth: availableWidth < 560 ? contentSpan : Math.min(contentSpan * 0.94, 1500)
                 readonly property bool hasRichCards: ((modelData.weather || []).length > 0
                     || !!modelData.briefingCard
                     || (modelData.disks || []).length > 0
@@ -344,7 +365,7 @@ Rectangle {
                             Rectangle {
                                 width: 28; height: 28; radius: theme.radiusControl - 1; color: messageRow.isUser ? theme.navActiveTop : theme.background; border.color: messageRow.isUser ? theme.border : theme.accentBorder
                                 LineIcon { anchors.centerIn: parent; width: 17; height: 17; kind: modelData.status === "Tamamlanamadı" ? "alert" : "user"; visible: messageRow.isUser || modelData.status === "Tamamlanamadı"; ink: modelData.status === "Tamamlanamadı" ? theme.danger : theme.textSecondary }
-                                Image { anchors.fill: parent; anchors.margins: 3; visible: !messageRow.isUser && modelData.status !== "Tamamlanamadı"; source: Qt.resolvedUrl("../../../assets/yaver-linux.svg"); sourceSize.width: 56; sourceSize.height: 56; fillMode: Image.PreserveAspectFit }
+                                Image { anchors.fill: parent; anchors.margins: 3; visible: !messageRow.isUser && modelData.status !== "Tamamlanamadı"; source: Qt.resolvedUrl("../../../assets/yaver-linux.png"); sourceSize.width: 56; sourceSize.height: 56; fillMode: Image.PreserveAspectFit; smooth: true; mipmap: true }
                             }
                             Text { text: messageRow.isUser ? "Sen" : "Yaver"; color: messageRow.isUser ? theme.textSecondary : theme.accent; font.pixelSize: 11; font.weight: Font.DemiBold; font.letterSpacing: 0.6 }
                             Text { text: backend.displayMessageTime(modelData.time || ""); color: theme.subtle; font.pixelSize: 10 }
@@ -540,16 +561,26 @@ Rectangle {
                                 font.pixelSize: 13
                             }
                         }
-                        Repeater {
-                            model: modelData.files || []
-                            delegate: FilePreviewCard { required property var modelData; fileData: modelData }
+                        Loader {
+                            Layout.fillWidth: true
+                            Layout.maximumWidth: 760
+                            readonly property var results: modelData.files || []
+                            active: results.length > 0
+                            visible: active
+                            sourceComponent: FilePreviewCard { files: parent.results }
                         }
                         UiCheck { id: diagnosticDetails; objectName: "showDiagnosticDetails"; visible: !!modelData.details; text: "Detaylı analiz"; checked: false }
                         MessageBody { visible: !!modelData.details && diagnosticDetails.checked; message: modelData.details || "" }
                         Text { objectName: "searchProviderDetails"; visible: !!modelData.showSources && !!modelData.searchProvider; Layout.fillWidth: true; text: modelData.searchProvider ? "Arama/veri kaynağı: " + modelData.searchProvider + (modelData.searchWarning ? " · " + modelData.searchWarning : "") : ""; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
-                        Repeater {
-                            model: modelData.images || []
-                            delegate: ImageCard { required property var modelData; imageData: modelData }
+                        GridLayout {
+                            Layout.fillWidth: true
+                            visible: (modelData.images || []).length > 0
+                            columns: (modelData.images || []).length > 1 && width > 620 ? 2 : 1
+                            rowSpacing: 10; columnSpacing: 10
+                            Repeater {
+                                model: modelData.images || []
+                                delegate: ImageCard { required property var modelData; imageData: modelData }
+                            }
                         }
                         ColumnLayout {
                             id: sourcesSection

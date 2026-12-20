@@ -23,7 +23,7 @@ atexit.register(_cleanup_live_audio_processes)
 
 
 class AudioProcess(QObject):
-    utterance=Signal(bytes); bargeIn=Signal(float); level=Signal(float); outputLevel=Signal(float)
+    utterance=Signal(bytes); earlyUtterance=Signal(bytes); bargeIn=Signal(float); level=Signal(float); outputLevel=Signal(float)
     wakeWordDetected=Signal(float,str,float); wakeWordBurst=Signal(bytes,float,str,float)
     inputActive=Signal(bool); playbackDone=Signal(); failed=Signal(str); devices=Signal(list,list)
     diagnostic=Signal(str,dict)
@@ -116,6 +116,8 @@ class AudioProcess(QObject):
                             continue
                         self._last_utterance_sequence = sequence
                     self.utterance.emit(base64.b64decode(event['pcm'], validate=True))
+                elif kind=='early_utterance':
+                    self.earlyUtterance.emit(base64.b64decode(event['pcm'], validate=True))
                 elif kind=='barge_in':
                     self._playing=False
                     self.bargeIn.emit(float(event.get('cut_ms',0.0)))

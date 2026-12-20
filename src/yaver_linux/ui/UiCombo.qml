@@ -5,6 +5,7 @@ ComboBox {
     id: control
     Theme { id: theme }
     property string leadingGlyph: ""
+    property string label: ""   // what is being chosen, for screen readers and Computer Use
     property color emphasis: theme.accent
     property bool emphasized: false
     implicitWidth: Math.max(132, Math.min(340, implicitContentWidth + leftPadding + rightPadding))
@@ -13,7 +14,7 @@ ComboBox {
     focusPolicy: Qt.StrongFocus
     leftPadding: leadingGlyph ? 31 : 12
     rightPadding: 29
-    Accessible.name: displayText
+    Accessible.name: label ? label + ": " + displayText : displayText
     Accessible.onPressAction: {
         if (!control.enabled) return
         if (control.popup.visible) control.popup.close()

@@ -145,8 +145,16 @@ class YaverPrivacyTrayIndicator(QObject):
             menu = QMenu()
             self._activity_icon = icon
             self._background_icon = app.windowIcon()
+            if self._background_icon.isNull() or not self._background_icon.availableSizes():
+                try:
+                    from .app import load_app_icon
+                    crisp = load_app_icon(Path(__file__).resolve().parents[2])
+                    if not crisp.isNull():
+                        self._background_icon = crisp
+                except Exception:
+                    pass
             if self._background_icon.isNull():
-                self._background_icon = QIcon.fromTheme("system-run", icon)
+                self._background_icon = QIcon.fromTheme("yaver-linux", QIcon.fromTheme("system-run", icon))
             self._act_open = menu.addAction("Yaver'i aç")
             self._act_open.triggered.connect(self.show_window)
             act_stop_control = menu.addAction("Kontrolü durdur")

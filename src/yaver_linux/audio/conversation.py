@@ -47,13 +47,18 @@ class VoiceConversation(QObject):
             tts=SpeechSynthesis(preferences,self)
             tts.diagnostic.connect(self._synthesis_diagnostic)
         self.tts = tts
-        self.stt.result.connect(self._transcribed)
+        self.stt.result.connect(self._stt_result)
         self.tts.result.connect(self._synthesized)
-        self.stt.failed.connect(self._stt_error)
+        self.stt.failed.connect(self._stt_failed)
         self.api_stt=JsonWorker('yaver_linux.audio.worker',self,idle_ms=30_000)
         self.api_stt.result.connect(self._transcribed)
         self.api_stt.failed.connect(self._error)
         self._pending_pcm=b''
+        # Transcription started in the end-of-speech silence; its text counts only for the identical final recording.
+        self._early_pcm = b''
+        self._early_next = b''
+        self._early_result = None
+        self._early_running = False
         self._reply_during_recognition = None
         self._api_requested=False
         self._mute_reply=False
@@ -71,7 +76,7 @@ class VoiceConversation(QObject):
         self._stream_first_seg_ms: float | None = None
         self._stream_first_tts_ms: float | None = None
         self._stream_first_audible_ms: float | None = None
-        self._MAX_STREAM_TEXT_SEGMENTS = 12
+        self._stream_budget = (0, 0)  # sentences, characters still allowed to be spoken
         self._MAX_STREAM_PCM_BUFFERS = 3
         self.tts.failed.connect(self._error)
         self._state = 'idle'
@@ -88,6 +93,8 @@ class VoiceConversation(QObject):
         self.recovery_timer.setSingleShot(True)
         self.recovery_timer.timeout.connect(self._recover_audio)
         self._inputs, self._outputs = [], []
+        self._cached_default_sink_name = ''
+        self._default_sink_refresh_mono = 0.0
         self.input_id = preferences.values.get('inputDevice', '')
         self.output_id = preferences.values.get('outputDevice', '') if preferences.values.get('outputRouting') == 'manual' else ''
         self.awaiting_reply = False
@@ -128,7 +135,8 @@ class VoiceConversation(QObject):
         # Opt-in offline "Yaver uyan" wake-word state (DEFAULT OFF in preferences)
         self._wake_listening = False
         self._wake_verify_pending = False
-        self._wake_stt = JsonWorker('yaver_linux.audio.worker', self, idle_ms=8000)
+        self._wake_queued_burst: tuple[bytes, float, str, float, float] | None = None
+        self._wake_stt = JsonWorker('yaver_linux.audio.worker', self, idle_ms=180_000)
         self._wake_stt.result.connect(self._wake_transcribed)
         self._wake_stt.failed.connect(self._wake_verification_failed)
         self._wake_installing = False
@@ -227,6 +235,47 @@ class VoiceConversation(QObject):
     def outputStreamVolumePct(self): return int(self._mixer_state.volume_pct)
     @Property(str, notify=changed)
     def outputStreamWarning(self): return str(self._mixer_state.warning_tr or '')
+    def _schedule_default_sink_refresh(self):
+        """Refresh default sink display name asynchronously (never blocks Qt GUI thread)."""
+        now = time.monotonic()
+        if self._closed or not self._outputs or (now - self._default_sink_refresh_mono) < 10.0:
+            return
+        self._default_sink_refresh_mono = now
+        outputs_snapshot = list(self._outputs)
+
+        import threading
+        def _probe():
+            default_name = ''
+            try:
+                import shutil, subprocess
+                if shutil.which('pactl'):
+                    sink_id = subprocess.run(
+                        ['pactl', 'get-default-sink'],
+                        capture_output=True, text=True, timeout=0.25, check=False,
+                    ).stdout.strip()
+                    if sink_id:
+                        sink_hex = sink_id.encode('utf-8').hex()
+                        match = next(
+                            (
+                                d.get('name') for d in outputs_snapshot
+                                if d.get('id') == sink_hex
+                                or sink_id in bytes.fromhex(str(d.get('id') or '')).decode('utf-8', errors='ignore')
+                            ),
+                            None,
+                        )
+                        if match:
+                            default_name = str(match)
+            except Exception:
+                default_name = ''
+            if default_name and default_name != self._cached_default_sink_name and not self._closed:
+                def _apply():
+                    if not self._closed and default_name != self._cached_default_sink_name:
+                        self._cached_default_sink_name = default_name
+                        self.changed.emit()
+                QTimer.singleShot(0, self, _apply)
+
+        threading.Thread(target=_probe, daemon=True, name='yaver-default-sink-probe').start()
+
     @Property(str, notify=changed)
     def outputConnectionStatus(self):
         dev_name = 'Sistem varsayılanı'
@@ -234,18 +283,7 @@ class VoiceConversation(QObject):
             match = next((d.get('name') for d in self._outputs if d.get('id') == self.output_id), None)
             dev_name = str(match) if match else 'Seçili çıkış cihazı'
         elif self._outputs:
-            default_name = ''
-            try:
-                import shutil, subprocess
-                if shutil.which('pactl'):
-                    sink_id = subprocess.run(['pactl', 'get-default-sink'], capture_output=True, text=True, timeout=0.25, check=False).stdout.strip()
-                    if sink_id:
-                        sink_hex = sink_id.encode('utf-8').hex()
-                        match = next((d.get('name') for d in self._outputs if d.get('id') == sink_hex or sink_id in bytes.fromhex(str(d.get('id') or '')).decode('utf-8', errors='ignore')), None)
-                        if match:
-                            default_name = str(match)
-            except Exception:
-                default_name = ''
+            default_name = self._cached_default_sink_name
             dev_name = f"Sistem varsayılanı ({default_name or self._outputs[0].get('name', 'Hoparlör')})"
         vol_pct = int(round(max(0.0, min(1.0, float(self.volume))) * 100))
         if self.outputMuted:
@@ -566,6 +604,8 @@ class VoiceConversation(QObject):
         self.stopOutput.connect(self.audio.stop_output)
         self.enumerateDevices.connect(self.audio.refresh)
         self.audio.utterance.connect(self._recognize)
+        if hasattr(self.audio, 'earlyUtterance'):
+            self.audio.earlyUtterance.connect(self._recognize_early)
         if hasattr(self.audio, 'bargeIn'):
             self.audio.bargeIn.connect(self._on_barge_in)
         if hasattr(self.audio, 'wakeWordDetected'):
@@ -751,18 +791,28 @@ class VoiceConversation(QObject):
 
         threading.Thread(target=_worker, daemon=True, name='jarvis-wakeword-install').start()
 
-    def _stop_wake_standby(self):
+    def _stop_wake_standby(self, *, keep_input_for_handoff: bool = False):
         self._wake_resume_timer.stop()
         if self._wake_verify_pending:
             self._wake_stt.cancel()
         self._wake_verify_pending = False
+        self._wake_queued_burst = None
         was = self._wake_listening
         self._wake_listening = False
         if self.audio is not None:
-            if hasattr(self.audio, 'configure_wake_word'):
-                self.audio.configure_wake_word(False, self.wakeWordSensitivity, '')
-            if hasattr(self.audio, 'stop_wake_standby'):
-                self.audio.stop_wake_standby()
+            if keep_input_for_handoff:
+                if hasattr(self.audio, 'configure_wake_word'):
+                    try:
+                        self.audio.configure_wake_word(False, self.wakeWordSensitivity, '', keep_input=True)
+                    except TypeError:
+                        # AudioProcess / legacy double lacks keep_input kwarg; leave live standby
+                        # stream intact so start_input() drains PostWakeCarry with zero blind gap.
+                        pass
+            else:
+                if hasattr(self.audio, 'configure_wake_word'):
+                    self.audio.configure_wake_word(False, self.wakeWordSensitivity, '')
+                if hasattr(self.audio, 'stop_wake_standby'):
+                    self.audio.stop_wake_standby()
         if was:
             self.diagnostic.emit('Uyandırma kelimesi dinleme durduruldu', self.snapshot())
             self.changed.emit()
@@ -831,14 +881,26 @@ class VoiceConversation(QObject):
             return ''
 
     def _on_wake_word_burst(self, pcm: bytes, score: float, engine: str, latency_ms: float):
-        """Locally verify a short Silero-VAD-gated burst (0.3-2.2 s) without cloud calls."""
+        """Locally verify a short Silero-VAD-gated burst (0.3-3.2 s) without cloud calls."""
         if (self._closed or not self.enabled or not self.wakeWordEnabled
                 or self._active or self._state != 'idle' or not self._wake_listening):
             return
-        if self._wake_verify_pending or self._wake_stt.busy:
-            return
+        try:
+            from ..workload_state import is_gaming_active
+            if is_gaming_active():
+                self.diagnostic.emit('Oyun etkinken pasif uyandırma doğrulaması ertelendi', {'audio_ms': len(pcm) // 32})
+                return
+        except Exception:
+            pass
         now = time.monotonic()
-        if now - self._wake_last_trigger_mono < 2.0 or now - self._wake_last_verification_mono < 1.5:
+        if now - self._wake_last_trigger_mono < 2.0:
+            return
+        if self._wake_verify_pending or self._wake_stt.busy:
+            # Keep the freshest single follow-up burst so a repeated "Yaver uyan" is never silently dropped.
+            self._wake_queued_burst = (pcm, score, engine, latency_ms, now)
+            return
+        if now - self._wake_last_verification_mono < 0.35:
+            self._wake_queued_burst = (pcm, score, engine, latency_ms, now)
             return
         model_path = self._local_wake_stt_model()
         if not model_path:
@@ -850,15 +912,26 @@ class VoiceConversation(QObject):
         if self._wake_stt.submit({'op': 'stt', 'model': model_path, 'language': 'tr', 'wake': True, 'pcm': base64.b64encode(pcm).decode()}, timeout=10_000) is False:
             self._wake_verify_pending = False
 
+    def _drain_queued_wake_burst(self):
+        queued = self._wake_queued_burst
+        self._wake_queued_burst = None
+        if queued is None:
+            return
+        pcm, score, engine, latency_ms, queued_at = queued
+        if time.monotonic() - queued_at <= 2.5:
+            self._on_wake_word_burst(pcm, score, engine, latency_ms)
+
     def _wake_verification_failed(self, _):
         self._wake_verify_pending = False
         self.diagnostic.emit('Yerel uyandırma doğrulaması tamamlanamadı', {})
+        self._drain_queued_wake_burst()
 
     def _wake_transcribed(self, result):
         if not self._wake_verify_pending:
             return
         self._wake_verify_pending = False
         if self._closed or not self.wakeWordEnabled or self._active or self._state != 'idle':
+            self._wake_queued_burst = None
             return
         from .wake_word import match_wake_phrase
         matched, remainder = match_wake_phrase(str(result.get('text', '')).strip())
@@ -868,9 +941,12 @@ class VoiceConversation(QObject):
                              ('Yerel uyandırma ikinci çözümlemede reddedildi' if rejected else 'Yerel uyandırma eşleşmedi'),
                              {'seconds': result.get('seconds', 0)})
         if matched:
+            self._wake_queued_burst = None
             score, engine, lat, start = self._wake_pending_meta
             lat += (time.monotonic() - start) * 1000
             self._on_wake_word_detected(max(score, 0.75), f'{engine}+local_phrase', lat, inline_command=remainder)
+        else:
+            self._drain_queued_wake_burst()
 
     def _on_wake_word_detected(self, score: float, engine: str, latency_ms: float, *, inline_command: str = ''):
         """Activate voice conversation cleanly when 'Yaver uyan' is confirmed."""
@@ -883,7 +959,8 @@ class VoiceConversation(QObject):
             return
         self._wake_last_trigger_mono = now
         self._wake_detected_count += 1
-        self._stop_wake_standby()
+        # Keep the live PipeWire standby stream alive for seamless PostWakeCarry handoff when capturing a command.
+        self._stop_wake_standby(keep_input_for_handoff=not bool(inline_command))
         self._wake_session = True
         self.diagnostic.emit('Yaver uyan uyandırma kelimesi etkinleştirildi', {
             'engine': engine,
@@ -891,8 +968,8 @@ class VoiceConversation(QObject):
             'latency_ms': round(float(latency_ms), 1),
             'has_inline_command': bool(inline_command),
         })
-        has_chime = self._wake_activation_feedback(engine, score)
         self.start(True)
+        has_chime = self._wake_activation_feedback(engine, score, keep_input=not bool(inline_command))
         if inline_command:
             self._transcript = inline_command
             self.awaiting_reply = True
@@ -903,14 +980,17 @@ class VoiceConversation(QObject):
         else:
             self._begin_capture()
 
-    def _wake_activation_feedback(self, engine, score):
+    def _wake_activation_feedback(self, engine, score, *, keep_input: bool | None = None):
         self.wakeWordActivated.emit(str(engine), float(score))
         if self.wakeWordChime and self.audio is not None and hasattr(self.audio, 'play'):
             try:
                 from .wake_word import synthesize_activation_chime
                 chime_pcm, chime_rate = synthesize_activation_chime()
-                self.audio.play(chime_pcm, chime_rate, self.output_id, min(0.5, self.volume),
-                                keep_input=self._full_duplex_active())
+                keep = self._full_duplex_active() if keep_input is None else bool(keep_input)
+                try:
+                    self.audio.play(chime_pcm, chime_rate, self.output_id, min(0.5, self.volume), keep_input=keep)
+                except TypeError:
+                    self.audio.play(chime_pcm, chime_rate, self.output_id, min(0.5, self.volume))
                 return True
             except Exception:
                 pass
@@ -1146,6 +1226,7 @@ class VoiceConversation(QObject):
                 self.audio.configure_capture(self._continuous, self.silenceMs, self.vadThreshold, output_device=self.output_id)
             except TypeError:
                 self.audio.configure_capture(self._continuous, self.silenceMs, self.vadThreshold)
+        self._forget_early()
         self._set('listening', 'Dinliyor · Mikrofon açılıyor…')
         self.startInput.emit(self.input_id)
 
@@ -1156,6 +1237,66 @@ class VoiceConversation(QObject):
             self.releaseInput.emit()
         elif self._active and self._state == 'idle' and not self._continuous:
             self.stop()
+
+    def _forget_early(self):
+        self._early_pcm = self._early_next = b''
+        self._early_result = None
+
+    def _cancel_stt(self):
+        self._forget_early()
+        self._early_running = False
+        self.stt.cancel()
+
+    def _recognize_early(self, pcm):
+        """`pcm` is the recording so far, sent at the first pause; empty means the speaker went on."""
+        if not pcm:
+            self._forget_early()
+            return
+        if not self._active or self._state != 'listening' or self.sttEngine == 'openai':
+            return
+        if self._early_running:
+            self._early_next = pcm
+            return
+        if getattr(self.stt, 'busy', False):
+            return
+        self._forget_early()
+        if self.stt.submit(self._stt_request(pcm)) is not False:
+            self._early_pcm, self._early_running = pcm, True
+
+    def _stt_result(self, result):
+        if not self._early_running:
+            self._transcribed(result)
+            return
+        self._early_running = False
+        if self._state == 'transcribing':
+            if self._early_pcm == self._pending_pcm:
+                self._use_early(result)
+            else:
+                self._submit_final()
+            return
+        if self._early_next:
+            self._recognize_early(self._early_next)
+        elif self._early_pcm:
+            self._early_result = result
+
+    def _stt_failed(self, message):
+        if not self._early_running:
+            self._stt_error(message)
+            return
+        self._early_running = False
+        self._forget_early()
+        if self._state == 'transcribing':
+            self._submit_final()
+
+    def _use_early(self, result):
+        self._forget_early()
+        self.diagnostic.emit('Konuşma sessizlik beklenirken çözümlendi', {'seconds': result.get('seconds', 0)})
+        self._transcribed(result)
+
+    def _submit_final(self):
+        self._forget_early()
+        if self.stt.submit(self._stt_request(self._pending_pcm)) is False:
+            self._stt_error('Yerel tanıma motoru meşgul; kayıt gönderilmedi.')
 
     def _recognize(self, pcm):
         if not self._active or self._state != 'listening':
@@ -1176,6 +1317,15 @@ class VoiceConversation(QObject):
             else 'Anlıyor · Türkçe konuşma çözümleniyor · Mikrofon kapalı'
         )
         self._set('transcribing', status_txt)
+        self._maybe_emit_speech_prewarm()
+        if self._early_running:
+            return  # _stt_result uses this decode or, if it is of an unfinished sentence, sends the final one.
+        if self._early_result is not None and self._early_pcm == pcm:
+            self._use_early(self._early_result)
+        else:
+            self._submit_final()
+
+    def _stt_request(self, pcm):
         extra_hints = ''
         if self.preferences is not None:
             wp = self.preferences.values.get('weatherPlace') or {}
@@ -1185,9 +1335,7 @@ class VoiceConversation(QObject):
         req = {'op': 'stt', 'model': self.sttModel, 'language':self.sttLanguage,'pcm': base64.b64encode(pcm).decode()}
         if extra_hints:
             req['extraHints'] = extra_hints
-        self._maybe_emit_speech_prewarm()
-        if self.stt.submit(req) is False:
-            self._stt_error('Yerel tanıma motoru meşgul; kayıt gönderilmedi.')
+        return req
 
     def _stt_error(self,message):
         if self._wake_verify_pending:
@@ -1314,11 +1462,11 @@ class VoiceConversation(QObject):
         self.awaiting_reply=True
         self._set('thinking','Ekran inceleniyor · Yanıt bekleniyor' + (' · Kesinti dinleme açık' if self._full_duplex_active() else ' · Mikrofon kapalı'))
 
-    def reply(self, text, successful=True, voice_turn=False,detailed=False, speak_failure=False):
+    def reply(self, text, successful=True, voice_turn=False,detailed=False, speak_failure=False, force_speak=False):
         if self._closed: return
         if voice_turn and self.continuous and self._state in ('listening', 'transcribing', 'stt_permission'):
             self._reply_during_recognition = (
-                (text, successful), {'voice_turn': voice_turn, 'detailed': detailed, 'speak_failure': speak_failure},
+                (text, successful), {'voice_turn': voice_turn, 'detailed': detailed, 'speak_failure': speak_failure, 'force_speak': force_speak},
             )
             return
         if self._mute_reply:
@@ -1327,17 +1475,18 @@ class VoiceConversation(QObject):
                 self.awaiting_reply=False
                 self._resume_after_turn()
             return
+        allow_speak = bool(self.spokenReplies or force_speak)
         if not self.awaiting_reply:
             if voice_turn:
                 if self._state == 'thinking':
-                    if self._active and self.spokenReplies and (successful or speak_failure):
+                    if self._active and allow_speak and (successful or speak_failure):
                         spoken_msg = text.strip() if text.strip() else ('İşlem tamamlanamadı. Ayrıntıları ekranda paylaştım.' if speak_failure else '')
                         if spoken_msg:
                             self._speak(spoken_msg, detailed)
                             return
                     self._resume_after_turn()
                 return  # A cancelled voice turn must not become typed-answer TTS.
-            if (successful or (speak_failure and self._active)) and text.strip() and self.spokenReplies and (not self._active or self.continuous):
+            if (successful or (speak_failure and self._active)) and text.strip() and allow_speak and (not self._active or self.continuous):
                 try: self._preflight(recording=False)
                 except ValueError:
                     if self._state == 'thinking':
@@ -1354,12 +1503,12 @@ class VoiceConversation(QObject):
             # An accepted action may already have run. Never replay the command,
             # but during an active voice conversation announce meaningful failure outcomes clearly.
             self.diagnostic.emit('İstek tamamlanamadı; otomatik tekrar gönderilmedi',self.snapshot())
-            if speak_failure and self.spokenReplies and (self._active or voice_turn):
+            if speak_failure and allow_speak and (self._active or voice_turn):
                 failure_spoken = text.strip() or 'İşlem tamamlanamadı. Ayrıntıları ekranda paylaştım.'
                 self._speak(failure_spoken, detailed=False)
             else:
                 self._resume_after_turn()
-        elif self.spokenReplies and text.strip():
+        elif allow_speak and text.strip():
             self._transcript = ''
             self._speak(text,detailed)
         else:
@@ -1427,7 +1576,7 @@ class VoiceConversation(QObject):
             'streamed_segments': self._stream_segmenter.emitted_count if self._stream_segmenter is not None else 0,
         }
 
-    def start_stream_speech(self, *, voice_turn: bool = False) -> bool:
+    def start_stream_speech(self, *, voice_turn: bool = False, detailed: bool = False) -> bool:
         """Arm incremental streaming speech playback for the active response turn."""
         if self._closed or self._mute_reply or self.outputMuted:
             return False
@@ -1446,7 +1595,14 @@ class VoiceConversation(QObject):
         except ValueError:
             return False
         from ..rich_content import StreamingSpeechSegmenter
+        replaces_speech = self._stream_speech_active
         self._clear_stream_speech()
+        if replaces_speech:  # the previous answer is still being read: its sound must not mix with this one
+            self.tts.cancel()
+            self.stopOutput.emit()
+        # Same contract as speech_summary(): "Kısa · 1–3 cümle" or "Ayrıntılı".
+        detailed = detailed or self.voiceResponseLength == 'detailed'
+        self._stream_budget = (8, 1400) if detailed else (3, 320)
         self._stream_segmenter = StreamingSpeechSegmenter()
         self._stream_speech_active = True
         self._stream_speech_ended = False
@@ -1456,21 +1612,31 @@ class VoiceConversation(QObject):
         self._stream_first_audible_ms = None
         return True
 
+    def _enqueue_stream_segment(self, seg: str) -> bool:
+        """Queue one sentence within the spoken-length preference; the rest stays on screen only."""
+        from .speech_policy import whole_sentences
+        count, chars = self._stream_budget
+        if count <= 0:
+            return False
+        if len(seg) > chars:
+            self._stream_budget = (0, 0)
+            if self._stream_first_seg_ms is not None:
+                return False
+            seg = whole_sentences(seg, chars)
+        else:
+            self._stream_budget = (count - 1, chars - len(seg))
+        self._stream_text_queue.append(seg)
+        if self._stream_first_seg_ms is None and self._stream_started_mono > 0:
+            self._stream_first_seg_ms = round((time.monotonic() - self._stream_started_mono) * 1000.0, 1)
+        return True
+
     def feed_stream_text(self, chunk: str) -> int:
         """Feed incremental provider text deltas; synthesizes & plays sentences as they arrive."""
         if not self._stream_speech_active or self._closed or self._mute_reply or not chunk:
             return 0
         if self._stream_segmenter is None:
             return 0
-        segments = self._stream_segmenter.feed(chunk)
-        enqueued = 0
-        for seg in segments:
-            if len(self._stream_text_queue) >= self._MAX_STREAM_TEXT_SEGMENTS:
-                break
-            self._stream_text_queue.append(seg)
-            enqueued += 1
-            if self._stream_first_seg_ms is None and self._stream_started_mono > 0:
-                self._stream_first_seg_ms = round((time.monotonic() - self._stream_started_mono) * 1000.0, 1)
+        enqueued = sum(self._enqueue_stream_segment(seg) for seg in self._stream_segmenter.feed(chunk))
         if enqueued:
             self._pump_stream_tts()
         return enqueued
@@ -1655,10 +1821,7 @@ class VoiceConversation(QObject):
             return True
         if self._stream_segmenter is not None:
             for seg in self._stream_segmenter.finish():
-                if len(self._stream_text_queue) < self._MAX_STREAM_TEXT_SEGMENTS:
-                    self._stream_text_queue.append(seg)
-                    if self._stream_first_seg_ms is None and self._stream_started_mono > 0:
-                        self._stream_first_seg_ms = round((time.monotonic() - self._stream_started_mono) * 1000.0, 1)
+                self._enqueue_stream_segment(seg)
         self._stream_speech_ended = True
         self.awaiting_reply = False
         self._transcript = ''
@@ -1827,7 +1990,8 @@ class VoiceConversation(QObject):
         and when Yaver is idle on the desktop (via configured Pocket/Piper SpeechSynthesis).
         Critical security notifications are queued instead of dropped if a greeting is playing.
         """
-        clean = ' '.join(str(text or '').split()).strip()[:320]
+        from .speech_policy import whole_sentences
+        clean = whole_sentences(text, 320)
         if self._closed or not clean or not self.enabled:
             return False
         import time as _t
@@ -1967,7 +2131,7 @@ class VoiceConversation(QObject):
         self._pending_pcm = b''
         self.api_stt.cancel()
         if getattr(self.stt, 'busy', False):
-            self.stt.cancel()
+            self._cancel_stt()
         self.tts.cancel()
         self.stopOutput.emit()
         self._output_level = 0.0
@@ -2031,8 +2195,16 @@ class VoiceConversation(QObject):
             if self._stream_pcm_queue:
                 self._play_next_stream_pcm()
                 return
-            if self._stream_text_queue or self._stream_tts_in_flight or not self._stream_speech_ended:
-                # Waiting briefly for next sentence synthesis/stream chunk
+            if not (self._stream_text_queue or self._stream_tts_in_flight or self._stream_speech_ended):
+                # The model is still working (maybe a long tool call); no playback is due, so no deadline.
+                self.phase_timer.stop()
+                if self.awaiting_reply:
+                    self._set('thinking', 'Yanıtın devamı hazırlanıyor…')
+                else:
+                    self._set('synthesizing', 'Yanıtın devamı hazırlanıyor…')
+                return
+            if self._stream_text_queue or self._stream_tts_in_flight:
+                # Waiting briefly for next sentence synthesis
                 self._set('synthesizing', 'Sonraki cümle hazırlanıyor…')
                 self._pump_stream_tts()
                 return
@@ -2096,6 +2268,20 @@ class VoiceConversation(QObject):
             self._clear_stream_speech()
             self.tts.cancel(); self.stopOutput.emit()
 
+    def stop_current_answer(self) -> bool:
+        """A newer typed message replaces the answer being read; notices and approvals are not cut.
+
+        A voice turn still waiting for its reply is left to its own completion path.
+        """
+        if (self._closed or self.awaiting_reply or self._speaking_announcement or self._speaking_approval_notice
+                or self._speaking_live_guidance or self._speaking_greeting):
+            return False
+        if not (self._stream_speech_active or self._state in ('speaking', 'synthesizing')):
+            return False
+        self.interruptSpeech()
+        self._mute_reply = False  # a steered turn goes on and may still speak its result
+        return True
+
     @Slot()
     def interruptSpeech(self):
         """Stop speech playback and suppress further speech for the current response ONLY.
@@ -2131,7 +2317,7 @@ class VoiceConversation(QObject):
                 self._pending_pcm = b''
                 self.api_stt.cancel()
                 if getattr(self.stt, 'busy', False):
-                    self.stt.cancel()
+                    self._cancel_stt()
                 self._resume_after_turn()
                 return
             if continuous:
@@ -2155,6 +2341,8 @@ class VoiceConversation(QObject):
     def _devices(self, inputs, outputs):
         was_missing = self._availability == 'missing'
         self._inputs, self._outputs = inputs, outputs
+        if outputs:
+            self._schedule_default_sink_refresh()
         available=any(not self.input_id or d['id']==self.input_id for d in inputs)
         if not available: self._availability='missing'
         elif self._availability != 'denied': self._availability='available'
@@ -2274,7 +2462,8 @@ class VoiceConversation(QObject):
         self._pending_pcm=b''
         self.api_stt.cancel()
         self._ptt_held = False
-        if getattr(self.stt,'busy',True): self.stt.cancel()
+        if getattr(self.stt,'busy',True): self._cancel_stt()
+        self._forget_early()
         self.tts.cancel()
         self.stopInput.emit()
         self.stopOutput.emit()

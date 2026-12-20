@@ -76,6 +76,12 @@ class ScreenWatch(QObject):
                 or not self.can_capture() or self.epoch != self.portal.generation):
             return
         try:
+            from ..workload_state import is_gaming_or_cooldown_active
+            if is_gaming_or_cooldown_active(cooldown_s=15.0):
+                return
+        except Exception:
+            pass
+        try:
             self.portal.capture_async(); self.capturing = True
         except Exception:
             self.failure('Yerel ekran takibi karesi alınamadı.')

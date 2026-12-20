@@ -497,7 +497,7 @@ Item {
                                         id: errCol
                                         anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
                                         spacing: 4
-                                        Text { text: "Önlenen Hata"; color: theme.muted; font.pixelSize: 12; font.weight: Font.Medium; textFormat: Text.PlainText }
+                                        Text { text: "Dersle İlk Denemede Başarı"; color: theme.muted; font.pixelSize: 12; font.weight: Font.Medium; textFormat: Text.PlainText }
                                         Text { text: root.errorMeasured ? String(root.impact.error_prevention.display_value || "") : ""; color: theme.success; font.pixelSize: 18; font.weight: Font.DemiBold; textFormat: Text.PlainText }
                                         Text { Layout.fillWidth: true; text: root.errorMeasured ? String(root.impact.error_prevention.display_detail || "") : ""; color: theme.textSecondary; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
                                     }
@@ -875,7 +875,7 @@ Item {
                                 Row {
                                     spacing: 6
                                     Text { text: "Sıklık"; color: theme.textSecondary; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter }
-                                    UiCombo {
+                                    UiCombo { label: "Araştırma sıklığı"
                                         objectName: "researchFrequencyCombo"
                                         implicitWidth: 130
                                         enabled: Boolean(root.cfg.enabled)
@@ -887,7 +887,7 @@ Item {
                                 Row {
                                     spacing: 6
                                     Text { text: "En az kalan kota"; color: theme.textSecondary; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter }
-                                    UiCombo {
+                                    UiCombo { label: "En az kalan kota"
                                         objectName: "researchQuotaReserveCombo"
                                         implicitWidth: 96
                                         enabled: Boolean(root.cfg.enabled)
@@ -904,7 +904,7 @@ Item {
                                 Row {
                                     spacing: 6
                                     Text { text: "Günlük bütçe"; color: theme.textSecondary; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter }
-                                    UiCombo {
+                                    UiCombo { label: "Günlük bütçe"
                                         objectName: "researchDailyBudgetCombo"
                                         implicitWidth: 96
                                         enabled: Boolean(root.cfg.enabled)

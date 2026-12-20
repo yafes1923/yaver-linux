@@ -105,7 +105,15 @@ def _is_repetitive_hallucination(text: str) -> bool:
 
 
 class FasterWhisperSTT:
+    # Whisper pads every recording to 30 s and the encoder then costs the same for two seconds of speech as for
+    # thirty. Measured on 72 Turkish samples: 15 s with a full decode below this confidence kept the accuracy;
+    # 10 s and tighter windows changed words.
+    WINDOW_MIN_FRAMES = 1500  # 10 ms each
+    WINDOW_MIN_LOGPROB = -0.3
+
     def __init__(self):
+        self.short_window = True
+        self._trim_window = self._window_trimmed = False
         self.model = None
         self.path = ''
         self.model_loads=0
@@ -129,13 +137,46 @@ class FasterWhisperSTT:
                                  num_workers=1, local_files_only=True)
             if 'tr' not in model.supported_languages:
                 raise ValueError('Yüklenen Whisper modeli Türkçe desteklemiyor; çok dilli model gerekli.')
+            encode = getattr(model, 'encode', None)
+            if callable(encode):  # not a public method: without it recognition simply keeps the full window
+                model.encode = lambda features: encode(self._window(features))
             self.model = model
             self.path = str(path)
             self.model_loads+=1
             self.last_load_seconds=time.perf_counter()-started
         return self.model
 
+    def _window(self, features):
+        """Drop most of the zero padding behind the recording before the encoder sees it."""
+        if not self._trim_window:
+            return features
+        import numpy as np
+        used = np.flatnonzero(np.any(features != 0, axis=tuple(range(features.ndim - 1))))
+        frames = max(self.WINDOW_MIN_FRAMES, 2 * (int(used[-1]) + 1)) if len(used) else features.shape[-1]
+        if frames >= features.shape[-1]:
+            return features
+        self._window_trimmed = True
+        return np.ascontiguousarray(features[..., :frames])
+
     def transcribe(self, pcm, model_path, hints=True, language='tr', extra_hints='', *, wake: bool = False, bias: bool = True):
+        """Short window first; an empty or doubtful text is decoded again with the full one."""
+        self._window_trimmed = False
+        self._trim_window = self.short_window and not wake and language != 'auto'
+        try:
+            text = self._transcribe(pcm, model_path, hints, language, extra_hints, wake=wake, bias=bias)
+            if not self._window_trimmed or (
+                    text and not self.last_confidence.get('uncertain')
+                    and self.last_confidence.get('avgLogprob', 0.0) >= self.WINDOW_MIN_LOGPROB):
+                return text
+            self._trim_window = False
+            loaded = self.last_load_seconds
+            text = self._transcribe(pcm, model_path, hints, language, extra_hints, wake=wake, bias=bias)
+            self.last_load_seconds = loaded
+            return text
+        finally:
+            self._trim_window = False
+
+    def _transcribe(self, pcm, model_path, hints=True, language='tr', extra_hints='', *, wake: bool = False, bias: bool = True):
         if language not in ('tr','en','auto'):raise ValueError('Desteklenmeyen konuşma dili.')
         self.last_load_seconds = 0
         if not pcm or len(pcm) % 2 or len(pcm) > 640000:
@@ -169,9 +210,12 @@ class FasterWhisperSTT:
                 gate.reset()
                 chunks = gate.feed_pcm(pcm)
                 if gate.available and chunks:
-                    speech_chunks = [(p, r) for p, r in chunks if p >= 0.45 and r >= 0.0022]
+                    min_p = 0.36 if wake else 0.45
+                    min_cnt = 3 if wake else 4
+                    min_peak = 0.42 if wake else 0.50
+                    speech_chunks = [(p, r) for p, r in chunks if p >= min_p and r >= 0.0020]
                     peak_p = max((p for p, _ in chunks), default=0.0)
-                    if len(speech_chunks) < 4 or peak_p < 0.50:
+                    if len(speech_chunks) < min_cnt or peak_p < min_peak:
                         self.last_confidence = {
                             'avgLogprob': 0.0, 'noSpeechProb': 1.0, 'compressionRatio': 1.0,
                             'uncertain': True, 'veryLowConfidence': True, 'rms': round(pre_rms, 5),
@@ -200,7 +244,7 @@ class FasterWhisperSTT:
             context = 'Yaver.' if hints else None
         hotwords = ('Yaver uyan' if bias else None) if wake else terms if hints and speech_confirmed else None
         vad_params = (
-            {'threshold': 0.42, 'min_speech_duration_ms': 180, 'min_silence_duration_ms': 400}
+            {'threshold': 0.36, 'min_speech_duration_ms': 120, 'min_silence_duration_ms': 400}
             if wake
             else {'threshold': 0.48, 'min_speech_duration_ms': 160, 'min_silence_duration_ms': 450}
         )
@@ -374,25 +418,52 @@ def clean_subtitle_text(text: str, max_chars: int = 220) -> str:
     return clean
 
 
+_SPOKEN_ACRONYM_MAP: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r'\bCPU\b'), 'işlemci'),
+    (re.compile(r'\bGPU\b'), 'ekran kartı'),
+    (re.compile(r'\bRAM\b'), 'bellek'),
+    (re.compile(r'\bSSD\b'), 'es es di'),
+    (re.compile(r'\bRPM\b'), 'devir bölü dakika'),
+)
+_SPOKEN_PATH_RE = re.compile(
+    r'(?:~|(?:/[A-Za-z0-9._-]+){2,}|\b[A-Za-z0-9_-]+(?:/[A-Za-z0-9._-]+)+\.(?:md|html|pdf|py|qml|json|txt|csv|log|sh|cfg|vcfg|conf|sqlite3)\b)'
+)
+_SPOKEN_CAP_ID_RE = re.compile(
+    r'\b(?:web|files|desktop|browser|system|office|packages|kde|task|tasks|memory|learning|guardian|admin|media|video|research|automation|clipboard)\.[a-z][a-z0-9_]{2,}\b'
+)
+_SPOKEN_CLI_FLAG_RE = re.compile(r'(?<!\w)--[a-z][a-z0-9_-]{1,}\b')
+_SENTENCE_SPLIT_TR_RE = re.compile(
+    r'(?<!\d)(?<!\bDr)(?<!\bProf)(?<!\bDoç)(?<!\bSn)(?<!\bAv)(?<!\bvs)(?<!\bvb)(?<!\bMüh)(?<=[.!?…])\s+'
+)
+
+
 def spoken_text(text):
     from .pronunciation import apply_pronunciation_lexicon, load_pronunciation_dictionary
     text = strip_technical_output(text, keep_code_placeholder=True, strip_iso_dates=False)
-    for word, pronunciation in {'CPU': 'işlemci', 'GPU': 'ekran kartı', 'RAM': 'bellek', 'SSD': 'es es di', 'RPM': 'devir bölü dakika', '°C': ' derece'}.items():
-        text = text.replace(word, pronunciation)
+    text = _SPOKEN_PATH_RE.sub('ilgili dosya', text)
+    text = re.sub(r'\s+' + _SPOKEN_CAP_ID_RE.pattern, '', text)
+    text = _SPOKEN_CAP_ID_RE.sub('', text)
+    text = re.sub(r'\s+' + _SPOKEN_CLI_FLAG_RE.pattern, '', text)
+    text = _SPOKEN_CLI_FLAG_RE.sub('', text)
+    text = text.replace('°C', ' derece')
+    for pat, pronunciation in _SPOKEN_ACRONYM_MAP:
+        text = pat.sub(pronunciation, text)
     text = re.sub(r'[*_#`]', '', text).strip()
     text = apply_pronunciation_lexicon(text, load_pronunciation_dictionary('tr'))
     return normalize(text)[:3000]
 
 
 def speech_summary(text,detailed=False):
-    """At most three short sentences, without reading UI source/time metadata or raw JSON."""
+    """At most three short natural sentences, never cut mid-sentence or on Turkish ordinals/abbreviations."""
+    from .speech_policy import whole_sentences
     clean = spoken_text(strip_technical_output(text, keep_code_placeholder=False, strip_iso_dates=True))
     if not clean:
         return ''
-    sentences=re.split(r'(?<=[.!?])\s+',clean)
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_TR_RE.split(clean) if s.strip()]
     count,limit=(8,1400) if detailed else (3,320)
     opening=' '.join(sentences[:count])
-    if len(opening)>limit:opening=opening[:limit].rsplit(' ',1)[0].rstrip('.,;:')+'.'
+    if len(opening)>limit:
+        opening = whole_sentences(opening, limit)
     return opening
 
 

@@ -67,6 +67,21 @@ class OperationEvent:
     duration_s: float | None = None
 
 
+def _natural_completion_sentence(title: str, summary: str, *, kind: str = "") -> str:
+    """Turn a routine single-step completion into concise, natural Turkish without robotic boilerplate."""
+    clean_sum = _clean_line(summary, 240)
+    if kind == "reminder":
+        return clean_sum or title
+    if clean_sum:
+        low_sum = clean_sum.casefold()
+        low_title = title.casefold()
+        if low_sum != low_title and not re.fullmatch(
+            r"(?:işlem\s+)?(?:başarıyla\s+)?tamamlandı\.?", low_sum
+        ):
+            return clean_sum if clean_sum[-1] in ".!?" else f"{clean_sum}."
+    return f"{title} tamamlandı."
+
+
 def _clean_line(text: str, limit: int = 240) -> str:
     value = re.sub(r"\s+", " ", str(text or "")).strip()
     if len(value) > limit:
@@ -332,14 +347,14 @@ def build_operation_notification(event: OperationEvent) -> dict[str, Any]:
             items.append({"label": "Durum", "value": event.state_label or "Çalışıyor", "tone": "info"})
             spoken_parts.append(f"{title} arka planda başladı; tamamlandığında haber vereceğim.")
         elif phase == "completed":
-            subtitle = f"Tamamlandı · {dur:.1f} sn" if dur is not None else "Doğrulandı"
-            card_summary = _clean_line(event.summary, 260) or f"{title} başarıyla tamamlandı."
-            items.append({"label": "Durum", "value": "Başarıyla tamamlandı", "tone": "success"})
+            subtitle = f"Doğrulandı · {dur:.1f} sn" if dur is not None else "Doğrulandı"
+            card_summary = _natural_completion_sentence(title, event.summary, kind=event.kind)
             if dur is not None:
                 items.append({"label": "Süre", "value": f"{dur:.1f} sn", "tone": "neutral"})
-            spoken_parts.append(
-                f"{title} tamamlandı." if event.kind != "reminder" else f"Hatırlatıcı: {card_summary}"
-            )
+            if event.kind == "reminder":
+                spoken_parts.append(f"Hatırlatıcı: {card_summary}")
+            else:
+                spoken_parts.append(card_summary)
         elif phase == "partial":
             subtitle = f"Kısmi sonuç · {dur:.1f} sn" if dur is not None else "Kısmi sonuç"
             card_summary = _clean_line(event.summary, 260) or f"{title} kısmen tamamlandı."
@@ -370,6 +385,9 @@ def build_operation_notification(event: OperationEvent) -> dict[str, Any]:
         except OSError:
             continue
     if verified_files:
+        # Helper scripts and drafts are neither shown as cards nor announced as results.
+        from .agent.deliverables import select_outputs
+        verified_files = select_outputs(title, event.summary, verified_files).final
         names = ", ".join(Path(p).name for p in verified_files[:3])
         if len(verified_files) > 3:
             names += f" (+{len(verified_files) - 3})"
@@ -395,6 +413,7 @@ def build_operation_notification(event: OperationEvent) -> dict[str, Any]:
         "title": title,
         "tone": tone,
         "badge": badge,
+        "natural_summary": card_summary,
         "markdown": markdown,
         "spoken_text": spoken_text,
         "files": verified_files,

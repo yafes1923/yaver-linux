@@ -10,6 +10,8 @@ Security invariants:
 """
 from __future__ import annotations
 
+import hashlib
+from collections import deque
 import ctypes
 import math
 import os
@@ -104,6 +106,15 @@ _CLIP_MAX_BYTES = 16 * 1024 * 1024
 _CLIP_SECRET_HINTS = ("x-kde-passwordManagerHint", "application/x-kde-passwordManagerHint")
 
 
+# Digests of what Yaver itself put on the clipboard. Its transient pastes carry the password-manager hint to stay out
+# of the history; a leftover of them must not be taken for the owner's secret.
+_OWN_PAYLOADS: deque[bytes] = deque(maxlen=64)
+
+
+def _payload_digest(data: bytes) -> bytes:
+    return hashlib.sha256(data.rstrip(b"\n")).digest()
+
+
 def _snapshot_clipboard(wl_paste: str, *, run=None) -> dict[str, Any] | None:
     """Save the owner's current clipboard (one representation) before a transient paste."""
     import subprocess
@@ -146,7 +157,8 @@ def _snapshot_clipboard(wl_paste: str, *, run=None) -> dict[str, Any] | None:
             items.append((t, extra.stdout))
             budget -= len(extra.stdout)
     return {"type": restore_type, "data": got.stdout, "items": items,
-            "sensitive": any(h in offered for h in _CLIP_SECRET_HINTS)}
+            "sensitive": any(h in offered for h in _CLIP_SECRET_HINTS),
+            "own": _payload_digest(got.stdout) in _OWN_PAYLOADS}
 
 
 def _restore_clipboard(wl_copy: str, wl_paste: str, snapshot: dict[str, Any] | None, ours: bytes, our_type: str,
@@ -154,12 +166,14 @@ def _restore_clipboard(wl_copy: str, wl_paste: str, snapshot: dict[str, Any] | N
     """Put the owner's clipboard back, only while it still holds our own paste payload: a newer copy
     the owner made meanwhile is never overwritten. Password-manager content stays out of history."""
     import subprocess
-    if not snapshot:
-        return False
     run = run or subprocess.run
     try:
         current = run([wl_paste, "--no-newline", "--type", our_type], capture_output=True, timeout=0.6, check=False)
         if current.returncode != 0 or current.stdout.rstrip(b"\n") != ours.rstrip(b"\n"):
+            return False
+        if not snapshot or snapshot.get("own"):
+            # Nothing of the owner's to give back: do not leave our own hinted payload behind.
+            run([wl_copy, "--clear"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False)
             return False
         items = list(snapshot.get("items") or [])
         if len(items) > 1:
@@ -216,6 +230,24 @@ class WaylandPortalInputController(QObject):
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self.stop)
+        self._button_held = False
+        self.presence_marker = None  # ControlPresence, set by AgentService (production only)
+
+    def _claim(self, state: str = "", point: tuple[float, float] | None = None, *, relative: bool = False) -> None:
+        """Register input Yaver is about to send; raises when the user has taken the mouse."""
+        if self.presence_marker is not None:
+            if point is not None:
+                pos = self._stream_position or (0, 0)
+                point = (point[0] + pos[0], point[1] + pos[1])
+            self.presence_marker.guard(state, point, relative=relative)
+
+    def _send(self, msg):
+        """Deliver one input event and tell the takeover guard that it was Yaver's."""
+        try:
+            return self._bus.call(msg, timeout=2000)
+        finally:
+            if self.presence_marker is not None:
+                self.presence_marker.note_input()
 
     @Property(bool, notify=changed)
     def active(self) -> bool:
@@ -513,10 +545,11 @@ class WaylandPortalInputController(QObject):
         self._guard_target(target_app)
         if not (math.isfinite(dx) and math.isfinite(dy) and abs(dx) <= 4096 and abs(dy) <= 4096):
             raise PolicyError("Fare hareket değerleri geçersiz.")
+        self._claim(relative=True)
         from PySide6.QtDBus import QDBusMessage, QDBusObjectPath
         msg = QDBusMessage.createMethodCall(self.SERVICE, self.PATH, self.REMOTE, "NotifyPointerMotion")
         msg.setArguments([QDBusObjectPath(self._session_handle), {}, float(dx), float(dy)])
-        rep = self._bus.call(msg, timeout=2000)
+        rep = self._send(msg)
         if rep.type() == QDBusMessage.MessageType.ErrorMessage:
             self.stop()
             raise PolicyError(f"Portal fare hareketi reddedildi; oturum kapatıldı ({rep.errorName()}: {rep.errorMessage()}).")
@@ -542,17 +575,22 @@ class WaylandPortalInputController(QObject):
                 f"(x={left}..{left + width}, y={top}..{top + height}) dışında olduğu için engellendi."
             )
 
-    def move_pointer_absolute(self, x: int, y: int, *, target_app: str, verified_window: dict | None = None) -> None:
+    def move_pointer_absolute(self, x: int, y: int, *, target_app: str, verified_window: dict | None = None,
+                              settle: bool = True) -> None:
         win = verified_window if (isinstance(verified_window, dict) and verified_window) else self._guard_target(target_app)
         self._guard_absolute_point(x, y, win)
+        self._claim("dragging" if self._button_held else "", (x, y))
         from PySide6.QtDBus import QDBusMessage, QDBusObjectPath
         msg = QDBusMessage.createMethodCall(self.SERVICE, self.PATH, self.REMOTE, "NotifyPointerMotionAbsolute")
         msg.setArguments([QDBusObjectPath(self._session_handle), {}, _dbus_uint32(self._stream_node), float(x), float(y)])
-        reply = self._bus.call(msg, timeout=2000)
+        reply = self._send(msg)
         if reply.type() == QDBusMessage.MessageType.ErrorMessage:
             self.stop()
             raise PolicyError(f"Portal fare konumunu reddetti; girdi oturumu kapatıldı ({reply.errorName()}).")
-        time.sleep(0.01)
+        # The reply is synchronous and the compositor keeps motion before the following button event
+        # on the same device, so callers that press next may skip the settle delay.
+        if settle:
+            time.sleep(0.01)
 
     def set_pointer_button(
         self, button: str, pressed: bool, *, target_app: str = "",
@@ -568,10 +606,13 @@ class WaylandPortalInputController(QObject):
         code = MOUSE_BUTTONS.get(button.casefold())
         if code is None or not (self._devices & 2):
             raise PolicyError("Geçersiz fare düğmesi veya KDE fare izni yok.")
+        if pressed:  # a release is never refused, or the button would stay down
+            self._claim()
+        self._button_held = bool(pressed)
         from PySide6.QtDBus import QDBusMessage, QDBusObjectPath
         msg = QDBusMessage.createMethodCall(self.SERVICE, self.PATH, self.REMOTE, "NotifyPointerButton")
         msg.setArguments([QDBusObjectPath(self._session_handle), {}, int(code), _dbus_uint32(int(pressed))])
-        rep = self._bus.call(msg, timeout=2000)
+        rep = self._send(msg)
         if rep.type() == QDBusMessage.MessageType.ErrorMessage:
             self.stop()
             raise PolicyError(f"Portal fare tıklaması reddedildi; oturum kapatıldı ({rep.errorMessage()}).")
@@ -606,17 +647,18 @@ class WaylandPortalInputController(QObject):
         while remaining > 0:
             if cancel_event is not None and cancel_event.is_set():
                 break
+            self._claim()
             chunk = min(12, remaining) * sign
             remaining -= abs(chunk)
             msg = QDBusMessage.createMethodCall(self.SERVICE, self.PATH, self.REMOTE, "NotifyPointerAxisDiscrete")
             msg.setArguments([QDBusObjectPath(self._session_handle), {}, _dbus_uint32(axis), int(chunk)])
-            rep = self._bus.call(msg, timeout=2000)
+            rep = self._send(msg)
             if rep.type() == QDBusMessage.MessageType.ErrorMessage:
                 dx = float(chunk * 45.0) if axis == 1 else 0.0
                 dy = float(chunk * 45.0) if axis == 0 else 0.0
                 msg2 = QDBusMessage.createMethodCall(self.SERVICE, self.PATH, self.REMOTE, "NotifyPointerAxis")
                 msg2.setArguments([QDBusObjectPath(self._session_handle), {}, dx, dy])
-                rep2 = self._bus.call(msg2, timeout=2000)
+                rep2 = self._send(msg2)
                 if rep2.type() == QDBusMessage.MessageType.ErrorMessage:
                     self.stop()
                     raise PolicyError(f"Portal kaydırma olayı reddedildi; oturum kapatıldı ({rep2.errorMessage()}).")
@@ -634,11 +676,12 @@ class WaylandPortalInputController(QObject):
         valid_std = isinstance(keysym, int) and (1 <= keysym <= 0x10FFFF or 0x01000100 <= keysym <= 0x0110FFFF)
         if not valid_std:
             raise PolicyError("Geçersiz klavye keysym değeri.")
+        self._claim("typing")
         from PySide6.QtDBus import QDBusMessage, QDBusObjectPath
         for state in (1, 0):
             msg = QDBusMessage.createMethodCall(self.SERVICE, self.PATH, self.REMOTE, "NotifyKeyboardKeysym")
             msg.setArguments([QDBusObjectPath(self._session_handle), {}, int(keysym), _dbus_uint32(state)])
-            rep = self._bus.call(msg, timeout=2000)
+            rep = self._send(msg)
             if rep.type() == QDBusMessage.MessageType.ErrorMessage:
                 self.stop()
                 raise PolicyError(f"Portal klavye olayı reddedildi; oturum kapatıldı ({rep.errorMessage()}).")
@@ -657,19 +700,22 @@ class WaylandPortalInputController(QObject):
         self._guard_target(target_app)
         syms: list[int] = []
         for p in parts:
-            if p in XKB_KEYSYMS:
+            if p == "plus" and len(parts) > 1:
+                syms.append(0xFFAB)  # keypad plus: on layouts such as Turkish Q a plain "+" needs Shift, and Ctrl++ did nothing
+            elif p in XKB_KEYSYMS:
                 syms.append(XKB_KEYSYMS[p])
             elif len(p) == 1:
                 syms.append(char_to_xkb_keysym(p))
             else:
                 raise PolicyError(f"Desteklenmeyen kısayol tuşu: {p}")
+        self._claim("typing")
         from PySide6.QtDBus import QDBusMessage, QDBusObjectPath
         pressed: list[int] = []
         try:
             for sym in syms:
                 msg = QDBusMessage.createMethodCall(self.SERVICE, self.PATH, self.REMOTE, "NotifyKeyboardKeysym")
                 msg.setArguments([QDBusObjectPath(self._session_handle), {}, int(sym), _dbus_uint32(1)])
-                rep = self._bus.call(msg, timeout=2000)
+                rep = self._send(msg)
                 if rep.type() == QDBusMessage.MessageType.ErrorMessage:
                     self.stop()
                     raise PolicyError(f"Portal kısayol olayı reddedildi; oturum kapatıldı ({rep.errorMessage()}).")
@@ -681,7 +727,7 @@ class WaylandPortalInputController(QObject):
                 try:
                     msg = QDBusMessage.createMethodCall(self.SERVICE, self.PATH, self.REMOTE, "NotifyKeyboardKeysym")
                     msg.setArguments([QDBusObjectPath(self._session_handle), {}, int(sym), _dbus_uint32(0)])
-                    self._bus.call(msg, timeout=2000)
+                    self._send(msg)
                 except Exception:
                     pass
 
@@ -854,8 +900,11 @@ class WaylandPortalInputController(QObject):
             return {"ok": False, "verified": False, "summary": "Wayland görsel panosu kullanılamıyor."}
         mime = "image/png"
         snapshot = None
+        blocked = False
         try:
             types = subprocess.run([wl_paste, "--list-types"], capture_output=True, timeout=1.0, check=False)
+            # Nothing was put on the clipboard yet: when refused, the restore step below must not touch or read it.
+            blocked = True
             if b"passwordmanagerhint" in types.stdout.lower():
                 return {"ok": False, "verified": False, "blocked_by_policy": True,
                         "summary": "Parola yöneticisinin işaretlediği pano korunuyor."}
@@ -863,6 +912,8 @@ class WaylandPortalInputController(QObject):
             if snapshot and snapshot.get("sensitive"):
                 return {"ok": False, "verified": False, "blocked_by_policy": True,
                         "summary": "Parola yöneticisinin işaretlediği pano korunuyor."}
+            blocked = False
+            _OWN_PAYLOADS.append(_payload_digest(payload))
             copied = subprocess.run(
                 [wl_copy, "--sensitive", "--type", mime], input=payload,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False,
@@ -885,7 +936,8 @@ class WaylandPortalInputController(QObject):
         except (OSError, subprocess.SubprocessError):
             return {"ok": False, "verified": False, "summary": "Görsel pano işlemi tamamlanamadı."}
         finally:
-            _restore_clipboard(wl_copy, wl_paste, snapshot, payload, mime)
+            if not blocked:
+                _restore_clipboard(wl_copy, wl_paste, snapshot, payload, mime)
 
     def _try_clipboard_paste(self, text: str, *, target_app: str = "", html: str = "") -> str:
         """Put UTF-8 text (or rich HTML) on the Wayland clipboard and paste it with Ctrl+V.
@@ -906,6 +958,7 @@ class WaylandPortalInputController(QObject):
             snapshot = _snapshot_clipboard(wl_paste) if wl_paste else None
             mime = "text/html" if html else "text/plain;charset=utf-8"
             payload = (html if html else text).encode("utf-8")
+            _OWN_PAYLOADS.extend({_payload_digest(payload), _payload_digest(text.encode("utf-8"))})
             prepared = False
 
             def clipboard_has(mime_type: str, expected: bytes) -> bool:
@@ -944,6 +997,7 @@ class WaylandPortalInputController(QObject):
                         return ""
                     time.sleep(0.03)
                     if html and not clipboard_has(mime, payload):
+                        _restore_clipboard(wl_copy, wl_paste, snapshot, payload, mime)
                         return ""
             except (OSError, subprocess.SubprocessError):
                 if wl_paste:

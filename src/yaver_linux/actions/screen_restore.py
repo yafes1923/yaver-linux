@@ -25,7 +25,7 @@ def register_portal_app(parent=None):
             'org.freedesktop.host.portal.Registry', 'Register')
         message.setArguments([_APP_ID, {}])
         reply = bus.call(message, timeout=2000)
-        _registered_owner = _portal_owner(bus) if reply.type() == QDBusMessage.MessageType.ReplyMessage else ''
+        _registered_owner = _portal_owner(bus) if _identity_accepted(reply) else ''
 
     if parent is not None:
         watcher = QDBusServiceWatcher(_PORTAL_SERVICE, bus, QDBusServiceWatcher.WatchForRegistration, parent)
@@ -39,6 +39,20 @@ def _portal_owner(bus):
         return ''
     reply = interface.serviceOwner(_PORTAL_SERVICE)
     return reply.value() if reply.isValid() else ''
+
+
+def _identity_accepted(reply) -> bool:
+    """True when this connection carries our application ID, whoever registered it.
+
+    Qt registers the same connection itself, under desktopFileName, as soon as its event loop runs. The portal then
+    refuses our own call; treating that as "no identity" hid a valid restore handle and asked the owner again.
+    KDE still decides: it only restores a handle that belongs to the connection's real application ID.
+    """
+    from PySide6.QtDBus import QDBusMessage
+    from PySide6.QtGui import QGuiApplication
+    if reply.type() == QDBusMessage.MessageType.ReplyMessage:
+        return True
+    return 'already associated' in reply.errorMessage() and QGuiApplication.desktopFileName() == _APP_ID
 
 
 def ensure_portal_app_registered(bus=None) -> bool:
@@ -59,7 +73,7 @@ def ensure_portal_app_registered(bus=None) -> bool:
             'org.freedesktop.host.portal.Registry', 'Register')
         message.setArguments([_APP_ID, {}])
         reply = bus.call(message, timeout=2000)
-        _registered_owner = _portal_owner(bus) if reply.type() == QDBusMessage.MessageType.ReplyMessage else ''
+        _registered_owner = _portal_owner(bus) if _identity_accepted(reply) else ''
         return bool(_registered_owner)
     except Exception:
         return False

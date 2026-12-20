@@ -24,7 +24,9 @@ ColumnLayout {
     }
 
     property bool onlyUpdates: false
-    readonly property var allRows: updates.service ? updates.service.rows : []
+    property bool showSupport: false
+    readonly property var everyRow: updates.service ? updates.service.rows : []
+    readonly property var allRows: !updates.service ? [] : (updates.showSupport || !updates.service.visibleRows ? updates.everyRow : updates.service.visibleRows)
     readonly property int newCount: updates.allRows.filter(r => updates.hasUpdate(r)).length
     readonly property string lastCheck: {
         var latest = ""
@@ -179,6 +181,14 @@ ColumnLayout {
     RowLayout {
         Layout.fillWidth: true
         Text { Layout.fillWidth: true; color: theme.text; font.pixelSize: 16; font.weight: Font.DemiBold; text: "Kurulu bileşenler" }
+        ActionButton {
+            objectName: "componentShowSupport"
+            visible: updates.showSupport || updates.everyRow.length > updates.allRows.length
+            compact: true; quiet: true
+            text: updates.showSupport ? "Destek parçalarını gizle" : "Destek parçaları (" + (updates.everyRow.length - updates.allRows.length) + ")"
+            hint: "Sistemle veya bağlı olduğu bileşenle birlikte güncellenen parçalar"
+            onClicked: updates.showSupport = !updates.showSupport
+        }
         UiSwitch {
             objectName: "componentOnlyUpdates"
             Layout.fillWidth: false
@@ -214,8 +224,10 @@ ColumnLayout {
                     Text {
                         Layout.fillWidth: true
                         Layout.minimumWidth: 110
-                        text: "Kurulu " + (component.modelData.installed || "—") + "  →  " + (component.modelData.stale ? "son görülen " : "")
-                            + (component.modelData.available || "—")
+                        readonly property string current: component.modelData.installed || "—"
+                        readonly property string latest: component.modelData.available || ""
+                        text: "Kurulu " + current + (latest === "" || latest.replace(/^v/, "") === current.replace(/^v/, "") ? ""
+                              : "  →  " + (component.modelData.stale ? "son görülen " : "") + latest)
                         color: theme.textSecondary; font.pixelSize: 12; elide: Text.ElideRight; textFormat: Text.PlainText
                     }
                     Text {
@@ -253,6 +265,15 @@ ColumnLayout {
                             && Boolean((component.modelData.compatibility || ({})).eligible)
                         enabled: visible && !updates.service.busy
                         onClicked: updates.service.updateComponent(component.modelData.id)
+                    }
+                    ActionButton {
+                        objectName: "updateCodexButton"
+                        compact: true; primary: true
+                        text: "Güncelle"
+                        visible: component.modelData.id === "codex" && updates.service && updates.service.managedActions
+                            && updates.service.codexCandidateReady
+                        enabled: visible && !updates.service.busy
+                        onClicked: updates.service.updateCodex()
                     }
                     ActionButton {
                         objectName: "rollbackVenv_" + component.modelData.id
@@ -302,8 +323,6 @@ ColumnLayout {
                         if (!updates.service.managedActions) return "Bu profilde yalnızca sürümleri kontrol edebilirsiniz."
                         if (component.isComputerUse) {
                             if (!updates.service.candidateReady) return "Kurulu sürüm veya yeni dosyanın SHA-256 özeti doğrulanamadı. Sürümleri yeniden kontrol edin."
-                            if (component.modelData.available === "v0.7.68")
-                                return "Masaüstü denetiminde kullanılan JSON kitaplığı güvenlik düzeltmeleri içeriyor. Kurulumdan önce performansı karşılaştırın. Portal uyumunu ayrıca kontrol edin."
                         }
                         if (!component.modelData.managed && !component.open) return updates.supportText(component.modelData)
                         return ""
@@ -313,6 +332,15 @@ ColumnLayout {
                     Layout.fillWidth: true
                     visible: component.isComputerUse && updates.service && updates.service.managedActions
                     spacing: 8
+                    ActionButton {
+                        objectName: "installFirstComponent"
+                        compact: true; primary: true
+                        visible: updates.service && updates.service.firstInstallReady
+                        text: "Kur ve doğrula"
+                        hint: "Yaver'in incelediği resmî sürümü indirir (yaklaşık 15 MB) ve SHA-256 özetini denetler"
+                        enabled: visible && !updates.service.busy
+                        onClicked: updates.service.installFirst()
+                    }
                     ActionButton {
                         objectName: "compareComponentUpdates"
                         compact: true

@@ -121,6 +121,7 @@ class PcmNormalizer:
 class AudioDevices(QObject):
     pcm = Signal(bytes)
     utterance = Signal(bytes)
+    earlyUtterance = Signal(bytes)
     bargeIn = Signal(float)
     wakeWordDetected = Signal(float, str, float)
     wakeWordBurst = Signal(bytes, float, str, float)
@@ -188,13 +189,13 @@ class AudioDevices(QObject):
         self.detector.set_barge_in_monitoring(bool(enabled))
 
     @Slot(bool, float, str)
-    def configure_wake_word(self, enabled, sensitivity=0.50, model_dir=''):
+    def configure_wake_word(self, enabled, sensitivity=0.50, model_dir='', *, keep_input: bool = False):
         self.wake_monitor.configure(
             enabled=bool(enabled),
             sensitivity=float(sensitivity),
             model_dir=str(model_dir or ''),
         )
-        if not enabled and self._wake_standby:
+        if not enabled and self._wake_standby and not keep_input:
             self.stop_wake_standby()
 
     @Slot(str)
@@ -285,7 +286,7 @@ class AudioDevices(QObject):
     def _refresh_output_route(self):
         if not self.sink or not self._play_request or time.monotonic() < self._next_route_check:
             return
-        self._next_route_check = time.monotonic() + 0.75
+        self._next_route_check = time.monotonic() + 8.0
         pcm, rate, device_id, volume, keep_input, epoch = self._play_request
         if device_id:
             return
@@ -580,6 +581,11 @@ class AudioDevices(QObject):
 
     def _feed_capture(self, pcm):
         utterance = self.detector.feed(pcm)
+        early = getattr(self.detector, 'early', None)
+        if early is not None:
+            self.detector.early = None
+            if not utterance:
+                self.earlyUtterance.emit(early)
         if utterance:
             if self._full_duplex:
                 # Full-duplex continuous session: keep mic stream hot in barge-in monitoring
@@ -610,6 +616,7 @@ class AudioDevices(QObject):
         self.detector.reset()
         source, self.source = self.source, None
         self.input_io = None
+        self.normalizer = None
         if source:
             source.stop()
             source.deleteLater()
@@ -633,9 +640,11 @@ class AudioDevices(QObject):
         if keep_input and self.aec.active and system_sink and self.aec.sink_master != system_sink:
             keep_input = False
         self._current_play_epoch = int(epoch or 0)
-        if keep_input and self._full_duplex:
-            # Full-duplex: keep microphone active in echo-protected barge-in monitoring mode!
-            self.detector.set_barge_in_monitoring(True)
+        if keep_input and (self._full_duplex or self._wake_standby):
+            # Full-duplex or active wake->command handoff: keep microphone stream alive so
+            # barge-in and PostWakeCarry never drop leading user words during playback/chime.
+            if self._full_duplex:
+                self.detector.set_barge_in_monitoring(True)
         else:
             # Enforce half duplex at the device boundary for PTT / standalone playback / wake-word standby.
             self._wake_standby = False
@@ -661,7 +670,7 @@ class AudioDevices(QObject):
         self.playback_deadline=time.monotonic()+len(pcm)/(2*fmt.channelCount()*fmt.sampleRate())+5
         self.output_volume = volume
         self._play_request = (original, rate, device_id, volume, keep_input, epoch)
-        self._next_route_check = time.monotonic() + 0.75
+        self._next_route_check = time.monotonic() + 8.0
         self.output_buffer = QBuffer(self)
         self.output_buffer.setData(QByteArray(pcm))
         self.output_buffer.open(QIODevice.OpenModeFlag.ReadOnly)

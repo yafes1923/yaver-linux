@@ -424,7 +424,7 @@ class ActionService(QObject):
   self.changed.emit()
  def try_auto_open(self):
   from .catalog import SAFE_AUTO_OPEN_ACTIONS
-  if getattr(self,'_review_required',False):return False
+  if getattr(self,'_review_required',False):return False  # "Plan oluştur" asks for the plan, not for the action
   if not (self.autoOpenAllowed and self._mode!=Mode.ADVICE and self.canExecute and
           self.plan.action in SAFE_AUTO_OPEN_ACTIONS and self.presence()):return False
   self._desktop=True

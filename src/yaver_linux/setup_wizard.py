@@ -434,12 +434,12 @@ def _guardian_feed_ready(profile_dir: Path) -> tuple[bool, str]:
 def _computer_use_ready(project_root: Path) -> tuple[bool, str]:
     try:
         from .computer_use import active_binary
-        bin_path = active_binary(project_root / ".tools" / "computer-use")
-        if bin_path and bin_path.is_file():
+        bin_path = active_binary(project_root / ".tools" / "computer-use")[1]
+        if bin_path.is_file():
             return True, f"Aktif ikili hazır ({bin_path.parent.name})"
     except Exception:
         pass
-    return False, "İsteğe bağlı · Masaüstü gözlemi ve Portal kontrolü için Ayarlar → Bileşen Güncellemeleri'nden yönetilir"
+    return False, "İsteğe bağlı · Masaüstü gözlemi ve Portal kontrolü için Ayarlar → Bileşen Güncellemeleri'nden kurulur"
 
 
 def _root_helpers_status() -> tuple[bool, str]:

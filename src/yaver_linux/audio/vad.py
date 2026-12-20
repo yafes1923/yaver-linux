@@ -114,6 +114,9 @@ class SileroSpeechDetector:
 
 class VoiceDetector:
     frame_bytes = 640  # 20 ms @ 16 kHz mono int16
+    # After 400 ms of quiet the recording is offered for transcription while the rest of the silence is counted
+    # (idea: Freefall, MIT, audio/early.py). finish() trims to 300 ms of quiet, so both are the same bytes.
+    early_frames = 20
 
     def __init__(self, threshold=0.018, silence_ms=1200, max_seconds=20, automatic=True, *, use_silero=True):
         self.threshold = threshold
@@ -139,6 +142,8 @@ class VoiceDetector:
         self._silero_peak_prob = 0.0
         self._energy_peak_rms = 0.0
         self.limit_reached = False
+        self.early = None  # bytes: transcribe now; b'': speech went on, forget it
+        self._early_offered = False
         self._barge_window = deque(maxlen=9)
         self._silero_window = deque(maxlen=5)
         self._barge_pending = b''
@@ -369,6 +374,12 @@ class VoiceDetector:
                 self.frames.append(frame)
             self.voiced += int(active)
             self.silent = 0 if active else self.silent + 1
+            if self.automatic:
+                if self.silent == self.early_frames and self.silent < self.silence_frames:
+                    self.early = self._recording()
+                    self._early_offered = self.early is not None
+                elif active and self._early_offered:
+                    self.early, self._early_offered = b'', False
             if not self.automatic and len(self.frames) >= self.max_frames:
                 # Keep the bounded recording until release; holding PTT never
                 # submits a question, even when the 20-second buffer is full.
@@ -379,7 +390,7 @@ class VoiceDetector:
                 return self.finish()
         return None
 
-    def finish(self):
+    def _recording(self):
         silero_loaded = bool(self._silero is not None and self._silero.available)
         high_snr = self._energy_peak_rms >= max(0.085, self.threshold * 4.5)
         has_real_speech = self.voiced >= 10
@@ -392,7 +403,10 @@ class VoiceDetector:
             # Trim excessive trailing silence (keep 300 ms = 15 frames) so Whisper does not hallucinate on dead air
             trim_count = self.silent - 15
             frames = frames[:-trim_count]
-        result = b''.join(frames) if has_real_speech else None
+        return b''.join(frames) if has_real_speech else None
+
+    def finish(self):
+        result = self._recording()
         self.last_utterance_ms = round(len(result) / 32.0, 1) if result else 0.0
         self.reset()
         return result

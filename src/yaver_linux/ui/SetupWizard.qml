@@ -815,7 +815,7 @@ UiDialog {
                                 }
                                 RowLayout {
                                     Layout.fillWidth: true; spacing: 8
-                                    UiCombo {
+                                    UiCombo { label: "Arama sağlayıcısı"
                                         id: wizardSearchProviderCombo
                                         objectName: "wizardSearchProviderCombo"
                                         Layout.preferredWidth: 220
@@ -895,7 +895,7 @@ UiDialog {
                                 anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 11 }
                                 spacing: 8
                                 Text { text: "Konuşma sentezi (TTS · Ücretsiz, çevrimdışı)"; color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold }
-                                UiCombo {
+                                UiCombo { label: "Konuşma motoru"
                                     objectName: "wizardTtsEngine"
                                     Layout.fillWidth: true
                                     model: [
@@ -905,7 +905,7 @@ UiDialog {
                                     currentIndex: (wizard.appBackend && wizard.appBackend.voice && wizard.appBackend.voice.ttsEngine === "piper") ? 1 : 0
                                     onActivated: if (wizard.appBackend && wizard.appBackend.voice) wizard.appBackend.voice.selectEngine(currentIndex === 0 ? "pocket" : "piper", wizard.appBackend.voice.pocketVoice)
                                 }
-                                UiCombo {
+                                UiCombo { label: "Ses"
                                     objectName: "wizardPocketVoiceCombo"
                                     Layout.fillWidth: true
                                     visible: Boolean(wizard.appBackend && wizard.appBackend.voice && wizard.appBackend.voice.ttsEngine === "pocket" && wizard.wiz && wizard.wiz.pocketAvailable)
@@ -914,7 +914,7 @@ UiDialog {
                                     onActivated: if (wizard.appBackend && wizard.appBackend.voice) wizard.appBackend.voice.selectEngine("pocket", currentText)
                                 }
                                 Text { text: "Konuşma tanıma motoru (STT)"; color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold; Layout.topMargin: 4 }
-                                UiCombo {
+                                UiCombo { label: "Konuşma tanıma motoru"
                                     objectName: "wizardSttEngineCombo"
                                     Layout.fillWidth: true
                                     model: [
@@ -962,7 +962,7 @@ UiDialog {
                                     ColumnLayout {
                                         Layout.fillWidth: true; spacing: 4
                                         Text { text: "Giriş mikrofonu"; color: theme.muted; font.pixelSize: 11 }
-                                        UiCombo {
+                                        UiCombo { label: "Giriş mikrofonu"
                                             objectName: "wizardInputDeviceCombo"
                                             Layout.fillWidth: true
                                             model: (wizard.appBackend && wizard.appBackend.voice) ? wizard.appBackend.voice.inputs : []
@@ -974,7 +974,7 @@ UiDialog {
                                     ColumnLayout {
                                         Layout.fillWidth: true; spacing: 4
                                         Text { text: "Çıkış hoparlörü / kulaklık"; color: theme.muted; font.pixelSize: 11 }
-                                        UiCombo {
+                                        UiCombo { label: "Çıkış hoparlörü"
                                             objectName: "wizardOutputDeviceCombo"
                                             Layout.fillWidth: true
                                             model: (wizard.appBackend && wizard.appBackend.voice) ? wizard.appBackend.voice.outputs : []

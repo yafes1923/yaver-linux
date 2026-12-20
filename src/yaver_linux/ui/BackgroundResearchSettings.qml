@@ -88,7 +88,7 @@ SurfaceCard {
             Layout.fillWidth: true
             spacing: 10
             Text { text: "Güncelleme sıklığı"; color: theme.textSecondary; font.pixelSize: 13 }
-            UiCombo {
+            UiCombo { label: "Güncelleme sıklığı"
                 id: intervalBox
                 objectName: "bgResearchInterval"
                 Layout.preferredWidth: 220

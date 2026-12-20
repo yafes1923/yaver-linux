@@ -11,6 +11,8 @@ completion notice. A user cancellation never produces a completion notice.
 """
 from __future__ import annotations
 
+import re
+
 SPEECH_PREFERENCES = ("spokenReplies", "spokenTaskCompletions", "spokenAutomationNotifications", "spokenSecurityAlerts")
 
 _NOTICE = {
@@ -20,12 +22,12 @@ _NOTICE = {
 }
 
 
-def turn_speech(status: str, *, voice_turn: bool, task_turn: bool, cancelled: bool, prefs: dict) -> tuple[str, str]:
+def turn_speech(status: str, *, voice_turn: bool, task_turn: bool, cancelled: bool, prefs: dict, force_voice_reply: bool = False) -> tuple[str, str]:
     """Return (kind, text): kind is 'answer' (speak the answer), 'notice' (speak text) or 'none'."""
     status = status if status in _NOTICE else ("failed" if status not in ("interrupted",) else status)
     if cancelled or status == "interrupted":
         return "none", ""
-    replies = bool(prefs.get("spokenReplies", True))
+    replies = bool(prefs.get("spokenReplies", True)) or bool(force_voice_reply)
     completions = bool(prefs.get("spokenTaskCompletions", True))
     if voice_turn:
         # The owner spoke: the answer (or the outcome) is the single reply.
@@ -37,6 +39,18 @@ def turn_speech(status: str, *, voice_turn: bool, task_turn: bool, cancelled: bo
     if task_turn and completions:
         return "notice", _NOTICE[status]
     return "none", ""
+
+
+def whole_sentences(text: str, limit: int = 280) -> str:
+    """Shorten a spoken notice at a sentence end, never mid-sentence; a lone long sentence ends at a word."""
+    clean = " ".join(str(text or "").split())
+    if len(clean) <= limit:
+        return clean
+    head = clean[:limit + 1]
+    ends = [m.end() for m in re.finditer(r"(?<!\d)[.!?…](?=\s)", head)]
+    if ends:
+        return head[:ends[-1]]
+    return head[:limit - 1].rsplit(" ", 1)[0].rstrip(" ,;:-") + "."
 
 
 def background_speech_allowed(kind: str, prefs: dict) -> bool:

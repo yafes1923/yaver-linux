@@ -99,8 +99,9 @@ class SteamLibrary:
      info=install.stat();identity=(install.resolve(),info.st_dev,info.st_ino)
      if executable:
       exe_info=executable.stat();identity+=((exe_info.st_dev,exe_info.st_ino,exe_info.st_size,exe_info.st_mtime_ns),)
+     size=str(data.get('SizeOnDisk') or '')
      fingerprint=hashlib.sha256(manifest.read_bytes()+str(identity).encode()).hexdigest()
-     games.append({'appid':appid,'name':name,'library':str(root),'directory':str(install.resolve()),'executable':str(executable.resolve()) if executable else '', 'fingerprint':fingerprint})
+     games.append({'appid':appid,'name':name,'library':str(root),'directory':str(install.resolve()),'executable':str(executable.resolve()) if executable else '', 'fingerprint':fingerprint,'size_bytes':int(size) if size.isdigit() and len(size)<16 else 0})
     except (OSError,ValueError,TypeError,AttributeError):self.problems.append(str(manifest))
   return games
  def matches(self,query):

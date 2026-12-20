@@ -9,14 +9,73 @@ from tempfile import TemporaryDirectory
 from .security import require_normal_user, PolicyError
 
 
+APP_ICON_SIZES = (16, 22, 24, 32, 44, 48, 64, 96, 128, 256, 512)
+
+
+def build_crisp_icon_from_png(png_path: Path, sizes: tuple[int, ...] = APP_ICON_SIZES):
+    """Build a multi-size QIcon from the approved 512x512 master PNG using Lanczos downscaling.
+
+    KDE Plasma Wayland StatusNotifierItem (QSystemTrayIcon) and KWin request exact pixel sizes
+    (e.g. 16, 22, 24, 32, 48, 64 and HiDPI 2x equivalents). Using QIcon('*.svg') on an embedded-PNG
+    SVG triggers QtSvg's low-quality raster scaling and empty availableSizes(), producing pixelated
+    tray icons. Pre-populating Lanczos-downscaled QPixmaps keeps every DPI sharp without altering
+    the approved original logo files.
+    """
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QIcon, QImage, QPixmap
+
+    icon = QIcon()
+    if not png_path.is_file():
+        return icon
+
+    try:
+        from PIL import Image
+
+        with Image.open(png_path) as opened:
+            base = opened.convert("RGBA")
+            for sz in sizes:
+                resized = base if base.size == (sz, sz) else base.resize((sz, sz), Image.Resampling.LANCZOS)
+                raw = resized.tobytes("raw", "RGBA")
+                qimg = QImage(raw, sz, sz, sz * 4, QImage.Format_RGBA8888).copy()
+                if not qimg.isNull():
+                    pm = QPixmap.fromImage(qimg)
+                    if not pm.isNull():
+                        icon.addPixmap(pm)
+        if not icon.isNull():
+            return icon
+    except Exception:
+        pass
+
+    qbase = QImage(str(png_path))
+    if not qbase.isNull():
+        for sz in sizes:
+            scaled = qbase if (qbase.width() == sz and qbase.height() == sz) else qbase.scaled(
+                sz, sz, Qt.KeepAspectRatio, Qt.SmoothTransformation
+            )
+            pm = QPixmap.fromImage(scaled)
+            if not pm.isNull():
+                icon.addPixmap(pm)
+    return icon
+
+
 def load_app_icon(project: Path):
     from PySide6.QtGui import QIcon
-    for candidate in (
+
+    for png_candidate in (
+        project / "assets" / "yaver-linux.png",
+        Path(__file__).resolve().parent / "assets" / "yaver-linux.png",
+    ):
+        if png_candidate.is_file():
+            icon = build_crisp_icon_from_png(png_candidate)
+            if not icon.isNull():
+                return icon
+
+    for svg_candidate in (
         project / "assets" / "yaver-linux.svg",
         Path(__file__).resolve().parent / "assets" / "yaver-linux.svg",
     ):
-        if candidate.is_file():
-            icon = QIcon(str(candidate))
+        if svg_candidate.is_file():
+            icon = QIcon(str(svg_candidate))
             if not icon.isNull():
                 return icon
     return QIcon()

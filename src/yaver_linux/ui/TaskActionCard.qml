@@ -140,7 +140,7 @@ ColumnLayout {
     RowLayout {
         Layout.fillWidth: true
         visible: taskCardRoot.hasChoices
-        UiCombo {
+        UiCombo { label: "Uygulama"
             id: appChoice
             objectName: "applicationChoice"
             Layout.fillWidth: true
@@ -180,7 +180,7 @@ ColumnLayout {
         }
         RowLayout {
             visible: backend.desktopTasks.choices.length > 0
-            UiCombo { id: recipientChoice; objectName: "recipientChoice"; Layout.fillWidth: true; model: backend.desktopTasks.choices; textRole: "label"; currentIndex: -1 }
+            UiCombo { label: "Alıcı"; id: recipientChoice; objectName: "recipientChoice"; Layout.fillWidth: true; model: backend.desktopTasks.choices; textRole: "label"; currentIndex: -1 }
             ActionButton { objectName: "chooseRecipient"; text: "Bu alıcıyı seç"; enabled: recipientChoice.currentIndex >= 0; onClicked: backend.desktopTasks.choose(recipientChoice.currentIndex) }
         }
         Text { Layout.fillWidth: true; textFormat: Text.PlainText; color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap; text: "Alıcı: " + (backend.desktopTasks.requestedReview.recipient || "Doğrulanmadı") }

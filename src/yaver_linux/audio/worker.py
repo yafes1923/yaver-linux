@@ -92,9 +92,10 @@ def main():
         try:
             line = req_q.get(timeout=idle_unload_s)
         except queue.Empty:
-            if stt.model is not None or tts.voice is not None:
+            if stt.model is not None or getattr(stt, '_silero_gate', None) is not None or tts.voice is not None:
                 stt.model = None
                 stt.path = ''
+                stt._silero_gate = None
                 tts.voice = None
                 tts.path = ''
                 _trim_heap()
@@ -108,6 +109,7 @@ def main():
             if data['op'] == 'unload':
                 stt.model = None
                 stt.path = ''
+                stt._silero_gate = None
                 tts.voice = None
                 tts.path = ''
                 _trim_heap()

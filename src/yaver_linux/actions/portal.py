@@ -212,15 +212,38 @@ class PipeWireFrameReader:
    process.stdout.close()
 
 
+def _detect_high_gpu_or_gaming_load() -> bool:
+ """Hafif (<2 ms, sıfır alt süreç) oyun veya yüksek GPU yükü algılayıcısı."""
+ try:
+  from ..agent.guardian_scan_cache import _detect_gaming_and_heavy_fast, read_gpu_busy_percent
+  games, _heavy = _detect_gaming_and_heavy_fast()
+  if games:
+   return True
+  gpu = read_gpu_busy_percent()
+  if gpu is not None and gpu >= 60.0:
+   return True
+ except Exception:
+  pass
+ return False
+
+
 class LivePipeWireStream:
  """Continuous local RAM-only PipeWire frame stream for active authorized screen sharing.
 
  Maintains only the single most-recent JPEG frame in RAM (never written to disk,
  never uploaded automatically). Immediately terminates the GStreamer child and
  wipes the RAM buffer when stop() is called.
+
+ Under active gaming or high GPU load (>=60% GPU busy or sustained >45 Hz compositor damage),
+ automatically suspends the continuous 12 FPS + change-channel child so KWin restores direct
+ scanout (near-zero FPS impact) and serves explicit frame reads via bounded on-demand single JPEG.
  """
 
- def __init__(self,fd,node,*,serial=None,fps=10,binary='/usr/bin/gst-launch-1.0',process_factory=None,autostart=True,idle_pause_s=10.0):
+ # Change channel: damage-driven, downscaled GRAY8 frames for sub-millisecond change detection.
+ # Frames arrive only when the compositor reports damage, so a static screen costs nothing.
+ CHANGE_SIZE=(480,270)
+
+ def __init__(self,fd,node,*,serial=None,fps=10,binary='/usr/bin/gst-launch-1.0',process_factory=None,autostart=True,idle_pause_s=10.0,change_channel=True,adaptive_load=True,load_checker=None):
   self._source_fd=int(fd) if isinstance(fd,int) else -1
   self._node=node
   self._serial=serial
@@ -228,6 +251,8 @@ class LivePipeWireStream:
   self._binary=str(binary or '/usr/bin/gst-launch-1.0')
   self._process_factory=process_factory
   self._idle_pause_s=max(0.0,float(idle_pause_s or 0.0))
+  self._adaptive_load=bool(adaptive_load) and process_factory is None
+  self._load_checker=load_checker
   self._lock=threading.Lock()
   self._cond=threading.Condition(self._lock)
   self._stop_event=threading.Event()
@@ -235,13 +260,154 @@ class LivePipeWireStream:
   self._frame_ts=0.0
   self._last_read_mono=time.monotonic()
   self._idle_paused=False
+  self._adaptive_ondemand=False
+  self._load_cache_ts=0.0
+  self._load_cache_val=False
+  self._proc_scan_ts=0.0
+  self._proc_scan_val=False
+  self._fast_change_streak=0
+  self._burst_high_rate_until=0.0
+  self._ondemand_lock=threading.Lock()
   self._seq=0
   self._running=False
   self._process=None
   self._dup_fd=-1
   self._thread=None
+  self._change_enabled=bool(change_channel) and process_factory is None
+  self._change=b''
+  self._change_ts=0.0
+  self._change_seq=0
+  self._change_gap=0.0
   if autostart:
    self.start()
+
+ def _high_load_active(self, *, force: bool = False) -> bool:
+  """Oyun, >=%60 GPU yükü veya sürekli >45 Hz ekran yenileme akışı etkin mi?"""
+  if not self._adaptive_load:
+   return False
+  now = time.monotonic()
+  if now < self._burst_high_rate_until:
+   return True
+  if callable(self._load_checker):
+   if not force and (now - self._load_cache_ts) < 2.0:
+    return self._load_cache_val
+   try:
+    val = bool(self._load_checker())
+   except Exception:
+    val = False
+   self._load_cache_ts = now
+   self._load_cache_val = val
+   return val
+  # GPU busy sysfs okuması <0.03 ms sürer; ani 3B/oyun yükünü 0.35 sn içinde yakala.
+  if not force and (now - self._load_cache_ts) < 0.35:
+   return self._load_cache_val
+  val = False
+  try:
+   from ..agent.guardian_scan_cache import _detect_gaming_and_heavy_fast, read_gpu_busy_percent
+   gpu = read_gpu_busy_percent()
+   if gpu is not None and gpu >= 60.0:
+    val = True
+   elif force or (now - self._proc_scan_ts) >= 2.0:
+    games, _heavy = _detect_gaming_and_heavy_fast()
+    self._proc_scan_ts = now
+    self._proc_scan_val = bool(games)
+    val = self._proc_scan_val
+   else:
+    val = self._proc_scan_val
+  except Exception:
+   val = False
+  self._load_cache_ts = now
+  self._load_cache_val = val
+  return val
+
+ def _capture_single_jpeg_ondemand(self, *, cancel=None):
+  """Oyun/yüksek GPU yükünde sürekli PipeWire akışı açmadan tek bir JPEG karesi okuyup bağlantıyı anında bırakır."""
+  if self._stop_event.is_set() or self._source_fd < 0 or not Path(self._binary).is_file():
+   return None
+  with self._ondemand_lock:
+   if self._stop_event.is_set() or (cancel is not None and cancel.is_set()):
+    return None
+   dup_fd = -1
+   proc = None
+   try:
+    dup_fd = os.dup(self._source_fd)
+    os.set_inheritable(dup_fd, True)
+    target = (
+     f'target-object={self._serial}'
+     if isinstance(self._serial, (int, str)) and re.fullmatch(r'[0-9]{1,20}', str(self._serial))
+     else f'path={self._node}'
+    )
+    cmd = [
+     self._binary, '-q', '-e',
+     'pipewiresrc', f'fd={dup_fd}', target, 'always-copy=true',
+     'keepalive-time=100', 'resend-last=true', 'num-buffers=1',
+     '!', 'videoconvert',
+     '!', 'avenc_mjpeg', 'pass=quant', 'quantizer=4',
+     '!', 'fdsink', 'fd=1',
+    ]
+    env = {k: v for k, v in os.environ.items() if k in ('PATH', 'HOME', 'XDG_RUNTIME_DIR', 'PIPEWIRE_REMOTE', 'WAYLAND_DISPLAY', 'DISPLAY')}
+    proc = subprocess.Popen(
+     cmd,
+     stdin=subprocess.DEVNULL,
+     stdout=subprocess.PIPE,
+     stderr=subprocess.DEVNULL,
+     env=env,
+     pass_fds=(dup_fd,),
+    )
+    try:
+     os.close(dup_fd)
+    except OSError:
+     pass
+    dup_fd = -1
+    buf = bytearray()
+    deadline = time.monotonic() + 3.0
+    fd_no = proc.stdout.fileno()
+    with selectors.DefaultSelector() as selector:
+     selector.register(proc.stdout, selectors.EVENT_READ)
+     while not self._stop_event.is_set():
+      if cancel is not None and cancel.is_set():
+       return None
+      rem = deadline - time.monotonic()
+      if rem <= 0:
+       break
+      if not selector.select(min(0.05, rem)):
+       if proc.poll() is not None:
+        break
+       continue
+      chunk = os.read(fd_no, 65536)
+      if not chunk:
+       break
+      buf.extend(chunk)
+      if len(buf) > 8_000_000:
+       return None
+      soi_idx = buf.find(b'\xff\xd8')
+      if soi_idx >= 0 and buf.find(b'\xff\xd9', soi_idx + 2) >= 0:
+       deadline = min(deadline, time.monotonic() + 0.04)
+    soi = buf.find(b'\xff\xd8')
+    eoi = buf.find(b'\xff\xd9', soi + 2) if soi >= 0 else -1
+    if soi < 0 or eoi < 0:
+     return None
+    frame = bytes(buf[soi:eoi + 2])
+    if not (128 <= len(frame) <= 8_000_000):
+     return None
+    now = time.monotonic()
+    with self._lock:
+     if self._stop_event.is_set():
+      return None
+     self._frame = frame
+     self._frame_ts = now
+     self._seq += 1
+     self._cond.notify_all()
+     return (self._seq, self._frame_ts, self._frame)
+   except Exception:
+    return None
+   finally:
+    if dup_fd >= 0:
+     try:
+      os.close(dup_fd)
+     except OSError:
+      pass
+    self._terminate_proc(proc)
 
  @property
  def seq(self):
@@ -270,25 +436,107 @@ class LivePipeWireStream:
   self._thread=threading.Thread(target=self._run,name='yaver-live-pipewire',daemon=True)
   self._thread.start()
 
- def _build_command(self,dup_fd,*,y444=True):
+ @property
+ def change_size(self):
+  return self.CHANGE_SIZE if self._change_enabled else None
+
+ def touch(self):
+  """Keep the stream warm before an input so the following change wait has a current baseline."""
+  with self._lock:
+   self._last_read_mono=time.monotonic()
+   need_wake=bool(self._idle_paused and not self._stop_event.is_set())
+  if need_wake:
+   self.start()
+
+ def latest_change(self,*,wait_after_seq=None,wait_timeout_s=0.0,cancel=None):
+  """(seq, ts_mono, gray_bytes) of the newest change-channel frame, optionally waiting for a newer one."""
+  if not self._change_enabled:
+   return None
+  self.touch()
+  deadline=time.monotonic()+max(0.0,float(wait_timeout_s or 0.0))
+  with self._lock:
+   while True:
+    if self._stop_event.is_set() or (cancel is not None and cancel.is_set()):
+     return None
+    if self._change and (wait_after_seq is None or self._change_seq>int(wait_after_seq)):
+     return (self._change_seq,self._change_ts,self._change)
+    rem=deadline-time.monotonic()
+    if rem<=0 or not self._running:
+     return None
+    self._cond.wait(timeout=min(0.05,rem))
+
+ def _read_change(self,fd):
+  size=self.CHANGE_SIZE[0]*self.CHANGE_SIZE[1]
+  buf=bytearray()
+  try:
+   while not self._stop_event.is_set():
+    chunk=os.read(fd,1<<20)
+    if not chunk:
+     break
+    buf.extend(chunk)
+    if len(buf)>=size:
+     whole=len(buf)//size*size
+     frame=bytes(buf[whole-size:whole])
+     del buf[:whole]
+     now=time.monotonic()
+     with self._lock:
+      if not self._stop_event.is_set():
+       gap = now - self._change_ts if self._change_ts else 0.0
+       self._change=frame
+       self._change_gap=gap
+       self._change_ts=now
+       self._change_seq+=1
+       if self._adaptive_load and 0.0 < gap < 0.022:
+        self._fast_change_streak += 1
+        if self._fast_change_streak >= 14:
+         self._burst_high_rate_until = now + 5.0
+         self._fast_change_streak = 0
+       else:
+        self._fast_change_streak = 0
+       self._cond.notify_all()
+  except OSError:
+   pass
+  finally:
+   try:os.close(fd)
+   except OSError:pass
+
+ def _build_command(self,dup_fd,*,y444=True,change_fd=None):
   target=(
    f'target-object={self._serial}'
    if isinstance(self._serial,(int,str)) and re.fullmatch(r'[0-9]{1,20}',str(self._serial))
    else f'path={self._node}'
   )
   # Constant quantizer=2 with Y444 (4:4:4, zero chroma smear) keeps small UI text sharp.
-  # Omit keepalive-time/resend-last so static screens do not waste CPU re-encoding unchanged frames;
+  # With the change channel, keepalive-time/resend-last re-sends the newest buffer after 250 ms of no damage:
+  # drop-only videorate otherwise discards the final frame of a burst that lands inside one slot, leaving a
+  # stale JPEG once the screen settles. Without the change channel the original behaviour is kept;
   # static-screen fallback uses oneshot PipeWireFrameReader(keepalive-time=100, resend-last=true, num-buffers=1).
   enc=['video/x-raw,format=Y444','!','avenc_mjpeg','pass=quant','quantizer=2'] if y444 else ['avenc_mjpeg','pass=quant','quantizer=2']
-  return [
-   self._binary,'-q','-e',
-   'pipewiresrc',f'fd={dup_fd}',target,'always-copy=true','max-buffers=2',
-   '!','queue','max-size-buffers=2','leaky=downstream',
+  jpeg=[
    '!','videorate','drop-only=true',
    '!',f'video/x-raw,framerate={self._fps}/1',
    '!','videoconvert',
    '!',*enc,
    '!','fdsink','fd=1',
+  ]
+  head=[
+   self._binary,'-q','-e',
+   'pipewiresrc',f'fd={dup_fd}',target,'always-copy=true','max-buffers=2',
+   *(['keepalive-time=250','resend-last=true'] if change_fd is not None else []),
+   '!','queue','max-size-buffers=2','leaky=downstream',
+  ]
+  if change_fd is None:
+   return head+jpeg
+  w,h=self.CHANGE_SIZE
+  return head+['!','tee','name=t',
+   't.','!','queue','max-size-buffers=2','leaky=downstream',*jpeg,
+   # No videorate here: on a damage-driven stream it holds the newest buffer until the next one
+   # arrives (measured 60-500 ms on KWin). The leaky queue and newest-frame reader bound the load.
+   't.','!','queue','max-size-buffers=2','leaky=downstream',
+   '!','videoscale','method=nearest-neighbour',
+   '!','videoconvert',
+   '!',f'video/x-raw,format=GRAY8,width={w},height={h}',
+   '!','fdsink',f'fd={change_fd}',
   ]
 
  def _run(self):
@@ -297,7 +545,7 @@ class LivePipeWireStream:
     break
    frames_before = self.seq
    self._run_once(y444=attempt_y444)
-   if self._stop_event.is_set() or self._process_factory is not None or self.seq > frames_before:
+   if self._stop_event.is_set() or self._process_factory is not None or self.seq > frames_before or self._idle_paused:
     break
   with self._lock:
    self._running=False
@@ -307,6 +555,11 @@ class LivePipeWireStream:
   proc=None
   dup_fd=-1
   try:
+   if self._process_factory is None and self._high_load_active():
+    with self._lock:
+     self._idle_paused = True
+     self._adaptive_ondemand = True
+    return
    if self._process_factory is not None:
     proc=self._process_factory(self._source_fd,self._node,self._fps)
    else:
@@ -317,15 +570,28 @@ class LivePipeWireStream:
     with self._lock:
      self._dup_fd=dup_fd
     env={k:v for k,v in os.environ.items() if k in ('PATH','HOME','XDG_RUNTIME_DIR','PIPEWIRE_REMOTE','WAYLAND_DISPLAY','DISPLAY')}
-    cmd=self._build_command(dup_fd,y444=y444)
-    proc=subprocess.Popen(
-     cmd,
-     stdin=subprocess.DEVNULL,
-     stdout=subprocess.PIPE,
-     stderr=subprocess.DEVNULL,
-     env=env,
-     pass_fds=(dup_fd,),
-    )
+    change_r=change_w=-1
+    if self._change_enabled:
+     change_r,change_w=os.pipe()
+    cmd=self._build_command(dup_fd,y444=y444,change_fd=change_w if change_w>=0 else None)
+    try:
+     proc=subprocess.Popen(
+      cmd,
+      stdin=subprocess.DEVNULL,
+      stdout=subprocess.PIPE,
+      stderr=subprocess.DEVNULL,
+      env=env,
+      pass_fds=(dup_fd,)+((change_w,) if change_w>=0 else ()),
+     )
+    except BaseException:
+     if change_r>=0:
+      os.close(change_r)
+     raise
+    finally:
+     if change_w>=0:
+      os.close(change_w)
+    if change_r>=0:
+     threading.Thread(target=self._read_change,args=(change_r,),name='yaver-live-change',daemon=True).start()
     # Close parent's inherited duplicate immediately so only the child holds the PipeWire fd
     try:os.close(dup_fd)
     except OSError:pass
@@ -348,12 +614,25 @@ class LivePipeWireStream:
    if fd_no is not None:
     with selectors.DefaultSelector() as selector:
      selector.register(stdout,selectors.EVENT_READ)
+     last_load_probe = time.monotonic()
      while not self._stop_event.is_set():
-      if self._process_factory is None and self._idle_pause_s > 0.0 and (time.monotonic() - self._last_read_mono) >= self._idle_pause_s:
+      now_loop = time.monotonic()
+      if self._process_factory is None and (now_loop - last_load_probe) >= 0.5:
+       last_load_probe = now_loop
+       if self._high_load_active():
+        with self._lock:
+         self._idle_paused = True
+         self._adaptive_ondemand = True
+         self._change = b''
+         self._change_ts = 0.0
+        break
+      if self._process_factory is None and self._idle_pause_s > 0.0 and (now_loop - self._last_read_mono) >= self._idle_pause_s:
        with self._lock:
         self._idle_paused = True
         self._frame = b''
         self._frame_ts = 0.0
+        self._change = b''
+        self._change_ts = 0.0
        break
       if not selector.select(0.1):
        if proc.poll() is not None:
@@ -438,9 +717,49 @@ class LivePipeWireStream:
   except Exception:
    pass
 
- def latest_frame(self,*,max_age_s=1.0,wait_after_seq=None,wait_timeout_s=0.45,cancel=None):
+ def settled_frame(self,*,wait_timeout_s=0.06,cancel=None):
+  """The buffered frame when the screen provably has not changed since it was taken, else None.
+
+  Both channels carry the same buffers. On a still screen the compositor is silent and only the
+  250 ms keepalive arrives, so a JPEG received after a change-channel buffer that itself followed a
+  quiet gap (longer than one videorate slot) shows the current screen; no newer one needs awaiting.
+  """
+  if not self._change_enabled:
+   return None
+  quiet=1.2/self._fps
+  deadline=time.monotonic()+max(0.0,float(wait_timeout_s or 0.0))
   with self._lock:
    self._last_read_mono=time.monotonic()
+   while True:
+    now=time.monotonic()
+    if (self._stop_event.is_set() or self._idle_paused or not self._running or not self._frame
+        or (cancel is not None and cancel.is_set())
+        or self._change_gap<quiet or now-self._change_ts>0.4):
+     return None
+    if self._frame_ts>=self._change_ts:
+     return (self._seq,self._frame_ts,self._frame)
+    rem=deadline-now
+    if rem<=0:
+     return None
+    self._cond.wait(timeout=rem)
+
+ def latest_frame(self,*,max_age_s=1.0,wait_after_seq=None,wait_timeout_s=0.45,cancel=None):
+  if self._process_factory is None and self._adaptive_load and self._high_load_active():
+   with self._lock:
+    self._last_read_mono = time.monotonic()
+    self._adaptive_ondemand = True
+    now = time.monotonic()
+    cached_ok = (
+     bool(self._frame)
+     and wait_after_seq is None
+     and (now - self._frame_ts) <= min(float(max_age_s if max_age_s is not None else 0.75), 0.75)
+    )
+    if cached_ok:
+     return (self._seq, self._frame_ts, self._frame)
+   return self._capture_single_jpeg_ondemand(cancel=cancel)
+  with self._lock:
+   self._last_read_mono=time.monotonic()
+   self._adaptive_ondemand=False
    need_wake=bool(self._idle_paused and not self._stop_event.is_set())
   if need_wake:
    self.start()
@@ -471,9 +790,19 @@ class LivePipeWireStream:
     self._cond.wait(timeout=min(0.05,rem))
 
  def recover(self):
-  """Restart a stalled or exited PipeWire child process using the existing authorized Portal fd."""
+  """Restart a stalled or exited PipeWire child process using the existing authorized Portal fd (with backoff)."""
   if self._stop_event.is_set() or self._source_fd < 0:
    return False
+  now_m = time.monotonic()
+  last_rec = float(getattr(self, '_last_recover_mono', 0.0) or 0.0)
+  attempts = int(getattr(self, '_recover_attempts', 0) or 0)
+  if now_m - last_rec > 30.0:
+   attempts = 0
+  min_gap = min(8.0, 0.5 * (2 ** min(attempts, 4))) if attempts > 0 else 0.0
+  if min_gap > 0.0 and (now_m - last_rec) < min_gap:
+   return False
+  self._last_recover_mono = now_m
+  self._recover_attempts = attempts + 1
   try:
    os.fstat(self._source_fd)
   except OSError:
@@ -483,6 +812,8 @@ class LivePipeWireStream:
    self._process = None
    self._frame = b''
    self._frame_ts = 0.0
+   self._change = b''
+   self._change_ts = 0.0
    self._running = False
    self._idle_paused = False
    self._last_read_mono = time.monotonic()
@@ -501,6 +832,8 @@ class LivePipeWireStream:
    self._frame=b''
    self._frame_ts=0.0
    self._seq=0
+   self._change=b''
+   self._change_ts=0.0
    self._running=False
    self._cond.notify_all()
   self._terminate_proc(proc)
@@ -587,9 +920,19 @@ class PortalSession(QObject):
   self.frameReady.emit(frame);return frame
  @Slot()
  def recover(self):
-  """Restart a stalled or exited PipeWire child process using the existing authorized Portal fd."""
+  """Restart a stalled or exited PipeWire child process using the existing authorized Portal fd (with backoff)."""
   if self._stop_event.is_set() or self._source_fd < 0:
    return False
+  now_m = time.monotonic()
+  last_rec = float(getattr(self, '_last_recover_mono', 0.0) or 0.0)
+  attempts = int(getattr(self, '_recover_attempts', 0) or 0)
+  if now_m - last_rec > 30.0:
+   attempts = 0
+  min_gap = min(8.0, 0.5 * (2 ** min(attempts, 4))) if attempts > 0 else 0.0
+  if min_gap > 0.0 and (now_m - last_rec) < min_gap:
+   return False
+  self._last_recover_mono = now_m
+  self._recover_attempts = attempts + 1
   try:
    os.fstat(self._source_fd)
   except OSError:
@@ -599,6 +942,8 @@ class PortalSession(QObject):
    self._process = None
    self._frame = b''
    self._frame_ts = 0.0
+   self._change = b''
+   self._change_ts = 0.0
    self._running = False
    self._idle_paused = False
    self._last_read_mono = time.monotonic()

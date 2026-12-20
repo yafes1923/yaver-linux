@@ -100,6 +100,10 @@ def main():
                           'loadSeconds':round(loaded-started,3),'generationSeconds':round(time.monotonic()-loaded,3),
                           'audioSeconds':size/(model.sample_rate*2),
                           'seconds':round(time.monotonic()-started,3)})
+            except ModuleNotFoundError as exc:
+                if not cancelled.is_set():
+                    missing = getattr(exc, 'name', '') or 'pocket_tts_turkish'
+                    send({'id': identity, 'error': f"Pocket TTS paketi eksik ({missing}; 'pip install pocket-tts-turkish' gerekir); Piper yedeği denenecek."})
             except Exception:
                 if not cancelled.is_set(): send({'id':identity,'error':'Pocket TTS yerel üretimi başarısız; Piper yedeği denenecek.'})
             finally:

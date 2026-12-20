@@ -23,7 +23,8 @@ KNOWN_SITES={
 
 # A public host name with an optional path, e.g. "techolay.net" or "www.site.org/forum" (no scheme, port or user).
 BARE_WEB_HOST=re.compile(r"(?i)(?:[a-z0-9ğüşöçı](?:[a-z0-9ğüşöçı-]{0,61}[a-z0-9ğüşöçı])?\.)+[a-z]{2,24}(?:/[^\s]*)?")
-SAFE_AUTO_OPEN_ACTIONS={'desktop.open','path.open','browser.youtube','browser.open','steam.start','steam.play','steam.library'}
+SAFE_AUTO_OPEN_ACTIONS={'desktop.open','desktop.close','desktop.focus','path.open','browser.youtube','browser.open','steam.start','steam.play','steam.library',
+ 'folder.create','reminder.schedule','reminder.cancel'}  # every executable risk-1 action: a request in Root mode is enough
 
 CATALOG={
  'system.info':('Sistem bilgisi',0,{},True,(),()),
@@ -222,6 +223,19 @@ def parameters(action,params):
   result[key]=value
  if action=='snapshot.restore' and int(result['snapshot'])==0:raise PolicyError('Geçerli, sıfırdan farklı snapshot hedefi gerekli.')
  return result
+
+def known_place(text):
+ """'X klasörünü/konumunu aç' with a literal existing path or a standard user folder; anything else needs the agent."""
+ from ..agent.xdg_paths import match_xdg_key,resolve_xdg_dir
+ from ..path_intent import path_purpose
+ match=re.fullmatch(r'(.+?)\s+(?:dosyasının\s+|dosyanın\s+)?(?:klasör|dizin|konum)\w*\s+aç(?:ar mısın|abilir misin)?(?:\s+lütfen)?',text.strip().strip('.!? '),re.I)
+ if not match or path_purpose(text)!='location':return ''
+ target=re.sub(r"['’](?:n?[ıiuü]n)$",'',match[1].strip().strip('"\''))
+ if target.startswith(('~/','/')):
+  try:return parameters('path.open',{'path':target})['path']
+  except (OSError,ValueError):return ''
+ key=match_xdg_key(target)
+ return str(resolve_xdg_dir(key)) if key and len(target.split())==1 and resolve_xdg_dir(key).is_dir() else ''
 
 def command(action,p,manager='pacman'):
  if action.startswith('system.slowness'):return ['Yaver: yerel sistem ölçümü ve karşılaştırması']
@@ -435,6 +449,8 @@ def recognize(text):
  if lower in ('indirilenler klasörünü aç','indirilenleri aç'):
   from PySide6.QtCore import QStandardPaths
   return ('path.open',{'path':QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)})
+ place=known_place(value)
+ if place:return ('path.open',{'path':place})
  search_match=re.fullmatch(r'(?:dosya\s+ara:?|ev\s+dizininde\s+ara:?)\s+(.+)',lower) or re.fullmatch(r'(?:ev\s+dizininde\s+)?(.+?)\s+dosyasını\s+(?:ara|bul)',lower)
  if search_match:return ('files.search',{'query':search_match[1].strip().strip('"\'')})
  folder_match=re.fullmatch(r'(?:klasör\s+oluştur:?|yeni\s+klasör\s+oluştur:?)\s+(.+)',value.strip('.!? '),re.I) or re.fullmatch(r'(.+?)\s+klasörünü\s+oluştur',value.strip('.!? '),re.I)
@@ -451,7 +467,9 @@ def recognize(text):
  _disk_fact=r'\b(?:tür(?:ü|ünü|üm|ü\s+ne)?|tip(?:i|ini)?|model(?:i|ini)?|marka(?:sı|sını)?|doluluk|dolu(?:luğu|luğunu)?|oran(?:ı|ını)?|kullanım(?:ı|ını|ım|ımı)?|kullanıyorum|takılı|kapasite(?:si|sini|m)?|alan(?:ı|ını|ım)?|boş\s+(?:yer|alan)(?:ım)?|yer(?:im)?|ne\s+kadar|kaç\s+(?:gb|tb|gib|mb)|yüzde\s+kaç|bilgi(?:si|lerini|leri)?|durum(?:u|unu)?|nasıl|nedir|ne\b|göster|söyle|var\s+mı|kaldı|dolu\s+mu)\b'
  if ((re.search(_disk_subject,lower) and re.search(_personal_disk,lower) and re.search(_disk_fact,lower)) or
      re.search(r'\b(?:boş\s+(?:alan(?:ım)?|yer(?:im)?)|ne\s+kadar\s+yer(?:im)?)\b',lower) and not re.search(r'\b(?:ram|bellek|vram|ekran\s+kartı|gpu|oda|ev)\b',lower)) and \
-    not re.search(_disk_blocked,lower):
+    not re.search(_disk_blocked,lower) and \
+    not re.search(r'\b(?:tut(?:uyor|ar|an|tuğu)|kapl(?:ıyor|ar|ayan|adığı)|harc(?:ıyor|ar)|işgal)\w*',lower):
+  # "Ne kadar yer tutuyor/kaplıyor" asks for the size of something on the disk, not for the disk itself.
   return ('disk.usage',{})
  if lower in ('çalışan süreçleri listele','süreçleri listele'):return ('process.list',{})
  if lower in ('çalışan uygulamaları göster','açık uygulamaları göster','açık pencereleri göster','hangi uygulamalar açık','hangi uygulamalar çalışıyor','hangi pencereler açık'):return ('desktop.windows',{})

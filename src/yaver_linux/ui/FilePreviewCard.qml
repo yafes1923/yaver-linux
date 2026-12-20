@@ -1,144 +1,108 @@
 import QtQuick
 import QtQuick.Layouts
 
+// Results of one answer. One file: a compact row plus its picture or text excerpt; several files: one card, one row each.
 Rectangle {
     id: card
     objectName: "filePreviewCard"
     Theme { id: theme }
-    required property var fileData
+    required property var files
+    readonly property bool single: files.length === 1
 
-    Layout.fillWidth: true
-    implicitHeight: mainCol.implicitHeight + 24
+    implicitHeight: rows.implicitHeight + 16
     radius: theme.radius
     color: theme.surfaceAlt
-    border.color: theme.accentBorder
+    border.color: theme.border
 
     ColumnLayout {
-        id: mainCol
-        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-        anchors.margins: 12
-        spacing: 10
-
-        RowLayout {
-            Layout.fillWidth: true
-            spacing: 10
-            Rectangle {
-                Layout.preferredWidth: 38; Layout.preferredHeight: 38
-                radius: 8
-                color: theme.raised
-                border.color: theme.accentBorder
-                Text {
-                    anchors.centerIn: parent
-                    text: ((card.fileData && card.fileData.ext) ? String(card.fileData.ext).toUpperCase() : "DOSYA").slice(0, 5)
-                    textFormat: Text.PlainText
-                    color: theme.accentSoft
-                    font.family: "monospace"
-                    font.pixelSize: 11
-                    font.weight: Font.Bold
-                }
-            }
-            ColumnLayout {
+        id: rows
+        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
+        spacing: 8
+        Repeater {
+            model: card.files
+            delegate: ColumnLayout {
+                id: entry
+                required property var modelData
                 Layout.fillWidth: true
-                spacing: 2
-                Text {
-                    objectName: "filePreviewName"
+                spacing: 8
+                RowLayout {
                     Layout.fillWidth: true
-                    text: (card.fileData && card.fileData.name) ? String(card.fileData.name) : "Oluşturulan dosya"
-                    textFormat: Text.PlainText
-                    elide: Text.ElideMiddle
-                    color: theme.text
-                    font.pixelSize: 13
-                    font.weight: Font.DemiBold
+                    spacing: 10
+                    Rectangle {
+                        Layout.preferredWidth: 38; Layout.preferredHeight: 30
+                        radius: 6
+                        color: theme.raised
+                        Text {
+                            anchors.centerIn: parent
+                            text: String(entry.modelData.ext || "dosya").toUpperCase().slice(0, 5)
+                            textFormat: Text.PlainText
+                            color: theme.accentSoft
+                            font { family: "monospace"; pixelSize: 10; weight: Font.Bold }
+                        }
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 0
+                        Text {
+                            objectName: "filePreviewName"
+                            Layout.fillWidth: true
+                            text: String(entry.modelData.name || "Dosya")
+                            textFormat: Text.PlainText
+                            elide: Text.ElideMiddle
+                            color: theme.text
+                            font { pixelSize: 13; weight: Font.DemiBold }
+                        }
+                        Text {
+                            objectName: "filePreviewFacts"
+                            Layout.fillWidth: true
+                            text: [entry.modelData.typeLabel, entry.modelData.sizeLabel,
+                                   entry.modelData.pageCount > 0 ? entry.modelData.pageCount + " sayfa" : ""].filter(Boolean).join(" · ")
+                            textFormat: Text.PlainText
+                            elide: Text.ElideRight
+                            color: theme.muted
+                            font.pixelSize: 11
+                        }
+                    }
+                    ActionButton {
+                        objectName: "openGeneratedFileButton"
+                        // A script is never run from the chat; its folder opens instead.
+                        visible: entry.modelData.openable !== false
+                        text: "Aç"
+                        Accessible.name: "Dosyayı aç: " + String(entry.modelData.name || "")
+                        compact: true
+                        onClicked: backend.openGeneratedFile(entry.modelData.path)
+                    }
+                    ActionButton {
+                        objectName: "openGeneratedFolderButton"
+                        text: "Klasör"
+                        Accessible.name: "Klasörü aç: " + String(entry.modelData.name || "")
+                        compact: true; quiet: true
+                        onClicked: backend.openContainingFolder(entry.modelData.path)
+                    }
+                }
+                Image {
+                    objectName: "filePreviewImage"
+                    visible: card.single && source.toString().length > 0
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: implicitWidth > 0 ? Math.min(300, width * implicitHeight / implicitWidth) : 0
+                    source: card.single ? String(entry.modelData.previewImage || "") : ""
+                    fillMode: Image.PreserveAspectFit
+                    horizontalAlignment: Image.AlignLeft
+                    asynchronous: true
+                    cache: false
                 }
                 Text {
+                    objectName: "filePreviewSnippet"
+                    visible: card.single && !entry.modelData.previewImage && text.length > 0
                     Layout.fillWidth: true
-                    text: ((card.fileData && card.fileData.typeLabel) ? card.fileData.typeLabel : "Dosya")
-                        + " · " + ((card.fileData && card.fileData.sizeLabel) ? card.fileData.sizeLabel : "")
-                        + ((card.fileData && card.fileData.pageCount > 0) ? (" · " + card.fileData.pageCount + " sayfa") : "")
+                    text: String(entry.modelData.previewText || "")
                     textFormat: Text.PlainText
-                    color: theme.muted
-                    font.pixelSize: 11
+                    wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                    color: theme.textSecondary
+                    font { family: "monospace"; pixelSize: 11 }
+                    maximumLineCount: 8
+                    elide: Text.ElideRight
                 }
-                Text {
-                    Layout.fillWidth: true
-                    text: (card.fileData && card.fileData.path) ? String(card.fileData.path) : ""
-                    textFormat: Text.PlainText
-                    elide: Text.ElideMiddle
-                    color: theme.subtle
-                    font.family: "monospace"
-                    font.pixelSize: 10
-                }
-            }
-        }
-
-        // Verified PDF page-1 or local image thumbnail preview
-        Rectangle {
-            visible: !!(card.fileData && card.fileData.previewImage)
-            Layout.fillWidth: true
-            implicitHeight: Math.min(260, Math.max(150, thumb.implicitHeight + 12))
-            radius: 8
-            color: theme.inputBg
-            border.color: theme.border
-            clip: true
-            Image {
-                id: thumb
-                objectName: "filePreviewImage"
-                anchors.fill: parent
-                anchors.margins: 6
-                source: (card.fileData && card.fileData.previewImage) ? String(card.fileData.previewImage) : ""
-                fillMode: Image.PreserveAspectFit
-                asynchronous: true
-                cache: false
-            }
-        }
-
-        // Safe bounded document / spreadsheet / text snippet preview
-        Rectangle {
-            visible: !(card.fileData && card.fileData.previewImage) && !!(card.fileData && card.fileData.previewText)
-            Layout.fillWidth: true
-            implicitHeight: snippetText.implicitHeight + 16
-            radius: 8
-            color: theme.inputBg
-            border.color: theme.borderSubtle
-            Text {
-                id: snippetText
-                anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                anchors.margins: 8
-                text: (card.fileData && card.fileData.previewText) ? String(card.fileData.previewText) : ""
-                textFormat: Text.PlainText
-                wrapMode: Text.WrapAtWordBoundaryOrAnywhere
-                color: theme.textSecondary
-                font.family: "monospace"
-                font.pixelSize: 11
-                maximumLineCount: 8
-                elide: Text.ElideRight
-            }
-        }
-
-        RowLayout {
-            Layout.fillWidth: true
-            spacing: 8
-            ActionButton {
-                objectName: "openGeneratedFileButton"
-                text: "Dosyayı aç"
-                primary: true
-                implicitHeight: 30
-                onClicked: backend.openGeneratedFile(card.fileData.path)
-            }
-            ActionButton {
-                objectName: "openGeneratedFolderButton"
-                text: "Klasörü aç"
-                quiet: true
-                implicitHeight: 30
-                onClicked: backend.openContainingFolder(card.fileData.path)
-            }
-            Item { Layout.fillWidth: true }
-            Text {
-                text: "Doğrulandı"
-                textFormat: Text.PlainText
-                color: theme.success
-                font.pixelSize: 11
-                font.weight: Font.Medium
             }
         }
     }

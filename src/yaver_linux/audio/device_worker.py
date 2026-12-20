@@ -32,6 +32,7 @@ def main():
     audio.utterance.connect(lambda pcm: send(
         'utterance', sequence=next(utterance_sequence), pcm=base64.b64encode(pcm).decode(),
     ))
+    audio.earlyUtterance.connect(lambda pcm: send('early_utterance', pcm=base64.b64encode(pcm).decode()))
     audio.bargeIn.connect(lambda cut_ms:send('barge_in',cut_ms=float(cut_ms)))
     audio.wakeWordDetected.connect(lambda score,engine,lat:send('wake_detected',score=float(score),engine=str(engine),latency_ms=float(lat)))
     audio.wakeWordBurst.connect(lambda pcm,score,engine,lat:send('wake_burst',pcm=base64.b64encode(pcm).decode(),score=float(score),engine=str(engine),latency_ms=float(lat)))

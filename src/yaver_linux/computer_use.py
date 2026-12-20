@@ -17,10 +17,11 @@ _inproc_input_lock = threading.Lock()
 
 PROJECT = Path(__file__).resolve().parents[2]
 INSTALL = PROJECT / ".tools" / "computer-use"
-LEGACY = PROJECT / ".tools" / "bin" / "computer-use-linux"
+# Reviewed builds only. A digest is added after the published file, GitHub's asset digest and the release's own
+# .sha256 file agree and the binary passes the sandbox probe. v0.7.72: 2026-12-19.
 DIGESTS = {
+    "v0.7.72": "282074f6f81ca77d4bc19516503a33d31baf269699e1703faa5f667163591b94",
     "v0.7.68": "133535be00516a8ed22dcbc552acc0958167a298d0ac6bed598dfee0e513895d",
-    "v0.7.62": "daeb115f36deb6099c7bc4a4fe913f8454d541c40e5d3506571dadf8ecf87d2d",
     "v0.7.67": "f2014beec7390e7ad140b50cda54cfc556d3a057b93c7ef94f93fd1b2418daa4",
 }
 
@@ -35,15 +36,10 @@ def binary_digest(path: Path) -> str:
 
 def active_binary(root: Path = INSTALL) -> tuple[str, Path, str]:
     marker = root / "current"
-    try:
-        info = marker.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
-            raise ValueError("Computer Use sürüm seçicisinin sahibi veya izinleri geçersiz.")
-        version = marker.read_text(encoding="ascii").strip()
-    except FileNotFoundError:
-        if root != INSTALL:
-            raise
-        return "v0.7.62", LEGACY, DIGESTS["v0.7.62"]
+    info = marker.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise ValueError("Computer Use sürüm seçicisinin sahibi veya izinleri geçersiz.")
+    version = marker.read_text(encoding="ascii").strip()
     if version not in DIGESTS:
         raise ValueError("Computer Use sürümü doğrulanmış sürüm listesinde yok.")
     if root.is_symlink() or (root / version).is_symlink():

@@ -29,10 +29,10 @@ Item {
     readonly property bool securityUpdating: (backend && backend.automation) ? Boolean(backend.automation.guardianSecurityUpdating) : false
     readonly property var enginesStatus: (backend && backend.automation) ? (backend.automation.guardianEnginesStatus || ({})) : ({})
     readonly property string lastSecurityUpdateText: {
-        var prog = root.securityUpdateProgress || ({})
-        if (prog.finished_at_tr) return String(prog.finished_at_tr)
         var fs = root.feedState || ({})
         if (fs.last_security_update_tr && fs.last_security_update_tr !== "—") return String(fs.last_security_update_tr)
+        var prog = root.securityUpdateProgress || ({})
+        if (prog.finished_at_tr) return String(prog.finished_at_tr)
         if (fs.last_success_tr && fs.last_success_tr !== "—") return String(fs.last_success_tr).replace(/\s*TSİ$/, "")
         return ""
     }
@@ -94,6 +94,9 @@ Item {
     readonly property var resolvedIssues: backend.automation.guardianIssuesResolved || []
     readonly property var lastRemediation: backend.automation.guardianLastRemediation || ({})
     readonly property var coverage: root.scan.coverage || []
+    readonly property var extendedCoverage: (root.scan.extended_coverage && root.scan.extended_coverage.available)
+        ? root.scan.extended_coverage
+        : (backend.automation.guardianExtendedCoverage || ({}))
     readonly property var domainBlock: root.scope === "security" ? root.security : root.health
     readonly property var domainCoverage: root.scoped(root.coverage)
     readonly property int domainMeasured: root.countAvailable(root.domainCoverage)
@@ -141,6 +144,12 @@ Item {
         if (st === "critical") return theme.danger
         if (st === "attention" || st === "partial") return theme.warning
         if (st === "ok") return theme.success
+        return theme.muted
+    }
+    function extStatusColor(st) {
+        if (st === "audited") return theme.success
+        if (st === "affected") return theme.danger
+        if (st === "outdated_unknown" || st === "unverified") return theme.warning
         return theme.muted
     }
     function heroIconKind() {
@@ -1479,7 +1488,7 @@ Item {
                                     Row {
                                         spacing: 6
                                         Text { text: "Hızlı tarama"; color: theme.textSecondary; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter }
-                                        UiCombo {
+                                        UiCombo { label: "Hızlı tarama sıklığı"
                                             id: quickFreqCombo
                                             objectName: "guardianQuickScanFreqCombo"
                                             implicitWidth: 130
@@ -1492,7 +1501,7 @@ Item {
                                             }
                                             onActivated: backend.automation.setGuardianScanSchedule("quick", scanSchedCard.quickFreqKeys[currentIndex], quickHourCombo.currentIndex, 0)
                                         }
-                                        UiCombo {
+                                        UiCombo { label: "Hızlı tarama saati"
                                             id: quickHourCombo
                                             objectName: "guardianQuickScanHourCombo"
                                             implicitWidth: 92
@@ -1505,7 +1514,7 @@ Item {
                                     Row {
                                         spacing: 6
                                         Text { text: "Tam tarama"; color: theme.textSecondary; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter }
-                                        UiCombo {
+                                        UiCombo { label: "Tam tarama sıklığı"
                                             id: fullFreqCombo
                                             objectName: "guardianFullScanFreqCombo"
                                             implicitWidth: 135
@@ -1518,7 +1527,7 @@ Item {
                                             }
                                             onActivated: backend.automation.setGuardianScanSchedule("full", scanSchedCard.fullFreqKeys[currentIndex], fullHourCombo.currentIndex, fullDayCombo.currentIndex)
                                         }
-                                        UiCombo {
+                                        UiCombo { label: "Tam tarama günü"
                                             id: fullDayCombo
                                             objectName: "guardianFullScanDayCombo"
                                             implicitWidth: 112
@@ -1527,7 +1536,7 @@ Item {
                                             currentIndex: Math.max(0, Math.min(6, Number(scanSchedCard.fSched.weekday !== undefined ? scanSchedCard.fSched.weekday : 6)))
                                             onActivated: backend.automation.setGuardianScanSchedule("full", scanSchedCard.fullFreqKeys[fullFreqCombo.currentIndex], fullHourCombo.currentIndex, currentIndex)
                                         }
-                                        UiCombo {
+                                        UiCombo { label: "Tam tarama saati"
                                             id: fullHourCombo
                                             objectName: "guardianFullScanHourCombo"
                                             implicitWidth: 92
@@ -1735,12 +1744,12 @@ Item {
                                     ColumnLayout {
                                         spacing: 3
                                         Text { text: "Ölçüm"; color: theme.muted; font.pixelSize: 11 }
-                                        UiCombo { id: nrMetric; objectName: "newRuleMetric"; implicitWidth: 220; model: (backend.automation.guardianRuleMetrics || []).map(function(m) { return m.label + " (" + m.unit + ")" }) }
+                                        UiCombo { label: "Ölçüm"; id: nrMetric; objectName: "newRuleMetric"; implicitWidth: 220; model: (backend.automation.guardianRuleMetrics || []).map(function(m) { return m.label + " (" + m.unit + ")" }) }
                                     }
                                     ColumnLayout {
                                         spacing: 3
                                         Text { text: "Koşul"; color: theme.muted; font.pixelSize: 11 }
-                                        UiCombo { id: nrOp; implicitWidth: 80; model: root.ops }
+                                        UiCombo { label: "Koşul"; id: nrOp; implicitWidth: 80; model: root.ops }
                                     }
                                     ColumnLayout {
                                         spacing: 3
@@ -1755,7 +1764,7 @@ Item {
                                     ColumnLayout {
                                         spacing: 3
                                         Text { text: "Önem"; color: theme.muted; font.pixelSize: 11 }
-                                        UiCombo { id: nrSev; implicitWidth: 120; model: root.severities.map(function(s) { return s.label }); currentIndex: 1 }
+                                        UiCombo { label: "Önem"; id: nrSev; implicitWidth: 120; model: root.severities.map(function(s) { return s.label }); currentIndex: 1 }
                                     }
                                     ColumnLayout {
                                         spacing: 3
@@ -1832,10 +1841,10 @@ Item {
                                         visible: ruleCard.editing
                                         spacing: 8
                                         Row { spacing: 6; Text { text: "Ad"; color: theme.textSecondary; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter } SettingInput { id: erTitle; implicitWidth: 220; text: modelData.title || "" } }
-                                        Row { spacing: 6; Text { text: "Koşul"; color: theme.textSecondary; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter } UiCombo { id: erOp; implicitWidth: 80; model: root.ops; currentIndex: Math.max(0, root.ops.indexOf(modelData.op || ">")) } }
+                                        Row { spacing: 6; Text { text: "Koşul"; color: theme.textSecondary; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter } UiCombo { label: "Koşul"; id: erOp; implicitWidth: 80; model: root.ops; currentIndex: Math.max(0, root.ops.indexOf(modelData.op || ">")) } }
                                         Row { spacing: 6; Text { text: "Eşik"; color: theme.textSecondary; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter } SettingInput { id: erThr; implicitWidth: 85; text: String(modelData.threshold) } }
                                         Row { spacing: 6; Text { text: "Süre (sn)"; color: theme.textSecondary; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter } SettingInput { id: erSust; implicitWidth: 95; text: String(modelData.sustained_seconds || 0) } }
-                                        Row { spacing: 6; Text { text: "Önem"; color: theme.textSecondary; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter } UiCombo { id: erSev; implicitWidth: 110; model: root.severities.map(function(s) { return s.label }); currentIndex: Math.max(0, root.severities.map(function(s) { return s.key }).indexOf(modelData.severity || "high")) } }
+                                        Row { spacing: 6; Text { text: "Önem"; color: theme.textSecondary; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter } UiCombo { label: "Önem"; id: erSev; implicitWidth: 110; model: root.severities.map(function(s) { return s.label }); currentIndex: Math.max(0, root.severities.map(function(s) { return s.key }).indexOf(modelData.severity || "high")) } }
                                         ActionButton {
                                             text: "Kaydet"; primary: true
                                             onClicked: {
@@ -1986,6 +1995,82 @@ Item {
                                             Text { text: modelData.status || ""; color: modelData.available ? theme.success : theme.warning; font.pixelSize: 11 }
                                         }
                                         Text { Layout.fillWidth: true; text: modelData.detail || ""; color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    SurfaceCard {
+                        objectName: "extendedCoverageCard"
+                        Layout.fillWidth: true
+                        visible: root.scope === "security" && root.historyFilter === "coverage" && ((root.extendedCoverage.categories || []).length > 0)
+                        implicitHeight: extCovCol.implicitHeight + 24
+                        ColumnLayout {
+                            id: extCovCol
+                            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
+                            spacing: 10
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: "Genişletilmiş Güvenlik Kapsamı (Ek Yüzeyler)"
+                                    color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold
+                                    textFormat: Text.PlainText
+                                }
+                                Text {
+                                    visible: Boolean(root.extendedCoverage.checked_at_tr)
+                                    text: "Son denetim: " + String(root.extendedCoverage.checked_at_tr || "")
+                                    color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText
+                                }
+                            }
+                            Flow {
+                                Layout.fillWidth: true
+                                spacing: 6
+                                Repeater {
+                                    model: [
+                                        { key: "audited", label: "Denetlendi", cnt: Number((root.extendedCoverage.badge_counts || {}).audited || 0) },
+                                        { key: "affected", label: "Açık kayıt", cnt: Number((root.extendedCoverage.badge_counts || {}).affected || 0) },
+                                        { key: "outdated_unknown", label: "Yeni sürüm", cnt: Number((root.extendedCoverage.badge_counts || {}).outdated_unknown || 0) },
+                                        { key: "unverified", label: "Doğrulanamadı", cnt: Number((root.extendedCoverage.badge_counts || {}).unverified || 0) }
+                                    ]
+                                    delegate: Rectangle {
+                                        required property var modelData
+                                        readonly property color bTone: root.extStatusColor(modelData.key)
+                                        radius: 8; implicitHeight: 22; implicitWidth: bLbl.implicitWidth + 14
+                                        color: Qt.rgba(bTone.r, bTone.g, bTone.b, 0.14)
+                                        border.width: 1; border.color: Qt.rgba(bTone.r, bTone.g, bTone.b, 0.4)
+                                        Text {
+                                            id: bLbl; anchors.centerIn: parent
+                                            text: modelData.label + ": " + modelData.cnt
+                                            color: bTone; font.pixelSize: 11; font.weight: Font.Medium; textFormat: Text.PlainText
+                                        }
+                                    }
+                                }
+                            }
+                            Repeater {
+                                model: root.extendedCoverage.categories || []
+                                delegate: RowLayout {
+                                    required property var modelData
+                                    readonly property color rowTone: root.extStatusColor(modelData.status)
+                                    Layout.fillWidth: true
+                                    spacing: 10
+                                    Rectangle { width: 8; height: 8; radius: 4; color: rowTone; Layout.alignment: Qt.AlignTop; Layout.topMargin: 5 }
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 2
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 8
+                                            Text { Layout.fillWidth: true; text: modelData.title_tr || ""; color: theme.text; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                                            Rectangle {
+                                                radius: 8; implicitHeight: 20; implicitWidth: stTxt.implicitWidth + 12
+                                                color: Qt.rgba(rowTone.r, rowTone.g, rowTone.b, 0.14)
+                                                border.width: 1; border.color: Qt.rgba(rowTone.r, rowTone.g, rowTone.b, 0.35)
+                                                Text { id: stTxt; anchors.centerIn: parent; text: modelData.badge_tr || ""; color: rowTone; font.pixelSize: 10; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                                            }
+                                        }
+                                        Text { Layout.fillWidth: true; text: modelData.note_tr || ""; color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
                                     }
                                 }
                             }
@@ -3013,6 +3098,33 @@ Item {
                                         Text { text: (modelData.risk || "") + " · " + (modelData.source || ""); color: theme.danger; font.pixelSize: 11; textFormat: Text.PlainText }
                                     }
                                     Text { Layout.fillWidth: true; text: "Çözüm: " + (modelData.fix || ""); color: theme.accent; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            visible: Boolean(cardDetailDialog.viewData.extended_coverage && (cardDetailDialog.viewData.extended_coverage.categories || []).length > 0)
+                            Layout.fillWidth: true
+                            implicitHeight: dlgExtCol.implicitHeight + 18
+                            radius: 10; color: theme.surfaceAlt; border.width: 1; border.color: theme.borderSubtle
+                            ColumnLayout {
+                                id: dlgExtCol
+                                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 9 }
+                                spacing: 6
+                                Text {
+                                    text: "Ek Güvenlik Kapsamı (Python, AUR, Flatpak, AppImage, Yerel Araçlar)"
+                                    color: theme.text; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText
+                                }
+                                Repeater {
+                                    model: (cardDetailDialog.viewData.extended_coverage && cardDetailDialog.viewData.extended_coverage.categories) || []
+                                    delegate: RowLayout {
+                                        required property var modelData
+                                        readonly property color cTone: root.extStatusColor(modelData.status)
+                                        Layout.fillWidth: true; spacing: 8
+                                        Rectangle { width: 7; height: 7; radius: 4; color: cTone }
+                                        Text { Layout.fillWidth: true; text: modelData.title_tr || ""; color: theme.textSecondary; font.pixelSize: 11; textFormat: Text.PlainText }
+                                        Text { text: modelData.badge_tr || ""; color: cTone; font.pixelSize: 11; font.weight: Font.Medium; textFormat: Text.PlainText }
+                                    }
                                 }
                             }
                         }

@@ -56,9 +56,11 @@ _PLASMA6_CATS_BY_KIND: dict[str, str] = {
     "widget": _PLASMA6_WIDGET_CATS,
     "theme": "722x104",
     "global_theme": "722",
+    "plasma_style": "104",
+    "color_scheme": "112",
     "icon": "132",
     "cursor": "107",
-    "window_decoration": "717",
+    "window_decoration": "717x114",
     "effect": "719",
     "wallpaper": "715",
 }
@@ -86,8 +88,15 @@ _TR_TO_EN_STORE_TERMS: dict[str, str] = {
     "tema": "theme",
     "modern": "modern",
     "minimal": "minimal",
+    "koyu": "dark",
+    "siyah": "black",
+    "açık": "light",
+    "cam": "glass",
+    "sade": "minimal",
 }
 _TRUSTED_STORE_HOST_SUFFIXES = (".pling.com", "store.kde.org", "api.kde-look.org", "opendesktop.org")
+# The store answers downloads with a redirect to its own file server: this exact host, only as a redirect target.
+_STORE_FILE_HOST = "ocs-dl.fra1.cdn.digitaloceanspaces.com"
 _DANGEROUS_QML_RE = re.compile(
     r"(?:curl\s+[^|\n]+\|\s*(?:sh|bash)|wget\s+[^|\n]+\|\s*(?:sh|bash)|\brm\s+-rf\s+/|"
     r"\bsudo\s+|\bpkexec\s+|/\.ssh/|/\.gnupg/|kwallet|Login Data|Cookies|"
@@ -495,6 +504,9 @@ class KdePersonalizationService:
         self._config_dir = Path(config_dir) if config_dir is not None else None
         self._research_fn = research_fn
         self._ocs_fetch_fn = ocs_fetch_fn
+        cache = os.environ.get("XDG_CACHE_HOME", "")
+        self._store_cache_dir = None if ocs_fetch_fn is not None or runner is not None else (
+            (Path(cache) if cache.startswith("/") else Path.home() / ".cache") / "yaver-linux" / "kde-store")
         self._close_jarvis_windows_fn = close_jarvis_windows_fn
         self._list_windows_fn = list_windows_fn
         self._last_widget_ref: dict[str, Any] = {}
@@ -502,6 +514,14 @@ class KdePersonalizationService:
         self._active_batch_id: str = ""
 
     # ---- Low-level native KDE Plasma 6 runners (zero shell) ----
+
+    @property
+    def themes(self):
+        """Complete themes from the KDE Store: look, install, apply, take back."""
+        from .kde_themes import ThemeStore
+        if getattr(self, "_themes", None) is None:
+            self._themes = ThemeStore(self)
+        return self._themes
 
     def _run(self, argv: list[str], *, timeout: float = 8.0) -> tuple[int, str, str]:
         env = dict(os.environ)
@@ -2472,8 +2492,12 @@ print(JSON.stringify({{restored: restored}}));
             before_meta.update({"value": before_val, "key_existed": existed, "key_value": exact_v})
             # plasma-apply-lookandfeel also rewrites the splash screen (ksplashrc); keep the owner's exact
             # splash keys (e.g. a disabled splash: Engine=none, Theme=None) so undo restores them too.
+            if self._runner is subprocess.run:
+                before_meta["look"] = self.themes.snapshot()  # a global theme changes several settings at once
             before_meta["splash"] = {key: list(self._kread_exact("ksplashrc", "KSplash", key)) for key in _SPLASH_KEYS}
             cmd = [shutil.which("plasma-apply-lookandfeel") or "/usr/bin/plasma-apply-lookandfeel", "-a", val]
+        elif k in ("cursor_theme", "icon_theme") and self._runner is subprocess.run and not self.themes.available(k, val):
+            raise PolicyError(f"'{val}' kurulu değil ({k}); ayar değiştirilmedi.")
         elif k == "cursor_theme":
             existed, exact_v = self._kread_exact("kcminputrc", "Mouse", "cursorTheme")
             before_val = exact_v if existed and exact_v else "breeze_cursors"
@@ -2507,12 +2531,23 @@ print(JSON.stringify({{restored: restored}}));
         elif k == "window_decoration":
             existed, exact_v = self._kread_exact("kwinrc", "org.kde.kdecoration2", "theme")
             before_val = exact_v if existed else ""
-            self._kwrite("kwinrc", "org.kde.kdecoration2", "theme", val)
-            self._kwin_reconfigure()
+            before_state = {"kind": k, "value": before_val, "key_existed": existed, "key_value": exact_v}
+            problem = ""
+            if self._runner is subprocess.run:
+                # The name alone changes nothing: KWin also needs the matching decoration library, so its own tool sets both.
+                before_state["look"] = self.themes.snapshot()
+                problem = self.themes.apply_part(k, val) or (
+                    "KWin yeni süslemeyi etkinleştirmedi" if self.themes._differs({k: val}) else "")
+            else:
+                self._kwrite("kwinrc", "org.kde.kdecoration2", "theme", val)
+                self._kwin_reconfigure()
+            if problem:
+                self.themes.restore(before_state["look"])
+                raise PolicyError(f"Pencere süslemesi uygulanamadı ({val}): {problem}")
             op_id = self.undo_store.record(
                 category="appearance", action="apply_appearance",
                 description_tr=f"Pencere süslemesi değişti: {val}",
-                before_state={"kind": k, "value": before_val, "key_existed": existed, "key_value": exact_v},
+                before_state=before_state,
                 after_state={"kind": k, "value": val},
             )
             return {"ok": True, "verified": True, "op_id": op_id, "summary": f"Pencere süslemesi güncellendi ({val})."}
@@ -2801,13 +2836,34 @@ print(JSON.stringify({{restored: restored}}));
             if len(data) > max_bytes:
                 raise PolicyError("İndirilen paket izinli boyut sınırını (20 MiB) aşıyor.")
             return data
+        import urllib.error
         import urllib.request
         from ..network.web import safe_url
         safe_url(url)
         req = urllib.request.Request(url, headers={"User-Agent": "YaverLinux/1.0 (KDE Plasma 6)"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+
+        def ask():
+            try:
+                return urllib.request.urlopen(req, timeout=timeout)
+            except urllib.error.HTTPError as exc:
+                if exc.code != 429:
+                    raise PolicyError(f"KDE Store isteği yanıtlamadı (HTTP {exc.code}).") from exc
+                after = str((exc.headers or {}).get("Retry-After") or "")
+                return float(after) if after.isdigit() else 0.0
+        for pause in (5.0, 15.0, None):
+            # Downloads run side by side: after a refusal all of them wait for the same moment.
+            if (wait := getattr(self, "_store_open_at", 0.0) - time.monotonic()) > 0:
+                time.sleep(wait)
+            resp = ask()
+            if not isinstance(resp, float):
+                break
+            if pause is None or resp > 20:
+                raise PolicyError("KDE Store geçici istek sınırı koydu (HTTP 429). Birkaç dakika sonra yeniden denenebilir.")
+            self._store_open_at = time.monotonic() + max(resp, pause)
+        with resp:
             final_url = str(resp.geturl() or url)
-            if not self._is_trusted_store_url(final_url):
+            final = urlsplit(final_url)
+            if not self._is_trusted_store_url(final_url) and (final.scheme, final.hostname) != ("https", _STORE_FILE_HOST):
                 raise PolicyError("Yönlendirme güvenilir KDE Store alan adı dışına çıktı; engellendi.")
             chunks: list[bytes] = []
             total = 0
@@ -2883,7 +2939,7 @@ print(JSON.stringify({{restored: restored}}));
             "installable": bool(cid and latest_dl_url),
         }
 
-    def _query_kde_store_ocs(self, query: str, *, category: str = "widget", limit: int = 6) -> list[dict[str, Any]]:
+    def _query_kde_store_ocs(self, query: str, *, category: str = "widget", limit: int = 6, page: int = 0) -> list[dict[str, Any]]:
         """Query official KDE Store OCS v1 API (same backend as KDE KNewStuff) for Plasma 6 items.
 
         OCS `search=` is strict substring matching: try concise query first, then automatically broaden
@@ -2933,12 +2989,13 @@ print(JSON.stringify({{restored: restored}}));
 
         effective_cats = "x".join(narrowed_cats) if (category == "widget" and narrowed_cats) else cats
 
-        def _fetch(search_term: str, cat_override: str = "") -> list[dict[str, Any]]:
+        def _fetch(search_term: str, cat_override: str = "", size: int = 0) -> list[dict[str, Any]]:
             params = urlencode({
                 "categories": cat_override or effective_cats,
                 "search": search_term,
                 "sortmode": "down",
-                "pagesize": max(4, min(12, limit)),
+                "pagesize": size or max(4, min(12, limit)),
+                "page": max(0, min(20, page)),
             })
             url = f"{_KDE_STORE_OCS_BASE}/data?{params}"
             raw = self._fetch_store_bytes(url, max_bytes=2 * 1024 * 1024, timeout=10.0)
@@ -2978,9 +3035,25 @@ print(JSON.stringify({{restored: restored}}));
                     merged.append(h)
             if len(merged) >= limit or (merged and narrowed_cats and cand_cat == effective_cats and len(merged) >= 4):
                 break
+        if category == "widget" or page:
+            return merged[:limit]
+        # The store's search misses names inside brackets ("Apple MacOS [WhiteSur-Dark]"): compare with the catalogue too.
+        words = {w.casefold() for w in clean_words} | set(core_terms) | set(extra_terms)
+        rare = {w for w in words if len(w) > 2 and w not in _filler and w not in (
+            "dark", "light", "black", "glass", "theme", "themes", "global", "look", "feel", "tema", "koyu", "siyah", "cam", "sade")}
+
+        def matches(entry: dict[str, Any], among: set[str]) -> int:
+            name = str(entry["name"]).casefold()
+            return sum(w in name for w in among)
+        if rare and not any(matches(h, rare) for h in merged):
+            for h in _fetch("", cats, 100):
+                if matches(h, rare) and h["content_id"] not in seen_ids:
+                    seen_ids.add(h["content_id"])
+                    merged.append(h)
+        merged.sort(key=lambda h: (-matches(h, rare), -matches(h, words)))
         return merged[:limit]
 
-    def research_personalization(self, query: str, *, category: str = "theme") -> dict[str, Any]:
+    def research_personalization(self, query: str, *, category: str = "theme", page: int = 0) -> dict[str, Any]:
         """Research installed AND installable KDE Plasma 6 widgets/themes with official KDE Store preview images."""
         q_clean = _sanitize_untrusted_text(query, 120)
         if not q_clean:
@@ -3008,7 +3081,7 @@ print(JSON.stringify({{restored: restored}}));
         ocs_results: list[dict[str, Any]] = []
         if self._research_fn is None:
             try:
-                ocs_results = self._query_kde_store_ocs(q_clean, category=cat, limit=6)
+                ocs_results = self._query_kde_store_ocs(q_clean, category=cat, limit=6, page=page)
             except Exception:
                 ocs_results = []
 
@@ -3046,19 +3119,59 @@ print(JSON.stringify({{restored: restored}}));
                     ),
                 })
 
-        # 4. Collect up to 4 verified HTTPS preview images so Yaver chat renders real visual cards!
+        facts: dict[str, str] = {}
+        if cat in ("theme", "global_theme", "plasma_style", "window_decoration", "color_scheme") and ocs_results:
+            ids = [str(r.get("content_id") or "") for r in ocs_results if r.get("content_id")][:4]
+            try:
+                facts = {t["content_id"]: self.themes.fact_line(t) for t in self.themes.inspect(ids)["themes"]} if ids else {}
+            except (PolicyError, OSError, ValueError):
+                facts = {}
+            for r in sanitized_results:
+                r["measured"] = facts.get(str(r.get("content_id") or ""), "")
+
+        # 4. Collect up to 6 unique verified HTTPS preview images so Yaver chat renders real visual cards without duplicates.
         preview_images: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        seen_urls: set[str] = set()
+        seen_img_urls: set[str] = set()
+        deduped_results: list[dict[str, Any]] = []
+        seen_res_ids: set[str] = set()
+        seen_res_urls: set[str] = set()
+        for r in sanitized_results:
+            cid = str(r.get("content_id") or "").strip()
+            src_url = str(r.get("url") or "").strip()
+            if (cid and cid in seen_res_ids) or (src_url and src_url in seen_res_urls):
+                continue
+            if cid:
+                seen_res_ids.add(cid)
+            if src_url:
+                seen_res_urls.add(src_url)
+            deduped_results.append(r)
+        sanitized_results = deduped_results
+
         for r in sanitized_results:
             pimg = str(r.get("preview_image_url") or "").strip()
-            if pimg.startswith("https://") and self._is_trusted_store_url(pimg) and len(preview_images) < 4:
-                preview_images.append({
-                    "image_url": pimg,
-                    "source_url": str(r.get("url") or "https://store.kde.org"),
-                    "title": f"{r.get('title', 'KDE Widget')} (KDE Store · {r.get('typename', 'Plasma 6')})",
-                    "domain": "store.kde.org",
-                    "rights": "KDE Store (pling.com) önizleme görseli",
-                    "association": f"KDE Store ID: {r.get('content_id', '')}",
-                })
+            cid = str(r.get("content_id") or "").strip()
+            src_url = str(r.get("url") or "https://store.kde.org").strip()
+            if not (pimg.startswith("https://") and self._is_trusted_store_url(pimg)):
+                continue
+            if (cid and cid in seen_ids) or (src_url and src_url in seen_urls) or pimg in seen_img_urls:
+                continue
+            if len(preview_images) >= 6:
+                break
+            if cid:
+                seen_ids.add(cid)
+            if src_url:
+                seen_urls.add(src_url)
+            seen_img_urls.add(pimg)
+            preview_images.append({
+                "image_url": pimg,
+                "source_url": src_url,
+                "title": f"{r.get('title', 'KDE Widget')} (KDE Store · {r.get('typename', 'Plasma 6')})",
+                "domain": "store.kde.org",
+                "rights": "KDE Store (pling.com) önizleme görseli",
+                "association": f"KDE Store ID: {cid}",
+            })
 
         lines = [
             f"KDE Plasma {plasma_ver} kişiselleştirme araştırması ('{q_clean}'):",
@@ -3078,6 +3191,10 @@ print(JSON.stringify({{restored: restored}}));
                 )
                 cid_part = f" [content_id={r['content_id']}, indirme={r.get('downloads', 0)}, puan={r.get('score', 0)}]" if r.get("content_id") else ""
                 lines.append(f"  - {r['title']}{cid_part} [{compat}] — {r['url']}")
+                if r.get("measured"):
+                    lines.append(f"    paketten okunan: {r['measured']}")
+            if any(facts.values()):
+                lines.append("• Pencere görünümü, görseller ve tam renkler: inspect_themes(content_ids). Seçileni kurup uygulama: install_theme(content_id).")
         else:
             lines.append("• Ücretsiz çevrimiçi arama sonucu alınamadı; yerel kurulu Plasma 6 seçenekleri yukarıda listelendi.")
         lines.append(
@@ -3428,6 +3545,8 @@ print(JSON.stringify(created || {{}}));
                     idx = max(0, min(len(restored_order), int(old_w.get("index", len(restored_order)))))
                     restored_order.insert(idx, new_id)
                 self._set_panel_applet_order(int(old_w["container_id"]), restored_order)
+        elif action == "install_theme":
+            self.themes.undo(before)
         elif action == "install_widget":
             pid = str(before.get("plugin_id") or "").strip()
             if not pid or not PLUGIN_ID_RE.fullmatch(pid):
@@ -3511,7 +3630,9 @@ print(JSON.stringify(created || {{}}));
         elif action == "apply_appearance":
             k = before.get("kind", "")
             v = str(before.get("value") or "")
-            if k == "wallpaper":
+            if before.get("look"):
+                self.themes.restore(before["look"])
+            elif k == "wallpaper":
                 snaps = before.get("desktops") or []
                 if snaps:
                     ok_wp = self._restore_wallpapers(snaps)
@@ -4028,6 +4149,39 @@ print(JSON.stringify(created || {{}}));
                 source="kde_personalize",
             ),
             CapabilitySpec(
+                name="kde.inspect_themes",
+                title_tr="KDE Store temalarının gerçek içeriğini incele",
+                description_tr="content_id verilen 1-4 temayı kurmadan inceler: görseller, hangi parçaları içerdiği, gerçek renkler ve koyuluk yüzdesi, başlık çubuğu ölçüsü ve düğmeleri, eksik gereksinimler. Karşılaştırmada ve 'pencere görünümü nasıl, daha koyu mu' sorularında kullan.",
+                category="kde", risk=RiskLevel.READ_ONLY, read_only=True, idempotent=True,
+                input_schema={
+                    "type": "object",
+                    "properties": {"content_ids": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "string", "maxLength": 12}}},
+                    "required": ["content_ids"], "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.themes.inspect([str(c) for c in p["content_ids"]]),
+                source="kde_personalize",
+            ),
+            CapabilitySpec(
+                name="kde.install_theme",
+                title_tr="Seçilen KDE Store temasını kur ve uygula",
+                description_tr="Kullanıcının seçtiği temayı bağlı parçalarıyla (renk, Plasma stili, pencere süslemesi, simge, imleç) kullanıcı alanına kurar, uygular, her parçayı geri okuyarak doğrular ve tek adımda geri alma kaydı tutar. Panel düzenini değiştirmez.",
+                category="kde", risk=RiskLevel.MEDIUM, read_only=False, requires_approval_in_root=False,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "content_id": {"type": "string", "minLength": 1, "maxLength": 12},
+                        "file_name": {"type": "string", "maxLength": 160, "description": "Birden çok sürümü olan pakette seçilen dosya"},
+                        "only": {"type": "array", "maxItems": 7, "description": "Yalnız bazı parçalar istendiyse",
+                                 "items": {"type": "string", "enum": ["global_theme", "color_scheme", "plasma_style", "window_decoration", "icon_theme", "cursor_theme", "wallpaper"]}},
+                        "apply": {"type": "boolean", "description": "false: kur ama uygulama"},
+                    },
+                    "required": ["content_id"], "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.themes.install(
+                    str(p["content_id"]), file_name=str(p.get("file_name", "")), only=list(p.get("only") or []), apply=bool(p.get("apply", True))),
+                source="kde_personalize",
+            ),
+            CapabilitySpec(
                 name="kde.set_show_desktop",
                 title_tr="KDE Masaüstünü Göster durumunu aç veya pencereleri geri getir",
                 description_tr="KWin D-Bus üzerinden masaüstünü gösterir (enabled=true) veya gizlenen kullanıcı pencerelerini eski durumuna getirir (enabled=false).",
@@ -4193,12 +4347,14 @@ print(JSON.stringify(created || {{}}));
                     "type": "object",
                     "properties": {
                         "query": {"type": "string", "minLength": 2, "maxLength": 120},
-                        "category": {"type": "string", "enum": ["theme", "widget", "icon", "cursor"]},
+                        "category": {"type": "string", "enum": ["global_theme", "plasma_style", "window_decoration", "color_scheme", "icon", "cursor", "wallpaper", "widget", "theme"],
+                                     "description": "Bütün görünüm için global_theme. Diğerleri tek parçadır: renk şeması yalnız renkleri değiştirir."},
+                        "page": {"type": "integer", "minimum": 0, "maximum": 20, "description": "Başka seçenekler için sonraki sayfa"},
                     },
                     "required": ["query"],
                     "additionalProperties": False,
                 },
-                handler=lambda p, ctx, h: self.research_personalization(str(p["query"]), category=str(p.get("category", "theme"))),
+                handler=lambda p, ctx, h: self.research_personalization(str(p["query"]), category=str(p.get("category", "theme")), page=int(p.get("page", 0))),
                 source="kde_personalize",
             ),
             CapabilitySpec(

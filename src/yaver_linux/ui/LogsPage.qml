@@ -322,13 +322,13 @@ ColumnLayout {
             placeholderText: "İşlemlerde ara…"
             onTextChanged: logsRoot.searchText = text
         }
-        UiCombo {
+        UiCombo { label: "İşlem türü"
             objectName: "operationTypeFilter"
             implicitWidth: Math.min(190, logsRoot.width * 0.25)
             model: logsRoot.typeOptions.map(function(o) { return o.label })
             onActivated: function(i) { logsRoot.typeFilter = logsRoot.typeOptions[i].key }
         }
-        UiCombo {
+        UiCombo { label: "Tarih aralığı"
             objectName: "operationDateFilter"
             implicitWidth: Math.min(140, logsRoot.width * 0.2)
             model: logsRoot.dateOptions.map(function(o) { return o.label })

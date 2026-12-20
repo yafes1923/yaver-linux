@@ -13,6 +13,9 @@ def application_intent(text):
  value=text.strip().strip('.!? ,').replace('’',"'")
  if value.startswith('/'):return None
  value=re.sub(r'^(?:yaver[, ]+|lütfen\s+)','',value,flags=re.I)
+ # "Şimdi kapat", "onu kapat": the word before the verb is when or which one, not an app; the chat says what is meant.
+ value=re.sub(r'^(?:(?:şimdi|hemen|artık|tekrar|yeniden|sonra|o zaman|tamam|peki|hadi)\s+)+','',value,flags=re.I)
+ if re.match(r'(?:onu|bunu|şunu|onları|bunları|şunları|hepsini|ikisini|diğerini|geri)\s',value,re.I):return None
  norm_val=normalize_name(value)
  if norm_val in ('hangi uygulamalar kurulu','kurulu uygulamalari listele','kurulu uygulamalari göster','uygulamalari listele','yüklü uygulamalar neler','yüklü uygulamalari göster','yüklü uygulamalari listele'):return ('desktop.list',{})
  if norm_val in ('çalişan uygulamalari göster','açik uygulamalari göster','açik pencereleri göster','hangi uygulamalar açik','hangi uygulamalar çalişiyor','hangi pencereler açik'):return ('desktop.windows',{})
@@ -29,10 +32,13 @@ def application_intent(text):
   if target in ('şu','bu','o','pencere','pencereyi'):target=''
   return ('desktop.focus',{'app':target})
  if re.search(r'\b(?:kur\s+ve|aç\s+ve|başlat\s+ve|tamamlanınca\s+haber\s+ver|ardından\s+aç)\b',norm_val):return None
- if re.search(r'\b(?:klasörünü|klasörü|dosyasını|dosyayı|konumunu|konumu|indirilenleri|indirilenler|ibresini|kartı|kartını|ayarı|ayarını|seçeneğini|özelliğini|modunu|bildirimleri|paylaşımını)\b',norm_val):return None
+ if re.search(r'\b(?:klasörünü|klasörü|dosyasini|dosyayi|konumunu|konumu|indirilenleri|indirilenler|ibresini|karti|kartini|ayari|ayarini|seçeneğini|özelliğini|modunu|bildirimleri|paylaşimini)\b',norm_val):return None
  match=re.fullmatch(r"(.+?)\s+(aç|başlat|çalıştır|kapat|açabilir misin|açar mısın|başlatır mısın|çalıştırır mısın|kapatır mısın)(?:\s+lütfen)?",value,re.I)
  if not match:return None
  if re.match(r'^\d+[.)]\s',match[1]):return ('unsupported',{})
+ # The object is a file, folder or location ("resimlerin dosya yolunu aç"), never an installed-app name.
+ from ..path_intent import names_path_object
+ if names_path_object(match[1]):return None
  # "X'i Y'de aç" opens a resource X *in* app Y (a site, page, file): a locative app/window word
  # ("Brave'de", "okular'da", "tarayıcımda") means this is not a single installed-app name.
  obj=match[1].casefold()
@@ -251,18 +257,27 @@ class DesktopRegistry:
    except OSError:
     stamp.append((str(root),0,0))
   return tuple(stamp)
+ @staticmethod
+ def _file_stamp(path):
+  try:
+   st=os.stat(path)
+   return st.st_mtime_ns,st.st_size,st.st_ino
+  except OSError:return None
  def discover(self):
   import time
   now=time.monotonic()
   stamp=self._roots_mtime_stamp()
   cached=getattr(self,'_discover_cache',None)
-  if cached is not None and cached[0]==stamp and (now-cached[1])<=30.0:
+  # An edited launcher or a replaced program does not change its folder's time, so the files are compared too.
+  if cached is not None and cached[0]==stamp and (now-cached[1])<=30.0 and all(self._file_stamp(p)==old for p,old in cached[3]):
    return [dict(item) for item in cached[2]]
-  result=[]
+  result=[];files=[]
   for identity,path in self._paths():
+   files.append((str(path),self._file_stamp(path)))
    try:result.append(self.load(identity,path))
    except (OSError,ValueError,KeyError,configparser.Error):continue
-  self._discover_cache=(stamp,now,[dict(item) for item in result])
+  files+=[(p,self._file_stamp(p)) for p in {str(item.get('program') or '') for item in result} if p]
+  self._discover_cache=(stamp,now,[dict(item) for item in result],files)
   return result
  def match(self,query):
   rows=self.discover();normalized=normalize_name(query);forms=query_forms(query)
@@ -309,6 +324,10 @@ class DesktopRegistry:
      return {'target':json.dumps(preferred[0],sort_keys=True),'name':preferred[0]['name']}
   if len(matches)>1 and not suggested:
    norm_q=normalize_name(query)
+   # Every settings module runs "systemsettings" too: the launcher that carries the asked name as its own id wins.
+   own_id=[r for r in matches if r['launchable'] and normalize_name(r['id'].removesuffix('.desktop'))==norm_q]
+   if len(own_id)==1:
+    return {'target':json.dumps(own_id[0],sort_keys=True),'name':own_id[0]['name']}
    exact_name=[r for r in matches if r['launchable'] and (normalize_name(r['name'])==norm_q or Path(r['program']).stem.casefold()==norm_q)]
    if len(exact_name)==1:
     return {'target':json.dumps(exact_name[0],sort_keys=True),'name':exact_name[0]['name']}

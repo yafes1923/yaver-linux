@@ -49,13 +49,22 @@ WAKEWORD_SETUP_INFO_TR = (
 # Legacy "Hey Jarvis" is intentionally NOT a default wake phrase in Yaver Linux.
 _WAKE_PHRASE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"^(?:[\s,.:;!?\"'’`-]*)(?:yaver|yaverim|ya\s*ver|yav[eıi]r|yaber|yavır)"
+        r"^(?:[\s,.:;!?\"'’`-]*)(?:(?:hey|ee?|ha)\s+)?"
+        r"(?:yaver|yaverim|ya\s*ver|yav[eıi]r|yaber|yavır|yafer)"
         r"[\s,.:;!?\"'’`-]+(?:uyan|uyansana|uyan[ıi]r\s*m[ıi]s[ıi]n|uyan[ıi]k\s*m[ıi]s[ıi]n|uyand[ıi]n\s*m[ıi]|weon|bu\s+ya)"
         r"(?:[\s,.:;!?\"'’`-]+(.*))?$",
         re.IGNORECASE,
     ),
+    # Heard for a real "Yaver" in 5 of 60 calls (2026-12-20): "yarar", "yağlar". Only such words ending in "r" and only
+    # before the bare word "uyan"; "yarın uyan" or "yarar uyandırmak" are ordinary sentences.
     re.compile(
-        r"^(?:[\s,.:;!?\"'’`-]*)(?:yaveruyan)"
+        r"^(?:[\s,.:;!?\"'’`-]*)(?:(?:hey|ee?|ha)\s+)?(?:ya[vbrğf]l?[aeıi]r)"
+        r"[\s,.:;!?\"'’`-]+uyan"
+        r"(?:[\s,.:;!?\"'’`-]+(.*))?$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:[\s,.:;!?\"'’`-]*)(?:(?:hey|ee?|ha)\s+)?(?:yaveruyan)"
         r"(?:[\s,.:;!?\"'’`-]+(.*))?$",
         re.IGNORECASE,
     ),
@@ -100,8 +109,8 @@ def match_wake_phrase(text: str) -> tuple[bool, str]:
 # of "Yaver" (Whisper writes it yavar/yavir/yadır/yarday/yavru…) and, unless "uyan" is fused into it, a next
 # word that can be "uyan" (uyan/uyum/mu ya/bu ya/yan…). Words with other consonants in that slot
 # ("yavaş", "yeter", "yaprak") or another sentence after "Yaver" ("Yaver hazır mısın") are rejected.
-_CONFIRM_FUSED = re.compile(r"(u?yan|uyum|yon|yam)")
-_CONFIRM_NEXT = re.compile(r"^(u|mu|mı|mi|b[uo]|vu|ya|yu|yo|o|an)")
+_CONFIRM_FUSED = re.compile(r"(u?yan|uya|uyum|yon|yam)")
+_CONFIRM_NEXT = re.compile(r"^(u|mu|mı|mi|b[uo]|vu|ya|yu|yo|o|an|[vw][aiıü]ya)")  # "uyan" also comes back as viyan/vayan
 
 
 def _confirm_tokens(text: str) -> list[str]:
@@ -113,10 +122,17 @@ def _confirm_tokens(text: str) -> list[str]:
 def _yaver_shaped(token: str) -> bool:
     if not token.startswith("ya") or not (3 <= len(token) <= 12):
         return False
+    if token.startswith(("yavrul", "yarın", "yarin", "yağmur")):  # ordinary Turkish words before "uyan"
+        return False
+    if token in ("yafer", "yaferim"):
+        return True
     head = token[:6]
     if re.search(r"[şpkgçcfzsh]", token[:5]):
         return False
     return "r" in head or bool(re.match(r"^ya[vdy][aeıiu][ydt]", token)) or token.startswith("yavru")
+
+
+_WAKE_LEADING_FILLERS = frozenset({"hey", "e", "ee", "ha", "a"})
 
 
 def confirm_unbiased_wake(text: str, *, first_confidence: dict[str, Any] | None = None) -> bool:
@@ -130,6 +146,9 @@ def confirm_unbiased_wake(text: str, *, first_confidence: dict[str, Any] | None 
             if ns >= 0.35 or (lp != 0.0 and lp <= -0.65):
                 return False
         return True
+    if len(words) >= 2 and words[0] in _WAKE_LEADING_FILLERS:
+        if len(words) >= 3 or _CONFIRM_FUSED.search(words[1][3:]):
+            words = words[1:]
     first = words[0]
     if first == "ya" and len(words) > 1 and re.match(r"^(ver|da|bu)", words[1]):
         if len(words) == 2 or bool(_CONFIRM_NEXT.match(words[2])):
@@ -137,8 +156,14 @@ def confirm_unbiased_wake(text: str, *, first_confidence: dict[str, Any] | None 
         return False
     if not _yaver_shaped(first):
         return False
-    if len(words) == 1 or _CONFIRM_FUSED.search(first[3:]):
+    if _CONFIRM_FUSED.search(first[3:]):
         return True
+    if len(words) == 1:
+        # Reject short single-word false positives ("yarar", "yağar", "yara") while keeping
+        # explicit "Yaver/Yafer" and long fused Whisper wake variants like "Yavruyu'nun."
+        if first in ("yaver", "yaverim", "yafer", "yaferim"):
+            return True
+        return len(first) >= 8 and first.startswith("yav") and bool(re.search(r"[uüoö]", first[3:]))
     return bool(_CONFIRM_NEXT.match(words[1]))
 
 
@@ -410,6 +435,7 @@ class WakeWordMonitor:
         self._frame_buffer = b""
         self._onnx_hits = 0
         self._peak_onnx_score = 0.0
+        self._silero_warm = False
         self.last_score = 0.0
         self.last_burst = {}
 
@@ -462,6 +488,7 @@ class WakeWordMonitor:
         self._frame_buffer = b""
         self._onnx_hits = 0
         self._peak_onnx_score = 0.0
+        self._silero_warm = False
         if self._silero is not None and self._silero.available:
             self._silero.reset()
         if self._onnx is not None and self._onnx.available:
@@ -492,17 +519,29 @@ class WakeWordMonitor:
     def _feed_frame(self, pcm_16k_int16: bytes, now: float) -> WakeWordEvent | None:
         self._preroll.append(pcm_16k_int16)
         level = rms(pcm_16k_int16)
-        floor = 0.0025
+        floor = 0.0022
         if not self._speech_active and level < floor:
+            if self._silero_warm:
+                self._silero_warm = False
+                if self._silero is not None and self._silero.available:
+                    self._silero.reset()
             return None
         # The neural gate is used for speech candidates and during a bounded burst.
+        # Warm Silero's RNN state ONCE on transition from silence (never re-feeding preroll on
+        # every subsequent noise frame, which would triple CPU load and corrupt RNN continuity).
         chunk_results: list[tuple[float, float]] = []
         if self._silero is not None and self._silero._ensure_loaded():
+            if not self._speech_active and not self._silero_warm:
+                self._silero_warm = True
+                if len(self._preroll) > 1:
+                    for warm in list(self._preroll)[-3:-1]:
+                        self._silero.feed_pcm(warm)
             chunk_results = self._silero.feed_pcm(pcm_16k_int16)
         else:
             chunk_results = [(0.8 if level >= 0.009 else 0.0, level)]
 
-        silero_min_prob = max(0.25, min(0.55, 0.145 + 0.45 * float(self.sensitivity)))
+        # Higher sensitivity -> LOWER probability threshold (fixed inverted curve from 0.145 + 0.45*s)
+        silero_min_prob = max(0.22, min(0.55, 0.58 - 0.40 * float(self.sensitivity)))
         any_speech = any(prob >= silero_min_prob and c_rms >= floor for prob, c_rms in chunk_results)
 
         if any_speech:
@@ -555,7 +594,7 @@ class WakeWordMonitor:
             self.reset_state()
             return None
 
-        if self._silent_chunks >= 13:
+        if self._silent_chunks >= 17:
             voiced_ok = self._voiced_chunks >= 4 and 0.28 <= burst_s <= 3.2
             peak_sc = self._peak_onnx_score
             lat = round((self._clock() - self._speech_start_mono) * 1000.0, 1)

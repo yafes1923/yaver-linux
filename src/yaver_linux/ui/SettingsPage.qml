@@ -292,7 +292,7 @@ Rectangle {
                             }
                             Text { visible: text.length > 0; Layout.fillWidth: true; text: backend.network.status; color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap }
                             Text { text: "Varsayılan yanıt dili"; color: theme.textSecondary; font.pixelSize: 12 }
-                            UiCombo { objectName: "defaultLanguage"; Layout.fillWidth: true; model: ["Türkçe", "İngilizce"]; currentIndex: backend.defaultLanguage === "en" ? 1 : 0; onActivated: backend.setDefaultLanguage(currentIndex === 1 ? "en" : "tr") }
+                            UiCombo { label: "Varsayılan yanıt dili"; objectName: "defaultLanguage"; Layout.fillWidth: true; model: ["Türkçe", "İngilizce"]; currentIndex: backend.defaultLanguage === "en" ? 1 : 0; onActivated: backend.setDefaultLanguage(currentIndex === 1 ? "en" : "tr") }
                         }
 
                         CollapsibleCard {
@@ -325,7 +325,7 @@ Rectangle {
                                 ActionButton { text: "Kaydet"; onClicked: backend.setAddressName(briefingName.text) }
                             }
                             Text { text: "Selamlama sıklığı"; color: theme.textSecondary; font.pixelSize: 12 }
-                            UiCombo {
+                            UiCombo { label: "Selamlama sıklığı"
                                 objectName: "startupBriefingFrequency"
                                 Layout.fillWidth: true
                                 model: ["Günde bir kez", "Sabah ve akşam", "Her açılışta"]
@@ -419,7 +419,7 @@ Rectangle {
                             RowLayout {
                                 Text {
                                     text: backend.chatProvider === "openai_api"
-                                        ? "OpenAI API bağlantısı"
+                                        ? (backend.apiService === "openrouter_free" ? "OpenRouter ücretsiz bağlantısı" : "OpenAI API bağlantısı")
                                         : (backend.chatProvider === "antigravity_acp" ? "Google AI Pro (Gemini · ACP)" : "ChatGPT aboneliği")
                                     color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold
                                 }
@@ -433,7 +433,7 @@ Rectangle {
                                             : backend.authenticated
                                             ? (backend.chatProvider === "openai_api" ? "● API bağlı" : (backend.chatProvider === "antigravity_acp" ? "● ACP bağlı" : "● Bağlı"))
                                             : (backend.chatProvider === "openai_api"
-                                                ? (backend.integrations.openaiApiConfigured ? "○ Anahtar kayıtlı" : "○ Anahtar yok")
+                                                ? ((backend.apiService === "openrouter_free" ? backend.integrations.openrouterFreeConfigured : backend.integrations.openaiApiConfigured) ? "○ Anahtar kayıtlı" : "○ Anahtar yok")
                                                 : (backend.chatProvider === "antigravity_acp" ? (backend.acpAvailable ? "○ Bağlantı kapalı" : "○ agy kurulu değil") : "○ Oturum yok")))
                                     color: backend.providerHealthState === "auth_pending"
                                         ? theme.warning
@@ -444,11 +444,11 @@ Rectangle {
                             RowLayout {
                                 Layout.fillWidth: true; spacing: 10
                                 Text { text: "Sağlayıcı"; color: theme.muted; font.pixelSize: 12 }
-                                UiCombo {
+                                UiCombo { label: "Sağlayıcı"
                                     id: chatProviderSelector
                                     objectName: "chatProviderSelector"
                                     Layout.fillWidth: true; Layout.preferredWidth: 320
-                                    model: ["ChatGPT Aboneliği (Codex)", "OpenAI API (API anahtarı · Ücretli)", "Google AI Pro (Gemini · Antigravity ACP)"]
+                                    model: ["ChatGPT Aboneliği (Codex)", "API anahtarı (OpenAI ücretli · OpenRouter ücretsiz)", "Google AI Pro (Gemini · Antigravity ACP)"]
                                     enabled: !backend.busy
                                     function syncChatProvider() {
                                         var idx = backend.chatProvider === "openai_api" ? 1 : (backend.chatProvider === "antigravity_acp" ? 2 : 0)
@@ -727,22 +727,83 @@ Rectangle {
 
                                     // OpenAI API key controls (when OpenAI API provider is selected)
                                     ColumnLayout {
+                                        id: apiKeyCard
+                                        readonly property bool freeApi: backend.apiService === "openrouter_free"
+                                        readonly property bool keySaved: freeApi ? backend.integrations.openrouterFreeConfigured : backend.integrations.openaiApiConfigured
+                                        readonly property string keyService: freeApi ? "openrouter-free" : "openai-api"
                                         visible: backend.chatProvider === "openai_api"
                                         Layout.fillWidth: true; spacing: 10
+                                        Text { text: "API servisi"; color: theme.muted; font.pixelSize: 12 }
+                                        UiCombo { label: "API servisi"
+                                            objectName: "apiServiceSelector"
+                                            Layout.fillWidth: true; Layout.preferredWidth: 320
+                                            model: ["OpenAI API (ücretli)", "OpenRouter (yalnız ücretsiz modeller)"]
+                                            enabled: !backend.busy
+                                            currentIndex: apiKeyCard.freeApi ? 1 : 0
+                                            onActivated: {
+                                                backend.setApiService(currentIndex === 1 ? "openrouter_free" : "openai")
+                                                currentIndex = Qt.binding(function() { return apiKeyCard.freeApi ? 1 : 0 })
+                                            }
+                                        }
+                                        Rectangle {
+                                            objectName: "freeProviderInfoBox"
+                                            visible: apiKeyCard.freeApi
+                                            Layout.fillWidth: true
+                                            implicitHeight: freeInfoCol.implicitHeight + 18
+                                            radius: 8
+                                            color: theme.surfaceAlt
+                                            border.width: 1
+                                            border.color: theme.borderSubtle
+                                            ColumnLayout {
+                                                id: freeInfoCol
+                                                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 9 }
+                                                spacing: 4
+                                                Text {
+                                                    objectName: "freeProviderStatusText"
+                                                    Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                                    text: "Desteklenen ücretsiz sağlayıcı: " + (backend.freeProviderSummary.provider_name || "OpenRouter (yalnız :free modelleri)") + " · Durum: " + (backend.freeProviderSummary.connection_status || "")
+                                                    color: theme.text; font.pixelSize: 12; font.weight: Font.DemiBold
+                                                }
+                                                Text {
+                                                    objectName: "freeProviderLimitsText"
+                                                    Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                                    text: "Kullanım limitleri: " + (backend.freeProviderSummary.limits || "")
+                                                    color: theme.textSecondary; font.pixelSize: 11
+                                                }
+                                                Text {
+                                                    objectName: "freeProviderTasksText"
+                                                    Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                                    text: "Uygun görevler: " + (backend.freeProviderSummary.suitable_tasks || "") + " " + (backend.freeProviderSummary.restricted_tasks || "")
+                                                    color: theme.textSecondary; font.pixelSize: 11
+                                                }
+                                                Text {
+                                                    Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                                    text: (backend.freeProviderSummary.privacy || "") + " Anahtar: openrouter.ai/keys"
+                                                    color: theme.muted; font.pixelSize: 11
+                                                }
+                                                UiCheck {
+                                                    objectName: "freeQuotaSaverCheck"
+                                                    text: "Hafif sohbet ve özetlerde kota tasarrufu için ücretsiz modeli isteğe bağlı kullan (birincil tercih korunur)"
+                                                    checked: backend.freeQuotaSaverEnabled
+                                                    enabled: apiKeyCard.keySaved
+                                                    onToggled: backend.setFreeQuotaSaverEnabled(checked)
+                                                }
+                                            }
+                                        }
                                         UiCheck {
                                             objectName: "openaiApiAutoConnectCheck"
-                                            text: "Açılışta OpenAI API bağlantısını otomatik kur"
+                                            text: "Açılışta API bağlantısını otomatik kur"
                                             checked: backend.openaiApiAutoConnect
                                             onToggled: backend.setOpenAiApiAutoConnect(checked)
                                         }
-                                        Text { Layout.fillWidth: true; wrapMode: Text.Wrap; text: "OpenAI API anahtarı (güvenli kimlik deposunda saklanır)"; color: theme.textSecondary; font.pixelSize: 12 }
+                                        Text { Layout.fillWidth: true; wrapMode: Text.Wrap; text: (apiKeyCard.freeApi ? "OpenRouter" : "OpenAI API") + " anahtarı (güvenli kimlik deposunda saklanır)"; color: theme.textSecondary; font.pixelSize: 12 }
                                         SettingInput {
                                             id: openaiApiKey
                                             objectName: "openaiApiKeyInput"
                                             Layout.fillWidth: true
                                             maximumLength: 512
                                             echoMode: TextInput.Password
-                                            placeholderText: backend.integrations.openaiApiConfigured ? "Yeni anahtar gir (mevcut anahtar güvenli depoda kayıtlı)" : "OpenAI API anahtarı (sk-...)"
+                                            placeholderText: apiKeyCard.keySaved ? "Yeni anahtar gir (mevcut anahtar güvenli depoda kayıtlı)" : (apiKeyCard.freeApi ? "OpenRouter anahtarı (sk-or-...)" : "OpenAI API anahtarı (sk-...)")
                                             selectByMouse: true
                                         }
                                         Flow {
@@ -751,13 +812,13 @@ Rectangle {
                                                 objectName: "saveOpenAiApiKeyButton"
                                                 text: "Anahtarı güvenli kaydet"
                                                 enabled: !backend.integrations.busy && openaiApiKey.text.length > 0
-                                                onClicked: { backend.integrations.saveKey("openai-api", openaiApiKey.text); openaiApiKey.clear() }
+                                                onClicked: { backend.integrations.saveKey(apiKeyCard.keyService, openaiApiKey.text); openaiApiKey.clear() }
                                             }
                                             ActionButton {
                                                 objectName: "connectOpenAiApiButton"
                                                 text: "Bağlan ve modelleri doğrula"
                                                 primary: true
-                                                enabled: backend.integrations.openaiApiConfigured && !backend.busy && !backend.integrations.busy
+                                                enabled: apiKeyCard.keySaved && !backend.busy && !backend.integrations.busy
                                                 onClicked: backend.connectOpenAiApi()
                                             }
                                             ActionButton {
@@ -771,8 +832,8 @@ Rectangle {
                                                 objectName: "clearOpenAiApiKeyButton"
                                                 text: "Anahtarı kaldır"
                                                 quiet: true
-                                                enabled: backend.integrations.openaiApiConfigured && !backend.integrations.busy && !backend.busy
-                                                onClicked: { backend.disconnectOpenAiApi(); backend.integrations.clearKey("openai-api") }
+                                                enabled: apiKeyCard.keySaved && !backend.integrations.busy && !backend.busy
+                                                onClicked: { backend.disconnectOpenAiApi(); backend.integrations.clearKey(apiKeyCard.keyService) }
                                             }
                                         }
                                         Text { visible: text.length > 0; Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 12; text: backend.integrations.status }
@@ -791,7 +852,7 @@ Rectangle {
                                         columnSpacing: 10
                                         rowSpacing: 8
                                         Text { text: "Model"; color: theme.muted; font.pixelSize: 12; Layout.preferredWidth: 74 }
-                                        UiCombo {
+                                        UiCombo { label: "Model"
                                             id: chatModelSelector
                                             Layout.fillWidth: true
                                             objectName: "chatModelSelector"; model: backend.models; textRole: "name"; valueRole: "id"
@@ -814,7 +875,7 @@ Rectangle {
                                             }
                                         }
                                         Text { text: "Akıl yürütme"; color: theme.muted; font.pixelSize: 12; Layout.preferredWidth: 74 }
-                                        UiCombo {
+                                        UiCombo { label: "Akıl yürütme"
                                             id: chatEffortSelector
                                             Layout.fillWidth: true
                                             objectName: "chatEffortSelector"
@@ -1060,7 +1121,7 @@ Rectangle {
                                                 required property int index
                                                 Layout.fillWidth: true
                                                 spacing: 10
-                                                UiCombo {
+                                                UiCombo { label: "Yedek sağlayıcı sırası"
                                                     objectName: "fallbackPriority_" + modelData
                                                     implicitWidth: 68
                                                     implicitHeight: 30
@@ -1078,7 +1139,7 @@ Rectangle {
                                                         ? "ChatGPT (Codex · varsayılan model)"
                                                         : (modelData === "antigravity_acp"
                                                             ? "Google AI Pro (Gemini 4 Hydrogen)"
-                                                            : "OpenAI API (Ücretli · ayrı izin gerekir)")
+                                                            : (backend.apiService === "openrouter_free" ? "OpenRouter (yalnız ücretsiz modeller)" : "OpenAI API (Ücretli · ayrı izin gerekir)"))
                                                     color: theme.text
                                                     font.pixelSize: 12
                                                 }
@@ -1167,7 +1228,7 @@ Rectangle {
                                 text: "Tema değişikliği yeniden başlatma gerekmeden anında tüm menülere, sohbet kartlarına ve ayarlara uygulanır."
                             }
                             Text { text: "Animasyon ve küre"; color: theme.textSecondary; font.pixelSize: 13; font.weight: Font.Medium; Layout.topMargin: 4 }
-                            UiCombo { Layout.fillWidth: true; model: ["Düşük animasyon · 15 FPS hedef", "Dengeli · 30 FPS hedef", "Akıcı · 60 FPS hedef"]; currentIndex: backend.animationQuality; onActivated: backend.setAnimationQuality(currentIndex) }
+                            UiCombo { label: "Animasyon ve küre"; Layout.fillWidth: true; model: ["Düşük animasyon · 15 FPS hedef", "Dengeli · 30 FPS hedef", "Akıcı · 60 FPS hedef"]; currentIndex: backend.animationQuality; onActivated: backend.setAnimationQuality(currentIndex) }
                             UiCheck { objectName: "reduceMotion"; text: "Hareketi azalt"; checked: backend.reducedMotion; onToggled: backend.setReducedMotion(checked) }
                             UiCheck { objectName: "pauseOrb"; text: "Küre animasyonunu durdur"; checked: backend.orbPaused; onToggled: backend.setOrbPaused(checked) }
                         }

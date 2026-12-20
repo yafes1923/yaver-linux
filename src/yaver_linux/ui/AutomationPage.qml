@@ -12,7 +12,7 @@ Item {
     // 0: Görevler, 1: Çalışma Geçmişi
     property int activeTab: 0
     property string taskFilter: "all"       // "all" | "active" | "paused" | "attention"
-    property string runFilter: "all"        // "all" | "completed" | "failed"
+    property string runFilter: "all"        // "all" | "result" | "failed"
     property bool showCreateForm: false
     property string editingTaskId: ""
     property string pendingDeleteTaskId: ""
@@ -63,16 +63,9 @@ Item {
         return out
     }
 
-    readonly property var filteredRuns: {
-        if (runFilter === "all") return allRuns
-        var out = []
-        for (var i = 0; i < allRuns.length; i++) {
-            var st = allRuns[i].status || ""
-            if (runFilter === "completed" && st === "completed") out.push(allRuns[i])
-            else if (runFilter === "failed" && st === "failed") out.push(allRuns[i])
-        }
-        return out
-    }
+    readonly property var runGroups: (backend && backend.automation) ? (backend.automation.runGroups || []) : []
+    readonly property int resultRunCount: runGroups.filter(g => g.kind === "result").length
+    readonly property var filteredRuns: runFilter === "all" ? runGroups : runGroups.filter(g => g.kind === runFilter)
 
     readonly property var scheduleModes: [
         { key: "immediate",   label: "Hemen" },
@@ -116,7 +109,7 @@ Item {
     component SourceGrid: GridLayout {
         required property var entries
         Layout.fillWidth: true
-        columns: width > 900 ? 3 : width > 560 ? 2 : 1
+        columns: width > 1000 ? 4 : width > 720 ? 3 : width > 460 ? 2 : 1
         rowSpacing: 10
         columnSpacing: 10
         Repeater {
@@ -133,6 +126,7 @@ Item {
                     return app ? ("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" + app[1] + "/header.jpg") : ""
                 }
                 readonly property string domainLabel: {
+                    if (String(modelData.url || "").indexOf("https://store.steampowered.com/") === 0) return "" // düğme zaten "Mağazada aç"
                     if (modelData.source_domain) return String(modelData.source_domain)
                     var parts = String(modelData.url || "").split("/")
                     return parts.length > 2 ? String(parts[2]).replace(/^www\./, "") : ""
@@ -161,7 +155,7 @@ Item {
                     Rectangle {
                         Layout.fillWidth: true
                         visible: article.resolvedCoverUrl.length > 0 && cover.status === Image.Ready
-                        implicitHeight: visible ? 104 : 0
+                        implicitHeight: visible ? Math.round(width * 215 / 460) : 0
                         radius: 8
                         color: theme.surface
                         clip: true
@@ -170,9 +164,9 @@ Item {
                             property bool triedHeaderFallback: false
                             anchors.fill: parent
                             source: article.resolvedCoverUrl
-                            sourceSize.width: 480
+                            sourceSize.width: 920; mipmap: true
                             asynchronous: true
-                            fillMode: Image.PreserveAspectCrop
+                            fillMode: Image.PreserveAspectFit
                             onStatusChanged: {
                                 if (status === Image.Error && !triedHeaderFallback) {
                                     triedHeaderFallback = true
@@ -444,7 +438,7 @@ Item {
             objectName: "automationStatusStrip"
             Layout.fillWidth: true
             visible: backend.automation.automationStatusMessage !== ""
-            tone: backend.automation.automationStatusMessage.indexOf("başarısız") >= 0 || backend.automation.automationStatusMessage.indexOf("oluşturulamadı") >= 0 ? "error" : "success"
+            tone: backend.automation.automationStatusMessage.indexOf("başarısız") >= 0 || backend.automation.automationStatusMessage.indexOf("oluşturulamadı") >= 0 ? "error" : backend.automation.automationStatusMessage.indexOf("Rahatsız Etme") >= 0 ? "warning" : "success"
             text: backend.automation.automationStatusMessage
         }
 
@@ -464,12 +458,12 @@ Item {
                     id: automationHeroCard
                     objectName: "automationHeroCard"
                     Layout.fillWidth: true
-                    implicitHeight: heroCol.implicitHeight + 40
+                    implicitHeight: heroCol.implicitHeight + 24
                     radius: theme.radiusCard
 
                     ColumnLayout {
                         id: heroCol
-                        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 20 }
+                        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12; leftMargin: 16; rightMargin: 16 }
                         spacing: 16
 
                         // 1. Top row: icon + title + concise description + New Task CTA
@@ -479,15 +473,15 @@ Item {
                             readonly property bool timerOn: Boolean(backend.automation.timerStatus.active && !backend.automation.timerStatus.discovery_only)
 
                             Rectangle {
-                                width: 50; height: 50; radius: 14
-                                Layout.alignment: Qt.AlignTop
+                                width: 36; height: 36; radius: 10
+                                Layout.alignment: Qt.AlignVCenter
                                 readonly property color tone: parent.timerOn ? theme.success : theme.accent
                                 color: Qt.rgba(tone.r, tone.g, tone.b, 0.14)
                                 border.width: 1.5
                                 border.color: Qt.rgba(tone.r, tone.g, tone.b, 0.42)
                                 LineIcon {
                                     anchors.centerIn: parent
-                                    width: 24; height: 24
+                                    width: 18; height: 18
                                     kind: "tasks"
                                     ink: parent.tone
                                 }
@@ -498,25 +492,32 @@ Item {
                                 spacing: 3
                                 Text {
                                     Layout.fillWidth: true
-                                    text: parent.parent.timerOn ? "Otomasyon etkin" : "Otomasyon hazır"
-                                    color: theme.text; font.pixelSize: 19; font.weight: Font.DemiBold
+                                    text: parent.parent.timerOn ? "Arka planda çalışıyor" : "Yalnız Yaver açıkken çalışır"
+                                    color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold
                                     wrapMode: Text.WordWrap; textFormat: Text.PlainText
                                 }
                                 Text {
                                     Layout.fillWidth: true
                                     text: backend.automation.timerStatus.other_profile
-                                        ? "Bu profilin görevleri Yaver açıkken çalışır."
+                                        ? (backend.automation.timerStatus.note_tr || "Arka plan zamanlayıcısı başka bir profile ait.")
                                         : parent.parent.timerOn
-                                            ? "Zamanlanan görevler pencere kapalıyken de yerel zamanlayıcıyla çalıştırılır."
-                                            : "Görevler Yaver açıkken çalışır. Uygulama kapalıyken de çalışmaları için zamanlayıcıyı açın."
+                                            ? "Zamanı gelen görevler Yaver kapalıyken de çalışır."
+                                            : "Kapalıyken de çalışmaları için arka plan zamanlayıcısını açın."
                                     color: theme.textSecondary; font.pixelSize: 13
                                     wrapMode: Text.WordWrap; textFormat: Text.PlainText
                                 }
                             }
 
+                            PillSwitch {
+                                objectName: "backgroundTimerSwitch"
+                                enabled: !Boolean(backend.automation.timerStatus.other_profile)
+                                checked: Boolean(backend.automation.timerStatus.active && !backend.automation.timerStatus.discovery_only)
+                                Accessible.name: "Arka plan zamanlayıcısı"
+                                onToggled: backend.automation.setBackgroundTimer(checked)
+                            }
                             ActionButton {
                                 objectName: "newTaskButton"
-                                implicitHeight: 42
+                                implicitHeight: 36
                                 accentFill: !root.showCreateForm
                                 quiet: root.showCreateForm
                                 glyph: root.showCreateForm ? "close" : "plus"
@@ -525,40 +526,6 @@ Item {
                                     if (!root.showCreateForm) root.resetForm()
                                     root.showCreateForm = !root.showCreateForm
                                 }
-                            }
-                        }
-
-                        // 2. Thin divider
-                        Rectangle { Layout.fillWidth: true; height: 1; color: theme.border }
-
-                        // 3. Background timer row with Muhafız-standard PillSwitch
-                        RowLayout {
-                            Layout.fillWidth: true
-                            spacing: 14
-                            ColumnLayout {
-                                Layout.fillWidth: true
-                                spacing: 2
-                                Text {
-                                    Layout.fillWidth: true
-                                    text: "Arka plan zamanlayıcısı"
-                                    color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold
-                                    textFormat: Text.PlainText
-                                }
-                                Text {
-                                    Layout.fillWidth: true
-                                    text: (backend.automation.timerStatus.active && !backend.automation.timerStatus.discovery_only)
-                                        ? "Açık · Pencere kapalıyken zamanı gelen görevleri otomatik çalıştırır."
-                                        : (backend.automation.timerStatus.note_tr || "Kapalı · Yalnız Yaver açıkken çalışır.")
-                                    color: theme.muted; font.pixelSize: 12
-                                    wrapMode: Text.WordWrap; textFormat: Text.PlainText
-                                }
-                            }
-                            PillSwitch {
-                                objectName: "backgroundTimerSwitch"
-                                enabled: !Boolean(backend.automation.timerStatus.other_profile)
-                                checked: Boolean(backend.automation.timerStatus.active && !backend.automation.timerStatus.discovery_only)
-                                Accessible.name: "Arka plan zamanlayıcısı"
-                                onToggled: backend.automation.setBackgroundTimer(checked)
                             }
                         }
 
@@ -603,7 +570,7 @@ Item {
                                     RowLayout {
                                         Layout.fillWidth: true; spacing: 8
                                         Text { text: "Zamanlama"; color: theme.muted; font.pixelSize: 12 }
-                                        UiCombo {
+                                        UiCombo { label: "Zamanlama"
                                             id: scheduleModeCombo
                                             objectName: "scheduleModeCombo"
                                             Layout.fillWidth: true
@@ -633,7 +600,7 @@ Item {
                                     Row {
                                         spacing: 8
                                         Text { text: "Çalışma şekli"; color: theme.muted; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter }
-                                        UiCombo {
+                                        UiCombo { label: "Çalışma şekli"
                                             id: onceModeCombo; objectName: "onceModeCombo"
                                             model: root.onceSubModes.map(function(x) { return x.label })
                                             currentIndex: 1; implicitWidth: 185
@@ -687,8 +654,8 @@ Item {
                                 Flow {
                                     visible: root.currentScheduleKey() === "conditional"
                                     Layout.fillWidth: true; spacing: 8
-                                    UiCombo { id: conditionMetricCombo; objectName: "conditionMetricCombo"; model: root.conditionMetrics.map(function(x) { return x.label }); implicitWidth: 210 }
-                                    UiCombo { id: conditionOpCombo; objectName: "conditionOpCombo"; visible: root.currentMetricKey() !== "network_online"; model: root.conditionOps.map(function(x) { return x.label }); implicitWidth: 165 }
+                                    UiCombo { label: "Koşul ölçümü"; id: conditionMetricCombo; objectName: "conditionMetricCombo"; model: root.conditionMetrics.map(function(x) { return x.label }); implicitWidth: 210 }
+                                    UiCombo { label: "Koşul karşılaştırması"; id: conditionOpCombo; objectName: "conditionOpCombo"; visible: root.currentMetricKey() !== "network_online"; model: root.conditionOps.map(function(x) { return x.label }); implicitWidth: 165 }
                                     SettingInput { id: conditionThresholdInput; objectName: "conditionThresholdInput"; visible: root.currentMetricKey() !== "network_online"; implicitWidth: 80; text: "85"; placeholderText: "Eşik" }
                                 }
 
@@ -703,14 +670,14 @@ Item {
                                         color: theme.muted; font.pixelSize: 12; height: 34; verticalAlignment: Text.AlignVCenter
                                     }
                                     SettingInput { id: durationValueInput; objectName: "durationValueInput"; implicitWidth: 82; text: "5" }
-                                    UiCombo { id: durationUnitCombo; objectName: "durationUnitCombo"; model: root.durationUnits.map(function(x) { return x.label }); currentIndex: 1; implicitWidth: 120 }
+                                    UiCombo { label: "Süre birimi"; id: durationUnitCombo; objectName: "durationUnitCombo"; model: root.durationUnits.map(function(x) { return x.label }); currentIndex: 1; implicitWidth: 120 }
                                 }
 
                                 RowLayout {
                                     visible: root.currentScheduleKey() !== "immediate"
                                     Layout.fillWidth: true; spacing: 8
                                     Text { text: "Kaçırılan çalışma"; color: theme.muted; font.pixelSize: 12 }
-                                    UiCombo {
+                                    UiCombo { label: "Kaçırılan çalışma"
                                         id: misfireCombo; objectName: "misfireCombo"
                                         model: ["İlk fırsatta bir kez çalıştır", "Atla"]
                                         currentIndex: 0; Layout.fillWidth: true
@@ -769,6 +736,7 @@ Item {
                 // ---- COMPACT FILTER BAR (Replaces oversized 4-tile KPI counter cards) ----
                 Flow {
                     objectName: "automationSummaryRow"
+                    visible: root.taskFilter !== "all" || (root.allTasks.length > 1 && (root.pausedTaskCount > 0 || root.attentionTaskCount > 0))
                     Layout.fillWidth: true
                     spacing: 8
 
@@ -791,15 +759,11 @@ Item {
                         onClicked: root.taskFilter = (root.taskFilter === "paused" ? "all" : "paused")
                     }
                     TabAction {
-                        objectName: "autoStatRuns"
-                        text: root.attentionTaskCount > 0
-                            ? ("Dikkat (" + root.attentionTaskCount + ")")
-                            : ("Geçmiş (" + root.allRuns.length + ")")
+                        objectName: "autoStatAttention"
+                        visible: root.attentionTaskCount > 0 || root.taskFilter === "attention"
+                        text: "Dikkat (" + root.attentionTaskCount + ")"
                         selected: root.taskFilter === "attention"
-                        onClicked: {
-                            if (root.attentionTaskCount > 0) root.taskFilter = (root.taskFilter === "attention" ? "all" : "attention")
-                            else root.activeTab = 1
-                        }
+                        onClicked: root.taskFilter = (root.taskFilter === "attention" ? "all" : "attention")
                     }
                 }
 
@@ -819,6 +783,8 @@ Item {
                         id: taskCard
                         required property var modelData
                         property bool detailsOpen: false
+                        property bool endedOpen: false
+                        readonly property var endedItems: modelData.ended_cards || []
                         readonly property bool isTaskActive: Boolean(modelData.enabled && modelData.status !== "paused" && modelData.status !== "cancelled")
                         readonly property var resultItems: modelData.cards || modelData.result_items || []
                         readonly property var newResultItems: Array.isArray(modelData.new_result_items) ? modelData.new_result_items : []
@@ -829,7 +795,7 @@ Item {
                             : (modelData.caption || "")
                         readonly property var visibleResultItems: {
                             if (resultItems.length === 0) return []
-                            return detailsOpen ? resultItems : resultItems.slice(0, 3)
+                            return detailsOpen ? resultItems : resultItems.slice(0, 4)
                         }
                         objectName: "automationTaskCard_" + (modelData.id || "")
                         Layout.fillWidth: true
@@ -965,16 +931,15 @@ Item {
                                     Layout.fillWidth: true
                                     spacing: 8
                                     Text {
-                                        text: taskCard.newItemsCount > 0
-                                            ? ("Yeni Sonuçlar (" + taskCard.newItemsCount + ") · Toplam " + taskCard.resultItems.length)
-                                            : (taskCard.modelData.previous_results ? "Önceki geçerli sonuçlar" : "Son sonuçlar")
+                                        text: [taskCard.newItemsCount > 0 ? "Yeni (" + taskCard.newItemsCount + ")" : "",
+                                            taskCard.resultItems.length > taskCard.newItemsCount ? "Devam eden (" + (taskCard.resultItems.length - taskCard.newItemsCount) + ")" : ""].filter(Boolean).join("  ·  ")
                                         color: taskCard.newItemsCount > 0 ? theme.accent : theme.textSecondary
                                         font.pixelSize: 12; font.weight: Font.DemiBold
                                     }
                                     Item { Layout.fillWidth: true }
                                     Text {
-                                        visible: taskCard.resultItems.length > 3 && !taskCard.detailsOpen
-                                        text: "+" + (taskCard.resultItems.length - 3) + " sonuç daha"
+                                        visible: taskCard.resultItems.length > 4 && !taskCard.detailsOpen
+                                        text: "+" + (taskCard.resultItems.length - 4) + " sonuç daha"
                                         color: theme.muted; font.pixelSize: 11
                                     }
                                 }
@@ -990,6 +955,40 @@ Item {
                                     lineHeight: 1.25
                                 }
                                 SourceGrid { entries: taskCard.visibleResultItems }
+                            }
+
+                            // Biten kampanyalar güncel kartlara karışmaz; kapalı, küçük bir liste olarak durur.
+                            ColumnLayout {
+                                visible: taskCard.endedItems.length > 0
+                                Layout.fillWidth: true
+                                spacing: 4
+                                ActionButton {
+                                    objectName: "taskEndedToggle_" + (modelData.id || "")
+                                    compact: true; quiet: true
+                                    glyph: "clock"
+                                    text: (taskCard.endedOpen ? "Süresi dolanları gizle" : "Süresi dolan") + " (" + taskCard.endedItems.length + ")"
+                                    onClicked: taskCard.endedOpen = !taskCard.endedOpen
+                                }
+                                Repeater {
+                                    model: taskCard.endedOpen ? taskCard.endedItems : []
+                                    delegate: RowLayout {
+                                        id: endedRow
+                                        required property var modelData
+                                        Layout.fillWidth: true
+                                        Layout.leftMargin: 10
+                                        spacing: 10
+                                        Text {
+                                            Layout.fillWidth: true; Layout.minimumWidth: 0
+                                            text: endedRow.modelData.title || "Sonuç"
+                                            color: theme.muted; font.pixelSize: 12; elide: Text.ElideRight; textFormat: Text.PlainText
+                                        }
+                                        Text {
+                                            readonly property date when: new Date(endedRow.modelData.ended_at || "")
+                                            text: isNaN(when.getTime()) ? "Bitti" : "Bitti: " + Qt.formatDateTime(when, "dd.MM.yyyy")
+                                            color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText
+                                        }
+                                    }
+                                }
                             }
 
                             // Readable fallback card when there are no structured items (reminders / error / plain text)
@@ -1044,10 +1043,10 @@ Item {
                                 ActionButton {
                                     objectName: "taskResultToggle_" + (modelData.id || "")
                                     compact: true; quiet: true
-                                    visible: taskCard.resultText.length > 0 || taskCard.resultItems.length > 3 || Boolean(modelData.description)
+                                    visible: taskCard.resultText.length > 0 || taskCard.resultItems.length > 4 || Boolean(modelData.description)
                                     text: taskCard.detailsOpen
                                         ? "Ayrıntıları gizle"
-                                        : (taskCard.resultItems.length > 3 ? ("Tüm sonuçlar (" + taskCard.resultItems.length + ")") : "Görev ayrıntıları")
+                                        : (taskCard.resultItems.length > 4 ? ("Tüm sonuçlar (" + taskCard.resultItems.length + ")") : "Görev ayrıntıları")
                                     onClicked: taskCard.detailsOpen = !taskCard.detailsOpen
                                 }
 
@@ -1128,10 +1127,12 @@ Item {
                 Flow {
                     Layout.fillWidth: true
                     spacing: 8
-                    TabAction { text: "Tümü (" + root.allRuns.length + ")"; selected: root.runFilter === "all"; quiet: !selected; implicitHeight: 30; onClicked: root.runFilter = "all" }
-                    TabAction { text: "Tamamlanan"; selected: root.runFilter === "completed"; quiet: !selected; implicitHeight: 30; onClicked: root.runFilter = "completed" }
+                    visible: root.runFilter !== "all" || root.failedRunCount > 0 || root.resultRunCount !== root.runGroups.length
+                    TabAction { text: "Tümü"; selected: root.runFilter === "all"; quiet: !selected; implicitHeight: 30; onClicked: root.runFilter = "all" }
+                    TabAction { objectName: "automationRunFilterResult"; text: "Yeni sonuç (" + root.resultRunCount + ")"; selected: root.runFilter === "result"; quiet: !selected; implicitHeight: 30; onClicked: root.runFilter = "result" }
                     TabAction {
-                        text: root.failedRunCount > 0 ? ("Başarısız (" + root.failedRunCount + ")") : "Başarısız"
+                        visible: root.failedRunCount > 0 || root.runFilter === "failed"
+                        text: "Başarısız (" + root.failedRunCount + ")"
                         selected: root.runFilter === "failed"; quiet: !selected; implicitHeight: 30
                         onClicked: root.runFilter = "failed"
                     }
@@ -1153,14 +1154,14 @@ Item {
                         property bool expanded: false
                         readonly property color rTone: root.statusColor(modelData.status)
                         Layout.fillWidth: true
-                        implicitHeight: runCol.implicitHeight + 28
+                        implicitHeight: runCol.implicitHeight + 20
                         radius: theme.radiusCard
                         border.color: modelData.status === "failed" ? theme.dangerBorder : theme.border
 
                         ColumnLayout {
                             id: runCol
-                            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 14 }
-                            spacing: 8
+                            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10; leftMargin: 14; rightMargin: 14 }
+                            spacing: 4
 
                             RowLayout {
                                 Layout.fillWidth: true
@@ -1183,7 +1184,8 @@ Item {
                                     Text { id: rSt; anchors.centerIn: parent; text: root.statusLabel(modelData.status); color: runCard.rTone; font.pixelSize: 10; font.weight: Font.DemiBold }
                                 }
                                 Text {
-                                    text: (modelData.started_tr || "") + " · " + root.formatDuration(modelData.duration_ms)
+                                    text: modelData.count > 1 ? (modelData.count + " kontrol · " + modelData.first_tr + " – " + modelData.started_tr)
+                                        : ((modelData.started_tr || "") + " · " + root.formatDuration(modelData.duration_ms))
                                     color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText
                                 }
                             }
@@ -1228,6 +1230,12 @@ Item {
                                         color: modelData.error ? theme.warning : theme.textSecondary
                                         font.pixelSize: 13
                                         text: modelData.error_plain_tr || modelData.caption || (modelData.cards && modelData.cards.length ? modelData.cards[0].title : modelData.error || "")
+                                    }
+                                    Text {
+                                        Layout.fillWidth: true
+                                        visible: modelData.count > 1
+                                        text: "Kontrol saatleri: " + (modelData.times || []).join(", ")
+                                        color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                                     }
                                     SourceGrid { entries: runCard.expanded ? (modelData.cards || modelData.result_items || []) : [] }
                                     ActionButton {

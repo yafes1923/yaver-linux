@@ -111,6 +111,8 @@ class DesktopControlService:
             if (window_id is not None and x.get("window_id") == window_id) or (
                 window_id is None and pid_int > 0 and x.get("pid") == pid_int and x.get("app_id") == entry["app_id"]
             ):
+                if not x.get("temporary", False):
+                    entry["temporary"] = False  # already the owner's window; a later helper tab does not change that
                 self._jarvis_opened_windows[idx] = entry
                 return
         self._jarvis_opened_windows.append(entry)
@@ -251,9 +253,18 @@ class DesktopControlService:
             ),
         }
 
+    def keep_opened_windows(self, source_tool: str = "") -> None:
+        """The owner asked for these windows: they are the result, never a helper to close at a turn end."""
+        for entry in self._jarvis_opened_windows:
+            if not source_tool or entry.get("source_tool") == source_tool:
+                entry["temporary"] = False
+
     def cleanup_temporary_helper_windows(self, user_prompt: str = "") -> dict[str, Any]:
         """At turn end, politely close temporary diagnostic helper apps Yaver opened (Filelight, Dolphin,
         System Monitor) UNLESS the user explicitly asked to open or keep that app open."""
+        from ..path_intent import asks_to_open
+        if asks_to_open(user_prompt):
+            self.keep_opened_windows("desktop.open_path")
         prompt_low = str(user_prompt or "").casefold()
         keep_if_asked = any(
             kw in prompt_low
@@ -1420,10 +1431,24 @@ class DesktopControlService:
             "summary": f"{name} penceresi güvenli biçimde kapatıldı ve kaybolduğu bağımsız doğrulandı (PID {target_pid}).",
         }
 
-    def open_path(self, raw_path: str, *, root_override: Path | None = None, wait_window_s: float = 2.0, app: str = "", relaunch: bool = False, cancel_event=None) -> dict[str, Any]:
+    def open_path(self, raw_path: str, *, root_override: Path | None = None, wait_window_s: float = 2.0, app: str = "", relaunch: bool = False, purpose: str = "", paths: list[str] | None = None, cancel_event=None) -> dict[str, Any]:
         require_normal_user()
         boundary = (root_override or self.file_service.root).resolve()
         target = self.file_service.resolve_safe_path(raw_path, must_exist=True, root_override=boundary)
+        shown: list[Path] = []
+        editor_missing = False
+        if purpose == "location":
+            # The place of a file is its folder: never launch the file itself, whatever its type.
+            if target.is_file():
+                shown = [target]
+                for extra in (paths or [])[:40]:
+                    other = self.file_service.resolve_safe_path(extra, must_exist=True, root_override=boundary)
+                    if other.parent == target.parent and other not in shown:
+                        shown.append(other)
+                target = target.parent
+            app = ""
+        elif purpose == "edit" and not app and target.is_file():
+            app, editor_missing = self._editor_for(target)
         if self.generated_apps is not None and not app and target.is_file() and target.suffix.casefold() in ('.desktop', '.py'):
             result = self.generated_apps.launch(str(target), root=boundary, relaunch=bool(relaunch), cancel_event=cancel_event)
             if result.get('ok') and result.get('pid') and self.desktop_backend is not None:
@@ -1464,6 +1489,8 @@ class DesktopControlService:
         from ..desktop_session_env import accessible_command, desktop_launch_env, scoped_app_command
         env = desktop_launch_env({"QT_ACCESSIBILITY": "1"}, accessible=True)
         cmd = scoped_app_command(accessible_command(cmd), str((chosen_app or {}).get("id") or "jarvis-open"))
+        if shown and self._show_in_file_manager(shown):
+            cmd = ["/usr/bin/true"]  # the file manager already received the request with the files selected
         # Spawn detached with DEVNULL pipes so spawned GUI apps (e.g. Kate) never hold stdout/stderr open and cause a false timeout!
         proc = subprocess.Popen(
             cmd,
@@ -1574,9 +1601,18 @@ class DesktopControlService:
         else:
             summary = f"{app or 'Varsayılan uygulama'} için açma isteği gönderildi: {disp} (ancak ayrı bir GUI penceresi henüz bağımsız doğrulanamadı)"
 
+        if shown:
+            names = ", ".join(p.name for p in shown[:4]) + (f" (+{len(shown) - 4})" if len(shown) > 4 else "")
+            summary = f"Dosyanın bulunduğu klasör gösterildi, dosya açılmadı: {names}. {summary}"
+        if editor_missing:
+            summary = f"Bu tür için kurulu bir düzenleyici bulunamadı; varsayılan görüntüleyici kullanıldı. {summary}"
+        if window_verified and focus_verified:
+            summary += " İstek yerel araçla karşılandı; ekran görüntüsü veya fiziksel girdi gerekmez."
         return {
             "ok": True,
-            "verified": window_verified,
+            "verified": window_verified and not editor_missing,
+            "purpose": purpose or "open",
+            "revealed_files": [str(p) for p in shown],
             "launch_requested": True,
             "window_verified": window_verified,
             "focus_verified": focus_verified,
@@ -1589,6 +1625,57 @@ class DesktopControlService:
             "summary": summary,
         }
 
+    @staticmethod
+    def _show_in_file_manager(files: list[Path]) -> bool:
+        """Standard freedesktop FileManager1.ShowItems: the default file manager opens the folder, files selected."""
+        uris = "[" + ", ".join("'" + p.as_uri() + "'" for p in files) + "]"
+        try:
+            return subprocess.run(
+                ["/usr/bin/gdbus", "call", "--session", "--timeout", "6", "--dest", "org.freedesktop.FileManager1",
+                 "--object-path", "/org/freedesktop/FileManager1",
+                 "--method", "org.freedesktop.FileManager1.ShowItems", uris, ""],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=8.0, check=False,
+            ).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def _editor_for(self, target: Path) -> tuple[str, bool]:
+        """(app id, missing) for editing: keep the default handler unless it declares itself a Viewer."""
+        import mimetypes
+        from ..actions.desktop import ID
+        mime = mimetypes.guess_type(target.name)[0] or "text/plain"
+        try:
+            out = subprocess.run(["/usr/bin/gio", "mime", mime], capture_output=True, text=True, timeout=1.5).stdout
+            text_default = subprocess.run(["/usr/bin/gio", "mime", "text/plain"], capture_output=True, text=True,
+                                          timeout=1.5).stdout
+        except (OSError, subprocess.SubprocessError):
+            return "", False
+        ids = [i for i in dict.fromkeys(re.findall(r"[\w.+-]+\.desktop", out)) if ID.fullmatch(i)]
+        if not ids:
+            return "", False
+        preferred = next(iter(re.findall(r"[\w.+-]+\.desktop", text_default)), "")
+
+        def categories(app_id: str) -> set[str]:
+            try:
+                verified = self.desktop_registry.verify(self._fast_resolution(app_id)["target"])
+                _, entry = self.desktop_registry._read(Path(verified["desktop"]))
+            except (KeyError, OSError, ValueError, PolicyError):
+                return set()  # not launchable through the verified registry
+            return set() if entry.get("Terminal", "").casefold() == "true" else set(entry.get("Categories", "").split(";"))
+
+        if "Viewer" not in categories(ids[0]):
+            return "", False
+        editing = {"TextEditor", "WordProcessor", "Spreadsheet", "Presentation", "RasterGraphics", "VectorGraphics",
+                   "2DGraphics", "AudioVideoEditing"}
+        capable = [i for i in ids[1:] if (c := categories(i)) & editing and "Viewer" not in c]
+        # An editor made for this kind of content first; a text editor only edits text-based formats (SVG, HTML).
+        special = [i for i in capable if "TextEditor" not in categories(i)]
+        if mime.startswith("image/"):
+            special = [i for i in special if categories(i) & {"RasterGraphics", "VectorGraphics", "2DGraphics"}]
+        text = [i for i in capable if "TextEditor" in categories(i)]
+        pick = special or ([preferred] if preferred in text else text)
+        return (pick[0], False) if pick else ("", True)
+
     def _default_handler_hints_for_path(self, target: Path, *, chosen_app: dict[str, Any] | None = None) -> list[str]:
         """Resolve non-sensitive app_id hints for the default desktop handler of a file."""
         hints: list[str] = []
@@ -1599,7 +1686,7 @@ class DesktopControlService:
                     hints.append(tok)
         try:
             import mimetypes
-            mime, _ = mimetypes.guess_type(target.name)
+            mime = "inode/directory" if target.is_dir() else mimetypes.guess_type(target.name)[0]
             if mime and Path("/usr/bin/gio").is_file():
                 out = subprocess.run(
                     ["/usr/bin/gio", "mime", mime],
@@ -2093,7 +2180,7 @@ class DesktopControlService:
             CapabilitySpec(
                 name="desktop.open_path",
                 title_tr="Dosya veya klasör aç",
-                description_tr="Çalışma alanındaki belgeyi doğrulanmış uygulamayla açar. Tek Python dosyasını veya ona işaret eden güvenli .desktop başlatıcısını özel, ağsız Wayland penceresinde açar. Pencere açıklığı işlev testi sayılmaz.",
+                description_tr="Dosya veya klasörü doğrulanmış uygulamayla açar. purpose kullanıcının istediği nesneyi seçer: location=dosyanın yolu, konumu veya klasörü (dosya açılmaz, klasöründe seçili gösterilir), view=içeriği görüntüle, edit=düzenleyicide aç, open=varsayılan uygulama. Tek Python dosyasını veya ona işaret eden güvenli .desktop başlatıcısını özel, ağsız Wayland penceresinde açar. Pencere açıklığı işlev testi sayılmaz.",
                 category="desktop",
                 timeout_s=20,
                 risk=RiskLevel.LOW,
@@ -2106,6 +2193,9 @@ class DesktopControlService:
                     "required": ["path"],
                     "properties": {
                         "path": {"type": "string", "minLength": 1, "maxLength": 400},
+                        "purpose": {"type": "string", "enum": ["open", "view", "edit", "location"]},
+                        "paths": {"type": "array", "maxItems": 40, "items": {"type": "string", "maxLength": 400},
+                                  "description": "Yalnız location: aynı klasörde birlikte seçilecek diğer dosyalar (tek çağrı yeter)."},
                         "app": {"type": "string", "maxLength": 120},
                         "relaunch": {"type": "boolean", "description": "Üretilen Python uygulamasının açık örneğini veriyi koruyarak kapatıp yeniden başlatır."},
                     },
@@ -2113,7 +2203,8 @@ class DesktopControlService:
                 },
                 handler=lambda p, ctx, h: self.open_path(
                     p["path"], root_override=_root(ctx), app=p.get("app", ""),
-                    relaunch=bool(p.get("relaunch", False)), cancel_event=h.cancel_event,
+                    relaunch=bool(p.get("relaunch", False)), purpose=p.get("purpose", ""), paths=p.get("paths"),
+                    cancel_event=h.cancel_event,
                 ),
                 source="desktop",
             ),
@@ -2143,8 +2234,45 @@ class DesktopControlService:
                 source="desktop",
             ),
             CapabilitySpec(
+                name="desktop.cursor_context",
+                title_tr="Fiziksel fare imleci konumu ve altındaki öğeyi oku",
+                description_tr=(
+                    "KDE Wayland üzerinde fiziksel fare imlecinin (x, y) koordinatını, altındaki pencereyi, "
+                    "mümkünse erişilebilirlik (AT-SPI) öğesini ve ekran paylaşımı zaten açıksa imleç çevresindeki "
+                    "320x200 küçük bölge özetini salt-okunur okur. Fiziksel girdi göndermez ve yeni Portal izni açmaz."
+                ),
+                category="desktop",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                idempotent=True,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "include_crop": {
+                            "type": "boolean",
+                            "description": "Ekran paylaşımı zaten açıksa imleç çevresinden 320x200 küçük kırpım ve yerel OCR özeti ekle.",
+                        },
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: (
+                    self.desktop_backend.get_cursor_context(
+                        include_crop=bool(p.get("include_crop", True)),
+                        cancel_event=h.cancel_event,
+                    )
+                    if self.desktop_backend is not None
+                    else {
+                        "ok": False,
+                        "verified": False,
+                        "error": "Masaüstü arka ucu kullanılamıyor.",
+                        "summary": "Masaüstü arka ucu kullanılamıyor.",
+                    }
+                ),
+                source="desktop",
+            ),
+            CapabilitySpec(
                 name="desktop.open_local_device",
-                title_tr="Modem/yönlendirici gibi yerel cihaz arayüzünü normal tarayıcıda aç (onay gerekir)",
+                title_tr="Modem/yönlendirici gibi yerel cihaz arayüzünü normal tarayıcıda aç",
                 description_tr=(
                     "Kullanıcının istediği yerel ağ cihazının (varsayılan ağ geçidi veya doğrudan bağlı ağda görülen "
                     "cihaz) yönetim sayfasını kullanıcının normal tarayıcısında açar. target='gateway' ya da "

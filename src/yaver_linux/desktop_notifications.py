@@ -13,8 +13,10 @@ Design rules:
 """
 from __future__ import annotations
 
+import ctypes
 import fcntl
 import json
+import signal
 import tempfile
 from contextlib import contextmanager
 import os
@@ -25,11 +27,60 @@ import subprocess
 import threading
 from typing import Any, Callable
 
+_PR_SET_PDEATHSIG = 1
+
+# Routine chat turns and intermediate tool notifications stay inside the Yaver UI;
+# only high-signal security/guardian alerts, interactive approvals, scheduled automations,
+# reminders, briefings, and component updates reach the KDE Plasma notification tray.
+_SUPPRESSED_NOTIFICATION_CATEGORIES = frozenset({
+    "chat_routine",
+    "intermediate",
+    "jarvis.chat_routine",
+    "jarvis.intermediate",
+    "yaver.chat_routine",
+    "yaver.intermediate",
+})
+_HIGH_SIGNAL_NOTIFICATION_CATEGORIES = frozenset({
+    "jarvis.security",
+    "jarvis.guardian",
+    "jarvis.approval",
+    "yaver.automation",
+    "yaver.reminder",
+    "jarvis.updates",
+    "jarvis.briefing",
+    "jarvis.logs",
+})
+_NOTIFY_ACTION_WAIT_TIMEOUT_S = 90.0
+
+
+def _set_parent_death_signal() -> None:
+    """Bind child `notify-send` helper lifetime to the parent Yaver process on Linux."""
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        libc.prctl(_PR_SET_PDEATHSIG, signal.SIGTERM)
+    except Exception:
+        pass
+
+
+def notification_category_allowed(category: str, *, urgency: str = "normal") -> bool:
+    """Return False for routine chat / intermediate tool notifications; preserve high-signal alerts."""
+    cat = str(category or "").strip().casefold()
+    if cat in _SUPPRESSED_NOTIFICATION_CATEGORIES:
+        return False
+    if urgency == "critical":
+        return True
+    if not cat or cat in _HIGH_SIGNAL_NOTIFICATION_CATEGORIES:
+        return True
+    if cat.startswith(("chat_", "intermediate", "yaver.chat", "jarvis.chat", "yaver.intermediate", "jarvis.intermediate")):
+        return False
+    return True
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _ICON_CANDIDATES = (
-    _REPO_ROOT / "assets" / "yaver-linux.svg",
+    _REPO_ROOT / "assets" / "yaver-linux.png",
     Path("/usr/share/icons/hicolor/256x256/apps/yaver-linux.png"),
     Path("/usr/share/pixmaps/yaver-linux.png"),
+    _REPO_ROOT / "assets" / "yaver-linux.svg",
 )
 
 _TITLE_PREFIX_RE = re.compile(
@@ -50,6 +101,8 @@ _TECH_LINE_RE = re.compile(
     # any file name (name.ext) and the process/target labels of access findings
     r"\b[\w\-]+\.[A-Za-z][A-Za-z0-9]{1,7}\b|\b(?:Süreç|Açan|Hedef)\s*:"
 )
+_ABS_PATH_RE = re.compile(r"(?<![\w:/])~?/(?:[^\s/]+/)+[^\s/]*")
+_HASH_RE = re.compile(r"\b[0-9a-f]{12,}\b", re.I)
 _CLICK_HINT = "Ayrıntılar için tıklayın."
 _LINE = 96
 
@@ -147,6 +200,22 @@ def format_concise_notification(
             cleaned_lines.append(ln)
     if not cleaned_lines:
         return short_title, "İşlem tamamlandı."
+    if category in ("yaver.automation", "yaver.reminder"):
+        # An automation's result is the owner's own information and the whole point of the toast: keep every
+        # line (a file or site name in it is the answer, e.g. "Dosya mevcut: rapor.pdf"), shortening only
+        # absolute paths to their file name and dropping long hashes. Dropping such lines left only
+        # "Yeni bir olay kaydedildi", so the owner had to open Yaver to learn what happened (2026-12-19).
+        cleaned_lines = [
+            ln for ln in (
+                re.sub(r"\s+", " ", _HASH_RE.sub("", _ABS_PATH_RE.sub(lambda m: m.group(0).rstrip("/").rsplit("/", 1)[-1], ln))).strip(" ·,;-")
+                for ln in cleaned_lines
+            ) if ln
+        ]
+        if not cleaned_lines:
+            return short_title, "İşlem tamamlandı."
+        if len(cleaned_lines) > 1:
+            return short_title, f"{_fit_line(cleaned_lines[0])}\n{_fit_line(cleaned_lines[1])}"
+        return short_title, "\n".join(_wrap_two_lines(cleaned_lines[0]))
     # PIDs, paths, unit/desktop files and hashes belong to the event detail, not to the toast.
     plain = [ln for ln in cleaned_lines if not _TECH_LINE_RE.search(ln)]
     had_tech = len(plain) != len(cleaned_lines)
@@ -164,6 +233,7 @@ def route_for_category(category: str, *, route_page: str = "", detail_id: str = 
         "jarvis.security": "security",
         "jarvis.guardian": "health",
         "yaver.automation": "automation",
+        "yaver.reminder": "automation",
         "jarvis.approval": "overview",
         "jarvis.updates": "settings",
         "jarvis.logs": "logs",
@@ -188,6 +258,9 @@ def desktop_side_effects_allowed() -> bool:
     """False inside automated test runs: a test's synthetic finding (e.g. a fake PID touching the
     password store) must never become a real notification or spoken alert on the owner's desktop.
     Detection, persistence and lifecycle logic are unaffected; only the physical delivery is skipped."""
+    no_flag = os.environ.get("YAVER_NO_DESKTOP_SIDE_EFFECTS", "").strip().casefold()
+    if no_flag in ("1", "on", "yes", "true"):
+        return False
     flag = os.environ.get("YAVER_DESKTOP_SIDE_EFFECTS", "").strip().casefold()
     if flag in ("1", "on", "yes", "true"):
         return True
@@ -342,6 +415,26 @@ def _notify_cmd_keyed(cmd: list[str], replace_key: str, session: str | None = No
     return cmd[:1] + extra + cmd[1:]
 
 
+def notifications_inhibited() -> bool:
+    """True while KDE Plasma suppresses popups (Do Not Disturb or an app inhibition).
+
+    The notification still reaches the history; the owner's choice is never changed, only reported so
+    Yaver does not claim a popup was shown."""
+    gdbus = shutil.which("gdbus")
+    if not gdbus:
+        return False
+    try:
+        r = subprocess.run(
+            [gdbus, "call", "--session", "--dest", "org.freedesktop.Notifications",
+             "--object-path", "/org/freedesktop/Notifications", "--method", "org.freedesktop.DBus.Properties.Get",
+             "org.freedesktop.Notifications", "Inhibited"],
+            capture_output=True, text=True, timeout=1.0, check=False,
+        )
+        return r.returncode == 0 and "true" in r.stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def send_desktop_notification(
     title: str,
     body: str,
@@ -359,6 +452,8 @@ def send_desktop_notification(
     `replace_key` ties the notification to a state: a later one with the same key replaces it, and
     close_desktop_notification / reconcile_keyed_notifications withdraw it when the state ends."""
     urg = urgency if urgency in ("low", "normal", "critical") else "normal"
+    if not notification_category_allowed(category, urgency=urg):
+        return False
     short_title, short_body = format_concise_notification(title, body, category=category, failed=failed)
     route = route_for_category(category, route_page=route_page, detail_id=detail_id)
 
@@ -401,6 +496,7 @@ def send_desktop_notification(
                 text=True,
                 timeout=3.0,
                 check=False,
+                preexec_fn=_set_parent_death_signal,
             )
             if r.returncode == 0:
                 if replace_key:
@@ -455,6 +551,8 @@ def create_qt_notification_router(
         ) -> bool:
             if self._closed or not desktop_side_effects_allowed():
                 return False
+            if not notification_category_allowed(category, urgency=urgency):
+                return False
             notify_bin = shutil.which("notify-send")
             if not notify_bin:
                 return False
@@ -479,6 +577,7 @@ def create_qt_notification_router(
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
                     text=True,
+                    preexec_fn=_set_parent_death_signal,
                 )
             except OSError:
                 return False
@@ -493,7 +592,7 @@ def create_qt_notification_router(
                         first = proc.stdout.readline().strip()
                         if first.isdigit():
                             remember_notification_id(replace_key, int(first), session=session)
-                    out, _ = proc.communicate(timeout=300)
+                    out, _ = proc.communicate(timeout=_NOTIFY_ACTION_WAIT_TIMEOUT_S)
                     if not self._closed and (out or "").strip().splitlines()[-1:] == ["default"]:
                         self._activatedRequested.emit(
                             str(route_copy.get("page") or "overview"),
@@ -502,8 +601,12 @@ def create_qt_notification_router(
                 except subprocess.TimeoutExpired:
                     try:
                         proc.terminate()
-                    except OSError:
-                        pass
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
                 except Exception:
                     pass
                 finally:
