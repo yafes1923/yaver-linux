@@ -30,7 +30,7 @@ jobs:
       - name: Sistem bağımlılıklarını kur
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends openssl libgl1 libegl1 libxkbcommon0 libdbus-1-3
+          sudo apt-get install -y --no-install-recommends openssl ffmpeg libgl1 libegl1 libxkbcommon0 libdbus-1-3
 
       - name: Çekirdek paketleri ve test bağımlılıklarını kur
         run: |
