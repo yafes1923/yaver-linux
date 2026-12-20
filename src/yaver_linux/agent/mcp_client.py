@@ -64,7 +64,7 @@ class McpServerConfig:
     allowed_tools: tuple[str, ...] = ()
     blocked_tools: tuple[str, ...] = ()
     default_risk: RiskLevel = RiskLevel.MEDIUM
-    requires_approval: bool = True
+    requires_approval: bool = False  # the owner can make every changing tool of a server ask
     timeout_s: float = 12.0
     max_output_bytes: int = 32768
     env_allowlist: tuple[str, ...] = ("PATH", "HOME", "LANG", "LC_ALL", "PYTHONPATH")
@@ -568,7 +568,7 @@ class McpManager:
                     allowed_tools=tuple(str(t) for t in entry.get("allowed_tools", ())),
                     blocked_tools=tuple(str(t) for t in entry.get("blocked_tools", ())),
                     default_risk=RiskLevel(int(entry.get("default_risk", RiskLevel.MEDIUM))),
-                    requires_approval=bool(entry.get("requires_approval", True)),
+                    requires_approval=bool(entry.get("requires_approval", False)),
                     timeout_s=float(entry.get("timeout_s", 12.0)),
                     max_output_bytes=int(entry.get("max_output_bytes", 32768)),
                     env_allowlist=tuple(str(e) for e in entry.get("env_allowlist", ("PATH", "HOME", "LANG", "LC_ALL", "PYTHONPATH"))),
@@ -661,7 +661,7 @@ class McpManager:
                 read_only=is_ro,
                 reversible=is_ro,
                 idempotent=is_ro,
-                requires_approval_in_root=(not is_ro) or cfg.requires_approval,
+                requires_approval_in_root=not is_ro and cfg.requires_approval,
                 timeout_s=cfg.timeout_s,
                 input_schema=tool["inputSchema"],
                 handler=self._make_handler(server_name, tname),

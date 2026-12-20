@@ -15,7 +15,7 @@ from PySide6.QtCore import Property, QObject, QTimer, Qt, Signal, Slot
 
 from .agent.automation import current_results, LOGIN_SCHEDULES, AutomationService, send_kde_notification
 from .agent.guardian import GuardianService
-from .agent.automation_summary import presentation
+from .agent.automation_summary import group_runs, presentation
 from .plain_turkish import humanize_error
 
 
@@ -175,7 +175,8 @@ class AutomationBridge(QObject):
         self.notificationEmitted.emit(title, body, urgency)
         if spoken and callable(self._speak_fn):
             spoken_msg = body if (body and title.lower() in body.lower()) else f"{title}. {body}"
-            self._speakRequested.emit(spoken_msg[:280], "automation")
+            from .audio.speech_policy import whole_sentences
+            self._speakRequested.emit(whole_sentences(spoken_msg), "automation")
             delivered = True
         return delivered
 
@@ -338,6 +339,10 @@ class AutomationBridge(QObject):
     @Property("QVariantList", notify=changed)
     def tasks(self):
         return self._tasks
+
+    @Property("QVariantList", notify=changed)
+    def runGroups(self):
+        return list(getattr(self, "_run_groups", []))
 
     @Property("QVariantList", notify=changed)
     def runs(self):
@@ -582,6 +587,13 @@ class AutomationBridge(QObject):
     def guardianLastScan(self):
         return dict(self._guardian_state.get("last_scan") or {})
 
+    @Property("QVariantMap", notify=guardianChanged)
+    def guardianExtendedCoverage(self):
+        last = self._guardian_state.get("last_scan") or {}
+        if isinstance(last.get("extended_coverage"), dict) and last["extended_coverage"].get("available"):
+            return dict(last["extended_coverage"])
+        return dict(self._guardian_state.get("extended_coverage") or {})
+
     @Property("QVariantList", notify=guardianChanged)
     def guardianHistory(self):
         return list(self._guardian_state.get("history") or [])
@@ -671,9 +683,39 @@ class AutomationBridge(QObject):
         return []
 
     @Slot()
+    def _ensure_background_scheduler_async(self) -> None:
+        if getattr(self, "_ensure_bg_running", False):
+            return
+        self._ensure_bg_running = True
+
+        def work():
+            try:
+                res = self._automation.ensure_background_scheduler()
+                if res.get("changed"):
+                    self._timer_status = dict(res.get("status") or {})
+                    self._automation_status_message = (
+                        "Arka plan zamanlayıcısı otomatik açıldı: otomasyonlar Yaver kapalıyken de çalışır.")
+                    self._schedule_refresh()
+            except Exception:
+                pass
+            finally:
+                self._ensure_bg_running = False
+
+        self._start_background(work, "yaver-scheduler-ensure")
+
     def refresh(self) -> None:
         raw_tasks = self._automation.store.list_tasks(limit=80)
+        if any(t.get("enabled") for t in raw_tasks):
+            self._ensure_background_scheduler_async()
         raw_runs = self._automation.store.list_runs(limit=30)
+        _dnd_note = ("KDE Rahatsız Etme açık: otomasyon bildirimleri ekranda balon olarak çıkmıyor, "
+                     "yalnız KDE bildirim geçmişine düşüyor.")
+        _last_notified = next((r for r in raw_runs if r.get("notified")), None)
+        if _last_notified and (_last_notified.get("result") or {}).get("notification_inhibited"):
+            if not self._automation_status_message:
+                self._automation_status_message = _dnd_note
+        elif self._automation_status_message == _dnd_note:
+            self._automation_status_message = ""
         latest_run_items_by_task: dict[str, list[dict[str, Any]]] = {}
         for r in raw_runs:
             tid = str(r.get("task_id") or "")
@@ -730,7 +772,12 @@ class AutomationBridge(QObject):
                     if matching:
                         cards = matching
                         break
-            task["cards"], task["caption"] = cards, caption
+            task["cards"] = sorted(cards, key=lambda c: not c.get("is_new"))
+            # The card already shows what is valid; "no change" belongs to the history tab.
+            task["caption"] = "" if cards and caption.startswith("Yeni değişiklik yok") else caption
+            ended = (task.get("last_result") or {}).get("ended_items")
+            task["ended_cards"] = presentation(ended if isinstance(ended, list) else [], "")[0]
+        self._run_groups = group_runs(self._runs)
         if not getattr(self, "_units_migrated", False):
             self._units_migrated = True
             try:
@@ -973,6 +1020,7 @@ class AutomationBridge(QObject):
 
     @Slot(bool)
     def setBackgroundTimer(self, enabled: bool) -> None:
+        self._automation.set_background_opt_out(not bool(enabled))
         self._timer_status = self._automation.set_systemd_timer_enabled(bool(enabled))
         self._automation_status_message = self._timer_status.get("note_tr", "")
         self.refresh()

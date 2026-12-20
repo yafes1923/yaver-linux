@@ -161,13 +161,57 @@ def current_results(items, *, previous=False, now=None):
         if app:
             row["image_url"] = (
                 existing_img
-                if is_official_steam_cdn
+                # The 120 px search thumbnail is unreadable on a card; older records carry it.
+                if is_official_steam_cdn and "/capsule_sm_" not in existing_img
                 else f"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app[1]}/header.jpg"
             )
         else:
             row["image_url"] = ""
         result.append(row)
     return result
+
+
+_STEAM_APP_URL_RE = re.compile(r"^https://store[.]steampowered[.]com/app/([0-9]{1,12})(?:/|$)")
+
+
+def ended_results(previous_items, current_items, already_ended=(), *, now=None, details=None):
+    """Split earlier campaigns that are not in the current list into (still_free, ended).
+
+    Missing from a short search page is not proof that an offer ended: an earlier Steam offer counts as
+    ended only with a passed end date or an official "not free" answer. No answer means no claim.
+    """
+    now = now or now_utc()
+    current = {str(x.get("url") or "") for x in current_items if isinstance(x, dict)}
+    gone, unknown = [], []
+    for item in previous_items if isinstance(previous_items, list) else ():
+        if not isinstance(item, dict) or not item.get("url") or str(item["url"]) in current:
+            continue
+        end = parse_iso_dt(item.get("ends_at"))
+        if end and end <= now:
+            gone.append(dict(item, ended_at=str(item["ends_at"])))
+        elif _STEAM_APP_URL_RE.match(str(item["url"])):
+            unknown.append(dict(item))
+    still = []
+    if unknown:
+        if details is None:
+            from ..network.public_search import steam_store_details as details
+        found = details([_STEAM_APP_URL_RE.match(x["url"]).group(1) for x in unknown])
+        for item in unknown:
+            info = found.get(_STEAM_APP_URL_RE.match(item["url"]).group(1)) or {}
+            if info.get("free") is False:
+                gone.append(dict(item, ended_at=to_iso_utc(now)))
+            elif info.get("free"):
+                still.append(dict(item, is_new=False, ends_at=info.get("ends_at") or item.get("ends_at") or "",
+                                  image_url=info.get("image_url") or item.get("image_url") or ""))
+    live = current | {x["url"] for x in still}
+    kept, seen = [], set()
+    for item in [*gone, *(x for x in already_ended or () if isinstance(x, dict))]:
+        url = str(item.get("url") or "")
+        if not url or url in live or url in seen:
+            continue
+        seen.add(url)
+        kept.append(dict(item, is_new=False))
+    return still, kept[:8]
 
 
 def format_istanbul(raw: str | datetime | None) -> str:
@@ -1501,6 +1545,28 @@ _PURPOSE_STOP = frozenset({
 })
 
 
+def _spoken_text(title: str, body: str) -> str:
+    t = " ".join(str(title or "").split())
+    b = " ".join(str(body or "").split())
+    if not b or b.casefold() == t.casefold():
+        return t or b
+    if t and b.casefold().startswith(t.casefold()):
+        return b
+    return f"{t}. {b}" if t else b
+
+
+_METRIC_LABELS_TR = {
+    "cpu_percent": "İşlemci kullanımı",
+    "ram_percent": "Bellek kullanımı",
+    "disk_percent": "Disk doluluğu",
+    "swap_percent": "Takas alanı kullanımı",
+}
+
+
+def _fmt_num_tr(v: float) -> str:
+    return (f"{v:.1f}".rstrip("0").rstrip(".")).replace(".", ",")
+
+
 class AutomationService:
     """Executes scheduled, conditional, and multi-step workflows safely across GUI & background modes."""
 
@@ -1516,10 +1582,14 @@ class AutomationService:
         on_changed: Callable[[], None] | None = None,
         ai_summarizer: Callable[[str, list[dict[str, Any]]], str] | None = None,
         notification_preferences: Callable[[], dict[str, Any]] | None = None,
+        agent_factory: Callable[[], Any] | None = None,
     ) -> None:
         self.runtime_dir = Path(runtime_dir)
         self.store = AutomationStore(self.runtime_dir / "tasks.sqlite3")
-        self._agent = agent_service
+        self._agent_obj = agent_service
+        # Built only when a step really needs tools: a background tick for a local reminder or a
+        # file/metric condition must not load the whole agent stack (~1.2 GB peak).
+        self._agent_factory = agent_factory
         self._guardian = guardian_service
         self._mode_getter = mode_getter or (lambda: "Sadece Öneri")
         self._quota_checker = quota_checker
@@ -1532,6 +1602,18 @@ class AutomationService:
         self._paused_for_sleep = False
         self._resume_grace_until = 0.0
         self._recent_notifications: dict[tuple[str, str], float] = {}
+        self._notify_inhibited = threading.local()
+
+    @property
+    def _agent(self):
+        if self._agent_obj is None and self._agent_factory is not None:
+            factory, self._agent_factory = self._agent_factory, None
+            self._agent_obj = factory()
+        return self._agent_obj
+
+    @_agent.setter
+    def _agent(self, value) -> None:
+        self._agent_obj = value
 
     def set_sleep_state(self, sleeping: bool) -> None:
         """Called from QtDBus org.freedesktop.login1 PrepareForSleep(bool)."""
@@ -1593,11 +1675,17 @@ class AutomationService:
                 try:
                     from ..audio.configured_tts import speak_notification_headless
                     prefs = self._notification_preferences() if self._notification_preferences else None
-                    res = speak_notification_headless(f"{title}. {body}", prefs)
+                    res = speak_notification_headless(_spoken_text(title, body), prefs)
                     sent = bool(sent or res.get("played"))
                 except Exception:
                     pass
             delivered = bool(sent)
+        if delivered and desktop:
+            try:
+                from ..desktop_notifications import notifications_inhibited
+                self._notify_inhibited.inhibited = bool(notifications_inhibited())
+            except Exception:
+                self._notify_inhibited.inhibited = False
         if delivered:
             with self._lock:
                 self._recent_notifications[key] = now_m
@@ -1643,7 +1731,10 @@ class AutomationService:
             (observed < thr) if op == "<" else
             (abs(observed - thr) < 1e-6)
         )
-        return matched, f"{metric}={observed:.1f} ({op} {thr:.1f})"
+        label = _METRIC_LABELS_TR.get(metric)
+        if label:
+            return matched, f"{label} %{_fmt_num_tr(observed)} (eşik {op.replace('>=', '≥').replace('<=', '≤')} %{_fmt_num_tr(thr)})"
+        return matched, f"{metric} = {_fmt_num_tr(observed)} (eşik {op} {_fmt_num_tr(thr)})"
 
     def _execute_step(
         self,
@@ -1673,6 +1764,9 @@ class AutomationService:
             else:
                 t = str(args.get("title") or task.get("title") or "Yaver Hatırlatıcı")
                 msg = str(args.get("message") or task.get("description") or t)
+                extra = [x for x in (task.get("_condition_detail"), task.get("_late_note")) if x]
+                if extra:
+                    msg = "\n".join(([] if msg.strip().casefold() == t.strip().casefold() else [msg]) + extra)
                 did_notify = self._notify(
                     t,
                     msg,
@@ -2037,7 +2131,18 @@ class AutomationService:
         verdict = assess_step_constitution(cap, validated_args, mode=mode_enum, workspace_root=ws)
         if verdict.decision == "deny":
             return {"ok": False, "error": verdict.reason_tr or f"Güvenlik politikası '{cap}' adımını engelledi."}
-        if verdict.decision == "require_approval" and not bool(task.get("_approved_run", False)):
+        if mode_enum is Mode.ROOT and not bool(task.get("_approved_run", False)):
+            # The owner wrote the task: its own text is the instruction, judged by the same engine as a chat request.
+            from .authorization import AuthorizationRequest, engine_for
+            decision = engine_for(self._agent).authorize(AuthorizationRequest(
+                capability=cap, params=validated_args, mode=mode_enum, spec=spec, provider="automation", workspace_root=ws,
+                user_query=" ".join(str(task.get(k) or "") for k in ("title", "description")),
+                file_service=getattr(self._agent, "files", None), desktop_service=getattr(self._agent, "desktop", None),
+                admin_service=getattr(self._agent, "system_admin", None),
+                target_reader=getattr(self._agent, "read_click_target", None), verdict=verdict))
+            if not decision.allowed or decision.requires_approval:
+                return {"ok": False, "error": decision.user_reason_tr or f"'{cap}' adımı açık kullanıcı onayı gerektirir."}
+        elif verdict.decision == "require_approval" and not bool(task.get("_approved_run", False)):
             return {"ok": False, "error": verdict.reason_tr or f"'{cap}' adımı açık kullanıcı onayı gerektirir."}
         if mode_enum is Mode.ADVICE and not getattr(spec, "read_only", False) and cap not in SAFE_ADVICE_AUTOMATION_CAPS:
             return {"ok": False, "error": f"Sadece Öneri modunda durum değiştiren '{cap}' adımı çalıştırılmaz."}
@@ -2062,10 +2167,19 @@ class AutomationService:
         trigger_source: str = "manual",
         approved: bool = False,
         resume_run_id: str = "",
+        scheduled_at: str = "",
     ) -> dict[str, Any]:
         task = self.store.get_task(task_id)
         if not task:
             return {"ok": False, "error": "Görev bulunamadı."}
+        scheduled_run = trigger_source not in ("manual", "retry")
+        late_note = ""
+        if scheduled_at and scheduled_run:
+            when = format_istanbul(scheduled_at)
+            sched_dt = parse_iso_dt(scheduled_at)
+            if sched_dt is not None and sched_dt.astimezone(TZ_ISTANBUL).date() == now_istanbul().date():
+                when = sched_dt.astimezone(TZ_ISTANBUL).strftime("%H:%M")
+            late_note = f"{when} çalışması Yaver kapalıyken kaçırıldı, şimdi yapıldı."
 
         # Prevent overlap between manual runNow() and background tick_due_tasks()
         if trigger_source in ("manual", "retry"):
@@ -2080,15 +2194,33 @@ class AutomationService:
                     return {"ok": False, "status": "already_running", "summary": "Görev şu anda zaten çalışıyor."}
 
         t0 = time.monotonic()
+        self._notify_inhibited.inhibited = False
         mode_str = str(self._mode_getter() or "Sadece Öneri")
         is_advice = "öneri" in mode_str.casefold() or mode_str.casefold() == "advice"
 
         # 1. Advice mode boundary check
         if is_advice and not task.get("allowed_in_advice", False):
             msg = "Sadece Öneri modunda bu görev gözetimsiz çalıştırılamaz; onayınız gerekir."
+            notified = False
+            if scheduled_run and task.get("status") != "awaiting_approval":
+                # The owner must learn that the scheduled moment came and the task is waiting for them,
+                # without opening Yaver; the run also appears in the history. The task is not claimed again
+                # while it waits, so this happens once per occurrence.
+                run_id = self.store.create_run(task_id, list(task.get("steps") or []), trigger_source=trigger_source)
+                notified = self._notify(
+                    str(task["title"]),
+                    "\n".join(x for x in ("Zamanı geldi; çalışması için onayınız gerekiyor.", late_note,
+                                            "Ayrıntılar Otomasyon ekranında.") if x),
+                    urgency="normal",
+                    desktop=bool(task.get("notify_desktop")),
+                    spoken=bool(task.get("notify_spoken")),
+                )
+                self.store.finish_run(run_id, status="awaiting_approval", summary=msg, approval_reason=msg,
+                                      notified=notified,
+                                      result={"notification_inhibited": True} if getattr(self._notify_inhibited, "inhibited", False) else None)
             self.store.release_claim(task_id, status="awaiting_approval", next_run_at=task.get("next_run_at") or "", last_error=msg)
             self._emit_changed()
-            return {"ok": False, "status": "awaiting_approval", "error": msg}
+            return {"ok": False, "status": "awaiting_approval", "error": msg, "notified": notified}
 
         # 2. Offline deferral check
         if task.get("execution_class") in ("network", "ai_required") and not check_network_online():
@@ -2118,18 +2250,29 @@ class AutomationService:
                 )
                 msg = reason or "Sağlayıcı kotası tükendi; kota yenileninceye kadar ertelendi."
                 self.store.release_claim(task_id, status="deferred_quota", next_run_at=to_iso_utc(defer_dt), last_error=msg)
-                if task.get("notify_desktop"):
+                # One notice per quota wall: a retry that meets the same wall is not a new event. The claim keeps
+                # the stored status, so this also holds across restarts and in the background timer.
+                if task.get("notify_desktop") and task.get("status") != "deferred_quota":
                     self._notify(f"Kota nedeniyle ertelendi: {task['title']}", msg, urgency="low")
                 self._emit_changed()
                 return {"ok": False, "status": "deferred_quota", "summary": msg}
 
         # 4. Conditional trigger check (skipped on explicit manual Run Now)
-        if task.get("task_type") == "conditional" and trigger_source != "manual":
+        cond_detail = ""
+        if task.get("task_type") == "conditional" and task.get("condition"):
             matched, cond_detail = self._evaluate_condition(task.get("condition") or {})
+        if task.get("task_type") == "conditional" and trigger_source != "manual":
+            prev_result = task.get("last_result") if isinstance(task.get("last_result"), dict) else {}
+            nxt = compute_next_run(task.get("schedule") or {"kind": "interval", "interval_seconds": 60}, after_utc=now_utc())
             if not matched:
-                nxt = compute_next_run(task.get("schedule") or {"kind": "interval", "interval_seconds": 60}, after_utc=now_utc())
-                self.store.release_claim(task_id, status="active", next_run_at=to_iso_utc(nxt))
+                # Re-arm: the next time the condition becomes true is a new occurrence worth a notification.
+                self.store.release_claim(task_id, status="active", next_run_at=to_iso_utc(nxt),
+                                         last_result={**prev_result, "condition_state": "unmatched"})
                 return {"ok": True, "skipped": True, "summary": f"Koşul henüz sağlanmadı ({cond_detail})."}
+            if prev_result.get("condition_state") == "matched":
+                # Edge-triggered: a condition that simply stays true is not a new event (no repeat each minute).
+                self.store.release_claim(task_id, status="active", next_run_at=to_iso_utc(nxt))
+                return {"ok": True, "skipped": True, "summary": f"Koşul sürüyor; zaten bildirildi ({cond_detail})."}
 
         steps = list(task.get("steps") or [])
         if resume_run_id:
@@ -2178,7 +2321,8 @@ class AutomationService:
 
                 self.store.update_step(run_id, idx, status="running")
                 try:
-                    task_ctx = dict(task, _approved_run=bool(approved))
+                    task_ctx = dict(task, _approved_run=bool(approved), _condition_detail=cond_detail,
+                                    _late_note=late_note)
                     out = self._execute_step(step_spec, task=task_ctx, prev_outputs=prev_outputs, cancel_event=cancel_ev)
                 except Exception as exc:
                     out = {"ok": False, "error": str(exc)}
@@ -2265,6 +2409,8 @@ class AutomationService:
                 if final_status == "completed"
                 else ("Onayınız bekleniyor.\nAyrıntılar Otomasyon ekranında." if final_status == "awaiting_approval" else final_error or summary)
             )
+            notif_body = "\n".join(x for x in (notif_body, cond_detail if cond_detail not in notif_body else "",
+                                                late_note) if x)
             notified = self._notify(
                 str(task["title"]),
                 notif_body,
@@ -2279,7 +2425,8 @@ class AutomationService:
             run_id,
             status=final_status,
             summary=summary,
-            result={"steps": prev_outputs},
+            result={"steps": prev_outputs,
+                    **({"notification_inhibited": True} if getattr(self._notify_inhibited, "inhibited", False) else {})},
             error=final_error,
             artifacts=artifacts,
             approval_reason=approval_reason,
@@ -2294,7 +2441,8 @@ class AutomationService:
         preserved_fps = seen_fps if seen_fps else prev_fps
         last_result = task.get("last_result") if isinstance(task.get("last_result"), dict) else {}
         prior_items = current_results(last_result.get("items"), previous=True, now=now_dt)
-        retained = {"items": prior_items, "previous_results": bool(prior_items), "new_items_count": 0}
+        retained = {"items": prior_items, "previous_results": bool(prior_items), "new_items_count": 0,
+                    "ended_items": last_result.get("ended_items") or []}
         if final_status == "awaiting_approval":
             self.store.release_claim(
                 task_id, status="awaiting_approval",
@@ -2348,20 +2496,36 @@ class AutomationService:
                 for v in prev_outputs.values() if isinstance(v, dict)
             ):
                 fresh_urls = {str(x.get("url") or "") for x in fresh if x.get("url")}
-                still_active_prior = [p for p in prior_items if str(p.get("url") or "") in fresh_urls]
+                by_url = {str(x.get("url") or ""): x for x in fresh}
+                still_active_prior = [
+                    dict(p, **{k: by_url[p["url"]][k] for k in ("image_url", "ends_at") if by_url[p["url"]].get(k)})
+                    for p in prior_items if str(p.get("url") or "") in fresh_urls
+                ]
                 if still_active_prior:
-                    fresh = still_active_prior
+                    # An offer seen weeks ago that is free again is current too, just not "new".
+                    shown = {str(p.get("url") or "") for p in still_active_prior}
+                    fresh = [*still_active_prior, *(x for x in fresh if str(x.get("url") or "") not in shown)][:8]
             elif prior_items and not fresh:
                 used_previous = True
+            still_free, ended_items = ended_results(
+                last_result.get("items"), fresh, last_result.get("ended_items"), now=now_dt)
+            if used_previous:
+                gone_urls = {x["url"] for x in ended_items}
+                prior_items = [p for p in prior_items if p.get("url") not in gone_urls]
+                used_previous = bool(prior_items)
+            else:
+                fresh = [*fresh, *still_free][:8]
             last_res_payload = {
                 "run_id": run_id,
                 "summary": summary,
                 "artifacts": artifacts,
                 "seen_fingerprints": seen_fps,
                 "items": fresh or prior_items,
+                "ended_items": ended_items,
                 "previous_results": bool(used_previous),
                 "new_items_count": sum(bool(x.get("is_new")) for x in fresh),
                 "notified": bool(notified),
+                **({"condition_state": "matched"} if ttype == "conditional" else {}),
             }
             if ttype in ("recurring", "conditional"):
                 nxt = compute_next_run(sched or {"kind": "interval", "interval_seconds": 300}, after_utc=now_dt)
@@ -2428,7 +2592,9 @@ class AutomationService:
                         continue
                     kind = (task.get("schedule") or {}).get("kind")
                     source = kind if kind in LOGIN_SCHEDULES else trigger_source
-                    res = self.execute_task(task["id"], trigger_source=source)
+                    late = overdue_s > 120.0 and kind not in LOGIN_SCHEDULES and task.get("task_type") != "conditional"
+                    res = self.execute_task(task["id"], trigger_source=source,
+                                            scheduled_at=str(task.get("next_run_at") or "") if late else "")
                     results.append(res)
                     if idx < len(claimed) - 1:
                         time.sleep(0.2)
@@ -2639,6 +2805,48 @@ class AutomationService:
             subprocess.run(["systemctl", "--user", "enable", "--now", timer_name], capture_output=True, timeout=5.0, check=False)
             subprocess.run(["systemctl", "--user", "restart", timer_name], capture_output=True, timeout=5.0, check=False)
         return self.systemd_timer_status()
+
+    def _background_opt_out_path(self) -> Path:
+        return self.runtime_dir / "background-scheduler.optout"
+
+    def set_background_opt_out(self, opted_out: bool) -> None:
+        """Remember the owner's explicit "Arka plan zamanlayıcısı kapalı" choice for this profile."""
+        p = self._background_opt_out_path()
+        if opted_out:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("1\n", encoding="utf-8")
+        else:
+            p.unlink(missing_ok=True)
+
+    def ensure_background_scheduler(self) -> dict[str, Any]:
+        """Keep the user-level timer installed while this profile has an enabled automation.
+
+        Without it a scheduled task only ran while the Yaver window or tray process was alive; closing
+        Yaver silently stopped every automation. Non-root user unit (no Polkit), the owner's explicit
+        opt-out is respected, another profile's unit is never touched and isolated test profiles never
+        install units. Cheap when nothing changes: only file checks, no systemctl call.
+        """
+        if os.environ.get("YAVER_ISOLATED_PROFILE"):
+            return {"changed": False, "reason": "isolated_profile"}
+        from ..desktop_notifications import desktop_side_effects_allowed
+        if not desktop_side_effects_allowed():
+            return {"changed": False, "reason": "test_run_no_desktop_side_effects"}
+        if self._background_opt_out_path().exists():
+            return {"changed": False, "reason": "opt_out"}
+        svc_p = self._systemd_user_dir() / _SYSTEMD_SERVICE_NAME
+        timer_p = self._systemd_user_dir() / _SYSTEMD_TIMER_NAME
+        if self._foreign_scheduler_unit(svc_p):
+            return {"changed": False, "reason": "other_profile"}
+        if svc_p.is_file() and timer_p.is_file() and "--run-due-jobs" in svc_p.read_text(encoding="utf-8"):
+            return {"changed": False, "reason": "installed"}
+        with self.store._lock, self.store._connect() as conn:
+            enabled = int(conn.execute(
+                "SELECT COUNT(*) FROM automation_tasks WHERE enabled = 1 AND status NOT IN ('completed', 'cancelled')"
+            ).fetchone()[0])
+        if not enabled:
+            return {"changed": False, "reason": "no_enabled_task"}
+        status = self.set_systemd_timer_enabled(True)
+        return {"changed": True, "status": status}
 
     # ---- Deferred Capability Registration (for natural-language chat creation & control) ----
 
@@ -2914,6 +3122,9 @@ def run_due_jobs_cli(runtime_dir: Path) -> int:
         auto_dir = runtime_dir
 
     from ..preferences import Preferences
+    from ..providers.quota_state import ledger_for, set_default_ledger
+    # Same persistent quota ledger as the GUI: a background run never relaunches an exhausted provider.
+    set_default_ledger(ledger_for(profile_root))
     guardian = GuardianService(auto_dir)
     agent = None
     try:
@@ -2936,7 +3147,9 @@ def run_due_jobs_cli(runtime_dir: Path) -> int:
                 ).fetchone()[0]
             )
 
-        if due_count > 0:
+        built: list[Any] = []
+
+        def build_agent():
             from .service import AgentService
             from ..network.budget import SearchBudget
             from ..network.exa_budget import ExaBudget
@@ -2953,23 +3166,26 @@ def run_due_jobs_cli(runtime_dir: Path) -> int:
             )
             ws = profile_root / "workspace"
             ws.mkdir(parents=True, exist_ok=True)
-            agent = AgentService(
+            built.append(AgentService(
                 profile_root / "agent",
                 workspace_root=ws,
                 preferences_getter=lambda: dict(prefs.values),
                 search_broker=broker,
-            )
+            ))
+            return built[-1]
 
         from .automation_summary import summarizer
         svc = AutomationService(
             auto_dir,
             ai_summarizer=summarizer(profile_root),
-            agent_service=agent,
+            agent_service=None,
+            agent_factory=build_agent,
             guardian_service=guardian,
             mode_getter=lambda: "Sadece Öneri",
             notification_preferences=lambda: dict(Preferences(profile_root).values),
         )
         results = svc.tick_due_tasks(trigger_source="background_timer") if due_count > 0 else []
+        agent = built[-1] if built else None
         marker = svc._systemd_user_dir() / "yaver-component-discovery.enabled"
         components = {"status": "not-configured"}
         try:
@@ -2983,20 +3199,29 @@ def run_due_jobs_cli(runtime_dir: Path) -> int:
         guardian_summary = None
         feed_update = None
         from .guardian_daemon import is_daemon_holding_lock
+        from .guardian_scan_cache import assess_system_load_and_thermals
+        from ..desktop_notifications import desktop_side_effects_allowed
         daemon_running = is_daemon_holding_lock(auto_dir)
-        if guardian.get_config().get("enabled") and not daemon_running:
+        defer_heavy_now = bool(assess_system_load_and_thermals().get("defer_heavy"))
+        # Stagger heavy background maintenance: at most ONE heavy job per 1-minute headless tick
+        # so ending a game never causes feeds + coverage + full scan + clamscan + research to pile up.
+        heavy_jobs_ran = 0
+        if guardian.get_config().get("enabled") and not daemon_running and not defer_heavy_now:
             try:
-                from ..desktop_notifications import desktop_side_effects_allowed
-                from .guardian_scan_cache import assess_system_load_and_thermals
-                if guardian.feed_manager.is_update_due() and not assess_system_load_and_thermals().get("defer_heavy"):
+                if guardian.feed_manager.is_update_due() and heavy_jobs_ran == 0:
                     f_res = guardian.update_threat_feeds(force=False, allow_network=desktop_side_effects_allowed())
                     feed_update = {
                         "ok": bool(f_res.get("ok")),
                         "status": (f_res.get("state") or {}).get("last_status", ""),
                     }
+                    heavy_jobs_ran += 1
+                elif desktop_side_effects_allowed() and heavy_jobs_ran == 0:
+                    from .guardian import refresh_package_coverage
+                    refresh_package_coverage(guardian.runtime_dir)
+                    heavy_jobs_ran += 1
             except Exception as exc:
-                feed_update = {"ok": False, "error": type(exc).__name__}
-        if guardian.get_config().get("enabled") and not daemon_running and _guardian_scan_due(guardian):
+                feed_update = feed_update or {"ok": False, "error": type(exc).__name__}
+        if guardian.get_config().get("enabled") and not daemon_running and not defer_heavy_now and heavy_jobs_ran == 0 and _guardian_scan_due(guardian):
             g_res = guardian.run_scan(manual=False, include_vulnerabilities=True)
             guardian_summary = {
                 "health": (g_res.get("health") or {}).get("label_tr"), "security": (g_res.get("security") or {}).get("label_tr"),
@@ -3004,22 +3229,27 @@ def run_due_jobs_cli(runtime_dir: Path) -> int:
                 "coverage_pct": g_res.get("coverage_pct"),
                 "findings_count": len(g_res.get("findings") or []),
             }
-        if guardian.get_config().get("enabled") and not daemon_running:
+            heavy_jobs_ran += 1
+        if guardian.get_config().get("enabled") and not daemon_running and not defer_heavy_now and heavy_jobs_ran == 0:
             try:
-                guardian.run_due_scheduled_scans()
+                s_res = guardian.run_due_scheduled_scans()
+                if s_res and not (isinstance(s_res, dict) and s_res.get("skipped")):
+                    heavy_jobs_ran += 1
             except Exception:
                 pass
-        autonomous_research = {"skipped": True, "code": "not_enabled"}
-        try:
-            from ..learning.researcher import run_due_research_headless
-            from ..desktop_notifications import desktop_side_effects_allowed
-            autonomous_research = run_due_research_headless(
-                profile_root,
-                force_manual=False,
-                allow_network=desktop_side_effects_allowed(),
-            )
-        except Exception as exc:
-            autonomous_research = {"ok": False, "error": type(exc).__name__}
+        autonomous_research = {"skipped": True, "code": "staggered_post_heavy" if heavy_jobs_ran > 0 else "not_enabled"}
+        if not defer_heavy_now and heavy_jobs_ran == 0:
+            try:
+                from ..learning.researcher import run_due_research_headless
+                autonomous_research = run_due_research_headless(
+                    profile_root,
+                    force_manual=False,
+                    allow_network=desktop_side_effects_allowed(),
+                )
+            except Exception as exc:
+                autonomous_research = {"ok": False, "error": type(exc).__name__}
+        elif defer_heavy_now:
+            autonomous_research = {"skipped": True, "code": "deferred_workload"}
         print(json.dumps({
             "ok": True,
             "executed": len(results),

@@ -545,6 +545,25 @@ class CodexProvider(ChatProvider):
                     return True
         return False
 
+    def _sync_persisted_quota(self, reached: bool) -> None:
+        """A fresh server snapshot is the authority: record the wall with its reset time, or lift it."""
+        from .quota_state import provider_ledger
+        led = provider_ledger(self)
+        if led is None:
+            return
+        try:
+            if reached:
+                window = str(getattr(self, "_quota_exhausted_window", "") or "").strip()
+                hint = str(getattr(self, "_quota_reset_hint", "") or "").strip()
+                led.mark_exhausted(
+                    "codex", reset_ts=float(self._quota_reset_at or 0.0), source="snapshot",
+                    message_tr=(f"Codex {window.lower() + ' ' if window else ''}kotası tükendi"
+                                + (f"; {hint} yenilenecek." if hint else ".")).replace("  ", " "))
+            else:
+                led.clear("codex")
+        except Exception:
+            pass
+
     def _quota(self, result):
         if not isinstance(result, dict):
             self.quotaChanged.emit("Abonelik kotası bilgisi sunulmadı")
@@ -594,6 +613,7 @@ class CodexProvider(ChatProvider):
             self._quota_reset_at = float(reset_ts) if reached and reset_ts else 0.0
         except (TypeError, ValueError):
             self._quota_reset_at = 0.0
+        self._sync_persisted_quota(bool(reached))
 
         # Build concise remaining-percentage + reset-time summary for the compact account card
         rem_parts = []
@@ -1128,6 +1148,15 @@ class CodexProvider(ChatProvider):
                 self.failure_category,self.last_failure=model_failure(raw_err)
                 if self.failure_category == 'model_quota':
                     self.last_failure = self._enrich_quota_message(self.last_failure)
+                    from .quota_state import provider_ledger
+                    _led = provider_ledger(self)
+                    if _led is not None:
+                        try:  # bounded until the rate-limit snapshot below refines or lifts it
+                            _led.mark_exhausted('codex', reset_ts=float(self._quota_reset_at or 0.0),
+                                                message_tr=self.last_failure, technical=str(raw_err)[:200],
+                                                source='turn')
+                        except Exception:
+                            pass
                     if self.ready and self.authenticated:
                         self._request("account/rateLimits/read", {}, self._quota, optional=True)
                 if self.failure_category in ('unknown', 'context_overflow', 'thread_state', 'malformed_response'):

@@ -54,6 +54,19 @@ _METRIC_LABELS = {
 }
 
 
+def _action_label_tr(app_id: str, kind: str) -> str:
+    """A Turkish name for every recorded action; the tool's own id was shown for actions without an entry above."""
+    if kind in _ACTION_LABELS:
+        return _ACTION_LABELS[kind]
+    from ..plain_turkish import CAPABILITY_LABELS_TR, CAPABILITY_TITLES_TR, capitalize_tr
+    for family in (app_id, "desktop", "browser", "files", "system", "office", "interaction"):
+        if f"{family}.{kind}" in CAPABILITY_LABELS_TR:
+            return capitalize_tr(CAPABILITY_LABELS_TR[f"{family}.{kind}"])
+        if CAPABILITY_TITLES_TR.get(f"{family}.{kind}"):
+            return CAPABILITY_TITLES_TR[f"{family}.{kind}"]
+    return "Diğer işlem"
+
+
 def _app_label_tr(app_id: str) -> str:
     raw = str(app_id or "").strip()
     mapping = {
@@ -66,6 +79,8 @@ def _app_label_tr(app_id: str) -> str:
         "browser": "Tarayıcı",
         "files": "Dosya işlemleri",
         "system": "Sistem kontrolleri",
+        "office": "Belge işlemleri",
+        "interaction": "Arayüz kontrolleri",
     }
     return mapping.get(raw, raw)
 
@@ -354,7 +369,7 @@ class LearningCenterBridge(QObject):
                 "ready": ready,
                 "updated_tr": fmt_ts_tr(p["updated_at"]),
                 "app_label_tr": _app_label_tr(p["app_id"]),
-                "action_label_tr": _ACTION_LABELS.get(str(p["action_kind"]), str(p["action_kind"])),
+                "action_label_tr": _action_label_tr(str(p["app_id"]), str(p["action_kind"])),
                 "method_label_tr": method_lbl,
                 "summary_tr": summary_tr,
                 "badge_tr": badge_tr,

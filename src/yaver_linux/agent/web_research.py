@@ -38,6 +38,8 @@ from .contracts import CapabilitySpec, RiskLevel, TrustBoundary, UntrustedConten
 from .registry import CapabilityRegistry
 from ..time_format import TURKEY_TZ, source_timestamp
 
+from ..sensitive_text import contains_secret, mask_personal
+
 _PRIVATE_IP_RE = re.compile(
     r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|"
     r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|127\.\d{1,3}\.\d{1,3}\.\d{1,3})\b"
@@ -60,7 +62,7 @@ def sanitize_external_query(raw_query: str) -> tuple[str, list[str]]:
     q = " ".join(str(raw_query or "").strip().split())
     if not q:
         raise PolicyError("Boş arama sorgusu dış sağlayıcıya gönderilemez.")
-    if credential(q) or _TOKEN_LIKE_RE.search(q):
+    if credential(q) or _TOKEN_LIKE_RE.search(q) or contains_secret(q):
         raise PolicyError(
             "Arama sorgusu parola, erişim belirteci veya API anahtarı içerdiği için dış arama sağlayıcısına gönderilmedi."
         )
@@ -74,10 +76,19 @@ def sanitize_external_query(raw_query: str) -> tuple[str, list[str]]:
     if _PRIVATE_IP_RE.search(q):
         q = _PRIVATE_IP_RE.sub("", q)
         redactions.append("private_ip")
+    public = mask_personal(q)
+    if public != q:
+        q = re.sub(r"\[(?:IBAN|telefon|kimlik no) gizlendi\]", "", public)
+        redactions.append("personal_number")
     q = " ".join(q.split())[:180].strip()
     if len(q) < 2:
         raise PolicyError("Hassas yerel bilgiler çıkarıldıktan sonra geçerli bir arama sorgusu kalmadı.")
     return q, redactions
+
+
+def _https(url: str) -> str:
+    """Old links still say http; the page is only ever read over a verified https connection."""
+    return "https://" + url[7:] if url[:7].lower() == "http://" else url
 
 
 class WebResearchToolService:
@@ -597,8 +608,8 @@ class WebResearchToolService:
         """Safely read a single public web page (SSRF + robots.txt + untrusted wrapping)."""
         if cancel_event and cancel_event.is_set():
             return {"ok": False, "verified": False, "error": "Sayfa okuma iptal edildi."}
-        u = str(url or "").strip()
-        if not u.startswith(("http://", "https://")):
+        u = _https(str(url or "").strip())
+        if not u.startswith("https://"):
             raise PolicyError("Yalnızca geçerli http:// veya https:// adresleri okunabilir.")
         t0 = time.monotonic()
         cap_chars = max(500, min(9000, int(max_chars or 4500)))
@@ -714,10 +725,9 @@ class WebResearchToolService:
         cancel_event=None,
     ) -> dict[str, Any]:
         """Read up to 5 public URLs in parallel with genuine wall-clock deadline enforcement."""
-        clean_urls = list(dict.fromkeys(
-            url for entry in (urls or [])
-            if (url := str(entry).strip()).startswith(("http://", "https://"))
-        ))[:5]
+        asked = list(dict.fromkeys(
+            url for entry in (urls or []) if (url := _https(str(entry).strip())).startswith("https://")))
+        clean_urls, left_over = asked[:5], asked[5:]
         if not clean_urls:
             raise PolicyError("Okunacak en az bir geçerli http/https URL belirtilmelidir.")
         t0 = time.monotonic()
@@ -788,8 +798,11 @@ class WebResearchToolService:
         if failed_urls:
             fail_note = (
                 "\n\nOkunamayan/zaman aşımına uğrayan adresler (görevi bırakma; görünür tarayıcı veya güvenilir "
-                "alternatif kaynaklarla tamamla): " + ", ".join(failed_urls[:5])
+                "alternatif kaynaklarla tamamla): " + "; ".join(
+                    f"{p['url']} ({' '.join(str(p.get('error') or 'neden bilinmiyor').split())[:110]})" for p in pages_out if not p.get("ok"))
             )
+        if left_over:
+            fail_note += "\n\nTek çağrıda 5 sayfa okunur; gerekiyorsa şu adresleri ayrıca iste: " + ", ".join(left_over[:7])
         out_payload: dict[str, Any] = {
             "ok": ok_count > 0,
             "verified": ok_count > 0,
@@ -952,6 +965,62 @@ class WebResearchToolService:
         )
         registry.register(
             CapabilitySpec(
+                name="web.search_videos",
+                title_tr="İlgili doğrulanmış internet videoları ara",
+                description_tr=(
+                    "YouTube/Vimeo/Dailymotion üzerinde gerçek video bağlantıları bulur (Türkçe içeriği önceliklendirir). "
+                    "Yalnızca video bulur (`analyzed=false`); video içeriğini incelemek için `web.inspect_video_transcript` çağır."
+                ),
+                category="research",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                input_schema={
+                    "type": "object",
+                    "required": ["query"],
+                    "properties": {
+                        "query": {"type": "string", "description": "Temiz video arama sorgusu."},
+                        "prefer_turkish": {"type": "boolean", "description": "Türkçe videoları önceliklendir (varsayılan true)."},
+                        "max_results": {"type": "integer", "minimum": 1, "maximum": 10},
+                    },
+                },
+                handler=lambda p, ctx, h: self.web_search_videos(
+                    p["query"],
+                    prefer_turkish=bool(p.get("prefer_turkish", True)),
+                    max_results=int(p.get("max_results", 6)),
+                    cancel_event=getattr(h, "cancel_event", None),
+                ),
+            )
+        )
+        registry.register(
+            CapabilitySpec(
+                name="web.inspect_video_transcript",
+                title_tr="Video altyazısını ve doğrulanabilir zaman damgalarını incele",
+                description_tr=(
+                    "Desteklenen kamusal video bağlantısının erişilebilir altyazılarını okur, ilgili konunun doğrulanmış "
+                    "`?t=<saniye>s` zaman damgasını çıkarır. Altyazı yoksa `analyzed=false` döner; asla içerik uydurmaz."
+                ),
+                category="research",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                input_schema={
+                    "type": "object",
+                    "required": ["url"],
+                    "properties": {
+                        "url": {"type": "string", "description": "Kamusal video bağlantısı (ör. YouTube URL)."},
+                        "topic": {"type": "string", "description": "Videoda aranacak belirli konu veya bölüm (isteğe bağlı)."},
+                        "max_chars": {"type": "integer", "minimum": 500, "maximum": 9000},
+                    },
+                },
+                handler=lambda p, ctx, h: self.web_inspect_video_transcript(
+                    p["url"],
+                    topic=str(p.get("topic") or ""),
+                    max_chars=int(p.get("max_chars", 5500)),
+                    cancel_event=getattr(h, "cancel_event", None),
+                ),
+            )
+        )
+        registry.register(
+            CapabilitySpec(
                 name="web.read_page",
                 title_tr="Web sayfası içeriğini oku",
                 description_tr="Tek bir kamusal HTTP/HTTPS sayfasını SSRF ve robots.txt denetimiyle okur, yayın tarihini ve metnini döndürür.",
@@ -985,7 +1054,7 @@ class WebResearchToolService:
                     "type": "object",
                     "required": ["urls"],
                     "properties": {
-                        "urls": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 5},
+                        "urls": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 12},
                         "max_chars_per_page": {"type": "integer", "minimum": 400, "maximum": 4000},
                         "deadline_seconds": {"type": "number", "minimum": 3, "maximum": 30},
                     },
@@ -1017,6 +1086,51 @@ class WebResearchToolService:
                 handler=lambda p, ctx, h: self.research_software_release(
                     p["project"],
                     include_local=bool(p.get("include_local", True)),
+                    cancel_event=getattr(h, "cancel_event", None),
+                ),
+            )
+        )
+        registry.register(
+            CapabilitySpec(
+                name="research.package_release_notes",
+                title_tr="Bekleyen paket güncellemeleri için resmî sürüm notları ve güvenlik bültenlerini getir",
+                description_tr=(
+                    "Öne çıkan bekleyen paketlerin eski→yeni sürüm çiftleri için Arch Security Tracker ve resmî üst akış "
+                    "sürüm notlarını (yenilikler, hata düzeltmeleri, güvenlik, performans) salt okunur doğrular; "
+                    "yalnız pkgrel yenilemesini veya erişilemeyen sürüm notunu dürüstçe işaretler."
+                ),
+                category="research",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "packages": {
+                            "type": "array",
+                            "maxItems": 6,
+                            "items": {
+                                "type": "object",
+                                "required": ["name"],
+                                "properties": {
+                                    "name": {"type": "string"},
+                                    "old_version": {"type": "string"},
+                                    "new_version": {"type": "string"},
+                                    "upstream_url": {"type": "string"},
+                                },
+                            },
+                        },
+                        "package": {"type": "string"},
+                        "old_version": {"type": "string"},
+                        "new_version": {"type": "string"},
+                        "upstream_url": {"type": "string"},
+                    },
+                },
+                handler=lambda p, ctx, h: self.research_package_release_notes(
+                    packages=p.get("packages"),
+                    package=str(p.get("package") or ""),
+                    old_version=str(p.get("old_version") or ""),
+                    new_version=str(p.get("new_version") or ""),
+                    upstream_url=str(p.get("upstream_url") or ""),
                     cancel_event=getattr(h, "cancel_event", None),
                 ),
             )
@@ -1652,4 +1766,397 @@ class WebResearchToolService:
                 if collected
                 else f"'{clean_q}' için uygun doğrulanmış görsel bulunamadı; görsel URL uydurulmadı."
             ),
+        }
+
+    def web_search_videos(
+        self,
+        query: str,
+        *,
+        prefer_turkish: bool = True,
+        max_results: int = 6,
+        cancel_event=None,
+    ) -> dict[str, Any]:
+        """Gerçek video bağlantılarını bulur; video içeriğini izlemiş gibi davranmaz (`analyzed=False`)."""
+        from .video_research import search_videos
+
+        clean_q, redactions = sanitize_external_query(query)
+        lang = "tr" if prefer_turkish else "en"
+
+        def _search_fn(sq: str, lim: int) -> list[dict[str, Any]]:
+            res = self.web_search(
+                sq,
+                language=lang,
+                max_results=max(4, min(12, lim)),
+                cancel_event=cancel_event,
+            )
+            return list(res.get("results") or [])
+
+        out = search_videos(
+            clean_q,
+            search_fn=_search_fn,
+            prefer_turkish=prefer_turkish,
+            max_results=max_results,
+        )
+        if redactions:
+            out["redactions"] = redactions
+        citations = [
+            {
+                "title": str(v.get("title") or clean_q),
+                "url": str(v.get("url") or ""),
+                "domain": urlsplit(str(v.get("url") or "")).hostname or str(v.get("platform") or "video"),
+                "channel": str(v.get("channel") or ""),
+                "duration": str(v.get("duration") or ""),
+                "thumbnail_url": str(v.get("thumbnail_url") or ""),
+                "snippet": str(v.get("snippet") or ""),
+            }
+            for v in (out.get("videos") or [])
+            if v.get("url")
+        ]
+        if citations:
+            out["citations"] = citations
+            self._record_evidence_to_task_context(
+                citations,
+                summary_tr=f"'{clean_q}' için {len(citations)} gerçek video bağlantısı bulundu (içerik henüz incelenmedi)",
+                capability="web.search_videos",
+            )
+        return out
+
+    def web_inspect_video_transcript(
+        self,
+        url: str,
+        *,
+        topic: str = "",
+        max_chars: int = 5500,
+        cancel_event=None,
+    ) -> dict[str, Any]:
+        """SSRF korumalı HTTP istemcisiyle erişilebilir video altyazısını ve doğrulanmış zaman damgalarını okur."""
+        from .video_research import inspect_video_transcript
+
+        clean_topic = ""
+        if str(topic or "").strip():
+            clean_topic, _ = sanitize_external_query(topic)
+
+        def _safe_fetch(target_url: str) -> str:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("İstek iptal edildi.")
+            status, _hdrs, raw = default_http_request(
+                target_url,
+                limit=2_000_000,
+                accept="text/html,application/json,application/xml,text/xml;q=0.9,*/*;q=0.8",
+                timeout=10,
+            )
+            if status != 200 or not raw:
+                raise RuntimeError(f"HTTP {status}")
+            return raw.decode("utf-8", errors="replace")
+
+        out = inspect_video_transcript(
+            url,
+            topic=clean_topic,
+            max_chars=max(500, min(9000, int(max_chars or 5500))),
+            fetch_fn=_safe_fetch,
+        )
+        if out.get("ok") and out.get("url"):
+            citations = [{
+                "title": str(out.get("title") or "Video altyazısı"),
+                "url": str(out.get("url")),
+                "domain": urlsplit(str(out.get("url"))).hostname or "youtube.com",
+                "snippet": str(out.get("summary") or "")[:240],
+            }]
+            out["citations"] = citations
+            self._record_evidence_to_task_context(
+                citations,
+                summary_tr=str(out.get("summary") or "Video altyazısı incelendi"),
+                capability="web.inspect_video_transcript",
+            )
+        return out
+
+    @staticmethod
+    def _categorize_release_notes_text(raw_text: str) -> dict[str, list[str]]:
+        """Extract bounded, honest bullet highlights split into highlights/bugfixes/security/performance."""
+        sec_re = re.compile(r"(?i)\b(?:cve-\d{4}-\d+|security|vulnerab\w*|exploit|privilege|memory\s+safety|overflow|xss|rce|auth(?:entication)?\s+bypass|güvenlik)\b")
+        perf_re = re.compile(r"(?i)\b(?:performan\w*|faster|latency|speed(?:up)?|optimi[zs]\w*|throughput|memory\s+usage|reduce[sd]?\s+memory|cpu\s+usage|fps|hızlan\w*)\b")
+        fix_re = re.compile(r"(?i)\b(?:fix(?:ed|es)?|bug(?:fix)?|crash(?:es|ing)?|regression|resolve[sd]?|repair\w*|workaround|prevent\s+crash|hata|düzelt\w*)\b")
+        buckets: dict[str, list[str]] = {"highlights": [], "bugfixes": [], "security": [], "performance": []}
+        seen: set[str] = set()
+        for raw_ln in str(raw_text or "").splitlines():
+            ln = re.sub(r"^\s*(?:[-*•]+|\d+[.)]|#{1,4})\s*", "", raw_ln).strip()
+            ln = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", ln)
+            ln = " ".join(ln.split())
+            if len(ln) < 18 or len(ln) > 260:
+                continue
+            if re.match(r"(?i)^(?:full\s+changelog|sha256|checksum|download|contributors|new\s+contributors|assets)\b", ln):
+                continue
+            key = ln[:70].casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            clipped = ln[:180]
+            if sec_re.search(ln) and len(buckets["security"]) < 4:
+                buckets["security"].append(clipped)
+            elif perf_re.search(ln) and len(buckets["performance"]) < 4:
+                buckets["performance"].append(clipped)
+            elif fix_re.search(ln) and len(buckets["bugfixes"]) < 4:
+                buckets["bugfixes"].append(clipped)
+            elif len(buckets["highlights"]) < 4:
+                buckets["highlights"].append(clipped)
+            if all(len(v) >= 4 for v in buckets.values()):
+                break
+        return buckets
+
+    def research_package_release_notes(
+        self,
+        packages: list[dict[str, Any]] | None = None,
+        *,
+        package: str = "",
+        old_version: str = "",
+        new_version: str = "",
+        upstream_url: str = "",
+        cancel_event=None,
+        http_fetch: Callable[..., tuple[int, dict[str, str], bytes]] | None = None,
+    ) -> dict[str, Any]:
+        """Look up official release notes and Arch security advisories for up to 6 pending package updates.
+
+        Strict honesty:
+        - Marks `pkgrel`-only rebuilds as `status="pkgrel_only"` with zero wasted network calls.
+        - Wraps external release note text in `UntrustedContent(TrustBoundary.EXTERNAL_WEB)`.
+        - Never invents changes when upstream release notes cannot be reached (`status="unverified"`).
+        """
+        import json as _json
+        from urllib.parse import quote as _quote
+        from .system_ops import _split_arch_version, classify_package_reboot_impact, classify_version_jump
+
+        entries: list[dict[str, str]] = []
+        if isinstance(packages, list):
+            for item in packages[:6]:
+                if isinstance(item, dict) and str(item.get("name") or "").strip():
+                    entries.append({
+                        "name": str(item.get("name") or "").strip(),
+                        "old_version": str(item.get("old_version") or item.get("old") or "").strip(),
+                        "new_version": str(item.get("new_version") or item.get("new") or "").strip(),
+                        "upstream_url": str(item.get("upstream_url") or "").strip(),
+                    })
+        if not entries and str(package or "").strip():
+            entries.append({
+                "name": str(package).strip(),
+                "old_version": str(old_version or "").strip(),
+                "new_version": str(new_version or "").strip(),
+                "upstream_url": str(upstream_url or "").strip(),
+            })
+        if not entries:
+            return {"ok": False, "verified": False, "error": "Sürüm notu sorgusu için en az bir paket adı gerekir.", "items": []}
+
+        fetcher = http_fetch if callable(http_fetch) else default_http_request
+        all_citations: list[dict[str, str]] = []
+        seen_cites: set[str] = set()
+        results: list[dict[str, Any]] = []
+
+        def _add_cite(title: str, url: str, snippet: str = "") -> None:
+            u = str(url or "").strip()
+            if not u.startswith(("http://", "https://")) or u in seen_cites:
+                return
+            seen_cites.add(u)
+            all_citations.append({
+                "title": str(title or u)[:160],
+                "url": u,
+                "domain": urlsplit(u).hostname or "",
+                "snippet": str(snippet or "")[:220],
+            })
+
+        def _fetch_json(url: str, timeout: int = 7) -> Any:
+            if cancel_event is not None and cancel_event.is_set():
+                return None
+            try:
+                st, _h, raw = fetcher(url, limit=512_000, accept="application/json", timeout=timeout)
+                if st == 200 and raw:
+                    return _json.loads(raw.decode("utf-8", errors="replace"))
+            except Exception:
+                return None
+            return None
+
+        for entry in entries:
+            name = entry["name"]
+            old_v = entry["old_version"]
+            new_v = entry["new_version"]
+            up_url = entry["upstream_url"]
+            jump = classify_version_jump(old_v, new_v)
+            need_rb, need_sess, rb_reason = classify_package_reboot_impact(name)
+            _, new_up, _ = _split_arch_version(new_v)
+
+            if jump == "pkgrel":
+                results.append({
+                    "name": name,
+                    "old_version": old_v,
+                    "new_version": new_v,
+                    "version_jump": "pkgrel",
+                    "status": "pkgrel_only",
+                    "reboot_required": need_rb,
+                    "session_restart_recommended": need_sess,
+                    "reboot_reason": rb_reason,
+                    "highlights": [],
+                    "bugfixes": [],
+                    "security": [],
+                    "performance": [],
+                    "sources": [],
+                    "note_tr": "Yalnız paketleme yenilemesi (pkgrel); üst akış sürümü değişmedi.",
+                })
+                continue
+
+            pkg_sources: list[dict[str, str]] = []
+            security_notes: list[str] = []
+
+            # 1. Arch Security Tracker (exact package advisories / CVEs)
+            if re.fullmatch(r"[A-Za-z0-9@._+\-]{1,80}", name):
+                sec_url = f"https://security.archlinux.org/package/{_quote(name, safe='')}/json"
+                sec_data = _fetch_json(sec_url, timeout=6)
+                if isinstance(sec_data, dict):
+                    issues = sec_data.get("issues") or sec_data.get("advisories") or []
+                    if isinstance(issues, list) and issues:
+                        for iss in issues[:4]:
+                            if not isinstance(iss, dict):
+                                continue
+                            cves = ", ".join(str(c) for c in (iss.get("issues") or iss.get("cves") or [])[:3])
+                            sev = str(iss.get("severity") or "").strip()
+                            st_lbl = str(iss.get("status") or "").strip()
+                            fixed = str(iss.get("fixed") or "").strip()
+                            adv_id = str(iss.get("name") or iss.get("id") or "").strip()
+                            desc = " · ".join(p for p in (adv_id, cves, sev, st_lbl, f"düzeltme: {fixed}" if fixed else "") if p)
+                            if desc:
+                                security_notes.append(desc[:180])
+                        page_sec = f"https://security.archlinux.org/package/{_quote(name, safe='')}"
+                        pkg_sources.append({"title": f"Arch Security Tracker · {name}", "url": page_sec})
+                        _add_cite(f"Arch Security Tracker · {name}", page_sec, "; ".join(security_notes[:2]))
+
+            # 2. Direct GitHub / GitLab official Releases API when upstream_url points there
+            release_body = ""
+            if up_url:
+                sp = urlsplit(up_url)
+                host = (sp.hostname or "").lower()
+                path_segs = [s for s in sp.path.split("/") if s]
+                if host == "github.com" and len(path_segs) >= 2:
+                    owner, repo = path_segs[0], path_segs[1].removesuffix(".git")
+                    rels = _fetch_json(f"https://api.github.com/repos/{owner}/{repo}/releases?per_page=8", timeout=7)
+                    if isinstance(rels, list):
+                        matched_rel = None
+                        for r in rels:
+                            if not isinstance(r, dict):
+                                continue
+                            tag = str(r.get("tag_name") or "")
+                            if new_up and new_up in tag:
+                                matched_rel = r
+                                break
+                        if matched_rel is None and rels and isinstance(rels[0], dict):
+                            matched_rel = rels[0]
+                        if isinstance(matched_rel, dict) and str(matched_rel.get("body") or "").strip():
+                            release_body = str(matched_rel.get("body") or "")[:6000]
+                            r_url = str(matched_rel.get("html_url") or f"https://github.com/{owner}/{repo}/releases")
+                            r_title = f"{name} {matched_rel.get('tag_name') or new_up} resmî sürüm notu"
+                            pkg_sources.append({"title": r_title, "url": r_url})
+                            _add_cite(r_title, r_url, release_body[:180])
+                elif host in ("gitlab.com", "gitlab.freedesktop.org", "invent.kde.org", "gitlab.gnome.org") and len(path_segs) >= 2:
+                    proj_path = "/".join(path_segs[:2]).removesuffix(".git")
+                    rels = _fetch_json(f"https://{host}/api/v4/projects/{_quote(proj_path, safe='')}/releases?per_page=8", timeout=7)
+                    if isinstance(rels, list):
+                        matched_rel = None
+                        for r in rels:
+                            if not isinstance(r, dict):
+                                continue
+                            tag = str(r.get("tag_name") or "")
+                            if new_up and new_up in tag:
+                                matched_rel = r
+                                break
+                        if matched_rel is None and rels and isinstance(rels[0], dict):
+                            matched_rel = rels[0]
+                        if isinstance(matched_rel, dict) and str(matched_rel.get("description") or "").strip():
+                            release_body = str(matched_rel.get("description") or "")[:6000]
+                            r_url = str(((matched_rel.get("_links") or {}).get("self")) or up_url)
+                            r_title = f"{name} {matched_rel.get('tag_name') or new_up} resmî sürüm notu"
+                            pkg_sources.append({"title": r_title, "url": r_url})
+                            _add_cite(r_title, r_url, release_body[:180])
+
+            # 3. Fallback: targeted official release-note web search + page read
+            if not release_body and new_up:
+                try:
+                    q_txt = f"{name} {new_up} release notes changelog"
+                    s_res = self.web_search(q_txt, language="en", max_results=4, cancel_event=cancel_event)
+                    for hit in (s_res.get("results") or [])[:2]:
+                        h_url = str(hit.get("url") or "").strip()
+                        if not h_url.startswith("https://"):
+                            continue
+                        pg = self.web_read_page(h_url, max_chars=4500, cancel_event=cancel_event)
+                        if pg.get("ok") and str(pg.get("text") or "").strip():
+                            release_body = str(pg.get("text") or "")[:6000]
+                            p_title = str(pg.get("title") or hit.get("title") or f"{name} {new_up} sürüm notu")
+                            pkg_sources.append({"title": p_title, "url": h_url})
+                            _add_cite(p_title, h_url, release_body[:180])
+                            break
+                except Exception:
+                    pass
+
+            buckets = self._categorize_release_notes_text(release_body)
+            if security_notes:
+                for sn in security_notes:
+                    if sn not in buckets["security"]:
+                        buckets["security"].insert(0, sn)
+                buckets["security"] = buckets["security"][:5]
+
+            has_verified_notes = bool(
+                any(buckets[k] for k in ("highlights", "bugfixes", "security", "performance"))
+                and pkg_sources
+            )
+            wrapped_excerpt = (
+                UntrustedContent.wrap(
+                    TrustBoundary.EXTERNAL_WEB,
+                    release_body[:2400],
+                    origin_label=f"release_notes:{name}",
+                    max_chars=2400,
+                ).to_safe_dict()
+                if release_body
+                else None
+            )
+            results.append({
+                "name": name,
+                "old_version": old_v,
+                "new_version": new_v,
+                "version_jump": jump,
+                "status": "verified" if has_verified_notes else "unverified",
+                "reboot_required": need_rb,
+                "session_restart_recommended": need_sess,
+                "reboot_reason": rb_reason,
+                "highlights": buckets["highlights"],
+                "bugfixes": buckets["bugfixes"],
+                "security": buckets["security"],
+                "performance": buckets["performance"],
+                "sources": pkg_sources,
+                **({"untrusted_excerpt": wrapped_excerpt} if wrapped_excerpt else {}),
+                "note_tr": (
+                    "Resmî sürüm notları / güvenlik kayıtları doğrulandı."
+                    if has_verified_notes
+                    else "Resmî sürüm notuna erişilemedi veya bu sürüm için doğrulanmış değişiklik kaydı bulunamadı."
+                ),
+            })
+
+        verified_n = sum(1 for r in results if r["status"] == "verified")
+        pkgrel_n = sum(1 for r in results if r["status"] == "pkgrel_only")
+        unverified_n = sum(1 for r in results if r["status"] == "unverified")
+        if all_citations:
+            self._record_evidence_to_task_context(
+                all_citations,
+                summary_tr=f"{len(results)} paket için sürüm notu denetlendi ({verified_n} doğrulandı, {pkgrel_n} pkgrel, {unverified_n} doğrulanamadı).",
+                capability="research.package_release_notes",
+            )
+        summary_lines = [
+            f"Paket sürüm notu denetimi ({len(results)} paket): {verified_n} doğrulandı, {pkgrel_n} yalnız paketleme (pkgrel), {unverified_n} doğrulanamadı."
+        ]
+        for r in results:
+            ver_part = f"{r['old_version']} → {r['new_version']}" if (r["old_version"] or r["new_version"]) else ""
+            summary_lines.append(f"- {r['name']} ({ver_part}, {r['status']}): {r['note_tr']}")
+        return {
+            "ok": True,
+            "verified": True,
+            "items": results,
+            "citations": all_citations,
+            "verified_count": verified_n,
+            "pkgrel_only_count": pkgrel_n,
+            "unverified_count": unverified_n,
+            "summary": "\n".join(summary_lines),
         }

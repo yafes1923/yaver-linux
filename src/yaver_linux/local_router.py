@@ -180,7 +180,10 @@ def classify_local_capability(
         r'\b(?:bunu\s+(?:hatirla|unut|kaydet)|aklinda\s+tut|hafizana\s+(?:kaydet|ekle)|unut\b|not\s+al\b|hatirla\s*:)\b',
         q,
     ))
-    if has_memory_domain and has_recall_cue and not is_save_or_forget and not re.search(r'\b(?:sil|temizle)\b', q):
+    # "notlar_b klasöründe aynı dosya var mı?", "notlar.txt dosyasında ne yazıyor?": files named "notlar", not Yaver's memory.
+    about_files = (_has_stem(toks, ('klasor', 'dizin', 'dosya', 'belge'))
+                   and not _has_stem(toks, ('hatirla', 'hafiza', 'aklin', 'kaydetti')))
+    if has_memory_domain and not about_files and has_recall_cue and not is_save_or_forget and not re.search(r'\b(?:sil|temizle)\b', q):
         # Also distinguish "şifremi hatırla" / general knowledge ("tarihi hatırla") from Yaver's own memory
         self_or_memory_anchor = (
             _has_stem(toks, ('hafiza', 'notlar', 'kaydetti', 'kayitli', 'aklin', 'soylemis', 'demist', 'almist', 'yazmist', 'hatirlaman', 'benim', 'hakkim', 'sana', 'bana'))
@@ -211,6 +214,8 @@ def classify_local_capability(
     # when the user is asking about services, processes, startup units, logs, or hardware!).
     has_cleanup_domain = (
         not _NON_CLEANUP_DOMAIN_RE.search(q)
+        # "Birini çöpe at" sends something there (often what the last answer was about); it does not ask what can be cleaned.
+        and not re.search(r'\bcop(?:e|\s+kutusuna)\b', q)
         and _has_stem(toks, ('gereksiz', 'kalinti', 'artik', 'yetim', 'orphan', 'onbellek', 'cache', 'temizlik', 'temizlen', 'cop'))
         and _has_stem(toks, ('dosya', 'paket', 'alan', 'yer', 'disk', 'cache', 'onbellek', 'yetim', 'orphan', 'cop', 'kalinti', 'artik', 'temizlik', 'temizlen', 'flatpak'))
     )

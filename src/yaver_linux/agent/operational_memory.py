@@ -25,6 +25,7 @@ from typing import Any
 
 from ..safety_constitution import _CREDENTIAL_PATH_RE
 from .contracts import detect_prompt_injection
+from ..sensitive_text import contains_secret
 from .mcp_client import SECRET_VALUE_RE
 
 
@@ -216,7 +217,7 @@ def _sanitize_operational_text(text: str, *, max_len: int = 240) -> str | None:
     raw = " ".join(str(text or "").strip().split())
     if not raw:
         return ""
-    if SECRET_VALUE_RE.search(raw) or _CREDENTIAL_PATH_RE.search(raw) or detect_prompt_injection(raw):
+    if contains_secret(raw) or SECRET_VALUE_RE.search(raw) or _CREDENTIAL_PATH_RE.search(raw) or detect_prompt_injection(raw):
         return None
     if _EMAIL_RE.search(raw):
         return None

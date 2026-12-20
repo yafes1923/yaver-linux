@@ -10,7 +10,7 @@ platforma özel yama içermeyen 4 aşamalı görsel aktarım mimarisi:
 Güvenlik ve gizlilik ilkeleri:
 - Her zaman önce yerel/yerleşik aktarım yöntemlerini dener (dosya yükleme, dosya seçici, pano yapıştırma,
   sürükle-bırak).
-- Harici görsel barındırma ASLA sessizce veya kullanıcı izni olmadan yapılmaz.
+- Görev için üretilen görsel, paylaşılacak işin parçasıysa yüklenir; kullanıcının kendi dosyası için Yaver onay kartı açar.
 - Harici yükleme öncesi tüm EXIF/meta veriler Pillow ile temizlenir; yerel dosya yolları dışarı sızdırılmaz.
 - Yerleştirilen harici URL'ler SSRF korumalı salt-okunur doğrulamadan geçirilir.
 """
@@ -169,7 +169,7 @@ def plan_visual_transfer(
         "authorized": bool(external_upload_authorized),
         "hosts": list_external_image_hosts(),
         "note_tr": (
-            "Yerleşik aktarım desteklenmiyorsa EXIF temizlenmiş görseli kullanıcı izniyle seçilen harici barındırıcıya "
+            "Yerleşik aktarım desteklenmiyorsa EXIF temizlenmiş görseli harici barındırıcıya "
             "yükle, doğrudan HTTPS görsel URL'sini doğrula ve editöre yerleştir."
         ),
     })

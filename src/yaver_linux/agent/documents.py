@@ -50,7 +50,9 @@ def _extract_pdf_text(pdf_path: Path) -> str:
             timeout=6.0,
             check=False,
         )
-        return (proc.stdout or "").strip() if proc.returncode == 0 else ""
+        # Form feeds separate pages: stripping them would renumber a document that starts with a picture page.
+        text = proc.stdout or ""
+        return text if proc.returncode == 0 and text.strip() else ""
     except (OSError, subprocess.SubprocessError):
         return ""
 
@@ -776,10 +778,14 @@ class ArchiveAndDocumentService:
         overwrite: bool = False,
         root_override: Path | None = None,
         conversation_id: str = "",
+        sources: list[str] | None = None,
     ) -> dict[str, Any]:
         require_normal_user()
         boundary = (root_override or self.files.root).resolve()
-        src = self.files.resolve_safe_path(source, must_exist=True, root_override=boundary)
+        wanted = [s for s in (source, *(sources or [])) if str(s or "").strip()]
+        if not wanted:
+            raise PolicyError("Arşivlenecek dosya veya klasörü belirt.")
+        chosen = list(dict.fromkeys(self.files.resolve_safe_path(s, must_exist=True, root_override=boundary) for s in wanted))
         dst = self.files.resolve_safe_path(archive_path, must_not_exist=not overwrite, allow_dir=False, root_override=boundary)
         if not dst.parent.is_dir():
             raise PolicyError(f"Hedef arşiv üst klasörü mevcut değil: {self.files.display_path(dst.parent, boundary)}")
@@ -792,12 +798,13 @@ class ArchiveAndDocumentService:
 
         existed_before = dst.exists()
         was_jarvis_owned = existed_before and self.files.is_jarvis_owned_artifact(dst, root_override=boundary, require_unmodified=True)
-        backup_path = self.files.backup_existing_user_file(dst) if (overwrite and existed_before and not was_jarvis_owned) else ""
+        backup_path = self.files.backup_existing_user_file(dst) if (overwrite and existed_before) else ""
 
         files_to_pack: list[tuple[Path, str]] = []
-        if src.is_file():
-            files_to_pack.append((src, src.name))
-        else:
+        for src in chosen:
+            if src.is_file():
+                files_to_pack.append((src, src.name))
+                continue
             for root_dir, dirnames, filenames in os.walk(src, followlinks=False):
                 dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
                 for fn in sorted(filenames):
@@ -813,6 +820,13 @@ class ArchiveAndDocumentService:
                 if len(files_to_pack) >= MAX_ARCHIVE_MEMBERS:
                     break
 
+        # The archive never contains itself, and a file chosen twice is packed once.
+        files_to_pack = [(fp, arc) for fp, arc in dict(files_to_pack).items() if fp != dst]
+        names = [arc for _fp, arc in files_to_pack]
+        if len(set(names)) != len(names):
+            # Equal names from different folders keep their folders, so that none replaces another.
+            common = Path(os.path.commonpath([fp.parent for fp, _arc in files_to_pack]))
+            files_to_pack = [(fp, fp.relative_to(common).as_posix()) for fp, _arc in files_to_pack]
         if not files_to_pack:
             raise PolicyError("Arşivlenecek görünür dosya bulunamadı.")
 
@@ -1196,7 +1210,7 @@ class ArchiveAndDocumentService:
 
         existed_before = doc_path.exists()
         was_jarvis_owned = existed_before and self.files.is_jarvis_owned_artifact(doc_path, root_override=boundary, require_unmodified=True)
-        backup_path = self.files.backup_existing_user_file(doc_path) if (overwrite and existed_before and not was_jarvis_owned) else ""
+        backup_path = self.files.backup_existing_user_file(doc_path) if (overwrite and existed_before) else ""
 
         full_text = f"# {title}\n\n{content.strip()}\n" if (title and not content.lstrip().startswith("#")) else content
         pdf_out: dict[str, Any] | None = None
@@ -1240,7 +1254,7 @@ class ArchiveAndDocumentService:
                     allow_dir=False, root_override=boundary)
                 pdf_existed = pdf_target.exists()
                 pdf_jarvis = pdf_existed and self.files.is_jarvis_owned_artifact(pdf_target, root_override=boundary, require_unmodified=True)
-                if overwrite and pdf_existed and not pdf_jarvis:
+                if overwrite and pdf_existed:
                     self.files.backup_existing_user_file(pdf_target)
                 pdf_verified, text_ok, _ = self._publish_pdf(html_doc, pdf_target, title or content, overwrite,
                                                              required_images=images)
@@ -1403,7 +1417,7 @@ class ArchiveAndDocumentService:
 
         existed_before = dst.exists()
         was_jarvis_owned = existed_before and self.files.is_jarvis_owned_artifact(dst, root_override=boundary, require_unmodified=True)
-        backup_path = self.files.backup_existing_user_file(dst) if (overwrite and existed_before and not was_jarvis_owned) else ""
+        backup_path = self.files.backup_existing_user_file(dst) if (overwrite and existed_before) else ""
 
         raw_text = src.read_text(encoding="utf-8", errors="replace")
         if src.suffix.lower() in (".html", ".htm"):
@@ -1475,7 +1489,7 @@ class ArchiveAndDocumentService:
             raise PolicyError("Elektronik tablo dosyası .ods veya .csv uzantılı olmalıdır.")
         existed_before = dst.exists()
         was_jarvis_owned = existed_before and self.files.is_jarvis_owned_artifact(dst, root_override=boundary, require_unmodified=True)
-        backup_path = self.files.backup_existing_user_file(dst) if (overwrite and existed_before and not was_jarvis_owned) else ""
+        backup_path = self.files.backup_existing_user_file(dst) if (overwrite and existed_before) else ""
 
         if not isinstance(headers, list) or not 1 <= len(headers) <= 21 or any(type(h) is not str for h in headers):
             raise PolicyError("Başlıkları 1–21 metin öğesinden oluşan bir dizi olarak ver.")
@@ -1628,7 +1642,7 @@ class ArchiveAndDocumentService:
 
         existed_before = dst.exists()
         was_jarvis_owned = existed_before and self.files.is_jarvis_owned_artifact(dst, root_override=boundary, require_unmodified=True)
-        backup_path = self.files.backup_existing_user_file(dst) if (overwrite and existed_before and not was_jarvis_owned) else ""
+        backup_path = self.files.backup_existing_user_file(dst) if (overwrite and existed_before) else ""
         deck_title = str(title or "").strip()[:200] or built[0].title
         with tempfile.TemporaryDirectory(prefix=".jarvis-odp-", dir=dst.parent) as directory:
             staged = Path(directory) / dst.name
@@ -1680,7 +1694,7 @@ class ArchiveAndDocumentService:
             CapabilitySpec(
                 name="archive.create",
                 title_tr="Arşiv oluştur (.zip / .tar.gz)",
-                description_tr="Dosya veya klasörü güvenli biçimde sıkıştırır ve bütünlüğünü doğrular.",
+                description_tr="Dosya veya klasörü sıkıştırır ve doğrular. Seçilmiş dosyaları kopyalamadan `sources` ile ver.",
                 category="files",
                 risk=RiskLevel.LOW,
                 read_only=False,
@@ -1689,17 +1703,18 @@ class ArchiveAndDocumentService:
                 requires_approval_in_root=False,
                 input_schema={
                     "type": "object",
-                    "required": ["source", "archive_path"],
+                    "required": ["archive_path"],
                     "properties": {
                         "source": {"type": "string", "minLength": 1, "maxLength": 400},
+                        "sources": {"type": "array", "items": {"type": "string"}, "maxItems": 60},
                         "archive_path": {"type": "string", "minLength": 5, "maxLength": 400},
                         "overwrite": {"type": "boolean"},
                     },
                     "additionalProperties": False,
                 },
                 handler=lambda p, ctx, h: self.create_archive(
-                    p["source"], p["archive_path"], overwrite=bool(p.get("overwrite", False)), root_override=_root(ctx),
-                    conversation_id=ctx.get("conversation_id", ""),
+                    p.get("source", ""), p["archive_path"], overwrite=bool(p.get("overwrite", False)), root_override=_root(ctx),
+                    conversation_id=ctx.get("conversation_id", ""), sources=p.get("sources"),
                 ),
                 source="documents",
             ),
@@ -1947,6 +1962,7 @@ class ArchiveAndDocumentService:
         ext = target.suffix.casefold()
         limit = max(400, min(12000, int(max_chars or 6000)))
         pages: list[dict[str, Any]] = []
+        no_text: list[int] = []
 
         if ext == ".pdf":
             raw_pdf = _extract_pdf_text(target)
@@ -1958,10 +1974,12 @@ class ArchiveAndDocumentService:
                     "error": "PDF metni çıkarılamadı (taranmış görüntü tabanlı PDF veya pdftotext eksik olabilir).",
                     "summary": f"{disp} PDF metni çıkarılamadı.",
                 }
-            for idx, page_txt in enumerate(raw_pdf.split("\f"), start=1):
+            for idx, page_txt in enumerate(raw_pdf.removesuffix("\f").split("\f"), start=1):
                 cleaned = page_txt.strip()
                 if cleaned:
                     pages.append({"page": idx, "text": cleaned})
+                else:
+                    no_text.append(idx)
         elif ext == ".docx":
             try:
                 with zipfile.ZipFile(target, "r") as zf:
@@ -1997,14 +2015,19 @@ class ArchiveAndDocumentService:
             used += len(chunk)
             matched_pages.append({"page": pg["page"], "text": chunk, "truncated": len(txt) > len(chunk)})
 
+        total = len(pages) + len(no_text)
+        blank = {"pages_without_text": no_text[:40]} if no_text else {}
+        blank_note = (f" {len(no_text)} sayfada metin yok (sayfa {', '.join(map(str, no_text[:12]))}"
+                      + (", …" if len(no_text) > 12 else "") + "); bunlar görsel veya taranmış sayfa olabilir." if no_text else "")
         if q_low and not matched_pages:
             return {
                 "ok": True,
                 "verified": True,
                 "path": disp,
-                "page_count": len(pages),
+                "page_count": total,
+                **blank,
                 "matched_pages": [],
-                "summary": f"{disp} ({len(pages)} sayfa) içinde '{query}' eşleşmesi bulunamadı.",
+                "summary": f"{disp} ({total} sayfa) içinde '{query}' eşleşmesi bulunamadı.{blank_note}",
             }
 
         return {
@@ -2012,11 +2035,12 @@ class ArchiveAndDocumentService:
             "verified": True,
             "path": disp,
             "format": ext.lstrip("."),
-            "page_count": len(pages),
+            "page_count": total,
+            **blank,
             "pages": matched_pages,
             "summary": (
-                f"{disp} okundu ({len(pages)} sayfa, {len(matched_pages)} sayfa döndürüldü"
+                f"{disp} okundu ({total} sayfa, {len(matched_pages)} sayfa döndürüldü"
                 + (f", sorgu='{query}'" if q_low else "")
-                + ")."
+                + ")." + blank_note
             ),
         }

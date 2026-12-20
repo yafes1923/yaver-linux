@@ -19,6 +19,7 @@ from .turn_outcome import declared_partial
 
 MAX_AUTONOMOUS_CONTINUATION_ROUNDS = 2
 HARD_MAX_CONTINUATION_ROUNDS = 6
+TOOL_BUDGET_CRITERION = "budget:tool_rounds"
 
 # Placeholder / uncleaned draft artifacts that mean the task is NOT complete
 _PLACEHOLDER_ARTIFACT_RE = re.compile(
@@ -111,6 +112,21 @@ _DRAFTING_CAPABILITIES = frozenset({
 })
 
 
+def _wrote_content(record: Any) -> bool:
+    """A successful writing tool, or a batch in which a writing step succeeded."""
+    cap = str(getattr(record, "capability", "") or "")
+    if cap in _DRAFTING_CAPABILITIES:
+        return bool(getattr(record, "ok", False))
+    data = getattr(record, "data", None)
+    if cap != "desktop.run_batch" or not isinstance(data, dict):
+        return False
+    steps = data.get("steps")
+    if isinstance(steps, dict):
+        steps = steps.get("sample")  # a long list is stored shortened
+    return isinstance(steps, list) and any(
+        isinstance(s, dict) and s.get("ok") is True and s.get("action") in ("type_text", "set_value") for s in steps)
+
+
 _VISUAL_VERIFY_RE = re.compile(
     r"(?i)(?:önizleme|görsel|ekran\s+görüntüsü|tema|panel|duvar\s+k[aâ]ğıdı|widget|taslak|preview|screenshot)"
 )
@@ -199,6 +215,7 @@ def _record_has_genuine_blocker(rec: Any) -> bool:
             "requires_approval",
             "awaiting_approval",
             "deferred_due_to_active_game",
+            "user_takeover",
             "captcha_detected",
             "blocked_by_captcha",
         ):
@@ -372,6 +389,39 @@ class Criterion:
     source: str  # plan | tool | text | preview | web | creation
 
 
+_ACCESS_CLAIM_RE = re.compile(
+    r"(?i)(?:salt[\s-]okunur|read[\s-]only|yaz(?:ma|maya)\s+(?:izn\w*|yetki\w*|erişim\w*)|"
+    r"(?:dosya\s+sistemi|değişiklik|düzenleme|taşıma)\s+(?:izn\w*|yetki\w*))")
+# Asking in the answer for a permission that only the authorization engine decides. System prompts stay the owner's.
+_ASKS_PERMISSION_RE = re.compile(
+    r"(?i)\b(?:izin|onay)\s+ver(?:irsen\w*|ir\s+mis\w*|menizi|meni)\b|\bonayl(?:arsan\w*|ar\s+mıs\w*|ıyor\s+mus\w*)")
+_SYSTEM_PERMISSION_RE = re.compile(r"(?i)portal|kde|polkit|parola|captcha|ekran\s+paylaş|uzaktan\s+denetim|root|yönetici")
+_NOT_DONE_RE = re.compile(
+    r"(?i)(?:\w+(?:a|e)ma(?:dı|dım|z|m|yacağım)\w*|\w+(?:a|e)me(?:di|dim|z|m|yeceğim)\w*|yapılmadı|gerek\w*|yok\b|engel\w*)")
+
+
+_READ_ONLY_USER_REQUEST_RE = re.compile(
+    r"(?:salt[\s-]*okunur|hiçbir\s+(?:değişiklik|şey)\s+(?:yapma|kurma|indirme|silme|değiştirme)|"
+    r"değişiklik\s+yapma(?:dan)?|dokunma(?:dan)?|kurma(?:dan)?\s+incele|sadece\s+(?:kontrol\s+et|incele|bak|söyle|listele))",
+    re.IGNORECASE,
+)
+
+
+def unfounded_access_claim(text: str, rt_records: list[Any], user_prompt: str = "") -> bool:
+    """The answer says it may not write, but no tool ever refused or failed.
+
+    The provider's own shell is read-only by design; Yaver's tools are not part of it. Believing the shell's notice
+    without trying a tool leaves permitted work undone.
+    When the user explicitly asked for a read-only check without changes, confirming "salt okunur yapıldı;
+    hiçbir değişiklik yapılmadı" is fulfilling the request, NOT an unfounded access refusal.
+    """
+    if user_prompt and _READ_ONLY_USER_REQUEST_RE.search(str(user_prompt)):
+        return False
+    if any(getattr(r, "denied", False) or not getattr(r, "ok", True) for r in rt_records):
+        return False
+    return any(_ACCESS_CLAIM_RE.search(s) and _NOT_DONE_RE.search(s) for s in re.split(r"(?<=[.!?])\s+|\n+", str(text or "")))
+
+
 def collect_open_criteria(
     text: str,
     rt_records: list[Any],
@@ -452,7 +502,10 @@ def collect_open_criteria(
         None,
     )
     if latest_preview is not None and getattr(latest_preview, "verified", None) is not True:
-        out.append(Criterion("preview", "Önizlemedeki beklenen görseller henüz doğrulanmadı.", "preview"))
+        prev_summary = str(getattr(latest_preview, "summary_tr", "") or "")
+        user_wants_images = bool(re.search(r"\b(?:görsel|gorsel|resim|diyagram|şema|sema|grafik|fotoğraf|ekran\s+görüntüsü)\b", str(user_prompt or ""), re.IGNORECASE))
+        if user_wants_images or "expected_count: en az 1" not in prev_summary:
+            out.append(Criterion("preview", "Önizlemedeki beklenen görseller henüz doğrulanmadı.", "preview"))
 
     for u in (unresolved_items or [])[:3]:
         if not isinstance(u, dict):
@@ -475,7 +528,7 @@ def collect_open_criteria(
     web_failed = any(c.startswith("web.") and not getattr(r, "ok", True) for c, r in zip(caps, rt_records))
     web_succeeded = any(c.startswith("web.") and getattr(r, "ok", False) for c, r in zip(caps, rt_records))
     browser_tried = any(c.startswith("browser.") or c == "desktop.open_url" for c in caps)
-    drafting_attempted = any(c in _DRAFTING_CAPABILITIES and getattr(r, "ok", False) for c, r in zip(caps, rt_records))
+    drafting_attempted = any(_wrote_content(r) for r in rt_records)
     browser_or_desktop_nav = any(c in ("desktop.open_url", "desktop.focus_app", "browser.navigate") for c in caps)
     is_creation_request = bool(_CREATION_TASK_RE.search(str(user_prompt or "")))
 
@@ -553,7 +606,7 @@ _METHOD_FAMILIES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("hedef öğeyi metniyle bul (`browser_discover_elements` / ekranda bölge yakınlaştırma `desktop_inspect_region` "
      "zoom)", ("browser.discover_elements",)),
     ("görsel/dosya aktarımı için alternatif yol dene (aynı başarısız yapıştırmayı tekrarlama: `browser_upload_file`, "
-     "`desktop_file_dialog_select`, `desktop_paste_image` veya izinli harici aktarım `media_transfer_image`)",
+     "`desktop_file_dialog_select`, `desktop_paste_image` veya harici aktarım `media_transfer_image`)",
      ("desktop.paste_image", "browser.upload_file", "desktop.file_dialog_select", "media.transfer_image")),
     ("görsel kalite/çeşitlilik uyarısında farklı kompozisyon ve görsel türüyle yeniden üret (`media_generate_image` / `media_generate_images_batch` / `media_edit_image`)",
      ("media.generate_image", "media.generate_images_batch", "media.edit_image")),
@@ -563,9 +616,31 @@ _METHOD_FAMILIES: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 
 _PENDING_USER_FLAGS = ("requires_portal_consent", "requires_screen_share", "requires_approval", "awaiting_approval",
-                       "deferred_due_to_active_game")
+                       "deferred_due_to_active_game", "user_takeover")
 _SITE_BLOCK_FLAGS = ("captcha_detected", "blocked_by_captcha")
 _NAVIGATION_CAPS = ("desktop.open_url", "desktop.open_local_device", "browser.navigate", "desktop.focus_app")
+
+
+_ISOLATED_PREFIXES = ("browser.", "web.")
+_USER_BROWSER_CAPS = ("desktop.open_url", "desktop.focus_app", "desktop.activate_window")
+
+
+def _site_blocked(rec: Any) -> bool:
+    data = getattr(rec, "data", None)
+    data = data if isinstance(data, dict) else {}
+    return any(data.get(flag) for flag in _SITE_BLOCK_FLAGS) or bool(
+        not getattr(rec, "ok", False) and _GENUINE_BLOCKER_RE.search(str(getattr(rec, "summary_tr", "") or "")))
+
+
+def isolated_wall_only(rt_records: list[Any]) -> bool:
+    """Every bot wall met so far belongs to Yaver's own separate browser while the user's browser was reached.
+
+    Such a wall closes that method, not the request: the user's signed-in page is still open (2026-12-20: the
+    forum's "new topic" button was on screen, yet the turn ended because the separate browser met a CAPTCHA)."""
+    walls = [rec for rec in rt_records if not getattr(rec, "denied", False) and _site_blocked(rec)]
+    return bool(walls) and all(
+        str(getattr(rec, "capability", "")).startswith(_ISOLATED_PREFIXES) for rec in walls) and any(
+        getattr(rec, "ok", False) and str(getattr(rec, "capability", "")) in _USER_BROWSER_CAPS for rec in rt_records)
 
 
 def _stopping_blocker(rt_records: list[Any]) -> bool:
@@ -576,6 +651,7 @@ def _stopping_blocker(rt_records: list[Any]) -> bool:
       (the user's normal browser can still be used; Yaver never solves the CAPTCHA itself).
     - A user's denial of one tool is not a stop: it is a constraint (see CompletionLedger.denied).
     """
+    separate_only = isolated_wall_only(rt_records)
     for i, rec in enumerate(rt_records):
         data = getattr(rec, "data", None)
         data = data if isinstance(data, dict) else {}
@@ -586,9 +662,7 @@ def _stopping_blocker(rt_records: list[Any]) -> bool:
         later_nav_ok = any(
             getattr(r, "ok", False) and str(getattr(r, "capability", "")) in _NAVIGATION_CAPS
             for r in rt_records[i + 1:])
-        site_block = any(data.get(flag) for flag in _SITE_BLOCK_FLAGS) or (
-            not getattr(rec, "ok", False) and _GENUINE_BLOCKER_RE.search(str(getattr(rec, "summary_tr", "") or "")))
-        if site_block and not later_nav_ok:
+        if _site_blocked(rec) and not later_nav_ok and not separate_only:
             return True
     return False
 
@@ -690,6 +764,18 @@ class CompletionLedger:
         if self.last_reason in ("no_new_action", "stagnated"):
             nxt.stagnant = 1
         return nxt
+
+    def record_interruption(self, rt_records: list[Any], *, is_read_only=None,
+                            plan_items: list[dict[str, Any]] | None = None) -> None:
+        """Keep verified work when the provider fails mid-turn, so "devam" does not repeat it."""
+        self.evaluate("", rt_records, is_read_only=is_read_only, plan_items=plan_items)
+        # The brief shows only the latest evidence; state changes matter more than readings.
+        changed = {_fingerprint(r) for r in rt_records
+                   if not (callable(is_read_only) and is_read_only(str(getattr(r, "capability", "") or "")))}
+        self.evidence = dict(sorted(self.evidence.items(), key=lambda kv: kv[0] in changed))
+        self.open.setdefault("provider:interrupted", (
+            "Önceki tur sağlayıcı hatasıyla kesildi: doğrulanmış işlemleri yinelemeden isteğin kalan kısmını tamamla."))
+        self.last_reason = "provider_interrupted"
 
     def verified_subtasks(self) -> list[str]:
         """Never serialize a vanished defect message as a completed operation."""
@@ -822,6 +908,7 @@ class CompletionLedger:
         rt_records: list[Any],
         *,
         contract_gaps: dict[str, str],
+        tool_budget_stop: bool = False,
         plan_items: list[dict[str, Any]] | None = None,
         unresolved_items: list[dict[str, Any]] | None = None,
         is_read_only=None,
@@ -829,11 +916,16 @@ class CompletionLedger:
         has_pending_approval: bool = False,
         remaining_quota_pct: float | None = None,
         max_rounds: int = MAX_AUTONOMOUS_CONTINUATION_ROUNDS,
+        full_access: bool = False,
     ) -> ContinuationDecision:
         text = str(latest_text or "").strip()
+        untested_access = full_access and unfounded_access_claim(text, rt_records, self.user_prompt)
+        # Stateless providers (OpenAI API) start a continuation round without the previous answer; the ledger
+        # carries the latest report itself so completed steps are not rediscovered or redone.
+        self.last_report = text
         if cancelled or has_pending_approval:
             return ContinuationDecision(False, reason="cancelled_or_approval", blocker_detected=True)
-        if not rt_records:
+        if not rt_records and not untested_access:
             return ContinuationDecision(False, reason="no_tools_used")
         if _stopping_blocker(rt_records):
             return ContinuationDecision(False, reason="tool_blocker", blocker_detected=True)
@@ -882,7 +974,7 @@ class CompletionLedger:
             # If the agent marked a plan step blocked on round 0 WITHOUT any hard system/security blocker
             # (no Polkit/CAPTCHA/login/quota/tool denial), allow ONE autonomous strategy-switch continuation
             # instead of abandoning the task with open criteria!
-            has_hard_block = bool(_HARD_BLOCKER_RE.search(text))
+            has_hard_block = bool(_HARD_BLOCKER_RE.search(text)) and not isolated_wall_only(rt_records)
             if not has_hard_block and self.rounds == 0 and (found or contract_gaps):
                 plan_blocked = False
                 self._force_strategy_switch = True
@@ -893,7 +985,40 @@ class CompletionLedger:
                                             detected_issues=list(self.open.values()))
         # Criteria come only from the latest state, so whatever is open now is genuinely open.
         current = {c.key: c.title for c in found}
+        changed = any(getattr(r, "ok", False) and not (callable(is_read_only) and is_read_only(str(getattr(r, "capability", "") or "")))
+                      for r in rt_records)
+        if not declared_partial(text, changed=changed):
+            current.pop("text:partial", None)
         current.update(contract_gaps)
+        if untested_access:
+            current.pop("text:partial", None)
+            current["access:untested"] = (
+                "Yazma izni olmadığı söylendi ama hiçbir Yaver aracı denenip reddedilmedi. Salt okunur olan yalnız "
+                "sağlayıcının kendi kabuğu; Tam Yetki açık ve Yaver araçları yazabilir. İşe uygun aracı (gerekirse "
+                "araç aramasıyla bularak) gerçekten çağır ve sonucu doğrula.")
+        # One round only: if the user's own browser is blocked too, the next answer says so and the turn stops.
+        separate_wall = bool(current) and self.rounds == 0 and isolated_wall_only(rt_records)
+        if separate_wall:
+            current.pop("text:partial", None)
+            current["access:separate_browser"] = (
+                "Bot koruması yalnız Yaver'in ayrı tarayıcısında çıktı; kullanıcının kendi tarayıcısındaki sayfa açık. "
+                "Ayrı tarayıcıya dönme: aynı pencerede `desktop_*` araçlarıyla ekranı okuyup işi orada sürdür. "
+                "CAPTCHA orada da çıkarsa çözme, kullanıcıya bırak.")
+        asking = next((ln for ln in last_lines if _ASKS_PERMISSION_RE.search(ln)), "")
+        if (full_access and self.rounds == 0 and current and asking and not self.denied
+                and not _SYSTEM_PERMISSION_RE.search(asking)):
+            current.pop("text:partial", None)
+            current["access:asked_in_text"] = (
+                "Hiçbir araç reddedilmeden kullanıcıdan izin istendi; metinle izin isteme. İstenen işin parçası olan adımı ilgili "
+                "araçla dene: yetkiyi Yaver denetler, gerekiyorsa onay kartını kendisi açar. Reddedilirse başka yol arama.")
+        plan_all_done = bool(plan_items) and all(
+            str((p or {}).get("status") or "").lower() in ("completed", "skipped") for p in plan_items or [])
+        if tool_budget_stop and not current and not plan_all_done:
+            # The provider stopped the tool loop at its round/request limit: the answer is an interim report, not
+            # completion. Without a named gap the rest of the user's request itself stays open.
+            current[TOOL_BUDGET_CRITERION] = (
+                "Önceki bölüm sağlayıcının araç turu sınırında durdu: kullanıcının isteğinin kalan kısmını, "
+                "tamamlanan adımları TEKRARLAMADAN sürdür ve sonucu bağımsız doğrula.")
         closed = [k for k in self.open if k not in current]
         for k in closed:
             self.met[k] = self.checked_steps.get(k, self.open[k])
@@ -906,7 +1031,7 @@ class CompletionLedger:
                 r"(?i)\b(?:root|yönetici|yükseltilmiş)\s+(?:modu|yetkisi|izni)\w*", text):
             return ContinuationDecision(False, reason="authorization_boundary", blocker_detected=True,
                                         detected_issues=list(current.values()))
-        if _HARD_BLOCKER_RE.search(text):
+        if _HARD_BLOCKER_RE.search(text) and not separate_wall:
             return ContinuationDecision(False, reason="text_blocker", blocker_detected=True,
                                         detected_issues=list(current.values()))
         if last_lines and _USER_QUESTION_RE.search(last_lines[-1]) and not current:
@@ -1029,8 +1154,16 @@ class CompletionLedger:
             + "; ".join(denied_items) + "\n" if denied_items else "")
         web_hint = ("Kurtarılabilir arama/sayfa hatası var: alternatif sorgu, görünür tarayıcı veya güvenilir "
                     "başka kaynakla tamamla.\n" if web_recoverable else "")
+        goal = re.sub(r"\s+", " ", str(self.user_prompt or "")).strip()
+        goal_line = (f"Kullanıcının asıl isteği: {goal[:400]}{'…' if len(goal) > 400 else ''}\n" if goal else "")
+        report = re.sub(r"\n{3,}", "\n\n", str(getattr(self, "last_report", "") or "")).strip()
+        if len(report) > 1200:
+            report = report[:1200].rstrip() + "…"
+        report_block = (f"Önceki bölümün raporu (yapılanlar burada; bunları yineleme):\n{report}\n" if report else "")
         return (
             f"[GÖREV TAMAMLAMA — eksik kriterler için tur {self.rounds}/{budget}]\n"
+            f"{goal_line}"
+            f"{report_block}"
             f"Hâlâ AÇIK kriterler (yalnız bunlar için işlem yap):\n{open_lines}\n"
             f"Karşılanmış kriterler (yeniden doğrulama YAPMA, koru):\n{met_lines}\n"
             f"Bu görevde zaten doğrulanmış kanıtlar (yeniden okuma, ilerleme sayılmaz):\n{evidence_lines}\n"

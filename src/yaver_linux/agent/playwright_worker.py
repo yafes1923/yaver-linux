@@ -804,7 +804,8 @@ def main() -> int:
             return {
                 "ok": False,
                 "blocked_by_captcha": True,
-                "error": "Sayfada CAPTCHA / bot koruması tespit edildi; güvenlik politikası gereği aşılmadı.",
+                "error": "Sayfada CAPTCHA / bot koruması tespit edildi; güvenlik politikası gereği aşılmadı. "
+                         "Bu yalnız Yaver'in ayrı tarayıcısı: sayfa kullanıcının kendi tarayıcısında açılıyorsa işi orada sürdür.",
             }
         return {
             "ok": True,
@@ -1572,6 +1573,25 @@ def main() -> int:
             **({} if verified else {"error": "Dosya tarayıcı dosya girdi alanına eklenemedi."}),
         }
 
+    def describe_element(selector: str) -> dict:
+        if not pages:
+            return {"ok": False}
+        page = ensure_page()
+        loc = page.get_by_text(selector[5:].strip()) if selector.startswith("text=") else page.locator(selector)
+        if not loc.count():
+            return {"ok": False}
+        return loc.first.evaluate(
+            """(el) => {
+                const b = el.closest('button, a, input, [role=button]') || el;
+                const f = b.form || null;
+                const send = !!f && (b.type === 'submit' || b.type === 'image');
+                const typed = !!f && [...f.elements].some(e => e.value && (e.tagName === 'TEXTAREA' ||
+                    ['text', 'email', 'tel', 'password', 'number', 'date'].includes(e.type)));
+                return {ok: true, submits: send && typed && f.method === 'post',
+                        label: [b.innerText, b.tagName === 'INPUT' ? b.value : '', b.getAttribute('aria-label'), b.title]
+                            .filter(Boolean).join(' ').trim().slice(0, 160)};
+            }""", timeout=2000)
+
     def click_element(selector: str, expected_nav_generation: int | None = None) -> dict:
         page = ensure_page()
         meta = _active_meta()
@@ -1763,6 +1783,8 @@ def main() -> int:
                         str(params.get("file_path", "")),
                         params.get("expected_nav_generation"),
                     )
+                elif op == "describe_element":
+                    out = describe_element(str(params.get("selector", "")))
                 elif op == "click_element":
                     out = click_element(
                         str(params.get("selector", "")),

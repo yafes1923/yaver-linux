@@ -1341,7 +1341,7 @@ class DesktopInteractionService:
             ),
             CapabilitySpec(
                 name="interaction.portal_input",
-                title_tr="Portal onaylı klavye/fare/kaydırma girdisi",
+                title_tr="Klavye/fare/kaydırma girdisi (Portal)",
                 description_tr="Hedef uygulama (payload.target_app) için KDE portal izni gerekirse ister ve onay sonucu gelince sürer. shortcut için payload.combo kullan. Uygulama sonucunu yeniden oku.",
                 category="interaction",
                 risk=RiskLevel.MEDIUM,

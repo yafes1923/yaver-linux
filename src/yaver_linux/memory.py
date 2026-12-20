@@ -95,7 +95,8 @@ class MemoryWorker(QObject):
                     result['memory_updated']=saved.get('updated',False)
                     result['remembered'] = True
                 else:
-                    result['context'] = s.context(request['query'],request['conversation'])
+                    front = request.get('front_app')  # asked here, off the interface thread
+                    result['context'] = s.context(request['query'],request['conversation'],app=front() if callable(front) else '')
             elif op != 'refresh': raise MemoryError('Bilinmeyen hafıza işlemi.')
             result.update(scope=s.memory_scope(),history_scope=s.history_scope(),settings=s.settings(), memories=s.memories(request.get('memoryQuery',''),request.get('memoryOffset',0)),
                           conversations=s.conversations(request.get('historyQuery',''),request.get('historyOffset',0)))

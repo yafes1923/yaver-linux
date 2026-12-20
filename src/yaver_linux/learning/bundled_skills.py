@@ -55,6 +55,7 @@ CATEGORY_ORDER: tuple[str, ...] = (
     "desktop_customization",
     "gaming_drivers",
     "security_backup_recovery",
+    "documents_files_code",
 )
 
 
@@ -365,6 +366,57 @@ class BundledSkillLibrary:
                 anchored = anchored and bool(q_toks & {
                     "flatpak", "aur", "depo", "pacman", "apt", "dnf", "paket", "kurulum", "yazilim",
                 })
+            elif sk["slug"] == "pkg_integrity_verify":
+                # Generic words like "bozuk/dosya/doğrula" occur in CSV/report tasks; require package context.
+                anchored = anchored and bool(q_toks & {
+                    "paket", "pacman", "kurulu", "uygulama", "program", "butunluk", "rpm", "dpkg", "apt", "dnf", "yay", "paru", "alpm",
+                })
+            elif sk["slug"] == "doc_translate_preserve":
+                # Generic words like "belge/rapor/dosya/biçim" occur in ordinary reports; require translation intent.
+                anchored = anchored and bool(q_toks & {
+                    "cevir", "ceviri", "cevirisi", "cevirisini", "tercume", "translate",
+                    "ingilizce", "ingilizceye", "turkceye", "almanca", "almancaya", "fransizca", "dil",
+                })
+            elif sk["slug"] == "sec_snapshot_backup_status":
+                # Do not trigger local backup inspection for general web/concept research about Btrfs snapshots.
+                is_research_article = bool(q_toks & {"arastir", "rapor", "makale", "rehber", "nedir", "karsilastir"})
+                asks_local_backup = bool(
+                    q_toks & {
+                        "sistemim", "sistemimde", "sistemdeki", "bilgisayarimda", "bilgisayarimdaki",
+                        "bende", "durum", "durumu", "durumum", "kontrol", "listele", "mevcut",
+                    }
+                    or re.search(
+                        r"\b(?:geri\s+yukle|anlik\s+goruntu\s+(?:al|olustur|listele)|yedek\s+(?:al|durumu|kontrol))\b",
+                        q_norm,
+                    )
+                )
+                if is_research_article and not asks_local_backup:
+                    anchored = False
+                elif asks_local_backup and bool(q_toks & {"snapper", "limine", "snapshot"}):
+                    anchored = True
+                elif not bool(q_toks & {"yedek", "yedekleme", "snapshot", "snapper", "limine", "kurtarma", "anlik"}):
+                    anchored = False
+            # General rule: pure research/report/article writing queries must not pull in local
+            # diagnostic/maintenance skills unless the user actually asks to inspect or fix their machine.
+            if anchored and sk["slug"].startswith(("audio_", "pkg_", "sys_", "sec_")):
+                is_research_report_q = (
+                    bool(q_toks & {"arastir", "rapor", "makale", "rehber", "karsilastir", "mimari", "mimarisi", "mimarisini"})
+                    and bool(q_toks & {"kaynak", "kaynaklardan", "rapor", "makale", "md", "html", "pdf", "yaz", "hazirla", "arastir"})
+                )
+                asks_local_diag = bool(
+                    q_toks & {
+                        "sistemim", "sistemimde", "bilgisayarim", "bilgisayarimda", "bende", "benim",
+                        "gelmiyor", "calismiyor", "gitmiyor", "algilanmiyor", "bozuk", "hata", "cokme", "cokuyor",
+                        "yavas", "isiniyor", "doldu", "dolu", "kontrol", "tani", "tanila", "duzelt", "coz",
+                        "durum", "durumu", "durumum", "listele", "guncelle", "temizle", "bakim",
+                    }
+                    or re.search(
+                        r"\b(?:ses\s+yok|ses\s+gelmiyor|geri\s+yukle|anlik\s+goruntu\s+(?:al|listele))\b",
+                        q_norm,
+                    )
+                )
+                if is_research_report_q and not asks_local_diag:
+                    anchored = False
             if not anchored:
                 continue
             raw_score = kw_hits * 1.4 + title_hits * 0.65 + tag_hits * 0.5 + win_app_bonus

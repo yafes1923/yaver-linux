@@ -205,6 +205,10 @@ def compact_record_data(raw_data: dict[str, Any] | None) -> dict[str, Any]:
     return out
 
 
+CONSECUTIVE_IDENTICAL_CALL_LIMIT = 2
+_REPEATABLE_CALL_RE = re.compile(r"(?:wait|poll|sleep|scroll|press_key|next_page|tree_page)")
+
+
 @dataclass
 class TurnStrategyMonitor:
     """Bounded per-turn execution pattern, focus, completion, and frame-dedup tracker."""
@@ -232,8 +236,12 @@ class TurnStrategyMonitor:
     # Circuit breaker for ineffective identical inputs: signatures held until a fresh observation.
     blocked_inputs: dict[tuple[str, str], int] = field(default_factory=dict)
     breaker_trips: int = 0
+    # Loop guard for every provider: the same call with the same arguments, back to back.
+    last_call_signature: tuple[str, str] = ("", "")
+    consecutive_identical_calls: int = 0
     _opened_in_background_target: str = ""
     _nudged: set[str] = field(default_factory=set)
+    _guided: set[str] = field(default_factory=set)
 
     def reset(self) -> None:
         self.capabilities.clear()
@@ -258,8 +266,16 @@ class TurnStrategyMonitor:
         self.repeated_input_counts.clear()
         self.blocked_inputs.clear()
         self.breaker_trips = 0
+        self.last_call_signature = ("", "")
+        self.consecutive_identical_calls = 0
         self._opened_in_background_target = ""
         self._nudged.clear()
+        self._guided.clear()
+
+    def with_guide(self, capability: str, note: str) -> str:
+        """Add the working rules of the field this call opens (once per turn) to the trusted note."""
+        from .domain_guides import guides_for
+        return "\n".join(x for x in (note, guides_for(str(capability or ""), self._guided)) if x)
 
     def update_plan(
         self,
@@ -389,6 +405,27 @@ class TurnStrategyMonitor:
                 return self.REPEAT_LIMIT_NAV
         return self.REPEAT_LIMIT
 
+    def _consecutive_identical_guard(self, cap: str, digest: str, read_only: bool) -> dict[str, Any] | None:
+        """Refuse the third identical call in a row (same tool, same arguments, nothing in between).
+
+        A repeated identical call cannot return new information or make new progress; it is the signature of a
+        tool loop that burns rounds and tokens. Waiting/scrolling tools and physical desktop inputs (which have
+        their own effect-based breaker) are exempt. Any different call re-arms the chain.
+        """
+        sig = (cap, digest)
+        if not digest or sig != self.last_call_signature:
+            self.last_call_signature = sig
+            self.consecutive_identical_calls = 1
+            return None
+        self.consecutive_identical_calls += 1
+        if (self.consecutive_identical_calls <= CONSECUTIVE_IDENTICAL_CALL_LIMIT
+                or _REPEATABLE_CALL_RE.search(cap) or (cap.startswith("desktop.") and not read_only)):
+            return None
+        msg = (f"'{cap}' aynı argümanlarla art arda {self.consecutive_identical_calls}. kez istendi; çalıştırılmadı. "
+               "Önceki sonucu kullan; hedef değişmediyse farklı bir yöntem dene ya da gerçek engeli bildir.")
+        return {"ok": False, "verified": False, "not_executed": True, "repetition_blocked": True,
+                "repeat_count": self.consecutive_identical_calls, "error": msg, "summary": msg}
+
     def preflight(
         self,
         capability: str,
@@ -403,6 +440,9 @@ class TurnStrategyMonitor:
         twice the limit is a hard stop for the turn. Returns a tool result dict when blocked, else None.
         """
         cap = str(capability or "")
+        chain_block = self._consecutive_identical_guard(cap, str(arguments_digest or ""), read_only)
+        if chain_block is not None:
+            return chain_block
         if read_only or not cap.startswith("desktop.") or not arguments_digest:
             return None
         sig = (cap, str(arguments_digest))

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import re
 import threading
 import time
@@ -10,6 +11,7 @@ from typing import Any
 from PySide6.QtCore import QCoreApplication, QObject, Property, Qt, Signal, Slot, QThread
 
 from ..security import Mode, PolicyError
+from .control_presence import ControlPresence
 from .app_install import AppInstallService
 from .browser import BrowserAutomationService, evaluate_browser_backends
 from .clipboard import SmartClipboardService
@@ -73,7 +75,8 @@ class AgentService(QObject):
         self.registry = CapabilityRegistry()
         self.auth_engine = AuthorizationEngine(db_path=self.runtime_dir / "authorization.sqlite3")
         self.gate = PermissionGate(self.registry)
-        self.gate._auth_engine = self.auth_engine
+        self.gate.auth_engine = self.auth_engine
+        self.gate.target_reader = self.read_click_target
         self.files = FileOperationService(
             base_root=workspace_root,
             state_dir=self.runtime_dir,
@@ -121,10 +124,13 @@ class AgentService(QObject):
             screen_allowed=screen_allowed,
             input_start=self.requestPortalInput,
             input_allowed=lambda: self._mode is Mode.ROOT,
-
+            native_kwin=True,
         )
         self.portal_input.focused_target = self.desktop_backend.focused_target
-        self.desktop_backend._default_workspace_getter = lambda: str(self.workspace_root or (self.runtime_dir / "workspace"))
+        self.control_presence = ControlPresence(available=lambda: (
+            os.environ.get("QT_QPA_PLATFORM", "") != "offscreen" and self.desktop_backend.native_windows))
+        self.portal_input.presence_marker = self.control_presence
+        self.desktop_backend._default_workspace_getter = lambda: str(self.effective_workspace)
         self.interaction.portal_action_handler = self.desktop_backend.portal_action
         self.desktop.desktop_backend = self.desktop_backend
         self.browser = BrowserAutomationService(
@@ -132,8 +138,11 @@ class AgentService(QObject):
             idle_timeout_s=30.0,
             workspace_root=workspace_root,
         )
+        self.browser.default_workspace = self.runtime_dir.parent / "workspace"
         self.media = MprisMediaService()
         self.documents = ArchiveAndDocumentService(self.files, gui_invoke=self._invoke_on_gui)
+        from .format_convert import FormatConversionService
+        self.converter = FormatConversionService(self.files)
         self.app_install = AppInstallService(
             desktop_service=self.desktop,
             package_service=package_service,
@@ -247,6 +256,7 @@ class AgentService(QObject):
             preferences_getter=preferences_getter,
         )
         self.media_generation.resource_budget = self.resource_budget
+        self.media_generation._file_service = self.files
         self.multi_agent = MultiAgentOrchestrator(self, budget=self.resource_budget)
         from .guardian import GuardianService
         from .automation import AutomationService
@@ -256,6 +266,7 @@ class AgentService(QObject):
             else self.runtime_dir
         )
         self.guardian = GuardianService(auto_dir)
+        self.files.threat_feeds = lambda: getattr(self.guardian, "feed_manager", None)
         self.guardian.bind_learning_profiler(self.guardian_profiler)
         self.guardian.bind_privileged_smart_inspector(
             lambda: self.system_ops.inspect_privileged_hardware_info(target="smart_nvme")
@@ -290,6 +301,7 @@ class AgentService(QObject):
         self.automation.register_capabilities(self.registry)
         self.guardian.register_capabilities(self.registry)
         self.documents.register_capabilities(self.registry)
+        self.converter.register_capabilities(self.registry)
         self.app_install.register_capabilities(self.registry)
         self.kde_personalize.register_capabilities(self.registry)
         self.clipboard.register_capabilities(self.registry)
@@ -316,6 +328,7 @@ class AgentService(QObject):
         self._step_rows: list[dict[str, Any]] = []
         self._last_outcome: ExecutionOutcome | None = None
         self._last_adaptive_result: Any = None
+        self.last_plan_step: tuple[str, str, dict] = ('', '', {})  # plan, capability and data behind the latest result
         self._session_context: dict[str, Any] = {}
         self._active_conversation_id: str = ""
         self._workspace_root = str(workspace_root.resolve()) if workspace_root else ""
@@ -892,7 +905,7 @@ class AgentService(QObject):
                             "type": "array",
                             "minItems": 1,
                             "maxItems": 10,
-                            "items": {
+                            "items": {"x_model": {"type": "object", "description": "setting/value/provider/rank"}, 
                                 "type": "object",
                                 "required": ["setting"],
                                 # Same names/values as the top-level fields; the handler validates each item.
@@ -1287,7 +1300,7 @@ class AgentService(QObject):
                             "items": {
                                 "type": "object",
                                 "properties": {
-                                    "step": {"type": "string", "maxLength": 160},
+                                    "step": {"type": "string", "maxLength": 400},
                                     "verify_with": {"type": "string", "maxLength": 96,
                                                     "description": "Sonucu doğrulayan Yaver yetenek adı. Bu alan araç çalıştırmaz."},
                                     "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "blocked", "skipped"]},
@@ -1301,15 +1314,15 @@ class AgentService(QObject):
                             "items": {
                                 "type": "object",
                                 "properties": {
-                                    "hypothesis": {"type": "string", "maxLength": 180},
+                                    "hypothesis": {"type": "string", "maxLength": 400},
                                     "status": {"type": "string", "enum": ["testing", "confirmed", "ruled_out"]},
-                                    "evidence": {"type": "string", "maxLength": 160},
+                                    "evidence": {"type": "string", "maxLength": 400},
                                 },
                                 "required": ["hypothesis", "status"],
                             },
                             "maxItems": 8,
                         },
-                        "note": {"type": "string", "maxLength": 240},
+                        "note": {"type": "string", "maxLength": 600},
                     },
                     "additionalProperties": False,
                 },
@@ -1472,6 +1485,11 @@ class AgentService(QObject):
     def workspace_root(self) -> str:
         return self._workspace_root
 
+    @property
+    def effective_workspace(self) -> Path:
+        """Where files really go: the owner's chosen folder, else Yaver's own workspace."""
+        return Path(self._workspace_root) if self._workspace_root else self.runtime_dir.parent / "workspace"
+
     @workspace_root.setter
     def workspace_root(self, value: str | Path | None) -> None:
         if value:
@@ -1556,6 +1574,16 @@ class AgentService(QObject):
         """Return safely preserved interrupted tasks (never auto-replayed)."""
         return self.task_context.list_interrupted(conversation_id=conversation_id)
 
+    def read_click_target(self, capability: str, params: dict) -> dict:
+        """The control a click would press, read from the page or the screen; {} when there is nothing to read."""
+        try:
+            if capability == "browser.click_element":
+                return self.browser.describe_element(str(params.get("selector") or ""))
+            backend = getattr(self.desktop, "desktop_backend", None) or getattr(self, "desktop_backend", None)
+            return backend.read_click_target(capability, params) if backend is not None else {}
+        except Exception:
+            return {}
+
     def begin_task_scope(
         self,
         *,
@@ -1564,6 +1592,7 @@ class AgentService(QObject):
         mode: Mode | None = None,
         origin: TrustBoundary = TrustBoundary.USER,
         provider: str = "",
+        answered: str = "",
     ):
         """Merkezi Tam Yetki V3 görev kapsamı başlatır veya devam turunda korur."""
         eff_mode = mode if mode is not None else self._mode
@@ -1573,6 +1602,7 @@ class AgentService(QObject):
             mode=eff_mode,
             origin=origin,
             provider=provider,
+            answered=answered,
         )
 
     def mark_injection_tainted(self, conversation_id: str, reason: str, *, provider: str = "") -> None:
@@ -1920,6 +1950,29 @@ class AgentService(QObject):
             spec.risk, time.monotonic(), workspace_root=self.workspace_root,
         )
 
+    def local_convert_plan(self, text: str, plan_id: str) -> ExecutionPlan | None:
+        """Plan for a literal conversion request whose files exist; runs in the background under the normal policy."""
+        from .format_convert import CATEGORY, format_of, parse_request
+        params = parse_request(text)
+        if params is None:
+            return None
+        boundary = Path(self.workspace_root).resolve() if self.workspace_root else self.files.root.resolve()
+        try:
+            items = self.converter.expand_sources(params["sources"], params.get("source_format", ""), boundary)
+        except PolicyError:
+            return None  # the agent can search for the file
+        # An impossible route or a missing tool is also answered here: the converter already knows the exact reason.
+        video = any(CATEGORY.get(format_of(p.name)) == "video" for p in items)
+        if sum(p.stat().st_size for p in items) > (20 if video else 60) * 1024 ** 2:
+            return None  # long work belongs to the cancellable agent turn, not to the short local plan
+        spec = self.registry.get("convert.files")
+        validated = self.registry.validate_params("convert.files", params)
+        return ExecutionPlan(
+            plan_id, spec.title_tr, spec.title_tr, self._mode.value,
+            (ActionPlanStep("convert", "convert.files", spec.title_tr, validated, timeout_s=110.0, max_retries=0),),
+            spec.risk, time.monotonic(), workspace_root=self.workspace_root,
+        )
+
     @Slot(str)
     def approvePlan(self, digest: str = "") -> None:
         if not self._plan or not self._awaiting_approval or self._busy:
@@ -2134,6 +2187,7 @@ class AgentService(QObject):
                 self._session_context["last_app"] = str(outcome.artifacts["app_id"])
         for sr in outcome.step_results:
             if sr.state == StepState.COMPLETED and isinstance(sr.data, dict):
+                self.last_plan_step = (plan.plan_id, sr.capability, sr.data)
                 app_name = sr.data.get("app_id") or sr.data.get("app_name") or sr.data.get("desktop_id")
                 if sr.capability in ("desktop.launch_app", "desktop.focus_app") and app_name:
                     self._session_context["last_app"] = str(app_name)
@@ -2179,6 +2233,7 @@ class AgentService(QObject):
         self.cancel()
         if self._worker_thread is not None and self._worker_thread.is_alive():
             self._worker_thread.join(timeout=2.0)
+        self.control_presence.close()
         self.desktop_backend.close()
         self.generated_apps.close()
         self.portal_input.close()

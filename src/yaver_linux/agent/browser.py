@@ -93,6 +93,8 @@ class BrowserAutomationService:
         self.idle_timeout_s = idle_timeout_s
         self.preferred_backend = backend  # "auto" | "playwright" | "qtwebengine"
         self.workspace_root: Path | None = Path(workspace_root).resolve() if workspace_root else None
+        # Yaver's own output folder. It may live under a dot directory (.runtime), which is not a private folder.
+        self.default_workspace: Path | None = None
         self._active_backend: str = ""
         self._proc: subprocess.Popen | None = None
         self._lock = threading.Lock()
@@ -586,8 +588,9 @@ class BrowserAutomationService:
             allowed_roots = [ws]
             if default_yaver_ws.exists() and default_yaver_ws not in allowed_roots:
                 allowed_roots.append(default_yaver_ws)
-            if self.workspace_root and self.workspace_root not in allowed_roots:
-                allowed_roots.append(self.workspace_root)
+            for extra in (self.workspace_root, self.default_workspace.resolve() if self.default_workspace else None):
+                if extra and extra not in allowed_roots:
+                    allowed_roots.append(extra)
             if not any(resolved == root or root in resolved.parents for root in allowed_roots):
                 raise PolicyError(f"Tarayıcı dosya yüklemesi yalnızca aktif çalışma alanı ({ws}) veya Yaver üretim klasöründeki dosyalara izin verir.")
         if not resolved.is_file():
@@ -620,17 +623,14 @@ class BrowserAutomationService:
             raise PolicyError("Önizleme dosyası bulunamadı.") from None
         home_resolved = Path.home().resolve()
         default_yaver_ws = home_resolved / ".local" / "share" / "yaver-linux" / "workspace"
-        allowed_roots = [r for r in (ws, default_yaver_ws if default_yaver_ws.exists() else None, home_resolved) if r is not None]
-        inside = None
-        for root in allowed_roots:
-            try:
-                inside = (root, resolved.relative_to(root))
-                break
-            except ValueError:
-                continue
-        if inside is None:
+        own_ws = self.default_workspace.resolve() if self.default_workspace else None
+        allowed_roots = [r for r in (ws, own_ws, default_yaver_ws if default_yaver_ws.exists() else None, home_resolved)
+                         if r is not None]
+        inside = [resolved.relative_to(root) for root in allowed_roots if resolved.is_relative_to(root)]
+        if not inside:
             raise PolicyError("Yerel önizleme yalnız çalışma alanındaki veya ev klasöründeki dosyaları açar.")
-        if any(part.startswith(".") for part in inside[1].parts):
+        # Hidden is judged inside the folder the file belongs to: a workspace may itself sit below a dot directory.
+        if all(any(part.startswith(".") for part in rel.parts) for rel in inside):
             raise PolicyError("Gizli klasördeki dosyalar önizleme olarak açılmaz.")
         st = resolved.stat()
         if not resolved.is_file() or st.st_uid != os.getuid():
@@ -788,6 +788,13 @@ class BrowserAutomationService:
             "url": res.get("url", ""),
             "summary": f"Dosya ekleme doğrulandı ({selector}: {resolved.name}, {resolved.stat().st_size} bayt).",
         }
+
+    def describe_element(self, selector: str) -> dict[str, Any]:
+        """What this element says and whether pressing it sends a filled-in form; {} without an open page."""
+        if not selector or self._proc is None:
+            return {}
+        res = self._call("describe_element", {"selector": selector}, timeout_s=4.0)
+        return {"label": str(res.get("label") or ""), "submits": bool(res.get("submits"))} if res.get("ok") else {}
 
     def click_element(
         self,

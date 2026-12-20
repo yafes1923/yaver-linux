@@ -9,6 +9,7 @@ _MANAGED_SERVICES = {
     'tavily-search': 'tavilyConfigured',
     'openai-stt': 'sttApiConfigured',
     'openai-api': 'openaiApiConfigured',
+    'openrouter-free': 'openrouterFreeConfigured',
     'google-cloud-tts': 'chirp3ApiConfigured',
 }
 
@@ -55,6 +56,8 @@ class IntegrationSettings(QObject):
     def sttConfigured(self): return self.preferences.values.get('sttApiConfigured',False)
     @Property(bool,notify=changed)
     def openaiApiConfigured(self): return self.preferences.values.get('openaiApiConfigured',False)
+    @Property(bool,notify=changed)
+    def openrouterFreeConfigured(self): return self.preferences.values.get('openrouterFreeConfigured',False)
     @Property(bool,notify=changed)
     def chirp3ApiConfigured(self): return self.preferences.values.get('chirp3ApiConfigured',False)
     @Slot(str,str)

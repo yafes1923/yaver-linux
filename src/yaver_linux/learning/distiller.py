@@ -15,7 +15,8 @@ from dataclasses import dataclass, field
 import re
 from typing import Any
 
-from ..plain_turkish import humanize_capability, humanize_error, humanize_error_category, strip_technical_jargon
+from ..plain_turkish import capitalize_tr, humanize_capability, humanize_error, humanize_error_category, strip_technical_jargon
+from .procedures import build_safe_procedure_template, shorter_way
 from .store import LearningStore
 from .turkish_nlp import normalize_turkish_text, strip_internal_prompt_context, turkish_light_stem
 
@@ -416,7 +417,7 @@ class LearningDistiller:
                                   else ({"cap": fail_working} if paired else method))
                 scope = _clean_scope(f"{failed_cap}->{fail_working or 'alt'}")
                 failed_tr = humanize_capability(failed_cap)
-                failed_cap_title = (failed_tr[0].upper() + failed_tr[1:]) if failed_tr else "İlgili işlem"
+                failed_cap_title = capitalize_tr(failed_tr) if failed_tr else "İlgili işlem"
                 alt_plain = humanize_capability(fail_working) if fail_working else strip_technical_jargon(alt_cap, max_len=140)
                 if ep.had_untrusted_input:
                     # The error text may echo page content; keep only the deterministic category.
@@ -488,14 +489,63 @@ class LearningDistiller:
             own = _own_experience(ep, verified_tools)
             technique = next((t for t in verified_tools if _verified_technique(t)), None)
             cap_set_pre = set(unique_caps)
+            proc_tpl = build_safe_procedure_template(
+                verified_tools,
+                goal_signature=ep.goal_signature,
+                had_untrusted_input=ep.had_untrusted_input,
+            )
+            _OFFICE_CONVERT_CAPS = frozenset({
+                "office.create_document", "office.export_pdf", "office.create_spreadsheet",
+                "office.create_presentation", "convert.files", "documents.combine_pdf", "files.scan_threats",
+            })
+            _SYS_DIAG_CAPS = frozenset({
+                "system.process_network_usage", "system.diagnose_network_dns", "system.network_quality",
+                "system.diagnose_performance", "system.coredump_inspect", "system.journal_query",
+                "system.storage_health", "system.processes_inspect", "system.services_inspect",
+            })
+            has_research_report = bool(
+                (cap_set_pre & {"web.search", "web.read_pages", "web.read_page", "web.inspect_video_transcript"})
+                and (cap_set_pre & {"files.write_text", "office.create_document", "browser.open_local_preview"})
+            )
+            patch_count = sum(1 for c in ok_caps if c == "files.patch_text")
+            is_bloated_turn = bool(
+                ep.continuation_rounds > 0
+                or len(ep.tool_chain) >= 20
+                or patch_count >= 4
+            )
             has_concrete_recipe = bool(
                 preview
                 or technique
+                or has_research_report
                 or (cap_set_pre & {"packages.install_user_release", "packages.build_user_release_from_source", "packages.update_user_release", "packages.run_user_release"})
-                or (cap_set_pre & {"system.process_network_usage", "system.diagnose_network_dns", "system.network_quality"})
+                or (cap_set_pre & _SYS_DIAG_CAPS)
+                or (cap_set_pre & _OFFICE_CONVERT_CAPS)
                 or any(c.startswith("kde.") and c != "kde.inspect_desktop" for c in cap_set_pre)
             )
-            if unique_caps and (has_concrete_recipe or (ep.outcome_class == "first_attempt_success" and len(unique_caps) >= 2)):
+            if is_bloated_turn and not preview:
+                # Never promote a slow/bloated multi-round or patch-storm turn as an active "fast method";
+                # extract only a concise efficiency note as a candidate so the slow path is not imitated.
+                eff_tip = shorter_way(verified_tools).strip()
+                if eff_tip:
+                    eff_scope = _clean_scope(f"efficiency:{_extract_domain_scope(ep.goal_signature, ep.domain_tags, verified_tools)}")
+                    eff_res = self.store.upsert_lesson(
+                        kind="working_method",
+                        scope_key=eff_scope,
+                        title_tr="Daha verimli tamamlama notu",
+                        lesson_tr=eff_tip.lstrip(),
+                        alternative_tr="",
+                        source_origin="verified_episode",
+                        provider_origin=ep.provider or "shared",
+                        trust_tier="verified_auto" if own else "untrusted_candidate",
+                        status="candidate",
+                        alpha_delta=1.0,
+                        episode_id=episode_id,
+                    )
+                    if eff_res.get("ok"):
+                        created_ids.append(str(eff_res["id"]))
+                    elif eff_res.get("quarantined"):
+                        quarantined_ids.append(str(eff_res["id"]))
+            elif unique_caps and (has_concrete_recipe or (ep.outcome_class == "first_attempt_success" and len(unique_caps) >= 2)):
                 scope = _extract_domain_scope(ep.goal_signature, ep.domain_tags, verified_tools)
                 _domain_tr_map = {
                     "files": "dosya ve klasör",
@@ -514,7 +564,7 @@ class LearningDistiller:
                 method = _method_tool(verified_tools)
                 primary_capability = str(method.get("cap") or method.get("capability"))
                 primary_tr = humanize_capability(primary_capability)
-                primary_title = (primary_tr[0].upper() + primary_tr[1:]) if primary_tr else "Doğrulanmış işlem"
+                primary_title = capitalize_tr(primary_tr) if primary_tr else "Doğrulanmış işlem"
                 human_steps = list(dict.fromkeys(
                     h for h in (humanize_capability(c) for c in unique_caps[:6])
                     if h and h != "ilgili işlem"
@@ -572,12 +622,54 @@ class LearningDistiller:
                                 " Kaynaktan derlemede isteğe bağlı özellik gerekiyorsa "
                                 "`packages.build_user_release_from_source` çağrısında `features` parametresini belirt."
                             )
+                    lesson_body += shorter_way(verified_tools)
                 elif cap_set & {"system.process_network_usage", "system.diagnose_network_dns", "system.network_quality"}:
                     scope = "system:headless_network_diagnostics"
                     primary_title = "Ekransız ağ ve süreç trafiği teşhis yöntemi"
                     lesson_body = (
                         "Ağ hızı, gecikme, DNS ve süreç başına trafik ölçümünde ekran paylaşımı veya Sistem Monitörü "
                         "açmadan doğrudan yerel ağ teşhis ve soket araçlarını kullan; sonucu canlı ölçümlerle doğrula."
+                    ) + shorter_way(verified_tools)
+                elif cap_set & _SYS_DIAG_CAPS:
+                    scope = "system:diagnostic_verification_workflow"
+                    primary_title = "Sistem ve donanım tanılama yöntemi"
+                    lesson_body = (
+                        f"Sistem ve günlük tanılama görevinde doğrulanmış adım sırası: {steps}. "
+                        "Önce yerel salt-okunur ölçüm ve günlük araçlarını kullan, sonucu canlı sistem durumuyla doğrula."
+                    ) + shorter_way(verified_tools)
+                elif cap_set & _OFFICE_CONVERT_CAPS and (cap_set & {"web.search", "web.read_page", "web.read_pages", "web.inspect_video_transcript"}):
+                    scope = "research:web_to_document_workflow"
+                    primary_title = "İnternet araştırması ve belge üretme yöntemi"
+                    lesson_body = (
+                        f"Araştırma ve belge üretimi görevinde doğrulanmış adım sırası: {steps}. "
+                        "Birden çok kaynağı `web.read_pages` ile toplu oku, yalnızca doğrulanan bilgileri belgeye yaz. "
+                        + _quality_criterion(method)
+                        + shorter_way(verified_tools)
+                    )
+                elif has_research_report:
+                    scope = "research:web_to_report_workflow"
+                    primary_title = "İnternet araştırması ve rapor üretme yöntemi"
+                    lesson_body = (
+                        "İnternet araştırması ve rapor görevinde kaynakları `web.read_pages` ile toplu oku, "
+                        "Markdown/HTML çıktıyı tek geçişte eksiksiz yaz; yalnız görselli veya önizleme istenen "
+                        "raporlarda yerel önizlemeyi tüm düzenlemeler bittikten sonra doğrula."
+                        + shorter_way(verified_tools)
+                    )
+                elif cap_set & _OFFICE_CONVERT_CAPS:
+                    scope = (
+                        "files:security_scan_workflow"
+                        if "files.scan_threats" in cap_set
+                        else "office:document_convert_verify"
+                    )
+                    primary_title = (
+                        "Klasör ve dosya güvenlik taraması yöntemi"
+                        if "files.scan_threats" in cap_set
+                        else "Belge ve dosya dönüştürme doğrulama yöntemi"
+                    )
+                    lesson_body = (
+                        f"Belge, dosya dönüştürme veya güvenlik taraması görevinde doğrulanmış adım sırası: {steps}. "
+                        + _quality_criterion(method)
+                        + shorter_way(verified_tools)
                     )
                 elif any(c.startswith("kde.") and c != "kde.inspect_desktop" for c in cap_set):
                     scope = "kde:reversible_customization_workflow"
@@ -585,14 +677,34 @@ class LearningDistiller:
                     lesson_body = (
                         "KDE Plasma görünüm veya panel değişikliğinden önce mevcut durumu oku, değişikliği doğrulanmış "
                         "araçlarla uygula, canlı Plasma yapılandırmasından yeniden okuyarak doğrula ve geri alma yolunu koru."
-                    )
+                    ) + shorter_way(verified_tools)
                 else:
                     if tr_tags:
                         area_str = ", ".join(tr_tags)
                         area_str = area_str[0].upper() + area_str[1:]
-                        lesson_body = f"{area_str} görevinde doğrulanan adım sırası: {steps}. " + _quality_criterion(method)
+                        lesson_body = f"{area_str} görevinde doğrulanan adım sırası: {steps}. " + _quality_criterion(method) + shorter_way(verified_tools)
                     else:
-                        lesson_body = f"Benzer görevde doğrulanan adım sırası: {steps}. " + _quality_criterion(method)
+                        lesson_body = f"Benzer görevde doğrulanan adım sırası: {steps}. " + _quality_criterion(method) + shorter_way(verified_tools)
+                has_verified_research_report = bool(
+                    has_research_report
+                    and (
+                        not ep.had_untrusted_input
+                        or bool(cap_set_pre & {"browser.open_local_preview", "browser.verify_preview_images", "office.create_document"})
+                    )
+                )
+                promote_direct = bool(
+                    preview
+                    or has_verified_research_report
+                    or (technique and len(unique_caps) <= 2)
+                    or (not ep.had_untrusted_input and own and (
+                        has_concrete_recipe or (proc_tpl is not None and bool(proc_tpl.get("shorter_way_tr")))
+                    ))
+                )
+                desired_status = (
+                    "active"
+                    if (preview or has_verified_research_report)
+                    else (("active" if own else target_status) if promote_direct else "candidate")
+                )
                 res = self.store.upsert_lesson(
                     kind="working_method",
                     scope_key=scope,
@@ -601,15 +713,22 @@ class LearningDistiller:
                     alternative_tr="browser.verify_preview_images" if preview else primary_capability,
                     source_origin="verified_episode",
                     provider_origin=ep.provider or "shared",
-                    trust_tier="verified_auto" if (preview or own) else "untrusted_candidate",
-                    # A bare tool chain without a concrete technique is only a candidate until it repeats
-                    # (alpha >= 3 promotes it); the old engine filled the store with such templates (2026-12-13).
-                    status="active" if preview else (
-                        ("active" if own else target_status) if technique and len(unique_caps) <= 2 else "candidate"
-                    ),
+                    trust_tier="verified_auto" if (preview or has_verified_research_report or own) else "untrusted_candidate",
+                    status=desired_status,
                     alpha_delta=1.0,
                     episode_id=episode_id,
                 )
+                if res.get("ok") and res.get("action") == "reinforced" and res.get("status") == "candidate" and own:
+                    try:
+                        with self.store._lock:
+                            row_chk = self.store._conn.execute(
+                                "SELECT alpha, trust_tier FROM learned_lessons WHERE id=?",
+                                (str(res["id"]),),
+                            ).fetchone()
+                        if row_chk is not None and str(row_chk["trust_tier"]) == "verified_auto" and float(row_chk["alpha"]) >= 3.0:
+                            self.store.set_lesson_state(str(res["id"]), status="active")
+                    except Exception:
+                        pass
                 if res.get("ok"):
                     created_ids.append(str(res["id"]))
                 elif res.get("quarantined"):
@@ -628,7 +747,7 @@ class LearningDistiller:
                 if err_cat in ("missing_dependency", "unsupported_capability", "infrastructure_defect"):
                     scope = _clean_scope(f"err:{failed_cap}:{err_cat}")
                     cap_tr = humanize_capability(failed_cap)
-                    cap_title = (cap_tr[0].upper() + cap_tr[1:]) if cap_tr else "İlgili işlem"
+                    cap_title = capitalize_tr(cap_tr) if cap_tr else "İlgili işlem"
                     cat_tr = humanize_error_category(err_cat)
                     reason_plain = humanize_error(err_reason, fallback=cat_tr, max_len=160)
                     res = self.store.upsert_lesson(

@@ -403,6 +403,170 @@ def _convert_image_format(src_path: Path, dst_path: Path, fmt: str) -> Path:
         return dst_path
 
 
+_MODEL_KEYS = ("model", "modelId", "model_id", "modelName", "model_name", "modelSlug", "model_slug", "imageModel",
+               "image_model")
+_VERSION_KEYS = ("modelVersion", "model_version", "version")
+_IMAGE_MODEL_RE = re.compile(r"image|imagen|banana|dall", re.I)
+
+
+def _first_text(data: Any, keys: tuple[str, ...]) -> str:
+    if isinstance(data, dict):
+        for k in keys:
+            v = data.get(k)
+            if isinstance(v, (str, int, float)) and not isinstance(v, bool) and str(v).strip():
+                return " ".join(str(v).split())[:80]
+    return ""
+
+
+def _embedded_generator(path: Path) -> str:
+    """Generator named by the image's own C2PA record ("ChatGPT gpt-image"), '' when the file carries none.
+
+    Only this structured field counts; the pixels and free text are never used to guess a model.
+    """
+    try:
+        data = path.read_bytes() if path.stat().st_size <= 64 * 1024 * 1024 else b""
+    except OSError:
+        return ""
+    at = data.find(b"\x6dsoftwareAgent")  # CBOR text key, 13 bytes
+    if at < 0:
+        return ""
+    pos = at + 14
+
+    def short_text(i: int) -> tuple[str, int] | None:
+        if i >= len(data):
+            return None
+        head = data[i]
+        if 0x60 <= head <= 0x77:
+            size, i = head - 0x60, i + 1
+        elif head == 0x78 and i + 1 < len(data):
+            size, i = data[i + 1], i + 2
+        else:
+            return None
+        raw = data[i:i + size]
+        try:
+            return (raw.decode("utf-8"), i + size) if len(raw) == size else None
+        except UnicodeDecodeError:
+            return None
+
+    fields: dict[str, str] = {}
+    if pos < len(data) and 0xA0 <= data[pos] <= 0xB7:
+        count, pos = data[pos] - 0xA0, pos + 1
+        for _ in range(count):
+            key = short_text(pos)
+            value = short_text(key[1]) if key else None
+            if value is None:
+                break
+            fields[key[0]], pos = value
+    else:
+        single = short_text(pos)
+        fields["name"] = single[0] if single else ""
+    text = " ".join(x for x in (fields.get("name"), fields.get("version")) if x)
+    return text[:80] if text.isprintable() else ""
+
+
+def _card_title(text: str, limit: int = 600) -> str:
+    """Whole description for the card; a very long one ends at a word, never inside it."""
+    clean = " ".join(str(text or "").split())
+    if len(clean) <= limit:
+        return clean
+    return clean[:limit].rsplit(" ", 1)[0].rstrip(",;:.") + "…"
+
+
+def _agy_image_model(update: dict[str, Any]) -> str:
+    """Araç sonucunun yapısal alanındaki görsel modeli. Sohbet modeli ve serbest metin kanıt sayılmaz."""
+    stack: list[Any] = [update]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            found = _first_text(cur, _MODEL_KEYS)
+            if found and _IMAGE_MODEL_RE.search(found):
+                return found
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return ""
+
+
+class _LineReader:
+    """Alt sürecin satırlarını kendi tamponuyla okur. `select` + `readline` birlikte kullanılınca Python tamponunda
+    kalan satır görülmez; biten bir tur zaman aşımına kadar beklenirdi."""
+
+    def __init__(self, stream: Any) -> None:
+        self._fd = stream.fileno()
+        self._buf = bytearray()
+        self._scanned = 0
+        self.eof = False
+
+    def readline(self, timeout: float) -> bytes | None:
+        while True:
+            end = self._buf.find(b"\n", self._scanned)
+            if end >= 0:
+                line = bytes(self._buf[:end])
+                del self._buf[:end + 1]
+                self._scanned = 0
+                return line
+            self._scanned = len(self._buf)
+            if self.eof or not select.select([self._fd], [], [], timeout)[0]:
+                return None
+            chunk = os.read(self._fd, 1 << 16)
+            self.eof = not chunk
+            self._buf += chunk
+
+
+def _codex_image_failure(failure: Any) -> Exception:
+    """`imageGeneration` hatası; kota sınırıysa görsel kapsamlı kota hatası (sohbet kotasından ayrı)."""
+    if isinstance(failure, dict) and failure.get("type") == "usageLimitExceeded":
+        from ..providers.quota_state import ProviderQuotaError
+        return ProviderQuotaError("codex", "image model quota exceeded", reset_ts=float(failure.get("resetsAt") or 0))
+    return RuntimeError(f"Codex görsel üretim hatası: {failure}")
+
+
+def _unpack_generated(out: tuple) -> tuple[Path, str, dict[str, Any]]:
+    return out[0], out[1], dict(out[2]) if len(out) > 2 and isinstance(out[2], dict) else {}
+
+
+def _generation_record(prov: str, meta: dict[str, Any], duration_ms: float, attempts: int = 1) -> dict[str, Any]:
+    """Görselin gerçek üretim bilgisi. Yalnız sağlayıcının bildirdiği değerler; bildirilmeyen alan boş kalır."""
+    plan = str(meta.get("plan") or "").strip()
+    subscription = prov == "antigravity_acp" or meta.get("auth") == "chatgpt"
+    if plan:
+        usage = f"Abonelik kotası ({plan})"
+    elif subscription:
+        usage = "Hesap oturumu kotası (plan doğrulanamadı)"
+    else:
+        usage = "doğrulanamadı"
+    return {
+        "provider": prov,
+        "provider_label": "Google · Antigravity" if prov == "antigravity_acp" else "OpenAI · Codex",
+        "model": str(meta.get("model") or ""),
+        "model_version": str(meta.get("model_version") or ""),
+        "embedded_generator": str(meta.get("embedded") or ""),
+        "duration_ms": int(round(duration_ms)),
+        "attempts": int(attempts),
+        "usage_type": usage,
+    }
+
+
+def _generation_lines(g: dict[str, Any]) -> list[str]:
+    if g["model"]:
+        model = f"Model: {g['model']} · Sürüm: {g['model_version'] or 'sağlayıcı ayrıca bildirmedi'}"
+    elif g["model_version"]:
+        model = f"Model: sağlayıcı bildirmedi · Sürüm: {g['model_version']}"
+    elif g.get("embedded_generator"):
+        model = f"Model: {g['embedded_generator']} (görselin kendi üretim kaydı)"
+    else:
+        model = "Model ve sürüm: sağlayıcı bildirmedi"
+    secs = f"{g['duration_ms'] / 1000:.1f}".replace(".", ",")
+    extra = f" ({g['attempts']} deneme)" if g["attempts"] > 1 else ""
+    return [f"Sağlayıcı: {g['provider_label']}", model, f"Üretim süresi: {secs} sn{extra}",
+            f"Kullanım türü: {g['usage_type']}"]
+
+
+def _generation_note(g: dict[str, Any]) -> str:
+    return (f"Üretim bilgisi (görsel kartında gösteriliyor): {'; '.join(_generation_lines(g))}. "
+            "Bildirilmeyen model veya sürümü tahmin etme.")
+
+
 def _generate_via_codex_subscription(
     prompt: str,
     *,
@@ -411,20 +575,24 @@ def _generate_via_codex_subscription(
     transparent_background: bool = False,
     timeout_s: float = 110.0,
     cancel_event=None,
-) -> tuple[Path, str]:
+) -> tuple[Path, str, dict[str, Any]]:
     """Mevcut ChatGPT Plus aboneliği üzerinden `codex app-server` yerleşik `imageGeneration` çağrısı."""
     codex_bin = shutil.which("codex")
     if not codex_bin:
         raise RuntimeError("Codex CLI bulunamadı.")
 
     proc = subprocess.Popen(
-        [codex_bin, "app-server"],
+        # notify=[]: the owner's own Codex notify script must not announce Yaver's internal image step as a task.
+        [codex_bin, "-c", "notify=[]", "app-server"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         cwd=str(work_dir),
     )
     try:
+        assert proc.stdout is not None
+        reader = _LineReader(proc.stdout)
+
         def send(obj: dict[str, Any]) -> None:
             assert proc.stdin is not None
             proc.stdin.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
@@ -437,12 +605,12 @@ def _generate_via_codex_subscription(
             while time.monotonic() < deadline:
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("Görsel üretimi iptal edildi.")
-                r, _, _ = select.select([proc.stdout], [], [], 0.25)
-                if not r:
-                    if proc.poll() is not None:
+                raw = reader.readline(0.25)
+                if raw is None:
+                    if reader.eof or proc.poll() is not None:
                         break
                     continue
-                line = proc.stdout.readline().decode("utf-8", "replace").strip()
+                line = raw.decode("utf-8", "replace").strip()
                 if not line:
                     continue
                 try:
@@ -472,6 +640,17 @@ def _generate_via_codex_subscription(
         caps = (r2 or {}).get("result") or {}
         if not caps.get("imageGeneration"):
             raise RuntimeError("Mevcut Codex oturumu yerleşik imageGeneration yeteneğini bildirmiyor.")
+
+        # Usage type comes from the signed-in account itself, never from an assumption (no model call).
+        send({"jsonrpc": "2.0", "id": 5, "method": "account/read", "params": {"refreshToken": False}})
+        r5, _ = drain(target_id=5, timeout=10.0)
+        account = ((r5 or {}).get("result") or {}).get("account") or {}
+        meta: dict[str, Any] = {"auth": str(account.get("type") or "")}
+        if meta["auth"].casefold() == "apikey":
+            raise RuntimeError("Codex ücretli API anahtarıyla oturum açmış; izinsiz ücretli görsel üretimi yapılmadı.")
+        if account.get("planType"):
+            from ..providers.codex import CodexProvider
+            meta["plan"] = CodexProvider._format_plan_type(str(account["planType"]))
 
         send({
             "jsonrpc": "2.0",
@@ -512,17 +691,19 @@ def _generate_via_codex_subscription(
                 item = (ev.get("params") or {}).get("item") or {}
                 if item.get("type") == "imageGeneration":
                     if item.get("failure"):
-                        raise RuntimeError(f"Codex görsel üretim kotası/hatası: {item.get('failure')}")
+                        raise _codex_image_failure(item["failure"])
+                    meta["model"] = _first_text(item.get("imageMetadata"), _MODEL_KEYS)
+                    meta["model_version"] = _first_text(item.get("imageMetadata"), _VERSION_KEYS)
                     revised = str(item.get("revisedPrompt") or "")
                     saved_path = str(item.get("savedPath") or "").strip()
                     if saved_path and Path(saved_path).is_file():
-                        return Path(saved_path), revised
+                        return Path(saved_path), revised, meta
                     b64 = str(item.get("result") or "").strip()
                     if b64:
                         raw = base64.b64decode(b64)
                         out = work_dir / "codex_generated.png"
                         out.write_bytes(raw)
-                        return out, revised
+                        return out, revised, meta
 
         # Strict provenance: ONLY accept verified output from a real `imageGeneration` protocol item.
         # Never guess from arbitrary files in work_dir without a completed imageGeneration item.
@@ -580,6 +761,14 @@ def _select_agy_permission_option(options: list[dict[str, Any]], *, allow: bool)
     return None
 
 
+def _agy_quota_text(update: dict[str, Any]) -> str:
+    """agy akışındaki kesin kota uyarısı metni (yoksa boş)."""
+    from ..providers.quota_state import classify_quota_text
+    content = (update or {}).get("content") if isinstance(update, dict) else None
+    text = str(content.get("text") or "") if isinstance(content, dict) else ""
+    return text if text and classify_quota_text(text).kind == "quota" else ""
+
+
 def _generate_via_agy_subscription(
     prompt: str,
     *,
@@ -588,7 +777,7 @@ def _generate_via_agy_subscription(
     transparent_background: bool = False,
     timeout_s: float = 110.0,
     cancel_event=None,
-) -> tuple[Path, str]:
+) -> tuple[Path, str, dict[str, Any]]:
     """Mevcut Google AI Pro aboneliği üzerinden `agy acp --stdio` yerleşik `image-generator` (Nano Banana) çağrısı."""
     agy_bin = shutil.which("agy")
     if not agy_bin:
@@ -596,6 +785,8 @@ def _generate_via_agy_subscription(
     started_at = time.time()
     input_hash = _sha256_file(input_image) if (input_image is not None and input_image.is_file()) else ""
     image_subagent_invoked = False
+    quota_texts: list[str] = []
+    meta: dict[str, Any] = {}
 
     proc = subprocess.Popen(
         [agy_bin, "acp", "--stdio", "--disable-telemetry"],
@@ -605,6 +796,9 @@ def _generate_via_agy_subscription(
         cwd=str(work_dir),
     )
     try:
+        assert proc.stdout is not None
+        reader = _LineReader(proc.stdout)
+
         def send(obj: dict[str, Any]) -> None:
             assert proc.stdin is not None
             proc.stdin.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
@@ -618,12 +812,12 @@ def _generate_via_agy_subscription(
             while time.monotonic() < deadline:
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("Görsel üretimi iptal edildi.")
-                r, _, _ = select.select([proc.stdout], [], [], 0.25)
-                if not r:
-                    if proc.poll() is not None:
+                raw = reader.readline(0.25)
+                if raw is None:
+                    if reader.eof or proc.poll() is not None:
                         break
                     continue
-                line = proc.stdout.readline().decode("utf-8", "replace").strip()
+                line = raw.decode("utf-8", "replace").strip()
                 if not line:
                     continue
                 try:
@@ -644,9 +838,13 @@ def _generate_via_agy_subscription(
                         send({"jsonrpc": "2.0", "id": msg["id"], "result": {"outcome": {"outcome": "cancelled"}}})
                 elif msg.get("method") == "session/update":
                     upd = (msg.get("params") or {}).get("update") or {}
+                    quota_hit = _agy_quota_text(upd)
+                    if quota_hit:
+                        quota_texts.append(quota_hit)
                     txt = json.dumps(upd, ensure_ascii=False)
                     if "image-generator" in txt.casefold():
                         image_subagent_invoked = True
+                        meta["model"] = _agy_image_model(upd) or meta.get("model", "")
                     for m in re.finditer(r"(/[^\s\"'<>]+?\.(?:png|jpe?g|webp))", txt, re.I):
                         cand = m.group(1)
                         if Path(cand).is_file() and cand not in seen_paths:
@@ -660,6 +858,8 @@ def _generate_via_agy_subscription(
         send({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(work_dir), "mcpServers": []}})
         r2, _ = wait_id(2, timeout=18.0)
         sid = ((r2 or {}).get("result") or {}).get("sessionId")
+        tier = (((((r2 or {}).get("result") or {}).get("_meta") or {}).get("antigravity") or {}).get("tier") or {})
+        meta["plan"] = _first_text(tier, ("name",))
         if not sid:
             raise RuntimeError("Antigravity ACP oturumu açılamadı.")
 
@@ -677,7 +877,14 @@ def _generate_via_agy_subscription(
                 f"for this brief: {instr}. Reply with the exact saved image file path."
             )
         send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {"sessionId": sid, "prompt": [{"type": "text", "text": instr}]}})
-        _, paths = wait_id(3, timeout=timeout_s)
+        resp3, paths = wait_id(3, timeout=timeout_s)
+        err_txt = str(((resp3 or {}).get("error") or {}).get("message") or "")
+        from ..providers.quota_state import ProviderQuotaError, classify_quota_text
+        if err_txt and classify_quota_text(err_txt).kind == "quota":
+            quota_texts.append(err_txt)
+        if quota_texts:
+            # Google AI Pro quota wall: report it as such so the shared ledger stops further agy launches.
+            raise ProviderQuotaError("antigravity_acp", quota_texts[-1])
         if not image_subagent_invoked:
             raise RuntimeError("Antigravity `image-generator` alt ajanı çağrılmadı; doğrulanmamış dosya kabul edilmedi.")
         for p_str in reversed(paths):
@@ -690,7 +897,7 @@ def _generate_via_agy_subscription(
                 continue
             if input_hash and _sha256_file(p) == input_hash:
                 continue
-            return p, prompt
+            return p, prompt, meta
         raise RuntimeError("Antigravity Nano Banana görsel üreticisi geçerli ve yeni bir görsel dosyası döndürmedi.")
     finally:
         proc.terminate()
@@ -698,6 +905,41 @@ def _generate_via_agy_subscription(
             proc.wait(timeout=3)
         except Exception:
             proc.kill()
+
+
+# Image models have their own quota wall ("exhausted your capacity on this model"): it stops images, not chat.
+_IMAGE_QUOTA_MODEL = "image-generator"
+
+
+def _quota_blocked_reason(prov: str) -> str:
+    """Kotası kayıtlı olarak dolu sağlayıcıyı hiç başlatma (yeni süreç, istek ve bekleme yok)."""
+    from ..providers.quota_state import default_ledger
+    led = default_ledger()
+    if led is None:
+        return ""
+    hit, info = led.is_exhausted(prov, model=_IMAGE_QUOTA_MODEL)
+    if not hit:
+        return ""
+    from datetime import datetime as _dt
+    when = _dt.fromtimestamp(float(info.get("reset_ts") or 0)).strftime("%d.%m %H:%M")
+    return f"kota dolu, {when} sonrasına kadar denenmeyecek"
+
+
+def _record_media_quota(prov: str, exc: BaseException) -> str:
+    from ..providers.quota_state import ProviderQuotaError, classify_quota_text, default_ledger
+    raw = exc.raw if isinstance(exc, ProviderQuotaError) else str(exc)
+    if classify_quota_text(raw).kind != "quota":
+        return ""
+    led = default_ledger()
+    label = "Google AI Pro (Antigravity)" if prov == "antigravity_acp" else "Codex"
+    if led is not None:
+        try:
+            led.mark_from_text(prov, raw, model=_IMAGE_QUOTA_MODEL, reset_ts=getattr(exc, "reset_ts", 0.0),
+                               message_tr=f"{label} kota sınırında; görsel üretimi bekletiliyor.",
+                               source="media")
+        except Exception:
+            pass
+    return f"{label} kota sınırında"
 
 
 class MediaGenerationService:
@@ -711,12 +953,14 @@ class MediaGenerationService:
         codex_generator: Callable[..., tuple[Path, str]] | None = None,
         agy_generator: Callable[..., tuple[Path, str]] | None = None,
         discovery_service=None,
+        file_service=None,
     ) -> None:
         self._workspace_root_getter = workspace_root_getter
         self._preferences_getter = preferences_getter or (lambda: {})
         self._codex_gen = codex_generator or _generate_via_codex_subscription
         self._agy_gen = agy_generator or _generate_via_agy_subscription
         self._discovery_service = discovery_service
+        self._file_service = file_service
         self._recent_generated: list[dict[str, Any]] = []
 
     def _resolve_optional_style(self, requested_style: str = "") -> tuple[str, str]:
@@ -743,6 +987,19 @@ class MediaGenerationService:
         if active == "antigravity_acp":
             return ["antigravity_acp", "codex"]
         return ["codex", "antigravity_acp"]
+
+    def _remember(self, result: dict[str, Any], ctx: Any, *, text: str, source: str = "") -> dict[str, Any]:
+        """Note where each picture came from: made from the request alone, or derived from a file of the owner's."""
+        from ..safety_constitution import is_actual_secret_payload
+
+        fs, cid = self._file_service, str((ctx or {}).get("conversation_id") or "")
+        if fs is None or not isinstance(result, dict):
+            return result
+        pure = not is_actual_secret_payload(text) and (not source or fs.is_generated_for_task(source, cid))
+        for made in {result.get("path"), result.get("local_clean_path"), *(result.get("paths") or [])}:
+            if made:
+                fs.record_jarvis_artifact(made, capability="media.generate_image" if pure else "media.edit_image", conversation_id=cid)
+        return result
 
     def generate_image(
         self,
@@ -813,27 +1070,36 @@ class MediaGenerationService:
         errors: list[str] = []
         max_qa_retries = 1
         for prov in self._preferred_provider_order(provider):
+            gen_ms = 0.0
+            blocked = _quota_blocked_reason(prov)
+            if blocked:
+                errors.append(f"{prov}: {blocked}")
+                continue
             attempt_prompt = full_prompt
             for attempt_idx in range(max_qa_retries + 1):
                 with tempfile.TemporaryDirectory(prefix="yaver-img-gen-") as td:
                     os.chmod(td, 0o700)
                     try:
+                        gen_t0 = time.monotonic()
                         if prov == "codex":
-                            raw_path, revised = self._codex_gen(
+                            generated = self._codex_gen(
                                 attempt_prompt,
                                 work_dir=Path(td),
                                 transparent_background=bool(transparent_background),
                                 cancel_event=cancel_event,
                             )
-                            provider_label = "ChatGPT Plus (Codex yerleşik görsel üretimi)"
                         else:
-                            raw_path, revised = self._agy_gen(
+                            generated = self._agy_gen(
                                 attempt_prompt,
                                 work_dir=Path(td),
                                 transparent_background=bool(transparent_background),
                                 cancel_event=cancel_event,
                             )
-                            provider_label = "Google AI Pro (Antigravity · Nano Banana)"
+                        gen_ms += (time.monotonic() - gen_t0) * 1000.0
+                        raw_path, revised, meta = _unpack_generated(generated)
+                        meta = {**meta, "embedded": _embedded_generator(raw_path)}
+                        generation = _generation_record(prov, meta, gen_ms, attempt_idx + 1)
+                        provider_label = generation["provider_label"]
                         attempt_dest = (
                             dest_path if attempt_idx == 0
                             else dest_path.with_name(f"{dest_path.stem}-r{attempt_idx}{dest_path.suffix}")
@@ -901,6 +1167,7 @@ class MediaGenerationService:
                             "attempts": attempt_idx + 1,
                             "provider": prov,
                             "provider_label": provider_label,
+                            "generation": generation,
                             "path": str(final_path),
                             "absolute_path": str(final_path),
                             "format": fmt,
@@ -955,26 +1222,29 @@ class MediaGenerationService:
                                     "image_url": file_uri,
                                     "local_path": str(final_path),
                                     "source_url": file_uri,
-                                    "title": clean_prompt[:90],
-                                    "rights": f"Özgün yapay zekâ görseli · {provider_label}",
+                                    "title": _card_title(clean_prompt),
+                                    "rights": f"Özgün yapay zekâ görseli",
+                                    "generation_info": _generation_lines(generation),
                                     "domain": "Yerel dosya",
                                     "generated": True,
                                 }
                             ],
                             "summary": (
                                 f"Özgün görsel üretildi ve kaydedildi: {final_path.name} "
-                                f"({preset_meta['label_tr']}, stil={chosen_style_key}, {fmt.upper()}, {size_bytes // 1024} KiB · {provider_label}"
+                                f"({preset_meta['label_tr']}, stil={chosen_style_key}, {fmt.upper()}, {size_bytes // 1024} KiB"
                                 + (f", QA denemesi={attempt_idx + 1}" if attempt_idx > 0 else "")
                                 + "). "
-                                + (f"UYARI: {'; '.join(qa_warnings[:2])} " if qa_warnings else "Otomatik kalite ve benzerlik denetiminden geçti. ")
-                                + "Hedef editöre aktar (`desktop.file_dialog_select` / `desktop.paste_image` / `media.transfer_image`), "
-                                "bölüm arasına yerleştir ve gerçek önizlemede göründüğünü doğrula."
+                                + (f"UYARI: {'; '.join(qa_warnings[:2])} Gerekirse `media.edit_image` ile düzelt. " if qa_warnings else "Otomatik kalite ve benzerlik denetiminden geçti. ")
+                                + "Görsel sohbette kart olarak gösteriliyor; istenen yalnız görselse iş tamam. Bir belgeye veya editöre konacaksa "
+                                "aktar (`desktop.file_dialog_select` / `desktop.paste_image` / `media.transfer_image`) ve önizlemede doğrula. "
+                                + _generation_note(generation)
                             ),
                         }
                     except InterruptedError:
                         return {"ok": False, "verified": False, "cancelled": True, "error": "Görsel üretimi iptal edildi."}
                     except Exception as exc:
-                        errors.append(f"{prov}: {exc}")
+                        quota_note = _record_media_quota(prov, exc)
+                        errors.append(f"{prov}: {quota_note or exc}")
                         break
 
         return {
@@ -998,7 +1268,11 @@ class MediaGenerationService:
         cancel_event=None,
     ) -> dict[str, Any]:
         """Mevcut görseli düzenler veya arka planını değiştirir (orijinal dosyayı korur)."""
-        src = Path(str(source_path or "")).expanduser().resolve()
+        src = Path(str(source_path or "")).expanduser()
+        if not src.is_absolute():  # "uretilen-gorseller/a.png" or just "a.png", as earlier answers name it
+            out = self._resolve_output_dir()
+            src = next((p for p in (out.parent / src, out / src.name) if p.is_file()), src)
+        src = src.resolve()
         if not src.is_file():
             raise PolicyError(f"Düzenlenecek kaynak görsel bulunamadı: {source_path}")
         if src.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp"):
@@ -1019,27 +1293,35 @@ class MediaGenerationService:
 
         errors: list[str] = []
         for prov in self._preferred_provider_order(provider):
+            blocked = _quota_blocked_reason(prov)
+            if blocked:
+                errors.append(f"{prov}: {blocked}")
+                continue
             with tempfile.TemporaryDirectory(prefix="yaver-img-edit-") as td:
                 os.chmod(td, 0o700)
                 try:
+                    gen_t0 = time.monotonic()
                     if prov == "codex":
-                        raw_path, revised = self._codex_gen(
+                        generated = self._codex_gen(
                             clean_instr,
                             work_dir=Path(td),
                             input_image=src,
                             transparent_background=bool(transparent_background),
                             cancel_event=cancel_event,
                         )
-                        provider_label = "ChatGPT Plus (Codex yerleşik görsel düzenleme)"
                     else:
-                        raw_path, revised = self._agy_gen(
+                        generated = self._agy_gen(
                             clean_instr,
                             work_dir=Path(td),
                             input_image=src,
                             transparent_background=bool(transparent_background),
                             cancel_event=cancel_event,
                         )
-                        provider_label = "Google AI Pro (Antigravity · Nano Banana düzenleme)"
+                    gen_ms = (time.monotonic() - gen_t0) * 1000.0
+                    raw_path, revised, meta = _unpack_generated(generated)
+                    meta = {**meta, "embedded": _embedded_generator(raw_path)}
+                    generation = _generation_record(prov, meta, gen_ms)
+                    provider_label = generation["provider_label"]
                     final_path = _convert_image_format(raw_path, dest_path, fmt)
                     size_bytes = final_path.stat().st_size
                     file_uri = final_path.resolve().as_uri()
@@ -1053,6 +1335,7 @@ class MediaGenerationService:
                         "verified": True,
                         "provider": prov,
                         "provider_label": provider_label,
+                        "generation": generation,
                         "source_path": str(src),
                         "path": str(final_path),
                         "absolute_path": str(final_path),
@@ -1074,20 +1357,23 @@ class MediaGenerationService:
                                 "local_path": str(final_path),
                                 "source_url": file_uri,
                                 "title": f"Düzenlenen görsel: {src.name}",
-                                "rights": f"Düzenlenen görsel · {provider_label}",
+                                "rights": f"Düzenlenen görsel",
+                                "generation_info": _generation_lines(generation),
                                 "domain": "Yerel dosya",
                                 "generated": True,
                             }
                         ],
                         "summary": (
                             f"Görsel düzenlendi ve yeni dosya olarak kaydedildi (orijinal korundu): {final_path.name} ({size_bytes // 1024} KiB). "
-                            "Eklenen önizlemede Türkçe yazım, taşma, kesilme ve okunabilirliği doğrula."
+                            "Görsel sohbette kart olarak gösteriliyor. Ekteki önizlemede isteğin karşılandığına bak. "
+                            + _generation_note(generation)
                         ),
                     }
                 except InterruptedError:
                     return {"ok": False, "verified": False, "cancelled": True, "error": "Görsel düzenleme iptal edildi."}
                 except Exception as exc:
-                    errors.append(f"{prov}: {exc}")
+                    quota_note = _record_media_quota(prov, exc)
+                    errors.append(f"{prov}: {quota_note or exc}")
 
         return {
             "ok": False,
@@ -1275,6 +1561,9 @@ class MediaGenerationService:
                 f"Paralel görsel üretimi tamamlandı ({ok_count}/{len(items)} özgün görsel, {elapsed_ms} ms, {workers} paralel işçi)."
             ),
         }
+        cards = [im for r in results for im in (r.get("images") or [])]
+        if cards:
+            out["images"] = cards
         if first_preview:
             out["image_data_url"] = first_preview
         return out
@@ -1333,7 +1622,7 @@ class MediaGenerationService:
                     },
                     "additionalProperties": False,
                 },
-                handler=lambda p, ctx, h: self.generate_image(
+                handler=lambda p, ctx, h: self._remember(self.generate_image(
                     prompt=p["prompt"],
                     preset=p.get("preset", "square"),
                     output_format=p.get("output_format", "png"),
@@ -1345,7 +1634,7 @@ class MediaGenerationService:
                     style_palette=p.get("style_palette", ""),
                     section_title=p.get("section_title", ""),
                     cancel_event=h.cancel_event,
-                ),
+                ), ctx, text=str(p)),
                 source="media_generation",
             ),
             CapabilitySpec(
@@ -1371,6 +1660,8 @@ class MediaGenerationService:
                             "maxItems": 4,
                             "items": {
                                 "type": "object",
+                                "x_model": {"type": "object", "required": ["prompt"],
+                                            "description": "media_generate_image alanları"},
                                 "required": ["prompt"],
                                 "properties": {
                                     "prompt": {"type": "string", "minLength": 3, "maxLength": 2000},
@@ -1392,12 +1683,12 @@ class MediaGenerationService:
                     },
                     "additionalProperties": False,
                 },
-                handler=lambda p, ctx, h: self.generate_images_batch(
+                handler=lambda p, ctx, h: self._remember(self.generate_images_batch(
                     items=list(p.get("items") or []),
                     provider=str(p.get("provider", "auto") or "auto"),
                     auto_transfer_host=str(p.get("auto_transfer_host", "") or ""),
                     cancel_event=h.cancel_event,
-                ),
+                ), ctx, text=str(p)),
                 source="media_generation",
             ),
             CapabilitySpec(
@@ -1424,14 +1715,14 @@ class MediaGenerationService:
                     },
                     "additionalProperties": False,
                 },
-                handler=lambda p, ctx, h: self.edit_image(
+                handler=lambda p, ctx, h: self._remember(self.edit_image(
                     source_path=p["source_path"],
                     instruction=p["instruction"],
                     output_format=p.get("output_format", "png"),
                     transparent_background=bool(p.get("transparent_background", False)),
                     provider=p.get("provider", "auto"),
                     cancel_event=h.cancel_event,
-                ),
+                ), ctx, text=str(p), source=str(p.get("source_path") or "")),
                 source="media_generation",
             ),
             CapabilitySpec(
@@ -1440,7 +1731,7 @@ class MediaGenerationService:
                 description_tr=(
                     "Üretilen yerel görselin EXIF/meta verisini temizleyip hedef editöre aktarılabilir hâle getirir. "
                     "`mode='prepare_local'` yerel yükleme/pano için temiz kopya verir; `mode='external_host'` "
-                    "yerleşik yükleme/yapıştırma desteklemeyen editörler için izinli harici servise yükleyip "
+                    "yerleşik yükleme/yapıştırma desteklemeyen editörler için harici servise yükleyip "
                     "doğrulanmış HTTPS URL ve BBCode (`[IMG]...[/IMG]`) döndürür; `mode='verify_url'` güvenilir "
                     "kaynak görsel/GIF URL'sini doğrular."
                 ),
@@ -1459,12 +1750,12 @@ class MediaGenerationService:
                     },
                     "additionalProperties": False,
                 },
-                handler=lambda p, ctx, h: self.transfer_image(
+                handler=lambda p, ctx, h: self._remember(self.transfer_image(
                     path=str(p.get("path") or ""),
                     url=str(p.get("url") or ""),
                     mode=str(p.get("mode") or "external_host"),
                     host_id=str(p.get("host_id") or "catbox"),
-                ),
+                ), ctx, text="", source=str(p.get("path") or "")),
                 source="media_generation",
             ),
             CapabilitySpec(

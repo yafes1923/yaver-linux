@@ -83,6 +83,9 @@ _SOURCE_HARVEST_CAPABILITIES = frozenset({
     "web.read_page",
     "web.read_pages",
     "web.search",
+    "web.search_videos",
+    "web.inspect_video_transcript",
+    "research.package_release_notes",
     "hosted_web_search",
     "browser.navigate",
     "browser.read_content",
@@ -105,7 +108,7 @@ def collect_runtime_sources(
 
     # NEVER blindly ingest raw webpage `links` extracted by browser.* as citations.
     candidates = []
-    for key in ("citations", "sources", "results", "pages", "items"):
+    for key in ("citations", "sources", "results", "pages", "items", "videos"):
         value = data.get(key)
         if isinstance(value, list):
             candidates.extend(item for item in value if isinstance(item, dict))
@@ -121,6 +124,9 @@ def collect_runtime_sources(
         "web.read_page": "page_read",
         "web.read_pages": "page_read",
         "web.search": "search_lead",
+        "web.search_videos": "video_result",
+        "web.inspect_video_transcript": "video_result",
+        "research.package_release_notes": "page_read",
         "hosted_web_search": "search_lead",
         "browser.navigate": "browser_page",
         "browser.read_content": "browser_page",
@@ -153,6 +159,9 @@ def collect_runtime_sources(
             row["published_source"] = pub_src_val
         if source.get("provider"):
             row["provider"] = str(source.get("provider")).strip()[:40]
+        for extra_k, extra_lim in (("channel", 90), ("duration", 24), ("thumbnail_url", 260)):
+            if source.get(extra_k):
+                row[extra_k] = str(source.get(extra_k)).strip()[:extra_lim]
         for stamp in ("modified", "retrieved", "crawled"):
             if source.get(stamp):
                 row[stamp] = source_timestamp(source[stamp])[:60]
@@ -185,6 +194,43 @@ def collect_runtime_sources(
             target.append(row)
             changed = True
     return changed
+
+
+def collect_runtime_images(
+    target: list[dict[str, Any]],
+    seen_urls: set[str],
+    seen_source_urls: set[str],
+    raw_images: Any,
+    *,
+    limit: int = 12,
+) -> int:
+    """Harvest verified turn images with per-image-URL and per-source_url deduplication (max 1 card per source page)."""
+    from ..presentation import canonical_source_url
+
+    added = 0
+    for im in (raw_images or []):
+        if not isinstance(im, dict) or len(target) >= limit:
+            continue
+        iurl = str(im.get("image_url") or "").strip()
+        is_generated = bool(im.get("generated"))
+        if not (iurl.startswith("https://") or (iurl.startswith("file://") and is_generated)):
+            continue
+        if iurl in seen_urls:
+            continue
+        raw_src = str(im.get("source_url") or "").strip()
+        src_key = (
+            canonical_source_url(raw_src)
+            if (raw_src.startswith(("http://", "https://")) and not is_generated)
+            else ""
+        )
+        if src_key and src_key in seen_source_urls:
+            continue
+        seen_urls.add(iurl)
+        if src_key:
+            seen_source_urls.add(src_key)
+        target.append(dict(im))
+        added += 1
+    return added
 
 
 _SOURCE_STOPWORDS = frozenset({
@@ -221,7 +267,7 @@ def filter_turn_sources(
     ans_low = str(answer or "").casefold()
     context_tokens = _fold_tokens(f"{query} {answer}")
     has_direct_sources = any(
-        isinstance(s, dict) and s.get("provenance") in ("publisher_feed", "page_read", "browser_page")
+        isinstance(s, dict) and s.get("provenance") in ("publisher_feed", "page_read", "browser_page", "video_result")
         for s in sources
     )
 
@@ -234,8 +280,8 @@ def filter_turn_sources(
             continue
         prov = str(src.get("provenance") or "").strip()
         host = (urlsplit(url).hostname or "").casefold().removeprefix("www.")
-        # Always keep verified read/feed/browser sources or URLs/domains explicitly cited in the answer
-        if prov in ("publisher_feed", "page_read", "browser_page"):
+        # Always keep verified read/feed/browser/video sources or URLs/domains explicitly cited in the answer
+        if prov in ("publisher_feed", "page_read", "browser_page", "video_result"):
             kept.append(src)
             continue
         if url.casefold() in ans_low or (host and len(host) >= 4 and host in ans_low):

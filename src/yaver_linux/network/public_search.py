@@ -274,6 +274,63 @@ def steam_offer_end(item: dict) -> str:
     return ""
 
 
+def steam_store_details(app_ids, *, timeout: float = 6.0) -> dict[str, dict[str, Any]]:
+    """Official keyless store record per app: full-size cover, whether it is free right now, offer end.
+
+    The search endpoint only returns a 120 px thumbnail and no price state, so cards were blurry and a
+    finished promotion stayed "free" (2026-12-19). ``free`` is None when the store gives no clear answer.
+    """
+    ids = [int(a) for a in dict.fromkeys(str(a) for a in app_ids) if re.fullmatch(r"\d{1,10}", a)][:20]
+    if not ids:
+        return {}
+    query = json.dumps({
+        "ids": [{"appid": a} for a in ids],
+        "context": {"language": "turkish", "country_code": "TR"},
+        "data_request": {"include_assets": True, "include_all_purchase_options": True},
+    })
+    try:
+        raw = _http_get_bytes(
+            "https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?input_json=" + quote(query),
+            timeout=timeout, accept="application/json")
+        rows = json.loads(raw.decode("utf-8", "replace"))["response"]["store_items"]
+    except Exception:
+        return {}
+    found: dict[str, dict[str, Any]] = {}
+    for row in rows if isinstance(rows, list) else ():
+        if not isinstance(row, dict) or row.get("success") != 1 or row.get("appid") not in ids:
+            continue
+        app = str(row["appid"])
+        options = [o for o in row.get("purchase_options") or () if isinstance(o, dict)]
+        free_options = [o for o in options if str(o.get("final_price_in_cents")) == "0"]
+        free = True if row.get("is_free") or free_options else (False if options else None)
+        ends = [end for o in free_options for d in o.get("active_discounts") or ()
+                if isinstance(d, dict) and (end := steam_offer_end({"expiration": d.get("discount_end_date")}))]
+        assets = row.get("assets") if isinstance(row.get("assets"), dict) else {}
+        path = str(assets.get("asset_url_format") or "").replace("${FILENAME}", str(assets.get("header") or ""))
+        image = ""
+        if assets.get("header") and re.fullmatch(rf"steam/apps/{app}/[\w./-]+[.](?:jpg|png)(?:[?]t=\d+)?", path) and ".." not in path:
+            image = "https://shared.fastly.steamstatic.com/store_item_assets/" + path
+        found[app] = {"image_url": image, "free": free, "ends_at": min(ends) if ends else ""}
+    return found
+
+
+def _apply_official_steam_details(hits: list[dict], *, timeout: float) -> list[dict]:
+    """Sharp cover and offer end for every hit; drop only what the store clearly sells at a price."""
+    apps = [(h, m.group(1)) for h in hits if (m := re.search(r"/app/(\d+)", str(h.get("url") or "")))]
+    details = steam_store_details([a for _h, a in apps], timeout=timeout)
+    drop = set()
+    for hit, app in apps:
+        info = details.get(app)
+        if not info:
+            continue
+        hit["image_url"] = info["image_url"] or hit.get("image_url") or ""
+        hit["ends_at"] = hit.get("ends_at") or info["ends_at"]
+        # A free weekend is play access, not a price change; the store price says nothing about it.
+        if info["free"] is False and hit.get("item_type") != "temporary_free":
+            drop.add(id(hit))
+    return [h for h in hits if id(h) not in drop]
+
+
 def search_steam_store_official(
     query: str,
     *,
@@ -419,6 +476,7 @@ def search_steam_store_official(
     except Exception:
         pass
 
+    hits = _apply_official_steam_details(hits, timeout=min(timeout, 5.0))
     _apply_official_steam_types([h for h in hits if h.get("item_type") != "temporary_free"], timeout=min(timeout, 5.0))
     return hits[:limit]
 

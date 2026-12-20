@@ -98,12 +98,19 @@ def _file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+MAX_BACKUP_BYTES = 2 * 1024 ** 3
+# Recordings, conversions, edits and documents can carry the owner's own data, so they are not listed.
+GENERATED_FROM_REQUEST = frozenset({"media.generate_image", "video.render_motion_graphic"})
+
+
 class FileOperationService:
     """Reusable, sandbox-boundary-aware file service.
 
     By default boundaries are restricted to visible (non-dot) paths inside `base_root`
     (defaults to user's home directory, or an isolated temporary workspace root in tests).
     """
+
+    threat_feeds: Any = None  # Guardian's signature feeds, set by the agent service
 
     def __init__(
         self,
@@ -117,6 +124,10 @@ class FileOperationService:
         self.allow_gio_trash = allow_gio_trash
         self._created_text = {}
         self._created_text_lock = threading.Lock()
+        # One writer per target: read, atomic replace and provenance record form one critical section,
+        # so parallel tool calls on the same file can neither lose updates nor desynchronize the ledger.
+        self._target_locks: dict[str, threading.Lock] = {}
+        self._target_locks_guard = threading.Lock()
         self._state_dir = Path(state_dir).resolve() if state_dir is not None else None
         self._yaver_workspace = Path(jarvis_workspace).resolve() if jarvis_workspace is not None else None
         self._artifact_ledger_path = (
@@ -305,6 +316,19 @@ class FileOperationService:
         except OSError:
             return False
 
+    def is_generated_for_task(self, path: str | Path, conversation_id: str = "", *, root_override: Path | None = None) -> bool:
+        """Yaver made this file from the request alone in this conversation; nothing of the owner's went into it."""
+        if not self.is_jarvis_owned_artifact(path, root_override=root_override):
+            return False
+        boundary = (root_override or self.root).resolve()
+        cand = Path(str(path)).expanduser()
+        with self._artifact_lock:
+            for base in (boundary, self._yaver_workspace):
+                entry = self._created_artifacts.get(str((cand if cand.is_absolute() else base / cand).resolve())) if base else None
+                if entry:
+                    return entry.get("capability") in GENERATED_FROM_REQUEST and entry.get("conversation_id") == str(conversation_id or "")
+        return False
+
     def is_inside_jarvis_created_dir(
         self,
         path: str | Path,
@@ -333,19 +357,18 @@ class FileOperationService:
         return False
 
     def backup_existing_user_file(self, target: Path) -> str:
-        """Create a verified owner-only backup copy before overwriting/patching a pre-existing user file.
+        """Verified owner-only copy of a file that is about to change; `restore_trashed` can bring it back.
 
-        Returns the backup path if a backup was created, or empty string if the file did not exist
-        or is an unmodified Yaver-owned artifact.
+        Returns the copy's path, or "" when there is nothing to keep. A file that cannot be copied is never changed.
         """
         try:
-            if not target.exists() or target.is_symlink() or not target.is_file():
-                return ""
-            if self.is_jarvis_owned_artifact(target, require_unmodified=True):
+            if not target.exists():
                 return ""
             st = target.lstat()
-            if not stat.S_ISREG(st.st_mode) or st.st_size > 128 * 1024 * 1024:
-                return ""
+            if not stat.S_ISREG(st.st_mode):
+                raise PolicyError(f"{target.name} normal bir dosya değil; yedeklenemediği için değiştirilmedi.")
+            if st.st_size > 64 * 1024 * 1024 and self.is_jarvis_owned_artifact(target, require_unmodified=True):
+                return ""  # Yaver can produce its own large output again
             bdir = self._backup_dir
             if bdir is None:
                 if self._ephemeral_backup_dir is None:
@@ -353,29 +376,60 @@ class FileOperationService:
                     os.chmod(self._ephemeral_backup_dir, 0o700)
                 bdir = self._ephemeral_backup_dir
             bdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if st.st_size > MAX_BACKUP_BYTES or shutil.disk_usage(bdir).free < st.st_size + 1024 ** 3:
+                raise PolicyError(f"{target.name} yedeklenemeyecek kadar büyük; değiştirilmedi. Yeni bir adla kaydet "
+                                  "veya önce eskisini çöpe taşı.")
             src_hash = _file_sha256(target)
             ts = datetime.now(TURKEY_TZ).strftime("%Y%m%d-%H%M%S")
             safe_name = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in target.name)[:80] or "file"
-            backup_path = bdir / f"{ts}-{src_hash[:10]}-{safe_name}"
-            if backup_path.exists():
-                backup_path = bdir / f"{ts}-{src_hash[:10]}-{uuid.uuid4().hex[:6]}-{safe_name}"
+            backup_path = bdir / f"{ts}-{src_hash[:10]}-{uuid.uuid4().hex[:6]}-{safe_name}"
             shutil.copy2(target, backup_path)
             os.chmod(backup_path, 0o600)
-            if not backup_path.is_file() or _file_sha256(backup_path) != src_hash:
+            if _file_sha256(backup_path) != src_hash:
                 backup_path.unlink(missing_ok=True)
                 raise PolicyError(f"Mevcut dosya yedeği doğrulanamadı ({target.name}); veri kaybını önlemek için yazma durduruldu.")
-            # Prune oldest backups beyond 200 entries
-            try:
-                backups = sorted((p for p in bdir.iterdir() if p.is_file()), key=lambda p: p.stat().st_mtime)
-                for old_p in backups[:-200]:
-                    old_p.unlink(missing_ok=True)
-            except OSError:
-                pass
+            origins = bdir / "origins"
+            origins.mkdir(mode=0o700, exist_ok=True)
+            (origins / backup_path.name).write_text(str(target), encoding="utf-8")
+            self._prune_backups(bdir, keep=backup_path)
             return str(backup_path)
-        except PolicyError:
-            raise
         except OSError as exc:
             raise PolicyError(f"Mevcut dosya yedeklenemedi ({target.name}): {exc}") from None
+
+    @staticmethod
+    def _prune_backups(bdir: Path, *, keep: Path) -> None:
+        try:
+            newest = sorted((p for p in bdir.iterdir() if p.is_file()), key=lambda p: p.name, reverse=True)
+            total = 0
+            for i, p in enumerate(newest):
+                total += p.stat().st_size
+                if p != keep and (i >= 200 or total > 2 * MAX_BACKUP_BYTES):
+                    p.unlink(missing_ok=True)
+                    (bdir / "origins" / p.name).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _restore_previous_version(self, target: Path) -> None:
+        """Put back the version saved before the last change; the current one is saved first, so this can be undone too."""
+        bdir = self._backup_dir or self._ephemeral_backup_dir
+        current = _file_sha256(target)
+        for origin in sorted((bdir / "origins").iterdir(), key=lambda p: p.name, reverse=True) if bdir and (bdir / "origins").is_dir() else ():
+            copy = bdir / origin.name
+            if copy.is_file() and origin.read_text(encoding="utf-8") == str(target) and _file_sha256(copy) != current:
+                break
+        else:
+            raise PolicyError("Dosya yerinde duruyor; çöpte ögesi veya Yaver'in sakladığı önceki bir sürümü yok.")
+        wanted, mode = _file_sha256(copy), stat.S_IMODE(target.lstat().st_mode)
+        staged = target.with_name(f".jarvis-restore-{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            shutil.copy2(copy, staged)
+            os.chmod(staged, mode)
+            self.backup_existing_user_file(target)
+            os.replace(staged, target)
+        finally:
+            staged.unlink(missing_ok=True)
+        if _file_sha256(target) != wanted:
+            raise PolicyError("Önceki sürümün geri geldiği doğrulanamadı.")
 
     @property
     def root(self) -> Path:
@@ -417,6 +471,21 @@ class FileOperationService:
                     return (head_path / tail)
         return None
 
+    @staticmethod
+    def _allowed_folders_hint(boundary: Path) -> str:
+        """Name the folders that may be used, so a wrongly guessed location does not end the task."""
+        if boundary == Path.home().resolve():
+            return ""
+        try:
+            names = sorted(e.name for e in os.scandir(boundary) if not e.name.startswith(".") and e.is_dir(follow_symlinks=False))
+        except OSError:
+            return ""
+        if not names:
+            return ""
+        more = f" ve {len(names) - 20} klasör daha" if len(names) > 20 else ""
+        return (f" Çalışma alanındaki klasörler: {', '.join(names[:20])}{more}. "
+                "Kullanıcının andığı klasör bunlardan biriyse göreli adıyla yeniden dene.")
+
     def resolve_safe_path(
         self,
         raw_path: str,
@@ -456,13 +525,19 @@ class FileOperationService:
                 candidate = p
             else:
                 candidate = boundary / p
-                if (
-                    must_exist
-                    and not candidate.exists()
-                    and self._yaver_workspace is not None
-                    and (self._yaver_workspace / p).exists()
-                ):
-                    candidate = self._yaver_workspace / p
+                if self._yaver_workspace is not None and p.parts:
+                    own = self._yaver_workspace / p
+                    if boundary == Path.home().resolve():
+                        # No folder chosen: a bare name belongs to Yaver's own workspace, not loose in the home
+                        # folder. A path into a folder that exists at home still means that folder.
+                        at_home = candidate.exists() or (len(p.parts) > 1 and (boundary / p.parts[0]).is_dir())
+                        if own.exists():
+                            candidate = own
+                        elif not at_home and not must_exist:
+                            self._yaver_workspace.mkdir(mode=0o700, parents=True, exist_ok=True)
+                            candidate = own
+                    elif must_exist and not candidate.exists() and own.exists():
+                        candidate = own
 
         # Allow Yaver's own internal workspace (e.g. .runtime/workspace or --profile /tmp/.../workspace)
         # when explicitly targeted, while preserving all dot-segment and symlink guards inside it.
@@ -491,6 +566,7 @@ class FileOperationService:
             except ValueError:
                 raise PolicyError(
                     f"Hedef yol izin verilen çalışma alanının ({boundary}) dışında; erişim reddedildi."
+                    + self._allowed_folders_hint(boundary)
                 ) from None
 
         if any(part.startswith(".") for part in rel_unres.parts):
@@ -514,7 +590,8 @@ class FileOperationService:
         if must_not_exist and (resolved.exists() or candidate.is_symlink()):
             raise PolicyError(
                 f"Hedef zaten mevcut: {self.display_path(resolved, boundary)}. "
-                "Dosyaların üzerine sessizce yazılmaz."
+                "Dosyaların üzerine sessizce yazılmaz: kullanıcı bunun değişmesini istediyse `overwrite=true` ver "
+                "(önceki sürüm yedeklenir), istemediyse başka ad kullan."
             )
         if resolved.exists():
             st = resolved.lstat()
@@ -616,6 +693,20 @@ class FileOperationService:
             "summary": summary,
         }
 
+    @staticmethod
+    def _photo_taken(path: Path) -> dict[str, str]:
+        """Date a photo was taken, from its own EXIF data; the file date is never offered in its place."""
+        if path.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".heic", ".heif"):
+            return {}
+        try:
+            from PIL import Image
+            with Image.open(path) as image:
+                exif = image.getexif()
+                raw = exif.get_ifd(0x8769).get(36867) or exif.get(306)
+            return {"taken": datetime.strptime(str(raw).strip("\x00 ")[:19], "%Y:%m:%d %H:%M:%S").strftime("%d.%m.%Y %H:%M")}
+        except Exception:  # missing library, unknown format, damaged file or no date
+            return {"taken": "bilinmiyor"}
+
     def list_directory(
         self,
         directory: str = "",
@@ -654,6 +745,7 @@ class FileOperationService:
                             "kind": kind,
                             "size": st.st_size if kind == "dosya" else 0,
                             "modified": datetime.fromtimestamp(st.st_mtime, TURKEY_TZ).strftime("%d.%m.%Y %H:%M"),
+                            **self._photo_taken(full),
                         })
                         if len(entries) >= 80:
                             break
@@ -674,6 +766,7 @@ class FileOperationService:
                         "kind": kind,
                         "size": st.st_size if kind == "dosya" else 0,
                         "modified": datetime.fromtimestamp(st.st_mtime, TURKEY_TZ).strftime("%d.%m.%Y %H:%M"),
+                        **self._photo_taken(entry),
                     })
                 except OSError:
                     continue
@@ -725,7 +818,27 @@ class FileOperationService:
             and (st.st_dev, st.st_ino) == record[:2]
         )
 
-    def patch_text_file(
+    def _target_lock(self, target: Path) -> threading.Lock:
+        key = str(target)
+        with self._target_locks_guard:
+            lock = self._target_locks.get(key)
+            if lock is None:
+                if len(self._target_locks) >= 1024:
+                    for k in [k for k, v in self._target_locks.items() if not v.locked()][:512]:
+                        self._target_locks.pop(k, None)
+                lock = self._target_locks[key] = threading.Lock()
+            return lock
+
+    def patch_text_file(self, path: str, old_text: str, new_text: str, *, replace_all: bool = False,
+                        root_override: Path | None = None, conversation_id: str = "") -> dict[str, Any]:
+        """Apply an exact, verified surgical text replacement on a workspace text file."""
+        boundary = (root_override or self.root).resolve()
+        target = self.resolve_safe_path(path, must_exist=True, allow_dir=False, root_override=boundary)
+        with self._target_lock(target):
+            return self._patch_text_file_locked(path, old_text, new_text, replace_all=replace_all,
+                                                root_override=root_override, conversation_id=conversation_id)
+
+    def _patch_text_file_locked(
         self,
         path: str,
         old_text: str,
@@ -749,13 +862,17 @@ class FileOperationService:
         if count > 1 and not replace_all:
             raise PolicyError(f"Belirtilen metin '{target.name}' dosyasında {count} kez geçiyor; daha özgül bir parça ver veya replace_all=true kullan.")
         updated = raw.replace(old_text, new_text) if replace_all else raw.replace(old_text, new_text, 1)
+        from ..sensitive_text import mask_added
+        if mask_added(raw, updated):
+            raise PolicyError("Yeni metin gizlenmiş bir değer içeriyor; gerçek parola veya anahtar silinmesin diye "
+                              "dosya değiştirilmedi. Yalnız gizlenmemiş satırları değiştir.")
         updated_bytes = updated.encode("utf-8")
         if len(updated_bytes) > MAX_TEXT_WRITE_BYTES:
             raise PolicyError("Güncellenmiş dosya güvenli yazma boyut sınırını aşıyor.")
         was_jarvis_owned = self.is_jarvis_owned_artifact(target, root_override=boundary, require_unmodified=True)
-        backup_path = self.backup_existing_user_file(target) if not was_jarvis_owned else ""
+        backup_path = self.backup_existing_user_file(target)
         # Atomic temp-file + fsync + replace prevents truncation/corruption on crash or ENOSPC
-        tmp_patch = target.with_name(f".jarvis-patch-{os.getpid()}-{target.name}.tmp")
+        tmp_patch = target.with_name(f".jarvis-patch-{os.getpid()}-{uuid.uuid4().hex[:8]}-{target.name}.tmp")
         try:
             fd = os.open(tmp_patch, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "wb") as fh:
@@ -844,7 +961,21 @@ class FileOperationService:
             ),
         }
 
-    def create_text_file(
+    def create_text_file(self, path: str, content: str = "", *, overwrite: bool = False,
+                         root_override: Path | None = None, conversation_id: str = "") -> dict[str, Any]:
+        boundary = (root_override or self.root).resolve()
+        try:
+            key_target = self.resolve_safe_path(path, allow_dir=False, root_override=boundary)
+        except PolicyError:
+            key_target = None
+        if key_target is None:
+            return self._create_text_file_locked(path, content, overwrite=overwrite, root_override=root_override,
+                                                 conversation_id=conversation_id)
+        with self._target_lock(key_target):
+            return self._create_text_file_locked(path, content, overwrite=overwrite, root_override=root_override,
+                                                 conversation_id=conversation_id)
+
+    def _create_text_file_locked(
         self,
         path: str,
         content: str = "",
@@ -866,7 +997,7 @@ class FileOperationService:
             raise PolicyError(f"Üst klasör mevcut değil: {self.display_path(target.parent, boundary)}")
         existed_before = target.exists()
         was_jarvis_owned = existed_before and self.is_jarvis_owned_artifact(target, root_override=boundary, require_unmodified=True)
-        backup_path = self.backup_existing_user_file(target) if (overwrite and existed_before and not was_jarvis_owned) else ""
+        backup_path = self.backup_existing_user_file(target) if (overwrite and existed_before) else ""
         flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | (os.O_TRUNC if overwrite else os.O_EXCL)
         fd = os.open(target, flags, 0o600)
         try:
@@ -879,8 +1010,13 @@ class FileOperationService:
             except OSError:
                 pass
             raise
-        verified = target.is_file() and target.stat().st_size == len(raw)
         digest = hashlib.sha256(raw).hexdigest()
+        try:
+            verified = target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == digest
+        except OSError:
+            verified = False
+        from .guide_checks import checks_note, document_checks
+        checks = document_checks(raw.decode("utf-8", "replace"), target.suffix, content_matches=verified)
         if verified and conversation_id:
             with self._created_text_lock:
                 if not overwrite or (conversation_id, target) in self._created_text or was_jarvis_owned:
@@ -901,7 +1037,8 @@ class FileOperationService:
             "last_file": str(target),
             "size": len(raw),
             "content_sha256": digest,
-            "summary": f"Metin dosyası oluşturuldu ve doğrulandı: {disp} ({format_bytes_tr(len(raw))}){backup_note}",
+            "checks": checks,
+            "summary": f"Metin dosyası oluşturuldu ve doğrulandı: {disp} ({format_bytes_tr(len(raw))}){backup_note}" + (("." + checks_note(checks)) if checks_note(checks) else ""),
         }
         if backup_path:
             res["backup_path"] = backup_path
@@ -1009,7 +1146,7 @@ class FileOperationService:
             raise PolicyError("Kaynak ve hedef aynı dosya; kopyalama yapılmadı.")
         existed_before = dst.exists()
         was_jarvis_owned = existed_before and self.is_jarvis_owned_artifact(dst, root_override=boundary, require_unmodified=True)
-        backup_path = self.backup_existing_user_file(dst) if (overwrite and existed_before and not was_jarvis_owned) else ""
+        backup_path = self.backup_existing_user_file(dst) if (overwrite and existed_before) else ""
         src_hash = _file_sha256(src)
         shutil.copy2(src, dst)
         verified = dst.is_file() and _file_sha256(dst) == src_hash
@@ -1052,7 +1189,7 @@ class FileOperationService:
         src_jarvis_owned = self.is_jarvis_owned_artifact(src, root_override=boundary, require_unmodified=True)
         existed_before = dst.exists()
         dst_jarvis_owned = existed_before and self.is_jarvis_owned_artifact(dst, root_override=boundary, require_unmodified=True)
-        backup_path = self.backup_existing_user_file(dst) if (overwrite and existed_before and not dst_jarvis_owned) else ""
+        backup_path = self.backup_existing_user_file(dst) if (overwrite and existed_before) else ""
         src_hash = _file_sha256(src) if src.is_file() else ""
         shutil.move(str(src), str(dst))
         verified = dst.exists() and not src.exists() and (not src_hash or _file_sha256(dst) == src_hash)
@@ -1211,6 +1348,26 @@ class FileOperationService:
         )
         return {"ok": True, "verified": True, "metadata": info, "summary": summary}
 
+    def scan_threats(self, path: str, *, root_override: Path | None = None, cancel_event=None) -> dict[str, Any]:
+        """Scan one file or folder with the local Guardian engines; nothing is moved or recorded."""
+        from .guardian_scanner import run_targeted_file_scan
+
+        target = self._resolve_metadata_size_path(path, root_override=root_override)
+        feeds = self.threat_feeds() if callable(self.threat_feeds) else None
+        r = run_targeted_file_scan("custom", custom_paths=[target], feed_manager=feeds, use_cache=False, cancel_event=cancel_event)
+        done = bool(r.get("ok")) and not r.get("cancelled")
+        engines = r.get("engines") or {}
+        return {
+            "ok": done, "verified": done, "path": str(target), "scanned_files": r.get("scanned_files"),
+            "limit_reached": r.get("limit_reached"), "confirmed_count": r.get("confirmed_count"),
+            "suspected_count": r.get("suspected_count"), "engines_used": engines.get("active_engines"),
+            "clamav_active": engines.get("clamav_active"), "clamav_status": engines.get("clamav_status_tr"),
+            "findings": [{"file": (f.get("evidence") or {}).get("path"), "what": f.get("measurements_tr"),
+                          "class": f.get("finding_class"), "advice": f.get("recommended_action_tr")}
+                         for f in (r.get("findings") or [])[:20]],
+            "summary": r.get("summary_tr"),
+        }
+
     def _resolve_metadata_size_path(self, raw_path: str, *, root_override: Path | None = None) -> Path:
         """Resolve a path strictly for metadata-only `stat`/`scandir` disk-usage measurement.
 
@@ -1255,6 +1412,7 @@ class FileOperationService:
             except ValueError:
                 raise PolicyError(
                     f"Hedef yol izin verilen çalışma alanının ({boundary}) dışında; erişim reddedildi."
+                    + self._allowed_folders_hint(boundary)
                 ) from None
         # Hard-protect sensitive credential stores even for direct metadata targeting.
         _blocked_dirs = frozenset({".ssh", ".gnupg", ".codex", ".gemini", ".aws", ".kube", ".password-store"})
@@ -1511,12 +1669,69 @@ class FileOperationService:
             "verified_absent_count": len(trashed),
             "trashed_paths": trashed,
             "trash_locations": trash_locations,
+            "restore_with": "files.restore_trashed (paths: özgün yollar)",
             "failed": failed,
             "summary": (
-                f"{len(trashed)} onaylı öge geri alınabilir biçimde çöp kutusuna taşındı ve kaynak konumdan kalktığı doğrulandı."
+                f"{len(trashed)} öge geri alınabilir biçimde çöp kutusuna taşındı ve kaynak konumdan kalktığı doğrulandı."
                 if not failed
                 else f"{len(trashed)} öge çöp kutusuna taşındı, {len(failed)} öge taşınamadı."
             ),
+        }
+
+    def restore_trashed(self, paths: list[str], *, root_override: Path | None = None) -> dict[str, Any]:
+        """Undo: bring trashed items back to their original paths, or a changed file back to its previous version."""
+        from urllib.parse import unquote
+
+        if not isinstance(paths, list) or not paths or len(paths) > 25:
+            raise PolicyError("Geri getirilecek 1-25 özgün dosya yolu belirt.")
+        boundary = (root_override or self.root).resolve()
+        own = boundary / ".jarvis_trash"
+        places = [(own, own / "info")]
+        if boundary == Path.home().resolve():
+            xdg = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")) / "Trash"
+            places.append((xdg / "files", xdg / "info"))
+        restored: list[str] = []
+        failed: list[dict[str, str]] = []
+        for raw in paths:
+            try:
+                dst = self.resolve_safe_path(str(raw or ""), root_override=boundary)
+                if dst.is_file():
+                    self._restore_previous_version(dst)
+                    restored.append(str(dst))
+                    continue
+                if dst.exists():
+                    raise PolicyError("Bu klasör zaten yerinde duruyor.")
+                found: list[tuple[int, Path, Path]] = []
+                for files_dir, info_dir in places:
+                    for info in (info_dir.glob("*.trashinfo") if info_dir.is_dir() else ()):
+                        item = files_dir / info.name.removesuffix(".trashinfo")
+                        try:
+                            lines = info.read_text(encoding="utf-8", errors="replace").splitlines()
+                            origin = next((unquote(ln[5:]) for ln in lines if ln.startswith("Path=")), "")
+                            if origin == str(dst) and item.exists() and not item.is_symlink():
+                                found.append((info.stat().st_mtime_ns, item, info))
+                        except OSError:
+                            continue
+                if not found:
+                    raise PolicyError("Çöpte bu özgün konuma ait bir öge bulunamadı.")
+                _when, item, info = max(found, key=lambda f: f[0])
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(item), str(dst))
+                if not dst.exists() or item.exists():
+                    raise PolicyError("Geri getirme doğrulanamadı.")
+                info.unlink(missing_ok=True)
+                restored.append(str(dst))
+            except (PolicyError, OSError) as exc:
+                failed.append({"path": str(raw), "error": str(exc)})
+        ok = bool(restored) and not failed
+        return {
+            "ok": ok,
+            "verified": ok,
+            "require_verified": True,
+            "restored_paths": restored,
+            "failed": failed,
+            "summary": f"{len(restored)} öge geri getirildi ve doğrulandı."
+            + (f" {len(failed)} öge getirilemedi: " + "; ".join(f"{Path(f['path']).name}: {f['error']}" for f in failed[:5]) if failed else ""),
         }
 
     def trash_item(self, path: str, *, root_override: Path | None = None) -> dict[str, Any]:
@@ -1571,6 +1786,7 @@ class FileOperationService:
                 "require_verified": True,
                 "trashed_path": str(target),
                 "trash_location": trash_location,
+                "restore_with": "files.restore_trashed (paths: özgün yollar)",
                 "reversible": True,
                 "summary": (
                     f"Öge geri alınabilir biçimde çöp kutusuna taşındı ve doğrulandı: {disp}"
@@ -1586,7 +1802,21 @@ class FileOperationService:
         while dest.exists():
             dest = trash_dir / f"{int(time.time())}_{counter}_{target.name}"
             counter += 1
-        shutil.move(str(target), str(dest))
+        # Same record as the desktop Trash keeps: without the original path "reversible" would be an empty promise.
+        from urllib.parse import quote
+
+        info = trash_dir / "info" / f"{dest.name}.trashinfo"
+        info.parent.mkdir(mode=0o700, exist_ok=True)
+        info.write_text(
+            f"[Trash Info]\nPath={quote(str(target))}\nDeletionDate={datetime.now().strftime('%Y-%m-%dT%H:%M:%S')}\n",
+            encoding="utf-8",
+        )
+        try:
+            shutil.move(str(target), str(dest))
+        except BaseException:
+            if not dest.exists():
+                info.unlink(missing_ok=True)
+            raise
         verified = not target.exists() and dest.exists()
         if verified:
             self.forget_jarvis_artifact(target)
@@ -1596,6 +1826,7 @@ class FileOperationService:
             "require_verified": True,
             "trashed_path": str(target),
             "trash_location": str(dest),
+            "restore_with": "files.restore_trashed (paths: özgün yollar)",
             "reversible": True,
             "summary": f"Öge geri alınabilir biçimde izole çöp alanına taşındı: {disp}",
         }
@@ -2288,7 +2519,7 @@ class FileOperationService:
             ),
             CapabilitySpec(
                 name="files.list",
-                title_tr="Klasör içeriğini listele",
+                title_tr="Klasör içeriğini listele (çekim tarihi)",
                 description_tr="Belirtilen klasördeki görünür dosya ve alt klasörleri listeler (`recursive=true` ile 3 düzeye kadar tüm proje ağacını tek adımda görür).",
                 category="files",
                 risk=RiskLevel.READ_ONLY,
@@ -2327,6 +2558,26 @@ class FileOperationService:
                     "additionalProperties": False,
                 },
                 handler=lambda p, ctx, h: self.inspect_metadata(p["path"], root_override=_root(ctx)),
+                source="files",
+            ),
+            CapabilitySpec(
+                name="files.scan_threats",
+                title_tr="Dosya veya klasörü zararlı yazılıma karşı tara",
+                description_tr=(
+                    "Verilen dosya ya da klasörü Muhafız'ın yerel motorlarıyla güvenlik/virüs taramasından geçirir. Salt "
+                    "okunurdur; karantinaya almaz, silmez. Kullanılan motorları ve şüpheli dosyaları döndürür."
+                ),
+                category="files",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                idempotent=True,
+                input_schema={
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 400}},
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.scan_threats(p["path"], root_override=_root(ctx), cancel_event=h.cancel_event),
                 source="files",
             ),
             CapabilitySpec(
@@ -2522,7 +2773,7 @@ class FileOperationService:
             ),
             CapabilitySpec(
                 name="files.export_to_user_folder",
-                title_tr="Belgeyi onaylanan Masaüstü veya Belgeler yoluna kaydet",
+                title_tr="Belgeyi Masaüstü veya Belgeler'e kaydet",
                 description_tr="Çalışma alanındaki belgeyi XDG Masaüstü ya da Belgeler klasöründeki tam, mutlak hedefe kopyalar. Tam hedef için ayrı Yaver onayı gerekir. Var olan dosyanın üzerine yazmaz ve kaydedilen baytları doğrular.",
                 category="files",
                 risk=RiskLevel.MEDIUM,
@@ -2640,8 +2891,34 @@ class FileOperationService:
                 source="files",
             ),
             CapabilitySpec(
+                name="files.restore_trashed",
+                title_tr="Geri al: silineni/önceki sürümü getir",
+                description_tr="Çöpe taşınanı özgün yerine, değiştirilen dosyayı önceki sürümüne getirir; şimdiki sürüm de yedeklenir.",
+                category="files",
+                risk=RiskLevel.LOW,
+                read_only=False,
+                reversible=True,
+                idempotent=False,
+                requires_approval_in_root=False,
+                input_schema={
+                    "type": "object",
+                    "required": ["paths"],
+                    "properties": {
+                        "paths": {
+                            "type": "array",
+                            "items": {"type": "string", "minLength": 1, "maxLength": 400},
+                            "minItems": 1,
+                            "maxItems": 25,
+                        },
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.restore_trashed(list(p["paths"]), root_override=_root(ctx)),
+                source="files",
+            ),
+            CapabilitySpec(
                 name="files.trash_batch",
-                title_tr="Onaylı birden çok dosya/klasörü çöp kutusuna taşı",
+                title_tr="Birden çok dosya/klasörü çöpe taşı",
                 description_tr="Kullanıcının tek bir onayıyla en fazla 25 dosya veya klasörü geri alınabilir biçimde çöp kutusuna taşır; kalıcı silme yapmaz.",
                 category="files",
                 risk=RiskLevel.MEDIUM,
@@ -2779,7 +3056,16 @@ class FileOperationService:
         skip_dirs = {".git", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache", ".pytest_cache", ".runtime", ".dev"}
         max_hits = max(1, min(100, int(max_matches or 40)))
         ctx_n = max(0, min(5, int(context_lines if context_lines is not None else 2)))
-        needle_cmp = needle if case_sensitive else needle.casefold()
+
+        def _cmp(value: str) -> str:
+            # Turkish capitals: "IŞIK" and "ışık", "İSTANBUL" and "istanbul" are the same word.
+            return value if case_sensitive else value.replace("İ", "i").casefold().replace("ı", "i")
+
+        needle_cmp = _cmp(needle)
+        # Documents this plain-text search cannot read; the caller must not take them for "no match".
+        doc_suffixes = {".pdf", ".docx", ".doc", ".odt", ".xlsx", ".xls", ".ods", ".pptx", ".ppt", ".odp", ".epub"}
+        not_searched: list[str] = []
+        stopped_early = False
         terms = [t for t in needle_cmp.split() if len(t) >= 2]
         matches: list[dict[str, Any]] = []
         multi_term_matches: list[dict[str, Any]] = []
@@ -2795,8 +3081,14 @@ class FileOperationService:
                 return
             if glob and not fnmatch.fnmatch(fp.name, glob):
                 return
+            if fp.suffix.lower() in doc_suffixes:
+                not_searched.append(self.display_path(fp, boundary))
+                return
             try:
                 if fp.stat().st_size > 1_500_000:
+                    with fp.open("rb") as fh:
+                        if b"\x00" not in fh.read(4096):
+                            not_searched.append(self.display_path(fp, boundary))
                     return
                 raw = fp.read_bytes()
             except OSError:
@@ -2809,7 +3101,7 @@ class FileOperationService:
             lines = text.splitlines()
             file_matched_exact = False
             for idx, line in enumerate(lines):
-                hay = line if case_sensitive else line.casefold()
+                hay = _cmp(line)
                 if needle_cmp in hay:
                     file_matched_exact = True
                     lo = max(0, idx - ctx_n)
@@ -2826,7 +3118,7 @@ class FileOperationService:
                         return
             # Support multi-term queries whose terms appear on separate lines of the same file
             if not file_matched_exact and len(terms) >= 2 and len(multi_term_matches) < max_hits:
-                hay_all = text if case_sensitive else text.casefold()
+                hay_all = _cmp(text)
                 if all(t in hay_all for t in terms):
                     multi_term_matches.append({
                         "path": rel,
@@ -2842,16 +3134,26 @@ class FileOperationService:
                 dirs[:] = sorted(d for d in dirs if d not in skip_dirs and not d.startswith("."))
                 for fname in sorted(files):
                     if len(matches) >= max_hits or files_scanned >= max_files or time.monotonic() > deadline:
+                        stopped_early = True
                         break
                     _scan_file(Path(cur_root) / fname)
                 if len(matches) >= max_hits or files_scanned >= max_files or time.monotonic() > deadline:
+                    stopped_early = True
                     break
 
         final_matches = matches if matches else multi_term_matches
+        note = ""
+        if not_searched:
+            names = ", ".join(Path(n).name for n in not_searched[:6]) + (f" ve {len(not_searched) - 6} dosya daha" if len(not_searched) > 6 else "")
+            note += f" İçine bakılmadı: {names}; belgeyi `documents.read_document` ile oku veya bakılmadığını yanıtta söyle."
+        if stopped_early:
+            note += " Arama sınırına ulaşıldı; klasörün tamamı taranmamış olabilir."
         return {
             "ok": True,
             "verified": True,
             "query": needle,
+            **({"not_searched": not_searched[:20]} if not_searched else {}),
+            **({"stopped_early": True} if stopped_early else {}),
             "files_scanned": files_scanned,
             "match_count": len(final_matches),
             "matches": final_matches,
@@ -2859,5 +3161,5 @@ class FileOperationService:
                 f"{files_scanned} dosya tarandı; '{needle}' için {len(final_matches)} eşleşme bulundu."
                 if final_matches
                 else f"{files_scanned} dosya tarandı; '{needle}' için eşleşme bulunamadı."
-            ),
+            ) + note,
         }

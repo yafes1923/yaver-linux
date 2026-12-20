@@ -79,7 +79,21 @@ def _lesson_utility_score(row: dict[str, Any], now_ts: float) -> float:
 
 
 def check_system_idle(*, max_cpu_pct: float = 55.0, max_ram_pct: float = 82.0) -> tuple[bool, str]:
-    """Return `(is_idle, reason_tr)`. Defers during fullscreen games or heavy system load."""
+    """Return `(is_idle, reason_tr)`. Defers during games, post-game cooldown, memory pressure, or heavy load."""
+    try:
+        from ..workload_state import detect_workload
+        wl = detect_workload()
+        if wl.get("gaming"):
+            gname = ", ".join((wl.get("active_games") or [])[:2]) or "oyun"
+            return False, f"Oyun etkin ({gname}); öğrenme bakımı ertelendi."
+        if wl.get("cooldown_active"):
+            return False, "Oyun sonrası sakinleşme penceresi sürüyor; öğrenme bakımı ertelendi."
+        if wl.get("memory_pressure"):
+            return False, "Bellek baskısı yüksek; öğrenme bakımı ertelendi."
+        if wl.get("high_gpu_load"):
+            return False, "Ekran kartı yükü yüksek; öğrenme bakımı ertelendi."
+    except Exception:
+        pass
     try:
         from ..agent.portal_input import detect_active_fullscreen_game
         game = detect_active_fullscreen_game()

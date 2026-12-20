@@ -145,6 +145,13 @@ def detect_active_workload(
         names_low = [_norm_proc_stem(p) for p in process_names if str(p or "").strip()]
     else:
         try:
+            from ..workload_state import detect_workload
+            wl = detect_workload()
+            if wl.get("gaming") or wl.get("cooldown_active"):
+                return "gaming"
+        except Exception:
+            pass
+        try:
             import psutil
             if cpu_pct is None:
                 cpu_pct = float(psutil.cpu_percent(interval=0.05))

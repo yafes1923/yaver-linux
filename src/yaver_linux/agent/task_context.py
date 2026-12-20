@@ -34,6 +34,7 @@ from typing import Any
 from ..safety_constitution import _CREDENTIAL_PATH_RE
 from ..intents import no_web_search
 from .contracts import TrustBoundary, UntrustedContent, detect_prompt_injection
+from ..sensitive_text import mask_personal, mask_secrets
 from .mcp_client import SECRET_VALUE_RE
 
 MAX_CONVERSATIONS = 40
@@ -116,6 +117,10 @@ def sanitize_context_text(text: str, *, max_len: int = 360) -> tuple[str, bool]:
     if SECRET_VALUE_RE.search(raw):
         raw = SECRET_VALUE_RE.sub("[GİZLİ-MASKELENDİ]", raw)
         flagged = True
+    masked = mask_secrets(raw)
+    if masked != raw:
+        raw, flagged = masked, True
+    raw = mask_personal(raw)
     if _BEARER_RE.search(raw):
         raw = _BEARER_RE.sub("[KİMLİK-MASKELENDİ]", raw)
         flagged = True

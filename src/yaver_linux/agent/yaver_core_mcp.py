@@ -216,6 +216,7 @@ class YaverCoreMcpServer:
         self._conversation_id: str = ""
         self._turn_id: str = ""
         self._turn_token: int = 0
+        self._acp_resumed = False
         self._delegation_resumed = False
         self._reply_stats: dict[str, int] = {}
         self._turn_active = False
@@ -314,28 +315,36 @@ class YaverCoreMcpServer:
 
     def can_send_continuation(self, token: int, record_count: int) -> bool:
         with self._lock:
-            return (self._delegation_resumed and not self._resume_blocker(token)
+            return (self._acp_resumed and not self._resume_blocker(token)
                     and len(self.turn_records) == record_count)
 
     def take_delegation_checkpoint(self, token: int) -> tuple[str, int]:
-        """Return sanitized evidence and its record count, or explain why resuming is unsafe."""
+        """Return sanitized evidence and its record count, or explain why resuming is unsafe.
+
+        A 400 arrives inside an accepted response stream, so the interrupted step's calls never ran
+        (agy stores, 2026-12-16/18). Without state changes, one fresh session may therefore finish the
+        turn; empty evidence means that no Yaver tool ran and the original request can simply be resent.
+        """
         from .policy import DenialSource
 
         with self._lock:
             reason = self._resume_blocker(token)
-            if reason or self._delegation_resumed:
+            if reason or self._acp_resumed:
                 raise DelegationResumeBlocked(reason or "Bu görevde kurtarma zaten denendi.")
             results = []
-            last_verified = False
+            readings = []
+            delegated = last_verified = False
             records = self.turn_records
-            if not records:
-                raise DelegationResumeBlocked("Henüz bir araç sonucu alınmadı. İstek yinelenmedi.")
             for rec in records:
                 if rec.denied and rec.data.get("denial_source") == DenialSource.TOOL_LIMITATION:
                     continue  # Invalid arguments rejected before dispatch.
                 if rec.denied or not self.is_read_only_tool(rec.capability):
                     raise DelegationResumeBlocked("Reddedilmiş veya durumu değiştirebilen işlem var.")
-                if rec.capability == "agent.delegate_subtasks":
+                if rec.capability != "agent.delegate_subtasks":
+                    if rec.ok:
+                        readings.append({"capability": rec.capability, "summary": rec.summary_tr, "data": rec.data})
+                else:
+                    delegated = True
                     rows = rec.data.get("results")
                     if not isinstance(rows, list) or not rows or rec.data.get("cancelled"):
                         raise DelegationResumeBlocked("Alt görev sonucu eksik veya iptal edildi.")
@@ -356,15 +365,35 @@ class YaverCoreMcpServer:
                         result["urls"] = [s["url"] for s in row.get("sources", [])
                                           if isinstance(s, dict) and s.get("url")]
                         results.append(result)
-            if not last_verified or not any(r.get("ok") for r in results):
+            if delegated and (not last_verified or not any(r.get("ok") for r in results)):
                 raise DelegationResumeBlocked("Aktarılabilecek doğrulanmış alt görev sonucu yok.")
-            raw = json.dumps(results, ensure_ascii=False, separators=(",", ":"))
-            wrapped = UntrustedContent.wrap(TrustBoundary.MODEL_OUTPUT, raw, "agent.delegate_subtasks")
-            if len(raw) > 16000 or len(wrapped.text) > 16000:
+            if not results and not readings:
+                self._acp_resumed = True
+                return "", len(records)
+
+            def encode(value: Any) -> str:
+                return json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
+
+            if len(encode(results)) > 16000:
+                raise DelegationResumeBlocked("Alt görev kanıtları güvenli aktarım sınırını aşıyor.")
+            # Read-only results may be read again, so an overflow only drops the oldest ones.
+            payload: Any = results
+            kept: list[dict[str, Any]] = []
+            for reading in reversed(readings):
+                if len(encode(reading)) > 3000:
+                    reading = dict(reading, data=encode(reading["data"])[:2400], truncated=True)
+                trial = {"delegated": results, "readings": [reading, *kept]}
+                if len(encode(trial)) > 15000:
+                    break
+                kept.insert(0, reading)
+                payload = trial
+            wrapped = UntrustedContent.wrap(TrustBoundary.MODEL_OUTPUT, encode(payload), "acp.resume")
+            if len(wrapped.text) > 16000:
                 raise DelegationResumeBlocked("Alt görev kanıtları güvenli aktarım sınırını aşıyor.")
             if wrapped.contains_runtime_injection:
                 raise DelegationResumeBlocked("Alt görev verisinde şüpheli talimat algılandı.")
-            self._delegation_resumed = True
+            self._acp_resumed = True
+            self._delegation_resumed = delegated
             return json.dumps(wrapped.to_safe_dict(), ensure_ascii=False), len(records)
 
     def clear_turn_records(self) -> None:
@@ -424,6 +453,7 @@ class YaverCoreMcpServer:
             self._turn_id = str(turn_id or "").strip()
             self._turn_active = True
             self._delegation_resumed = False
+            self._acp_resumed = False
             self._reply_stats.clear()
             self._scope = scope
             self._workspace_root = str(workspace_root or getattr(self._agent, "workspace_root", "") or "")
@@ -434,7 +464,7 @@ class YaverCoreMcpServer:
             self._allow_approved_low_medium = bool(allow_approved_low_medium)
             self._turn_injection_tainted = False
             self._provider_name = str(provider_name or "mcp_core")[:64]
-            self._user_query = str(user_query or "")[:800]
+            self._user_query = str(user_query or "")[:4000]
             self._turn_records.clear()
             self._turn_verified_actions.clear()
             self._turn_active_target.clear()
@@ -644,6 +674,8 @@ class YaverCoreMcpServer:
         *,
         allowed_capabilities: frozenset[str] | None = None,
         allow_mutations: bool = False,
+        tools_until: float | None = None,
+        tools_closed_tr: str = "",
     ) -> str:
         tok = f"sub-{secrets.token_urlsafe(24)}"
         with self._lock:
@@ -651,6 +683,8 @@ class YaverCoreMcpServer:
                 "agent_label": str(agent_label or "Alt ajan")[:64],
                 "allowed_capabilities": frozenset(allowed_capabilities) if allowed_capabilities is not None else None,
                 "allow_mutations": bool(allow_mutations),
+                "tools_until": tools_until,
+                "tools_closed_tr": tools_closed_tr,
                 "turn_token": self._turn_token,
             }
         return tok
@@ -934,6 +968,8 @@ class YaverCoreMcpServer:
         if subagent_token and sub_scope is None:
             return {"isError": True, "content": [{"type": "text", "text": "Alt ajan yetki belirteci artık geçerli değil."}]}
         agent_label = str(sub_scope.get("agent_label") or "") if sub_scope else ""
+        if sub_scope and sub_scope.get("tools_until") is not None and time.monotonic() >= sub_scope["tools_until"]:
+            return {"isError": True, "content": [{"type": "text", "text": str(sub_scope.get("tools_closed_tr") or "")}]}
         if tool_name == "yaver_discover_tools":
             if sub_scope is not None:
                 return {"isError": True, "content": [{"type": "text", "text": "Alt ajan kapsam dışı araç keşfi yapamaz."}]}
@@ -1067,19 +1103,13 @@ class YaverCoreMcpServer:
             affected_paths=tuple(affected_paths),
             workspace_root=file_root,
         )
-        gate_decision = self._agent.gate.evaluate(plan, mode)
-        if not gate_decision.allowed:
-            msg = gate_decision.suggestion_preview_tr or gate_decision.reason_tr or "Yetki kapısı bu işlemi reddetti."
-            self._log("mcp_yetki_engel", f"{capability}: {msg}")
-            return _deny_and_record(capability, DenialSource.YAVER_POLICY, msg)
-
-        from .authorization import AuthorizationEngine, AuthorizationRequest
-        auth_engine = getattr(self._agent, "auth_engine", None)
-        desktop_ctrl_active = bool(
-            getattr(getattr(self._agent, "portal_input", None), "active", False) and mode is Mode.ROOT
-        )
-        needs_approval = bool(gate_decision.requires_approval or (verdict.decision == "require_approval"))
-        bypassed_root_approval = False
+        from .authorization import AuthorizationRequest, engine_for
+        if capability == "desktop.open_path" and not validated.get("purpose"):
+            # The tool call did not say whether the content or its place is wanted: use the owner's own sentence.
+            from ..path_intent import path_purpose
+            purpose = path_purpose(str(self._user_query or ""))
+            if purpose:
+                validated = {**validated, "purpose": purpose}
         # Guard against silent hand-coded SVG fallback when the user asked for an AI visual/infographic/poster.
         if capability == "files.write_text":
             from .media_generation import should_block_silent_svg_fallback
@@ -1088,76 +1118,44 @@ class YaverCoreMcpServer:
             )
             if svg_redirect:
                 return {"ok": False, "error": svg_redirect, "use_capability": "media.generate_image"}
-        auth_decision = None
-        if isinstance(auth_engine, AuthorizationEngine):
-            auth_decision = auth_engine.authorize(
-                AuthorizationRequest(
-                    capability=capability,
-                    params=validated,
-                    mode=mode,
-                    spec=spec,
-                    origin=TrustBoundary.USER,
-                    conversation_id=cid,
-                    provider=self._provider_name or "mcp_core",
-                    workspace_root=file_root,
-                    user_query=user_query,
-                    allow_low_risk_root=bool(allow_low_med),
-                    tainted_by_injection=bool(self._turn_injection_tainted),
-                    file_service=getattr(self._agent, "files", None),
-                    desktop_service=getattr(self._agent, "desktop", None),
-                    admin_service=getattr(self._agent, "system_admin", None),
-                    desktop_control_active=desktop_ctrl_active,
-                    verdict=verdict,
-                )
-            )
-            if not auth_decision.allowed:
-                msg = auth_decision.suggestion_preview_tr or auth_decision.user_reason_tr or "Merkezi yetki motoru bu işlemi reddetti."
-                self._log("mcp_yetki_engel", f"{capability} [{auth_decision.rule_id}]: {auth_decision.technical_reason}"[:300])
-                return _deny_and_record(capability, DenialSource.YAVER_POLICY, msg)
-            needs_approval = bool(auth_decision.requires_approval)
-            if auth_decision.direct_root:
-                bypassed_root_approval = True
-                self._log(
-                    "root_dogrudan_onay",
-                    f"{capability} [{auth_decision.rule_id}] scope={auth_decision.scope_id or '-'}: {auth_decision.technical_reason}"[:300],
-                )
-                reg_direct = getattr(self._agent, "register_direct_root_plan", None)
-                if callable(reg_direct):
-                    reg_direct(call_id, plan, persist=scope != "attachment")
-        elif needs_approval:
-            from .policy import should_bypass_redundant_root_approval
-            if should_bypass_redundant_root_approval(
-                capability,
-                validated,
+        auth_decision = engine_for(self._agent).authorize(
+            AuthorizationRequest(
+                capability=capability,
+                params=validated,
                 mode=mode,
-                verdict=verdict,
                 spec=spec,
+                origin=TrustBoundary.USER,
+                conversation_id=cid,
+                provider=self._provider_name or "mcp_core",
+                workspace_root=file_root,
+                user_query=user_query,
+                tainted_by_injection=bool(self._turn_injection_tainted),
                 file_service=getattr(self._agent, "files", None),
                 desktop_service=getattr(self._agent, "desktop", None),
                 admin_service=getattr(self._agent, "system_admin", None),
-                conversation_id=cid,
-                workspace_root=file_root,
-                allow_low_risk_root=bool(allow_low_med),
-                user_query=user_query,
-                tainted_by_injection=bool(self._turn_injection_tainted),
-                desktop_control_active=desktop_ctrl_active,
-            ):
-                needs_approval = False
-                bypassed_root_approval = True
-                self._log("root_dogrudan_onay", f"{capability}: Tam Yetki doğrudan yürütme ({spec.title_tr})"[:300])
-                reg_direct = getattr(self._agent, "register_direct_root_plan", None)
-                if callable(reg_direct):
-                    reg_direct(call_id, plan, persist=scope != "attachment")
+                target_reader=getattr(self._agent, "read_click_target", None),
+                verdict=verdict,
+            )
+        )
+        if not auth_decision.allowed:
+            msg = auth_decision.suggestion_preview_tr or auth_decision.user_reason_tr or "Merkezi yetki motoru bu işlemi reddetti."
+            self._log("mcp_yetki_engel", f"{capability} [{auth_decision.rule_id}]: {auth_decision.technical_reason}"[:300])
+            return _deny_and_record(capability, DenialSource.YAVER_POLICY, msg)
+        bypassed_root_approval = auth_decision.direct_root
+        if bypassed_root_approval:
+            self._log(
+                "root_dogrudan_onay",
+                f"{capability} [{auth_decision.rule_id}] scope={auth_decision.scope_id or '-'}: {auth_decision.technical_reason}"[:300],
+            )
+            reg_direct = getattr(self._agent, "register_direct_root_plan", None)
+            if callable(reg_direct):
+                reg_direct(call_id, plan, persist=scope != "attachment")
 
         # Step 6: Asynchronous one-use human approval (supports 5s, 30s, 90s+ waits without blocking UI)
-        if needs_approval:
+        if auth_decision.requires_approval:
             target_hint = ", ".join(affected_paths[:2]) or str(validated.get("app") or validated.get("target") or validated.get("unit") or "").strip()
-            if auth_decision is not None and auth_decision.requires_approval and auth_decision.user_reason_tr:
-                gate_reason = str(auth_decision.user_reason_tr or "")
-                approval_rule_id = auth_decision.rule_id
-            else:
-                gate_reason = str(gate_decision.reason_tr or "")
-                approval_rule_id = ""
+            gate_reason = auth_decision.user_reason_tr
+            approval_rule_id = auth_decision.rule_id
             # The gate reason already opens with the step title; do not repeat it on the card.
             if gate_reason.startswith(spec.title_tr):
                 gate_reason = gate_reason[len(spec.title_tr):].lstrip(" —-:")
@@ -1301,6 +1299,7 @@ class YaverCoreMcpServer:
                     arguments_digest=tool_arguments_digest(validated),
                     read_only=bool(spec.read_only),
                 )
+                reassess_note = self._strategy_monitor.with_guide(capability, reassess_note)
                 dedup_img = self._strategy_monitor.should_deduplicate_frame(capability, raw_data)
             if reassess_note:
                 raw_data = dict(raw_data, strategy_note=reassess_note)
@@ -1532,6 +1531,7 @@ class YaverCoreMcpServer:
             "office.export_pdf", "office.create_document", "office.create_spreadsheet", "office.create_presentation",
             "files.write_text", "files.patch_text", "files.export_to_user_folder", "web.download_file",
             "video.render_timeline", "video.render_motion_graphic", "video.tts_export", "video.record_screen",
+            "convert.files", "documents.combine_pdf",
         ):
             for pk in ("pdf_path", "created_path", "absolute_path", "last_file", "path", "output_path", "destination", "file_path", "exported_path"):
                 pv = str(raw_data.get(pk) or "").strip()

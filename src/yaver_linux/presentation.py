@@ -125,11 +125,60 @@ def canonical_source_url(url: str) -> str:
     return urlunsplit((scheme, host + port, path, query, ''))
 
 
+_LINK_PRIVATE_PARTS = frozenset({
+    '.ssh', '.gnupg', '.aws', '.kube', '.codex', '.gemini', '.pki', 'keyrings', 'kwalletd', '.mozilla',
+})
+
+
+def local_file_uri(raw):
+    """file:// address for an existing file of the owner that may be shown as a link; '' otherwise.
+
+    Scripts and programs are linked too, but a click only opens their folder (Controller.openSource).
+    """
+    from pathlib import Path
+    from urllib.parse import unquote, urlsplit
+    value = str(raw or '').strip().strip('<>')
+    if value.startswith('file://'):
+        parts = urlsplit(value)
+        if parts.netloc not in ('', 'localhost'):
+            return ''
+        value = unquote(parts.path)
+    if not value.startswith(('/', '~/')) or len(value) > 1000 or '\0' in value:
+        return ''
+    try:
+        path = Path(value).expanduser()
+        if not path.is_file() and '%' in value:
+            path = Path(unquote(value)).expanduser()
+        path = path.resolve()
+        home = Path.home().resolve()
+        if not path.is_file() or not (path.is_relative_to(home) or path.is_relative_to('/tmp')):
+            return ''
+    except (OSError, RuntimeError, ValueError):
+        return ''
+    if _LINK_PRIVATE_PARTS & set(path.parts):
+        return ''
+    return path.as_uri()
+
+
+_DIRECT_VIDEO_LINK_RE = re.compile(
+    r'^https?://(?:www\.|m\.)?(?:youtube\.com/(?:watch\?[^\s<>]*v=|shorts/|live/|embed/)|youtu\.be/|vimeo\.com/\d+|dailymotion\.com/video/)',
+    re.I,
+)
+_GENERIC_LINK_LABEL_RE = re.compile(
+    r'(?i)\s*(?:kaynak(?:\s*\d+)?|source(?:\s*\d+)?|link|bağlantı|baglanti|https?://\S+)\s*'
+)
+
+
+def _is_direct_video_link(url: str) -> bool:
+    return bool(url and _DIRECT_VIDEO_LINK_RE.match(url))
+
+
 def _inline(text, show_sources, sources, link_color='#22D3EE', code_color='#E2E2E5', code_bg='#242426', *, explicit_links=False, light_export=False):
     # Model HTML is always escaped; images never become resource-loading tags.
     tokens = re.compile(
-        r'`([^`\n]+)`|!?\[([^\]\n]*)\]\(([^\s)]*)(?:\s+"[^"]*")?\)|(https?://[^\s<>]+)'
+        r'`([^`\n]+)`|!?\[([^\]\n]*)\]\((<[^>\n]*>|(?:file://|~/|/)[^)\n]*|[^\s)]*)(?:\s+"[^"]*")?\)|(https?://[^\s<>]+)'
         r'|\[Kaynak ([1-9][0-9]?)\]'
+        r'|((?<![\w/.~])(?:file://|~/|/home/|/tmp/)[^\s<>`*"\')\]]+\.[A-Za-z0-9]{1,8}(?![\w/]))'
     )
 
     def _semantic_badges(html_val):
@@ -166,7 +215,10 @@ def _inline(text, show_sources, sources, link_color='#22D3EE', code_color='#E2E2
         parts.append(emphasis(text[position:match.start()]))
         if match[1] is not None:
             literal = match[1] if command_preview_allowed(match[1]) else 'Gizli bilgi gizlendi.'
-            if _is_genuine_inline_code(literal):
+            local = '' if light_export else local_file_uri(literal)
+            if local:
+                parts.append(f'<a style="color:{link_color}" href="{escape(local, quote=True)}">{_soft_break_url(literal)}</a>')
+            elif _is_genuine_inline_code(literal):
                 if light_export:
                     parts.append(
                         f'<code style="font-family:monospace;background-color:{code_bg};color:{code_color};padding:1px 4px;border-radius:3px">'
@@ -179,6 +231,13 @@ def _inline(text, show_sources, sources, link_color='#22D3EE', code_color='#E2E2
                     )
             else:
                 parts.append('<span style="font-weight:600">' + escape(literal) + '</span>')
+        elif match[6] is not None:
+            local = '' if light_export else local_file_uri(match[6])
+            parts.append(f'<a style="color:{link_color}" href="{escape(local, quote=True)}">{_soft_break_url(match[6])}</a>'
+                         if local else escape(match[6]))
+        elif match[3] is not None and not light_export and not match[0].startswith('!') and (local := local_file_uri(match[3])):
+            # The owner's own file is not a citation; it stays clickable when sources are hidden.
+            parts.append(f'<a style="color:{link_color}" href="{escape(local, quote=True)}">{emphasis(match[2] or match[3])}</a>')
         elif match[5] is not None:
             idx = int(match[5]) - 1
             url = sources[idx] if idx < len(sources) else ''
@@ -187,16 +246,22 @@ def _inline(text, show_sources, sources, link_color='#22D3EE', code_color='#E2E2
             elif show_sources:
                 parts.append(emphasis(match[0]))
         else:
-            label, url = match[2], match[3] or match[4]
+            label, url = match[2], match[3] or match[4] or ''
             try:
                 from .network.web import safe_url
                 url = safe_url(url.rstrip('.,;'))
             except ValueError:
                 url = ''
-            allow_link = (show_sources or explicit_links) and bool(url) and not match[0].startswith('!')
             raw_lbl = label if label is not None else ''
+            is_named_video_link = bool(
+                url
+                and not match[0].startswith('!')
+                and _is_direct_video_link(url)
+                and (label is not None and bool(raw_lbl.strip()) and not _GENERIC_LINK_LABEL_RE.fullmatch(raw_lbl))
+            )
+            allow_link = (show_sources or explicit_links or is_named_video_link) and bool(url) and not match[0].startswith('!')
             # When sources are hidden by default, drop generic citation labels ("Kaynak", "Kaynak 1", "Link") too.
-            if not show_sources and not explicit_links and label is not None and re.fullmatch(r'(?i)\s*(?:kaynak(?:\s*\d+)?|source(?:\s*\d+)?|link|bağlantı|baglanti|https?://\S+)\s*', raw_lbl):
+            if not show_sources and not explicit_links and not is_named_video_link and label is not None and _GENERIC_LINK_LABEL_RE.fullmatch(raw_lbl):
                 label_out = ''
             else:
                 if label is not None:

@@ -19,6 +19,20 @@ import sys
 import time
 
 
+def _threads() -> int:
+    """Four read a screen about a third faster than two, with the same text (2026-12-20); cap to 2 during gameplay."""
+    import os
+    allowed = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 2)
+    cap = 4
+    try:
+        from ..workload_state import is_gaming_active
+        if is_gaming_active():
+            cap = 2
+    except Exception:
+        pass
+    return max(1, min(cap, allowed // 2))
+
+
 def _configure_bounded_cpu_env() -> None:
     """Keep ONNXRuntime/OpenMP from spinning all host CPU cores on desktop screenshots."""
     os.environ.setdefault("OMP_NUM_THREADS", "2")
@@ -29,8 +43,14 @@ def _configure_bounded_cpu_env() -> None:
 
 def main() -> int:
     _configure_bounded_cpu_env()
+    try:
+        from ..workload_state import apply_background_priority
+        apply_background_priority(nice_inc=12)
+    except Exception:
+        pass
     logging.getLogger("RapidOCR").setLevel(logging.WARNING)
     engine = None
+    engine_threads = 0
     cache: OrderedDict[str, tuple[str, list[dict]]] = OrderedDict()
     cache_limit = 32
 
@@ -73,16 +93,18 @@ def main() -> int:
                 )
                 continue
             t0 = time.monotonic()
-            if engine is None:
+            target_threads = _threads()
+            if engine is None or (engine_threads and target_threads < engine_threads):
                 from rapidocr import RapidOCR
                 try:
                     engine = RapidOCR(params={
                         "Global.use_cls": False,
-                        "EngineConfig.onnxruntime.intra_op_num_threads": 2,
+                        "EngineConfig.onnxruntime.intra_op_num_threads": target_threads,
                         "EngineConfig.onnxruntime.inter_op_num_threads": 1,
                     })
                 except TypeError:
                     engine = RapidOCR()
+                engine_threads = target_threads
             res = engine(png_bytes)
             lines = list(getattr(res, "txts", None) or [])
             scores = list(getattr(res, "scores", None) or [])

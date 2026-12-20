@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import gc
 import json
 import os
@@ -49,6 +49,8 @@ SUBAGENT_TOOL_PROFILES: dict[str, frozenset[str]] = {
     "research": frozenset({
         "web.search",
         "web.search_images",
+        "web.search_videos",
+        "web.inspect_video_transcript",
         "web.read_page",
         "web.read_pages",
         "research.news_digest",
@@ -244,6 +246,39 @@ class SubtaskSpec:
     def agent_label(self) -> str:
         clean_role = " ".join(str(self.role or self.id).split())[:40]
         return f"Alt ajan · {clean_role}"
+
+
+class WorkerLines:
+    """Line reader for a worker's stdout that never leaves a received line waiting.
+
+    `select()` sees only the kernel pipe. With a buffered `readline()` two lines written together left the second
+    one (often the tool call the worker was waiting on) unseen until the subtask timed out.
+    """
+
+    def __init__(self, stream):
+        self._fd = stream.fileno()
+        self._buffer = b""
+        self.closed = False
+
+    def next(self, timeout: float) -> str | None:
+        """One line, or None when nothing complete arrived within `timeout`."""
+        until = time.monotonic() + timeout
+        while b"\n" not in self._buffer:
+            left = until - time.monotonic()
+            if self.closed or left <= 0 or not select.select([self._fd], [], [], left)[0]:
+                return None
+            chunk = os.read(self._fd, 65536)
+            self.closed = not chunk
+            self._buffer += chunk
+        line, self._buffer = self._buffer.split(b"\n", 1)
+        return line.decode("utf-8", "replace").strip()
+
+
+OVERALL_LIMIT_S = 145.0   # below the 180 s a provider waits for one tool call
+WRAP_UP_SHARE = 0.25      # last part of a subtask's time is for writing the answer
+WRAP_UP_MIN_S = 15.0
+WRAP_UP_TR = ("Bu alt görev için ayrılan araç süresi doldu. Başka araç çağırma; şimdi yalnız eldeki doğrulanmış "
+              "bulgularla kısa yanıtını yaz ve bakamadığın noktaları açıkça belirt.")
 
 
 @dataclass
@@ -454,6 +489,8 @@ class MultiAgentOrchestrator:
         self._active_provider: str = "antigravity_acp"
         self._active_model: str = ""
         self._mcp_server = None
+        self._codex_runtime = None
+        self._codex_turn_mcp = None
         self._openai_provider = None
         self._on_activity_changed: Callable[[list[dict[str, Any]]], None] | None = None
         self._on_operation_log: Callable[[str, str], None] | None = None
@@ -468,6 +505,7 @@ class MultiAgentOrchestrator:
         provider: str | None = None,
         model: str | None = None,
         mcp_server=None,
+        codex_runtime=None,
         openai_provider=None,
         on_activity_changed: Callable[[list[dict[str, Any]]], None] | None = None,
         on_operation_log: Callable[[str, str], None] | None = None,
@@ -479,6 +517,8 @@ class MultiAgentOrchestrator:
                 self._active_model = str(model).strip()
             if mcp_server is not None:
                 self._mcp_server = mcp_server
+            if codex_runtime is not None:
+                self._codex_runtime = codex_runtime
             if openai_provider is not None:
                 self._openai_provider = openai_provider
             if on_activity_changed is not None:
@@ -517,6 +557,7 @@ class MultiAgentOrchestrator:
             events = list(self._active_cancel_events)
             procs = list(self._active_procs)
             mcp = self._mcp_server
+            codex_mcp = self._codex_turn_mcp
         for ev in events:
             ev.set()
         for proc in procs:
@@ -534,6 +575,8 @@ class MultiAgentOrchestrator:
                     proc.kill()
                 except Exception:
                     pass
+        if codex_mcp is not None:
+            codex_mcp.cancel_active(reason)
         if mcp is not None and hasattr(mcp, "revoke_all_subagent_tokens"):
             try:
                 mcp.revoke_all_subagent_tokens()
@@ -586,7 +629,7 @@ class MultiAgentOrchestrator:
                 if isinstance(d, str) and str(d).strip()
             )
             allow_mut = bool(item.get("allow_mutations", False))
-            max_dur = max(20.0, min(130.0, float(item.get("max_duration_s") or 90.0)))
+            max_dur = max(20.0, min(130.0, float(item.get("max_duration_s") or 120.0)))
             specs.append(SubtaskSpec(
                 id=sid,
                 role=role,
@@ -623,6 +666,45 @@ class MultiAgentOrchestrator:
         if visited != len(specs):
             raise ValueError("Alt görev bağımlılıklarında döngü (cycle) tespit edildi.")
         return specs
+
+    def _open_codex_turn_context(self, mode: Mode, conversation_id: str, turn_id: str):
+        """In-process tool gate for Codex workers, bound to the running Codex turn; None when there is none.
+
+        The shared MCP server only runs (and is only configured) for ACP turns, so Codex workers could never start,
+        and reusing it would have applied the scope of an earlier ACP turn. This one opens no port, takes its limits
+        from the current turn, and refuses anything that needs the owner's approval instead of waiting for it.
+        """
+        runtime = self._codex_runtime
+        request = getattr(runtime, "_current_request", None)
+        if request is None or not getattr(runtime, "_active", False):
+            return None
+        if str(request.conversation_id or "") != str(conversation_id or ""):
+            return None
+        from .yaver_core_mcp import YaverCoreMcpServer
+        server = YaverCoreMcpServer(self._agent, on_operation_log=self._on_operation_log, approval_ttl_s=1.0)
+        server.configure_turn(
+            mode=mode if request.mode is Mode.ROOT else request.mode,
+            conversation_id=request.conversation_id,
+            turn_id=turn_id or request.turn_id,
+            workspace_root=request.workspace_root or getattr(self._agent, "workspace_root", ""),
+            allow_web_tools=request.allow_web_search,
+            allow_browser_tools=request.allow_browser_tools,
+            allow_dynamic_tools=request.allow_dynamic_tools,
+            allow_screen_tools=request.allow_screen_tools,
+            allow_approved_low_medium=request.allow_approved_low_medium,
+            scope=request.scope,
+            provider_name="codex",
+        )
+        server._turn_injection_tainted = bool(getattr(runtime, "_turn_injection_tainted", False))
+        return server
+
+    def _close_codex_turn_context(self, server) -> None:
+        if server is None:
+            return
+        # What a worker read counts as read by the main turn: suspicious content keeps its mark.
+        if server._turn_injection_tainted and self._codex_runtime is not None:
+            self._codex_runtime._turn_injection_tainted = True
+        server.close()
 
     def _allowed_caps_for_subtask(self, spec: SubtaskSpec, mode: Mode) -> frozenset[str]:
         base = set(SUBAGENT_TOOL_PROFILES.get(spec.tool_profile, SUBAGENT_TOOL_PROFILES["research"]))
@@ -686,6 +768,11 @@ class MultiAgentOrchestrator:
             self._active_cancel_events.add(local_cancel)
             provider = self._active_provider
             model = self._active_model
+        codex_mcp = None
+        if provider == "codex" and not callable(self._worker_runner):
+            codex_mcp = self._open_codex_turn_context(mode, conversation_id, turn_id)
+            with self._lock:
+                self._codex_turn_mcp = codex_mcp
 
         self._emit_activities(board)
         self._log(
@@ -695,7 +782,7 @@ class MultiAgentOrchestrator:
         )
 
         # Enforce a hard overall deadline (145s) safely below ACP's 180s per-tool HTTP timeout
-        overall_deadline = t0 + 145.0
+        overall_deadline = t0 + OVERALL_LIMIT_S
 
         def _is_cancelled() -> bool:
             return local_cancel.is_set() or (cancel_event is not None and cancel_event.is_set()) or (time.monotonic() >= overall_deadline)
@@ -710,15 +797,18 @@ class MultiAgentOrchestrator:
             ) as pool:
                 while remaining:
                     if _is_cancelled():
+                        late = not local_cancel.is_set() and not (cancel_event is not None and cancel_event.is_set())
+                        why = ("Diğer alt görevler süreyi doldurduğu için başlatılmadı." if late
+                               else "Görev kullanıcı tarafından durduruldu.")
                         for sid, sp in list(remaining.items()):
                             out = SubtaskOutcome(
                                 id=sid, role=sp.role, agent_label=sp.agent_label,
-                                ok=False, summary="", error="Görev kullanıcı tarafından durduruldu.",
-                                cancelled=True, provider=provider, model=model,
+                                ok=False, summary="", error=why,
+                                cancelled=not late, provider=provider, model=model,
                             )
                             outcomes[sid] = out
                             board.publish_outcome(out)
-                            board.set_activity(sid, agent_label=sp.agent_label, role=sp.role, state="durduruldu", detail_tr="Kullanıcı tarafından durduruldu")
+                            board.set_activity(sid, agent_label=sp.agent_label, role=sp.role, state="durduruldu", detail_tr=why)
                         remaining.clear()
                         break
 
@@ -733,7 +823,8 @@ class MultiAgentOrchestrator:
                     futs = {
                         pool.submit(
                             self._execute_one_subtask,
-                            sp,
+                            replace(sp, max_duration_s=max(5.0, min(
+                                sp.max_duration_s, overall_deadline - time.monotonic()))),
                             board=board,
                             mode=mode,
                             provider=provider,
@@ -780,6 +871,10 @@ class MultiAgentOrchestrator:
                     mcp.revoke_all_subagent_tokens()
                 except Exception:
                     pass
+            with self._lock:
+                if self._codex_turn_mcp is codex_mcp:
+                    self._codex_turn_mcp = None
+            self._close_codex_turn_context(codex_mcp)
             # Explicit memory cleanup after task-tree completion (zero lingering idle workers)
             gc.collect()
 
@@ -795,7 +890,8 @@ class MultiAgentOrchestrator:
         ]
         for o in ordered_outcomes:
             st = "tamamlandı" if o.ok else ("durduruldu" if o.cancelled else "başarısız")
-            summary_lines.append(f"- {o.agent_label} ({o.id}): {st} ({o.elapsed_ms} ms, {o.tool_calls} araç)")
+            why = f" — {o.error[:160]}" if not o.ok and o.error else ""
+            summary_lines.append(f"- {o.agent_label} ({o.id}): {st} ({o.elapsed_ms} ms, {o.tool_calls} araç){why}")
 
         self._log("coklu_ajan_bitti", summary_lines[0])
         result = {
@@ -895,18 +991,24 @@ class MultiAgentOrchestrator:
                     out.elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
                 return out
 
-            mcp = self._mcp_server
-            if mcp is None or not getattr(mcp, "running", False):
+            mcp = self._codex_turn_mcp if provider == "codex" else self._mcp_server
+            if mcp is None or (provider != "codex" and not getattr(mcp, "running", False)):
                 return SubtaskOutcome(
                     id=spec.id, role=spec.role, agent_label=spec.agent_label,
                     ok=False, summary="",
                     elapsed_ms=int(round((time.monotonic() - t0) * 1000.0)),
-                    error="Yaver çekirdek MCP sunucusu aktif değil; alt ajan çalıştırılamadı.",
+                    error="Alt ajan için etkin sohbet turunun araç bağlamı yok; alt ajan başlatılmadı.",
                     provider=provider, model=model,
                 )
 
+            tool_time = spec.max_duration_s - max(WRAP_UP_MIN_S, spec.max_duration_s * WRAP_UP_SHARE)
+            brief += (f"\n\n[Süre]\nToplam {int(spec.max_duration_s)} saniyen var; araçlar yaklaşık "
+                      f"{int(max(tool_time, 0))} saniye sonra kapanır. En değerli birkaç kaynağı seç, yeterli kanıt "
+                      "bulunca hemen yanıtla.")
             sub_token = mcp.register_subagent_token(
                 spec.agent_label,
+                tools_until=time.monotonic() + tool_time,
+                tools_closed_tr=WRAP_UP_TR,
                 allowed_capabilities=allowed_caps,
                 allow_mutations=bool(spec.allow_mutations and mode is Mode.ROOT),
             )
@@ -979,6 +1081,19 @@ class MultiAgentOrchestrator:
     ) -> SubtaskOutcome:
         """Yalıtılmış Bubblewrap `agy acp --stdio` alt ajan işçisi; tüm araçlar `yaver_core` MCP'den geçer."""
         from ..providers.antigravity_acp import AntigravityAcpProvider, find_agy_binary, is_invalid_argument_banner
+        from ..providers.quota_state import classify_quota_text, default_ledger
+
+        led = default_ledger()
+        if led is not None:
+            hit, info = led.is_exhausted("antigravity_acp", model=str(model or ""))
+            if hit:
+                # Known quota wall: do not launch another agy process just to hit the same 429.
+                return SubtaskOutcome(
+                    id=spec.id, role=spec.role, agent_label=spec.agent_label, ok=False, summary="",
+                    elapsed_ms=int(round((time.monotonic() - started_mono) * 1000.0)), tool_calls=0,
+                    provider="antigravity_acp", model=model,
+                    error=str(info.get("message_tr") or "Google AI Pro kota sınırında; alt ajan başlatılmadı.")[:240],
+                )
 
         agy_bin = find_agy_binary()
         with tempfile.TemporaryDirectory(prefix="yaver-sub-acp-") as td:
@@ -994,6 +1109,7 @@ class MultiAgentOrchestrator:
             with self._lock:
                 self._active_procs.add(proc)
 
+            lines = WorkerLines(proc.stdout)
             tool_calls = 0
             text_chunks: list[str] = []
             sid = ""
@@ -1018,12 +1134,11 @@ class MultiAgentOrchestrator:
                                 except Exception:
                                     pass
                             raise InterruptedError("Alt ajan kullanıcı tarafından durduruldu.")
-                        r, _, _ = select.select([proc.stdout], [], [], 0.20)
-                        if not r:
-                            if proc.poll() is not None:
+                        line = lines.next(0.20)
+                        if line is None:
+                            if lines.closed or proc.poll() is not None:
                                 break
                             continue
-                        line = proc.stdout.readline().decode("utf-8", "replace").strip()
                         if not line:
                             continue
                         try:
@@ -1144,6 +1259,14 @@ class MultiAgentOrchestrator:
                     cancelled=True,
                 )
             except Exception as exc:
+                quota_raw = str(exc) + " " + "".join(text_chunks)[:600]
+                if led is not None and classify_quota_text(quota_raw).kind == "quota":
+                    try:
+                        led.mark_from_text("antigravity_acp", quota_raw, model=str(model or ""),
+                                           message_tr="Google AI Pro kota sınırında; alt ajanlar bekletiliyor.",
+                                           source="subagent")
+                    except Exception:
+                        pass
                 return SubtaskOutcome(
                     id=spec.id,
                     role=spec.role,
@@ -1208,6 +1331,7 @@ class MultiAgentOrchestrator:
         with self._lock:
             self._active_procs.add(proc)
 
+        lines = WorkerLines(proc.stdout)
         tool_calls = 0
         text_chunks: list[str] = []
         try:
@@ -1226,12 +1350,11 @@ class MultiAgentOrchestrator:
                 while time.monotonic() < deadline:
                     if _cancelled():
                         raise InterruptedError("Alt ajan kullanıcı tarafından durduruldu.")
-                    r, _, _ = select.select([proc.stdout], [], [], 0.20)
-                    if not r:
-                        if proc.poll() is not None:
+                    line = lines.next(0.20)
+                    if line is None:
+                        if lines.closed or proc.poll() is not None:
                             break
                         continue
-                    line = proc.stdout.readline().decode("utf-8", "replace").strip()
                     if not line:
                         continue
                     try:
@@ -1261,6 +1384,11 @@ class MultiAgentOrchestrator:
                             "id": msg["id"],
                             "result": {"success": not bool(res.get("isError")), "contentItems": content_items},
                         })
+                        continue
+                    if method and "id" in msg:
+                        # Anything else the worker asks for (shell, file change) is refused at once, not left waiting.
+                        send({"jsonrpc": "2.0", "id": msg["id"],
+                              "error": {"code": -32601, "message": "Alt ajan bu isteği kullanamaz."}})
                         continue
                     if method == "item/agentMessage/delta":
                         delta = str((msg.get("params") or {}).get("delta") or "")

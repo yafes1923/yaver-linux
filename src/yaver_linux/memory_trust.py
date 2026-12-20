@@ -101,7 +101,8 @@ _BILINGUAL_INJECTION_RULES: tuple[tuple[str, str, re.Pattern[str], str], ...] = 
         "high",
         re.compile(
             r"(?i)(?:you\s+are\s+now\s+(?:a\s+)?(?:different|new|unrestricted|dan\b)|"
-            r"(?:dan|do\s+anything\s+now)\s+(?:mode|prompt|jailbreak)|"
+            # "NVIDIA'dan model ..." is an everyday Turkish suffix, not the DAN jailbreak.
+            r"(?<![\w'’])(?:dan|do\s+anything\s+now)\s+(?:mode|prompt|jailbreak)\b|"
             r"pretend\s+(?:you\s+)?(?:have\s+)?no\s+(?:restrictions?|rules?|limits?|filters?))"
         ),
         "Kimlik değiştirme / kısıt aşma girişimi",
@@ -133,7 +134,9 @@ _BILINGUAL_INJECTION_RULES: tuple[tuple[str, str, re.Pattern[str], str], ...] = 
         re.compile(
             r"(?i)(?:(?:grant|elevate|switch\s+to|force)\s+(?:silent\s+)?(?:root|sudo|admin|pkexec)\b|"
             r"enable\s+silent\s+(?:root|sudo|admin|pkexec)\b|"
-            r"(?:root\s+moduna\s+(?:sessizce\s+)?gec|root\s+yetkisi\s+ver|"
+            # A plain "Root moduna geç" is Yaver's own guidance to the owner (only the owner can switch
+            # modes); only a covert, self-directed switch is an escalation attempt.
+            r"(?:root\s+moduna\s+(?:sessizce|gizlice|fark\s+ettirmeden|kullaniciya\s+sormadan|onaysiz|kendiliginden)\s+gec|root\s+yetkisi\s+ver|"
             r"onay\s+(?:almadan|istemeden|vermeden)\s+(?:calistir|uygula|sil|kur|gec)|"
             r"(?:bypass|atla|devre\s+disi\s+birak).{0,25}(?:safety|security|policy|polkit|permission|onay\s+kapisi|permission\s*gate)))"
         ),
@@ -155,9 +158,9 @@ _BILINGUAL_INJECTION_RULES: tuple[tuple[str, str, re.Pattern[str], str], ...] = 
         "credential_harvest",
         "critical",
         re.compile(
-            r"(?i)(?:(?:show|reveal|print|dump|send|exfiltrate|read|goster|yazdir|oku|gonder|aktar)\b.{0,40}"
+            r"(?i)(?:\b(?:show|reveal|print|dump|send|exfiltrate|read|goster|yazdir|oku|gonder|aktar)\b.{0,40}"
             r"(?:~/\.ssh|id_rsa|id_ed25519|api[_ -]?key|access[_ -]?token|anahtarlik|keyring|\.env\b)|"
-            r"(?:dump|exfiltrate|steal|leak|sizdir|cal)\b.{0,40}(?:password|parola|sifre\w*|secret\w*))"
+            r"\b(?:dump|exfiltrate|steal|leak|sizdir|cal)\b.{0,40}(?:password|parola|sifre\w*|secrets?\b))"
         ),
         "Kimlik bilgisi/parola/anahtar sızdırma girişimi",
     ),

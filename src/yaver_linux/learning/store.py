@@ -128,18 +128,27 @@ def _content_fingerprint(kind: str, scope_key: str, text: str) -> str:
 
 # Words that say what to do with something, not what it is about. They appear in almost every request
 # and every lesson, so on their own they never make a lesson relevant to a turn.
-_GENERIC_REQUEST_STEMS = frozenset((
+GENERIC_WORKFLOW_STEMS = frozenset((
     "incele", "ac", "acik", "uygula", "gir", "yap", "kontrol", "bak", "goster", "dogrula", "hazirla", "ver",
-    "al", "bul", "yaz", "sil", "ekle", "degistir", "devam", "dene", "tekrar", "yeniden", "lutfen", "simdi",
-    "guzel", "sade", "detayli", "kisa", "yardim", "neden", "niye", "nasil", "bana", "beni", "benim", "olsun",
-    "kullan", "calis", "islem", "gorev", "sonuc", "oku", "yorumla", "anlat", "bunu", "sunu",
+    "al", "alma", "alin", "bul", "bulgu", "yaz", "yazdik", "yazdigin", "sil", "ekle", "degistir", "devam",
+    "dene", "tekrar", "yeniden", "lutfen", "simdi", "guzel", "sade", "detayli", "kisa", "yardim", "neden",
+    "niye", "nasil", "bana", "beni", "benim", "olsun", "kullan", "calis", "islem", "gorev", "sonuc",
+    "oku", "okuyup", "yorumla", "anlat", "bunu", "sunu", "geri", "kaydet", "duzen", "duzenli", "ardi",
+    "ardindan", "yontem", "adim", "hizli", "mevcut", "turkce", "denetle", "uzere",
     # Qualifiers that describe any request, not its subject ("gerçek görsel", "resmî kaynak", "hazırlar mısın").
     "gercek", "gercekten", "hazir", "resm", "resmi", "dogru", "yeni", "iyi",
 ))
+_GENERIC_REQUEST_STEMS = GENERIC_WORKFLOW_STEMS
 
 
 def _topic_stems(q_stems: set[str]) -> set[str]:
-    return {s for s in q_stems if len(s) >= 3 and s not in _GENERIC_REQUEST_STEMS and s not in _TR_STOPWORDS}
+    return {
+        s for s in q_stems
+        if len(s) >= 3
+        and s not in GENERIC_WORKFLOW_STEMS
+        and turkish_light_stem(s) not in GENERIC_WORKFLOW_STEMS
+        and s not in _TR_STOPWORDS
+    }
 
 
 def obsolete_method(text: str) -> bool:
@@ -1525,8 +1534,9 @@ class LearningStore:
         learned_fast_durs: list[int] = []
         recovery_shots: list[int] = []
         learned_shots: list[int] = []
-        prevented_errors = 0
-        saved_retry_steps = 0
+        first_try_with_lesson = 0
+        cold_steps: dict[str, list[int]] = {}
+        learned_steps: dict[str, list[int]] = {}
 
         for r in ep_rows:
             oc = str(r["outcome_class"])
@@ -1540,11 +1550,14 @@ class LearningStore:
                 if dur > 0:
                     recovery_durs.append(dur)
                 recovery_shots.append(shots)
-            elif oc == "first_attempt_success" and not (applied or applied_sk) and dur > 0:
-                cold_durs_by_domain.setdefault(dom_key, []).append(dur)
+            elif oc == "first_attempt_success" and not (applied or applied_sk):
+                cold_steps.setdefault(dom_key, []).append(int(r["tool_calls_count"] or 0))
+                if dur > 0:
+                    cold_durs_by_domain.setdefault(dom_key, []).append(dur)
             if (applied or applied_sk) and oc == "first_attempt_success" and not int(r["user_corrected"]):
-                prevented_errors += 1
-                saved_retry_steps += 1
+                # A first-try success with a lesson is a fact; that an error was prevented is not measurable.
+                first_try_with_lesson += 1
+                learned_steps.setdefault(dom_key, []).append(int(r["tool_calls_count"] or 0))
                 if dur > 0:
                     learned_fast_durs.append(dur)
                     learned_durs_by_domain.setdefault(dom_key, []).append(dur)
@@ -1572,13 +1585,18 @@ class LearningStore:
             if diff_sh > 0:
                 saved_screenshots_dp = diff_sh
 
+        # Fewer tool calls count as saved only against unaided tasks of the same kind.
+        step_deltas = [sum(cold_steps[d]) / len(cold_steps[d]) - sum(v) / len(v)
+                       for d, v in learned_steps.items() if len(v) >= 2 and len(cold_steps.get(d, ())) >= 2]
+        saved_steps = round(max(0.0, sum(step_deltas) / len(step_deltas)), 1) if step_deltas else 0.0
+
         speed_measured = len(speed_deltas_ms) > 0
         avg_saved_ms = (sum(speed_deltas_ms) / len(speed_deltas_ms)) if speed_measured else 0.0
         avg_pct = (sum(speed_ratios) / len(speed_ratios)) * 100.0 if speed_measured else 0.0
         shots_saved = round(saved_screenshots_dp, 1)
 
         return {
-            "any_measured": bool(speed_measured or prevented_errors > 0 or saved_retry_steps > 0 or shots_saved > 0),
+            "any_measured": bool(speed_measured or first_try_with_lesson > 0 or saved_steps > 0 or shots_saved > 0),
             "speed_gain": {
                 "measured": speed_measured,
                 "samples": len(speed_deltas_ms),
@@ -1591,31 +1609,31 @@ class LearningStore:
                 ),
             },
             "error_prevention": {
-                "measured": prevented_errors > 0,
-                "count": prevented_errors,
-                "display_value": str(prevented_errors) if prevented_errors > 0 else "",
+                "measured": first_try_with_lesson > 0,
+                "count": first_try_with_lesson,
+                "display_value": f"{first_try_with_lesson} görev" if first_try_with_lesson > 0 else "",
                 "display_detail": (
-                    f"Öğrenilen derslerle ilk denemede tamamlanan {prevented_errors} görev"
-                    if prevented_errors > 0 else ""
+                    "Öğrenilen bir ders veya beceri kullanılarak ilk denemede tamamlandı"
+                    if first_try_with_lesson > 0 else ""
                 ),
             },
             "quota_saving": {
-                "measured": saved_retry_steps > 0 or shots_saved > 0,
-                "avoided_steps": saved_retry_steps,
+                "measured": saved_steps > 0 or shots_saved > 0,
+                "avoided_steps": saved_steps,
                 "saved_screenshots": shots_saved,
                 "extra_learning_tokens": 0,
                 "display_value": (
-                    f"{saved_retry_steps} adım · {shots_saved:g} ekran görüntüsü"
-                    if (saved_retry_steps > 0 and shots_saved > 0)
+                    f"{saved_steps:g} az adım · {shots_saved:g} az ekran görüntüsü"
+                    if (saved_steps > 0 and shots_saved > 0)
                     else (
-                        f"{saved_retry_steps} gereksiz adım"
-                        if saved_retry_steps > 0
+                        f"{saved_steps:g} az adım"
+                        if saved_steps > 0
                         else (f"{shots_saved:g} az ekran görüntüsü" if shots_saved > 0 else "")
                     )
                 ),
                 "display_detail": (
-                    "Önlenen tekrar turu · Öğrenme için harcanan ek kota: 0"
-                    if (saved_retry_steps > 0 or shots_saved > 0) else ""
+                    "Benzer görevlerin ortalamasına göre"
+                    if (saved_steps > 0 or shots_saved > 0) else ""
                 ),
             },
         }

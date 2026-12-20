@@ -16,6 +16,7 @@ from .runtime import (
     PendingToolApproval,
     RuntimeToolRecord,
     RuntimeTurnRequest,
+    collect_runtime_images,
     collect_runtime_sources,
 )
 
@@ -64,6 +65,7 @@ class YaverToolRuntime(AgentRuntime):
         self._turn_files: list[str] = []
         self._seen_urls: set[str] = set()
         self._seen_images: set[str] = set()
+        self._seen_image_source_urls: set[str] = set()
         self._seen_files: set[str] = set()
         self._turn_started_mono: float = 0.0
         self._active_turn_query: str = ""
@@ -96,15 +98,15 @@ class YaverToolRuntime(AgentRuntime):
                 return
             tok = self._turn_token
             collect_runtime_sources(self._turn_sources, self._seen_urls, raw, rec.capability)
-            for im in (raw.get("images") or []):
-                if isinstance(im, dict):
-                    iurl = str(im.get("image_url") or "").strip()
-                    if (iurl.startswith("https://") or (iurl.startswith("file://") and im.get("generated"))) and iurl not in self._seen_images and len(self._turn_images) < 4:
-                        self._seen_images.add(iurl)
-                        self._turn_images.append(dict(im))
+            collect_runtime_images(
+                self._turn_images,
+                self._seen_images,
+                self._seen_image_source_urls,
+                raw.get("images"),
+            )
             if rec.ok and rec.capability in (
                 "office.export_pdf", "office.create_document", "office.create_spreadsheet", "office.create_presentation",
-                "files.write_text", "files.export_to_user_folder",
+                "files.write_text", "files.patch_text", "files.export_to_user_folder", "web.download_file", "convert.files", "documents.combine_pdf",
                 "video.render_timeline", "video.render_motion_graphic", "video.tts_export", "video.record_screen",
                 "media.generate_image", "media.edit_image", "media.transfer_image",
             ):
@@ -168,6 +170,7 @@ class YaverToolRuntime(AgentRuntime):
             self._turn_files.clear()
             self._seen_urls.clear()
             self._seen_images.clear()
+            self._seen_image_source_urls.clear()
             self._seen_files.clear()
         self.mcp.clear_turn_records()
 
@@ -203,6 +206,7 @@ class YaverToolRuntime(AgentRuntime):
             self._turn_files.clear()
             self._seen_urls.clear()
             self._seen_images.clear()
+            self._seen_image_source_urls.clear()
             self._seen_files.clear()
 
         token = self.mcp.configure_turn(
@@ -367,6 +371,10 @@ class AntigravityAcpRuntime(YaverToolRuntime):
             "ve sistem/araştırma işlemleri için YALNIZCA `yaver_core` MCP araçlarını kullan."
         )
         turn_ctx_parts: list[str] = []
+        from .response_format import build_response_format_directive
+        fmt_dir = build_response_format_directive(request.raw_user_query or request.user_text)
+        if fmt_dir:
+            turn_ctx_parts.append(fmt_dir)
         if request.developer_context and request.developer_context.strip():
             turn_ctx_parts.append(request.developer_context.strip())
         if self._agent is not None and hasattr(self._agent, "learning_bridge") and request.scope != "attachment":
@@ -409,6 +417,10 @@ class OpenAIApiRuntime(YaverToolRuntime):
         stable_request = replace(request, developer_context="", allow_hosted_web_search=False)
         developer = build_developer_instructions(stable_request).replace("`dynamicTools`", "Yaver araçları")
         turn_ctx_parts: list[str] = []
+        from .response_format import build_response_format_directive
+        fmt_dir = build_response_format_directive(request.raw_user_query or request.user_text)
+        if fmt_dir:
+            turn_ctx_parts.append(fmt_dir)
         if request.developer_context and request.developer_context.strip():
             turn_ctx_parts.append(request.developer_context.strip())
         if self._agent is not None and hasattr(self._agent, "learning_bridge") and request.scope != "attachment":

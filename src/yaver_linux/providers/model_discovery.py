@@ -190,12 +190,25 @@ def probe_codex_protocol(*, codex_bin: str | None = None, timeout_s: float = 12.
 
     with tempfile.TemporaryDirectory(prefix="yaver-probe-codex-") as td:
         os.chmod(td, 0o700)
+        probe_env = {k: v for k, v in os.environ.items() if k != "CODEX_NOTIFY"}
+        if os.environ.get("YAVER_ISOLATED_PROFILE"):
+            probe_env["CODEX_HOME"] = td
         proc = subprocess.Popen(
-            [exe, "app-server"],
+            [
+                exe,
+                "-c", "notify=[]",
+                "-c", "features.hooks=false",
+                "-c", 'history.persistence="none"',
+                "-c", "analytics.enabled=false",
+                "-c", "feedback.enabled=false",
+                "-c", "check_for_update_on_startup=false",
+                "app-server",
+            ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             cwd=td,
+            env=probe_env,
         )
         try:
             def send(obj: dict[str, Any]) -> None:

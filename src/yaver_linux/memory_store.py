@@ -9,6 +9,7 @@ import stat
 import uuid
 import unicodedata
 
+from .sensitive_text import mask_tokens
 from .memory_trust import (
     MemoryTrustTier,
     RECALLABLE_TRUST_TIERS,
@@ -165,6 +166,9 @@ def remember_intent(text, filter_trivial=True):
 def forget_intent(text):
     match=re.fullmatch(r'(?is)(?:yaver[, ]+)?(.+?)\s+(?:(?:notunu|notumu|bilgisini|kaydını|kaydımı|tercihimi)\s+)?(?:hafızandan\s+)?unut[.!]*',text.strip())
     return match[1].strip() if match else None
+
+
+_APP_ID_WORDS = frozenset({'org', 'com', 'net', 'kde', 'gnome', 'app', 'desktop', 'browser', 'client', 'stable', 'linux', 'github', 'yaver', 'bin'})
 
 
 class MemoryStore:
@@ -746,6 +750,7 @@ class MemoryStore:
         if any(m.get('source') == 'voice' for m in messages) and not settings['voice']: return False
         if any(credential(m['text']) for m in messages):
             raise MemoryError('Gizli kimlik bilgisi içeren konuşma turu saklanmadı.')
+        messages = [{**m, 'text': mask_tokens(m['text'])} for m in messages]
         stamp = datetime.now().astimezone().isoformat(timespec='seconds')
         protected = active_id or conversation
         with self.db:
@@ -796,6 +801,7 @@ class MemoryStore:
         text = str(answer.get('text') or '')[:200000]
         if credential(text) or credential(str(messages[0].get('text') or '')):
             raise MemoryError('Gizli kimlik bilgisi içeren konuşma turu saklanmadı.')
+        text = mask_tokens(text)
         row = self.db.execute(
             "SELECT m.id FROM operation_turns o JOIN messages m ON m.id=o.message "
             "WHERE o.turn=? AND m.conversation=? AND m.role='assistant'", (str(turn), conversation)).fetchone()
@@ -930,7 +936,9 @@ class MemoryStore:
             if self.db.execute('SELECT count(*) FROM conversations').fetchone()[0] or self.db.execute('SELECT count(*) FROM messages').fetchone()[0]:
                 raise MemoryError('Konuşma geçmişinin silindiği doğrulanamadı.')
 
-    def context(self, query, conversation='', *, project_id=''):
+    def context(self, query, conversation='', *, project_id='', app=''):
+        """Notes and past messages for this request. `app` is the window in front: a note that names it applies even
+        when the request does not repeat the name (idea: Freefall's per-app notes, MIT)."""
         from .memory_policy import automatic_note
         now_iso = datetime.now().astimezone().isoformat(timespec='seconds')
         deleted_norms = {
@@ -1063,6 +1071,21 @@ class MemoryStore:
             explicit_items.append({'type': 'explicit_memory', 'id': ident, 'updated': updated, 'trust': tier, 'source': origin, 'scope': st, 'text': text[:800]})
             if len(explicit_items) >= 4:
                 break
+        app_words = [w for w in re.findall(r'[a-z0-9]{3,}', fold(app)) if w not in _APP_ID_WORDS]
+        if app_words:
+            names_app = re.compile(r'(?<![a-z0-9])(?:' + '|'.join(app_words) + r')(?![a-z0-9])')
+            found = 0
+            for ident, text, updated, tier, origin, vu, sup_by, st, sid in self.db.execute(
+                "SELECT id,text,updated,trust_tier,source_origin,valid_until,superseded_by,scope_type,scope_id FROM memories "
+                f"WHERE trust_tier<>'quarantined' AND superseded_by='' AND ({' OR '.join('instr(jarvis_fold(text),?)>0' for _ in app_words)}) "
+                f"ORDER BY {tier_rank} ASC, updated DESC LIMIT 12", app_words,
+            ):
+                if found >= 2 or len(explicit_items) >= 5:
+                    break
+                if (names_app.search(fold(text)) and recall_eligible(text, tier, vu, sup_by, st, sid)
+                        and not any(item['id'] == ident for item in explicit_items)):
+                    explicit_items.append({'type': 'explicit_memory', 'id': ident, 'updated': updated, 'trust': tier, 'source': origin, 'scope': st, 'text': text[:800]})
+                    found += 1
         if tokens:
             matched_rows = []
             if self._fts_ready:

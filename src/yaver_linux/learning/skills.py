@@ -20,8 +20,68 @@ from typing import Any
 
 from .bundled_skills import BundledSkillLibrary
 from .env_adapter import EnvironmentProfile
-from .store import LearningStore, obsolete_method
-from .turkish_nlp import normalize_turkish_text, tokenize_turkish
+from .store import GENERIC_WORKFLOW_STEMS, LearningStore, obsolete_method
+from .turkish_nlp import normalize_turkish_text, tokenize_turkish, turkish_light_stem
+
+_LEARNED_SKILL_DOMAIN_ANCHORS: dict[str, frozenset[str]] = {
+    "kde": frozenset({
+        "kde", "plasma", "kwin", "tema", "panel", "widget", "duvar", "renk", "simge", "ikon",
+        "masaustu", "gorunum", "ozellestir", "kisayol", "cubuk", "dekorasyon", "breeze", "obsidian", "kscreen",
+    }),
+    "desktop": frozenset({
+        "pencere", "ekran", "masaustu", "tikla", "uygulama", "klavye", "imlec", "fare", "kapat",
+        "odak", "buton", "dugme", "menu", "arayuz", "pano", "kwrite", "kate", "dolphin", "kcalc",
+        "steam", "discord", "firefox", "brave", "editor",
+    }),
+    "office": frozenset({
+        "belge", "docx", "pdf", "xlsx", "ods", "csv", "tablo", "sunum", "slayt", "pptx", "odp",
+        "libreoffice", "onlyoffice", "ofis", "donustur", "yazdir", "toplanti", "tutanak",
+    }),
+    "packages": frozenset({
+        "paket", "pacman", "flatpak", "aur", "yay", "paru", "kur", "kurulum", "kaldir",
+        "guncelle", "guncelleme", "depo", "yazilim", "surum", "github", "release", "derle", "appimage",
+    }),
+    "audio": frozenset({
+        "ses", "mikrofon", "hoparlor", "kulaklik", "pipewire", "wireplumber", "alsa", "pulseaudio",
+        "sessiz", "mute", "sesim", "kayit",
+    }),
+    "browser": frozenset({
+        "tarayici", "site", "sayfa", "forum", "onizleme", "url", "link", "web", "internet",
+        "html", "css", "sekme", "form", "yukle",
+    }),
+    "research": frozenset({
+        "arastir", "kaynak", "rapor", "internet", "web", "haber", "surum", "karsilastir",
+        "analiz", "makale", "rehber", "video",
+    }),
+    "files": frozenset({
+        "dosya", "klasor", "dizin", "cop", "arsiv", "zip", "tar", "rar", "yedek", "tasi",
+        "kopyala", "disk", "tarama", "guvenlik", "rapor", "md", "html", "txt", "json", "csv", "kod", "betik",
+    }),
+}
+
+
+def _learned_skill_domain(sk: dict[str, Any]) -> str:
+    slug = str(sk.get("slug") or "").strip().lower()
+    for prefix, dom in (
+        ("kde_", "kde"),
+        ("desktop_", "desktop"),
+        ("clipboard_", "desktop"),
+        ("interaction_", "desktop"),
+        ("office_", "office"),
+        ("packages_", "packages"),
+        ("audio_", "audio"),
+        ("browser_", "browser"),
+        ("research_", "research"),
+        ("files_", "files"),
+    ):
+        if slug.startswith(prefix):
+            return dom
+    caps = [str(c).strip().lower() for c in (sk.get("allowed_capabilities") or []) if str(c).strip()]
+    for c in caps:
+        fam = c.split(".", 1)[0]
+        if fam in _LEARNED_SKILL_DOMAIN_ANCHORS:
+            return fam
+    return ""
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_\-]{1,47}$")
 _ALLOWED_MODES = frozenset({"advice", "root"})
@@ -400,7 +460,7 @@ class SkillCompiler:
             description_tr=final_desc,
             steps_markdown=improved_steps_markdown,
             min_mode=adapted["min_mode"],  # Strict: NEVER downgrade bundled min_mode
-            allowed_capabilities=merged_caps[:8],
+            allowed_capabilities=merged_caps[:max(8, len(base_caps))],  # a new step never pushes out a packaged one
             preconditions=adapted.get("preconditions") or [],
             verification=adapted.get("verification") or [],
             rollback_tr=final_rb,
@@ -603,19 +663,31 @@ class SkillCompiler:
         include_bundled: bool = True,
     ) -> list[dict[str, Any]]:
         from .bundled_skills import _distinct_stems, _informative_tokens
-        q_toks = _informative_tokens(set(tokenize_turkish(query)))
-        if not q_toks:
+        raw_q_toks = _informative_tokens(set(tokenize_turkish(query)))
+        if not raw_q_toks:
             return []
+        q_toks = {
+            t for t in raw_q_toks
+            if t not in GENERIC_WORKFLOW_STEMS and turkish_light_stem(t) not in GENERIC_WORKFLOW_STEMS
+        }
+        q_anchor_pool = raw_q_toks | {turkish_light_stem(t) for t in raw_q_toks}
         learned = self.list_skills(only_active=True, include_bundled=False)
         scored: list[tuple[float, dict[str, Any]]] = []
         seen_slugs: set[str] = set()
         for sk in learned:
             if not sk["integrity_ok"] or obsolete_method(sk["description_tr"]):
                 continue
+            domain = _learned_skill_domain(sk)
+            anchors = _LEARNED_SKILL_DOMAIN_ANCHORS.get(domain)
+            if anchors is not None and not (q_anchor_pool & anchors):
+                continue
             blob = f"{sk['slug']} {sk['title_tr']} {sk['description_tr']} {' '.join(sk['allowed_capabilities'])}"
-            s_toks = set(tokenize_turkish(blob))
+            s_toks = {
+                t for t in tokenize_turkish(blob)
+                if t not in GENERIC_WORKFLOW_STEMS and turkish_light_stem(t) not in GENERIC_WORKFLOW_STEMS
+            }
             hits = len(_distinct_stems(q_toks & s_toks))
-            if hits >= 2:  # one shared word ("uygula", "aç") is not evidence that a learned skill fits
+            if hits >= 2:  # requires >=2 distinct domain topic stems plus domain anchor
                 penalty = 0.7 if sk["needs_revalidation"] else 1.0
                 # Learned user-specific skills get a mild priority boost over generic bundled skills
                 scored.append((hits * sk["confidence"] * penalty * 1.25, sk))

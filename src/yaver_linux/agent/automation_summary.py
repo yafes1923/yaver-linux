@@ -115,14 +115,19 @@ def worker(profile, prompt):
     settings = prefs.values
     count = len(json.loads(prompt)["sources"])
     disconnected = settings.get("manualDisconnect") or {}
+    from ..providers.quota_state import ledger_for
+    ledger = ledger_for(profile)
     for key, model_key, enabled in (
         ("codex", "selectedModel", settings.get("rememberSession") and settings.get("autoConnect")),
         ("antigravity_acp", "acpModel", settings.get("acpAutoConnect")),
-        ("openai_api", "openaiApiModel", settings.get("autoFallbackAllowPaidApi")),
+        ("openai_api", "openaiApiModel", settings.get("autoFallbackAllowPaidApi")
+         and settings.get("openaiApiService") != "openrouter_free"),
     ):
         if not enabled or disconnected.get(key):
             continue
         model = settings.get(model_key, "")
+        if ledger.is_exhausted(key, model=str(model or "") if key == "antigravity_acp" else "")[0]:
+            continue  # known quota wall: do not start the provider at all
         session = provider = None
         try:
             if key == "codex":
@@ -215,7 +220,9 @@ def presentation(items, summary):
         url = str(item.get("url") or "")
         if not safe_public_url(url) or "@" in urlsplit(url).netloc:
             continue
-        rows[str(item.get("source_index") or n)] = item
+        key = str(item.get("source_index") or n)
+        # Items merged from two runs can carry the same number; the second one is still a result.
+        rows[key if key not in rows else f"+{n}"] = item
     stories = []
     story_sigs: list[tuple[set[str], set[str]]] = []
     seen = set()
@@ -288,6 +295,8 @@ def presentation(items, summary):
         clean_title = re.sub(r"\s*\(\s*\)\s*", "", clean_title).strip()
         clean_snippet = re.sub(r"\bAppID\s*[:=]?\s*\d+\b", "", str(item.get("snippet") or ""), flags=re.I)
         clean_snippet = re.sub(r"\s*\(\s*\)\s*", "", clean_snippet).strip(" ·-")
+        if clean_snippet.startswith("Steam resmî mağazasında şu anda ücretsiz kampanya kapsamında"):
+            clean_snippet = ""  # repeats the title and the type badge on every card
         cleaned.append(dict(
             item,
             title=clean_title or item.get("title") or "Sonuç",
@@ -297,6 +306,32 @@ def presentation(items, summary):
             extra_sources=[],
         ))
     return cleaned, summary
+
+
+_NO_CHANGE = "Yeni değişiklik yok"
+
+
+def group_runs(runs):
+    """Fold back-to-back checks of one task that say the same thing into one history row (newest first)."""
+    groups = []
+    for run in runs:
+        status = str(run.get("status") or "")
+        quiet = status == "completed" and str(run.get("summary") or "").startswith(_NO_CHANGE)
+        kind = "quiet" if quiet else "failed" if status == "failed" else "result" if status == "completed" else "other"
+        same = (run.get("task_id"), kind, str(run.get("error") or "") if kind == "failed" else "")
+        stamp = str(run.get("started_tr") or "")
+        if groups and kind in ("quiet", "failed") and groups[-1]["_same"] == same:
+            last = groups[-1]
+            last["count"] += 1
+            last["times"].append(stamp)
+            last["first_tr"] = stamp
+            continue
+        groups.append(dict(run, kind=kind, count=1, times=[stamp], first_tr=stamp, _same=same,
+                           caption="Yeni sonuç yok; önceki sonuçlar geçerli." if quiet
+                           else str(run.get("caption") or "").replace("Steam Ücretsiz Promosyon: ", "")))
+    for group in groups:
+        group.pop("_same")
+    return groups
 
 
 if __name__ == "__main__":

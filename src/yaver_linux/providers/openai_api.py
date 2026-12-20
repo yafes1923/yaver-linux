@@ -20,6 +20,7 @@ from ..answer_policy import VOICE_INSTRUCTIONS
 from ..credentials import SecretStore
 from ..network.services import PinnedHTTPS
 from ..safety_constitution import build_provider_system_prompt
+from . import free_api
 from .base import ChatProvider
 from .failure import model_failure
 from .openai_usage import (
@@ -29,6 +30,42 @@ from .openai_usage import (
 
 SYSTEM_INSTRUCTIONS = build_provider_system_prompt(VOICE_INSTRUCTIONS, allow_structured_tools=False)
 _MAX_TOOL_ROUNDS = 48
+# Long tasks: tool outputs older than the most recent few are shortened in fixed steps (prompt-cache friendly);
+# the turn's verified results live in Yaver's own records and the completion ledger, not in the raw outputs.
+_COMPACT_EVERY_ROUNDS = 12
+_KEEP_RECENT_TOOL_OUTPUTS = 8
+_COMPACT_OUTPUT_CHARS = 600
+_COMPACTED_MARK = '[Eski araç çıktısı kısaltıldı'
+_WRAP_UP_NOTE = (
+    '[Yaver: Bu bölümde araç turu sınırına ulaşıldı; bu yanıtta araç çağırma. Kullanıcıya kısa bir ara rapor yaz: '
+    'tamamlanan ve doğrulanan adımlar, varsa çıktı/kanıt ve kalan adımlar. Yaver görevi tamamlanan adımları '
+    'tekrarlamadan otomatik ve güvenli biçimde sürdürecek; yapılmamış bir işi yapılmış gibi yazma.]'
+)
+_WRAP_UP_FALLBACK = 'Araç turu sınırına ulaşıldı; tamamlanan adımlar korunarak görev sürdürülecek.'
+
+
+def _compact_tool_outputs(items: list, use_responses: bool) -> int:
+    """Shorten all but the most recent tool outputs; call/output pairing is untouched."""
+    key = 'output' if use_responses else 'content'
+    idx = [i for i, it in enumerate(items) if isinstance(it, dict) and (
+        it.get('type') == 'function_call_output' if use_responses else it.get('role') == 'tool')]
+    changed = 0
+    for i in idx[:-_KEEP_RECENT_TOOL_OUTPUTS] if _KEEP_RECENT_TOOL_OUTPUTS > 0 else idx:
+        val = items[i].get(key)
+        if isinstance(val, str) and len(val) > _COMPACT_OUTPUT_CHARS and _COMPACTED_MARK not in val:
+            items[i][key] = (val[:_COMPACT_OUTPUT_CHARS] + f'\n{_COMPACTED_MARK} ({len(val)} karakter). '
+                             'Doğrulanmış sonucu yeniden okuma; gerekirse taze gözlem al.]')
+            changed += 1
+    return changed
+
+
+def _estimated_usage(payload: dict, model: str, text: str, calls: list) -> dict:
+    """Conservative token estimate when a stream ends without usage (all input counted uncached)."""
+    body = payload.get('input') if 'input' in payload else payload.get('messages')
+    size = len(json.dumps(body or [], ensure_ascii=False)) + len(str(payload.get('instructions') or ''))
+    out = len(text or '') + sum(len(str(c.get('function', {}).get('arguments') or '')) for c in calls or [])
+    return {'response_model': model, 'input_tokens': max(1, size // 3), 'cached_input_tokens': 0,
+            'output_tokens': max(1, out // 3), 'estimated': True}
 _MAX_TOOL_ARGUMENT_CHARS = 64_000
 
 
@@ -77,7 +114,9 @@ class OpenAIProvider(ChatProvider):
         self._closing = False
         self._connecting = False
         self._generation = 0
+        self._free_vision: frozenset = frozenset()
         self._cancel_event = threading.Event()
+        self.tool_budget_exhausted = False
         self._active_lock = threading.Lock()
         self._active_conn = None
         self._pending_user_text = ''
@@ -101,10 +140,35 @@ class OpenAIProvider(ChatProvider):
                 pass
         return DEFAULT_TEST_BUDGET_USD
 
+    @property
+    def is_free_service(self) -> bool:
+        values = self.preferences.values if self.preferences is not None else {}
+        return values.get('openaiApiService') == 'openrouter_free'
+
+    @property
+    def service_label(self) -> str:
+        return 'OpenRouter ücretsiz' if self.is_free_service else 'OpenAI API'
+
+    def _endpoint(self) -> tuple[str, str, str]:
+        """(host, path prefix, key name) of the service that the owner selected."""
+        if self.is_free_service:
+            return free_api.HOST, free_api.BASE, free_api.KEY_SERVICE
+        return 'api.openai.com', '/v1', 'openai-api'
+
+    def _model_allowed(self, model: str) -> bool:
+        return free_api.is_free_model(model) if self.is_free_service else is_chat_model(model)
+
+    def _sees_images(self, model: str) -> bool:
+        return model in self._free_vision if self.is_free_service else supports_vision(model)
+
     def usage_summary(self):
-        return self.usage_store.summary(self.budget_usd)
+        summary = self.usage_store.summary(self.budget_usd)
+        # The spending limit belongs to the paid service; a free request can neither use it up nor be stopped by it.
+        return {**summary, 'budget_exceeded': False} if self.is_free_service else summary
 
     def usage_text(self) -> str:
+        if self.is_free_service:
+            return 'OpenRouter ücretsiz modeller · ücret alınmaz · dakikada 20, krediniz yoksa günde 50 istek'
         return self.usage_store.format_summary(self.budget_usd)
 
     def connect_service(self) -> None:
@@ -116,13 +180,15 @@ class OpenAIProvider(ChatProvider):
         gen = self._generation
         self.last_failure = ''
         self.failure_category = ''
-        self.statusChanged.emit('OpenAI API anahtarı ve erişilebilir modeller doğrulanıyor…')
+        self.statusChanged.emit(f'{self.service_label} anahtarı ve erişilebilir modeller doğrulanıyor…')
         thread = threading.Thread(target=self._connect_worker, args=(gen,), daemon=True)
         thread.start()
 
     def _connect_worker(self, gen: int):
+        host, base, key_name = self._endpoint()
+        free = self.is_free_service
         try:
-            key = self.store.get('openai-api')
+            key = self.store.get(key_name)
         except ValueError as exc:
             self._connectFailed.emit(gen, 'model_auth', str(exc))
             return
@@ -130,15 +196,17 @@ class OpenAIProvider(ChatProvider):
             self._connectFailed.emit(
                 gen,
                 'model_auth',
-                'OpenAI API anahtarı güvenli kimlik deposunda bulunamadı. Ayarlar → Hesaplar ve Abonelikler bölümünden anahtarı kaydet.',
+                f'{self.service_label} anahtarı güvenli kimlik deposunda bulunamadı. Ayarlar → Hesaplar ve Abonelikler bölümünden anahtarı kaydet.',
             )
             return
         conn = None
         try:
-            conn = self.connection_factory('api.openai.com', timeout=20, context=ssl.create_default_context())
+            if free and not self._free_key_ok(gen, key):
+                return
+            conn = self.connection_factory(host, timeout=20, context=ssl.create_default_context())
             conn.request(
                 'GET',
-                '/v1/models',
+                base + '/models',
                 headers={
                     'Authorization': 'Bearer ' + key,
                     'Accept': 'application/json',
@@ -146,18 +214,20 @@ class OpenAIProvider(ChatProvider):
                 },
             )
             resp = conn.getresponse()
-            raw = resp.read(2_000_001)
+            limit = 8_000_000 if free else 2_000_000
+            raw = resp.read(limit + 1)
             if resp.status != 200:
-                cat, msg = self._classify_http_error(resp.status, raw)
+                cat, msg = self._http_failure(resp.status, raw)
                 self._connectFailed.emit(gen, cat, msg)
                 return
-            if len(raw) > 2_000_000:
+            if len(raw) > limit:
                 self._connectFailed.emit(gen, 'unknown', 'OpenAI model listesi boyut sınırını aştı.')
                 return
             payload = json.loads(raw)
             rows = payload.get('data', []) if isinstance(payload, dict) else []
             ids = [x.get('id', '') for x in rows if isinstance(x, dict) and isinstance(x.get('id'), str)]
-            entries, recommended = model_catalog_entries(ids)
+            entries, recommended = free_api.catalog(rows) if free else model_catalog_entries(ids)
+            self._free_vision = frozenset(e['id'] for e in entries if 'image' in e['inputModalities']) if free else frozenset()
             if not entries:
                 self._connectFailed.emit(gen, 'model_access', 'Hesapta kullanılabilir sohbet modeli bulunamadı.')
                 return
@@ -173,6 +243,26 @@ class OpenAIProvider(ChatProvider):
                     conn.close()
                 except Exception:
                     pass
+
+    def _free_key_ok(self, gen: int, key: str) -> bool:
+        """OpenRouter's model list is public, so the key itself is checked first."""
+        conn = self.connection_factory(free_api.HOST, timeout=20, context=ssl.create_default_context())
+        try:
+            conn.request('GET', free_api.BASE + '/key', headers={'Authorization': 'Bearer ' + key,
+                                                                'Accept': 'application/json', 'User-Agent': 'YaverLinux/0.2'})
+            resp = conn.getresponse()
+            raw = resp.read(100_000)
+        finally:
+            conn.close()
+        if resp.status == 200:
+            return True
+        self._connectFailed.emit(gen, *self._http_failure(resp.status, raw))
+        return False
+
+    def _http_failure(self, status: int, raw: bytes):
+        known = free_api.http_error(status) if self.is_free_service else None
+        cat, msg = known or self._classify_http_error(status, raw)
+        return cat, msg.replace('OpenAI API', self.service_label)
 
     def _on_connect_ready(self, gen: int, entries: list, recommended: str):
         if gen != self._generation or self._closing:
@@ -191,6 +281,7 @@ class OpenAIProvider(ChatProvider):
         self.modelInfoChanged.emit()
 
     def _on_connect_failed(self, gen: int, category: str, message: str):
+        message = message.replace('OpenAI API', self.service_label)
         if gen != self._generation or self._closing:
             return
         self._connecting = False
@@ -228,12 +319,13 @@ class OpenAIProvider(ChatProvider):
         self.last_failure = ''
         self.failure_category = ''
         if not self.ready or not self.authenticated:
-            self._fail('Sohbet için önce OpenAI API anahtarını kaydedip bağlan.', 'model_auth')
+            self._fail(f'Sohbet için önce {self.service_label} anahtarını kaydedip bağlan.', 'model_auth')
             return
         if self.busy:
             return
-        if not is_chat_model(model):
-            self._fail('Chat Completions için uyumlu bir model seç.', 'model_access')
+        if not self._model_allowed(model):
+            self._fail('Listeden ücretsiz bir model seç; ücretli modele istek gönderilmedi.' if self.is_free_service
+                       else 'Chat Completions için uyumlu bir model seç.', 'model_access')
             return
         usage_now = self.usage_summary()
         if usage_now['budget_exceeded']:
@@ -249,7 +341,7 @@ class OpenAIProvider(ChatProvider):
                 all_images.append(candidate)
         all_images = all_images[:4]
         if all_images:
-            if not supports_vision(model):
+            if not self._sees_images(model):
                 self._fail('Seçili sohbet modeli görüntü girişini desteklemiyor.', 'invalid_request')
                 return
             from ..actions.portal import validate_vision_url
@@ -466,16 +558,17 @@ class OpenAIProvider(ChatProvider):
 
     def _send_worker(self, gen, model, messages, cancel_event, reasoning_effort, tools, tool_handler):
         tool_is_readonly_fn = getattr(self, '_active_readonly_fn', None)
+        self.tool_budget_exhausted = False
         try:
-            key = self.store.get('openai-api')
+            key = self.store.get(self._endpoint()[2])
         except ValueError as exc:
             self._turnFailed.emit(gen, 'model_auth', str(exc))
             return
         if not key:
-            self._turnFailed.emit(gen, 'model_auth', 'OpenAI API anahtarı güvenli depoda bulunamadı.')
+            self._turnFailed.emit(gen, 'model_auth', f'{self.service_label} anahtarı güvenli depoda bulunamadı.')
             return
 
-        use_responses = uses_responses_api(model)
+        use_responses = not self.is_free_service and uses_responses_api(model)
         effort = normalize_reasoning_effort(model, reasoning_effort)
         if use_responses:
             instructions, input_items = self._messages_to_responses_input(messages)
@@ -508,10 +601,24 @@ class OpenAIProvider(ChatProvider):
             payload['max_output_tokens' if use_responses else 'max_completion_tokens'] = self.output_token_limit
         seen_call_ids = set()
         image_message_index = None
+        wrapping_up = False
+        # At the round limit the model writes a tool-free interim report instead of the turn failing; the
+        # controller's completion ledger then resumes the task without repeating the verified steps.
         for round_index in range(_MAX_TOOL_ROUNDS + 1):
             if cancel_event.is_set():
                 self._turnFinished.emit(gen, 'interrupted')
                 return
+            if round_index and round_index % _COMPACT_EVERY_ROUNDS == 0:
+                _compact_tool_outputs(payload['input'] if use_responses else messages, use_responses)
+            if round_index == _MAX_TOOL_ROUNDS and tools:
+                # Every requested call so far was executed and answered; this last request may not call tools.
+                self.tool_budget_exhausted = True
+                wrapping_up = True
+                if use_responses:
+                    payload['input'].append({'role': 'user', 'content': [{'type': 'input_text', 'text': _WRAP_UP_NOTE}]})
+                else:
+                    messages.append({'role': 'user', 'content': _WRAP_UP_NOTE})
+                payload['tool_choice'] = 'none'
             try:
                 if self.usage_summary()['budget_exceeded']:
                     self._turnFailed.emit(gen, 'model_quota', 'OpenAI API yerel bütçe sınırına ulaşıldı. Yeni istek gönderilmedi.')
@@ -527,6 +634,16 @@ class OpenAIProvider(ChatProvider):
                         return
                     text, calls, finish, usage = result
                     reasoning_items = []
+                if wrapping_up:
+                    # Tool choice is "none"; a stray call is ignored, never executed.
+                    calls = []
+                    if finish == 'tool_calls':
+                        finish = 'stop'
+                    if finish == 'stop' and not (text or '').strip():
+                        self._chunkReceived.emit(gen, _WRAP_UP_FALLBACK)
+                if not usage and finish in ('stop', 'tool_calls'):
+                    # A missing usage block must not abort a long task, nor escape the local budget.
+                    usage = _estimated_usage(payload, model, text, calls)
                 status = 'interrupted' if cancel_event.is_set() else (
                     'completed' if finish in ('stop', 'tool_calls') else 'failed')
                 if usage:
@@ -547,8 +664,8 @@ class OpenAIProvider(ChatProvider):
                 ids = {call['id'] for call in calls}
                 if len(ids) != len(calls) or ids & seen_call_ids:
                     raise _IncompleteResponse('Yinelenen OpenAI araç kimliği nedeniyle işlem durduruldu.')
-                if round_index == _MAX_TOOL_ROUNDS or not usage:
-                    raise _IncompleteResponse('OpenAI araç döngüsü kullanım bilgisi veya tur sınırı nedeniyle durduruldu.')
+                if not usage:
+                    raise _IncompleteResponse('OpenAI araç döngüsü kullanım bilgisi olmadan sürdürülemedi.')
                 if self.usage_summary()['budget_exceeded']:
                     self._turnFailed.emit(gen, 'model_quota', 'OpenAI API yerel bütçe sınırına ulaşıldı. Bekleyen araç çalıştırılmadı.')
                     return
@@ -812,7 +929,11 @@ class OpenAIProvider(ChatProvider):
             conn.close()
 
     def _completion_round(self, gen, payload, key, cancel_event):
-        conn = self.connection_factory('api.openai.com', timeout=60, context=ssl.create_default_context())
+        host, base, _ = self._endpoint()
+        free = self.is_free_service
+        if free:
+            payload = free_api.restrict(payload)
+        conn = self.connection_factory(host, timeout=60, context=ssl.create_default_context())
         response_model = ''
         text_parts = []
         calls = {}
@@ -825,14 +946,14 @@ class OpenAIProvider(ChatProvider):
             if cancel_event.is_set():
                 return '', [], '', {}
             conn.request(
-                'POST', '/v1/chat/completions', body=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+                'POST', base + '/chat/completions', body=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
                 headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json',
                          'Accept': 'text/event-stream, application/json', 'User-Agent': 'YaverLinux/0.2'},
             )
             self._requestSubmitted.emit(gen, self._has_image_content(payload, use_responses=False))
             resp = conn.getresponse()
             if resp.status != 200:
-                cat, msg = self._classify_http_error(resp.status, resp.read(200_000))
+                cat, msg = self._http_failure(resp.status, resp.read(200_000))
                 if cat == 'invalid_request':
                     msg = self._format_invalid_request_diag(msg, payload, resp, '/v1/chat/completions')
                 self._turnFailed.emit(gen, cat, msg)
@@ -850,6 +971,10 @@ class OpenAIProvider(ChatProvider):
                         self._metaReceived.emit(gen, response_model)
                 if isinstance(event.get('usage'), dict):
                     usage = self._extract_usage(event['usage'], response_model)
+                    cost = event['usage'].get('cost')
+                    if free and isinstance(cost, (int, float)) and cost > 0:
+                        self._turnFailed.emit(gen, 'model_quota', 'Ücretsiz servis ücret bildirdi; görev durduruldu ve yeni istek gönderilmedi.')
+                        return None
                 choices = event.get('choices') or []
                 if not choices:
                     continue
@@ -960,6 +1085,7 @@ class OpenAIProvider(ChatProvider):
         self.modelInfoChanged.emit()
 
     def _on_turn_failed(self, gen: int, category: str, message: str):
+        message = message.replace('OpenAI API', self.service_label)
         if gen != self._generation or self._closing:
             return
         if category == 'model_auth':
@@ -1007,6 +1133,7 @@ class OpenAIProvider(ChatProvider):
         self.statusChanged.emit('OpenAI API bağlantısı kapalı')
 
     def _fail(self, message: str, category: str = 'unknown'):
+        message = message.replace('OpenAI API', self.service_label)
         self.failure_category = category
         self.last_failure = message
         if self.busy:

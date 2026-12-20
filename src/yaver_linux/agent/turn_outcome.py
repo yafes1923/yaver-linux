@@ -30,7 +30,7 @@ from .runtime import RuntimeToolRecord
 _TRANSIENT_INPUT = frozenset({
     "desktop.click", "desktop.double_click", "desktop.press_key", "desktop.scroll", "desktop.type_text",
     "desktop.activate_window", "desktop.focus_app", "desktop.set_window_state", "desktop.open_url",
-    "browser.navigate", "browser.click_element", "desktop.drag", "desktop.hover", "desktop.perform_action",
+    "browser.navigate", "browser.click_element", "desktop.set_value", "desktop.drag", "desktop.hover", "desktop.perform_action",
     "desktop.open_path", "desktop.launch_app",
 })
 
@@ -40,6 +40,10 @@ _FAMILY_BY_PREFIX = {
 }
 _FILE_REMOVALS = frozenset({"files.trash", "files.trash_batch"})
 _APP_CLOSES = frozenset({"desktop.close_app"})
+_IMAGE_UPLOADS = frozenset({"browser.upload_file", "desktop.file_dialog_select"})
+
+
+_SCRIPT_CHECK = "system.verify_python_script"
 
 
 _OUTPUT_KEYS = ("destination", "target_path", "output_path", "output_pdf", "pdf_path", "archive_path")
@@ -51,6 +55,10 @@ def record_targets(params, *, capability: str = "", workspace_root: str = "") ->
     """Paths a tool call names, for linking a failed attempt to the attempt that replaced it."""
     if not isinstance(params, dict):
         return ()
+    if capability == "kde.apply_appearance":
+        # The same setting and value, however it was spelled ("CachyOS Nord" refused, "CachyOSNord" applied).
+        value = "".join(c for c in str(params.get("value") or "").casefold() if c.isalnum())
+        return (f"ayar:{params.get('kind')}:{value}",) if value else ()
     if capability == "files.rename":
         source = params.get("source", "")
         name = params.get("new_name", "").strip().strip("\"'")
@@ -66,6 +74,12 @@ def record_targets(params, *, capability: str = "", workspace_root: str = "") ->
         value = params.get(key)
         if isinstance(value, str) and value.strip():
             out.append(value.strip())
+    if capability == _SCRIPT_CHECK:  # the checked script first, then the files it was run with
+        support = params.get("support_files")
+        for item in support if isinstance(support, (list, tuple)) else ():
+            value = item.get("path") if isinstance(item, dict) else None
+            if isinstance(value, str) and value.strip():
+                out.append(value.strip())
     if not out:
         for key in _TARGET_LIST_KEYS:
             values = params.get(key)
@@ -99,6 +113,27 @@ def _window_gone(data: dict[str, Any], window_id: Any) -> bool:
             and all(w.get("window_id") != window_id for w in windows))
 
 
+def _app_windows_gone(lists: list[dict[str, Any]], app_id: Any) -> bool:
+    """True when this application's windows were listed and the newest complete window list has none of them.
+
+    Seeing them first proves that the list names this application the same way. A window without a name (a closing or
+    notification surface) is told apart by its id.
+    """
+    wanted = str(app_id or "").removesuffix(".desktop").casefold()
+    seen: set[Any] = set()
+    gone = False
+    for data in lists:
+        windows = data.get("windows")
+        if (not wanted or not isinstance(windows, list) or not 0 < len(windows) < 25
+                or not all(isinstance(w, dict) and w.get("window_id") is not None for w in windows)):
+            continue
+        own = {w["window_id"] for w in windows
+               if wanted in (str(w.get(k) or "").removesuffix(".desktop").casefold() for k in ("app_id", "wm_class"))}
+        seen |= own
+        gone = bool(seen) and not own and not any(w["window_id"] in seen for w in windows)
+    return gone
+
+
 def _same_call(previous: RuntimeToolRecord, current: RuntimeToolRecord) -> bool:
     if previous.capability != current.capability:
         return False
@@ -128,10 +163,30 @@ def failed_observation(record: RuntimeToolRecord) -> bool:
 _DECLARED_PARTIAL_RE = re.compile(r"(?m)^\s*(?:[*_]{1,2})?Kısmi sonuç\s*:|(?i:\b(?:uygulayamadım|düzeltemedim|tamamlayamadım|doğrulayamadım|doğrulamadım|doğrulanamadı)\b)")
 
 
-def declared_partial(answer: str) -> bool:
+_UNVERIFIED_FACT_RE = re.compile(r"(?i)\bdoğrula(?:yamadım|madım|namadı)\b")
+
+
+def declared_partial(answer: str, *, changed: bool = True) -> bool:
     """True when the model reports that it left part of the request undone. Used only to lower
-    a turn from completed to partial, never to raise one."""
-    return bool(_DECLARED_PARTIAL_RE.search(str(answer or "")))
+    a turn from completed to partial, never to raise one.
+
+    `changed=False`: nothing was changed in this turn. An open fact mentioned while offering the user a choice
+    ("uyumunu doğrulayamadım … hangisi olsun?") is then honest advice, not unfinished work.
+    """
+    text = str(answer or "")
+    lines = [line.strip(" *_") for line in text.splitlines() if line.strip()]
+    if not changed and lines and lines[-1].endswith("?"):
+        text = _UNVERIFIED_FACT_RE.sub("", text)
+    return bool(_DECLARED_PARTIAL_RE.search(text))
+
+
+def _named(records: list[Any]) -> str:
+    """Which steps, in plain words: "1 işlem yapılamadı" told the reader nothing."""
+    from ..plain_turkish import humanize_capability
+
+    names = list(dict.fromkeys(humanize_capability(r.capability) for r in records))
+    text = " ve ".join(names[:2]) if len(names) <= 2 else f"{names[0]}, {names[1]} ve {len(names) - 2} adım daha"
+    return text[:1].lower().replace("i̇", "i") + text[1:] if text[1:2].islower() and text[0] not in "Iİ" else text
 
 
 def family(capability: str) -> str:
@@ -162,9 +217,9 @@ class TurnOutcome:
         unverified = [r for r in self.unresolved if r.ok]
         parts = []
         if failed:
-            parts.append(f"{len(failed)} işlem yapılamadı")
+            parts.append(f"{_named(failed)} yapılamadı")
         if unverified:
-            parts.append(f"{len(unverified)} işlemin sonucu doğrulanamadı")
+            parts.append(f"{_named(unverified)} adımının sonucu doğrulanamadı")
         if self.completed_changes:
             return f"Kısmi sonuç: {self.completed_changes} işlem tamamlandı; " + "; ".join(parts) + "."
         return "En az bir işlemin sonucu doğrulanamadı." if not failed else "; ".join(parts).capitalize() + "."
@@ -220,21 +275,45 @@ def assess_turn_outcome(
             other.capability == r.capability and other.intent_digest == r.intent_digest
             for other in later_verified)
         data_r = r.data or {}
-        # An input refused before anything was sent (focus not verified) changed nothing; a later successful
-        # step of the same family carries the task on.
-        not_sent = (not r.ok and data_r.get("input_sent") is False and any(
-            family(other.capability) == fam and not is_read_only(other.capability) for other in later_verified))
+        # An input refused before anything was sent (focus not verified or policy-blocked extra step) changed nothing:
+        # superseded when a verified step of the same family already succeeded (before or after).
+        # Never hides a failure if no verified change of that family succeeded at all.
+        same_family_verified = any(
+            not other.denied and other.ok and other.verified is True
+            and not is_read_only(other.capability) and family(other.capability) == fam
+            for j, other in enumerate(recs) if j != idx
+        )
+        not_sent = (
+            not r.ok
+            and (data_r.get("input_sent") is False or data_r.get("blocked_by_policy") is True)
+            and same_family_verified
+        )
         # A close that could not confirm itself (e.g. a save dialog appeared) is done once a later verified check
         # shows the same application no longer running.
         closed_later = (not r.ok and r.capability in _APP_CLOSES and bool(data_r.get("app_id")) and any(
             (other.data or {}).get("app_id") == data_r.get("app_id") and (other.data or {}).get("running") is False
             for other in later_verified))
+        # The same close is also done when the windows it left open are gone from a later complete window list.
+        if not r.ok and r.capability in _APP_CLOSES and not closed_later:
+            closed_later = _app_windows_gone([other.data or {} for other in later_verified
+                                              if other.capability == "desktop.list_windows"], data_r.get("app_id"))
+        # A script that failed in the sandbox is settled only by a later passing run that included that same script.
+        script_passed_later = (not r.ok and r.capability == _SCRIPT_CHECK and bool(r.targets) and any(
+            other.capability == _SCRIPT_CHECK and r.targets[0] in other.targets for other in later_verified))
+        # A write refused before it created anything (its folder did not exist) is settled once a file of that same
+        # name is written and verified elsewhere, even if the text was revised in between.
+        written_elsewhere = (not r.ok and r.capability == "files.write_text" and len(r.targets) == 1
+                             and not os.path.lexists(r.targets[0]) and any(
+            other.capability == "files.write_text" and os.path.basename(r.targets[0]) in {
+                os.path.basename(t) for t in other.targets} for other in later_verified))
+        respelled = (not r.ok and bool(r.targets) and (r.targets[0].startswith("ayar:") or r.capability == "media.edit_image") and any(
+            other.capability == r.capability and other.targets == r.targets for other in later_verified))
         # A click meant to close a window that first raised a dialog ("save changes?") is done once a later
         # verified step reports that same window gone.
         window_gone_later = (not r.ok and data_r.get("expected_window_close") is True
                              and data_r.get("window_id") is not None and any(
             _window_gone(other.data or {}, data_r.get("window_id")) for other in later_verified))
-        recovered = (same_call or relocated or not_sent or closed_later or window_gone_later
+        recovered = (same_call or relocated or not_sent or closed_later or window_gone_later or script_passed_later or written_elsewhere or respelled
                      or (expects_file_output and bool(targets) and targets <= produced))
         if not (r.ok and r.verified is True) and recovered:
             superseded.append(r)
@@ -246,8 +325,14 @@ def assess_turn_outcome(
             if r.verified is True:
                 continue
             if r.capability == "desktop.paste_image" and data_r.get("image_offered"):
-                # A later unrelated UI observation cannot prove image insertion.
-                unresolved.append(r)
+                # A later unrelated UI observation cannot prove image insertion. The attempt is replaced only when this
+                # same image was verifiably handed over another way and the screen was read again after that.
+                replaced = any(
+                    not other.denied and other.ok and other.verified is True and bool(targets & set(other.targets))
+                    and (other.capability in _IMAGE_UPLOADS or bool((other.data or {}).get("bbcode")))
+                    and last_observation.get(fam, -1) > j
+                    for j, other in enumerate(recs) if j > idx)
+                (superseded if replaced else unresolved).append(r)
                 continue
             if fam == "file" and targets:
                 unresolved.append(r)
@@ -256,6 +341,12 @@ def assess_turn_outcome(
                 continue
             # Typing/saving in an app is naturally confirmed by reading the saved file afterwards.
             if r.capability in _TRANSIENT_INPUT and last_any_evidence > idx:
+                continue
+            # A batch is the same UI input in one call: its effect may be read back through the clipboard or a file.
+            # An observation inside the same call counts like one sent right after it.
+            if r.capability == "desktop.run_batch" and (data_r.get("observed_after_input") is True or any(
+                    last_observation.get(f, -1) > idx or last_verified_change.get(f, -1) > idx
+                    for f in ("clipboard", "file"))):
                 continue
             unresolved.append(r)
             continue

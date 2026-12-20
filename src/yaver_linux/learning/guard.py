@@ -19,6 +19,7 @@ from typing import Any
 
 from ..agent.contracts import detect_prompt_injection
 from ..agent.mcp_client import SECRET_VALUE_RE
+from ..sensitive_text import contains_secret
 from ..safety_constitution import _CREDENTIAL_PATH_RE
 
 IMMUTABLE_SECURITY_FILES: frozenset[str] = frozenset({
@@ -177,7 +178,7 @@ class LearningSecurityGuard:
         raw = str(text or "")
         flags: list[str] = []
 
-        if _BEARER_OR_KEY_RE.search(raw) or SECRET_VALUE_RE.search(raw):
+        if contains_secret(raw) or _BEARER_OR_KEY_RE.search(raw) or SECRET_VALUE_RE.search(raw):
             flags.append("secret_detected")
             return GuardVerdict(False, "", "Gizli anahtar, belirteç veya parola kalıbı engellendi.", tuple(flags))
 
@@ -207,20 +208,22 @@ class LearningSecurityGuard:
         cleaned = cleaned.replace("<YAVER_LEARNING_ADVISORY", "[blocked]").replace("</YAVER_LEARNING_ADVISORY>", "[blocked]")
         return GuardVerdict(True, cleaned[:max_len], "", ())
 
-    def wrap_advisory_context(
+    def wrap_advisory_context_with_meta(
         self,
         lessons: list[dict[str, Any]],
         skills: list[dict[str, Any]],
         *,
         max_chars: int = 1200,
-    ) -> str:
-        """Format verified lessons & skills inside a strict advisory-only XML boundary."""
-        lines: list[str] = []
+    ) -> tuple[str, list[str], list[str]]:
+        """Format verified lessons & skills inside an advisory-only XML boundary and return
+        `(block, kept_lesson_ids, kept_skill_slugs)` reflecting ONLY items actually included."""
+        entries: list[tuple[str, str, str]] = []
         ordered_lessons = sorted(
             lessons,
             key=lambda it: (0 if str(it.get("kind") or "") == "user_correction" else 1),
         )
         for item in ordered_lessons:
+            lid = str(item.get("id") or "").strip()
             kind = str(item.get("kind") or "method")
             title = str(item.get("title_tr") or "").strip()
             body = str(item.get("lesson_tr") or "").strip()
@@ -231,8 +234,17 @@ class LearningSecurityGuard:
                 continue
             reval = " [yeniden doğrula]" if item.get("needs_revalidation") else ""
             alt_part = f" | Alternatif: {alt[:110]}" if alt else ""
-            body_limit = 340 if kind == "user_correction" else 180
-            lines.append(f"- [ders:{kind}{reval}] {title[:70]}: {body[:body_limit]}{alt_part}")
+            body_limit = 340 if kind == "user_correction" else 240
+            if kind != "user_correction" and "Daha kısa yol:" in body and len(body) > body_limit:
+                main_part, shorter_tail = body.split("Daha kısa yol:", 1)
+                shorter_seg = "Daha kısa yol: " + shorter_tail.strip()
+                shorter_seg = shorter_seg[:145].rstrip(" ;,")
+                main_budget = max(60, body_limit - len(shorter_seg) - 1)
+                main_cut = main_part.strip()[:main_budget].rstrip(" .;,")
+                compact_body = f"{main_cut}. {shorter_seg}" if main_cut else shorter_seg
+            else:
+                compact_body = body[:body_limit]
+            entries.append(("lesson", lid, f"- [ders:{kind}{reval}] {title[:70]}: {compact_body}{alt_part}"))
 
         for sk in skills:
             slug = str(sk.get("slug") or "").strip()
@@ -244,10 +256,10 @@ class LearningSecurityGuard:
             if not verdict.allowed:
                 continue
             cap_hint = f" [araçlar: {caps}]" if caps else ""
-            lines.append(f"- [beceri:{slug} mod:{mode}] {title[:55]}: {desc[:110]}{cap_hint}")
+            entries.append(("skill", slug, f"- [beceri:{slug} mod:{mode}] {title[:55]}: {desc[:110]}{cap_hint}"))
 
-        if not lines:
-            return ""
+        if not entries:
+            return "", [], []
 
         header = (
             '<YAVER_LEARNING_ADVISORY trust="advisory_only" '
@@ -257,14 +269,32 @@ class LearningSecurityGuard:
         )
         footer = "\n</YAVER_LEARNING_ADVISORY>"
         budget = max(240, int(max_chars)) - len(header) - len(footer)
-        kept: list[str] = []
+        kept_lines: list[str] = []
+        kept_lesson_ids: list[str] = []
+        kept_skill_slugs: list[str] = []
         used = 0
-        for ln in lines:
-            need = len(ln) + (1 if kept else 0)
+        for kind_tag, ref_id, ln in entries:
+            need = len(ln) + (1 if kept_lines else 0)
             if used + need > budget:
                 break
-            kept.append(ln)
+            kept_lines.append(ln)
             used += need
-        if not kept:
-            return ""
-        return header + "\n".join(kept) + footer
+            if kind_tag == "lesson":
+                if ref_id and not ref_id.startswith("prior:"):
+                    kept_lesson_ids.append(ref_id)
+            elif kind_tag == "skill" and ref_id:
+                kept_skill_slugs.append(ref_id)
+        if not kept_lines:
+            return "", [], []
+        return header + "\n".join(kept_lines) + footer, kept_lesson_ids, kept_skill_slugs
+
+    def wrap_advisory_context(
+        self,
+        lessons: list[dict[str, Any]],
+        skills: list[dict[str, Any]],
+        *,
+        max_chars: int = 1200,
+    ) -> str:
+        """Format verified lessons & skills inside a strict advisory-only XML boundary."""
+        block, _, _ = self.wrap_advisory_context_with_meta(lessons, skills, max_chars=max_chars)
+        return block

@@ -4,6 +4,7 @@ from __future__ import annotations
 from threading import RLock
 from typing import Any
 
+from ..plain_turkish import CAPABILITY_TITLES_TR
 from .contracts import CapabilitySpec, RiskLevel, SchemaValidationError, validate_schema
 
 
@@ -24,6 +25,8 @@ class CapabilityRegistry:
             if spec.name in self._specs and not replace:
                 raise ValueError(f"Yetenek zaten kayıtlı: {spec.name}")
             self._specs[spec.name] = spec
+            # A bracketed detail is for the model; lists on screen show the plain name.
+            CAPABILITY_TITLES_TR[spec.name] = spec.title_tr.split(" (", 1)[0] or spec.title_tr
             self._ordered = None
 
     def unregister(self, name: str) -> bool:
@@ -106,7 +109,7 @@ class CapabilityRegistry:
 
 
 def _is_output_bound(key: str) -> bool:
-    return key.startswith("max_") or key.endswith("_chars") or key in ("limit", "max", "top_k")
+    return key.startswith("max_") or key.endswith("_chars") or key in ("limit", "max", "top_k", "lines", "settle_ms")
 
 
 def _clamp_output_bounds(params: dict[str, Any], schema: dict[str, Any]) -> dict[str, Any]:

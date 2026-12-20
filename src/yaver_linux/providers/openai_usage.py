@@ -88,6 +88,8 @@ def lookup_pricing(model_id: str):
 
 def estimate_cost_usd(model_id: str, input_tokens: int, output_tokens: int, cached_input_tokens: int = 0):
     """Estimate USD cost for a single API call. Returns (cost_usd, pricing_known)."""
+    if str(model_id or '').endswith(':free'):
+        return 0.0, True
     rates = lookup_pricing(model_id)
     if not rates:
         return 0.0, False

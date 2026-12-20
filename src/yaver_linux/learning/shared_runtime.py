@@ -17,10 +17,12 @@ from .auto_curator import LearningAutoCurator
 from .desktop_profiler import DesktopMethodProfiler
 from .distiller import EpisodeInput, LearningDistiller, PREVIEW_QUALITY_LABELS, detect_followup_dissatisfaction, detect_user_correction_turn
 from .observation import LearningObservationTracker
+from ..plain_turkish import capitalize_tr, humanize_capability
 from .presenter import present_lesson
+from .procedures import EVOLVE_SUPPORT, MIN_SUPPORT, is_generic, repeated_path, specific_steps, trusted_episodes, verified_caps
 from .skills import SkillCompiler
 from .store import LearningStore
-from .turkish_nlp import strip_internal_prompt_context
+from .turkish_nlp import strip_internal_prompt_context, tokenize_turkish
 
 
 def _paired_alternative(records, failed, verified) -> str:
@@ -34,6 +36,18 @@ def _paired_alternative(records, failed, verified) -> str:
         if r in verified and r.capability != failed.capability and r.capability.split(".", 1)[0] == family:
             return r.capability
     return ""
+
+
+_CONTINUATION_PROMPT_RE = re.compile(
+    r"(?i)(?:otonom\s+düzeltme|eksik\s+kriter|tamamlama\s+turu|kalan\s+ölçüt|önceki\s+turda\s+tamamlanmayan)"
+)
+_FAMILY_QUERY_CUES: tuple[tuple[str, frozenset[str]], ...] = (
+    ("web.", frozenset({"arastir", "internet", "web", "kaynak", "haber", "rapor", "video", "sayfa", "guncel"})),
+    ("research.", frozenset({"arastir", "internet", "web", "kaynak", "haber", "rapor", "surum"})),
+    ("desktop.", frozenset({"pencere", "ekran", "tikla", "uygulama", "masa", "klavye"})),
+    ("browser.", frozenset({"tarayici", "sayfa", "onizleme", "html", "forum", "site"})),
+    ("system.", frozenset({"sistem", "donanim", "disk", "smart", "bellek", "cpu", "ag", "dns", "servis", "gunluk"})),
+)
 
 
 class SharedLearningRuntimeBridge:
@@ -54,6 +68,7 @@ class SharedLearningRuntimeBridge:
     ) -> None:
         self.store = store
         self._previous_turn: tuple[str, str] | None = None
+        self._last_advisory_by_conv: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]] = {}
         self.distiller = distiller or LearningDistiller(store)
         self.skills = skills or SkillCompiler(store)
         self.desktop_profiler = desktop_profiler or DesktopMethodProfiler(store)
@@ -79,7 +94,7 @@ class SharedLearningRuntimeBridge:
         conversation_id: str = "",
         context_pressure_high: bool = False,
         lesson_limit: int = 4,
-        skill_limit: int = 3,
+        skill_limit: int = 2,
     ) -> dict[str, Any]:
         """Build bounded per-turn advisory text for ANY provider (`codex`, `antigravity_acp`, etc.)."""
         settings = self.store.get_settings()
@@ -97,28 +112,90 @@ class SharedLearningRuntimeBridge:
             }
 
         clean_query = strip_internal_prompt_context(user_query)
-        lessons = self.store.search_lessons(clean_query, limit=lesson_limit, include_candidates=False,
-                                            require_relevance=True)
+        q_toks = set(tokenize_turkish(clean_query))
+        is_continuation_turn = bool(_CONTINUATION_PROMPT_RE.search(user_query or ""))
+        if is_continuation_turn and conversation_id and conversation_id in self._last_advisory_by_conv:
+            # Round 2+ continuation prompts already carry the prior turn's context; avoid re-injecting
+            # the exact same advisory block and bloating input tokens on continuation rounds.
+            return {
+                "provider": provider,
+                "injected": False,
+                "reason": "continuation_dedup",
+                "turn_context_block": "",
+                "lesson_ids": [],
+                "skill_slugs": [],
+                "contract_criteria": [],
+                "chars": 0,
+            }
+
+        eff_lesson_cap = max(1, min(4, int(lesson_limit)))
+        eff_skill_cap = max(1, min(2, int(skill_limit)))
+
         from ..memory_store import guide_preference_applies
-        lessons = [les for les in lessons if guide_preference_applies(les["lesson_tr"], clean_query)]
-        # Always recall active standing user preferences (`user_correction`) and relevant quality
-        # `working_method` lessons whose domain applies (e.g. visual/preview quality on content tasks).
+        from ..agent.preference_contract import (
+            _check_current_turn_override, _preference_applies_to_query, shares_topic,
+        )
+        from .store import GENERIC_WORKFLOW_STEMS
+        from .turkish_nlp import _TR_STOPWORDS, turkish_light_stem
+
+        q_topic_stems = {
+            turkish_light_stem(t)
+            for t in q_toks
+            if len(t) >= 3
+            and t not in _TR_STOPWORDS
+            and t not in GENERIC_WORKFLOW_STEMS
+            and turkish_light_stem(t) not in GENERIC_WORKFLOW_STEMS
+        }
+        active_families = {fam for fam, cues in _FAMILY_QUERY_CUES if q_toks & cues}
+        is_web_research_q = bool(q_toks & {"arastir", "kaynak", "internet", "web", "haber", "btrfs", "pipewire"})
+        wants_office_convert = bool(q_toks & {"docx", "pdf", "xlsx", "pptx", "donustur", "tablo", "csv", "slayt", "sunum"})
+        wants_desktop_ui = bool(q_toks & {"pencere", "ekran", "tikla", "uygulama", "masa", "masaustu", "klavye", "imlec", "pano", "kwrite", "kate", "dolphin", "kcalc"})
+        wants_kde_ui = bool(q_toks & {"kde", "plasma", "kwin", "tema", "panel", "widget", "duvar", "renk", "simge", "ikon", "ozellestir"})
+
+        def _scope_excluded(les: dict[str, Any]) -> bool:
+            scope = str(les.get("scope_key") or "").casefold()
+            if scope.startswith("efficiency:"):
+                return True
+            if scope.startswith("office:") and is_web_research_q and not wants_office_convert:
+                return True
+            if scope.startswith(("desktop:", "desktop.", "interaction:", "clipboard:")) and is_web_research_q and not wants_desktop_ui:
+                return True
+            if scope.startswith(("kde:", "kde.")) and not wants_kde_ui:
+                return True
+            return False
+
+        def _user_correction_relevant(les: dict[str, Any]) -> bool:
+            text = str(les.get("lesson_tr") or "")
+            if not guide_preference_applies(text, clean_query):
+                return False
+            return bool(_preference_applies_to_query(text, clean_query) or shares_topic(text, clean_query))
+
+        searched = self.store.search_lessons(
+            clean_query, limit=eff_lesson_cap, include_candidates=False, require_relevance=True,
+        )
+        candidates_by_id: dict[str, dict[str, Any]] = {}
+        for les in searched:
+            lid = str(les.get("id") or "")
+            if not lid or not guide_preference_applies(str(les.get("lesson_tr") or ""), clean_query):
+                continue
+            if _scope_excluded(les):
+                continue
+            if str(les.get("kind") or "") == "user_correction" and not _user_correction_relevant(les):
+                continue
+            candidates_by_id[lid] = les
+
+        # Recall active standing user preferences (`user_correction`) whose domain/topic genuinely applies.
         try:
             standing_prefs = self.store.list_lessons(status="active", kind="user_correction", limit=12)
         except Exception:
             standing_prefs = []
-        seen_ids = {str(les.get("id") or "") for les in lessons}
-        prioritized_prefs: list[dict[str, Any]] = []
-        from ..agent.preference_contract import (
-            _check_current_turn_override, _preference_applies_to_query, shares_topic,
-        )
         for pref in standing_prefs:
             pid = str(pref.get("id") or "")
-            text = str(pref.get("lesson_tr") or "")
-            if (pid and pid not in seen_ids and _preference_applies_to_query(text, clean_query)
-                    and guide_preference_applies(text, clean_query)):
-                prioritized_prefs.append(pref)
-                seen_ids.add(pid)
+            if pid and pid not in candidates_by_id and _user_correction_relevant(pref):
+                candidates_by_id[pid] = pref
+
+        # Recall relevant `working_method` lessons scored by scope alignment, shorter-way utility, and topic overlap
+        # (never blind `updated_at DESC` preemption).
         try:
             quality_methods = self.store.list_lessons(status="active", kind="working_method", limit=24)
         except Exception:
@@ -126,12 +203,56 @@ class SharedLearningRuntimeBridge:
         for method in quality_methods:
             mid = str(method.get("id") or "")
             text = str(method.get("lesson_tr") or "")
-            if (mid and mid not in seen_ids and guide_preference_applies(text, clean_query)
-                    and (shares_topic(text, clean_query) or _preference_applies_to_query(text, clean_query))):
-                prioritized_prefs.append(method)
-                break
-        if prioritized_prefs:
-            lessons = prioritized_prefs[:4] + list(lessons)
+            if not mid or mid in candidates_by_id or _scope_excluded(method):
+                continue
+            if guide_preference_applies(text, clean_query) and (
+                shares_topic(text, clean_query) or _preference_applies_to_query(text, clean_query)
+            ):
+                candidates_by_id[mid] = method
+
+        # Allow verified `alternative_strategy` lessons matching the query's active tool family.
+        if active_families:
+            try:
+                alt_lessons = self.store.list_lessons(status="active", kind="alternative_strategy", limit=12)
+            except Exception:
+                alt_lessons = []
+            for alt in alt_lessons:
+                aid = str(alt.get("id") or "")
+                ascope = str(alt.get("scope_key") or "").casefold()
+                if aid and aid not in candidates_by_id and not _scope_excluded(alt):
+                    if any(ascope.startswith(fam) for fam in active_families):
+                        candidates_by_id[aid] = alt
+
+        def _lesson_rank(les: dict[str, Any]) -> tuple[int, int, int, int, float]:
+            kind = str(les.get("kind") or "")
+            scope = str(les.get("scope_key") or "").casefold()
+            body = str(les.get("lesson_tr") or "")
+            title = str(les.get("title_tr") or "")
+            is_uc = 1 if kind == "user_correction" else 0
+            # Direct scope match against active query families (e.g. research: / web. on web research)
+            scope_prefixes = tuple(f.rstrip(".") for f in active_families)
+            scope_match = 1 if (
+                (scope_prefixes and any(scope.startswith((p + ":", p + ".")) for p in scope_prefixes))
+                or (wants_kde_ui and scope.startswith("kde:"))
+                or (wants_office_convert and scope.startswith("office:"))
+                or (wants_desktop_ui and scope.startswith(("desktop:", "app:")))
+            ) else 0
+            has_shorter = 1 if "Daha kısa yol:" in body else 0
+            l_stems = {
+                turkish_light_stem(t)
+                for t in tokenize_turkish(f"{scope} {title} {body}")
+                if len(t) >= 3
+                and t not in _TR_STOPWORDS
+                and t not in GENERIC_WORKFLOW_STEMS
+                and turkish_light_stem(t) not in GENERIC_WORKFLOW_STEMS
+            }
+            topic_overlap = len(q_topic_stems & l_stems)
+            conf = float(les.get("confidence") or 0.5)
+            # Prefer user_correction, then scope-aligned working_methods with shorter_way, then topic overlap & confidence.
+            kind_weight = 2 if kind == "working_method" else (1 if kind == "alternative_strategy" else 0)
+            return (is_uc, scope_match, has_shorter, kind_weight + topic_overlap, conf)
+
+        lessons = sorted(candidates_by_id.values(), key=_lesson_rank, reverse=True)
         if not settings["cross_provider_sync"]:
             lessons = [
                 les for les in lessons
@@ -140,10 +261,14 @@ class SharedLearningRuntimeBridge:
 
         # Do not reintroduce a superseded instruction through the parallel
         # learning advisory after excluding it from the preference contract.
-        lessons = [row for row in lessons
-                   if not _check_current_turn_override(str(row.get("lesson_tr") or ""), clean_query)]
-        matched_skills = [sk for sk in self.skills.match_skills_for_query(clean_query, limit=skill_limit)
-                          if not _check_current_turn_override(str(sk.get("description_tr") or ""), clean_query)]
+        lessons = [
+            row for row in lessons
+            if not _check_current_turn_override(str(row.get("lesson_tr") or ""), clean_query)
+        ][:eff_lesson_cap]
+        matched_skills = [
+            sk for sk in self.skills.match_skills_for_query(clean_query, limit=eff_skill_cap)
+            if not _check_current_turn_override(str(sk.get("description_tr") or ""), clean_query)
+        ][:eff_skill_cap]
         budget = self.PRESSURE_CHAR_BUDGET if context_pressure_high else self.NORMAL_CHAR_BUDGET
 
         if app_id and settings["desktop_profiling"]:
@@ -160,7 +285,9 @@ class SharedLearningRuntimeBridge:
                     "needs_revalidation": False,
                 }]
 
-        block = self.store.guard.wrap_advisory_context(lessons, matched_skills, max_chars=budget)
+        block, kept_lids, kept_slugs = self.store.guard.wrap_advisory_context_with_meta(
+            lessons, matched_skills, max_chars=budget,
+        )
 
         # Unified Active Preferences & Task Contract Layer (merges memory.sqlite3 + learning.sqlite3)
         contract_criteria: list[dict[str, Any]] = []
@@ -196,12 +323,18 @@ class SharedLearningRuntimeBridge:
         if len(combined_block) > budget + 600:
             combined_block = (contract_block or block)[: budget + 600]
 
+        res_lids = list(kept_lids)
+        res_slugs = list(kept_slugs)
+        if conversation_id:
+            if len(self._last_advisory_by_conv) >= 64:
+                self._last_advisory_by_conv.clear()
+            self._last_advisory_by_conv[conversation_id] = (clean_query[:160], tuple(res_lids), tuple(res_slugs))
         return {
             "provider": provider,
             "injected": bool(combined_block),
             "turn_context_block": combined_block,
-            "lesson_ids": [les["id"] for les in lessons if not str(les["id"]).startswith("prior:")],
-            "skill_slugs": [sk["slug"] for sk in matched_skills],
+            "lesson_ids": res_lids,
+            "skill_slugs": res_slugs,
             "contract_criteria": contract_criteria,
             "chars": len(combined_block),
         }
@@ -215,6 +348,8 @@ class SharedLearningRuntimeBridge:
         if episode.applied_skill_slugs and episode.outcome_class in ("first_attempt_success", "recovered_success", "failed"):
             succeeded = episode.verified and episode.outcome_class != "failed" and not episode.user_corrected
             for slug in episode.applied_skill_slugs[:5]:
+                if not self._skill_was_used(slug, episode.tool_chain):
+                    continue  # it was only offered to the model; that proves nothing about the skill
                 try:
                     self.skills.record_skill_outcome(slug, succeeded=succeeded)
                 except Exception:
@@ -229,8 +364,9 @@ class SharedLearningRuntimeBridge:
             and episode.outcome_class in ("first_attempt_success", "recovered_success")
         ):
             try:
+                self._maybe_evolve_bundled_skill(episode)  # first: a step added here needs no second skill
+                self._maybe_learn_repeated_path(episode)
                 self._maybe_promote_candidate_skill(episode, res.get("lessons_created") or [])
-                self._maybe_evolve_bundled_skill(episode)
                 self.curator.curate_all()
             except Exception:
                 pass
@@ -343,6 +479,8 @@ class SharedLearningRuntimeBridge:
                 "desktop", "interaction", "browser", "files", "system", "office",
             ):
                 continue
+            if r.ok and r.verified is not True:
+                continue  # sent, but this step alone proves neither success nor failure ("0/39" for working clicks)
             visual = r.capability in ("desktop.capture_screen", "desktop.inspect_region", "browser.screenshot")
             tier = ("vision_gui" if visual else "playwright_dom" if prefix == "browser"
                     else "run_batch" if r.capability == "desktop.run_batch"
@@ -462,64 +600,99 @@ class SharedLearningRuntimeBridge:
         self._previous_turn = (conversation_id, ep_res["id"]) if conversation_id and ep_res.get("id") else None
         return ep_res
 
-    def _maybe_evolve_bundled_skill(self, episode: EpisodeInput) -> None:
-        """Safely evolve a bundled skill when >= 2 verified episodes prove an additional better capability."""
-        ok_caps = [
-            str(t.get("cap") or t.get("capability") or "").strip()
-            for t in (episode.tool_chain or [])
-            if isinstance(t, dict) and t.get("ok", True) and t.get("verified", True)
-            and (t.get("cap") or t.get("capability"))
-        ]
-        unique_caps = list(dict.fromkeys(ok_caps))
-        if not unique_caps:
+    def _skill_caps(self, slug: str) -> set[str]:
+        raw = self.skills.bundled.get_raw(slug)
+        if raw is not None:
+            return set(raw.get("allowed_capabilities") or [])
+        with self.store._lock:
+            row = self.store._conn.execute(
+                "SELECT allowed_capabilities_json FROM learned_skills WHERE slug=?", (str(slug),)).fetchone()
+        return set(json.loads(row["allowed_capabilities_json"] or "[]")) if row is not None else set()
+
+    def _skill_was_used(self, slug: str, chain: list[dict[str, Any]]) -> bool:
+        caps = self._skill_caps(slug)
+        used = {str(t.get("cap") or t.get("capability") or "") for t in chain or [] if isinstance(t, dict)}
+        return not caps or not used or bool(caps & used)
+
+    def _path_is_known(self, path: tuple[str, ...]) -> bool:
+        steps = set(path)
+        if any(steps <= set(sk.get("allowed_capabilities") or []) for sk in self.skills.bundled._raw_skills):
+            return True
+        with self.store._lock:
+            rows = self.store._conn.execute("SELECT allowed_capabilities_json FROM learned_skills").fetchall()
+        return any(steps <= set(json.loads(r["allowed_capabilities_json"] or "[]")) for r in rows)
+
+    def _maybe_learn_repeated_path(self, episode: EpisodeInput) -> None:
+        """Turn a working path proven in at least three separate turns into one reusable advisory skill."""
+        current = specific_steps(episode.tool_chain)
+        if len(current) < 2:
             return
+        episodes = trusted_episodes(self.store)
+        path, support = repeated_path(current, [specific_steps(e["chain"]) for e in episodes])
+        if not path or self._path_is_known(path):
+            return
+        # Words shared by every proving request name the kind of task; the requests themselves are not stored.
+        proofs = [set(tokenize_turkish(e["goal"])) for e in episodes
+                  if repeated_path(path, [specific_steps(e["chain"])] * MIN_SUPPORT)[0] == path]
+        shared = sorted(w for w in set.intersection(*proofs) if len(w) >= 4 and w.isalpha())[:4] if proofs else []
+        names = [cap if (name := humanize_capability(cap)) == "ilgili işlem" else name for cap in path]
+        title = " → ".join(dict.fromkeys(names))
+        self.skills.create_candidate_skill(
+            slug="yol_" + re.sub(r"[^a-z0-9]+", "_", "_".join(path))[:32].strip("_") + "_"
+                 + hashlib.sha256(">".join(path).encode()).hexdigest()[:6],
+            title_tr=capitalize_tr(title)[:120],
+            description_tr=(f"{support} ayrı görevde doğrulanan çalışma sırası: {title}."
+                            + (f" İlgili konu: {', '.join(shared)}." if shared else ""))[:320],
+            steps_markdown="\n".join(f"{i}. `{cap}` ile {name}; sonucu doğrulamadan sonraki adıma geçme."
+                                     for i, (cap, name) in enumerate(zip(path, names), start=1)),
+            min_mode="root" if episode.mode == "root" else "advice",
+            allowed_capabilities=list(path),
+            preconditions=["İstek gerçekten bu adımların tümünü gerektirmeli; gerekmeyen adımı atla."],
+            verification=["Her adımın çıktısı sonraki adımdan önce doğrulanmalı."],
+            rollback_tr="Oluşturulan yeni dosyalar çöpe taşınabilir; değiştirilen dosyanın önceki içeriği geri yüklenir.",
+            provider_origin=episode.provider or "shared", auto_activate=True, verified_success_count=support,
+        )
+
+    def _maybe_evolve_bundled_skill(self, episode: EpisodeInput) -> None:
+        """Add a step to a bundled skill only when that same step was proven while the skill was really used.
+
+        Counting any extra tool seen in the same turn had filled 11 skills with unrelated ones (files.mkdir in
+        the animation skill), which then cost prompt space on every use.
+        """
+        current = list(dict.fromkeys(c for c in verified_caps(episode.tool_chain) if not is_generic(c)))
+        if not current:
+            return
+        episodes: list[dict[str, Any]] | None = None
         for slug in (episode.applied_skill_slugs or [])[:2]:
-            if not self.skills.is_bundled_slug(slug):
-                continue
             raw = self.skills.bundled.get_raw(slug)
             if raw is None:
                 continue
-            base_caps = set(raw.get("allowed_capabilities") or [])
-            novel_caps = [c for c in unique_caps if c not in base_caps]
-            if not novel_caps:
-                continue
-            # Require at least 2 verified episodes showing the same novel capability for this bundled skill
+            base = set(raw.get("allowed_capabilities") or [])
+            families = {c.split(".", 1)[0] for c in base}
             with self.store._lock:
-                rows = self.store._conn.execute(
-                    """
-                    SELECT tool_chain_json, applied_skill_slugs_json
-                    FROM learning_episodes
-                    WHERE verified = 1 AND had_untrusted_input = 0 AND user_corrected = 0
-                      AND outcome_class IN ('first_attempt_success', 'recovered_success')
-                    ORDER BY created_at DESC LIMIT 60
-                    """
-                ).fetchall()
-            corroborations = 0
-            for r in rows:
-                sk_list = json.loads(r["applied_skill_slugs_json"] or "[]")
-                if slug not in sk_list:
-                    continue
-                t_caps = {
-                    str(t.get("cap") or t.get("capability") or "").strip()
-                    for t in json.loads(r["tool_chain_json"] or "[]")
-                    if isinstance(t, dict) and t.get("ok", True)
-                }
-                if any(nc in t_caps for nc in novel_caps):
-                    corroborations += 1
-            if corroborations >= 2:
-                adapted = self.skills.bundled.adapt_skill(raw)
-                steps = list(adapted.get("steps") or [])
-                steps.append(
-                    f"Deneyimle doğrulanan ek hızlı yöntem: {', '.join(f'`{c}`' for c in novel_caps[:3])} aracını doğrudan kullan."
-                )
-                steps_md = "\n".join(f"{idx}. {st}" for idx, st in enumerate(steps, start=1))
-                self.skills.evolve_bundled_skill(
-                    slug,
-                    improved_steps_markdown=steps_md,
-                    reason_tr=f"{corroborations} doğrulanmış gerçek kullanımda {', '.join(novel_caps[:2])} yöntemi daha etkili bulundu.",
-                    new_capabilities=novel_caps[:3],
-                    verified_evidence_count=corroborations,
-                )
+                row = self.store._conn.execute(
+                    "SELECT allowed_capabilities_json FROM learned_skills WHERE slug=?", (slug,)).fetchone()
+            known = base | set(json.loads(row["allowed_capabilities_json"] or "[]") if row is not None else [])
+            novel = [c for c in current if c not in known and c.split(".", 1)[0] in families]
+            if not novel:
+                continue
+            episodes = trusted_episodes(self.store) if episodes is None else episodes
+            used = [set(verified_caps(e["chain"])) for e in episodes if slug in e["skills"]]
+            support = {c: sum(c in caps and bool(caps & base) for caps in used) for c in novel}
+            proven = [c for c in novel if support[c] >= EVOLVE_SUPPORT][:3]
+            if not proven:
+                continue
+            count = min(support[c] for c in proven)
+            steps = list(self.skills.bundled.adapt_skill(raw).get("steps") or [])
+            steps.append("Deneyimle doğrulanan ek yöntem: "
+                         f"{', '.join(f'`{c}`' for c in proven)} aracını doğrulanmış parametrelerle kullan.")
+            self.skills.evolve_bundled_skill(
+                slug,
+                improved_steps_markdown="\n".join(f"{idx}. {st}" for idx, st in enumerate(steps, start=1)),
+                reason_tr=f"{count} doğrulanmış gerçek kullanımda {', '.join(proven[:2])} yöntemi işe yaradı.",
+                new_capabilities=sorted(known - base) + proven,
+                verified_evidence_count=count,
+            )
 
     def _maybe_promote_candidate_skill(self, episode: EpisodeInput, lesson_ids: list[str]) -> None:
         import re as _re
@@ -530,7 +703,8 @@ class SharedLearningRuntimeBridge:
             and (t.get("cap") or t.get("capability"))
         ]
         unique_caps = list(dict.fromkeys(ok_caps))
-        if not unique_caps:
+        specific = tuple(c for c in unique_caps if not is_generic(c))
+        if not unique_caps or (specific and self._path_is_known(specific)):
             return
         for lid in lesson_ids[:2]:
             with self.store._lock:

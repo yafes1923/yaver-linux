@@ -301,9 +301,11 @@ class AntigravityAcpProvider(ChatProvider):
         self._text = ""
         self._closing = False
         self._cancel_requested = False
+        self.tool_budget_exhausted = False
         self._mcp_server = None
         self._delegation_prompt: tuple[int, str, str, str, str] | None = None
         self._resume_guard: tuple[int, int, str] | None = None
+        self._native_side_effect = False
         self._protocol_stats: dict[str, int] = {}
         self.completed.connect(self._forget_delegation_prompt)
         self._mcp_servers_config: list[dict[str, Any]] = []
@@ -1260,6 +1262,7 @@ class AntigravityAcpProvider(ChatProvider):
         mcp_fp = self._mcp_fingerprint(mcp_list)
         need_new_session = (not self.session_id) or (mcp_fp != self._session_mcp_fingerprint)
         self._protocol_stats = {"new_session": int(need_new_session)}
+        self._native_side_effect = False
         resume_context = "\n\n".join(part for part in (turn_context, recovery_context) if part)
         if (need_new_session or not self._session_turns_since_full) and recovery_context:
             turn_context = "\n\n".join(part for part in (turn_context, recovery_context) if part)
@@ -1643,6 +1646,8 @@ class AntigravityAcpProvider(ChatProvider):
             reason = "Görev veya araç kapsamı değişti."
         elif self._text.strip():
             reason = "Kısmi yanıt alındığı için istek yinelenmedi."
+        elif self._native_side_effect:
+            reason = "Yerel bir işlem çalışmış olabileceği için istek yinelenmedi."
         else:
             from ..agent.yaver_core_mcp import DelegationResumeBlocked
 
@@ -1655,7 +1660,8 @@ class AntigravityAcpProvider(ChatProvider):
                 reason = "Alt görev verisi güvenle aktarılamadı."
             else:
                 self._resume_guard = (token, count, self.session_id)
-                continuation = (
+                # Empty evidence: nothing ran, so the original request is resent unchanged.
+                continuation = "" if not evidence else (
                     "Önceki görev sözleşmesi geçerli. Alt görevleri yeniden dağıtma, tamamlanan "
                     "işleri ve dosyaları yeniden üretme. Başarısız denemeleri kanıt sayma. "
                     "Yalnız eksik adımları tamamla, kaynakları ve dosya başvurularını koru. "
@@ -1663,18 +1669,22 @@ class AntigravityAcpProvider(ChatProvider):
                     + evidence
                 )
                 prompt, state = self._compose_prompt(
-                    text, base=base, developer=dev, turn_context=context + "\n" + continuation,
+                    text, base=base, developer=dev, turn_context="\n".join(p for p in (context, continuation) if p),
                     fresh_session=True,
                 )
                 self._pending_prompt = (prompt, self.requested_model, [], fingerprint)
                 self._pending_instr_state = state
-                self.statusChanged.emit("Gemini oturumu yenileniyor, alt ajan sonuçları korunuyor…")
+                self.statusChanged.emit("Gemini oturumu yenileniyor, alınan sonuçlar korunuyor…")
                 self._create_session(servers, for_prompt=True)
                 return
         self.failure_category = "provider_error"
         self.session_id = ""  # Do not reuse a rejected session for a new user request.
         self.last_technical_error = "INVALID_ARGUMENT (code 400)"
-        self._fail(f"Gemini isteği geçersiz buldu (400). {reason} İşlem tamamlanamadı.")
+        done = [str(x.get("summary_tr") or "").strip().rstrip(".")
+                for x in (getattr(self._mcp_server, "turn_verified_actions", None) or [])]
+        kept = (f" Tamamlanan ve korunan işlemler: {'; '.join(filter(None, done[-3:]))}. "
+                "Kalan kısım için “devam et” yazabilirsin.") if any(done) else ""
+        self._fail(f"Gemini isteği geçersiz buldu (400). {reason} İşlem tamamlanamadı.{kept}")
 
     def _prompt_completed(self, result: dict[str, Any]) -> None:
         if not self.busy:
@@ -1719,6 +1729,15 @@ class AntigravityAcpProvider(ChatProvider):
             self._text = self._held_warning_text
             self._held_warning_text = ""
             self.delta.emit(self._text)
+        self.tool_budget_exhausted = False
+        if stop_reason == "max_turn_requests":
+            # Gemini's own tool/request limit is a resumable pause, not a failure: the turn ends with what was done
+            # and the controller's completion ledger continues without repeating verified steps.
+            self.tool_budget_exhausted = True
+            stop_reason = "end_turn"
+            if not self._text.strip():
+                self._text = "Gemini araç/istek sınırına ulaştı; tamamlanan adımlar korunarak görev sürdürülecek."
+                self.delta.emit(self._text)
         if stop_reason != "end_turn":
             self._clear_instruction_state()
             reason = {
@@ -1743,6 +1762,7 @@ class AntigravityAcpProvider(ChatProvider):
         active_mid = self.requested_model or self.configured_model
         if active_mid:
             self._model_quota_limits.pop(active_mid, None)
+        self._clear_persisted_quota()
         self.statusChanged.emit("Gemini bağlı")
         self.completed.emit("completed")
 
@@ -1781,6 +1801,32 @@ class AntigravityAcpProvider(ChatProvider):
                 self.statusChanged.emit("Gemini bağlı")
                 self.quotaChanged.emit(f"{self.tier_name or 'Google AI Pro'} (Gemini) · Kota yüzdesi ACP tarafından paylaşılmıyor")
 
+    def _persist_quota(self, raw: str, model_id: str, formatted: dict[str, Any]) -> None:
+        """Kota sınırını yeniden başlatmadan ve süreç kapanışından bağımsız ortak kayda yaz."""
+        from .quota_state import provider_ledger
+        led = provider_ledger(self)
+        if led is None:
+            return
+        try:
+            led.mark_from_text("antigravity_acp", raw, model=model_id, message_tr=formatted.get("message_tr", ""),
+                               reset_ts=float(formatted.get("reset_ts") or 0.0))
+        except Exception:
+            pass
+
+    def _clear_persisted_quota(self) -> None:
+        from .quota_state import provider_ledger
+        led = provider_ledger(self)
+        mid = str(self.requested_model or self.configured_model or "").strip()
+        if led is None:
+            return
+        try:
+            led.clear("antigravity_acp", scope="model", model=mid) if mid else None
+            low = mid.lower()
+            if not low.startswith(("claude", "gpt", "o1", "o3", "o4")):
+                led.clear("antigravity_acp", scope="account")
+        except Exception:
+            pass
+
     def _handle_quota_failure(self, raw_error: str, *, is_model_scoped: bool = True) -> None:
         from .failure import format_turkish_quota_message
 
@@ -1796,6 +1842,7 @@ class AntigravityAcpProvider(ChatProvider):
         self.last_technical_error = formatted["technical_detail"]
         self._held_warning_text = ""
         self._text = ""
+        self._persist_quota(raw_error, mid, formatted)
         if mid:
             self._model_quota_limits[mid] = {
                 "model_id": mid,
@@ -1981,6 +2028,10 @@ class AntigravityAcpProvider(ChatProvider):
                 elif kind == "tool_call":
                     self._mark_stage("first_tool_call")
                     self._protocol_stats["tool_events"] = self._protocol_stats.get("tool_events", 0) + 1
+                    # agy reports its own tools and Yaver MCP calls alike; only the latter have turn records.
+                    if (str(upd.get("kind") or "") not in ("read", "search", "fetch", "think")
+                            and not str(upd.get("title") or "").startswith("MCP Tool ")):
+                        self._native_side_effect = True
             if kind == "agent_message_chunk" and self.busy:
                 content = upd.get("content") or {}
                 if isinstance(content, dict) and content.get("type") == "text":
@@ -2039,15 +2090,11 @@ class AntigravityAcpProvider(ChatProvider):
         raw = str(error.get("message") or "").strip()
         self.last_technical_error = sanitize_technical_log(raw)[:400]
         low = raw.lower()
-        quota_markers = (
-            "quota", "resource_exhausted", "exhausted", "usage limit", "usage_limit",
-            "limit reached", "daily limit", "weekly limit", "insufficient_quota", "quota_exceeded",
-        )
-        rate_limit_markers = (
-            "429", "too many requests", "rate limit", "rate_limit", "ratelimit",
-            "throttl", "requests per minute", "rpm", "qps",
-        )
-        if any(k in low for k in quota_markers):
+        from .quota_state import classify_quota_text
+        # One shared classification: only an explicit quota phrase is a quota wall; a bare 429/ResourceExhausted
+        # is a transient rate limit (no fallback, no paid API, no long cooldown).
+        kind = classify_quota_text(raw).kind
+        if kind == "quota":
             self.failure_category = "model_quota"
             mid = str(self.requested_model or self.configured_model or "").strip()
             mlabel = self._display_model_name(mid)
@@ -2066,8 +2113,9 @@ class AntigravityAcpProvider(ChatProvider):
                     "message_tr": formatted["message_tr"],
                     "technical_detail": formatted["technical_detail"],
                 }
+            self._persist_quota(raw, mid, formatted)
             return formatted["message_tr"]
-        if any(k in low for k in rate_limit_markers):
+        if kind == "rate_limit":
             self.failure_category = "model_rate_limit"
             label = self.tier_name or "Google AI Pro (Gemini ACP)"
             return f"{label} geçici istek hız sınırına ulaştı. Biraz sonra tekrar deneyebilirsin."

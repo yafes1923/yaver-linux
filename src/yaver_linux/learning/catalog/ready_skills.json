@@ -11,7 +11,8 @@
     "network_audio_hw": "İnternet, Ses ve Donanım",
     "desktop_customization": "Tema, Panel ve Masaüstü",
     "gaming_drivers": "Steam, Proton ve Oyunlar",
-    "security_backup_recovery": "Güvenlik, Yedekleme ve Kurtarma"
+    "security_backup_recovery": "Güvenlik, Yedekleme ve Kurtarma",
+    "documents_files_code": "Belge, Dosya ve Kod İşleri"
   },
   "skills": [
     {
@@ -1457,6 +1458,472 @@
       "verification": ["Portal servis sağlığı canlı oturumdan doğrulandı."],
       "rollback_tr": "Salt okunur sağlık kontrolüdür; portal izinleri asla atlanmaz.",
       "verified_platforms": ["cachyos-kde-wayland"]
+    },
+    {
+      "slug": "doc_compare_two",
+      "category": "documents_files_code",
+      "title_tr": "İki belgeyi karşılaştırma",
+      "description_tr": "İki belge veya sözleşme arasındaki eklenen, çıkarılan ve değişen yerleri kaynağıyla listeler.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": [
+        "files.find",
+        "documents.read_document",
+        "files.read_text"
+      ],
+      "keywords": [
+        "karsilastir",
+        "karsilastirma",
+        "fark",
+        "farklari",
+        "farklarini",
+        "belge",
+        "belgeyi",
+        "sozlesme",
+        "sozlesmenin",
+        "surum",
+        "degisen",
+        "degismis",
+        "iki"
+      ],
+      "domain_tags": [
+        "karsilastir",
+        "fark",
+        "document"
+      ],
+      "preconditions": [
+        "Hangi iki dosyanın karşılaştırılacağı belli olmalı; belirsizse adayları göster."
+      ],
+      "steps": [
+        "İki dosyayı `documents.read_document` ile baştan sona oku; kesilen bölüm varsa devamını iste.",
+        "Farkları eklenen, çıkarılan ve değişen olarak ayır; tarih, tutar ve yükümlülük değişikliklerini önce yaz.",
+        "Her fark için iki belgedeki sayfa veya bölümü göster."
+      ],
+      "verification": [
+        "Her iki belge sonuna kadar okundu; okunamayan bölüm varsa açıkça söylendi."
+      ],
+      "rollback_tr": "Yalnız okuma yapılır; geri alınacak değişiklik yoktur.",
+      "verified_platforms": [
+        "cachyos-kde-wayland"
+      ],
+      "inspired_by": "OpenUltron (Apache-2.0); adımlar Yaver araçları için yeniden yazıldı"
+    },
+    {
+      "slug": "doc_meeting_notes",
+      "category": "documents_files_code",
+      "title_tr": "Toplantı notundan tutanak ve yapılacaklar",
+      "description_tr": "Toplantı notu veya dökümünden karar, sorumlu, tarih ve yapılacak işleri çıkarır.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": [
+        "files.find",
+        "documents.read_document",
+        "files.read_text",
+        "office.create_document"
+      ],
+      "keywords": [
+        "toplanti",
+        "toplantida",
+        "notlarindan",
+        "notlari",
+        "dokum",
+        "dokumunu",
+        "tutanak",
+        "tutanaga",
+        "yapilacak",
+        "yapilacaklar",
+        "karar",
+        "kararlar",
+        "gorev"
+      ],
+      "domain_tags": [
+        "toplanti",
+        "tutanak"
+      ],
+      "preconditions": [
+        "Not metni sohbette veya okunabilir bir dosyada bulunmalı."
+      ],
+      "steps": [
+        "Metnin tamamını oku.",
+        "Kararları, yapılacak işleri, sorumluyu ve son tarihi ayrı ayrı çıkar.",
+        "Metinde geçmeyen sorumlu veya tarihi tahmin etme; “belirtilmemiş” yaz.",
+        "Kullanıcı dosya isterse `office.create_document` ile ayrı belge oluştur."
+      ],
+      "verification": [
+        "Her yapılacak iş nottaki bir ifadeye dayanıyor."
+      ],
+      "rollback_tr": "Yeni oluşturulan dosya çöpe taşınarak geri alınır; özgün dosya değişmez.",
+      "verified_platforms": [
+        "cachyos-kde-wayland"
+      ],
+      "inspired_by": "OpenUltron (Apache-2.0); adımlar Yaver araçları için yeniden yazıldı"
+    },
+    {
+      "slug": "doc_translate_preserve",
+      "category": "documents_files_code",
+      "title_tr": "Belgeyi biçimini koruyarak çevirme",
+      "description_tr": "Belgeyi başka dile çevirir; başlık, liste ve tablo düzenini korur, özgün dosyayı değiştirmez.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": [
+        "files.find",
+        "documents.read_document",
+        "office.create_document",
+        "files.write_text"
+      ],
+      "keywords": [
+        "cevir",
+        "ceviri",
+        "cevirisi",
+        "cevirisini",
+        "tercume",
+        "ingilizce",
+        "ingilizceye",
+        "turkceye",
+        "almancaya",
+        "belge",
+        "belgeyi",
+        "rapor",
+        "raporun",
+        "dosya",
+        "bicim"
+      ],
+      "domain_tags": [
+        "ceviri",
+        "tercume",
+        "translate"
+      ],
+      "preconditions": [
+        "Hedef dil belli olmalı."
+      ],
+      "steps": [
+        "Belgeyi sonuna kadar oku.",
+        "Başlık, liste, tablo, sayı, özel ad ve bağlantıları koruyarak çevir; hiçbir bölümü özetleme.",
+        "Sonucu yeni bir dosyaya yaz; özgün dosyanın üzerine yazma."
+      ],
+      "verification": [
+        "Yeni dosya geri okundu ve bölüm sayısı özgün belgeyle aynı."
+      ],
+      "rollback_tr": "Yeni oluşturulan dosya çöpe taşınarak geri alınır; özgün dosya değişmez.",
+      "verified_platforms": [
+        "cachyos-kde-wayland"
+      ],
+      "inspired_by": "OpenUltron (Apache-2.0); adımlar Yaver araçları için yeniden yazıldı"
+    },
+    {
+      "slug": "data_table_analyze",
+      "category": "documents_files_code",
+      "title_tr": "Tablo ve CSV verisini inceleme",
+      "description_tr": "CSV veya tablo dosyasında satır, sütun, eksik değer, uç değer ve özet istatistikleri çıkarır.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": [
+        "files.find",
+        "documents.read_document",
+        "files.read_text",
+        "office.create_spreadsheet"
+      ],
+      "keywords": [
+        "tablo",
+        "tablosunu",
+        "csv",
+        "veri",
+        "verisini",
+        "verisi",
+        "analiz",
+        "istatistik",
+        "eksik",
+        "deger",
+        "sutun",
+        "satir",
+        "ozet",
+        "excel",
+        "ortalama"
+      ],
+      "domain_tags": [
+        "tablo",
+        "csv",
+        "veri"
+      ],
+      "preconditions": [
+        "Veri dosyası okunabilir olmalı."
+      ],
+      "steps": [
+        "Önce sütunları, birimleri ve satır sayısını belirle; dosya kesildiyse bunu söyle.",
+        "Eksik değerleri, yinelenen satırları ve uç değerleri göster.",
+        "Toplam ve ortalamaları hesaplayarak ver; tahmin yazma ve ilişkiyi neden gibi sunma."
+      ],
+      "verification": [
+        "Verilen toplamlar okunan satırlardan yeniden hesaplandı."
+      ],
+      "rollback_tr": "Yalnız okuma yapılır; geri alınacak değişiklik yoktur.",
+      "verified_platforms": [
+        "cachyos-kde-wayland"
+      ],
+      "inspired_by": "OpenUltron (Apache-2.0); adımlar Yaver araçları için yeniden yazıldı"
+    },
+    {
+      "slug": "files_duplicate_report",
+      "category": "documents_files_code",
+      "title_tr": "Yinelenen dosyaları bulma",
+      "description_tr": "Bir klasördeki içeriği aynı dosyaları kanıtla bulur ve kazanılabilecek alanı gösterir; kendiliğinden silmez.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": [
+        "files.user_folders",
+        "files.analyze_cleanup",
+        "files.trash_batch"
+      ],
+      "keywords": [
+        "yinelenen",
+        "kopya",
+        "kopyalari",
+        "cift",
+        "ayni",
+        "tekrar",
+        "tekrarlanan",
+        "mukerrer",
+        "dosya",
+        "dosyalari",
+        "dosyadan",
+        "iki",
+        "klasorunde"
+      ],
+      "domain_tags": [
+        "yinelenen",
+        "kopya",
+        "mukerrer"
+      ],
+      "preconditions": [
+        "İncelenecek klasör belli olmalı."
+      ],
+      "steps": [
+        "`files.analyze_cleanup` ile klasörü incele; yalnız içeriği doğrulanan eşleri yinelenen say, aynı ad tek başına kanıt değildir.",
+        "Her grupta dosya yollarını, boyutu ve kazanılacak alanı göster.",
+        "Silme istenirse hangi kopyanın kalacağını sor; seçilenleri çöpe taşı, kalıcı silme."
+      ],
+      "verification": [
+        "Her gruptan en az bir kopya yerinde duruyor."
+      ],
+      "rollback_tr": "Çöpe taşınan dosyalar çöp kutusundan geri alınabilir.",
+      "verified_platforms": [
+        "cachyos-kde-wayland"
+      ],
+      "inspired_by": "OpenUltron (Apache-2.0); adımlar Yaver araçları için yeniden yazıldı"
+    },
+    {
+      "slug": "files_organize_folder",
+      "category": "documents_files_code",
+      "title_tr": "Klasörü türüne göre düzenleme",
+      "description_tr": "Dağınık bir klasördeki dosyaları türüne göre alt klasörlere ayırır; önce planı gösterir.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": [
+        "files.user_folders",
+        "files.list",
+        "files.organize",
+        "files.move"
+      ],
+      "keywords": [
+        "duzenle",
+        "toparla",
+        "toparlar",
+        "duzenleme",
+        "ayir",
+        "turune",
+        "klasor",
+        "klasorunu",
+        "klasorundeki",
+        "dosyalari",
+        "daginik",
+        "indirilenler",
+        "masaustundeki"
+      ],
+      "domain_tags": [
+        "duzenle",
+        "toparla"
+      ],
+      "preconditions": [
+        "Klasör kullanıcı alanında olmalı; proje ve uygulama klasörleri düzenlenmez."
+      ],
+      "steps": [
+        "Önce `files.organize` önizlemesini çalıştır; tür başına dosya sayısını ve hedef klasörleri göster.",
+        "Alt klasörleri, gizli dosyaları ve açık projeleri yerinde bırak.",
+        "`files.organize` ile uygula; aynı adlı dosyanın üzerine yazma."
+      ],
+      "verification": [
+        "Önceki ve sonraki dosya sayısı eşit."
+      ],
+      "rollback_tr": "Taşınan dosyalar listelenen eski yerlerine `files.move` ile geri taşınır.",
+      "verified_platforms": [
+        "cachyos-kde-wayland"
+      ],
+      "inspired_by": "OpenUltron (Apache-2.0); adımlar Yaver araçları için yeniden yazıldı"
+    },
+    {
+      "slug": "code_review_file",
+      "category": "documents_files_code",
+      "title_tr": "Kod dosyasını gözden geçirme",
+      "description_tr": "Kaynak dosyada hata, güvenlik açığı ve okunabilirlik sorunlarını satır numarasıyla bulur.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": [
+        "files.find",
+        "files.read_text",
+        "files.search_text",
+        "system.check_script_syntax"
+      ],
+      "keywords": [
+        "kod",
+        "kodu",
+        "kodumda",
+        "kodumu",
+        "python",
+        "javascript",
+        "betik",
+        "script",
+        "gozden",
+        "gecir",
+        "hata",
+        "guvenlik",
+        "acigi",
+        "incele"
+      ],
+      "domain_tags": [
+        "kod",
+        "kodumda",
+        "kodumu",
+        "python",
+        "javascript",
+        "betik"
+      ],
+      "preconditions": [
+        "İncelenecek dosya veya proje belli olmalı."
+      ],
+      "steps": [
+        "Dosyanın tamamını ve doğrudan çağırdığı yardımcıları oku.",
+        "Önce yanlış sonuç veren hataları, sonra güvenlik açıklarını, en son okunabilirliği yaz.",
+        "Her bulguya dosya, satır ve sorunun oluştuğu somut girdiyi ekle; kanıtlanamayanı “olası” diye işaretle.",
+        "Sırların değerini yanıta yazma. Değişiklik istenmedikçe dosyayı düzenleme."
+      ],
+      "verification": [
+        "Her bulgu okunan bir satıra dayanıyor."
+      ],
+      "rollback_tr": "Yalnız okuma yapılır; geri alınacak değişiklik yoktur.",
+      "verified_platforms": [
+        "cachyos-kde-wayland"
+      ],
+      "inspired_by": "OpenUltron (Apache-2.0); adımlar Yaver araçları için yeniden yazıldı"
+    },
+    {
+      "slug": "code_write_tests",
+      "category": "documents_files_code",
+      "title_tr": "Koda birim testi yazma",
+      "description_tr": "Var olan fonksiyonlar için projenin test düzenine uygun birim testleri hazırlar.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": [
+        "workspace.inspect",
+        "files.find",
+        "files.read_text",
+        "files.write_text",
+        "files.patch_text"
+      ],
+      "keywords": [
+        "birim",
+        "test",
+        "testi",
+        "testleri",
+        "testler",
+        "fonksiyon",
+        "fonksiyonlar",
+        "unittest",
+        "pytest",
+        "kod",
+        "dosyasina",
+        "yaz",
+        "ekle",
+        "py"
+      ],
+      "domain_tags": [
+        "birim",
+        "unittest",
+        "pytest",
+        "fonksiyon"
+      ],
+      "preconditions": [
+        "Test edilecek dosya belli olmalı."
+      ],
+      "steps": [
+        "Projedeki var olan testleri oku ve aynı test aracını, klasörü ve adlandırmayı kullan.",
+        "Olağan durum, sınır değer ve hata durumunu ayrı testlerde yaz.",
+        "Testi geçirmek için üretim kodunu değiştirme; hata bulursan bildir.",
+        "Yeni bağımlılık ekleme. Testler çalıştırılmadıysa bunu açıkça söyle."
+      ],
+      "verification": [
+        "Test dosyası geri okundu ve sözdizimi denetlendi."
+      ],
+      "rollback_tr": "Yeni oluşturulan dosya çöpe taşınarak geri alınır; özgün dosya değişmez.",
+      "verified_platforms": [
+        "cachyos-kde-wayland"
+      ],
+      "inspired_by": "OpenUltron (Apache-2.0); adımlar Yaver araçları için yeniden yazıldı"
+    },
+    {
+      "slug": "dev_dependency_audit",
+      "category": "documents_files_code",
+      "title_tr": "Proje bağımlılıklarını denetleme",
+      "description_tr": "Projenin bağımlılıklarında bilinen güvenlik açığı ve eski sürüm olup olmadığını resmî kaynaklardan denetler.",
+      "execution_mode": "ai_assisted",
+      "min_mode": "advice",
+      "allowed_capabilities": [
+        "workspace.inspect",
+        "files.read_text",
+        "web.search",
+        "web.read_page"
+      ],
+      "keywords": [
+        "bagimlilik",
+        "bagimliliklari",
+        "bagimliliklarinda",
+        "requirements",
+        "pyproject",
+        "package.json",
+        "npm",
+        "pip",
+        "proje",
+        "projemin",
+        "paketler",
+        "guvenlik",
+        "acigi",
+        "guncel",
+        "surum"
+      ],
+      "domain_tags": [
+        "bagimlilik",
+        "bagimliliklarinda",
+        "requirements",
+        "pyproject",
+        "npm",
+        "pip"
+      ],
+      "preconditions": [
+        "Projenin bağımlılık dosyası okunabilir olmalı."
+      ],
+      "steps": [
+        "Bağımlılık ve kilit dosyalarını oku; kurulu sürümle istenen aralığı ayır.",
+        "Açıkları paket adı ve sürümle resmî duyurulardan (OSV, GitHub Advisory, paketin kendi sayfası) denetle; proje adı veya dosya içeriği gönderme.",
+        "Etkilenen sürüm aralığını, düzelten sürümü ve kaynağı yaz; doğrulanamayanı ayrı listele.",
+        "Onay olmadan paket güncelleme."
+      ],
+      "verification": [
+        "Her açık için kaynak bağlantısı ve etkilenen sürüm aralığı var."
+      ],
+      "rollback_tr": "Yalnız okuma yapılır; geri alınacak değişiklik yoktur.",
+      "verified_platforms": [
+        "cachyos-kde-wayland"
+      ],
+      "inspired_by": "OpenUltron (Apache-2.0); adımlar Yaver araçları için yeniden yazıldı"
     }
   ]
 }

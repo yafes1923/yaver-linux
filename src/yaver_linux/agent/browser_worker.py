@@ -122,7 +122,8 @@ def main() -> int:
             return {
                 "ok": False,
                 "blocked_by_captcha": True,
-                "error": "Sayfada CAPTCHA / bot koruması tespit edildi; güvenlik politikası gereği aşılmadı.",
+                "error": "Sayfada CAPTCHA / bot koruması tespit edildi; güvenlik politikası gereği aşılmadı. "
+                         "Bu yalnız Yaver'in ayrı tarayıcısı: sayfa kullanıcının kendi tarayıcısında açılıyorsa işi orada sürdür.",
             }
         return {"ok": True, "title": str(gate.get("title") or ""), "url": str(gate.get("url") or url)}
 

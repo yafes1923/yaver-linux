@@ -58,14 +58,23 @@ def select_gemini_hydrogen_model(models: list[dict] | None, preferred: str = DEF
 def is_codex_quota_exhausted(provider: Any, now: float | None = None) -> tuple[bool, str]:
     """Check whether Codex's active quota group is currently exhausted."""
     now_ts = time.time() if now is None else float(now)
+    from .quota_state import provider_ledger
+    led = provider_ledger(provider)
+    if led is not None:
+        # Persistent fact: survives an app restart and the idle Codex process being closed.
+        hit, info = led.is_exhausted("codex", now=now_ts)
+        if hit:
+            return True, str(info.get("message_tr") or "Codex kota sınırında.")
     if provider is None:
         return False, ""
+    # Reset time unknown: the ledger bounds the wait. Without this the live flag never fell and Codex was never retried.
+    open_ended = led is None
     if getattr(provider, "failure_category", "") == "model_quota":
         try:
             reset_at = float(getattr(provider, "_quota_reset_at", 0.0) or 0.0)
         except (TypeError, ValueError):
             reset_at = 0.0
-        if reset_at == 0.0 or reset_at > now_ts:
+        if (reset_at == 0.0 and open_ended) or reset_at > now_ts:
             return True, "Codex kota sınırına ulaşıldı."
     # Server snapshot from account/rateLimits/read (CodexProvider._quota), valid until its reset time.
     if getattr(provider, "_quota_exhausted", False) is True:
@@ -73,7 +82,7 @@ def is_codex_quota_exhausted(provider: Any, now: float | None = None) -> tuple[b
             reset_at = float(getattr(provider, "_quota_reset_at", 0.0) or 0.0)
         except (TypeError, ValueError):
             reset_at = 0.0
-        if reset_at == 0.0 or reset_at > now_ts:
+        if (reset_at == 0.0 and open_ended) or reset_at > now_ts:
             window = str(getattr(provider, "_quota_exhausted_window", "") or "").strip()
             return True, f"Codex {window.lower() + ' ' if window else ''}kotası tükendi.".replace("  ", " ")
     limits = getattr(provider, "_rate_limits", None)
@@ -103,6 +112,12 @@ def is_acp_gemini_quota_exhausted(
 ) -> tuple[bool, str]:
     """Check ACP's Gemini quota group (ignoring unrelated 3P/Claude buckets)."""
     now_ts = time.time() if now is None else float(now)
+    from .quota_state import provider_ledger
+    led = provider_ledger(provider)
+    if led is not None:
+        hit, info = led.is_exhausted("antigravity_acp", model=str(model_id or ""), now=now_ts)
+        if hit:
+            return True, str(info.get("message_tr") or "Google AI Pro Gemini kotası tükendi.")
     if provider is None:
         return False, ""
     # 1. Check live official Gemini quota buckets (gemini-5h, gemini-weekly) — ignore 3p-* buckets!
@@ -167,6 +182,9 @@ class FallbackContext:
     openai_api_model: str = ""
     now: float | None = None
     allow_continuation: bool = False
+    user_text: str = ""
+    has_image: bool = False
+    active_capabilities: list[str] = field(default_factory=list)
 
 
 def choose_fallback(ctx: FallbackContext) -> FallbackDecision:
@@ -266,12 +284,35 @@ def _choose_target(ctx: FallbackContext) -> FallbackDecision:
             )
 
         if candidate == "openai_api":
-            if not ctx.allow_paid_api:
+            free = getattr(ctx.openai_api_provider, "is_free_service", False) is True
+            if not free and not ctx.allow_paid_api:
                 skipped[candidate] = "Ücretli API otomatik yedekleme izni kapalı."
                 continue
             if not ctx.openai_api_configured or ctx.openai_api_provider is None:
                 skipped[candidate] = "OpenAI API anahtarı yapılandırılmamış."
                 continue
+            if free:
+                from .free_api import assess_free_task_suitability
+                model_for_vision = ctx.openai_api_model or str(getattr(ctx.openai_api_provider, "_model", "") or "")
+                vision_fn = getattr(ctx.openai_api_provider, "_model_supports_vision", None)
+                supports_vis = bool(vision_fn(model_for_vision)) if (callable(vision_fn) and model_for_vision) else False
+                ok_free, _cat, free_reason = assess_free_task_suitability(
+                    ctx.user_text,
+                    mutating_actions=ctx.mutating_actions,
+                    active_capabilities=ctx.active_capabilities,
+                    has_image=ctx.has_image,
+                    model_supports_vision=supports_vis,
+                )
+                if not ok_free:
+                    skipped[candidate] = free_reason
+                    continue
+                return FallbackDecision(
+                    should_fallback=True,
+                    target_provider="openai_api",
+                    target_model=ctx.openai_api_model or "",
+                    reason="Ücretsiz OpenRouter modeline otomatik yedek geçiş (uygun görev kategorisi).",
+                    skipped=skipped,
+                )
             usage_fn = getattr(ctx.openai_api_provider, "usage_summary", None)
             summary = (usage_fn() or {}) if callable(usage_fn) else {}
             raw_budget = summary.get("budget_usd", getattr(ctx.openai_api_provider, "budget_usd", None))
@@ -339,3 +380,46 @@ def can_return_to_preferred(
             return False, "OpenAI API harcama sınırı doldu."
         return True, ""
     return False, "Bilinmeyen sağlayıcı."
+
+
+def choose_reliable_recovery(ctx: FallbackContext) -> FallbackDecision:
+    """Controlled one-way recovery from an insufficient/rate-limited free OpenRouter model back to a
+    trusted non-paid provider (`codex` or `antigravity_acp`). Never falls back to a paid API and never
+    loops back into already-tried providers."""
+    if ctx.current_provider != "openai_api":
+        return FallbackDecision(should_fallback=False, reason="Etkin sağlayıcı ücretsiz servis değil.")
+    if getattr(ctx.openai_api_provider, "is_free_service", False) is not True:
+        return FallbackDecision(should_fallback=False, reason="Etkin API servisi ücretsiz değil.")
+    if "openai_api" in set(ctx.tried_providers):
+        return FallbackDecision(should_fallback=False, reason="Ücretsiz sağlayıcıdan geçiş daha önce denendi; döngü engellendi.")
+    safe_order = [p for p in normalize_fallback_order(ctx.order) if p in ("codex", "antigravity_acp")]
+    recovery_ctx = FallbackContext(
+        enabled=True,
+        order=safe_order,
+        allow_paid_api=False,
+        current_provider="openai_api",
+        tried_providers=set(ctx.tried_providers) | {"openai_api"},
+        mutating_actions=list(ctx.mutating_actions),
+        manual_disconnect=dict(ctx.manual_disconnect),
+        codex_available=ctx.codex_available,
+        codex_provider=ctx.codex_provider,
+        acp_available=ctx.acp_available,
+        acp_provider=ctx.acp_provider,
+        acp_models=list(ctx.acp_models),
+        openai_api_configured=False,
+        openai_api_provider=None,
+        openai_api_model="",
+        now=ctx.now,
+        allow_continuation=ctx.allow_continuation,
+        user_text=ctx.user_text,
+        has_image=ctx.has_image,
+        active_capabilities=list(ctx.active_capabilities),
+    )
+    decision = choose_fallback(recovery_ctx)
+    if decision.should_fallback:
+        from dataclasses import replace
+        return replace(
+            decision,
+            reason=f"Ücretsiz model yetersiz/sınırda kaldı; güvenilir sağlayıcıya ({PROVIDER_DISPLAY_NAMES.get(decision.target_provider, decision.target_provider)}) kontrollü geçiş yapıldı.",
+        )
+    return decision

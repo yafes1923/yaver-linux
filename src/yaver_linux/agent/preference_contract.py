@@ -96,6 +96,7 @@ class TaskContract:
             lines.append("[BU TURDA GÜNCEL TALİMATLA GEÇERSİZ KILINAN ESKİ TERCİHLER]")
             for note in self.overridden_notes[:2]:
                 lines.append(f"- {note[:160]}")
+        head, lines = lines, []
         if self.working_methods:
             lines.append("[ÖĞRENİLMİŞ YÖNTEMLER]")
             for m in self.working_methods[:3]:
@@ -106,10 +107,13 @@ class TaskContract:
                 lines.append(f"- [beceri] {sk.text[:160]}")
         lines.append("</YAVER_TASK_CONTRACT>")
 
-        out = "\n".join(lines)
-        if len(out) > max_chars:
-            out = out[: max_chars - 24].rstrip() + "\n</YAVER_TASK_CONTRACT>"
-        return out
+        # What the user taught comes last in the block; the long built-in guidance gives way first, never these lines.
+        tail = "\n".join(lines)
+        room = max_chars - len(tail) - 1
+        body = "\n".join(head)
+        if len(body) > room:
+            body = body[: max(len(head[0]), room - 1)].rstrip() + "…"
+        return f"{body}\n{tail}"
 
 
 # General domain/attribute classifiers (NOT forum-only: applies to docs, PDF, slides, visuals, desktop, shell, etc.)
@@ -157,17 +161,42 @@ def _norm_dedup_key(text: str) -> str:
 
 
 def shares_topic(left: str, right: str) -> bool:
-    """Use distinct concepts, not multiple inflections of the same word."""
-    from ..learning.turkish_nlp import tokenize_turkish, turkish_light_stem, expand_turkish_query_synonyms
+    """Use distinct domain concepts, ignoring generic workflow verbs and inflections."""
+    from ..learning.store import GENERIC_WORKFLOW_STEMS
+    from ..learning.turkish_nlp import _TR_STOPWORDS, tokenize_turkish, turkish_light_stem, expand_turkish_query_synonyms
+
     def concepts(text):
-        return {turkish_light_stem(t) for t in tokenize_turkish(text) if len(t) >= 4}
+        out = set()
+        for t in tokenize_turkish(text):
+            if len(t) < 3 or t in _TR_STOPWORDS or t in GENERIC_WORKFLOW_STEMS:
+                continue
+            st = turkish_light_stem(t)
+            if len(st) >= 3 and st not in _TR_STOPWORDS and st not in GENERIC_WORKFLOW_STEMS:
+                out.add(st)
+        return out
+
     left_terms = concepts(left)
     right_terms = concepts(right)
     direct = left_terms & right_terms
+    # Also match mild Turkish vowel-suffix variants ("ozet" <-> "ozeti") as one shared concept.
+    if len(direct) < 2:
+        for lt in left_terms:
+            if lt in direct or len(lt) < 4:
+                continue
+            for rt in right_terms:
+                if rt in direct or len(rt) < 4:
+                    continue
+                if abs(len(lt) - len(rt)) <= 2 and (lt.startswith(rt) or rt.startswith(lt)):
+                    direct.add(lt if len(lt) <= len(rt) else rt)
+                    break
     if not direct:
         return False
     # A single cluster of synonyms does not constitute two distinct topics.
-    related = {turkish_light_stem(t) for t in expand_turkish_query_synonyms(" ".join(sorted(right_terms - direct)))}
+    related = {
+        turkish_light_stem(t)
+        for t in expand_turkish_query_synonyms(" ".join(sorted(right_terms - direct)))
+        if turkish_light_stem(t) not in GENERIC_WORKFLOW_STEMS
+    }
     return len(direct | (left_terms & related)) >= 2
 
 

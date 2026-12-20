@@ -70,6 +70,7 @@ def config_overrides(
         'approval_policy="on-request"',
         'sandbox_mode="read-only"',
         'check_for_update_on_startup=false',
+        'notify=[]',
     ]
     return [part for setting in settings for part in ("-c", setting)]
 

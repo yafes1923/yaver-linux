@@ -936,6 +936,10 @@ def _read_document_text_preview(path: Path) -> str:
     return ""
 
 
+# Opening one of these could run it, so the chat only opens the folder.
+SCRIPT_EXTS = frozenset({".sh", ".bash", ".zsh", ".fish", ".desktop", ".appimage", ".run", ".bin", ".exe", ".py"})
+
+
 def build_file_card(file_path: str | Path, *, title: str = "") -> dict[str, Any] | None:
     """Build a verified file preview card ONLY when the file truly exists on disk."""
     try:
@@ -974,6 +978,7 @@ def build_file_card(file_path: str | Path, *, title: str = "") -> dict[str, Any]
         "pageCount": page_count,
         "previewImage": preview_image,
         "previewText": preview_text,
+        "openable": ext not in SCRIPT_EXTS,
         "verified": True,
     }
 
@@ -982,7 +987,12 @@ def build_file_card(file_path: str | Path, *, title: str = "") -> dict[str, Any]
 # 4. Streaming Speech Segmenter (Incremental TTS Sentence Splitter)
 # ---------------------------------------------------------------------------
 
-_SENTENCE_BOUNDARY_RE = re.compile(r'(?<=[.!?…])(?:\s+|\n+)')
+_SENTENCE_BOUNDARY_RE = re.compile(r'(?<=[.!?…])["”’»)\]*_]*\s+')
+# "3. katta", "II. baskı", "M. Akif", "Dr. Ayşe", "kimlik vb. belgeler": the dot does not end a sentence.
+_DOT_INSIDE_SENTENCE_RE = re.compile(
+    r'(?:^|[\s("“\'])(?:\d{1,2}|[IVX]+|(?:[A-ZÇĞİÖŞÜ]\.)*[A-ZÇĞİÖŞÜ]'
+    r'|(?i:dr|prof|doç|yrd|öğr|av|sn|vb|vs|vd|örn|bkz|cad|sok|mah|apt|tel|ltd|şti|alb))\.$')
+_LIST_OR_HEADING_RE = re.compile(r'\s*(?:[-*+•]|\d{1,2}[.)]|#{1,6})\s+\S')
 
 
 class StreamingSpeechSegmenter:
@@ -1022,6 +1032,26 @@ class StreamingSpeechSegmenter:
     @staticmethod
     def _clean_for_speech(text: str) -> str:
         s = str(text or "")
+        # Drop technical metadata lines (dates/sources/tool stdout) that sound robotic when spoken.
+        kept_lines: list[str] = []
+        for ln in s.split("\n"):
+            stripped = ln.strip()
+            if re.match(
+                r'^(?:veri zamanı|erişim(?: zamanı)?|tarama(?: zamanı)?|sorgu zamanı|'
+                r'yayın(?:/güncelleme|/sayfa| tarihi)?|güncelleme|kaynak(?:lar)?|kaynakça|'
+                r'stdout|stderr|exit_?code)\s*:',
+                stripped,
+                re.I,
+            ):
+                continue
+            kept_lines.append(ln)
+        s = "\n".join(kept_lines)
+        if "\n" in s or _LIST_OR_HEADING_RE.match(s):
+            # A list item or heading ends with a pause; a soft-wrapped prose line does not.
+            s = "\n".join(
+                ln.rstrip() + "." if _LIST_OR_HEADING_RE.match(ln) and re.search(r'\w[*_`~)\]"”]*\s*$', ln) else ln
+                for ln in s.split("\n"))
+        s = re.sub(r'\{[^{}]*"[^"\n]{1,64}"\s*:[^{}]*\}', '', s)
         s = re.sub(r'\[Kaynak\s*\d+\]', '', s)
         s = re.sub(r'!?\[([^\]\n]+)\]\([^)\n]+\)', r'\1', s)
         s = re.sub(r'https?://\S+', '', s)
@@ -1076,7 +1106,8 @@ class StreamingSpeechSegmenter:
                     self._emit_clean("Verileri grafikte özetledim.", out)
                 elif lang not in ("yaver-card", "card", "yaver-chart", "chart") and not self._mentioned_code:
                     self._mentioned_code = True
-                    self._emit_clean("Kod örneğini ekranda paylaştım.", out)
+                    if self._emitted_count == 0:
+                        self._emit_clean("Kod örneğini ekranda paylaştım.", out)
                 continue
 
             # Check for opening code/chart/card fence
@@ -1119,6 +1150,12 @@ class StreamingSpeechSegmenter:
                     return rem + ln
                 stripped = ln.strip()
                 if stripped.startswith("|") or _is_table_sep(stripped):
+                    if kept:
+                        prefix = "".join(kept)
+                        kept.clear()
+                        rem = self._drain_sentences(prefix, out, final=True)
+                        if rem.strip():
+                            self._emit_clean(rem, out)
                     if not self._mentioned_table:
                         self._mentioned_table = True
                         self._emit_clean("Ayrıntıları tabloda düzenledim.", out)
@@ -1129,34 +1166,41 @@ class StreamingSpeechSegmenter:
             text = "".join(kept)
         return self._drain_sentences(text, out, final=final)
 
+    def _next_cut(self, text: str) -> int:
+        """End of the first complete sentence or list line that is long enough to speak, or 0."""
+        cuts = [m.end() for m in _SENTENCE_BOUNDARY_RE.finditer(text)
+                if not _DOT_INSIDE_SENTENCE_RE.search(text[:m.start()])]
+        start = 0
+        while (nl := text.find("\n", start)) >= 0:
+            if _LIST_OR_HEADING_RE.match(text[start:nl]) or _LIST_OR_HEADING_RE.match(text[nl + 1:]):
+                cuts.append(nl + 1)
+            start = nl + 1
+        return min((c for c in cuts if len(text[:c].rstrip()) >= self._min), default=0)
+
     def _drain_sentences(self, text: str, out: list[str], *, final: bool) -> str:
         cur = text
         while cur:
-            # Paragraph break always flushes
             para = cur.find("\n\n")
-            if para >= 0:
-                piece = cur[:para]
-                cur = cur[para + 2:]
-                self._emit_clean(piece, out)
+            cut = self._next_cut(cur if para < 0 else cur[:para + 1])
+            if not cut and para >= 0:
+                cut = para + 2  # a paragraph break always flushes
+            if cut:
+                self._emit_clean(cur[:cut], out)
+                cur = cur[cut:].lstrip()
                 continue
 
-            # Sentence boundary (`.` / `!` / `?` / `…` followed by space/newline)
-            m = _SENTENCE_BOUNDARY_RE.search(cur)
-            if m and m.start() >= self._min:
-                # Avoid splitting on numbered list items like "1. " or short abbreviations like "Dr. "
-                candidate = cur[:m.start()]
-                if not re.search(r'(?:^|\s)(?:\d{1,2}|Dr|Prof|Av|Vb|Örn|Bkz)\.$', candidate.strip()):
-                    cur = cur[m.end():]
-                    self._emit_clean(candidate, out)
-                    continue
-
-            # Force clean word-boundary split if buffer grows very long without punctuation
+            # No boundary for a long time: split at a comma if there is one, else between words.
             if len(cur) >= self._max:
-                cut = cur.rfind(" ", self._min, self._max)
+                window = cur[:self._max]
+                cut = max(window.rfind(mark) + 1 for mark in (", ", "; ", ": "))
+                if cut <= self._min:
+                    cut = window.rfind(" ")
                 if cut > self._min:
-                    piece = cur[:cut]
-                    cur = cur[cut + 1:]
-                    self._emit_clean(piece, out)
+                    out_before = len(out)
+                    self._emit_clean(cur[:cut], out)
+                    if len(out) > out_before and cur[cut - 1] not in ".!?…":
+                        out[-1] = out[-1].rstrip(".")  # the line goes on: no closing pause here
+                    cur = cur[cut:].lstrip()
                     continue
 
             if final:
@@ -1255,6 +1299,7 @@ _TOOL_PROGRESS_MAP: dict[str, str] = {
     "files.mkdir": "Yeni klasörü oluşturuyorum.",
     "files.copy": "Dosyayı kopyalıyorum.",
     "files.move": "Dosyayı taşıyorum.",
+    "files.restore_trashed": "Dosyaları çöpten geri getiriyorum.",
     "files.trash": "Dosyayı çöp kutusuna taşıyorum.",
     "files.export_to_user_folder": "Dosyayı seçilen kullanıcı klasörüne aktarıyorum.",
     "desktop.launch_app": "Uygulamayı açıyorum.",
