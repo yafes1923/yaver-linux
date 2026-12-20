@@ -7,6 +7,7 @@ import sqlite3
 
 from .security import redact
 from .diagnostics import sanitize
+from .sensitive_text import mask_personal
 
 
 class EventStore:
@@ -41,7 +42,7 @@ class EventStore:
     def add(self, kind: str, detail: str) -> None:
         self.db.execute(
             "INSERT INTO events(time,kind,detail) VALUES(?,?,?)",
-            (datetime.now(timezone.utc).isoformat(timespec="seconds"), kind, redact(sanitize(detail))),
+            (datetime.now(timezone.utc).isoformat(timespec="seconds"), kind, mask_personal(redact(sanitize(detail)))),
         )
         self.db.execute("DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 500)")
         self.db.commit()

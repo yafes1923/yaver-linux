@@ -6,9 +6,10 @@ from pathlib import Path
 from .network.providers import DEFAULT_SEARCH_ENDPOINT
 from .network.research_cache import CATEGORIES, INTERVALS
 from .network.search_order import PROVIDER_LABELS, valid_order
+from .providers.free_api import normalize_service
 from .providers.fallback import DEFAULT_FALLBACK_ORDER, normalize_fallback_order
 
-DEFAULTS = {'selectedMode':'Sadece Öneri','selectedModel':'','chatProvider':'codex','acpModel':'','acpAutoConnect':True,'codexEffort':'','acpEffort':'','openaiApiEffort':'','manualDisconnect':{},'accountLabels':{},'accountProfiles':{},'autoFallbackEnabled':False,'autoFallbackOrder':list(DEFAULT_FALLBACK_ORDER),'autoFallbackAllowPaidApi':False,'openaiApiConfigured':False,'openaiApiAutoConnect':True,'openaiApiModel':'','openaiApiBudgetUsd':4.84,'theme':'obsidian','rememberSession': False, 'autoConnect': False, 'sttModel': '', 'ttsModel': '',
+DEFAULTS = {'selectedMode':'Sadece Öneri','selectedModel':'','chatProvider':'codex','acpModel':'','acpAutoConnect':True,'codexEffort':'','acpEffort':'','openaiApiEffort':'','manualDisconnect':{},'accountLabels':{},'accountProfiles':{},'autoFallbackEnabled':False,'autoFallbackOrder':list(DEFAULT_FALLBACK_ORDER),'autoFallbackAllowPaidApi':False,'freeQuotaSaverEnabled':False,'openaiApiConfigured':False,'openaiApiService':'openai','openrouterFreeConfigured':False,'openrouterFreeModel':'','openaiApiAutoConnect':True,'openaiApiModel':'','openaiApiBudgetUsd':4.84,'theme':'obsidian','rememberSession': False, 'autoConnect': False, 'sttModel': '', 'ttsModel': '',
             'ttsEngine': 'pocket', 'pocketPython': '', 'setupCompleted': False,
             'pocketModel': '', 'pocketVoice': 'male_1',
             'chirp3Voice': 'tr-TR-Chirp3-HD-Charon', 'chirp3ApiConfigured': False,
@@ -62,6 +63,7 @@ class Preferences:
             self.values['searchProvider']='auto'
         if self.values['exaSearchMode'] not in ('lite', 'auto'):
             self.values['exaSearchMode']='lite'
+        self.values['openaiApiService'] = normalize_service(self.values.get('openaiApiService'))
         if self.values['chatProvider'] not in ('codex', 'openai_api', 'antigravity_acp'):
             self.values['chatProvider']='codex'
         if self.values['theme'] not in ('obsidian', 'classic_blue', 'sandstone'):
@@ -81,6 +83,7 @@ class Preferences:
         self._validate_account_profiles(self.values)
         self.values['autoFallbackEnabled'] = bool(self.values.get('autoFallbackEnabled', False))
         self.values['autoFallbackAllowPaidApi'] = bool(self.values.get('autoFallbackAllowPaidApi', False))
+        self.values['freeQuotaSaverEnabled'] = bool(self.values.get('freeQuotaSaverEnabled', False))
         self.values['autoFallbackOrder'] = normalize_fallback_order(self.values.get('autoFallbackOrder'))
         # Migrate legacy profiles where acpAutoConnect defaulted to False before Dec 1
         # without any intentional user disconnect of Antigravity ACP.
@@ -200,6 +203,7 @@ class Preferences:
             updated['searchProvider']='auto'
         if updated['exaSearchMode'] not in ('lite', 'auto'):
             updated['exaSearchMode']='lite'
+        updated['openaiApiService'] = normalize_service(updated.get('openaiApiService'))
         if updated['chatProvider'] not in ('codex', 'openai_api', 'antigravity_acp'):
             updated['chatProvider']='codex'
         if updated['theme'] not in ('obsidian', 'classic_blue', 'sandstone'):
@@ -217,6 +221,7 @@ class Preferences:
         self._validate_account_profiles(updated)
         updated['autoFallbackEnabled'] = bool(updated.get('autoFallbackEnabled', False))
         updated['autoFallbackAllowPaidApi'] = bool(updated.get('autoFallbackAllowPaidApi', False))
+        updated['freeQuotaSaverEnabled'] = bool(updated.get('freeQuotaSaverEnabled', False))
         updated['autoFallbackOrder'] = normalize_fallback_order(updated.get('autoFallbackOrder'))
         updated['openaiApiBudgetUsd'] = self._clean_budget_usd(updated.get('openaiApiBudgetUsd', 4.84))
         if updated['openaiApiBudgetUsd'] <= 0.0:

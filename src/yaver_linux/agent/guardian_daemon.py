@@ -357,6 +357,15 @@ def run_guardian_daemon(runtime_dir: Path, *, max_seconds: float | None = None) 
         _sync_realtime_from_cfg(guardian.get_config())
         _write_heartbeat(force=True)
 
+        # Anti-thundering-herd & security defer ceiling:
+        # - After gameplay ends (+45s cooldown in workload_state), heavy jobs resume ONE per 60s slot.
+        # - No periodic security/feed check may be deferred indefinitely (4h ceiling).
+        _HEAVY_SLOT_GAP_S = 60.0
+        _MAX_SECURITY_DEFER_S = 4 * 3600.0
+        next_heavy_slot_ts = 0.0
+        first_deferred_vuln_ts: float | None = None
+        first_deferred_feed_ts: float | None = None
+
         while not stop_flag:
             now = time.monotonic()
             if max_seconds is not None and (now - t_start) >= max_seconds:
@@ -365,42 +374,90 @@ def run_guardian_daemon(runtime_dir: Path, *, max_seconds: float | None = None) 
             _sync_realtime_from_cfg(cfg)
             interval = max(120, int(cfg.get("interval_seconds") or 300))
 
-            # Periodic health & security check (5 min default; skips heavy vuln check during gaming/high load)
+            # Periodic health & security check (5 min default; skips heavy vuln check during gaming/cooldown/high load)
             if cfg.get("enabled", True) and (now - last_scan_ts) >= interval:
                 last_scan_ts = now
                 try:
                     load_state = assess_system_load_and_thermals()
+                    defer_now = bool(load_state.get("defer_heavy"))
+                    slot_ready = now >= next_heavy_slot_ts
+                    if defer_now:
+                        if first_deferred_vuln_ts is None:
+                            first_deferred_vuln_ts = now
+                        force_security_ceiling = (now - first_deferred_vuln_ts) >= _MAX_SECURITY_DEFER_S
+                    else:
+                        force_security_ceiling = False
+                    run_heavy_vuln = (not defer_now and slot_ready) or force_security_ceiling
                     guardian.check_self_integrity_and_alert()
                     guardian.run_scan(
                         manual=False,
-                        include_vulnerabilities=not bool(load_state.get("defer_heavy")),
-                        allow_network=desktop_side_effects_allowed() and not bool(load_state.get("defer_heavy")),
+                        include_vulnerabilities=run_heavy_vuln,
+                        allow_network=desktop_side_effects_allowed() and run_heavy_vuln,
                     )
+                    if run_heavy_vuln:
+                        first_deferred_vuln_ts = None
+                        next_heavy_slot_ts = time.monotonic() + _HEAVY_SLOT_GAP_S
+                    elif defer_now:
+                        # Retry sooner once gameplay + cooldown settles instead of waiting full interval
+                        last_scan_ts = min(last_scan_ts, now - max(0, interval - 90))
                     gc.collect()
                 except Exception:
                     pass
 
-            # Automatic threat feed + engine update catch-up (every 15 min check if 4h interval due; defers during gaming/high load)
+            # Automatic threat feed + engine + coverage update catch-up (staggered 1 heavy task per slot)
             if (now - last_feed_check_ts) >= 900:
-                last_feed_check_ts = now
+                ran_or_not_due = True
                 try:
-                    if guardian.feed_manager.is_update_due():
-                        load_state = assess_system_load_and_thermals()
-                        if not load_state.get("defer_heavy"):
+                    load_state = assess_system_load_and_thermals()
+                    defer_now = bool(load_state.get("defer_heavy"))
+                    if defer_now:
+                        if first_deferred_feed_ts is None:
+                            first_deferred_feed_ts = now
+                        force_feed_ceiling = (now - first_deferred_feed_ts) >= _MAX_SECURITY_DEFER_S
+                    else:
+                        force_feed_ceiling = False
+                    if (not defer_now and now >= next_heavy_slot_ts) or force_feed_ceiling:
+                        did_heavy = False
+                        if guardian.feed_manager.is_update_due():
                             guardian.update_threat_feeds(force=False, allow_network=desktop_side_effects_allowed())
                             guardian.feed_manager.update_guardian_engine(allow_network=desktop_side_effects_allowed())
+                            did_heavy = True
+                        if desktop_side_effects_allowed() and not did_heavy:
+                            from .guardian import refresh_package_coverage
+                            refresh_package_coverage(guardian.runtime_dir)
+                            did_heavy = True
+                        elif desktop_side_effects_allowed():
+                            # Defer extended coverage to next slot instead of piling onto the same tick
+                            ran_or_not_due = False
+                        if desktop_side_effects_allowed() and not did_heavy:
+                            from .coverage_scanner import refresh_extended_coverage_cache
+                            refresh_extended_coverage_cache(base)
+                            did_heavy = True
+                        if did_heavy:
+                            first_deferred_feed_ts = None
+                            next_heavy_slot_ts = time.monotonic() + _HEAVY_SLOT_GAP_S
                             gc.collect()
+                    else:
+                        ran_or_not_due = False
                 except Exception:
                     pass
+                last_feed_check_ts = now if ran_or_not_due else (now - 810.0)
 
-            # Scheduled daily quick / weekly full malware scans (defers automatically during gaming or high load)
+            # Scheduled daily quick / weekly full malware scans (staggered after cooldown)
             if cfg.get("enabled", True) and (now - last_sched_scan_check_ts) >= 600:
-                last_sched_scan_check_ts = now
                 try:
-                    guardian.run_due_scheduled_scans()
-                    gc.collect()
+                    load_state = assess_system_load_and_thermals()
+                    if not load_state.get("defer_heavy") and now >= next_heavy_slot_ts:
+                        last_sched_scan_check_ts = now
+                        res_sched = guardian.run_due_scheduled_scans()
+                        if res_sched and not (isinstance(res_sched, dict) and res_sched.get("skipped")):
+                            next_heavy_slot_ts = time.monotonic() + _HEAVY_SLOT_GAP_S
+                        gc.collect()
+                    else:
+                        # Re-check 90s later so deferred scheduled scans resume smoothly post-game
+                        last_sched_scan_check_ts = now - 510.0
                 except Exception:
-                    pass
+                    last_sched_scan_check_ts = now
 
             _write_heartbeat(force=False)
             # Responsive sleep in 1s slices for clean SIGTERM exit

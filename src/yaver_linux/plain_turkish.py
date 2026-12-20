@@ -48,6 +48,9 @@ WORKLOAD_PAUSE_PHRASES_TR: dict[str, str] = {
     "unknown": "Sistem durumu doğrulanamadığı için",
 }
 
+# Titles of registered tools, filled by the registry; used where no shorter label is written below.
+CAPABILITY_TITLES_TR: dict[str, str] = {}
+
 CAPABILITY_LABELS_TR: dict[str, str] = {
     "desktop.hover": "imleçle önizleme",
     "desktop.list_inspection.hover": "listelerde imleçle hızlı önizleme",
@@ -72,6 +75,7 @@ CAPABILITY_LABELS_TR: dict[str, str] = {
     "desktop.inspect_region": "ekran bölgesini yakınlaştırıp okuma",
     "desktop.perform_action": "erişilebilir arayüz öğesini tetikleme",
     "desktop.screenshot": "ekran görüntüsü alma",
+    "desktop.show_step": "ekranda adım gösterip yönlendirme",
     "files.read_text": "dosya içeriğini okuma",
     "files.write_text": "dosya yazma",
     "files.patch_text": "dosya güncelleme",
@@ -79,7 +83,18 @@ CAPABILITY_LABELS_TR: dict[str, str] = {
     "files.search": "dosya arama",
     "files.delete": "dosya silme",
     "files.move": "dosya taşıma",
+    "files.restore_trashed": "çöpten geri getirme",
     "files.copy": "dosya kopyalama",
+    "files.scan_threats": "dosya ve klasör güvenlik taraması",
+    "files.analyze_cleanup": "gereksiz dosya ve yinelenen içerik analizi",
+    "files.trash_batch": "seçili dosyaları çöp kutusuna taşıma",
+    "files.organize": "dosyaları türlerine göre klasörleme",
+    "convert.files": "dosya biçimi dönüştürme",
+    "documents.combine_pdf": "PDF birleştirme",
+    "convert.formats": "dönüştürme biçimlerini listeleme",
+    "archive.create": "arşiv oluşturma",
+    "archive.extract": "arşivden çıkarma",
+    "archive.list": "arşiv içeriğini denetleme",
     "files.rename": "dosya adını değiştirme",
     "files.trash": "dosyayı çöp kutusuna taşıma",
     "documents.read_document": "belge içeriğini okuma",
@@ -89,6 +104,9 @@ CAPABILITY_LABELS_TR: dict[str, str] = {
     "system.inspect_display_modes": "ekran ve çözünürlük kontrolü",
     "system.inspect_storage_health": "disk sağlığı kontrolü",
     "system.diagnose_network_dns": "DNS ve bağlantı teşhisi",
+    "system.diagnose_performance": "sistem performansını tanılama",
+    "system.coredump_inspect": "uygulama çökme kayıtlarını inceleme",
+    "system.journal_query": "sistem günlüklerini sorgulama",
     "system.run_command": "kabuk komutu çalıştırma",
     "packages.discover_sources": "kurulu paketleri kontrol etme",
     "packages.discover_external_sources": "AUR ve resmî sürüm kaynaklarını araştırma",
@@ -119,8 +137,16 @@ CAPABILITY_LABELS_TR: dict[str, str] = {
     "kde.set_wallpaper": "KDE duvar kağıdını değiştirme",
     "kde.apply_window_rule": "KWin pencere kuralı uygulama",
     "web.search": "internet araması",
+    "web.search_images": "internetten görsel arama",
+    "web.search_videos": "internetten video arama",
+    "web.inspect_video_transcript": "video altyazısını inceleme",
+    "web.read_page": "web sayfasını okuma",
+    "web.read_pages": "birden çok web sayfasını okuma",
     "web.fetch": "web sayfası okuma",
     "web.fetch_news": "haber kaynağı okuma",
+    "media.generate_image": "özgün görsel üretme",
+    "media.generate_images_batch": "paralel görsel üretme",
+    "agent.delegate_subtasks": "görevi alt ajanlara dağıtma",
     "guardian.scan": "güvenlik ve sağlık taraması",
     "guardian.configure": "koruma ayarı değişikliği",
     "video.render_slides": "video oluşturma",
@@ -159,6 +185,11 @@ ERROR_CATEGORY_TR: dict[str, str] = {
     "network_error": "bağlantı sorunu",
     "invalid_input": "geçersiz girdi",
 }
+
+
+def capitalize_tr(text: str) -> str:
+    """Upper-case the first letter with the Turkish dotted i ("internet" -> "İnternet")."""
+    return text[:1].replace("i", "İ").upper() + text[1:]
 
 
 def humanize_capability(cap: str) -> str:
@@ -272,6 +303,21 @@ def humanize_error(
     if len(cleaned) > max_len:
         cleaned = cleaned[: max_len - 1].rstrip(" ·,;-:") + "…"
     return cleaned or fallback
+
+
+_ID_NOTE_RE = re.compile(r"[ \t]*\((?=[^()\n]*(?:\bPID\b|\d\s*ms\b|\bapp_id\b|\bwindow_id\b))[^()\n]*\)")
+_CHECK_NOTE_RE = re.compile(r"\s+ve\s+(?:(?:Wayland\s+)?penceresi|kaybolduğu)\s+(?:bağımsız\s+)?doğrulandı", re.I)
+
+
+def without_invisible(text: str) -> str:
+    """The answer without zero-width spaces a model sometimes leaves inside words and file names (emoji joiners stay)."""
+    return re.sub("[\u200b\u2060\ufeff]", "", str(text or ""))
+
+
+def conversational(text: str) -> str:
+    """A local tool result as a person would say it; the full record stays in İşlem Kayıtları."""
+    out = _CHECK_NOTE_RE.sub("", _ID_NOTE_RE.sub("", str(text or "")))
+    return re.sub(r"\s+penceresi\s+güvenli\s+biçimde\s+kapatıldı", " kapatıldı", out)
 
 
 def strip_technical_jargon(text: str, *, max_len: int = 360) -> str:

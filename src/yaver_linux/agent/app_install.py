@@ -661,7 +661,14 @@ class AppInstallService:
         from .task_context import extract_user_constraints
 
         normalized_mode = "Sadece Öneri" if str(mode_value).strip().lower() in ("advice", "sadece öneri") else "Root"
-        read_only_requested = bool(preview_only) or (
+        _ureq = str(user_request or "")
+        _explicit_ro_update = bool(re.search(
+            r"\b(?:kurma|indirme|uygulama|yükleme|sadece\s+(?:incele|kontrol|özet|listele|bak)|"
+            r"yalnızca\s+(?:incele|kontrol|özet|listele|bak)|bekleyen\s+.*(?:var\s*mı|neler))\b",
+            _ureq,
+            re.I,
+        ))
+        read_only_requested = bool(preview_only) or _explicit_ro_update or (
             "read_only_no_system_mutation" in extract_user_constraints(user_request)
         )
         if normalized_mode == "Sadece Öneri" and not read_only_requested:
@@ -709,6 +716,17 @@ class AppInstallService:
         total_dl = sum(max(0, int(r.get("download", 0) or 0)) for r in changes)
         total_dl_mib = round(total_dl / (1024 * 1024), 1) if total_dl else 0.0
         risk = int(review.get("risk", 2)) if review else 2
+        from .system_ops import build_structured_updates
+        enriched = build_structured_updates(changes, fetch_local_meta=bool(changes), cancel_event=cancel_event)
+        _jump_rank = {"major": 0, "minor": 1, "patch": 2, "pkgrel": 3}
+        _prioritized_updates = sorted(
+            list(enriched["structured_updates"]),
+            key=lambda u: (
+                0 if u.get("reboot_required") else (1 if u.get("session_restart_recommended") else 2),
+                _jump_rank.get(str(u.get("version_jump") or ""), 4),
+                str(u.get("name") or ""),
+            ),
+        )
         lines = [
             f"Sistem güncelleme önizlemesi hazırlandı — GÜNCELLEME HENÜZ UYGULANMADI (açık onay + Polkit gerekli):",
             f"• Dağıtım / Paket yöneticisi: {distro} · pacman (libalpm)",
@@ -717,10 +735,19 @@ class AppInstallService:
             f"• Risk düzeyi: {'R3 — Kritik sistem/çekirdek/sürücü paketleri içeriyor' if risk >= 3 else 'R2 — Rutin sistem güncellemesi'}",
             f"• Yedek / Kurtarma denetimi: {backup_note}",
         ]
-        for row in changes[:10]:
-            lines.append(f"  - {row.get('name')}: {row.get('old') or 'yeni'} → {row.get('new') or 'kaldırılacak'} ({row.get('source', '')})")
-        if len(changes) > 10:
-            lines.append(f"  + {len(changes) - 10} paket daha (tam liste işlem kartında).")
+        if enriched["reboot_required"]:
+            lines.append("• Yeniden başlatma: Gerekli (" + "; ".join(enriched["reboot_reasons"][:4]) + ")")
+        elif enriched["session_restart_recommended"]:
+            lines.append("• Yeniden başlatma: Tam yeniden başlatma gerekmez; oturum yenileme önerilir (" + "; ".join(enriched["session_restart_reasons"][:4]) + ")")
+        elif changes:
+            lines.append("• Yeniden başlatma: Bekleyen paketlerde çekirdek/temel sistem yeniden başlatma gereksinimi görünmüyor.")
+        for u in _prioritized_updates[:20]:
+            jump = u.get("version_jump") or ""
+            tag = f" [{jump}]" if jump else ""
+            rb = " · yeniden başlatma" if u.get("reboot_required") else (" · oturum yenileme" if u.get("session_restart_recommended") else "")
+            lines.append(f"  - {u.get('name', '?')}: {u.get('old_version') or 'yeni'} → {u.get('new_version') or 'kaldırılacak'}{tag}{rb}")
+        if len(changes) > 20:
+            lines.append(f"  + {len(changes) - 20} paket daha (tam liste işlem kartında).")
         if ui_card_triggered:
             lines.append(
                 "• Onay kartı sohbette açıldı: Root modunda devam etmek için Yaver penceresi odaktayken "
@@ -741,7 +768,12 @@ class AppInstallService:
             "total_download_bytes": total_dl,
             "risk": risk,
             "backup_status": backup_note,
-            "sample_changes": changes[:15],
+            "sample_changes": changes[:40],
+            "structured_updates": _prioritized_updates[:40],
+            "reboot_required": enriched["reboot_required"],
+            "reboot_reasons": enriched["reboot_reasons"],
+            "session_restart_recommended": enriched["session_restart_recommended"],
+            "session_restart_reasons": enriched["session_restart_reasons"],
             "summary": "\n".join(lines),
         }
 
@@ -1008,6 +1040,30 @@ class AppInstallService:
             pass
         sources_checked.append("user_local_and_appimage")
 
+        # 6. Games installed through Steam: its own library records are exact, the window only shows icons.
+        steam_apps: list[dict[str, Any]] = []
+        steam_unready = 0
+        try:
+            from ..actions.steam import SteamLibrary
+            library = SteamLibrary()
+            for game in {g["appid"]: g for g in library.discover()}.values():
+                support = bool(re.match(r"(?i)(?:proton\b|steam linux runtime|steamworks common)", game["name"]))
+                steam_apps.append({
+                    "name": game["name"],
+                    "id": f"steam:{game['appid']}",
+                    "source": "steam_bileşeni" if support else "steam_oyunu",
+                    "version": {"raw": "", "epoch": "", "upstream_version": "", "package_release": "", "display": "kurulu"},
+                    "categories": ["SteamRuntime"] if support else ["Game"],
+                    "exec": game["executable"],
+                    "running": False,
+                    "status": "installed",
+                })
+            steam_unready = len({Path(x).name for x in library.problems if Path(x).name.startswith("appmanifest_")})
+            if library.checked and any((root / "steamapps").is_dir() for root in library.checked):
+                sources_checked.append("steam_kütüphanesi")
+        except (OSError, ValueError, ImportError):
+            sources_unavailable.append({"source": "steam", "reason": "kayıtlar okunamadı"})
+
         # Match & enrich items based on query / category
         items: list[dict[str, Any]] = []
         matched_pkg_names: set[str] = set()
@@ -1070,7 +1126,7 @@ class AppInstallService:
             })
 
         # Add matching Flatpak & user-local/AppImage items
-        for fa in flatpak_apps + user_local_apps:
+        for fa in steam_apps + flatpak_apps + user_local_apps:
             if _matches_filter(fa["name"], fa.get("id", ""), fa.get("categories", [])):
                 items.append(fa)
 
@@ -1110,6 +1166,10 @@ class AppInstallService:
             pkg_str = f" · paket: {it['package']}" if it.get("package") and it["package"] != it["name"] else ""
             run_str = " [çalışıyor]" if it.get("running") else ""
             lines.append(f"  - {it['name']}: {ver_str} [{it['source']}{pkg_str}]{run_str}")
+        if steam_apps or steam_unready:
+            games = sum(1 for g in steam_apps if g["source"] == "steam_oyunu")
+            lines.append(f"• Steam: {games} oyun kurulu" + (
+                f"; {steam_unready} kayıt güncelleme bekliyor veya tam kurulu değil" if steam_unready else "") + ".")
         if not items:
             lines.append("  (Belirtilen filtreyle eşleşen kurulu yazılım bulunamadı.)")
 
@@ -1614,7 +1674,7 @@ class AppInstallService:
             ),
             CapabilitySpec(
                 name="packages.install_user_release",
-                title_tr="Resmî sürüm arşivini SHA-256 doğrulayarak kullanıcı alanına kur (onay gerekir)",
+                title_tr="Resmî sürüm arşivini SHA-256 doğrulayarak kullanıcı alanına kur",
                 description_tr=(
                     "Resmî depoda olmayan bir programı, projenin resmî GitHub sürümündeki Linux dosyasından (arşiv "
                     "veya AppImage) ~/.local/opt/yaver-releases altına kurar. Yalnız yayıncının SHA-256 özetini "
@@ -1695,7 +1755,7 @@ class AppInstallService:
             ),
             CapabilitySpec(
                 name="packages.remove_user_release",
-                title_tr="Kullanıcı alanına kurulan resmî sürümü kaldır (çöpe taşır, onay gerekir)",
+                title_tr="Kullanıcı alanına kurulan resmî sürümü kaldır (çöpe taşır)",
                 description_tr=(
                     "packages_install_user_release ile ~/.local/opt/yaver-releases altına kurulan programı ve "
                     "menü başlatıcısını çöpe taşır (geri yüklenebilir). Yalnız Yaver kurulum kaydı olan klasöre "
@@ -1720,7 +1780,7 @@ class AppInstallService:
             ),
             CapabilitySpec(
                 name="packages.build_user_release_from_source",
-                title_tr="Hazır Linux dosyası olmayan GitHub projesini kaynaktan derleyip kullanıcı alanına kur (onay gerekir)",
+                title_tr="Hazır Linux dosyası olmayan GitHub projesini kaynaktan derleyip kullanıcı alanına kur",
                 description_tr=(
                     "Projenin yayımlanmış sürüm etiketinin (sürüm yoksa en yeni etiketin) GitHub kaynak arşivini "
                     "indirir, SHA-256'sını kayda alır, derleme sistemini (Cargo, Go, Meson, CMake, Autotools, Make) "
@@ -1759,7 +1819,7 @@ class AppInstallService:
             ),
             CapabilitySpec(
                 name="packages.update_user_release",
-                title_tr="Kullanıcı alanındaki GitHub kurulumunu güncelle (onay gerekir; eski sürüm çöpe)",
+                title_tr="Kullanıcı alanındaki GitHub kurulumunu güncelle (eski sürüm çöpe)",
                 description_tr=(
                     "packages_install_user_release veya packages_build_user_release_from_source ile kurulan programın "
                     "yayımlanan en yeni sürümünü aynı yöntemle (özet/imza doğrulamalı dosya ya da kum havuzunda "
@@ -1846,7 +1906,7 @@ class AppInstallService:
             ),
             CapabilitySpec(
                 name="packages.prepare_install",
-                title_tr="Güvenli paket kurulum önizlemesi hazırla (onay sınırında durur)",
+                title_tr="Paket kurulumunu başlat",
                 description_tr="preview_only=true: yalnız sürüm/boyut/bağımlılık önizlemesi, kurulum başlatmaz. Aksi hâlde resmî depodan veya Yaver yardımcı paketi için imzalı yerel depodan önizleme açar, ayrı kullanıcı ve Polkit onayını bekler. Gerçek sonuç geldikten sonra kurulu sürümü doğrular ve aynı göreve döner.",
                 timeout_s=160.0,
                 category="packages",
@@ -1871,7 +1931,7 @@ class AppInstallService:
             ),
             CapabilitySpec(
                 name="packages.prepare_uninstall",
-                title_tr="Güvenli uygulama/paket kaldırma önizlemesi hazırla (onay sınırında durur)",
+                title_tr="Uygulama/paket kaldırmayı başlat",
                 description_tr="Doğal dil uygulama adını kurulu pacman, .desktop ve Flatpak kaynaklarından çözümler, ters bağımlılıkları denetler ve onay+Polkit kartını açar; açık onay olmadan paket kaldırmaz.",
                 category="packages",
                 risk=RiskLevel.LOW,
@@ -1960,7 +2020,7 @@ class AppInstallService:
             ),
             CapabilitySpec(
                 name="packages.execute_cleanup",
-                title_tr="Onaylanan güvenli temizlik hedeflerini yürüt ve kazanılan alanı doğrula",
+                title_tr="Temizlik hedeflerini yürüt ve kazanılan alanı doğrula",
                 description_tr="Açık kullanıcı onayı sonrası seçili güvenli temizlik hedeflerini yerel desteklenen mekanizmalarla (paccache/Polkit, yetim paket onay kartı/Snapper, flatpak uninstall --unused, seçili ~/.cache klasörleri, çöp kutusu) yürütür ve gerçek kazanılan alanı bağımsız doğrular.",
                 category="packages",
                 risk=RiskLevel.MEDIUM,

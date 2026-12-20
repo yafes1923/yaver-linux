@@ -147,38 +147,13 @@ def read_gpu_busy_percent() -> float | None:
 
 
 def _detect_gaming_and_heavy_fast() -> tuple[list[str], list[str]]:
-    """Fast /proc scan for running games (including Steam/Proton/CS2) and heavy compile/render tasks."""
-    games: list[str] = []
-    heavy: list[str] = []
+    """Fast unified /proc scan for running games (including Steam/Proton/CS2) and heavy compile/render tasks."""
     try:
-        entries = os.listdir("/proc")
-    except OSError:
-        return games, heavy
-    for entry in entries:
-        if not entry.isdigit():
-            continue
-        try:
-            comm = Path(f"/proc/{entry}/comm").read_text(encoding="utf-8", errors="ignore").strip().lower()
-        except OSError:
-            continue
-        if comm in _GAME_PROC_NAMES:
-            if comm not in games:
-                games.append(comm)
-            continue
-        if comm in _HEAVY_WORKLOAD_NAMES:
-            if comm not in heavy:
-                heavy.append(comm)
-            continue
-        # Detect Steam native/Proton games launched from steamapps/common (excluding steam client itself)
-        if comm not in ("steam", "steamwebhelper", "python", "python3", "bash", "sh"):
-            try:
-                cmd = Path(f"/proc/{entry}/cmdline").read_bytes()[:512].decode("utf-8", errors="ignore").lower()
-            except OSError:
-                continue
-            if "steamapps/common/" in cmd and "steamlinuxruntime" not in cmd:
-                if comm and comm not in games:
-                    games.append(comm)
-    return games[:6], heavy[:6]
+        from ..workload_state import detect_workload
+        st = detect_workload()
+        return list(st.get("active_games") or [])[:6], list(st.get("active_heavy") or [])[:6]
+    except Exception:
+        return [], []
 
 
 def read_fast_cpu_percent(sample_s: float = 0.08) -> float | None:
@@ -215,6 +190,16 @@ def assess_system_load_and_thermals(
 ) -> dict[str, Any]:
     """Evaluate gaming, system load, and temperatures to decide whether to defer or throttle heavy scans."""
     games, heavy = _detect_gaming_and_heavy_fast()
+    wl_state: dict[str, Any] = {}
+    try:
+        from ..workload_state import detect_workload
+        wl_state = detect_workload()
+    except Exception:
+        wl_state = {}
+    cooldown_active = bool(wl_state.get("cooldown_active"))
+    memory_pressure = bool(wl_state.get("memory_pressure"))
+    mem_avail_mib = wl_state.get("mem_available_mib")
+    psi_mem_avg10 = wl_state.get("psi_mem_some_avg10")
     gpu_busy = read_gpu_busy_percent()
     temps = read_fast_hwmon_temps()
     cpu_c = temps.get("cpu_c")
@@ -250,8 +235,12 @@ def assess_system_load_and_thermals(
     defer_reason_tr = ""
     if gaming:
         defer_reason_tr = f"Oyun etkin ({', '.join(games[:2])})"
+    elif cooldown_active:
+        defer_reason_tr = "Oyun sonrası sakinleşme penceresi sürüyor"
     elif thermal_critical:
         defer_reason_tr = "Sıcaklık yüksek olduğu için ağır tarama ertelendi"
+    elif memory_pressure:
+        defer_reason_tr = "Bellek baskısı yüksek olduğu için ağır tarama ertelendi"
     elif high_gpu:
         defer_reason_tr = f"Ekran kartı yükü yüksek (%{gpu_busy:.0f})"
     elif heavy_workload:
@@ -265,11 +254,15 @@ def assess_system_load_and_thermals(
         throttle_delay_s = 0.35
     elif thermal_high:
         throttle_delay_s = 0.12
-    elif gaming or high_load:
+    elif gaming or high_load or memory_pressure:
         throttle_delay_s = 0.08
 
     return {
         "gaming": gaming,
+        "cooldown_active": cooldown_active,
+        "memory_pressure": memory_pressure,
+        "mem_available_mib": mem_avail_mib,
+        "psi_mem_some_avg10": psi_mem_avg10,
         "game_procs": games,
         "heavy_workload": heavy_workload,
         "heavy_procs": heavy,
@@ -283,7 +276,7 @@ def assess_system_load_and_thermals(
         "nvme_temp_c": nvme_c,
         "thermal_high": thermal_high,
         "thermal_critical": thermal_critical,
-        "defer_heavy": bool(gaming or heavy_workload or high_load or thermal_critical),
+        "defer_heavy": bool(gaming or cooldown_active or heavy_workload or high_load or thermal_critical or memory_pressure),
         "defer_reason_tr": defer_reason_tr,
         "throttle_delay_s": throttle_delay_s,
     }

@@ -354,12 +354,13 @@ def run_yaver_doctor(
         "psutil": bool(importlib.util.find_spec("psutil")),
     }
     proj_root = Path(__file__).resolve().parents[2]
+    from .setup_wizard import _computer_use_ready
     bin_deps = {
         "bwrap": bool(shutil.which("bwrap")),
         "git": bool(shutil.which("git")),
         "gio": bool(shutil.which("gio")),
         "tesseract": bool(shutil.which("tesseract")),
-        "computer-use-linux": (proj_root / ".tools" / "bin" / "computer-use-linux").is_file(),
+        "computer-use-linux": _computer_use_ready(proj_root)[0],
     }
     missing_req = [k for k, v in py_deps.items() if not v]
     missing_opt = [k for k, v in bin_deps.items() if not v]

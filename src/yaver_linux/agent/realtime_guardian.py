@@ -399,8 +399,18 @@ def find_accessors_for_path(target_path: Path, *, exclude_pids: set[int] | None 
             identity = {}
             try:
                 fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-                identity = {"ppid": int(fields[1]), "start_ticks": int(fields[19]),
+                start_ticks = int(fields[19])
+                identity = {"ppid": int(fields[1]), "start_ticks": start_ticks,
                             "uid": os.stat(f"/proc/{pid}").st_uid}
+                try:
+                    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+                    btime_line = next((ln for ln in Path("/proc/stat").read_text(encoding="utf-8").splitlines() if ln.startswith("btime ")), "")
+                    if boot_id and btime_line and start_ticks > 0:
+                        btime = int(btime_line.split()[1])
+                        identity["boot_id"] = boot_id
+                        identity["proc_start_epoch"] = round(btime + start_ticks / os.sysconf("SC_CLK_TCK"), 3)
+                except (OSError, ValueError, IndexError):
+                    pass
                 if binary_id := _exe_identity(pid):
                     identity.update(exe_dev=binary_id[0], exe_ino=binary_id[1])
             except (OSError, IndexError, ValueError):
@@ -414,15 +424,39 @@ def find_accessors_for_path(target_path: Path, *, exclude_pids: set[int] | None 
     return hits
 
 
+def _upgraded_while_running(proc_info: dict[str, Any], exe: str) -> bool:
+    """The accessor still runs the root-owned image that a package upgrade replaced (a browser awaiting restart).
+
+    The path text and the modification time alone prove nothing: the live process must still map the same inode,
+    and that inode must be one only root could have written."""
+    try:
+        pid = int(proc_info.get("pid") or 0)
+        if pid <= 0 or os.readlink(f"/proc/{pid}/exe") != exe:
+            return False
+        image = os.stat(f"/proc/{pid}/exe")
+    except (OSError, TypeError, ValueError):
+        return False
+    if (image.st_dev, image.st_ino) != (proc_info.get("exe_dev"), proc_info.get("exe_ino")):
+        return False
+    if image.st_uid != 0 or image.st_mode & 0o022:
+        return False
+    return deleted_exe_explained_by_package_upgrade(pid, exe)
+
+
 def is_legitimate_accessor(category: str, tag: str, proc_info: dict[str, Any]) -> bool:
     """Return True if `proc_info` is a verified legitimate owner for `(category, tag)`.
 
     Never trusts process name alone: verifies executable path against trusted install locations
-    and rejects temporary, deleted, cache, or arbitrary home-directory binaries."""
+    and rejects temporary, cache, or arbitrary home-directory binaries, and deleted ones unless a package
+    upgrade replaced them while they were running."""
     name = str(proc_info.get("name") or "").strip().casefold()
     exe = str(proc_info.get("exe") or "").strip()
-    if not exe or exe.endswith(" (deleted)"):
+    if not exe:
         return False
+    if exe.endswith(" (deleted)"):
+        if tag == "gnupg" or not _upgraded_while_running(proc_info, exe):
+            return False
+        exe, name = exe[: -len(" (deleted)")], ""  # judged by its verified path only, never by the process name
     exe_low = exe.casefold()
     exe_base = Path(exe).name.casefold()
     candidates = {x for x in (name, exe_base) if x}
@@ -1082,10 +1116,11 @@ class RealtimeGuardianMonitor:
             kind, target_path = item
             try:
                 if kind == "downloads":
-                    # Gentle thermal throttle if system is hot; never skip EICAR/new downloads
+                    # Gentle thermal/gaming throttle; never skip EICAR/new downloads
                     load_state = assess_system_load_and_thermals()
-                    if load_state.get("thermal_high") and not self._av_stop_event.is_set():
-                        self._av_stop_event.wait(timeout=min(0.25, float(load_state.get("throttle_delay_s") or 0.08)))
+                    if (load_state.get("gaming") or load_state.get("thermal_high")) and not self._av_stop_event.is_set():
+                        delay = 0.50 if load_state.get("gaming") else min(0.25, float(load_state.get("throttle_delay_s") or 0.08))
+                        self._av_stop_event.wait(timeout=delay)
                         if self._av_stop_event.is_set():
                             break
                     cache = self._get_scan_cache()
@@ -1888,12 +1923,162 @@ class RealtimeGuardianMonitor:
             if self._pending_settle_checks:
                 self._process_pending_settle_checks()
             now = time.monotonic()
-            if self._enable_process_watcher and (now - last_proc_tick) >= self._process_tick_s:
+            try:
+                from ..workload_state import is_gaming_active
+                gaming_now = is_gaming_active()
+            except Exception:
+                gaming_now = False
+            proc_interval = max(40.0, self._process_tick_s * 4.0) if gaming_now else self._process_tick_s
+            priv_interval = max(240.0, self._process_tick_s * 24.0) if gaming_now else max(60.0, self._process_tick_s * 6.0)
+            if self._enable_process_watcher and (now - last_proc_tick) >= proc_interval:
                 last_proc_tick = now
-                do_net = (now - last_net_tick) >= max(20.0, self._process_tick_s * 2.0)
+                do_net = (now - last_net_tick) >= max(20.0, proc_interval * 2.0)
                 if do_net:
                     last_net_tick = now
                 self._scan_new_processes_and_network(include_network=do_net)
-            if self._enable_process_watcher and (now - last_priv_tick) >= max(60.0, self._process_tick_s * 6.0):
+            if self._enable_process_watcher and (now - last_priv_tick) >= priv_interval:
                 last_priv_tick = now
                 self._scan_privilege_escalation()
+
+
+def _package_change_timestamps(pkg: str, *, log_path: Path | None = None) -> list[float]:
+    """`pacman.log` içinde `pkg` paketinin tüm yükseltme/yeniden kurulum zamanlarını döndürür."""
+    lp = log_path or _PACMAN_LOG
+    try:
+        st = lp.stat()
+        with lp.open("rb") as fh:
+            fh.seek(max(0, st.st_size - 4 * 1024 * 1024))
+            lines = fh.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return []
+    out: list[float] = []
+    for raw in lines:
+        m = _ALPM_EVENT_RE.match(raw)
+        if m and m.group(2) == pkg:
+            try:
+                out.append(datetime.fromisoformat(m.group(1)).timestamp())
+            except ValueError:
+                continue
+    return out
+
+
+def _same_process_still_alive(pid: int, start_ticks: int) -> bool:
+    if pid <= 0 or start_ticks <= 0:
+        return True  # fail-closed
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()
+        return int(fields[19]) == int(start_ticks)
+    except FileNotFoundError:
+        return False
+    except (OSError, IndexError, ValueError):
+        return True
+
+
+def reconcile_superseded_deleted_accessor(
+    issue: dict[str, Any],
+    *,
+    package_owner_fn: Any = None,
+    package_changes_fn: Any = None,
+    alive_fn: Any = None,
+    stat_fn: Any = None,
+    realpath_fn: Any = None,
+) -> tuple[bool, str]:
+    """Önceki `realtime_cookie_access` / `realtime_password_access` kaydının güvenli bir
+    paket yükseltmesi nedeniyle mi oluştuğunu sıkı (fail-closed) denetler — v2.
+
+    v2 sertleştirmeleri:
+    - `realpath` kontrolüyle `/opt/... -> /tmp/...` sembolik bağlantı kaçışı engellenir.
+    - `+5 sn` gelecek penceresi kaldırıldı: `proc_start_epoch < upgrade_ts <= first_seen_ts`.
+    - `start_ticks <= 0` reddedilir.
+    - Çoklu aktör varsa TÜM aktörler doğrulanmadıkça `active` kalır.
+    """
+    rule_id = str(issue.get("rule_id") or "")
+    if rule_id not in ("realtime_cookie_access", "realtime_password_access"):
+        return False, "Kural bu otomatik mutabakat kapsamında değil."
+    ev = issue.get("evidence")
+    if not isinstance(ev, dict):
+        try:
+            ev = json.loads(str(issue.get("evidence_json") or "{}"))
+        except Exception:
+            return False, "Kanıt verisi çözümlenemedi."
+    category = str(ev.get("category") or "")
+    tag = str(ev.get("tag") or "")
+    if tag == "gnupg":
+        return False, "GnuPG olayları asla geriye dönük otomatik çözülmez."
+    if category not in ("browser_cookies", "browser_credentials", "password_store"):
+        return False, "Kategori uygun değil."
+    accessors = ev.get("accessors") or []
+    if not accessors:
+        return False, "Süreç kimliği kaydedilmemiş (fail-closed)."
+    first_seen_raw = str(issue.get("first_seen") or "").strip()
+    if not first_seen_raw:
+        return False, "Olay başlangıç zamanı eksik."
+    try:
+        first_seen_ts = datetime.fromisoformat(first_seen_raw.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return False, "Olay başlangıç zamanı geçersiz."
+
+    owner_of = package_owner_fn or _package_owner
+    changes_of = package_changes_fn or _package_change_timestamps
+    is_alive = alive_fn or _same_process_still_alive
+    st_of = stat_fn or os.stat
+    rp_of = realpath_fn or os.path.realpath
+
+    allowed = (
+        _LEGIT_BROWSER_APPS.get(tag, frozenset())
+        if category in ("browser_cookies", "browser_credentials")
+        else _LEGIT_PASSWORD_APPS.get(tag, frozenset())
+    )
+    if not allowed:
+        return False, f"Kategori/etiket ({category}/{tag}) için yetkili uygulama tanımı yok."
+
+    reasons: list[str] = []
+    for acc in accessors:
+        if not isinstance(acc, dict):
+            return False, "Geçersiz süreç kaydı (fail-closed)."
+        exe = str(acc.get("exe") or "").strip()
+        if not exe.endswith(" (deleted)"):
+            return False, "Erişen süreç silinmiş ikili değil; manuel inceleme gerekli."
+        clean_exe = exe[: -len(" (deleted)")].strip()
+        resolved_exe = str(rp_of(clean_exe))
+        for candidate in (clean_exe.casefold(), resolved_exe.casefold()):
+            if any(candidate.startswith(d) for d in _SUSPICIOUS_PROC_DIRS):
+                return False, "İkili veya hedef bağlantısı şüpheli/geçici dizinde."
+            if not any(candidate.startswith(pref) for pref in _TRUSTED_SYSTEM_BIN_PREFIXES):
+                return False, "İkili veya hedef bağlantısı güvenilir sistem dizininde değil."
+        exe_base = Path(clean_exe).name.casefold()
+        if exe_base not in allowed:
+            return False, f"İkili ({exe_base}) bu depo/tarayıcı için yetkili değil."
+        try:
+            st = st_of(resolved_exe)
+        except OSError:
+            return False, "Güncel ikili dosya okunamadı."
+        if st.st_uid != 0 or (st.st_mode & 0o022):
+            return False, "Güncel ikili root sahipli değil veya başkasınca yazılabilir."
+        pkg = owner_of(clean_exe)
+        if not pkg:
+            return False, "İkili bir sistem paketine ait değil."
+        pid = int(acc.get("pid") or 0)
+        start_ticks = acc.get("start_ticks")
+        proc_start_epoch = acc.get("proc_start_epoch")
+        if start_ticks is None or int(start_ticks) <= 0:
+            return False, "Geçerli süreç başlangıç kanıtı (start_ticks) yok."
+        if is_alive(pid, int(start_ticks)):
+            return False, f"Süreç (PID {pid}) hâlâ çalışıyor; yeniden başlatma bekleniyor."
+        upgrades = changes_of(pkg)
+        if proc_start_epoch is not None:
+            matched_ts = [ts for ts in upgrades if float(proc_start_epoch) < ts <= first_seen_ts]
+        else:
+            # Legacy pre-v2 record without proc_start_epoch: require BOTH kernel inode proof
+            # (exe_dev, exe_ino > 0) AND a package upgrade in the tight 4-hour window immediately
+            # preceding first_seen_ts (fail-closed: never allow records missing inode proof).
+            exe_dev = int(acc.get("exe_dev") or 0)
+            exe_ino = int(acc.get("exe_ino") or 0)
+            if exe_dev <= 0 or exe_ino <= 0:
+                return False, "Geçerli süreç başlangıç kanıtı (start_ticks/proc_start_epoch) yok."
+            matched_ts = [ts for ts in upgrades if (first_seen_ts - 4 * 3600.0) <= ts <= first_seen_ts]
+        if not matched_ts:
+            return False, f"{pkg} için süreç başlangıcı ile olay arasında paket yükseltme kaydı yok."
+        reasons.append(f"{pkg} yükseltmesi doğrulandı ve PID {pid} kapandı")
+
+    return True, "Paket yükseltmesiyle açıklandı; olay geçmişte korundu (" + "; ".join(reasons) + ")."

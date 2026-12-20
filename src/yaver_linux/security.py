@@ -5,6 +5,8 @@ import os
 import re
 from urllib.parse import urlsplit
 
+from .sensitive_text import mask_secrets
+
 
 class Mode(StrEnum):
     ADVICE = "Sadece Öneri"
@@ -54,6 +56,7 @@ def redact(text: str) -> str:
     text = re.sub(r"\x1b\][^\x07]*(?:\x07|\x1b\\)", "", text)
     text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
     text = re.sub(r"(?:sk-[\w-]{8,}|eyJ[\w-]+\.[\w-]+\.[\w-]+|ya29\.[A-Za-z0-9._-]+|1//[A-Za-z0-9_-]{10,}|4/0[A-Za-z0-9_-]{10,})", "[gizlendi]", text)
+    text = mask_secrets(text)
     text = re.sub(r"(?i)(bearer\s+)\S+", r"\1[gizlendi]", text)
     text = re.sub(r"(?i)((?:x-api-key|x-subscription-token|api[_-]?key|code_verifier|refresh_token|access_token)\s*[:=]\s*)\S+", r"\1[gizlendi]", text)
     text = re.sub(r"(?i)([?&](?:code|state|access_token|refresh_token|id_token)=)[^&\s\"'<>]+", r"\1[gizlendi]", text)

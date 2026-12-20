@@ -5,7 +5,8 @@ import re
 
 VOICE_INSTRUCTIONS=('Sesli yanıtta varsayılan olarak 1–3 kısa, doğal Türkçe cümle kullan. '
                     'Kullanıcının açık yanıt uzunluğu tercihini ve ayrıntı isteğini uygula. '
-                    'Önce doğrudan cevabı söyle; kullanıcı ayrıntı isterse genişlet. '
+                    'Önce 1–2 doğal konuşma cümlesiyle doğrudan sonucu söyle; madde listesi, dosya yolu, '
+                    'araç/komut adı veya tablo gerekiyorsa ekrana bırak, metnin devamında ver. '
                     'URL, uzun zaman damgası ve teknik kaynak ayrıntılarını seslendirme; arayüzde kalsın. '
                     'Fiyatta önce doğrulanmış fiyatı, para birimini ve kaynağı söyle. '
                     'Tarih sorusuna yalnız tarih ve günle cevap ver. Canlı veri yoksa uydurma. '
@@ -13,8 +14,33 @@ VOICE_INSTRUCTIONS=('Sesli yanıtta varsayılan olarak 1–3 kısa, doğal Türk
                     'tahminle konum, haber veya fiyat üretme. Tanımadığın özel adı sırf bu yüzden anlamsız sayma.')
 
 
+_LASTING_RE=re.compile(r"(?i)\b(?:bundan\s+(?:sonra|böyle)|artık|hep|her\s+zaman|daima|sürekli|genelde|genel\s+olarak)\b")
+_ANSWER_RE=re.compile(r"(?i)\b(?:yanıt|cevap|cevab|mesaj|konuş|anlat|yaz)\w*")
+_ONCE_RE=re.compile(r"(?i)\b(?:bu\s+(?:sefer|seferlik|defa|kez)|şimdilik|rapor\w*|rehber\w*|belge\w*|dosya\w*|makale\w*|e-?posta\w*)\b")
+_LENGTHS=(('short',re.compile(r"(?i)\b(?:kısa|öz|sade)\b")),('detailed',re.compile(r"(?i)\b(?:ayrıntılı|detaylı|uzun)\b")),
+          ('balanced',re.compile(r"(?i)\b(?:dengeli|normal\s+uzunlukta)\b")))
+
+
+def lasting_length(text):
+    """"Bundan sonra hep kısa yanıt ver" → 'short'. Only the user's own lasting wish about answers, not about one document."""
+    value=str(text or '')
+    if len(value)>240 or '?' in value or not _LASTING_RE.search(value) or not _ANSWER_RE.search(value) or _ONCE_RE.search(value):return ''
+    found=[name for name,rule in _LENGTHS
+           if any(not re.match(r"(?i)\W*(?:\w+\W+){0,2}(?:\w+m[ae](?:y[ıi]n)?\b|değil|istemiyorum)",value[m.end():]) for m in rule.finditer(value))]
+    return found[0] if len(found)==1 else ''
+
+
 def response_instructions(voice,values,query):
     detail=wants_detail(query)
+    return _length_rule(voice,values,detail)+' '+CONVERSATION_RULE
+
+
+CONVERSATION_RULE=('Konuşur gibi yaz: sonucu ve kullanıcıya etkisini söyle; PID, süre, sürüm listesi, günlük, snapshot ve doğrulama '
+                   'ayrıntısını yalnız istenirse ver (İşlem Kayıtları\'nda durur). Kısa soruyu önce bu sohbetin son işine bağla; cevabı '
+                   'zaten biliniyorsa araç çalıştırma. Kaynakta okumadığın özellik veya güvenlik düzeltmesini yazma.')
+
+
+def _length_rule(voice,values,detail):
     if voice:
         expanded=detail or values.get('voiceResponseLength','short')=='detailed'
         return VOICE_INSTRUCTIONS+(' Kullanıcı ayrıntılı sesli yanıt seçti; gerektiğinde açıklamayı genişlet.' if expanded else

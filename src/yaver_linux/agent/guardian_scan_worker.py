@@ -125,21 +125,34 @@ def _load_yara_scanner(yrx_path: Path | None):
     return yara_x.Scanner(compiler.build())
 
 
-def _run_clamscan_batch(paths: list[Path], clam_db: Path | None) -> dict[str, str]:
-    """Run on-demand `clamscan` (no daemon!) on a batch of files if installed + DB available."""
+def _run_clamscan_batch(
+    paths: list[Path],
+    clam_db: Path | None,
+    *,
+    background: bool = False,
+) -> tuple[dict[str, str], bool]:
+    """Run on-demand `clamscan` (no daemon!) on a batch of files if installed + DB available.
+
+    When `background=True`, polls every 1.5s and aborts immediately if gaming or heavy workload
+    starts, preventing a single batch from holding 100% CPU / ~500 MiB RAM for up to 180s.
+    Returns `(hits, aborted_for_workload)`.
+    """
     global _ACTIVE_SUBPROC
     clam = shutil.which("clamscan")
     if not clam or not paths or _STOP:
-        return {}
+        return {}, False
     argv = [clam, "--no-summary", "--infected", "--max-filesize=25M", "--max-scansize=50M"]
     if clam_db and clam_db.is_dir() and any(clam_db.glob("*.c[lv]d")):
         argv.append(f"--database={clam_db}")
     else:
         sys_db = Path("/var/lib/clamav")
         if not (sys_db.is_dir() and any(sys_db.glob("*.c[lv]d"))):
-            return {}
+            return {}, False
     argv.extend(str(p) for p in paths)
     proc = None
+    aborted = False
+    out = ""
+    rc = 0
     try:
         from .guardian_scan_cache import apply_low_io_and_cpu_priority
         proc = subprocess.Popen(
@@ -150,17 +163,55 @@ def _run_clamscan_batch(paths: list[Path], clam_db: Path | None) -> dict[str, st
             preexec_fn=lambda: apply_low_io_and_cpu_priority(nice_inc=15),
         )
         _ACTIVE_SUBPROC = proc
-        out, _ = proc.communicate(timeout=180)
-        rc = proc.returncode
+        if not background:
+            out, _ = proc.communicate(timeout=180)
+            rc = int(proc.returncode or 0)
+        else:
+            deadline = time.monotonic() + 180.0
+            while True:
+                if _STOP:
+                    proc.terminate()
+                    aborted = True
+                    break
+                try:
+                    from ..workload_state import detect_workload
+                    wl = detect_workload(force=True)
+                    if wl.get("gaming") or wl.get("memory_pressure") or wl.get("high_gpu_load"):
+                        proc.terminate()
+                        aborted = True
+                        break
+                except Exception:
+                    pass
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    proc.kill()
+                    aborted = True
+                    break
+                try:
+                    out, _ = proc.communicate(timeout=min(1.5, remaining))
+                    rc = int(proc.returncode or 0)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            if aborted and proc.poll() is None:
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
     except (OSError, subprocess.SubprocessError):
         if proc is not None and proc.poll() is None:
             try:
                 proc.kill()
             except OSError:
                 pass
-        return {}
+        return {}, aborted
     finally:
         _ACTIVE_SUBPROC = None
+    if aborted:
+        return {}, True
     hits: dict[str, str] = {}
     if rc == 1:  # ClamAV exit code 1 = virus(es) found
         for ln in (out or "").splitlines():
@@ -168,7 +219,7 @@ def _run_clamscan_batch(paths: list[Path], clam_db: Path | None) -> dict[str, st
                 fpath, rest = ln.rsplit(":", 1)
                 sig = rest.strip()[:-len(" FOUND")].strip()
                 hits[fpath.strip()] = sig
-    return hits
+    return hits, False
 
 
 def _scan_files_worker(
@@ -221,8 +272,8 @@ def _scan_files_worker(
         or (Path("/var/lib/clamav").is_dir() and any(Path("/var/lib/clamav").glob("*.c[lv]d")))
     )
     if valid_paths and shutil.which("clamscan") and has_clam_db:
-        # Pass all candidate files in larger batches (up to 400 per invocation) so ClamAV loads CVD once!
-        batch_size = 200 if background else 400
+        # Smaller batches in background mode keep clamscan responsive to sudden game starts.
+        batch_size = 64 if background else 400
         for i in range(0, len(valid_paths), batch_size):
             if _STOP:
                 break
@@ -242,7 +293,11 @@ def _scan_files_worker(
                 "total": total,
                 "current": f"ClamAV imza motoru ({min(i + len(batch), len(valid_paths))}/{len(valid_paths)} dosya)…",
             })
-            batch_hits = _run_clamscan_batch(batch, clam_db)
+            batch_hits, aborted_for_load = _run_clamscan_batch(batch, clam_db, background=background)
+            if aborted_for_load:
+                deferred = True
+                deferred_reason = "Oyun veya yüksek bellek/GPU yükü başladığı için arka plan taraması duraklatıldı"
+                break
             clam_hits.update(batch_hits)
         if not deferred:
             engines_used.append("clamscan")

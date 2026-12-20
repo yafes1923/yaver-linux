@@ -8,6 +8,8 @@ from . import __version__
 from .time_format import TURKEY_TZ
 
 
+from .sensitive_text import mask_secrets
+
 _UFW_MAC_RE = re.compile(r'(?i)\b(MAC=)[0-9a-f]{2}(?::[0-9a-f]{2}){5,13}\b')
 _STD_MAC_RE = re.compile(r'(?<![0-9A-Fa-f:-])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:-])')
 
@@ -60,6 +62,7 @@ def sanitize_technical_log(text):
     s = str(text or '')
     s = re.sub(r'\x1b\][^\x07]*(?:\x07|\x1b\\)', '', s)
     s = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', s)
+    s = mask_secrets(s)
     # Redact Bearer / Authorization / API keys / JWTs / key=value secrets
     s = re.sub(r'(?i)\b(authorization|x-api-key|proxy-authorization|cookie|set-cookie)\s*:\s*[^\r\n]+', r'\1: [gizlendi]', s)
     s = re.sub(r'(?i)(?:bearer\s+\S+|sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9_]{16,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)', '[gizlendi]', s)
@@ -99,6 +102,7 @@ def sanitize(text):
     text = re.sub(r'\x1b\][^\x07]*(?:\x07|\x1b\\)', '', text)
     text = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', text)
     text = re.sub(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----', '[özel anahtar gizlendi]', text, flags=re.S)
+    text = mask_secrets(text)
     text = re.sub(r'https?://\S+', '[bağlantı gizlendi]', text)
     text = re.sub(
         r'(?i)(?:bearer\s+\S+|\bsk-[A-Za-z0-9_-]{12,}|\b(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{16,}'

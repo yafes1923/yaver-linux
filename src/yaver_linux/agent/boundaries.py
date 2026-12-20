@@ -1,0 +1,387 @@
+"""The only place that decides whether the owner must confirm an action in Root mode.
+
+The owner's instruction authorises every safe, reversible action. A card is justified only at a real boundary:
+publishing, irreversible loss, data leaving this computer, weaker protection, code from an unnamed source, or something
+the owner's own words rule out. Existing files are always backed up before they change, so editing one is no boundary.
+Hard prohibitions (payments, credential stores, destructive commands) are refused earlier by the safety constitution.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+import re
+import unicodedata
+from typing import Any
+
+from .contracts import RiskLevel
+
+
+@dataclass(frozen=True)
+class Boundary:
+    kind: str
+    reason_tr: str
+
+
+FOLLOW_UP_MARK = "\n[Takip]: "
+
+_DELETE_INTENT_RE = re.compile(
+    r"(?i)\b(?:sil(?:in|iniz|er|ip|sene|elim|eyim|ersin|ebilir\w*|erek|me[nk]\w*|mesini|mey[ei]|iver\w*|dir\w*)?|"
+    r"kald[ıi]r\w*|temizle\w*|ay[ıi]kla\w*|kurtul\w*|bo[sş]alt\w*|yok\s+et\w*|[cç][oö]pe|[cç][oö]p\s+kutusuna|"
+    r"delete|remove|trash|clean\s*up|uninstall)\b")
+_DELETE_FORBIDDEN_RE = re.compile(
+    r"(?i)\b(?:sil|kald[ıi]r|temizle)m[ae](?:(?:d[ae]n|s[ıi]n|y[ıi]n(?:[ıi]z)?)\b|(?=\s*(?:$|[.,;:!?)]|(?:ve|ama|fakat|sadece|yaln[ıi]z\w*)\b)))|"
+    r"\b(?:do\s+not|don'?t|never|without)\s+(?:delet|remov)\w*")
+_EDIT_FORBIDDEN_RE = re.compile(
+    r"(?i)\b(?:d[üu]zenle|g[üu]ncelle|de[gğ]i[şs]tir|yaz|ekle|dokun|boz|elle|ta[şs][ıi])m[ae]"
+    r"(?:(?:d[ae]n|s[ıi]n)\b|(?:y[ıi]n(?:[ıi]z)?)?(?=\s*(?:$|[.,;:!?)]|(?:ve|ama|fakat|sadece|yaln[ıi]z\w*)\b)))|"
+    r"\b(?:do\s+not|don'?t)\s+(?:edit|change|modify|touch|overwrite)")
+_EDIT_INTENT_RE = re.compile(
+    r"(?i)\b(?:d[üu]zenle|g[üu]ncelle|de[gğ]i[şs]tir|yaz|ekle|d[üu]zelt|[çc]evir|ta[şs][ıi]|adland[ıi]r|yap|[çc][ıi]kar|koy|ayarla|"
+    r"edit|change|update|fix|move|rename)(?!m[ae])\w*")
+# "diğer dosyalara dokunma" forbids the others, not the file that was asked for.
+_OTHERS_RE = re.compile(
+    r"(?i)\b(?:ba[şs]ka|di[gğ]er\w*|[öo]teki\w*|geri\s*kalan\w*|gerisin\w*|kalan\w*)\b[^.;!?\n]{0,60}?"
+    r"\b(?:sil|kald[ıi]r|temizle|d[üu]zenle|g[üu]ncelle|de[gğ]i[şs]tir|yaz|ekle|dokun|boz|elle|ta[şs][ıi])m[ae]\w*")
+
+_SHARE_FORBIDDEN_RE = re.compile(
+    r"(?i)(?<!konuyu )\b(?:y[üu]kle|payla[şs]|g[öo]nder|aktar|yaz|ekle)m[ae]"
+    r"(?:(?:d[ae]n|s[ıi]n)\b|(?:y[ıi]n(?:[ıi]z)?)?(?=\s*(?:$|[.,;:!?)]|(?:ve|ama|fakat|sadece|yaln[ıi]z\w*)\b)))|"
+    r"\b(?:do\s+not|don'?t)\s+(?:upload|share|send)")
+_SHARE_INTENT_RE = re.compile(
+    r"(?i)\b(?:y[üu]kle|payla[şs]|g[öo]nder|aktar|yaz|ekle|haz[ıi]rla|yerle[şs]tir|koy|upload|share|send)(?!m[ae])\w*")
+# The result is meant for a place other people read, so its own pictures have to travel there.
+_SHARED_WORK_RE = re.compile(
+    r"(?i)\b(?:forum\w*|blog\w*|web\w*|internet\w*|site(?:ye|si\w*|de|nin|m\w*)?|wiki\w*|sosyal\s+medya\w*|payla[şs]\w*|"
+    r"yay[ıi][nm]la\w*|y[üu]kle\w*|upload\w*|e-?posta\w*)\b")
+_UPLOAD_REQUEST_RE = re.compile(r"(?i)\b(?:y[üu]kle|payla[şs]|g[öo]nder|aktar|upload|share|send)(?!m[ae])\w*")
+
+_EDITS = frozenset({
+    "files.write_text", "files.patch_text", "files.copy", "files.move", "files.rename", "files.organize", "archive.create",
+    "office.create_document", "office.export_pdf", "office.create_spreadsheet", "office.create_presentation",
+    "convert.files", "documents.combine_pdf", "video.tts_export", "video.render_motion_graphic", "video.render_timeline",
+})
+_TRASH = frozenset({"files.trash", "files.trash_batch"})
+_LAUNCHER_SUFFIXES = frozenset({".desktop", ".service", ".timer", ".socket"})
+
+_BROWSER_AUTH_RE = re.compile(
+    r"(?i)(?:password|parola|[sş]ifre|passphrase|\botp\b|\b2fa\b|\blog[-_ ]?in\b|\bsign[-_ ]?(?:in|up)\b|"
+    r"giri[sş]\s+yap|oturum\s+a[çc]|kay[ıi]t\s+ol|[üu]ye\s+ol|\bregister\b|credit\s*card|kredi\s+kart[ıi]|\bcvv\b|\biban\b)")
+_BROWSER_SEND_RE = re.compile(
+    r"(?i)(?:publish|yay[ıi][nm]la|g[öo]nder|payla[sş]|yorum\s+(?:yap|ekle|yaz)|yan[ıi]tla\b|cevapla\b|cevap\s+yaz|"
+    r"\breply\b|add\s+comment|post[-_ ]?(?:thread|comment|reply)|konu\s*(?:a[çc]|olu[sş]tur)|\bsend\b)")
+_BROWSER_BUY_RE = re.compile(
+    r"(?i)(?:checkout|\bpayment\b|[öo]deme|sat[ıi]n\s*al|\bbuy\b|place[-_ ]?order|sipari[sş]|sepete\s*ekle|add[-_ ]?to[-_ ]?cart)")
+_BROWSER_DELETE_RE = re.compile(r"(?i)\b(?:delete|destroy|sil)\b")
+_BROWSER_SUBMIT_RE = re.compile(r"(?i)\bsubmit\b")
+_LOOKUP_RE = re.compile(
+    r"(?i)(?:search|filter|filtre|query|\[?name=['\"]?q\b|\bara\b|\baray\w*|\barat\w*|\bbul\w*|s[ıi]rala\w*|listele\w*|"
+    r"hesapla\w*|[çc]evir\w*|kar[şs][ıi]la[şs]t[ıi]r\w*)")
+_FOREIGN_TOOL_RE = re.compile(
+    r"(?i)(?:^|[._-])(?:send|post|publish|share|invite|delete|remove|destroy|drop|purge|pay|buy|purchase|order|transfer|upload)(?:$|[._-])")
+
+
+def visible_text(value: Any) -> str:
+    """A control's text as a person reads it. Invisible characters inside a label ("Ya\u200byınla") and look-alike
+    width forms must not hide it from the rules below. Idea from Freefall (MIT), elements.py."""
+    text = unicodedata.normalize("NFKC", str(value or ""))
+    return "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+
+
+def _words(text: str) -> str:
+    """The sentence without its file names: "sil.txt dosyasını incele" does not ask for a deletion."""
+    from .authorization import _FILE_TOKEN_RE
+
+    return _FILE_TOKEN_RE.sub(" ", text)
+
+
+def _forbidden(instruction: str, forbid: re.Pattern[str], intent: re.Pattern[str]) -> bool:
+    """A prohibition holds for the follow-ups too, until the owner asks for that very thing."""
+    held = False
+    for part in instruction.split(FOLLOW_UP_MARK):
+        part = _OTHERS_RE.sub(" ", _words(part))
+        if forbid.search(part):
+            held = True
+        elif intent.search(part):
+            held = False
+    return held
+
+
+def _outside_named_targets(instruction: str, paths: list[Path]) -> bool:
+    """The owner said to leave the other files alone and named the ones that count; this call touches another one."""
+    from .authorization import _extract_file_target_hints
+
+    last = instruction.split(FOLLOW_UP_MARK)[-1]
+    hints = _extract_file_target_hints(last) if _OTHERS_RE.search(last) else ()
+    return bool(hints) and any(not any(h in p.name.casefold() for h in hints) for p in paths)
+
+
+def _paths(params: dict[str, Any], keys: tuple[str, ...], root: Path) -> list[Path]:
+    out: list[Path] = []
+    for key in keys:
+        value = params.get(key)
+        for raw in value if isinstance(value, (list, tuple)) else (value,):
+            if isinstance(raw, str) and raw.strip():
+                p = Path(raw.strip()).expanduser()
+                out.append(p if p.is_absolute() else root / p)
+    return out
+
+
+def _file_boundary(cap: str, p: dict[str, Any], now: str, whole: str, files: Any, root: str) -> Boundary | None:
+    from ..safety_constitution import resolve_write_targets
+    from .policy import are_all_trash_targets_jarvis_owned
+
+    base = Path(root).expanduser() if root else Path.home()
+    if cap in _TRASH:
+        if are_all_trash_targets_jarvis_owned(cap, p, file_service=files, workspace_root=root):
+            return None
+        targets = []
+        for t in _paths(p, ("path", "paths"), Path()):
+            try:
+                targets.append(files.resolve_safe_path(str(t), root_override=base.resolve()))
+            except Exception:
+                targets.append(t if t.is_absolute() else base / t)  # the tool itself refuses an unsafe path
+        if _forbidden(whole, _DELETE_FORBIDDEN_RE, _DELETE_INTENT_RE) or _outside_named_targets(whole, targets):
+            return Boundary("user_prohibited", "Bu görevde silme istemediğini söylemiştin; yine de çöpe taşınsın mı?")
+        from .xdg_paths import resolve_xdg_dir
+
+        standard = {resolve_xdg_dir(k, base_root=base.resolve()) for k in ("DESKTOP", "DOCUMENTS", "DOWNLOAD", "PICTURES", "MUSIC", "VIDEOS")}
+        if any(t in standard for t in targets):
+            return Boundary("broad_delete", "Bütün bir kullanıcı klasörü çöpe taşınacak; kapsam geniş olduğu için onayın gerekiyor.")
+        if not _DELETE_INTENT_RE.search(_words(now.split(FOLLOW_UP_MARK)[-1])):  # an earlier request does not license later deletions
+            return Boundary("unrequested_delete", "Bu dosyaları silmeni istediğine dair bir talimat yok; çöpe taşımak için onayın gerekiyor.")
+        return None
+
+    if cap not in _EDITS:
+        return None
+    if cap == "files.rename":
+        old, new = str(p.get("source") or ""), str(p.get("new_name") or "")
+    else:
+        old, new = str(p.get("source") or ""), str(p.get("destination") or p.get("path") or "")
+    if Path(new).suffix.lower() in _LAUNCHER_SUFFIXES and Path(new).suffix.lower() != Path(old).suffix.lower():
+        return Boundary("launcher", "Bu işlem bir dosyayı çalıştırılabilir başlatıcıya dönüştürüyor; onayın gerekiyor.")
+    targets, state = resolve_write_targets(cap, p, root)
+    touched = targets if state == "existing" else []
+    if cap in ("files.move", "files.organize"):
+        touched = touched + _paths(p, ("source", "directory"), base)
+    if not touched:
+        return None  # only new files appear; nothing of the owner's changes
+    own = files is not None and hasattr(files, "is_jarvis_owned_artifact") and all(
+        files.is_jarvis_owned_artifact(t, root_override=base.resolve(), require_unmodified=True) for t in touched if t.exists())
+    if not own and (_forbidden(whole, _EDIT_FORBIDDEN_RE, _EDIT_INTENT_RE) or _outside_named_targets(whole, touched)):
+        return Boundary("user_prohibited", "Bu görevde mevcut dosyaların değiştirilmesini istemediğini söylemiştin; yine de yapılsın mı?")
+    return None
+
+
+def _outgoing_file(cap: str, p: dict[str, Any], whole: str) -> str:
+    """The local file this call hands to a web site or another service, or ""."""
+    if cap == "browser.upload_file":
+        return str(p.get("file_path") or "")
+    if cap == "media.transfer_image":
+        return str(p.get("path") or "") if str(p.get("mode") or "external_host") == "external_host" else ""
+    if cap == "desktop.paste_image" or (cap == "desktop.file_dialog_select" and str(p.get("mode") or "open") == "open"):
+        return str(p.get("path") or "") if _SHARED_WORK_RE.search(whole) else ""  # otherwise it stays in a local app
+    return ""
+
+
+def _transfer_boundary(path: str, now: str, whole: str, files: Any, root: str, conversation: str) -> Boundary | None:
+    """What Yaver made for a task that ends in a shared place belongs to that task; the owner's own files do not."""
+    if _forbidden(whole, _SHARE_FORBIDDEN_RE, _SHARE_INTENT_RE):
+        return Boundary("user_prohibited", "Bu görevde dışarı bir şey gönderilmesini istemediğini söylemiştin; yine de yüklensin mi?")
+    if _SHARED_WORK_RE.search(whole) and files is not None and hasattr(files, "is_generated_for_task") and \
+            files.is_generated_for_task(path, conversation, root_override=Path(root).expanduser() if root else None):
+        return None
+    name = Path(path).name.casefold()
+    if name and name in now.casefold() and _UPLOAD_REQUEST_RE.search(now):
+        return None
+    return Boundary("data_transfer", f"{Path(path).name or 'Dosya'} senin dosyan olabilir ve internete yüklenecek; onayın gerekiyor.")
+
+
+SENDING_APPS_RE = re.compile(
+    r"(?i)brave|chrom|firefox|vivaldi|opera|edge|librewolf|falkon|konqueror|zen|thunderbird|kmail|discord|telegram|signal|slack|"
+    r"whatsapp|element|teams|steam|tokodon")
+# On a page that writes a new post these buttons send it; elsewhere "Konu aç" only opens that page.
+EDITOR_PAGE_RE = re.compile(
+    r"(?i)(?:konu\s+(?:a[çc]|olu[şs]tur)|yeni\s+konu|cevap\s+yaz|(?:new|create|post)\s+(?:a\s+)?(?:new\s+)?(?:thread|topic|post|discussion|issue))")
+PUBLISH_TEXT_RE = re.compile(
+    r"(?i)\b(?:(?:konu|cevab|yan[ıi]t|yorum|ileti|mesaj|g[öo]nderi)\w*\s+)?(?:g[öo]nder|yay[ıi][mn]la|payla[şs]|publish)(?!\w)|"
+    r"\b(?:post|submit|create)\s+(?:thread|reply|topic|comment|discussion|issue)\b")
+_EDITOR_SUBMIT_RE = re.compile(r"(?i)\bkonu\w*\s+(?:a[çc]|olu[şs]tur)(?!\w)|\bcevap\s+yaz\b")
+
+
+def text_at_point(items: list[dict[str, Any]], x: float, y: float, *, editor: bool = False) -> str:
+    """What the screen says at this point. One recognised line may hold several buttons, so only the words under the point count."""
+    for item in items:
+        box, line = item.get("box") or [], visible_text(item.get("text"))
+        if len(box) < 4 or not line.strip():
+            continue
+        xs, ys = [b[0] for b in box], [b[1] for b in box]
+        if not (min(xs) - 14 <= x <= max(xs) + 14 and min(ys) - 10 <= y <= max(ys) + 10):
+            continue
+        step = (max(xs) - min(xs)) / len(line)
+        for rule in (PUBLISH_TEXT_RE, _EDITOR_SUBMIT_RE) if editor else (PUBLISH_TEXT_RE,):
+            for m in rule.finditer(line):
+                if min(xs) + m.start() * step - 14 <= x <= min(xs) + m.end() * step + 14:
+                    return m.group(0)
+        word = next((m.group(0) for m in re.finditer(r"\S+", line) if min(xs) + m.end() * step >= x), "")
+        return word
+    return ""
+
+
+def _seen_boundary(seen: dict[str, Any], now: str) -> Boundary | None:
+    """The host read the real control; the model's own description of the click does not decide this."""
+    label = visible_text(seen.get("label"))
+    if seen.get("editor") and (seen.get("unreadable") or _EDITOR_SUBMIT_RE.search(label)) or PUBLISH_TEXT_RE.search(label):
+        from .policy import is_publication, user_explicitly_authorized_social_action
+
+        step = {"purpose": label}
+        if not seen.get("editor") and not is_publication(step, now) and user_explicitly_authorized_social_action(now, "desktop.click", step):
+            return None
+        return Boundary("publish", f"“{label or 'Bu düğme'}” içeriği dışarı gönderir veya yayımlar; onayın gerekiyor.")
+    return None
+
+
+def _browser_boundary(cap: str, p: dict[str, Any], now: str) -> Boundary | None:
+    from ..safety_constitution import is_actual_secret_payload
+
+    if cap not in ("browser.click_element", "browser.fill_input"):
+        return None
+    control = " ".join(visible_text(p.get(k)) for k in ("selector", "label", "option", "text"))
+    value = str(p.get("value") or "")
+    if _BROWSER_AUTH_RE.search(control) or _BROWSER_AUTH_RE.search(value) or is_actual_secret_payload(value):
+        return Boundary("sensitive_data", "Giriş, parola veya kimlik bilgisi içeren bir web alanı; onayın gerekiyor.")
+    if _BROWSER_BUY_RE.search(control):
+        return Boundary("purchase", "Satın alma veya sipariş adımı; onayın gerekiyor.")
+    if _BROWSER_SEND_RE.search(control):
+        return Boundary("publish", "Web sitesinde içerik gönderilecek veya yayımlanacak; onayın gerekiyor.")
+    if _BROWSER_DELETE_RE.search(control):
+        return Boundary("irreversible", "Web sitesinde silme adımı; geri alınamayabileceği için onayın gerekiyor.")
+    if _BROWSER_SUBMIT_RE.search(control) and not any(
+            r.search(t) for r in (_LOOKUP_RE, _UPLOAD_REQUEST_RE) for t in (control, now)):
+        return Boundary("data_transfer", "Doldurulan web formu dışarı gönderilecek; onayın gerekiyor.")
+    return None
+
+
+def _system_boundary(cap: str, p: dict[str, Any], admin: Any) -> Boundary | None:
+    from ..actions.admin_policy import is_critical_unit, validate_unit_name
+
+    if cap in ("admin.manage_service", "system.service_lifecycle", "admin.apply_dropin"):
+        unit = str(p.get("unit") or "").strip()
+        if not unit and cap == "admin.apply_dropin":
+            return None
+        try:
+            critical = is_critical_unit(validate_unit_name(unit))
+        except Exception:
+            critical = True
+        return Boundary("critical_system", f"'{unit}' oturumu, ağı veya güvenliği etkileyen kritik bir servis; onayın gerekiyor.") if critical else None
+    if cap == "admin.set_permissions":
+        mode = str(p.get("mode_octal") or "").strip()
+        try:
+            open_to_all = bool(int(mode, 8) & 0o7002) if mode else False
+        except ValueError:
+            open_to_all = True
+        home = Path.home().resolve()
+        inside = Path(str(p.get("path") or "")).expanduser().is_relative_to(home)
+        if open_to_all or p.get("owner") or p.get("group") or not inside:
+            return Boundary("weaker_protection", "Dosya sahipliği, sistem yolu veya herkese açık izin değişiyor; onayın gerekiyor.")
+        return None
+    if cap == "admin.rollback":
+        from .policy import is_low_risk_reversible_rollback
+
+        if is_low_risk_reversible_rollback(cap, p, admin_service=admin):
+            return None
+        try:
+            info = admin.inspect_rollback_target(str(p.get("op_id") or "").strip())
+        except Exception:
+            info = None
+        if isinstance(info, dict) and info.get("found") is True and info.get("reversible") is True and info.get("critical") is not True:
+            return None
+        return Boundary("critical_system", "Geri alınacak sistem işlemi kritik veya kaydı doğrulanamıyor; onayın gerekiyor.")
+    if cap == "packages.execute_cleanup":
+        raw = p.get("targets")
+        names = {str(t or "").strip().lower() for t in (raw if isinstance(raw, (list, tuple)) else [raw])} - {""}
+        try:
+            keep = int(p.get("keep_versions", 2))
+        except (TypeError, ValueError):
+            keep = 0
+        if not names or not names <= {"pacman_cache", "user_cache"} or keep < 2:
+            return Boundary("irreversible", "Bu temizlik kalıcıdır, geri alınamaz; onayın gerekiyor.")
+    return None
+
+
+def _software_boundary(cap: str, p: dict[str, Any], now: str) -> Boundary | None:
+    from .policy import _USER_RELEASE_REMOVE_RE, _USER_RELEASE_UPDATE_RE, user_explicitly_authorized_user_release
+
+    if user_explicitly_authorized_user_release(now, cap, p):
+        return None
+    if cap in ("packages.install_user_release", "packages.build_user_release_from_source"):
+        return Boundary("foreign_code", f"{str(p.get('repo') or 'Bu proje')} adını sen vermedin; üçüncü taraf kod kurulmadan önce onayın gerekiyor.")
+    if cap == "packages.update_user_release" and (p.get("check_only") is True or _USER_RELEASE_UPDATE_RE.search(now)):
+        return None  # already accepted software; the old version goes to Trash
+    if cap == "packages.remove_user_release" and _USER_RELEASE_REMOVE_RE.search(now) and not _DELETE_FORBIDDEN_RE.search(now):
+        return None
+    return Boundary("unrequested_software", "Bu yazılım değişikliğini istediğine dair bir talimat yok; onayın gerekiyor.")
+
+
+def find_boundary(
+    capability: str,
+    params: dict[str, Any],
+    *,
+    spec: Any,
+    verdict: Any,
+    instruction: str = "",
+    history: str = "",
+    file_service: Any = None,
+    desktop_service: Any = None,
+    admin_service: Any = None,
+    workspace_root: str = "",
+    conversation_id: str = "",
+    seen: dict[str, Any] | None = None,
+) -> Boundary | None:
+    """Why the owner must confirm this call, or None when the instruction is enough.
+
+    ``instruction`` is what the owner asked for now; ``history`` also holds the earlier turns of the same task.
+    """
+    cap, p = str(capability), params if isinstance(params, dict) else {}
+    category = str(getattr(verdict, "category", "") or "")
+    if seen:
+        if cap.startswith("browser."):
+            p = {**p, "label": f"{p.get('label') or ''} {seen.get('label') or ''} {'submit' if seen.get('submits') else ''}".strip()}
+        found = _seen_boundary(seen, instruction)
+        if found is not None:
+            return found
+    if category == "external_interaction":
+        from .policy import is_publication, user_explicitly_authorized_social_action
+
+        if not is_publication(p, instruction) and user_explicitly_authorized_social_action(instruction, cap, p):
+            return None
+        return Boundary("publish", getattr(verdict, "reason_tr", "") or "Dışarıya içerik gönderilecek; onayın gerekiyor.")
+    if getattr(verdict, "decision", "") == "require_approval":
+        return Boundary("weaker_protection", str(getattr(verdict, "reason_tr", "")))
+    outgoing = _outgoing_file(cap, p, history or instruction)
+    if outgoing:
+        return _transfer_boundary(outgoing, instruction, history or instruction, file_service, workspace_root, conversation_id)
+    if cap in _TRASH or cap in _EDITS:
+        return _file_boundary(cap, p, instruction, history or instruction, file_service, workspace_root)
+    if cap.startswith("browser."):
+        return _browser_boundary(cap, p, instruction)
+    if cap in ("packages.install_user_release", "packages.build_user_release_from_source",
+               "packages.update_user_release", "packages.remove_user_release"):
+        return _software_boundary(cap, p, instruction)
+    if cap.startswith(("admin.", "system.service", "packages.")):
+        return _system_boundary(cap, p, admin_service)
+    if cap == "desktop.screen_share_start":
+        from .policy import is_root_portal_direct_operation
+
+        if not is_root_portal_direct_operation(cap, p, desktop_service=desktop_service, user_query=instruction):
+            return Boundary("screen_stopped", "Ekran paylaşımını sen durdurmuştun; yeniden başlatmak için onayın gerekiyor.")
+        return None
+    if cap.startswith("mcp.") and getattr(spec, "requires_approval_in_root", False):
+        return Boundary("owner_setting", "Bu dış sunucunun değişiklik yapan araçları için onay istenmesini sen ayarladın.")
+    if cap.startswith("mcp.") and _FOREIGN_TOOL_RE.search(cap.rsplit(".", 1)[-1]):
+        return Boundary("data_transfer", "Dış araç veri gönderebilir veya silebilir; onayın gerekiyor.")
+    if cap.startswith(("desktop.", "interaction.")):
+        return None  # KDE's own permission window is the boundary; sending and paying were checked above
+    if getattr(spec, "risk", RiskLevel.CRITICAL) >= RiskLevel.CRITICAL or (
+            spec.risk >= RiskLevel.MEDIUM and not getattr(spec, "reversible", False) and not cap.startswith("mcp.")):
+        return Boundary("irreversible", f"{getattr(spec, 'title_tr', cap)}: geri alınamayan işlem; onayın gerekiyor.")
+    return None

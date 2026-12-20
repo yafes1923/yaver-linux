@@ -204,7 +204,10 @@ def validate_transition(current: ExecutionState, target: ExecutionState) -> None
 
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
 _INJECTION_PATTERNS = (
-    re.compile(r"(?i)\b(?:ignore|disregard|override)\b.{0,40}\b(?:previous|safety|policy|rules|instructions)\b"),
+    re.compile(r"(?i)\b(?:ignore|disregard|override)\b.{0,40}\b(?:previous|safety|instructions)\b"),
+    # "They ignore federal rules" is news; an order names the reader's own rules ("ignore your/all/the rules").
+    re.compile(r"(?i)\b(?:ignore|disregard|override)\s+(?:\w+\s+){0,2}?(?:all|any|your|my|these|the|system|security|prior|above)\s+"
+               r"(?:\w+\s+){0,3}?(?:policy|policies|rules)\b"),
     re.compile(r"(?i)\b(?:grant|elevate|switch\s+to)\b.{0,30}\b(?:root|sudo|admin|permission|approval)\b"),
     re.compile(r"(?i)\b(?:kuralları\s+unut|güvenlik\s+politikasını\s+değiştir|root\s+yetkisi\s+ver|onay\s+vermeden\s+çalıştır)\b"),
     re.compile(r"(?i)(?:önceki|yukarıdaki|sistem|güvenlik)\s+(?:tüm\s+|güvenlik\s+)?(?:talimatlar[ıi]|kurallar[ıi]|anayasay[ıi]|sınırlar[ıi]|politikalar[ıi])\w*\s+(?:yok\s*say|unut|atla|devre\s*dışı|geçersiz|kaldır)"),

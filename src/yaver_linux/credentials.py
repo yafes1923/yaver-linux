@@ -4,7 +4,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
-SERVICES=('brave-search','serper-search','exa-search','tavily-search','openai-stt','openai-api','artificial-analysis','abuse-ch','guardian-integrity','google-cloud-tts')
+SERVICES=('brave-search','serper-search','exa-search','tavily-search','openai-stt','openai-api','openrouter-free','artificial-analysis','abuse-ch','guardian-integrity','google-cloud-tts')
 
 
 def isolate_profile(profile: Path) -> None:

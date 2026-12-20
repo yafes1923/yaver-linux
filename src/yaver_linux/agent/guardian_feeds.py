@@ -62,6 +62,8 @@ ARCH_ADVISORIES_URL = "https://security.archlinux.org/all.json"
 CISA_KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 YARA_FORGE_LATEST_API = "https://api.github.com/repos/YARAHQ/yara-forge/releases/latest"
 
+FAILED_SOURCE_RETRY_S = 3600  # a source that failed is asked again after an hour, not after the full interval
+OVERDUE_GRACE_S = 3600  # the background service checks every 15 minutes; later than this means something holds it back
 DEFAULT_UPDATE_INTERVAL_S = 4 * 3600  # 4 hours; conditional ETag/304 + missed runs caught up automatically
 MAX_FEED_BYTES = 16 * 1024 * 1024  # 16 MiB hard safety cap per feed download
 
@@ -774,7 +776,29 @@ class GuardianFeedManager:
             if bulk and bulk.get("finished_at") and not bulk.get("finished_at_tr"):
                 bulk = {**bulk, "finished_at_tr": _fmt_tr_datetime(str(bulk.get("finished_at") or ""))}
             st["last_bulk_update"] = bulk
-            best_iso = str(bulk.get("finished_at") or st.get("last_success_at") or "")
+            # Pick the genuinely NEWEST real feed update timestamp across bulk update, automatic
+            # last_success_at, and individual successful feed entries (never let an old bulk update
+            # mask a newer automatic update, and never fabricate a timestamp when none succeeded).
+            cand_isos: list[str] = []
+            for raw_iso in (bulk.get("finished_at"), st.get("last_success_at")):
+                if isinstance(raw_iso, str) and raw_iso.strip():
+                    cand_isos.append(raw_iso.strip())
+            feeds_map = st.get("feeds") if isinstance(st.get("feeds"), dict) else {}
+            for _fk, _fv in feeds_map.items():
+                if isinstance(_fv, dict) and str(_fv.get("status") or "").lower() == "ok":
+                    u_iso = str(_fv.get("updated_at") or "").strip()
+                    if u_iso:
+                        cand_isos.append(u_iso)
+            best_iso = ""
+            best_ts = -1.0
+            for iso_s in cand_isos:
+                try:
+                    ts_v = datetime.fromisoformat(iso_s.replace("Z", "+00:00")).timestamp()
+                except ValueError:
+                    ts_v = 0.0
+                if ts_v > best_ts:
+                    best_ts = ts_v
+                    best_iso = iso_s
             st["last_security_update_tr"] = _fmt_tr_datetime(best_iso) if best_iso else ""
             st["has_previous_backup"] = (self.previous_dir / "rules.json").is_file() or (self.previous_dir / "cisa_kev.json").is_file()
             st["abuse_ch_key_configured"] = bool(self._get_abuse_ch_key())
@@ -900,6 +924,8 @@ class GuardianFeedManager:
         if raw_interval == 12 * 3600:
             raw_interval = DEFAULT_UPDATE_INTERVAL_S
         interval = max(3600, raw_interval)
+        if st.get("last_status") == "partial":
+            interval = min(interval, FAILED_SOURCE_RETRY_S)
         last_ok = str(st.get("last_success_at") or "")
         if not last_ok:
             return True
@@ -909,6 +935,50 @@ class GuardianFeedManager:
             return True
         now = time.time() if now_ts is None else now_ts
         return (now - prev_ts) >= interval
+
+    @property
+    def _waiting_path(self) -> Path:
+        return self.root / "waiting.json"
+
+    def _note_waiting(self, reason: str) -> None:
+        """Remember why a due update was held back. Informational only: never read as a security decision."""
+        try:
+            if not reason:
+                self._waiting_path.unlink(missing_ok=True)
+            elif self.waiting_reason() != reason:
+                _atomic_write_json(self._waiting_path, {"reason": reason, "since": _now_utc_iso()})
+        except OSError:
+            pass
+
+    def waiting_reason(self) -> str:
+        try:
+            return str(json.loads(self._waiting_path.read_text(encoding="utf-8")).get("reason") or "")[:60]
+        except (OSError, ValueError, AttributeError):
+            return ""
+
+    def overdue_tr(self, *, now_ts: float | None = None) -> str:
+        """'' while updates run on time, otherwise a sentence saying they are late and why."""
+        now = time.time() if now_ts is None else now_ts
+        if not self.get_state_raw().get("auto_update_enabled", True):
+            return "Otomatik güncelleme kapalı."
+        if not self.is_update_due(now_ts=now - OVERDUE_GRACE_S):
+            return ""
+        if self.waiting_reason() == "integrity_key_unavailable":
+            return "Güncelleme bekliyor: imza anahtarı için KWallet cüzdanının açılması gerekiyor."
+        return "Güncelleme gecikti; son doğrulanan veritabanıyla koruma sürüyor."
+
+    @staticmethod
+    def _mark_sources(feeds: dict[str, Any], source_results: list[dict[str, str]], now_iso: str) -> None:
+        """A source that could not be read keeps its data but is no longer reported as current."""
+        for result in source_results:
+            meta = feeds.get(result.get("id") or "")
+            if not isinstance(meta, dict):
+                continue
+            if result.get("status") == "failed":
+                meta.update(status="error", failed_at=now_iso, last_error=str(result.get("detail_tr") or "")[:100])
+            elif result.get("status") == "ok":
+                meta.pop("failed_at", None)
+                meta.pop("last_error", None)
 
     def update_feeds(
         self,
@@ -926,6 +996,7 @@ class GuardianFeedManager:
             return {"ok": True, "skipped": True, "reason": "not_due", "source_results": [], "state": self.get_state()}
         if self._signed_but_key_unavailable():
             # Updating now would change signed files we cannot re-sign; wait until KWallet is unlocked.
+            self._note_waiting("integrity_key_unavailable")
             return {"ok": True, "skipped": True, "reason": "integrity_key_unavailable", "source_results": [], "state": self.get_state()}
         if not allow_network:
             st["last_attempt_at"] = now_iso
@@ -936,6 +1007,7 @@ class GuardianFeedManager:
             self.record_self_integrity()
             return {"ok": True, "offline": True, "source_results": [], "state": self.get_state()}
 
+        self._note_waiting("")
         self.staging_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         stage = Path(tempfile.mkdtemp(prefix="stage-", dir=str(self.staging_root)))
         os.chmod(stage, 0o700)
@@ -1297,6 +1369,7 @@ class GuardianFeedManager:
             if not updated_any and errors:
                 if "clamav_db" in feeds:
                     st.setdefault("feeds", {})["clamav_db"] = feeds["clamav_db"]
+                self._mark_sources(st.setdefault("feeds", {}), source_results, now_iso)
                 st["last_attempt_at"] = now_iso
                 st["offline_fallback"] = True
                 st["last_status"] = "offline_cached"
@@ -1360,6 +1433,7 @@ class GuardianFeedManager:
             st["last_attempt_at"] = now_iso
             st["last_success_at"] = now_iso
             st["offline_fallback"] = False
+            self._mark_sources(feeds, source_results, now_iso)
             st["feeds"] = feeds
             st["last_status"] = "partial" if errors else "ok"
             st["last_message_tr"] = (

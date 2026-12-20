@@ -521,6 +521,14 @@ def _spoken_temp_tr(temp_c: float | None) -> str:
     return f"{val} derece"
 
 
+_UNSURE_SENTENCES = (
+    "Güvenlik duyurularına erişilemediği için sistemin tamamen güvende olduğunu doğrulayamıyorum.",
+    "Bazı sistem ve donanım kontrolleri de eksik kaldığı için tam sağlık doğrulanmadı.",
+    "İzlenen temel sistem metrikleri normal, ancak bazı kontroller eksik olduğu için tam kapsam doğrulanmadı.",
+    "Bazı veri kaynaklarına şu an ulaşılamadığı için özet kısmi kaldı.",
+)
+
+
 def _natural_spoken_opening(
     *,
     period: str,
@@ -896,13 +904,15 @@ class StartupBriefingService:
                     if not has_critical:
                         spoken_parts.append("İzlenen sistem kontrolleri normal.")
                 else:
+                    # "Partial, 100 %" contradicts itself: the share is shown only when some hardware check is missing.
+                    scope_txt = f"kısmi kapsam %{coverage_pct}" if coverage_pct < 100 else "bazı kaynaklar eksik"
                     written_lines.append(
-                        f"Sistem Sağlığı (kısmi kapsam %{coverage_pct}): Ölçülen donanım normal; "
+                        f"Sistem Sağlığı ({scope_txt}): Ölçülen donanım normal; "
                         f"eksik kontroller nedeniyle tam sistem sağlığı doğrulanamadı.{boot_note}"
                     )
                     card_items.append({
                         "label": "Sistem Sağlığı",
-                        "value": f"Ölçülenler normal (kapsam %{coverage_pct}){boot_short}",
+                        "value": f"Ölçülenler normal ({scope_txt}){boot_short}",
                         "tone": "partial",
                     })
                     if not has_critical:
@@ -1014,6 +1024,16 @@ class StartupBriefingService:
             if len(spoken_parts) == 1:
                 spoken_parts.append("Bazı veri kaynaklarına şu an ulaşılamadığı için özet kısmi kaldı.")
 
+        # Missing sources are one sentence for the listener; the written report keeps each of them.
+        unsure = [p for p in spoken_parts if p in _UNSURE_SENTENCES]
+        if unsure:
+            spoken_parts = [p for p in spoken_parts if p not in _UNSURE_SENTENCES]
+            spoken_parts[0] = spoken_parts[0].replace(", bazı veri kaynaklarına şu an erişilemedi.", ".")
+            spoken_parts.append("Güvenlik duyurularına şu an ulaşamadım, o tarafı henüz doğrulayamadım."
+                                if _UNSURE_SENTENCES[0] in unsure else "Birkaç kontrolü tamamlayamadım; ölçebildiklerim normal.")
+        if len(spoken_parts) > 1 and spoken_parts[0].count(" ") < 3 and spoken_parts[1].startswith("Ayrıca "):
+            rest = spoken_parts[1].removeprefix("Ayrıca ")  # nothing was said before it
+            spoken_parts[1] = rest[:1].upper() + rest[1:]
         text_tr = "\n".join(written_lines).strip()
         spoken_tr = " ".join(p.strip() for p in spoken_parts if p.strip())
 
@@ -1055,6 +1075,7 @@ class StartupBriefingService:
             "suppressed": False,
             "reason_tr": "",
             "text_tr": text_tr,
+            "chat_tr": spoken_tr,
             "spoken_tr": spoken_tr,
             "spoken_details_tr": " ".join(p.strip() for p in spoken_parts[1:] if p.strip()),
             "notification_title": notif_title,

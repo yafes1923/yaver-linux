@@ -140,6 +140,15 @@ def _strip_technical_tokens(text: str) -> str:
     return s
 
 
+def file_is_gone(path: str) -> bool:
+    """The file is missing while its folder is still there (an unmounted drive proves nothing)."""
+    p = Path(str(path or ""))
+    try:
+        return p.is_absolute() and p.parent.is_dir() and not os.path.lexists(p)
+    except OSError:
+        return False
+
+
 def _can_quarantine_file(issue: dict[str, Any], info: dict[str, Any]) -> bool:
     rid = str(issue.get("rule_id") or "")
     ev = issue.get("evidence") if isinstance(issue.get("evidence"), dict) else {}
@@ -211,7 +220,7 @@ def format_technical_details(issue: dict[str, Any], info: dict[str, Any]) -> str
     lines: list[str] = [
         f"Kural kimliği: {issue.get('rule_id') or '—'}",
         f"Olay anahtarı: {issue.get('key') or '—'}",
-        f"Sınıflandırma: {'Kesin tehdit' if is_confirmed_threat(issue) else 'Şüpheli / inceleme gerekir'} (güven: {issue.get('confidence') or 'orta'})",
+        f"Sınıflandırma: {('Ölçülen sağlık sorunu' if str(issue.get('domain') or '') == 'health' else 'Kesin tehdit') if is_confirmed_threat(issue) else 'Şüpheli / inceleme gerekir'} (güven: {issue.get('confidence') or 'orta'})",
     ]
     if info["app_name"]:
         lines.append(f"Uygulama / süreç: {info['app_name']}" + (f" (PID {info['pid']})" if info["pid"] else ""))
@@ -376,6 +385,11 @@ def enrich_issue_for_ui(issue: dict[str, Any]) -> dict[str, Any]:
 
     # ---- Capability-gated action flags (NEVER advertise unsupported actions!) ----
     is_active = str(out.get("status") or "") == "active"
+    if is_active and rid.startswith("malware_") and file_is_gone(info["target_path"]):
+        # Missing is not clean: malware can run and delete itself. Only the advice changes, the alert stays.
+        rec = ("Dosya artık bu konumda değil; siz silmediyseniz tam tarama başlatın. "
+               "Siz sildiyseniz uyarıyı kapatabilirsiniz.")
+        out["recommended_action_tr"] = rec
     is_access_alert = rid in ("realtime_password_access", "realtime_cookie_access")
     can_allow_once = is_active and is_access_alert
     low_exe = str(info["exe_clean"] or "").casefold()
@@ -417,7 +431,8 @@ def enrich_issue_for_ui(issue: dict[str, Any]) -> dict[str, Any]:
         "can_remediate_health": can_remediate_health,
         "threat_badge_tr": (
             "Yanlış alarm" if out.get("false_positive") else
-            ("Kesin tehdit" if confirmed else ("Şüpheli olay" if domain == "security" else str(out.get("severity_tr") or "")))
+            # A measured health fault (memory pressure, temperature) is real, but it is no threat.
+            (("Kesin tehdit" if confirmed else "Şüpheli olay") if domain == "security" else str(out.get("severity_tr") or ""))
         ),
     })
     return out

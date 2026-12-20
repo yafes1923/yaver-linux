@@ -180,7 +180,79 @@ def is_test_probe_artifact(path: Path | str, proc: dict[str, Any] | None = None)
     return False
 
 
-def evaluate_event(ev: dict[str, Any], *, owner_fn: Callable[[str], str | None] = package_owner) -> dict[str, Any] | None:
+def _proc_start_identity(pid: int) -> dict[str, Any]:
+    """Read process start_ticks and epoch from /proc/<pid>/stat for fail-closed reconciliation."""
+    if pid <= 0:
+        return {}
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()
+        start_ticks = int(fields[19])
+        clk = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
+        btime = 0.0
+        for line in Path("/proc/stat").read_text(encoding="ascii", errors="ignore").splitlines():
+            if line.startswith("btime "):
+                btime = float(line.split()[1])
+                break
+        out: dict[str, Any] = {"start_ticks": start_ticks}
+        if btime > 0.0 and clk > 0:
+            out["proc_start_epoch"] = round(btime + (start_ticks / float(clk)), 3)
+        st = os.stat(f"/proc/{pid}/exe")
+        out["exe_dev"] = st.st_dev
+        out["exe_ino"] = st.st_ino
+        return out
+    except (OSError, IndexError, ValueError, KeyError):
+        return {}
+
+
+def _fanotify_deleted_exe_upgraded_legit(
+    proc: dict[str, Any],
+    exe: str,
+    store: str,
+    *,
+    owner_pkg: str | None,
+    expected: set[str],
+    upgraded_check_fn: Callable[[dict[str, Any], str], bool] | None = None,
+) -> bool:
+    """Fail-closed check for a browser/store binary upgraded by pacman while running.
+
+    Never exempts GnuPG (`store == "gnupg"`), non-root binaries, writable binaries, or
+    symlinks escaping trusted system directories.
+    """
+    if not exe.endswith(" (deleted)") or store == "gnupg":
+        return False
+    if not owner_pkg or owner_pkg not in expected:
+        return False
+    clean_exe = exe[: -len(" (deleted)")].strip()
+    try:
+        from .realtime_guardian import (
+            _SUSPICIOUS_PROC_DIRS,
+            _TRUSTED_SYSTEM_BIN_PREFIXES,
+            _upgraded_while_running,
+        )
+    except Exception:
+        return False
+    resolved = os.path.realpath(clean_exe)
+    for cand in (clean_exe.casefold(), resolved.casefold()):
+        if any(cand.startswith(d) for d in _SUSPICIOUS_PROC_DIRS):
+            return False
+        if not any(cand.startswith(pref) for pref in _TRUSTED_SYSTEM_BIN_PREFIXES):
+            return False
+    try:
+        st = os.stat(resolved)
+    except OSError:
+        return False
+    if st.st_uid != 0 or (st.st_mode & 0o022):
+        return False
+    checker = upgraded_check_fn or _upgraded_while_running
+    return bool(checker(proc, exe))
+
+
+def evaluate_event(
+    ev: dict[str, Any],
+    *,
+    owner_fn: Callable[[str], str | None] = package_owner,
+    upgraded_check_fn: Callable[[dict[str, Any], str], bool] | None = None,
+) -> dict[str, Any] | None:
     """Return a Guardian finding for an unexpected reader, or None when the store's own package opened it."""
     if ev.get("kind") != "open":
         return None
@@ -195,6 +267,24 @@ def evaluate_event(ev: dict[str, Any], *, owner_fn: Callable[[str], str | None] 
     owner_pkg = owner_fn(exe_clean) if exe_clean else None
     expected = expected_packages(store, owner_fn)
     if owner_pkg and owner_pkg in expected and not exe.endswith(" (deleted)"):
+        return None
+    # Enrich process identity (start_ticks, proc_start_epoch, exe_dev/ino) once for fail-closed upgrade & reconciliation
+    pid_int = 0
+    try:
+        pid_int = int(proc.get("pid") or 0)
+    except (TypeError, ValueError):
+        pid_int = 0
+    if pid_int > 0 and ("start_ticks" not in proc or "exe_ino" not in proc):
+        for k, v in _proc_start_identity(pid_int).items():
+            proc.setdefault(k, v)
+    if exe.endswith(" (deleted)") and _fanotify_deleted_exe_upgraded_legit(
+        proc,
+        exe,
+        store,
+        owner_pkg=owner_pkg,
+        expected=expected,
+        upgraded_check_fn=upgraded_check_fn,
+    ):
         return None
     who = (f"{proc.get('comm') or '?'} (PID {proc.get('pid')}, {exe or 'yürütülebilir dosya okunamadı'})")
     if not exe and proc.get("gone"):
@@ -219,6 +309,17 @@ def evaluate_event(ev: dict[str, Any], *, owner_fn: Callable[[str], str | None] 
                  "(dosya içeriği Yaver tarafından okunmadı).")
         advice = ("Programı tanıyorsanız bir kez izin verin veya uyarıyı kapatın; tanımıyorsanız sonlandırın, "
                   "Yaver ile inceleyip parolalarınızı ve oturumlarınızı yenileyin.")
+    accessor_rec: dict[str, Any] = {
+        "pid": proc.get("pid"),
+        "name": proc.get("comm"),
+        "exe": exe,
+        "uid": proc.get("uid"),
+        "package": owner_pkg,
+    }
+    if proc.get("start_ticks") is not None:
+        accessor_rec["start_ticks"] = proc.get("start_ticks")
+    if proc.get("proc_start_epoch") is not None:
+        accessor_rec["proc_start_epoch"] = proc.get("proc_start_epoch")
     return {
         "id": f"rt-{uuid.uuid4().hex[:10]}",
         "rule_id": rule_id,
@@ -230,9 +331,9 @@ def evaluate_event(ev: dict[str, Any], *, owner_fn: Callable[[str], str | None] 
         "measurements_tr": f"Hedef: {target.name or target} · Açan: {who} · Değerlendirme: {verdict}",
         "evidence": {
             "category": cat, "tag": store, "target_name": target.name, "target_dir": str(target.parent),
-            "accessors": [{"pid": proc.get("pid"), "name": proc.get("comm"), "exe": exe, "uid": proc.get("uid"),
-                           "package": owner_pkg}],
+            "accessors": [accessor_rec],
             "expected_packages": sorted(expected), "source": "fanotify", "content_read": False, "realtime": True,
+            **({"event_time_epoch": float(ev["time"])} if ev.get("time") else {}),
         },
         "possible_cause_tr": cause,
         "confidence": "düşük" if unknown else "yüksek",
@@ -354,11 +455,18 @@ class AccessEventClient:
         self.on_finding = on_finding
         self.state_file = state_file
         self.last_seen = 0.0
+        self._fresh_profile_cutoff = 0.0
         if state_file is not None:
-            try:
-                self.last_seen = float(state_file.read_text(encoding="utf-8").strip() or 0)
-            except (OSError, ValueError):
-                self.last_seen = 0.0
+            if state_file.is_file():
+                try:
+                    self.last_seen = float(state_file.read_text(encoding="utf-8").strip() or 0)
+                except (OSError, ValueError):
+                    self.last_seen = 0.0
+            else:
+                # Fresh profile with no prior cursor: ignore stale multi-hour/multi-day real wall-clock
+                # events from the shared root monitor ring buffer while keeping a 2-minute startup window
+                # (and without breaking synthetic low-epoch timestamps used in unit tests).
+                self._fresh_profile_cutoff = max(0.0, time.time() - 120.0)
         self.socket_path = resolve_active_socket_path(socket_path)
         self.evaluate = evaluate
         self._stop = threading.Event()
@@ -384,6 +492,8 @@ class AccessEventClient:
                                limits_tr=str(ev.get("limits_tr") or ""))
             return
         t = float(ev.get("time") or 0)
+        if self._fresh_profile_cutoff > 0.0 and t >= 1_500_000_000.0 and t < self._fresh_profile_cutoff:
+            return  # Stale historical backlog from shared root monitor on a brand-new profile.
         if t and t <= self.last_seen:
             return  # Replayed backlog already handled (reconnect or Yaver restart).
         if t:

@@ -218,6 +218,170 @@ def _abbreviation_matches(needle: str, *names: str) -> bool:
         return False
     return any(needle in _name_acronyms(n) for n in names if n)
 
+
+_REBOOT_KERNEL_RE = re.compile(
+    r"^(?:linux(?:-cachyos|-lts|-zen|-hardened)?)(?:$|-(?!headers|api-headers|firmware|tools|docs))",
+    re.I,
+)
+_REBOOT_BOOT_RE = re.compile(r"^(?:amd-ucode|intel-ucode|linux-firmware(?:-[a-z0-9-]+)?|limine|grub|mkinitcpio)$", re.I)
+_REBOOT_CORE_RE = re.compile(r"^(?:systemd(?:-libs)?|glibc|dbus(?:-broker)?|cryptsetup|lvm2)$", re.I)
+_REBOOT_GPU_RE = re.compile(r"^(?:nvidia(?:-[a-z0-9-]+)?|mesa|vulkan-radeon|lib32-vulkan-radeon|xf86-video-[a-z0-9-]+)$", re.I)
+_SESSION_RESTART_RE = re.compile(
+    r"^(?:kwin|plasma-workspace|plasma-desktop|qt6-base|wayland|xorg-xwayland|pipewire|wireplumber|sddm)$",
+    re.I,
+)
+_PKG_NAME_SAFE_RE = re.compile(r"^[A-Za-z0-9@._+\-]{1,80}$")
+
+
+def _split_arch_version(raw: str) -> tuple[str, str, str]:
+    """Return `(epoch, upstream, pkgrel)` from an Arch/CachyOS version string."""
+    text = str(raw or "").strip()
+    if not text:
+        return "", "", ""
+    epoch = ""
+    rest = text
+    if ":" in rest:
+        ep, tail = rest.split(":", 1)
+        if ep.isdigit():
+            epoch, rest = ep, tail
+    pkgrel = ""
+    if "-" in rest:
+        up, rel = rest.rsplit("-", 1)
+        if re.fullmatch(r"\d+(?:\.\d+)?", rel):
+            return epoch, up, rel
+    return epoch, rest, pkgrel
+
+
+def classify_version_jump(old_version: str, new_version: str) -> str:
+    """Classify an update version change as major|minor|patch|pkgrel|new|removed|unknown."""
+    old_v = str(old_version or "").strip()
+    new_v = str(new_version or "").strip()
+    if not old_v and new_v:
+        return "new"
+    if old_v and not new_v:
+        return "removed"
+    if not old_v and not new_v:
+        return "unknown"
+    ep_o, up_o, rel_o = _split_arch_version(old_v)
+    ep_n, up_n, rel_n = _split_arch_version(new_v)
+    if ep_o != ep_n:
+        return "major"
+    if up_o == up_n:
+        return "pkgrel" if rel_o != rel_n else "same"
+    nums_o = [int(x) for x in re.findall(r"\d+", up_o)[:4]]
+    nums_n = [int(x) for x in re.findall(r"\d+", up_n)[:4]]
+    if nums_o and nums_n:
+        if nums_o[0] != nums_n[0]:
+            return "major"
+        if len(nums_o) > 1 and len(nums_n) > 1 and nums_o[1] != nums_n[1]:
+            return "minor"
+        return "patch"
+    return "minor"
+
+
+def classify_package_reboot_impact(pkg_name: str) -> tuple[bool, bool, str]:
+    """Return `(reboot_required, session_restart_recommended, reason_tr)` for one package."""
+    name = str(pkg_name or "").strip()
+    if not name:
+        return False, False, ""
+    if _REBOOT_KERNEL_RE.match(name):
+        return True, False, f"Çekirdek güncellemesi ({name})"
+    if _REBOOT_BOOT_RE.match(name):
+        return True, False, f"Önyükleyici/mikro-kod/firmware güncellemesi ({name})"
+    if _REBOOT_CORE_RE.match(name):
+        return True, False, f"Temel sistem bileşeni güncellemesi ({name})"
+    if _REBOOT_GPU_RE.match(name):
+        return True, True, f"Grafik sürücüsü güncellemesi ({name})"
+    if _SESSION_RESTART_RE.match(name):
+        return False, True, f"Masaüstü/ses oturumu bileşeni ({name})"
+    return False, False, ""
+
+
+def _batch_pacman_metadata(pkg_names: list[str], *, cancel_event=None) -> dict[str, dict[str, str]]:
+    """Read local `URL` and `Description` metadata for up to 40 packages via zero-network `pacman -Si`/`-Qi`."""
+    clean = list(dict.fromkeys(n for n in pkg_names if _PKG_NAME_SAFE_RE.fullmatch(str(n or ""))))[:40]
+    if not clean or not Path("/usr/bin/pacman").is_file():
+        return {}
+    meta: dict[str, dict[str, str]] = {}
+
+    def _parse_pacman_info(output: str) -> None:
+        cur_name = ""
+        for raw_ln in str(output or "").splitlines():
+            if not raw_ln or raw_ln[0].isspace() or ":" not in raw_ln:
+                continue
+            key, val = raw_ln.split(":", 1)
+            k = key.strip().casefold()
+            v = val.strip()
+            if k == "name":
+                cur_name = v
+                meta.setdefault(cur_name, {"upstream_url": "", "description": ""})
+            elif cur_name and k == "url" and v.startswith(("http://", "https://")) and not meta[cur_name]["upstream_url"]:
+                meta[cur_name]["upstream_url"] = v[:260]
+            elif cur_name and k == "description" and v and not meta[cur_name]["description"]:
+                meta[cur_name]["description"] = v[:200]
+
+    for flag in ("-Si", "-Qi"):
+        missing = [n for n in clean if n not in meta or not meta[n].get("upstream_url")]
+        if not missing:
+            break
+        res = run_safe_argv(
+            ["/usr/bin/pacman", flag, "--", *missing],
+            timeout_s=6.0,
+            max_bytes=262144,
+            cancel_event=cancel_event,
+        )
+        if res.get("output"):
+            _parse_pacman_info(res["output"])
+    return meta
+
+
+def build_structured_updates(
+    rows: list[dict[str, str]],
+    *,
+    fetch_local_meta: bool = True,
+    cancel_event=None,
+) -> dict[str, Any]:
+    """Enrich pending update rows with version jumps, reboot/session impact, and zero-network local metadata."""
+    names = [str(r.get("name") or "").strip() for r in rows if isinstance(r, dict) and r.get("name")]
+    meta = _batch_pacman_metadata(names, cancel_event=cancel_event) if (fetch_local_meta and names) else {}
+    structured: list[dict[str, Any]] = []
+    reboot_reasons: list[str] = []
+    session_reasons: list[str] = []
+    for row in rows[:40]:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("name") or "").strip()
+        if not name:
+            continue
+        old_v = str(row.get("old_version") or row.get("old") or "").strip()
+        new_v = str(row.get("new_version") or row.get("new") or "").strip()
+        jump = classify_version_jump(old_v, new_v)
+        need_rb, need_sess, reason = classify_package_reboot_impact(name)
+        if need_rb and reason and reason not in reboot_reasons:
+            reboot_reasons.append(reason)
+        if need_sess and reason and reason not in session_reasons:
+            session_reasons.append(reason)
+        m = meta.get(name, {})
+        structured.append({
+            "name": name,
+            "old_version": old_v,
+            "new_version": new_v,
+            "version_jump": jump,
+            "reboot_required": need_rb,
+            "session_restart_recommended": need_sess,
+            "reboot_reason": reason,
+            "upstream_url": str(m.get("upstream_url") or ""),
+            "description": str(m.get("description") or ""),
+        })
+    return {
+        "structured_updates": structured,
+        "reboot_required": bool(reboot_reasons),
+        "reboot_reasons": reboot_reasons[:8],
+        "session_restart_recommended": bool(session_reasons),
+        "session_restart_reasons": session_reasons[:8],
+    }
+
+
 class SystemOpsService:
     """Safe, structured system inspection service for CachyOS / Arch Linux."""
 
@@ -3764,6 +3928,20 @@ class SystemOpsService:
                                 pacman_pkgs.append({"package": cur_name, "installed_size": raw_sz, "bytes": pb})
                                 cur_name = ""
 
+        # Steam records each game's size itself; a directory total cannot tell the games apart.
+        steam_games: list[dict[str, Any]] = []
+        if query_low:
+            try:
+                from ..actions.steam import SteamLibrary
+                found = {g["appid"]: g for g in SteamLibrary().discover()}.values()
+                steam_games = sorted(
+                    ({"name": g["name"], "bytes": g["size_bytes"], "human": _fmt_bytes(g["size_bytes"]),
+                      "support_component": bool(re.match(r"(?i)(?:proton\b|steam linux runtime|steamworks common)", g["name"]))}
+                     for g in found if "steam" in query_low or query_low in g["name"].casefold()),
+                    key=lambda g: g["bytes"], reverse=True)
+            except (OSError, ValueError):
+                steam_games = []
+
         grand_total_bytes = total_user_bytes + pacman_total_bytes
         title_lbl = f"'{clean_token}' için" if clean_token else "Kullanıcı uygulama verileri için"
         lines = [
@@ -3777,6 +3955,13 @@ class SystemOpsService:
                     lines.append(f"  En büyük alt klasörler: {sub_str}")
         else:
             lines.append("• Standart XDG/kullanıcı dizinlerinde eşleşen uygulama klasörü bulunamadı.")
+        if steam_games:
+            real = [g for g in steam_games if not g["support_component"]]
+            lines.append("• Steam'de kurulu oyunlar (Steam kaydındaki boyut): "
+                         + (", ".join(f"{g['name']} {g['human']}" for g in real[:20]) or "yok"))
+            if len(real) < len(steam_games):
+                lines.append("• Steam destek bileşenleri (oyun değil): "
+                             + ", ".join(f"{g['name']} {g['human']}" for g in steam_games if g["support_component"]))
         if pacman_pkgs:
             pkg_str = ", ".join(f"{p['package']} ({p['installed_size']})" for p in pacman_pkgs[:6])
             lines.append(f"• Pacman kurulu paket boyutu: {_fmt_bytes(pacman_total_bytes)} ({pkg_str})")
@@ -3793,6 +3978,7 @@ class SystemOpsService:
             "query": clean_token,
             "locations": locations,
             "pacman_packages": pacman_pkgs,
+            "steam_games": steam_games,
             "user_bytes": total_user_bytes,
             "pacman_bytes": pacman_total_bytes,
             "total_bytes": grand_total_bytes,
@@ -4183,11 +4369,24 @@ class SystemOpsService:
             except OSError:
                 pass
 
+        parsed_rows: list[dict[str, str]] = []
+        for ln in pending_lines[:40]:
+            m_ln = re.match(r"^(\S+)\s+(\S+)\s*(?:->|→)\s*(\S+)", ln)
+            if m_ln:
+                parsed_rows.append({"name": m_ln.group(1), "old_version": m_ln.group(2), "new_version": m_ln.group(3)})
+        enriched = build_structured_updates(parsed_rows, fetch_local_meta=bool(parsed_rows), cancel_event=cancel_event)
+
         summary_lines = [
             f"Salt okunur güncelleme denetimi ({method}): {len(pending_lines)} bekleyen paket güncellemesi bulundu.",
             f"• Çalışan çekirdek: {running_kernel or 'bilinmiyor'} | Kurulu çekirdekler: {', '.join(installed_kernels) or 'bilinmiyor'}",
             f"• Son pacman güncelleme kaydı: {last_upgrade or 'okunamadı'}",
         ]
+        if enriched["reboot_required"]:
+            summary_lines.append("• Yeniden başlatma: Gerekli (" + "; ".join(enriched["reboot_reasons"][:4]) + ")")
+        elif enriched["session_restart_recommended"]:
+            summary_lines.append("• Yeniden başlatma: Tam yeniden başlatma gerekmez; oturum yenileme önerilir (" + "; ".join(enriched["session_restart_reasons"][:4]) + ")")
+        elif pending_lines:
+            summary_lines.append("• Yeniden başlatma: Bekleyen paketlerde çekirdek/temel sistem yeniden başlatma gereksinimi görünmüyor.")
         if note_tr:
             summary_lines.append(f"• Not: {note_tr}")
         if critical_pending:
@@ -4205,6 +4404,11 @@ class SystemOpsService:
             "pending_sample": pending_lines[:40],
             "critical_pending_count": len(critical_pending),
             "critical_pending": critical_pending[:25],
+            "structured_updates": enriched["structured_updates"],
+            "reboot_required": enriched["reboot_required"],
+            "reboot_reasons": enriched["reboot_reasons"],
+            "session_restart_recommended": enriched["session_restart_recommended"],
+            "session_restart_reasons": enriched["session_restart_reasons"],
             "running_kernel": running_kernel,
             "installed_kernels": installed_kernels,
             "last_upgrade_log": last_upgrade,
@@ -4839,7 +5043,7 @@ class SystemOpsService:
             CapabilitySpec(
                 name="system.app_storage_usage",
                 title_tr="Uygulama ve kullanıcı dizini disk boyutunu metadata-only ölç",
-                description_tr="Dosya içeriği okumadan ve hassas/kimlik bilgisi dizinlerine girmeden, standart Linux XDG (~/.local/share, ~/.config, ~/.cache, ~/.var/app, ~/Games, /opt) ve pacman paket boyutlarını güvenli biçimde hesaplar.",
+                description_tr="Uygulamaların, kullanıcı dizinlerinin ve Steam'de kurulu oyunların (tek tek) disk boyutunu ölçer; dosya içeriği okumaz, hassas dizinlere girmez.",
                 category="system",
                 risk=RiskLevel.READ_ONLY,
                 read_only=True,

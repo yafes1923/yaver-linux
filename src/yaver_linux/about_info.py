@@ -58,7 +58,8 @@ def scrub_personal_data(text: str) -> str:
     out = str(text or "")
     for pat, repl in _SENSITIVE_SCRUB_PATTERNS:
         out = pat.sub(repl, out)
-    return out
+    from .sensitive_text import mask_personal, mask_secrets
+    return mask_personal(mask_secrets(out))
 
 
 def _read_os_pretty_name() -> str:

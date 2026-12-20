@@ -41,7 +41,7 @@ _ENV_SECRET_RE = re.compile(
     r"(?im)^\s*(?:export\s+)?[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|API_KEY|APIKEY|ACCESS_TOKEN|REFRESH_TOKEN|PRIVATE_KEY|AUTH_TOKEN)\s*=\s*['\"]?[^\s'\"]{6,}"
 )
 _KV_SECRET_RE = re.compile(
-    r"(?i)(?:parola|şifre|sifre|password|passwd|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|otp|doğrulama\s+kodu)\s*[:=]\s*['\"]?[^\s'\",;]{4,}"
+    r"(?i)(?:parola(?:m|n|sı|si|mız|miz)?|şifre(?:m|n|si|miz)?|sifre(?:m|n|si|miz)?|password|passwd|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|otp|doğrulama\s+kodu)\s*[:=]\s*['\"]?[^\s'\",;]{4,}"
 )
 _CARD_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)")
 _LABELED_TCKN_RE = re.compile(r"(?i)\b(?:tc|t\.c\.|tckn|kimlik\s*no)\s*[:=#-]?\s*[1-9]\d{10}\b")
@@ -106,6 +106,89 @@ def classify_clipboard_text(text: str) -> str:
     if any(re.search(pat, s, re.MULTILINE) for pat in (r"^\s*(?:def|class|import|from|function|const|let|var|fn|pub\s+fn|#include)\b", r"^\s*<\w+[^>]*>", r";\s*$")):
         return "code"
     return "text"
+
+
+_OWNER_CLIPBOARD_RE = re.compile(
+    r"(?<!gösterge )(?<!kontrol )(?<!ilan )\bpano(?:m|mu|mda|mdaki\w*|mdan|nu|nda|ndaki\w*|yu|da|daki\w*|dan|nun)\b|\bpano içeri|clipboard|kopyalad|kopyalamış",
+    re.IGNORECASE)
+_LEAVE_ALONE_RE = re.compile(r"\b(?:pano\w*|clipboard\w*)\s+(?:\w+\s+){0,2}(?:okuma|bakma|kullanma|dokunma)(?:dan|yın|yin|sın)?\b|\byapıştırma(?:dan|yın|yin)?\b", re.IGNORECASE)
+_COPY_KEYS = frozenset({"ctrl+c", "ctrl+x", "ctrl+insert", "ctrl+ins", "ctrl+kp_insert", "ctrl+shift+c"})
+_PASTE_KEYS = frozenset({"ctrl+v", "shift+insert", "shift+ins", "shift+kp_insert", "ctrl+shift+v", "ctrl+shift+insert", "ctrl+shift+ins"})
+
+
+def _key(value: Any) -> str:
+    if isinstance(value, (list, tuple)):
+        raw = "+".join(str(x or "") for x in value)
+    else:
+        raw = str(value or "")
+    return raw.casefold().replace(" ", "").replace("control", "ctrl")
+
+
+def is_copy_key(value: Any) -> bool:
+    return _key(value) in _COPY_KEYS
+
+
+def is_paste_key(value: Any) -> bool:
+    return _key(value) in _PASTE_KEYS
+
+
+def _is_middle_click(params: Any) -> bool:
+    if not isinstance(params, dict):
+        return False
+    btn = str(params.get("button") or "").strip().casefold()
+    return btn in ("middle", "mid", "2", "button2")
+
+
+def clipboard_refusal(capability: str, params: dict[str, Any], instruction: str, own_copy_ready: Callable[[], bool]) -> str:
+    """Why this call may not touch what the user copied, or "".
+
+    The clipboard can hold anything the user copied for another purpose. It is used only when the user speaks of it, or
+    when its content came from Yaver's own copy in this task (2026-12-20: a calculator task read it unasked).
+    Covers clipboard.read, keyboard paste shortcuts (Ctrl+V, Shift+Insert, Shift+Ins, Ctrl+Shift+V),
+    Linux middle-click PRIMARY-selection paste, and desktop.run_batch sequences."""
+    text = str(instruction or "")
+    forbidden_by_user = bool(_LEAVE_ALONE_RE.search(text))
+    asked = bool(_OWNER_CLIPBOARD_RE.search(text)) and not forbidden_by_user
+    paste_asked = asked or ("yapıştır" in text.casefold() and not forbidden_by_user)
+    if capability == "clipboard.read":
+        wanted = True
+    elif capability == "desktop.press_key":
+        wanted = is_paste_key(params.get("key") or params.get("keys"))
+        asked = paste_asked
+    elif capability == "desktop.click":
+        wanted = _is_middle_click(params)
+        asked = paste_asked
+    elif capability == "desktop.run_batch":
+        wanted = False
+        saw_copy = False
+        for step in params.get("steps") or []:
+            if not isinstance(step, dict):
+                continue
+            action = str(step.get("action") or step.get("op") or step.get("type") or "").strip().casefold()
+            args = step.get("args") if isinstance(step.get("args"), dict) else step
+            key = args.get("key") or args.get("keys")
+            # Orta tık Linux PRIMARY seçimini yapıştırır; Ctrl+C (CLIPBOARD) bunu güvenli kılmaz
+            if action in ("click", "mouse_click", "") and _is_middle_click(args):
+                wanted = True
+                break
+            if is_copy_key(key):
+                saw_copy = True
+                continue
+            if not saw_copy and is_paste_key(key):
+                wanted = True
+                break
+        asked = paste_asked
+    else:
+        return ""
+    if not wanted:
+        return ""
+    if forbidden_by_user:
+        return ("Kullanıcı panonun kullanılmamasını açıkça belirtti; pano okuma/yapıştırma engellendi.")
+    if asked or own_copy_ready():
+        return ""
+    return ("Panoda kullanıcının başka bir iş için kopyaladığı kişisel içerik olabilir; kullanıcı panoyu anmadığı ve içerik "
+            "bu görevde Yaver'in kopyaladığı bir şey olmadığı için kullanılmadı. Gereken bilgiyi uygulamanın ekranından oku, "
+            "metni doğrudan yaz.")
 
 
 class SmartClipboardService:

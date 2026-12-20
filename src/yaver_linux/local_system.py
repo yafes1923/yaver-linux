@@ -280,7 +280,7 @@ def classify_local_query(text: str, _compound: bool = True):
     # 6. Disk capacity / usage / free (defer to disk.usage for full deduplicated disk report)
     if re.search(r'\b(?:disk\w*|depolama\w*|ssd\w*|hdd\w*|nvme\w*)\b', q) and re.search(
         r'\b(?:yer\w*|alan\w*|bos\w*|dolu\w*|kapasite\w*|kullanim\w*|ne\s+kadar|kac\s*(?:gb|tb|gib)?|kaldi|durum\w*|nasil|goster|nedir|ne\b)\b', q
-    ):
+    ) and not re.search(r'\b(?:tut(?:uyor|ar|an|tugu)|kapl(?:iyor|ar|ayan|adigi)|harc(?:iyor|ar)|isgal)\w*', q):
         if has_personal or re.search(r'\b(?:diskte|diskimde|depolamada|bos\s+(?:yer|alan)|ne\s+kadar\s+yer)\b', q):
             return ('disk.usage', {})
 
