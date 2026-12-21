@@ -33,6 +33,7 @@ from .env_adapter import (
     detect_environment_profile,
 )
 from .guard import LearningSecurityGuard
+from .store import PROTECTION_LABELS_TR
 from .turkish_nlp import normalize_turkish_text, tokenize_turkish
 
 _FORBIDDEN_CAP_TOKENS = (
@@ -57,6 +58,363 @@ CATEGORY_ORDER: tuple[str, ...] = (
     "security_backup_recovery",
     "documents_files_code",
 )
+
+# 6 plain-Turkish user-facing skill categories (shared with Learning Center UI)
+USER_SKILL_CATEGORIES: tuple[tuple[str, str], ...] = (
+    ("core_system", "Temel sistem becerileri"),
+    ("desktop_browser", "Masaüstü ve tarayıcı"),
+    ("research_news", "Araştırma ve haberler"),
+    ("files_documents", "Dosya ve belge işlemleri"),
+    ("system_security", "Sistem ve güvenlik"),
+    ("personal_skills", "Kişisel beceriler"),
+)
+
+USER_SKILL_CATEGORY_MAP: dict[str, str] = dict(USER_SKILL_CATEGORIES)
+
+# 10 Mandatory Core Skills — NEVER deletable by automatic or manual cleanup.
+# Separate from learned app method records (a faulty learned app method can be disabled/fixed
+# while the mandatory core capability itself remains intact).
+MANDATORY_CORE_SKILLS: tuple[dict[str, Any], ...] = (
+    {
+        "slug": "core_fast_keyboard",
+        "title_tr": "Hızlı klavye kontrolü",
+        "plain_summary_tr": "Açık pencerelere metin yazma, kısayol tuşu gönderme ve hızlı form doldurma işlemlerini güvenli izin sınırında yürütür.",
+        "example_command_tr": "KWrite penceresine toplantı notlarını yaz ve Ctrl+S ile kaydet",
+        "allowed_capabilities": ["desktop.type_text", "desktop.press_key"],
+        "min_mode": "root",
+        "user_category_key": "core_system",
+        "user_category_tr": "Temel sistem becerileri",
+    },
+    {
+        "slug": "core_fast_mouse",
+        "title_tr": "Hızlı fare kontrolü",
+        "plain_summary_tr": "Erişilebilirlik ağacı veya hedefli koordinatla tıklama, kaydırma ve sürükleme işlemlerini akıcı biçimde yapar.",
+        "example_command_tr": "Açık pencerede Kaydet düğmesine tıkla ve sayfayı aşağı kaydır",
+        "allowed_capabilities": ["desktop.click", "desktop.scroll", "desktop.drag"],
+        "min_mode": "root",
+        "user_category_key": "core_system",
+        "user_category_tr": "Temel sistem becerileri",
+    },
+    {
+        "slug": "core_screen_ocr",
+        "title_tr": "Ekran analizi ve OCR",
+        "plain_summary_tr": "Ekrandaki pencere yapısını erişilebilirlik ağacıyla okur; gerektiğinde ekran görüntüsü ve metin tanıma (OCR) ile doğrular.",
+        "example_command_tr": "Ekrandaki hata mesajını oku ve ne anlama geldiğini açıkla",
+        "allowed_capabilities": ["desktop.get_app_state", "desktop.screenshot"],
+        "min_mode": "advice",
+        "user_category_key": "core_system",
+        "user_category_tr": "Temel sistem becerileri",
+    },
+    {
+        "slug": "core_cursor_tracking",
+        "title_tr": "İmleç takibi ve odak koruması",
+        "plain_summary_tr": "Fiziksel girdi öncesinde ve sırasında doğru pencerenin odakta kalmasını ve imleç konumunun kullanıcıyı bölmemesini sağlar.",
+        "example_command_tr": "Odaktaki pencereyi kontrol et ve yalnız hedef uygulamada işlem yap",
+        "allowed_capabilities": ["desktop.focused_window", "desktop.activate_window"],
+        "min_mode": "advice",
+        "user_category_key": "core_system",
+        "user_category_tr": "Temel sistem becerileri",
+    },
+    {
+        "slug": "core_kde_wayland_windows",
+        "title_tr": "KDE Wayland pencere yönetimi",
+        "plain_summary_tr": "KDE Plasma Wayland oturumunda pencereleri listeler, öne getirir, taşır ve yeniden boyutlandırır.",
+        "example_command_tr": "Açık pencereleri listele ve tarayıcıyı öne getir",
+        "allowed_capabilities": ["desktop.list_windows", "desktop.activate_window", "desktop.move_window", "desktop.resize_window"],
+        "min_mode": "advice",
+        "user_category_key": "core_system",
+        "user_category_tr": "Temel sistem becerileri",
+    },
+    {
+        "slug": "core_files_terminal",
+        "title_tr": "Dosya ve terminal işlemleri",
+        "plain_summary_tr": "Klasörleri inceler, belgeleri okur/yazar ve güvenli izin sınırında salt okunur veya onaylı sistem komutlarını çalıştırır.",
+        "example_command_tr": "Belgeler klasöründeki en büyük dosyaları listele",
+        "allowed_capabilities": ["files.list_dir", "files.read_text", "system.run_command"],
+        "min_mode": "advice",
+        "user_category_key": "core_system",
+        "user_category_tr": "Temel sistem becerileri",
+    },
+    {
+        "slug": "core_voice_barge_in",
+        "title_tr": "Sesli iletişim ve söz kesme",
+        "plain_summary_tr": "Türkçe konuşmayı algılar, yanıtları seslendirir ve kullanıcı konuşmaya başladığında oynatmayı anında durdurur.",
+        "example_command_tr": "Sesli modda konuşurken sözümü kesmeden yeni komutumu dinle",
+        "allowed_capabilities": ["audio.stt", "audio.tts", "audio.barge_in"],
+        "min_mode": "advice",
+        "user_category_key": "core_system",
+        "user_category_tr": "Temel sistem becerileri",
+    },
+    {
+        "slug": "core_safe_execution",
+        "title_tr": "Güvenli işlem yürütme",
+        "plain_summary_tr": "Sadece Öneri ve Root izin sınırlarını, Polkit ve KDE Portal onaylarını ve kişisel veri korumasını her işlemde zorunlu tutar.",
+        "example_command_tr": "Bu paketi kurmadan önce bağımlılık önizlemesini göster ve onayım olmadan başlatma",
+        "allowed_capabilities": ["security.permission_gate"],
+        "min_mode": "advice",
+        "user_category_key": "core_system",
+        "user_category_tr": "Temel sistem becerileri",
+    },
+    {
+        "slug": "core_task_verification",
+        "title_tr": "Görev sonucu doğrulama",
+        "plain_summary_tr": "Tamamlandığı söylenen her işlemin dosya, sistem durumu veya pencere içeriğiyle gerçekten gerçekleştiğini kontrol eder.",
+        "example_command_tr": "Değişikliği uyguladıktan sonra gerçekten kaydedildiğini doğrula",
+        "allowed_capabilities": ["desktop.get_app_state", "files.read_text"],
+        "min_mode": "advice",
+        "user_category_key": "core_system",
+        "user_category_tr": "Temel sistem becerileri",
+    },
+    {
+        "slug": "core_error_recovery_security",
+        "title_tr": "Hata kurtarma ve güvenlik mekanizmaları",
+        "plain_summary_tr": "Başarısız adımlarda güvenli alternatiflere geçer, geri alma yedeği korur ve Muhafız güvenlik izlemesini kesintisiz sürdürür.",
+        "example_command_tr": "Hata veren adımı güvenli yoldan tekrar dene ve değişiklikten önce yedek al",
+        "allowed_capabilities": ["guardian.status", "security.rollback"],
+        "min_mode": "advice",
+        "user_category_key": "core_system",
+        "user_category_tr": "Temel sistem becerileri",
+    },
+)
+
+MANDATORY_CORE_SLUGS: frozenset[str] = frozenset(item["slug"] for item in MANDATORY_CORE_SKILLS)
+
+_VALUABLE_SKILL_SLUGS: frozenset[str] = frozenset({
+    "sys_failed_services_check",
+    "sys_crash_coredump_analyze",
+    "sys_performance_bottleneck",
+    "sys_ssd_smart_health",
+    "net_dns_connectivity_diag",
+    "audio_pipewire_output_diag",
+    "audio_microphone_input_check",
+    "desk_wayland_xwayland_troubleshoot",
+    "desk_undo_customization",
+    "game_launch_troubleshooting",
+    "game_proton_compatibility_guide",
+    "dev_dependency_audit",
+})
+
+_VALUABLE_SKILL_CATEGORIES: frozenset[str] = frozenset({
+    "security_backup_recovery",
+    "package_troubleshoot",
+    "documents_files_code",
+})
+
+_EXAMPLE_COMMANDS_BY_SLUG: dict[str, str] = {
+    "linux_install_program": "VLC uygulamasını güvenli kaynaktan kurmak için önizleme hazırla",
+    "linux_uninstall_program": "Kurulu GIMP programını bağımlılıklarını göstererek kaldır",
+    "linux_system_update_preview": "Sistemde bekleyen güncellemeleri kontrol et",
+    "linux_check_app_installed": "Sistemimde LibreOffice kurulu mu kontrol et",
+    "linux_list_installed_apps": "Bilgisayarımda kurulu uygulamaları listele",
+    "linux_flatpak_vs_native_choice": "OBS Studio için resmî depo mu Flatpak mi daha uygun?",
+    "linux_appimage_portable_usage": "İndirdiğim AppImage dosyasını güvenle nasıl çalıştırırım?",
+    "linux_launch_or_switch_app": "Dolphin dosya yöneticisini aç veya öne getir",
+    "win_alt_office_suite": "Microsoft Office yerine Linux'ta hangi programları kullanabilirim?",
+    "win_alt_photo_graphics": "Photoshop yerine Linux'ta hangi uygulamayı önerirsin?",
+    "win_alt_video_audio_edit": "Premiere Pro yerine Linux'ta video düzenleme alternatifi nedir?",
+    "win_alt_media_players": "Linux'ta en iyi video ve müzik oynatıcıları hangileri?",
+    "win_alt_archive_pdf": "WinRAR ve Adobe Acrobat yerine Linux'ta ne kullanabilirim?",
+    "win_alt_browser_comms": "Linux'ta telefon eşleştirme ve mesajlaşma alternatifleri neler?",
+    "win_alt_dev_notepad": "Notepad++ yerine Linux'ta hangi kod editörünü kullanmalıyım?",
+    "win_alt_run_windows_apps": "Zorunlu bir Windows programını Linux'ta nasıl çalıştırabilirim?",
+    "pkg_diagnose_update_errors": "Sistem güncellemesi hata veriyor, nedenini incele",
+    "pkg_lock_file_troubleshoot": "Paket yöneticisi kilitli hatası veriyor, durumu kontrol et",
+    "pkg_dependency_conflict_guide": "Paket bağımlılık çakışması hatasını nasıl çözerim?",
+    "pkg_keyring_signature_fix": "Paket imza ve anahtarlık hatasını tanılama adımlarını göster",
+    "pkg_mirror_slow_download": "Paket indirmeleri çok yavaş, depo yansılarını kontrol et",
+    "pkg_missing_shared_library": "Uygulama eksik kitaplık hatasıyla açılmıyor, kontrol et",
+    "pkg_orphan_packages_review": "Artık kullanılmayan yetim paketleri listele",
+    "pkg_integrity_verify": "Kurulu paketlerin dosya bütünlüğünü doğrula",
+    "sys_cleanup_inspect": "Gereksiz önbellek ve disk temizliği için nelerin temizlenebileceğini incele",
+    "sys_disk_space_hogs": "Diskte en çok yer kaplayan klasörleri bul",
+    "sys_ssd_smart_health": "SSD disk sağlığını ve SMART durumunu kontrol et",
+    "sys_high_cpu_ram_processes": "En çok CPU ve RAM kullanan programları göster",
+    "sys_performance_bottleneck": "Bilgisayarım yavaşladı, performans darboğazını incele",
+    "sys_power_profile_manage": "Mevcut güç profilini kontrol et",
+    "sys_failed_services_check": "Hata veren sistem servislerini listele",
+    "sys_crash_coredump_analyze": "Son uygulama çökme günlüklerini incele",
+    "net_dns_connectivity_diag": "İnternet bağlantısı ve DNS gecikmesini kontrol et",
+    "net_wifi_interface_inspect": "Wi-Fi ve aktif ağ bağlantısı durumumu göster",
+    "audio_pipewire_output_diag": "Hoparlörden ses gelmiyor, ses çıkışını kontrol et",
+    "audio_microphone_input_check": "Mikrofonum algılanmıyor, ses giriş aygıtlarını denetle",
+    "hw_bluetooth_troubleshoot": "Bluetooth servisi ve bağlı aygıtların durumunu kontrol et",
+    "hw_usb_peripheral_inspect": "Bilgisayara bağlı USB aygıtlarını listele",
+    "hw_display_refresh_scaling": "Monitör çözünürlüğü, yenileme hızı ve ölçekleme durumunu göster",
+    "hw_full_inventory_inspect": "Bilgisayarımın işlemci, ekran kartı ve bellek donanım bilgilerini göster",
+    "desk_inspect_current_setup": "Mevcut KDE masaüstü tema ve panel ayarlarımı incele",
+    "desk_dark_light_theme": "Masaüstünü koyu temaya geçir ve vurgu rengini mavi yap",
+    "desk_panel_position_height": "Görev çubuğunun yüksekliğini ve konumunu ayarla",
+    "desk_pin_unpin_taskbar": "Brave tarayıcıyı görev çubuğuna sabitle",
+    "desk_widgets_manage": "Panele sistem izleyici widget'ı ekle",
+    "desk_wallpaper_and_splash": "Masaüstü duvar kâğıdını değiştir",
+    "desk_animations_effects": "Masaüstü pencere animasyonlarını biraz hızlandır",
+    "desk_kwin_window_rules_decoration": "Pencere dekorasyonu ve KWin kurallarını incele",
+    "desk_kwin_screen_edges_corners": "KDE ekran köşesi ve kenar döşeme ayarlarını kontrol et",
+    "desk_wayland_xwayland_troubleshoot": "Wayland pencere ölçekleme ve bulanıklık sorununu incele",
+    "desk_undo_customization": "Son yaptığım masaüstü tema değişikliğini geri al",
+    "game_gpu_driver_vulkan_check": "Ekran kartı sürücüm ve Vulkan desteği düzgün çalışıyor mu?",
+    "game_steam_library_check": "Steam kurulumumu ve oyun kütüphanemi kontrol et",
+    "game_proton_compatibility_guide": "Bu Windows oyunu Steam Proton ile Linux'ta çalışır mı?",
+    "game_launch_troubleshooting": "Açılmayan veya çöken oyunun nedenini incele",
+    "game_fps_performance_tools": "Oyunlarda FPS göstergesi ve GameMode durumunu kontrol et",
+    "game_non_steam_launchers": "Epic Games ve GOG oyunlarını Linux'ta nasıl oynarım?",
+    "game_controller_gamepad_check": "Bağlı oyun kolu algılanıyor mu kontrol et",
+    "game_wayland_fullscreen_hdr": "Wayland tam ekran oyun ve VRR/Hz durumunu incele",
+    "sec_guardian_status_check": "Muhafız güvenlik ve koruma durumunu kontrol et",
+    "sec_malware_file_scan": "İndirilenler klasöründeki bu dosyayı güvenle tara",
+    "sec_snapshot_backup_status": "Sistem anlık görüntü ve yedekleme durumumu kontrol et",
+    "sec_external_backup_guide": "Kişisel dosyalarım için güvenli harici yedekleme planı hazırla",
+    "sec_system_recovery_guide": "Açılmayan Linux sistemini snapshot ile nasıl kurtarırım?",
+    "sec_permissions_sudo_safety": "İnternetten bulduğum bu komutun güvenlik riskini değerlendir",
+    "sec_firewall_network_ports": "Güvenlik duvarı durumunu ve açık yerel ağ portlarını kontrol et",
+    "sec_portal_wayland_health": "Wayland masaüstü izinleri ve XDG Portal sağlığını kontrol et",
+    "doc_compare_two": "Bu iki belge arasındaki farkları karşılaştır",
+    "doc_meeting_notes": "Bu toplantı notundan özet tutanak ve yapılacaklar listesi çıkar",
+    "doc_translate_preserve": "Bu belgeyi biçimini bozmadan İngilizceye çevir",
+    "data_table_analyze": "Bu CSV tablosundaki temel istatistikleri ve hataları incele",
+    "files_duplicate_report": "Belgeler klasöründeki yinelenen dosyaları raporla",
+    "files_organize_folder": "İndirilenler klasörünü dosya türlerine göre düzenleme planı hazırla",
+    "code_review_file": "Bu kod dosyasını hata ve güvenlik açısından gözden geçir",
+    "code_write_tests": "Bu Python modülü için birim testleri yaz",
+    "dev_dependency_audit": "Proje bağımlılıklarındaki güvenlik açıklarını denetle",
+}
+
+
+def classify_skill_user_category(skill: dict[str, Any]) -> tuple[str, str]:
+    """Map any skill (mandatory core, bundled, or learned) to one of the 6 plain-Turkish user categories."""
+    slug = str(skill.get("slug") or "").strip().lower()
+    if skill.get("is_mandatory_core") or skill.get("origin") == "mandatory_core" or slug in MANDATORY_CORE_SLUGS:
+        return "core_system", USER_SKILL_CATEGORY_MAP["core_system"]
+
+    explicit_key = str(skill.get("user_category_key") or "").strip().lower()
+    if explicit_key in USER_SKILL_CATEGORY_MAP:
+        return explicit_key, USER_SKILL_CATEGORY_MAP[explicit_key]
+
+    cat = str(skill.get("category") or "").strip().lower()
+    caps = {str(c).strip().lower() for c in (skill.get("allowed_capabilities") or [])}
+    tags = {str(t).strip().lower() for t in (skill.get("domain_tags") or [])}
+    blob = normalize_turkish_text(f"{slug} {skill.get('title_tr', '')} {skill.get('description_tr', '')}")
+
+    # 1. Araştırma ve haberler
+    if (
+        slug in ("game_proton_compatibility_guide", "dev_dependency_audit")
+        or any(c.startswith(("web.", "news.", "research.")) for c in caps)
+        or bool(tags & {"research", "news", "web", "haber"})
+        or slug.startswith(("research_", "news_", "web_"))
+        or re.search(r"\b(?:haber|arastirma|kaynak\s+dogrula|internet\s+arastirma)\b", blob)
+    ):
+        return "research_news", USER_SKILL_CATEGORY_MAP["research_news"]
+
+    # 2. Masaüstü ve tarayıcı
+    if (
+        cat == "desktop_customization"
+        or slug in ("linux_launch_or_switch_app", "win_alt_browser_comms", "game_wayland_fullscreen_hdr", "hw_display_refresh_scaling")
+        or slug.startswith(("kde_", "desktop_", "browser_", "desk_", "clipboard_", "interaction_"))
+        or any(c.startswith(("desktop.", "browser.")) for c in caps)
+    ):
+        return "desktop_browser", USER_SKILL_CATEGORY_MAP["desktop_browser"]
+
+    # 3. Dosya ve belge işlemleri
+    if (
+        cat == "documents_files_code"
+        or slug in (
+            "win_alt_office_suite", "win_alt_archive_pdf", "win_alt_photo_graphics",
+            "win_alt_video_audio_edit", "win_alt_media_players", "win_alt_dev_notepad",
+        )
+        or slug.startswith(("doc_", "office_", "files_", "data_", "code_"))
+        or any(c.startswith(("office.", "files.")) for c in caps)
+    ):
+        return "files_documents", USER_SKILL_CATEGORY_MAP["files_documents"]
+
+    # 4. Sistem ve güvenlik
+    if (
+        cat in ("security_backup_recovery", "packages_apps", "package_troubleshoot", "system_health_perf", "gaming_drivers")
+        or slug == "win_alt_run_windows_apps"
+        or slug.startswith(("sec_", "pkg_", "sys_", "packages_", "guardian_", "game_"))
+        or any(c.startswith(("packages.", "guardian.", "system.")) for c in caps)
+    ):
+        return "system_security", USER_SKILL_CATEGORY_MAP["system_security"]
+
+    # 5. Temel sistem becerileri (donanım, ses, ağ tanılaması)
+    if cat == "network_audio_hw" or slug.startswith(("net_", "audio_", "hw_")):
+        return "core_system", USER_SKILL_CATEGORY_MAP["core_system"]
+
+    # 6. Kişisel beceriler (sonradan öğrenilen kişisel iş akışları)
+    return "personal_skills", USER_SKILL_CATEGORY_MAP["personal_skills"]
+
+
+def classify_skill_protection(skill: dict[str, Any]) -> tuple[str, str]:
+    """Classify a skill into `mandatory_core`, `protected_valuable`, or `cleanable`."""
+    slug = str(skill.get("slug") or "").strip().lower()
+    if skill.get("is_mandatory_core") or skill.get("origin") == "mandatory_core" or slug in MANDATORY_CORE_SLUGS:
+        return "mandatory_core", PROTECTION_LABELS_TR["mandatory_core"]
+
+    if bool(skill.get("pinned")) or bool(skill.get("protected")):
+        return "protected_valuable", PROTECTION_LABELS_TR["protected_valuable"]
+
+    cat = str(skill.get("category") or "").strip().lower()
+    if (
+        slug in _VALUABLE_SKILL_SLUGS
+        or cat in _VALUABLE_SKILL_CATEGORIES
+        or bool(skill.get("is_bundled"))
+    ):
+        return "protected_valuable", PROTECTION_LABELS_TR["protected_valuable"]
+
+    # Learned skills in valuable domains stay protected_valuable while healthy
+    status = str(skill.get("status") or "active").strip().lower()
+    if status not in ("deprecated", "tampered", "archived"):
+        u_key, _ = classify_skill_user_category(skill)
+        blob = normalize_turkish_text(f"{slug} {skill.get('title_tr', '')} {skill.get('description_tr', '')}")
+        if u_key in ("research_news", "system_security", "files_documents") or re.search(
+            r"\b(?:kurtarma|guvenlik|hata\s+coz|belge|haber|arastirma)\b", blob
+        ):
+            return "protected_valuable", PROTECTION_LABELS_TR["protected_valuable"]
+
+    return "cleanable", PROTECTION_LABELS_TR["cleanable"]
+
+
+def generate_skill_example_command(skill: dict[str, Any]) -> str:
+    """Return a natural plain-Turkish example user command for a skill."""
+    explicit = str(skill.get("example_command_tr") or "").strip()
+    if explicit:
+        return explicit
+    slug = str(skill.get("slug") or "").strip().lower()
+    if slug in _EXAMPLE_COMMANDS_BY_SLUG:
+        return _EXAMPLE_COMMANDS_BY_SLUG[slug]
+    title = str(skill.get("title_tr") or "").strip()
+    if title:
+        low_title = title[0].lower() + title[1:]
+        return f"«{low_title}» işlemini benim için uygula"
+    return "Bu beceriyi uygun görevde uygula"
+
+
+def build_skill_plain_fields(skill: dict[str, Any]) -> dict[str, Any]:
+    """Build user-friendly category, plain summary, example command, and 3-tier protection metadata."""
+    u_key, u_label = classify_skill_user_category(skill)
+    prot_tier, prot_label = classify_skill_protection(skill)
+    plain_sum = str(skill.get("plain_summary_tr") or skill.get("description_tr") or "").strip()
+    # Clean any stray markdown backticks for crisp UI readability
+    plain_sum = re.sub(r"`([^`]+)`", r"\1", plain_sum)
+    example_cmd = generate_skill_example_command(skill)
+    is_core = prot_tier == "mandatory_core"
+    is_bundled = bool(skill.get("is_bundled"))
+    can_perm_delete = bool(
+        not is_core
+        and not is_bundled
+        and not bool(skill.get("pinned"))
+        and not bool(skill.get("protected"))
+    )
+    return {
+        "user_category_key": u_key,
+        "user_category_tr": u_label,
+        "plain_summary_tr": plain_sum,
+        "example_command_tr": example_cmd,
+        "protection_tier": prot_tier,
+        "protection_label_tr": prot_label,
+        "is_mandatory_core": is_core,
+        "can_disable": not is_core,
+        "can_permanently_delete": can_perm_delete,
+    }
 
 
 # Question and filler words say how something is asked, not what it is about.
@@ -275,7 +633,52 @@ class BundledSkillLibrary:
         adapted["content_md"] = (
             str(evo.get("content_md")) if (evo and evo.get("content_md")) else self.render_markdown(adapted)
         )
+        adapted.update(build_skill_plain_fields(adapted))
         return adapted
+
+    def list_core_skills(self) -> list[dict[str, Any]]:
+        """Return the 10 mandatory core skills (never deletable by automatic or manual cleanup)."""
+        out: list[dict[str, Any]] = []
+        for item in MANDATORY_CORE_SKILLS:
+            entry = {
+                "slug": item["slug"],
+                "category": "core_system",
+                "category_tr": "Temel sistem becerileri",
+                "title_tr": item["title_tr"],
+                "description_tr": item["plain_summary_tr"],
+                "plain_summary_tr": item["plain_summary_tr"],
+                "example_command_tr": item["example_command_tr"],
+                "min_mode": item["min_mode"],
+                "allowed_capabilities": list(item["allowed_capabilities"]),
+                "preconditions": ["Yaver çalışma ortamı etkin olmalı."],
+                "verification": ["İşlem sonucu sistem veya arayüz durumuyla doğrulanır."],
+                "rollback_tr": "Zorunlu temel beceridir; devre dışı bırakılamaz ve silinemez.",
+                "execution_mode": "core_builtin",
+                "execution_mode_tr": "Zorunlu Çekirdek Yetenek",
+                "verified_on_current_os": True,
+                "verification_tier": "verified",
+                "verification_badge_tr": "Zorunlu temel beceri (korunur)",
+                "origin": "mandatory_core",
+                "origin_badge_tr": "Zorunlu Temel Beceri",
+                "is_mandatory_core": True,
+                "is_bundled": False,
+                "is_evolved": False,
+                "version": 1,
+                "status": "active",
+                "integrity_ok": True,
+                "success_count": 0,
+                "failure_count": 0,
+                "consecutive_failures": 0,
+                "confidence": 0.99,
+                "provider_origin": "core",
+                "needs_revalidation": False,
+                "revalidation_reason_tr": "",
+                "updated_at": 0.0,
+                "created_at": 0.0,
+            }
+            entry.update(build_skill_plain_fields(entry))
+            out.append(entry)
+        return out
 
     def list_adapted(
         self,

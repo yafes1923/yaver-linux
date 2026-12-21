@@ -45,7 +45,12 @@ DEFAULTS = {'selectedMode':'Sadece Öneri','selectedModel':'','chatProvider':'co
                 'upcoming_reminders':True,'game_deferred_jobs':True,
             },
             'inputDevice': '', 'outputDevice': '', 'outputRouting': 'system', 'autoLocation': False, 'autoOpenApps': False, 'searchEndpoint': DEFAULT_SEARCH_ENDPOINT,
-            'statusOrbEnabled': True, 'statusOrbSize': 'normal', 'statusOrbHideInGames': True, 'statusOrbPosition': {}}
+            'statusOrbEnabled': True, 'statusOrbSize': 'normal', 'statusOrbHideInGames': True, 'statusOrbPosition': {},
+            'learningAutoEnabled': True, 'learningManualPaused': False, 'learningManualPauseReason': '',
+            'learningPauseInGames': True, 'learningPauseOnHighRam': True, 'learningPauseOnHighCpu': True,
+            'learningAutoMergeDuplicates': True, 'learningAutoEvaluateLowSuccess': True,
+            'learningAutoCleanUnused': True, 'learningAutoPermanentDelete': False,
+            'learningArchiveRetentionDays': 30, 'learningUnusedEvalDays': 90}
 
 
 class Preferences:
@@ -119,6 +124,7 @@ class Preferences:
         self._validate_search_order(self.values)
         self._validate_background(self.values)
         self._validate_status_orb(self.values)
+        self._validate_learning_prefs(self.values)
         if isinstance(loaded_data, dict):
             self._disk_needs_sync = any(
                 loaded_data.get(k) != self.values[k] for k in loaded_data if k in self.values
@@ -226,6 +232,35 @@ class Preferences:
         except (TypeError, ValueError):
             values['statusOrbPosition'] = {}
 
+    @staticmethod
+    def _validate_learning_prefs(values):
+        for bk, default in (
+            ('learningAutoEnabled', True),
+            ('learningManualPaused', False),
+            ('learningPauseInGames', True),
+            ('learningPauseOnHighRam', True),
+            ('learningPauseOnHighCpu', True),
+            ('learningAutoMergeDuplicates', True),
+            ('learningAutoEvaluateLowSuccess', True),
+            ('learningAutoCleanUnused', True),
+            ('learningAutoPermanentDelete', False),
+        ):
+            values[bk] = bool(values.get(bk, default))
+        reason = values.get('learningManualPauseReason', '')
+        if not isinstance(reason, str):
+            reason = ''
+        values['learningManualPauseReason'] = ''.join(c for c in reason.strip() if ord(c) >= 32)[:160]
+        try:
+            ret_days = int(values.get('learningArchiveRetentionDays', 30))
+        except (TypeError, ValueError):
+            ret_days = 30
+        values['learningArchiveRetentionDays'] = max(7, min(365, ret_days))
+        try:
+            eval_days = int(values.get('learningUnusedEvalDays', 90))
+        except (TypeError, ValueError):
+            eval_days = 90
+        values['learningUnusedEvalDays'] = max(30, min(730, eval_days))
+
     def set(self, **values):
         updated=dict(self.values)
         updated.update({k: v for k, v in values.items() if k in DEFAULTS})
@@ -271,6 +306,7 @@ class Preferences:
         self._validate_search_order(updated)
         self._validate_background(updated)
         self._validate_status_orb(updated)
+        self._validate_learning_prefs(updated)
         if updated == self.values and self.path.is_file() and not self._disk_needs_sync:
             return
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

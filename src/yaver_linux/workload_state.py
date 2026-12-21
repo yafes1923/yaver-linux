@@ -343,6 +343,7 @@ def reset_cache() -> None:
         _LAST_CPU_TOTALS = None
     with _DEFERRED_LOCK:
         _DEFERRED_JOBS.clear()
+    _DEFAULT_LEARNING_GUARD.reset()
 
 
 def apply_background_priority(nice_inc: int = 12) -> None:
@@ -1012,3 +1013,314 @@ def game_mode_status_summary(
         "resource_snapshot": resources,
         "policy_note_tr": GAME_MODE_POLICY_NOTE_TR,
     }
+
+
+# ---------------------------------------------------------------------------
+# Learning Resource Guard — MemAvailable-based hysteresis & manual/auto separation
+# ---------------------------------------------------------------------------
+
+LEARNING_PAUSE_MEM_AVAIL_PCT = 20.0
+LEARNING_RESUME_MEM_AVAIL_PCT = 28.0
+LEARNING_PAUSE_CPU_PCT = 85.0
+LEARNING_RESUME_CPU_PCT = 70.0
+
+LEARNING_STATE_LABELS_TR: dict[str, str] = {
+    "active": "Etkin",
+    "auto_paused": "Kaynak/oyun nedeniyle otomatik duraklatıldı",
+    "manually_paused": "Elle duraklatıldı",
+    "manually_off": "Öğrenme kapalı",
+}
+
+GUARDIAN_UNAFFECTED_NOTE_TR = (
+    "Zorunlu Muhafız güvenlik izlemesi öğrenme ayarlarıyla kapatılmaz; her zaman etkin kalır."
+)
+
+
+def read_mem_available_pct(*, proc_root: Path = Path("/proc")) -> dict[str, Any]:
+    """Read real Linux MemAvailable percentage from /proc/meminfo (page cache is NOT counted as RAM pressure)."""
+    info = _read_ram_info(Path(proc_root))
+    total_mib = info.get("total_mib")
+    avail_mib = info.get("available_mib")
+    avail_pct: float | None = None
+    if total_mib is not None and avail_mib is not None and total_mib > 0:
+        avail_pct = round(max(0.0, min(100.0, (avail_mib / total_mib) * 100.0)), 1)
+    return {
+        "total_mib": total_mib,
+        "available_mib": avail_mib,
+        "mem_available_pct": avail_pct,
+        "used_pct": info.get("used_pct"),
+    }
+
+
+def _extract_learning_prefs(prefs: Any) -> dict[str, Any]:
+    if prefs is None:
+        return {}
+    if isinstance(prefs, dict):
+        return dict(prefs)
+    vals = getattr(prefs, "values", None)
+    if isinstance(vals, dict):
+        return dict(vals)
+    return {}
+
+
+class LearningResourceGuard:
+    """Hysteresis resource gate for learning & background maintenance.
+
+    Strictly separates:
+    - `manually_off` (learningAutoEnabled=False): NEVER auto-resumes.
+    - `manually_paused` (learningManualPaused=True): NEVER auto-resumes.
+    - `auto_paused` (game / MemAvailable < 20% / CPU > 85%): holds until
+      MemAvailable > 28% AND CPU < 70% AND game + cooldown ended, then auto-resumes.
+    - `active`: learning allowed.
+    Real-time Guardian (`Muhafız`) security monitoring is NEVER affected or disabled.
+    """
+
+    def __init__(
+        self,
+        *,
+        pause_mem_avail_pct: float = LEARNING_PAUSE_MEM_AVAIL_PCT,
+        resume_mem_avail_pct: float = LEARNING_RESUME_MEM_AVAIL_PCT,
+        pause_cpu_pct: float = LEARNING_PAUSE_CPU_PCT,
+        resume_cpu_pct: float = LEARNING_RESUME_CPU_PCT,
+    ) -> None:
+        self.pause_mem_avail_pct = float(pause_mem_avail_pct)
+        self.resume_mem_avail_pct = float(resume_mem_avail_pct)
+        self.pause_cpu_pct = float(pause_cpu_pct)
+        self.resume_cpu_pct = float(resume_cpu_pct)
+        self._lock = threading.Lock()
+        self._auto_paused = False
+        self._last_pause_reason = ""
+
+    def reset(self) -> None:
+        with self._lock:
+            self._auto_paused = False
+            self._last_pause_reason = ""
+
+    def evaluate(
+        self,
+        prefs: Any = None,
+        *,
+        mem_available_pct: float | None = None,
+        cpu_pct: float | None = None,
+        gaming: bool | None = None,
+        cooldown_active: bool | None = None,
+        active_games: list[str] | None = None,
+        proc_root: Path = Path("/proc"),
+        sample_live: bool = True,
+    ) -> dict[str, Any]:
+        p = _extract_learning_prefs(prefs)
+        auto_enabled = bool(p.get("learningAutoEnabled", True))
+        manual_paused = bool(p.get("learningManualPaused", False))
+        manual_reason = str(p.get("learningManualPauseReason") or "").strip()
+        pause_in_games = bool(p.get("learningPauseInGames", True))
+        pause_on_ram = bool(p.get("learningPauseOnHighRam", True))
+        pause_on_cpu = bool(p.get("learningPauseOnHighCpu", True))
+
+        # Sample live telemetry if not explicitly provided
+        eff_mem_pct = mem_available_pct
+        eff_cpu_pct = cpu_pct
+        eff_gaming = gaming
+        eff_cooldown = cooldown_active
+        eff_games = list(active_games) if active_games is not None else []
+
+        if sample_live:
+            if eff_mem_pct is None:
+                eff_mem_pct = read_mem_available_pct(proc_root=proc_root).get("mem_available_pct")
+            if eff_cpu_pct is None:
+                eff_cpu_pct = _read_cpu_info(Path(proc_root)).get("usage_pct")
+            if eff_gaming is None or eff_cooldown is None:
+                wl = detect_workload()
+                if eff_gaming is None:
+                    eff_gaming = bool(wl.get("gaming"))
+                if eff_cooldown is None:
+                    eff_cooldown = bool(wl.get("cooldown_active"))
+                if not eff_games:
+                    eff_games = list(wl.get("active_games") or [])
+        else:
+            eff_gaming = bool(eff_gaming)
+            eff_cooldown = bool(eff_cooldown)
+
+        base_metrics = {
+            "auto_enabled": auto_enabled,
+            "manual_paused": manual_paused,
+            "mem_available_pct": round(float(eff_mem_pct), 1) if eff_mem_pct is not None else None,
+            "cpu_pct": round(float(eff_cpu_pct), 1) if eff_cpu_pct is not None else None,
+            "gaming": bool(eff_gaming),
+            "cooldown_active": bool(eff_cooldown),
+            "active_games": eff_games,
+            "guardian_always_active": True,
+            "guardian_affected": False,
+            "guardian_note_tr": GUARDIAN_UNAFFECTED_NOTE_TR,
+        }
+
+        # 1. Master manual OFF — NEVER auto-resumes even when system is idle
+        if not auto_enabled:
+            with self._lock:
+                self._auto_paused = False
+            return {
+                **base_metrics,
+                "state": "manually_off",
+                "allowed": False,
+                "auto_resume_allowed": False,
+                "state_label_tr": LEARNING_STATE_LABELS_TR["manually_off"],
+                "pause_reason_tr": "Otomatik öğrenme kullanıcı tarafından kapatıldı; elle açılana kadar başlatılmaz.",
+            }
+
+        # 2. Manual temporary pause — NEVER auto-resumes when RAM/CPU/game recover
+        if manual_paused:
+            with self._lock:
+                self._auto_paused = False
+            reason_tr = manual_reason or "Kullanıcı tarafından geçici olarak duraklatıldı; devam ettirilene kadar bekleniyor."
+            return {
+                **base_metrics,
+                "state": "manually_paused",
+                "allowed": False,
+                "auto_resume_allowed": False,
+                "state_label_tr": LEARNING_STATE_LABELS_TR["manually_paused"],
+                "pause_reason_tr": reason_tr,
+            }
+
+        # 3. Resource / game automatic pause with hysteresis
+        trigger_reasons: list[str] = []
+        if pause_in_games and eff_gaming:
+            gname = ", ".join(eff_games[:2])
+            trigger_reasons.append(f"Oyun etkin ({gname})" if gname else "Oyun etkin")
+        if pause_on_ram and eff_mem_pct is not None and float(eff_mem_pct) < self.pause_mem_avail_pct:
+            trigger_reasons.append(
+                f"Kullanılabilir bellek düşük (%{float(eff_mem_pct):.0f} < %{self.pause_mem_avail_pct:.0f})"
+            )
+        if pause_on_cpu and eff_cpu_pct is not None and float(eff_cpu_pct) > self.pause_cpu_pct:
+            trigger_reasons.append(
+                f"İşlemci kullanımı yüksek (%{float(eff_cpu_pct):.0f} > %{self.pause_cpu_pct:.0f})"
+            )
+
+        with self._lock:
+            if trigger_reasons:
+                self._auto_paused = True
+                self._last_pause_reason = "; ".join(trigger_reasons) + "."
+            elif self._auto_paused:
+                # Hysteresis: remain paused until ALL resume thresholds clear
+                hold_reasons: list[str] = []
+                if pause_in_games and (eff_gaming or eff_cooldown):
+                    hold_reasons.append(
+                        "Oyun sonrası sakinleşme penceresi sürüyor"
+                        if eff_cooldown and not eff_gaming
+                        else "Oyun etkin"
+                    )
+                if pause_on_ram and eff_mem_pct is not None and float(eff_mem_pct) <= self.resume_mem_avail_pct:
+                    hold_reasons.append(
+                        f"Kullanılabilir belleğin %{self.resume_mem_avail_pct:.0f} üzerine çıkması bekleniyor "
+                        f"(şu an %{float(eff_mem_pct):.0f})"
+                    )
+                if pause_on_cpu and eff_cpu_pct is not None and float(eff_cpu_pct) >= self.resume_cpu_pct:
+                    hold_reasons.append(
+                        f"İşlemci yükünün %{self.resume_cpu_pct:.0f} altına inmesi bekleniyor "
+                        f"(şu an %{float(eff_cpu_pct):.0f})"
+                    )
+                if hold_reasons:
+                    self._last_pause_reason = "; ".join(hold_reasons) + "."
+                else:
+                    self._auto_paused = False
+                    self._last_pause_reason = ""
+
+            if self._auto_paused:
+                return {
+                    **base_metrics,
+                    "state": "auto_paused",
+                    "allowed": False,
+                    "auto_resume_allowed": True,
+                    "state_label_tr": LEARNING_STATE_LABELS_TR["auto_paused"],
+                    "pause_reason_tr": self._last_pause_reason or "Sistem kaynakları yoğun olduğu için otomatik duraklatıldı.",
+                }
+
+        return {
+            **base_metrics,
+            "state": "active",
+            "allowed": True,
+            "auto_resume_allowed": True,
+            "state_label_tr": LEARNING_STATE_LABELS_TR["active"],
+            "pause_reason_tr": "",
+        }
+
+
+_DEFAULT_LEARNING_GUARD = LearningResourceGuard()
+
+
+def evaluate_learning_resource_gate(
+    prefs: Any = None,
+    *,
+    guard: LearningResourceGuard | None = None,
+    mem_available_pct: float | None = None,
+    cpu_pct: float | None = None,
+    gaming: bool | None = None,
+    cooldown_active: bool | None = None,
+    active_games: list[str] | None = None,
+    proc_root: Path = Path("/proc"),
+    sample_live: bool = True,
+) -> dict[str, Any]:
+    """Evaluate learning resource & manual pause gate with hysteresis."""
+    g = guard or _DEFAULT_LEARNING_GUARD
+    return g.evaluate(
+        prefs,
+        mem_available_pct=mem_available_pct,
+        cpu_pct=cpu_pct,
+        gaming=gaming,
+        cooldown_active=cooldown_active,
+        active_games=active_games,
+        proc_root=proc_root,
+        sample_live=sample_live,
+    )
+
+
+def learning_runtime_status(
+    prefs: Any = None,
+    *,
+    guard: LearningResourceGuard | None = None,
+    mem_available_pct: float | None = None,
+    cpu_pct: float | None = None,
+    gaming: bool | None = None,
+    cooldown_active: bool | None = None,
+    active_games: list[str] | None = None,
+    proc_root: Path = Path("/proc"),
+    sample_live: bool = True,
+) -> dict[str, Any]:
+    """Return full runtime status (`active` | `auto_paused` | `manually_paused` | `manually_off`)."""
+    return evaluate_learning_resource_gate(
+        prefs,
+        guard=guard,
+        mem_available_pct=mem_available_pct,
+        cpu_pct=cpu_pct,
+        gaming=gaming,
+        cooldown_active=cooldown_active,
+        active_games=active_games,
+        proc_root=proc_root,
+        sample_live=sample_live,
+    )
+
+
+def is_learning_allowed(
+    prefs: Any = None,
+    *,
+    guard: LearningResourceGuard | None = None,
+    mem_available_pct: float | None = None,
+    cpu_pct: float | None = None,
+    gaming: bool | None = None,
+    cooldown_active: bool | None = None,
+    active_games: list[str] | None = None,
+    proc_root: Path = Path("/proc"),
+    sample_live: bool = True,
+) -> bool:
+    """Return True iff learning is currently allowed (neither manually off/paused nor auto-paused)."""
+    return bool(
+        evaluate_learning_resource_gate(
+            prefs,
+            guard=guard,
+            mem_available_pct=mem_available_pct,
+            cpu_pct=cpu_pct,
+            gaming=gaming,
+            cooldown_active=cooldown_active,
+            active_games=active_games,
+            proc_root=proc_root,
+            sample_live=sample_live,
+        ).get("allowed")
+    )

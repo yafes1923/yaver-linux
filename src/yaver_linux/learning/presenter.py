@@ -22,6 +22,7 @@ from ..plain_turkish import (
     humanize_workload,
     strip_technical_jargon,
 )
+from .store import PROTECTION_LABELS_TR, classify_lesson_protection
 
 # Minimum measurements before profiles may claim a settled "normal" / "fast" conclusion
 MIN_GUARDIAN_BASELINE_SAMPLES = 5
@@ -462,12 +463,69 @@ def present_lesson(
     if q_reason_raw:
         tech_lines.append(f"Ham engel nedeni: {q_reason_raw}")
 
+    prot_tier = str(les.get("protection_tier") or classify_lesson_protection(les))
+    prot_label = str(les.get("protection_label_tr") or PROTECTION_LABELS_TR.get(prot_tier, "Temizlenebilir"))
+    is_protected = bool(les.get("protected"))
+    can_perm_delete = bool(
+        prot_tier != "mandatory_core"
+        and not bool(les.get("pinned"))
+        and not is_protected
+    )
+
+    last_used_ts = max(float(les.get("last_used_at") or 0.0), float(u.get("last_episode_at") or 0.0))
+    last_used_tr = fmt_ts_tr(last_used_ts) if last_used_ts > 0 else "Henüz kullanılmadı"
+
+    kind_l = str(les.get("kind") or "").strip().lower()
+    status_l = str(les.get("status") or "").strip().lower()
+    if status_l == "quarantined":
+        plain_benefit_tr = "Güvenlik süzgecinden geçemediği için kullanılmaz; sistem güvenliğini korur."
+    elif kind_l == "user_correction":
+        plain_benefit_tr = "Sizin çalışma tarzınıza ve belirttiğiniz tercihlere birebir uyum sağlar."
+    elif kind_l == "alternative_strategy":
+        plain_benefit_tr = "İlk yöntem yetersiz kaldığında zaman kaybetmeden güvenilir alternatife geçmeyi sağlar."
+    elif kind_l in ("tool_error", "app_limitation"):
+        plain_benefit_tr = "Aynı hataya tekrar düşmeyi ve gereksiz denemeleri önler."
+    elif kind_l == "research_finding":
+        plain_benefit_tr = "Resmî ve doğrulanmış kaynaklara dayalı güncel çözüm sunar."
+    else:
+        plain_benefit_tr = "Benzer görevleri daha hızlı ve daha az denemeyle tamamlamaya yardımcı olur."
+    if decided >= 2 and succ_rate_pct is not None and status_l != "quarantined":
+        plain_benefit_tr = f"{plain_benefit_tr} (Gerçek başarı: {success_rate_tr})"
+
+    if status_l == "quarantined":
+        plain_usefulness_tr = "Güvenlik filtresine takıldı · Kullanılmıyor"
+    elif prot_tier == "mandatory_core":
+        plain_usefulness_tr = "Zorunlu temel beceri · Her zaman etkin"
+    elif decided > 0 and succ_rate_pct is not None:
+        if succ_rate_pct >= 75.0:
+            plain_usefulness_tr = f"Yüksek fayda · {success_rate_tr}"
+        elif succ_rate_pct >= 45.0:
+            plain_usefulness_tr = f"Orta fayda · {success_rate_tr}"
+        else:
+            plain_usefulness_tr = f"Düşük başarı · Gözden geçirilmeli ({success_rate_tr})"
+    elif ep_uses > 0 or int(les.get("use_count") or 0) > 0:
+        cnt_u = ep_uses if ep_uses > 0 else int(les.get("use_count") or 0)
+        plain_usefulness_tr = f"Etkin kullanımda · {cnt_u} kez uygulandı"
+    elif bool(les.get("pinned")) or is_protected:
+        plain_usefulness_tr = "Korunan kayıt · Kullanıma hazır"
+    else:
+        plain_usefulness_tr = "Henüz görevlerde denenmedi"
+
     return {
         **les,
+        "protected": is_protected,
+        "protection_tier": prot_tier,
+        "protection_label_tr": prot_label,
+        "can_permanently_delete": can_perm_delete,
         "raw_title_tr": raw_title,
         "raw_lesson_tr": raw_body,
         "raw_alternative_tr": raw_alt,
         "display_title_tr": display_title,
+        "plain_what_learned_tr": what_learned,
+        "plain_benefit_tr": plain_benefit_tr,
+        "plain_when_used_tr": how_used,
+        "plain_usefulness_tr": plain_usefulness_tr,
+        "last_used_tr": last_used_tr,
         "what_learned_tr": what_learned,
         "why_learned_tr": why_learned,
         "how_used_tr": how_used,
@@ -1127,4 +1185,90 @@ def present_measurable_stats(
         "stale_lessons": stale_out,
         "duration_saved_pct": dur_pct,
         "token_saved_pct": tok_pct,
+    }
+
+
+def build_learning_trend_summary(
+    episodes: list[dict[str, Any]],
+    presented_lessons: list[dict[str, Any]],
+    *,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Build real 7d/30d trend summary, useful/review counts, and recent highlights (zero fabrication)."""
+    now = float(now_ts if now_ts is not None else datetime.now().timestamp())
+    c7 = now - 7 * 86400.0
+    c30 = now - 30 * 86400.0
+
+    def _window_stats(cutoff: float) -> dict[str, Any]:
+        eps = [e for e in episodes if float(e.get("created_at") or 0.0) >= cutoff]
+        les = [l for l in presented_lessons if float(l.get("updated_at") or l.get("created_at") or 0.0) >= cutoff]
+        succ = sum(
+            1 for e in eps
+            if str(e.get("outcome_class") or "") in ("first_attempt_success", "recovered_success")
+            and not bool(e.get("user_corrected"))
+        )
+        decided = sum(
+            1 for e in eps
+            if str(e.get("outcome_class") or "") in ("first_attempt_success", "recovered_success", "failed", "partial")
+            or bool(e.get("user_corrected"))
+        )
+        rate = round((succ / decided) * 100.0, 1) if decided > 0 else None
+        return {
+            "episodes": len(eps),
+            "lessons": len(les),
+            "verifiedSuccesses": succ,
+            "successRatePct": rate,
+            "labelTr": f"{len(eps)} görev · {len(les)} ders" + (f" · %{rate:.0f} başarı" if rate is not None else ""),
+        }
+
+    useful_lessons: list[dict[str, Any]] = []
+    review_needed = 0
+    for les in presented_lessons:
+        st = str(les.get("status") or "").strip().lower()
+        val_st = str(les.get("validity_status") or "valid").strip().lower()
+        rate = les.get("success_rate_pct")
+        needs_rev = bool(
+            st in ("candidate", "quarantined")
+            or les.get("is_stale")
+            or les.get("needs_revalidation")
+            or val_st in ("needs_revalidation", "needs_review", "low_success_disabled")
+            or (rate is not None and float(rate) < 50.0)
+        )
+        if needs_rev:
+            review_needed += 1
+        is_useful = bool(
+            st == "active"
+            and not needs_rev
+            and (
+                les.get("pinned")
+                or les.get("protected")
+                or str(les.get("trust_tier") or "") == "user_confirmed"
+                or (int(les.get("success_count") or 0) > 0 and (rate is None or float(rate) >= 60.0))
+                or (float(les.get("confidence") or 0.0) >= 0.65 and int(les.get("failure_count") or 0) == 0)
+            )
+        )
+        if is_useful:
+            useful_lessons.append(les)
+
+    useful_lessons.sort(key=lambda x: float(x.get("updated_at") or x.get("created_at") or 0.0), reverse=True)
+    highlights = [
+        {
+            "id": str(l.get("id") or ""),
+            "title_tr": str(l.get("display_title_tr") or l.get("title_tr") or ""),
+            "plain_what_learned_tr": str(l.get("plain_what_learned_tr") or l.get("what_learned_tr") or ""),
+            "plain_benefit_tr": str(l.get("plain_benefit_tr") or ""),
+            "plain_usefulness_tr": str(l.get("plain_usefulness_tr") or ""),
+            "protection_tier": str(l.get("protection_tier") or "cleanable"),
+            "protection_label_tr": str(l.get("protection_label_tr") or "Temizlenebilir"),
+            "updated_tr": str(l.get("updated_tr") or "—"),
+        }
+        for l in useful_lessons[:4]
+    ]
+
+    return {
+        "last7d": _window_stats(c7),
+        "last30d": _window_stats(c30),
+        "usefulCount": len(useful_lessons),
+        "reviewNeededCount": review_needed,
+        "recentHighlights": highlights,
     }

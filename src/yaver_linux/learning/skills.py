@@ -18,7 +18,12 @@ import shutil
 import time
 from typing import Any
 
-from .bundled_skills import BundledSkillLibrary
+from .bundled_skills import (
+    BundledSkillLibrary,
+    MANDATORY_CORE_SLUGS,
+    USER_SKILL_CATEGORIES,
+    build_skill_plain_fields,
+)
 from .env_adapter import EnvironmentProfile
 from .store import GENERIC_WORKFLOW_STEMS, LearningStore, obsolete_method
 from .turkish_nlp import normalize_turkish_text, tokenize_turkish, turkish_light_stem
@@ -326,11 +331,16 @@ class SkillCompiler:
                 )
         return {"ok": True, "slug": slug, "status": "active"}
 
+    def is_mandatory_core_slug(self, slug: str) -> bool:
+        return str(slug or "").strip().lower() in MANDATORY_CORE_SLUGS
+
     def is_bundled_slug(self, slug: str) -> bool:
         return self.bundled.get_raw(slug) is not None
 
     def set_skill_enabled(self, slug: str, enabled: bool) -> bool:
         clean = str(slug or "").strip().lower()
+        if self.is_mandatory_core_slug(clean):
+            return bool(enabled)
         if self.is_bundled_slug(clean):
             ok = self.store.set_bundled_skill_enabled(clean, bool(enabled))
             # Sync any evolved override row if present
@@ -485,12 +495,15 @@ class SkillCompiler:
         return {"ok": True, "slug": clean}
 
     def delete_skill(self, slug: str) -> bool:
+        clean = str(slug or "").strip().lower()
+        if self.is_mandatory_core_slug(clean):
+            return False
         with self.store._lock:
-            row = self.store._conn.execute("SELECT skill_path FROM learned_skills WHERE slug = ?", (slug,)).fetchone()
+            row = self.store._conn.execute("SELECT skill_path FROM learned_skills WHERE slug = ?", (clean,)).fetchone()
             if row is None:
                 return False
             with self.store._conn:
-                self.store._conn.execute("DELETE FROM learned_skills WHERE slug = ?", (slug,))
+                self.store._conn.execute("DELETE FROM learned_skills WHERE slug = ?", (clean,))
         p = Path(row["skill_path"])
         try:
             if p.parent.is_dir() and p.parent.parent.resolve() == self.skills_root.resolve():
@@ -615,7 +628,7 @@ class SkillCompiler:
             chk = self.verify_skill_integrity(r["slug"])
             integrity_ok = bool(chk.get("ok"))
             os_drifted = r["os_fingerprint"] != self.store.os_fingerprint
-            out.append({
+            item = {
                 "slug": r["slug"],
                 "title_tr": r["title_tr"],
                 "description_tr": r["description_tr"],
@@ -650,9 +663,54 @@ class SkillCompiler:
                 ),
                 "created_at": float(r["created_at"]),
                 "updated_at": float(r["updated_at"]),
-            })
+            }
+            item.update(build_skill_plain_fields(item))
+            out.append(item)
         if include_bundled:
             out.extend(self.list_bundled_skills(only_active=only_active))
+        return out
+
+    def list_core_skills(self) -> list[dict[str, Any]]:
+        """Return the 10 mandatory core skills (never deletable by automatic or manual cleanup)."""
+        return self.bundled.list_core_skills()
+
+    def list_skills_by_category(
+        self,
+        *,
+        only_active: bool = False,
+        search_query: str = "",
+    ) -> list[dict[str, Any]]:
+        """Group mandatory core + bundled + learned skills into the 6 plain-Turkish user categories."""
+        sq = str(search_query or "").strip().casefold()
+        all_items: list[dict[str, Any]] = []
+        all_items.extend(self.list_core_skills())
+        all_items.extend(self.list_bundled_skills(only_active=only_active))
+        all_items.extend(self.list_skills(only_active=only_active, include_bundled=False))
+
+        buckets: dict[str, list[dict[str, Any]]] = {k: [] for k, _ in USER_SKILL_CATEGORIES}
+        for sk in all_items:
+            if sq:
+                hay = (
+                    f"{sk.get('title_tr', '')} {sk.get('plain_summary_tr', '')} "
+                    f"{sk.get('example_command_tr', '')} {sk.get('user_category_tr', '')} "
+                    f"{sk.get('slug', '')}"
+                ).casefold()
+                if sq not in hay:
+                    continue
+            ck = str(sk.get("user_category_key") or "personal_skills")
+            if ck not in buckets:
+                ck = "personal_skills"
+            buckets[ck].append(sk)
+
+        out: list[dict[str, Any]] = []
+        for ck, label in USER_SKILL_CATEGORIES:
+            items = buckets[ck]
+            out.append({
+                "key": ck,
+                "label_tr": label,
+                "count": len(items),
+                "skills": items,
+            })
         return out
 
     def match_skills_for_query(

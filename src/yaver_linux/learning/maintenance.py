@@ -23,7 +23,17 @@ import json
 import time
 from typing import Any
 
-from .store import DEFAULT_SETTINGS, LearningStore, fademem_confidence
+from .store import (
+    BACKUP_MAX_AGE_DAYS,
+    BACKUP_MAX_FILES,
+    BACKUP_MAX_TOTAL_BYTES,
+    DEFAULT_SETTINGS,
+    LearningStore,
+    classify_lesson_protection,
+    fademem_confidence,
+    is_lesson_explicitly_protected,
+    obsolete_method,
+)
 from .turkish_nlp import _TR_STOPWORDS, build_fts_search_text, normalize_turkish_text, turkish_light_stem
 
 
@@ -55,14 +65,8 @@ def _jaccard(a: set[str], b: set[str]) -> float:
 
 
 def _is_protected_lesson(row: dict[str, Any]) -> bool:
-    """User-taught preferences, pinned lessons, and high-value verified lessons are never age-deleted."""
-    if int(row.get("pinned") or 0) == 1:
-        return True
-    if str(row.get("trust_tier") or "") == "user_confirmed":
-        return True
-    if str(row.get("kind") or "") == "user_correction" and str(row.get("status") or "") == "active":
-        return True
-    return False
+    """Mandatory core, pinned, protected=1, user_confirmed, and active user_correction lessons."""
+    return is_lesson_explicitly_protected(row)
 
 
 def _lesson_utility_score(row: dict[str, Any], now_ts: float) -> float:
@@ -447,7 +451,7 @@ class LearningMaintenanceEngine:
                     cleaned += to_drop
 
                 if cadence in ("weekly", "monthly"):
-                    # Active lessons soft cap (default 200) -> archive lowest-value non-protected records
+                    # Active lessons soft cap (default 200) -> archive lowest-value cleanable records only
                     act = [dict(r) for r in c.execute("SELECT * FROM learned_lessons WHERE status='active'").fetchall()]
                     if len(act) > targets["active_lessons"]:
                         act.sort(key=lambda r: _lesson_utility_score(r, now_ts))
@@ -455,7 +459,7 @@ class LearningMaintenanceEngine:
                         for r in act:
                             if overflow <= 0:
                                 break
-                            if _is_protected_lesson(r):
+                            if _is_protected_lesson(r) or classify_lesson_protection(r) != "cleanable":
                                 continue
                             c.execute(
                                 "UPDATE learned_lessons SET status='archived', validity_status='archived', "
@@ -494,32 +498,142 @@ class LearningMaintenanceEngine:
                         cleaned += to_drop
 
                 if cadence == "monthly":
-                    # Clean expired disproven/deprecated records older than 30 days & enforce archived cap (default 1000)
-                    cutoff_30d = now_ts - 30 * 86400.0
-                    cur_del = c.execute(
-                        "DELETE FROM learned_lessons WHERE status='deprecated' AND validity_status='disproven' "
-                        "AND pinned=0 AND trust_tier<>'user_confirmed' AND updated_at < ?",
-                        (cutoff_30d,),
-                    )
-                    cleaned += max(0, cur_del.rowcount)
-
-                    arch_cnt = c.execute(
-                        "SELECT COUNT(*) FROM learned_lessons WHERE status IN ('archived', 'deprecated')"
-                    ).fetchone()[0]
-                    if arch_cnt > targets["archived_lessons"]:
-                        to_drop = arch_cnt - targets["archived_lessons"]
-                        cur_a = c.execute(
-                            "DELETE FROM learned_lessons WHERE id IN ("
-                            "SELECT id FROM learned_lessons WHERE status IN ('archived', 'deprecated') "
-                            "AND pinned=0 AND trust_tier<>'user_confirmed' ORDER BY updated_at ASC LIMIT ?)",
-                            (to_drop,),
-                        )
-                        cleaned += max(0, cur_a.rowcount)
-
-                    # Clean stale tombstones older than 180 days
+                    # Clean stale tombstones older than 180 days (archived lessons are ONLY permanently
+                    # deleted when explicit user opt-in `auto_permanent_delete=True` is enabled!)
                     c.execute("DELETE FROM deleted_tombstones WHERE deleted_at < ?", (now_ts - 180 * 86400.0,))
 
         return {"archived": archived, "cleaned": cleaned}
+
+    def _clean_unused_or_invalid_lessons(
+        self,
+        *,
+        now_ts: float,
+        unused_eval_days: int = 90,
+        app_exists_fn=None,
+    ) -> int:
+        """Archive genuinely non-useful/obsolete/invalid/missing-app cleanable lessons (NEVER solely for age)."""
+        eval_s = max(1, int(unused_eval_days)) * 86400.0
+        archived = 0
+        with self.store._lock:
+            rows = [
+                dict(r) for r in self.store._conn.execute(
+                    "SELECT * FROM learned_lessons WHERE superseded_by='' AND status IN ('active', 'candidate')"
+                ).fetchall()
+            ]
+            with self.store._conn:
+                for r in rows:
+                    if _is_protected_lesson(r):
+                        continue
+                    if classify_lesson_protection(r) != "cleanable":
+                        continue
+                    scope = str(r.get("scope_key") or "").strip()
+                    lesson_tr = str(r.get("lesson_tr") or "")
+                    succ = int(r.get("success_count") or 0)
+                    fail = int(r.get("failure_count") or 0)
+                    uses = int(r.get("use_count") or 0)
+                    last_used = float(r.get("last_used_at") or 0.0)
+                    ref_ts = last_used if last_used > 0 else float(r.get("updated_at") or r.get("created_at") or now_ts)
+                    inactive_s = max(0.0, now_ts - ref_ts)
+
+                    reason = ""
+                    # 1. Missing/removed application scope
+                    if app_exists_fn is not None and scope.lower().startswith("app:"):
+                        app_name = scope.split(":", 1)[1].strip()
+                        if app_name and not app_exists_fn(app_name):
+                            reason = "uygulama_artik_mevcut_degil"
+                    # 2. Obsolete generated tautology or failing alternative
+                    if not reason and obsolete_method(lesson_tr):
+                        reason = "gecerliligini_yitirmis_yontem"
+                    if not reason and str(r.get("kind") or "") == "alternative_strategy" and fail > succ and fail >= 2:
+                        reason = "basarisiz_alternatif_yontem"
+                    # 3. Never used / zero demonstrated benefit over evaluation window (default 90 days)
+                    # NOTE: A lesson with proven usefulness (succ >= 1 and good rate) is NEVER archived solely for age!
+                    if (
+                        not reason
+                        and inactive_s >= eval_s
+                        and succ == 0
+                        and uses == 0
+                    ):
+                        reason = "fayda_saglamayan_kullanilmayan_kayit"
+
+                    if not reason:
+                        continue
+                    self.store._conn.execute(
+                        "UPDATE learned_lessons SET status='archived', validity_status='archived', "
+                        "archived_reason=?, updated_at=? WHERE id=?",
+                        (reason, now_ts, r["id"]),
+                    )
+                    self.store._delete_fts_row(r["id"])
+                    archived += 1
+        return archived
+
+    def _auto_permanently_delete_expired_archive(
+        self,
+        *,
+        now_ts: float,
+        archive_retention_days: int = 30,
+    ) -> int:
+        """Permanently delete expired archived cleanable records ONLY when `auto_permanent_delete=True`.
+
+        NEVER touches `mandatory_core`, `protected_valuable`, `pinned=1`, `protected=1`, or `user_confirmed`.
+        """
+        cutoff = now_ts - max(1, int(archive_retention_days)) * 86400.0
+        deleted = 0
+        with self.store._lock:
+            rows = [
+                dict(r) for r in self.store._conn.execute(
+                    "SELECT * FROM learned_lessons WHERE status IN ('archived', 'deprecated') AND updated_at < ?",
+                    (cutoff,),
+                ).fetchall()
+            ]
+            with self.store._conn:
+                for r in rows:
+                    if _is_protected_lesson(r):
+                        continue
+                    if classify_lesson_protection(r) != "cleanable":
+                        continue
+                    chash = str(r.get("content_hash") or "")
+                    if chash:
+                        self.store._conn.execute(
+                            "INSERT OR REPLACE INTO deleted_tombstones(content_hash, scope_key, deleted_at) VALUES (?, ?, ?)",
+                            (chash, str(r.get("scope_key") or ""), now_ts),
+                        )
+                    self.store._delete_fts_row(r["id"])
+                    self.store._conn.execute("DELETE FROM learned_lessons WHERE id = ?", (r["id"],))
+                    deleted += 1
+        return deleted
+
+    def undo_last_maintenance(self) -> dict[str, Any]:
+        """Restore the pre-maintenance SQLite backup from the most recent completed maintenance run."""
+        runs = self.store.list_maintenance_runs(limit=10, status="completed")
+        target_backup = ""
+        for r in runs:
+            bp = str(r.get("backup_path") or "").strip()
+            if bp:
+                target_backup = bp
+                break
+        if not target_backup:
+            for b in self.store.list_backups(limit=10):
+                name = str(b.get("name") or "")
+                if name.startswith("learning-maint-"):
+                    target_backup = name
+                    break
+        if not target_backup:
+            return {
+                "ok": False,
+                "reason_tr": "Geri alınabilecek bir bakım yedeği bulunamadı.",
+                "summary_tr": "Geri alınabilecek bir bakım yedeği bulunamadı.",
+            }
+        res = self.store.restore_backup(target_backup)
+        if res.get("ok"):
+            return {
+                "ok": True,
+                "restored": res.get("restored", target_backup),
+                "safety_backup": res.get("safety_backup", ""),
+                "summary_tr": f"Son öğrenme bakımı geri alındı (yedek: {target_backup}).",
+            }
+        err = str(res.get("reason") or "Son bakım geri alınamadı.")
+        return {"ok": False, "reason_tr": err, "summary_tr": err}
 
     def prune_invalid_alternative_strategies(self, *, now_ts: float | None = None) -> int:
         """Archive unpinned alternative_strategy lessons whose failed->alt pair is invalid
@@ -553,6 +667,7 @@ class LearningMaintenanceEngine:
         force: bool = False,
         now_ts: float | None = None,
         app_versions: dict[str, str] | None = None,
+        app_exists_fn=None,
     ) -> dict[str, Any]:
         """Run automatic idle-aware learning maintenance (0 LLM tokens, reversible backup first)."""
         now = float(now_ts if now_ts is not None else time.time())
@@ -590,18 +705,43 @@ class LearningMaintenanceEngine:
         except Exception as exc:
             return {"ok": False, "status": "error", "summary_tr": f"Bakım öncesi yedek alınamadı: {exc}"}
 
+        auto_merge = bool(settings.get("auto_merge_duplicates", True))
+        auto_eval_low = bool(settings.get("auto_evaluate_low_success", True))
+        auto_clean_unused = bool(settings.get("auto_clean_unused", True))
+        auto_perm_del = bool(settings.get("auto_permanent_delete", False))
+        unused_eval_days = int(settings.get("unused_eval_days", DEFAULT_SETTINGS["unused_eval_days"]))
+        archive_retention_days = int(settings.get("archive_retention_days", DEFAULT_SETTINGS["archive_retention_days"]))
+
         merged = 0
         updated = 0
         disabled = 0
-        if selected in ("daily", "weekly", "monthly"):
-            merged = self.merge_similar_lessons(now_ts=now)
-            updated, disabled = self._check_disproven_and_revalidation(now_ts=now, app_versions=app_versions)
-            disabled += self.prune_invalid_alternative_strategies(now_ts=now)
-        cap_res = self._enforce_capacity(cadence=selected, now_ts=now)
-        archived = cap_res["archived"] + disabled
-        cleaned = cap_res["cleaned"]
+        unused_archived = 0
+        permanently_deleted = 0
 
-        backups_pruned = 0
+        if selected in ("daily", "weekly", "monthly"):
+            if auto_merge:
+                merged = self.merge_similar_lessons(now_ts=now)
+            if auto_eval_low:
+                updated, disabled = self._check_disproven_and_revalidation(now_ts=now, app_versions=app_versions)
+            disabled += self.prune_invalid_alternative_strategies(now_ts=now)
+
+        if selected == "monthly":
+            if auto_clean_unused:
+                unused_archived = self._clean_unused_or_invalid_lessons(
+                    now_ts=now,
+                    unused_eval_days=unused_eval_days,
+                    app_exists_fn=app_exists_fn,
+                )
+            if auto_perm_del:
+                permanently_deleted = self._auto_permanently_delete_expired_archive(
+                    now_ts=now,
+                    archive_retention_days=archive_retention_days,
+                )
+
+        cap_res = self._enforce_capacity(cadence=selected, now_ts=now)
+        archived = cap_res["archived"] + disabled + unused_archived
+        cleaned = cap_res["cleaned"] + permanently_deleted
+
         with self.store._lock:
             try:
                 self.store._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
@@ -611,8 +751,13 @@ class LearningMaintenanceEngine:
                         self.store._conn.execute("VACUUM;")
             except Exception:
                 pass
-        if selected == "monthly":
-            backups_pruned = self.store.prune_backups(keep=12)
+        # Always enforce bounded undo backups (max 10 files, 30 days, 5 MiB)
+        backups_pruned = self.store.prune_backups(
+            keep=BACKUP_MAX_FILES,
+            max_age_days=BACKUP_MAX_AGE_DAYS,
+            max_total_bytes=BACKUP_MAX_TOTAL_BYTES,
+            now_ts=now,
+        )
 
         cad_tr = {"daily": "Günlük", "weekly": "Haftalık", "monthly": "Aylık"}.get(selected, "Günlük")
         if merged == 0 and updated == 0 and archived == 0 and cleaned == 0:
@@ -637,6 +782,8 @@ class LearningMaintenanceEngine:
             "merged": merged,
             "archived": archived,
             "disabled": disabled,
+            "unused_archived": unused_archived,
+            "permanently_deleted": permanently_deleted,
             "cleaned": cleaned,
             "backups_pruned": backups_pruned,
             "capacity": self.capacity_snapshot(),

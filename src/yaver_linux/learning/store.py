@@ -99,6 +99,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "guardian_baseline_learning": True,
     # Smart Learning V2 soft capacity & automatic idle maintenance targets
     "auto_maintenance_enabled": True,
+    "auto_merge_duplicates": True,
+    "auto_evaluate_low_success": True,
+    "auto_clean_unused": True,
+    "auto_permanent_delete": False,
+    "archive_retention_days": 30,
+    "unused_eval_days": 90,
     "max_active_lessons": 200,
     "max_active_skills": 100,
     "max_pending_lessons": 50,
@@ -125,6 +131,8 @@ _INT_SETTING_BOUNDS: dict[str, tuple[int, int]] = {
     "max_weekly_research_runs": (1, 21),
     "research_max_cpu_pct": (15, 85),
     "research_max_ram_pct": (40, 90),
+    "archive_retention_days": (7, 365),
+    "unused_eval_days": (30, 730),
     "max_active_lessons": (10, 5000),
     "max_active_skills": (10, 2000),
     "max_pending_lessons": (5, 2000),
@@ -132,6 +140,114 @@ _INT_SETTING_BOUNDS: dict[str, tuple[int, int]] = {
     "max_archived_lessons": (50, 50000),
     "max_app_profiles": (10, 5000),
 }
+
+PROTECTION_TIERS: tuple[str, ...] = (
+    "mandatory_core",
+    "protected_valuable",
+    "cleanable",
+)
+
+PROTECTION_LABELS_TR: dict[str, str] = {
+    "mandatory_core": "Zorunlu temel beceri",
+    "protected_valuable": "Değerli ve korunan",
+    "cleanable": "Temizlenebilir",
+}
+
+BACKUP_MAX_FILES: int = 10
+BACKUP_MAX_AGE_DAYS: int = 30
+BACKUP_MAX_TOTAL_BYTES: int = 5 * 1024 * 1024
+
+_VALUABLE_SCOPE_PREFIXES: tuple[str, ...] = (
+    "recovery:",
+    "security:",
+    "guardian:",
+    "guardian.",
+    "news:",
+    "research:",
+    "doc:",
+    "office:",
+    "office.",
+    "system_recovery:",
+    "vuln:",
+    "web.",
+)
+
+_VALUABLE_DOMAIN_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # Sistem hatalarını çözme ve sistem kurtarma
+    re.compile(r"\b(?:sistem\s+(?:hata|ariza|kurtar|onar|coz)|paket\s+(?:hata|bagimlilik|anahtarlik|imza)|servis\s+(?:hata|ariza|cokme)|snapshot|snapper|limine|btrfs\s+kurtar|anlik\s+goruntu)\b"),
+    # Haber toplama & doğrulama ve internet araştırması
+    re.compile(r"\b(?:haber\s+(?:topla|dogrula|kaynak|ozet|tarama)|internet\s+arastirma|web\s+arastirma|kaynak\s+dogrula|coklu\s+kaynak)\b"),
+    # Güvenlik açıklarını değerlendirme
+    re.compile(r"\b(?:guvenlik\s+(?:acig|acik|zafiyet|denetim|tarama|degerlendir)|cve-\d+|zafiyet\s+degerlendir)\b"),
+    # Belge hazırlama
+    re.compile(r"\b(?:belge\s+(?:hazirla|olustur|duzenle|cevir|karsilastir)|tutanak\s+hazirla|sunum\s+hazirla|rapor\s+hazirla|docx|xlsx|odt|pdf\s+(?:hazirla|olustur|cevir))\b"),
+)
+
+
+def is_lesson_explicitly_protected(row: dict[str, Any]) -> bool:
+    """True for mandatory_core, pinned, protected=1, user_confirmed, or active user_correction."""
+    if str(row.get("trust_tier") or "") == "mandatory_core":
+        return True
+    if str(row.get("source_origin") or "") == "mandatory_core":
+        return True
+    if str(row.get("scope_key") or "").strip().lower().startswith("core:"):
+        return True
+    if int(row.get("pinned") or 0) == 1:
+        return True
+    if int(row.get("protected") or 0) == 1:
+        return True
+    if str(row.get("trust_tier") or "") == "user_confirmed":
+        return True
+    if str(row.get("kind") or "") == "user_correction" and str(row.get("status") or "") == "active":
+        return True
+    return False
+
+
+def classify_lesson_protection(row: dict[str, Any]) -> str:
+    """Classify a lesson into `mandatory_core`, `protected_valuable`, or `cleanable`."""
+    trust = str(row.get("trust_tier") or "").strip().lower()
+    src = str(row.get("source_origin") or "").strip().lower()
+    scope_low = str(row.get("scope_key") or "").strip().lower()
+    if trust == "mandatory_core" or src == "mandatory_core" or scope_low.startswith("core:"):
+        return "mandatory_core"
+
+    # Explicitly user-pinned, protected, or confirmed lessons are always protected_valuable
+    if (
+        int(row.get("pinned") or 0) == 1
+        or int(row.get("protected") or 0) == 1
+        or trust == "user_confirmed"
+        or (str(row.get("kind") or "") == "user_correction" and str(row.get("status") or "") == "active")
+    ):
+        return "protected_valuable"
+
+    # Demonstrably disproven, superseded, obsolete, or low-success failing lessons become cleanable
+    val_st = str(row.get("validity_status") or "valid").strip().lower()
+    if val_st in ("disproven", "low_success_disabled", "superseded"):
+        return "cleanable"
+    if obsolete_method(str(row.get("lesson_tr") or "")):
+        return "cleanable"
+    succ = int(row.get("success_count") or 0)
+    fail = int(row.get("failure_count") or 0)
+    attempts = succ + fail
+    if attempts >= LOW_SUCCESS_DISABLE_MIN_ATTEMPTS and (succ / attempts) < LOW_SUCCESS_DISABLE_MAX_RATE:
+        return "cleanable"
+    a = float(row.get("alpha") or 2.0)
+    b = float(row.get("beta") or 1.0)
+    if b >= 3.0 and (a / max(1.0, a + b)) < 0.35:
+        return "cleanable"
+
+    # Valuable domains stay protected_valuable as long as useful (not disproven/failing)
+    if str(row.get("kind") or "") == "research_finding":
+        return "protected_valuable"
+    if any(scope_low.startswith(pref) for pref in _VALUABLE_SCOPE_PREFIXES):
+        return "protected_valuable"
+    norm_blob = normalize_turkish_text(
+        f"{row.get('scope_key', '')} {row.get('title_tr', '')} {row.get('lesson_tr', '')}"
+    )
+    if any(pat.search(norm_blob) for pat in _VALUABLE_DOMAIN_PATTERNS):
+        return "protected_valuable"
+
+    return "cleanable"
 
 
 def current_os_fingerprint() -> str:
@@ -608,6 +724,7 @@ class LearningStore:
                 ("merged_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("archived_reason", "TEXT NOT NULL DEFAULT ''"),
                 ("disable_reason_tr", "TEXT NOT NULL DEFAULT ''"),
+                ("protected", "INTEGER NOT NULL DEFAULT 0"),
             ],
             "learned_skills": [
                 ("last_used_at", "REAL NOT NULL DEFAULT 0.0"),
@@ -902,7 +1019,7 @@ class LearningStore:
                     applied_lids = []
                 for raw_lid in list(dict.fromkeys(str(x) for x in (applied_lids or []) if str(x).strip()))[:15]:
                     lrow = self._conn.execute(
-                        "SELECT id, alpha, beta, use_count, success_count, failure_count, status, pinned, trust_tier "
+                        "SELECT id, kind, alpha, beta, use_count, success_count, failure_count, status, pinned, protected, trust_tier, source_origin, scope_key "
                         "FROM learned_lessons WHERE id=? AND status IN ('active', 'candidate')",
                         (raw_lid,),
                     ).fetchone()
@@ -914,13 +1031,13 @@ class LearningStore:
                     fail_c = int(lrow["failure_count"] or 0) + 1
                     attempts = succ_c + fail_c
                     utility = round((succ_c - fail_c) / max(1, attempts), 4)
-                    pinned = bool(lrow["pinned"])
+                    expl_prot = is_lesson_explicitly_protected(dict(lrow))
                     low_rate = attempts >= LOW_SUCCESS_DISABLE_MIN_ATTEMPTS and (succ_c / attempts) < LOW_SUCCESS_DISABLE_MAX_RATE
                     severe_beta = b >= 4.0 and (a / max(1.0, a + b)) < 0.35
                     new_st = lrow["status"]
                     val_st = "needs_review"
                     disable_reason = ""
-                    if not pinned and (low_rate or severe_beta):
+                    if not expl_prot and (low_rate or severe_beta):
                         new_st = "disabled"
                         val_st = "low_success_disabled" if low_rate else "disproven"
                         pct = int(round((succ_c / attempts) * 100)) if attempts > 0 else 0
@@ -1033,6 +1150,7 @@ class LearningStore:
         alpha_delta: float = 1.0,
         beta_delta: float = 0.0,
         pinned: bool = False,
+        protected: bool = False,
         half_life_days: float = 45.0,
         episode_id: str = "",
         supersede_contradicting: bool = False,
@@ -1143,18 +1261,20 @@ class LearningStore:
                         new_status = "active"
                     new_tier = "user_confirmed" if trust_tier == "user_confirmed" else existing["trust_tier"]
                     new_pinned = 1 if (pinned or int(existing["pinned"])) else 0
+                    ex_prot = int(existing["protected"]) if "protected" in existing.keys() else 0
+                    new_protected = 1 if (protected or ex_prot) else 0
                     with self._conn:
                         self._conn.execute(
                             """
                             UPDATE learned_lessons
                             SET title_tr=?, lesson_tr=?, alternative_tr=?, search_text=?,
-                                status=?, trust_tier=?, pinned=?, alpha=?, beta=?, use_count=?,
+                                status=?, trust_tier=?, pinned=?, protected=?, alpha=?, beta=?, use_count=?,
                                 last_verified_at=?, os_fingerprint=?, evidence_episode_ids=?, updated_at=?
                             WHERE id=?
                             """,
                             (
                                 clean_title, clean_body, clean_alt or existing["alternative_tr"], search_text,
-                                new_status, new_tier, new_pinned, new_alpha, new_beta, new_use,
+                                new_status, new_tier, new_pinned, new_protected, new_alpha, new_beta, new_use,
                                 now, self.os_fingerprint, json.dumps(ev_ids), now, existing["id"],
                             ),
                         )
@@ -1174,15 +1294,16 @@ class LearningStore:
                         INSERT INTO learned_lessons(
                             id, kind, scope_key, title_tr, lesson_tr, alternative_tr, search_text,
                             content_hash, status, trust_tier, source_origin, provider_origin,
-                            pinned, alpha, beta, use_count, half_life_days, last_verified_at,
+                            pinned, protected, alpha, beta, use_count, half_life_days, last_verified_at,
                             valid_from, valid_until, superseded_by, os_fingerprint,
                             quarantine_reason, evidence_episode_ids, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, NULL, '', ?, '', ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, NULL, '', ?, '', ?, ?, ?)
                         """,
                         (
                             new_id, kind, clean_scope, clean_title, clean_body, clean_alt, search_text,
                             chash, eff_status, trust_tier, source_origin[:40], provider_origin[:40],
-                            1 if pinned else 0, max(1.0, 1.0 + float(alpha_delta)), max(1.0, 1.0 + float(beta_delta)),
+                            1 if pinned else 0, 1 if protected else 0,
+                            max(1.0, 1.0 + float(alpha_delta)), max(1.0, 1.0 + float(beta_delta)),
                             float(half_life_days), now, now, self.os_fingerprint,
                             json.dumps([episode_id] if episode_id else []), now, now,
                         ),
@@ -1198,15 +1319,16 @@ class LearningStore:
                     INSERT INTO learned_lessons(
                         id, kind, scope_key, title_tr, lesson_tr, alternative_tr, search_text,
                         content_hash, status, trust_tier, source_origin, provider_origin,
-                        pinned, alpha, beta, use_count, half_life_days, last_verified_at,
+                        pinned, protected, alpha, beta, use_count, half_life_days, last_verified_at,
                         valid_from, valid_until, superseded_by, os_fingerprint,
                         quarantine_reason, evidence_episode_ids, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, NULL, '', ?, '', ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, NULL, '', ?, '', ?, ?, ?)
                     """,
                     (
                         new_id, kind, clean_scope, clean_title, clean_body, clean_alt, search_text,
                         chash, eff_status, trust_tier, source_origin[:40], provider_origin[:40],
-                        1 if pinned else 0, max(1.0, 1.0 + float(alpha_delta)), max(1.0, 1.0 + float(beta_delta)),
+                        1 if pinned else 0, 1 if protected else 0,
+                        max(1.0, 1.0 + float(alpha_delta)), max(1.0, 1.0 + float(beta_delta)),
                         float(half_life_days), now, now, self.os_fingerprint,
                         json.dumps([episode_id] if episode_id else []), now, now,
                     ),
@@ -1223,7 +1345,7 @@ class LearningStore:
             with self._conn:
                 for lid in lesson_ids[:10]:
                     row = self._conn.execute(
-                        "SELECT id, alpha, beta, use_count, success_count, failure_count, status, pinned, trust_tier "
+                        "SELECT id, alpha, beta, use_count, success_count, failure_count, status, pinned, protected, trust_tier, source_origin, scope_key "
                         "FROM learned_lessons WHERE id=? AND status='active'",
                         (str(lid),),
                     ).fetchone()
@@ -1243,18 +1365,15 @@ class LearningStore:
                         utility = round((succ_c - fail_c - 0.25) / max(1.0, succ_c + fail_c + 0.5), 4)
                     else:
                         utility = round((succ_c - fail_c) / max(1, succ_c + fail_c), 4)
-                    pinned = bool(row["pinned"])
-                    is_user_confirmed = str(row["trust_tier"] or "") == "user_confirmed"
+                    expl_prot = is_lesson_explicitly_protected(dict(row))
                     attempts = succ_c + fail_c
                     low_real_rate = (
-                        not pinned
-                        and not is_user_confirmed
+                        not expl_prot
                         and attempts >= LOW_SUCCESS_DISABLE_MIN_ATTEMPTS
                         and (succ_c / attempts) < LOW_SUCCESS_DISABLE_MAX_RATE
                     )
                     disproven = (
-                        not pinned
-                        and not is_user_confirmed
+                        not expl_prot
                         and not succeeded
                         and not partial
                         and b >= 4.0
@@ -1307,16 +1426,14 @@ class LearningStore:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT id, kind, status, pinned, trust_tier, success_count, failure_count
+                SELECT id, kind, status, pinned, protected, trust_tier, source_origin, scope_key, success_count, failure_count
                 FROM learned_lessons
                 WHERE superseded_by = '' AND status IN ('active', 'candidate')
                 """
             ).fetchall()
             with self._conn:
                 for r in rows:
-                    if int(r["pinned"] or 0) == 1 or str(r["trust_tier"] or "") == "user_confirmed":
-                        continue
-                    if str(r["kind"] or "") == "user_correction" and str(r["status"] or "") == "active":
+                    if is_lesson_explicitly_protected(dict(r)):
                         continue
                     lid = str(r["id"])
                     u = usage_map.get(lid, {})
@@ -1350,29 +1467,47 @@ class LearningStore:
                     })
         return disabled
 
-    def set_lesson_state(self, lesson_id: str, *, status: str | None = None, pinned: bool | None = None) -> bool:
+    def set_lesson_state(
+        self,
+        lesson_id: str,
+        *,
+        status: str | None = None,
+        pinned: bool | None = None,
+        protected: bool | None = None,
+    ) -> bool:
         with self._lock:
             row = self._conn.execute("SELECT * FROM learned_lessons WHERE id = ?", (str(lesson_id),)).fetchone()
             if row is None:
                 return False
-            # Quarantined lessons can NEVER be flipped directly to active
+            row_dict = dict(row)
+            tier = classify_lesson_protection(row_dict)
+            # Mandatory core lessons can NEVER be archived, disabled, or deprecated
             if status is not None:
                 if status not in ALLOWED_LESSON_STATUSES:
                     return False
+                if tier == "mandatory_core" and status != "active":
+                    return False
+                # Quarantined lessons can NEVER be flipped directly to active
                 if row["status"] == "quarantined" and status == "active":
                     return False
             new_st = status if status is not None else row["status"]
             new_pin = (1 if pinned else 0) if pinned is not None else int(row["pinned"])
+            cur_prot = int(row["protected"]) if "protected" in row.keys() else 0
+            new_prot = (1 if protected else 0) if protected is not None else cur_prot
             with self._conn:
                 self._conn.execute(
-                    "UPDATE learned_lessons SET status=?, pinned=?, updated_at=? WHERE id=?",
-                    (new_st, new_pin, time.time(), row["id"]),
+                    "UPDATE learned_lessons SET status=?, pinned=?, protected=?, updated_at=? WHERE id=?",
+                    (new_st, new_pin, new_prot, time.time(), row["id"]),
                 )
                 if new_st in ("active", "candidate"):
                     self._sync_fts_row(row["id"], row["title_tr"], row["lesson_tr"], row["alternative_tr"], row["search_text"])
                 else:
                     self._delete_fts_row(row["id"])
             return True
+
+    def set_lesson_protected(self, lesson_id: str, protected: bool) -> bool:
+        """Mark or unmark a lesson as explicitly protected (`protected=1`)."""
+        return self.set_lesson_state(lesson_id, protected=bool(protected))
 
     def set_lesson_enabled(self, lesson_id: str, enabled: bool) -> bool:
         """Enable or disable a lesson (quarantined lessons can never be activated)."""
@@ -1520,23 +1655,51 @@ class LearningStore:
         self._ensure_v2_columns()
         return {"ok": True, "restored": safe_name, "safety_backup": safety.name}
 
-    def prune_backups(self, *, keep: int = 12) -> int:
-        """Rotate old automatic maintenance backups while keeping the newest `keep` backups."""
+    def prune_backups(
+        self,
+        *,
+        keep: int = BACKUP_MAX_FILES,
+        max_age_days: int = BACKUP_MAX_AGE_DAYS,
+        max_total_bytes: int = BACKUP_MAX_TOTAL_BYTES,
+        now_ts: float | None = None,
+    ) -> int:
+        """Rotate backups enforcing max file count (10), max age (30d), and max total size (5 MiB)."""
         bdir = self.learning_dir / "backups"
         if not bdir.is_dir():
             return 0
-        auto_files = sorted(
-            (p for p in bdir.glob("learning-maint-*.sqlite3") if p.is_file() and not p.is_symlink()),
-            key=lambda x: x.stat().st_mtime if x.exists() else 0.0,
-            reverse=True,
-        )
-        removed = 0
-        for old_p in auto_files[max(3, int(keep)):]:
+        now = float(now_ts if now_ts is not None else time.time())
+        max_files = max(1, int(keep))
+        max_age_s = max(1, int(max_age_days)) * 86400.0
+        max_bytes = max(64 * 1024, int(max_total_bytes))
+
+        all_files: list[tuple[Path, float, int]] = []
+        for p in bdir.glob("*.sqlite3"):
             try:
-                old_p.unlink(missing_ok=True)
-                removed += 1
+                if p.is_symlink() or not p.is_file():
+                    continue
+                st = p.stat()
+                all_files.append((p, float(st.st_mtime), int(st.st_size)))
             except OSError:
                 continue
+        # Newest first
+        all_files.sort(key=lambda item: item[1], reverse=True)
+
+        removed = 0
+        kept: list[tuple[Path, float, int]] = []
+        total_bytes = 0
+        for p, mtime, sz in all_files:
+            too_old = (now - mtime) > max_age_s
+            over_count = len(kept) >= max_files
+            over_size = (total_bytes + sz) > max_bytes and len(kept) >= 1
+            if too_old or over_count or over_size:
+                try:
+                    p.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    pass
+            else:
+                kept.append((p, mtime, sz))
+                total_bytes += sz
         return removed
 
     def record_maintenance_run(
@@ -1620,13 +1783,15 @@ class LearningStore:
             return int(cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0)
 
     def delete_lesson(self, lesson_id: str) -> bool:
-        """Delete lesson permanently AND record anti-resurrection tombstone."""
+        """Delete lesson permanently AND record anti-resurrection tombstone (refuses mandatory_core)."""
         with self._lock:
             row = self._conn.execute(
-                "SELECT id, content_hash, scope_key FROM learned_lessons WHERE id = ?",
+                "SELECT * FROM learned_lessons WHERE id = ?",
                 (str(lesson_id),),
             ).fetchone()
             if row is None:
+                return False
+            if classify_lesson_protection(dict(row)) == "mandatory_core":
                 return False
             with self._conn:
                 if row["content_hash"]:
@@ -1637,6 +1802,86 @@ class LearningStore:
                 self._delete_fts_row(row["id"])
                 self._conn.execute("DELETE FROM learned_lessons WHERE id = ?", (row["id"],))
             return True
+
+    def permanently_delete_lesson(self, lesson_id: str) -> dict[str, Any]:
+        """Permanently delete a lesson from SQLite + FTS5 + record tombstone.
+
+        Strictly refuses `mandatory_core`, `pinned=1`, and `protected=1` records.
+        Clearly reports existing undo backup retention status (`backup_status_tr`).
+        """
+        lid = str(lesson_id or "").strip()
+        if not lid:
+            return {"ok": False, "deleted": False, "reason_tr": "Geçersiz ders kimliği."}
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM learned_lessons WHERE id = ?",
+                (lid,),
+            ).fetchone()
+            if row is None:
+                return {"ok": False, "deleted": False, "reason_tr": "Silinecek ders bulunamadı."}
+            row_dict = dict(row)
+            tier = classify_lesson_protection(row_dict)
+            if tier == "mandatory_core":
+                return {
+                    "ok": False,
+                    "deleted": False,
+                    "blocked": True,
+                    "protection_tier": tier,
+                    "reason_tr": "Zorunlu temel beceriler otomatik veya elle kalıcı olarak silinemez.",
+                }
+            if int(row_dict.get("pinned") or 0) == 1:
+                return {
+                    "ok": False,
+                    "deleted": False,
+                    "blocked": True,
+                    "protection_tier": tier,
+                    "reason_tr": "Sabitlenmiş ders kalıcı olarak silinemez; önce sabitlemeyi kaldırın.",
+                }
+            if int(row_dict.get("protected") or 0) == 1:
+                return {
+                    "ok": False,
+                    "deleted": False,
+                    "blocked": True,
+                    "protection_tier": tier,
+                    "reason_tr": "Korumaya alınmış ders kalıcı olarak silinemez; önce korumayı kaldırın.",
+                }
+            chash = str(row_dict.get("content_hash") or "")
+            scope = str(row_dict.get("scope_key") or "")
+            with self._conn:
+                if chash:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO deleted_tombstones(content_hash, scope_key, deleted_at) VALUES (?, ?, ?)",
+                        (chash, scope, time.time()),
+                    )
+                self._delete_fts_row(lid)
+                self._conn.execute("DELETE FROM learned_lessons WHERE id = ?", (lid,))
+
+        backups = self.list_backups(limit=20)
+        b_cnt = len(backups)
+        if b_cnt > 0:
+            total_kib = sum(int(b.get("size_bytes") or 0) for b in backups) / 1024.0
+            backup_status_tr = (
+                f"Kayıt etkin SQLite tablolarından ve FTS5 arama dizinlerinden kalıcı olarak silindi. "
+                f"Mevcut {b_cnt} geri alma yedeği ({total_kib:.0f} KiB) en fazla {BACKUP_MAX_FILES} dosya, "
+                f"{BACKUP_MAX_AGE_DAYS} gün ve 5 MiB sınırıyla saklanır; süresi dolunca otomatik temizlenir."
+            )
+        else:
+            backup_status_tr = (
+                "Kayıt etkin SQLite tablolarından ve FTS5 arama dizinlerinden kalıcı olarak silindi. "
+                "Bu profilde saklanan eski geri alma yedeği bulunmuyor."
+            )
+        return {
+            "ok": True,
+            "deleted": True,
+            "blocked": False,
+            "id": lid,
+            "protection_tier": tier,
+            "fts_cleaned": True,
+            "tombstone_recorded": bool(chash),
+            "backups_count": b_cnt,
+            "backup_status_tr": backup_status_tr,
+            "summary_tr": backup_status_tr,
+        }
 
     def _row_to_lesson(self, r: sqlite3.Row, *, now_ts: float | None = None) -> dict[str, Any]:
         now = float(now_ts if now_ts is not None else time.time())
@@ -1658,6 +1903,10 @@ class LearningStore:
         )
         total_outcomes = succ_c + fail_c
         success_rate_pct = round((succ_c / total_outcomes) * 100.0, 1) if total_outcomes > 0 else None
+        protected_flag = bool(r["protected"]) if "protected" in rkeys else False
+        row_dict = dict(r)
+        prot_tier = classify_lesson_protection(row_dict)
+        can_perm_delete = bool(prot_tier != "mandatory_core" and not bool(r["pinned"]) and not protected_flag)
         return {
             "id": r["id"],
             "kind": r["kind"],
@@ -1670,6 +1919,10 @@ class LearningStore:
             "source_origin": r["source_origin"],
             "provider_origin": r["provider_origin"],
             "pinned": bool(r["pinned"]),
+            "protected": protected_flag,
+            "protection_tier": prot_tier,
+            "protection_label_tr": PROTECTION_LABELS_TR.get(prot_tier, "Temizlenebilir"),
+            "can_permanently_delete": can_perm_delete,
             "alpha": float(r["alpha"]),
             "beta": float(r["beta"]),
             "confidence": round(conf, 4),
@@ -2268,14 +2521,15 @@ class LearningStore:
     def detect_stale_lessons(
         self,
         *,
-        stale_days: int = 30,
+        stale_days: int | None = None,
         low_success_threshold: float = 0.40,
         min_attempts_for_low_success: int = 3,
         now_ts: float | None = None,
     ) -> list[dict[str, Any]]:
-        """Detect unused/aged (>= stale_days) or low-success-rate lessons from real SQLite records."""
+        """Detect unused/aged (>= unused_eval_days, default 90d) or low-success-rate lessons from real SQLite records."""
         now = float(now_ts if now_ts is not None else time.time())
-        min_days = max(1, int(stale_days))
+        default_days = int(self.get_settings().get("unused_eval_days", DEFAULT_SETTINGS["unused_eval_days"]))
+        min_days = max(1, int(stale_days if stale_days is not None else default_days))
         usage_map = self.get_lessons_usage_summary()
         with self._lock:
             rows = self._conn.execute(
@@ -2311,17 +2565,23 @@ class LearningStore:
             elif (row_uses == 0 or (last_used <= 0.0 and ep_uses == 0)) and age_days >= min_days:
                 reason_key = "unused_stale"
                 reason_tr = f"{int(age_days)} gündür hiç kullanılmadı"
-            elif inactive_days >= min_days and not les["pinned"]:
+            elif inactive_days >= min_days and not les["pinned"] and not les.get("protected"):
                 reason_key = "inactive_stale"
                 reason_tr = f"Son {int(inactive_days)} gündür kullanılmadı"
 
             if not reason_key:
                 continue
 
+            prot_tier = str(les.get("protection_tier") or "cleanable")
+            # A lesson is NEVER cleanable solely because of age if it is protected or has proven usefulness!
+            proven_useful = (succ >= 1 and (succ_rate is None or succ_rate >= 0.50) and not obsolete_method(les["lesson_tr"]))
             cleanable = bool(
-                not les["pinned"]
+                prot_tier == "cleanable"
+                and not les["pinned"]
+                and not les.get("protected")
                 and les["trust_tier"] != "user_confirmed"
                 and les["kind"] != "research_finding"
+                and not (reason_key == "inactive_stale" and proven_useful)
             )
             stale.append({
                 "id": lid,
@@ -2329,6 +2589,9 @@ class LearningStore:
                 "kind": les["kind"],
                 "status": les["status"],
                 "pinned": les["pinned"],
+                "protected": bool(les.get("protected")),
+                "protection_tier": prot_tier,
+                "protection_label_tr": les.get("protection_label_tr", "Temizlenebilir"),
                 "trust_tier": les["trust_tier"],
                 "use_count": ep_uses if ep_uses > 0 else row_uses,
                 "success_count": succ,
@@ -2345,7 +2608,7 @@ class LearningStore:
     def cleanup_stale_lessons(
         self,
         *,
-        stale_days: int = 30,
+        stale_days: int | None = None,
         now_ts: float | None = None,
     ) -> dict[str, Any]:
         """Reversibly archive stale/unused lessons after creating a backup (explicit user confirmation only)."""

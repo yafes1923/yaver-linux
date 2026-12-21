@@ -10,12 +10,15 @@ from PySide6.QtCore import Property, QObject, QTimer, Qt, Signal, Slot
 
 from ..desktop_notifications import desktop_side_effects_allowed
 from ..plain_turkish import humanize_error, humanize_workload
+from ..preferences import DEFAULTS as PREF_DEFAULTS
+from ..workload_state import LearningResourceGuard
 from .desktop_profiler import DesktopMethodProfiler, METHOD_LABELS_TR
 from .guardian_profiler import GuardianBehaviorProfiler, detect_active_workload, workload_label_tr
 from .observation import LearningObservationTracker
 from .presenter import (
     MIN_DESKTOP_PROFILE_SAMPLES,
     MIN_GUARDIAN_BASELINE_SAMPLES,
+    build_learning_trend_summary,
     build_research_status_summary,
     fmt_ts_tr,
     mode_tr,
@@ -102,6 +105,34 @@ def _empty_progress() -> dict[str, Any]:
     }
 
 
+_LEARNING_PREF_KEYS: tuple[str, ...] = (
+    "learningAutoEnabled",
+    "learningManualPaused",
+    "learningManualPauseReason",
+    "learningPauseInGames",
+    "learningPauseOnHighRam",
+    "learningPauseOnHighCpu",
+    "learningAutoMergeDuplicates",
+    "learningAutoEvaluateLowSuccess",
+    "learningAutoCleanUnused",
+    "learningAutoPermanentDelete",
+    "learningArchiveRetentionDays",
+    "learningUnusedEvalDays",
+)
+
+_PREF_TO_STORE_KEY: dict[str, str] = {
+    "learningAutoEnabled": "enabled",
+    "learningAutoMergeDuplicates": "auto_merge_duplicates",
+    "learningAutoEvaluateLowSuccess": "auto_evaluate_low_success",
+    "learningAutoCleanUnused": "auto_clean_unused",
+    "learningAutoPermanentDelete": "auto_permanent_delete",
+    "learningArchiveRetentionDays": "archive_retention_days",
+    "learningUnusedEvalDays": "unused_eval_days",
+}
+
+_STORE_TO_PREF_KEY: dict[str, str] = {v: k for k, v in _PREF_TO_STORE_KEY.items()}
+
+
 class LearningCenterBridge(QObject):
     """Live Qt QObject bridge connecting LearningStore + Profilers + Skills + Research + Proposals to QML."""
 
@@ -122,6 +153,8 @@ class LearningCenterBridge(QObject):
         researcher: AutonomousResearchService | None = None,
         quota_pct_getter: Callable[[], float | None] | None = None,
         workload_getter: Callable[[], tuple[str, float, float]] | None = None,
+        preferences: Any = None,
+        resource_guard: LearningResourceGuard | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -133,6 +166,20 @@ class LearningCenterBridge(QObject):
         self.researcher = researcher or AutonomousResearchService(store, proposals=self.proposals)
         from .maintenance import LearningMaintenanceEngine
         self.maintenance = LearningMaintenanceEngine(store)
+        self._preferences = preferences if preferences is not None else getattr(parent, "preferences", None)
+        self._resource_guard = resource_guard or LearningResourceGuard()
+        self._local_resource_prefs: dict[str, Any] = {
+            k: PREF_DEFAULTS[k] for k in _LEARNING_PREF_KEYS if k in PREF_DEFAULTS
+        }
+        # Seed initial local prefs from store settings when no Preferences object was injected
+        st_init = self.store.get_settings()
+        for pk, sk in _PREF_TO_STORE_KEY.items():
+            if sk in st_init:
+                self._local_resource_prefs[pk] = st_init[sk]
+        self._learning_runtime: dict[str, Any] = {}
+        self._learning_resource_prefs: dict[str, Any] = dict(self._local_resource_prefs)
+        self._learning_trend_summary: dict[str, Any] = {}
+        self._skills_by_category: list[dict[str, Any]] = []
         self._maintenance_summary: dict[str, Any] = {}
         self._quota_pct_getter = quota_pct_getter
         self._workload_getter = workload_getter
@@ -207,6 +254,69 @@ class LearningCenterBridge(QObject):
         except Exception:
             return "idle", 0.0, 0.0
 
+    def _read_resource_prefs(self) -> dict[str, Any]:
+        out = dict(self._local_resource_prefs)
+        pref_vals = getattr(self._preferences, "values", None)
+        if isinstance(pref_vals, dict):
+            for k in _LEARNING_PREF_KEYS:
+                if k in pref_vals:
+                    out[k] = pref_vals[k]
+        # Respect env kill-switch (`YAVER_LEARNING_ENABLED=0`)
+        if self.store.is_env_disabled():
+            out["learningAutoEnabled"] = False
+        return out
+
+    def _write_resource_prefs(self, updates: dict[str, Any]) -> None:
+        clean: dict[str, Any] = {}
+        store_updates: dict[str, Any] = {}
+        for raw_k, val in updates.items():
+            k = _STORE_TO_PREF_KEY.get(str(raw_k), str(raw_k))
+            if k in _LEARNING_PREF_KEYS:
+                if k in ("learningArchiveRetentionDays", "learningUnusedEvalDays"):
+                    try:
+                        iv = int(val)
+                    except (TypeError, ValueError):
+                        continue
+                    lo, hi = (7, 365) if k == "learningArchiveRetentionDays" else (30, 730)
+                    iv = max(lo, min(hi, iv))
+                    clean[k] = iv
+                    store_updates[_PREF_TO_STORE_KEY[k]] = iv
+                elif k == "learningManualPauseReason":
+                    clean[k] = str(val or "").strip()[:160]
+                else:
+                    bv = bool(val)
+                    clean[k] = bv
+                    if k in _PREF_TO_STORE_KEY:
+                        store_updates[_PREF_TO_STORE_KEY[k]] = bv
+        if clean:
+            self._local_resource_prefs.update(clean)
+            if self._preferences is not None and hasattr(self._preferences, "set"):
+                try:
+                    self._preferences.set(**clean)
+                except Exception:
+                    pass
+        if store_updates:
+            self.store.update_settings(**store_updates)
+
+    def _evaluate_learning_runtime(self, *, active_wl: str | None = None, cpu_now: float | None = None, ram_now: float | None = None) -> dict[str, Any]:
+        prefs = self._read_resource_prefs()
+        if callable(self._workload_getter):
+            wl = active_wl
+            cpu = cpu_now
+            ram = ram_now
+            if wl is None or cpu is None or ram is None:
+                wl, cpu, ram = self._sample_live_system()
+            mem_avail_pct = round(max(0.0, min(100.0, 100.0 - float(ram))), 1)
+            return self._resource_guard.evaluate(
+                prefs,
+                mem_available_pct=mem_avail_pct,
+                cpu_pct=float(cpu),
+                gaming=(str(wl) == "gaming"),
+                cooldown_active=False,
+                sample_live=False,
+            )
+        return self._resource_guard.evaluate(prefs)
+
     def _cache_refresh(self) -> None:
         self._settings = self.store.get_settings()
         self._counts = self.store.summary_counts()
@@ -219,22 +329,31 @@ class LearningCenterBridge(QObject):
             self._maintenance_summary = self.maintenance.plain_summary()
         except Exception:
             self._maintenance_summary = {}
-        # The overview is independent of the search and archive filters.
-        recent = sorted(self.store.list_lessons(status="active", limit=100),
-                        key=lambda lesson: lesson.get("updated_at", 0), reverse=True)
-        self._recent_lessons = [
+        # The overview & trend summary are independent of the search and archive filters.
+        all_lessons_raw = self.store.list_lessons(include_quarantined=True, limit=250)
+        all_lessons_presented = [
             present_lesson(
                 lesson,
                 usage_info=usage_map.get(lesson["id"]),
                 stale_info=stale_by_id.get(lesson["id"]),
             )
-            for lesson in recent[:3]
+            for lesson in all_lessons_raw
         ]
+        recent = sorted(
+            [l for l in all_lessons_presented if l.get("status") == "active"],
+            key=lambda lesson: lesson.get("updated_at", 0),
+            reverse=True,
+        )
+        self._recent_lessons = recent[:3]
 
         self._episodes = [
             present_episode(ep)
             for ep in self.store.list_episodes(limit=40)
         ]
+        self._learning_trend_summary = build_learning_trend_summary(
+            self._episodes,
+            all_lessons_presented,
+        )
 
         if self._search_query.strip():
             raw_lessons = self.store.search_lessons(
@@ -361,6 +480,9 @@ class LearningCenterBridge(QObject):
                 ),
             })
         self._bundled_skills = bundled_out
+        self._skills_by_category = self.skills.list_skills_by_category(
+            search_query=self._skill_search_query,
+        )
 
         envp = self.skills.bundled.env_profile
         is_ver, _, ver_badge = envp.verification_status(["cachyos-kde-wayland"])
@@ -478,6 +600,19 @@ class LearningCenterBridge(QObject):
 
         quota_now = self._read_current_quota_pct()
         active_wl, cpu_now, ram_now = self._sample_live_system()
+        self._learning_runtime = self._evaluate_learning_runtime(
+            active_wl=active_wl,
+            cpu_now=cpu_now,
+            ram_now=ram_now,
+        )
+        res_prefs = self._read_resource_prefs()
+        res_prefs["guardianAlwaysActive"] = True
+        res_prefs["guardianNoteTr"] = str(self._learning_runtime.get("guardian_note_tr") or "")
+        res_prefs["memAvailablePct"] = self._learning_runtime.get("mem_available_pct")
+        res_prefs["cpuPct"] = self._learning_runtime.get("cpu_pct")
+        res_prefs["gaming"] = bool(self._learning_runtime.get("gaming"))
+        self._learning_resource_prefs = res_prefs
+
         self._research_status = build_research_status_summary(
             settings=self._settings,
             real_runs=self._research_runs,
@@ -624,6 +759,38 @@ class LearningCenterBridge(QObject):
     def lessonFilter(self) -> str:
         return self._lesson_filter
 
+    @Property(str, notify=changed)
+    def learningState(self) -> str:
+        return str(self._learning_runtime.get("state") or "active")
+
+    @Property(str, notify=changed)
+    def learningStateLabelTr(self) -> str:
+        return str(self._learning_runtime.get("state_label_tr") or "Etkin")
+
+    @Property(str, notify=changed)
+    def learningPauseReasonTr(self) -> str:
+        return str(self._learning_runtime.get("pause_reason_tr") or "")
+
+    @Property(bool, notify=changed)
+    def learningAutoEnabled(self) -> bool:
+        return bool(self._learning_resource_prefs.get("learningAutoEnabled", True))
+
+    @Property(bool, notify=changed)
+    def learningManualPaused(self) -> bool:
+        return bool(self._learning_resource_prefs.get("learningManualPaused", False))
+
+    @Property("QVariantMap", notify=changed)
+    def learningResourcePrefs(self) -> dict[str, Any]:
+        return dict(self._learning_resource_prefs)
+
+    @Property("QVariantMap", notify=changed)
+    def learningTrendSummary(self) -> dict[str, Any]:
+        return dict(self._learning_trend_summary)
+
+    @Property("QVariantList", notify=changed)
+    def skillsByCategory(self) -> list[dict[str, Any]]:
+        return list(self._skills_by_category)
+
     # ---- Auto-Resume & Research Runner ----
 
     def _start_research_thread(
@@ -713,6 +880,8 @@ class LearningCenterBridge(QObject):
         """Automatically resume due autonomous research when pause conditions (game/load) clear."""
         if self._research_busy or self._closed:
             return False
+        if not bool(self._learning_runtime.get("allowed", True)):
+            return False
         cfg = self.store.get_settings()
         if not cfg.get("enabled") or not cfg.get("self_improvement_research"):
             return False
@@ -769,8 +938,8 @@ class LearningCenterBridge(QObject):
         ):
             self.changed.emit()
         # In real desktop sessions (never uninvited in unit tests), run due idle learning maintenance
-        # (0 LLM quota) and auto-resume due research as soon as pause clears!
-        if desktop_side_effects_allowed():
+        # (0 LLM quota) and auto-resume due research as soon as pause clears — NEVER when manually off/paused!
+        if desktop_side_effects_allowed() and bool(self._learning_runtime.get("allowed", True)):
             if self._settings.get("auto_maintenance_enabled", True) and self.maintenance.due_cadences():
                 try:
                     m_res = self.maintenance.run_maintenance(cadence="auto", force=False)
@@ -815,13 +984,133 @@ class LearningCenterBridge(QObject):
 
     @Slot(str, bool)
     def setSettingBool(self, key: str, value: bool) -> None:
-        self.store.update_settings(**{key: bool(value)})
+        if key in _STORE_TO_PREF_KEY:
+            self._write_resource_prefs({_STORE_TO_PREF_KEY[key]: bool(value)})
+        else:
+            self.store.update_settings(**{key: bool(value)})
         self._cache_refresh()
         self._sync_auto_resume_timer()
         self.changed.emit()
         self._set_status("Öğrenme ayarı güncellendi.", "success")
         if key == "self_improvement_research" and value and desktop_side_effects_allowed():
             self.check_and_auto_resume(trigger_mode="enabled_resume", allow_network=True)
+
+    @Slot(bool)
+    def setLearningAutoEnabled(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        self._write_resource_prefs({"learningAutoEnabled": flag})
+        self._cache_refresh()
+        self._sync_auto_resume_timer()
+        self.changed.emit()
+        self._set_status(
+            "Otomatik öğrenme etkinleştirildi."
+            if flag
+            else "Otomatik öğrenme kapatıldı. Zorunlu Muhafız güvenlik izlemesi etkin kalmaya devam eder.",
+            "success",
+        )
+
+    @Slot()
+    @Slot(str)
+    def pauseLearningManually(self, reason: str = "") -> None:
+        clean_reason = str(reason or "").strip()[:160]
+        self._write_resource_prefs({
+            "learningManualPaused": True,
+            "learningManualPauseReason": clean_reason,
+        })
+        self._cache_refresh()
+        self._sync_auto_resume_timer()
+        self.changed.emit()
+        self._set_status(
+            "Öğrenme elle duraklatıldı; siz devam ettirene kadar kendiliğinden açılmaz. Muhafız güvenliği etkin kalır.",
+            "warning",
+        )
+
+    @Slot()
+    def resumeLearningManually(self) -> None:
+        self._write_resource_prefs({
+            "learningManualPaused": False,
+            "learningManualPauseReason": "",
+        })
+        self._cache_refresh()
+        self._sync_auto_resume_timer()
+        self.changed.emit()
+        if not self.learningAutoEnabled:
+            self._set_status(
+                "Geçici duraklatma kaldırıldı; otomatik öğrenme ana anahtarı kapalı olduğu için etkinleşmedi.",
+                "warning",
+            )
+        elif self.learningState == "auto_paused":
+            self._set_status(
+                f"Elle duraklatma kaldırıldı; şu an kaynak/oyun koruması nedeniyle beklemede ({self.learningPauseReasonTr}).",
+                "warning",
+            )
+        else:
+            self._set_status("Öğrenme yeniden etkinleştirildi.", "success")
+
+    @Slot(str, "QVariant")
+    def updateLearningPerfSetting(self, key: str, value: Any) -> None:
+        k = str(key or "").strip()
+        if not k:
+            return
+        if k in _LEARNING_PREF_KEYS or k in _STORE_TO_PREF_KEY:
+            self._write_resource_prefs({k: value})
+        elif k in self._settings:
+            self.store.update_settings(**{k: value})
+        else:
+            return
+        self._cache_refresh()
+        self._sync_auto_resume_timer()
+        self.changed.emit()
+        self._set_status("Öğrenme ve kaynak ayarı güncellendi.", "success")
+
+    @Slot(str, bool)
+    def protectLesson(self, lesson_id: str, protected: bool) -> None:
+        ok = self.store.set_lesson_protected(str(lesson_id), bool(protected))
+        self._cache_refresh()
+        self.changed.emit()
+        if ok:
+            self._set_status(
+                "Ders korumaya alındı; otomatik temizlik ve kalıcı silmeden korunur."
+                if protected
+                else "Ders koruması kaldırıldı.",
+                "success",
+            )
+        else:
+            self._set_status("Ders koruması güncellenemedi.", "warning")
+
+    @Slot(str, bool)
+    def pinLesson(self, lesson_id: str, pinned: bool) -> None:
+        self.togglePinLesson(lesson_id, pinned)
+
+    @Slot(str)
+    def archiveLesson(self, lesson_id: str) -> None:
+        ok = self.store.set_lesson_state(str(lesson_id), status="archived")
+        self._cache_refresh()
+        self.changed.emit()
+        if ok:
+            self._set_status(
+                "Ders geçici arşive alındı; istediğinizde yeniden etkinleştirebilirsiniz.",
+                "success",
+            )
+        else:
+            self._set_status("Zorunlu temel beceri veya geçersiz kayıt arşivlenemez.", "warning")
+
+    @Slot(str, result="QVariantMap")
+    def permanentlyDeleteLesson(self, lesson_id: str) -> dict[str, Any]:
+        res = self.store.permanently_delete_lesson(str(lesson_id))
+        self._cache_refresh()
+        self.changed.emit()
+        if res.get("ok"):
+            self._set_status(
+                str(res.get("backup_status_tr") or "Ders kalıcı olarak silindi."),
+                "success",
+            )
+        else:
+            self._set_status(
+                str(res.get("reason_tr") or "Ders kalıcı olarak silinemedi."),
+                "warning" if res.get("blocked") else "error",
+            )
+        return dict(res)
 
     @Slot(str, int)
     def setSettingInt(self, key: str, value: int) -> None:
@@ -1001,6 +1290,9 @@ class LearningCenterBridge(QObject):
 
     @Slot(str, bool)
     def setSkillEnabled(self, slug: str, enabled: bool) -> None:
+        if self.skills.is_mandatory_core_slug(slug) and not enabled:
+            self._set_status("Zorunlu temel beceriler devre dışı bırakılamaz.", "warning")
+            return
         ok = self.skills.set_skill_enabled(slug, bool(enabled))
         self._cache_refresh()
         self.changed.emit()
@@ -1011,6 +1303,9 @@ class LearningCenterBridge(QObject):
 
     @Slot(str)
     def deleteSkill(self, slug: str) -> None:
+        if self.skills.is_mandatory_core_slug(slug):
+            self._set_status("Zorunlu temel beceriler silinemez.", "warning")
+            return
         title = self._skill_display_title(slug)
         if self.skills.delete_skill(slug):
             self._cache_refresh()
@@ -1109,12 +1404,24 @@ class LearningCenterBridge(QObject):
     def maintenanceSummary(self) -> dict:
         return dict(self._maintenance_summary)
 
+    @Slot()
     @Slot(str)
     def runMaintenanceNow(self, cadence: str = "auto") -> None:
         res = self.maintenance.run_maintenance(cadence=str(cadence or "auto"), force=True)
         self._cache_refresh()
         self.changed.emit()
         self._set_status(str(res.get("summary_tr") or "Öğrenme bakımı tamamlandı."), "success" if res.get("ok") else "error")
+
+    @Slot(result="QVariantMap")
+    def undoLastMaintenance(self) -> dict[str, Any]:
+        res = self.maintenance.undo_last_maintenance()
+        self._cache_refresh()
+        self.changed.emit()
+        self._set_status(
+            str(res.get("summary_tr") or "Son bakım geri alındı."),
+            "success" if res.get("ok") else "warning",
+        )
+        return dict(res)
 
     @Slot(str)
     def restoreLearningBackup(self, filename: str) -> None:
