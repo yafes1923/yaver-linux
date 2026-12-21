@@ -867,11 +867,12 @@ class MemoryStore:
         messages = []
         rows = self.db.execute(
             "SELECT role,substr(text,1,12000),stamp,status,source,sources,metadata.warning,metadata.outcomes, "
-            "CASE WHEN length(text)>12000 THEN messages.id ELSE NULL END "
+            "CASE WHEN length(text)>12000 THEN messages.id ELSE NULL END, operation.turn "
             "FROM messages LEFT JOIN message_export_metadata AS metadata ON metadata.message=messages.id "
+            "LEFT JOIN operation_turns AS operation ON operation.message=messages.id "
             "WHERE conversation=? ORDER BY messages.id ASC", (ident,)
         ).fetchall()
-        for role,text,stamp,status,source,raw_sources,warning,outcomes,full_text_id in rows:
+        for role,text,stamp,status,source,raw_sources,warning,outcomes,full_text_id,turn_id in rows:
             if role not in ('user','assistant') or not isinstance(text,str):
                 raise MemoryError('Konuşma kaydı biçimi geçersiz; mevcut veriler değiştirilmedi.')
             try:
@@ -887,6 +888,8 @@ class MemoryStore:
                 status = self.INTERRUPTED_STATUS
                 text = 'Bu istek tamamlanmadan Yaver kapandı veya bağlantı kesildi; sonucu doğrulanmadı.'
             message={'role':role,'text':text,'time':stamp,'status':status,'source':source,'sources':sources}
+            if role == 'assistant' and turn_id:
+                message['turn_id'] = turn_id
             if full_text_id is not None:
                 message['fullTextId'] = full_text_id
                 message['status'] = ' · '.join(filter(None, (status, 'Uzun ileti görünümde kısaltıldı')))

@@ -516,6 +516,12 @@ Item {
                                 onToggled: backend.automation.setBackgroundTimer(checked)
                             }
                             ActionButton {
+                                text: "Yaver ile incele"
+                                quiet: true
+                                enabled: !backend.busy
+                                onClicked: backend.inspectAppContext("automation", "tasks")
+                            }
+                            ActionButton {
                                 objectName: "newTaskButton"
                                 implicitHeight: 36
                                 accentFill: !root.showCreateForm

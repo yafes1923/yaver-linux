@@ -658,6 +658,13 @@ Item {
                                         text: "Öğrenme ve Performans Ayarları"
                                         onClicked: root.openLearningPerformanceSettings()
                                     }
+                                    ActionButton {
+                                        text: "Yaver ile incele"
+                                        quiet: true
+                                        visible: typeof backend !== "undefined" && !!backend
+                                        enabled: visible && !backend.busy
+                                        onClicked: backend.inspectAppContext("learning", "overview")
+                                    }
                                 }
                             }
                         }

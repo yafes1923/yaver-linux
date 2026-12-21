@@ -155,6 +155,49 @@ for name in (
 ):
     assert win.findChild(QObject, name) is not None, f"Missing control: {{name}}"
 
+# Narrow settings use the category selector. Turkish and ASCII searches lead to the same page.
+settings_index = win.pageIndex("settings")
+win.openPage("settings")
+app.processEvents()
+settings = win.findChild(QObject, "settingsPage")
+search = win.findChild(QObject, "settingsSearchField")
+compact = win.findChild(QObject, "settingsCompactCategory")
+assert win.property("page") == settings_index == 9
+assert compact.property("visible")
+
+def visual_child(item, name):
+    if item.objectName() == name:
+        return item
+    for child in item.childItems():
+        found = visual_child(child, name)
+        if found is not None:
+            return found
+    return None
+
+for query in ("ÖĞRENME", "ogrenme cpu"):
+    search.setProperty("text", query)
+    app.processEvents()
+    assert visual_child(settings, "settingsCategory8").property("visible")
+    assert not visual_child(settings, "settingsCategory0").property("visible")
+    search.accepted.emit()
+    app.processEvents()
+    assert settings.property("currentCategory") == 8
+    assert search.property("text") == ""
+search.setProperty("text", "eslesmeyen-terim")
+app.processEvents()
+assert not visual_child(settings, "settingsCategory8").property("visible")
+search.setProperty("text", "")
+
+# New menu order keeps the historic route positions, including notification activation.
+for key, index in (("health", 2), ("hardware", 7), ("software", 6), ("logs", 8), ("knowledge", 10)):
+    ctrl.notificationNavigateRequested.emit(key, "")
+    app.processEvents()
+    assert win.property("page") == index
+assert win.findChild(QObject, "knowledgeHubSearchField").property("visible")
+ctrl.notificationNavigateRequested.emit("settings", "updates")
+app.processEvents()
+assert settings.property("currentCategory") == 6
+
 # Verify theme toggle (obsidian <-> classic_blue) still works with 0 warnings
 ctrl.setThemeName("classic_blue")
 for _ in range(4): app.processEvents()

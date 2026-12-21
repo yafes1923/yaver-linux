@@ -34,7 +34,7 @@ class ActivationRouteValidationTests(unittest.TestCase):
     def test_allowed_pages_and_safe_detail_ids_pass(self) -> None:
         expected_pages = {
             "overview", "yaver", "health", "security", "automation",
-            "learning", "software", "hardware", "logs", "settings",
+            "learning", "software", "hardware", "logs", "settings", "knowledge",
         }
         self.assertEqual(dn.ALLOWED_ACTIVATION_PAGES, expected_pages)
         for page in expected_pages:

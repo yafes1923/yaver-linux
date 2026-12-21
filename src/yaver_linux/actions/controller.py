@@ -21,10 +21,30 @@ _TASK_STATE_DISPLAY = {
     'Doğrulanıyor': ('Doğrulanıyor', 'running'),
     'Başarısız': ('Başarısız', 'error'),
     'İptal edildi': ('İptal edildi', 'cancelled'),
-    'Onay bekliyor': ('Bekliyor', 'pending'),
-    'Planlandı': ('Bekliyor', 'pending'),
-    'Çalışıyor': ('Sürüyor', 'running'),
+    'Onay bekliyor': ('Onay bekliyor', 'pending'),
+    'Yedek onayı bekliyor': ('Yedek onayı bekliyor', 'pending'),
+    'Yetkilendirme bekleniyor': ('Yetkilendirme bekleniyor', 'authorization'),
+    'Planlandı': ('Planlandı', 'queued'),
+    'Seçim bekliyor': ('Seçim bekliyor', 'queued'),
+    'Çalışıyor': ('Çalışıyor', 'running'),
 }
+
+_OPERATION_FILTER_KINDS = {
+    'success': ('success',),
+    'partial': ('partial',),
+    'failed': ('error',),
+    'rejected': ('rejected',),
+    'cancelled': ('cancelled',),
+    'pending': ('pending',),
+    'authorization': ('authorization',),
+    'running': ('running',),
+    'queued': ('queued',),
+    'unknown': ('neutral',),
+}
+
+
+def operation_filter_kinds(key):
+    return _OPERATION_FILTER_KINDS.get(key)
 
 
 _READONLY_TELEMETRY_ACTIONS = {
@@ -130,17 +150,31 @@ def _agent_turn_result(row, state):
     return f'{count} adım çalıştırıldı.' if count else ''
 
 
+def _action_steps(actions):
+    steps = []
+    for item in actions or []:
+        if not isinstance(item, dict):
+            continue
+        capability = str(item.get('capability') or '')
+        if not capability:
+            continue
+        ok = bool(item.get('ok', True))
+        verified = item.get('verified')
+        status = ('Başarısız' if not ok else
+                  'Doğrulandı' if verified is True else
+                  'Çalıştı, doğrulanmadı' if verified is False else 'Çalıştı')
+        ms = item.get('elapsed_ms')
+        steps.append({
+            'title': capability,
+            'state': status,
+            'duration': format_duration_ms(ms) if ms else '',
+            'note': '',
+        })
+    return steps
+
+
 def _technical_text(row):
     lines = []
-    for item in row.get('actions') or []:
-        if isinstance(item, dict):
-            mark = 'başarılı' if item.get('ok', True) else 'başarısız'
-            if item.get('verified') is False and item.get('ok', True):
-                mark += ', doğrulanmadı'
-            elif item.get('verified') is True:
-                mark += ', doğrulandı'
-            ms = item.get('elapsed_ms')
-            lines.append(f"• {item.get('capability', '')} — {mark}" + (f" ({ms} ms)" if ms else ''))
     for v in (row.get('verified_outcomes') or [])[:6]:
         text = _outcome_line(v, 200)
         lines.append('✓ ' + text)
@@ -221,6 +255,10 @@ def format_task_entry(entry, *, tz_name=None):
     now = datetime.now(dt.tzinfo) if dt is not None else datetime.now()
     type_key, type_label = next(((k, lbl) for prefix, k, lbl in _TYPE_BY_PREFIX if action.startswith(prefix)), ('other', 'Diğer'))
     duration = row.get('duration_ms')
+    steps = _action_steps(row.get('actions'))
+    technical_meta = _technical_text(row)
+    technical_steps = '\n'.join(f"• {step['title']} — {step['state']}" +
+                                (f" ({step['duration']})" if step['duration'] else '') for step in steps)
     row.update(
         displayTitle=display_title,
         displayTime=display_time,
@@ -234,7 +272,10 @@ def format_task_entry(entry, *, tz_name=None):
         displayDuration=format_duration_ms(duration) if duration not in (None, '') else '',
         displayTypeKey=type_key,
         displayType=type_label,
-        technicalText=_technical_text(row),
+        displaySteps=steps,
+        technicalMetaText=technical_meta,
+        technicalText='\n'.join(part for part in (technical_steps, technical_meta) if part),
+        canDeleteOperation=bool(row.get('id')) and state not in ACTIVE_STATES,
         isReadonlyTelemetry=is_readonly_telemetry_entry(row),
     )
     return row
@@ -289,6 +330,7 @@ def format_live_turn(live):
         tech.append(f"Sağlayıcı: {live.get('provider')}" + (f" · Model: {live.get('model')}" if live.get('model') else ''))
     if live.get('quota'):
         tech.append(f"Sağlayıcının bildirdiği kota durumu: {live.get('quota')}")
+    meta = '\n'.join(tech)
     for r in records[-12:]:
         mark = 'başarılı' if r.get('ok', True) else 'başarısız'
         if r.get('verified') is True:
@@ -296,14 +338,58 @@ def format_live_turn(live):
         ms = r.get('elapsed_ms')
         who = str(r.get('agent_name') or '').strip() or 'Ana ajan'
         tech.append(f"• [{who}] {r.get('capability')} — {mark}" + (f' ({ms} ms)' if ms else ''))
-    row = format_task_entry({'id': live.get('id'), 'action': 'agent.turn', 'state': 'Çalışıyor',
+    state = str(live.get('state') or 'Çalışıyor')
+    if state not in ACTIVE_STATES:
+        state = 'Çalışıyor'
+    row = format_task_entry({'id': live.get('id'), 'action': 'agent.turn', 'state': state,
                              'description': live.get('title') or 'Sohbet görevi', 'title': live.get('title') or '',
                              'time': live.get('started_at') or ''})
-    row.update(displayNote=plain_text(note), displayDuration=format_duration_ms(elapsed_ms), technicalText='\n'.join(tech),
+    row.update(displayNote=plain_text(note), displayDuration=format_duration_ms(elapsed_ms),
+               displaySteps=_action_steps(records), technicalMetaText=meta, technicalText='\n'.join(tech),
                isLive=True, liveToolCalls=tools, liveScreenshots=shots, liveProviderTurns=provider_turns,
                liveFailures=failures, liveVerified=verified, liveWaiting=waiting,
                liveQuota=_first_line(str(live.get('quota') or ''), 100))
     return row
+
+
+def group_operation_entries(raw_rows, *, live=None):
+    """Return one history row per user task and its explicitly linked child rows."""
+    rows = []
+    children = {}
+    seen = set()
+    if live:
+        rows.append(format_live_turn(live))
+        if live.get('id'):
+            seen.add(live['id'])
+    for raw in raw_rows:
+        identity = raw.get('id')
+        if identity and identity in seen:
+            continue
+        if identity:
+            seen.add(identity)
+        parent = raw.get('parent_task_id')
+        if parent and parent != identity:
+            children.setdefault(parent, []).append(raw)
+        elif not is_readonly_telemetry_entry(raw):
+            rows.append(format_task_entry(raw))
+
+    for row in rows:
+        grouped = children.get(row.get('id'), ())
+        if not grouped:
+            continue
+        steps = list(row['displaySteps'])
+        for raw in reversed(grouped):
+            child = format_task_entry(raw)
+            steps.append({
+                'title': child['displayTitle'],
+                'state': child['displayState'],
+                'duration': child['displayDuration'],
+                'note': child['displayNote'],
+            })
+        row['displaySteps'] = steps
+        row['linkedOperations'] = list(grouped)
+        row['canDeleteOperation'] &= all(raw.get('state') not in ACTIVE_STATES for raw in grouped)
+    return rows
 
 
 class ActionService(QObject):
@@ -356,28 +442,16 @@ class ActionService(QObject):
  def history(self):return [format_task_entry(item) for item in self._history]
  @Property('QVariantList',notify=changed)
  def operationHistory(self):
-  """User-facing Yaver operation history: excludes simple read-only telemetry queries & consecutive duplicates."""
-  out=[]
-  seen=set()
-  live=self._live_turn
-  if live:
-   out.append(format_live_turn(live))
-   seen.add((str(live.get('id') or ''),'Çalışıyor'))
-  for raw in self._history:
-   if is_readonly_telemetry_entry(raw):
-    continue
-   row=format_task_entry(raw)
-   if live and live.get('id') and live['id']==row.get('id'):continue
-   sig=(row.get('id',''),row.get('state',''))
-   if sig in seen:
-    continue
-   seen.add(sig)
-   out.append(row)
-  return out
+  return group_operation_entries(self._history, live=self._live_turn)
  @Property('QVariantList',notify=changed)
  def telemetryHistory(self):
   """Read-only telemetry queries kept accessible under Teknik ayrıntılar."""
-  return [format_task_entry(item) for item in self._history if is_readonly_telemetry_entry(item)]
+  root_ids={item.get('id') for item in self._history if not item.get('parent_task_id')}
+  if self._live_turn:
+   root_ids.add(self._live_turn.get('id'))
+  return [format_task_entry(item) for item in self._history
+          if (item.get('parent_task_id') not in root_ids if item.get('parent_task_id')
+              else is_readonly_telemetry_entry(item))]
  @Property('QVariantList',notify=changed)
  def applicationChoices(self):return list(self._choices)
  @Property(str,notify=changed)

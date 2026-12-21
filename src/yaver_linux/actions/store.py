@@ -5,7 +5,10 @@ from pathlib import Path
 from ..diagnostics import sanitize
 from ..time_format import turkey_day_bounds
 
-ACTIVE_STATES=('Planlandı','Onay bekliyor','Hazırlanıyor','Çalışıyor','Doğrulanıyor','Seçim bekliyor')
+ACTIVE_STATES=(
+ 'Planlandı','Onay bekliyor','Yedek onayı bekliyor','Yetkilendirme bekleniyor',
+ 'Hazırlanıyor','Çalışıyor','Doğrulanıyor','Seçim bekliyor',
+)
 FINAL_STATES=('Tamamlandı','Kısmen tamamlandı','Başarısız','İptal edildi','Reddedildi')
 STATES=ACTIVE_STATES+FINAL_STATES
 # Maximum operation history records retained in tasks.sqlite3 (FIFO pruning on write).
@@ -38,11 +41,15 @@ class TaskStore:
    if ver==0:db.execute('PRAGMA user_version=1')
    db.execute('CREATE TABLE IF NOT EXISTS effect_fences (id TEXT PRIMARY KEY)')
    db.execute("UPDATE tasks SET state='Başarısız', result='Uygulama yeniden açıldı; önceki sürecin sonucu doğrulanamadı. Sistem durumunu denetle.' WHERE state IN ('Çalışıyor','Doğrulanıyor') AND json_extract(metadata,'$.action')='packages.transaction'")
-   db.execute("UPDATE tasks SET state='İptal edildi', result='Uygulama yeniden açıldı; yarım kalan işlem sürdürülmedi, eski onay geçersiz.' WHERE state IN ('Çalışıyor','Onay bekliyor','Hazırlanıyor','Doğrulanıyor','Seçim bekliyor','Planlandı')")
+   active_ph=','.join('?' for _ in ACTIVE_STATES)
+   db.execute(
+    f"UPDATE tasks SET state='İptal edildi', result='Uygulama yeniden açıldı; yarım kalan işlem sürdürülmedi, eski onay geçersiz.' WHERE state IN ({active_ph})",
+    ACTIVE_STATES,
+   )
    self.db=db
    with self.db:self._prune_locked()
   except Exception:self.db=None;db.close();raise
- def save(self,plan,state,result='',*,duration_ms=None,error=''):
+ def save(self,plan,state,result='',*,duration_ms=None,error='',parent_task_id=''):
   if state not in STATES:raise ValueError('Geçersiz görev durumu.')
   public=plan.public()
   metadata={k:sanitize(str(public[k]))[:1000] for k in ('id','title','action','mode','risk','command','note','permission','files','services')}
@@ -51,8 +58,8 @@ class TaskStore:
    except (TypeError,ValueError):pass
   if error:
    metadata['error']=sanitize(str(error))[:2000]
-  self._write(plan.id,metadata,state,result)
- def save_package(self,identity,title,state,result,*,mode='',risk='',duration_ms=None,error=''):
+  self._write(plan.id,metadata,state,result,parent_task_id=parent_task_id)
+ def save_package(self,identity,title,state,result,*,mode='',risk='',duration_ms=None,error='',parent_task_id=''):
   if state not in STATES:raise ValueError('Geçersiz paket işlemi durumu.')
   metadata={'id':identity,'title':sanitize(title)[:160],'action':'packages.transaction'}
   if mode:metadata['mode']=sanitize(str(mode))[:80]
@@ -61,7 +68,7 @@ class TaskStore:
    try:metadata['duration_ms']=max(0,int(round(float(duration_ms))))
    except (TypeError,ValueError):pass
   if error:metadata['error']=sanitize(str(error))[:2000]
-  self._write(identity,metadata,state,result,limit=350000)
+  self._write(identity,metadata,state,result,limit=350000,parent_task_id=parent_task_id)
  def record_agent_turn(
   self,
   identity,
@@ -94,7 +101,7 @@ class TaskStore:
   for item in (actions or [])[:25]:
    if isinstance(item,dict):
     safe_actions.append({
-     'capability':str(item.get('capability') or '')[:80],
+     'capability':sanitize(str(item.get('capability') or ''))[:80],
      'ok':bool(item.get('ok',True)),
      'elapsed_ms':int(item.get('elapsed_ms') or 0),
     })
@@ -134,6 +141,36 @@ class TaskStore:
   if failure_reason:
    metadata['error']=sanitize(str(failure_reason))[:400]
   self._write(str(identity)[:80],metadata,state,result or clean_desc)
+ def task_feedback(self, identity):
+  if self.db is None:return {}
+  row=self.db.execute("SELECT json_extract(metadata,'$.feedback') FROM tasks WHERE id=?", (identity,)).fetchone()
+  return json.loads(row[0]) if row and row[0] else {}
+ def enable_task_feedback(self, identity, *, episode_id='', can_retry=False):
+  if self.db is None:return False
+  data={'episode_id': str(episode_id or '')[:80], 'can_retry': bool(can_retry)}
+  with self.db:
+   cur=self.db.execute(
+    "UPDATE tasks SET metadata=json_set(metadata,'$.feedback',json(?)) "
+    "WHERE id=? AND json_extract(metadata,'$.action')='agent.turn' "
+    "AND json_type(metadata,'$.feedback') IS NULL",
+    (json.dumps(data), identity))
+  return cur.rowcount > 0
+ def record_task_feedback(self, identity, choice):
+  if self.db is None or choice not in ('wrong','satisfied','retry'):return False
+  if choice=='retry':
+   with self.db:
+    cur=self.db.execute(
+     "UPDATE tasks SET metadata=json_set(metadata,'$.feedback.retry_at',?) WHERE id=? "
+     "AND json_extract(metadata,'$.feedback.can_retry')=1",
+     (datetime.now(timezone.utc).isoformat(), identity))
+  else:
+   with self.db:
+    cur=self.db.execute(
+     "UPDATE tasks SET metadata=json_set(metadata,'$.feedback.rating',?), "
+     "state=CASE WHEN ?='wrong' AND state='Tamamlandı' THEN 'Kısmen tamamlandı' ELSE state END "
+     "WHERE id=? AND json_type(metadata,'$.feedback')='object' AND json_type(metadata,'$.feedback.rating') IS NULL",
+     (choice, choice, identity))
+  return cur.rowcount > 0
  def query_history(self,*,period='today',only_artifacts=False,limit=25,now=None):
   """Return bounded task history filtered by Türkiye calendar day and optional artifacts.
 
@@ -165,29 +202,23 @@ class TaskStore:
   finally:
    conn.close()
   return out
- def _write(self,identity,metadata,state,result,limit=4000):
+ def _write(self,identity,metadata,state,result,limit=4000,*,parent_task_id=''):
   if self.db is None:
    return
   stamp=datetime.now(timezone.utc).isoformat()
-  meta_json=json.dumps(metadata,ensure_ascii=False)
   clean_result=sanitize(result)[:limit]
+  parent=str(parent_task_id or '').strip()[:80]
   with self.db:
-   # Prevent duplicate rows for the exact same operation recorded twice back-to-back
-   last=self.db.execute('SELECT id,stamp,state,metadata,result FROM tasks ORDER BY rowid DESC LIMIT 1').fetchone()
-   if last and last[0]!=identity:
-    try:
-     prev_meta=json.loads(last[3])
-     prev_dt=datetime.fromisoformat(last[1])
-     now_dt=datetime.fromisoformat(stamp)
-     if (abs((now_dt-prev_dt).total_seconds())<=3.0
-         and prev_meta.get('action')==metadata.get('action')
-         and prev_meta.get('title')==metadata.get('title')
-         and last[2]==state and last[4]==clean_result):
-      return
-    except (ValueError,TypeError):
-     pass
+   if not parent:
+    previous=self.db.execute(
+     "SELECT json_extract(metadata,'$.parent_task_id') FROM tasks WHERE id=?",
+     (identity,),
+    ).fetchone()
+    parent=previous[0] if previous else ''
+   if parent and parent!=identity:
+    metadata['parent_task_id']=parent
    self.db.execute('INSERT INTO tasks VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET stamp=excluded.stamp,state=excluded.state,metadata=excluded.metadata,result=excluded.result',
-    (identity,stamp,state,meta_json,clean_result))
+    (identity,stamp,state,json.dumps(metadata,ensure_ascii=False),clean_result))
    self._prune_locked()
  def _prune_locked(self,limit=None):
   """Must be called inside an active transaction. Retains newest `limit` records, protecting active tasks."""
@@ -208,13 +239,23 @@ class TaskStore:
   if not key or self.db is None:return False
   active_ph=','.join('?' for _ in ACTIVE_STATES)
   with self.db:
-   cur=self.db.execute(f'DELETE FROM tasks WHERE id=? AND state NOT IN ({active_ph})',(key,*ACTIVE_STATES))
+   group="(id=? OR json_extract(metadata,'$.parent_task_id')=?)"
+   cur=self.db.execute(
+    f'DELETE FROM tasks WHERE {group} AND NOT EXISTS '
+    f'(SELECT 1 FROM tasks WHERE {group} AND state IN ({active_ph}))',
+    (key,key,key,key,*ACTIVE_STATES),
+   )
    return bool(cur.rowcount)
  def clear_history(self):
   if self.db is None:return 0
   active_ph=','.join('?' for _ in ACTIVE_STATES)
   with self.db:
-   cur=self.db.execute(f'DELETE FROM tasks WHERE state NOT IN ({active_ph})',ACTIVE_STATES)
+   group_id="COALESCE(NULLIF(json_extract(metadata,'$.parent_task_id'),''),id)"
+   cur=self.db.execute(
+    f'DELETE FROM tasks WHERE {group_id} NOT IN '
+    f'(SELECT {group_id} FROM tasks WHERE state IN ({active_ph}))',
+    ACTIVE_STATES,
+   )
    return int(cur.rowcount or 0)
  def recent(self,limit=100):
   n=max(1,min(2000,int(limit or 100)))

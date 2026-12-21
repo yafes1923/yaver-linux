@@ -68,6 +68,7 @@ ALLOWED_ACTIVATION_PAGES = frozenset({
     "hardware",
     "logs",
     "settings",
+    "knowledge",
 })
 _SAFE_DETAIL_ID_RE = re.compile(r"\A[A-Za-z0-9_.:/-]{0,160}\Z")
 _MAX_ACTIVATION_MESSAGE_BYTES = 512

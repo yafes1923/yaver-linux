@@ -303,6 +303,8 @@ class Controller(QObject):
     videoPlaybackNotice = Signal(str, str)
     videoPlaybackClosed = Signal(str)
     gameModeChanged = Signal()
+    yaverResourceUsageChanged = Signal()
+    _yaverResourceUsageReady = Signal(dict)
     proactiveChanged = Signal()
     _proactiveReady = Signal(dict)
     privacyRollbackChanged = Signal()
@@ -365,6 +367,11 @@ class Controller(QObject):
         self._proactive_items = []
         self._proactive_busy = False
         self._proactive_revision = 0
+        from .workload_state import YaverResourceSampler
+        self._yaver_resource_sampler = YaverResourceSampler()
+        self._yaver_resource_usage = {}
+        self._yaver_resource_pending = False
+        self._yaverResourceUsageReady.connect(self._apply_yaver_resource_usage, Qt.ConnectionType.QueuedConnection)
         self._active_checkpoint_id = ''
         self._last_turn_status = ''
         self._turn_relation = 'new_independent_task'
@@ -640,6 +647,7 @@ class Controller(QObject):
             memory_dir=memory_directory,
             open_conversation_fn=lambda cid: (self.conversationOpened.emit(), self.openConversation(cid)),
             open_file_fn=self._open_indexed_document,
+            navigate_logs_fn=lambda _task_id: self.showcasePageRequested.emit(8),
             parent=self,
         )
         self._privacy_rollback_bridge = PrivacyRollbackBridge(
@@ -659,6 +667,12 @@ class Controller(QObject):
             guardian_service=self._agent.guardian,
             automation_store=getattr(self._agent.automation, 'store', None),
             learning_store=getattr(getattr(self._agent, 'learning_bridge', None), 'store', None),
+            providers={
+                'logs': self._operation_context,
+                'knowledge': self._knowledge_context,
+                'settings': self._settings_context,
+                'performance': self._resource_context,
+            },
         )
         from .component_update_bridge import ComponentUpdateBridge
         self._component_updates = ComponentUpdateBridge(
@@ -3204,6 +3218,11 @@ class Controller(QObject):
             self._network.context={'conversation_id':value,'turn_id':''}
             self._images.invalidate()
             self._messages = result.get('messages', [])
+            for msg in self._messages:
+                if msg.get('turn_id'):
+                    feedback = self._task_feedback_payload(f"turn-{msg['turn_id']}")
+                    if feedback:
+                        msg['taskFeedback'] = feedback
             from .memory_policy import automatic_note
             def _is_memory_copy(msg):
                 role, txt = msg.get('role'), str(msg.get('text') or '')
@@ -3354,7 +3373,7 @@ class Controller(QObject):
             self._messages[self._assistant_index]['text']='Bu ekran sorusu için güncel görüntü hazırlanamadı; görüntüsüz analiz yapmadım. Tekrar deneyebilirsin.'
             self._diagnose_screen('blocked','visual_route_without_frame');self._completed('failed');return
         use_native = self._use_native_runtime()
-        if use_native and not _skip_auto_capture and not image_urls and not attachment_turn:
+        if use_native and not _skip_auto_capture and not image_urls and not attachment_turn and not self._pending_app_focus:
             model_info_pre = next((m for m in self._models if m.get('id') == self._model), {})
             wants_visual_this_turn = bool(
                 self._turn_expects_fresh_screen
@@ -4164,6 +4183,33 @@ class Controller(QObject):
         except Exception:
             return {}
 
+    @Property('QVariantMap', notify=yaverResourceUsageChanged)
+    def yaverResourceUsage(self):
+        return self._yaver_resource_usage
+
+    @Slot()
+    def refreshYaverResourceUsage(self):
+        if self._closed or self._yaver_resource_pending:
+            return
+        self._yaver_resource_pending = True
+        profile_root = self.preferences.path.parent
+
+        def sample():
+            try:
+                values = self._yaver_resource_sampler.sample(profile_root)
+            except (OSError, ValueError):
+                values = {}
+            if not self._closed:
+                self._yaverResourceUsageReady.emit(values)
+
+        threading.Thread(target=sample, name='yaver-resource-sample', daemon=True).start()
+
+    @Slot(dict)
+    def _apply_yaver_resource_usage(self, values):
+        self._yaver_resource_pending = False
+        self._yaver_resource_usage = values
+        self.yaverResourceUsageChanged.emit()
+
     # --- Proactive Personal Assistant (zero-LLM local checks) ---
     @Property('QVariantMap', notify=preferencesChanged)
     def proactivePrefs(self):
@@ -4351,6 +4397,130 @@ class Controller(QObject):
             self.sendMessage("Yarım kalan görevden devam et.")
         except Exception as exc:
             self._provider_error(f"Görev kontrol noktasından devam edilemedi ({type(exc).__name__}).")
+
+    def _operation_context(self, **_focus):
+        from collections import Counter
+        rows = self._actions.operationHistory
+        return {'available': True, 'total': len(rows),
+                'states': dict(Counter(str(row.get('state') or '') for row in rows))}
+
+    def _knowledge_context(self, **_focus):
+        stats = self._knowledge_hub_bridge.stats
+        return {'available': True, 'document_count': stats.get('documentCount', 0),
+                'folder_count': stats.get('rootCount', 0)}
+
+    def _settings_context(self, **_focus):
+        prefs = self.preferences.values
+        return {
+            'available': True,
+            'morning_briefing': {
+                key: self.briefingPrefs.get(key)
+                for key in ('enabled', 'scheduled_time', 'frequency', 'notify_desktop')
+            },
+            'proactive_enabled': self.proactivePrefs['enabled'],
+            'learning_enabled': bool(prefs.get('learningAutoEnabled', True)),
+            'learning_manually_paused': bool(prefs.get('learningManualPaused', False)),
+            'voice_enabled': bool(prefs.get('voiceEnabled', True)),
+        }
+
+    def _task_feedback_payload(self, task_id):
+        store = self._actions.store
+        data = store.task_feedback(task_id) if store is not None else {}
+        if not data:
+            return {}
+        episode_id = data.get('episode_id')
+        learning_store = self._agent.learning_store
+        methods = learning_store.list_episode_feedback_methods(episode_id) if episode_id and learning_store else []
+        return {'id': task_id, 'rating': data.get('rating', ''), 'canRetry': bool(data.get('can_retry')),
+                'methods': methods}
+
+    @Slot(str, str, str, str)
+    def submitTaskFeedback(self, task_id, choice, method_kind, method_id):
+        if self._closed or self._busy or choice not in ('satisfied', 'wrong', 'retry', 'wrong_method'):
+            return
+        store = self._actions.store
+        if store is None:
+            return
+        match = next(((i, msg) for i, msg in enumerate(self._messages)
+                      if msg.get('taskFeedback', {}).get('id') == task_id), None)
+        if match is None:
+            return
+        idx, msg = match
+        data = store.task_feedback(task_id)
+        if not data:
+            return
+        retry_text = ''
+        if choice == 'retry':
+            previous = self._messages[idx - 1] if idx else {}
+            if (not data.get('can_retry') or previous.get('role') != 'user' or previous.get('fullTextId')
+                    or self._collect_pending_approvals()):
+                return
+            retry_text = str(previous.get('text') or '').strip()
+            if not retry_text:
+                return
+        elif choice != 'wrong_method' and data.get('rating'):
+            return
+
+        episode = data.get('episode_id')
+        learning_store = self._agent.learning_store
+        try:
+            if episode and learning_store:
+                res = learning_store.record_episode_feedback(
+                    episode, choice, method_kind=method_kind, method_id=method_id,
+                )
+                if choice == 'wrong_method' and not res.get('ok'):
+                    return
+            elif choice == 'wrong_method':
+                return
+            if choice != 'wrong_method' and not store.record_task_feedback(task_id, choice):
+                return
+            if choice == 'wrong':
+                self._actions._history = store.recent(HISTORY_UI_LIMIT)
+                self._actions.changed.emit()
+            if episode and getattr(self, '_learning', None) is not None:
+                self._learning.refresh()
+            feedback = self._task_feedback_payload(task_id)
+            feedback['message'] = 'Geri bildirim kaydedildi.'
+            msg['taskFeedback'] = feedback
+            self.messagesChanged.emit()
+        except (ValueError, OSError, sqlite3.Error):
+            self._record('görev', 'Görev geri bildirimi kaydedilemedi.')
+            return
+        if retry_text:
+            self.sendMessage(retry_text)
+
+    def _resource_context(self, **_focus):
+        data = self._yaver_resource_usage
+        return {
+            'available': bool(data),
+            'measured_at': data.get('measured_at'),
+            'total': data.get('total', {}),
+            'components': [
+                {'label': row['label'], 'pss_mib': row['pss_mib'], 'cpu_pct': row['cpu_pct']}
+                for row in data.get('components', []) if row.get('pss_mib') is not None
+            ],
+        }
+
+    @Slot(str, str)
+    def inspectAppContext(self, page, card):
+        topics = {
+            'learning': 'Öğrenme Merkezi’nin durumunu',
+            'health': 'Yaver kaynak tüketimini ve sistem performansını',
+            'security': 'Muhafız güvenlik durumunu',
+            'automation': 'zamanlanmış görevlerin durumunu',
+            'settings': 'Yaver ayarlarının geçerli durumunu',
+            'logs': 'işlem geçmişinin durum dağılımını',
+        }
+        if self._closed or self._busy or page not in topics:
+            return
+        self.conversationOpened.emit()
+        self._pending_app_focus = {'page': page, 'card_id': str(card or '')[:80]}
+        if page == 'health' and card == 'application_resources':
+            self._pending_app_focus['domain'] = 'performance'
+        turn_before = self._turn_id
+        self.sendMessage(f"{topics[page]} Yaver’in güncel verileriyle incele. Yalnızca bulguları açıkla.")
+        if turn_before == self._turn_id or not self._busy:
+            self._pending_app_focus = None
 
     @Slot(str, str, str, str)
     def updateAppContextState(self, active_page, active_tab='', selected_card_id='', selected_issue_key=''):
@@ -5710,40 +5880,26 @@ class Controller(QObject):
         return str(res.get('summary') or '')
 
     def _collect_operation_export_rows(self, filter_key='all'):
-        from .actions.controller import format_task_entry, is_readonly_telemetry_entry
+        from .actions.controller import format_task_entry, group_operation_entries, is_readonly_telemetry_entry, operation_filter_kinds
         fkey = str(filter_key or 'all').strip().lower()
         store = getattr(self._actions, 'store', None)
         if store is not None and getattr(store, 'db', None) is not None:
             raw_all = store.all_entries()
-            all_rows = []
-            tel_rows_full = []
-            seen_sig = set()
-            for raw in raw_all:
-                fmt = format_task_entry(raw)
-                if is_readonly_telemetry_entry(raw):
-                    tel_rows_full.append(fmt)
-                    continue
-                sig = (fmt.get('id', ''), fmt.get('state', ''))
-                if sig not in seen_sig:
-                    seen_sig.add(sig)
-                    all_rows.append(fmt)
+            all_rows = group_operation_entries(raw_all)
+            root_ids = {row.get('id') for row in all_rows}
+            tel_rows_full = [
+                format_task_entry(row) for row in raw_all
+                if row.get('parent_task_id') not in root_ids and is_readonly_telemetry_entry(row)
+            ]
             has_sqlite_store = True
         else:
             all_rows = list(self._actions.operationHistory or ())
             tel_rows_full = list(self._actions.telemetryHistory or ())
             has_sqlite_store = False
-        if fkey == 'success':
-            rows = [r for r in all_rows if r.get('displayStatusKind') == 'success']
-            scope_label = f'Filtrelenmiş: Başarılı ({len(rows)} / {len(all_rows)} işlem kaydı)'
-        elif fkey == 'failed':
-            rows = [r for r in all_rows if r.get('displayStatusKind') == 'error']
-            scope_label = f'Filtrelenmiş: Başarısız ({len(rows)} / {len(all_rows)} işlem kaydı)'
-        elif fkey in ('cancelled', 'partial', 'rejected', 'pending'):
-            label = {'cancelled': 'İptal Edilenler', 'partial': 'Kısmen Tamamlananlar', 'rejected': 'Reddedilenler',
-                     'pending': 'Bekleyenler'}[fkey]
-            kinds = ('pending', 'running') if fkey == 'pending' else (fkey,)
-            rows = [r for r in all_rows if r.get('displayStatusKind') in kinds]
-            scope_label = f'Filtrelenmiş: {label} ({len(rows)} / {len(all_rows)} işlem kaydı)'
+        kinds = operation_filter_kinds(fkey)
+        if kinds:
+            rows = [row for row in all_rows if row.get('displayStatusKind') in kinds]
+            scope_label = f'Filtrelenmiş ({len(rows)} / {len(all_rows)} işlem kaydı)'
         else:
             rows = all_rows
             scope_label = f'Tümü ({len(rows)} işlem kaydı, {len(tel_rows_full)} salt okunur sorgu; toplam {len(rows) + len(tel_rows_full)} kayıt)'
@@ -7609,6 +7765,9 @@ class Controller(QObject):
             provider_turns=int(getattr(self, '_turn_continuation_round', 0) or 0) + 1,
             elapsed_ms=int((time.monotonic() - float(lt.get('started_mono') or time.monotonic())) * 1000),
             waiting=status if any(k in status.lower() for k in ('bekl', 'uyand', 'onay', 'kota', 'yeniden')) else '',
+            state=('Yetkilendirme bekleniyor' if getattr(self._packages, 'state', '') == 'Yetkilendirme bekleniyor'
+                   and self._package_origin and self._package_origin[2] == self._turn_id
+                   else 'Onay bekliyor' if self._approval_pending_reason() else 'Çalışıyor'),
             provider=self._chat_provider, model=str(getattr(self, '_model', '') or ''),
             quota=str(getattr(self, '_quota', '') or '')[:120],
         )
@@ -11380,13 +11539,30 @@ class Controller(QObject):
                     })
                     if any(r.capability not in _GUIDE_OBSERVE_ONLY for r in rt_records):
                         self._active_guide = None
-                self._runtime.notify_turn_finished(
+                learning_result = self._runtime.notify_turn_finished(
                     status, records=rt_records, query=getattr(self, '_turn_goal', '') or self._turn_query,
                     # Whole request including completion rounds, not only the last model turn.
                     duration_ms=(int(round((time.monotonic() - self._stream_turn_start_mono) * 1000.0))
                                  if self._stream_turn_start_mono > 0 else None),
                     usage_metrics=_turn_usage_metrics,
                 )
+                if (status in ('completed', 'failed', 'partial') and (len(rt_records) >= 2 or _plan_steps)
+                        and self._turn_recordable and not self._turn_sensitive and not self._turn_attachment):
+                    store = self._actions.store
+                    if store is not None:
+                        try:
+                            feedback_id = f"turn-{self._turn_id}"
+                            episode_id = (learning_result or {}).get('episode_id', '')
+                            can_retry = bool(rt_records and all(
+                                (spec := self._agent.registry.get(r.capability)) is not None and spec.read_only
+                                for r in rt_records
+                            ))
+                            store.enable_task_feedback(feedback_id, episode_id=episode_id, can_retry=can_retry)
+                            feedback = self._task_feedback_payload(feedback_id)
+                            if feedback:
+                                msg['taskFeedback'] = feedback
+                        except (ValueError, OSError, sqlite3.Error):
+                            self._record('görev', 'Görev geri bildirimi kaydı hazırlanamadı.')
                 if rt_records or status in ('failed', 'partial'):
                     self._notify_chat_task_result(status, len(rt_records))
                 if hasattr(self, '_learning') and self._learning is not None:
@@ -11428,6 +11604,7 @@ class Controller(QObject):
                 self._finish_task_context_run(status, answer, [])
                 if status == 'failed' and provider_turn:
                     self._notify_chat_task_result(status, 0)
+            self._pending_app_focus = None
             self._last_turn_status = status
             voice_turn = msg.get('source') == 'voice'
             if status == 'interrupted' and answer.strip() and not was_vision_cancelled:

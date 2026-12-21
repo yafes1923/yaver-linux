@@ -855,6 +855,187 @@ def measure_component_consumption(*, proc_root: Path = Path("/proc")) -> dict[st
     }
 
 
+_YAVER_COMPONENTS = {
+    "main": ("Ana uygulama", "unavailable"),
+    "providers": ("Sağlayıcı süreçleri", "inactive"),
+    "audio": ("Ses motorları", "inactive"),
+    "guardian": ("Muhafız", "in_process"),
+    "orb": ("Masaüstü küresi", "in_process"),
+    "screen": ("Ekran paylaşımı", "in_process"),
+    "video": ("Video oynatıcı", "inactive"),
+    "learning": ("Öğrenme ve indeksleme", "in_process"),
+    "other": ("Diğer yardımcı süreçler", "inactive"),
+}
+
+
+def _resource_process_stat(pid_dir: Path) -> tuple[int, int, int] | None:
+    try:
+        raw = (pid_dir / "stat").read_text(encoding="ascii", errors="replace")
+        fields = raw.rsplit(")", maxsplit=1)[1].split()
+        return int(fields[1]), int(fields[19]), int(fields[11]) + int(fields[12])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _resource_process_args(pid_dir: Path) -> list[str]:
+    try:
+        with (pid_dir / "cmdline").open("rb") as fh:
+            return [os.fsdecode(arg) for arg in fh.read(4096).split(b"\x00") if arg]
+    except OSError:
+        return []
+
+
+def _profile_guardian_pid(runtime_dir: Path, proc_root: Path) -> int:
+    from .agent.guardian_daemon import read_daemon_heartbeat
+    from .paths import project_root
+
+    profile = runtime_dir.resolve()
+    heartbeat = read_daemon_heartbeat(profile)
+    pid = int(heartbeat.get("pid") or 0)
+    if pid <= 1:
+        return 0
+    args = _resource_process_args(proc_root / str(pid))
+    if args[1:3] != ["-m", "yaver_linux"] or "--guardian-daemon" not in args[3:]:
+        return 0
+    if "--profile" not in args:
+        return pid if profile == (project_root() / ".runtime").resolve() else 0
+    index = args.index("--profile")
+    if index + 1 >= len(args):
+        return 0
+    configured = Path(args[index + 1])
+    return pid if configured.is_absolute() and configured.resolve() == profile else 0
+
+
+def _yaver_child_role(args: list[str]) -> str:
+    if not args:
+        return ""
+    executable = Path(args[0]).name.casefold()
+    entrypoint = ""
+    if executable.startswith("python") and len(args) > 1:
+        entrypoint = args[2] if args[1] == "-m" and len(args) > 2 else Path(args[1]).name
+    if executable in {"codex", "agy", "antigravity", "codex-code-mode-host"}:
+        return "providers"
+    if executable == "bwrap" and "/codex-bin/codex" in args:
+        return "providers"
+    if executable in {"piper", "pw-record", "pw-play"} or entrypoint in {
+        "pocket_worker.py", "yaver_linux.audio.worker", "yaver_linux.audio.device_worker",
+    }:
+        return "audio"
+    if entrypoint == "yaver_linux.video_player_worker":
+        return "video"
+    if executable in {"gst-launch", "gst-launch-1.0"} and "pipewiresrc" in args:
+        return "screen"
+    if executable == "clamscan" or entrypoint == "yaver_linux.agent.guardian_scan_worker":
+        return "guardian"
+    return ""
+
+
+class YaverResourceSampler:
+    """Profile-scoped PSS and CPU usage. The caller runs samples on a background thread."""
+
+    def __init__(self) -> None:
+        self._previous: dict[tuple[int, int], int] = {}
+        self._previous_at: float | None = None
+        self._scope: tuple[Path, Path, int] | None = None
+        self._clock_ticks = os.sysconf("SC_CLK_TCK")
+
+    def sample(
+        self,
+        runtime_dir: Path,
+        *,
+        main_pid: int | None = None,
+        proc_root: Path = Path("/proc"),
+    ) -> dict[str, Any]:
+        pid = os.getpid() if main_pid is None else main_pid
+        root = Path(proc_root)
+        scope = (Path(runtime_dir).resolve(), root, pid)
+        if self._scope != scope:
+            self._previous.clear()
+            self._previous_at = None
+            self._scope = scope
+        sampled_at = time.monotonic()
+        elapsed = sampled_at - self._previous_at if self._previous_at is not None else 0.0
+
+        processes: dict[int, tuple[int, int, int]] = {}
+        children: dict[int, list[int]] = {}
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.name.isdecimal():
+                continue
+            stat = _resource_process_stat(entry)
+            if stat is None:
+                continue
+            process_pid = int(entry.name)
+            processes[process_pid] = stat
+            children.setdefault(stat[0], []).append(process_pid)
+
+        guardian_pid = _profile_guardian_pid(scope[0], root)
+        pending = [(pid, "main")]
+        if guardian_pid and guardian_pid != pid:
+            pending.append((guardian_pid, "guardian"))
+        roles: dict[int, str] = {}
+        while pending:
+            current, role = pending.pop()
+            if current in roles or current not in processes:
+                continue
+            roles[current] = role
+            for child in children.get(current, ()):
+                child_role = role
+                if role in {"main", "other"}:
+                    child_role = _yaver_child_role(_resource_process_args(root / str(child))) or "other"
+                pending.append((child, child_role))
+
+        groups: dict[str, list[tuple[float | None, float | None]]] = {
+            key: [] for key in _YAVER_COMPONENTS
+        }
+        previous: dict[tuple[int, int], int] = {}
+        for current, role in roles.items():
+            process_dir = root / str(current)
+            _, started, ticks = processes[current]
+            pss, _ = _read_proc_pss_mib(process_dir)
+            fresh = _resource_process_stat(process_dir)
+            if fresh is None or fresh[1] != started:
+                continue
+            identity = (current, started)
+            before = self._previous.get(identity)
+            cpu = None
+            if elapsed > 0 and before is not None and ticks >= before:
+                cpu = (ticks - before) * 100 / (self._clock_ticks * elapsed)
+            previous[identity] = ticks
+            groups[role].append((pss, cpu))
+
+        def summary(values: list[tuple[float | None, float | None]], fallback: str) -> dict[str, Any]:
+            pss_samples = [pss for pss, _ in values if pss is not None]
+            cpu_samples = [cpu for _, cpu in values if cpu is not None]
+            status = fallback
+            if values:
+                status = "unavailable"
+                if pss_samples:
+                    status = "measured" if len(pss_samples) == len(values) else "partial"
+            return {
+                "status": status,
+                "process_count": len(values),
+                "pss_count": len(pss_samples),
+                "pss_mib": round(sum(pss_samples), 2) if pss_samples else None,
+                "cpu_pct": round(sum(cpu_samples), 1) if cpu_samples else None,
+                "cpu_count": len(cpu_samples),
+            }
+
+        self._previous = previous
+        self._previous_at = sampled_at
+        components = [
+            {"key": key, "label": label, **summary(groups[key], fallback)}
+            for key, (label, fallback) in _YAVER_COMPONENTS.items() if key != "other" or groups[key]
+        ]
+        return {
+            "components": components,
+            "total": summary([value for group in groups.values() for value in group], "unavailable"),
+            "measured_at": time.time(),
+        }
+
 # ---------------------------------------------------------------------------
 # Deferred job queue during game mode (never allows deferring realtime Muhafız)
 # ---------------------------------------------------------------------------

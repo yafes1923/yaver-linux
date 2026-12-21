@@ -710,6 +710,23 @@ class AppContextHubTests(unittest.TestCase):
             self.assertLessEqual(len(ctx["developer_context"]), 520)
             self.assertEqual(ctx["char_count"], len(ctx["developer_context"]))
 
+    def test_flat_briefing_preference_is_used_for_structured_settings(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "preferences.json").write_text(json.dumps({
+                "startupBriefingEnabled": True,
+                "startupBriefingScheduledTime": "09:10",
+                "startupBriefingNotifyDesktop": False,
+                "startupBriefing": {"enabled": False},
+            }), encoding="utf-8")
+            hub = AppContextHub(profile_root=root)
+            ctx = hub.build_turn_context("Bu ayarı açıkla", explicit_focus={"page": "settings"})
+            self.assertEqual(ctx["domains"], ["settings"])
+            brief = ctx["data"]["settings"]["morning_briefing"]
+            self.assertTrue(brief["enabled"])
+            self.assertFalse(brief["notify_desktop"])
+            self.assertEqual(brief["scheduled_time"], "09:10")
+
     def test_fault_tolerant_provider_errors_never_crash_turn_context(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             def _boom(**_kw):
@@ -720,7 +737,10 @@ class AppContextHubTests(unittest.TestCase):
             self.assertTrue(ctx["included"])
             self.assertFalse(ctx["data"]["health"]["available"])
             self.assertNotIn("/home/testuser", ctx["developer_context"])
-            self.assertEqual(set(DOMAINS), {"security", "health", "hardware", "software", "automation", "learning"})
+            self.assertEqual(set(DOMAINS), {
+                "security", "health", "hardware", "software", "automation", "learning",
+                "logs", "knowledge", "settings", "performance",
+            })
 
 
 if __name__ == "__main__":

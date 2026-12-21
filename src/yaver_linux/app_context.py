@@ -47,6 +47,7 @@ VALID_PAGES: frozenset[str] = frozenset({
     "hardware",
     "logs",
     "settings",
+    "knowledge",
 })
 
 DOMAINS: tuple[str, ...] = (
@@ -56,6 +57,10 @@ DOMAINS: tuple[str, ...] = (
     "software",
     "automation",
     "learning",
+    "logs",
+    "knowledge",
+    "settings",
+    "performance",
 )
 
 PAGE_TO_DOMAINS: dict[str, tuple[str, ...]] = {
@@ -65,7 +70,9 @@ PAGE_TO_DOMAINS: dict[str, tuple[str, ...]] = {
     "software": ("software",),
     "automation": ("automation",),
     "learning": ("learning",),
-    "logs": ("security", "health"),
+    "logs": ("logs",),
+    "knowledge": ("knowledge",),
+    "settings": ("settings",),
 }
 
 _SENSITIVE_KEY_RE = re.compile(
@@ -877,6 +884,15 @@ class AppContextHub:
             if cand.is_file():
                 try:
                     data = json.loads(cand.read_text(encoding="utf-8"))
+                    if not isinstance(data, dict):
+                        continue
+                    if "startupBriefingEnabled" in data:
+                        return {
+                            "enabled": bool(data["startupBriefingEnabled"]),
+                            "scheduled_time": str(data.get("startupBriefingScheduledTime") or "08:30"),
+                            "frequency": str(data.get("startupBriefingFrequency") or "once_daily"),
+                            "notify_desktop": bool(data.get("startupBriefingNotifyDesktop", True)),
+                        }
                     sb = data.get("startupBriefing") or data.get("startup_briefing")
                     if isinstance(sb, dict):
                         return {
@@ -1002,8 +1018,10 @@ class AppContextHub:
                     "software": self._read_software,
                     "automation": self._read_automation,
                     "learning": self._read_learning,
-                }[dom]
-                raw = reader(selected_card_id=selected_card_id, selected_issue_key=selected_issue_key)
+                    "settings": lambda **_: {"available": True, "morning_briefing": self._read_briefing_status()},
+                }.get(dom)
+                raw = (reader(selected_card_id=selected_card_id, selected_issue_key=selected_issue_key)
+                       if reader is not None else {"available": False})
         except Exception as exc:
             raw = {
                 "available": False,

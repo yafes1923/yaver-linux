@@ -296,6 +296,7 @@ Rectangle {
                     || (modelData.text || "").indexOf("```jarvis-") >= 0
                     || (modelData.text || "").indexOf("```yaver-") >= 0
                     || !!modelData.taskSummary
+                    || !!modelData.taskFeedback
                     || (!isUser && (modelData.status === "Yanıtlanıyor" || modelData.status === "Yanıt bekleniyor") && ((modelData.progressText || "").length > 0 || (modelData.planSteps || []).length > 0))
                     || (modelData.text || "").indexOf("\n### ") >= 0)
                 readonly property bool hasCommand: !isUser && (modelData.text || "").includes("```")
@@ -697,6 +698,104 @@ Rectangle {
                                     }
                                     Item { Layout.fillWidth: true }
                                 }
+                            }
+                        }
+                        ColumnLayout {
+                            id: taskFeedback
+                            objectName: "taskFeedback"
+                            Layout.fillWidth: true
+                            readonly property var feedback: modelData.taskFeedback || ({})
+                            readonly property var methods: (feedback.methods || []).filter(function(method) {
+                                return method.reported !== true
+                            })
+                            readonly property bool canRate: !feedback.rating
+                            readonly property bool canRetry: feedback.canRetry === true
+                            property bool showMethods: false
+
+                            visible: !messageRow.isUser && Boolean(feedback.id)
+                                && typeof backend.submitTaskFeedback === "function"
+                            spacing: 6
+
+                            function submit(choice, method) {
+                                backend.submitTaskFeedback(String(feedback.id), choice,
+                                                           method ? String(method.kind) : "",
+                                                           method ? String(method.id) : "")
+                            }
+
+                            Flow {
+                                Layout.fillWidth: true
+                                objectName: "taskFeedbackActions"
+                                spacing: 6
+                                ActionButton {
+                                    objectName: "taskFeedbackSatisfied"
+                                    visible: taskFeedback.canRate
+                                    text: "İstediğim gibi oldu"
+                                    compact: true; quiet: true
+                                    enabled: !backend.busy
+                                    onClicked: taskFeedback.submit("satisfied")
+                                }
+                                ActionButton {
+                                    objectName: "taskFeedbackWrong"
+                                    visible: taskFeedback.canRate
+                                    text: "Yanlış yaptın"
+                                    compact: true; quiet: true
+                                    enabled: !backend.busy
+                                    onClicked: taskFeedback.submit("wrong")
+                                }
+                                ActionButton {
+                                    objectName: "taskFeedbackRetry"
+                                    visible: taskFeedback.canRetry
+                                    text: "Tekrar dene"
+                                    compact: true; quiet: true
+                                    enabled: !backend.busy
+                                    onClicked: taskFeedback.submit("retry")
+                                }
+                                ActionButton {
+                                    objectName: "taskFeedbackWrongMethod"
+                                    visible: taskFeedback.methods.length > 0
+                                    text: "Yanlış öğrendin"
+                                    compact: true; quiet: true
+                                    enabled: !backend.busy
+                                    onClicked: {
+                                        taskFeedback.showMethods = !taskFeedback.showMethods
+                                        feedbackMethod.currentIndex = -1
+                                    }
+                                }
+                            }
+                            UiCombo {
+                                id: feedbackMethod
+                                objectName: "taskFeedbackMethod"
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                Layout.preferredWidth: 220
+                                visible: taskFeedback.showMethods && taskFeedback.methods.length > 0
+                                label: "Hatalı öğrenilmiş yöntemi seç"
+                                model: taskFeedback.methods
+                                textRole: "title"
+                                currentIndex: -1
+                                displayText: currentIndex >= 0 ? currentText : "Öğrenilmiş yöntemi seç"
+                            }
+                            ActionButton {
+                                objectName: "taskFeedbackSendMethod"
+                                visible: feedbackMethod.visible
+                                enabled: !backend.busy && feedbackMethod.currentIndex >= 0
+                                text: "Yöntemi bildir"
+                                compact: true; quiet: true
+                                onClicked: {
+                                    taskFeedback.submit("wrong_method", taskFeedback.methods[feedbackMethod.currentIndex])
+                                    taskFeedback.showMethods = false
+                                    feedbackMethod.currentIndex = -1
+                                }
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                visible: text.length > 0
+                                text: String(taskFeedback.feedback.message || "")
+                                color: theme.muted
+                                textFormat: Text.PlainText
+                                wrapMode: Text.WordWrap
+                                font.pixelSize: theme.fontSmall
                             }
                         }
                         Loader {

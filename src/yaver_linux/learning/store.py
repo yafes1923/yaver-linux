@@ -477,6 +477,22 @@ class LearningStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_learning_episodes_created ON learning_episodes(created_at DESC);
 
+                CREATE TABLE IF NOT EXISTS learning_episode_feedback (
+                    episode_id TEXT NOT NULL REFERENCES learning_episodes(id) ON DELETE CASCADE,
+                    choice TEXT NOT NULL CHECK (choice IN ('satisfied', 'wrong', 'retry', 'wrong_method')),
+                    method_kind TEXT NOT NULL DEFAULT '',
+                    method_id TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (episode_id, choice, method_kind, method_id),
+                    CHECK (
+                        (choice = 'wrong_method' AND method_kind IN ('lesson', 'skill') AND method_id <> '') OR
+                        (choice <> 'wrong_method' AND method_kind = '' AND method_id = '')
+                    )
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_learning_episode_feedback_rating
+                    ON learning_episode_feedback(episode_id) WHERE choice IN ('satisfied', 'wrong');
+
+
                 CREATE TABLE IF NOT EXISTS learned_lessons (
                     id TEXT PRIMARY KEY,
                     kind TEXT NOT NULL,
@@ -871,6 +887,8 @@ class LearningStore:
         settings = self.get_settings()
         if not settings["enabled"]:
             return {"ok": False, "reason": "Öğrenme kapalı."}
+        if user_corrected:
+            verified = False
         if outcome_class in ("first_attempt_success", "recovered_success") and not verified:
             outcome_class = "partial"
         clean_goal = strip_internal_prompt_context(goal_signature)
@@ -939,6 +957,112 @@ class LearningStore:
                     ),
                 )
         return {"ok": True, "id": eid}
+
+    def list_episode_feedback_methods(self, episode_id: str) -> list[dict[str, Any]]:
+        """Return related learned methods already recorded on this episode."""
+        with self._lock:
+            return self._episode_feedback_methods(episode_id)
+
+    def _episode_feedback_methods(self, episode_id: str) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            WITH episode AS (
+                SELECT * FROM learning_episodes WHERE id = ?
+            ),
+            methods AS (
+                SELECT 'lesson' AS kind, lesson.id, lesson.title_tr AS title
+                FROM episode
+                JOIN json_each(episode.applied_lesson_ids_json) AS applied ON TRUE
+                JOIN learned_lessons AS lesson ON lesson.id = applied.value
+                WHERE lesson.kind IN (
+                    'working_method', 'alternative_strategy', 'tool_error', 'verification_strategy'
+                )
+                UNION
+                SELECT 'skill', skill.slug, skill.title_tr
+                FROM episode
+                JOIN json_each(episode.applied_skill_slugs_json) AS applied ON TRUE
+                JOIN learned_skills AS skill ON skill.slug = applied.value
+                WHERE EXISTS (
+                    SELECT 1 FROM json_each(episode.tool_chain_json) AS tool
+                    JOIN json_each(skill.allowed_capabilities_json) AS capability
+                      ON capability.value = CASE WHEN tool.type = 'object'
+                          THEN COALESCE(json_extract(tool.value, '$.cap'), json_extract(tool.value, '$.capability'))
+                      END
+                )
+            )
+            SELECT kind, id, title, EXISTS (
+                SELECT 1 FROM learning_episode_feedback AS feedback
+                WHERE feedback.episode_id = ? AND feedback.choice = 'wrong_method'
+                  AND feedback.method_kind = methods.kind AND feedback.method_id = methods.id
+            ) AS reported
+            FROM methods
+            ORDER BY title, kind, id
+            """,
+            (episode_id, episode_id),
+        ).fetchall()
+        return [
+            {"kind": row["kind"], "id": row["id"], "title": row["title"], "reported": bool(row["reported"])}
+            for row in rows
+        ]
+
+    def record_episode_feedback(
+        self, episode_id: str, choice: str, *, method_kind: str = "", method_id: str = ""
+    ) -> dict[str, Any]:
+        """Store an explicit user choice without treating it as execution evidence."""
+        episode_id = str(episode_id or "").strip()
+        if choice not in ("satisfied", "wrong", "retry", "wrong_method"):
+            return {"ok": False, "summary_tr": "Geri bildirim seçeneği geçersiz."}
+        if choice != "wrong_method" and (method_kind or method_id):
+            return {"ok": False, "summary_tr": "Bu geri bildirim bir yöntem seçimi gerektirmiyor."}
+        now = time.time()
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if not self._conn.execute("SELECT 1 FROM learning_episodes WHERE id = ?", (episode_id,)).fetchone():
+                return {"ok": False, "summary_tr": "Bu görevin öğrenme kaydı bulunamadı."}
+            if choice == "wrong_method" and not any(
+                method["kind"] == method_kind and method["id"] == method_id
+                for method in self._episode_feedback_methods(episode_id)
+            ):
+                return {"ok": False, "summary_tr": "Seçilen yöntem bu görevin öğrenme kaydında bulunamadı."}
+            row = self._conn.execute(
+                "INSERT OR IGNORE INTO learning_episode_feedback VALUES (?, ?, ?, ?, ?)",
+                (episode_id, choice, method_kind, method_id, now),
+            )
+            if row.rowcount == 0:
+                return {"ok": True, "recorded": False, "summary_tr": "Bu geri bildirim zaten kaydedildi."}
+
+            corrected = False
+            if choice == "wrong":
+                change = self._conn.execute(
+                    "UPDATE learning_episodes SET user_corrected=1, verified=0, outcome_class='partial' "
+                    "WHERE id=? AND verified=1 AND user_corrected=0 "
+                    "AND outcome_class IN ('first_attempt_success','recovered_success')",
+                    (episode_id,),
+                )
+                corrected = bool(change.rowcount)
+            elif choice == "wrong_method":
+                self._flag_feedback_method(method_kind, method_id, now)
+        return {
+            "ok": True, "recorded": True, "corrected": corrected,
+            "summary_tr": "Geri bildirim kaydedildi.",
+        }
+
+    def _flag_feedback_method(self, method_kind: str, method_id: str, now: float) -> None:
+        if method_kind == "lesson":
+            lesson = self._conn.execute("SELECT * FROM learned_lessons WHERE id=?", (method_id,)).fetchone()
+            if lesson and not is_lesson_explicitly_protected(dict(lesson)):
+                self._conn.execute(
+                    "UPDATE learned_lessons SET validity_status='needs_review', updated_at=? "
+                    "WHERE id=? AND status IN ('active','candidate') AND validity_status='valid'",
+                    (now, method_id),
+                )
+        elif method_kind == "skill":
+            self._conn.execute(
+                "UPDATE learned_skills SET needs_revalidation=1, validity_status='needs_revalidation', "
+                "revalidation_reason_tr='Kullanıcı bu göreve bağlı yöntemi inceleme için işaretledi.', updated_at=? "
+                "WHERE slug=? AND status IN ('active','candidate') AND needs_revalidation=0 AND validity_status='valid'",
+                (now, method_id),
+            )
 
     def update_episode_metadata(
         self,

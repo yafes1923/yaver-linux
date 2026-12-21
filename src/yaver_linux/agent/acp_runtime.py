@@ -231,13 +231,14 @@ class YaverToolRuntime(AgentRuntime):
 
     def notify_turn_finished(
         self, status: str, *, records=None, query=None, duration_ms=None, usage_metrics=None
-    ) -> None:
+    ) -> dict | None:
         with self._lock:
             self._active = False
 
+        learning_result = None
         if self._agent is not None and hasattr(self._agent, "learning_bridge"):
             try:
-                self._agent.learning_bridge.record_runtime_turn(
+                learning_result = self._agent.learning_bridge.record_runtime_turn(
                     conversation_id=self._active_conversation_id,
                     status=status, provider=self._active_provider_name, model_id=self._active_turn_model,
                     mode="root" if self._active_mode == Mode.ROOT else "advice",
@@ -263,6 +264,7 @@ class YaverToolRuntime(AgentRuntime):
             except Exception:
                 pass
         self.mcp.cancel_active("Sohbet turu sona erdi; önceki MCP işlemlerinin yetkisi kapatıldı.")
+        return learning_result
 
     def cancel_turn(self, reason: str = "") -> None:
         msg = str(reason or "").strip() or "İşlem kullanıcı tarafından iptal edildi."

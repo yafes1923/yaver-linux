@@ -21,10 +21,27 @@ ColumnLayout {
     property string pendingDeleteOpId: ""
     property string pendingDeleteOpTitle: ""
 
-    readonly property var statusKinds: ({
-        success: ["success"], partial: ["partial"], failed: ["error"],
-        rejected: ["rejected"], cancelled: ["cancelled"], pending: ["pending", "running"]
-    })
+    readonly property var operationMetrics: [
+        { key: "all", kind: "", label: "Toplam görev", glyph: "logs" },
+        { key: "pending", kind: "pending", label: "Onay bekliyor", glyph: "clock" },
+        { key: "authorization", kind: "authorization", label: "Yetkilendirme bekliyor", glyph: "clock" },
+        { key: "running", kind: "running", label: "Çalışıyor", glyph: "clock" },
+        { key: "success", kind: "success", label: "Başarılı", glyph: "check" },
+        { key: "failed", kind: "error", label: "Başarısız", glyph: "alert" },
+        { key: "partial", kind: "partial", label: "Kısmi", glyph: "alert" },
+        { key: "cancelled", kind: "cancelled", label: "İptal edilen", glyph: "close" },
+        { key: "rejected", kind: "rejected", label: "Reddedilen", glyph: "close", optional: true },
+        { key: "queued", kind: "queued", label: "Plan / seçim", glyph: "clock", optional: true },
+        { key: "unknown", kind: "neutral", label: "Durumu bilinmiyor", glyph: "info", optional: true }
+    ]
+    readonly property var operationCounts: {
+        var counts = ({})
+        for (var i = 0; i < allOperations.length; ++i) {
+            var kind = allOperations[i].displayStatusKind || "neutral"
+            counts[kind] = (counts[kind] || 0) + 1
+        }
+        return counts
+    }
     readonly property var typeOptions: [
         { key: "all", label: "Tüm türler" }, { key: "chat", label: "Sohbet görevi" },
         { key: "desktop", label: "Uygulama ve masaüstü" }, { key: "files", label: "Dosya" },
@@ -36,18 +53,11 @@ ColumnLayout {
         { days: 7, label: "Son 7 gün" }, { days: 30, label: "Son 30 gün" }
     ]
 
-    function countKind(key) {
-        var kinds = logsRoot.statusKinds[key] || []
-        var n = 0
-        for (var i = 0; i < logsRoot.allOperations.length; i++)
-            if (kinds.indexOf(logsRoot.allOperations[i].displayStatusKind || "") >= 0) n++
-        return n
-    }
     function kindColor(k) {
         return k === "success" ? theme.success
             : (k === "partial" ? theme.warning
             : (k === "error" ? theme.danger
-            : ((k === "pending" || k === "running") ? theme.info : theme.muted)))
+            : ((k === "pending" || k === "authorization" || k === "running" || k === "queued") ? theme.info : theme.muted)))
     }
     function kindIcon(k) {
         return k === "success" ? "check"
@@ -64,15 +74,22 @@ ColumnLayout {
     readonly property var allOperations: backend.actions.operationHistory || []
     readonly property var filteredOperations: {
         var list = logsRoot.allOperations
-        var kinds = logsRoot.historyFilter === "all" ? null : (logsRoot.statusKinds[logsRoot.historyFilter] || [])
+        var metric = logsRoot.operationMetrics.find(function(m) { return m.key === logsRoot.historyFilter })
+        var kind = metric ? metric.kind : ""
         var q = logsRoot.searchText.trim().toLocaleLowerCase()
         var out = []
         for (var i = 0; i < list.length; i++) {
             var r = list[i]
-            if (kinds && kinds.indexOf(r.displayStatusKind || "") < 0) continue
+            if (kind && (r.displayStatusKind || "neutral") !== kind) continue
             if (logsRoot.typeFilter !== "all" && (r.displayTypeKey || "other") !== logsRoot.typeFilter) continue
             if (logsRoot.dateDays > 0 && (r.ageDays === undefined || r.ageDays >= logsRoot.dateDays)) continue
-            if (q.length > 0 && ((r.displayTitle || "") + " " + (r.displayNote || "") + " " + (r.displayType || "")).toLocaleLowerCase().indexOf(q) < 0) continue
+            if (q.length > 0) {
+                var taskText = [r.displayTitle, r.displayNote, r.displayType].join(" ").toLocaleLowerCase()
+                var stepMatch = (r.displaySteps || []).some(function(step) {
+                    return [step.title, step.note].join(" ").toLocaleLowerCase().indexOf(q) >= 0
+                })
+                if (taskText.indexOf(q) < 0 && !stepMatch) continue
+            }
             out.push(r)
         }
         return out
@@ -208,41 +225,27 @@ ColumnLayout {
         objectName: "operationSummaryRow"
         Layout.fillWidth: true
         visible: !technicalToggle.checked && logsRoot.activeTab === 0
-        columns: logsRoot.width >= 740 ? 4 : 2
-        columnSpacing: 12
-        rowSpacing: 10
+        columns: logsRoot.width >= 840 ? 4 : (logsRoot.width >= 580 ? 3 : 2)
+        columnSpacing: 10
+        rowSpacing: 8
 
-        MetricSummaryTile {
-            label: "Toplam İşlem"
-            value: String(logsRoot.allOperations.length)
-            glyph: "logs"
-            toneColor: theme.accent
-            active: logsRoot.historyFilter === "all"
-            onClicked: logsRoot.historyFilter = "all"
-        }
-        MetricSummaryTile {
-            label: "Başarılı"
-            value: String(logsRoot.countKind("success"))
-            glyph: "check"
-            toneColor: theme.success
-            active: logsRoot.historyFilter === "success"
-            onClicked: logsRoot.historyFilter = (logsRoot.historyFilter === "success" ? "all" : "success")
-        }
-        MetricSummaryTile {
-            label: "Başarısız"
-            value: String(logsRoot.countKind("failed"))
-            glyph: "alert"
-            toneColor: theme.danger
-            active: logsRoot.historyFilter === "failed"
-            onClicked: logsRoot.historyFilter = (logsRoot.historyFilter === "failed" ? "all" : "failed")
-        }
-        MetricSummaryTile {
-            label: "İptal / Bekleyen"
-            value: String(logsRoot.countKind("cancelled") + logsRoot.countKind("pending") + logsRoot.countKind("rejected"))
-            glyph: "clock"
-            toneColor: theme.warning
-            active: logsRoot.historyFilter === "cancelled"
-            onClicked: logsRoot.historyFilter = (logsRoot.historyFilter === "cancelled" ? "all" : "cancelled")
+        Repeater {
+            model: logsRoot.operationMetrics
+            delegate: MetricSummaryTile {
+                required property var modelData
+                readonly property string filterKey: modelData.key
+                readonly property int count: filterKey === "all" ? logsRoot.allOperations.length
+                    : (logsRoot.operationCounts[modelData.kind] || 0)
+
+                objectName: "operationMetric_" + filterKey
+                visible: !modelData.optional || count > 0 || active
+                label: modelData.label
+                value: String(count)
+                glyph: modelData.glyph
+                toneColor: filterKey === "all" ? theme.accent : logsRoot.kindColor(modelData.kind)
+                active: logsRoot.historyFilter === filterKey
+                onClicked: logsRoot.historyFilter = active ? "all" : filterKey
+            }
         }
     }
 
@@ -289,26 +292,12 @@ ColumnLayout {
         }
     }
 
-    // Compact filters + search bar for İşlem Geçmişi
-    Flow {
-        objectName: "operationHistoryFilters"
-        Layout.fillWidth: true
-        spacing: 6
-        visible: !technicalToggle.checked && logsRoot.activeTab === 0 && logsRoot.allOperations.length > 0
-        TabAction { objectName: "filterAll"; text: "Tümü (" + logsRoot.allOperations.length + ")"; selected: logsRoot.historyFilter === "all"; quiet: !selected; implicitHeight: 28; onClicked: logsRoot.historyFilter = "all" }
-        TabAction { objectName: "filterSuccess"; text: (logsRoot.countKind("success") > 0 ? "Başarılı (" + logsRoot.countKind("success") + ")" : "Başarılı"); selected: logsRoot.historyFilter === "success"; quiet: !selected; implicitHeight: 28; onClicked: logsRoot.historyFilter = "success" }
-        TabAction { objectName: "filterPartial"; visible: logsRoot.countKind("partial") > 0; text: "Kısmi (" + logsRoot.countKind("partial") + ")"; selected: logsRoot.historyFilter === "partial"; quiet: !selected; implicitHeight: 28; onClicked: logsRoot.historyFilter = "partial" }
-        TabAction { objectName: "filterFailed"; text: (logsRoot.countKind("failed") > 0 ? "Başarısız (" + logsRoot.countKind("failed") + ")" : "Başarısız"); selected: logsRoot.historyFilter === "failed"; quiet: !selected; implicitHeight: 28; onClicked: logsRoot.historyFilter = "failed" }
-        TabAction { objectName: "filterRejected"; visible: logsRoot.countKind("rejected") > 0; text: "Reddedilen (" + logsRoot.countKind("rejected") + ")"; selected: logsRoot.historyFilter === "rejected"; quiet: !selected; implicitHeight: 28; onClicked: logsRoot.historyFilter = "rejected" }
-        TabAction { objectName: "filterCancelled"; text: (logsRoot.countKind("cancelled") > 0 ? "İptal (" + logsRoot.countKind("cancelled") + ")" : "İptal"); selected: logsRoot.historyFilter === "cancelled"; quiet: !selected; implicitHeight: 28; onClicked: logsRoot.historyFilter = "cancelled" }
-        TabAction { objectName: "filterPending"; visible: logsRoot.countKind("pending") > 0; text: "Bekleyen (" + logsRoot.countKind("pending") + ")"; selected: logsRoot.historyFilter === "pending"; quiet: !selected; implicitHeight: 28; onClicked: logsRoot.historyFilter = "pending" }
-        ActionButton {
-            objectName: "copyFilteredOperationsButton"
-            visible: logsRoot.historyFilter !== "all"
-            compact: true; quiet: true; implicitHeight: 28
-            text: "Filtreleneni kopyala"
-            onClicked: logsRoot.showCopyConfirmation(backend.copyAllOperationHistory(logsRoot.historyFilter))
-        }
+    ActionButton {
+        objectName: "copyFilteredOperationsButton"
+        visible: !technicalToggle.checked && logsRoot.activeTab === 0 && logsRoot.historyFilter !== "all"
+        compact: true; quiet: true; implicitHeight: 28
+        text: "Filtreleneni kopyala"
+        onClicked: logsRoot.showCopyConfirmation(backend.copyAllOperationHistory(logsRoot.historyFilter))
     }
 
     RowLayout {
@@ -451,6 +440,7 @@ ColumnLayout {
             required property var modelData
             required property int index
             property bool detailsOpen: false
+            property bool stepsOpen: false
             readonly property bool newDay: index === 0
                 || (logsRoot.filteredOperations[index - 1] || {}).dateLabel !== modelData.dateLabel
             readonly property color kColor: logsRoot.kindColor(modelData.displayStatusKind)
@@ -520,7 +510,9 @@ ColumnLayout {
                         }
                         ActionButton {
                             objectName: "operationResultDetails"
-                            visible: (opItem.modelData.displayNote || "").length > 0 || (opItem.modelData.technicalText || "").length > 0
+                            visible: (opItem.modelData.displayNote || "").length > 0
+                                || (opItem.modelData.technicalText || "").length > 0
+                                || (opItem.modelData.displaySteps || []).length > 0
                             compact: true; quiet: true; implicitHeight: 26
                             text: opItem.detailsOpen ? "Gizle" : "Ayrıntılar"
                             onClicked: opItem.detailsOpen = !opItem.detailsOpen
@@ -528,7 +520,7 @@ ColumnLayout {
                         ActionButton {
                             objectName: "deleteOperationButton"
                             visible: (opItem.modelData.id || "").length > 0
-                            enabled: opItem.modelData.displayStatusKind !== "running" && opItem.modelData.displayStatusKind !== "pending"
+                            enabled: opItem.modelData.canDeleteOperation === true
                             compact: true; quiet: true; implicitHeight: 26
                             glyph: "trash"
                             text: "Sil"
@@ -572,12 +564,46 @@ ColumnLayout {
                                 text: opItem.modelData.displayNote || ""
                                 color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                             }
+                            ActionButton {
+                                objectName: "operationStepsToggle"
+                                visible: (opItem.modelData.displaySteps || []).length > 0
+                                compact: true; quiet: true
+                                text: opItem.stepsOpen ? "Alt adımları gizle"
+                                    : "Alt adımları göster (" + (opItem.modelData.displaySteps || []).length + ")"
+                                onClicked: opItem.stepsOpen = !opItem.stepsOpen
+                            }
+                            Repeater {
+                                model: opItem.detailsOpen && opItem.stepsOpen ? (opItem.modelData.displaySteps || []) : []
+                                delegate: ColumnLayout {
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    spacing: 2
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: modelData.title + " · " + modelData.state
+                                            + (modelData.duration ? " · " + modelData.duration : "")
+                                        color: theme.textSecondary
+                                        font.pixelSize: 12
+                                        wrapMode: Text.Wrap
+                                        textFormat: Text.PlainText
+                                    }
+                                    Text {
+                                        Layout.fillWidth: true
+                                        visible: (modelData.note || "").length > 0
+                                        text: modelData.note || ""
+                                        color: theme.muted
+                                        font.pixelSize: 12
+                                        wrapMode: Text.Wrap
+                                        textFormat: Text.PlainText
+                                    }
+                                }
+                            }
                             TextEdit {
                                 id: details
-                                visible: (opItem.modelData.technicalText || "").length > 0
+                                visible: text.length > 0
                                 Layout.fillWidth: true
                                 Layout.maximumWidth: Math.max(0, entry.width - 20)
-                                text: opItem.detailsOpen ? (opItem.modelData.technicalText || "") : ""
+                                text: opItem.detailsOpen ? (opItem.modelData.technicalMetaText || "") : ""
                                 readOnly: true; selectByMouse: true; textFormat: TextEdit.PlainText
                                 color: theme.muted; font.pixelSize: 11; font.family: "monospace"
                                 wrapMode: TextEdit.WrapAtWordBoundaryOrAnywhere

@@ -1040,7 +1040,7 @@ class CodexAppServerRuntime(AgentRuntime):
 
     def notify_turn_finished(
         self, status: str, *, records=None, query=None, duration_ms=None, usage_metrics=None
-    ) -> None:
+    ) -> dict | None:
         """Called by Controller when CodexProvider emits `completed`."""
         with self._lock:
             cid = self._active_conversation_id
@@ -1088,7 +1088,7 @@ class CodexAppServerRuntime(AgentRuntime):
 
         if self._agent is not None and hasattr(self._agent, "learning_bridge"):
             try:
-                self._agent.learning_bridge.record_runtime_turn(
+                return self._agent.learning_bridge.record_runtime_turn(
                     conversation_id=self._active_conversation_id,
                     status=status, provider="codex", model_id=self._active_turn_model,
                     mode="root" if self._active_mode == Mode.ROOT else "advice",

@@ -24,12 +24,26 @@ ApplicationWindow {
         || ((window.windowStates & Qt.WindowMaximized) !== 0
             && window.visibility !== Window.Hidden
             && window.visibility !== Window.Minimized)
-    readonly property int settingsIndex: sections.length - 1
+    readonly property int settingsIndex: pageIndex("settings")
     // Stable page identities: tests and navigation use keys, never numeric positions.
-    readonly property var pageKeys: ["overview", "yaver", "health", "security", "automation", "learning", "software", "hardware", "logs", "settings"]
-    property var sections: ["Genel Bakış", "Yaver", "Sistem Sağlığı", "Güvenlik", "Otomasyon ve Görevler", "Öğrenme Merkezi", "Yazılım Bilgileri", "Donanım Bilgileri", "İşlem Kayıtları", "Ayarlar"]
+    readonly property var pageKeys: ["overview", "yaver", "health", "security", "automation", "learning", "software", "hardware", "logs", "settings", "knowledge"]
+    property var sections: ["Genel Bakış", "Yaver", "Sistem Sağlığı", "Güvenlik", "Görevler", "Öğrenme Merkezi", "Yazılım Bilgileri", "Donanım Bilgileri", "Geçmiş", "Ayarlar", "Bilgi Merkezi"]
+    readonly property var navigationItems: [
+        { key: "overview", glyph: "home" },
+        { key: "yaver", glyph: "mic" },
+        { key: "health", glyph: "chip", title: "Bilgisayarım" },
+        { key: "security", glyph: "shield" },
+        { key: "automation", glyph: "tasks" },
+        { key: "learning", glyph: "bulb" },
+        { key: "knowledge", glyph: "search" },
+        { key: "logs", glyph: "logs" },
+        { key: "settings", glyph: "settings" }
+    ]
+    readonly property var computerPages: ["health", "hardware", "software"]
+    readonly property bool computerPageActive: computerPages.indexOf(pageKeys[page]) >= 0
+
     function pageIndex(key) { return pageKeys.indexOf(key) }
-    function openPage(key) { var i = pageKeys.indexOf(key); if (i >= 0) page = i }
+    function openPage(key) { var i = pageIndex(key); if (i >= 0) page = i }
     function toggleYaverFullscreen() {
         if (!yaverFullscreen) {
             _wasMaximizedBeforeFullscreen = window.isMaximized
@@ -341,19 +355,19 @@ ApplicationWindow {
             }
             Text { Layout.topMargin: window.height < 850 ? 8 : 20; Layout.leftMargin: 10; text: "ÇALIŞMA ALANI"; color: theme.subtle; font.pixelSize: 9; font.letterSpacing: 1.8 }
             Repeater {
-                model: window.sections
+                model: window.navigationItems
                 delegate: NavItem {
-                    objectName: "nav_" + window.pageKeys[index]
-                    required property int index
-                    required property string modelData
+                    required property var modelData
+                    readonly property int targetPage: window.pageIndex(modelData.key)
+                    objectName: "nav_" + modelData.key
                     Layout.fillWidth: true
                     implicitHeight: window.height < 850 ? 36 : 40
-                    glyph: ["home", "mic", "chip", "shield", "tasks", "bulb", "layers", "chip", "logs", "settings"][index]
-                    text: modelData
-                    selected: window.page === index
-                    dot: index === window.settingsIndex
+                    glyph: modelData.glyph
+                    text: modelData.title || window.sections[targetPage]
+                    selected: modelData.key === "health" ? window.computerPageActive : window.page === targetPage
+                    dot: targetPage === window.settingsIndex
                     badgeCount: {
-                        var key = window.pageKeys[index]
+                        var key = modelData.key
                         if (key === "learning") {
                             return (typeof learning !== "undefined" && learning && learning.counts)
                                 ? Number(learning.counts.review_badge || 0)
@@ -367,7 +381,7 @@ ApplicationWindow {
                             if ((act[i].domain || "health") === key) n++
                         return n
                     }
-                    onClicked: window.page = index
+                    onClicked: window.openPage(modelData.key)
                 }
             }
             Item { Layout.fillHeight: true }
@@ -523,6 +537,24 @@ ApplicationWindow {
             }
         }
 
+        Flow {
+            Layout.fillWidth: true
+            visible: window.computerPageActive
+            spacing: 8
+            Repeater {
+                model: window.computerPages
+                delegate: ActionButton {
+                    required property string modelData
+                    objectName: modelData === "health" ? "nav_computer_health" : "nav_" + modelData
+                    text: window.sections[window.pageIndex(modelData)]
+                    selected: window.pageKeys[window.page] === modelData
+                    quiet: true
+                    compact: true
+                    onClicked: window.openPage(modelData)
+                }
+            }
+        }
+
         StackLayout {
             Layout.fillWidth: true; Layout.fillHeight: true; currentIndex: window.page
             OverviewPage { rootDialog: rootModeDialog; animate: !backend.reducedMotion && !backend.orbPaused && window.visibility !== Window.Minimized && window.visible && window.active }
@@ -610,6 +642,16 @@ ApplicationWindow {
                     }
                 }
             }
+            Loader {
+                id: knowledgePageLoader
+                active: window._isPageActive(window.pageIndex("knowledge"))
+                sourceComponent: UiScrollView {
+                    id: knowledgeScroll
+                    clip: true
+                    contentWidth: availableWidth
+                    KnowledgeHubPanel { width: knowledgeScroll.availableWidth }
+                }
+            }
         }
         Text {
             Layout.fillWidth: true
@@ -639,8 +681,7 @@ ApplicationWindow {
             }
         }
         function onNotificationNavigateRequested(pageKey, detailId) {
-            var idx = window.pageKeys.indexOf(pageKey)
-            if (idx >= 0) window.page = idx
+            window.openPage(pageKey)
             if (detailId && pageKey === "security") {
                 if (securityPageLoader.item && typeof securityPageLoader.item.openIssue === "function") {
                     securityPageLoader.item.openIssue(detailId)

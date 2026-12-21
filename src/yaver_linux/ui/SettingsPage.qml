@@ -14,6 +14,12 @@ Rectangle {
     readonly property bool sideNavigation: width >= 820
     readonly property var activeMeta: category.categories[Math.max(0, Math.min(category.currentIndex, category.categories.length - 1))]
 
+    readonly property var searchTerms: normalizeSearch(settingsSearch.text).split(/\s+/).filter(function(term) { return term.length > 0 })
+    readonly property var matchingCategories: category.categories.filter(function(entry) {
+        var words = settings.normalizeSearch(entry.title + " " + entry.subtitle + " " + entry.keywords)
+        return settings.searchTerms.every(function(term) { return words.indexOf(term) !== -1 })
+    })
+
     radius: theme.radiusCard
     color: theme.background
     border.color: theme.border
@@ -65,13 +71,26 @@ Rectangle {
         settings._callLrn("undoLastMaintenance")
     }
 
+    function normalizeSearch(value) {
+        return String(value || "").replace(/İ/g, "i").toLowerCase()
+            .replace(/[ışğüöç]/g, function(letter) {
+                return ({ "ı": "i", "ş": "s", "ğ": "g", "ü": "u", "ö": "o", "ç": "c" })[letter]
+            })
+    }
+
+    function selectCategory(index) {
+        settingsSearch.clear()
+        category.currentIndex = index
+        settings.resetScroll()
+    }
+
     function openCategoryByKey(key) {
         var norm = String(key || "").trim().toLowerCase()
         if (norm === "learning" || norm === "learning-performance" || norm === "learning_perf")
             norm = "learning_performance"
         for (var i = 0; i < category.categories.length; i++) {
             if (category.categories[i].key === norm) {
-                category.currentIndex = i
+                settings.selectCategory(i)
                 return true
             }
         }
@@ -122,15 +141,15 @@ Rectangle {
             objectName: "settingsCategory"
             // KRİTİK: İndeks 0..7 mevcut Main.qml bağlantıları (2=Sesli Asistan, 6=Bileşen Güncellemeleri) için sabit korunur.
             readonly property var categories: [
-                {key: "general", title: "Genel", subtitle: "Kişisel tercihler, hafıza ve arka plan araştırması", glyph: "settings"},
-                {key: "accounts", title: "Hesaplar ve Abonelikler", subtitle: "ChatGPT aboneliği, OpenAI API bağlantısı ve model seçimi", glyph: "key"},
-                {key: "voice", title: "Sesli Asistan", subtitle: "Ses motorları, mikrofon algılama ve konuşma tercihleri", glyph: "mic"},
-                {key: "appearance", title: "Görünüm", subtitle: "Tema seçimi, animasyon kalitesi ve küre tercihleri", glyph: "layers"},
-                {key: "internet", title: "İnternet", subtitle: "Arama sağlayıcı önceliği, kotalar ve bağlantı ayarları", glyph: "globe"},
-                {key: "privacy", title: "Gizlilik ve Güvenlik", subtitle: "İzinler, veri saklama tercihleri, çalışma modu koruması ve yerel tanılama", glyph: "shield"},
-                {key: "updates", title: "Bileşen Güncellemeleri", subtitle: "Kurulu sürümler, karşılaştırma ve geri dönüş", glyph: "layers"},
-                {key: "about", title: "Hakkında", subtitle: "Sürüm bilgisi, uygulama güncellemeleri, lisans ve geri bildirim", glyph: "info"},
-                {key: "learning_performance", title: "Öğrenme ve Performans", subtitle: "Otomatik öğrenme, sistem kaynak koruması, bakım ve saklama süreleri", glyph: "bulb"}
+                {key: "general", title: "Genel", subtitle: "Kişisel tercihler, hafıza ve arka plan araştırması", keywords: "oturum başlangıç sistem tepsisi bildirim konum dil proaktif öneri sabah brifingi sessiz saatler bilgi merkezi belge indeks arka plan araştırma", glyph: "settings"},
+                {key: "accounts", title: "Hesaplar ve Abonelikler", subtitle: "ChatGPT aboneliği, OpenAI API bağlantısı ve model seçimi", keywords: "hesap giriş çıkış codex antigravity acp gemini openrouter api anahtarı kota model yedek sağlayıcı", glyph: "key"},
+                {key: "voice", title: "Sesli Asistan", subtitle: "Ses motorları, mikrofon algılama ve konuşma tercihleri", keywords: "konuşma sesi ses motoru mikrofon hoparlör uyan uyandırma yankı ses tanıma tts stt", glyph: "mic"},
+                {key: "appearance", title: "Görünüm", subtitle: "Tema seçimi, animasyon kalitesi ve küre tercihleri", keywords: "açık koyu tema hareket fps küre animasyon", glyph: "layers"},
+                {key: "internet", title: "İnternet", subtitle: "Arama sağlayıcı önceliği, kotalar ve bağlantı ayarları", keywords: "arama ağ brave searxng hava durumu internet", glyph: "globe"},
+                {key: "privacy", title: "Gizlilik ve Güvenlik", subtitle: "İzinler, veri saklama tercihleri, çalışma modu koruması ve yerel tanılama", keywords: "ekran paylaşımı portal masaüstü izni konum root izin gizlilik geçmiş verileri saklama denetim tanılama", glyph: "shield"},
+                {key: "updates", title: "Bileşen Güncellemeleri", subtitle: "Kurulu sürümler, karşılaştırma ve geri dönüş", keywords: "bileşen güncelleme sürüm güncelle güncelleştirme geri dönüş", glyph: "layers"},
+                {key: "about", title: "Hakkında", subtitle: "Sürüm bilgisi, uygulama güncellemeleri, lisans ve geri bildirim", keywords: "sürüm lisans uygulama güncellemesi uygulamayı güncelle geri bildirim", glyph: "info"},
+                {key: "learning_performance", title: "Öğrenme ve Performans", subtitle: "Otomatik öğrenme, sistem kaynak koruması, bakım ve saklama süreleri", keywords: "öğrenme bellek ram cpu oyun duraklat otomatik sil kalıcı silme bakım ders beceri kaynak tüketimi", glyph: "bulb"}
             ]
             property int currentIndex: 0
             readonly property int count: categories.length
@@ -157,20 +176,35 @@ Rectangle {
                 anchors.bottomMargin: settings.sideNavigation ? 16 : 10
                 spacing: settings.sideNavigation ? 10 : 8
 
-                Text {
-                    visible: settings.sideNavigation
-                    Layout.leftMargin: 12
-                    text: "KATEGORİLER"
-                    color: theme.subtle
-                    font.pixelSize: 10
-                    font.letterSpacing: 1.6
-                    font.weight: Font.DemiBold
+                UiSearchField {
+                    id: settingsSearch
+                    objectName: "settingsSearchField"
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    Accessible.name: "Ayarlarda ara"
+                    placeholderText: "Ayarlarda ara…"
+                    onAccepted: {
+                        if (settings.searchTerms.length && settings.matchingCategories.length)
+                            settings.openCategoryByKey(settings.matchingCategories[0].key)
+                    }
+                    Keys.onEscapePressed: clear()
+                }
+
+                UiCombo {
+                    objectName: "settingsCompactCategory"
+                    visible: !settings.sideNavigation && settings.searchTerms.length === 0
+                    Layout.fillWidth: true
+                    label: "Ayar kategorisi"
+                    model: category.categories.map(function(entry) { return entry.title })
+                    currentIndex: category.currentIndex
+                    onActivated: settings.selectCategory(currentIndex)
                 }
 
                 GridLayout {
                     id: categoryGrid
                     Layout.fillWidth: true
-                    columns: settings.sideNavigation ? 1 : (settings.width >= 640 ? 3 : 2)
+                    visible: settings.sideNavigation || settings.searchTerms.length > 0
+                    columns: settings.sideNavigation ? 1 : (settings.width >= 560 ? 3 : 2)
                     columnSpacing: 6
                     rowSpacing: settings.sideNavigation ? 8 : 6
                     Repeater {
@@ -179,6 +213,7 @@ Rectangle {
                             required property int index
                             required property var modelData
                             objectName: "settingsCategory" + index
+                            visible: settings.matchingCategories.some(function(entry) { return entry.key === modelData.key })
                             Layout.fillWidth: true
                             Layout.minimumWidth: 0
                             Layout.preferredWidth: 1
@@ -190,33 +225,22 @@ Rectangle {
                             text: modelData.title
                             glyph: modelData.glyph
                             selected: category.currentIndex === index
-                            onClicked: category.currentIndex = index
+                            onClicked: settings.selectCategory(index)
                         }
                     }
                 }
 
-                Item {
-                    visible: settings.sideNavigation
-                    Layout.fillHeight: true
-                }
-
-                Rectangle {
-                    visible: settings.sideNavigation
-                    Layout.fillWidth: true
-                    height: 1
-                    color: theme.borderSubtle
-                }
-
                 Text {
-                    visible: settings.sideNavigation
                     Layout.fillWidth: true
-                    Layout.leftMargin: 6
-                    Layout.rightMargin: 6
-                    text: category.count + " kategori · Değişiklikler anında uygulanır"
-                    color: theme.subtle
-                    font.pixelSize: 11
+                    visible: settings.matchingCategories.length === 0
+                    text: "Eşleşen ayar kategorisi bulunamadı."
+                    textFormat: Text.PlainText
+                    color: theme.textSecondary
+                    font.pixelSize: theme.fontBody
                     wrapMode: Text.WordWrap
                 }
+
+                Item { visible: settings.sideNavigation; Layout.fillHeight: true }
             }
 
             // Seamless divider between navigation and right content pane
@@ -417,21 +441,21 @@ Rectangle {
                         }
 
                         CollapsibleCard {
-                            id: knowledgeHubCard
                             objectName: "generalKnowledgeHubCard"
                             toggleObjectName: "toggleGeneralKnowledgeHub"
                             Layout.fillWidth: true
-                            title: "Kişisel Bilgi Merkezi ve Birleşik Arama"
-                            subtitle: (backend.knowledgeHub && backend.knowledgeHub.stats ? (backend.knowledgeHub.stats.documentCount + " belge · " + backend.knowledgeHub.stats.rootCount + " klasör (tamamen yerel)") : "Yerel FTS5 klasör indeksi ve hızlı arama")
+                            title: "Bilgi Merkezi"
+                            subtitle: "Yerel belge klasörleri ve arama"
                             glyph: "search"
                             expanded: false
 
-                            Loader {
-                                active: knowledgeHubCard.expanded
-                                visible: active
-                                Layout.fillWidth: true
-                                sourceComponent: KnowledgeHubPanel {
-                                    embedded: true
+                            ActionButton {
+                                objectName: "openKnowledgeHubPage"
+                                text: "Bilgi Merkezi’ni aç"
+                                onClicked: {
+                                    var window = settings.Window.window
+                                    if (window && typeof window.openPage === "function")
+                                        window.openPage("knowledge")
                                 }
                             }
                         }
@@ -1230,14 +1254,14 @@ Rectangle {
                                 Text {
                                     Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                                     text: "Sağlayıcılar birbirinden tamamen ayrıdır; sessiz sağlayıcı geçişi, otomatik hesap döndürme veya ücretli API'ye otomatik geçiş yapılmaz. Doğrulama kodları kaydedilmez ve günlüğe yazılmaz."
-                                    color: theme.muted; font.pixelSize: 11; lineHeight: 1.35
+                                    color: theme.muted; font.pixelSize: theme.fontSmall; lineHeight: 1.35
                                 }
                                 Text {
                                     objectName: "accountLimitationText"
                                     Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                                     visible: backend.accountLimitation.length > 0
                                     text: backend.accountLimitation
-                                    color: theme.subtle; font.pixelSize: 11; lineHeight: 1.3
+                                    color: theme.subtle; font.pixelSize: theme.fontSmall; lineHeight: 1.3
                                 }
                                 Text { Layout.fillWidth: true; text: "Durum: " + backend.status; wrapMode: Text.WordWrap; textFormat: Text.PlainText; color: theme.textSecondary; font.pixelSize: 11 }
                                 Text { objectName: "modelDiagnostics"; Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText; text: backend.modelDiagnostics; color: theme.textSecondary; font.pixelSize: 11 }
@@ -1249,7 +1273,7 @@ Rectangle {
                                     ActionButton { text: "Anahtarı güvenli kaydet"; enabled: !backend.integrations.busy && sttKey.text.length > 0; onClicked: { backend.integrations.saveKey("openai-stt",sttKey.text); sttKey.clear() } }
                                     ActionButton { text: "API anahtarını kaldır"; quiet: true; enabled: backend.integrations.sttConfigured && !backend.integrations.busy; onClicked: backend.integrations.clearKey("openai-stt") }
                                 }
-                                Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 11; text: backend.integrations.status + "\nÜcretli API sessizce açılmaz. Otomatik modda bile her kayıt için ayrı onay gerekir. Teknik adlar bağlamsal ipucudur; transkriptte kör kelime değiştirme yapılmaz." }
+                                Text { Layout.fillWidth: true; wrapMode: Text.Wrap; color: theme.muted; font.pixelSize: 11; text: backend.integrations.status + "\nÜcretli ses tanıma her kayıt için onay ister." }
                             }
                         }
                     }
@@ -1445,6 +1469,13 @@ Rectangle {
                                 objectName: "learningPerformanceSettings"
                                 width: parent ? parent.width : 0
                                 spacing: 12
+
+                                ActionButton {
+                                    text: "Yaver ile incele"
+                                    quiet: true
+                                    enabled: !backend.busy
+                                    onClicked: backend.inspectAppContext("learning", "performance")
+                                }
 
                                 readonly property var prefs: settings.learningPrefs || ({})
                                 readonly property string stateKey: {

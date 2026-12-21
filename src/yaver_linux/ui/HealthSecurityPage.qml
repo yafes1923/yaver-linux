@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Dialogs
+import QtQuick.Window
 
 // Sistem Sağlığı ve Güvenlik: Avast tarzı modern, sade ve profesyonel arayüz.
 // Yaver'in mevcut koyu temasını korur; sağlık ve güvenlik kapsamları kesin olarak ayrıdır.
@@ -1791,6 +1792,108 @@ Item {
                                     wrapMode: Text.WordWrap; textFormat: Text.PlainText
                                 }
                             }
+                        }
+                    }
+
+                    CollapsibleCard {
+                        id: yaverResources
+                        objectName: "yaverResourcePanel"
+                        toggleObjectName: "toggleYaverResourcePanel"
+                        Layout.fillWidth: true
+                        visible: root.scope === "health"
+                        glyph: "chip"
+                        title: "Yaver’in kaynak kullanımı"
+                        expanded: false
+                        subtitle: snapshot.measured_at ? memoryText(snapshot.total) : ""
+                        readonly property var snapshot: backend && typeof backend.yaverResourceUsage !== "undefined"
+                            ? (backend.yaverResourceUsage || ({})) : ({})
+
+                        function format(value, digits) {
+                            return Number(value).toLocaleString(Qt.locale("tr_TR"), "f", digits)
+                        }
+
+                        function memoryText(row) {
+                            if (row.status === "inactive") return "Ayrı süreç yok"
+                            if (row.status === "in_process") return "Ayrı ölçüm yok"
+                            if (row.pss_mib === undefined || row.pss_mib === null) return "Bellek ölçülemedi"
+                            return format(row.pss_mib, 1) + " MiB PSS"
+                                + (row.status === "partial" ? " · " + row.pss_count + "/" + row.process_count + " süreç" : "")
+                        }
+
+                        function cpuText(row) {
+                            if (row.cpu_pct === undefined || row.cpu_pct === null) return ""
+                            var prefix = row.cpu_count < row.process_count ? "Ölçülen CPU " : "CPU "
+                            return prefix + "%" + format(row.cpu_pct, 1)
+                        }
+
+                        ActionButton {
+                            text: "Yaver ile incele"
+                            quiet: true
+                            enabled: backend && !backend.busy && Boolean(yaverResources.snapshot.measured_at)
+                            onClicked: backend.inspectAppContext("health", "application_resources")
+                        }
+
+                        Timer {
+                            interval: 15000
+                            running: yaverResources.visible && yaverResources.expanded
+                                && yaverResources.Window.visibility !== Window.Minimized
+                            triggeredOnStart: true
+                            repeat: true
+                            onTriggered: {
+                                if (backend && typeof backend.refreshYaverResourceUsage === "function")
+                                    backend.refreshYaverResourceUsage()
+                            }
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            visible: !yaverResources.snapshot.measured_at
+                            text: "Ölçüm bekleniyor…"
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            color: theme.textSecondary
+                            font.pixelSize: theme.fontBody
+                        }
+
+                        Repeater {
+                            model: yaverResources.snapshot.components || []
+                            delegate: RowLayout {
+                                required property var modelData
+                                Layout.fillWidth: true
+                                spacing: 12
+                                Text {
+                                    Layout.fillWidth: true
+                                    Layout.preferredWidth: 1
+                                    text: modelData.label
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.Wrap
+                                    color: theme.text
+                                    font.pixelSize: theme.fontBody
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    Layout.preferredWidth: 1
+                                    horizontalAlignment: Text.AlignRight
+                                    text: {
+                                        var cpu = yaverResources.cpuText(modelData)
+                                        return yaverResources.memoryText(modelData) + (cpu ? " · " + cpu : "")
+                                    }
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.Wrap
+                                    color: theme.textSecondary
+                                    font.pixelSize: theme.fontBody
+                                }
+                            }
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            visible: Boolean(yaverResources.snapshot.measured_at)
+                            text: "PSS, paylaşılan belleğin süreçlere düşen payını gösterir. CPU’da %100 bir çekirdektir. Bileşen başına GPU ölçümü yok."
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            color: theme.textSecondary
+                            font.pixelSize: theme.fontSmall
                         }
                     }
 
