@@ -1442,6 +1442,7 @@ class DesktopBackendAdapter:
             args["title"] = title
         if not args:
             return {"ok": False, "verified": False, "error": "Hedef pencere belirtilmedi."}
+        self._let_owner_finish(cancel_event)
         def _focus_matches(obs: dict[str, Any]) -> bool:
             w_pid = obs.get("pid")
             w_wid = obs.get("window_id")
@@ -3047,10 +3048,16 @@ class DesktopBackendAdapter:
             if scope:
                 scope.close()
 
+    def _let_owner_finish(self, cancel_event=None) -> None:
+        marker = getattr(self.portal_input, "presence_marker", None)
+        if isinstance(marker, ControlPresence):
+            marker.let_owner_finish(cancel_event)
+
     def _run_portal_input(
         self, action, *, app_id: str, window_id: int | None = None, cancel_event=None, text: str = "", coordinates=False,
         expected_epoch=None, expected_fingerprint="", expected_title_contains: str = "", guard_tab_drift: bool = False,
     ) -> dict[str, Any]:
+        self._let_owner_finish(cancel_event)
         try:
             with DesktopInputLease(), self._input_focus_scope(app_id, window_id, cancel_event):
                 return self._dispatch_portal_input(

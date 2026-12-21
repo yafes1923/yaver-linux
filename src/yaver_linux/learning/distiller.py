@@ -488,10 +488,17 @@ class LearningDistiller:
                     f"doğrulanmış alternatif yöntem olarak {alt_plain} kullan. "
                     + (_quality_criterion(criterion_tool) if criterion_tool else "")
                 )
+                lesson_title = f"{failed_cap_title} için doğrulanmış alternatif yöntem"
+                if failed_cap == fail_working:
+                    # The same tool worked on a later try: "use scrolling instead of scrolling" would teach nothing.
+                    lesson_title = f"{failed_cap_title} ilk denemede olmazsa"
+                    lesson_body = (f"{failed_cap_title} başarısız olduğunda ({reason_plain}) başka yönteme geçme: bu nedeni "
+                                   "gider ve aynı aracı bir kez daha kullan. "
+                                   + (_quality_criterion(criterion_tool) if criterion_tool else ""))
                 res = self.store.upsert_lesson(
                     kind="alternative_strategy",
                     scope_key=scope,
-                    title_tr=f"{failed_cap_title} için doğrulanmış alternatif yöntem",
+                    title_tr=lesson_title,
                     lesson_tr=lesson_body,
                     alternative_tr=alt_cap,
                     source_origin="recovered_episode",

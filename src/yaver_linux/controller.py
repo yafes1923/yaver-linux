@@ -14,7 +14,7 @@ import threading
 import time
 from copy import deepcopy
 from pathlib import Path
-from PySide6.QtCore import QObject, Property, Signal, Slot, QThread, QTimer, Qt
+from PySide6.QtCore import QCoreApplication, QObject, Property, Signal, Slot, QThread, QTimer, Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtCore import QUrl
 
@@ -279,6 +279,9 @@ def _portal_restore_dir(runtime: Path, alternate_profile=None) -> Path:
     if not candidate.is_absolute() or candidate.is_symlink():
         return default
     return candidate
+
+LISTENING_TR = 'Seni dinliyorum; mesajını gönderince kaldığım yerden sürdüreceğim.'
+
 
 
 class Controller(QObject):
@@ -560,6 +563,11 @@ class Controller(QObject):
         self._agent.desktop_backend.on_guide = self._guideStep.emit
         self._guideStep.connect(self._show_guide_step)
         self._agent.control_presence.on_takeover = self._controlReleased.emit
+        self._agent.control_presence.owner_is_talking = self._owner_is_talking
+        self._own_window_active, self._own_window_since, self._composing_at = False, 0.0, float('-inf')
+        gui_app = QCoreApplication.instance()
+        if hasattr(gui_app, 'focusWindowChanged'):
+            gui_app.focusWindowChanged.connect(self._own_focus_changed)
         self._agent.bind_controller(self)
         from .providers.model_discovery import ModelDiscoveryService
         self._model_discovery = ModelDiscoveryService(
@@ -1963,6 +1971,8 @@ class Controller(QObject):
         doing = str(asst.get('progressText') or '').strip(' .…')
         if cards:
             now = f"Onayını bekliyorum: {cards[0].title_tr}."
+        elif self._agent.control_presence.taken_over:
+            now = 'Seni dinlemek için durmuştum, şimdi kaldığım yerden sürdürüyorum.'
         elif not doing or doing == 'Yanıt hazırlanıyor':
             now = 'Son adımın sonucuna bakıp sıradaki adımı seçiyorum.'
         else:
@@ -9076,6 +9086,7 @@ class Controller(QObject):
             from .agent.continuation import is_progress_question, is_side_question
             if is_progress_question(text):
                 self._answer_progress_question(text)
+                self._give_control_back()
                 return True
             _red_rel = self._classify_incoming_turn_relation(text, active_turn_running=True)
             _explicit_red = bool(getattr(self, '_explicit_redirect_text', ''))
@@ -9158,6 +9169,7 @@ class Controller(QObject):
                         self._messages.append(steer_msg)
                     self.messagesChanged.emit()
                     self._record('sohbet', 'Aktif göreve canlı kullanıcı yönlendirmesi iletildi (turn/steer).')
+                    self._give_control_back()
                     return True
             # No live steering (provider without turn/steer, between continuation rounds, or steer refused):
             # never drop the instruction. Keep it as a correction, stop the current step and continue the task
@@ -10557,8 +10569,39 @@ class Controller(QObject):
             if announce and self._voice.active:
                 self._voice.reply('Durdurma isteği zaman aşımına uğradı; oturum sıfırlandı.', True, voice_turn=True)
 
+    def _own_focus_changed(self, window) -> None:
+        active = window is not None
+        if active != self._own_window_active:
+            self._own_window_active, self._own_window_since = active, time.monotonic()
+            if active and self._agent.control_presence.taken_over:
+                self._show_control_text(LISTENING_TR)
+
+    @Slot(str)
+    def noteComposing(self, text: str) -> None:
+        """The text in the chat box changed. Only the time is kept, never the text."""
+        self._composing_at = time.monotonic() if text.strip() else float('-inf')
+
+    def _owner_is_talking(self) -> bool:
+        """Called from tool threads: is the user in Yaver's window, writing or about to write?"""
+        if not self._own_window_active:
+            return False
+        now = time.monotonic()
+        return (now - self._composing_at < 6.0
+                or (self._agent.control_presence.taken_over and now - self._own_window_since < 12.0))
+
+    def _give_control_back(self) -> None:
+        """A message to the running task is a request like any other: Yaver may use the mouse and keyboard again."""
+        self._composing_at = float('-inf')
+        self._own_window_since = float('-inf')
+        self._agent.control_presence.end()
+        if self._assistant_index is not None and self._messages[self._assistant_index].get('progressText') == LISTENING_TR:
+            self._show_control_text('')
+
     def _on_control_released(self, text: str) -> None:
         self._record('kontrol_devri', text)
+        self._show_control_text(LISTENING_TR if self._own_window_active else text)
+
+    def _show_control_text(self, text: str) -> None:
         if self._busy and self._assistant_index is not None:
             self._messages[self._assistant_index]['progressText'] = text
             self.messagesChanged.emit()

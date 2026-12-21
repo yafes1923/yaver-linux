@@ -53,6 +53,22 @@ class RunningTaskTests(base.InstructionWhileApprovalWaitsTests):
         self.assertIn("Sayfayı açıyorum", self.c._messages[-2]["text"])
         self.assertEqual(self.c._messages[-1]["turn_id"], "turn-1")
 
+    def test_a_message_gives_control_back(self):
+        presence = self.c._agent.control_presence
+        for text in ("ne yapıyorsun", "Başlığı kısalt"):
+            presence._taken_at = presence._clock()
+            self.assertTrue(self.c.sendMessage(text))
+            self.assertFalse(presence.taken_over, text)
+
+    def test_input_waits_only_while_the_owner_writes_in_yavers_window(self):
+        self.assertFalse(self.c._owner_is_talking())
+        self.c._own_focus_changed(object())
+        self.assertFalse(self.c._owner_is_talking(), "an open Yaver window alone must not stop the work")
+        self.c.noteComposing("baş")
+        self.assertTrue(self.c._owner_is_talking())
+        self.c._own_focus_changed(None)
+        self.assertFalse(self.c._owner_is_talking())
+
     def test_unrelated_command_parks_the_task_and_it_resumes(self):
         self.rt._pending_approvals.clear()
         self.c._agent._awaiting_approval = False

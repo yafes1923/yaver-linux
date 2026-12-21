@@ -44,6 +44,41 @@ def setUpModule():
     _app = QCoreApplication.instance() or QCoreApplication([])  # the worker's timers need it
 
 
+class OwnerTalksToYaverTests(unittest.TestCase):
+    """2026-12-22: writing to Yaver counted as a takeover and the running task was given up."""
+
+    def wait(self, presence):
+        done = threading.Event()
+        threading.Thread(target=lambda: (presence.let_owner_finish(limit_s=3.0), done.set()), daemon=True).start()
+        return done
+
+    def test_input_waits_until_the_message_is_sent(self):
+        presence, talking = cp.ControlPresence(), [True]
+        presence._taken_at = time.monotonic()
+        presence.owner_is_talking = lambda: talking[0]
+        done = self.wait(presence)
+        self.assertFalse(done.wait(.8))
+        talking[0] = False
+        presence.end()
+        self.assertTrue(done.wait(.5))
+        self.assertFalse(presence.taken_over)
+
+    def test_a_real_takeover_is_not_waited_out(self):
+        presence = cp.ControlPresence()
+        presence._taken_at = time.monotonic()
+        self.assertTrue(self.wait(presence).wait(1.2))
+        self.assertTrue(presence.taken_over)
+        with self.assertRaises(cp.UserTakeover):
+            presence.guard()
+
+    def test_the_window_itself_never_waits(self):
+        presence = cp.ControlPresence()
+        presence.owner_is_talking = lambda: True
+        started = time.monotonic()
+        presence.let_owner_finish()
+        self.assertLess(time.monotonic() - started, .2)
+
+
 class MotionJudgeTests(unittest.TestCase):
     def judge(self):
         j = cp.MotionJudge(0.0)

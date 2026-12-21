@@ -1135,7 +1135,7 @@ Rectangle {
                         wrapMode: TextEdit.Wrap; selectByMouse: true; selectByKeyboard: true
                         background: null
                         onCursorRectangleChanged: Qt.callLater(composerScroll.ensureCursorVisible)
-                        onTextChanged: Qt.callLater(composerScroll.ensureCursorVisible)
+                        onTextChanged: { backend.noteComposing(text); Qt.callLater(composerScroll.ensureCursorVisible) }
                         onActiveFocusChanged: if (activeFocus) Qt.callLater(composerScroll.ensureCursorVisible)
                         Keys.onPressed: function(event) {
                             if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_V) {
