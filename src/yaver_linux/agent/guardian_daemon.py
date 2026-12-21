@@ -261,6 +261,62 @@ def evaluate_daemon_security_notifications(
         return {"ok": False, "delivered": [], "deferred": [], "flushed": []}
 
 
+def _desktop_notifications_enabled(runtime_dir: Path) -> bool:
+    prefs_path = Path(runtime_dir) / "preferences.json"
+    if not prefs_path.is_file():
+        return True
+    try:
+        data = json.loads(prefs_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return bool(data.get("desktopNotifications", True))
+    except (OSError, ValueError):
+        pass
+    return True
+
+
+def check_daemon_app_update(
+    runtime_dir: Path,
+    *,
+    allow_network: bool = True,
+    interval_seconds: int | None = None,
+    manager: Any = None,
+    send_fn: Any = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Check GitHub Releases via the existing Muhafız daemon and send one KDE notification per version."""
+    base = Path(runtime_dir).resolve()
+    if base.name == "actions":
+        base = base.parent
+    if not allow_network:
+        return {"ok": False, "skipped": True, "reason": "network_disabled"}
+    try:
+        from ..app_updates import AppUpdateManager, DEFAULT_UPDATE_CHECK_INTERVAL_SECONDS
+        upd_mgr = manager if manager is not None else AppUpdateManager(state_dir=base / "app-updates")
+        interval = DEFAULT_UPDATE_CHECK_INTERVAL_SECONDS if interval_seconds is None else int(interval_seconds)
+        if not force and not upd_mgr.is_check_due(interval):
+            return {"ok": True, "skipped": True, "reason": "not_due"}
+        info = upd_mgr.check_for_updates(allow_network=True)
+        notified = False
+        if (
+            info.update_available
+            and info.signature_verified
+            and not info.offline
+            and _desktop_notifications_enabled(base)
+        ):
+            notified = bool(upd_mgr.notify_available_update(info, send_fn=send_fn))
+        return {
+            "ok": not info.offline and not info.error,
+            "skipped": False,
+            "update_available": bool(info.update_available and info.signature_verified),
+            "available_version": str(info.available_version or ""),
+            "notified": notified,
+            "offline": bool(info.offline),
+            "error": str(info.error or ""),
+        }
+    except Exception as exc:
+        return {"ok": False, "skipped": False, "notified": False, "error": str(exc)}
+
+
 def run_guardian_daemon(runtime_dir: Path, *, max_seconds: float | None = None) -> int:
     """Main loop of `yaver --guardian-daemon`."""
     from .guardian import GuardianService, format_alert_tr
@@ -337,6 +393,7 @@ def run_guardian_daemon(runtime_dir: Path, *, max_seconds: float | None = None) 
     last_feed_check_ts = 0.0
     last_sched_scan_check_ts = 0.0
     last_notif_eval_ts = 0.0
+    last_app_update_check_ts = 0.0
     last_hb_ts = 0.0
     last_hb_sig: tuple[Any, ...] | None = None
 
@@ -516,6 +573,11 @@ def run_guardian_daemon(runtime_dir: Path, *, max_seconds: float | None = None) 
             if cfg.get("enabled", True) and (now - last_notif_eval_ts) >= 60.0:
                 last_notif_eval_ts = now
                 evaluate_daemon_security_notifications(guardian)
+
+            # Lightweight GitHub Releases check while Yaver GUI is closed (throttled to 6h by state file)
+            if desktop_side_effects_allowed() and (now - last_app_update_check_ts) >= 1800.0:
+                last_app_update_check_ts = now
+                check_daemon_app_update(base, allow_network=True)
 
             _write_heartbeat(force=False)
             # Responsive sleep in 1s slices for clean SIGTERM exit

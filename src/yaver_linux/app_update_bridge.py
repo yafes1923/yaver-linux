@@ -7,7 +7,13 @@ from typing import Any, Callable
 
 from PySide6.QtCore import Property, QCoreApplication, QObject, QTimer, Qt, Signal, Slot
 
-from .app_updates import AppReleaseInfo, AppUpdateManager, AppUpdateResult, spawn_application_restart
+from .app_updates import (
+    AppReleaseInfo,
+    AppUpdateManager,
+    AppUpdateResult,
+    DEFAULT_UPDATE_CHECK_INTERVAL_SECONDS,
+    spawn_application_restart,
+)
 
 
 class AppUpdateBridge(QObject):
@@ -24,12 +30,14 @@ class AppUpdateBridge(QObject):
         manager: AppUpdateManager,
         *,
         active_task_check: Callable[[], bool] | None = None,
+        preferences_getter: Callable[[], dict[str, Any]] | None = None,
         profile_path: Path | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self.manager = manager
         self._active_task_check = active_task_check or (lambda: False)
+        self._preferences_getter = preferences_getter or (lambda: {})
         self._profile_path = profile_path
         self._info: AppReleaseInfo = manager.last_release_info
         self._checking = False
@@ -48,6 +56,9 @@ class AppUpdateBridge(QObject):
         self._startup_timer = QTimer(self)
         self._startup_timer.setSingleShot(True)
         self._startup_timer.timeout.connect(self.checkNow)
+        self._periodic_timer = QTimer(self)
+        self._periodic_timer.setInterval(DEFAULT_UPDATE_CHECK_INTERVAL_SECONDS * 1000)
+        self._periodic_timer.timeout.connect(self.checkNow)
 
         self._checkFinished.connect(self._on_check_finished, Qt.ConnectionType.QueuedConnection)
         self._progressQueued.connect(self._on_progress, Qt.ConnectionType.QueuedConnection)
@@ -56,6 +67,8 @@ class AppUpdateBridge(QObject):
 
     def schedule_startup_check(self, delay_ms: int = 4500) -> None:
         self._startup_timer.start(max(200, int(delay_ms)))
+        if not self._periodic_timer.isActive():
+            self._periodic_timer.start()
 
     @Property(str, notify=changed)
     def currentVersion(self) -> str:
@@ -186,6 +199,8 @@ class AppUpdateBridge(QObject):
             self._status_message = (
                 f"Yeni kararlı sürüm hazır: v{info.available_version} ({info.level_label_tr} · Ed25519 imzası doğrulandı)."
             )
+            if self._notifications_enabled():
+                self.manager.notify_available_update(info)
         elif info.offline:
             self._status_message = "İnternet veya GitHub erişimi yok; uygulama çevrimdışı olarak sorunsuz çalışmaya devam eder."
         elif info.error:
@@ -316,7 +331,17 @@ class AppUpdateBridge(QObject):
         if app is not None:
             QTimer.singleShot(120, app.quit)
 
+    def _notifications_enabled(self) -> bool:
+        try:
+            prefs = self._preferences_getter()
+            if isinstance(prefs, dict):
+                return bool(prefs.get("desktopNotifications", True))
+        except Exception:
+            pass
+        return True
+
     def close(self) -> None:
         self._startup_timer.stop()
+        self._periodic_timer.stop()
         if self._cancel_event is not None:
             self._cancel_event.set()

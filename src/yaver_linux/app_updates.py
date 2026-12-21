@@ -47,6 +47,8 @@ GITHUB_LATEST_RELEASE_URL = f"https://api.github.com/repos/{GITHUB_REPO}/release
 GITHUB_RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
 MANIFEST_ASSET_NAME = "yaver-release-manifest.json"
 MANIFEST_SIG_ASSET_NAME = "yaver-release-manifest.json.sig"
+APP_UPDATE_NOTIFICATION_REPLACE_KEY = "yaver-app-update"
+DEFAULT_UPDATE_CHECK_INTERVAL_SECONDS = 6 * 3600
 
 ALLOWED_RELEASE_HOSTS = frozenset({
     "api.github.com",
@@ -382,6 +384,7 @@ class AppUpdateManager:
             "history": [],
             "last_backup": {},
             "dismissed_version": "",
+            "notified_version": "",
         }
         try:
             if self.state_path.is_file():
@@ -448,6 +451,96 @@ class AppUpdateManager:
         with self._lock:
             self.state["dismissed_version"] = str(version or "").strip()
             self._save_state()
+
+    def is_check_due(
+        self,
+        interval_seconds: int = DEFAULT_UPDATE_CHECK_INTERVAL_SECONDS,
+        *,
+        now: datetime | None = None,
+    ) -> bool:
+        """Son başarılı veya başarısız denetimden bu yana yeterli süre geçip geçmediğini döndürür."""
+        last = self.state.get("last_check")
+        if not isinstance(last, dict):
+            return True
+        raw_ts = str(last.get("checked_at") or "").strip()
+        if not raw_ts:
+            return True
+        try:
+            checked_dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+            if checked_dt.tzinfo is None:
+                checked_dt = checked_dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return True
+        ref_now = now if now is not None else datetime.now(timezone.utc)
+        if ref_now.tzinfo is None:
+            ref_now = ref_now.replace(tzinfo=timezone.utc)
+        return (ref_now - checked_dt).total_seconds() >= max(60, int(interval_seconds))
+
+    def _format_update_notification(self, info: AppReleaseInfo) -> tuple[str, str]:
+        """KDE bildirimi için kısa, anlaşılır sürüm başlığı ve yenilik özetini üretir."""
+        title = f"Yaver Linux v{info.available_version} hazır"
+        notes_line = ""
+        for ln in str(info.notes_tr or "").splitlines():
+            clean = re.sub(r"https?://\S+", "", ln).strip(" •-*`#\t")
+            clean = re.sub(r"\s+", " ", clean)
+            if clean:
+                notes_line = clean
+                break
+        if len(notes_line) > 92:
+            notes_line = notes_line[:89].rsplit(" ", 1)[0].rstrip(" ·,;-:") + "…"
+        if notes_line:
+            body = f"{notes_line}\nGüncelleme ekranını açmak için tıklayın."
+        else:
+            body = (
+                f"v{self.current_version} → v{info.available_version} ({info.level_label_tr}).\n"
+                "Güncelleme ekranını açmak için tıklayın."
+            )
+        return title, body
+
+    def notify_available_update(
+        self,
+        info: AppReleaseInfo | None = None,
+        *,
+        send_fn: Callable[..., bool] | None = None,
+    ) -> bool:
+        """Yeni, imzası doğrulanmış kararlı sürüm için sürüm başına en fazla bir KDE bildirimi gönderir."""
+        candidate = info if info is not None else self.last_release_info
+        if (
+            candidate.offline
+            or not candidate.update_available
+            or not candidate.signature_verified
+            or not candidate.available_version
+            or not is_newer_stable(candidate.available_version, self.current_version)
+        ):
+            return False
+        with self._lock:
+            if str(self.state.get("notified_version") or "").strip() == candidate.available_version:
+                return False
+        title, body = self._format_update_notification(candidate)
+        urgency = "critical" if (candidate.level == "mandatory" and candidate.mandatory_verified) else "normal"
+        sender = send_fn
+        if sender is None:
+            from .desktop_notifications import send_desktop_notification
+            sender = send_desktop_notification
+        try:
+            sent = bool(
+                sender(
+                    title,
+                    body,
+                    urgency=urgency,
+                    category="jarvis.updates",
+                    route_page="settings",
+                    detail_id="app-update",
+                    replace_key=APP_UPDATE_NOTIFICATION_REPLACE_KEY,
+                )
+            )
+        except Exception:
+            return False
+        if sent:
+            with self._lock:
+                self.state["notified_version"] = candidate.available_version
+                self._save_state()
+        return sent
 
     def self_update_support(self) -> tuple[bool, str]:
         """Uygulama içi (kaynak ağacı) güncellemenin bu kurulumda güvenli olup olmadığını söyler.

@@ -713,6 +713,7 @@ class Controller(QObject):
         self._app_updates = AppUpdateBridge(
             self._app_update_manager,
             active_task_check=lambda: bool(self._busy or self._packages.busy or getattr(self._component_updates, "changing", False)),
+            preferences_getter=lambda: dict(self.preferences.values),
             profile_path=alternate_profile,
             parent=self,
         )

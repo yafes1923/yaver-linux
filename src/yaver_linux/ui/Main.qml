@@ -701,6 +701,15 @@ ApplicationWindow {
                 } else {
                     window._pendingSettingsCategory = 6
                 }
+            } else if (pageKey === "settings" && detailId === "app-update") {
+                if (settingsPageLoader.item) {
+                    settingsPageLoader.item.currentCategory = 7
+                } else {
+                    window._pendingSettingsCategory = 7
+                }
+                if (backend.appUpdates && backend.appUpdates.updateAvailable) {
+                    appUpdateDialog.open()
+                }
             }
         }
     }
