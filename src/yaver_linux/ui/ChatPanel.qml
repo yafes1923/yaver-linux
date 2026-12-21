@@ -718,22 +718,6 @@ Rectangle {
                                     onClicked: backend.copyChatMessage(messageRow.index)
                                 }
                                 ActionButton {
-                                    objectName: "taskFeedbackSatisfied"
-                                    visible: !!taskFeedback.feedback.id && taskFeedback.canRate
-                                    glyph: "thumb_up"; compact: true; quiet: true
-                                    implicitWidth: 34; hint: "Beğen"; Accessible.name: hint
-                                    enabled: !backend.busy
-                                    onClicked: taskFeedback.submit("satisfied")
-                                }
-                                ActionButton {
-                                    objectName: "taskFeedbackWrong"
-                                    visible: !!taskFeedback.feedback.id && taskFeedback.canRate
-                                    glyph: "thumb_down"; compact: true; quiet: true
-                                    implicitWidth: 34; hint: "Beğenme"; Accessible.name: hint
-                                    enabled: !backend.busy
-                                    onClicked: taskFeedback.showNote = !taskFeedback.showNote
-                                }
-                                ActionButton {
                                     objectName: "taskFeedbackRetry"
                                     visible: taskFeedback.canRetry
                                     glyph: "refresh"; compact: true; quiet: true
