@@ -12,6 +12,7 @@ Architectural & Security Design:
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import json
 import os
@@ -260,6 +261,9 @@ class DesktopBackendAdapter:
         self._last_raw_frame: dict[str, Any] | None = None
         self._last_prepared_capture: dict[str, Any] | None = None
         self._last_ocr_cache: dict[str, Any] | None = None
+        self._region_ocr_cache: OrderedDict[tuple[int, tuple[int, int, int, int], str], dict[str, Any]] = OrderedDict()
+        self._region_ocr_cache_max: int = 16
+        self._last_awareness_snapshot: dict[str, Any] | None = None
         self._last_crop_transform: dict[str, Any] | None = None
         self._last_mutation_mono: float = 0.0
         self._last_target_app: str = ""
@@ -458,19 +462,198 @@ class DesktopBackendAdapter:
             }
         self.record_observed_window_title(focused_window)
 
+    @staticmethod
+    def _quantize_ocr_region(
+        region: tuple[int, int, int, int] | list[int] | None,
+        *,
+        step: int = 16,
+    ) -> tuple[int, int, int, int]:
+        if not region or len(region) != 4:
+            return (0, 0, 0, 0)
+        q = max(1, int(step))
+        return (
+            (int(region[0]) // q) * q,
+            (int(region[1]) // q) * q,
+            (int(region[2]) // q) * q,
+            (int(region[3]) // q) * q,
+        )
+
+    def _region_ocr_cache_key(
+        self,
+        portal_generation: int,
+        region: tuple[int, int, int, int] | list[int] | None,
+        crop_bytes: bytes,
+    ) -> tuple[int, tuple[int, int, int, int], str]:
+        digest = hashlib.blake2s(bytes(crop_bytes), digest_size=16).hexdigest()
+        return (int(portal_generation or 0), self._quantize_ocr_region(region), digest)
+
+    def _lookup_region_ocr(
+        self,
+        portal_generation: int,
+        region: tuple[int, int, int, int] | list[int] | None,
+        crop_bytes: bytes,
+    ) -> dict[str, Any] | None:
+        if not crop_bytes:
+            return None
+        key = self._region_ocr_cache_key(portal_generation, region, crop_bytes)
+        with self._lock:
+            hit = self._region_ocr_cache.get(key)
+            if hit is None:
+                return None
+            self._region_ocr_cache.move_to_end(key)
+            return {
+                "text": str(hit.get("text") or ""),
+                "backend": str(hit.get("backend") or "rapidocr"),
+                "duration_ms": 0,
+                "cache_hit": True,
+            }
+
+    def _store_region_ocr(
+        self,
+        portal_generation: int,
+        region: tuple[int, int, int, int] | list[int] | None,
+        crop_bytes: bytes,
+        *,
+        text: str,
+        backend: str = "rapidocr",
+    ) -> None:
+        if not crop_bytes:
+            return
+        key = self._region_ocr_cache_key(portal_generation, region, crop_bytes)
+        with self._lock:
+            self._region_ocr_cache[key] = {
+                "text": str(text or ""),
+                "backend": str(backend or "rapidocr"),
+                "ts_mono": time.monotonic(),
+            }
+            self._region_ocr_cache.move_to_end(key)
+            max_entries = max(1, int(getattr(self, "_region_ocr_cache_max", 16) or 16))
+            while len(self._region_ocr_cache) > max_entries:
+                self._region_ocr_cache.popitem(last=False)
+
+    def _record_awareness_snapshot(
+        self,
+        *,
+        generation: int,
+        captured_mono: float,
+        window_fp: str,
+        detail: str,
+        has_ocr: bool,
+        payload: dict[str, Any],
+    ) -> None:
+        """Retain the latest verified prepared screen snapshot in RAM only (TTL <= 2.5s)."""
+        if not isinstance(payload, dict) or not payload.get("ok") or not payload.get("screen_verified"):
+            return
+        if payload.get("is_stale") or not payload.get("image_data_url"):
+            return
+        now = time.monotonic()
+        cap_m = float(captured_mono) if (
+            isinstance(captured_mono, (int, float))
+            and captured_mono > 0.0
+            and abs(now - float(captured_mono)) < 86_400.0
+            and (now < 100.0 or float(captured_mono) >= 100.0)
+        ) else now
+        with self._lock:
+            self._last_awareness_snapshot = {
+                "generation": int(generation or 0),
+                "captured_mono": cap_m,
+                "stored_mono": now,
+                "window_fp": str(window_fp or ""),
+                "detail": str(detail or "balanced"),
+                "has_ocr": bool(has_ocr),
+                "payload": dict(payload),
+            }
+
+    def get_cached_fresh_frame_if_unchanged(
+        self,
+        *,
+        max_age_s: float = 2.5,
+        expected_window_fp: str = "",
+        require_ocr: bool = False,
+        cancel_event=None,
+    ) -> dict[str, Any] | None:
+        """Reuse the RAM-only prepared screen snapshot when portal/window/mutation state is unchanged (TTL <= 2.5s)."""
+        if self._screen_allowed is not None and not self._screen_allowed():
+            self.clear_raw_frame_cache()
+            return None
+        portal = self.portal_session
+        if portal is None or not getattr(portal, "active", False) or getattr(portal, "locked", False):
+            self.clear_raw_frame_cache()
+            return None
+        portal_gen = int(getattr(portal, "generation", 0) or 0)
+        with self._lock:
+            snap = dict(self._last_awareness_snapshot) if isinstance(self._last_awareness_snapshot, dict) else None
+            last_mut = float(self._last_mutation_mono or 0.0)
+        if snap is None:
+            return None
+        if int(snap.get("generation") or 0) != portal_gen:
+            with self._lock:
+                self._last_awareness_snapshot = None
+            return None
+        ttl = min(2.5, max(0.0, float(max_age_s if max_age_s is not None else 2.5)))
+        now = time.monotonic()
+        cap_mono = float(snap.get("captured_mono") or 0.0)
+        age = now - cap_mono
+        if cap_mono <= 0.0 or age < 0.0 or age > ttl or cap_mono < last_mut:
+            if cap_mono <= 0.0 or age > 2.5 or cap_mono < last_mut:
+                with self._lock:
+                    self._last_awareness_snapshot = None
+            return None
+        if require_ocr and not snap.get("has_ocr"):
+            return None
+
+        # Always re-verify active KWin window identity & sensitivity before reusing any frame.
+        from .observation import compute_window_fingerprint
+        from ..safety_constitution import is_sensitive_or_financial_window
+        fw = self.focused_window(cancel_event=cancel_event, fresh=True)
+        if not (isinstance(fw, dict) and fw.get("ok") and isinstance(fw.get("window"), dict) and fw["window"]):
+            return None
+        win = fw["window"]
+        is_sens, _cat = is_sensitive_or_financial_window(
+            str(win.get("title") or ""), f"{win.get('app_id') or ''} {win.get('wm_class') or ''}"
+        )
+        if is_sens:
+            self.clear_raw_frame_cache()
+            return None
+        cur_fp = compute_window_fingerprint(win)
+        snap_fp = str(snap.get("window_fp") or "")
+        if not snap_fp or cur_fp != snap_fp:
+            with self._lock:
+                self._last_awareness_snapshot = None
+            return None
+        if expected_window_fp and cur_fp != str(expected_window_fp):
+            return None
+
+        reused = dict(snap["payload"])
+        age_s = round(max(0.0, age), 3)
+        reused["frame_age_s"] = age_s
+        reused["frame_age_ms"] = round(age_s * 1000.0, 1)
+        reused["captured_at"] = round(time.time() - age_s, 3)
+        reused["is_stale"] = False
+        reused["screen_verified"] = True
+        reused["verified"] = True
+        reused["reused_prepared_frame"] = True
+        reused["reused_awareness_snapshot"] = True
+        return reused
+
     def clear_raw_frame_cache(self) -> None:
-        """Immediately wipe any cached raw frame and crop coordinate transform from RAM."""
+        """Immediately wipe any cached raw frame, region OCR cache, awareness snapshot, and crop transform from RAM."""
         with self._lock:
             self._last_raw_frame = None
             self._last_prepared_capture = None
             self._last_ocr_cache = None
+            self._region_ocr_cache.clear()
+            self._last_awareness_snapshot = None
             self._last_crop_transform = None
             self._last_capture_sig = None
             self._last_capture_scope = ""
 
     def _notify_desktop_mutation(self, reason: str) -> None:
-        self._focused_cache = None
-        self._last_mutation_mono = time.monotonic()
+        with self._lock:
+            self._focused_cache = None
+            self._last_mutation_mono = time.monotonic()
+            self._region_ocr_cache.clear()
+            self._last_awareness_snapshot = None
         if callable(self._observer_invalidate_cb):
             try:
                 self._observer_invalidate_cb(reason)
@@ -2252,12 +2435,22 @@ class DesktopBackendAdapter:
             ocr_text = ""
             ocr_backend = "none"
             ocr_ms = 0
+            ocr_cache_hit = False
             if run_ocr:
-                ocr_key = (int(acq.get("generation") or 0), int(acq.get("frame_seq") or 0))
-                if ocr_key[1] > 0 and cached_ocr is not None and cached_ocr.get("_ocr_key") == ocr_key:
+                portal_gen = int(acq.get("generation") or 0)
+                full_region = (0, 0, orig_w, orig_h)
+                ocr_key = (portal_gen, int(acq.get("frame_seq") or 0))
+                reg_hit = self._lookup_region_ocr(portal_gen, full_region, raw_img)
+                if reg_hit is not None:
+                    ocr_text = str(reg_hit.get("text") or "")[:3000]
+                    ocr_backend = str(reg_hit.get("backend") or "ocr_cache")
+                    ocr_ms = 0
+                    ocr_cache_hit = True
+                elif ocr_key[1] > 0 and cached_ocr is not None and cached_ocr.get("_ocr_key") == ocr_key:
                     ocr_text = str(cached_ocr.get("text") or "")
                     ocr_backend = str(cached_ocr.get("backend") or "ocr_cache")
                     ocr_ms = 0
+                    ocr_cache_hit = True
                 else:
                     from .ocr import extract_text_from_png
                     ores = extract_text_from_png(raw_img)
@@ -2265,6 +2458,13 @@ class DesktopBackendAdapter:
                         ocr_text = str(ores.get("text") or "")[:3000]
                         ocr_backend = str(ores.get("backend") or "ocr")
                         ocr_ms = int(ores.get("duration_ms") or 0)
+                        self._store_region_ocr(
+                            portal_gen,
+                            full_region,
+                            raw_img,
+                            text=ocr_text,
+                            backend=ocr_backend,
+                        )
                         if ocr_key[1] > 0:
                             with self._lock:
                                 self._last_ocr_cache = {"_ocr_key": ocr_key, "text": ocr_text, "backend": ocr_backend}
@@ -2322,6 +2522,7 @@ class DesktopBackendAdapter:
                 "suggested_recovery": suggested_recovery,
                 "ocr_backend": ocr_backend,
                 "ocr_duration_ms": ocr_ms,
+                "ocr_cache_hit": ocr_cache_hit,
                 "ocr_text": ocr_text,
                 "ocr_is_text_only_not_full_visual_understanding": bool(run_ocr),
                 "adaptive_zoom_available": True,
@@ -2347,6 +2548,16 @@ class DesktopBackendAdapter:
             if not changed_only and not run_ocr and cache_key[1] > 0:
                 with self._lock:
                     self._last_prepared_capture = {"_cache_key": cache_key, "payload": dict(payload)}
+            if not changed_only and screen_verified_flag and not is_stale_frame:
+                win_fp_snap = compute_window_fingerprint(focused_info) if focused_info else ""
+                self._record_awareness_snapshot(
+                    generation=int(acq.get("generation") or 0),
+                    captured_mono=float(acq.get("frame_ts") or time.monotonic()),
+                    window_fp=win_fp_snap,
+                    detail=str(detail or "balanced"),
+                    has_ocr=bool(run_ocr),
+                    payload=payload,
+                )
             return payload
         except Exception as exc:
             sharing_active = bool(getattr(self.portal_session, "active", False))
@@ -3576,19 +3787,40 @@ class DesktopBackendAdapter:
         except Exception:
             return {}
         ocr_text = ""
+        ocr_cache_hit = False
+        ocr_duration_ms = 0
         if run_ocr and crop_png:
-            try:
-                from .ocr import extract_text_from_png
-                ores = extract_text_from_png(crop_png, return_details=True)
-                if isinstance(ores, dict):
-                    ocr_text = " ".join(str(ores.get("text") or "").split())[:300]
-            except Exception:
-                ocr_text = ""
+            portal_gen = int(frame.get("generation") or getattr(self.portal_session, "generation", 0) or 0)
+            crop_region = (mx + lx0, my + ly0, box_w, box_h)
+            reg_hit = self._lookup_region_ocr(portal_gen, crop_region, crop_png)
+            if reg_hit is not None:
+                ocr_text = " ".join(str(reg_hit.get("text") or "").split())[:300]
+                ocr_cache_hit = True
+                ocr_duration_ms = 0
+            else:
+                try:
+                    from .ocr import extract_text_from_png
+                    ores = extract_text_from_png(crop_png, return_details=True)
+                    if isinstance(ores, dict):
+                        ocr_text = " ".join(str(ores.get("text") or "").split())[:300]
+                        ocr_duration_ms = int(ores.get("duration_ms") or 0)
+                        if ores.get("ok", True):
+                            self._store_region_ocr(
+                                portal_gen,
+                                crop_region,
+                                crop_png,
+                                text=ocr_text,
+                                backend=str(ores.get("backend") or "rapidocr"),
+                            )
+                except Exception:
+                    ocr_text = ""
         return {
             "crop_included": True,
             "crop_bounds": [mx + lx0, my + ly0, box_w, box_h],
             "crop_image_data_url": data_url,
             "ocr_text": ocr_text,
+            "ocr_cache_hit": ocr_cache_hit,
+            "ocr_duration_ms": ocr_duration_ms,
             "captured_at": f_captured_at,
             "frame_age_s": f_age_s,
             "is_stale": f_is_stale,

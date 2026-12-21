@@ -1187,8 +1187,11 @@ class CodexAppServerRuntime(AgentRuntime):
             token = self._turn_token
             req = self._current_request
 
+        from ..rich_content import friendly_tool_progress
         self.events.approvalResolved.emit(approval.approval_id, True, f"{approval.title_tr} onaylandı; çalıştırılıyor…")
-        self.events.statusChanged.emit(f"Çalıştırılıyor: {approval.title_tr}…")
+        self.events.statusChanged.emit(
+            friendly_tool_progress(approval.capability, approval.title_tr, approval.params)
+        )
         self._log("araç_onay", f"Kullanıcı onayıyla '{approval.capability}' çalıştırılıyor.")
         self._dispatch_validated_tool(
             req_id=approval.req_id,

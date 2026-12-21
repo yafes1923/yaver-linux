@@ -296,7 +296,7 @@ Rectangle {
                     || (modelData.text || "").indexOf("```jarvis-") >= 0
                     || (modelData.text || "").indexOf("```yaver-") >= 0
                     || !!modelData.taskSummary
-                    || (!isUser && modelData.status === "Yanıtlanıyor" && ((modelData.progressText || "").length > 0 || (modelData.planSteps || []).length > 0))
+                    || (!isUser && (modelData.status === "Yanıtlanıyor" || modelData.status === "Yanıt bekleniyor") && ((modelData.progressText || "").length > 0 || (modelData.planSteps || []).length > 0))
                     || (modelData.text || "").indexOf("\n### ") >= 0)
                 readonly property bool hasCommand: !isUser && (modelData.text || "").includes("```")
                 readonly property bool isLongText: (modelData.text || "").length > 240
@@ -363,7 +363,7 @@ Rectangle {
                     ColumnLayout {
                         id: messageColumn
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 14; spacing: 8
-                        readonly property bool isResponding: !messageRow.isUser && modelData.status === "Yanıtlanıyor"
+                        readonly property bool isResponding: !messageRow.isUser && (modelData.status === "Yanıtlanıyor" || modelData.status === "Yanıt bekleniyor")
                         readonly property bool hasProgressData: (modelData.progressText || "").length > 0 || (modelData.planSteps || []).length > 0
                         readonly property bool showProgressStrip: isResponding && hasProgressData
                         RowLayout {
@@ -584,7 +584,7 @@ Rectangle {
                                 || !!ts.can_resume
                                 || !!ts.has_side_effects
                             )
-                            visible: hasContent && modelData.status !== "Yanıtlanıyor"
+                            visible: hasContent && modelData.status !== "Yanıtlanıyor" && modelData.status !== "Yanıt bekleniyor"
                             Layout.fillWidth: true
                             implicitHeight: visible ? (tsCol.implicitHeight + 20) : 0
                             radius: theme.radiusControl

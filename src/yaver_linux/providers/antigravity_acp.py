@@ -1256,7 +1256,7 @@ class AntigravityAcpProvider(ChatProvider):
         self._stage_marks = {"submit": self._turn_started_mono}
         self.last_stage_timings = {}
         self.last_thought_chars = 0
-        self.statusChanged.emit("Gemini (ACP) yanıt hazırlıyor…")
+        self.statusChanged.emit("Yanıt hazırlanıyor…")
 
         mcp_list = self._current_mcp_servers()
         mcp_fp = self._mcp_fingerprint(mcp_list)

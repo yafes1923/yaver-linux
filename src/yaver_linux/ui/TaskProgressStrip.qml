@@ -42,7 +42,7 @@ Rectangle {
     function sanitizeStatusText(raw) {
         var txt = String(raw || "").trim()
         if (!txt) return ""
-        var lower = txt.toLowerCase()
+        var lower = txt.replace(/İ/g, "i").replace(/I/g, "ı").toLowerCase().replace(/i\u0307/g, "i")
         // Convert internal completion/criteria loop diagnostics into plain natural Turkish
         if (lower.indexOf("eksik kriter") >= 0
                 || lower.indexOf("kriter tamamlan") >= 0
@@ -50,8 +50,14 @@ Rectangle {
                 || lower.indexOf("continuation") >= 0) {
             return "Eksik adımlar tamamlanıyor…"
         }
+        // Convert mechanical boilerplate / leaked ACP tags into calm natural Turkish
+        if (lower === "işlem gerçekleştiriliyor" || lower === "işlem gerçekleştiriliyor..." || lower === "işlem gerçekleştiriliyor…") {
+            return "Kontrol ediliyor…"
+        }
         // Strip trailing/inline technical retry/turn counters like "· 1/3...", "(2/3)", "tur 2/3", "deneme 1/3"
         var cleaned = txt
+            .replace(/\s*\(ACP\)\s*/gi, " ")
+            .replace(/^çalıştırılıyor\s*:\s*/i, "")
             .replace(/\s*[·•\-–—|]\s*(?:tur|deneme|aşama|round|attempt|retry)?\s*\d+\s*\/\s*\d+\s*\.{0,3}\s*$/i, "")
             .replace(/\s*\(\s*(?:tur|deneme|aşama|round|attempt|retry)?\s*\d+\s*\/\s*\d+\s*\)\s*/gi, " ")
             .replace(/\b(?:tur|deneme|round|attempt|retry)\s*\d+\s*\/\s*\d+\b/gi, "")
@@ -60,7 +66,7 @@ Rectangle {
             .replace(/\s*[·•\-–—]\s*$/, "")
             .trim()
         if (!cleaned || cleaned === "..." || cleaned === "…") {
-            return "İşlem tamamlanıyor…"
+            return "Hazırlanıyor…"
         }
         return cleaned
     }
@@ -78,7 +84,7 @@ Rectangle {
     readonly property string displayStatusText: {
         var cleaned = sanitizeStatusText(statusText)
         if (cleaned.length > 0) return cleaned
-        return active ? "İşlem sürüyor…" : ""
+        return active ? "Kontrol ediliyor…" : ""
     }
     readonly property string displayPhaseLabel: sanitizePhaseLabel(phaseLabel)
 

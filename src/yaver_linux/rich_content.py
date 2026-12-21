@@ -2449,6 +2449,9 @@ _TOOL_PROGRESS_MAP: dict[str, str] = {
     "task.update_plan": "Görev adımlarını düzenliyorum.",
     "system.journal_query": "Sistem günlüklerini ve hata kayıtlarını inceliyorum.",
     "system.services_inspect": "Sistem ve kullanıcı servislerini, bağımlılıklarını ve kaynak kullanımını inceliyorum.",
+    "system.services_failed": "Sorunlu sistem servislerini kontrol ediyorum.",
+    "system.disks_inspect": "Disk durumunu ve bölümlerini kontrol ediyorum.",
+    "system.diagnose_performance": "Sistem performansını ve kaynak kullanımını inceliyorum.",
     "system.coredump_inspect": "Son çökme kayıtlarını analiz ediyorum.",
     "system.diagnose_hardware_audio_gpu": "Donanım, ses ve ekran kartı durumunu tanılıyorum.",
     "system.verify_python_script": "Betiği yalıtılmış ortamda doğruluyorum.",
@@ -2498,6 +2501,7 @@ _TOOL_PROGRESS_MAP: dict[str, str] = {
     "web.search_images": "İlgili görselleri güvenli kaynaklardan arıyorum.",
     "web.read_page": "Kaynak sayfasının içeriğini okuyorum.",
     "web.read_pages": "Kaynak sayfalarını karşılaştırarak okuyorum.",
+    "web.download_file": "Dosyayı güvenli biçimde indiriyorum.",
     "research.ai_benchmarks": "Güncel yapay zekâ karşılaştırma verilerini inceliyorum.",
     "research.software_release": "Güncel yazılım sürüm bilgilerini kontrol ediyorum.",
     "research.news_digest": "Güncel haber başlıklarını derliyorum.",
@@ -2525,6 +2529,13 @@ _TOOL_PROGRESS_MAP: dict[str, str] = {
     "desktop.open_path": "Dosyayı veya klasörü açıyorum.",
     "desktop.open_url": "Tarayıcıda sayfayı açıyorum.",
     "desktop.capture_screen": "Güncel ekran görünümünü inceliyorum.",
+    "desktop.screen_share_start": "Ekran paylaşımını başlatıyorum.",
+    "desktop.cursor_context": "İmlecin bulunduğu yeri kontrol ediyorum.",
+    "desktop.show_step": "Ekrandaki ilgili adımı işaretliyorum.",
+    "desktop.wait_for_change": "Ekrandaki değişimi bekliyorum.",
+    "desktop.run_batch": "Ekran adımlarını sırayla uyguluyorum.",
+    "desktop.activate_window": "İlgili pencereyi öne getiriyorum.",
+    "desktop.list_windows": "Açık pencereleri kontrol ediyorum.",
     "desktop.inspect_region": "Bu bilgi küçük görünüyor, ilgili ekran bölgesini daha ayrıntılı inceliyorum.",
     "desktop.hover": "Ekrandaki öğenin önizlemesini kontrol ediyorum.",
     "desktop.get_app_state": "Uygulamanın erişilebilirlik bilgilerini kontrol ediyorum.",
@@ -2553,6 +2564,7 @@ _TOOL_PROGRESS_MAP: dict[str, str] = {
     "automation.control_task": "Otomasyon görevini güncelliyorum.",
     "guardian.scan": "Yaver Guardian ile yerel sistem ve güvenlik taraması yapıyorum.",
     "guardian.status": "Yaver Guardian sağlık özetini okuyorum.",
+    "agent.delegate_subtasks": "Alt görevleri paralel olarak işliyorum.",
 }
 
 _POLKIT_PROGRESS_CAPABILITIES: frozenset[str] = frozenset({
@@ -2655,17 +2667,65 @@ def spoken_collaboration_notice(
     return clean_detail
 
 
+_TECHNICAL_TOOL_NAME_RE = re.compile(
+    r"\b(?:desktop|system|web|browser|files|workspace|documents|office|packages|admin|video|agent|guardian|automation|memory|research|yaver|task|mcp)[._][a-z0-9_.-]+\b",
+    re.IGNORECASE,
+)
+
+_DOMAIN_PROGRESS_FALLBACKS: dict[str, str] = {
+    "desktop": "Ekranı kontrol ediyorum.",
+    "system": "Sistem durumunu kontrol ediyorum.",
+    "web": "İnternette bilgileri kontrol ediyorum.",
+    "research": "Güncel kaynakları inceliyorum.",
+    "browser": "Web sayfasını kontrol ediyorum.",
+    "files": "Dosyaları kontrol ediyorum.",
+    "workspace": "Çalışma alanını kontrol ediyorum.",
+    "documents": "Belgeyi okuyorum.",
+    "office": "Belgeyi hazırlıyorum.",
+    "packages": "Paket bilgilerini kontrol ediyorum.",
+    "admin": "Sistem ayarını kontrol ediyorum.",
+    "video": "Medya içeriğini hazırlıyorum.",
+    "agent": "Görevi düzenliyorum.",
+    "guardian": "Güvenlik ve sağlık durumunu kontrol ediyorum.",
+    "automation": "Otomasyon görevini kontrol ediyorum.",
+    "memory": "Hafıza kayıtlarını kontrol ediyorum.",
+}
+
+
+def _is_mechanical_or_technical_progress(text: str) -> bool:
+    s = " ".join(str(text or "").split()).strip()
+    if not s:
+        return True
+    low = s.casefold()
+    if any(
+        tok in low
+        for tok in (
+            "işlem gerçekleştiriliyor",
+            "çalıştırılıyor:",
+            "(acp)",
+            "dynamictools",
+            "system prompt",
+        )
+    ):
+        return True
+    if _TECHNICAL_TOOL_NAME_RE.search(s):
+        return True
+    return False
+
+
 def _sanitize_progress_note(raw: Any) -> str:
     txt = " ".join(str(raw or "").split()).strip()
     if not txt:
         return ""
     if any(bad in txt.casefold() for bad in ("sk-", "bearer ", "token=", "password", "system prompt", "dynamictools")):
         return ""
+    if _is_mechanical_or_technical_progress(txt):
+        return ""
     return txt[:140]
 
 
 def friendly_tool_progress(capability: str, title_tr: str = "", params: dict[str, Any] | None = None) -> str:
-    """Return a concise, honest Turkish progress sentence for an actually running tool."""
+    """Return a concise, calm, natural Turkish progress sentence for an actually running tool."""
     cap = str(capability or "").strip()
     if cap in _POLKIT_PROGRESS_CAPABILITIES:
         return polkit_guidance_progress(cap, params)
@@ -2682,9 +2742,16 @@ def friendly_tool_progress(capability: str, title_tr: str = "", params: dict[str
             if params.get("fresh") or params.get("wait_for_stable"):
                 return "Güncel ekran görüntüsünü yeniden alıyorum."
         return _TOOL_PROGRESS_MAP[cap]
-    if title_tr:
-        return f"{title_tr}…"
-    return "İsteğini işliyorum…"
+    clean_title = " ".join(str(title_tr or "").split()).strip()
+    clean_title = re.sub(r"^(?:çalıştırılıyor|işlem gerçekleştiriliyor)\s*[:：-]?\s*", "", clean_title, flags=re.IGNORECASE).strip()
+    if clean_title and not _is_mechanical_or_technical_progress(clean_title):
+        clean_title = clean_title.rstrip(".…").strip()
+        if clean_title:
+            return f"{clean_title}…"
+    domain = cap.split(".", 1)[0].split("_", 1)[0].casefold() if cap else ""
+    if domain in _DOMAIN_PROGRESS_FALLBACKS:
+        return _DOMAIN_PROGRESS_FALLBACKS[domain]
+    return "Kontrol ediliyor…"
 
 
 def order_sources_by_citation(sources, answer: str):

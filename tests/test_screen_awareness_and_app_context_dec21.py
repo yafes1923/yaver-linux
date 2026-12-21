@@ -204,7 +204,7 @@ class ScreenAwarenessPipelineAndDirectiveTests(unittest.TestCase):
                 }
 
         awareness = gather_screen_awareness(_FullBackend(), "Şu hatayı çöz", max_frame_age_s=3.5)
-        self.assertEqual(order, ["kwin_cursor", "atspi", "capture(fresh=True,ocr=True,max_age=3.5)"])
+        self.assertEqual(order, ["kwin_cursor", "atspi", "capture(fresh=True,ocr=False,max_age=3.5)"])
         self.assertTrue(awareness["screen_verified"])
         self.assertTrue(awareness["visual_frame_verified"])
         self.assertFalse(awareness["is_stale"])
@@ -212,6 +212,11 @@ class ScreenAwarenessPipelineAndDirectiveTests(unittest.TestCase):
         directive = build_screen_turn_directive(awareness)
         self.assertIn("taze kare (0.12 sn)", directive)
         self.assertLessEqual(len(directive), 600)
+
+        # Non-image-capable model still requests OCR fallback
+        order.clear()
+        gather_screen_awareness(_FullBackend(), "Şu hatayı çöz", max_frame_age_s=3.5, model_supports_image=False)
+        self.assertEqual(order, ["kwin_cursor", "atspi", "capture(fresh=True,ocr=True,max_age=3.5)"])
 
     def test_unverified_screen_never_claims_vision_and_lists_safe_alternatives(self) -> None:
         class _NoShareBackend:
