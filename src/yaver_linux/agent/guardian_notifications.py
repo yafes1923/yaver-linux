@@ -204,6 +204,7 @@ def _default_state() -> dict[str, Any]:
         "updated_at": "",
         "sent_fingerprints": {},
         "tracked_packages": {},
+        "resolved_packages": {},
         "followed_packages": {},
         "deferred_queue": [],
         "recent_notifications": [],
@@ -307,6 +308,8 @@ class GuardianNotificationTracker:
                 state["sent_fingerprints"] = dict(raw["sent_fingerprints"])
             if isinstance(raw.get("tracked_packages"), dict):
                 state["tracked_packages"] = dict(raw["tracked_packages"])
+            if isinstance(raw.get("resolved_packages"), dict):
+                state["resolved_packages"] = dict(raw["resolved_packages"])
             if isinstance(raw.get("followed_packages"), dict):
                 state["followed_packages"] = dict(raw["followed_packages"])
             if isinstance(raw.get("deferred_queue"), list):
@@ -334,6 +337,10 @@ class GuardianNotificationTracker:
         recent = state.get("recent_notifications")
         if isinstance(recent, list) and len(recent) > _MAX_RECENT_LOG:
             state["recent_notifications"] = recent[-_MAX_RECENT_LOG:]
+        resolved_pkgs = state.get("resolved_packages")
+        if isinstance(resolved_pkgs, dict) and len(resolved_pkgs) > 100:
+            r_keys = list(resolved_pkgs.keys())[-100:]
+            state["resolved_packages"] = {k: resolved_pkgs[k] for k in r_keys}
         state["schema"] = _STATE_SCHEMA
         state["updated_at"] = _now_iso(now_dt)
 
@@ -394,6 +401,8 @@ class GuardianNotificationTracker:
                     "severity_tier": "attention",
                     "card_key": resolved_card_key,
                     "fix_notified_version": "",
+                    "status": "active",
+                    "observed_in_scan": False,
                     "first_seen_at": _now_iso(now_dt),
                     "last_seen_at": _now_iso(now_dt),
                 }
@@ -432,6 +441,7 @@ class GuardianNotificationTracker:
                 "followed_packages": [dict(v) for v in state["followed_packages"].values() if isinstance(v, dict)],
                 "followed_count": len(state["followed_packages"]),
                 "tracked_package_count": len(state["tracked_packages"]),
+                "resolved_package_count": len(state.get("resolved_packages") or {}),
                 "sent_count": len(state["sent_fingerprints"]),
                 "deferred_count": len(queue),
                 "deferred_critical_count": sum(1 for q in queue if q.get("urgency") == "critical" or q.get("critical")),
@@ -688,9 +698,12 @@ class GuardianNotificationTracker:
                 "fix_notified_version": new_fix_notified_ver,
                 "severity_tier": sev_tier,
                 "card_key": card_key,
+                "status": "active",
+                "observed_in_scan": True,
                 "first_seen_at": str(prev.get("first_seen_at") or now_iso) if isinstance(prev, dict) else now_iso,
                 "last_seen_at": now_iso,
             }
+            state.setdefault("resolved_packages", {}).pop(pkg_key, None)
             if fix_just_published and pending_track_updates is not None:
                 pending_track_updates[fp] = (pkg_key, full_track_entry)
                 if pkg_key not in tracked:
@@ -762,6 +775,42 @@ class GuardianNotificationTracker:
                 pending_track_updates[fp] = (pkg_key, updated_prev)
             else:
                 tracked[pkg_key] = updated_prev
+
+        # 4) Prune packages no longer present in observed_records (fixed/closed) from active tracked_packages
+        #    and record them as `resolved` (only for buckets genuinely observed in this scan).
+        vulns_observed = isinstance(vulnerabilities, dict) and (vulnerabilities.get("available", True) is not False)
+        py_observed = (
+            isinstance(py_cat, dict)
+            and bool(py_cat)
+            and str(py_cat.get("status") or "").strip().casefold() not in ("unverified", "unknown")
+        )
+        resolved_pkgs = state.setdefault("resolved_packages", {})
+        pending_update_keys = {k for k, _v in (pending_track_updates or {}).values()}
+        for pkg_key, prev in list(tracked.items()):
+            if pkg_key in seen_pkg_keys or pkg_key in pending_update_keys or not isinstance(prev, dict):
+                continue
+            pacman_key = _normalize_pkg_key(str(prev.get("pacman_package") or ""))
+            if pacman_key and (pacman_key in seen_pkg_keys or pacman_key in pending_update_keys):
+                continue
+            if pkg_key in pending_fixes or (pacman_key and pacman_key in pending_fixes):
+                continue
+            # Keep manually followed entries that were never yet observed in an active scan until observed or fixed
+            if prev.get("observed_in_scan") is False and (pkg_key in followed or (pacman_key and pacman_key in followed)):
+                continue
+            bucket = str(prev.get("bucket") or "active_system")
+            bucket_scanned = (
+                (bucket == "python_deps" and py_observed)
+                or (bucket in ("active_system", "standby_kernel") and vulns_observed)
+            )
+            if not bucket_scanned:
+                continue
+            popped = tracked.pop(pkg_key, None)
+            if isinstance(popped, dict):
+                resolved_pkgs[pkg_key] = {
+                    **popped,
+                    "status": "resolved",
+                    "resolved_at": now_iso,
+                }
 
         return candidates
 

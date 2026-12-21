@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import time
 from typing import Any, Callable
@@ -152,44 +153,122 @@ def file_is_gone(path: str) -> bool:
         return False
 
 
-def _can_quarantine_file(issue: dict[str, Any], info: dict[str, Any]) -> bool:
+_PROTECTED_DOTFILES = frozenset({
+    ".bashrc", ".bash_profile", ".profile", ".zshrc", ".zprofile",
+    ".bash_logout", ".xinitrc", ".xprofile",
+    ".env", ".netrc", ".gitconfig", ".config/fish/config.fish", ".runtime",
+})
+_PROTECTED_ANYWHERE_NAMES = frozenset({
+    ".env", ".netrc", ".gitconfig",
+})
+_PROTECTED_DOTDIRS = frozenset({
+    ".ssh", ".gnupg", ".password-store", ".pki",
+    ".local/share/kwalletd", ".local/share/keyrings", ".runtime",
+})
+_PROTECTED_YAVER_DB_NAMES = frozenset({
+    "guardian.db", "guardian.db-wal", "guardian.db-shm",
+    "yaver.db", "yaver.db-wal", "yaver.db-shm",
+    "memory.db", "memory.db-wal", "memory.db-shm",
+    "automation.db", "automation.db-wal", "automation.db-shm",
+})
+_QUARANTINE_MALWARE_RULES = frozenset({
+    "suspicious_desktop_launcher",
+    "ransomware_note_detected",
+    "realtime_ransomware_behavior",
+})
+_QUARANTINE_PERSISTENCE_RULES = frozenset({
+    "persistence_changed",
+    "realtime_persistence_event",
+})
+
+
+def validate_quarantine_target(
+    issue: dict[str, Any],
+    target_path: str,
+    *,
+    uid: int | None = None,
+    runtime_dir: Path | None = None,
+    home_dir: Path | None = None,
+) -> tuple[bool, str]:
+    """Strict server-side quarantine policy gate shared by UI flags and `quarantine_issue_file()`."""
     rid = str(issue.get("rule_id") or "")
-    ev = issue.get("evidence") if isinstance(issue.get("evidence"), dict) else {}
-    if rid in ("realtime_password_access", "realtime_cookie_access"):
-        return False  # Never quarantine the user's own password wallet or browser cookies!
-    tp = info.get("target_path") or ""
+    if rid in ("realtime_password_access", "realtime_cookie_access", "arch_pkg_vulnerabilities"):
+        return False, "Bu kural türündeki sistem veya kullanıcı verileri karantinaya alınamaz."
+
+    is_persistence_rule = rid in _QUARANTINE_PERSISTENCE_RULES
+    is_malware_candidate = bool(rid == "malware_eicar_test" or rid.startswith("malware_") or rid in _QUARANTINE_MALWARE_RULES)
+    if is_malware_candidate:
+        if rid != "malware_eicar_test" and not is_confirmed_threat(issue):
+            return False, "Yalnızca doğrulanmış tehdit/zararlı dosyalar karantinaya alınabilir."
+    elif not is_persistence_rule:
+        return False, "Yalnızca doğrulanmış zararlı dosyalar veya başlangıç (autostart) kalıcılık öğeleri karantinaya alınabilir."
+
+    tp = str(target_path or "").strip()
     if not tp:
-        return False
+        return False, "Karantinaya alınacak geçerli bir dosya yolu bulunamadı."
     p = Path(tp)
-    if not (p.exists() and not p.is_symlink() and p.is_file()):
-        return False
-    # Only allow quarantining files inside user's home or /tmp (never /etc, /usr, or critical shell/credential dotfiles!)
-    _PROTECTED_DOTFILES = frozenset({
-        ".bashrc", ".bash_profile", ".profile", ".zshrc", ".zprofile",
-        ".bash_logout", ".xinitrc", ".xprofile",
-    })
-    _PROTECTED_DOTDIRS = frozenset({".ssh", ".gnupg", ".password-store", ".pki", ".local/share/kwalletd", ".local/share/keyrings"})
     try:
-        home_real = Path.home().resolve()
+        st_l = os.lstat(p)
+    except OSError:
+        return False, "Dosya artık konumunda değil veya erişilemiyor."
+    if stat.S_ISLNK(st_l.st_mode) or not stat.S_ISREG(st_l.st_mode):
+        return False, "Sembolik bağlantılar veya klasörler karantinaya alınamaz; yalnız normal dosyalar kabul edilir."
+
+    expected_uid = os.getuid() if uid is None else int(uid)
+    if st_l.st_uid != expected_uid:
+        return False, "Başka kullanıcıya veya sisteme ait dosyalar karantinaya alınamaz."
+
+    try:
+        home_real = (home_dir or Path.home()).resolve()
+        tmp_real = Path("/tmp").resolve()
         p_real = p.resolve()
         p_real_str = str(p_real)
         home_str = str(home_real)
-        if not (p_real_str.startswith(home_str + os.sep) or p_real_str.startswith("/tmp/")):
-            return False
-        if p_real_str.startswith(home_str + os.sep):
-            rel = p_real.relative_to(home_real)
-            rel_posix = rel.as_posix()
-            if rel.name in _PROTECTED_DOTFILES and len(rel.parts) == 1:
-                return False
-            if any(rel_posix == d or rel_posix.startswith(d + "/") for d in _PROTECTED_DOTDIRS):
-                return False
+        tmp_str = str(tmp_real)
     except OSError:
-        return False
-    return bool(
-        ev.get("quarantinable")
-        or rid.startswith("malware_")
-        or rid in ("suspicious_desktop_launcher", "ransomware_note_detected", "persistence_changed", "realtime_persistence_event")
-    )
+        return False, "Hedef dosyanın gerçek konumu doğrulanamadı."
+
+    in_home = p_real_str.startswith(home_str + os.sep)
+    in_tmp = p_real_str.startswith(tmp_str + os.sep) or p_real_str.startswith("/tmp/")
+    if not (in_home or in_tmp):
+        return False, "Yalnızca kullanıcı ev dizini ($HOME) veya /tmp içindeki kendi dosyalarınız karantinaya alınabilir."
+
+    if is_persistence_rule:
+        try:
+            autostart_real = (home_real / ".config" / "autostart").resolve()
+            if not p_real_str.startswith(str(autostart_real) + os.sep):
+                return False, "Kalıcılık karantinası yalnızca ~/.config/autostart içindeki dosyalarla sınırlıdır."
+        except OSError:
+            return False, "Başlangıç klasörü doğrulanamadı."
+
+    # Hard-block protected dotfiles, secrets, fish config, .runtime and Yaver SQLite DBs anywhere
+    if p_real.name in _PROTECTED_ANYWHERE_NAMES or p_real.name.casefold() in _PROTECTED_YAVER_DB_NAMES:
+        return False, "Korumalı yapılandırma, kimlik veya Yaver veritabanı dosyaları karantinaya alınamaz."
+    if ".runtime" in p_real.parts:
+        return False, "Yaver çalışma dizini (.runtime) ve SQLite dosyaları karantinaya alınamaz."
+    if runtime_dir is not None:
+        try:
+            rt_real = Path(runtime_dir).resolve()
+            if p_real_str == str(rt_real) or p_real_str.startswith(str(rt_real) + os.sep):
+                return False, "Yaver çalışma dizini (.runtime) içindeki dosyalar karantinaya alınamaz."
+        except OSError:
+            pass
+    if in_home:
+        rel = p_real.relative_to(home_real)
+        rel_posix = rel.as_posix()
+        if rel_posix in _PROTECTED_DOTFILES or (rel.name in _PROTECTED_DOTFILES and len(rel.parts) == 1):
+            return False, "Korumalı kullanıcı kabuk veya kimlik yapılandırma dosyaları karantinaya alınamaz."
+        if any(rel_posix == d or rel_posix.startswith(d + "/") for d in _PROTECTED_DOTDIRS):
+            return False, "Korumalı gizlilik veya anahtar dizinlerindeki dosyalar karantinaya alınamaz."
+        if rel_posix.endswith(".sqlite") or rel_posix.endswith(".sqlite3"):
+            if ".runtime" in rel.parts or "yaver" in rel_posix.casefold():
+                return False, "Yaver SQLite veritabanı dosyaları karantinaya alınamaz."
+    return True, ""
+
+
+def _can_quarantine_file(issue: dict[str, Any], info: dict[str, Any]) -> bool:
+    ok, _reason = validate_quarantine_target(issue, str(info.get("target_path") or ""))
+    return ok
 
 
 def _can_block_issue(issue: dict[str, Any], info: dict[str, Any]) -> bool:
@@ -352,6 +431,24 @@ PRIMARY_ACTION_LABELS_TR: dict[str, str] = {
     "no_action_needed": "İşlem gerekmiyor",
 }
 
+PRIMARY_ACTION_SEVEN_STATES: dict[str, str] = {
+    "update": "Güncelle",
+    "follow_fix": "Düzeltmeyi takip et",
+    "wait_security_update": "Güncelleme bekle",
+    "consider_remove_package": "Paketi kaldırmayı değerlendir",
+    "restart": "Yeniden başlat",
+    "quarantine": "Karantinaya al",
+    "no_action": "İşlem gerekmiyor",
+}
+
+VERIFICATION_STATUS_LABELS_TR: dict[str, str] = {
+    "verified_affected": "Doğrulanmış açık",
+    "potential_match": "Olası eşleşme",
+    "unaffected": "Etkilenmiyor",
+    "fixed": "Düzeltildi",
+    "unverified": "Doğrulanamadı",
+}
+
 SEVERITY_LABELS_TR: tuple[str, ...] = (
     "Kritik",
     "Yüksek",
@@ -360,6 +457,66 @@ SEVERITY_LABELS_TR: tuple[str, ...] = (
     "Doğrulanamadı",
     "Bilinen açık yok",
 )
+
+
+def resolve_verification_status(item: dict[str, Any]) -> tuple[str, str]:
+    """Resolve one of the 5 explicit security verification statuses and its Turkish label."""
+    if not isinstance(item, dict):
+        return "unverified", VERIFICATION_STATUS_LABELS_TR["unverified"]
+    explicit = str(item.get("verification_status") or "").strip().casefold()
+    if explicit in VERIFICATION_STATUS_LABELS_TR:
+        return explicit, VERIFICATION_STATUS_LABELS_TR[explicit]
+
+    status = str(item.get("status") or item.get("applicability") or "").strip().casefold()
+    source = str(item.get("source") or item.get("ecosystem") or "").strip().casefold()
+    avg = str(item.get("avg") or "").strip().casefold()
+    pkg = str(item.get("package") or item.get("name") or "").strip().casefold()
+
+    if status in ("fixed", "resolved") or item.get("is_fixed") is True:
+        return "fixed", VERIFICATION_STATUS_LABELS_TR["fixed"]
+    if status in ("unaffected", "not_applicable", "audited", "clean", "data_only", "covered_by"):
+        return "unaffected", VERIFICATION_STATUS_LABELS_TR["unaffected"]
+    if status in ("unverified", "unknown", "advisories_only"):
+        return "unverified", VERIFICATION_STATUS_LABELS_TR["unverified"]
+    if (
+        status in ("needs_review", "potential_match")
+        or "debian" in source
+        or "vekil" in source
+        or "inceleme" in avg
+        or (pkg == "brave-bin" and "osv" in source)
+    ):
+        return "potential_match", VERIFICATION_STATUS_LABELS_TR["potential_match"]
+    if status in ("affected", "vulnerable", "verified_affected") or item.get("issues") or item.get("avg"):
+        return "verified_affected", VERIFICATION_STATUS_LABELS_TR["verified_affected"]
+    return "unverified", VERIFICATION_STATUS_LABELS_TR["unverified"]
+
+
+def resolve_single_primary_action(
+    recommended_action: str,
+    *,
+    is_standby: bool = False,
+    upstream_fix_commit: str = "",
+    follow_fix: bool = False,
+) -> tuple[str, str]:
+    """Map an internal recommended_action to the 7-state single primary action key & concise Turkish label."""
+    act = str(recommended_action or "").strip().casefold()
+    if act in ("update_system", "update"):
+        return "update", PRIMARY_ACTION_SEVEN_STATES["update"]
+    if act == "follow_fix":
+        return "follow_fix", PRIMARY_ACTION_SEVEN_STATES["follow_fix"]
+    if act == "wait_security_update":
+        if not is_standby and (bool(upstream_fix_commit) or follow_fix):
+            return "follow_fix", PRIMARY_ACTION_SEVEN_STATES["follow_fix"]
+        return "wait_security_update", PRIMARY_ACTION_SEVEN_STATES["wait_security_update"]
+    if act == "consider_remove_package":
+        return "consider_remove_package", PRIMARY_ACTION_SEVEN_STATES["consider_remove_package"]
+    if act in ("restart_app", "reboot_system", "restart"):
+        return act if act in ("restart_app", "reboot_system") else "restart_app", PRIMARY_ACTION_SEVEN_STATES["restart"]
+    if act in ("quarantine_malware", "quarantine"):
+        return "quarantine", PRIMARY_ACTION_SEVEN_STATES["quarantine"]
+    if act in ("no_action_needed", "no_action"):
+        return "no_action", PRIMARY_ACTION_SEVEN_STATES["no_action"]
+    return "extra_investigation", PRIMARY_ACTION_LABELS_TR["extra_investigation"]
 
 _PKG_NAME_RE = re.compile(r"^[a-zA-Z0-9@._+][a-zA-Z0-9@._+-]{0,127}$")
 _ESSENTIAL_SYSTEM_PACKAGES: frozenset[str] = frozenset({
@@ -634,9 +791,11 @@ def build_vulnerability_simple_card(
     )
     running_pkg = str(item.get("running_kernel_package") or "").strip()
     status = str(item.get("status") or item.get("applicability") or "affected").strip().casefold()
-    is_clean = status in ("audited", "clean", "not_applicable", "resolved")
+    v_status, v_label = resolve_verification_status(item)
+    is_clean = status in ("audited", "clean", "not_applicable", "resolved", "unaffected", "fixed") or v_status in ("unaffected", "fixed")
     is_needs_review = status == "needs_review"
-    is_unverified = status in ("unverified", "unknown")
+    is_unverified = status in ("unverified", "unknown") or v_status == "unverified"
+    is_potential_match = v_status == "potential_match" and not is_clean and not is_unverified
     is_python = bool(
         item.get("managed_by") in ("pacman", "venv", "system")
         or item.get("origin") in ("system-site-packages", "venv")
@@ -654,6 +813,7 @@ def build_vulnerability_simple_card(
     raw_sev = str(item.get("severity") or "").strip().casefold()
     reboot_required = bool(item.get("reboot_required") or item.get("needs_reboot"))
     needs_app_restart = bool(item.get("needs_app_restart") or item.get("upgraded_while_running"))
+    urgency_reason_tr = ""
 
     tech = dict((plain or {}).get("technical_details") or {})
     if not tech:
@@ -675,6 +835,8 @@ def build_vulnerability_simple_card(
             "fixed_version": fixed or ("henüz yok" if not fix_available else ""),
             "upstream_fix_commit": upstream_commit,
             "source_db": str(item.get("source") or ("OSV PyPI" if is_python else "Arch Security Tracker")),
+            "verification_status": v_status,
+            "verification_label_tr": v_label,
             "path_masked": _display_path(str(item.get("path_masked") or item.get("path") or "")),
         })
 
@@ -692,6 +854,7 @@ def build_vulnerability_simple_card(
         )
         action = "reboot_system"
         what_to_do = "Güncellemenin etkinleşmesi için uygun bir zamanda bilgisayarını yeniden başlat."
+        urgency_reason_tr = "Düzeltme diskte kurulu; yeni sürümün etkinleşmesi için yalnızca uygun zamanda yeniden başlatma gerekir."
     elif needs_app_restart:
         tier, sev_label = "attention", "İncelenmeli"
         short_title = f"{pkg} — Uygulamayı yeniden başlat"
@@ -700,10 +863,17 @@ def build_vulnerability_simple_card(
         )
         action = "restart_app"
         what_to_do = "Açık pencerelerini kaydedip uygulamayı kapat ve yeniden aç."
+        urgency_reason_tr = "Güncel sürüm kurulu olduğu için yeni bir yükleme gerekmez; uygulamayı kapatıp açmanız yeterlidir."
     elif is_clean:
         tier, sev_label = _short_severity_label_and_tier("", confirmed=True, is_clean=True)
-        short_title = f"{pkg} — Bilinen açık bulunamadı"
+        short_title = (
+            f"{pkg} — Düzeltildi"
+            if v_status == "fixed" else
+            f"{pkg} — Bilinen açık bulunamadı"
+        )
         affects_tr = (
+            "Bu güvenlik açığı kurulu sürümde düzeltilmiş görünüyor; ek işlem gerekmiyor."
+            if v_status == "fixed" else
             "Mevcut güvenlik kayıtlarında bu paket için bilinen bir açık bulunamadı. "
             "Bu sonuç yeni keşfedilmemiş risklerin olmadığı anlamına gelmez."
         )
@@ -725,12 +895,17 @@ def build_vulnerability_simple_card(
         )
         action = "extra_investigation"
         what_to_do = "Kayıtları Yaver ile salt-okunur incele; kesinleşmeden gereksiz işlem yapma."
+        urgency_reason_tr = "Kayıt doğrudan kesin eşleşme değil, olası eşleşmedir; acil müdahale öncesi üretici sürüm notları doğrulanmalıdır."
     elif is_standby:
         tier, sev_label = _short_severity_label_and_tier(raw_sev, confirmed=False, is_standby=True)
         short_title = f"{pkg} — Yedek çekirdek açığı"
         active_hint = f" ({running_pkg})" if running_pkg else ""
         affects_tr = (
             f"Aktif çalışan çekirdeğin{active_hint} etkilenmiyor; kayıtlar yalnızca kurulu yedek çekirdek için geçerli."
+        )
+        urgency_reason_tr = (
+            "Güvenlik açığı yüksek/kritik sınıfta yer alsa da bu çekirdek şu an aktif çalışmadığı için acil değildir; "
+            "bir sonraki onaylı sistem güncellemesinde yükseltmeniz yeterlidir."
         )
         if fix_available:
             action = "update_system"
@@ -742,7 +917,7 @@ def build_vulnerability_simple_card(
         # Active legitimate package vulnerability (NEVER malware, NEVER quarantine_malware!)
         tier, sev_label = _short_severity_label_and_tier(
             raw_sev,
-            confirmed=True,
+            confirmed=(not is_potential_match),
             kev=kev,
         )
         if is_python:
@@ -752,11 +927,20 @@ def build_vulnerability_simple_card(
         else:
             short_title = f"{pkg} — Paket güvenlik açığı"
 
+        if is_potential_match:
+            urgency_reason_tr = (
+                "Bu kayıt doğrudan Arch/CachyOS sürüm eşleşmesi değil, Debian vekil veritabanından gelen olası eşleşmedir; "
+                "acil müdahale öncesi üretici sürüm notlarını doğrulayın."
+            )
+
         if fix_available:
             ver_bit = f" ({fixed})" if fixed and fixed.casefold() not in ("yeni sürüm", "henüz yok") else ""
             affects_tr = (
                 f"Bu paket bilgisayarında kurulu ve etkilenen sürüm aralığında. "
                 f"Doğrulanmış bir düzeltme sürümü{ver_bit} yayımlanmış."
+                if not is_potential_match else
+                f"Bu paket bilgisayarında kurulu ve vekil güvenlik kaydıyla olası eşleşme gösteriyor. "
+                f"Kayıtta düzeltme sürümü{ver_bit} belirtilmiş."
             )
             action = "update_system"
             if managed_by == "venv":
@@ -775,6 +959,22 @@ def build_vulnerability_simple_card(
                 "Bu paket bilgisayarında kurulu. Güvenlik kaydı mevcut ancak henüz doğrulanmış bir düzeltme yayımlanmamış."
                 + upstream_hint
             )
+            if not urgency_reason_tr and (kev or raw_sev in ("critical", "high")):
+                if upstream_commit:
+                    urgency_reason_tr = (
+                        "Açık yüksek/kritik önemde olsa da dağıtım paketinde henüz kararlı düzeltme yayımlanmadı; "
+                        "üst kaynak düzeltmesi paketlenene kadar takip edilmelidir."
+                    )
+                elif isinstance(impact, dict) and impact.get("safe_to_consider_removal") is True:
+                    urgency_reason_tr = (
+                        "Açık yüksek/kritik önemde ve henüz düzeltme yayımlanmadı; paket zorunlu sistem bağımlılığı "
+                        "olmadığı için kullanmıyorsanız kaldırmayı değerlendirebilirsiniz."
+                    )
+                else:
+                    urgency_reason_tr = (
+                        "Açık yüksek/kritik önemde olsa da henüz kararlı düzeltme sürümü yayımlanmadı; "
+                        "kısmi güncelleme veya pip müdahalesi yerine dağıtım güncellemesi beklenmelidir."
+                    )
             if isinstance(impact, dict) and impact.get("safe_to_consider_removal") is True:
                 action = "consider_remove_package"
                 what_to_do = (
@@ -785,14 +985,26 @@ def build_vulnerability_simple_card(
                 action = "wait_security_update"
                 what_to_do = "Şimdilik güncellemeyi bekle. Muhafız düzeltme yayımlandığında sana haber verecek."
 
+    primary_action_key, primary_action_short_tr = resolve_single_primary_action(
+        action,
+        is_standby=is_standby,
+        upstream_fix_commit=upstream_commit,
+        follow_fix=bool(not is_standby and not fix_available and (upstream_commit or item.get("follow_fix"))),
+    )
+
     return mask_user_paths({
         "card_key": card_key,
         "short_title": short_title,
         "severity_label": sev_label,
         "severity_tier": tier,
+        "verification_status": v_status,
+        "verification_label_tr": v_label,
         "affects_summary_tr": affects_tr,
         "what_to_do_tr": what_to_do,
+        "urgency_reason_tr": urgency_reason_tr,
         "recommended_action": action,
+        "primary_action": primary_action_key,
+        "primary_action_short_tr": primary_action_short_tr,
         "primary_action_label_tr": PRIMARY_ACTION_LABELS_TR[action],
         "removal_impact": impact,
         "technical_details": tech,
@@ -832,6 +1044,7 @@ def build_issue_simple_card(
         or rid in ("kernel_reboot_required", "system_reboot_required")
     )
 
+    urgency_reason_tr = ""
     if status != "active":
         is_fp = bool(src.get("false_positive"))
         tier, sev_label = ("clean", "Bilinen açık yok") if (is_fp or status == "resolved") else ("attention", "İncelenmeli")
@@ -849,6 +1062,7 @@ def build_issue_simple_card(
         affects_tr = "Yeni çekirdek veya kritik sistem bileşeni kuruldu; sistem hâlâ önceki sürümle çalışıyor."
         action = "reboot_system"
         what_to_do = "Güncellemenin etkinleşmesi için uygun bir zamanda bilgisayarını yeniden başlat."
+        urgency_reason_tr = "Düzeltme diskte kurulu; yeni sürümün etkinleşmesi için yalnızca uygun zamanda yeniden başlatma gerekir."
     elif is_upgraded_running:
         app_lbl = str(actor_info.get("app_name") or ev.get("app_name") or "Uygulama").strip()
         tier, sev_label = "attention", "İncelenmeli"
@@ -859,6 +1073,7 @@ def build_issue_simple_card(
         )
         action = "restart_app"
         what_to_do = f"Açık çalışmalarını kaydedip {app_lbl} uygulamasını kapat ve yeniden aç."
+        urgency_reason_tr = "Güncel sürüm zaten kurulu; ek kurulum yerine uygulamayı yeniden başlatmanız yeterlidir."
     elif rid == "malware_eicar_test":
         tier, sev_label = "attention", "İncelenmeli"
         short_title = "EICAR test dosyası algılandı"
@@ -868,6 +1083,7 @@ def build_issue_simple_card(
             "Korumayı doğrulamak için dosyayı karantinaya alabilir veya uyarıyı kapatabilirsin."
             if can_quarantine else "Doğrulama tamamlandıysa uyarıyı kapatabilirsin."
         )
+        urgency_reason_tr = "EICAR yalnızca zararsız bir doğrulama imzasıdır; gerçek bir zararlı yazılım tehdidi değildir."
     elif is_malware_rule:
         tier, sev_label = _short_severity_label_and_tier(
             "critical" if confirmed else sev,
@@ -879,12 +1095,14 @@ def build_issue_simple_card(
             if confirmed else
             "Dosya şüpheli kalıplar içeriyor; kesin zararlı olduğu doğrulanana kadar açılmamalıdır."
         )
-        action = "quarantine_malware" if can_quarantine else "extra_investigation"
+        action = "quarantine_malware" if (confirmed and can_quarantine) else "extra_investigation"
         what_to_do = (
             "Dosyayı açmadan hemen karantinaya al."
-            if can_quarantine else
+            if (confirmed and can_quarantine) else
             "Dosyayı açmadan Yaver ile ayrıntılı incele ve gerekirse tam tarama başlat."
         )
+        if not confirmed:
+            urgency_reason_tr = "Dosya şüpheli kalıplar içeriyor ancak kesin zararlı olduğu doğrulanmadığı için otomatik karantina yerine inceleme önerilir."
     elif rid == "arch_pkg_vulnerabilities":
         # NEVER quarantine a legitimate package with CVEs!
         kev_n = int(ev.get("kev_count") or 0)
@@ -904,6 +1122,8 @@ def build_issue_simple_card(
         else:
             action = "wait_security_update"
             what_to_do = "Şimdilik güncellemeyi bekle. Muhafız düzeltme yayımlandığında sana haber verecek."
+            if kev_n > 0 or sev in ("critical", "high"):
+                urgency_reason_tr = "Açık kritik/yüksek önemde olsa da henüz dağıtım düzeltmesi yayımlanmadığı için güncelleme beklenmelidir."
     elif domain == "security":
         title_map = {
             "realtime_password_access": "Şüpheli kimlik erişimi",
@@ -923,6 +1143,11 @@ def build_issue_simple_card(
         if not confirmed:
             tier = "attention" if sev in ("critical", "high", "medium") else "unverified"
             sev_label = "İncelenmeli" if sev in ("critical", "high", "medium") else "Düşük"
+            if sev in ("critical", "high"):
+                urgency_reason_tr = (
+                    "Olay hassas alanı ilgilendirdiği için yüksek önceliklidir ancak kesin zararlı olduğu doğrulanmadı; "
+                    "otomatik karantina veya engelleme yerine inceleme önerilir."
+                )
         affects_tr = str(
             src.get("what_happened_tr") or src.get("plain_what") or "Hassas alanda olağandışı bir güvenlik olayı algılandı."
         )
@@ -939,14 +1164,27 @@ def build_issue_simple_card(
         action = "no_action_needed" if sev == "low" else "extra_investigation"
         what_to_do = str(src.get("what_to_do_tr") or src.get("recommended_action_tr") or "Ölçümleri gözden geçirip uygun adımı seç.")
 
+    v_status = (
+        "fixed" if status == "resolved"
+        else ("unaffected" if bool(src.get("false_positive"))
+              else ("verified_affected" if confirmed else "potential_match"))
+    )
+    v_label = VERIFICATION_STATUS_LABELS_TR[v_status]
+    primary_action_key, primary_action_short_tr = resolve_single_primary_action(action)
+
     return mask_user_paths({
         "card_key": card_key,
         "short_title": short_title,
         "severity_label": sev_label,
         "severity_tier": tier,
+        "verification_status": v_status,
+        "verification_label_tr": v_label,
         "affects_summary_tr": affects_tr,
         "what_to_do_tr": what_to_do,
+        "urgency_reason_tr": urgency_reason_tr,
         "recommended_action": action,
+        "primary_action": primary_action_key,
+        "primary_action_short_tr": primary_action_short_tr,
         "primary_action_label_tr": PRIMARY_ACTION_LABELS_TR[action],
         "removal_impact": None,
         "technical_details": tech,
@@ -971,8 +1209,10 @@ def build_vulnerability_plain_card(
     running_pkg = str(item.get("running_kernel_package") or "").strip()
     running_rel = str(item.get("running_kernel_release") or "").strip()
     status = str(item.get("status") or item.get("applicability") or "affected").strip()
-    is_clean = status.casefold() in ("audited", "clean", "not_applicable", "resolved")
-    is_unverified = status in ("needs_review", "unverified", "unknown")
+    v_status, v_label = resolve_verification_status(item)
+    is_clean = status.casefold() in ("audited", "clean", "not_applicable", "resolved", "unaffected", "fixed") or v_status in ("unaffected", "fixed")
+    is_unverified = status in ("needs_review", "unverified", "unknown") or v_status == "unverified"
+    is_potential_match = v_status == "potential_match" and not is_clean and not is_unverified
     is_python = bool(item.get("managed_by") in ("pacman", "venv", "system") or item.get("origin") in ("system-site-packages", "venv"))
     managed_by = str(item.get("managed_by") or ("pacman" if not is_python else "venv")).strip()
     pacman_pkg = str(item.get("pacman_package") or (pkg if not is_python else "")).strip()
@@ -990,16 +1230,28 @@ def build_vulnerability_plain_card(
     kev = bool(item.get("actively_exploited"))
     sev = "" if is_clean else ("critical" if kev else str(item.get("severity") or ("medium" if is_standby else "high")))
     if is_clean:
-        tier, sev_tr = "clean", "Bilinen açık yok — mevcut kayıtlarda eşleşme bulunamadı"
+        if v_status == "fixed":
+            tier, sev_tr = "clean", "Düzeltildi — kurulu sürüm etkilenen aralığın dışında"
+        else:
+            tier, sev_tr = "clean", "Bilinen açık yok — mevcut kayıtlarda eşleşme bulunamadı"
     else:
-        tier, sev_tr = _severity_tier_and_label(sev, confirmed=(not is_unverified and not is_standby), unverified=is_unverified, is_standby=is_standby)
+        tier, sev_tr = _severity_tier_and_label(
+            sev,
+            confirmed=(not is_unverified and not is_standby and not is_potential_match),
+            unverified=is_unverified,
+            is_standby=is_standby,
+        )
         if kev:
             sev_tr = "Kritik (aktif istismar edilen açık — CISA KEV)"
             tier = "critical"
 
     if is_clean:
-        plain_what = f"«{pkg}» ({installed}) için mevcut güvenlik veritabanlarında bilinen açık bulunamadı."
-        plain_affects_me = "Bilinen bir açık kaydı eşleşmedi; bu sonuç henüz keşfedilmemiş risklerin olmadığı anlamına gelmez."
+        if v_status == "fixed":
+            plain_what = f"«{pkg}» ({installed}) paketindeki güvenlik kaydı kurulu sürümde düzeltilmiş."
+            plain_affects_me = "Hayır — kurulu sürümünüz düzeltme sürümünde veya daha yeni."
+        else:
+            plain_what = f"«{pkg}» ({installed}) için mevcut güvenlik veritabanlarında bilinen açık bulunamadı."
+            plain_affects_me = "Bilinen bir açık kaydı eşleşmedi; bu sonuç henüz keşfedilmemiş risklerin olmadığı anlamına gelmez."
     elif is_standby:
         plain_what = f"Yedek çekirdek paketi «{pkg}» ({installed}) için {len(issues) or 1} güvenlik kaydı bulunuyor."
         running_hint = f" ({running_pkg} / {running_rel})" if (running_pkg or running_rel) else ""
@@ -1010,6 +1262,12 @@ def build_vulnerability_plain_card(
     elif is_unverified:
         plain_what = f"«{pkg}» ({installed}) için güvenlik kayıtlarının kurulu sürümü etkileyip etkilemediği kesinleşmedi."
         plain_affects_me = "Henüz kesin değil — kaynak veritabanında düzeltme sürümü veya kapsam bilgisi çelişkili; incelenmesi gerekiyor."
+    elif is_potential_match:
+        plain_what = f"«{pkg}» ({installed}) paketi için vekil/ikincil veritabanında {len(issues) or 1} olası güvenlik kaydı eşleşti."
+        plain_affects_me = (
+            "Olası eşleşme — bu kayıt doğrudan Arch/CachyOS kesin sürüm eşleşmesi değil, vekil kaynaktan geldi; "
+            "üretici sürüm notlarıyla doğrulanması önerilir."
+        )
     elif is_python:
         plain_what = (
             f"Python bağımlılığı «{pkg}» ({installed}) için {len(issues) or 1} güvenlik kaydı bulundu"
@@ -1067,24 +1325,36 @@ def build_vulnerability_plain_card(
         "fixed_version": fixed or ("henüz yok" if not fix_available else ""),
         "upstream_fix_commit": upstream_commit,
         "source_db": str(item.get("source") or ("OSV PyPI" if is_python else "Arch Security Tracker")),
+        "verification_status": v_status,
+        "verification_label_tr": v_label,
         "path_masked": _display_path(str(item.get("path_masked") or item.get("path") or "")),
     }
     plain_out = {
         "plain_what": plain_what,
         "plain_affects_me": plain_affects_me,
+        "plain_risk": sev_tr,
         "plain_severity": sev_tr,
         "severity_tier": tier,
+        "verification_status": v_status,
+        "verification_label_tr": v_label,
         "plain_how_to_fix": plain_how,
         "plain_fix_available": plain_fix_available,
         "technical_details": mask_user_paths(tech),
     }
-    plain_out["simple_card"] = build_vulnerability_simple_card(
+    sc = build_vulnerability_simple_card(
         item,
         plain=plain_out,
         removal_impact=removal_impact,
         check_removal_impact=check_removal_impact,
         removal_impact_fn=removal_impact_fn,
     )
+    plain_out["simple_card"] = sc
+    plain_out["severity_label"] = sc.get("severity_label") or ""
+    plain_out["urgency_reason_tr"] = sc.get("urgency_reason_tr") or ""
+    plain_out["recommended_action"] = sc.get("recommended_action") or ""
+    plain_out["primary_action"] = sc.get("primary_action") or ""
+    plain_out["primary_action_short_tr"] = sc.get("primary_action_short_tr") or ""
+    plain_out["primary_action_label_tr"] = sc.get("primary_action_label_tr") or ""
     return plain_out
 
 
@@ -1317,7 +1587,16 @@ def enrich_issue_for_ui(issue: dict[str, Any]) -> dict[str, Any]:
             (("Kesin tehdit" if confirmed else "Şüpheli olay") if domain == "security" else str(out.get("severity_tr") or ""))
         ),
     })
-    out["simple_card"] = build_issue_simple_card(issue, enriched=out, info=info)
+    sc_issue = build_issue_simple_card(issue, enriched=out, info=info)
+    out["simple_card"] = sc_issue
+    out["severity_label"] = sc_issue.get("severity_label") or ""
+    out["verification_status"] = sc_issue.get("verification_status") or ""
+    out["verification_label_tr"] = sc_issue.get("verification_label_tr") or ""
+    out["urgency_reason_tr"] = sc_issue.get("urgency_reason_tr") or ""
+    out["recommended_action"] = sc_issue.get("recommended_action") or ""
+    out["primary_action"] = sc_issue.get("primary_action") or ""
+    out["primary_action_short_tr"] = sc_issue.get("primary_action_short_tr") or ""
+    out["primary_action_label_tr"] = sc_issue.get("primary_action_label_tr") or ""
     return out
 
 

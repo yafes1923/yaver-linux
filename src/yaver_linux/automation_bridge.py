@@ -8,6 +8,7 @@ from __future__ import annotations
 from .paths import project_root as _yaver_root
 
 import json
+import os
 import threading
 import time
 from typing import Any, Callable
@@ -1470,8 +1471,17 @@ class AutomationBridge(QObject):
         def _worker():
             try:
                 res = self._guardian.update_all_security(force=True, allow_network=True)
-                self._status_message = str(res.get("summary_tr") or "Güvenlik güncellemesi tamamlandı.")
-                if res.get("ok"):
+                self._status_message = str((res or {}).get("summary_tr") or "Güvenlik veritabanı güncellemesi tamamlandı.")
+                if isinstance(res, dict) and res.get("ok"):
+                    net_ok = (
+                        os.environ.get("YAVER_SIMULATE_OFFLINE") != "1"
+                        and str(res.get("status") or "") not in ("offline", "error")
+                    )
+                    if net_ok and not res.get("coverage_refresh") and hasattr(self._guardian, "refresh_stale_coverage_caches"):
+                        try:
+                            res["coverage_refresh"] = self._guardian.refresh_stale_coverage_caches(allow_network=True)
+                        except Exception:
+                            pass
                     try:
                         self._guardian.run_scan(manual=False, include_vulnerabilities=True, allow_network=False)
                     except Exception:

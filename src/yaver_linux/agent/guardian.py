@@ -1463,16 +1463,25 @@ def _normalize_pacman_upstream_version(raw_ver: str) -> str:
     return v.strip()
 
 
+def _is_exact_four_part_chromium_version(ver: str) -> bool:
+    """True only for real 4-part Chromium build versions (NEVER synthetic X.0.0.0!)."""
+    s = str(ver or "").strip()
+    if not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", s):
+        return False
+    parts = s.split(".")
+    return not (parts[1] == "0" and parts[2] == "0" and parts[3] == "0")
+
+
 def _detect_brave_chromium_major_version() -> str:
-    """Read Brave's real Chromium major version (e.g. '159') via `brave --version` without starting a browser."""
+    """Read Brave's exact 4-part Chromium build version if reported by `brave --version`; NEVER fabricate X.0.0.0."""
     for bin_path in ("/opt/brave-bin/brave", "/usr/bin/brave", shutil.which("brave") or ""):
         if not bin_path or not Path(bin_path).is_file():
             continue
         try:
             r = subprocess.run([bin_path, "--version"], capture_output=True, text=True, timeout=3.0, check=False)
-            m = re.search(r"\bBrave\s+Browser\s+(\d+)\.(\d+\.\d+\.\d+)", r.stdout or "")
-            if m:
-                return f"{m.group(1)}.0.0.0"
+            m = re.search(r"\bChromium[:\s]+(\d+\.\d+\.\d+\.\d+)\b", r.stdout or "")
+            if m and _is_exact_four_part_chromium_version(m.group(1)):
+                return m.group(1)
         except Exception:
             continue
     return ""
@@ -1532,7 +1541,7 @@ def verify_osv_records_for_version(
     fetch_detail: Any,
     host_os: str = "linux",
     ecosystem_hint: str = "",
-) -> dict[str, list[str]]:
+) -> dict[str, Any]:
     """Açık uçlu OSV ECOSYSTEM aralıklarını ('introduced: 0', 'fixed' yok) upstream sürümle doğrular.
 
     Kırmızı-takım güvenceleri (v2):
@@ -1541,13 +1550,21 @@ def verify_osv_records_for_version(
     - Yapısal `affected[].ranges` içinde açık `fixed` varsa önce o değerlendirilir; açık uçlu Debian:12
       aralıkları (`[{'introduced': '0'}]`) metindeki 4 parçalı upstream `prior to <fixed>` ile doğrulanır.
     - Düzeltme sürümü okunamayan veya ağ hatası veren kayıtlar ASLA gizlenmez -> `unverified` (`needs_review`).
+    - Etkilenen kayıtlar için okunan düzeltme sürümlerini (`fixed_versions` ve en yüksek `fixed_version`) döndürür.
     """
     installed = _parse_dotted_version(installed_upstream_version)
     if installed is None:
-        return {"affected": [], "not_applicable": [], "unverified": list(vuln_ids)}
+        return {
+            "affected": [],
+            "not_applicable": [],
+            "unverified": list(vuln_ids),
+            "fixed_version": "",
+            "fixed_versions": {},
+        }
     affected: list[str] = []
     not_applicable: list[str] = []
     unverified: list[str] = []
+    fixed_versions: dict[str, str] = {}
     prior_to_re = re.compile(r"\bprior to\s+(\d+(?:\.\d+)+)\b", re.I)
 
     for vid in vuln_ids:
@@ -1568,6 +1585,7 @@ def verify_osv_records_for_version(
 
         # 1. Yapısal affected[].ranges (uygun ekosistem eşleşiyorsa ve açık fixed varsa)
         structural_decision: bool | None = None
+        structural_fixed_str = ""
         if ecosystem_hint:
             for aff in detail.get("affected") or ():
                 if not isinstance(aff, dict):
@@ -1580,15 +1598,28 @@ def verify_osv_records_for_version(
                         continue
                     fixed_events = [str(ev["fixed"]) for ev in (rng.get("events") or ()) if isinstance(ev, dict) and ev.get("fixed")]
                     if fixed_events:
-                        parsed_fx = [_parse_dotted_version(fx.split("-", 1)[0]) for fx in fixed_events]
-                        parsed_fx = [x for x in parsed_fx if x is not None]
-                        if parsed_fx:
-                            structural_decision = any(_compare_dotted(installed, fx) < 0 for fx in parsed_fx)
+                        parsed_pairs: list[tuple[str, tuple[int, ...]]] = []
+                        for fx in fixed_events:
+                            fx_base = fx.split("-", 1)[0].strip()
+                            parsed = _parse_dotted_version(fx_base)
+                            if parsed is not None:
+                                parsed_pairs.append((fx_base, parsed))
+                        if parsed_pairs:
+                            higher = [(s, t) for s, t in parsed_pairs if _compare_dotted(installed, t) < 0]
+                            structural_decision = bool(higher)
+                            if higher:
+                                best_s, best_t = higher[0]
+                                for cand_s, cand_t in higher[1:]:
+                                    if _compare_dotted(cand_t, best_t) > 0:
+                                        best_s, best_t = cand_s, cand_t
+                                structural_fixed_str = best_s
                             break
                 if structural_decision is not None:
                     break
         if structural_decision is True:
             affected.append(vid)
+            if structural_fixed_str:
+                fixed_versions[vid] = structural_fixed_str
             continue
         if structural_decision is False:
             not_applicable.append(vid)
@@ -1604,9 +1635,26 @@ def verify_osv_records_for_version(
             unverified.append(vid)
         elif _compare_dotted(installed, fixed) < 0:
             affected.append(vid)
+            fixed_versions[vid] = matches[0]
         else:
             not_applicable.append(vid)
-    return {"affected": affected, "not_applicable": not_applicable, "unverified": unverified}
+
+    best_fixed_ver = ""
+    best_fixed_tuple: tuple[int, ...] | None = None
+    for vid in affected:
+        fx_s = fixed_versions.get(vid, "")
+        fx_t = _parse_dotted_version(fx_s) if fx_s else None
+        if fx_t is not None and (best_fixed_tuple is None or _compare_dotted(fx_t, best_fixed_tuple) > 0):
+            best_fixed_tuple = fx_t
+            best_fixed_ver = fx_s
+
+    return {
+        "affected": affected,
+        "not_applicable": not_applicable,
+        "unverified": unverified,
+        "fixed_version": best_fixed_ver,
+        "fixed_versions": fixed_versions,
+    }
 
 
 def query_osv_for_third_party_packages(
@@ -1653,17 +1701,28 @@ def query_osv_for_third_party_packages(
         })
 
     brave_ver = installed.get("brave-bin", "")
-    brave_chromium_ver = (chromium_version or _detect_brave_chromium_major_version()) if brave_ver else ""
+    raw_brave_chromium = str(chromium_version or _detect_brave_chromium_major_version()).strip() if brave_ver else ""
+    brave_chromium_ver = raw_brave_chromium if _is_exact_four_part_chromium_version(raw_brave_chromium) else ""
+    if not allow_network or os.environ.get("YAVER_SIMULATE_OFFLINE") == "1":
+        out["note_tr"] = "Çevrimdışı modda OSV sorgusu çalıştırılmadı; üçüncü parti uygulamalar üretici duyurularından doğrulanmalıdır."
+        if brave_ver and not brave_chromium_ver:
+            out["unverified_packages"].append({
+                "package": "brave-bin",
+                "installed": brave_ver,
+                "verification_status": "unverified",
+                "verification_label_tr": "Doğrulanamadı",
+                "reason_tr": "Brave içindeki tam 4 parçalı Chromium motor sürümü okunamadı; sahte açık üretmemek için OSV sorgusu atlandı.",
+            })
+        return out
     if brave_ver and not brave_chromium_ver:
         out["unverified_packages"].append({
             "package": "brave-bin",
             "installed": brave_ver,
-            "reason_tr": "Brave içindeki Chromium motor sürümü okunamadı; OSV eşleştirmesi atlandı.",
+            "verification_status": "unverified",
+            "verification_label_tr": "Doğrulanamadı",
+            "reason_tr": "Brave içindeki tam 4 parçalı Chromium motor sürümü okunamadı (sentetik X.0.0.0 ile sorgulama yapılmaz); durum doğrulanamadı olarak bırakıldı.",
         })
     if not brave_chromium_ver:
-        return out
-    if not allow_network or os.environ.get("YAVER_SIMULATE_OFFLINE") == "1":
-        out["note_tr"] = "Çevrimdışı modda OSV sorgusu çalıştırılmadı; üçüncü parti uygulamalar üretici duyurularından doğrulanmalıdır."
         return out
 
     def _default_fetch(url: str, body: Any = None) -> Any:
@@ -1763,7 +1822,11 @@ def query_osv_for_third_party_packages(
             raw_ids, brave_chromium_ver, fetch_detail=_fetch_osv_vuln, host_os="linux", ecosystem_hint="Debian:12"
         )
         aff_ids, skip_ids, unk_ids = verified["affected"], verified["not_applicable"], verified["unverified"]
+        fixed_ver = str(verified.get("fixed_version") or "").strip()
+        fix_avail = bool(fixed_ver)
         pkg_status = "affected" if aff_ids else ("needs_review" if unk_ids else "audited")
+        v_status = "potential_match" if (aff_ids or unk_ids) else "unaffected"
+        v_label = "Olası eşleşme" if v_status == "potential_match" else "Etkilenmiyor"
         out["coverage_status"] = pkg_status
         out["checked_packages"].append({
             "package": "brave-bin",
@@ -1776,22 +1839,32 @@ def query_osv_for_third_party_packages(
             "pages_fetched": pages_fetched,
             "pagination_incomplete": False,
             "coverage_status": pkg_status,
+            "verification_status": v_status,
+            "verification_label_tr": v_label,
+            "fixed_version": fixed_ver,
+            "fix_available": fix_avail,
             "filtered_not_applicable_count": len(skip_ids),
             "unverified_vuln_ids": unk_ids,
             "vuln_ids": aff_ids,
         })
         if aff_ids:
             shown = ", ".join(aff_ids[:4]) + (f" (+{len(aff_ids) - 4} diğer)" if len(aff_ids) > 4 else "")
+            fix_note = f" Düzeltme sürümü: Chromium {fixed_ver}." if fixed_ver else ""
             out["matched"].append({
                 "package": "brave-bin",
                 "installed": brave_ver,
                 "chromium_engine_version": brave_chromium_ver,
-                "source": "osv.dev (upstream sürüm doğrulamalı v2)",
+                "fixed": fixed_ver or "henüz yok",
+                "fixed_version": fixed_ver,
+                "fix_available": fix_avail,
+                "verification_status": "potential_match",
+                "verification_label_tr": "Olası eşleşme",
+                "source": "osv.dev (Debian vekil · upstream sürüm doğrulamalı v2)",
                 "issues": aff_ids,
                 "unverified_issues": unk_ids,
                 "remediation_tr": (
-                    f"`brave-bin` (Chromium {brave_chromium_ver}) sürümünü etkileyen {len(aff_ids)} doğrulanmış kayıt "
-                    f"bulundu ({shown}). ({len(skip_ids)} düzeltilmiş/Linux dışı kayıt elendi; "
+                    f"`brave-bin` (Chromium {brave_chromium_ver}) sürümü için Debian vekil OSV kayıtlarında "
+                    f"{len(aff_ids)} olası eşleşme bulundu ({shown}).{fix_note} ({len(skip_ids)} düzeltilmiş/Linux dışı kayıt elendi; "
                     f"{len(unk_ids)} doğrulanamayan kayıt ayrı tutuluyor.)"
                 ),
             })
@@ -1825,15 +1898,29 @@ def refresh_package_coverage(runtime_dir: Path, *, force: bool = False) -> dict[
 
     def brave() -> dict[str, Any]:
         exact = _brave_chromium_version(installed["brave-bin"])
-        if not exact:
-            return {"status": "unverified", "open": [], "unverified_open": [],
-                    "reason_tr": "Brave'in içindeki Chromium sürümü kesin belirlenemedi."}
+        if not exact or not _is_exact_four_part_chromium_version(exact):
+            return {
+                "status": "unverified",
+                "verification_status": "unverified",
+                "verification_label_tr": "Doğrulanamadı",
+                "open": [],
+                "unverified_open": [],
+                "fixed_version": "",
+                "fix_available": False,
+                "reason_tr": "Brave'in içindeki tam 4 parçalı Chromium sürümü kesin belirlenemedi.",
+            }
         res = query_osv_for_third_party_packages(installed, timeout_s=30.0, chromium_version=exact)
         if not res.get("positive_control_verified"):
             raise ValueError("kaynak doğrulanamadı")
         if res.get("pagination_incomplete") or not res.get("available"):
             return {
-                "status": "unverified", "open": [], "unverified_open": [],
+                "status": "unverified",
+                "verification_status": "unverified",
+                "verification_label_tr": "Doğrulanamadı",
+                "open": [],
+                "unverified_open": [],
+                "fixed_version": "",
+                "fix_available": False,
                 "reason_tr": str(res.get("note_tr") or "OSV sayfalama tamamlanamadı; doğrulanamadı olarak bırakıldı."),
             }
         checked_row = next((c for c in res.get("checked_packages") or () if c.get("package") == "brave-bin"), {})
@@ -1841,25 +1928,45 @@ def refresh_package_coverage(runtime_dir: Path, *, force: bool = False) -> dict[
         ids = list((hit or {}).get("issues") or [])
         unk_ids = list(checked_row.get("unverified_vuln_ids") or [])
         skipped_n = int(checked_row.get("filtered_not_applicable_count") or 0)
+        fixed_ver = str((hit or {}).get("fixed_version") or checked_row.get("fixed_version") or "").strip()
+        fix_avail = bool((hit or {}).get("fix_available")) if (hit or {}).get("fix_available") is not None else bool(fixed_ver)
         if ids:
             return {
-                "status": "affected", "open": ids, "unverified_open": unk_ids,
+                "status": "affected",
+                "verification_status": "potential_match",
+                "verification_label_tr": "Olası eşleşme",
+                "open": ids,
+                "unverified_open": unk_ids,
                 "chromium_version": exact,
-                "reason_tr": (hit or {}).get("remediation_tr") or f"Brave'in Chromium {exact} sürümünde açık kayıt var.",
+                "fixed_version": fixed_ver,
+                "fix_available": fix_avail,
+                "reason_tr": (hit or {}).get("remediation_tr") or f"Brave'in Chromium {exact} sürümünde olası açık kaydı var.",
             }
         if unk_ids:
             shown = ", ".join(unk_ids[:3])
             return {
-                "status": "needs_review", "open": [], "unverified_open": unk_ids,
+                "status": "needs_review",
+                "verification_status": "potential_match",
+                "verification_label_tr": "Olası eşleşme",
+                "open": [],
+                "unverified_open": unk_ids,
                 "chromium_version": exact,
+                "fixed_version": "",
+                "fix_available": False,
                 "reason_tr": (
                     f"Brave (Chromium {exact}) için {len(unk_ids)} kaydın düzeltme sürümü kesinleştirilemedi "
                     f"({shown}); incelenmesi gerekiyor ({skipped_n} eski/Linux dışı kayıt elendi)."
                 ),
             }
         return {
-            "status": "audited", "open": [], "unverified_open": [],
+            "status": "audited",
+            "verification_status": "unaffected",
+            "verification_label_tr": "Etkilenmiyor",
+            "open": [],
+            "unverified_open": [],
             "chromium_version": exact,
+            "fixed_version": "",
+            "fix_available": False,
             "reason_tr": (
                 f"Brave'in Chromium {exact} sürümü için doğrulanmış açık kayıt bulunmadı"
                 + (f" ({skipped_n} eski veya Linux dışı kayıt elendi)." if skipped_n else ".")
@@ -1897,8 +2004,8 @@ def _apply_package_coverage(
     running_kernel_release: str | None = None,
 ) -> None:
     """Replace the name-based guess with the stored audit; separate standby kernels & needs_review honestly."""
-    from .package_coverage import GAP_STATUSES, STATUS_TR
-    from .guardian_alerts import build_vulnerability_plain_card
+    from .package_coverage import GAP_STATUSES, STATUS_TR, row_verification_status
+    from .guardian_alerts import VERIFICATION_STATUS_LABELS_TR, build_vulnerability_plain_card
 
     if running_kernel_pkg is None or running_kernel_release is None:
         detected_pkg, detected_rel = _running_kernel_info()
@@ -1918,6 +2025,8 @@ def _apply_package_coverage(
             "version": r["version"],
             "coverage_status": r["status"],
             "status_tr": STATUS_TR.get(r["status"], "Doğrulanamadı"),
+            "verification_status": row_verification_status(r, n)[0],
+            "verification_label_tr": row_verification_status(r, n)[1],
             "mapped_to": "",
             "reason_tr": r["reason_tr"],
             **({"unverified_open": list(r.get("unverified_open") or [])} if r.get("unverified_open") else {}),
@@ -1944,6 +2053,8 @@ def _apply_package_coverage(
                 "type": "application",
                 "applicability": "unknown",
                 "status": "needs_review",
+                "verification_status": "potential_match",
+                "verification_label_tr": VERIFICATION_STATUS_LABELS_TR["potential_match"],
                 "impact_scope": "active_system",
                 "source": "OSV / üretici duyurusu",
                 "remediation_tr": row.get("reason_tr") or "Düzeltme sürümü doğrulanamadı; üretici sürüm notlarını inceleyin.",
@@ -1959,22 +2070,34 @@ def _apply_package_coverage(
         is_running = (bool(running_kernel_pkg) and running_kernel_pkg == name) if kernel else None
         is_standby = bool(kernel and is_running is False)
         impact_scope = "standby_kernel" if is_standby else "active_system"
+        v_status, v_label = row_verification_status(row, name)
+        fixed_ver = str(row.get("fixed_version") or "").strip()
+        fix_avail = bool(row.get("fix_available")) if row.get("fix_available") is not None else bool(fixed_ver)
         entry = {
             "package": name,
             "installed": row["version"],
-            "fixed": row.get("fixed_version") or "yeni sürüm",
-            "fix_available": bool(row.get("fixed_version")),
+            "fixed": fixed_ver or ("yeni sürüm" if fix_avail else "henüz yok"),
+            "fixed_version": fixed_ver,
+            "fix_available": fix_avail,
             # These records carry no agreed severity, so none is invented. A CISA KEV hit still raises it.
             "severity": "Unknown",
-            "avg": "kernel.org CVE" if kernel else "OSV / üretici duyurusu",
+            "avg": "kernel.org CVE" if kernel else ("Debian vekil OSV" if v_status == "potential_match" else "OSV / üretici duyurusu"),
             "issues": list(fixable),
             "type": "kernel" if kernel else "application",
             "applicability": "affected",
+            "verification_status": v_status,
+            "verification_label_tr": v_label,
             "is_running_kernel": is_running,
             "running_kernel_package": running_kernel_pkg,
             "running_kernel_release": running_kernel_release,
             "impact_scope": impact_scope,
-            "source": "kernel.org CVE kayıtları (OSV)" if kernel else "OSV ve üretici duyurusu",
+            "source": (
+                "kernel.org CVE kayıtları (OSV)"
+                if kernel else (
+                    "Debian vekil OSV (upstream sürüm doğrulamalı)"
+                    if v_status == "potential_match" else "OSV ve üretici duyurusu"
+                )
+            ),
             "remediation_tr": (
                 row["reason_tr"]
                 + (
@@ -1987,7 +2110,6 @@ def _apply_package_coverage(
         entry.update(build_vulnerability_plain_card(entry))
         if is_standby:
             out["standby_kernel_vulnerabilities"].append(entry)
-            out["needs_review"].append(entry)
         else:
             out["matched"].append(entry)
 
@@ -2281,15 +2403,21 @@ def check_arch_package_vulnerabilities(
                         "package": cand_pkg,
                         "installed": inst_ver,
                         "fixed": fixed_ver or "henüz yok",
+                        "fixed_version": fixed_ver,
+                        "fix_available": bool(fixed_ver),
                         "severity": severity,
                         "avg": adv_name,
                         "issues": issues,
                         "type": adv_type,
                         "applicability": "affected",
+                        "verification_status": "verified_affected",
+                        "verification_label_tr": "Doğrulanmış açık",
                         "mapped_upstream": pkg_s if is_cachy_kernel else "",
                         "remediation_tr": remediation_tr,
                     })
         if sev_low == "critical" and not any_affected_in_adv and checked_reasons:
+            reason_joined = "; ".join(checked_reasons[:3])
+            is_fixed_here = "(düzeltilmiş)" in reason_joined
             unaffected_critical.append({
                 "avg": adv_name,
                 "packages": [str(p) for p in pkgs[:4]],
@@ -2297,7 +2425,9 @@ def check_arch_package_vulnerabilities(
                 "issues": issues,
                 "type": adv_type,
                 "applicability": "unaffected",
-                "reason_tr": "; ".join(checked_reasons[:3]),
+                "verification_status": "fixed" if is_fixed_here else "unaffected",
+                "verification_label_tr": "Düzeltildi" if is_fixed_here else "Etkilenmiyor",
+                "reason_tr": reason_joined,
             })
     rank = {"critical": 0, "high": 1, "medium": 2, "low": 3}
     matched.sort(key=lambda m: (0 if m.get("cisa_kev_hit") else 1, rank.get(m["severity"].lower(), 4), m["package"]))
@@ -2326,7 +2456,6 @@ def check_arch_package_vulnerabilities(
         item.update(build_vulnerability_plain_card(item))
         if item.get("impact_scope") == "standby_kernel":
             out["standby_kernel_vulnerabilities"].append(item)
-            out["needs_review"].append(item)
         else:
             active_matched.append(item)
     out["matched"] = active_matched
@@ -5387,23 +5516,52 @@ class GuardianService:
         }
 
         # Vulnerabilities: tracked vs untracked split + matched CVEs + standby kernels + needs_review + honest partial-coverage note
+        from .guardian_alerts import build_vulnerability_plain_card, resolve_verification_status
         vuln_rows = []
         for m in vuln_matched[:10]:
+            m_enriched = dict(m)
+            if not isinstance(m_enriched.get("simple_card"), dict):
+                m_enriched.update(build_vulnerability_plain_card(m_enriched))
+            sc_m = dict(m_enriched.get("simple_card") or {})
+            v_st, v_lbl = resolve_verification_status(m_enriched)
             vuln_rows.append({
-                "package": str(m.get("package") or ""),
-                "risk": "Kritik · KEV" if m.get("actively_exploited") else {"Unknown": "Belirtilmemiş"}.get(str(m.get("severity") or "Orta"), str(m.get("severity") or "Orta")),
-                "source": str(m.get("source") or "Arch Security Tracker") + (" + CISA KEV" if m.get("actively_exploited") else ""),
-                "fix": str(m["remediation_tr"]) if m.get("source") else "Root modunda onaylı tam sistem güncellemesi (pacman -Syu)",
-                "impact_scope": str(m.get("impact_scope") or "active_system"),
-                "plain_what": str(m.get("plain_what") or ""),
-                "plain_affects_me": str(m.get("plain_affects_me") or ""),
-                "plain_severity": str(m.get("plain_severity") or ""),
-                "severity_tier": str(m.get("severity_tier") or "attention"),
-                "plain_how_to_fix": str(m.get("plain_how_to_fix") or ""),
-                "plain_fix_available": str(m.get("plain_fix_available") or ""),
-                "technical_details": m.get("technical_details") or {},
+                "package": str(m_enriched.get("package") or ""),
+                "installed": str(m_enriched.get("installed") or m_enriched.get("version") or ""),
+                "fixed": str(m_enriched.get("fixed") or m_enriched.get("fixed_version") or ""),
+                "fix_available": bool(m_enriched.get("fix_available")) if m_enriched.get("fix_available") is not None else (sc_m.get("recommended_action") == "update_system"),
+                "risk": "Kritik · KEV" if m_enriched.get("actively_exploited") else {"Unknown": "Belirtilmemiş"}.get(str(m_enriched.get("severity") or "Orta"), str(m_enriched.get("severity") or "Orta")),
+                "source": str(m_enriched.get("source") or "Arch Security Tracker") + (" + CISA KEV" if m_enriched.get("actively_exploited") else ""),
+                "fix": str(m_enriched["remediation_tr"]) if m_enriched.get("remediation_tr") else "Root modunda onaylı tam sistem güncellemesi (pacman -Syu)",
+                "impact_scope": str(m_enriched.get("impact_scope") or "active_system"),
+                "card_key": str(sc_m.get("card_key") or f"vuln:{m_enriched.get('package') or ''}"),
+                "short_title": str(sc_m.get("short_title") or ""),
+                "severity_label": str(sc_m.get("severity_label") or m_enriched.get("severity_label") or ""),
+                "severity_tier": str(sc_m.get("severity_tier") or m_enriched.get("severity_tier") or "attention"),
+                "verification_status": str(sc_m.get("verification_status") or v_st),
+                "verification_label_tr": str(sc_m.get("verification_label_tr") or v_lbl),
+                "affects_summary_tr": str(sc_m.get("affects_summary_tr") or ""),
+                "what_to_do_tr": str(sc_m.get("what_to_do_tr") or ""),
+                "urgency_reason_tr": str(sc_m.get("urgency_reason_tr") or m_enriched.get("urgency_reason_tr") or ""),
+                "recommended_action": str(sc_m.get("recommended_action") or ""),
+                "primary_action": str(sc_m.get("primary_action") or ""),
+                "primary_action_short_tr": str(sc_m.get("primary_action_short_tr") or ""),
+                "primary_action_label_tr": str(sc_m.get("primary_action_label_tr") or ""),
+                "removal_impact": sc_m.get("removal_impact"),
+                "plain_what": str(m_enriched.get("plain_what") or ""),
+                "plain_affects_me": str(m_enriched.get("plain_affects_me") or ""),
+                "plain_risk": str(m_enriched.get("plain_risk") or m_enriched.get("plain_severity") or ""),
+                "plain_severity": str(m_enriched.get("plain_severity") or ""),
+                "plain_how_to_fix": str(m_enriched.get("plain_how_to_fix") or ""),
+                "plain_fix_available": str(m_enriched.get("plain_fix_available") or ""),
+                "simple_card": sc_m,
+                "technical_details": m_enriched.get("technical_details") or sc_m.get("technical_details") or {},
             })
         ext_cov = load_extended_coverage_summary(self.runtime_dir)
+        standby_view = list(vulns.get("standby_kernel_vulnerabilities") or [])[:10]
+        needs_review_view = [
+            x for x in (vulns.get("needs_review") or [])
+            if isinstance(x, dict) and str(x.get("impact_scope") or "") != "standby_kernel"
+        ][:10]
         vuln_card["view"] = {
             "kind": "vulnerabilities",
             "tracked_count": audited_n if vuln_avail else None,
@@ -5413,8 +5571,8 @@ class GuardianService:
             "running_kernel_package": str(vulns.get("running_kernel_package") or ""),
             "running_kernel_release": str(vulns.get("running_kernel_release") or ""),
             "matched": vuln_rows,
-            "standby_kernel_vulnerabilities": list(vulns.get("standby_kernel_vulnerabilities") or [])[:10],
-            "needs_review": list(vulns.get("needs_review") or [])[:10],
+            "standby_kernel_vulnerabilities": standby_view,
+            "needs_review": needs_review_view,
             "extended_coverage": ext_cov,
             "partial_note": (
                 f"{untracked_n} paket (CachyOS'a özel/AUR/yerel) Arch güvenlik takipçisinin kapsamı dışındadır; tam güvenlik garantisi verilmez."
@@ -7631,13 +7789,19 @@ class GuardianService:
 
     def quarantine_issue_file(self, key: str) -> dict[str, Any]:
         """Isolate a detected local file into Guardian's hardened 0400 neutral-name quarantine vault."""
-        from .guardian_alerts import extract_issue_actor_and_scope
+        from .guardian_alerts import extract_issue_actor_and_scope, validate_quarantine_target
         issue = next((i for i in self.list_issues("active", limit=200) if i.get("key") == key), None)
         if not issue:
             return {"ok": False, "summary_tr": "Aktif uyarı bulunamadı."}
-        if not issue.get("can_quarantine"):
-            return {"ok": False, "summary_tr": "Bu uyarı için karantinaya alınabilir güvenli bir yerel dosya bulunamadı."}
         info = extract_issue_actor_and_scope(issue)
+        allowed, deny_reason = validate_quarantine_target(
+            issue,
+            str(info.get("target_path") or ""),
+            uid=os.getuid(),
+            runtime_dir=self.runtime_dir,
+        )
+        if not allowed:
+            return {"ok": False, "summary_tr": deny_reason or "Bu uyarı için karantinaya alınabilir güvenli bir yerel dosya bulunamadı."}
         p = Path(info["target_path"])
         _MAX_QUARANTINE_BYTES = 256 * 1024 * 1024  # 256 MiB hard cap against OOM
         try:
@@ -7654,6 +7818,8 @@ class GuardianService:
             st_src = os.fstat(src_fd)
             if not stat.S_ISREG(st_src.st_mode):
                 return {"ok": False, "summary_tr": "Yalnız normal dosyalar karantinaya alınabilir."}
+            if st_src.st_uid != os.getuid():
+                return {"ok": False, "summary_tr": "Başka kullanıcıya veya sisteme ait dosyalar karantinaya alınamaz."}
             if st_src.st_size > _MAX_QUARANTINE_BYTES:
                 return {"ok": False, "summary_tr": "Dosya karantina boyut sınırını (256 MiB) aşıyor."}
             orig_mode = stat.S_IMODE(st_src.st_mode) & 0o0777
@@ -7997,6 +8163,72 @@ class GuardianService:
                 pass
         return res
 
+    def refresh_stale_coverage_caches(self, *, allow_network: bool = True) -> dict[str, Any]:
+        """Refresh stale or package-version-changed `package-coverage.json` and `extended-coverage.json` safely.
+
+        Never corrupts existing caches when offline or when a network call fails.
+        """
+        result: dict[str, Any] = {
+            "package_coverage": {"skipped": True},
+            "extended_coverage": {"skipped": True},
+        }
+        if not allow_network or os.environ.get("YAVER_SIMULATE_OFFLINE") == "1":
+            result["offline"] = True
+            return result
+
+        freshness = self._build_cache_freshness()
+        pac_changed = bool(freshness.get("pacman_changed_since_cache"))
+
+        # 1. package-coverage.json (non-Arch / CachyOS / Brave / kernel)
+        try:
+            from . import package_coverage as pc
+            cov_path = Path(self.runtime_dir) / pc.FILE_NAME
+            installed = installed_outside_arch()
+            if installed and (pac_changed or pc.is_due(cov_path, installed)):
+                result["package_coverage"] = refresh_package_coverage(self.runtime_dir, force=pac_changed)
+        except Exception as exc:
+            result["package_coverage"] = {"ok": False, "skipped": True, "error": type(exc).__name__}
+
+        # 2. extended-coverage.json (Python deps, AUR, Flatpak, AppImage, local tools)
+        try:
+            from .coverage_scanner import EXTENDED_COVERAGE_FILE, EXTENDED_REFRESH_S, refresh_extended_coverage_cache
+            base = Path(self.runtime_dir)
+            ext_path = (base / EXTENDED_COVERAGE_FILE) if base.name == "actions" else (base / "actions" / EXTENDED_COVERAGE_FILE)
+            ext_stale = pac_changed or not ext_path.is_file()
+            prev_raw = ""
+            prev_py_valid = False
+            if ext_path.is_file():
+                try:
+                    prev_raw = ext_path.read_text(encoding="utf-8")
+                    prev_obj = json.loads(prev_raw)
+                    if isinstance(prev_obj, dict):
+                        checked_ts = float(prev_obj.get("checked_at") or 0.0)
+                        if checked_ts <= 0.0 or (time.time() - checked_ts) >= EXTENDED_REFRESH_S:
+                            ext_stale = True
+                        prev_py = (prev_obj.get("categories") or {}).get("python_deps") or {}
+                        prev_py_valid = str(prev_py.get("status") or "") in ("audited", "affected")
+                    else:
+                        ext_stale = True
+                except (OSError, ValueError):
+                    ext_stale = True
+            if ext_stale:
+                ext_res = refresh_extended_coverage_cache(self.runtime_dir, force=True, allow_network=True)
+                # Protect previously valid cache if network failed during extended refresh
+                new_py = ((ext_res.get("payload") or {}).get("categories") or {}).get("python_deps") or {}
+                if prev_py_valid and prev_raw and str(new_py.get("status") or "") == "unverified":
+                    tmp_restore = ext_path.with_name(ext_path.name + ".restore.tmp")
+                    fd = os.open(tmp_restore, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(prev_raw)
+                    os.replace(tmp_restore, ext_path)
+                    result["extended_coverage"] = {"ok": False, "skipped": True, "preserved_previous": True}
+                else:
+                    result["extended_coverage"] = {"ok": bool(ext_res.get("ok")), "skipped": bool(ext_res.get("skipped"))}
+        except Exception as exc:
+            result["extended_coverage"] = {"ok": False, "skipped": True, "error": type(exc).__name__}
+
+        return result
+
     def update_all_security(self, *, force: bool = True, allow_network: bool = True) -> dict[str, Any]:
         """Run unified verified bulk security update (ClamAV, YARA, IOC, CVE DBs & Guardian YARA-X engine)."""
         def _on_prog(prog: dict[str, Any]) -> None:
@@ -8013,6 +8245,12 @@ class GuardianService:
             allow_network=allow_network,
             on_progress=_on_prog,
         )
+        net_ok = bool(
+            allow_network
+            and os.environ.get("YAVER_SIMULATE_OFFLINE") != "1"
+            and str(res.get("status") or "") not in ("offline", "error")
+        )
+        res["coverage_refresh"] = self.refresh_stale_coverage_caches(allow_network=net_ok)
         if callable(self._on_changed):
             try:
                 self._on_changed()
@@ -8685,10 +8923,16 @@ class GuardianService:
                 return {}
             keep = (
                 "card_key", "short_title", "severity_label", "severity_tier",
-                "affects_summary_tr", "what_to_do_tr", "recommended_action",
+                "verification_status", "verification_label_tr",
+                "affects_summary_tr", "what_to_do_tr", "urgency_reason_tr",
+                "recommended_action", "primary_action", "primary_action_short_tr",
                 "primary_action_label_tr", "removal_impact",
             )
-            out_sc = {k: sc.get(k) for k in keep if k in sc and sc.get(k) is not None}
+            out_sc = {
+                k: sc.get(k)
+                for k in keep
+                if k in sc and sc.get(k) is not None and not (k == "urgency_reason_tr" and sc.get(k) == "")
+            }
             if tech_flag and isinstance(sc.get("technical_details"), dict):
                 td = {k: v for k, v in sc["technical_details"].items() if k != "summary_text"}
                 out_sc["technical_details"] = td

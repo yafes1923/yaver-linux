@@ -218,6 +218,22 @@ Item {
         if (t === "clean" || t === "ok") return "Bilinen açık yok"
         return "Bilgi"
     }
+    function verificationLabel(vStatus) {
+        var s = String(vStatus || "").trim().toLowerCase()
+        if (s === "verified_affected") return "Doğrulanmış açık"
+        if (s === "potential_match") return "Olası eşleşme"
+        if (s === "unaffected") return "Etkilenmiyor"
+        if (s === "fixed") return "Düzeltildi"
+        if (s === "unverified") return "Doğrulanamadı"
+        return ""
+    }
+    function verificationColor(vStatus) {
+        var s = String(vStatus || "").trim().toLowerCase()
+        if (s === "verified_affected") return theme.danger
+        if (s === "potential_match") return theme.warning
+        if (s === "unaffected" || s === "fixed") return theme.success
+        return theme.muted
+    }
     function composeAffectsSummary(explicitSummary, affectsMe, whatText) {
         var direct = String(explicitSummary || "").trim()
         if (direct.length > 0) return direct
@@ -329,6 +345,7 @@ Item {
                 lines.push("Kimlikler (CVE/AVG/PYSEC): " + techObj.identifiers.join(", "))
             }
             if (techObj.source_db) lines.push("Kaynak veritabanı: " + String(techObj.source_db))
+            if (techObj.verification_label_tr) lines.push("Doğrulama durumu: " + String(techObj.verification_label_tr))
             if (techObj.path_masked) lines.push("Dosya yolu: " + String(techObj.path_masked))
             if (techObj.pid && Number(techObj.pid) > 0) lines.push("Süreç kimliği (PID): " + String(techObj.pid))
             if (techObj.sha256) lines.push("SHA-256: " + String(techObj.sha256))
@@ -560,18 +577,36 @@ Item {
         property string forcedTier: ""
         property string subtitleTag: ""
         property bool techOpen: false
+        readonly property var scObj: (vCard.itemData && vCard.itemData.simple_card && typeof vCard.itemData.simple_card === "object")
+            ? vCard.itemData.simple_card
+            : null
         readonly property string resolvedTier: vCard.forcedTier !== ""
             ? vCard.forcedTier
             : (String(vCard.itemData.impact_scope || "") === "standby_kernel"
                 ? "attention"
-                : String(vCard.itemData.severity_tier || "attention"))
+                : String(vCard.itemData.severity_tier || (vCard.scObj && vCard.scObj.severity_tier) || "attention"))
         readonly property color toneInk: root.tierColor(vCard.resolvedTier)
+        readonly property string resolvedSeverityLabel: {
+            var explicit = String(vCard.itemData.severity_label || (vCard.scObj && vCard.scObj.severity_label) || "").trim()
+            if (explicit.length > 0) return explicit
+            return root.tierLabel(vCard.resolvedTier)
+        }
+        readonly property string resolvedVerificationStatus: String(
+            vCard.itemData.verification_status || (vCard.scObj && vCard.scObj.verification_status) || ""
+        ).trim()
+        readonly property string resolvedVerificationLabel: {
+            var explicit = String(
+                vCard.itemData.verification_label_tr || (vCard.scObj && vCard.scObj.verification_label_tr) || ""
+            ).trim()
+            if (explicit.length > 0) return explicit
+            return root.verificationLabel(vCard.resolvedVerificationStatus)
+        }
+        readonly property color verificationInk: root.verificationColor(vCard.resolvedVerificationStatus)
         readonly property string rawPkgName: String(vCard.itemData.package || vCard.itemData.name || vCard.itemData.pacman_package || "").trim()
         readonly property string pkgLabel: String(vCard.itemData.pacman_package || vCard.itemData.package || vCard.itemData.name || "Paket")
         readonly property string cardKey: {
-            var sc = (vCard.itemData && vCard.itemData.simple_card && typeof vCard.itemData.simple_card === "object") ? vCard.itemData.simple_card : null
             if (vCard.itemData && vCard.itemData.card_key) return String(vCard.itemData.card_key)
-            if (sc && sc.card_key) return String(sc.card_key)
+            if (vCard.scObj && vCard.scObj.card_key) return String(vCard.scObj.card_key)
             var isPy = (String(vCard.itemData.source || "") === "OSV PyPI" || vCard.subtitleTag === "Python paketi")
             return vCard.rawPkgName ? ((isPy ? "python:" : "vuln:") + vCard.rawPkgName) : ""
         }
@@ -586,28 +621,68 @@ Item {
             if (p2 && (fk === "vuln:" + p2 || fk === "python:" + p2)) return true
             return false
         }
-        readonly property string recommendedAction: {
-            var sc = (vCard.itemData && vCard.itemData.simple_card && typeof vCard.itemData.simple_card === "object") ? vCard.itemData.simple_card : null
-            return String(vCard.itemData.recommended_action || (sc && sc.recommended_action) || "")
-        }
-        readonly property bool isWaitFollowAction: vCard.recommendedAction === "wait_security_update"
+        readonly property string recommendedAction: String(
+            vCard.itemData.recommended_action || (vCard.scObj && vCard.scObj.recommended_action) || ""
+        ).trim()
+        readonly property string primaryActionKey: String(
+            vCard.itemData.primary_action || (vCard.scObj && vCard.scObj.primary_action) || vCard.recommendedAction || ""
+        ).trim()
+        readonly property bool isUpdateAction: vCard.primaryActionKey === "update"
+            || vCard.primaryActionKey === "update_system"
+            || vCard.recommendedAction === "update_system"
+        readonly property bool isWaitFollowAction: vCard.primaryActionKey === "follow_fix"
+            || vCard.primaryActionKey === "wait_security_update"
+            || vCard.recommendedAction === "wait_security_update"
             || (vCard.itemData.fix_available === false && vCard.primaryActionLabel === "Güncellemeyi takip et")
+        readonly property bool isRemoveAction: vCard.primaryActionKey === "consider_remove_package"
+            || vCard.recommendedAction === "consider_remove_package"
+        readonly property bool isRestartAppAction: vCard.primaryActionKey === "restart_app"
+            || vCard.recommendedAction === "restart_app"
+        readonly property bool isRebootAction: vCard.primaryActionKey === "reboot_system"
+            || vCard.recommendedAction === "reboot_system"
+        readonly property bool isQuarantineAction: (
+            vCard.primaryActionKey === "quarantine"
+            || vCard.primaryActionKey === "quarantine_malware"
+            || vCard.recommendedAction === "quarantine_malware"
+        ) && Boolean(vCard.itemData.can_quarantine) && Boolean(vCard.itemData.issue_key || vCard.itemData.key)
+        readonly property bool isNoAction: vCard.primaryActionKey === "no_action"
+            || vCard.primaryActionKey === "no_action_needed"
+            || vCard.recommendedAction === "no_action_needed"
+        readonly property bool isExtraInvestigationOnly: !vCard.isUpdateAction
+            && !vCard.isWaitFollowAction
+            && !vCard.isRemoveAction
+            && !vCard.isRestartAppAction
+            && !vCard.isRebootAction
+            && !vCard.isQuarantineAction
+            && !vCard.isNoAction
         readonly property bool isFollowed: root.isSecurityPackageFollowed(vCard.rawPkgName, vCard.itemData.pacman_package, vCard.cardKey)
         property string followFeedback: ""
         readonly property string shortTitle: {
             if (vCard.itemData.short_title && String(vCard.itemData.short_title).trim().length > 0)
                 return String(vCard.itemData.short_title).trim()
+            if (vCard.scObj && vCard.scObj.short_title && String(vCard.scObj.short_title).trim().length > 0)
+                return String(vCard.scObj.short_title).trim()
             if (vCard.itemData.title_tr && String(vCard.itemData.title_tr).trim().length > 0)
                 return String(vCard.itemData.title_tr).trim()
             return vCard.subtitleTag ? (vCard.pkgLabel + " — " + vCard.subtitleTag) : (vCard.pkgLabel + " — güvenlik kaydı")
         }
+        readonly property string whatFoundText: String(
+            vCard.itemData.plain_what || vCard.itemData.detail_tr || vCard.shortTitle
+        ).trim()
         readonly property string affectsText: root.composeAffectsSummary(
-            vCard.itemData.affects_summary_tr,
             vCard.itemData.plain_affects_me,
+            vCard.itemData.affects_summary_tr || (vCard.scObj && vCard.scObj.affects_summary_tr),
             vCard.itemData.plain_what || vCard.itemData.detail_tr
         )
+        readonly property string riskText: String(
+            vCard.itemData.plain_risk || vCard.itemData.plain_severity || vCard.resolvedSeverityLabel
+        ).trim()
+        readonly property string urgencyReasonText: String(
+            vCard.itemData.urgency_reason_tr || (vCard.scObj && vCard.scObj.urgency_reason_tr) || ""
+        ).trim()
         readonly property string whatToDoText: String(
             vCard.itemData.what_to_do_tr
+            || (vCard.scObj && vCard.scObj.what_to_do_tr)
             || vCard.itemData.plain_how_to_fix
             || vCard.itemData.remediation_tr
             || vCard.itemData.fix
@@ -616,9 +691,17 @@ Item {
         readonly property string primaryActionLabel: {
             if (vCard.itemData.primary_action_label_tr && String(vCard.itemData.primary_action_label_tr).trim().length > 0)
                 return String(vCard.itemData.primary_action_label_tr).trim()
-            if (vCard.itemData.fix_available === true) return "Güncellemeyi önizle"
-            if (vCard.itemData.fix_available === false) return "Güncellemeyi takip et"
-            return "Ek inceleme yap"
+            if (vCard.scObj && vCard.scObj.primary_action_label_tr && String(vCard.scObj.primary_action_label_tr).trim().length > 0)
+                return String(vCard.scObj.primary_action_label_tr).trim()
+            if (vCard.itemData.primary_action_short_tr && String(vCard.itemData.primary_action_short_tr).trim().length > 0)
+                return String(vCard.itemData.primary_action_short_tr).trim()
+            if (vCard.isUpdateAction || vCard.itemData.fix_available === true) return "Güncelle"
+            if (vCard.isWaitFollowAction) return vCard.primaryActionKey === "follow_fix" ? "Düzeltmeyi takip et" : "Güncelleme bekle"
+            if (vCard.isRemoveAction) return "Paketi kaldırmayı değerlendir"
+            if (vCard.isRestartAppAction || vCard.isRebootAction) return "Yeniden başlat"
+            if (vCard.isQuarantineAction) return "Karantinaya al"
+            if (vCard.isNoAction) return "İşlem gerekmiyor"
+            return "Yaver ile incele"
         }
         readonly property var techObj: (vCard.itemData.technical_details && typeof vCard.itemData.technical_details === "object")
             ? vCard.itemData.technical_details
@@ -633,7 +716,8 @@ Item {
                 identifiers: (vCard.itemData.cve_aliases && vCard.itemData.cve_aliases.length)
                     ? vCard.itemData.cve_aliases
                     : (vCard.itemData.issues || []),
-                source_db: String(vCard.itemData.source || "")
+                source_db: String(vCard.itemData.source || ""),
+                verification_label_tr: vCard.resolvedVerificationLabel
             })
 
         Layout.fillWidth: true
@@ -650,7 +734,7 @@ Item {
             anchors { left: parent.left; right: parent.right; top: parent.top; margins: 14 }
             spacing: 10
 
-            // 1. Short title + 2. Severity badge
+            // 1. Short title + 2. Exact severity_label + 5-state verification_label_tr badges
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 8
@@ -662,6 +746,26 @@ Item {
                     wrapMode: Text.WordWrap; textFormat: Text.PlainText
                 }
                 Rectangle {
+                    objectName: "vulnVerificationBadge"
+                    visible: vCard.resolvedVerificationLabel.length > 0 && vCard.resolvedVerificationLabel !== vCard.resolvedSeverityLabel
+                    radius: 8; implicitHeight: 22; implicitWidth: vVerLbl.implicitWidth + 14
+                    color: vCard.resolvedVerificationStatus === "unverified"
+                        ? theme.surfaceAlt
+                        : Qt.rgba(vCard.verificationInk.r, vCard.verificationInk.g, vCard.verificationInk.b, 0.11)
+                    border.width: 1
+                    border.color: vCard.resolvedVerificationStatus === "unverified"
+                        ? theme.border
+                        : Qt.rgba(vCard.verificationInk.r, vCard.verificationInk.g, vCard.verificationInk.b, 0.34)
+                    Text {
+                        id: vVerLbl
+                        anchors.centerIn: parent
+                        text: vCard.resolvedVerificationLabel
+                        color: vCard.verificationInk; font.pixelSize: 11; font.weight: Font.DemiBold
+                        textFormat: Text.PlainText
+                    }
+                }
+                Rectangle {
+                    objectName: "vulnSeverityBadge"
                     radius: 8; implicitHeight: 22; implicitWidth: vTierLbl.implicitWidth + 14
                     color: vCard.resolvedTier === "unverified"
                         ? theme.surfaceAlt
@@ -673,27 +777,106 @@ Item {
                     Text {
                         id: vTierLbl
                         anchors.centerIn: parent
-                        text: root.tierLabel(vCard.resolvedTier)
+                        text: vCard.resolvedSeverityLabel
                         color: vCard.toneInk; font.pixelSize: 11; font.weight: Font.DemiBold
                         textFormat: Text.PlainText
                     }
                 }
             }
 
-            // 3. Impact summary + 4. "Ne yapmalısın?"
-            SimpleFindingBody {
-                affectsSummary: vCard.affectsText
-                whatToDo: vCard.whatToDoText
+            // 3. Plain-Turkish 4-part summary: Ne bulundu? / Bilgisayarım gerçekten etkileniyor mu? / Risk nedir? / Ne yapmalıyım?
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 6
+
+                ColumnLayout {
+                    visible: vCard.whatFoundText.length > 0
+                    Layout.fillWidth: true; spacing: 1
+                    Text {
+                        text: "Ne bulundu?"
+                        color: theme.text; font.pixelSize: 11; font.weight: Font.DemiBold
+                        textFormat: Text.PlainText
+                    }
+                    Text {
+                        objectName: "vulnWhatFoundText"
+                        Layout.fillWidth: true
+                        text: vCard.whatFoundText
+                        color: theme.textSecondary; font.pixelSize: 12; lineHeight: 1.28
+                        wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                    }
+                }
+
+                ColumnLayout {
+                    visible: vCard.affectsText.length > 0
+                    Layout.fillWidth: true; spacing: 1
+                    Text {
+                        text: "Bilgisayarım gerçekten etkileniyor mu?"
+                        color: theme.text; font.pixelSize: 11; font.weight: Font.DemiBold
+                        textFormat: Text.PlainText
+                    }
+                    Text {
+                        objectName: "vulnAffectsMeText"
+                        Layout.fillWidth: true
+                        text: vCard.affectsText
+                        color: theme.textSecondary; font.pixelSize: 12; lineHeight: 1.28
+                        wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                    }
+                }
+
+                ColumnLayout {
+                    visible: vCard.riskText.length > 0
+                    Layout.fillWidth: true; spacing: 1
+                    Text {
+                        text: "Risk nedir?"
+                        color: theme.text; font.pixelSize: 11; font.weight: Font.DemiBold
+                        textFormat: Text.PlainText
+                    }
+                    Text {
+                        objectName: "vulnRiskText"
+                        Layout.fillWidth: true
+                        text: vCard.riskText
+                        color: theme.textSecondary; font.pixelSize: 12; lineHeight: 1.28
+                        wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                    }
+                    Text {
+                        objectName: "vulnUrgencyReasonText"
+                        visible: vCard.urgencyReasonText.length > 0
+                        Layout.fillWidth: true
+                        text: vCard.urgencyReasonText
+                        color: theme.warning; font.pixelSize: 11; lineHeight: 1.25
+                        wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                    }
+                }
+
+                ColumnLayout {
+                    visible: vCard.whatToDoText.length > 0
+                    Layout.fillWidth: true; spacing: 1
+                    Text {
+                        text: "Ne yapmalıyım?"
+                        color: theme.text; font.pixelSize: 11; font.weight: Font.DemiBold
+                        textFormat: Text.PlainText
+                    }
+                    Text {
+                        objectName: "vulnWhatToDoText"
+                        Layout.fillWidth: true
+                        text: vCard.whatToDoText
+                        color: theme.textSecondary; font.pixelSize: 12; lineHeight: 1.28
+                        wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                    }
+                }
             }
 
-            // 5. Single primary action button + Yaver ile incele (quiet)
+            // 5. Single primary action button (all 7 states wired cleanly; no duplicate Yaver button when extra_investigation)
             Flow {
                 Layout.fillWidth: true
                 spacing: 8
                 ActionButton {
                     objectName: "vulnPrimaryActionBtn"
-                    compact: true; primary: !(vCard.isWaitFollowAction && vCard.isFollowed)
-                    enabled: !backend.automation.busy
+                    visible: !vCard.isExtraInvestigationOnly
+                    compact: true
+                    primary: !vCard.isNoAction && !(vCard.isWaitFollowAction && vCard.isFollowed)
+                    quiet: vCard.isNoAction
+                    enabled: !vCard.isNoAction && !backend.automation.busy
                     text: (vCard.isWaitFollowAction && vCard.isFollowed) ? "Güncelleme takipte ✓" : vCard.primaryActionLabel
                     onClicked: {
                         if (vCard.isWaitFollowAction) {
@@ -705,16 +888,25 @@ Item {
                                     vCard.followFeedback = "«" + vCard.rawPkgName + "» zaten güvenlik güncellemesi takibinde."
                                 }
                             }
-                        } else if (vCard.itemData.fix_available === true) {
+                        } else if (vCard.isUpdateAction) {
                             backend.automation.investigateGuardianBlockWithYaver("pending_security_updates")
-                        } else {
+                        } else if (vCard.isRemoveAction) {
+                            vCard.followFeedback = "«" + vCard.pkgLabel + "» için salt-okunur kaldırma değerlendirmesi Yaver ile açılıyor."
                             backend.automation.investigateGuardianCardWithYaver("vulnerabilities")
+                        } else if (vCard.isRestartAppAction) {
+                            vCard.followFeedback = "Açık pencerelerinizi kaydedip «" + vCard.pkgLabel + "» uygulamasını kapatıp yeniden açın."
+                        } else if (vCard.isRebootAction) {
+                            vCard.followFeedback = "Güncel çekirdeğin etkinleşmesi için çalışmalarınızı kaydedip bilgisayarınızı uygun zamanda yeniden başlatın."
+                        } else if (vCard.isQuarantineAction) {
+                            backend.automation.quarantineGuardianIssue(String(vCard.itemData.issue_key || vCard.itemData.key))
                         }
                     }
                 }
                 ActionButton {
                     objectName: "vulnInvestigateBtn"
-                    compact: true; quiet: true
+                    compact: true
+                    primary: vCard.isExtraInvestigationOnly
+                    quiet: !vCard.isExtraInvestigationOnly
                     enabled: !backend.automation.busy
                     text: "Yaver ile incele"
                     onClicked: backend.automation.investigateGuardianCardWithYaver("vulnerabilities")
@@ -890,14 +1082,6 @@ Item {
                     onClicked: root.openBlockDetail(blk.bid)
                 }
                 ActionButton {
-                    objectName: "guardianBlockPreviewUpdatesBtn"
-                    visible: blk.bid === "recommended_safe_actions"
-                    compact: true
-                    enabled: !backend.automation.busy
-                    text: "Güncellemeleri Önizle"
-                    onClicked: backend.automation.investigateGuardianBlockWithYaver("pending_security_updates")
-                }
-                ActionButton {
                     objectName: "guardianBlockInvestigateBtn_" + blk.bid
                     compact: true; quiet: true
                     enabled: !backend.automation.busy
@@ -933,12 +1117,35 @@ Item {
         readonly property string whatToDoText: card.issue.status === "active"
             ? String(card.issue.what_to_do_tr || card.issue.plain_how_to_fix || card.issue.guardian_recommends_tr || card.issue.recommended_action_tr || "").trim()
             : ""
+        readonly property var scIssue: (card.issue && card.issue.simple_card && typeof card.issue.simple_card === "object")
+            ? card.issue.simple_card
+            : null
+        readonly property string issuePrimaryAction: String(
+            card.issue.primary_action || (card.scIssue && card.scIssue.primary_action) || card.issue.recommended_action || (card.scIssue && card.scIssue.recommended_action) || ""
+        ).trim()
+        readonly property string resolvedIssueSeverityLabel: {
+            var explicit = String(card.issue.severity_label || (card.scIssue && card.scIssue.severity_label) || "").trim()
+            if (explicit.length > 0) return explicit
+            return root.tierLabel(card.tier)
+        }
+        readonly property string resolvedIssueVerificationStatus: String(
+            card.issue.verification_status || (card.scIssue && card.scIssue.verification_status) || ""
+        ).trim()
+        readonly property string resolvedIssueVerificationLabel: {
+            var explicit = String(card.issue.verification_label_tr || (card.scIssue && card.scIssue.verification_label_tr) || "").trim()
+            if (explicit.length > 0) return explicit
+            return root.verificationLabel(card.resolvedIssueVerificationStatus)
+        }
+        property string issueActionFeedback: ""
         readonly property bool useQuarantinePrimary: card.issue.status === "active" && Boolean(card.issue.can_quarantine)
         readonly property bool useHealthPrimary: card.issue.status === "active" && !useQuarantinePrimary && Boolean(card.issue.can_remediate_health)
         readonly property bool useGenericPrimary: card.issue.status === "active" && !useQuarantinePrimary && !useHealthPrimary
+        readonly property bool isIssueNoAction: card.issuePrimaryAction === "no_action" || card.issuePrimaryAction === "no_action_needed"
         readonly property string genericPrimaryLabel: {
             if (card.issue.primary_action_label_tr && String(card.issue.primary_action_label_tr).trim().length > 0)
                 return String(card.issue.primary_action_label_tr).trim()
+            if (card.scIssue && card.scIssue.primary_action_label_tr && String(card.scIssue.primary_action_label_tr).trim().length > 0)
+                return String(card.scIssue.primary_action_label_tr).trim()
             if (String(card.issue.rule_id || "") === "arch_pkg_vulnerabilities") return "Güncellemeyi önizle"
             return "Ek inceleme yap"
         }
@@ -967,6 +1174,26 @@ Item {
                     wrapMode: Text.WordWrap; textFormat: Text.PlainText
                 }
                 Rectangle {
+                    objectName: "issueVerificationBadge_" + (card.issue.key || "")
+                    visible: card.issue.status === "active" && card.resolvedIssueVerificationLabel.length > 0 && card.resolvedIssueVerificationLabel !== card.resolvedIssueSeverityLabel
+                    radius: 8; implicitHeight: 22; implicitWidth: issueVerTxt.implicitWidth + 14
+                    color: card.resolvedIssueVerificationStatus === "unverified"
+                        ? theme.surfaceAlt
+                        : Qt.rgba(root.verificationColor(card.resolvedIssueVerificationStatus).r, root.verificationColor(card.resolvedIssueVerificationStatus).g, root.verificationColor(card.resolvedIssueVerificationStatus).b, 0.11)
+                    border.width: 1
+                    border.color: card.resolvedIssueVerificationStatus === "unverified"
+                        ? theme.border
+                        : Qt.rgba(root.verificationColor(card.resolvedIssueVerificationStatus).r, root.verificationColor(card.resolvedIssueVerificationStatus).g, root.verificationColor(card.resolvedIssueVerificationStatus).b, 0.34)
+                    Text {
+                        id: issueVerTxt
+                        anchors.centerIn: parent
+                        text: card.resolvedIssueVerificationLabel
+                        color: root.verificationColor(card.resolvedIssueVerificationStatus)
+                        font.pixelSize: 11; font.weight: Font.DemiBold
+                        textFormat: Text.PlainText
+                    }
+                }
+                Rectangle {
                     objectName: "issueSeverityBadge_" + (card.issue.key || "")
                     radius: 8; implicitHeight: 22; implicitWidth: badgeText.implicitWidth + 14
                     color: (card.issue.status === "active" && card.tier !== "unverified")
@@ -980,8 +1207,8 @@ Item {
                         id: badgeText
                         anchors.centerIn: parent
                         text: card.issue.status === "active"
-                            ? root.tierLabel(card.tier)
-                            : (card.issue.status_tr || root.tierLabel(card.tier))
+                            ? card.resolvedIssueSeverityLabel
+                            : (card.issue.status_tr || card.resolvedIssueSeverityLabel)
                         color: card.toneInk
                         font.pixelSize: 11; font.weight: Font.DemiBold
                         textFormat: Text.PlainText
@@ -1027,13 +1254,35 @@ Item {
                 }
                 ActionButton {
                     objectName: "primaryActionIssue_" + (card.issue.key || "")
-                    compact: true; primary: true
+                    compact: true
+                    primary: !card.isIssueNoAction
+                    quiet: card.isIssueNoAction
                     visible: card.useGenericPrimary
-                    enabled: !backend.automation.busy
+                    enabled: !card.isIssueNoAction && !backend.automation.busy
                     text: card.genericPrimaryLabel
                     onClicked: {
-                        if (String(card.issue.rule_id || "") === "arch_pkg_vulnerabilities") {
+                        var act = card.issuePrimaryAction
+                        if (act === "update" || act === "update_system" || String(card.issue.rule_id || "") === "arch_pkg_vulnerabilities") {
                             backend.automation.investigateGuardianBlockWithYaver("pending_security_updates")
+                        } else if (act === "follow_fix" || act === "wait_security_update") {
+                            var pkgName = String(card.issue.package || card.issue.component || card.issue.actor_name || "").trim()
+                            if (pkgName) {
+                                backend.automation.followSecurityUpdate(pkgName, String(card.issue.key || ""))
+                                card.issueActionFeedback = "«" + pkgName + "» güvenlik güncellemesi takibe alındı."
+                            } else {
+                                backend.automation.investigateGuardianIssueWithYaver(card.issue.key)
+                            }
+                        } else if (act === "restart_app") {
+                            var appLbl = String(card.issue.actor_name || "Uygulama")
+                            card.issueActionFeedback = "Açık pencerelerinizi kaydedip «" + appLbl + "» uygulamasını kapatıp yeniden açın."
+                        } else if (act === "reboot_system") {
+                            card.issueActionFeedback = "Güncel çekirdeğin etkinleşmesi için çalışmalarınızı kaydedip bilgisayarınızı uygun zamanda yeniden başlatın."
+                        } else if (act === "consider_remove_package") {
+                            card.issueActionFeedback = "Paket kaldırma değerlendirmesi Yaver ile salt-okunur açılıyor."
+                            backend.automation.investigateGuardianIssueWithYaver(card.issue.key)
+                        } else if (act === "quarantine" || act === "quarantine_malware") {
+                            if (card.issue.can_quarantine) backend.automation.quarantineGuardianIssue(card.issue.key)
+                            else backend.automation.investigateGuardianIssueWithYaver(card.issue.key)
                         } else {
                             backend.automation.investigateGuardianIssueWithYaver(card.issue.key)
                         }
@@ -1060,6 +1309,13 @@ Item {
             }
 
             // 6. Default-collapsed Technical details drawer
+            Text {
+                visible: card.issueActionFeedback.length > 0
+                Layout.fillWidth: true
+                text: card.issueActionFeedback
+                color: theme.success; font.pixelSize: 11
+                wrapMode: Text.WordWrap; textFormat: Text.PlainText
+            }
             ActionButton {
                 objectName: "techDetailsIssue_" + (card.issue.key || "")
                 compact: true; quiet: true
@@ -1740,7 +1996,7 @@ Item {
                                     hoverEnabled: true
                                     focusPolicy: Qt.StrongFocus
                                     enabled: !backend.automation.busy && !root.securityUpdating
-                                    text: root.securityUpdating ? "Güncelleniyor…" : "Güvenliği Güncelle"
+                                    text: root.securityUpdating ? "Güncelleniyor…" : "Güvenlik veritabanını güncelle"
                                     Accessible.name: text
                                     Accessible.onPressAction: { if (enabled) clicked() }
                                     onClicked: backend.automation.updateGuardianSecurity()
@@ -1863,8 +2119,8 @@ Item {
                                     objectName: "guardianLastUpdateText"
                                     Layout.fillWidth: true
                                     text: root.lastSecurityUpdateText
-                                        ? ("Son güvenlik güncellemesi: " + root.lastSecurityUpdateText)
-                                        : "Son güvenlik güncellemesi: Henüz yapılmadı"
+                                        ? ("Son güvenlik veritabanı güncellemesi: " + root.lastSecurityUpdateText)
+                                        : "Son güvenlik veritabanı güncellemesi: Henüz yapılmadı"
                                     color: theme.muted; font.pixelSize: 12
                                     wrapMode: Text.WordWrap; textFormat: Text.PlainText
                                 }
@@ -3839,7 +4095,14 @@ Item {
                         readonly property int pyClean: pyDeps ? Number(pyDeps.clean_count !== undefined ? pyDeps.clean_count : Math.max(0, pyTotal - pyAffected)) : 0
                         readonly property var pyItems: pyDeps ? (pyDeps.items_preview || []) : []
                         readonly property var standbyList: cardDetailDialog.viewData.standby_kernel_vulnerabilities || []
-                        readonly property var needsReviewList: cardDetailDialog.viewData.needs_review || []
+                        readonly property var needsReviewList: {
+                            var raw = cardDetailDialog.viewData.needs_review || []
+                            var out = []
+                            for (var i = 0; i < raw.length; i++) {
+                                if (raw[i] && String(raw[i].impact_scope || "") !== "standby_kernel") out.push(raw[i])
+                            }
+                            return out
+                        }
                         readonly property string activeKernelStr: {
                             var pkg = String(cardDetailDialog.viewData.running_kernel_package || "")
                             var rel = String(cardDetailDialog.viewData.running_kernel_release || "")
@@ -3970,6 +4233,10 @@ Item {
                                     itemData: ({
                                         card_key: String(sc.card_key || ("python:" + String(modelData.name || ""))),
                                         short_title: String(sc.short_title || modelData.short_title || ((modelData.name || pName) + " — Python güvenlik açığı")),
+                                        severity_label: String(sc.severity_label || modelData.severity_label || ""),
+                                        severity_tier: String(sc.severity_tier || modelData.severity_tier || (String(modelData.severity || "").toLowerCase() === "critical" ? "critical" : "attention")),
+                                        verification_status: String(sc.verification_status || modelData.verification_status || "verified_affected"),
+                                        verification_label_tr: String(sc.verification_label_tr || modelData.verification_label_tr || "Doğrulanmış açık"),
                                         package: String(modelData.name || ""),
                                         pacman_package: String(modelData.pacman_package || ""),
                                         managed_by: String(modelData.managed_by || "pacman"),
@@ -3980,12 +4247,20 @@ Item {
                                         cve_aliases: modelData.cve_aliases || [],
                                         issues: modelData.issues || [],
                                         source: "OSV PyPI",
+                                        plain_what: String(modelData.plain_what || ("Python bağımlılığı «" + String(modelData.name || pName) + "» için doğrulanmış güvenlik kaydı bulundu.")),
+                                        plain_affects_me: String(modelData.plain_affects_me || sc.affects_summary_tr || ("Bu paket bilgisayarında kurulu. Güvenlik kaydı mevcut" + (hasFix ? " ve düzeltme yayımlanmış." : " ancak henüz doğrulanmış bir düzeltme yayımlanmamış."))).replace(/`/g, ""),
+                                        plain_risk: String(modelData.plain_risk || modelData.plain_severity || sc.severity_label || ""),
+                                        urgency_reason_tr: String(sc.urgency_reason_tr || modelData.urgency_reason_tr || ""),
                                         affects_summary_tr: String(sc.affects_summary_tr || modelData.affects_summary_tr || modelData.plain_affects_me || ("Bu paket bilgisayarında kurulu. Güvenlik kaydı mevcut" + (hasFix ? " ve düzeltme yayımlanmış." : " ancak henüz doğrulanmış bir düzeltme yayımlanmamış."))).replace(/`/g, ""),
                                         what_to_do_tr: String(sc.what_to_do_tr || modelData.what_to_do_tr || modelData.plain_how_to_fix || modelData.remediation_tr || (String(modelData.managed_by || "") === "pacman"
                                             ? "Şimdilik güncellemeyi bekle. Muhafız düzeltme yayımlandığında sana haber verecek."
                                             : (pName + " paketini sanal ortamda güvenli sürüme güncelleyin."))).replace(/`/g, ""),
+                                        primary_action: String(sc.primary_action || modelData.primary_action || (hasFix ? "update" : (modelData.upstream_fix_commit ? "follow_fix" : "wait_security_update"))),
+                                        primary_action_short_tr: String(sc.primary_action_short_tr || modelData.primary_action_short_tr || ""),
                                         primary_action_label_tr: String(sc.primary_action_label_tr || modelData.primary_action_label_tr || (hasFix ? "Güncellemeyi önizle" : "Güncellemeyi takip et")),
-                                        recommended_action: String(sc.recommended_action || (hasFix ? "update_system" : "wait_security_update"))
+                                        recommended_action: String(sc.recommended_action || (hasFix ? "update_system" : "wait_security_update")),
+                                        removal_impact: sc.removal_impact || modelData.removal_impact || null,
+                                        simple_card: sc
                                     })
                                 }
                             }

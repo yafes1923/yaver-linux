@@ -395,9 +395,16 @@ def refresh(path: Path, installed: dict[str, str], *, fetch: Callable[..., Any] 
     rest = [n for n in installed if n not in rows]
     with ThreadPoolExecutor(max_workers=3, thread_name_prefix="yaver-paket") as pool:
         rows.update(zip(rest, pool.map(one, rest)))
+    packages_out: dict[str, dict[str, Any]] = {}
+    for n in sorted(installed):
+        merged = {"version": installed[n], "checker_version": CHECKER_VERSION, **rows[n]}
+        v_status, v_label = row_verification_status(merged, n)
+        merged["verification_status"] = v_status
+        merged["verification_label_tr"] = v_label
+        packages_out[n] = merged
     data = {"schema": SCHEMA, "checker_version": CHECKER_VERSION, "attempted_at": now, "checked_at": now,
             "failed": sorted(failed),
-            "packages": {n: {"version": installed[n], "checker_version": CHECKER_VERSION, **rows[n]} for n in sorted(installed)}}
+            "packages": packages_out}
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.name + ".tmp")
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -412,8 +419,34 @@ STATUS_TR = {
     "data_only": "Çalışan kod yok", "advisories_only": "Kısmen denetlendi",
     "needs_review": "İnceleme gerekiyor", "unverified": "Doğrulanamadı",
 }
+VERIFICATION_STATUS_TR = {
+    "verified_affected": "Doğrulanmış açık",
+    "potential_match": "Olası eşleşme",
+    "unaffected": "Etkilenmiyor",
+    "fixed": "Düzeltildi",
+    "unverified": "Doğrulanamadı",
+}
 # Only these leave a real blind spot. "advisories_only" and "needs_review" stay here: doubt is not proof of safety.
 GAP_STATUSES = frozenset({"advisories_only", "needs_review", "unverified"})
+
+
+def row_verification_status(row: dict[str, Any], name: str = "") -> tuple[str, str]:
+    """Map a package-coverage row to one of the 5 explicit verification statuses."""
+    explicit = str((row or {}).get("verification_status") or "").strip().casefold()
+    if explicit in VERIFICATION_STATUS_TR:
+        return explicit, VERIFICATION_STATUS_TR[explicit]
+    status = str((row or {}).get("status") or "").strip().casefold()
+    if status == "fixed":
+        return "fixed", VERIFICATION_STATUS_TR["fixed"]
+    if status == "affected":
+        if str(name or "").strip().casefold() == "brave-bin":
+            return "potential_match", VERIFICATION_STATUS_TR["potential_match"]
+        return "verified_affected", VERIFICATION_STATUS_TR["verified_affected"]
+    if status == "needs_review":
+        return "potential_match", VERIFICATION_STATUS_TR["potential_match"]
+    if status in ("audited", "data_only", "covered_by"):
+        return "unaffected", VERIFICATION_STATUS_TR["unaffected"]
+    return "unverified", VERIFICATION_STATUS_TR["unverified"]
 
 
 def current_rows(path: Path, installed: dict[str, str], now: float | None = None) -> dict[str, dict[str, Any]]:
@@ -432,5 +465,9 @@ def current_rows(path: Path, installed: dict[str, str], now: float | None = None
             row = {"status": "unverified", "open": [], "reason_tr": "Bu sürüm henüz denetlenmedi; arka planda denetlenecek."}
         elif not 0 <= now - float(row.get("checked_at") or 0) < KEEP_S and row["status"] != "data_only":
             row = {"status": "unverified", "open": row.get("open") or [], "reason_tr": "Son denetim bir haftadan eski; sonuç artık geçerli sayılmaz."}
-        rows[name] = {**row, "version": version}
+        merged = {**row, "version": version}
+        v_status, v_label = row_verification_status(merged, name)
+        merged["verification_status"] = v_status
+        merged["verification_label_tr"] = v_label
+        rows[name] = merged
     return rows

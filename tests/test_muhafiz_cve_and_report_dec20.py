@@ -305,8 +305,9 @@ class StandbyKernelAndPendingUpdatesTests(unittest.TestCase):
         self.assertEqual(lts["running_kernel_release"], "7.3.9-2-cachyos")
         self.assertEqual(lts["impact_scope"], "standby_kernel")
         self.assertIn("Şu an hayır", lts["plain_affects_me"])
-        # needs_review has both standby LTS and brave needs_review
-        self.assertEqual(len(out["needs_review"]), 2)
+        # standby LTS kernel is kept strictly in standby_kernel_vulnerabilities (no duplicate in needs_review)
+        self.assertEqual(len(out["needs_review"]), 1)
+        self.assertEqual(out["needs_review"][0]["package"], "brave-bin")
 
         # If LTS IS the running kernel, it goes to matched with impact_scope='active_system'
         out2 = {"matched": [], "standby_kernel_vulnerabilities": [], "needs_review": []}
