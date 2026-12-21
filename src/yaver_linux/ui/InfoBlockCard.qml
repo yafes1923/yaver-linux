@@ -91,34 +91,70 @@ Rectangle {
         ColumnLayout {
             visible: ((card.cardData && card.cardData.items) ? card.cardData.items.length : 0) > 0
             Layout.fillWidth: true
-            spacing: 5
+            spacing: 7
             Repeater {
                 model: (card.cardData && card.cardData.items) ? card.cardData.items : []
-                delegate: RowLayout {
+                delegate: ColumnLayout {
                     required property var modelData
                     readonly property string iTone: modelData.tone || "neutral"
                     readonly property color valColor: iTone === "success" ? theme.success
                         : iTone === "danger" ? theme.danger
                         : iTone === "warning" ? theme.warning
                         : iTone === "info" ? (theme.sandstone ? theme.info : theme.accentSoft) : theme.text
+                    readonly property bool hasRatio: modelData.ratio !== undefined && Number(modelData.ratio) >= 0
                     Layout.fillWidth: true
-                    spacing: 10
-                    Text {
-                        text: modelData.label || ""
-                        textFormat: Text.PlainText
-                        color: theme.muted
-                        font.pixelSize: 12
-                        Layout.preferredWidth: Math.min(200, implicitWidth + 4)
-                        elide: Text.ElideRight
+                    spacing: 3
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 10
+                        Text {
+                            text: modelData.label || ""
+                            textFormat: Text.PlainText
+                            color: hasRatio ? theme.text : theme.muted
+                            font.pixelSize: 12
+                            font.weight: hasRatio ? Font.Medium : Font.Normal
+                            Layout.preferredWidth: hasRatio ? Math.min(180, implicitWidth + 4) : Math.min(200, implicitWidth + 4)
+                            elide: Text.ElideRight
+                        }
+                        Text {
+                            Layout.fillWidth: true
+                            horizontalAlignment: hasRatio ? Text.AlignRight : Text.AlignLeft
+                            text: modelData.value || ""
+                            textFormat: Text.PlainText
+                            wrapMode: Text.WordWrap
+                            color: valColor
+                            font.family: hasRatio ? "monospace" : "Noto Sans"
+                            font.pixelSize: 12
+                            font.weight: (iTone !== "neutral" || hasRatio) ? Font.DemiBold : Font.Normal
+                        }
+                    }
+                    // Optional real resource gauge bar (for yaver-system metrics)
+                    Rectangle {
+                        visible: hasRatio
+                        Layout.fillWidth: true
+                        height: 8
+                        radius: 4
+                        color: theme.inputBg
+                        border.color: theme.borderSubtle
+                        clip: true
+                        Rectangle {
+                            height: parent.height
+                            radius: parent.radius
+                            width: Math.max(4, Math.round(parent.width * Math.max(0, Math.min(1, Number(modelData.ratio || 0)))))
+                            color: iTone === "danger" ? theme.danger
+                                : iTone === "warning" ? theme.warning
+                                : iTone === "success" ? theme.success : theme.accent
+                        }
                     }
                     Text {
+                        visible: !!(modelData.detail && String(modelData.detail).length > 0)
                         Layout.fillWidth: true
-                        text: modelData.value || ""
+                        text: String(modelData.detail || "")
                         textFormat: Text.PlainText
+                        color: theme.subtle
+                        font.pixelSize: 10
                         wrapMode: Text.WordWrap
-                        color: valColor
-                        font.pixelSize: 12
-                        font.weight: iTone !== "neutral" ? Font.DemiBold : Font.Normal
                     }
                 }
             }

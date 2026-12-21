@@ -214,6 +214,7 @@ Rectangle {
             Layout.fillWidth: true; Layout.fillHeight: true
             clip: true; spacing: 10; model: backend.chatModel
             cacheBuffer: 4000
+            property string activeVideoId: ""
             property bool followTail: true
             property bool _autoScrolling: false
             property bool _tailChanged: false
@@ -293,6 +294,9 @@ Rectangle {
                     || (modelData.text || "").indexOf("\n|") >= 0
                     || (modelData.text || "").indexOf("|") === 0
                     || (modelData.text || "").indexOf("```jarvis-") >= 0
+                    || (modelData.text || "").indexOf("```yaver-") >= 0
+                    || !!modelData.taskSummary
+                    || (!isUser && modelData.status === "Yanıtlanıyor" && ((modelData.progressText || "").length > 0 || (modelData.planSteps || []).length > 0))
                     || (modelData.text || "").indexOf("\n### ") >= 0)
                 readonly property bool hasCommand: !isUser && (modelData.text || "").includes("```")
                 readonly property bool isLongText: (modelData.text || "").length > 240
@@ -359,6 +363,9 @@ Rectangle {
                     ColumnLayout {
                         id: messageColumn
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 14; spacing: 8
+                        readonly property bool isResponding: !messageRow.isUser && modelData.status === "Yanıtlanıyor"
+                        readonly property bool hasProgressData: (modelData.progressText || "").length > 0 || (modelData.planSteps || []).length > 0
+                        readonly property bool showProgressStrip: isResponding && hasProgressData
                         RowLayout {
                             id: headerRow
                             spacing: 8
@@ -369,7 +376,7 @@ Rectangle {
                             }
                             Text { text: messageRow.isUser ? "Sen" : "Yaver"; color: messageRow.isUser ? theme.textSecondary : theme.accent; font.pixelSize: 11; font.weight: Font.DemiBold; font.letterSpacing: 0.6 }
                             Text { text: backend.displayMessageTime(modelData.time || ""); color: theme.subtle; font.pixelSize: 10 }
-                            Text { visible: (modelData.status || "").length > 0; text: modelData.status || ""; color: theme.muted; font.pixelSize: 10 }
+                            Text { objectName: "messageStatusLabel"; visible: (modelData.status || "").length > 0 && !messageColumn.showProgressStrip; text: modelData.status || ""; color: theme.muted; font.pixelSize: 10 }
                         }
                         readonly property bool hasStructuredWeather: (modelData.text || "").indexOf("```jarvis-weather") >= 0
                         WeatherCard {
@@ -545,20 +552,125 @@ Rectangle {
                             showSources: !!modelData.showSources && !(modelData.sourceSelection || []).length
                             explicitLinks: !!modelData.explicitLinks
                             verifiedSources: modelData.researchVerified ? (modelData.sources || []) : (modelData.sources || [])
+                            activeVideoId: history.activeVideoId
+                            onVideoPlayRequested: function(vid) {
+                                history.activeVideoId = vid
+                                if (typeof backend.setActiveVideoId === "function") backend.setActiveVideoId(vid)
+                            }
+                            onVideoStopRequested: function(vid) {
+                                if (history.activeVideoId === vid) history.activeVideoId = ""
+                                if (typeof backend.setActiveVideoId === "function") backend.setActiveVideoId("")
+                            }
                         }
-                        RowLayout {
-                            objectName: "toolProgressRow"
-                            visible: !messageRow.isUser && (modelData.progressText || "").length > 0
+                        TaskProgressStrip {
+                            objectName: "taskProgressStrip"
                             Layout.fillWidth: true
-                            spacing: 8
-                            UiBusy { running: parent.visible; Layout.preferredWidth: 18; Layout.preferredHeight: 18 }
-                            Text {
-                                Layout.fillWidth: true
-                                text: modelData.progressText || ""
-                                textFormat: Text.PlainText
-                                wrapMode: Text.WordWrap
-                                color: theme.accentSoft
-                                font.pixelSize: 13
+                            active: messageColumn.showProgressStrip
+                            statusText: messageColumn.showProgressStrip ? (modelData.progressText || "") : ""
+                            phaseLabel: messageColumn.showProgressStrip ? (modelData.progressPhase || "") : ""
+                            steps: messageColumn.showProgressStrip ? (modelData.planSteps || []) : []
+                            elapsedSeconds: (messageColumn.showProgressStrip && modelData.elapsedSeconds !== undefined) ? Number(modelData.elapsedSeconds) : -1
+                            cancellable: backend.busy
+                            onCancelRequested: backend.cancelCurrentResponse()
+                        }
+                        Rectangle {
+                            id: taskTransparencyCard
+                            objectName: "taskTransparencyCard"
+                            readonly property var ts: modelData.taskSummary || null
+                            readonly property bool hasContent: !messageRow.isUser && !!ts && (
+                                ((ts.completed_steps || []).length > 0)
+                                || ((ts.remaining_steps || []).length > 0)
+                                || ((ts.alternatives_tried || []).length > 0)
+                                || !!ts.can_resume
+                                || !!ts.has_side_effects
+                            )
+                            visible: hasContent && modelData.status !== "Yanıtlanıyor"
+                            Layout.fillWidth: true
+                            implicitHeight: visible ? (tsCol.implicitHeight + 20) : 0
+                            radius: theme.radiusControl
+                            color: theme.surfaceAlt
+                            border.color: (ts && (ts.status === "interrupted" || ts.status === "partial")) ? theme.warning : theme.border
+                            ColumnLayout {
+                                id: tsCol
+                                anchors.fill: parent; anchors.margins: 10
+                                spacing: 6
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: (taskTransparencyCard.ts && taskTransparencyCard.ts.status_label_tr) ? String(taskTransparencyCard.ts.status_label_tr) : "Görev Özeti"
+                                        textFormat: Text.PlainText
+                                        color: theme.text; font.pixelSize: 12; font.weight: Font.DemiBold
+                                    }
+                                    StatusBadge {
+                                        visible: !!(taskTransparencyCard.ts && taskTransparencyCard.ts.has_side_effects)
+                                        text: "Gerçekleşen işlem korunur"
+                                        tone: "warning"
+                                    }
+                                }
+                                Text {
+                                    visible: !!(taskTransparencyCard.ts && (taskTransparencyCard.ts.completed_steps || []).length > 0)
+                                    Layout.fillWidth: true
+                                    text: "Tamamlanan: " + ((taskTransparencyCard.ts && taskTransparencyCard.ts.completed_steps) ? taskTransparencyCard.ts.completed_steps.join(" · ") : "")
+                                    textFormat: Text.PlainText; wrapMode: Text.WordWrap
+                                    color: theme.success; font.pixelSize: 11
+                                }
+                                Text {
+                                    visible: !!(taskTransparencyCard.ts && (taskTransparencyCard.ts.current_step || "").length > 0)
+                                    Layout.fillWidth: true
+                                    text: "Kaldığı aşama: " + String((taskTransparencyCard.ts && taskTransparencyCard.ts.current_step) || "")
+                                    textFormat: Text.PlainText; wrapMode: Text.WordWrap
+                                    color: theme.accentSoft; font.pixelSize: 11
+                                }
+                                Text {
+                                    visible: !!(taskTransparencyCard.ts && (taskTransparencyCard.ts.remaining_steps || []).length > 0)
+                                    Layout.fillWidth: true
+                                    text: "Kalan: " + ((taskTransparencyCard.ts && taskTransparencyCard.ts.remaining_steps) ? taskTransparencyCard.ts.remaining_steps.join(" · ") : "")
+                                    textFormat: Text.PlainText; wrapMode: Text.WordWrap
+                                    color: theme.muted; font.pixelSize: 11
+                                }
+                                Text {
+                                    visible: !!(taskTransparencyCard.ts && (taskTransparencyCard.ts.alternatives_tried || []).length > 0)
+                                    Layout.fillWidth: true
+                                    text: {
+                                        var arr = (taskTransparencyCard.ts && taskTransparencyCard.ts.alternatives_tried) ? taskTransparencyCard.ts.alternatives_tried : []
+                                        var parts = []
+                                        for (var i = 0; i < arr.length; i++) {
+                                            parts.push(String(arr[i].note_tr || ((arr[i].failed_method || "") + " -> " + (arr[i].alternative || ""))))
+                                        }
+                                        return "Alternatif yöntem: " + parts.join("; ")
+                                    }
+                                    textFormat: Text.PlainText; wrapMode: Text.WordWrap
+                                    color: theme.textSecondary; font.pixelSize: 11
+                                }
+                                Text {
+                                    visible: !!(taskTransparencyCard.ts && (taskTransparencyCard.ts.resume_hint || "").length > 0)
+                                    Layout.fillWidth: true
+                                    text: String((taskTransparencyCard.ts && taskTransparencyCard.ts.resume_hint) || "")
+                                    textFormat: Text.PlainText; wrapMode: Text.WordWrap
+                                    color: theme.muted; font.pixelSize: 11
+                                }
+                                RowLayout {
+                                    visible: !!(taskTransparencyCard.ts && taskTransparencyCard.ts.can_resume)
+                                    Layout.fillWidth: true
+                                    spacing: 8
+                                    ActionButton {
+                                        objectName: "resumeCheckpointButton"
+                                        compact: true; primary: true
+                                        text: "Devam Et"
+                                        enabled: !backend.busy
+                                        onClicked: if (typeof backend.resumeTaskCheckpoint === "function") backend.resumeTaskCheckpoint(String((taskTransparencyCard.ts && taskTransparencyCard.ts.checkpoint_id) || ""))
+                                    }
+                                    ActionButton {
+                                        objectName: "cancelCheckpointButton"
+                                        compact: true; quiet: true
+                                        text: "İptal Et"
+                                        enabled: !backend.busy
+                                        onClicked: if (typeof backend.cancelTaskCheckpoint === "function") backend.cancelTaskCheckpoint(String((taskTransparencyCard.ts && taskTransparencyCard.ts.checkpoint_id) || ""))
+                                    }
+                                    Item { Layout.fillWidth: true }
+                                }
                             }
                         }
                         Loader {
@@ -579,7 +691,13 @@ Rectangle {
                             rowSpacing: 10; columnSpacing: 10
                             Repeater {
                                 model: modelData.images || []
-                                delegate: ImageCard { required property var modelData; imageData: modelData }
+                                delegate: ImageCard {
+                                    required property var modelData
+                                    required property int index
+                                    imageData: modelData
+                                    galleryImages: messageRow.modelData.images || []
+                                    galleryIndex: index
+                                }
                             }
                         }
                         ColumnLayout {

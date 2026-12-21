@@ -190,7 +190,7 @@ def _run(args, project: Path, runtime: Path) -> int:
         rules = os.environ.get("QT_LOGGING_RULES", "")
         if "qt.accessibility" not in rules:
             os.environ["QT_LOGGING_RULES"] = ";".join(filter(None, (rules, "qt.accessibility.atspi.warning=false")))
-    from PySide6.QtCore import QLockFile, QTimer, QUrl, Qt
+    from PySide6.QtCore import QCoreApplication, QLockFile, QTimer, QUrl, Qt
     from PySide6.QtGui import QFont
     from PySide6.QtQml import QQmlApplicationEngine
     from PySide6.QtQuickControls2 import QQuickStyle
@@ -200,6 +200,14 @@ def _run(args, project: Path, runtime: Path) -> int:
         from PySide6.QtGui import QGuiApplication as _QtAppClass
     from shiboken6 import delete
     from .controller import Controller
+
+    if os.environ.get("YAVER_DISABLE_WEBENGINE", "0") != "1" and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+        try:
+            QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
+            from PySide6.QtWebEngineQuick import QtWebEngineQuick
+            QtWebEngineQuick.initialize()
+        except Exception:
+            pass
 
     QQuickStyle.setStyle("Basic")
     app = _QtAppClass(sys.argv[:1])

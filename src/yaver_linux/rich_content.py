@@ -14,12 +14,15 @@ Provides:
 from __future__ import annotations
 
 import base64
+import hashlib
 from html import escape
+import ipaddress
 import json
 import math
 from pathlib import Path
 import re
 from typing import Any
+from urllib.parse import parse_qs, quote_plus, urlparse
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -364,8 +367,219 @@ _CHART_PALETTE = (
 )
 
 _ALLOWED_TONES = frozenset({"neutral", "success", "warning", "danger", "info"})
-_ALLOWED_CHART_TYPES = frozenset({"bar", "horizontal_bar", "line", "pie", "donut", "progress"})
+_ALLOWED_CHART_TYPES = frozenset({
+    "bar", "horizontal_bar", "line", "timeseries", "finance", "pie", "donut", "progress",
+})
 _NUMERIC_CELL_RE = re.compile(r'^[~≈<>+\-₺$€£%]?\s*\d[\d.,\s]*(?:\s*(?:%|GB|GiB|MB|MiB|KB|TB|GHz|MHz|W|°C|ms|sn|TL|USD|EUR|₺|\$|€))?$')
+
+_SAFE_LOCAL_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+_YOUTUBE_ID_RE = re.compile(r'^[A-Za-z0-9_-]{11}$')
+_VIMEO_ID_RE = re.compile(r'^\d{5,15}$')
+_TED_SLUG_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_/-]{1,140}$')
+
+_LANG_LABELS: dict[str, str] = {
+    "tr": "Türkçe",
+    "en": "İngilizce",
+    "de": "Almanca",
+    "fr": "Fransızca",
+    "es": "İspanyolca",
+    "ar": "Arapça",
+    "ru": "Rusça",
+    "ja": "Japonca",
+    "ko": "Korece",
+    "zh": "Çince",
+    "it": "İtalyanca",
+}
+
+_ALLOWED_CALC_MODES = frozenset({
+    "unit",
+    "currency_rate",
+    "percentage",
+    "loan_emi",
+    "compound",
+    "power_cost",
+    "download_time",
+    "bmi",
+    "tip_split",
+})
+
+_CALC_DEFAULT_TITLES: dict[str, str] = {
+    "unit": "Birim Dönüştürücü",
+    "currency_rate": "Döviz / Kur Hesaplayıcı",
+    "percentage": "Yüzde Hesaplayıcı",
+    "loan_emi": "Kredi Taksit Hesaplayıcı",
+    "compound": "Bileşik Getiri Hesaplayıcı",
+    "power_cost": "Elektrik Tüketim ve Maliyet",
+    "download_time": "İndirme Süresi Hesaplayıcı",
+    "bmi": "Vücut Kitle İndeksi (VKİ)",
+    "tip_split": "Hesap Bölüşüm ve Bahşiş",
+}
+
+_ALLOWED_UNIT_CATEGORIES = frozenset({"length", "weight", "temperature", "data", "speed"})
+_ALLOWED_UNITS_BY_CAT: dict[str, frozenset[str]] = {
+    "length": frozenset({"mm", "cm", "m", "km", "in", "ft", "mi"}),
+    "weight": frozenset({"mg", "g", "kg", "t", "oz", "lb"}),
+    "temperature": frozenset({"C", "F", "K"}),
+    "data": frozenset({"KB", "MB", "GB", "TB", "KiB", "MiB", "GiB", "TiB"}),
+    "speed": frozenset({"m/s", "km/h", "mph", "Mbps", "MB/s"}),
+}
+_ALLOWED_PERCENT_OPS = frozenset({"of", "increase", "decrease", "change"})
+
+
+def _clean_text(value: Any, max_len: int = 200) -> str:
+    if value is None or isinstance(value, (dict, list)):
+        return ""
+    s = str(value).replace("\x00", "").strip()
+    return s[:max_len]
+
+
+def _is_private_or_local_host(hostname: str) -> bool:
+    host = (hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return True
+    if host in ("localhost", "localhost.localdomain", "ip6-localhost", "0.0.0.0"):
+        return True
+    if host.endswith((".local", ".internal", ".localhost", ".home.arpa")):
+        return True
+    try:
+        ip = ipaddress.ip_address(host.strip("[]"))
+        return (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        )
+    except ValueError:
+        return "." not in host
+
+
+def _sanitize_http_url(url: Any, *, https_only: bool = False) -> str:
+    """Allow only safe public HTTP(S) URLs. Blocks javascript:, file:, data:, private/loopback IPs."""
+    raw = _clean_text(url, max_len=2048)
+    if not raw or any(ch.isspace() for ch in raw):
+        return ""
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return ""
+    scheme = (parsed.scheme or "").lower()
+    if https_only:
+        if scheme != "https":
+            return ""
+    elif scheme not in ("https", "http"):
+        return ""
+    if parsed.username or parsed.password:
+        return ""
+    host = (parsed.hostname or "").strip().lower()
+    if _is_private_or_local_host(host):
+        return ""
+    return raw
+
+
+def _sanitize_image_url(url: Any, *, allow_local: bool = True) -> str:
+    """Allow safe public raster image URLs (no SVG/SSRF) or verified non-sensitive local raster files."""
+    raw = _clean_text(url, max_len=2048)
+    if not raw:
+        return ""
+    low = raw.lower()
+    if low.startswith(("javascript:", "vbscript:", "data:", "blob:")):
+        return ""
+    if low.startswith("file://") or (allow_local and raw.startswith("/")):
+        if not allow_local:
+            return ""
+        try:
+            local_str = urlparse(raw).path if low.startswith("file://") else raw
+            p = Path(local_str).expanduser().resolve()
+            if any(part in _SENSITIVE_PREVIEW_PARTS for part in p.parts):
+                return ""
+            if p.suffix.lower() not in _SAFE_LOCAL_IMAGE_EXTS:
+                return ""
+            if not p.is_file():
+                return ""
+            return p.as_uri()
+        except Exception:
+            return ""
+    safe = _sanitize_http_url(raw, https_only=False)
+    if not safe:
+        return ""
+    path_low = (urlparse(safe).path or "").lower()
+    if path_low.endswith((".svg", ".svgz")):
+        return ""
+    return safe
+
+
+def sanitize_video_embed_url(url: Any) -> tuple[str, str, bool, str, str]:
+    """Validate and normalize a video URL into a privacy-safe HTTPS embed URL.
+
+    Returns `(embed_url, source_url, embed_allowed, provider, auto_thumbnail_url)`.
+    Only allowlisted HTTPS embed hosts are permitted:
+    - youtube-nocookie.com/embed/<id>
+    - youtube.com / youtu.be -> normalized to https://www.youtube-nocookie.com/embed/<id>?autoplay=0&rel=0
+    - player.vimeo.com/video/<id> / vimeo.com/<id> -> https://player.vimeo.com/video/<id>?autoplay=0&dnt=1
+    - embed.ted.com/talks/<slug>
+    """
+    safe = _sanitize_http_url(url, https_only=False)
+    if not safe:
+        return "", "", False, "", ""
+    parsed = urlparse(safe)
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or ""
+    query = parse_qs(parsed.query or "")
+
+    # 1. YouTube / youtu.be / youtube-nocookie.com
+    yt_id = ""
+    if host in ("youtu.be", "www.youtu.be"):
+        parts = [p for p in path.split("/") if p]
+        if parts:
+            yt_id = parts[0]
+    elif host in ("youtube.com", "www.youtube.com", "m.youtube.com", "youtube-nocookie.com", "www.youtube-nocookie.com"):
+        parts = [p for p in path.split("/") if p]
+        if parts and parts[0] in ("embed", "shorts", "live") and len(parts) >= 2:
+            yt_id = parts[1]
+        elif path == "/watch" or (parts and parts[0] == "watch"):
+            vals = query.get("v") or []
+            if vals:
+                yt_id = vals[0]
+    if yt_id:
+        if _YOUTUBE_ID_RE.fullmatch(yt_id):
+            embed_url = f"https://www.youtube-nocookie.com/embed/{yt_id}?autoplay=0&rel=0"
+            source_url = f"https://www.youtube.com/watch?v={yt_id}"
+            thumb_url = f"https://i.ytimg.com/vi/{yt_id}/hqdefault.jpg"
+            return embed_url, source_url, True, "youtube", thumb_url
+        return "", "", False, "", ""
+
+    # 2. Vimeo
+    vimeo_id = ""
+    if host == "player.vimeo.com":
+        parts = [p for p in path.split("/") if p]
+        if len(parts) >= 2 and parts[0] == "video":
+            vimeo_id = parts[1]
+    elif host in ("vimeo.com", "www.vimeo.com"):
+        parts = [p for p in path.split("/") if p]
+        if len(parts) == 1:
+            vimeo_id = parts[0]
+    if vimeo_id:
+        if _VIMEO_ID_RE.fullmatch(vimeo_id):
+            embed_url = f"https://player.vimeo.com/video/{vimeo_id}?autoplay=0&dnt=1"
+            source_url = f"https://vimeo.com/{vimeo_id}"
+            return embed_url, source_url, True, "vimeo", ""
+        return "", "", False, "", ""
+
+    # 3. TED Talks embed
+    if host == "embed.ted.com":
+        parts = [p for p in path.split("/") if p]
+        if len(parts) >= 2 and parts[0] == "talks":
+            slug = "/".join(parts[1:])
+            if ".." not in slug and _TED_SLUG_RE.fullmatch(slug):
+                embed_url = f"https://embed.ted.com/talks/{slug}"
+                source_url = f"https://www.ted.com/talks/{slug}"
+                return embed_url, source_url, True, "ted", ""
+        return "", "", False, "", ""
+
+    # Unknown but valid public HTTPS/HTTP video page -> external browser fallback only
+    return "", safe, False, "external", ""
 
 
 def _safe_float(value: Any) -> float | None:
@@ -407,22 +621,28 @@ def _format_num(value: float, unit: str = "") -> str:
     return f"{txt} {unit}".strip() if unit else txt
 
 
-def validate_chart_payload(raw_json: str) -> dict[str, Any] | None:
-    """Strictly validate a `yaver-chart` JSON payload. Never executes code or accepts NaN/Inf."""
+def validate_chart_payload(raw_json: str, *, force_type: str = "") -> dict[str, Any] | None:
+    """Strictly validate a `yaver-chart` / `yaver-finance` JSON payload. Never executes code or accepts NaN/Inf."""
     try:
         data = json.loads(raw_json)
     except Exception:
         return None
     if not isinstance(data, dict):
         return None
-    ctype = str(data.get("type") or data.get("chartType") or "bar").strip().lower()
+    ctype = (force_type or str(data.get("type") or data.get("chartType") or "bar")).strip().lower()
+    if ctype == "time_series":
+        ctype = "timeseries"
     if ctype not in _ALLOWED_CHART_TYPES:
         ctype = "bar"
-    title = str(data.get("title") or "").strip()[:140]
-    subtitle = str(data.get("subtitle") or "").strip()[:200]
-    unit = str(data.get("unit") or "").strip()[:24]
+    title = _clean_text(data.get("title"), 140)
+    subtitle = _clean_text(data.get("subtitle"), 200)
+    unit = _clean_text(data.get("unit") or data.get("currency"), 24)
+    symbol = _clean_text(data.get("symbol") or data.get("ticker"), 32)
+    currency = _clean_text(data.get("currency"), 16)
+    period = _clean_text(data.get("period") or data.get("range"), 32)
+    as_of = _clean_text(data.get("asOf") or data.get("timestamp") or data.get("updatedAt"), 48)
 
-    raw_items = data.get("items") or data.get("data") or []
+    raw_items = data.get("items") or data.get("data") or data.get("points") or data.get("series") or []
     if not isinstance(raw_items, list) or not raw_items:
         # Support `{labels: [...], values: [...]}` shorthand cleanly
         labels = data.get("labels")
@@ -430,19 +650,29 @@ def validate_chart_payload(raw_json: str) -> dict[str, Any] | None:
         if isinstance(labels, list) and isinstance(values, list) and labels and len(labels) == len(values):
             raw_items = [{"label": l, "value": v} for l, v in zip(labels, values)]
         else:
-            return None
+            raw_items = []
 
+    max_points = 48 if ctype in ("timeseries", "finance", "line") else 20
     items: list[dict[str, Any]] = []
-    for idx, item in enumerate(raw_items[:20]):
+    for idx, item in enumerate(raw_items[:max_points]):
         if not isinstance(item, dict):
             continue
-        label = str(item.get("label") or item.get("name") or f"Öğe {idx + 1}").strip()[:80]
-        val = _safe_float(item.get("value"))
+        label = _clean_text(
+            item.get("label") or item.get("name") or item.get("date") or item.get("time") or item.get("x") or f"Öğe {idx + 1}",
+            80,
+        )
+        val = _safe_float(
+            item.get("value") if "value" in item else (
+                item.get("price") if "price" in item else (
+                    item.get("close") if "close" in item else item.get("y")
+                )
+            )
+        )
         if val is None:
             continue
         max_v = _safe_float(item.get("max"))
-        tone = str(item.get("tone") or "").strip().lower()
-        color_override = str(item.get("color") or "").strip()
+        tone = _clean_text(item.get("tone"), 16).lower()
+        color_override = _clean_text(item.get("color"), 16)
         if not re.fullmatch(r'#[0-9a-fA-F]{6}', color_override):
             color_override = {
                 "success": "#3EB472",
@@ -453,16 +683,31 @@ def validate_chart_payload(raw_json: str) -> dict[str, Any] | None:
         items.append({
             "label": label,
             "value": round(val, 4),
-            "displayValue": str(item.get("displayValue") or _format_num(val, unit))[:40],
+            "displayValue": _clean_text(item.get("displayValue"), 40) or _format_num(val, currency or unit),
             "color": color_override,
             "max": round(max_v, 4) if (max_v is not None and max_v > 0) else 0.0,
-            "note": str(item.get("note") or "").strip()[:80],
+            "note": _clean_text(item.get("note"), 80),
         })
 
-    if not items:
+    # Finance metadata (price, change, changePct, direction)
+    current_price = _safe_float(data.get("price") if "price" in data else data.get("currentPrice"))
+    if current_price is None and ctype == "finance" and items:
+        current_price = items[-1]["value"]
+    change_val = _safe_float(data.get("change"))
+    change_pct = _safe_float(data.get("changePct") if "changePct" in data else data.get("changePercent"))
+
+    if ctype == "finance" and len(items) >= 2:
+        first_v = items[0]["value"]
+        last_v = items[-1]["value"]
+        if change_val is None:
+            change_val = round(last_v - first_v, 4)
+        if change_pct is None and abs(first_v) > 1e-9:
+            change_pct = round(((last_v - first_v) / abs(first_v)) * 100.0, 2)
+
+    if not items and not (ctype == "finance" and current_price is not None):
         return None
 
-    values = [it["value"] for it in items]
+    values = [it["value"] for it in items] if items else [current_price]
     # Pie/donut charts cannot meaningfully render negative or all-zero totals -> switch safely to bar
     if ctype in ("pie", "donut") and (any(v < 0 for v in values) or sum(values) <= 0):
         ctype = "bar"
@@ -478,15 +723,56 @@ def validate_chart_payload(raw_json: str) -> dict[str, Any] | None:
         it["ratio"] = max(0.0, min(1.0, abs(it["value"]) / max(denom, 1e-9)))
         it["sharePct"] = round((max(0.0, it["value"]) / total_v) * 100.0, 1) if total_v > 0 else 0.0
 
+    # Finance display & trend direction
+    direction = "flat"
+    trend_probe = change_pct if change_pct is not None else change_val
+    if trend_probe is not None:
+        if trend_probe > 1e-9:
+            direction = "up"
+        elif trend_probe < -1e-9:
+            direction = "down"
+
+    change_display = ""
+    if change_pct is not None:
+        sign = "+" if change_pct > 0 else ("-" if change_pct < 0 else "")
+        pct_str = f"{abs(change_pct):.2f}".replace(".", ",")
+        change_display = f"{sign}%{pct_str}"
+        if change_val is not None:
+            c_sign = "+" if change_val > 0 else ("-" if change_val < 0 else "")
+            change_display = f"{c_sign}{_format_num(abs(change_val), currency or unit)} ({change_display})"
+    elif change_val is not None:
+        c_sign = "+" if change_val > 0 else ("-" if change_val < 0 else "")
+        change_display = f"{c_sign}{_format_num(abs(change_val), currency or unit)}"
+
+    display_price = ""
+    if current_price is not None:
+        display_price = _clean_text(data.get("displayPrice"), 40) or _format_num(current_price, currency or unit)
+
+    default_title = (f"{symbol} Piyasa Özeti" if symbol else "Finans Grafiği") if ctype == "finance" else (
+        "Zaman Serisi Grafiği" if ctype == "timeseries" else "Veri Grafiği"
+    )
+
     return {
         "type": "chart",
         "code": False,
         "text": "",
         "language": "",
         "chartType": ctype,
-        "title": title or "Veri Grafiği",
+        "title": title or default_title,
         "subtitle": subtitle,
         "unit": unit,
+        "symbol": symbol,
+        "currency": currency,
+        "period": period,
+        "asOf": as_of,
+        "currentPrice": round(current_price, 4) if current_price is not None else 0.0,
+        "hasPrice": current_price is not None,
+        "displayPrice": display_price,
+        "change": round(change_val, 4) if change_val is not None else 0.0,
+        "changePct": round(change_pct, 2) if change_pct is not None else 0.0,
+        "hasChange": (change_pct is not None or change_val is not None),
+        "changeDirection": direction,
+        "changeDisplay": change_display,
         "minValue": round(min_v, 4),
         "maxValue": round(scale_max, 4),
         "hasNegative": any(v < 0 for v in values),
@@ -543,55 +829,85 @@ def validate_info_card_payload(raw_json: str) -> dict[str, Any] | None:
 
 
 def validate_weather_card_payload(raw_json: str) -> dict[str, Any] | None:
-    """Parse and validate a `jarvis-weather` structured forecast card payload."""
+    """Parse and validate a `yaver-weather` / `jarvis-weather` structured forecast card payload."""
     try:
         data = json.loads(raw_json)
     except (ValueError, TypeError):
         return None
     if not isinstance(data, dict):
         return None
-    location = str(data.get("location") or "").strip()[:120]
-    horizon = str(data.get("horizon") or "").strip()[:80]
-    provider = str(data.get("provider") or "").strip()[:60]
+    location = _clean_text(data.get("location"), 120)
+    horizon = _clean_text(data.get("horizon"), 80)
+    provider = _clean_text(data.get("provider"), 60)
     cached = bool(data.get("cached", False))
     raw_cur = data.get("current") if isinstance(data.get("current"), dict) else {}
     current = {
-        "temp": str(raw_cur.get("temp") or "").strip()[:32],
-        "feelsLike": str(raw_cur.get("feelsLike") or "").strip()[:32],
-        "condition": str(raw_cur.get("condition") or "").strip()[:64],
-        "icon": str(raw_cur.get("icon") or "🌤️").strip()[:8],
-        "wind": str(raw_cur.get("wind") or "").strip()[:32],
-        "humidity": str(raw_cur.get("humidity") or "").strip()[:16],
+        "temp": _clean_text(raw_cur.get("temp"), 32),
+        "feelsLike": _clean_text(raw_cur.get("feelsLike"), 32),
+        "condition": _clean_text(raw_cur.get("condition"), 64),
+        "icon": _clean_text(raw_cur.get("icon") or "🌤️", 8) or "🌤️",
+        "wind": _clean_text(raw_cur.get("wind"), 32),
+        "humidity": _clean_text(raw_cur.get("humidity"), 16),
     } if raw_cur else {}
-    days: list[dict[str, Any]] = []
-    for entry in (data.get("days") or [])[:16]:
+
+    hourly: list[dict[str, Any]] = []
+    raw_hourly = data.get("hourly") if isinstance(data.get("hourly"), list) else []
+    for entry in raw_hourly[:24]:
         if not isinstance(entry, dict):
             continue
-        day_lbl = str(entry.get("day") or "").strip()[:48]
+        hr_time = _clean_text(entry.get("time") or entry.get("hour") or entry.get("label"), 16)
+        raw_temp = entry.get("temp")
+        if isinstance(raw_temp, (int, float)) and not isinstance(raw_temp, bool) and math.isfinite(float(raw_temp)):
+            hr_temp = f"{round(float(raw_temp))}°C"
+        else:
+            hr_temp = _clean_text(raw_temp, 24)
+        if not hr_time or not hr_temp:
+            continue
+        p_val = entry.get("precipProb") if "precipProb" in entry else entry.get("precip")
+        try:
+            p_int = max(0, min(100, int(round(float(p_val))))) if p_val is not None and not isinstance(p_val, bool) else -1
+        except (ValueError, TypeError):
+            p_int = -1
+        hourly.append({
+            "time": hr_time,
+            "icon": _clean_text(entry.get("icon") or "🌤️", 8) or "🌤️",
+            "temp": hr_temp,
+            "precipProb": p_int,
+            "condition": _clean_text(entry.get("condition"), 48),
+            "wind": _clean_text(entry.get("wind"), 24),
+        })
+
+    days: list[dict[str, Any]] = []
+    raw_days = data.get("days") if isinstance(data.get("days"), list) else []
+    for entry in raw_days[:16]:
+        if not isinstance(entry, dict):
+            continue
+        day_lbl = _clean_text(entry.get("day"), 48)
         if not day_lbl:
             continue
         prob_val = entry.get("precipProb")
         try:
-            prob_int = int(prob_val) if prob_val is not None else -1
+            prob_int = max(0, min(100, int(round(float(prob_val))))) if prob_val is not None and not isinstance(prob_val, bool) else -1
         except (ValueError, TypeError):
             prob_int = -1
         try:
-            snow_cm = round(float(entry.get("snowfallCm") or 0.0), 1)
+            snow_val = float(entry.get("snowfallCm") or 0.0)
+            snow_cm = round(snow_val, 1) if math.isfinite(snow_val) and snow_val >= 0 else 0.0
         except (ValueError, TypeError):
             snow_cm = 0.0
         days.append({
             "day": day_lbl,
-            "date": str(entry.get("date") or "").strip()[:16],
-            "icon": str(entry.get("icon") or "🌤️").strip()[:8],
-            "condition": str(entry.get("condition") or "").strip()[:64],
-            "tempMin": str(entry.get("tempMin") or "").strip()[:24],
-            "tempMax": str(entry.get("tempMax") or "—").strip()[:24],
+            "date": _clean_text(entry.get("date"), 16),
+            "icon": _clean_text(entry.get("icon") or "🌤️", 8) or "🌤️",
+            "condition": _clean_text(entry.get("condition"), 64),
+            "tempMin": _clean_text(entry.get("tempMin"), 24),
+            "tempMax": _clean_text(entry.get("tempMax") or "—", 24) or "—",
             "precipProb": prob_int,
             "snowfallCm": snow_cm,
             "isSnow": bool(entry.get("isSnow", False)),
-            "windMax": str(entry.get("windMax") or "").strip()[:32],
+            "windMax": _clean_text(entry.get("windMax"), 32),
         })
-    if not days and not current.get("temp"):
+    if not days and not hourly and not current.get("temp"):
         return None
     return {
         "type": "weather",
@@ -603,7 +919,650 @@ def validate_weather_card_payload(raw_json: str) -> dict[str, Any] | None:
         "provider": provider,
         "cached": cached,
         "current": current,
+        "hourly": hourly,
         "days": days,
+    }
+
+
+def validate_compare_payload(raw_json: str) -> dict[str, Any] | None:
+    """Strictly validate a `yaver-compare` visual product/technology comparison payload."""
+    try:
+        data = json.loads(raw_json)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw_products = data.get("products") or data.get("items") or []
+    if not isinstance(raw_products, list) or not raw_products:
+        return None
+
+    winner_name = _clean_text(data.get("winner"), 80)
+    products: list[dict[str, Any]] = []
+    for entry in raw_products[:6]:
+        if not isinstance(entry, dict):
+            continue
+        name = _clean_text(entry.get("name") or entry.get("title"), 80)
+        if not name:
+            continue
+        img_url = _sanitize_image_url(entry.get("imageUrl") or entry.get("image") or entry.get("thumbnailUrl"))
+        src_url = _sanitize_http_url(entry.get("url") or entry.get("sourceUrl"))
+        price = _clean_text(entry.get("price"), 40)
+        rating_raw = entry.get("rating")
+        rating_num = _safe_float(rating_raw)
+        if rating_num is not None and 0.0 <= rating_num <= 10.0:
+            rating = f"{rating_num:.1f}".replace(".", ",")
+        else:
+            rating = _clean_text(rating_raw, 24)
+        badge = _clean_text(entry.get("badge"), 40)
+        tone = _clean_text(entry.get("tone") or "neutral", 16).lower()
+        if tone not in _ALLOWED_TONES:
+            tone = "neutral"
+
+        specs: list[dict[str, str]] = []
+        raw_specs = entry.get("specs") or entry.get("features") or []
+        if isinstance(raw_specs, dict):
+            for k, v in list(raw_specs.items())[:12]:
+                kl = _clean_text(k, 60)
+                vl = _clean_text(v, 140)
+                if kl and vl:
+                    specs.append({"label": kl, "value": vl})
+        elif isinstance(raw_specs, list):
+            for sp in raw_specs[:12]:
+                if isinstance(sp, dict):
+                    kl = _clean_text(sp.get("label") or sp.get("key"), 60)
+                    vl = _clean_text(sp.get("value"), 140)
+                    if kl and vl:
+                        specs.append({"label": kl, "value": vl})
+
+        pros = [_clean_text(p, 120) for p in (entry.get("pros") or [])[:8] if _clean_text(p, 120)] if isinstance(entry.get("pros"), list) else []
+        cons = [_clean_text(c, 120) for c in (entry.get("cons") or [])[:8] if _clean_text(c, 120)] if isinstance(entry.get("cons"), list) else []
+        is_winner = bool(entry.get("isWinner", False)) or (bool(winner_name) and winner_name.casefold() == name.casefold())
+
+        products.append({
+            "name": name,
+            "imageUrl": img_url,
+            "url": src_url,
+            "price": price,
+            "rating": rating,
+            "badge": badge or ("Önerilen" if is_winner else ""),
+            "tone": "success" if is_winner and tone == "neutral" else tone,
+            "isWinner": is_winner,
+            "specs": specs,
+            "pros": pros,
+            "cons": cons,
+        })
+
+    if not products:
+        return None
+
+    feature_rows: list[dict[str, Any]] = []
+    raw_rows = data.get("featureRows") or data.get("rows") or []
+    if isinstance(raw_rows, list):
+        for r in raw_rows[:16]:
+            if not isinstance(r, dict):
+                continue
+            lbl = _clean_text(r.get("label") or r.get("feature"), 60)
+            vals = r.get("values")
+            if lbl and isinstance(vals, list) and vals:
+                clean_vals = [_clean_text(v, 120) for v in vals[:len(products)]]
+                while len(clean_vals) < len(products):
+                    clean_vals.append("—")
+                feature_rows.append({"label": lbl, "values": clean_vals})
+
+    return {
+        "type": "compare",
+        "code": False,
+        "text": "",
+        "language": "",
+        "title": _clean_text(data.get("title"), 140) or "Karşılaştırma",
+        "subtitle": _clean_text(data.get("subtitle"), 200),
+        "winner": winner_name,
+        "verdict": _clean_text(data.get("verdict") or data.get("recommendation") or data.get("winnerNote"), 400),
+        "products": products,
+        "featureRows": feature_rows,
+    }
+
+
+def validate_news_payload(raw_json: str) -> dict[str, Any] | None:
+    """Strictly validate a `yaver-news` visual news & verified source cards payload."""
+    try:
+        data = json.loads(raw_json)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw_items = data.get("items") or data.get("articles") or []
+    if not isinstance(raw_items, list) or not raw_items:
+        return None
+
+    items: list[dict[str, str]] = []
+    for entry in raw_items[:12]:
+        if not isinstance(entry, dict):
+            continue
+        title = _clean_text(entry.get("title") or entry.get("headline"), 180)
+        url = _sanitize_http_url(entry.get("url") or entry.get("link"))
+        if not title or not url:
+            continue
+        host = (urlparse(url).hostname or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        source = _clean_text(entry.get("source") or entry.get("publisher") or entry.get("domain"), 80) or host
+        published = _clean_text(entry.get("published") or entry.get("publishedAt") or entry.get("date"), 48)
+        summary = _clean_text(entry.get("summary") or entry.get("snippet") or entry.get("description"), 360)
+        thumb = _sanitize_image_url(entry.get("thumbnailUrl") or entry.get("imageUrl") or entry.get("image"), allow_local=False)
+        category = _clean_text(entry.get("category") or entry.get("badge"), 40)
+        items.append({
+            "title": title,
+            "source": source,
+            "domain": host,
+            "published": published,
+            "summary": summary,
+            "thumbnailUrl": thumb,
+            "url": url,
+            "category": category,
+        })
+
+    if not items:
+        return None
+    return {
+        "type": "news",
+        "code": False,
+        "text": "",
+        "language": "",
+        "title": _clean_text(data.get("title"), 140) or "Güncel Haberler",
+        "subtitle": _clean_text(data.get("subtitle"), 200),
+        "items": items,
+    }
+
+
+def _validate_single_video_dict(data: dict[str, Any]) -> dict[str, Any] | None:
+    if not isinstance(data, dict):
+        return None
+    candidate_embed = data.get("embedUrl") or ""
+    candidate_source = data.get("url") or data.get("sourceUrl") or ""
+
+    embed_url, source_url, embed_allowed, provider, auto_thumb = "", "", False, "", ""
+    if candidate_embed:
+        embed_url, source_url, embed_allowed, provider, auto_thumb = sanitize_video_embed_url(candidate_embed)
+    if not embed_allowed and candidate_source:
+        e2, s2, ok2, p2, t2 = sanitize_video_embed_url(candidate_source)
+        if ok2:
+            embed_url, source_url, embed_allowed, provider, auto_thumb = e2, s2, ok2, p2, t2
+        elif s2 and not source_url:
+            source_url, provider = s2, p2 or "external"
+    elif candidate_source:
+        safe_src = _sanitize_http_url(candidate_source)
+        if safe_src:
+            source_url = safe_src
+
+    if not source_url and not embed_url:
+        return None
+
+    title = _clean_text(data.get("title"), 180) or "Video"
+    channel = _clean_text(data.get("channel") or data.get("author") or data.get("creator"), 100)
+    duration = _clean_text(data.get("duration"), 24)
+    published = _clean_text(data.get("published") or data.get("publishedAt") or data.get("date"), 48)
+    summary = _clean_text(data.get("summary") or data.get("description"), 300)
+
+    lang_raw = _clean_text(data.get("lang") or data.get("language"), 16).lower()
+    lang_code = re.split(r'[-_]', lang_raw)[0] if lang_raw else ""
+    if lang_code and not re.fullmatch(r'[a-z]{2,3}', lang_code):
+        lang_code = ""
+    lang_label = _LANG_LABELS.get(lang_code, lang_code.upper() if lang_code else "")
+    requested_lang = _clean_text(data.get("requestedLang"), 12).lower()
+    if requested_lang and not re.fullmatch(r'[a-z]{2,3}', requested_lang):
+        requested_lang = ""
+    language_verified = bool(data.get("languageVerified", False))
+
+    thumb = _sanitize_image_url(
+        data.get("thumbnailUrl") or data.get("thumbnail") or data.get("posterUrl") or data.get("image"),
+        allow_local=False,
+    )
+    if not thumb and auto_thumb:
+        thumb = auto_thumb
+
+    id_seed = f"{embed_url or source_url}|{title}".encode("utf-8", errors="ignore")
+    video_id = "vid_" + hashlib.sha256(id_seed).hexdigest()[:12]
+
+    provider_label = {
+        "youtube": "YouTube (Gizlilik Modu)",
+        "vimeo": "Vimeo",
+        "ted": "TED",
+    }.get(provider, "Harici Video")
+
+    return {
+        "type": "video",
+        "code": False,
+        "text": "",
+        "language": "",
+        "videoId": video_id,
+        "title": title,
+        "channel": channel,
+        "duration": duration,
+        "published": published,
+        "summary": summary,
+        "lang": lang_code,
+        "langLabel": lang_label,
+        "requestedLang": requested_lang,
+        "languageVerified": language_verified,
+        "thumbnailUrl": thumb,
+        "sourceUrl": source_url or embed_url,
+        "embedUrl": embed_url if embed_allowed else "",
+        "embedAllowed": bool(embed_allowed and embed_url),
+        "provider": provider or "external",
+        "providerLabel": provider_label,
+    }
+
+
+def validate_video_payload(raw_json: str) -> dict[str, Any] | None:
+    """Strictly validate a single `yaver-video` payload with allowlisted HTTPS embed sanitization."""
+    try:
+        data = json.loads(raw_json)
+    except Exception:
+        return None
+    if isinstance(data, dict):
+        return _validate_single_video_dict(data)
+    return None
+
+
+def validate_video_list_payload(raw_json: str) -> list[dict[str, Any]]:
+    """Validate either a single video object or `{videos: [...]}` / `[...]` array (up to 6)."""
+    try:
+        data = json.loads(raw_json)
+    except Exception:
+        return []
+    if isinstance(data, dict):
+        if isinstance(data.get("videos") or data.get("items"), list):
+            raw_list = data.get("videos") or data.get("items") or []
+            out: list[dict[str, Any]] = []
+            for entry in raw_list[:6]:
+                v = _validate_single_video_dict(entry) if isinstance(entry, dict) else None
+                if v is not None:
+                    out.append(v)
+            return out
+        single = _validate_single_video_dict(data)
+        return [single] if single is not None else []
+    if isinstance(data, list):
+        out = []
+        for entry in data[:6]:
+            v = _validate_single_video_dict(entry) if isinstance(entry, dict) else None
+            if v is not None:
+                out.append(v)
+        return out
+    return []
+
+
+def _clamped_float(val: Any, default: float, lo: float, hi: float) -> float:
+    f = _safe_float(val)
+    if f is None:
+        return default
+    return max(lo, min(hi, f))
+
+
+def validate_calc_payload(raw_json: str) -> dict[str, Any] | None:
+    """Strictly validate a declarative `yaver-calc` payload. ZERO arbitrary JS/formulas/eval."""
+    try:
+        data = json.loads(raw_json)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    # Reject explicit code/expression injection attempts
+    for forbidden in ("eval", "js", "javascript", "script", "code", "formula", "expression", "qml"):
+        if forbidden in data and data.get(forbidden):
+            return None
+    mode = _clean_text(data.get("mode") or data.get("type"), 32).lower()
+    if mode not in _ALLOWED_CALC_MODES:
+        return None
+
+    raw_def = data.get("defaults") if isinstance(data.get("defaults"), dict) else data
+    title = _clean_text(data.get("title"), 120) or _CALC_DEFAULT_TITLES[mode]
+    subtitle = _clean_text(data.get("subtitle"), 200)
+    note = _clean_text(data.get("note"), 240)
+    currency = _clean_text(raw_def.get("currency") or data.get("currency") or "₺", 8) or "₺"
+
+    defaults: dict[str, Any] = {}
+    if mode == "unit":
+        cat = _clean_text(raw_def.get("category") or "length", 24).lower()
+        if cat not in _ALLOWED_UNIT_CATEGORIES:
+            cat = "length"
+        allowed_u = _ALLOWED_UNITS_BY_CAT[cat]
+        default_pair = {
+            "length": ("km", "m"),
+            "weight": ("kg", "lb"),
+            "temperature": ("C", "F"),
+            "data": ("GB", "MB"),
+            "speed": ("Mbps", "MB/s"),
+        }[cat]
+        from_u = _clean_text(raw_def.get("fromUnit"), 12)
+        to_u = _clean_text(raw_def.get("toUnit"), 12)
+        if from_u not in allowed_u:
+            from_u = default_pair[0]
+        if to_u not in allowed_u:
+            to_u = default_pair[1]
+        defaults = {
+            "category": cat,
+            "fromUnit": from_u,
+            "toUnit": to_u,
+            "value": _clamped_float(raw_def.get("value"), 1.0, -1e9, 1e9),
+        }
+    elif mode == "currency_rate":
+        from_c = re.sub(r'[^A-Za-z₺$€£]', '', _clean_text(raw_def.get("fromCurrency") or "USD", 8))[:6] or "USD"
+        to_c = re.sub(r'[^A-Za-z₺$€£]', '', _clean_text(raw_def.get("toCurrency") or "TRY", 8))[:6] or "TRY"
+        defaults = {
+            "amount": _clamped_float(raw_def.get("amount"), 100.0, 0.0, 1e12),
+            "rate": _clamped_float(raw_def.get("rate"), 1.0, 1e-6, 1e9),
+            "fromCurrency": from_c,
+            "toCurrency": to_c,
+        }
+    elif mode == "percentage":
+        op = _clean_text(raw_def.get("operation") or "of", 16).lower()
+        if op not in _ALLOWED_PERCENT_OPS:
+            op = "of"
+        defaults = {
+            "base": _clamped_float(raw_def.get("base"), 1000.0, -1e12, 1e12),
+            "percent": _clamped_float(raw_def.get("percent"), 18.0, -10000.0, 10000.0),
+            "operation": op,
+        }
+    elif mode == "loan_emi":
+        defaults = {
+            "principal": _clamped_float(raw_def.get("principal"), 100000.0, 1.0, 1e12),
+            "annualRate": _clamped_float(
+                raw_def.get("annualRate") if "annualRate" in raw_def else (
+                    (_safe_float(raw_def.get("monthlyRate")) or 3.0) * 12.0 if "monthlyRate" in raw_def else 36.0
+                ),
+                36.0, 0.0, 500.0,
+            ),
+            "months": int(round(_clamped_float(raw_def.get("months"), 12.0, 1.0, 600.0))),
+            "currency": currency,
+        }
+    elif mode == "compound":
+        defaults = {
+            "principal": _clamped_float(raw_def.get("principal"), 10000.0, 0.0, 1e12),
+            "annualRate": _clamped_float(raw_def.get("annualRate"), 25.0, 0.0, 500.0),
+            "years": _clamped_float(raw_def.get("years"), 3.0, 0.1, 100.0),
+            "compoundsPerYear": int(round(_clamped_float(raw_def.get("compoundsPerYear"), 12.0, 1.0, 365.0))),
+            "monthlyContribution": _clamped_float(raw_def.get("monthlyContribution"), 0.0, 0.0, 1e9),
+            "currency": currency,
+        }
+    elif mode == "power_cost":
+        defaults = {
+            "watts": _clamped_float(raw_def.get("watts"), 500.0, 0.1, 1e6),
+            "hoursPerDay": _clamped_float(raw_def.get("hoursPerDay"), 4.0, 0.0, 24.0),
+            "days": int(round(_clamped_float(raw_def.get("days"), 30.0, 1.0, 366.0))),
+            "kwhPrice": _clamped_float(raw_def.get("kwhPrice"), 3.5, 0.0, 1000.0),
+            "currency": currency,
+        }
+    elif mode == "download_time":
+        su = _clean_text(raw_def.get("sizeUnit") or "GB", 8).upper()
+        if su not in ("MB", "GB", "TB"):
+            su = "GB"
+        defaults = {
+            "sizeValue": _clamped_float(raw_def.get("sizeValue"), 50.0, 0.01, 1e6),
+            "sizeUnit": su,
+            "speedMbps": _clamped_float(raw_def.get("speedMbps"), 100.0, 0.1, 1e6),
+        }
+    elif mode == "bmi":
+        defaults = {
+            "weightKg": _clamped_float(raw_def.get("weightKg"), 75.0, 10.0, 400.0),
+            "heightCm": _clamped_float(raw_def.get("heightCm"), 175.0, 50.0, 260.0),
+        }
+    elif mode == "tip_split":
+        defaults = {
+            "bill": _clamped_float(raw_def.get("bill"), 1200.0, 0.0, 1e9),
+            "tipPercent": _clamped_float(raw_def.get("tipPercent"), 10.0, 0.0, 100.0),
+            "people": int(round(_clamped_float(raw_def.get("people"), 2.0, 1.0, 100.0))),
+            "currency": currency,
+        }
+
+    return {
+        "type": "calc",
+        "code": False,
+        "text": "",
+        "language": "",
+        "mode": mode,
+        "title": title,
+        "subtitle": subtitle,
+        "note": note,
+        "defaults": defaults,
+    }
+
+
+def validate_map_payload(raw_json: str) -> dict[str, Any] | None:
+    """Strictly validate a `yaver-map` location/route card payload with safe OpenStreetMap links."""
+    try:
+        data = json.loads(raw_json)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    title = _clean_text(data.get("title"), 140)
+    location = _clean_text(data.get("location") or data.get("place"), 140)
+    origin = _clean_text(data.get("origin") or data.get("from"), 140)
+    destination = _clean_text(data.get("destination") or data.get("to"), 140)
+    distance = _clean_text(data.get("distance"), 48)
+    duration = _clean_text(data.get("duration"), 48)
+    travel_mode = _clean_text(data.get("mode") or data.get("travelMode"), 32)
+    note = _clean_text(data.get("note") or data.get("summary"), 300)
+
+    lat = _safe_float(data.get("lat") if "lat" in data else data.get("latitude"))
+    lon = _safe_float(data.get("lon") if "lon" in data else data.get("longitude"))
+    if lat is not None and not (-90.0 <= lat <= 90.0):
+        lat = None
+    if lon is not None and not (-180.0 <= lon <= 180.0):
+        lon = None
+    has_coords = lat is not None and lon is not None
+
+    dest_lat = _safe_float(data.get("destLat"))
+    dest_lon = _safe_float(data.get("destLon"))
+    if dest_lat is not None and not (-90.0 <= dest_lat <= 90.0):
+        dest_lat = None
+    if dest_lon is not None and not (-180.0 <= dest_lon <= 180.0):
+        dest_lon = None
+    has_dest_coords = dest_lat is not None and dest_lon is not None
+
+    zoom_f = _safe_float(data.get("zoom"))
+    zoom = max(1, min(19, int(round(zoom_f)))) if zoom_f is not None else 13
+
+    waypoints: list[str] = []
+    if isinstance(data.get("waypoints"), list):
+        for wp in data["waypoints"][:10]:
+            w_txt = _clean_text(wp, 100)
+            if w_txt:
+                waypoints.append(w_txt)
+
+    if not has_coords and not location and not origin and not destination:
+        return None
+
+    # Validate or synthesize safe OpenStreetMap HTTPS URL ONLY
+    map_url = ""
+    raw_url = _sanitize_http_url(data.get("mapUrl") or data.get("url"), https_only=True)
+    if raw_url:
+        h = (urlparse(raw_url).hostname or "").lower()
+        if h in ("openstreetmap.org", "www.openstreetmap.org"):
+            map_url = raw_url
+    if not map_url:
+        if has_coords and has_dest_coords:
+            map_url = (
+                f"https://www.openstreetmap.org/directions?engine=fossgis_osrm_car"
+                f"&route={lat:.6f}%2C{lon:.6f}%3B{dest_lat:.6f}%2C{dest_lon:.6f}"
+            )
+        elif has_coords:
+            map_url = f"https://www.openstreetmap.org/?mlat={lat:.6f}&mlon={lon:.6f}#map={zoom}/{lat:.6f}/{lon:.6f}"
+        else:
+            q = f"{origin} {destination}".strip() if (origin or destination) else location
+            map_url = f"https://www.openstreetmap.org/search?query={quote_plus(q)}"
+
+    is_route = bool(origin and destination) or bool(has_coords and has_dest_coords)
+    default_title = f"{origin} → {destination}" if (origin and destination) else (location or "Konum ve Rota")
+
+    return {
+        "type": "map",
+        "code": False,
+        "text": "",
+        "language": "",
+        "title": title or default_title,
+        "location": location,
+        "origin": origin,
+        "destination": destination,
+        "isRoute": is_route,
+        "distance": distance,
+        "duration": duration,
+        "travelMode": travel_mode,
+        "waypoints": waypoints,
+        "hasCoords": has_coords,
+        "lat": round(lat, 6) if has_coords else 0.0,
+        "lon": round(lon, 6) if has_coords else 0.0,
+        "hasDestCoords": has_dest_coords,
+        "destLat": round(dest_lat, 6) if has_dest_coords else 0.0,
+        "destLon": round(dest_lon, 6) if has_dest_coords else 0.0,
+        "zoom": zoom,
+        "mapUrl": map_url,
+        "note": note,
+    }
+
+
+def validate_details_payload(raw_json: str, *, theme: str = "obsidian") -> dict[str, Any] | None:
+    """Strictly validate a `yaver-details` collapsible technical details payload (collapsed by default)."""
+    try:
+        data = json.loads(raw_json)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    title = _clean_text(data.get("title"), 140) or "Teknik Ayrıntılar"
+    summary = _clean_text(data.get("summary") or data.get("subtitle"), 300)
+    badge = _clean_text(data.get("badge"), 40)
+
+    items: list[dict[str, str]] = []
+    raw_items = data.get("items") or data.get("rows") or []
+    if isinstance(raw_items, list):
+        for entry in raw_items[:24]:
+            if isinstance(entry, dict):
+                lbl = _clean_text(entry.get("label") or entry.get("key"), 80)
+                val = _clean_text(entry.get("value"), 240)
+                if lbl or val:
+                    items.append({"label": lbl, "value": val})
+            elif isinstance(entry, str) and entry.strip():
+                items.append({"label": "", "value": _clean_text(entry, 240)})
+
+    code_raw = str(data.get("code") or data.get("json") or "").rstrip("\n")
+    if isinstance(data.get("json"), (dict, list)):
+        try:
+            code_raw = json.dumps(data["json"], ensure_ascii=False, indent=2)
+        except Exception:
+            code_raw = ""
+    code_raw = code_raw[:8000]
+    code_lang = _clean_text(data.get("codeLanguage") or ("json" if "json" in data else ""), 24)
+    code_html = ""
+    if code_raw:
+        if not command_preview_allowed(code_raw):
+            code_raw = "Gizli bilgi içeren teknik içerik gösterilmiyor."
+            code_html = ""
+        else:
+            code_html = highlight_code_html(code_raw, code_lang, theme=theme)
+
+    if not summary and not items and not code_raw:
+        return None
+
+    return {
+        "type": "details",
+        "code": False,
+        "text": "",
+        "language": "",
+        "title": title,
+        "summary": summary,
+        "badge": badge,
+        "expanded": False,
+        "items": items,
+        "codeText": code_raw,
+        "codeLanguage": code_lang,
+        "codeHtml": code_html,
+    }
+
+
+def validate_system_payload(raw_json: str) -> dict[str, Any] | None:
+    """Strictly validate a `yaver-system` real measured system resources payload."""
+    try:
+        data = json.loads(raw_json)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    title = _clean_text(data.get("title"), 140) or "Sistem Kaynakları"
+    subtitle = _clean_text(data.get("subtitle") or data.get("hostname"), 200)
+    badge = _clean_text(data.get("badge") or data.get("asOf"), 48)
+    summary = _clean_text(data.get("summary"), 360)
+    tone = _clean_text(data.get("tone") or "info", 16).lower()
+    if tone not in _ALLOWED_TONES:
+        tone = "info"
+
+    raw_metrics = data.get("metrics") or data.get("items") or []
+    if not isinstance(raw_metrics, list) or not raw_metrics:
+        return None
+
+    items: list[dict[str, Any]] = []
+    for entry in raw_metrics[:16]:
+        if not isinstance(entry, dict):
+            continue
+        lbl = _clean_text(entry.get("label") or entry.get("name") or entry.get("key"), 64)
+        if not lbl:
+            continue
+        val_num = _safe_float(entry.get("value"))
+        max_num = _safe_float(entry.get("max"))
+        unit = _clean_text(entry.get("unit"), 16)
+        display_val = _clean_text(entry.get("displayValue"), 64)
+        if not display_val:
+            if val_num is not None:
+                if max_num is not None and max_num > 0 and unit != "%":
+                    pct = round((val_num / max_num) * 100.0)
+                    display_val = f"{_format_num(val_num)} / {_format_num(max_num, unit)} (%{pct})"
+                else:
+                    display_val = _format_num(val_num, unit)
+            else:
+                display_val = _clean_text(entry.get("value"), 120)
+        if not display_val:
+            continue
+
+        ratio = -1.0
+        if val_num is not None:
+            if max_num is not None and max_num > 0:
+                ratio = max(0.0, min(1.0, val_num / max_num))
+            elif unit == "%":
+                ratio = max(0.0, min(1.0, val_num / 100.0))
+
+        item_tone = _clean_text(entry.get("tone"), 16).lower()
+        if item_tone not in _ALLOWED_TONES:
+            if ratio >= 0.90:
+                item_tone = "danger"
+            elif ratio >= 0.75:
+                item_tone = "warning"
+            elif ratio >= 0.0:
+                item_tone = "info"
+            else:
+                item_tone = "neutral"
+
+        items.append({
+            "label": lbl,
+            "value": display_val,
+            "detail": _clean_text(entry.get("detail") or entry.get("note"), 120),
+            "tone": item_tone,
+            "ratio": round(ratio, 4) if ratio >= 0.0 else -1.0,
+        })
+
+    if not items:
+        return None
+    return {
+        "type": "system",
+        "code": False,
+        "text": "",
+        "language": "",
+        "title": title,
+        "subtitle": subtitle,
+        "tone": tone,
+        "badge": badge,
+        "summary": summary,
+        "items": items,
     }
 
 
@@ -707,23 +1666,29 @@ def parse_rich_blocks(
         closed = match.group(3) == "```"
         lang_low = lang.lower()
 
-        if lang_low in ("yaver-chart", "chart"):
-            chart = validate_chart_payload(body) if closed else None
+        def _streaming_placeholder(title_txt: str, sub_txt: str = "Veriler akışla alınıyor.") -> dict[str, Any]:
+            return {
+                "type": "card",
+                "code": False,
+                "text": "",
+                "language": "",
+                "title": title_txt,
+                "subtitle": sub_txt,
+                "tone": "info",
+                "badge": "Akış",
+                "summary": "",
+                "items": [],
+            }
+
+        if lang_low in ("yaver-chart", "chart", "yaver-finance", "finance"):
+            force_t = "finance" if lang_low in ("yaver-finance", "finance") else ""
+            chart = validate_chart_payload(body, force_type=force_t) if closed else None
             if chart is not None:
                 blocks.append(chart)
             elif streaming and not closed:
-                blocks.append({
-                    "type": "card",
-                    "code": False,
-                    "text": "",
-                    "language": "",
-                    "title": "Grafik hazırlanıyor…",
-                    "subtitle": "Veriler akışla alınıyor.",
-                    "tone": "info",
-                    "badge": "Akış",
-                    "summary": "",
-                    "items": [],
-                })
+                blocks.append(_streaming_placeholder(
+                    "Finans grafiği hazırlanıyor…" if force_t == "finance" else "Grafik hazırlanıyor…"
+                ))
             elif body.strip():
                 # Malformed chart JSON: safe plain fallback without crashing
                 blocks.append({
@@ -732,40 +1697,18 @@ def parse_rich_blocks(
                     "language": "",
                     "text": "Grafik verisi doğrulanamadı; ham metin güvenli biçimde gösterildi:\n\n" + body[:800],
                 })
-        elif lang_low in ("jarvis-weather", "weather"):
+        elif lang_low in ("yaver-weather", "jarvis-weather", "weather"):
             wcard = validate_weather_card_payload(body) if closed else None
             if wcard is not None:
                 blocks.append(wcard)
             elif streaming and not closed:
-                blocks.append({
-                    "type": "card",
-                    "code": False,
-                    "text": "",
-                    "language": "",
-                    "title": "Hava durumu kartı hazırlanıyor…",
-                    "subtitle": "",
-                    "tone": "info",
-                    "badge": "Akış",
-                    "summary": "",
-                    "items": [],
-                })
+                blocks.append(_streaming_placeholder("Hava durumu kartı hazırlanıyor…", ""))
         elif lang_low in ("yaver-card", "card"):
             card = validate_info_card_payload(body) if closed else None
             if card is not None:
                 blocks.append(card)
             elif streaming and not closed:
-                blocks.append({
-                    "type": "card",
-                    "code": False,
-                    "text": "",
-                    "language": "",
-                    "title": "Özet kartı hazırlanıyor…",
-                    "subtitle": "",
-                    "tone": "info",
-                    "badge": "Akış",
-                    "summary": "",
-                    "items": [],
-                })
+                blocks.append(_streaming_placeholder("Özet kartı hazırlanıyor…", ""))
             elif body.strip():
                 blocks.append({
                     "type": "markdown",
@@ -773,6 +1716,72 @@ def parse_rich_blocks(
                     "language": "",
                     "text": body[:800],
                 })
+        elif lang_low in ("yaver-compare", "compare"):
+            cmp_block = validate_compare_payload(body) if closed else None
+            if cmp_block is not None:
+                blocks.append(cmp_block)
+            elif streaming and not closed:
+                blocks.append(_streaming_placeholder("Karşılaştırma kartı hazırlanıyor…"))
+            elif body.strip():
+                blocks.append({"type": "markdown", "code": False, "language": "", "text": body[:800]})
+        elif lang_low in ("yaver-news", "news"):
+            news_block = validate_news_payload(body) if closed else None
+            if news_block is not None:
+                blocks.append(news_block)
+            elif streaming and not closed:
+                blocks.append(_streaming_placeholder("Haber kartları hazırlanıyor…"))
+            elif body.strip():
+                blocks.append({"type": "markdown", "code": False, "language": "", "text": body[:800]})
+        elif lang_low in ("yaver-video", "video"):
+            vids = validate_video_list_payload(body) if closed else []
+            if vids:
+                blocks.extend(vids)
+            elif streaming and not closed:
+                blocks.append(_streaming_placeholder("Video kartı hazırlanıyor…"))
+            elif body.strip():
+                blocks.append({
+                    "type": "markdown",
+                    "code": False,
+                    "language": "",
+                    "text": "Video kartı doğrulanamadı veya geçerli kaynak adresi bulunamadı.",
+                })
+        elif lang_low in ("yaver-calc", "calc"):
+            calc_block = validate_calc_payload(body) if closed else None
+            if calc_block is not None:
+                blocks.append(calc_block)
+            elif streaming and not closed:
+                blocks.append(_streaming_placeholder("Hesaplayıcı hazırlanıyor…"))
+            elif body.strip():
+                blocks.append({
+                    "type": "markdown",
+                    "code": False,
+                    "language": "",
+                    "text": "Hesaplayıcı şeması doğrulanamadı (yalnız izinli güvenli modlar desteklenir).",
+                })
+        elif lang_low in ("yaver-map", "map"):
+            map_block = validate_map_payload(body) if closed else None
+            if map_block is not None:
+                blocks.append(map_block)
+            elif streaming and not closed:
+                blocks.append(_streaming_placeholder("Harita ve rota kartı hazırlanıyor…"))
+            elif body.strip():
+                blocks.append({"type": "markdown", "code": False, "language": "", "text": body[:800]})
+        elif lang_low in ("yaver-details", "details"):
+            det_block = validate_details_payload(body, theme=theme) if closed else None
+            if det_block is not None:
+                blocks.append(det_block)
+            elif streaming and not closed:
+                blocks.append(_streaming_placeholder("Teknik ayrıntılar hazırlanıyor…"))
+            elif body.strip():
+                blocks.append({"type": "markdown", "code": False, "language": "", "text": body[:800]})
+        elif lang_low in ("yaver-system", "system"):
+            sys_block = validate_system_payload(body) if closed else None
+            if sys_block is not None:
+                blocks.append(sys_block)
+            elif streaming and not closed:
+                blocks.append(_streaming_placeholder("Sistem kaynak kartı hazırlanıyor…"))
+            elif body.strip():
+                blocks.append({"type": "markdown", "code": False, "language": "", "text": body[:800]})
         else:
             blocks.append({
                 "type": "code",
@@ -808,8 +1817,10 @@ _FILE_TYPE_LABELS = {
     ".odt": "OpenDocument Metin (ODT)",
     ".ods": "Hesap Tablosu (ODS)",
     ".odp": "Sunum (ODP)",
+    ".pptx": "PowerPoint Sunumu (PPTX)",
     ".xlsx": "Excel Tablosu (XLSX)",
     ".csv": "CSV Tablosu",
+    ".tsv": "TSV Tablosu",
     ".txt": "Metin Dosyası",
     ".md": "Markdown Belgesi",
     ".markdown": "Markdown Belgesi",
@@ -819,6 +1830,31 @@ _FILE_TYPE_LABELS = {
     ".webp": "WebP Görseli",
     ".json": "JSON Dosyası",
     ".html": "HTML Belgesi",
+}
+
+_FILE_CATEGORIES = {
+    ".pdf": "pdf",
+    ".docx": "document",
+    ".odt": "document",
+    ".txt": "document",
+    ".md": "document",
+    ".markdown": "document",
+    ".odp": "presentation",
+    ".pptx": "presentation",
+    ".ods": "spreadsheet",
+    ".xlsx": "spreadsheet",
+    ".csv": "spreadsheet",
+    ".tsv": "spreadsheet",
+    ".png": "image",
+    ".jpg": "image",
+    ".jpeg": "image",
+    ".webp": "image",
+    ".json": "code",
+    ".html": "code",
+    ".py": "code",
+    ".sh": "code",
+    ".yaml": "code",
+    ".yml": "code",
 }
 
 
@@ -890,18 +1926,35 @@ def _render_local_image_preview(path: Path) -> str:
         return ""
 
 
-def _read_document_text_preview(path: Path) -> str:
+def _safe_read_zip_member(zf: zipfile.ZipFile, name: str, max_bytes: int = 400_000) -> bytes:
+    info = zf.getinfo(name)
+    if info.file_size > 20_000_000:
+        return b""
+    with zf.open(info, "r") as fh:
+        return fh.read(max_bytes)
+
+
+def _inspect_document_preview(path: Path) -> tuple[str, int, str]:
+    """Return `(preview_text, unit_count, unit_label)` for safe bounded document/presentation/sheet previews."""
     ext = path.suffix.lower()
     try:
-        if ext in (".txt", ".md", ".markdown", ".csv", ".json", ".py", ".sh", ".yaml", ".yml"):
-            raw = path.read_bytes()[:4096].decode("utf-8", errors="replace")
-            lines = [ln.rstrip() for ln in raw.splitlines()[:8]]
-            preview = "\n".join(lines).strip()
-            return preview[:420] if command_preview_allowed(preview) else ""
+        if ext in (".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".py", ".sh", ".yaml", ".yml"):
+            raw = path.read_bytes()[:12_000].decode("utf-8", errors="replace")
+            all_lines = [ln.rstrip() for ln in raw.splitlines()]
+            preview = "\n".join(all_lines[:16]).strip()
+            safe = preview[:1400] if command_preview_allowed(preview) else ""
+            if ext in (".csv", ".tsv"):
+                non_empty = sum(1 for ln in all_lines if ln.strip())
+                return safe, non_empty, "satır"
+            return safe, 0, ""
+
         if ext == ".ods":
             with zipfile.ZipFile(path, "r") as zf:
-                xml_bytes = zf.read("content.xml")[:200_000]
+                xml_bytes = _safe_read_zip_member(zf, "content.xml")
+            if not xml_bytes:
+                return "", 0, ""
             root = ET.fromstring(xml_bytes)
+            sheet_count = sum(1 for el in root.iter() if el.tag.endswith("}table"))
             rows_out: list[str] = []
             for row in root.iter():
                 if row.tag.endswith("}table-row"):
@@ -910,30 +1963,154 @@ def _read_document_text_preview(path: Path) -> str:
                         if cell.tag.endswith("}table-cell"):
                             txt = "".join(t.text or "" for t in cell.iter() if t.tag.endswith("}p")).strip()
                             if txt:
-                                cells.append(txt[:40])
+                                cells.append(txt[:48])
                     if cells:
-                        rows_out.append(" · ".join(cells[:5]))
-                    if len(rows_out) >= 5:
+                        rows_out.append(" · ".join(cells[:6]))
+                    if len(rows_out) >= 10:
                         break
             preview = "\n".join(rows_out)
-            return preview[:420] if command_preview_allowed(preview) else ""
-        if ext == ".docx":
+            safe = preview[:1400] if command_preview_allowed(preview) else ""
+            return safe, sheet_count, "çalışma sayfası" if sheet_count > 0 else ""
+
+        if ext == ".xlsx":
             with zipfile.ZipFile(path, "r") as zf:
-                xml_bytes = zf.read("word/document.xml")[:200_000]
+                names = set(zf.namelist())
+                sheet_count = 0
+                if "xl/workbook.xml" in names:
+                    wb_bytes = _safe_read_zip_member(zf, "xl/workbook.xml")
+                    if wb_bytes:
+                        wb_root = ET.fromstring(wb_bytes)
+                        sheet_count = sum(1 for el in wb_root.iter() if el.tag.endswith("}sheet"))
+                shared: list[str] = []
+                if "xl/sharedStrings.xml" in names:
+                    ss_bytes = _safe_read_zip_member(zf, "xl/sharedStrings.xml")
+                    if ss_bytes:
+                        ss_root = ET.fromstring(ss_bytes)
+                        for si in ss_root.iter():
+                            if si.tag.endswith("}si"):
+                                shared.append("".join(t.text or "" for t in si.iter() if t.tag.endswith("}t")).strip())
+                rows_out = []
+                sheet_candidates = sorted(n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"))
+                if sheet_candidates:
+                    sh_bytes = _safe_read_zip_member(zf, sheet_candidates[0])
+                    if sh_bytes:
+                        sh_root = ET.fromstring(sh_bytes)
+                        for row in sh_root.iter():
+                            if row.tag.endswith("}row"):
+                                cells = []
+                                for c in row:
+                                    if not c.tag.endswith("}c"):
+                                        continue
+                                    ctype = c.attrib.get("t", "")
+                                    val_el = next((ch for ch in c if ch.tag.endswith("}v")), None)
+                                    is_el = next((ch for ch in c if ch.tag.endswith("}is")), None)
+                                    val_txt = ""
+                                    if ctype == "s" and val_el is not None and (val_el.text or "").isdigit():
+                                        idx = int(val_el.text)
+                                        if 0 <= idx < len(shared):
+                                            val_txt = shared[idx]
+                                    elif ctype == "inlineStr" and is_el is not None:
+                                        val_txt = "".join(t.text or "" for t in is_el.iter() if t.tag.endswith("}t")).strip()
+                                    elif val_el is not None and val_el.text:
+                                        val_txt = val_el.text.strip()
+                                    if val_txt:
+                                        cells.append(val_txt[:48])
+                                if cells:
+                                    rows_out.append(" · ".join(cells[:6]))
+                                if len(rows_out) >= 10:
+                                    break
+            preview = "\n".join(rows_out)
+            safe = preview[:1400] if command_preview_allowed(preview) else ""
+            return safe, max(sheet_count, len(sheet_candidates)), "çalışma sayfası"
+
+        if ext == ".odp":
+            with zipfile.ZipFile(path, "r") as zf:
+                xml_bytes = _safe_read_zip_member(zf, "content.xml")
+            if not xml_bytes:
+                return "", 0, ""
+            root = ET.fromstring(xml_bytes)
+            slides_out: list[str] = []
+            slide_count = 0
+            for page in root.iter():
+                if page.tag.endswith("}page"):
+                    slide_count += 1
+                    if len(slides_out) < 8:
+                        texts = [
+                            "".join(t.itertext()).strip()
+                            for t in page.iter()
+                            if t.tag.endswith("}p")
+                        ]
+                        clean = [t for t in texts if t]
+                        if clean:
+                            slides_out.append(f"Slayt {slide_count}: " + " — ".join(clean[:3])[:140])
+            preview = "\n".join(slides_out)
+            safe = preview[:1400] if command_preview_allowed(preview) else ""
+            return safe, slide_count, "slayt" if slide_count > 0 else ""
+
+        if ext == ".pptx":
+            with zipfile.ZipFile(path, "r") as zf:
+                slide_names = [
+                    n for n in zf.namelist()
+                    if re.fullmatch(r'ppt/slides/slide\d+\.xml', n)
+                ]
+                slide_names.sort(key=lambda s: int(re.search(r'(\d+)\.xml$', s).group(1)))
+                slide_count = len(slide_names)
+                slides_out = []
+                for idx, sname in enumerate(slide_names[:8], start=1):
+                    sbytes = _safe_read_zip_member(zf, sname)
+                    if not sbytes:
+                        continue
+                    sroot = ET.fromstring(sbytes)
+                    texts = [el.text.strip() for el in sroot.iter() if el.tag.endswith("}t") and el.text and el.text.strip()]
+                    if texts:
+                        slides_out.append(f"Slayt {idx}: " + " — ".join(texts[:4])[:140])
+            preview = "\n".join(slides_out)
+            safe = preview[:1400] if command_preview_allowed(preview) else ""
+            return safe, slide_count, "slayt" if slide_count > 0 else ""
+
+        if ext == ".odt":
+            with zipfile.ZipFile(path, "r") as zf:
+                xml_bytes = _safe_read_zip_member(zf, "content.xml")
+            if not xml_bytes:
+                return "", 0, ""
             root = ET.fromstring(xml_bytes)
             paras: list[str] = []
             for p in root.iter():
                 if p.tag.endswith("}p"):
-                    txt = "".join(t.text or "" for t in p.iter() if t.tag.endswith("}t")).strip()
+                    txt = "".join(p.itertext()).strip()
                     if txt:
-                        paras.append(txt[:120])
-                    if len(paras) >= 5:
+                        paras.append(txt[:160])
+                    if len(paras) >= 12:
                         break
             preview = "\n".join(paras)
-            return preview[:420] if command_preview_allowed(preview) else ""
+            safe = preview[:1400] if command_preview_allowed(preview) else ""
+            return safe, 0, ""
+
+        if ext == ".docx":
+            with zipfile.ZipFile(path, "r") as zf:
+                xml_bytes = _safe_read_zip_member(zf, "word/document.xml")
+            if not xml_bytes:
+                return "", 0, ""
+            root = ET.fromstring(xml_bytes)
+            paras = []
+            for p in root.iter():
+                if p.tag.endswith("}p"):
+                    txt = "".join(t.text or "" for t in p.iter() if t.tag.endswith("}t")).strip()
+                    if txt:
+                        paras.append(txt[:160])
+                    if len(paras) >= 12:
+                        break
+            preview = "\n".join(paras)
+            safe = preview[:1400] if command_preview_allowed(preview) else ""
+            return safe, 0, ""
     except Exception:
-        return ""
-    return ""
+        return "", 0, ""
+    return "", 0, ""
+
+
+def _read_document_text_preview(path: Path) -> str:
+    preview, _, _ = _inspect_document_preview(path)
+    return preview
 
 
 # Opening one of these could run it, so the chat only opens the folder.
@@ -956,15 +2133,18 @@ def build_file_card(file_path: str | Path, *, title: str = "") -> dict[str, Any]
         return None
     ext = p.suffix.lower()
     type_label = _FILE_TYPE_LABELS.get(ext, f"{ext.lstrip('.').upper()} Dosyası" if ext else "Dosya")
+    category = _FILE_CATEGORIES.get(ext, "file")
     preview_image = ""
     preview_text = ""
     page_count = 0
+    unit_label = ""
     if ext == ".pdf":
         preview_image, page_count = _render_pdf_preview(p)
+        unit_label = "sayfa" if page_count > 0 else ""
     elif ext in (".png", ".jpg", ".jpeg", ".webp"):
         preview_image = _render_local_image_preview(p)
     else:
-        preview_text = _read_document_text_preview(p)
+        preview_text, page_count, unit_label = _inspect_document_preview(p)
 
     return {
         "name": p.name,
@@ -972,10 +2152,12 @@ def build_file_card(file_path: str | Path, *, title: str = "") -> dict[str, Any]
         "path": str(p),
         "folder": str(p.parent),
         "ext": ext.lstrip("."),
+        "category": category,
         "typeLabel": type_label,
         "sizeBytes": int(st.st_size),
         "sizeLabel": _human_size(st.st_size),
         "pageCount": page_count,
+        "unitLabel": unit_label or ("sayfa" if page_count > 0 else ""),
         "previewImage": preview_image,
         "previewText": preview_text,
         "openable": ext not in SCRIPT_EXTS,
@@ -1101,10 +2283,17 @@ class StreamingSpeechSegmenter:
                 self._in_fence = False
                 lang = self._fence_lang.lower()
                 self._fence_lang = ""
-                if lang in ("yaver-chart", "chart") and not self._mentioned_chart:
+                if lang in ("yaver-chart", "chart", "yaver-finance", "finance") and not self._mentioned_chart:
                     self._mentioned_chart = True
                     self._emit_clean("Verileri grafikte özetledim.", out)
-                elif lang not in ("yaver-card", "card", "yaver-chart", "chart") and not self._mentioned_code:
+                elif lang in (
+                    "yaver-card", "card", "yaver-chart", "chart", "yaver-finance", "finance",
+                    "yaver-weather", "jarvis-weather", "weather", "yaver-compare", "compare",
+                    "yaver-news", "news", "yaver-video", "video", "yaver-calc", "calc",
+                    "yaver-map", "map", "yaver-details", "details", "yaver-system", "system",
+                ):
+                    pass
+                elif not self._mentioned_code:
                     self._mentioned_code = True
                     if self._emitted_count == 0:
                         self._emit_clean("Kod örneğini ekranda paylaştım.", out)
