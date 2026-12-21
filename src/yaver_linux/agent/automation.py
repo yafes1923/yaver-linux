@@ -2838,16 +2838,38 @@ class AutomationService:
         timer_p = self._systemd_user_dir() / _SYSTEMD_TIMER_NAME
         if self._foreign_scheduler_unit(svc_p):
             return {"changed": False, "reason": "other_profile"}
-        if svc_p.is_file() and timer_p.is_file() and "--run-due-jobs" in svc_p.read_text(encoding="utf-8"):
-            return {"changed": False, "reason": "installed"}
         with self.store._lock, self.store._connect() as conn:
             enabled = int(conn.execute(
                 "SELECT COUNT(*) FROM automation_tasks WHERE enabled = 1 AND status NOT IN ('completed', 'cancelled')"
             ).fetchone()[0])
-        if not enabled:
+        proactive_enabled = False
+        briefing_enabled = False
+        profile_root = self.runtime_dir.parent if self.runtime_dir.name == "actions" else self.runtime_dir
+        for pref_cand in (profile_root / "preferences.json", self.runtime_dir / "preferences.json"):
+            if pref_cand.is_file():
+                try:
+                    pvals = json.loads(pref_cand.read_text(encoding="utf-8"))
+                    if isinstance(pvals, dict):
+                        proactive_enabled = bool(pvals.get("proactiveEnabled", False))
+                        briefing_enabled = bool(pvals.get("startupBriefingEnabled", False))
+                    break
+                except (OSError, ValueError):
+                    pass
+        if not enabled and not proactive_enabled and not briefing_enabled:
             return {"changed": False, "reason": "no_enabled_task"}
+        if svc_p.is_file() and timer_p.is_file() and "--run-due-jobs" in svc_p.read_text(encoding="utf-8"):
+            if not shutil.which("systemctl") or self.systemd_timer_status().get("active"):
+                return {"changed": False, "reason": "installed"}
         status = self.set_systemd_timer_enabled(True)
-        return {"changed": True, "status": status}
+        return {
+            "changed": True,
+            "status": status,
+            "triggers": {
+                "enabled_tasks": enabled,
+                "proactive_enabled": proactive_enabled,
+                "briefing_enabled": briefing_enabled,
+            },
+        }
 
     # ---- Deferred Capability Registration (for natural-language chat creation & control) ----
 
@@ -3265,7 +3287,8 @@ def run_due_jobs_cli(runtime_dir: Path) -> int:
                     "notify_desktop": bool(prefs_obj.values.get("startupBriefingNotifyDesktop", True)),
                     "reminders": bool(prefs_obj.values.get("startupBriefingReminders", True)),
                     "interrupted_tasks": bool(prefs_obj.values.get("startupBriefingInterruptedTasks", True)),
-                    "weather": bool(prefs_obj.values.get("startupBriefingWeather", True)),
+                    "weather": bool(prefs_obj.values.get("locationUseAllowed", True))
+                    and bool(prefs_obj.values.get("startupBriefingWeather", True)),
                     "news": bool(prefs_obj.values.get("startupBriefingNews", True)),
                     "security": bool(prefs_obj.values.get("startupBriefingSecurity", True)),
                     "system_health": bool(prefs_obj.values.get("startupBriefingSystemHealth", True)),
@@ -3279,7 +3302,7 @@ def run_due_jobs_cli(runtime_dir: Path) -> int:
                     auto_dir,
                     prefs=b_prefs,
                     allow_network=desktop_side_effects_allowed(),
-                    send_notification=desktop_side_effects_allowed(),
+                    send_notification=desktop_side_effects_allowed() and bool(prefs_obj.values["desktopNotifications"]),
                 )
         except Exception as exc:
             scheduled_briefing = {"ok": False, "error": type(exc).__name__}
@@ -3295,16 +3318,64 @@ def run_due_jobs_cli(runtime_dir: Path) -> int:
                     "quiet_hours_start": str(prefs_obj.values.get("proactiveQuietHoursStart") or "23:00"),
                     "quiet_hours_end": str(prefs_obj.values.get("proactiveQuietHoursEnd") or "08:00"),
                     "respect_game_mode": bool(prefs_obj.values.get("proactiveRespectGameMode", True)),
+                    "allow_critical_security_in_game_mode": bool(
+                        prefs_obj.values.get("proactiveAllowCriticalSecurityInGameMode", True)
+                    ),
                     "min_severity": str(prefs_obj.values.get("proactiveMinSeverity") or "attention"),
                     "cooldown_minutes": int(prefs_obj.values.get("proactiveCooldownMinutes") or 90),
+                    "daily_non_critical_limit": int(prefs_obj.values.get("proactiveDailyNonCriticalLimit") or 4),
                     "categories": dict(prefs_obj.values.get("proactiveCategories") or {}),
                 }
                 proactive_tick = ProactiveAssistantEngine(profile_root).evaluate_and_dispatch(
                     p_prefs,
-                    dispatch_notify=desktop_side_effects_allowed(),
+                    dispatch_notify=desktop_side_effects_allowed() and bool(prefs_obj.values["desktopNotifications"]),
+                    still_enabled=lambda: bool(Preferences(profile_root).values["proactiveEnabled"]),
                 )
         except Exception as exc:
             proactive_tick = {"ok": False, "error": type(exc).__name__}
+
+        learning_maintenance: dict[str, Any] = {"skipped": True, "reason": "not_configured"}
+        if os.environ.get("YAVER_LEARNING_ENABLED", "1").strip() == "0":
+            learning_maintenance = {"skipped": True, "reason": "env_disabled"}
+        elif defer_heavy_now:
+            learning_maintenance = {"skipped": True, "reason": "deferred_workload"}
+        elif heavy_jobs_ran > 0:
+            learning_maintenance = {"skipped": True, "reason": "staggered_post_heavy"}
+        else:
+            learn_db = profile_root / "learning" / "learning.sqlite3"
+            if learn_db.is_file():
+                ls = None
+                try:
+                    from ..learning.store import LearningStore
+                    from ..learning.maintenance import LearningMaintenanceEngine
+                    ls = LearningStore(learn_db)
+                    l_cfg = ls.get_settings()
+                    if not l_cfg.get("enabled", True) or not l_cfg.get("auto_maintenance_enabled", True):
+                        learning_maintenance = {"skipped": True, "reason": "disabled"}
+                    else:
+                        maint = LearningMaintenanceEngine(ls)
+                        due = maint.due_cadences()
+                        if not due:
+                            learning_maintenance = {"skipped": True, "reason": "up_to_date"}
+                        else:
+                            m_res = maint.run_maintenance(cadence="auto", force=False)
+                            learning_maintenance = {
+                                "ok": bool(m_res.get("ok")),
+                                "status": str(m_res.get("status") or ""),
+                                "cadence": str(m_res.get("cadence") or due[0]),
+                                "due_cadences": list(due),
+                                "summary_tr": str(m_res.get("summary_tr") or ""),
+                            }
+                            if m_res.get("status") == "completed":
+                                heavy_jobs_ran += 1
+                except Exception as exc:
+                    learning_maintenance = {"ok": False, "error": type(exc).__name__}
+                finally:
+                    if ls is not None:
+                        try:
+                            ls.close()
+                        except Exception:
+                            pass
 
         print(json.dumps({
             "ok": True,
@@ -3316,6 +3387,7 @@ def run_due_jobs_cli(runtime_dir: Path) -> int:
             "autonomous_research": autonomous_research,
             "scheduled_briefing": scheduled_briefing,
             "proactive": proactive_tick,
+            "learning_maintenance": learning_maintenance,
         }, ensure_ascii=False))
         return 0
     finally:

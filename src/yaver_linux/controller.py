@@ -364,6 +364,7 @@ class Controller(QObject):
         }
         self._proactive_items = []
         self._proactive_busy = False
+        self._proactive_revision = 0
         self._active_checkpoint_id = ''
         self._last_turn_status = ''
         self._turn_relation = 'new_independent_task'
@@ -630,12 +631,15 @@ class Controller(QObject):
                 lambda txt: _on_guardian_investigate_context(txt, {})
             )
         self._proactiveReady.connect(self._apply_proactive_result, Qt.ConnectionType.QueuedConnection)
+        self._proactive_timer = QTimer(self)
+        self._proactive_timer.setInterval(60_000)
+        self._proactive_timer.timeout.connect(self.refreshProactiveSuggestions)
         from .feature_bridges import KnowledgeHubBridge, PrivacyRollbackBridge
         self._knowledge_hub_bridge = KnowledgeHubBridge(
             runtime,
             memory_dir=memory_directory,
             open_conversation_fn=lambda cid: (self.conversationOpened.emit(), self.openConversation(cid)),
-            open_file_fn=lambda fp: self.openSource(f"file://{fp}" if str(fp).startswith("/") else str(fp)),
+            open_file_fn=self._open_indexed_document,
             parent=self,
         )
         self._privacy_rollback_bridge = PrivacyRollbackBridge(
@@ -756,6 +760,11 @@ class Controller(QObject):
         self._startup_briefing_timer.setSingleShot(True)
         self._startup_briefing_timer.timeout.connect(self._maybe_trigger_startup_briefing)
         self._startup_briefing_timer.start(1200)
+        if self.proactivePrefs['enabled']:
+            self._proactive_timer.start()
+            QTimer.singleShot(1500, self.refreshProactiveSuggestions)
+        if self.proactivePrefs['enabled'] or self.startupBriefingEnabled:
+            self._automation_bridge._ensure_background_scheduler_async()
         from .agent.codex_runtime import CodexAppServerRuntime
         from .agent.acp_runtime import AntigravityAcpRuntime, OpenAIApiRuntime
         self._codex_runtime = CodexAppServerRuntime(
@@ -3976,6 +3985,14 @@ class Controller(QObject):
     def setStartupBriefingEnabled(self, enabled):
         self.preferences.set(startupBriefingEnabled=bool(enabled))
         self.preferencesChanged.emit()
+        if enabled:
+            self._automation_bridge._ensure_background_scheduler_async()
+        else:
+            self._pending_startup_briefing_speech = ""
+            self._messages[:] = [
+                msg for msg in self._messages if msg.get('source') != 'startup_briefing'
+            ]
+            self.messagesChanged.emit()
 
     @Property(str, notify=preferencesChanged)
     def startupBriefingFrequency(self): return str(self.preferences.values.get('startupBriefingFrequency', 'once_daily'))
@@ -4160,6 +4177,8 @@ class Controller(QObject):
             'quiet_hours_start': str(v.get('proactiveQuietHoursStart') or '23:00'),
             'quiet_hours_end': str(v.get('proactiveQuietHoursEnd') or '08:00'),
             'respect_game_mode': bool(v.get('proactiveRespectGameMode', True)),
+            'allow_critical_security_in_game_mode': bool(v.get('proactiveAllowCriticalSecurityInGameMode', True)),
+            'daily_non_critical_limit': int(v.get('proactiveDailyNonCriticalLimit', 4)),
             'min_severity': str(v.get('proactiveMinSeverity') or 'attention'),
             'cooldown_minutes': int(v.get('proactiveCooldownMinutes') or 90),
             'categories': dict(cats),
@@ -4173,6 +4192,20 @@ class Controller(QObject):
     def setProactiveEnabled(self, enabled):
         self.preferences.set(proactiveEnabled=bool(enabled))
         self.preferencesChanged.emit()
+        if enabled:
+            self._proactive_timer.start()
+            self._automation_bridge._ensure_background_scheduler_async()
+        else:
+            self._proactive_timer.stop()
+        self._proactive_preferences_updated()
+
+    def _proactive_preferences_updated(self):
+        self._proactive_revision += 1
+        if self.proactivePrefs['enabled']:
+            self.refreshProactiveSuggestions()
+        elif self._proactive_items:
+            self._proactive_items = []
+            self.proactiveChanged.emit()
 
     @Slot(str, 'QVariant')
     def setProactiveOption(self, key, value):
@@ -4196,6 +4229,7 @@ class Controller(QObject):
         else:
             return
         self.preferencesChanged.emit()
+        self._proactive_preferences_updated()
 
     @Slot(str, bool)
     def setProactiveCategory(self, category, enabled):
@@ -4206,36 +4240,46 @@ class Controller(QObject):
         cats[cat] = bool(enabled)
         self.preferences.set(proactiveCategories=cats)
         self.preferencesChanged.emit()
+        self._proactive_preferences_updated()
 
     @Slot()
     def refreshProactiveSuggestions(self):
-        if self._closed or self._proactive_busy:
+        prefs = self.proactivePrefs
+        if self._closed or self._proactive_busy or not prefs['enabled']:
             return
         self._proactive_busy = True
-        prefs = self.proactivePrefs
+        revision = self._proactive_revision
+        notify = bool(self.preferences.values.get('desktopNotifications', True))
         rt_dir = Path(self.preferences.path).parent
 
         def _worker():
             try:
                 from .proactive_assistant import ProactiveAssistantEngine
+                from .desktop_notifications import desktop_side_effects_allowed
                 eng = ProactiveAssistantEngine(rt_dir)
-                res = eng.evaluate_and_dispatch(prefs, dispatch_notify=False)
-                if not isinstance(res, dict):
-                    res = {'items': []}
+                res = eng.evaluate_and_dispatch(
+                    prefs,
+                    dispatch_notify=notify and desktop_side_effects_allowed(),
+                    still_enabled=lambda: not self._closed and revision == self._proactive_revision,
+                )
             except Exception:
-                res = {'items': []}
+                res = {}
             if not self._closed:
-                self._proactiveReady.emit(res)
+                self._proactiveReady.emit({'revision': revision, **res})
 
         threading.Thread(target=_worker, name='yaver-proactive-check', daemon=True).start()
 
     def _apply_proactive_result(self, res: dict):
         self._proactive_busy = False
-        items = res.get('items') if isinstance(res, dict) else []
-        if not isinstance(items, list):
-            items = []
-        self._proactive_items = items
-        self.proactiveChanged.emit()
+        if not self.proactivePrefs['enabled']:
+            return
+        if res.get('revision') != self._proactive_revision:
+            self.refreshProactiveSuggestions()
+            return
+        items = res.get('items', res.get('dispatched'))
+        if isinstance(items, list):
+            self._proactive_items = items
+            self.proactiveChanged.emit()
 
     @Slot(str)
     def dismissProactiveItem(self, dedup_key):
@@ -4247,6 +4291,7 @@ class Controller(QObject):
             ProactiveAssistantEngine(Path(self.preferences.path).parent).dismiss(key)
         except Exception:
             pass
+        self._proactive_revision += 1
         self._proactive_items = [it for it in self._proactive_items if str(it.get('dedup_key') or '') != key]
         self.proactiveChanged.emit()
 
@@ -4260,6 +4305,7 @@ class Controller(QObject):
             ProactiveAssistantEngine(Path(self.preferences.path).parent).snooze(key, minutes=max(5, int(minutes or 120)))
         except Exception:
             pass
+        self._proactive_revision += 1
         self._proactive_items = [it for it in self._proactive_items if str(it.get('dedup_key') or '') != key]
         self.proactiveChanged.emit()
 
@@ -4437,6 +4483,9 @@ class Controller(QObject):
     def _on_startup_briefing_ready(self, res: dict):
         import hashlib
         self._startup_briefing_busy = False
+        if not res.get('force') and not self.startupBriefingEnabled:
+            self.startupBriefingChanged.emit()
+            return
         self._startup_briefing_last_result = dict(res or {})
         text_tr = str(res.get('text_tr') or '').strip()
         if res.get('delivered') and text_tr:
@@ -4467,7 +4516,8 @@ class Controller(QObject):
                 self.messagesChanged.emit()
             # The open window already shows this message; a notification would say the same thing twice.
             shown = bool(res.get('post_to_chat')) and self._startup_window_is_exposed() and not res.get('has_critical')
-            if self.preferences.values.get('desktopNotifications', True) and not shown:
+            if (self.preferences.values.get('desktopNotifications', True)
+                    and self.briefingPrefs['notify_desktop'] and not shown and not res.get('force')):
                 notif_hash = hashlib.sha256(
                     f"{res.get('notification_title')}|{res.get('notification_body')}".encode('utf-8')
                 ).hexdigest()[:16]
@@ -5946,6 +5996,13 @@ class Controller(QObject):
         self.session.logout()
         self._record('hesap', 'ChatGPT hesabından çıkış başlatıldı; Yaver konuşma geçmişi, hafıza ve ayarlar korundu.')
         self.stateChanged.emit()
+
+    def _open_indexed_document(self, path: str) -> bool:
+        from .knowledge_hub import SUPPORTED_EXTENSIONS
+
+        if Path(path).suffix.lower() not in SUPPORTED_EXTENSIONS or os.access(path, os.X_OK):
+            return False
+        return QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
     @Slot(str)
     def openSource(self, url):
@@ -12205,6 +12262,8 @@ class Controller(QObject):
             self._provider_idle_timer.stop()
         if hasattr(self, '_daily_greeting_timer'):
             self._daily_greeting_timer.stop()
+        if hasattr(self, '_proactive_timer'):
+            self._proactive_timer.stop()
         if hasattr(self, '_startup_briefing_timer'):
             self._startup_briefing_timer.stop()
         if hasattr(self, '_memory_timer'):

@@ -91,9 +91,10 @@ SurfaceCard {
     }
 
     function runUnifiedSearch() {
+        if (hubBusy) return
         var q = searchField.text.trim()
         var kind = kindCodes[Math.max(0, kindFilter.currentIndex)] || "all"
-        var st = statusCodes[Math.max(0, statusFilter.currentIndex)] || ""
+        var st = statusFilter.enabled ? (statusCodes[Math.max(0, statusFilter.currentIndex)] || "") : ""
         var df = dateFromField.text.trim()
         var dt = dateToField.text.trim()
         searchRequested(q, kind, df, dt, st)
@@ -177,6 +178,41 @@ SurfaceCard {
         }
     }
 
+    UiDialog {
+        id: confirmRemoveDocumentDialog
+        objectName: "knowledgeHubRemoveDocumentDialog"
+        property int documentId: 0
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        title: "Belge indeksten kaldırılsın mı?"
+        glyph: "trash"
+        tone: "warning"
+        footer: UiDialogActions {
+            ActionButton { text: "Vazgeç"; onClicked: confirmRemoveDocumentDialog.reject() }
+            ActionButton {
+                objectName: "confirmRemoveKnowledgeDocument"
+                text: "İndeksten kaldır"
+                tone: "danger"
+                primary: true
+                consent: true
+                enabled: !hubRoot.hubBusy && confirmRemoveDocumentDialog.documentId > 0
+                onClicked: confirmRemoveDocumentDialog.accept()
+            }
+        }
+        onAccepted: {
+            if (hubRoot.hub !== null && typeof hubRoot.hub.removeDocument === "function")
+                hubRoot.hub.removeDocument(documentId)
+        }
+        Text {
+            width: parent.width
+            text: "Belge sonraki taramalara dahil edilmeyecek. Diskteki dosya korunur."
+            wrapMode: Text.WordWrap
+            textFormat: Text.PlainText
+            color: theme.textSecondary
+            font.pixelSize: theme.fontBody
+        }
+    }
+
     ColumnLayout {
         id: body
         anchors.left: parent.left
@@ -193,7 +229,7 @@ SurfaceCard {
             LineIcon { kind: "layers"; width: 20; height: 20; ink: theme.accent }
             Text {
                 Layout.fillWidth: true
-                text: "Kişisel Bilgi Merkezi ve Gelişmiş Arama"
+                text: "Kişisel Bilgi Merkezi"
                 textFormat: Text.PlainText
                 color: theme.text
                 font.pixelSize: theme.fontTitle
@@ -207,7 +243,7 @@ SurfaceCard {
             textFormat: Text.PlainText
             color: theme.muted
             font.pixelSize: theme.fontSmall
-            text: "Yalnızca açıkça eklediğiniz klasörler yerel SQLite FTS5 ile indekslenir. Arama ve özetleme tamamen bilgisayarınızda çalışır; belge içerikleri izniniz olmadan dış sağlayıcılara gönderilmez."
+            text: "Arama bilgisayarınızda çalışır. Belge aramasına yalnızca eklediğiniz klasörler dahil edilir."
         }
 
         // ---- Coverage Summary Tiles ----
@@ -266,6 +302,13 @@ SurfaceCard {
             tone: "info"
             text: "Gizlilik koruması etkin: Ev dizini (~) varsayılan olarak indekslenmez. .ssh, .gnupg, .env, özel anahtarlar (*.key, *.pem), parola depoları (*.kdbx) ve tarayıcı çerezleri her zaman hariç tutulur."
                 + (hubRoot.statsData.lastScannedAt ? (" · Son tarama: " + hubRoot.statsData.lastScannedAt) : "")
+        }
+
+        Notice {
+            Layout.fillWidth: true
+            visible: Boolean(hubRoot.statsData.indexingPausedReason)
+            tone: "warning"
+            text: String(hubRoot.statsData.indexingPausedReason || "")
         }
 
         // ---- Indexed Folders Section ----
@@ -432,7 +475,7 @@ SurfaceCard {
                 id: searchField
                 objectName: "knowledgeHubSearchField"
                 Layout.fillWidth: true
-                placeholderText: "Sohbet, belge veya görevlerde ara (Türkçe karakter duyarsız)…"
+                placeholderText: "Sohbet, belge veya görevlerde ara…"
                 enabled: !hubRoot.hubBusy
                 onAccepted: hubRoot.runUnifiedSearch()
             }
@@ -516,6 +559,8 @@ SurfaceCard {
             delegate: Rectangle {
                 id: resultCard
                 required property var modelData
+                readonly property bool isDocument: modelData.kind === "document"
+                readonly property int documentId: Number(modelData.doc_id || (modelData.target && modelData.target.doc_id) || 0)
                 width: ListView.view.width
                 implicitHeight: resultCol.implicitHeight + 18
                 radius: theme.radiusControl
@@ -601,6 +646,43 @@ SurfaceCard {
                         elide: Text.ElideRight
                         color: theme.textSecondary
                         font.pixelSize: theme.fontSmall
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        visible: resultCard.isDocument && Boolean(modelData.display_path)
+                        text: "Kaynak: " + String(modelData.display_path || "")
+                            + (modelData.location_label ? " · " + String(modelData.location_label) : "")
+                        textFormat: Text.PlainText
+                        wrapMode: Text.Wrap
+                        color: theme.textSecondary
+                        font.pixelSize: theme.fontBody
+                    }
+
+                    Flow {
+                        Layout.fillWidth: true
+                        visible: resultCard.isDocument
+                        spacing: 8
+                        ActionButton {
+                            objectName: "knowledgeHubOpenDocument"
+                            text: "Dosyayı aç"
+                            compact: true
+                            enabled: !hubRoot.hubBusy
+                            onClicked: hubRoot.openResult(resultCard.modelData)
+                        }
+                        ActionButton {
+                            objectName: "knowledgeHubRemoveDocument"
+                            text: "İndeksten kaldır"
+                            compact: true
+                            quiet: true
+                            visible: resultCard.documentId > 0 && hubRoot.hub !== null
+                                && typeof hubRoot.hub.removeDocument === "function"
+                            enabled: !hubRoot.hubBusy
+                            onClicked: {
+                                confirmRemoveDocumentDialog.documentId = resultCard.documentId
+                                confirmRemoveDocumentDialog.open()
+                            }
+                        }
                     }
 
                     StatusBadge {

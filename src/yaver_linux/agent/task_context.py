@@ -146,6 +146,128 @@ def is_task_continuation(request: str) -> bool:
         request, re.I,
     ))
 
+
+# General linguistic filters for non-task closing/ack/greeting utterances that must NEVER
+# be saved or surfaced as meaningful interrupted work in checkpoints, briefings, or proactive alerts.
+_TRIVIAL_ACK_OR_GREETING_RE = re.compile(
+    r"^(?:"
+    r"(?:tamam(?:d[ıi]r)?|peki|olur|anla[şs][ıi]ld[ıi]|evet|hay[ıi]r|yok|bo[şs]\s*ver|"
+    r"gerek\s*yok|yeter(?:li)?|bitti|sorun\s*de[ğg]il|[öo]nemli\s*de[ğg]il|harika|s[üu]per|g[üu]zel|"
+    r"te[şs]ekk[üu]r(?:ler|\s+ederim)?|sa[ğg]\s*ol(?:un|as[ıi]n)?|eyvallah|eline\s+sa[ğg]l[ıi]k|"
+    r"merhaba|selam(?:lar)?|g[üu]nayd[ıi]n|iyi\s+(?:g[üu]nler|ak[şs]amlar|geceler)|"
+    r"g[öo]r[üu][şs][üu]r[üu]z|ho[şs][çc]a\s*kal(?:[ıi]n)?|kolay\s+gelsin|nas[ıi]ls[ıi]n(?:[ıi]z)?|naber|ne\s+haber|"
+    r"ok(?:ay)?|thanks?|thank\s+you|bye|goodbye|hello|hi|hey|yes|no|nope|never\s*mind|all\s+good|done)"
+    r"(?:\s+(?:yaver|dostum|hocam|karde[şs]im|can[ıi]m|l[üu]tfen|te[şs]ekk[üu]r(?:ler|\s+ederim)?|sa[ğg]\s*ol(?:un)?|tamam(?:d[ıi]r)?|peki|olur|art[ıi]k|[şs]imdi|g[öo]r[üu][şs][üu]r[üu]z|kolay\s+gelsin))*)$",
+    re.I,
+)
+
+_TRIVIAL_CLOSING_COMMAND_RE = re.compile(
+    r"^(?:(?:tamam(?:d[ıi]r)?|peki|olur|hadi|l[üu]tfen|[şs]imdi|art[ıi]k|neyse|yaver|ok(?:ay)?)\s+)*"
+    r"(?:(?:buray[ıi]|bunu|[şs]unu|onu|pencereyi|ekran[ıi]|sohbeti|uygulamay[ıi]|oturumu|i[şs]lemi|g[öo]revi|hepsini)\s+)?"
+    r"(?:kapat(?:[ıi]r\s+m[ıi]s[ıi]n)?|kapa|dur(?:dur)?|iptal(?:\s+et)?|vazge[çc](?:tim)?|"
+    r"b[ıi]rak(?:\s+kals[ıi]n)?|kals[ıi]n|[çc][ıi]k(?:[ıi][şs])?|sonland[ıi]r|bitir|"
+    r"close|stop|cancel|abort|exit|quit|dismiss|never\s*mind)"
+    r"(?:\s+(?:buray[ıi]|bunu|[şs]unu|onu|pencereyi|ekran[ıi]|sohbeti|uygulamay[ıi]|oturumu|i[şs]lemi|g[öo]revi|hepsini|"
+    r"art[ıi]k|[şs]imdi|l[üu]tfen|yaver|kals[ıi]n|tamam(?:d[ıi]r)?|te[şs]ekk[üu]rler|here|this|that|it|now|please))*$",
+    re.I,
+)
+
+_SMALLTALK_QUESTION_RE = re.compile(
+    r"^(?:sen\s+kimsin|ad[ıi]n\s+ne|ne\s+yapabilirsin|nas[ıi]ls[ıi]n|ne\s+haber|naber|"
+    r"saat\s+ka[çc]|bug[üu]n\s+(?:g[üu]nlerden\s+ne|tarih\s+ne)|"
+    r"(?:bana\s+)?(?:bir\s+)?(?:f[ıi]kra|[şs]aka)\s+(?:anlat|yap)|"
+    r"who\s+are\s+you|how\s+are\s+you|what\s+time\s+is\s+it)$",
+    re.I,
+)
+
+_MEANINGLESS_SINGLE_TOKENS = frozenset({
+    "test", "deneme", "hmm", "hm", "aa", "aaa", "eee", "şey", "sey",
+    "yardım", "yardim", "help", "ping", "selam", "merhaba", "tamam",
+    "kapat", "dur", "iptal", "evet", "hayır", "hayir", "peki", "olur",
+    "bitti", "yeter", "ok", "okay", "stop", "close", "cancel", "bye",
+})
+
+_TERMINAL_OR_NON_INTERRUPTED_STATUSES = frozenset({
+    "completed", "cancelled", "canceled", "done", "expired", "aborted",
+})
+
+
+def _fold_tr_text(text: str) -> str:
+    s = str(text or "").replace("İ", "i").replace("I", "ı").casefold().replace("i\u0307", "i")
+    s = re.sub(r"[^\wçğıöşü\s-]", " ", s)
+    return " ".join(s.split())
+
+
+def is_meaningful_interrupted_task(
+    goal: str,
+    *,
+    status: str = "",
+    completed_steps: Iterable[Any] | None = None,
+    pending_steps: Iterable[Any] | None = None,
+    verified_artifacts: Iterable[Any] | None = None,
+    tool_records: Iterable[Any] | None = None,
+) -> bool:
+    """Return True only when a task checkpoint represents genuinely meaningful interrupted work.
+
+    Rejects:
+    - Completed, cancelled, or expired statuses.
+    - Trivial closing, stop/cancel, acknowledgement, gratitude, or greeting commands
+      (e.g. "Tamam kapat burayı", "Kapat", "Tamam", "Teşekkürler", "Dur").
+    - Single-turn plain chat without any tool, step, or artifact evidence when `tool_records`
+      (an explicit turn record list) is provided and empty.
+    """
+    st = str(status or "").strip().lower()
+    if st and (st in _TERMINAL_OR_NON_INTERRUPTED_STATUSES or st not in CHECKPOINT_VALID_STATUSES):
+        return False
+
+    folded = _fold_tr_text(goal)
+    if len(folded) < 3:
+        return False
+
+    # Closing/ack/greeting utterances are never meaningful interrupted work, even if a UI-close tool ran.
+    if _TRIVIAL_ACK_OR_GREETING_RE.match(folded) or _TRIVIAL_CLOSING_COMMAND_RE.match(folded):
+        return False
+
+    has_completed = any(str(x or "").strip() for x in (completed_steps or ()))
+    has_pending = any(str(x or "").strip() for x in (pending_steps or ()))
+    has_artifacts = any(
+        (str(x.get("path") or "").strip() if isinstance(x, dict) else str(x or "").strip())
+        for x in (verified_artifacts or ())
+    )
+    has_tools = False
+    if tool_records is not None:
+        for rec in tool_records:
+            if isinstance(rec, dict):
+                if str(rec.get("capability") or rec.get("tool") or rec.get("action") or "").strip():
+                    has_tools = True
+                    break
+            elif str(getattr(rec, "capability", "") or getattr(rec, "tool", "") or "").strip():
+                has_tools = True
+                break
+    has_evidence = has_completed or has_pending or has_artifacts or has_tools
+
+    if _SMALLTALK_QUESTION_RE.match(folded) and not has_evidence:
+        return False
+
+    tokens = [tok for tok in folded.split() if tok]
+    if not tokens:
+        return False
+    if len(tokens) == 1 and tokens[0] in _MEANINGLESS_SINGLE_TOKENS and not has_evidence:
+        return False
+
+    # When explicit turn tool_records were passed (e.g. `save_checkpoint_from_turn`),
+    # require concrete progress evidence (tool execution, plan steps, or verified artifacts)
+    # so single-turn plain chat turns are never persisted as interrupted tasks.
+    if tool_records is not None and not has_evidence:
+        return False
+
+    # Without explicit tool_records (e.g. reading legacy persisted checkpoints), still reject
+    # ultra-short single-word non-task fragments that lack any evidence.
+    if not has_evidence and len(tokens) == 1 and len(tokens[0]) < 6:
+        return False
+
+    return True
+
 # Volatility TTL defaults (seconds)
 VOLATILITY_TTL_S: dict[str, float] = {
     "live_system_metric": 30.0,
@@ -3286,17 +3408,32 @@ class TaskContextStore:
         preconditions: dict[str, Any] | None = None,
         verified_findings: list[Any] | None = None,
         citations: list[Any] | None = None,
-    ) -> dict[str, Any]:
-        """One-call helper for `controller.py` to persist a turn's real progress, files, and side effects."""
+    ) -> dict[str, Any] | None:
+        """One-call helper for `controller.py` to persist a turn's real progress, files, and side effects.
+
+        Returns `None` (without writing to `task_checkpoints`) when the turn does not represent a
+        meaningful interrupted task (e.g., trivial closing/ack utterances or single-turn chat with
+        no tool/step/artifact evidence).
+        """
+        records_list = list(rt_records or ())
         snap = build_checkpoint_payload_from_records(
             goal=goal,
-            rt_records=rt_records,
+            rt_records=records_list,
             plan_steps=plan_steps,
             strategy_monitor=strategy_monitor,
             ledger=ledger,
             is_read_only=is_read_only,
             workspace_root=workspace_root,
         )
+        if not is_meaningful_interrupted_task(
+            snap["goal"] or goal,
+            status=status,
+            completed_steps=snap["completed_steps"],
+            pending_steps=snap["pending_steps"],
+            verified_artifacts=snap["verified_artifacts"],
+            tool_records=records_list,
+        ):
+            return None
         merged_pre = dict(snap.get("preconditions") or {})
         if isinstance(preconditions, dict):
             merged_pre.update(preconditions)

@@ -302,7 +302,7 @@ class ProactiveAssistantTests(unittest.TestCase):
             self.assertEqual(r_night["dispatched"][0]["severity"], "critical")
             self.assertEqual([x["category"] for x in r_night["deferred"]], ["storage_health"])
 
-            # 5. Morning after quiet hours (08:15) releases deferred storage_health item
+            # 5. Morning after quiet hours rechecks the deferred storage finding
             morning = datetime(2026, 12, 21, 8, 15, tzinfo=IST)
             ov_empty = {
                 "workload": {"gaming": False, "cooldown_active": False},
@@ -317,7 +317,11 @@ class ProactiveAssistantTests(unittest.TestCase):
             }
             r_morning = eng.evaluate_and_dispatch(prefs, now_dt=morning, overrides=ov_empty)
             self.assertFalse(r_morning["quiet_hours_active"])
-            self.assertEqual([x["category"] for x in r_morning["dispatched"]], ["storage_health"])
+            self.assertEqual(r_morning["dispatched"], [])
+            r_still_low = eng.evaluate_and_dispatch(
+                prefs, now_dt=morning, overrides={**ov_empty, "storage_health": ov_night["storage_health"]},
+            )
+            self.assertEqual([x["category"] for x in r_still_low["dispatched"]], ["storage_health"])
 
             # 6. Game mode defers non-critical (and suppresses game_deferred_jobs while gaming), allows critical
             ov_game = {

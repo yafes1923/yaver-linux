@@ -13,7 +13,9 @@ Design & Safety Invariants:
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import fcntl
 import hashlib
 import json
 import os
@@ -40,12 +42,23 @@ PROACTIVE_CATEGORIES: tuple[str, ...] = (
     "game_deferred_jobs",
 )
 
+PROACTIVE_EXTENDED_CATEGORIES: tuple[str, ...] = (
+    "memory_pressure",
+    "recurring_solved_error",
+    "automation_opportunity",
+)
+
+ALL_PROACTIVE_CATEGORIES: tuple[str, ...] = PROACTIVE_CATEGORIES + PROACTIVE_EXTENDED_CATEGORIES
+
 PROACTIVE_CATEGORY_LABELS_TR: dict[str, str] = {
     "hardware_thermal": "Donanım sıcaklığı ve kaynak baskısı",
+    "memory_pressure": "Gerçek bellek baskısı (MemAvailable)",
+    "recurring_solved_error": "Tekrarlayan çözülmüş hatalar",
     "security_updates": "Önemli güvenlik güncellemeleri",
     "storage_health": "Depolama sağlığı ve disk alanı",
-    "interrupted_tasks": "Yarım kalan görevler",
+    "interrupted_tasks": "Yarım kalan önemli görevler",
     "failed_automations": "Başarısız otomasyonlar",
+    "automation_opportunity": "Otomasyona uygun tekrarlı işlemler",
     "useful_lessons": "Öğrenilen faydalı yöntemler",
     "upcoming_reminders": "Yaklaşan hatırlatmalar",
     "game_deferred_jobs": "Oyun nedeniyle ertelenen görevler",
@@ -57,9 +70,11 @@ DEFAULT_PROACTIVE_PREFS: dict[str, Any] = {
     "quiet_hours_start": "23:00",
     "quiet_hours_end": "08:00",
     "respect_game_mode": True,
+    "allow_critical_security_in_game_mode": True,
     "min_severity": "attention",
     "cooldown_minutes": 90,
-    "categories": {cat: True for cat in PROACTIVE_CATEGORIES},
+    "daily_non_critical_limit": 4,
+    "categories": {cat: True for cat in ALL_PROACTIVE_CATEGORIES},
 }
 
 # Hardware / disk thresholds
@@ -125,8 +140,12 @@ def normalize_proactive_prefs(prefs: dict[str, Any] | None = None) -> dict[str, 
         "quiet_hours_start": str(DEFAULT_PROACTIVE_PREFS["quiet_hours_start"]),
         "quiet_hours_end": str(DEFAULT_PROACTIVE_PREFS["quiet_hours_end"]),
         "respect_game_mode": bool(DEFAULT_PROACTIVE_PREFS["respect_game_mode"]),
+        "allow_critical_security_in_game_mode": bool(
+            DEFAULT_PROACTIVE_PREFS["allow_critical_security_in_game_mode"]
+        ),
         "min_severity": str(DEFAULT_PROACTIVE_PREFS["min_severity"]),
         "cooldown_minutes": int(DEFAULT_PROACTIVE_PREFS["cooldown_minutes"]),
+        "daily_non_critical_limit": int(DEFAULT_PROACTIVE_PREFS["daily_non_critical_limit"]),
         "categories": dict(DEFAULT_PROACTIVE_PREFS["categories"]),
     }
     if not isinstance(prefs, dict):
@@ -142,6 +161,8 @@ def normalize_proactive_prefs(prefs: dict[str, Any] | None = None) -> dict[str, 
         cfg["quiet_hours_end"] = format_hhmm(prefs["quiet_hours_end"], default="08:00")
     if "respect_game_mode" in prefs:
         cfg["respect_game_mode"] = bool(prefs["respect_game_mode"])
+    if "allow_critical_security_in_game_mode" in prefs:
+        cfg["allow_critical_security_in_game_mode"] = bool(prefs["allow_critical_security_in_game_mode"])
     if "min_severity" in prefs:
         sev = str(prefs["min_severity"] or "attention").strip().lower()
         cfg["min_severity"] = sev if sev in SEVERITY_RANK else "attention"
@@ -150,14 +171,19 @@ def normalize_proactive_prefs(prefs: dict[str, Any] | None = None) -> dict[str, 
             cfg["cooldown_minutes"] = max(5, min(1440, int(prefs["cooldown_minutes"])))
         except (TypeError, ValueError):
             pass
+    if "daily_non_critical_limit" in prefs:
+        try:
+            cfg["daily_non_critical_limit"] = max(1, min(20, int(prefs["daily_non_critical_limit"])))
+        except (TypeError, ValueError):
+            pass
 
     raw_cats = prefs.get("categories")
     if isinstance(raw_cats, dict):
-        for cat in PROACTIVE_CATEGORIES:
+        for cat in ALL_PROACTIVE_CATEGORIES:
             if cat in raw_cats:
                 cfg["categories"][cat] = bool(raw_cats[cat])
     # Also accept flat category keys (e.g. prefs["hardware_thermal"] = False)
-    for cat in PROACTIVE_CATEGORIES:
+    for cat in ALL_PROACTIVE_CATEGORIES:
         if cat in prefs:
             cfg["categories"][cat] = bool(prefs[cat])
     return cfg
@@ -201,7 +227,8 @@ def _build_item(
     merged_count: int = 1,
 ) -> dict[str, Any]:
     sev = severity if severity in SEVERITY_RANK else "attention"
-    cat = category if category in PROACTIVE_CATEGORIES else "hardware_thermal"
+    cat = category if category in ALL_PROACTIVE_CATEGORIES else "hardware_thermal"
+    act_id = str(action_id or "").strip()
     return {
         "id": _make_item_id(cat, dedup_key),
         "category": cat,
@@ -210,7 +237,12 @@ def _build_item(
         "title_tr": str(title_tr or "").strip(),
         "summary_tr": str(summary_tr or "").strip(),
         "suggested_action_tr": str(suggested_action_tr or "").strip(),
-        "action_id": str(action_id or "").strip(),
+        "action_id": act_id,
+        "actions": [
+            {"id": "inspect", "label_tr": "İncele", "action_id": act_id},
+            {"id": "snooze", "label_tr": "Daha sonra", "minutes": 120},
+            {"id": "dismiss", "label_tr": "Bir daha önerme"},
+        ],
         "created_at": str(created_at or ""),
         "dedup_key": str(dedup_key or "").strip(),
         "merged_count": max(1, int(merged_count)),
@@ -290,26 +322,36 @@ def _read_local_hwmon_temps() -> dict[str, float]:
 
 
 def _read_local_memory_pressure() -> dict[str, Any]:
-    """Read memory availability & PSI pressure via loose `workload_state` import or `/proc`."""
-    try:
-        from . import workload_state  # type: ignore[import-not-found]
-        fn = getattr(workload_state, "read_memory_pressure", None)
-        if callable(fn):
-            res = fn()
-            if isinstance(res, dict):
-                return res
-    except Exception:
-        pass
+    """Read REAL Linux memory pressure based on `/proc/meminfo` `MemAvailable` and PSI.
 
+    Linux page cache (`Cached`, `Buffers`, `SReclaimable`) is reclaimable memory and is NEVER
+    treated as RAM exhaustion; pressure is derived strictly from `MemAvailable` and PSI.
+    """
+    mem_total_mib: float | None = None
     mem_avail_mib: float | None = None
+    mem_free_mib: float | None = None
+    cached_mib: float | None = None
+    buffers_mib: float | None = None
+    sreclaimable_mib: float | None = None
     psi_avg10: float | None = None
     try:
-        for line in Path("/proc/meminfo").read_text(encoding="ascii", errors="ignore").splitlines()[:16]:
-            if line.startswith("MemAvailable:"):
-                parts = line.split()
-                if len(parts) >= 2:
-                    mem_avail_mib = round(int(parts[1]) / 1024.0, 1)
-                break
+        for line in Path("/proc/meminfo").read_text(encoding="ascii", errors="ignore").splitlines()[:40]:
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            key = parts[0]
+            if key == "MemTotal:":
+                mem_total_mib = round(int(parts[1]) / 1024.0, 1)
+            elif key == "MemAvailable:":
+                mem_avail_mib = round(int(parts[1]) / 1024.0, 1)
+            elif key == "MemFree:":
+                mem_free_mib = round(int(parts[1]) / 1024.0, 1)
+            elif key == "Cached:":
+                cached_mib = round(int(parts[1]) / 1024.0, 1)
+            elif key == "Buffers:":
+                buffers_mib = round(int(parts[1]) / 1024.0, 1)
+            elif key == "SReclaimable:":
+                sreclaimable_mib = round(int(parts[1]) / 1024.0, 1)
     except (OSError, ValueError):
         pass
     try:
@@ -322,12 +364,36 @@ def _read_local_memory_pressure() -> dict[str, Any]:
                 break
     except (OSError, ValueError):
         pass
+
+    if mem_avail_mib is None:
+        try:
+            from . import workload_state  # type: ignore[import-not-found]
+            fn = getattr(workload_state, "read_memory_pressure", None)
+            if callable(fn):
+                res = fn()
+                if isinstance(res, dict):
+                    mem_avail_mib = res.get("mem_available_mib")
+                    if psi_avg10 is None:
+                        psi_avg10 = res.get("psi_mem_some_avg10")
+        except Exception:
+            pass
+
+    mem_avail_pct: float | None = None
+    if isinstance(mem_total_mib, (int, float)) and mem_total_mib > 0 and isinstance(mem_avail_mib, (int, float)):
+        mem_avail_pct = round((float(mem_avail_mib) / float(mem_total_mib)) * 100.0, 1)
+
     return {
+        "mem_total_mib": mem_total_mib,
         "mem_available_mib": mem_avail_mib,
+        "mem_available_pct": mem_avail_pct,
+        "mem_free_mib": mem_free_mib,
+        "cached_mib": cached_mib,
+        "buffers_mib": buffers_mib,
+        "sreclaimable_mib": sreclaimable_mib,
         "psi_mem_some_avg10": psi_avg10,
         "memory_pressure": bool(
-            (mem_avail_mib is not None and mem_avail_mib < _RAM_LOW_ATTN_MIB)
-            or (psi_avg10 is not None and psi_avg10 >= _PSI_ATTN_AVG10)
+            (isinstance(mem_avail_mib, (int, float)) and float(mem_avail_mib) < _RAM_LOW_ATTN_MIB)
+            or (isinstance(psi_avg10, (int, float)) and float(psi_avg10) >= _PSI_ATTN_AVG10)
         ),
     }
 
@@ -476,6 +542,17 @@ class ProactiveAssistantEngine:
 
     # ---- State persistence (`0o600` atomic JSON) ----
 
+    @contextmanager
+    def _state_lock(self):
+        self.state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock_path = self.state_path.with_suffix(".lock")
+        fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
     def load_state(self) -> dict[str, Any]:
         default_state: dict[str, Any] = {
             "dispatched_log": {},   # dedup_key -> {"last_sent_ts": float, "severity": str, "title_tr": str}
@@ -483,6 +560,7 @@ class ProactiveAssistantEngine:
             "snoozed": {},          # key_or_id -> {"until_ts": float}
             "deferred_queue": [],   # list of deferred proactive item dicts
             "active_items": [],     # latest visible proactive cards
+            "daily_non_critical_counts": {},  # "YYYY-MM-DD" -> int
             "updated_at": "",
         }
         if not self.state_path.is_file():
@@ -508,25 +586,26 @@ class ProactiveAssistantEngine:
         if not target:
             return False
         now_ts = (now_dt or datetime.now(timezone.utc)).timestamp()
-        state = self.load_state()
-        matched_keys = {target}
-        for bucket in ("active_items", "deferred_queue"):
-            remaining = []
-            for item in state.get(bucket) or []:
-                if not isinstance(item, dict):
-                    continue
-                if item.get("id") == target or item.get("dedup_key") == target:
-                    if item.get("dedup_key"):
-                        matched_keys.add(str(item["dedup_key"]))
-                    if item.get("id"):
-                        matched_keys.add(str(item["id"]))
-                else:
-                    remaining.append(item)
-            state[bucket] = remaining
-        for k in matched_keys:
-            state["dismissed"][k] = {"at": now_ts}
-        state["updated_at"] = datetime.fromtimestamp(now_ts, timezone.utc).isoformat()
-        self.save_state(state)
+        with self._state_lock():
+            state = self.load_state()
+            matched_keys = {target}
+            for bucket in ("active_items", "deferred_queue"):
+                remaining = []
+                for item in state.get(bucket) or []:
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("id") == target or item.get("dedup_key") == target:
+                        if item.get("dedup_key"):
+                            matched_keys.add(str(item["dedup_key"]))
+                        if item.get("id"):
+                            matched_keys.add(str(item["id"]))
+                    else:
+                        remaining.append(item)
+                state[bucket] = remaining
+            for k in matched_keys:
+                state["dismissed"][k] = {"at": now_ts}
+            state["updated_at"] = datetime.fromtimestamp(now_ts, timezone.utc).isoformat()
+            self.save_state(state)
         return True
 
     def snooze(self, key_or_id: str, *, minutes: int = 120, now_dt: datetime | None = None) -> bool:
@@ -536,37 +615,47 @@ class ProactiveAssistantEngine:
             return False
         now_ts = (now_dt or datetime.now(timezone.utc)).timestamp()
         until_ts = now_ts + max(5, min(7 * 1440, int(minutes))) * 60.0
-        state = self.load_state()
-        matched_keys = {target}
-        for bucket in ("active_items", "deferred_queue"):
-            remaining = []
-            for item in state.get(bucket) or []:
-                if not isinstance(item, dict):
-                    continue
-                if item.get("id") == target or item.get("dedup_key") == target:
-                    if item.get("dedup_key"):
-                        matched_keys.add(str(item["dedup_key"]))
-                    if item.get("id"):
-                        matched_keys.add(str(item["id"]))
-                else:
-                    remaining.append(item)
-            state[bucket] = remaining
-        for k in matched_keys:
-            state["snoozed"][k] = {"until_ts": until_ts}
-        state["updated_at"] = datetime.fromtimestamp(now_ts, timezone.utc).isoformat()
-        self.save_state(state)
+        with self._state_lock():
+            state = self.load_state()
+            matched_keys = {target}
+            for bucket in ("active_items", "deferred_queue"):
+                remaining = []
+                for item in state.get(bucket) or []:
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("id") == target or item.get("dedup_key") == target:
+                        if item.get("dedup_key"):
+                            matched_keys.add(str(item["dedup_key"]))
+                        if item.get("id"):
+                            matched_keys.add(str(item["id"]))
+                    else:
+                        remaining.append(item)
+                state[bucket] = remaining
+            for k in matched_keys:
+                state["snoozed"][k] = {"until_ts": until_ts}
+            state["updated_at"] = datetime.fromtimestamp(now_ts, timezone.utc).isoformat()
+            self.save_state(state)
         return True
 
+    def dismiss_item(self, key_or_id: str, *, now_dt: datetime | None = None) -> bool:
+        """Public alias for `dismiss()` — permanently suppresses repeat suggestions for `key_or_id`."""
+        return self.dismiss(key_or_id, now_dt=now_dt)
+
+    def snooze_item(self, key_or_id: str, *, minutes: int = 120, now_dt: datetime | None = None) -> bool:
+        """Public alias for `snooze()` — temporarily suppresses repeat suggestions for `minutes`."""
+        return self.snooze(key_or_id, minutes=minutes, now_dt=now_dt)
+
     def clear_dismissed(self, key_or_id: str | None = None) -> None:
-        state = self.load_state()
-        if key_or_id:
-            state["dismissed"].pop(str(key_or_id), None)
-            state["snoozed"].pop(str(key_or_id), None)
-        else:
-            state["dismissed"] = {}
-            state["snoozed"] = {}
-        state["updated_at"] = datetime.now(timezone.utc).isoformat()
-        self.save_state(state)
+        with self._state_lock():
+            state = self.load_state()
+            if key_or_id:
+                state["dismissed"].pop(str(key_or_id), None)
+                state["snoozed"].pop(str(key_or_id), None)
+            else:
+                state["dismissed"] = {}
+                state["snoozed"] = {}
+            state["updated_at"] = datetime.now(timezone.utc).isoformat()
+            self.save_state(state)
 
     # ---- 8 Local Zero-LLM Checks ----
 
@@ -939,7 +1028,12 @@ class ProactiveAssistantEngine:
                     except Exception:
                         continue
 
-        # Keep recent (last 7 days) resumable checkpoints only
+        # Keep recent (last 7 days) meaningful resumable checkpoints only
+        try:
+            from .agent.task_context import is_meaningful_interrupted_task
+        except Exception:
+            is_meaningful_interrupted_task = None  # type: ignore[assignment]
+
         recent: list[dict[str, Any]] = []
         cutoff = now_ts - 7 * 86400.0
         for cp in checkpoints:
@@ -950,8 +1044,19 @@ class ProactiveAssistantEngine:
             if isinstance(upd, (int, float)) and float(upd) < cutoff:
                 continue
             goal = str(cp.get("goal") or "").strip()
-            if goal:
-                recent.append(cp)
+            if not goal:
+                continue
+            if callable(is_meaningful_interrupted_task):
+                if not is_meaningful_interrupted_task(
+                    goal,
+                    status=st,
+                    completed_steps=cp.get("completed_steps"),
+                    pending_steps=cp.get("pending_steps"),
+                    verified_artifacts=cp.get("verified_artifacts"),
+                    tool_records=cp.get("tool_records"),
+                ):
+                    continue
+            recent.append(cp)
 
         if not recent:
             return []
@@ -1248,6 +1353,418 @@ class ProactiveAssistantEngine:
             )
         ]
 
+    def check_memory_pressure(
+        self,
+        *,
+        now_iso: str,
+        override: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """9. Genuine Linux RAM pressure based strictly on `MemAvailable` and PSI (never page cache)."""
+        if isinstance(override, dict):
+            if not override:
+                return []
+            mem = dict(override)
+        else:
+            mem = _read_local_memory_pressure()
+
+        mem_avail = mem.get("mem_available_mib")
+        mem_total = mem.get("mem_total_mib")
+        mem_avail_pct = mem.get("mem_available_pct")
+        if (
+            mem_avail_pct is None
+            and isinstance(mem_total, (int, float))
+            and float(mem_total) > 0
+            and isinstance(mem_avail, (int, float))
+        ):
+            mem_avail_pct = round((float(mem_avail) / float(mem_total)) * 100.0, 1)
+        psi_avg10 = mem.get("psi_mem_some_avg10")
+
+        # File cache (`Cached`, `Buffers`, `SReclaimable`) is reclaimable on Linux; never treat low
+        # `MemFree` + high `Cached` as memory pressure when `MemAvailable` is healthy.
+        has_avail = isinstance(mem_avail, (int, float))
+        has_psi = isinstance(psi_avg10, (int, float))
+        if not has_avail and not has_psi:
+            return []
+
+        severity = ""
+        trigger = ""
+        if (
+            (has_avail and float(mem_avail) < 512.0 and (not has_psi or float(psi_avg10) >= _PSI_HIGH_AVG10))
+            or (has_avail and float(mem_avail) < 768.0 and has_psi and float(psi_avg10) >= 40.0)
+        ):
+            severity = "critical"
+            trigger = "mem_crit"
+        elif (
+            (has_avail and float(mem_avail) < _RAM_LOW_HIGH_MIB)
+            or (
+                isinstance(mem_avail_pct, (int, float))
+                and float(mem_avail_pct) < 8.0
+                and has_avail
+                and float(mem_avail) < 2048.0
+            )
+            or (has_psi and float(psi_avg10) >= _PSI_HIGH_AVG10)
+        ):
+            severity = "high"
+            trigger = "mem_high"
+        elif (
+            (has_avail and float(mem_avail) < _RAM_LOW_ATTN_MIB)
+            or (
+                isinstance(mem_avail_pct, (int, float))
+                and float(mem_avail_pct) < 15.0
+                and has_avail
+                and float(mem_avail) < 4096.0
+            )
+            or (has_psi and float(psi_avg10) >= _PSI_ATTN_AVG10)
+        ):
+            severity = "attention"
+            trigger = "mem_attn"
+
+        if not severity:
+            return []
+
+        detail_parts: list[str] = []
+        if has_avail:
+            if float(mem_avail) >= 1024.0:
+                detail_parts.append(f"kullanılabilir bellek {float(mem_avail) / 1024.0:.1f} GiB")
+            else:
+                detail_parts.append(f"kullanılabilir bellek {float(mem_avail):.0f} MiB")
+        if isinstance(mem_avail_pct, (int, float)):
+            detail_parts.append(f"toplamın %{float(mem_avail_pct):.0f}'i")
+        if has_psi and float(psi_avg10) > 0.0:
+            detail_parts.append(f"bellek baskısı PSI %{float(psi_avg10):.1f}")
+
+        title = (
+            "Kritik bellek baskısı tespit edildi"
+            if severity == "critical"
+            else ("Gerçek bellek baskısı yüksek" if severity == "high" else "Kullanılabilir bellek azalıyor")
+        )
+        return [
+            _build_item(
+                category="memory_pressure",
+                severity=severity,
+                title_tr=title,
+                summary_tr=f"Gerçek kullanılabilir bellek (MemAvailable) düşük: {', '.join(detail_parts)}.",
+                suggested_action_tr="En çok RAM kullanan süreçleri ve açık tarayıcı sekmelerini inceleyebilirsin.",
+                action_id="open_hardware_page",
+                dedup_key=f"mem:{trigger}",
+                created_at=now_iso,
+            )
+        ]
+
+    @staticmethod
+    def _error_tokens(text: str) -> set[str]:
+        folded = str(text or "").replace("İ", "i").replace("I", "ı").casefold().replace("i\u0307", "i")
+        stop = {
+            "hata", "hatası", "sorun", "sorunu", "çözüm", "için", "olan", "veya",
+            "olarak", "nedeniyle", "tekrar", "error", "failed", "failure", "with", "from",
+        }
+        return {
+            tok[:6]
+            for tok in re.findall(r"[0-9a-zçğıöşü_.-]{4,}", folded)
+            if tok not in stop
+        }
+
+    def check_recurring_solved_error(
+        self,
+        *,
+        now_iso: str,
+        now_ts: float,
+        override: dict[str, Any] | list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """10. Previously solved error has recurred recently (matches recent failures to learned fixes)."""
+        direct_matches: list[dict[str, Any]] = []
+        recent_errors: list[dict[str, Any]] = []
+        solved_lessons: list[dict[str, Any]] = []
+
+        if isinstance(override, list):
+            direct_matches = [m for m in override if isinstance(m, dict)]
+        elif isinstance(override, dict):
+            if not override:
+                return []
+            if isinstance(override.get("matches"), list):
+                direct_matches = [m for m in override["matches"] if isinstance(m, dict)]
+            recent_errors = [e for e in (override.get("recent_errors") or []) if isinstance(e, dict)]
+            solved_lessons = [l for l in (override.get("solved_lessons") or []) if isinstance(l, dict)]
+        else:
+            cutoff_48h = now_ts - 48 * 3600.0
+            # Read solved error/strategy lessons + recent failed episodes from local learning.sqlite3
+            learn_candidates = [
+                self.profile_root / "learning" / "learning.sqlite3",
+                self.runtime_dir / "learning" / "learning.sqlite3",
+                self.runtime_dir / "learning.sqlite3",
+            ]
+            for db_path in learn_candidates:
+                if not db_path.is_file():
+                    continue
+                try:
+                    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0) as conn:
+                        conn.row_factory = sqlite3.Row
+                        l_rows = conn.execute(
+                            "SELECT id, kind, scope_key, title_tr, lesson_tr, alternative_tr, alpha, beta "
+                            "FROM learned_lessons "
+                            "WHERE status = 'active' AND kind IN ('tool_error', 'alternative_strategy', 'working_method') "
+                            "ORDER BY updated_at DESC LIMIT 60"
+                        ).fetchall()
+                        for r in l_rows:
+                            solved_lessons.append(dict(r))
+
+                        ep_rows = conn.execute(
+                            "SELECT id, goal_signature, tool_chain_json, superseded_failures_json, outcome_class, created_at "
+                            "FROM learning_episodes "
+                            "WHERE created_at >= ? AND outcome_class IN ('failure', 'failed', 'partial', 'error') "
+                            "ORDER BY created_at DESC LIMIT 30",
+                            (cutoff_48h,),
+                        ).fetchall()
+                        for r in ep_rows:
+                            fails_raw = str(r["superseded_failures_json"] or "[]")
+                            tools_raw = str(r["tool_chain_json"] or "[]")
+                            recent_errors.append({
+                                "id": str(r["id"] or ""),
+                                "scope_key": str(r["goal_signature"] or ""),
+                                "error_text": f"{r['goal_signature'] or ''} {fails_raw} {tools_raw}",
+                                "label": str(r["goal_signature"] or "Tekrarlayan hata"),
+                                "created_at": float(r["created_at"] or now_ts),
+                            })
+                    break
+                except Exception:
+                    continue
+
+            # Also inspect recent failed automation runs (last 48h) against solved lessons
+            if solved_lessons:
+                for db_path in (
+                    self.actions_dir / "tasks.sqlite3",
+                    self.runtime_dir / "tasks.sqlite3",
+                    self.profile_root / "tasks.sqlite3",
+                ):
+                    if not db_path.is_file():
+                        continue
+                    try:
+                        from .agent import automation as auto_mod
+                        store_cls = getattr(auto_mod, "AutomationStore", None)
+                        if store_cls is not None:
+                            for run in store_cls(db_path).list_runs(limit=20):
+                                if str(run.get("status") or "").lower() not in ("failed", "error"):
+                                    continue
+                                ts = _parse_iso_ts(run.get("finished_at") or run.get("started_at"))
+                                if ts is not None and ts < cutoff_48h:
+                                    continue
+                                err_txt = str(run.get("error") or run.get("summary") or "").strip()
+                                if err_txt:
+                                    recent_errors.append({
+                                        "id": str(run.get("run_id") or run.get("task_id") or ""),
+                                        "scope_key": str(run.get("task_title") or ""),
+                                        "error_text": f"{run.get('task_title') or ''} {err_txt}",
+                                        "label": str(run.get("task_title") or err_txt[:60]),
+                                        "created_at": ts or now_ts,
+                                    })
+                        break
+                    except Exception:
+                        continue
+
+        items: list[dict[str, Any]] = []
+        seen_sigs: set[str] = set()
+
+        for m in direct_matches[:4]:
+            err_label = str(m.get("error_title") or m.get("error") or m.get("title_tr") or "Bilinen hata").strip()[:80]
+            fix_txt = str(m.get("solution_tr") or m.get("lesson_tr") or m.get("alternative_tr") or "").strip()[:180]
+            if not err_label or not fix_txt:
+                continue
+            occ = max(1, int(m.get("occurrences") or 1))
+            lid = str(m.get("lesson_id") or m.get("id") or hashlib.sha1(err_label.encode("utf-8")).hexdigest()[:10])
+            sig = f"rec_err:{lid}"
+            if sig in seen_sigs:
+                continue
+            seen_sigs.add(sig)
+            items.append(
+                _build_item(
+                    category="recurring_solved_error",
+                    severity="high" if occ >= 2 else "attention",
+                    title_tr=f"Önceden çözülen hata tekrarladı: {err_label}",
+                    summary_tr=f"Bu hata yeniden görüldü. Daha önce işe yarayan çözüm: {fix_txt}",
+                    suggested_action_tr="Kayıtlı çözümü incele ve uygun görürsen uygula.",
+                    action_id=f"open_learning_lesson:{lid}",
+                    dedup_key=sig,
+                    created_at=now_iso,
+                    merged_count=occ,
+                )
+            )
+
+        if not items and recent_errors and solved_lessons:
+            for les in solved_lessons:
+                lid = str(les.get("id") or "")
+                l_scope = str(les.get("scope_key") or "").strip().lower()
+                l_title = str(les.get("title_tr") or "").strip()
+                l_fix = str(les.get("alternative_tr") or les.get("lesson_tr") or "").strip()
+                if not l_fix:
+                    continue
+                l_tokens = self._error_tokens(f"{l_scope} {l_title} {les.get('lesson_tr') or ''}")
+                if len(l_tokens) < 2 and not l_scope:
+                    continue
+                matched_errs: list[dict[str, Any]] = []
+                for err in recent_errors:
+                    e_scope = str(err.get("scope_key") or "").strip().lower()
+                    e_tokens = self._error_tokens(f"{e_scope} {err.get('error_text') or ''}")
+                    scope_hit = bool(l_scope and e_scope and (l_scope in e_scope or e_scope in l_scope))
+                    overlap = len(l_tokens & e_tokens)
+                    if scope_hit or overlap >= 2:
+                        matched_errs.append(err)
+                if not matched_errs:
+                    continue
+                sig = f"rec_err:{lid or hashlib.sha1(l_title.encode('utf-8')).hexdigest()[:10]}"
+                if sig in seen_sigs:
+                    continue
+                seen_sigs.add(sig)
+                err_name = str(matched_errs[0].get("label") or l_title or "Tekrarlayan hata").strip()[:80]
+                items.append(
+                    _build_item(
+                        category="recurring_solved_error",
+                        severity="high" if len(matched_errs) >= 2 else "attention",
+                        title_tr=f"Önceden çözülen hata tekrarladı: {err_name}",
+                        summary_tr=f"Son 48 saatte {len(matched_errs)} kez tekrarladı. Kayıtlı çözüm: {l_fix[:180]}",
+                        suggested_action_tr="Öğrenme Merkezi'ndeki kayıtlı çözümü incele ve uygun görürsen uygula.",
+                        action_id=f"open_learning_lesson:{lid}",
+                        dedup_key=sig,
+                        created_at=now_iso,
+                        merged_count=len(matched_errs),
+                    )
+                )
+                if len(items) >= 3:
+                    break
+
+        return items
+
+    def check_automation_opportunity(
+        self,
+        *,
+        now_iso: str,
+        now_ts: float,
+        override: list[dict[str, Any]] | dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """11. Repeated routine task suitable for user-approved automation (never auto-creates)."""
+        candidates: list[dict[str, Any]] = []
+        existing_auto_titles: list[str] = []
+
+        if isinstance(override, list):
+            candidates = [c for c in override if isinstance(c, dict)]
+        elif isinstance(override, dict):
+            if not override:
+                return []
+            candidates = [c for c in (override.get("candidates") or []) if isinstance(c, dict)]
+            existing_auto_titles = [str(t) for t in (override.get("existing_automations") or []) if t]
+        else:
+            cutoff_30d = now_ts - 30 * 86400.0
+            # Collect existing active automation titles so already-automated routines are skipped
+            for db_path in (
+                self.actions_dir / "tasks.sqlite3",
+                self.runtime_dir / "tasks.sqlite3",
+                self.profile_root / "tasks.sqlite3",
+            ):
+                if not db_path.is_file():
+                    continue
+                try:
+                    from .agent import automation as auto_mod
+                    store_cls = getattr(auto_mod, "AutomationStore", None)
+                    if store_cls is not None:
+                        for t in store_cls(db_path).list_tasks(limit=100):
+                            if t.get("enabled") and str(t.get("status") or "") not in ("cancelled", "completed"):
+                                existing_auto_titles.append(
+                                    f"{t.get('title') or ''} {t.get('description') or ''}"
+                                )
+                    break
+                except Exception:
+                    continue
+
+            # Group successful repeated episodes in learning.sqlite3 by goal_signature
+            for db_path in (
+                self.profile_root / "learning" / "learning.sqlite3",
+                self.runtime_dir / "learning" / "learning.sqlite3",
+                self.runtime_dir / "learning.sqlite3",
+            ):
+                if not db_path.is_file():
+                    continue
+                try:
+                    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0) as conn:
+                        conn.row_factory = sqlite3.Row
+                        rows = conn.execute(
+                            "SELECT goal_signature, created_at FROM learning_episodes "
+                            "WHERE created_at >= ? AND verified = 1 AND outcome_class IN ('first_attempt_success', 'recovered_success', 'completed', 'success') "
+                            "ORDER BY created_at DESC LIMIT 300",
+                            (cutoff_30d,),
+                        ).fetchall()
+                    grouped: dict[str, dict[str, Any]] = {}
+                    for r in rows:
+                        gs = " ".join(str(r["goal_signature"] or "").strip().split())
+                        if len(gs) < 6:
+                            continue
+                        key = gs.casefold()
+                        bucket = grouped.setdefault(key, {"goal_signature": gs, "count": 0, "days": set()})
+                        bucket["count"] += 1
+                        ts_val = float(r["created_at"] or 0.0)
+                        if ts_val > 0:
+                            day_str = datetime.fromtimestamp(ts_val, ISTANBUL_TZ).strftime("%Y-%m-%d")
+                            bucket["days"].add(day_str)
+                    for b in grouped.values():
+                        if b["count"] >= 3 and len(b["days"]) >= 2:
+                            candidates.append({
+                                "goal_signature": b["goal_signature"],
+                                "count": b["count"],
+                                "distinct_days": len(b["days"]),
+                            })
+                    break
+                except Exception:
+                    continue
+
+        if not candidates:
+            return []
+
+        try:
+            from .agent.task_context import is_meaningful_interrupted_task
+        except Exception:
+            is_meaningful_interrupted_task = None  # type: ignore[assignment]
+
+        existing_token_sets = [self._error_tokens(t) for t in existing_auto_titles if t]
+        items: list[dict[str, Any]] = []
+        candidates.sort(key=lambda c: (-int(c.get("count") or 0), -int(c.get("distinct_days") or 0)))
+
+        for cand in candidates:
+            if cand.get("already_automated"):
+                continue
+            goal = str(cand.get("title_tr") or cand.get("goal_signature") or cand.get("goal") or "").strip()[:100]
+            if not goal:
+                continue
+            count = int(cand.get("count") or 0)
+            distinct_days = int(cand.get("distinct_days") or 1)
+            if count < 3:
+                continue
+            if callable(is_meaningful_interrupted_task) and not is_meaningful_interrupted_task(goal):
+                continue
+            g_tokens = self._error_tokens(goal)
+            if g_tokens and any(
+                len(g_tokens & et) >= max(2, min(len(g_tokens), len(et)))
+                for et in existing_token_sets
+                if et
+            ):
+                continue
+            sig = hashlib.sha256(goal.casefold().encode("utf-8")).hexdigest()[:10]
+            day_note = f" ({distinct_days} farklı günde)" if distinct_days >= 2 else ""
+            items.append(
+                _build_item(
+                    category="automation_opportunity",
+                    severity="attention",
+                    title_tr=f"Otomasyona uygun tekrarlı işlem: {goal[:56]}",
+                    summary_tr=f"\"{goal}\" işlemini yakın zamanda {count} kez{day_note} tekrarladın; zamanlanmış görev yapılabilir.",
+                    suggested_action_tr="İstersen Otomasyonlar ekranından bu işlem için takvim oluşturabilirsin (izinsiz eklenmez).",
+                    action_id=f"suggest_automation:{sig}",
+                    dedup_key=f"auto_opp:{sig}",
+                    created_at=now_iso,
+                    merged_count=count,
+                )
+            )
+            if len(items) >= 2:
+                break
+
+        return items
+
     # ---- Merging & Orchestration ----
 
     @staticmethod
@@ -1312,6 +1829,7 @@ class ProactiveAssistantEngine:
         dispatch_notify: bool = False,
         notifier: Callable[[str, str, str], Any] | None = None,
         overrides: dict[str, Any] | None = None,
+        still_enabled: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Run enabled local checks, deduplicate/merge, enforce quiet hours & game mode, and persist state."""
         cfg = normalize_proactive_prefs(prefs)
@@ -1324,12 +1842,16 @@ class ProactiveAssistantEngine:
         if not cfg["enabled"] and not force:
             return {
                 "enabled": False,
+                "items": [],
                 "dispatched": [],
                 "deferred": [],
                 "suppressed": [],
                 "quiet_hours_active": False,
                 "game_mode_active": False,
                 "notified": False,
+                "daily_non_critical_count": 0,
+                "daily_non_critical_limit": int(cfg["daily_non_critical_limit"]),
+                "daily_limit_reached": False,
                 "reason_tr": "Proaktif kişisel asistan kapalı (kullanıcı onayı olmadan etkinleştirilmez).",
                 "evaluated_at": now_iso,
             }
@@ -1348,6 +1870,10 @@ class ProactiveAssistantEngine:
         raw_items: list[dict[str, Any]] = []
         if cats.get("hardware_thermal", True):
             raw_items.extend(self.check_hardware_thermal(now_iso=now_iso, override=ov.get("hardware_thermal")))
+        if cats.get("memory_pressure", True):
+            raw_items.extend(self.check_memory_pressure(now_iso=now_iso, override=ov.get("memory_pressure")))
+        if cats.get("recurring_solved_error", True):
+            raw_items.extend(self.check_recurring_solved_error(now_iso=now_iso, now_ts=now_ts, override=ov.get("recurring_solved_error")))
         if cats.get("security_updates", True):
             raw_items.extend(self.check_security_updates(now_iso=now_iso, override=ov.get("security_updates")))
         if cats.get("storage_health", True):
@@ -1356,6 +1882,8 @@ class ProactiveAssistantEngine:
             raw_items.extend(self.check_interrupted_tasks(now_iso=now_iso, now_ts=now_ts, override=ov.get("interrupted_tasks")))
         if cats.get("failed_automations", True):
             raw_items.extend(self.check_failed_automations(now_iso=now_iso, now_ts=now_ts, override=ov.get("failed_automations")))
+        if cats.get("automation_opportunity", True):
+            raw_items.extend(self.check_automation_opportunity(now_iso=now_iso, now_ts=now_ts, override=ov.get("automation_opportunity")))
         if cats.get("useful_lessons", True):
             raw_items.extend(self.check_useful_lessons(now_iso=now_iso, now_ts=now_ts, override=ov.get("useful_lessons")))
         if cats.get("upcoming_reminders", True):
@@ -1378,109 +1906,141 @@ class ProactiveAssistantEngine:
                         )
                     )
 
-        state = self.load_state()
-        dispatched_log: dict[str, Any] = dict(state.get("dispatched_log") or {})
-        dismissed_map: dict[str, Any] = dict(state.get("dismissed") or {})
-        snoozed_map: dict[str, Any] = dict(state.get("snoozed") or {})
-        prior_deferred: list[dict[str, Any]] = [
-            x for x in (state.get("deferred_queue") or []) if isinstance(x, dict)
-        ]
+        with self._state_lock():
+            if still_enabled is not None and not still_enabled():
+                return {"items": [], "dispatched": [], "notified": False}
+            state = self.load_state()
+            dispatched_log: dict[str, Any] = dict(state.get("dispatched_log") or {})
+            dismissed_map: dict[str, Any] = dict(state.get("dismissed") or {})
+            snoozed_map: dict[str, Any] = dict(state.get("snoozed") or {})
+            daily_counts_raw = state.get("daily_non_critical_counts")
+            daily_counts: dict[str, int] = (
+                {str(k): int(v) for k, v in daily_counts_raw.items() if isinstance(v, (int, float))}
+                if isinstance(daily_counts_raw, dict)
+                else {}
+            )
+            today_key = now_local.strftime("%Y-%m-%d")
+            # Keep only today's counter to prevent unbounded growth
+            today_nc_count = int(daily_counts.get(today_key, 0))
+            daily_limit = int(cfg["daily_non_critical_limit"])
 
-        # Expire old snoozes
-        snoozed_map = {
-            k: v for k, v in snoozed_map.items()
-            if isinstance(v, dict) and float(v.get("until_ts") or 0.0) > now_ts
-        }
-
-        # Release prior deferred items back into candidates once quiet hours & game mode are clear
-        can_release_deferred = (not quiet_active) and (not (cfg["respect_game_mode"] and game_active))
-        if can_release_deferred and prior_deferred:
-            for d_item in prior_deferred:
-                if cats.get(str(d_item.get("category") or ""), True):
-                    raw_items.append(d_item)
-            prior_deferred = []
-
-        merged_candidates = self._merge_items(raw_items)
-
-        min_rank = SEVERITY_RANK.get(cfg["min_severity"], 1)
-        cooldown_s = float(cfg["cooldown_minutes"]) * 60.0
-
-        dispatched: list[dict[str, Any]] = []
-        deferred: list[dict[str, Any]] = list(prior_deferred)
-        suppressed: list[dict[str, Any]] = []
-
-        for item in merged_candidates:
-            sev = item["severity"]
-            sev_rank = SEVERITY_RANK.get(sev, 1)
-            dk = item["dedup_key"]
-            iid = item["id"]
-
-            # Severity threshold check
-            if sev_rank < min_rank:
-                suppressed.append({**item, "suppressed_reason": "below_min_severity"})
-                continue
-
-            # Dismissed check
-            if dk in dismissed_map or iid in dismissed_map:
-                suppressed.append({**item, "suppressed_reason": "dismissed"})
-                continue
-
-            # Snoozed check
-            if dk in snoozed_map or iid in snoozed_map:
-                suppressed.append({**item, "suppressed_reason": "snoozed"})
-                continue
-
-            # Cooldown check (escalated severity bypasses cooldown)
-            prev_rec = dispatched_log.get(dk)
-            if isinstance(prev_rec, dict) and not force:
-                last_ts = float(prev_rec.get("last_sent_ts") or 0.0)
-                prev_rank = SEVERITY_RANK.get(str(prev_rec.get("severity") or "info"), 0)
-                if (now_ts - last_ts) < cooldown_s and sev_rank <= prev_rank:
-                    suppressed.append({**item, "suppressed_reason": "cooldown"})
-                    continue
-
-            # Game mode deferral (only `critical` breaks through)
-            if cfg["respect_game_mode"] and game_active and sev != "critical":
-                def_item = {**item, "deferred_reason": "game_mode"}
-                if not any(x.get("dedup_key") == dk for x in deferred):
-                    deferred.append(def_item)
-                suppressed.append({**item, "suppressed_reason": "game_mode"})
-                continue
-
-            # Quiet hours deferral (only `critical` breaks through)
-            if quiet_active and sev != "critical":
-                def_item = {**item, "deferred_reason": "quiet_hours"}
-                if not any(x.get("dedup_key") == dk for x in deferred):
-                    deferred.append(def_item)
-                suppressed.append({**item, "suppressed_reason": "quiet_hours"})
-                continue
-
-            dispatched.append(item)
-            dispatched_log[dk] = {
-                "last_sent_ts": now_ts,
-                "severity": sev,
-                "title_tr": item["title_tr"],
+            # Expire old snoozes
+            snoozed_map = {
+                k: v for k, v in snoozed_map.items()
+                if isinstance(v, dict) and float(v.get("until_ts") or 0.0) > now_ts
             }
 
-        # Prune stale dispatched_log entries older than 7 days to keep state file tiny
-        dispatched_log = {
-            k: v for k, v in dispatched_log.items()
-            if isinstance(v, dict) and (now_ts - float(v.get("last_sent_ts") or 0.0)) < 7 * 86400.0
-        }
+            merged_candidates = self._merge_items(raw_items)
 
-        new_state = {
-            "dispatched_log": dispatched_log,
-            "dismissed": dismissed_map,
-            "snoozed": snoozed_map,
-            "deferred_queue": deferred[:30],
-            "active_items": dispatched[:20] if dispatched else (state.get("active_items") or [])[:20],
-            "updated_at": now_iso,
-        }
-        self.save_state(new_state)
+            min_rank = SEVERITY_RANK.get(cfg["min_severity"], 1)
+            cooldown_s = float(cfg["cooldown_minutes"]) * 60.0
+
+            dispatched: list[dict[str, Any]] = []
+            deferred: list[dict[str, Any]] = []
+            suppressed: list[dict[str, Any]] = []
+
+            for item in merged_candidates:
+                sev = item["severity"]
+                sev_rank = SEVERITY_RANK.get(sev, 1)
+                dk = item["dedup_key"]
+                iid = item["id"]
+
+                # Severity threshold check
+                if sev_rank < min_rank:
+                    suppressed.append({**item, "suppressed_reason": "below_min_severity"})
+                    continue
+
+                # Dismissed check
+                if dk in dismissed_map or iid in dismissed_map:
+                    suppressed.append({**item, "suppressed_reason": "dismissed"})
+                    continue
+
+                # Snoozed check
+                if dk in snoozed_map or iid in snoozed_map:
+                    suppressed.append({**item, "suppressed_reason": "snoozed"})
+                    continue
+
+                # Cooldown check (escalated severity bypasses cooldown)
+                prev_rec = dispatched_log.get(dk)
+                if isinstance(prev_rec, dict) and not force:
+                    last_ts = float(prev_rec.get("last_sent_ts") or 0.0)
+                    prev_rank = SEVERITY_RANK.get(str(prev_rec.get("severity") or "info"), 0)
+                    if (now_ts - last_ts) < cooldown_s and sev_rank <= prev_rank:
+                        suppressed.append({**item, "suppressed_reason": "cooldown"})
+                        continue
+
+                # Game mode deferral: non-critical always deferred; critical security respects user policy
+                if cfg["respect_game_mode"] and game_active:
+                    defer_for_game = False
+                    if sev != "critical":
+                        defer_for_game = True
+                    elif (
+                        item["category"] == "security_updates"
+                        and not cfg.get("allow_critical_security_in_game_mode", True)
+                    ):
+                        defer_for_game = True
+                    if defer_for_game:
+                        reason_tag = "game_mode_policy" if sev == "critical" else "game_mode"
+                        def_item = {**item, "deferred_reason": reason_tag}
+                        if not any(x.get("dedup_key") == dk for x in deferred):
+                            deferred.append(def_item)
+                        suppressed.append({**item, "suppressed_reason": reason_tag})
+                        continue
+
+                # Quiet hours deferral (only `critical` breaks through)
+                if quiet_active and sev != "critical":
+                    def_item = {**item, "deferred_reason": "quiet_hours"}
+                    if not any(x.get("dedup_key") == dk for x in deferred):
+                        deferred.append(def_item)
+                    suppressed.append({**item, "suppressed_reason": "quiet_hours"})
+                    continue
+
+                # Daily non-critical notification/dispatch cap (critical alerts are NEVER capped)
+                if sev != "critical" and not force and today_nc_count >= daily_limit:
+                    def_item = {**item, "deferred_reason": "daily_limit"}
+                    if not any(x.get("dedup_key") == dk for x in deferred):
+                        deferred.append(def_item)
+                    suppressed.append({**item, "suppressed_reason": "daily_limit"})
+                    continue
+
+                dispatched.append(item)
+                dispatched_log[dk] = {
+                    "last_sent_ts": now_ts,
+                    "severity": sev,
+                    "title_tr": item["title_tr"],
+                }
+
+            if any(it.get("severity") != "critical" for it in dispatched):
+                today_nc_count += 1
+
+            # Prune stale dispatched_log entries older than 7 days to keep state file tiny
+            dispatched_log = {
+                k: v for k, v in dispatched_log.items()
+                if isinstance(v, dict) and (now_ts - float(v.get("last_sent_ts") or 0.0)) < 7 * 86400.0
+            }
+
+            # Keep only findings that still exist. A cooldown preserves the visible card.
+            active_keys = {it["dedup_key"] for it in state["active_items"] if isinstance(it, dict) and "dedup_key" in it}
+            active_items_now = (
+                dispatched + [it for it in suppressed if it["suppressed_reason"] == "cooldown"
+                              and it["dedup_key"] in active_keys]
+            )[:20]
+            active_items_now = [{k: v for k, v in it.items() if k != "suppressed_reason"} for it in active_items_now]
+
+            new_state = {
+                "dispatched_log": dispatched_log,
+                "dismissed": dismissed_map,
+                "snoozed": snoozed_map,
+                "deferred_queue": deferred[:30],
+                "active_items": active_items_now,
+                "daily_non_critical_counts": {today_key: today_nc_count},
+                "updated_at": now_iso,
+            }
+            self.save_state(new_state)
 
         # Optional single consolidated desktop notification (never spam multiple toasts)
         notified = False
-        if dispatch_notify and dispatched:
+        if dispatch_notify and dispatched and (still_enabled is None or still_enabled()):
             top = dispatched[0]
             if len(dispatched) == 1:
                 ntitle = top["title_tr"]
@@ -1511,12 +2071,16 @@ class ProactiveAssistantEngine:
 
         return {
             "enabled": True,
+            "items": list(active_items_now),
             "dispatched": dispatched,
             "deferred": deferred,
             "suppressed": suppressed,
             "quiet_hours_active": quiet_active,
             "game_mode_active": game_active,
             "notified": notified,
+            "daily_non_critical_count": today_nc_count,
+            "daily_non_critical_limit": daily_limit,
+            "daily_limit_reached": today_nc_count >= daily_limit,
             "reason_tr": "",
             "evaluated_at": now_iso,
         }

@@ -2,16 +2,28 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
+import os
 import threading
 from typing import Any, Callable
 
-from PySide6.QtCore import QObject, Property, Signal, Slot, Qt
+from PySide6.QtCore import (
+    QCoreApplication,
+    QFileSystemWatcher,
+    QObject,
+    Property,
+    QTimer,
+    Signal,
+    Slot,
+    Qt,
+)
 
 
 class KnowledgeHubBridge(QObject):
     """Qt bridge exposing local FTS5 KnowledgeHub + UnifiedLocalSearch to QML (`backend.knowledgeHub`)."""
 
     changed = Signal()
+    inspectDocumentRequested = Signal(str)
     _opDone = Signal(dict)
 
     def __init__(
@@ -22,6 +34,9 @@ class KnowledgeHubBridge(QObject):
         open_conversation_fn: Callable[[str], None] | None = None,
         open_file_fn: Callable[[str], None] | None = None,
         navigate_logs_fn: Callable[[str], None] | None = None,
+        inspect_document_fn: Callable[[str], None] | None = None,
+        resource_gate_fn: Callable[[], tuple[bool, str]] | None = None,
+        enable_watcher: bool = True,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -30,31 +45,132 @@ class KnowledgeHubBridge(QObject):
         self._open_conversation_fn = open_conversation_fn
         self._open_file_fn = open_file_fn
         self._navigate_logs_fn = navigate_logs_fn
+        self._inspect_document_fn = inspect_document_fn
+        self._resource_gate_fn = resource_gate_fn
         self._hub = None
         self._busy = False
         self._status = ""
+        self._indexing_paused_reason = ""
+        self._allow_external_cloud_share = False
+        self._prefs_path = self._runtime_dir / "knowledge_hub_prefs.json"
+        self._artifact_path_map: dict[str, str] = {}
         self._stats: dict[str, Any] = {
             "rootCount": 0, "documentCount": 0, "linkCount": 0,
+            "duplicateGroupCount": 0, "duplicateFileCount": 0,
             "excludedCount": 0, "indexSizeBytes": 0, "indexSizeMb": 0.0,
-            "lastScannedAt": "", "roots": [],
+            "lastScannedAt": "", "indexingPaused": False, "indexingPausedReason": "",
+            "roots": [],
         }
         self._search_results: list[dict[str, Any]] = []
         self._closed = False
+        self._watcher: QFileSystemWatcher | None = None
+        self._debounce_timer: QTimer | None = None
+        self._periodic_timer: QTimer | None = None
         self._opDone.connect(self._on_op_done, Qt.ConnectionType.QueuedConnection)
+        self._load_prefs()
         self._refresh_stats_sync()
+        if enable_watcher and QCoreApplication.instance() is not None:
+            self._init_watchers()
+
+    def _load_prefs(self) -> None:
+        try:
+            if self._prefs_path.is_file() and not self._prefs_path.is_symlink():
+                data = json.loads(self._prefs_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    self._allow_external_cloud_share = bool(data.get("allow_external_cloud_share", False))
+        except Exception:
+            self._allow_external_cloud_share = False
+
+    def _save_prefs(self) -> None:
+        try:
+            self._runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            payload = {"allow_external_cloud_share": bool(self._allow_external_cloud_share)}
+            tmp = self._prefs_path.with_suffix(".json.tmp")
+            fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False)
+            os.replace(tmp, self._prefs_path)
+            os.chmod(self._prefs_path, 0o600)
+        except OSError:
+            pass
+
+    def _init_watchers(self) -> None:
+        try:
+            self._watcher = QFileSystemWatcher(self)
+            self._watcher.directoryChanged.connect(self._on_watched_dir_changed)
+            self._debounce_timer = QTimer(self)
+            self._debounce_timer.setSingleShot(True)
+            self._debounce_timer.setInterval(1500)
+            self._debounce_timer.timeout.connect(self._run_auto_sync)
+
+            self._periodic_timer = QTimer(self)
+            self._periodic_timer.setSingleShot(False)
+            self._periodic_timer.setInterval(120_000)
+            self._periodic_timer.timeout.connect(self._run_auto_sync)
+            self._periodic_timer.start()
+            self._sync_watched_directories()
+        except Exception:
+            self._watcher = None
+
+    def _sync_watched_directories(self) -> None:
+        if self._watcher is None or self._closed:
+            return
+        try:
+            current = set(self._watcher.directories())
+            desired: set[str] = set()
+            if self._hub is not None:
+                with self._hub._lock:
+                    rows = self._hub._conn.execute("SELECT root_path FROM indexed_roots").fetchall()
+                for r in rows:
+                    rp = str(r["root_path"])
+                    p = Path(rp)
+                    if p.is_dir() and not p.is_symlink():
+                        desired.add(rp)
+            to_remove = list(current - desired)
+            if to_remove:
+                self._watcher.removePaths(to_remove)
+            to_add = list(desired - current)
+            if to_add:
+                self._watcher.addPaths(to_add)
+        except Exception:
+            pass
+
+    def _on_watched_dir_changed(self, _path: str) -> None:
+        if self._closed or self._debounce_timer is None:
+            return
+        self._debounce_timer.start()
+
+    def _run_auto_sync(self) -> None:
+        if self._closed or self._busy:
+            return
+        if int(self._stats.get("rootCount", 0) or 0) <= 0:
+            return
+        self.syncAllAuto()
 
     def _ensure_hub(self):
         if self._hub is None:
             from .knowledge_hub import KnowledgeHub
-            self._hub = KnowledgeHub(self._runtime_dir / "knowledge_hub.sqlite3")
+            self._hub = KnowledgeHub(
+                self._runtime_dir / "knowledge_hub.sqlite3",
+                resource_gate_fn=self._resource_gate_fn,
+            )
+            self._sync_watched_directories()
         return self._hub
 
     def _refresh_stats_sync(self) -> None:
         try:
             db_path = self._runtime_dir / "knowledge_hub.sqlite3"
             if not db_path.is_file() and self._hub is None:
+                from .knowledge_hub import check_indexing_resource_gate
+                gate_fn = self._resource_gate_fn or check_indexing_resource_gate
+                paused, reason = gate_fn()
+                self._indexing_paused_reason = str(reason or "") if paused else ""
+                self._stats["indexingPaused"] = bool(paused)
+                self._stats["indexingPausedReason"] = self._indexing_paused_reason
                 return
-            self._stats = dict(self._ensure_hub().stats())
+            st = dict(self._ensure_hub().stats())
+            self._stats = st
+            self._indexing_paused_reason = str(st.get("indexingPausedReason") or "")
         except Exception:
             pass
 
@@ -79,6 +195,56 @@ class KnowledgeHubBridge(QObject):
     def status(self) -> str:
         return str(self._status or "")
 
+    @Property(str, notify=changed)
+    def indexingPausedReason(self) -> str:
+        return str(self._indexing_paused_reason or "")
+
+    @Property(bool, notify=changed)
+    def indexingPaused(self) -> bool:
+        return bool(self._indexing_paused_reason)
+
+    @Property(bool, notify=changed)
+    def allowExternalCloudShare(self) -> bool:
+        return bool(self._allow_external_cloud_share)
+
+    @Slot(bool)
+    def setAllowExternalCloudShare(self, allowed: bool) -> None:
+        new_val = bool(allowed)
+        if new_val == self._allow_external_cloud_share:
+            return
+        self._allow_external_cloud_share = new_val
+        self._save_prefs()
+        self._status = (
+            "Harici modele belge pasajı paylaşımı açıldı (kişisel veriler/sırlar maskelenir, şüpheli belgeler dışlanır)."
+            if new_val
+            else "Harici modele belge pasajı paylaşımı kapatıldı (yalnızca yerel)."
+        )
+        self.changed.emit()
+
+    def _sanitize_results_for_ui(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        from .knowledge_hub import mask_home_path
+
+        self._artifact_path_map.clear()
+        sanitized: list[dict[str, Any]] = []
+        for raw_item in items:
+            item = dict(raw_item)
+            target = dict(item.get("target") or {}) if isinstance(item.get("target"), dict) else {}
+            if item.get("kind") == "document" or target.get("type") == "document":
+                raw_fp = str(target.get("file_path") or "")
+                masked = str(item.get("display_path") or mask_home_path(raw_fp))
+                item["display_path"] = masked
+                doc_id = target.get("doc_id")
+                if doc_id is None and raw_fp:
+                    art_key = str(item.get("id") or f"artifact:{len(self._artifact_path_map)}")
+                    self._artifact_path_map[art_key] = raw_fp
+                    target["artifact_key"] = art_key
+                target["display_path"] = masked
+                # Never expose raw /home/<user> path in UI models; open via doc_id or verified internal map.
+                target["file_path"] = masked
+                item["target"] = target
+            sanitized.append(item)
+        return sanitized
+
     def _run_bg(self, fn: Callable[[], dict[str, Any]], *, name: str) -> None:
         if self._closed or self._busy:
             return
@@ -101,10 +267,14 @@ class KnowledgeHubBridge(QObject):
         self._busy = False
         if "stats" in payload and isinstance(payload["stats"], dict):
             self._stats = dict(payload["stats"])
+            self._indexing_paused_reason = str(self._stats.get("indexingPausedReason") or "")
+        if "pausedReason" in payload:
+            self._indexing_paused_reason = str(payload.get("pausedReason") or "")
         if "results" in payload and isinstance(payload["results"], list):
             self._search_results = list(payload["results"])
         if "status" in payload:
             self._status = str(payload.get("status") or "")
+        self._sync_watched_directories()
         self.changed.emit()
 
     @Slot(str)
@@ -160,12 +330,60 @@ class KnowledgeHubBridge(QObject):
 
         self._run_bg(_job, name="yaver-kh-remove")
 
-    @Slot()
-    def syncAll(self) -> None:
+    @Slot(int)
+    def removeDocument(self, doc_id: int) -> None:
+        try:
+            did = int(doc_id)
+        except (TypeError, ValueError):
+            return
+
         def _job() -> dict[str, Any]:
             hub = self._ensure_hub()
-            reports = hub.sync_all()
+            ok = hub.remove_document(did, suppress_future_index=True)
             st = hub.stats()
+            remaining = [
+                r for r in self._search_results
+                if not (
+                    isinstance(r, dict)
+                    and (
+                        r.get("doc_id") == did
+                        or (isinstance(r.get("target"), dict) and r["target"].get("doc_id") == did)
+                    )
+                )
+            ]
+            return {
+                "stats": st,
+                "results": remaining,
+                "status": (
+                    "Belge indeksten kaldırıldı ve gelecek taramalardan hariç tutuldu (diskteki dosya korundu)."
+                    if ok
+                    else "Belge indekste bulunamadı."
+                ),
+            }
+
+        self._run_bg(_job, name="yaver-kh-remove-doc")
+
+    @Slot()
+    def syncAll(self) -> None:
+        self._sync_all_impl(respect_resource_gate=True)
+
+    @Slot()
+    def syncAllAuto(self) -> None:
+        self._sync_all_impl(respect_resource_gate=True, silent_if_paused=True)
+
+    def _sync_all_impl(self, *, respect_resource_gate: bool, silent_if_paused: bool = False) -> None:
+        def _job() -> dict[str, Any]:
+            hub = self._ensure_hub()
+            reports = hub.sync_all(respect_resource_gate=respect_resource_gate)
+            st = hub.stats()
+            paused_rep = next((r for r in (reports or []) if getattr(r, "paused", False)), None)
+            if paused_rep is not None:
+                reason = str(getattr(paused_rep, "paused_reason", "") or st.get("indexingPausedReason") or "")
+                return {
+                    "stats": st,
+                    "pausedReason": reason,
+                    "status": reason if not silent_if_paused else self._status,
+                }
             if isinstance(reports, dict):
                 indexed = int(reports.get("indexed", 0) or 0)
                 removed = int(reports.get("removed", 0) or 0)
@@ -174,6 +392,7 @@ class KnowledgeHubBridge(QObject):
                 removed = sum(int(getattr(r, "removed", 0) or 0) for r in (reports or []))
             return {
                 "stats": st,
+                "pausedReason": str(st.get("indexingPausedReason") or ""),
                 "status": f"İndeks yenilendi: {indexed} güncellendi, {removed} silinen temizlendi.",
             }
 
@@ -221,9 +440,10 @@ class KnowledgeHubBridge(QObject):
                 task_status=ts or None,
                 limit=40,
             )
+            ui_items = self._sanitize_results_for_ui(items)
             return {
-                "results": items,
-                "status": f"{len(items)} sonuç bulundu." if items else "Eşleşen yerel kayıt bulunamadı.",
+                "results": ui_items,
+                "status": f"{len(ui_items)} sonuç bulundu." if ui_items else "Eşleşen yerel kayıt bulunamadı.",
             }
 
         self._run_bg(_job, name="yaver-kh-search")
@@ -239,9 +459,30 @@ class KnowledgeHubBridge(QObject):
             if cid and callable(self._open_conversation_fn):
                 self._open_conversation_fn(cid)
         elif t_type == "document":
-            fp = str(target.get("file_path") or "")
-            if fp and callable(self._open_file_fn):
-                self._open_file_fn(fp)
+            hub = self._ensure_hub()
+            doc_id = target.get("doc_id")
+            if doc_id is None:
+                doc_id = result.get("doc_id")
+            raw_fp = ""
+            art_key = str(target.get("artifact_key") or "")
+            if art_key and art_key in self._artifact_path_map:
+                raw_fp = self._artifact_path_map[art_key]
+            else:
+                raw_fp = str(target.get("file_path") or "")
+
+            safe_path = hub.resolve_safe_document_path(
+                doc_id=int(doc_id) if doc_id is not None else None,
+                file_path=raw_fp,
+            )
+            if safe_path is None:
+                self._status = (
+                    "Güvenlik doğrulaması başarısız: Belge artık indekslenen klasörler altında değil, "
+                    "silinmiş veya hariç tutulan bir dosya."
+                )
+                self.changed.emit()
+                return
+            if callable(self._open_file_fn):
+                self._open_file_fn(str(safe_path))
         elif t_type == "task":
             cid = str(target.get("conversation_id") or "")
             if cid and callable(self._open_conversation_fn):
@@ -249,8 +490,39 @@ class KnowledgeHubBridge(QObject):
             elif callable(self._navigate_logs_fn):
                 self._navigate_logs_fn(str(target.get("task_id") or target.get("checkpoint_id") or ""))
 
+    @Slot("QVariantMap")
+    def inspectWithYaver(self, result: dict[str, Any]) -> None:
+        if not isinstance(result, dict):
+            return
+        from .knowledge_hub import mask_home_path
+        from .sensitive_text import mask_secrets
+
+        title = mask_secrets(str(result.get("title") or "Belge")).strip()
+        loc = str(result.get("location_label") or result.get("section_title") or "").strip()
+        display_path = mask_home_path(str(result.get("display_path") or "")).strip()
+        loc_part = f" ({loc})" if loc else ""
+        path_part = f" [Kaynak: {display_path}]" if display_path else ""
+        prompt = f"Yerel Bilgi Merkezindeki '{title}'{loc_part}{path_part} belgesini incele ve özetle."
+        self.inspectDocumentRequested.emit(prompt)
+        if callable(self._inspect_document_fn):
+            self._inspect_document_fn(prompt)
+
     def close(self) -> None:
         self._closed = True
+        for timer in (self._debounce_timer, self._periodic_timer):
+            if timer is not None:
+                try:
+                    timer.stop()
+                except Exception:
+                    pass
+        if self._watcher is not None:
+            try:
+                dirs = self._watcher.directories()
+                if dirs:
+                    self._watcher.removePaths(dirs)
+            except Exception:
+                pass
+            self._watcher = None
         if self._hub is not None:
             try:
                 self._hub.close()

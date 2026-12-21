@@ -1,6 +1,7 @@
 """Smart Startup Briefing — separated detailed written summary & natural spoken Turkish greeting."""
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -375,12 +376,15 @@ def collect_weather_brief(
         "available": False,
         "stale": False,
         "unconfigured": False,
+        "location_verified": False,
         "location": "",
         "temp_c": None,
         "min_c": None,
         "max_c": None,
         "condition_tr": "",
         "warning_tr": "",
+        "fetched_at": "",
+        "age_hours": None,
     }
     place = None
     if isinstance(weather_place, dict) and weather_place.get("latitude") is not None and weather_place.get("longitude") is not None:
@@ -407,6 +411,7 @@ def collect_weather_brief(
         out["unconfigured"] = not str(city or "").strip()
         return out
     out["location"] = str(place.get("name") or "")
+    out["location_verified"] = True
     if not allow_network:
         return out
 
@@ -447,13 +452,16 @@ def collect_weather_brief(
         if isinstance(t_max, (int, float)) and float(t_max) >= 36.0:
             warnings.append("yüksek sıcaklık uyarısı")
 
+        avail = t_cur is not None or t_max is not None
         out.update({
-            "available": t_cur is not None or t_max is not None,
+            "available": avail,
             "temp_c": round(float(t_cur), 1) if isinstance(t_cur, (int, float)) else None,
             "min_c": round(float(t_min), 1) if isinstance(t_min, (int, float)) else None,
             "max_c": round(float(t_max), 1) if isinstance(t_max, (int, float)) else None,
             "condition_tr": cond_tr,
             "warning_tr": ", ".join(warnings),
+            "fetched_at": datetime.now(timezone.utc).isoformat() if avail else "",
+            "age_hours": 0.0 if avail else None,
         })
     except Exception:
         pass
@@ -596,61 +604,38 @@ _CHECKPOINT_STATUS_LABELS_TR: dict[str, str] = {
 }
 
 
-def collect_interrupted_tasks(runtime_dir: Path, *, limit: int = 4) -> list[dict[str, Any]]:
-    """Collect resumable interrupted work from `task-context.db` (`task_checkpoints`) strictly read-only."""
-    profile_root, actions_dir = _resolve_runtime_roots(Path(runtime_dir))
-    db_candidates = [
-        Path(runtime_dir) / "task-context.db",
-        profile_root / "agent" / "task-context.db",
-        actions_dir / "task-context.db",
-        profile_root / "task-context.db",
-    ]
-    checkpoints: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for db_path in db_candidates:
-        if not db_path.is_file():
-            continue
-        loaded = False
-        try:
-            from . import task_context as tc_mod
-            store_cls = getattr(tc_mod, "TaskContextStore", None)
-            if store_cls is not None:
-                store = store_cls(db_path)
-                list_fn = getattr(store, "list_resumable_checkpoints", None)
-                if callable(list_fn):
-                    for cp in list_fn(limit=max(1, int(limit))):
-                        cid = str(cp.get("checkpoint_id") or "")
-                        if cid and cid not in seen:
-                            seen.add(cid)
-                            checkpoints.append(cp)
-                    loaded = True
-        except Exception:
-            loaded = False
-        if not loaded:
-            try:
-                with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0) as conn:
-                    conn.row_factory = sqlite3.Row
-                    rows = conn.execute(
-                        "SELECT payload_json FROM task_checkpoints "
-                        "WHERE status IN ('paused','interrupted','partial','failed','resumed') "
-                        "ORDER BY updated_at DESC LIMIT ?",
-                        (max(1, int(limit)),),
-                    ).fetchall()
-                    for r in rows:
-                        doc = json.loads(r["payload_json"] or "{}")
-                        cid = str(doc.get("checkpoint_id") or "")
-                        if isinstance(doc, dict) and cid and cid not in seen:
-                            seen.add(cid)
-                            checkpoints.append(doc)
-            except Exception:
-                continue
+def _filter_meaningful_interrupted(
+    checkpoints: list[dict[str, Any]],
+    *,
+    now_ts: float,
+    limit: int = 4,
+) -> list[dict[str, Any]]:
+    """Keep ONLY meaningful resumable checkpoints updated within the last 7 days."""
+    from .task_context import is_meaningful_interrupted_task
 
+    cutoff = now_ts - 7 * 86400.0
     out: list[dict[str, Any]] = []
-    for cp in checkpoints[:limit]:
+    for cp in checkpoints:
+        if not isinstance(cp, dict):
+            continue
+        st = str(cp.get("status") or "interrupted").strip().lower()
+        if st not in ("paused", "interrupted", "partial", "failed", "resumed"):
+            continue
+        upd = cp.get("updated_at")
+        if isinstance(upd, (int, float)) and float(upd) < cutoff:
+            continue
         goal = str(cp.get("goal") or "").strip()
         if not goal:
             continue
-        st = str(cp.get("status") or "interrupted").strip().lower()
+        if not is_meaningful_interrupted_task(
+            goal,
+            status=st,
+            completed_steps=cp.get("completed_steps"),
+            pending_steps=cp.get("pending_steps"),
+            verified_artifacts=cp.get("verified_artifacts"),
+            tool_records=cp.get("tool_records"),
+        ):
+            continue
         out.append({
             "checkpoint_id": str(cp.get("checkpoint_id") or ""),
             "conversation_id": str(cp.get("conversation_id") or ""),
@@ -658,9 +643,57 @@ def collect_interrupted_tasks(runtime_dir: Path, *, limit: int = 4) -> list[dict
             "status": st,
             "status_tr": _CHECKPOINT_STATUS_LABELS_TR.get(st, "devam ettirilebilir"),
             "interruption_reason": str(cp.get("interruption_reason") or "").strip(),
-            "updated_at": cp.get("updated_at"),
+            "updated_at": upd,
         })
+        if len(out) >= max(1, int(limit)):
+            break
     return out
+
+
+def collect_interrupted_tasks(
+    runtime_dir: Path,
+    *,
+    limit: int = 4,
+    now_dt: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Collect meaningful resumable interrupted work (last 7 days) from `task-context.db` strictly read-only."""
+    profile_root, actions_dir = _resolve_runtime_roots(Path(runtime_dir))
+    db_candidates = [
+        Path(runtime_dir) / "task-context.db",
+        profile_root / "agent" / "task-context.db",
+        actions_dir / "task-context.db",
+        profile_root / "task-context.db",
+    ]
+    fetch_lim = max(12, int(limit) * 3)
+    checkpoints: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for db_path in db_candidates:
+        if not db_path.is_file():
+            continue
+        try:
+            with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2.0)) as conn:
+                rows = conn.execute(
+                    "SELECT payload_json FROM task_checkpoints "
+                    "WHERE user_scope = ? AND status IN ('paused','interrupted','partial','failed','resumed') "
+                    "ORDER BY updated_at DESC LIMIT ?",
+                    (f"uid-{os.getuid()}", fetch_lim),
+                ).fetchall()
+        except (OSError, sqlite3.Error):
+            continue
+        for (payload,) in rows:
+            try:
+                doc = json.loads(payload or "{}")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(doc, dict):
+                continue
+            cid = str(doc.get("checkpoint_id") or "")
+            if cid and cid not in seen:
+                seen.add(cid)
+                checkpoints.append(doc)
+
+    now_ts = (now_dt.astimezone(timezone.utc) if now_dt else datetime.now(timezone.utc)).timestamp()
+    return _filter_meaningful_interrupted(checkpoints, now_ts=now_ts, limit=limit)
 
 
 def collect_system_vitals() -> dict[str, Any]:
@@ -868,7 +901,7 @@ def _natural_spoken_opening(
     nm = f" {user_name.strip()}" if user_name.strip() else ""
     sal = {
         "morning": f"Günaydın{nm}",
-        "afternoon": f"Merhaba{nm}",
+        "afternoon": f"İyi günler{nm}",
         "evening": f"İyi akşamlar{nm}",
         "night": f"İyi geceler{nm}",
     }[period]
@@ -964,6 +997,28 @@ class StartupBriefingService:
                     allow_network=allow_network,
                 )
             )
+            # Enforce freshness (>6h is stale) and verified location rules
+            if isinstance(weather_data, dict) and not weather_data.get("unconfigured"):
+                raw_age = weather_data.get("age_hours")
+                if isinstance(raw_age, (int, float)) and float(raw_age) > 6.0:
+                    weather_data["stale"] = True
+                fetched_raw = str(weather_data.get("fetched_at") or weather_data.get("updated_at") or "").strip()
+                if fetched_raw:
+                    try:
+                        f_dt = datetime.fromisoformat(fetched_raw.replace("Z", "+00:00"))
+                        if f_dt.tzinfo is None:
+                            f_dt = f_dt.replace(tzinfo=timezone.utc)
+                        age_h = (now_local.astimezone(timezone.utc) - f_dt.astimezone(timezone.utc)).total_seconds() / 3600.0
+                        if age_h >= 0.0:
+                            weather_data["age_hours"] = round(age_h, 1)
+                            if age_h > 6.0:
+                                weather_data["stale"] = True
+                    except ValueError:
+                        pass
+                if weather_data.get("location_verified") is False or (
+                    weather_data.get("available") and not str(weather_data.get("location") or "").strip()
+                ):
+                    weather_data["location_verified"] = False
 
         news_data: dict[str, Any] | None = None
         if cfg.get("news", True):
@@ -1024,12 +1079,14 @@ class StartupBriefingService:
 
         interrupted_list: list[dict[str, Any]] = []
         if cfg.get("interrupted_tasks", True):
-            raw_interrupted = (
-                list(ov["interrupted_tasks"])
-                if "interrupted_tasks" in ov
-                else collect_interrupted_tasks(self.runtime_dir)
-            )
-            interrupted_list = [c for c in raw_interrupted if isinstance(c, dict) and str(c.get("goal") or "").strip()][:4]
+            if "interrupted_tasks" in ov:
+                interrupted_list = _filter_meaningful_interrupted(
+                    list(ov["interrupted_tasks"] or []),
+                    now_ts=now_local.astimezone(timezone.utc).timestamp(),
+                    limit=4,
+                )
+            else:
+                interrupted_list = collect_interrupted_tasks(self.runtime_dir, now_dt=now_local)
 
         system_vitals: dict[str, Any] | None = None
         if cfg.get("system_health", True):
@@ -1038,6 +1095,13 @@ class StartupBriefingService:
                 if isinstance(ov.get("system_vitals"), dict)
                 else collect_system_vitals()
             )
+        vitals_missing = bool(
+            cfg.get("system_health", True)
+            and isinstance(system_vitals, dict)
+            and system_vitals.get("cpu_c") is None
+            and system_vitals.get("ram_used_pct") is None
+            and system_vitals.get("disk_root_pct") is None
+        )
 
         # 2. Analyze findings, coverage completeness, and critical alert fingerprints
         critical_alerts: list[str] = []
@@ -1074,8 +1138,14 @@ class StartupBriefingService:
                 if isinstance(u, dict) and u.get("area"):
                     incomplete_notes.append(f"{u['area']} ({u.get('status') or 'erişilemez'})")
 
-        if weather_data is not None and not weather_data.get("unconfigured") and (not weather_data.get("available") or weather_data.get("stale")):
-            incomplete_notes.append("hava durumu verisi güncel değil veya erişilemedi")
+        if weather_data is not None and not weather_data.get("unconfigured") and (
+            not weather_data.get("available")
+            or weather_data.get("stale")
+            or weather_data.get("location_verified") is False
+        ):
+            incomplete_notes.append("hava durumu verisi bayat veya konum doğrulanamadı")
+        if vitals_missing:
+            incomplete_notes.append("sistem ölçümü henüz yapılmadı")
         if news_data is not None and (not news_data.get("available") or news_data.get("stale")):
             incomplete_notes.append("haber akışı güncel değil veya erişilemedi")
         if updates_data is not None and not updates_data.get("available"):
@@ -1145,23 +1215,36 @@ class StartupBriefingService:
         update_sentence = ""
         weather_sentence = ""
         card_items: list[dict[str, str]] = []
+        technical_details: dict[str, Any] = {
+            "security": [],
+            "updates": [],
+            "boot": {},
+            "incomplete_notes": [],
+        }
 
-        # --- Security (highest priority; name affected software, NEVER read CVE IDs or versions aloud!) ---
+        # --- Security (highest priority; keep long package/version/CVE lists in `technical_details`) ---
         if vuln_status is not None:
             app = vuln_status["applicability"]
             if app == "affected":
                 crit_items = vuln_status["affected_critical"]
                 high_items = vuln_status["affected_high"]
-                top = (crit_items or high_items or vuln_status["affected_all"])[:2]
-                desc = ", ".join(
-                    f"{m['package']} (kurulu {m['installed']}, düzeltme {m['fixed']}"
-                    + (f", {', '.join(m['issues'][:2])}" if m.get("issues") else "")
-                    + ")"
-                    for m in top
-                )
+                all_aff = crit_items or high_items or vuln_status["affected_all"]
+                for m in all_aff:
+                    technical_details["security"].append({
+                        "package": str(m.get("package") or ""),
+                        "installed": str(m.get("installed") or ""),
+                        "fixed": str(m.get("fixed") or ""),
+                        "severity": str(m.get("severity") or ""),
+                        "avg": str(m.get("avg") or ""),
+                        "issues": list(m.get("issues") or []),
+                    })
+                top = all_aff[:2]
+                short_pkgs = ", ".join(str(m.get("package") or "") for m in top if m.get("package"))
+                extra_cnt = max(0, len(all_aff) - len(top))
+                extra_txt = f" ve {extra_cnt} paket daha" if extra_cnt > 0 else ""
                 sev_lbl = "kritik güvenlik açığı" if crit_items else "yüksek öncelikli güvenlik açığı"
                 written_lines.append(
-                    f"Güvenlik: Sistemini doğrudan etkileyen {sev_lbl} tespit edildi — {desc}. "
+                    f"Güvenlik: Sistemini doğrudan etkileyen {sev_lbl} var ({short_pkgs}{extra_txt}). "
                     "Öneri: Arch/CachyOS uyumu için kısmi güncelleme yerine onaylı tam sistem güncellemesi yap (otomatik kurulum yapılmaz)."
                 )
                 pkg_names = " ve ".join(_friendly_pkg_name(m["package"]) for m in top)
@@ -1177,8 +1260,17 @@ class StartupBriefingService:
             elif app == "unaffected":
                 unaff = vuln_status["unaffected_critical"]
                 if unaff:
+                    for u_item in unaff:
+                        technical_details["security"].append({
+                            "status": "unaffected",
+                            "packages": list(u_item.get("packages") or []),
+                            "avg": str(u_item.get("avg") or ""),
+                            "issues": list(u_item.get("issues") or []),
+                            "reason_tr": str(u_item.get("reason_tr") or ""),
+                        })
                     u0 = unaff[0]
-                    cve_txt = ", ".join(u0.get("issues") or []) or u0.get("avg") or "kritik duyuru"
+                    first_cve = (u0.get("issues") or [None])[0]
+                    cve_txt = str(first_cve or u0.get("avg") or "kritik duyuru")
                     u_pkgs = [_friendly_pkg_name(p) for p in (u0.get("packages") or [])[:2] if p]
                     sw_lbl = " ve ".join(u_pkgs) if u_pkgs else "ilgili yazılım"
                     written_lines.append(
@@ -1208,6 +1300,12 @@ class StartupBriefingService:
 
         # --- Hardware / Service Problems, Boot Delay & Short Normal-Day Status (coverage-aware) ---
         if cfg.get("system_health", True):
+            if boot_eval and boot_eval.get("available"):
+                technical_details["boot"] = {
+                    "total_s": boot_eval.get("total_s"),
+                    "baseline_s": boot_eval.get("baseline_s"),
+                    "slow_services": list(boot_eval.get("slow_services") or []),
+                }
             if hw_findings:
                 top_hw = hw_findings[:2]
                 hw_txt = "; ".join(f"{f.get('title_tr')} ({f.get('measurements_tr')})" for f in top_hw)
@@ -1244,6 +1342,11 @@ class StartupBriefingService:
                     )
                 else:
                     spoken_parts.append(f"Sistem yaklaşık {tot_r} saniyede açıldı; normalden uzun sürdü.{spoken_slow}")
+            elif vitals_missing:
+                written_lines.append("Sistem Sağlığı: Sistem ölçümü henüz yapılmadı.")
+                card_items.append({"label": "Sistem Sağlığı", "value": "Sistem ölçümü henüz yapılmadı", "tone": "partial"})
+                if not has_critical:
+                    spoken_parts.append("Sistem ölçümü henüz yapılmadı.")
             else:
                 boot_short = (
                     f" · Açılış {boot_eval['total_s']:.1f} sn"
@@ -1304,7 +1407,7 @@ class StartupBriefingService:
                 if vital_parts and is_notable_vital:
                     written_lines.append(f"Sistem Özeti: {' · '.join(vital_parts)}.")
 
-        # --- Pending Updates (verified security fixes separated from regular updates; zero auto-install) ---
+        # --- Pending Updates (verified security fixes separated; full package/CVE lists in `technical_details`) ---
         if updates_data is not None:
             if updates_data.get("available"):
                 tot = int(updates_data.get("total_count") or 0)
@@ -1314,32 +1417,37 @@ class StartupBriefingService:
                 ]
                 sec_p = list(updates_data.get("security_packages") or [])
                 if confirmed_fixes:
-                    fix_names = [str(it["name"]) for it in confirmed_fixes[:4]]
-                    fix_issues: list[str] = []
-                    for it in confirmed_fixes[:4]:
-                        for iss in (it.get("issues") or [])[:2]:
-                            if str(iss) not in fix_issues:
-                                fix_issues.append(str(iss))
-                    iss_note = f" ({', '.join(fix_issues[:3])})" if fix_issues else ""
+                    for it in confirmed_fixes:
+                        technical_details["updates"].append({
+                            "name": str(it.get("name") or ""),
+                            "severity": str(it.get("severity") or ""),
+                            "issues": list(it.get("issues") or []),
+                            "is_standby_kernel": bool(it.get("is_standby_kernel")),
+                        })
+                    fix_names = [str(it["name"]) for it in confirmed_fixes[:2]]
+                    extra_fix = f" ve {len(confirmed_fixes) - 2} paket daha" if len(confirmed_fixes) > 2 else ""
                     written_lines.append(
-                        f"Güncellemeler: {tot} paket bekliyor; doğrulanmış güvenlik güncellemesi: {', '.join(fix_names)}{iss_note}. "
+                        f"Güncellemeler: {tot} paket bekliyor; doğrulanmış güvenlik güncellemesi: {', '.join(fix_names)}{extra_fix}. "
                         "Öneri: Güvenli tam sistem güncellemesi (onayın olmadan kurulmaz)."
                     )
                     card_items.append({
                         "label": "Güncellemeler",
-                        "value": f"{len(confirmed_fixes)} doğrulanmış güvenlik düzeltmesi ({', '.join(fix_names[:3])})",
+                        "value": f"{len(confirmed_fixes)} doğrulanmış güvenlik düzeltmesi ({', '.join(fix_names)}{extra_fix})",
                         "tone": "warning",
                     })
                     if not has_critical:
                         update_sentence = f"Doğrulanmış güvenlik düzeltmeleri dâhil {tot} güncelleme bekliyor."
                 elif sec_p and not updates_data.get("security_classified"):
+                    for p_name in sec_p:
+                        technical_details["updates"].append({"name": str(p_name), "verified": False})
+                    extra_sec = f" ve {len(sec_p) - 2} paket daha" if len(sec_p) > 2 else ""
                     written_lines.append(
-                        f"Güncellemeler: {tot} paket güncellemesi bekliyor; güvenlik açısından önemli paketler: {', '.join(sec_p[:4])}. "
+                        f"Güncellemeler: {tot} paket güncellemesi bekliyor; güvenlik açısından önemli paketler: {', '.join(sec_p[:2])}{extra_sec}. "
                         "Öneri: Güvenli tam sistem güncellemesi (onayın olmadan kurulmaz)."
                     )
                     card_items.append({
                         "label": "Güncellemeler",
-                        "value": f"{tot} paket bekliyor (güvenlik: {', '.join(sec_p[:3])})",
+                        "value": f"{tot} paket bekliyor (güvenlik: {', '.join(sec_p[:2])}{extra_sec})",
                         "tone": "warning",
                     })
                     if not has_critical:
@@ -1356,11 +1464,20 @@ class StartupBriefingService:
             else:
                 written_lines.append("Güncellemeler: Bekleyen paket listesi şu an alınamadı.")
 
-        # --- Weather (ONLY configured or verified location — NEVER silently Istanbul!) ---
+        # --- Weather (ONLY configured, verified, and fresh <=6h location — NEVER silently Istanbul!) ---
         if weather_data is not None:
             if weather_data.get("unconfigured"):
                 written_lines.append("Hava Durumu: Kayıtlı konum ayarlanmadığı için atlandı (Ayarlar → Kişisel tercihler bölümünden ekleyebilirsin).")
-            elif weather_data.get("available") and not weather_data.get("stale"):
+            elif weather_data.get("location_verified") is False:
+                written_lines.append("Hava Durumu: Konum doğrulanamadığı için güncel tahmin sunulmadı.")
+            elif weather_data.get("stale"):
+                age_note = (
+                    f" ({float(weather_data['age_hours']):.1f} saat önce)"
+                    if isinstance(weather_data.get("age_hours"), (int, float))
+                    else ""
+                )
+                written_lines.append(f"Hava Durumu: Veri bayat{age_note} olduğu için güncel tahmin olarak sunulmadı.")
+            elif weather_data.get("available"):
                 loc = weather_data.get("location") or "Bölgende"
                 t_c = weather_data.get("temp_c")
                 cond = weather_data.get("condition_tr") or ""
@@ -1387,7 +1504,7 @@ class StartupBriefingService:
                 if weather_data.get("warning_tr"):
                     weather_sentence += f" {weather_data['warning_tr'].split(', ', 1)[0].capitalize()} var."
             else:
-                written_lines.append("Hava Durumu: Güncel tahmin verisi alınamadı veya önbellek eski.")
+                written_lines.append("Hava Durumu: Güncel tahmin verisi alınamadı veya doğrulanamadı.")
 
         position = len(spoken_parts) if has_critical else 1
         spoken_parts[position:position] = [part for part in (weather_sentence, update_sentence) if part.strip()]
@@ -1450,6 +1567,7 @@ class StartupBriefingService:
 
         # --- Single, Deduplicated, Non-Contradictory Scope Note ---
         dedup_notes = list(dict.fromkeys(str(n).strip() for n in incomplete_notes if str(n).strip()))[:3]
+        technical_details["incomplete_notes"] = list(dedup_notes)
         scope_note_tr = ""
         if dedup_notes:
             scope_note_tr = f"Kısmi kapsam notu: {'; '.join(dedup_notes)}."
@@ -1521,6 +1639,7 @@ class StartupBriefingService:
             "date": today_str,
             "coverage_complete": coverage_complete,
             "card": card_payload,
+            "technical_details": technical_details,
             "sections": {
                 "weather": weather_data,
                 "news": news_data,

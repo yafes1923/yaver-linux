@@ -18,13 +18,16 @@ SurfaceCard {
     // Local/override state maps (also sync smoothly with host properties when present)
     property var briefingPrefs: ({
         enabled: false,
+        frequency: "once_daily",
         scheduled_time: "08:30",
         weather: true,
         news: true,
         reminders: true,
+        tasks: true,
         system_health: true,
         interrupted_tasks: true,
         security: true,
+        updates: true,
         spoken: false,
         notify_desktop: true
     })
@@ -35,14 +38,19 @@ SurfaceCard {
         quiet_hours_start: "23:00",
         quiet_hours_end: "08:00",
         respect_game_mode: true,
+        allow_critical_security_in_game_mode: true,
         min_severity: "attention",
         cooldown_minutes: 90,
+        daily_non_critical_limit: 4,
         categories: {
             hardware_thermal: true,
+            memory_pressure: true,
+            recurring_solved_error: true,
             security_updates: true,
             storage_health: true,
             interrupted_tasks: true,
             failed_automations: true,
+            automation_opportunity: true,
             useful_lessons: true,
             upcoming_reminders: true,
             game_deferred_jobs: true
@@ -81,6 +89,13 @@ SurfaceCard {
     readonly property bool briefingBusy: previewBusyOverride
         || (host !== null && Boolean(host.startupBriefingBusy))
 
+    readonly property var frequencyCodes: ["once_daily", "morning_and_evening", "every_start"]
+    readonly property var frequencyLabels: [
+        "Günde bir kez (önerilen)",
+        "Sabah ve akşam",
+        "Her açılışta"
+    ]
+
     readonly property var severityCodes: ["info", "attention", "high", "critical"]
     readonly property var severityLabels: [
         "Bilgi ve üzeri",
@@ -90,13 +105,16 @@ SurfaceCard {
     ]
 
     readonly property var categoryDefinitions: [
-        { key: "hardware_thermal", label: "Donanım sıcaklığı ve kaynak baskısı" },
-        { key: "security_updates", label: "Doğrulanmış önemli güvenlik güncellemeleri" },
         { key: "storage_health", label: "Depolama sağlığı ve disk doluluğu" },
-        { key: "interrupted_tasks", label: "Yarım kalan görevler (kontrol noktaları)" },
+        { key: "memory_pressure", label: "Gerçek bellek baskısı (MemAvailable)" },
+        { key: "recurring_solved_error", label: "Tekrarlayan çözülmüş hatalar" },
+        { key: "security_updates", label: "Doğrulanmış önemli güvenlik güncellemeleri" },
         { key: "failed_automations", label: "Başarısız otomasyon çalıştırmaları" },
-        { key: "useful_lessons", label: "Öğrenilen faydalı yöntemler (düşük sıklık)" },
+        { key: "interrupted_tasks", label: "Yarım kalan önemli görevler" },
+        { key: "automation_opportunity", label: "Otomasyona uygun tekrarlı işlemler" },
+        { key: "hardware_thermal", label: "Donanım sıcaklığı ve termal eşikler" },
         { key: "upcoming_reminders", label: "Yaklaşan hatırlatmalar (son 2 saat)" },
+        { key: "useful_lessons", label: "Öğrenilen faydalı yöntemler (düşük sıklık)" },
         { key: "game_deferred_jobs", label: "Oyun sonrası ertelenen görevler" }
     ]
 
@@ -116,6 +134,11 @@ SurfaceCard {
             return fallback
         var s = String(obj[key]).trim()
         return s.length > 0 ? s : fallback
+    }
+
+    function _frequencyIndex(code) {
+        var idx = frequencyCodes.indexOf(String(code || "once_daily"))
+        return idx >= 0 ? idx : 0
     }
 
     function _severityIndex(code) {
@@ -154,6 +177,17 @@ SurfaceCard {
         briefingOptionChanged(key, val)
         if (host !== null && typeof host.setStartupBriefingOption === "function") {
             host.setStartupBriefingOption(key, val)
+        }
+    }
+
+    function setBriefingFrequency(freq) {
+        var code = String(freq || "once_daily")
+        var next = Object.assign({}, effectiveBriefing)
+        next.frequency = code
+        briefingPrefs = next
+        briefingOptionChanged("frequency", code)
+        if (host !== null && typeof host.setStartupBriefingFrequency === "function") {
+            host.setStartupBriefingFrequency(code)
         }
     }
 
@@ -203,6 +237,18 @@ SurfaceCard {
         }
     }
 
+    function inspectItem(item) {
+        if (!item) return
+        var actionId = String(item.action_id || "")
+        proactiveItemActionRequested(actionId, item)
+        if (host === null) return
+        if (typeof host.openProactiveItem === "function") {
+            host.openProactiveItem(actionId)
+        } else if (actionId.indexOf("resume_checkpoint:") === 0 && typeof host.resumeTaskCheckpoint === "function") {
+            host.resumeTaskCheckpoint(actionId.slice("resume_checkpoint:".length))
+        }
+    }
+
     function dismissItem(item) {
         if (!item) return
         var iid = String(item.id || "")
@@ -231,7 +277,7 @@ SurfaceCard {
         anchors.margins: panelRoot.embedded ? 0 : 16
         spacing: 14
 
-        // ===== Section 1: Kişisel Sabah Brifingi =====
+        // ===== Section 1: Sabah Brifingi ve Akıllı Başlangıç Özeti (Koordineli Tek Bölüm) =====
         SurfaceCard {
             id: briefingCard
             objectName: "morningBriefingSection"
@@ -254,7 +300,7 @@ SurfaceCard {
                     LineIcon { kind: "bell"; width: 18; height: 18; ink: theme.accent }
                     Text {
                         Layout.fillWidth: true
-                        text: "Kişisel Sabah Brifingi"
+                        text: "Sabah Brifingi ve Akıllı Başlangıç Özeti"
                         textFormat: Text.PlainText
                         color: theme.text
                         font.pixelSize: 15
@@ -269,7 +315,7 @@ SurfaceCard {
 
                 Text {
                     Layout.fillWidth: true
-                    text: "Varsayılan olarak kapalıdır. Etkinleştirildiğinde seçtiğin saatte aynı gün yalnızca bir kez, sıfır yapay zekâ maliyetiyle yerel özet hazırlar."
+                    text: "Sabah brifingi ve açılış özeti tek koordineli ayarla yönetilir. Varsayılan olarak kapalıdır; yerel saate göre selamlar, sıfır yapay zekâ maliyetiyle kısa ve doğal Türkçe özet hazırlar."
                     textFormat: Text.PlainText
                     color: theme.muted
                     font.pixelSize: theme.fontSmall
@@ -278,7 +324,7 @@ SurfaceCard {
 
                 UiSwitch {
                     objectName: "briefingEnabledSwitch"
-                    text: "Kişisel sabah brifingini etkinleştir"
+                    text: "Sabah brifingi ve akıllı başlangıç özetini etkinleştir"
                     checked: panelRoot._boolVal(panelRoot.effectiveBriefing, "enabled", false)
                     onToggled: panelRoot.setBriefingEnabled(checked)
                 }
@@ -287,7 +333,29 @@ SurfaceCard {
                     Layout.fillWidth: true
                     spacing: 8
                     Text {
-                        text: "Brifing saati (SS:DD)"
+                        text: "Başlangıç sıklığı"
+                        textFormat: Text.PlainText
+                        color: theme.textSecondary
+                        font.pixelSize: theme.fontSmall
+                    }
+                    UiCombo {
+                        objectName: "briefingFrequencyCombo"
+                        label: "Başlangıç sıklığı"
+                        Layout.fillWidth: true
+                        model: panelRoot.frequencyLabels
+                        currentIndex: panelRoot._frequencyIndex(panelRoot._strVal(panelRoot.effectiveBriefing, "frequency", "once_daily"))
+                        onActivated: function(idx) {
+                            var code = panelRoot.frequencyCodes[idx] || "once_daily"
+                            panelRoot.setBriefingFrequency(code)
+                        }
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Text {
+                        text: "Zamanlanmış sabah saati (SS:DD)"
                         textFormat: Text.PlainText
                         color: theme.textSecondary
                         font.pixelSize: theme.fontSmall
@@ -317,7 +385,7 @@ SurfaceCard {
 
                     UiSwitch {
                         objectName: "briefingOptWeather"
-                        text: "Hava durumu (kayıtlı konum)"
+                        text: "Hava durumu (doğrulanmış konum)"
                         checked: panelRoot._boolVal(panelRoot.effectiveBriefing, "weather", true)
                         onToggled: panelRoot.setBriefingOption("weather", checked)
                     }
@@ -334,6 +402,12 @@ SurfaceCard {
                         onToggled: panelRoot.setBriefingOption("reminders", checked)
                     }
                     UiSwitch {
+                        objectName: "briefingOptTasks"
+                        text: "Yaklaşan zamanlanmış görevler"
+                        checked: panelRoot._boolVal(panelRoot.effectiveBriefing, "tasks", true)
+                        onToggled: panelRoot.setBriefingOption("tasks", checked)
+                    }
+                    UiSwitch {
                         objectName: "briefingOptSystemHealth"
                         text: "Sistem durumu (sıcaklık, disk, RAM, açılış)"
                         checked: panelRoot._boolVal(panelRoot.effectiveBriefing, "system_health", true)
@@ -341,15 +415,21 @@ SurfaceCard {
                     }
                     UiSwitch {
                         objectName: "briefingOptInterrupted"
-                        text: "Yarım kalan çalışmalar"
+                        text: "Yarım kalan önemli çalışmalar"
                         checked: panelRoot._boolVal(panelRoot.effectiveBriefing, "interrupted_tasks", true)
                         onToggled: panelRoot.setBriefingOption("interrupted_tasks", checked)
                     }
                     UiSwitch {
                         objectName: "briefingOptSecurity"
-                        text: "Doğrulanmış güvenlik güncellemeleri"
+                        text: "Doğrulanmış güvenlik duyuruları"
                         checked: panelRoot._boolVal(panelRoot.effectiveBriefing, "security", true)
                         onToggled: panelRoot.setBriefingOption("security", checked)
+                    }
+                    UiSwitch {
+                        objectName: "briefingOptUpdates"
+                        text: "Bekleyen güvenlik güncellemeleri"
+                        checked: panelRoot._boolVal(panelRoot.effectiveBriefing, "updates", true)
+                        onToggled: panelRoot.setBriefingOption("updates", checked)
                     }
                     UiSwitch {
                         objectName: "briefingOptSpoken"
@@ -449,7 +529,7 @@ SurfaceCard {
 
                 Text {
                     Layout.fillWidth: true
-                    text: "Tamamen yerel, sıfır yapay zekâ çağrısıyla 8 sistem/görev kontrolü yapar; tekrarlı uyarıları birleştirir, sessiz saatlerde ve oyun sırasında kritik olmayan bildirimleri erteler."
+                    text: "Tamamen yerel, sıfır yapay zekâ çağrısıyla sistem, güvenlik, hata ve tekrarlı işlem kontrolleri yapar; günlük kritik olmayan bildirim sınırı uygular, sessiz saatlerde ve oyun sırasında kritik olmayanları erteler."
                     textFormat: Text.PlainText
                     color: theme.muted
                     font.pixelSize: theme.fontSmall
@@ -545,7 +625,7 @@ SurfaceCard {
 
                 Text {
                     Layout.fillWidth: true
-                    text: "İzlenecek Kategoriler (8 Yerel Kontrol)"
+                    text: "İzlenecek Kategoriler (Yerel Kontroller)"
                     textFormat: Text.PlainText
                     color: theme.textSecondary
                     font.pixelSize: theme.fontSmall
@@ -653,14 +733,21 @@ SurfaceCard {
                                 Layout.fillWidth: true
                                 spacing: 8
                                 ActionButton {
+                                    objectName: "inspectProactiveBtn"
+                                    text: "İncele"
+                                    primary: true
+                                    compact: true
+                                    onClicked: panelRoot.inspectItem(cardItem.modelData)
+                                }
+                                ActionButton {
                                     objectName: "snoozeProactiveBtn"
-                                    text: "Ertele (2 sa)"
+                                    text: "Daha sonra"
                                     compact: true
                                     onClicked: panelRoot.snoozeItem(cardItem.modelData, 120)
                                 }
                                 ActionButton {
                                     objectName: "dismissProactiveBtn"
-                                    text: "Yoksay"
+                                    text: "Bir daha önerme"
                                     compact: true
                                     quiet: true
                                     onClicked: panelRoot.dismissItem(cardItem.modelData)

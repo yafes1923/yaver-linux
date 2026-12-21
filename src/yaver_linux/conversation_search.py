@@ -26,11 +26,19 @@ from .knowledge_hub import (
     KnowledgeHub,
     TRUST_BOUNDARY_DOCUMENT,
     UNTRUSTED_SAFETY_NOTICE_TR,
+    _concept_neighbors,
     _extract_snippet,
+    _locate_match_section,
     _parse_iso_datetime,
+    _recency_info,
+    extract_query_terms,
     fold_turkish,
     is_excluded_path,
+    mask_home_path,
+    turkish_light_stem,
+    turkish_stem_variants,
 )
+from .memory_trust import scan_prompt_injection
 from .sensitive_text import mask_secrets
 
 VALID_KINDS: frozenset[str] = frozenset({"all", "conversation", "document", "task"})
@@ -186,7 +194,7 @@ def _text_matches_query(
     *fields: str,
     case_sensitive: bool = False,
 ) -> tuple[bool, float]:
-    """Match multi-token query against fields; returns `(matched, relevance_score)`."""
+    """Match multi-token query against fields with Turkish suffix/stem & lightweight concept tolerance."""
     q = str(query or "").strip()
     if not q:
         return True, 0.5
@@ -210,24 +218,117 @@ def _text_matches_query(
         return True, score
 
     q_folded = fold_turkish(q)
-    tokens = [fold_turkish(t) for t in _TOKEN_SPLIT_RE.findall(q) if t]
-    tokens = [t for t in tokens if t]
-    if not tokens:
-        tokens = [q_folded]
+    raw_tokens = [fold_turkish(t) for t in _TOKEN_SPLIT_RE.findall(q) if t]
+    raw_tokens = [t for t in raw_tokens if t]
+    if not raw_tokens:
+        raw_tokens = [q_folded]
 
     combined_folded = fold_turkish(combined)
-    if not all(tok in combined_folded for tok in tokens):
+    title_folded = fold_turkish(title_field)
+
+    # 1. Exact folded substring match for all raw tokens (highest precision)
+    if all(tok in combined_folded for tok in raw_tokens):
+        score = 1.15
+        if q_folded in combined_folded:
+            score += 0.5
+        if q_folded in title_folded:
+            score += 0.6
+        elif any(tok in title_folded for tok in raw_tokens):
+            score += 0.3
+        return True, score
+
+    # 2. Turkish light-stem + stopword-filtered natural query + concept overlap fallback
+    _all_toks, content_tokens, _rec = extract_query_terms(q)
+    if not content_tokens:
         return False, 0.0
 
-    title_folded = fold_turkish(title_field)
-    score = 1.0
-    if q_folded in combined_folded:
-        score += 0.5
-    if q_folded in title_folded:
-        score += 0.6
-    elif any(tok in title_folded for tok in tokens):
-        score += 0.3
-    return True, score
+    doc_words = [w for w in _TOKEN_SPLIT_RE.findall(combined_folded) if len(w) >= 2]
+    doc_stems: set[str] = set()
+    for w in doc_words[:4000]:
+        doc_stems.add(w)
+        doc_stems.add(turkish_light_stem(w))
+
+    title_words = [w for w in _TOKEN_SPLIT_RE.findall(title_folded) if len(w) >= 2]
+    title_stems: set[str] = set()
+    for tw in title_words:
+        title_stems.add(tw)
+        title_stems.add(turkish_light_stem(tw))
+
+    matched_terms = 0
+    title_matches = 0
+    query_stems: set[str] = set()
+    for tok in content_tokens:
+        variants = turkish_stem_variants(tok)
+        query_stems.update(variants)
+        if any(v in doc_stems or (len(v) >= 4 and v in combined_folded) for v in variants):
+            matched_terms += 1
+            if any(v in title_stems or (len(v) >= 4 and v in title_folded) for v in variants):
+                title_matches += 1
+
+    n_terms = len(content_tokens)
+    coverage = matched_terms / max(1, n_terms)
+    concept_hits = len(_concept_neighbors(query_stems) & doc_stems)
+
+    if matched_terms == 0:
+        return False, 0.0
+    if n_terms >= 2 and coverage < 0.5 and concept_hits == 0:
+        return False, 0.0
+
+    score = (coverage * 1.05) + ((title_matches / max(1, n_terms)) * 0.45) + min(0.3, concept_hits * 0.1)
+    return True, round(score, 4)
+
+
+def _deduplicate_results(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deduplicate unified search results by canonical target identity and content signature."""
+    best_by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
+    order_keys: list[tuple[Any, ...]] = []
+
+    def _richness(item: dict[str, Any]) -> tuple[float, int, str]:
+        target = item.get("target") if isinstance(item.get("target"), dict) else {}
+        src_bonus = 1 if target.get("source") == "knowledge_hub" else 0
+        has_loc = 1 if item.get("location_label") else 0
+        return (float(item.get("score", 0.0)), src_bonus + has_loc, str(item.get("timestamp", "")))
+
+    for item in items:
+        kind = str(item.get("kind") or "")
+        target = item.get("target") if isinstance(item.get("target"), dict) else {}
+        if kind == "document":
+            fp = str(target.get("file_path") or item.get("display_path") or item.get("id") or "")
+            try:
+                canon_fp = str(Path(fp).expanduser().resolve()) if fp and not fp.startswith("~") else fp
+            except OSError:
+                canon_fp = fp
+            primary_key: tuple[Any, ...] = ("document", canon_fp)
+        elif kind == "conversation":
+            cid = str(target.get("conversation_id") or item.get("id") or "")
+            primary_key = ("conversation", cid)
+        elif kind == "task":
+            tid = str(target.get("checkpoint_id") or target.get("task_id") or item.get("id") or "")
+            primary_key = ("task", tid)
+        else:
+            primary_key = (kind, str(item.get("id") or ""))
+
+        if primary_key not in best_by_key:
+            best_by_key[primary_key] = item
+            order_keys.append(primary_key)
+        elif _richness(item) > _richness(best_by_key[primary_key]):
+            best_by_key[primary_key] = item
+
+    # Secondary content-signature dedup to prevent identical records stored in duplicate DBs
+    deduped: list[dict[str, Any]] = []
+    seen_content: set[tuple[str, str, str]] = set()
+    for key in order_keys:
+        item = best_by_key[key]
+        sig = (
+            str(item.get("kind") or ""),
+            fold_turkish(str(item.get("title") or ""))[:90],
+            fold_turkish(str(item.get("snippet") or ""))[:140],
+        )
+        if sig[1] and sig in seen_content:
+            continue
+        seen_content.add(sig)
+        deduped.append(item)
+    return deduped
 
 
 def _in_date_range(
@@ -374,7 +475,8 @@ class UnifiedLocalSearch:
                 )
             )
 
-        # Sort by relevance score descending, then timestamp descending.
+        # Deduplicate across stores and sort by relevance score descending, then timestamp descending.
+        results = _deduplicate_results(results)
         results.sort(key=lambda item: (float(item.get("score", 0.0)), str(item.get("timestamp", ""))), reverse=True)
         return results[:cap]
 
@@ -546,6 +648,12 @@ class UnifiedLocalSearch:
 
         for hit in hub_hits:
             fp = str(hit["file_path"])
+            try:
+                canon_fp = str(Path(fp).resolve())
+            except OSError:
+                canon_fp = fp
+            if canon_fp in seen_paths:
+                continue
             if case_sensitive and query.strip():
                 matched, _ = _text_matches_query(
                     query,
@@ -556,19 +664,30 @@ class UnifiedLocalSearch:
                 )
                 if not matched:
                     continue
+            seen_paths.add(canon_fp)
             seen_paths.add(fp)
             out.append(
                 {
                     "kind": "document",
                     "kindLabel": "Belge",
-                    "id": f"doc:{hit.get('doc_id', fp)}",
+                    "id": f"doc:{hit.get('doc_id', canon_fp)}",
+                    "doc_id": hit.get("doc_id"),
                     "title": mask_secrets(str(hit.get("title") or Path(fp).name)),
                     "snippet": mask_secrets(str(hit.get("snippet") or "")),
+                    "display_path": str(hit.get("display_path") or mask_home_path(canon_fp)),
                     "timestamp": str(hit.get("modified_at") or hit.get("indexed_at") or ""),
                     "score": round(float(hit.get("score", 0.8)) + 0.3, 4),
                     "projectName": str(hit.get("project_name") or ""),
                     "tags": list(hit.get("tags") or []),
                     "ext": str(hit.get("ext") or Path(fp).suffix.casefold()),
+                    "page_number": hit.get("page_number"),
+                    "page_label": str(hit.get("page_label") or ""),
+                    "section_title": str(hit.get("section_title") or ""),
+                    "location_label": str(hit.get("location_label") or ""),
+                    "recency_label_tr": str(hit.get("recency_label_tr") or ""),
+                    "is_recent": bool(hit.get("is_recent", False)),
+                    "duplicate_count": int(hit.get("duplicate_count") or 1),
+                    "duplicate_paths": list(hit.get("duplicate_paths") or []),
                     "trust_boundary": TRUST_BOUNDARY_DOCUMENT,
                     "untrusted_data": True,
                     "injection_detected": bool(hit.get("injection_detected", False)),
@@ -576,7 +695,8 @@ class UnifiedLocalSearch:
                     "safety_notice_tr": UNTRUSTED_SAFETY_NOTICE_TR,
                     "target": {
                         "type": "document",
-                        "file_path": fp,
+                        "file_path": canon_fp,
+                        "display_path": str(hit.get("display_path") or mask_home_path(canon_fp)),
                         "doc_id": hit.get("doc_id"),
                         "source": "knowledge_hub",
                     },
@@ -601,11 +721,17 @@ class UnifiedLocalSearch:
                 ).fetchall()
                 for row in rows:
                     fp = str(row["path"] or "").strip()
-                    if not fp or fp in seen_paths:
+                    if not fp:
                         continue
                     p = Path(fp)
                     # Deleted, symlinked, or sensitive files MUST NEVER appear.
                     if not p.is_file() or p.is_symlink():
+                        continue
+                    try:
+                        canon_fp = str(p.resolve())
+                    except OSError:
+                        continue
+                    if canon_fp in seen_paths or fp in seen_paths:
                         continue
                     excluded, _ = is_excluded_path(p)
                     if excluded:
@@ -620,27 +746,58 @@ class UnifiedLocalSearch:
                     )
                     if not matched:
                         continue
+
+                    # Prompt-injection scan on artifact summary + small text file head (defense-in-depth).
+                    sample_text = f"{p.name}\n{summary}"
+                    if p.suffix.casefold() in {".md", ".markdown", ".txt", ".rst", ".log", ".json", ".csv", ".html", ".htm"}:
+                        try:
+                            head_bytes = p.read_bytes()[:4096]
+                            if b"\x00" not in head_bytes:
+                                sample_text += "\n" + head_bytes.decode("utf-8", errors="ignore")
+                        except OSError:
+                            pass
+                    inj = scan_prompt_injection(sample_text)
+
+                    try:
+                        mtime_ns = p.stat().st_mtime_ns
+                    except OSError:
+                        mtime_ns = 0
+                    recency_label, _rb, is_recent = _recency_info(mtime_ns) if mtime_ns else ("", 0.0, False)
+
+                    seen_paths.add(canon_fp)
                     seen_paths.add(fp)
+                    masked_path = mask_home_path(canon_fp)
                     out.append(
                         {
                             "kind": "document",
                             "kindLabel": "Belge",
-                            "id": f"artifact:{fp}",
+                            "id": f"artifact:{canon_fp}",
+                            "doc_id": None,
                             "title": mask_secrets(p.name),
-                            "snippet": _extract_snippet(summary or str(p), query, max_len=240),
+                            "snippet": _extract_snippet(summary or masked_path, query, max_len=240),
+                            "display_path": masked_path,
                             "timestamp": _dt_to_iso(dt),
                             "score": round(score, 4),
                             "projectName": Path(proj_dir).name if proj_dir else "",
                             "tags": [],
                             "ext": p.suffix.casefold(),
+                            "page_number": None,
+                            "page_label": "",
+                            "section_title": "",
+                            "location_label": "",
+                            "recency_label_tr": recency_label,
+                            "is_recent": is_recent,
+                            "duplicate_count": 1,
+                            "duplicate_paths": [],
                             "trust_boundary": TRUST_BOUNDARY_DOCUMENT,
                             "untrusted_data": True,
-                            "injection_detected": False,
-                            "injection_warning": "",
+                            "injection_detected": not inj.is_clean,
+                            "injection_warning": inj.summary_tr,
                             "safety_notice_tr": UNTRUSTED_SAFETY_NOTICE_TR,
                             "target": {
                                 "type": "document",
-                                "file_path": str(p.resolve()),
+                                "file_path": canon_fp,
+                                "display_path": masked_path,
                                 "doc_id": None,
                                 "conversation_id": str(row["conversation_id"] or ""),
                                 "source": "artifact_registry",
@@ -668,10 +825,15 @@ class UnifiedLocalSearch:
         try:
             if not _table_exists(conn, "indexed_documents"):
                 return []
+            doc_cols = _table_columns(conn, "indexed_documents")
+            sec_col = "d.sections_json" if "sections_json" in doc_cols else "'[]' AS sections_json"
+            mtime_col = "d.mtime_ns" if "mtime_ns" in doc_cols else "0 AS mtime_ns"
+            sha_col = "d.sha256" if "sha256" in doc_cols else "'' AS sha256"
             rows = conn.execute(
-                """
+                f"""
                 SELECT d.id, d.file_path, d.file_name, d.ext, d.title, d.project_name,
-                       d.tags_json, d.content_text, d.content_preview,
+                       d.tags_json, d.content_text, d.content_preview, {sec_col},
+                       {mtime_col}, {sha_col},
                        d.injection_flagged, d.injection_summary, d.modified_at, d.indexed_at,
                        r.root_path
                 FROM indexed_documents d
@@ -680,6 +842,13 @@ class UnifiedLocalSearch:
                 LIMIT 500
                 """
             ).fetchall()
+            sha_paths: dict[str, list[str]] = {}
+            for r in rows:
+                s = str(r["sha256"] or "")
+                fp_s = str(r["file_path"])
+                if s and Path(fp_s).is_file() and not Path(fp_s).is_symlink():
+                    sha_paths.setdefault(s, []).append(fp_s)
+
             hits: list[dict[str, Any]] = []
             for row in rows:
                 fp = str(row["file_path"])
@@ -707,10 +876,24 @@ class UnifiedLocalSearch:
                     tags = json.loads(row["tags_json"] or "[]")
                 except (ValueError, TypeError):
                     tags = []
+                try:
+                    sections = json.loads(row["sections_json"] or "[]")
+                    if not isinstance(sections, list):
+                        sections = []
+                except (ValueError, TypeError):
+                    sections = []
+                page_number, page_label, section_title, location_label = _locate_match_section(
+                    text_body, sections, query
+                )
+                mtime_ns = int(row["mtime_ns"] or 0)
+                recency_label, _rb, is_recent = _recency_info(mtime_ns) if mtime_ns else ("", 0.0, False)
+                sha_s = str(row["sha256"] or "")
+                copies = sha_paths.get(sha_s, [fp]) if sha_s else [fp]
                 hits.append(
                     {
                         "doc_id": int(row["id"]),
                         "file_path": fp,
+                        "display_path": mask_home_path(fp),
                         "file_name": str(row["file_name"]),
                         "ext": str(row["ext"]),
                         "title": str(row["title"]),
@@ -718,6 +901,14 @@ class UnifiedLocalSearch:
                         "tags": tags,
                         "snippet": _extract_snippet(text_body, query, max_len=240),
                         "score": score,
+                        "page_number": page_number,
+                        "page_label": page_label,
+                        "section_title": section_title,
+                        "location_label": location_label,
+                        "recency_label_tr": recency_label,
+                        "is_recent": is_recent,
+                        "duplicate_count": max(1, len(copies)),
+                        "duplicate_paths": [mask_home_path(c) for c in copies if c != fp],
                         "modified_at": str(row["modified_at"]),
                         "indexed_at": str(row["indexed_at"]),
                         "injection_detected": bool(row["injection_flagged"]),

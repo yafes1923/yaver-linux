@@ -39,6 +39,7 @@ DEFAULTS = {'selectedMode':'Sadece Öneri','selectedModel':'','chatProvider':'co
             'proactiveQuietHoursStart':'23:00','proactiveQuietHoursEnd':'08:00',
             'proactiveRespectGameMode':True,'proactiveMinSeverity':'attention',
             'proactiveCooldownMinutes':90,
+            'proactiveDailyNonCriticalLimit':4,'proactiveAllowCriticalSecurityInGameMode':True,
             'proactiveCategories':{
                 'hardware_thermal':True,'security_updates':True,'storage_health':True,
                 'interrupted_tasks':True,'failed_automations':True,'useful_lessons':True,
