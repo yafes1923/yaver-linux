@@ -747,6 +747,20 @@ _COMMAND_VERB_RE = re.compile(
 )
 
 
+_PROGRESS_QUESTION_RE = re.compile(
+    r"(?i)^\s*(?:(?:yaver|peki|ee|[şs]imdi|bu\s+arada)[, ]+)?(?:[şs]u\s+an(?:da)?\s+|[şs]imdi\s+|orada\s+)?(?:"
+    r"ne\s+yap[ıi]yo(?:r?sun|n)|ne\s+durumdas[ıi]n|hangi\s+a[şs]amadas[ıi]n|nerede\s+kald[ıi]n|ne(?:re)?ye\s+geldin|"
+    r"(?:daha\s+)?ne\s+kadar\s+(?:i[şs]in\s+|s[üu]re(?:n)?\s+|zaman[ıi]n\s+)?(?:kald[ıi]|var|s[üu]rer|s[üu]recek)|"
+    r"bitti\s+mi|bitiyor\s+mu|(?:i[şs]|g[öo]rev)\s+ne\s+durumda"
+    r")(?:\s+(?:[şs]u\s+an(?:da)?|[şs]imdi|orada|yaver))?\s*[?.!]*\s*$"
+)
+
+
+def is_progress_question(text: str) -> bool:
+    """"Ne yapıyorsun", "ne kadar işin kaldı": Yaver knows this itself, no model has to be asked."""
+    return bool(_PROGRESS_QUESTION_RE.match(str(text or "")))
+
+
 def is_side_question(text: str) -> bool:
     """A short question that only wants an answer ("bu arada pull request nedir"): the running work can go on."""
     raw = str(text or "").strip()

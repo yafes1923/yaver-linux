@@ -2,7 +2,7 @@
 import unittest
 
 import test_instruction_while_approval_waits_dec22 as base
-from yaver_linux.agent.continuation import is_continue_command, is_side_question
+from yaver_linux.agent.continuation import is_continue_command, is_progress_question, is_side_question
 
 
 class SideQuestionTextTests(unittest.TestCase):
@@ -11,6 +11,12 @@ class SideQuestionTextTests(unittest.TestCase):
             self.assertTrue(is_side_question(text), text)
         for text in ("hesap makinesini aç", "nasıl yapıldığını anlatan bir dosya oluştur", "Bana kaç tane dosya varsa hepsini sil"):
             self.assertFalse(is_side_question(text), text)
+
+    def test_progress_questions(self):
+        for text in ("ne yapıyorsun", "Ne yapıyorsun şu an?", "ne kadar işin kaldı", "daha ne kadar sürer?", "bitti mi", "Yaver, ne durumdasın"):
+            self.assertTrue(is_progress_question(text), text)
+        for text in ("ne yapıyorsun bu dosyayla, sil onu", "Linux ne yapıyor", "indirme bitti mi kontrol et"):
+            self.assertFalse(is_progress_question(text), text)
 
     def test_previous_work_can_be_named_as_job_or_task(self):
         for text in ("önceki işine devam et", "Yarım kalan işe devam et", "önceki göreve devam et", "asıl işine dön"):
@@ -29,6 +35,23 @@ class RunningTaskTests(base.InstructionWhileApprovalWaitsTests):
         self.assertEqual(cancelled, [])
         self.assertIn("devam", self.order[0][1])
         self.assertEqual(self.c._turn_redirections, [], "a side question is not a correction of the work")
+
+    def test_progress_question_is_answered_without_the_model_and_keeps_the_card(self):
+        self.assertTrue(self.c.sendMessage("ne yapıyorsun şu an"))
+        self.assertEqual(self.order, [], "neither the model nor the waiting action is touched")
+        self.assertEqual(len(self.rt.pending_approvals), 1)
+        self.assertIn("Onayını bekliyorum: Fiziksel tıklama", self.c._messages[-2]["text"])
+        self.assertEqual(self.c._messages[self.c._assistant_index]["status"], "Yanıt bekleniyor")
+
+    def test_progress_question_after_partial_text_opens_a_new_bubble(self):
+        self.rt._pending_approvals.clear()
+        self.c._agent._awaiting_approval = False
+        self.c._agent._plan = None
+        self.c._messages[-1].update(text="İlk bölüm hazır.", progressText="Sayfayı açıyorum.")
+        self.assertTrue(self.c.sendMessage("ne kadar işin kaldı"))
+        self.assertEqual([m["role"] for m in self.c._messages[-4:]], ["assistant", "user", "assistant", "assistant"])
+        self.assertIn("Sayfayı açıyorum", self.c._messages[-2]["text"])
+        self.assertEqual(self.c._messages[-1]["turn_id"], "turn-1")
 
     def test_unrelated_command_parks_the_task_and_it_resumes(self):
         self.rt._pending_approvals.clear()

@@ -1955,6 +1955,52 @@ class Controller(QObject):
         })
         self.messagesChanged.emit()
 
+    def _answer_progress_question(self, question: str) -> None:
+        """Say what the running task does right now, from what Yaver already knows; the task is not touched."""
+        from .plain_turkish import capitalize_tr, humanize_capability
+        asst = self._messages[self._assistant_index]
+        cards = self._runtime.pending_approvals
+        doing = str(asst.get('progressText') or '').strip(' .…')
+        if cards:
+            now = f"Onayını bekliyorum: {cards[0].title_tr}."
+        elif not doing or doing == 'Yanıt hazırlanıyor':
+            now = 'Son adımın sonucuna bakıp sıradaki adımı seçiyorum.'
+        else:
+            now = doing + '.'
+        records = list(self._runtime.turn_records) if self._native_turn_id == self._turn_id else []
+        recent = list(dict.fromkeys(humanize_capability(r.capability) for r in reversed(records) if r.ok))[:3]
+        seconds = int(time.monotonic() - self._stream_turn_start_mono) if self._stream_turn_start_mono > 0 else 0
+        parts = [now]
+        if recent:
+            parts.append(f"Şimdiye kadar {len(records)} adım attım ({seconds} saniye). Son yaptıklarım: {', '.join(recent)}.")
+        steps = list(getattr(getattr(self._runtime, '_strategy_monitor', None), 'plan_steps', None) or []) if records else []
+        left = [str(s.get('step') or '').strip(' .') for s in steps if s.get('status') in ('pending', 'in_progress')]
+        if left:
+            parts.append(f"Kalan {len(left)} adım: " + '; '.join(left[:4]) + '.')
+        elif any(w in question.casefold() for w in ('kadar', 'bitti', 'bitiyor')):
+            parts.append('Kalan süreyi kesin bilmiyorum; bitince hemen söyleyeceğim.')
+        answer = ' '.join(capitalize_tr(p) for p in parts)
+        stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        source = 'voice' if self._from_voice else 'typed'
+        pair = [{"role": "user", "text": question, "time": stamp, "status": "", "source": source},
+                {"role": "assistant", "text": answer, "time": stamp, "status": "", "source": source,
+                 "images": [], "sources": [], "showSources": False}]
+        if str(asst.get('text') or '').strip():
+            self._messages.extend(pair)
+            self._messages.append({
+                "role": "assistant", "text": "", "time": stamp, "status": "Yanıtlanıyor", "source": asst.get('source') or source,
+                "images": [], "sources": [], "files": [], "progressText": asst.get('progressText') or '',
+                "turn_id": self._turn_id, "conversation_id": self._conversation_id, "showSources": False,
+            })
+            asst['progressText'] = asst['status'] = ''
+            self._assistant_index = len(self._messages) - 1
+        else:
+            self._messages[self._assistant_index:self._assistant_index] = pair
+            self._assistant_index += 2
+        self.messagesChanged.emit()
+        if self._from_voice:
+            self._voice.speak_live_guidance(answer, dedup_key=f"durum:{stamp}", voice_turn=True)
+
     def _screen_stopped(self):
         self._visual_topic_scope=self._visual_dialogue=self._user_visual_frame=None
         self._stop_screen_watch()
@@ -9027,7 +9073,10 @@ class Controller(QObject):
                 if checkpoint:
                     return bool(self.resumeTaskCheckpoint(checkpoint.get('checkpoint_id') or ''))
         if self.canRedirectTurn:
-            from .agent.continuation import is_side_question
+            from .agent.continuation import is_progress_question, is_side_question
+            if is_progress_question(text):
+                self._answer_progress_question(text)
+                return True
             _red_rel = self._classify_incoming_turn_relation(text, active_turn_running=True)
             _explicit_red = bool(getattr(self, '_explicit_redirect_text', ''))
             self._explicit_redirect_text = ''
