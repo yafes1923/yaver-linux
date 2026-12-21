@@ -118,6 +118,21 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 }
 
 
+_INT_SETTING_BOUNDS: dict[str, tuple[int, int]] = {
+    "min_quota_reserve_pct": (10, 90),
+    "daily_quota_budget_pct": (1, 50),
+    "max_weekly_research_runs": (1, 21),
+    "research_max_cpu_pct": (15, 85),
+    "research_max_ram_pct": (40, 90),
+    "max_active_lessons": (10, 5000),
+    "max_active_skills": (10, 2000),
+    "max_pending_lessons": (5, 2000),
+    "max_raw_episodes": (20, 20000),
+    "max_archived_lessons": (50, 50000),
+    "max_app_profiles": (10, 5000),
+}
+
+
 def current_os_fingerprint() -> str:
     parts = [
         platform.system(),
@@ -578,16 +593,14 @@ class LearningStore:
             elif k == "research_preferred_provider":
                 val = str(v or "auto").strip().lower()
                 cur[k] = val if val in ("auto", "codex", "antigravity_acp", "local_only") else "auto"
-            elif k == "min_quota_reserve_pct":
-                cur[k] = max(10, min(90, int(v)))
-            elif k == "daily_quota_budget_pct":
-                cur[k] = max(1, min(50, int(v)))
-            elif k == "max_weekly_research_runs":
-                cur[k] = max(1, min(21, int(v)))
-            elif k == "research_max_cpu_pct":
-                cur[k] = max(15, min(85, int(v)))
-            elif k == "research_max_ram_pct":
-                cur[k] = max(40, min(90, int(v)))
+            elif k in _INT_SETTING_BOUNDS:
+                if isinstance(v, bool):
+                    continue
+                lo, hi = _INT_SETTING_BOUNDS[k]
+                try:
+                    cur[k] = max(lo, min(hi, int(v)))
+                except (TypeError, ValueError):
+                    continue
             else:
                 cur[k] = bool(v)
         with self._lock:
@@ -1026,7 +1039,7 @@ class LearningStore:
                 self._sync_fts_row(new_id, clean_title, clean_body, clean_alt, search_text)
             return {"ok": True, "id": new_id, "action": "created", "status": eff_status}
 
-    def reinforce_lesson_ids(self, lesson_ids: list[str], *, succeeded: bool) -> int:
+    def reinforce_lesson_ids(self, lesson_ids: list[str], *, succeeded: bool, partial: bool = False) -> int:
         if not lesson_ids:
             return 0
         now = time.time()
@@ -1042,11 +1055,19 @@ class LearningStore:
                     if row is None:
                         continue
                     a = float(row["alpha"]) + (1.0 if succeeded else 0.0)
-                    b = float(row["beta"]) + (0.0 if succeeded else 1.5)
+                    if succeeded:
+                        b = float(row["beta"])
+                    elif partial:
+                        b = float(row["beta"]) + 0.5
+                    else:
+                        b = float(row["beta"]) + 1.5
                     use_c = int(row["use_count"]) + 1
                     succ_c = int(row["success_count"] or 0) + (1 if succeeded else 0)
-                    fail_c = int(row["failure_count"] or 0) + (0 if succeeded else 1)
-                    utility = round((succ_c - fail_c) / max(1, succ_c + fail_c), 4)
+                    fail_c = int(row["failure_count"] or 0) + (0 if (succeeded or partial) else 1)
+                    if partial:
+                        utility = round((succ_c - fail_c - 0.25) / max(1.0, succ_c + fail_c + 0.5), 4)
+                    else:
+                        utility = round((succ_c - fail_c) / max(1, succ_c + fail_c), 4)
                     # Auto-degrade if contradiction ratio becomes severe
                     disproven = not succeeded and b >= 4.0 and (a / (a + b)) < 0.35
                     new_st = "deprecated" if disproven else row["status"]
@@ -1282,12 +1303,18 @@ class LearningStore:
                 )
         return rid
 
-    def list_maintenance_runs(self, *, limit: int = 10) -> list[dict[str, Any]]:
+    def list_maintenance_runs(self, *, limit: int = 10, status: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM learning_maintenance_runs ORDER BY created_at DESC LIMIT ?",
-                (max(1, int(limit)),),
-            ).fetchall()
+            if status is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM learning_maintenance_runs WHERE status = ? ORDER BY created_at DESC LIMIT ?",
+                    (str(status), max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM learning_maintenance_runs ORDER BY created_at DESC LIMIT ?",
+                    (max(1, int(limit)),),
+                ).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
             d = dict(r)

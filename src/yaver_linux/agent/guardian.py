@@ -1245,6 +1245,9 @@ _ACTOR_BURST_S = 60.0
 
 
 GUARDIAN_NOTIFICATION_PREFIX = "guardian:"
+GUARDIAN_ISSUE_NOTIFICATION_PREFIX = "guardian-issue:"
+GUARDIAN_VULN_NOTIFICATION_PREFIX = "guardian-vuln:"
+GUARDIAN_FIX_NOTIFICATION_PREFIX = "guardian-fix:"
 
 
 def guardian_notification_key(issue: dict[str, Any]) -> str:
@@ -1256,12 +1259,70 @@ def guardian_notification_key(issue: dict[str, Any]) -> str:
     return GUARDIAN_NOTIFICATION_PREFIX + key if key else ""
 
 
-def reconcile_guardian_notifications(active_issues: list[dict[str, Any]]) -> list[str]:
-    """Withdraw desktop notifications of issues that were resolved, dismissed or re-evaluated as false alarms."""
+def reconcile_guardian_notifications(
+    active_issues: list[dict[str, Any]],
+    *,
+    active_vuln_packages: Any = None,
+    active_fix_packages: Any = None,
+) -> list[str]:
+    """Withdraw desktop notifications of issues/vulnerabilities/fixes that were resolved or dismissed."""
     try:
         from ..desktop_notifications import reconcile_keyed_notifications
-        live = {guardian_notification_key(i) for i in active_issues}
-        return reconcile_keyed_notifications(GUARDIAN_NOTIFICATION_PREFIX, {k for k in live if k})
+        live_raw_keys = {
+            str(i.get("_issue_key") or i.get("key") or i.get("issue_key") or "").strip()
+            for i in (active_issues or ())
+            if isinstance(i, dict)
+        }
+        live_raw_keys.discard("")
+        live_guardian = {GUARDIAN_NOTIFICATION_PREFIX + k for k in live_raw_keys}
+        live_issue = {GUARDIAN_ISSUE_NOTIFICATION_PREFIX + k for k in live_raw_keys}
+
+        if active_vuln_packages is not None:
+            vuln_pkgs = {str(p or "").strip().casefold() for p in active_vuln_packages if str(p or "").strip()}
+        else:
+            vuln_pkgs = set()
+            for i in (active_issues or ()):
+                if not isinstance(i, dict):
+                    continue
+                k = str(i.get("_issue_key") or i.get("key") or i.get("issue_key") or "").strip()
+                if k.startswith(("vuln:", "python:")):
+                    pkg = k.split(":", 1)[1].strip().casefold()
+                    if pkg:
+                        vuln_pkgs.add(pkg)
+                ev = i.get("evidence") if isinstance(i.get("evidence"), dict) else {}
+                for row in (ev.get("matched") or ()):
+                    if isinstance(row, dict):
+                        p = str(row.get("package") or row.get("name") or "").strip().casefold()
+                        if p:
+                            vuln_pkgs.add(p)
+                for p in (ev.get("packages") or ()):
+                    pn = str(p or "").strip().casefold()
+                    if pn:
+                        vuln_pkgs.add(pn)
+
+        if active_fix_packages is not None:
+            fix_pkgs = {str(p or "").strip().casefold() for p in active_fix_packages if str(p or "").strip()}
+        else:
+            fix_pkgs = set()
+            for i in (active_issues or ()):
+                if not isinstance(i, dict):
+                    continue
+                ev = i.get("evidence") if isinstance(i.get("evidence"), dict) else {}
+                for row in (ev.get("matched") or ()):
+                    if isinstance(row, dict) and row.get("fix_available"):
+                        p = str(row.get("package") or row.get("name") or "").strip().casefold()
+                        if p:
+                            fix_pkgs.add(p)
+
+        live_vuln = {GUARDIAN_VULN_NOTIFICATION_PREFIX + p for p in vuln_pkgs}
+        live_fix = {GUARDIAN_FIX_NOTIFICATION_PREFIX + p for p in fix_pkgs}
+
+        withdrawn: list[str] = []
+        withdrawn.extend(reconcile_keyed_notifications(GUARDIAN_NOTIFICATION_PREFIX, live_guardian))
+        withdrawn.extend(reconcile_keyed_notifications(GUARDIAN_ISSUE_NOTIFICATION_PREFIX, live_issue))
+        withdrawn.extend(reconcile_keyed_notifications(GUARDIAN_VULN_NOTIFICATION_PREFIX, live_vuln))
+        withdrawn.extend(reconcile_keyed_notifications(GUARDIAN_FIX_NOTIFICATION_PREFIX, live_fix))
+        return withdrawn
     except Exception:
         return []
 
@@ -5440,7 +5501,7 @@ class GuardianService:
                 thr[k] = float(v)
         # Evidence-based re-evaluation of existing active issues (clears provable old false alarms!)
         if self.reevaluate_active_issues(snap):
-            reconcile_guardian_notifications(self.list_issues("active"))
+            self._reconcile_notifications(self.list_issues("active"), snap=snap)
         findings = self.evaluate_snapshot(snap, thresholds=thr, prev_baseline=prev_base)
         # Phase 6.4 Guardian Workload Behavior Learning: passively observe clean baselines & reduce non-critical
         # workload false alarms WITHOUT ever relaxing critical ceilings or security rules.
@@ -6908,10 +6969,45 @@ class GuardianService:
                 )
         return notify, resolved
 
+    def _reconcile_notifications(
+        self,
+        active_issues: list[dict[str, Any]],
+        *,
+        snap: dict[str, Any] | None = None,
+    ) -> list[str]:
+        """Reconcile desktop notifications across issue, vulnerability, and fix prefixes."""
+        vuln_pkgs: set[str] = set()
+        fix_pkgs: set[str] = set()
+        try:
+            vulns = self._current_vulnerabilities_view(snap)
+            for row in (vulns.get("matched") or ()):
+                if isinstance(row, dict) and str(row.get("impact_scope") or "") != "standby_kernel":
+                    p = str(row.get("package") or row.get("name") or "").strip().casefold()
+                    if p:
+                        vuln_pkgs.add(p)
+                        if row.get("fix_available"):
+                            fix_pkgs.add(p)
+            ext_raw = self._read_raw_extended_coverage()
+            py_cat = (ext_raw.get("categories") or {}).get("python_deps") if isinstance(ext_raw.get("categories"), dict) else {}
+            for row in ((py_cat or {}).get("items") or ()):
+                if isinstance(row, dict) and str(row.get("status") or "affected").casefold() == "affected":
+                    p = str(row.get("package") or row.get("name") or "").strip().casefold()
+                    if p:
+                        vuln_pkgs.add(p)
+                        if row.get("fix_available"):
+                            fix_pkgs.add(p)
+        except Exception:
+            pass
+        return reconcile_guardian_notifications(
+            active_issues,
+            active_vuln_packages=vuln_pkgs,
+            active_fix_packages=fix_pkgs,
+        )
+
     def _deliver(self, notify: list[tuple[dict[str, Any], str]], resolved: list[dict[str, Any]], *, now_ts: float,
                  in_game: bool, in_dnd: bool) -> None:
         if resolved:
-            reconcile_guardian_notifications(self.list_issues("active"))
+            self._reconcile_notifications(self.list_issues("active"))
         for f, kind in notify + [(r, "resolved") for r in resolved]:
             is_crit = kind != "resolved" and (f.get("severity") == "critical" or bool(f.get("immediate_action_needed")))
             if kind != "resolved" and f.get("severity") == "low" and not str(f.get("rule_id", "")).startswith("custom_"):
@@ -6930,29 +7026,50 @@ class GuardianService:
                 self._log_event(f)
 
     def _dispatch_alert(self, f: dict[str, Any], is_crit: bool) -> bool:
+        sec = rule_domain(f.get("rule_id", "")) == "security"
+        kind = str(f.get("alert_kind") or "new")
+        # Prevent duplicate notifications between realtime/scan `_dispatch_alert` and `GuardianNotificationTracker`
+        if sec and kind == "new" and hasattr(self, "notification_tracker"):
+            try:
+                if self.notification_tracker.is_issue_notified(f):
+                    return False
+            except Exception:
+                pass
+        rkey = str(f.get("replace_key") or guardian_notification_key(f))
+        if rkey:
+            f["replace_key"] = rkey
         if callable(self._on_alert):
             try:
                 self._on_alert(f, is_crit)
+                if sec and kind != "resolved" and hasattr(self, "notification_tracker"):
+                    try:
+                        self.notification_tracker.mark_issue_notified(f)
+                    except Exception:
+                        pass
                 return True
             except Exception:
                 return False
         title_txt, body_txt = format_alert_tr(f)
         notified = False
         if f.get("notify_desktop", True):
-            sec = rule_domain(f.get("rule_id", "")) == "security"
             notified = send_kde_notification(title_txt, body_txt, urgency="critical" if is_crit else "normal",
-                                             replace_key=guardian_notification_key(f),
+                                             replace_key=rkey,
                                              category="jarvis.security" if sec else "jarvis.guardian",
                                              route_page="security" if sec else "health",
                                              detail_id=str(f.get("_issue_key") or f.get("key") or f.get("issue_key")
                                                            or f.get("rule_id") or ""))
-        if f.get("notify_spoken") and f.get("alert_kind") != "resolved":
+        if f.get("notify_spoken") and kind != "resolved":
             try:
                 from ..audio.configured_tts import speak_notification_headless
                 from .guardian_alerts import format_guardian_spoken_text
                 sp_text = format_guardian_spoken_text(f)
                 res_sp = speak_notification_headless(sp_text, kind="security")
                 notified = bool(notified or res_sp.get("played"))
+            except Exception:
+                pass
+        if notified and sec and kind != "resolved" and hasattr(self, "notification_tracker"):
+            try:
+                self.notification_tracker.mark_issue_notified(f)
             except Exception:
                 pass
         return bool(notified)
@@ -7444,7 +7561,7 @@ class GuardianService:
             changed = cur.rowcount > 0
             conn.commit()
         if changed:
-            reconcile_guardian_notifications(self.list_issues("active"))
+            self._reconcile_notifications(self.list_issues("active"))
         if changed and callable(self._on_changed):
             try:
                 self._on_changed()
@@ -7469,7 +7586,7 @@ class GuardianService:
                 count += cur.rowcount
             conn.commit()
         if count:
-            reconcile_guardian_notifications(self.list_issues("active"))
+            self._reconcile_notifications(self.list_issues("active"))
         if count and callable(self._on_changed):
             try:
                 self._on_changed()
@@ -9073,7 +9190,7 @@ class GuardianService:
         self._close_removed_test_files()
         active = self.list_issues("active")
         if not compact:
-            reconcile_guardian_notifications(active)  # acknowledge/dismiss from the GUI withdraws the toast too
+            self._reconcile_notifications(active)  # acknowledge/dismiss from the GUI withdraws the toast too
         if compact:
             keep = ("key", "rule_id", "domain_tr", "severity_tr", "severity_tier", "status_tr", "title_tr",
                     "plain_what", "plain_affects_me", "plain_how_to_fix", "plain_fix_available",

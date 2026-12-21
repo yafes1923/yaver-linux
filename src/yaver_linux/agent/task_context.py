@@ -80,12 +80,26 @@ _INLINE_OCR_HEADER_RE = re.compile(r"(?i)\b(?:raw_ocr|ocr_dump|screen_ocr)\s*[:=
 _MODE_RANK: dict[str, int] = {
     "read_only": 0,
     "safe": 0,
+    "advice": 0,
+    "sadece öneri": 0,
+    "sadece oneri": 0,
+    "sadece_öneri": 0,
+    "sadece_oneri": 0,
     "normal": 1,
     "standard": 1,
+    "standart": 1,
     "full_access": 2,
     "full": 2,
+    "full access": 2,
+    "tam yetki": 2,
+    "tam_yetki": 2,
     "root": 3,
 }
+
+
+def _normalize_mode_name(mode: str) -> str:
+    raw = str(mode or "").replace("İ", "i").replace("I", "i").casefold().replace("i\u0307", "i")
+    return " ".join(raw.replace("-", "_").split())
 
 _INTERRUPTION_REASON_LABELS_TR: dict[str, str] = {
     "connection_lost": "bağlantı kesintisi",
@@ -897,13 +911,15 @@ def verify_resume_preconditions(
 
     pre = checkpoint.get("preconditions") if isinstance(checkpoint.get("preconditions"), dict) else {}
 
-    # 1. Mode / privilege precondition
-    req_mode = str(pre.get("mode") or checkpoint.get("mode") or "").strip().lower()
-    cur_mode = str(current_mode or "").strip().lower()
+    # 1. Mode / privilege precondition (fail-closed across Turkish/English mode names)
+    req_mode_raw = str(pre.get("mode") or checkpoint.get("mode") or "").strip()
+    cur_mode_raw = str(current_mode or "").strip()
+    req_mode = _normalize_mode_name(req_mode_raw)
+    cur_mode = _normalize_mode_name(cur_mode_raw)
     if req_mode and cur_mode and req_mode in _MODE_RANK and cur_mode in _MODE_RANK:
         if _MODE_RANK[cur_mode] < _MODE_RANK[req_mode]:
             blocking.append(
-                f"Mevcut güvenlik modu ({cur_mode}), kontrol noktasının gerektirdiği moddan ({req_mode}) daha kısıtlı."
+                f"Mevcut güvenlik modu ({cur_mode_raw}), kontrol noktasının gerektirdiği moddan ({req_mode_raw}) daha kısıtlı."
             )
 
     # 2. Permission scope precondition

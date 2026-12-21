@@ -183,12 +183,13 @@ class AutomationBridge(QObject):
         return delivered
 
     def _handle_guardian_alert(self, finding: dict[str, Any], is_critical: bool) -> None:
-        from .agent.guardian import format_alert_tr, rule_domain
+        from .agent.guardian import format_alert_tr, guardian_notification_key, rule_domain
         title, body = format_alert_tr(finding)
         domain = rule_domain(str(finding.get("rule_id") or ""))
         cat = "jarvis.security" if domain == "security" else "jarvis.guardian"
         urg = "critical" if is_critical else ("low" if finding.get("alert_kind") == "resolved" else "normal")
         if finding.get("notify_desktop", True):
+            rkey = str(finding.get("replace_key") or guardian_notification_key(finding))
             send_kde_notification(
                 title,
                 body,
@@ -197,6 +198,7 @@ class AutomationBridge(QObject):
                 route_page="security" if domain == "security" else "health",
                 detail_id=str(finding.get("_issue_key") or finding.get("key") or finding.get("issue_key")
                               or finding.get("rule_id") or ""),
+                replace_key=rkey,
             )
         self.notificationEmitted.emit(title, body, urg)
         if finding.get("alert_kind") != "resolved" and self._status_message and \
@@ -638,6 +640,11 @@ class AutomationBridge(QObject):
     @Property("QVariantList", notify=guardianChanged)
     def guardianIssuesResolved(self):
         return list(self._guardian_state.get("issues_resolved") or [])
+
+    @Property("QVariantList", notify=guardianChanged)
+    def guardianFollowedSecurityPackages(self):
+        sec_notif = self._guardian_state.get("security_notifications") or {}
+        return list(sec_notif.get("followed_packages") or [])
 
     @Property("QVariantList", constant=True)
     def guardianRuleMetrics(self):
@@ -1644,6 +1651,7 @@ class AutomationBridge(QObject):
             empty_err_tr="İncelenecek karantina öğesi bulunamadı.",
         )
 
+    @Slot(str)
     @Slot(str, str)
     def followSecurityUpdate(self, package: str, card_key: str = "") -> None:
         pkg = str(package or "").strip()
@@ -1651,9 +1659,9 @@ class AutomationBridge(QObject):
             return
         try:
             res = self._guardian.follow_security_update(pkg, card_key=str(card_key or ""))
-            self._status = str(res.get("summary_tr") or f"«{pkg}» için güvenlik düzeltmesi takibe alındı.")
+            self._status_message = str(res.get("summary_tr") or f"«{pkg}» için güvenlik düzeltmesi takibe alındı.")
         except Exception as exc:
-            self._status = f"Güvenlik takibi kaydedilemedi ({type(exc).__name__})."
+            self._status_message = f"Güvenlik takibi kaydedilemedi ({type(exc).__name__})."
         self.refresh()
 
     @Slot(str)
@@ -1663,7 +1671,7 @@ class AutomationBridge(QObject):
             return
         try:
             res = self._guardian.unfollow_security_update(pkg)
-            self._status = str(res.get("summary_tr") or f"«{pkg}» güvenlik takibinden çıkarıldı.")
+            self._status_message = str(res.get("summary_tr") or f"«{pkg}» güvenlik takibinden çıkarıldı.")
         except Exception as exc:
-            self._status = f"Güvenlik takibi kaldırılamadı ({type(exc).__name__})."
+            self._status_message = f"Güvenlik takibi kaldırılamadı ({type(exc).__name__})."
         self.refresh()

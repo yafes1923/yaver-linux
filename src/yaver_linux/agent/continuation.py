@@ -568,10 +568,13 @@ _STOPPED_AS_INSTRUCTED_RE = re.compile(
 )
 
 
-# "devam", "bir daha dene", "niye duruyon" ... optionally followed by a short hint: the same task goes on.
+# "devam", "bir daha dene", "niye duruyon", "yarım kalan görevden devam et" ... optionally followed by a short hint: the same task goes on.
 _CONTINUE_COMMAND_RE = re.compile(
     r"^\s*(?:hadi\s+|lütfen\s+|yaver[, ]+)?(?:"
-    r"devam(?:\s+et\w*)?(?:\s+(?:lütfen|hadi))?|kaldığın\s+yerden(?:\s+devam(?:\s+et\w*)?)?|sürdür\w*|"
+    r"devam(?:\s+et\w*)?(?:\s+(?:lütfen|hadi))?|"
+    r"kaldığın\s+yerden(?:\s+devam(?:\s+et\w*)?)?|"
+    r"(?:yarım\s+kalan|önceki)\s+görev(?:den|e|i|inden)?\s+(?:devam(?:\s+et\w*)?|sürdür\w*)|"
+    r"sürdür\w*|"
     r"(?:bir\s+daha|tekrar|yeniden)\s+dene\w*|(?:niye|neden)\s+dur\w*"
     r")(?:\s+(?:niye|neden)\s+dur\w*)?(?:\s*[,.;:!?-]\s*(?P<hint>.*))?\s*[.!?]*\s*$",
     re.IGNORECASE | re.DOTALL,
@@ -736,6 +739,7 @@ class CompletionLedger:
     checkpoint_precondition_warnings: list[str] = field(default_factory=list)
     checkpoint_provider: str = ""
     checkpoint_interruption_reason: str = ""
+    _force_strategy_switch: bool = False
 
     def attach_contract_criteria(self, criteria: list[dict[str, Any]] | None) -> None:
         if not criteria:
@@ -1374,7 +1378,9 @@ class CompletionLedger:
             return ContinuationDecision(False, reason="budget_exhausted", detected_issues=list(current.values()),
                                         effective_max_rounds=budget, progress_made=progress,
                                         repeated_issues=repeated)
-        switch = self.stagnant >= 1 or bool(repeated) or repeated_tool_failure
+        force_switch = bool(getattr(self, "_force_strategy_switch", False))
+        self._force_strategy_switch = False
+        switch = self.stagnant >= 1 or bool(repeated) or repeated_tool_failure or force_switch
         for k in current:
             self.attempted_open[k] = self.attempted_open.get(k, 0) + 1
         self.rounds += 1
@@ -1468,9 +1474,10 @@ def build_continuation_context_from_checkpoint(
     if not isinstance(checkpoint, dict) or not checkpoint:
         return {
             "can_resume": False,
+            "block_reason_tr": "Geçerli bir görev kontrol noktası bulunamadı.",
             "ledger": None,
             "resume_brief": "",
-            "precondition_report": {"ok": False, "can_resume": False, "blocking_reasons": [], "warnings": []},
+            "precondition_report": {"ok": False, "can_resume": False, "blocking_reasons": ["Geçerli bir görev kontrol noktası bulunamadı."], "warnings": []},
             "reusable_artifacts": [],
             "protected_written_files": [],
             "protected_side_effects": [],
@@ -1479,6 +1486,8 @@ def build_continuation_context_from_checkpoint(
     from .task_context import verify_resume_preconditions
 
     report = precondition_report or verify_resume_preconditions(checkpoint)
+    blocking_reasons = [str(r).strip() for r in (report.get("blocking_reasons") or []) if str(r).strip()]
+    block_reason_tr = " ".join(blocking_reasons)
     ledger = CompletionLedger.from_checkpoint(
         checkpoint,
         precondition_report=report,
@@ -1487,6 +1496,7 @@ def build_continuation_context_from_checkpoint(
     brief = ledger.resume_brief(target_provider=target_provider, max_chars=max_chars)
     return {
         "can_resume": bool(report.get("can_resume", False)),
+        "block_reason_tr": block_reason_tr,
         "ledger": ledger,
         "resume_brief": brief,
         "precondition_report": report,

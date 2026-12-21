@@ -153,6 +153,51 @@ def compute_event_fingerprint(
     return hashlib.sha256(raw).hexdigest()[:24]
 
 
+def issue_event_fingerprint(iss: dict[str, Any]) -> str:
+    """Compute a consistent security-issue fingerprint shared by `_dispatch_alert` and `GuardianNotificationTracker`."""
+    rid = str(iss.get("rule_id") or "")
+    sev = str(iss.get("severity") or "medium").casefold()
+    confirmed = is_confirmed_threat(iss)
+    is_malware = bool(
+        rid.startswith("malware_")
+        or rid in ("ransomware_note_detected", "realtime_ransomware_behavior", "suspicious_desktop_launcher")
+    )
+    if rid == "malware_eicar_test":
+        is_crit = False
+    else:
+        is_crit = bool(
+            (confirmed and (is_malware or sev == "critical"))
+            or rid in ("realtime_ransomware_behavior", "guardian_self_tampered")
+        )
+    sc = iss.get("simple_card") if isinstance(iss.get("simple_card"), dict) else build_issue_simple_card(iss)
+    issue_key = str(iss.get("_issue_key") or iss.get("key") or iss.get("issue_key") or sc.get("card_key") or rid)
+    tier = "critical" if is_crit else str(sc.get("severity_tier") or "attention")
+    ev = iss.get("evidence") if isinstance(iss.get("evidence"), dict) else {}
+    det = iss.get("details") if isinstance(iss.get("details"), dict) else {}
+    raw_ids: list[str] = []
+    for src_d in (ev, det):
+        for k in ("critical_fingerprints", "issues", "advisories", "cve_ids", "critical_packages", "packages"):
+            val = src_d.get(k)
+            if isinstance(val, (list, tuple)):
+                for item in val:
+                    if isinstance(item, dict):
+                        tok = str(item.get("name") or item.get("package") or item.get("id") or "").strip()
+                    else:
+                        tok = str(item or "").strip()
+                    if tok:
+                        raw_ids.append(tok)
+    if not raw_ids:
+        raw_ids = [str(ev["threat_name"])] if ev.get("threat_name") else [rid]
+    ids = sorted(set(raw_ids))
+    return compute_event_fingerprint(
+        "security_issue",
+        issue_key,
+        issues=ids,
+        fix_available=None,
+        severity_tier=tier,
+    )
+
+
 def _default_state() -> dict[str, Any]:
     return {
         "schema": _STATE_SCHEMA,
@@ -393,6 +438,41 @@ class GuardianNotificationTracker:
                 "recent_notifications": list(state.get("recent_notifications") or [])[-10:],
             }
 
+    def is_issue_notified(self, issue: dict[str, Any]) -> bool:
+        """True if this security issue's fingerprint was already delivered or queued by the tracker."""
+        if not isinstance(issue, dict):
+            return False
+        fp = issue_event_fingerprint(issue)
+        with self._state_file_lock():
+            state = self._load_state_unlocked()
+            if fp in state["sent_fingerprints"]:
+                return True
+            return any(str(q.get("event_fingerprint") or "") == fp for q in state["deferred_queue"])
+
+    def mark_issue_notified(self, issue: dict[str, Any], *, now: datetime | None = None) -> str:
+        """Record an alert delivered by `GuardianService._dispatch_alert` so `evaluate()` never duplicates it."""
+        if not isinstance(issue, dict):
+            return ""
+        now_dt = now or self._now_fn()
+        now_iso = _now_iso(now_dt)
+        fp = issue_event_fingerprint(issue)
+        issue_key = str(issue.get("_issue_key") or issue.get("key") or issue.get("issue_key") or issue.get("rule_id") or "")
+        with self._state_file_lock():
+            state = self._load_state_unlocked()
+            state["sent_fingerprints"][fp] = {
+                "event_type": "new_security_finding",
+                "route_detail": issue_key,
+                "title": _clean_plain_line(str(issue.get("title_tr") or "Güvenlik uyarısı"), 60),
+                "urgency": "critical" if str(issue.get("severity") or "").casefold() == "critical" else "normal",
+                "sent_at": now_iso,
+                "via_dispatch": True,
+            }
+            state["deferred_queue"] = [
+                q for q in state["deferred_queue"] if str(q.get("event_fingerprint") or "") != fp
+            ]
+            self._save_state_unlocked(state, now_dt=now_dt)
+        return fp
+
     # ---- Candidate Extraction ----
 
     def _collect_pending_fix_map(self, pending_updates: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
@@ -422,6 +502,7 @@ class GuardianNotificationTracker:
         extended_coverage: dict[str, Any] | None,
         pending_updates: dict[str, Any] | None,
         now_iso: str,
+        pending_track_updates: dict[str, tuple[str, dict[str, Any]]] | None = None,
     ) -> list[dict[str, Any]]:
         candidates: list[dict[str, Any]] = []
         tracked: dict[str, dict[str, Any]] = state["tracked_packages"]
@@ -467,6 +548,8 @@ class GuardianNotificationTracker:
             card_key = str(sc.get("card_key") or f"{'python' if bucket == 'python_deps' else 'vuln'}:{pkg}")
             pacman_pkg = str(item.get("pacman_package") or (pkg if bucket != "python_deps" else "")).strip()
             pacman_key = _normalize_pkg_key(pacman_pkg)
+            if pacman_key:
+                seen_pkg_keys.add(pacman_key)
             managed_by = str(item.get("managed_by") or ("pacman" if bucket != "python_deps" else "venv")).strip()
 
             issues = [str(x).strip() for x in (item.get("issues") or []) if str(x).strip()]
@@ -591,8 +674,9 @@ class GuardianNotificationTracker:
                         "critical": is_critical,
                     })
 
-            # Update tracked package baseline
-            tracked[pkg_key] = {
+            # Update tracked package baseline; when a new fix notification is pending delivery,
+            # defer committing fix_available/fixed_version/fix_notified_version until delivery or queueing succeeds.
+            full_track_entry = {
                 "package": pkg,
                 "pacman_package": pacman_pkg,
                 "managed_by": managed_by,
@@ -607,6 +691,20 @@ class GuardianNotificationTracker:
                 "first_seen_at": str(prev.get("first_seen_at") or now_iso) if isinstance(prev, dict) else now_iso,
                 "last_seen_at": now_iso,
             }
+            if fix_just_published and pending_track_updates is not None:
+                pending_track_updates[fp] = (pkg_key, full_track_entry)
+                if pkg_key not in tracked:
+                    tracked[pkg_key] = {
+                        **full_track_entry,
+                        "fix_available": prev_had_fix,
+                        "fixed_version": prev_fixed_ver,
+                        "pending_fix_version": prev_pending_ver,
+                        "fix_notified_version": prev_fix_notified_ver,
+                    }
+                else:
+                    tracked[pkg_key]["last_seen_at"] = now_iso
+            else:
+                tracked[pkg_key] = full_track_entry
 
         # 3) Catch followed/previously tracked packages whose fix arrived in pending confirmed_security_fixes
         #    even if the package was no longer listed inside observed_records
@@ -614,6 +712,8 @@ class GuardianNotificationTracker:
             if pkg_key in seen_pkg_keys or not isinstance(prev, dict):
                 continue
             pacman_key = _normalize_pkg_key(str(prev.get("pacman_package") or ""))
+            if pacman_key and pacman_key in seen_pkg_keys:
+                continue
             pend_match = pending_fixes.get(pkg_key) or (pending_fixes.get(pacman_key) if pacman_key else None)
             if not isinstance(pend_match, dict):
                 continue
@@ -651,10 +751,17 @@ class GuardianNotificationTracker:
                 "replace_key": f"guardian-fix:{pkg_key}",
                 "critical": is_crit,
             })
-            prev["fix_available"] = True
-            prev["fixed_version"] = new_ver
-            prev["pending_fix_version"] = new_ver
-            prev["last_seen_at"] = now_iso
+            updated_prev = dict(prev)
+            updated_prev["fix_available"] = True
+            updated_prev["fixed_version"] = new_ver
+            updated_prev["pending_fix_version"] = new_ver
+            updated_prev["fix_notified_version"] = new_ver
+            updated_prev["last_seen_at"] = now_iso
+            if pending_track_updates is not None:
+                # Commit ONLY after delivery succeeds or the notice is deferred into the queue
+                pending_track_updates[fp] = (pkg_key, updated_prev)
+            else:
+                tracked[pkg_key] = updated_prev
 
         return candidates
 
@@ -705,20 +812,12 @@ class GuardianNotificationTracker:
                 )
 
             sc = iss.get("simple_card") if isinstance(iss.get("simple_card"), dict) else build_issue_simple_card(iss)
-            issue_key = str(iss.get("key") or sc.get("card_key") or rid)
+            issue_key = str(iss.get("_issue_key") or iss.get("key") or iss.get("issue_key") or sc.get("card_key") or rid)
             title = str(sc.get("short_title") or iss.get("title_tr") or "Güvenlik uyarısı")
             summary_line = str(sc.get("affects_summary_tr") or iss.get("what_happened_tr") or "Yeni güvenlik bulgusu algılandı.")
             what_to_do = str(sc.get("what_to_do_tr") or iss.get("what_to_do_tr") or "Ayrıntılar için Güvenlik bölümünü aç.")
             tier = "critical" if is_crit else str(sc.get("severity_tier") or "attention")
-            ev = iss.get("evidence") if isinstance(iss.get("evidence"), dict) else {}
-            ids = [str(x) for x in (ev.get("issues") or ([ev["threat_name"]] if ev.get("threat_name") else [rid])) if str(x)]
-            fp = compute_event_fingerprint(
-                "security_issue",
-                issue_key,
-                issues=ids,
-                fix_available=None,
-                severity_tier=tier,
-            )
+            fp = issue_event_fingerprint(iss)
             candidates.append({
                 "event_fingerprint": fp,
                 "event_type": "new_security_finding",
@@ -791,12 +890,14 @@ class GuardianNotificationTracker:
             has_pkg_data = bool(
                 isinstance(vulnerabilities, dict) and (vulnerabilities.get("matched") or vulnerabilities.get("standby_kernel_vulnerabilities"))
             )
+            pending_track_updates: dict[str, tuple[str, dict[str, Any]]] = {}
             pkg_candidates = self._build_package_candidates(
                 state,
                 vulnerabilities=vulnerabilities,
                 extended_coverage=extended_coverage,
                 pending_updates=pending_updates,
                 now_iso=now_iso,
+                pending_track_updates=pending_track_updates,
             )
             issue_candidates = self._build_issue_candidates(
                 active_issues,
@@ -845,6 +946,12 @@ class GuardianNotificationTracker:
                 queued_fps = {str(q.get("event_fingerprint") or "") for q in queue}
 
             # 2) Process new candidates
+            def _commit_track_update(event_fp: str) -> None:
+                upd = pending_track_updates.get(event_fp)
+                if upd is not None:
+                    t_key, t_val = upd
+                    state["tracked_packages"][t_key] = t_val
+
             seen_in_cycle: set[str] = set()
             for cand in all_candidates:
                 fp = str(cand.get("event_fingerprint") or "")
@@ -852,9 +959,11 @@ class GuardianNotificationTracker:
                     continue
                 seen_in_cycle.add(fp)
                 if fp in sent_fps:
+                    _commit_track_update(fp)
                     suppressed_duplicates += 1
                     continue
                 if fp in queued_fps:
+                    _commit_track_update(fp)
                     suppressed_duplicates += 1
                     continue
 
@@ -882,6 +991,7 @@ class GuardianNotificationTracker:
                     queue.append(queued_item)
                     queued_fps.add(fp)
                     deferred.append(queued_item)
+                    _commit_track_update(fp)
                     continue
 
                 # Attempt immediate delivery
@@ -900,6 +1010,7 @@ class GuardianNotificationTracker:
                         "sent_at": now_iso,
                     }
                     delivered.append(dict(cand))
+                    _commit_track_update(fp)
                     state["recent_notifications"].append({
                         "event_fingerprint": fp,
                         "event_type": cand.get("event_type"),
@@ -917,6 +1028,7 @@ class GuardianNotificationTracker:
                     queue.append(queued_item)
                     queued_fps.add(fp)
                     deferred.append(queued_item)
+                    _commit_track_update(fp)
 
             self._save_state_unlocked(state, now_dt=now_dt)
             deferred_size = len(state["deferred_queue"])

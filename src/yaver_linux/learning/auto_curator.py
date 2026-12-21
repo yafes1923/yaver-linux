@@ -78,13 +78,18 @@ class LearningAutoCurator:
         useful = len(body) >= 18
 
         # 5. Verified success evidence
+        # Candidate lessons (and efficiency:* notes from bloated turns) must NOT auto-promote on a single use;
+        # require at least 2 independent verifications (`use_count >= 2`) before promoting to `active`.
+        scope = str(lesson.get("scope_key") or "").strip().casefold()
+        is_efficiency = scope.startswith("efficiency:")
         conf = float(lesson.get("confidence") or 0.0)
         use_cnt = int(lesson.get("use_count") or 0)
         beta = float(lesson.get("beta") or 1.0)
+        min_uses = 2 if (status == "candidate" or is_efficiency) else 1
         evidenced = (
-            trust == "user_confirmed"
-            or (origin == "autonomous_research" and trust == "verified_auto" and conf >= 0.55)
-            or (source_reliable and conf >= 0.55 and use_cnt >= 1 and beta < 3.0)
+            (trust == "user_confirmed" and not is_efficiency)
+            or (origin == "autonomous_research" and trust == "verified_auto" and conf >= 0.55 and not is_efficiency)
+            or (source_reliable and conf >= 0.55 and use_cnt >= min_uses and beta < 3.0)
         )
 
         eligible = bool(source_reliable and fresh and useful and evidenced)
@@ -136,13 +141,24 @@ class LearningAutoCurator:
     def _corroborate_candidate_from_episodes(self, lesson: dict[str, Any]) -> bool:
         """Check whether verified local episodes corroborate a low-evidence candidate lesson."""
         scope = str(lesson.get("scope_key") or "").strip().lower()
+        if scope.startswith("efficiency:"):
+            return False
         alt = str(lesson.get("alternative_tr") or "").strip().lower()
         if not scope and not alt:
             return False
+        own_ep_ids: set[str] = set()
+        raw_ev = lesson.get("evidence_episode_ids")
+        if isinstance(raw_ev, str):
+            try:
+                own_ep_ids = {str(x) for x in json.loads(raw_ev or "[]") if x}
+            except ValueError:
+                own_ep_ids = set()
+        elif isinstance(raw_ev, (list, tuple, set)):
+            own_ep_ids = {str(x) for x in raw_ev if x}
         with self.store._lock:
             rows = self.store._conn.execute(
                 """
-                SELECT tool_chain_json, domain_tags_json, outcome_class
+                SELECT id, tool_chain_json, domain_tags_json, outcome_class
                 FROM learning_episodes
                 WHERE verified = 1 AND had_untrusted_input = 0 AND user_corrected = 0
                   AND outcome_class IN ('first_attempt_success', 'recovered_success')
@@ -151,6 +167,8 @@ class LearningAutoCurator:
             ).fetchall()
         matches = 0
         for r in rows:
+            if own_ep_ids and str(r["id"]) in own_ep_ids:
+                continue
             caps = [
                 str(t.get("cap") or t.get("capability") or "").lower()
                 for t in json.loads(r["tool_chain_json"] or "[]")
@@ -185,10 +203,16 @@ class LearningAutoCurator:
                 rejected.append(les["id"])
                 continue
 
+            scope_low = str(les.get("scope_key") or "").strip().casefold()
+            trust_tier = str(les.get("trust_tier") or "")
             corroborated = False
             if ev.get("eligible"):
                 corroborated = True
-            elif self._corroborate_candidate_from_episodes(les):
+            elif (
+                not scope_low.startswith("efficiency:")
+                and trust_tier != "verified_auto"
+                and self._corroborate_candidate_from_episodes(les)
+            ):
                 corroborated = True
             elif callable(official_verifier):
                 try:

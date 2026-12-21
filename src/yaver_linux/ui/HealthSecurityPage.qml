@@ -22,6 +22,23 @@ Item {
 
     readonly property var quarantineItems: (backend && backend.automation) ? (backend.automation.guardianQuarantineItems || []) : []
     readonly property var permissionsList: (backend && backend.automation) ? (backend.automation.guardianPermissions || []) : []
+    readonly property var followedSecurityPackages: (backend && backend.automation && backend.automation.guardianFollowedSecurityPackages)
+        ? backend.automation.guardianFollowedSecurityPackages : []
+    function isSecurityPackageFollowed(pkg, pacmanPkg, cardKey) {
+        var list = root.followedSecurityPackages || []
+        var p1 = String(pkg || "").trim().toLowerCase()
+        var p2 = String(pacmanPkg || "").trim().toLowerCase()
+        var ck = String(cardKey || "").trim().toLowerCase()
+        for (var i = 0; i < list.length; i++) {
+            var it = list[i] || ({})
+            var lp = String(it.package || "").trim().toLowerCase()
+            var lpac = String(it.pacman_package || "").trim().toLowerCase()
+            var lck = String(it.card_key || "").trim().toLowerCase()
+            if ((p1 && (lp === p1 || lpac === p1)) || (p2 && (lp === p2 || lpac === p2)) || (ck && lck === ck))
+                return true
+        }
+        return false
+    }
     readonly property var feedState: (backend && backend.automation) ? (backend.automation.guardianFeedState || ({})) : ({})
     readonly property var lastFileScan: (backend && backend.automation) ? (backend.automation.guardianLastFileScan || ({})) : ({})
     readonly property var scanProgress: (backend && backend.automation) ? (backend.automation.guardianScanProgress || ({})) : ({})
@@ -549,7 +566,34 @@ Item {
                 ? "attention"
                 : String(vCard.itemData.severity_tier || "attention"))
         readonly property color toneInk: root.tierColor(vCard.resolvedTier)
+        readonly property string rawPkgName: String(vCard.itemData.package || vCard.itemData.name || vCard.itemData.pacman_package || "").trim()
         readonly property string pkgLabel: String(vCard.itemData.pacman_package || vCard.itemData.package || vCard.itemData.name || "Paket")
+        readonly property string cardKey: {
+            var sc = (vCard.itemData && vCard.itemData.simple_card && typeof vCard.itemData.simple_card === "object") ? vCard.itemData.simple_card : null
+            if (vCard.itemData && vCard.itemData.card_key) return String(vCard.itemData.card_key)
+            if (sc && sc.card_key) return String(sc.card_key)
+            var isPy = (String(vCard.itemData.source || "") === "OSV PyPI" || vCard.subtitleTag === "Python paketi")
+            return vCard.rawPkgName ? ((isPy ? "python:" : "vuln:") + vCard.rawPkgName) : ""
+        }
+        readonly property bool focused: {
+            var fk = String(root.focusIssueKey || "").trim().toLowerCase()
+            if (!fk) return false
+            var ck = vCard.cardKey.toLowerCase()
+            var p1 = vCard.rawPkgName.toLowerCase()
+            var p2 = String(vCard.itemData.pacman_package || "").trim().toLowerCase()
+            if (ck && fk === ck) return true
+            if (p1 && (fk === "vuln:" + p1 || fk === "python:" + p1)) return true
+            if (p2 && (fk === "vuln:" + p2 || fk === "python:" + p2)) return true
+            return false
+        }
+        readonly property string recommendedAction: {
+            var sc = (vCard.itemData && vCard.itemData.simple_card && typeof vCard.itemData.simple_card === "object") ? vCard.itemData.simple_card : null
+            return String(vCard.itemData.recommended_action || (sc && sc.recommended_action) || "")
+        }
+        readonly property bool isWaitFollowAction: vCard.recommendedAction === "wait_security_update"
+            || (vCard.itemData.fix_available === false && vCard.primaryActionLabel === "Güncellemeyi takip et")
+        readonly property bool isFollowed: root.isSecurityPackageFollowed(vCard.rawPkgName, vCard.itemData.pacman_package, vCard.cardKey)
+        property string followFeedback: ""
         readonly property string shortTitle: {
             if (vCard.itemData.short_title && String(vCard.itemData.short_title).trim().length > 0)
                 return String(vCard.itemData.short_title).trim()
@@ -595,9 +639,11 @@ Item {
         Layout.fillWidth: true
         implicitHeight: vCardCol.implicitHeight + 28
         radius: 12
-        color: theme.surface
-        border.width: 1
-        border.color: vCard.resolvedTier === "critical" ? theme.dangerBorder : theme.border
+        color: vCard.focused ? Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.08) : theme.surface
+        border.width: vCard.focused ? 2 : 1
+        border.color: vCard.focused
+            ? theme.accent
+            : (vCard.resolvedTier === "critical" ? theme.dangerBorder : theme.border)
 
         ColumnLayout {
             id: vCardCol
@@ -646,11 +692,20 @@ Item {
                 spacing: 8
                 ActionButton {
                     objectName: "vulnPrimaryActionBtn"
-                    compact: true; primary: true
+                    compact: true; primary: !(vCard.isWaitFollowAction && vCard.isFollowed)
                     enabled: !backend.automation.busy
-                    text: vCard.primaryActionLabel
+                    text: (vCard.isWaitFollowAction && vCard.isFollowed) ? "Güncelleme takipte ✓" : vCard.primaryActionLabel
                     onClicked: {
-                        if (vCard.itemData.fix_available === true) {
+                        if (vCard.isWaitFollowAction) {
+                            if (vCard.rawPkgName) {
+                                if (!vCard.isFollowed) {
+                                    backend.automation.followSecurityUpdate(vCard.rawPkgName, vCard.cardKey)
+                                    vCard.followFeedback = "«" + vCard.rawPkgName + "» güncellemesi takibe alındı. Düzeltme yayımlandığında bildirim alacaksınız."
+                                } else {
+                                    vCard.followFeedback = "«" + vCard.rawPkgName + "» zaten güvenlik güncellemesi takibinde."
+                                }
+                            }
+                        } else if (vCard.itemData.fix_available === true) {
                             backend.automation.investigateGuardianBlockWithYaver("pending_security_updates")
                         } else {
                             backend.automation.investigateGuardianCardWithYaver("vulnerabilities")
@@ -664,6 +719,19 @@ Item {
                     text: "Yaver ile incele"
                     onClicked: backend.automation.investigateGuardianCardWithYaver("vulnerabilities")
                 }
+            }
+
+            Text {
+                objectName: "vulnFollowFeedback"
+                visible: vCard.followFeedback.length > 0 || (vCard.isWaitFollowAction && vCard.isFollowed)
+                Layout.fillWidth: true
+                text: vCard.followFeedback.length > 0
+                    ? vCard.followFeedback
+                    : ("«" + vCard.rawPkgName + "» takibe alındı — düzeltme yayımlandığında Muhafız bildirim gönderecek.")
+                color: theme.success
+                font.pixelSize: 11
+                wrapMode: Text.WordWrap
+                textFormat: Text.PlainText
             }
 
             // 6. Default-collapsed Technical details drawer
@@ -3900,6 +3968,7 @@ Item {
                                     subtitleTag: "Python paketi"
                                     forcedTier: String(sc.severity_tier || (String(modelData.severity || "").toLowerCase() === "critical" ? "critical" : "attention"))
                                     itemData: ({
+                                        card_key: String(sc.card_key || ("python:" + String(modelData.name || ""))),
                                         short_title: String(sc.short_title || modelData.short_title || ((modelData.name || pName) + " — Python güvenlik açığı")),
                                         package: String(modelData.name || ""),
                                         pacman_package: String(modelData.pacman_package || ""),

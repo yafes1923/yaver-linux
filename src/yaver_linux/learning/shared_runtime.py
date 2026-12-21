@@ -25,16 +25,69 @@ from .store import LearningStore
 from .turkish_nlp import strip_internal_prompt_context, tokenize_turkish
 
 
-def _paired_alternative(records, failed, verified) -> str:
-    """The verified step that replaced ``failed``: a later, different capability of the same family."""
+# Passive read-only observation tools must NEVER be paired as an alternative_strategy
+# replacement for a failed write / UI-interaction / navigation action.
+_READ_ONLY_OBSERVATION_CAPS: frozenset[str] = frozenset({
+    "desktop.get_app_state",
+    "desktop.list_windows",
+    "desktop.discover_apps",
+    "desktop.focused_window",
+    "desktop.capture_screen",
+    "desktop.inspect_region",
+    "desktop.screenshot",
+    "desktop.screen_share_status",
+    "desktop.is_running",
+    "browser.screenshot",
+    "browser.snapshot",
+    "browser.read_content",
+    "browser.discover_elements",
+    "browser.verify_preview_images",
+    "files.list",
+    "files.list_dir",
+    "files.stat",
+    "files.find",
+    "files.read_text",
+    "clipboard.read",
+})
+
+_ALLOWED_READONLY_RECOVERY_CAPS: frozenset[str] = frozenset({
+    "browser.open_local_preview",
+    "web.read_page",
+    "web.read_pages",
+    "web.search",
+})
+
+
+def _paired_alternative(records, failed, verified, *, is_read_only=None) -> str:
+    """The verified step that replaced ``failed``: a later, different capability of the same family.
+
+    Never pairs a passive read-only observation tool (e.g. `desktop.get_app_state`,
+    `desktop.list_windows`, `desktop.capture_screen`, `browser.screenshot`) as the
+    replacement for a failed mutating/interaction tool.
+    """
     try:
         start = next(i for i, r in enumerate(records) if r is failed)
     except StopIteration:
         return ""
-    family = failed.capability.split(".", 1)[0]
+    failed_cap = str(getattr(failed, "capability", "") or "")
+    family = failed_cap.split(".", 1)[0]
+    failed_is_obs = failed_cap in _READ_ONLY_OBSERVATION_CAPS or (
+        callable(is_read_only) and bool(is_read_only(failed_cap)) and failed_cap not in _ALLOWED_READONLY_RECOVERY_CAPS
+    )
     for r in records[start + 1:]:
-        if r in verified and r.capability != failed.capability and r.capability.split(".", 1)[0] == family:
-            return r.capability
+        cand_cap = str(getattr(r, "capability", "") or "")
+        if r not in verified or cand_cap == failed_cap or cand_cap.split(".", 1)[0] != family:
+            continue
+        if not failed_is_obs:
+            if cand_cap in _READ_ONLY_OBSERVATION_CAPS:
+                continue
+            if (
+                callable(is_read_only)
+                and bool(is_read_only(cand_cap))
+                and cand_cap not in _ALLOWED_READONLY_RECOVERY_CAPS
+            ):
+                continue
+        return cand_cap
     return ""
 
 
@@ -345,15 +398,45 @@ class SharedLearningRuntimeBridge:
         if not res.get("ok"):
             return res
         # Update outcome of any applied skills as well
-        if episode.applied_skill_slugs and episode.outcome_class in ("first_attempt_success", "recovered_success", "failed"):
-            succeeded = episode.verified and episode.outcome_class != "failed" and not episode.user_corrected
-            for slug in episode.applied_skill_slugs[:5]:
-                if not self._skill_was_used(slug, episode.tool_chain):
-                    continue  # it was only offered to the model; that proves nothing about the skill
-                try:
-                    self.skills.record_skill_outcome(slug, succeeded=succeeded)
-                except Exception:
-                    pass
+        if episode.applied_skill_slugs and episode.outcome_class in ("first_attempt_success", "recovered_success", "failed", "partial"):
+            if episode.outcome_class == "partial":
+                for slug in episode.applied_skill_slugs[:5]:
+                    if not self._skill_was_used(slug, episode.tool_chain):
+                        continue
+                    try:
+                        caps = self._skill_caps(slug)
+                        skill_failed = any(
+                            isinstance(t, dict)
+                            and not t.get("ok", True)
+                            and str(t.get("cap") or t.get("capability") or "") in caps
+                            for t in (episode.tool_chain or [])
+                        )
+                        if episode.user_corrected or skill_failed:
+                            self.skills.record_skill_outcome(
+                                slug,
+                                succeeded=False,
+                                reason="Kısmi turda beceri adımı başarısız oldu veya düzeltildi.",
+                            )
+                        else:
+                            # Balanced mild negative/stagnant signal without triggering aggressive consecutive_failures deprecation
+                            clean_slug = str(slug or "").strip().lower()
+                            with self.store._lock, self.store._conn:
+                                self.store._conn.execute(
+                                    "UPDATE learned_skills SET confidence = MAX(0.05, ROUND(confidence - 0.04, 4)), "
+                                    "updated_at = ? WHERE slug = ? AND status = 'active'",
+                                    (float(self.store._conn.execute("SELECT strftime('%s','now')").fetchone()[0]), clean_slug),
+                                )
+                    except Exception:
+                        pass
+            else:
+                succeeded = episode.verified and episode.outcome_class != "failed" and not episode.user_corrected
+                for slug in episode.applied_skill_slugs[:5]:
+                    if not self._skill_was_used(slug, episode.tool_chain):
+                        continue  # it was only offered to the model; that proves nothing about the skill
+                    try:
+                        self.skills.record_skill_outcome(slug, succeeded=succeeded)
+                    except Exception:
+                        pass
         # Genuine Experience -> Lesson -> Skill automatic activation & safe bundled skill evolution
         # (No mandatory manual approval; skills are strictly advisory and never expand permissions)
         if (
@@ -471,7 +554,7 @@ class SharedLearningRuntimeBridge:
                 "cap": r.capability,
                 "category": diagnosis.category.value,
                 "reason": verdict.sanitized_text if verdict.allowed else "",
-                "alternative": _paired_alternative(records, r, verified),
+                "alternative": _paired_alternative(records, r, verified, is_read_only=read_only),
             })
         for r in records:
             prefix = r.capability.split(".", 1)[0]

@@ -24,7 +24,7 @@ import time
 from typing import Any
 
 from .store import DEFAULT_SETTINGS, LearningStore, fademem_confidence
-from .turkish_nlp import normalize_turkish_text, turkish_light_stem
+from .turkish_nlp import build_fts_search_text, normalize_turkish_text, turkish_light_stem
 
 
 CADENCE_INTERVAL_S: dict[str, float] = {
@@ -168,14 +168,19 @@ class LearningMaintenanceEngine:
 
     def due_cadences(self, *, now_ts: float | None = None) -> list[str]:
         now = float(now_ts if now_ts is not None else time.time())
-        runs = self.store.list_maintenance_runs(limit=30)
         last_by_cadence: dict[str, float] = {}
-        for r in runs:
-            if r.get("status") == "completed":
-                cad = str(r.get("cadence") or "")
-                ts = float(r.get("created_at") or 0.0)
-                if cad not in last_by_cadence or ts > last_by_cadence[cad]:
-                    last_by_cadence[cad] = ts
+        with self.store._lock:
+            rows = self.store._conn.execute(
+                "SELECT cadence, MAX(created_at) AS last_at "
+                "FROM learning_maintenance_runs "
+                "WHERE status = 'completed' "
+                "GROUP BY cadence"
+            ).fetchall()
+        for r in rows:
+            cad = str(r["cadence"] or "")
+            ts = float(r["last_at"] or 0.0)
+            if cad:
+                last_by_cadence[cad] = ts
         due: list[str] = []
         for cad in ("monthly", "weekly", "daily"):
             if (now - last_by_cadence.get(cad, 0.0)) >= CADENCE_INTERVAL_S[cad]:
@@ -274,13 +279,27 @@ class LearningMaintenanceEngine:
                 better_lesson = keeper.get("lesson_tr") or ""
                 if len(str(dup.get("lesson_tr") or "")) > len(str(better_lesson)) + 25 and not _is_protected_lesson(keeper):
                     better_lesson = dup["lesson_tr"]
+                new_search_text = build_fts_search_text(
+                    str(keeper.get("scope_key") or ""),
+                    str(keeper.get("title_tr") or ""),
+                    str(better_lesson or ""),
+                    str(keeper.get("alternative_tr") or ""),
+                )
+                ev_json = json.dumps(ev_merged, ensure_ascii=False)
                 with self.store._lock:
                     with self.store._conn:
                         self.store._conn.execute(
                             "UPDATE learned_lessons SET alpha=?, use_count=?, success_count=?, failure_count=?, "
-                            "merged_count=?, pinned=?, lesson_tr=?, evidence_episode_ids=?, updated_at=? WHERE id=?",
+                            "merged_count=?, pinned=?, lesson_tr=?, search_text=?, evidence_episode_ids=?, updated_at=? WHERE id=?",
                             (new_alpha, new_use, new_succ, new_fail, new_merged, new_pin, better_lesson,
-                             json.dumps(ev_merged, ensure_ascii=False), now, kid),
+                             new_search_text, ev_json, now, kid),
+                        )
+                        self.store._sync_fts_row(
+                            kid,
+                            str(keeper.get("title_tr") or ""),
+                            str(better_lesson or ""),
+                            str(keeper.get("alternative_tr") or ""),
+                            new_search_text,
                         )
                         self.store._conn.execute(
                             "UPDATE learned_lessons SET status='archived', validity_status='superseded', "
@@ -288,6 +307,15 @@ class LearningMaintenanceEngine:
                             (kid, now, now, did),
                         )
                         self.store._delete_fts_row(did)
+                keeper["alpha"] = new_alpha
+                keeper["use_count"] = new_use
+                keeper["success_count"] = new_succ
+                keeper["failure_count"] = new_fail
+                keeper["merged_count"] = new_merged
+                keeper["pinned"] = new_pin
+                keeper["lesson_tr"] = better_lesson
+                keeper["search_text"] = new_search_text
+                keeper["evidence_episode_ids"] = ev_json
                 consumed.add(did)
                 merged_count += 1
         return merged_count
@@ -477,6 +505,31 @@ class LearningMaintenanceEngine:
 
         return {"archived": archived, "cleaned": cleaned}
 
+    def prune_invalid_alternative_strategies(self, *, now_ts: float | None = None) -> int:
+        """Archive unpinned alternative_strategy lessons whose failed->alt pair is invalid
+        (e.g. passive observation tool replacing a mutating action or unrelated tool families)."""
+        from .distiller import _is_valid_alternative_pair
+        now = float(now_ts if now_ts is not None else time.time())
+        archived = 0
+        rows = self.store.list_lessons(status="active", kind="alternative_strategy", limit=300)
+        with self.store._lock:
+            for row in rows:
+                if row.get("pinned"):
+                    continue
+                scope = str(row.get("scope_key") or "").strip()
+                if "->" not in scope:
+                    continue
+                failed_cap, alt_cap = [p.strip() for p in scope.split("->", 1)]
+                if not _is_valid_alternative_pair(failed_cap, alt_cap, []):
+                    self.store._conn.execute(
+                        "UPDATE learned_lessons SET status = 'archived', updated_at = ? WHERE id = ?",
+                        (now, row["id"]),
+                    )
+                    archived += 1
+            if archived:
+                self.store._conn.commit()
+        return archived
+
     def run_maintenance(
         self,
         *,
@@ -527,6 +580,7 @@ class LearningMaintenanceEngine:
         if selected in ("daily", "weekly", "monthly"):
             merged = self.merge_similar_lessons(now_ts=now)
             updated, disabled = self._check_disproven_and_revalidation(now_ts=now, app_versions=app_versions)
+            disabled += self.prune_invalid_alternative_strategies(now_ts=now)
         cap_res = self._enforce_capacity(cadence=selected, now_ts=now)
         archived = cap_res["archived"] + disabled
         cleaned = cap_res["cleaned"]

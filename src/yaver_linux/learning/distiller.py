@@ -130,6 +130,58 @@ def _own_experience(ep: "EpisodeInput", tools: list[dict[str, Any]]) -> bool:
     return True
 
 
+# Passive read-only observation tools must not be learned as alternative_strategy replacements
+# for failed write/interaction tools.
+_PASSIVE_OBSERVATION_CAPS: frozenset[str] = frozenset({
+    "desktop.get_app_state",
+    "desktop.list_windows",
+    "desktop.discover_apps",
+    "desktop.focused_window",
+    "desktop.capture_screen",
+    "desktop.inspect_region",
+    "desktop.screenshot",
+    "desktop.screen_share_status",
+    "desktop.is_running",
+    "browser.screenshot",
+    "browser.snapshot",
+    "browser.read_content",
+    "browser.discover_elements",
+    "browser.verify_preview_images",
+    "files.list",
+    "files.list_dir",
+    "files.stat",
+    "files.find",
+    "files.read_text",
+    "clipboard.read",
+})
+
+_COMPATIBLE_ALT_FAMILIES: tuple[frozenset[str], ...] = (
+    frozenset({"web", "browser", "research"}),
+    frozenset({"desktop", "interaction", "browser"}),
+    frozenset({"files", "office", "system"}),
+    frozenset({"packages", "system"}),
+)
+
+
+def _is_valid_alternative_pair(failed_cap: str, alt_cap: str, tool_chain: list[dict[str, Any]]) -> bool:
+    """Reject passive observation tools replacing mutating actions and unrelated cross-family pairings."""
+    f_cap = str(failed_cap or "").strip()
+    a_cap = str(alt_cap or "").strip()
+    if not f_cap or not a_cap:
+        return False
+    f_fam = f_cap.split(".", 1)[0]
+    a_fam = a_cap.split(".", 1)[0]
+    if f_fam != a_fam and not any(f_fam in grp and a_fam in grp for grp in _COMPATIBLE_ALT_FAMILIES):
+        return False
+    failed_is_obs = f_cap in _PASSIVE_OBSERVATION_CAPS or any(
+        isinstance(t, dict) and (t.get("cap") or t.get("capability")) == f_cap and bool(t.get("read_only"))
+        for t in (tool_chain or [])
+    )
+    if not failed_is_obs and a_cap in _PASSIVE_OBSERVATION_CAPS:
+        return False
+    return True
+
+
 def _method_tool(tools: list[dict[str, Any]]) -> dict[str, Any]:
     return next((tool for tool in reversed(tools) if not tool.get("read_only")), tools[-1] if tools else {})
 
@@ -336,6 +388,10 @@ class LearningDistiller:
                 self.store.reinforce_lesson_ids(ep.applied_lesson_ids, succeeded=True)
             elif ep.outcome_class == "failed" or ep.user_corrected:
                 self.store.reinforce_lesson_ids(ep.applied_lesson_ids, succeeded=False)
+            elif ep.outcome_class == "partial":
+                # Balanced mild negative/stagnant signal on partial turns (eliminates failure blindness
+                # without aggressively deprecating lessons after a single incomplete turn).
+                self.store.reinforce_lesson_ids(ep.applied_lesson_ids, succeeded=False, partial=True)
 
         # 2. Explicit user correction (highest trust tier, supersedes contradicting old knowledge)
         if ep.user_corrected and ep.user_correction_text.strip():
@@ -402,12 +458,12 @@ class LearningDistiller:
                 if err_cat == "insufficient_permissions":
                     continue
                 # Prefer the verified step that actually replaced this failure (same tool family, later in
-                # the turn); the turn's last mutation is often unrelated (e.g. writing the draft file).
+                # the turn); reject passive observation tools replacing writes and unrelated cross-family fallbacks.
                 paired = str(fail.get("alternative") or "").strip()
                 fail_working = paired or working_capability
-                alt_cap = fail_working
-                if not alt_cap:
+                if not _is_valid_alternative_pair(failed_cap, fail_working, ep.tool_chain):
                     continue
+                alt_cap = fail_working
                 own = _own_experience(ep, [
                     {"cap": c, "read_only": False} for c in (failed_cap, fail_working)
                     if c and not any((t.get("cap") or t.get("capability")) == c and t.get("read_only")
