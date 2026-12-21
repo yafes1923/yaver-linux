@@ -308,12 +308,19 @@ def _run(args, project: Path, runtime: Path) -> int:
     engine.setInitialProperties({"backgroundLaunch": background and controller.tray_indicator.native_available})
     app.applicationStateChanged.connect(lambda state: controller.reset_root() if state != Qt.ApplicationState.ApplicationActive else None)
     cleaned_up = False
+    status_orb_ref = [None]
 
     def shutdown():
         nonlocal cleaned_up
         if cleaned_up:
             return
         cleaned_up = True
+        if status_orb_ref[0] is not None:
+            try:
+                status_orb_ref[0].close()
+            except Exception:
+                pass
+            status_orb_ref[0] = None
         # QML bindings must be destroyed while their Python context is alive.
         # deleteLater() after exec() cannot guarantee that ordering.
         delete(engine)
@@ -327,6 +334,10 @@ def _run(args, project: Path, runtime: Path) -> int:
             return 2
         window = engine.rootObjects()[0]
         controller.attachWindow(window)
+        from .status_orb import install_status_orb
+        status_orb_ref[0] = install_status_orb(engine, controller, window)
+        if status_orb_ref[0] is not None:
+            engine.rootContext().setContextProperty("statusOrb", status_orb_ref[0])
         def _release_ui_resources():
             try:
                 if hasattr(window, "releaseResources"):

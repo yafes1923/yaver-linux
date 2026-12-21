@@ -306,6 +306,7 @@ class Controller(QObject):
     proactiveChanged = Signal()
     _proactiveReady = Signal(dict)
     privacyRollbackChanged = Signal()
+    turnFinished = Signal(str)
 
     @Slot()
     def showVoiceSetup(self): self.voiceSetupRequested.emit()
@@ -373,6 +374,7 @@ class Controller(QObject):
         self._auto_fallback_notice = ""
         self._quota = "Kota bilgisi bağlantıdan sonra gösterilir"
         self._busy = False
+        self._orb_tool_active = False
         self._authenticated = False
         self._models = []
         saved_key = (
@@ -4124,11 +4126,16 @@ class Controller(QObject):
     @Slot()
     def refreshGameModeStatus(self):
         try:
-            from .workload_state import game_mode_status_summary
+            from .workload_state import game_mode_status_summary, read_memory_pressure
             summary = game_mode_status_summary(include_consumption=True, include_resources=False)
             if isinstance(summary, dict):
                 self._game_mode_status_cache = summary
                 self.gameModeChanged.emit()
+                mp = read_memory_pressure()
+                if summary.get('active') or str(mp.get('level') or mp.get('pressure') or '') in ('high', 'critical'):
+                    rel = getattr(self._voice, 'release_warm_workers_for_resource_pressure', None)
+                    if callable(rel):
+                        rel()
         except Exception:
             pass
 
@@ -6715,6 +6722,26 @@ class Controller(QObject):
     def busy(self): return self._busy
 
     @Property(bool, notify=stateChanged)
+    def statusOrbApprovalPending(self) -> bool:
+        try:
+            if self._collect_pending_approvals():
+                return True
+        except Exception:
+            pass
+        return bool(
+            getattr(self, 'visionPending', False)
+            or getattr(self, 'visionOfferPending', False)
+            or getattr(self, 'screenPending', False)
+            or getattr(self, 'screenNeedsMonitorChoice', False)
+        )
+
+    @Property(str, notify=stateChanged)
+    def statusOrbTurnPhase(self) -> str:
+        if not self._busy:
+            return ''
+        return 'tool' if getattr(self, '_orb_tool_active', False) else 'thinking'
+
+    @Property(bool, notify=stateChanged)
     def canRedirectTurn(self):
         # Any running model task accepts a new instruction: live `turn/steer` where the provider supports it,
         # otherwise the current step is stopped and the task continues with the instruction.
@@ -7403,6 +7430,9 @@ class Controller(QObject):
         self.setAutoFallbackOrder(order)
 
     def _on_runtime_tool_executed(self, record):
+        if getattr(self, '_orb_tool_active', False):
+            self._orb_tool_active = False
+            self.stateChanged.emit()
         updated_store = bool(self._agent.record_runtime_tool(record))
         if updated_store and self._actions.store:
             try:
@@ -10467,9 +10497,14 @@ class Controller(QObject):
 
     def _runtime_status_changed(self, status):
         self._provider_status(status)
+        status_str = str(status or '').strip()
+        if status_str and self._busy and not status_str.startswith('Onay bekleniyor'):
+            new_tool_active = not status_str.startswith('Yanıt hazırlanıyor')
+            if new_tool_active != getattr(self, '_orb_tool_active', False):
+                self._orb_tool_active = new_tool_active
+                self.stateChanged.emit()
         if self._assistant_index is not None and 0 <= self._assistant_index < len(self._messages):
             msg = self._messages[self._assistant_index]
-            status_str = str(status or '').strip()
             if status_str and self._busy:
                 if status_str.startswith('Yanıt hazırlanıyor'):
                     if msg.get('text'):
@@ -11405,6 +11440,7 @@ class Controller(QObject):
         self._turn_recordable = False
         self._end_live_turn()
         self._busy = False
+        self._orb_tool_active = False
         self._assistant_index = None
         self._network_chat = False
         was_cancel_pending = bool(self._cancel_pending_confirmation)
@@ -11415,6 +11451,8 @@ class Controller(QObject):
             self._cancel_watchdog.stop()
         self.messagesChanged.emit()
         self.stateChanged.emit()
+        _orb_outcome = 'completed' if status == 'completed' else ('failed' if status == 'failed' else 'interrupted')
+        self.turnFinished.emit(_orb_outcome)
         self._record("sohbet", f"Yanıt durumu: {status}")
         spoken=answer
         self._arm_consent_resume(status, voice_turn=bool(voice_turn))

@@ -268,6 +268,27 @@ Rectangle {
                         }
 
                         CollapsibleCard {
+                            id: statusOrbCard
+                            objectName: "generalStatusOrbCard"
+                            Layout.fillWidth: true
+                            title: "Masaüstü durum küresi"
+                            subtitle: typeof statusOrb !== "undefined" && statusOrb && statusOrb.enabled ? "Etkin" : "Kapalı"
+                            glyph: "orb"
+                            visible: typeof statusOrb !== "undefined" && statusOrb !== null
+                            expanded: false
+
+                            Loader {
+                                Layout.fillWidth: true
+                                active: typeof statusOrb !== "undefined" && statusOrb !== null
+                                sourceComponent: Component {
+                                    StatusOrbSettings {
+                                        orb: statusOrb
+                                    }
+                                }
+                            }
+                        }
+
+                        CollapsibleCard {
                             id: personalCard
                             objectName: "generalPersonalCard"
                             toggleObjectName: "toggleGeneralPersonal"

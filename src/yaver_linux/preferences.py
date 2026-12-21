@@ -44,7 +44,8 @@ DEFAULTS = {'selectedMode':'Sadece Öneri','selectedModel':'','chatProvider':'co
                 'interrupted_tasks':True,'failed_automations':True,'useful_lessons':True,
                 'upcoming_reminders':True,'game_deferred_jobs':True,
             },
-            'inputDevice': '', 'outputDevice': '', 'outputRouting': 'system', 'autoLocation': False, 'autoOpenApps': False, 'searchEndpoint': DEFAULT_SEARCH_ENDPOINT}
+            'inputDevice': '', 'outputDevice': '', 'outputRouting': 'system', 'autoLocation': False, 'autoOpenApps': False, 'searchEndpoint': DEFAULT_SEARCH_ENDPOINT,
+            'statusOrbEnabled': True, 'statusOrbSize': 'normal', 'statusOrbHideInGames': True, 'statusOrbPosition': {}}
 
 
 class Preferences:
@@ -117,6 +118,7 @@ class Preferences:
         self.values['mediaMonthlyBudgetUsd'] = self._clean_budget_usd(self.values.get('mediaMonthlyBudgetUsd', 2.0))
         self._validate_search_order(self.values)
         self._validate_background(self.values)
+        self._validate_status_orb(self.values)
         if isinstance(loaded_data, dict):
             self._disk_needs_sync = any(
                 loaded_data.get(k) != self.values[k] for k in loaded_data if k in self.values
@@ -202,6 +204,28 @@ class Preferences:
         disabled = values['backgroundResearchDisabledCategories']
         values['backgroundResearchDisabledCategories'] = [c for c in CATEGORIES if c in disabled]
 
+    @staticmethod
+    def _validate_status_orb(values):
+        values['statusOrbEnabled'] = bool(values.get('statusOrbEnabled', True))
+        values['statusOrbHideInGames'] = bool(values.get('statusOrbHideInGames', True))
+        if values.get('statusOrbSize') not in ('small', 'normal', 'large'):
+            values['statusOrbSize'] = 'normal'
+        pos = values.get('statusOrbPosition')
+        if not isinstance(pos, dict) or not pos:
+            values['statusOrbPosition'] = {}
+            return
+        try:
+            fx = float(pos.get('fx'))
+            fy = float(pos.get('fy'))
+            if not (math.isfinite(fx) and math.isfinite(fy)):
+                raise ValueError('non-finite')
+            fx = round(min(1.0, max(0.0, fx)), 4)
+            fy = round(min(1.0, max(0.0, fy)), 4)
+            out = ''.join(ch for ch in str(pos.get('output') or '') if ch.isalnum() or ch in '._:-')[:64]
+            values['statusOrbPosition'] = {'fx': fx, 'fy': fy, 'output': out}
+        except (TypeError, ValueError):
+            values['statusOrbPosition'] = {}
+
     def set(self, **values):
         updated=dict(self.values)
         updated.update({k: v for k, v in values.items() if k in DEFAULTS})
@@ -246,6 +270,7 @@ class Preferences:
         updated['mediaMonthlyBudgetUsd'] = self._clean_budget_usd(updated.get('mediaMonthlyBudgetUsd', 2.0))
         self._validate_search_order(updated)
         self._validate_background(updated)
+        self._validate_status_orb(updated)
         if updated == self.values and self.path.is_file() and not self._disk_needs_sync:
             return
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
