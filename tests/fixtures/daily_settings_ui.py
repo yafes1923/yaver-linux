@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory() as temporary:
         assert item('messageHistory').property('count') == 0
         window.setProperty('page',window.property('settingsIndex'))
         settings=item('settingsPage');settings.setProperty('currentCategory',2)
-        assert item('settingsCategory').property('count')==8
+        assert item('settingsCategory').property('count')==9
         assert not item('advancedVoiceSettings').isVisible()
         assert item('assistantVoice').isVisible()
         assert item('previewAssistantVoice').isVisible()

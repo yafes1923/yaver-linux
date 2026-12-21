@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Window
 
 Rectangle {
     id: settings
@@ -8,6 +9,8 @@ Rectangle {
     property alias currentCategory: category.currentIndex
     Theme { id: theme }
 
+    readonly property var lrn: (typeof learning !== "undefined" && learning) ? learning : null
+    readonly property var learningPrefs: (lrn && typeof lrn.learningResourcePrefs !== "undefined" && lrn.learningResourcePrefs) ? lrn.learningResourcePrefs : ({})
     readonly property bool sideNavigation: width >= 820
     readonly property var activeMeta: category.categories[Math.max(0, Math.min(category.currentIndex, category.categories.length - 1))]
 
@@ -15,6 +18,79 @@ Rectangle {
     color: theme.background
     border.color: theme.border
     clip: true
+
+    function _callLrn(methodName, arg1, arg2) {
+        if (!lrn) return false
+        var fn = lrn[methodName]
+        if (typeof fn !== "function") return false
+        if (arguments.length === 1) fn()
+        else if (arguments.length === 2) fn(arg1)
+        else fn(arg1, arg2)
+        return true
+    }
+
+    function _setLearningAutoEnabled(val) {
+        if (!settings._callLrn("setLearningAutoEnabled", Boolean(val))) {
+            if (lrn) lrn.setSettingBool("enabled", Boolean(val))
+        }
+    }
+
+    function _pauseLearningManually(reason) {
+        settings._callLrn("pauseLearningManually", String(reason || "Kullanıcı tarafından geçici duraklatıldı"))
+    }
+
+    function _resumeLearningManually() {
+        if (!settings._callLrn("resumeLearningManually")) {
+            if (lrn) lrn.setSettingBool("enabled", true)
+        }
+    }
+
+    function _updateLearningPerfSetting(key, val) {
+        settings._callLrn("updateLearningPerfSetting", String(key), val)
+    }
+
+    function _runLearningMaintenanceNow() {
+        if (!lrn) return
+        var fn = lrn["runMaintenanceNow"]
+        if (typeof fn === "function") {
+            try {
+                fn("auto")
+            } catch (err) {
+                try { fn() } catch (err2) {}
+            }
+        }
+    }
+
+    function _undoLastLearningMaintenance() {
+        settings._callLrn("undoLastMaintenance")
+    }
+
+    function openCategoryByKey(key) {
+        var norm = String(key || "").trim().toLowerCase()
+        if (norm === "learning" || norm === "learning-performance" || norm === "learning_perf")
+            norm = "learning_performance"
+        for (var i = 0; i < category.categories.length; i++) {
+            if (category.categories[i].key === norm) {
+                category.currentIndex = i
+                return true
+            }
+        }
+        return false
+    }
+
+    function _applyPendingWindowCategory() {
+        var win = settings.Window.window
+        if (win && typeof win._pendingSettingsCategory === "number" && win._pendingSettingsCategory >= 0) {
+            var targetIdx = win._pendingSettingsCategory
+            win._pendingSettingsCategory = -1
+            if (targetIdx < category.categories.length)
+                category.currentIndex = targetIdx
+        }
+    }
+
+    onVisibleChanged: {
+        if (visible) settings._applyPendingWindowCategory()
+    }
 
     function expandGeneralSection(section) {
         if (section === "privacy") {
@@ -44,15 +120,17 @@ Rectangle {
         Rectangle {
             id: category
             objectName: "settingsCategory"
+            // KRİTİK: İndeks 0..7 mevcut Main.qml bağlantıları (2=Sesli Asistan, 6=Bileşen Güncellemeleri) için sabit korunur.
             readonly property var categories: [
-                {title: "Genel", subtitle: "Kişisel tercihler, hafıza ve arka plan araştırması", glyph: "settings"},
-                {title: "Hesaplar ve Abonelikler", subtitle: "ChatGPT aboneliği, OpenAI API bağlantısı ve model seçimi", glyph: "key"},
-                {title: "Sesli Asistan", subtitle: "Ses motorları, mikrofon algılama ve konuşma tercihleri", glyph: "mic"},
-                {title: "Görünüm", subtitle: "Tema seçimi, animasyon kalitesi ve küre tercihleri", glyph: "layers"},
-                {title: "İnternet", subtitle: "Arama sağlayıcı önceliği, kotalar ve bağlantı ayarları", glyph: "globe"},
-                {title: "Gizlilik ve Güvenlik", subtitle: "İzinler, veri saklama tercihleri, çalışma modu koruması ve yerel tanılama", glyph: "shield"},
-                {title: "Bileşen Güncellemeleri", subtitle: "Kurulu sürümler, karşılaştırma ve geri dönüş", glyph: "layers"},
-                {title: "Hakkında", subtitle: "Sürüm bilgisi, uygulama güncellemeleri, lisans ve geri bildirim", glyph: "info"}
+                {key: "general", title: "Genel", subtitle: "Kişisel tercihler, hafıza ve arka plan araştırması", glyph: "settings"},
+                {key: "accounts", title: "Hesaplar ve Abonelikler", subtitle: "ChatGPT aboneliği, OpenAI API bağlantısı ve model seçimi", glyph: "key"},
+                {key: "voice", title: "Sesli Asistan", subtitle: "Ses motorları, mikrofon algılama ve konuşma tercihleri", glyph: "mic"},
+                {key: "appearance", title: "Görünüm", subtitle: "Tema seçimi, animasyon kalitesi ve küre tercihleri", glyph: "layers"},
+                {key: "internet", title: "İnternet", subtitle: "Arama sağlayıcı önceliği, kotalar ve bağlantı ayarları", glyph: "globe"},
+                {key: "privacy", title: "Gizlilik ve Güvenlik", subtitle: "İzinler, veri saklama tercihleri, çalışma modu koruması ve yerel tanılama", glyph: "shield"},
+                {key: "updates", title: "Bileşen Güncellemeleri", subtitle: "Kurulu sürümler, karşılaştırma ve geri dönüş", glyph: "layers"},
+                {key: "about", title: "Hakkında", subtitle: "Sürüm bilgisi, uygulama güncellemeleri, lisans ve geri bildirim", glyph: "info"},
+                {key: "learning_performance", title: "Öğrenme ve Performans", subtitle: "Otomatik öğrenme, sistem kaynak koruması, bakım ve saklama süreleri", glyph: "bulb"}
             ]
             property int currentIndex: 0
             readonly property int count: categories.length
@@ -60,6 +138,8 @@ Rectangle {
                 settings.resetScroll()
                 if (currentIndex === 6 && backend.componentUpdates)
                     backend.componentUpdates.populate()
+                if (currentIndex === 8 && settings.lrn)
+                    settings.lrn.refresh()
             }
 
             color: theme.sidebar
@@ -1427,10 +1507,376 @@ Rectangle {
                         service: backend.componentUpdates
                     }
 
-                    // 7. Hakkında (menünün en altı)
+                    // 7. Hakkında
                     AboutSettings {
                         visible: category.currentIndex === 7
                         Layout.fillWidth: true
+                    }
+
+                    // 8. Öğrenme ve Performans (bağımsız, tembel yüklenen sekme)
+                    Loader {
+                        id: learningPerformanceLoader
+                        objectName: "learningPerformanceSettingsLoader"
+                        active: category.currentIndex === 8
+                        visible: active
+                        Layout.fillWidth: true
+                        sourceComponent: Component {
+                            ColumnLayout {
+                                id: learningPerfRoot
+                                objectName: "learningPerformanceSettings"
+                                width: parent ? parent.width : 0
+                                spacing: 12
+
+                                readonly property var prefs: settings.learningPrefs || ({})
+                                readonly property string stateKey: {
+                                    if (settings.lrn && typeof settings.lrn.learningState === "string" && settings.lrn.learningState.length > 0)
+                                        return settings.lrn.learningState
+                                    if (Boolean(prefs.manualPaused) || (settings.lrn && Boolean(settings.lrn.learningManualPaused)))
+                                        return "manually_paused"
+                                    if (prefs.autoEnabled === false || (settings.lrn && settings.lrn.learningAutoEnabled === false))
+                                        return "manually_off"
+                                    return "active"
+                                }
+                                readonly property string stateLabel: {
+                                    if (settings.lrn && typeof settings.lrn.learningStateLabelTr === "string" && settings.lrn.learningStateLabelTr.length > 0)
+                                        return settings.lrn.learningStateLabelTr
+                                    if (stateKey === "manually_off") return "Öğrenme kapalı"
+                                    if (stateKey === "manually_paused") return "Geçici olarak duraklatıldı"
+                                    if (stateKey === "auto_paused") return "Otomatik duraklatıldı"
+                                    return "Öğrenme etkin"
+                                }
+                                readonly property string pauseReason: (settings.lrn && typeof settings.lrn.learningPauseReasonTr === "string")
+                                    ? settings.lrn.learningPauseReasonTr
+                                    : ""
+                                readonly property bool autoEnabledVal: {
+                                    if (typeof prefs.autoEnabled === "boolean") return prefs.autoEnabled
+                                    if (settings.lrn && typeof settings.lrn.learningAutoEnabled === "boolean") return settings.lrn.learningAutoEnabled
+                                    if (settings.lrn && settings.lrn.settings && typeof settings.lrn.settings.enabled === "boolean") return settings.lrn.settings.enabled
+                                    return true
+                                }
+                                readonly property bool manualPausedVal: {
+                                    if (typeof prefs.manualPaused === "boolean") return prefs.manualPaused
+                                    if (settings.lrn && typeof settings.lrn.learningManualPaused === "boolean") return settings.lrn.learningManualPaused
+                                    return stateKey === "manually_paused"
+                                }
+                                readonly property bool pauseInGamesVal: typeof prefs.pauseInGames === "boolean" ? prefs.pauseInGames : true
+                                readonly property bool pauseOnHighRamVal: typeof prefs.pauseOnHighRam === "boolean" ? prefs.pauseOnHighRam : true
+                                readonly property bool pauseOnHighCpuVal: typeof prefs.pauseOnHighCpu === "boolean" ? prefs.pauseOnHighCpu : true
+                                readonly property bool autoMergeVal: typeof prefs.autoMergeDuplicates === "boolean" ? prefs.autoMergeDuplicates : true
+                                readonly property bool autoEvalLowVal: typeof prefs.autoEvaluateLowSuccess === "boolean" ? prefs.autoEvaluateLowSuccess : true
+                                readonly property bool autoCleanUnusedVal: typeof prefs.autoCleanUnused === "boolean" ? prefs.autoCleanUnused : true
+                                readonly property bool autoPermDeleteVal: typeof prefs.autoPermanentDelete === "boolean" ? prefs.autoPermanentDelete : false
+                                readonly property int archiveDaysVal: Math.max(7, Math.min(90, Number(prefs.archiveRetentionDays !== undefined ? prefs.archiveRetentionDays : 30)))
+                                readonly property int unusedEvalDaysVal: Math.max(30, Math.min(365, Number(prefs.unusedEvalDays !== undefined ? prefs.unusedEvalDays : 90)))
+
+                                // Bağımsızlık ve güvenlik sınırı bilgilendirmesi
+                                SurfaceCard {
+                                    objectName: "learningPerfPolicyCard"
+                                    Layout.fillWidth: true
+                                    implicitHeight: policyCol.implicitHeight + 24
+                                    color: theme.surfaceAlt
+                                    border.color: theme.accentBorder
+                                    ColumnLayout {
+                                        id: policyCol
+                                        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
+                                        spacing: 4
+                                        Text {
+                                            objectName: "learningPerfPolicyNote"
+                                            Layout.fillWidth: true
+                                            text: "Öğrenmeyi kapatmak mevcut becerilerin kullanımını ve gerçek zamanlı Muhafız güvenliğini etkilemez."
+                                            color: theme.text
+                                            font.pixelSize: 13
+                                            font.weight: Font.DemiBold
+                                            wrapMode: Text.WordWrap
+                                            textFormat: Text.PlainText
+                                        }
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: "Mevcut durum: " + learningPerfRoot.stateLabel + (learningPerfRoot.pauseReason.length > 0 ? (" · " + learningPerfRoot.pauseReason) : "")
+                                            color: learningPerfRoot.stateKey === "active" ? theme.success : (learningPerfRoot.stateKey === "manually_off" ? theme.muted : theme.warning)
+                                            font.pixelSize: 12
+                                            wrapMode: Text.WordWrap
+                                            textFormat: Text.PlainText
+                                        }
+                                    }
+                                }
+
+                                // Kart 1: Otomatik Öğrenme ve Geçici Duraklatma
+                                SurfaceCard {
+                                    Layout.fillWidth: true
+                                    implicitHeight: stateCardCol.implicitHeight + 34
+                                    ColumnLayout {
+                                        id: stateCardCol
+                                        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 17 }
+                                        spacing: 12
+
+                                        Text {
+                                            text: "Otomatik Öğrenme Durumu"
+                                            color: theme.text
+                                            font.pixelSize: 15
+                                            font.weight: Font.DemiBold
+                                            textFormat: Text.PlainText
+                                        }
+
+                                        // 1. Otomatik öğrenme açık/kapalı
+                                        UiSwitch {
+                                            objectName: "perfAutoLearningSwitch"
+                                            text: "Otomatik öğrenmeyi etkinleştir"
+                                            checked: learningPerfRoot.autoEnabledVal
+                                            onToggled: settings._setLearningAutoEnabled(checked)
+                                        }
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: "Doğrulanan görevlerden yeni yöntemler çıkarır ve bu cihazda yerel olarak saklar."
+                                            color: theme.muted
+                                            font.pixelSize: 12
+                                            wrapMode: Text.WordWrap
+                                            textFormat: Text.PlainText
+                                        }
+
+                                        // 2 & 3. Öğrenmeyi geçici duraklat / Manuel yeniden başlat
+                                        Flow {
+                                            Layout.fillWidth: true
+                                            spacing: 8
+                                            ActionButton {
+                                                objectName: "perfPauseLearningBtn"
+                                                compact: true
+                                                quiet: true
+                                                enabled: learningPerfRoot.autoEnabledVal && !learningPerfRoot.manualPausedVal
+                                                text: "Öğrenmeyi geçici duraklat"
+                                                onClicked: settings._pauseLearningManually("Kullanıcı tarafından geçici olarak duraklatıldı")
+                                            }
+                                            ActionButton {
+                                                objectName: "perfResumeLearningBtn"
+                                                compact: true
+                                                primary: learningPerfRoot.manualPausedVal || learningPerfRoot.stateKey === "auto_paused"
+                                                enabled: learningPerfRoot.autoEnabledVal && (learningPerfRoot.manualPausedVal || learningPerfRoot.stateKey === "auto_paused")
+                                                text: "Manuel yeniden başlat"
+                                                onClicked: settings._resumeLearningManually()
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Kart 2: Sistem Kaynağı ve Performans Koruması
+                                SurfaceCard {
+                                    Layout.fillWidth: true
+                                    implicitHeight: perfGuardCol.implicitHeight + 34
+                                    ColumnLayout {
+                                        id: perfGuardCol
+                                        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 17 }
+                                        spacing: 10
+
+                                        Text {
+                                            text: "Sistem Kaynağı ve Performans Koruması"
+                                            color: theme.text
+                                            font.pixelSize: 15
+                                            font.weight: Font.DemiBold
+                                            textFormat: Text.PlainText
+                                        }
+
+                                        // 4. Oyun sırasında duraklat
+                                        UiSwitch {
+                                            objectName: "perfPauseInGamesSwitch"
+                                            text: "Oyun sırasında duraklat"
+                                            checked: learningPerfRoot.pauseInGamesVal
+                                            onToggled: settings._updateLearningPerfSetting("pauseInGames", checked)
+                                        }
+
+                                        // 5. Yüksek RAM kullanımında duraklat (MemAvailable gerçek baskı notuyla)
+                                        UiSwitch {
+                                            objectName: "perfPauseHighRamSwitch"
+                                            text: "Yüksek RAM kullanımında duraklat"
+                                            checked: learningPerfRoot.pauseOnHighRamVal
+                                            onToggled: settings._updateLearningPerfSetting("pauseOnHighRam", checked)
+                                        }
+                                        Text {
+                                            objectName: "perfMemAvailableNote"
+                                            Layout.fillWidth: true
+                                            Layout.leftMargin: 4
+                                            text: "Linux disk önbelleğini değil, MemAvailable ve gerçek bellek baskısını esas alır; gereksiz duraklatma yapmaz."
+                                            color: theme.muted
+                                            font.pixelSize: 11
+                                            wrapMode: Text.WordWrap
+                                            textFormat: Text.PlainText
+                                        }
+
+                                        // 6. Yüksek CPU kullanımında duraklat
+                                        UiSwitch {
+                                            objectName: "perfPauseHighCpuSwitch"
+                                            text: "Yüksek CPU kullanımında duraklat"
+                                            checked: learningPerfRoot.pauseOnHighCpuVal
+                                            onToggled: settings._updateLearningPerfSetting("pauseOnHighCpu", checked)
+                                        }
+                                    }
+                                }
+
+                                // Kart 3: Otomatik Temizlik, Saklama Süreleri ve Bakım
+                                SurfaceCard {
+                                    Layout.fillWidth: true
+                                    implicitHeight: maintPerfCol.implicitHeight + 34
+                                    ColumnLayout {
+                                        id: maintPerfCol
+                                        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 17 }
+                                        spacing: 10
+
+                                        Text {
+                                            text: "Otomatik Düzenleme, Temizlik ve Bakım"
+                                            color: theme.text
+                                            font.pixelSize: 15
+                                            font.weight: Font.DemiBold
+                                            textFormat: Text.PlainText
+                                        }
+
+                                        // 7. Gereksiz tekrarları otomatik birleştir
+                                        UiSwitch {
+                                            objectName: "perfAutoMergeDuplicatesSwitch"
+                                            text: "Gereksiz tekrarları otomatik birleştir"
+                                            checked: learningPerfRoot.autoMergeVal
+                                            onToggled: settings._updateLearningPerfSetting("autoMergeDuplicates", checked)
+                                        }
+
+                                        // 8. Başarısız dersleri otomatik değerlendir
+                                        UiSwitch {
+                                            objectName: "perfAutoEvalLowSuccessSwitch"
+                                            text: "Başarısız dersleri otomatik değerlendir"
+                                            checked: learningPerfRoot.autoEvalLowVal
+                                            onToggled: settings._updateLearningPerfSetting("autoEvaluateLowSuccess", checked)
+                                        }
+
+                                        // 9. Gereksiz kayıtları otomatik temizle
+                                        UiSwitch {
+                                            objectName: "perfAutoCleanUnusedSwitch"
+                                            text: "Gereksiz kayıtları otomatik temizle (Arşiv'e taşır)"
+                                            checked: learningPerfRoot.autoCleanUnusedVal
+                                            onToggled: settings._updateLearningPerfSetting("autoCleanUnused", checked)
+                                        }
+
+                                        // 10. Otomatik kalıcı silme (varsayılan kapalı, zorunlu & sabitli uyarısı)
+                                        UiSwitch {
+                                            objectName: "perfAutoPermDeleteSwitch"
+                                            text: "Otomatik kalıcı silme (varsayılan kapalı)"
+                                            checked: learningPerfRoot.autoPermDeleteVal
+                                            onToggled: settings._updateLearningPerfSetting("autoPermanentDelete", checked)
+                                        }
+                                        Text {
+                                            objectName: "perfAutoPermDeleteWarning"
+                                            Layout.fillWidth: true
+                                            Layout.leftMargin: 4
+                                            text: "Varsayılan olarak kapalıdır. Etkinleştirilse bile zorunlu temel kayıtları ve sabitli/korunan kayıtları asla etkilemez; silmeden önce yerel yedek saklar."
+                                            color: learningPerfRoot.autoPermDeleteVal ? theme.warning : theme.muted
+                                            font.pixelSize: 11
+                                            wrapMode: Text.WordWrap
+                                            textFormat: Text.PlainText
+                                        }
+
+                                        Rectangle { Layout.fillWidth: true; height: 1; color: theme.borderSubtle; Layout.topMargin: 2; Layout.bottomMargin: 2 }
+
+                                        // 11. Arşiv saklama süresi (gün: 7–90, varsayılan 30)
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 4
+                                            RowLayout {
+                                                Layout.fillWidth: true
+                                                Text {
+                                                    Layout.fillWidth: true
+                                                    text: "Arşiv saklama süresi (7–90 gün)"
+                                                    color: theme.text
+                                                    font.pixelSize: 13
+                                                    font.weight: Font.Medium
+                                                    wrapMode: Text.WordWrap
+                                                    textFormat: Text.PlainText
+                                                }
+                                                Text {
+                                                    objectName: "perfArchiveRetentionValueText"
+                                                    text: String(Math.round(archiveRetentionSlider.value)) + " gün"
+                                                    color: theme.accent
+                                                    font.pixelSize: 13
+                                                    font.weight: Font.DemiBold
+                                                    textFormat: Text.PlainText
+                                                }
+                                            }
+                                            UiSlider {
+                                                id: archiveRetentionSlider
+                                                objectName: "perfArchiveRetentionSlider"
+                                                Layout.fillWidth: true
+                                                from: 7
+                                                to: 90
+                                                stepSize: 1
+                                                value: learningPerfRoot.archiveDaysVal
+                                                onMoved: settings._updateLearningPerfSetting("archiveRetentionDays", Math.round(value))
+                                            }
+                                        }
+
+                                        // 12. Kullanılmayan kayıtları değerlendirme süresi (gün: 30–365, varsayılan 90)
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 4
+                                            RowLayout {
+                                                Layout.fillWidth: true
+                                                Text {
+                                                    Layout.fillWidth: true
+                                                    text: "Kullanılmayan kayıtları değerlendirme süresi (30–365 gün)"
+                                                    color: theme.text
+                                                    font.pixelSize: 13
+                                                    font.weight: Font.Medium
+                                                    wrapMode: Text.WordWrap
+                                                    textFormat: Text.PlainText
+                                                }
+                                                Text {
+                                                    objectName: "perfUnusedEvalDaysValueText"
+                                                    text: String(Math.round(unusedEvalDaysSlider.value)) + " gün"
+                                                    color: theme.accent
+                                                    font.pixelSize: 13
+                                                    font.weight: Font.DemiBold
+                                                    textFormat: Text.PlainText
+                                                }
+                                            }
+                                            UiSlider {
+                                                id: unusedEvalDaysSlider
+                                                objectName: "perfUnusedEvalDaysSlider"
+                                                Layout.fillWidth: true
+                                                from: 30
+                                                to: 365
+                                                stepSize: 5
+                                                value: learningPerfRoot.unusedEvalDaysVal
+                                                onMoved: settings._updateLearningPerfSetting("unusedEvalDays", Math.round(value))
+                                            }
+                                        }
+
+                                        Rectangle { Layout.fillWidth: true; height: 1; color: theme.borderSubtle; Layout.topMargin: 2; Layout.bottomMargin: 2 }
+
+                                        // 13 & 14. Bakımı şimdi çalıştır / Son bakımı geri al
+                                        Flow {
+                                            Layout.fillWidth: true
+                                            spacing: 8
+                                            ActionButton {
+                                                objectName: "perfRunMaintenanceNowBtn"
+                                                compact: true
+                                                primary: true
+                                                glyph: "refresh"
+                                                text: "Bakımı şimdi çalıştır"
+                                                onClicked: settings._runLearningMaintenanceNow()
+                                            }
+                                            ActionButton {
+                                                objectName: "perfUndoLastMaintenanceBtn"
+                                                compact: true
+                                                quiet: true
+                                                text: "Son bakımı geri al"
+                                                onClicked: settings._undoLastLearningMaintenance()
+                                            }
+                                        }
+
+                                        StatusBadge {
+                                            visible: Boolean(settings.lrn && settings.lrn.statusMessage && settings.lrn.statusMessage.length > 0)
+                                            text: settings.lrn ? String(settings.lrn.statusMessage || "") : ""
+                                            tone: settings.lrn ? String(settings.lrn.statusTone || "success") : "success"
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
