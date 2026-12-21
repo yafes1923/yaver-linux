@@ -20,7 +20,14 @@ ApprovalCard {
     }
     glyph: "layers"
     privileged: true
-    stage: backend.packages.state
+    stage: {
+        var st = String(backend.packages.state || "")
+        if (!st) return ""
+        if (st === "Sistem yetkilendirmesi bekleniyor") return "Durum: Yetkilendirme bekleniyor"
+        if (st === "Onay bekliyor" || st === "Yedek onayı bekliyor" || st === "Süresi doldu")
+            return "Durum: " + st
+        return "Durum: " + st
+    }
     copyDetails: [packageHeadline, packageCompactSummary, backend.packages.output].filter(Boolean).join("\n")
     readonly property var changes: backend.packages.review.changes || []
     readonly property var meta: backend.packages.meta || ({})
@@ -56,8 +63,8 @@ ApprovalCard {
         if (!card.changes.length) return ""
         function fmtBytes(b) {
             if (!b || b <= 0) return ""
-            if (b >= 1073741824) return (b / 1073741824).toFixed(2) + " GiB"
-            if (b >= 1048576) return (b / 1048576).toFixed(1) + " MiB"
+            if (b >= 1073741824) return (b / 1073741824).toFixed(2).replace(".", ",") + " GiB"
+            if (b >= 1048576) return (b / 1048576).toFixed(1).replace(".", ",") + " MiB"
             return Math.max(1, Math.round(b / 1024)) + " KiB"
         }
         var totalBytes = card.changes.reduce(function(total, row) { return total + Math.max(0, row.download || 0) }, 0)
@@ -68,6 +75,7 @@ ApprovalCard {
         if (op === "update" || !pkg) {
             bits.push(card.changes.length + " paket")
             if (sizeStr) bits.push(sizeStr + " indirme")
+            return bits.join(" · ")
         } else {
             var tgtDl = fmtBytes(meta.targetDownload || (targetChange ? (targetChange.download || 0) : 0))
             var depDl = fmtBytes(meta.dependencyDownload || 0)
@@ -89,16 +97,16 @@ ApprovalCard {
     readonly property string fullBackupDetail: backend.packages.backupStatus || backend.packages.review.backup_note || ""
     readonly property string shortProtectionSummary: {
         if (backend.packages.backupFailed)
-            return "Sistem koruması (snapshot) doğrulanamadı; devam etmeden önce ayrıntıları incele."
+            return "Sistem yedeği (snapshot) doğrulanamadı; devam etmeden önce ayrıntıları incele."
         if (fullBackupDetail.length > 0) {
             if (fullBackupDetail.indexOf("Snapper") >= 0 || fullBackupDetail.indexOf("Btrfs") >= 0 || fullBackupDetail.indexOf("snapshot") >= 0)
-                return "Sistem koruması: İşlem öncesi otomatik Btrfs snapshot hazırlanıp doğrulanacak."
+                return "İşlem öncesinde sistem yedeği hazırlanacak."
             if (fullBackupDetail.length > 105)
-                return "Sistem koruması: " + fullBackupDetail.slice(0, 100).trim() + "…"
+                return fullBackupDetail.slice(0, 100).trim() + "…"
             return fullBackupDetail
         }
         if (backend.packages.review.operation === "update")
-            return "Sistem koruması: Paketler değişmeden önce snapshot koruması doğrulanır."
+            return "İşlem öncesinde sistem yedeği hazırlanacak."
         return ""
     }
     readonly property bool hasTechnicalDetails: card.changes.length > 0 || card.fullBackupDetail.length > 0
@@ -216,5 +224,15 @@ ApprovalCard {
         Layout.fillWidth: true; spacing: 8
         ActionButton { objectName: "approvePackageOperation"; text: backend.packages.backupFailed ? "Yedek uyarısını incele" : "İncele ve onayla"; primary: true; tone: "root"; glyph: "shield"; enabled: backend.packages.canApprove && (card.changes.length > 0 || backend.packages.review.operation === "update"); onClicked: consent.open() }
         ActionButton { objectName: "rejectPackageReview"; text: "İptal et"; quiet: true; enabled: !backend.packages.busy; onClicked: backend.packages.reject() }
+    }
+    Text {
+        objectName: "packageVoiceApprovalHint"
+        Layout.fillWidth: true
+        visible: !!backend.voice && backend.voice.active && backend.packages.canApprove
+        text: "Sesli olarak onaylayabilir veya iptal edebilirsin."
+        color: theme.muted
+        font.pixelSize: 11
+        wrapMode: Text.WordWrap
+        textFormat: Text.PlainText
     }
 }

@@ -18,6 +18,7 @@ from .package_policy import is_routine_polkit_package_review, request_valid, req
 
 
 class PackageService(QObject):
+    REVIEW_TTL_MS = 120_000
     changed=Signal()
     progressChanged=Signal()
     finished=Signal(str)
@@ -39,6 +40,11 @@ class PackageService(QObject):
         self._operation_started=0.0;self._last_duration_ms=None;self._last_error='';self._last_review={}
         self._receipt_timer=QTimer(self);self._receipt_timer.setInterval(750)
         self._receipt_timer.timeout.connect(self._poll_receipt)
+        self._review_ttl_ms = self.REVIEW_TTL_MS
+        self._ttl_timer = QTimer(self)
+        self._ttl_timer.setSingleShot(True)
+        self._ttl_timer.setInterval(self._review_ttl_ms)
+        self._ttl_timer.timeout.connect(self._expire_review)
         self._progress_timer = QTimer(self)
         self._progress_timer.setSingleShot(True)
         self._progress_timer.setInterval(125)
@@ -58,6 +64,8 @@ class PackageService(QObject):
 
     @Property('QVariantMap',notify=changed)
     def review(self):return self._review
+    @Property(bool,notify=changed)
+    def hasReview(self):return bool(self._review)
     @Property('QVariantMap',notify=changed)
     def meta(self):return self._meta
     @Property(str,notify=changed)
@@ -117,6 +125,7 @@ class PackageService(QObject):
             self._operation_name += f" · {package} (+{len(extra_pkgs)-1})"
         elif package:
             self._operation_name+=' · '+package
+        self._ttl_timer.stop()
         self.details={};self._staged=None;self._nonce='';self._waiting_detached=False
         self._review={};self._meta={};self._backup_failed=False;self._busy=True;self._final=False
         self._backup_status='';self._fresh=False
@@ -153,6 +162,10 @@ class PackageService(QObject):
         )
         self._direct_polkit = False
         self._state='Onay bekliyor'
+        if not direct:
+            self._ttl_timer.start(self._review_ttl_ms)
+        else:
+            self._ttl_timer.stop()
         preview_full = self.describe(direct_polkit=direct)
         preview_compact = self.describe(compact=True, direct_polkit=direct)
         self._record('Çalışıyor' if direct else self._state, preview_full)
@@ -307,7 +320,7 @@ class PackageService(QObject):
         elif direct_polkit:
             lines.append('İşlem önizlemesi hazırlandı; ek Yaver onayı olmadan doğrudan yönetici yetkilendirmesi (Polkit) açılıyor. Şifren Yaver’e girmez.')
         else:
-            lines.append('Devam etmek için "onaylıyorum" diyebilir veya işlem kartını kullanabilirsin; onayladığında yönetici yetkilendirmesi (Polkit) açılır, şifren Yaver’e girmez.')
+            lines.append('İnceleyip onay verebilir veya iptal edebilirsin; onayladığında yönetici yetkilendirmesi (Polkit) açılır, şifren Yaver’e girmez.')
 
         if compact and len(changes) > 1:
             lines.append('Tam paket listesi işlem kartındaki Teknik ayrıntılar bölümünde.')
@@ -346,6 +359,7 @@ class PackageService(QObject):
                 self._trusted(self.helper);self._trusted(Path('/usr/bin/pkexec'))
                 self._check_helper_protocol()
             request={'review':self._review,'digest':self._digest,'issued':time.time(),'nonce':uuid.uuid4().hex,'backup_override':bool(backup_override)}
+            self._ttl_timer.stop()
             self._nonce=request['nonce']
             self._busy=True;self._committing=False;self._final=False;self._staged=None;self._buffer=b'';self._percent=0
             self._operation_started=time.monotonic();self._last_duration_ms=None;self._last_error=''
@@ -500,11 +514,13 @@ class PackageService(QObject):
             self._busy=False;self._final=True;self._receipt_timer.stop()
             self._review=review;self._digest=event['digest'];self._issued=time.time()
             self._state='Onay bekliyor';self._output='Paket listesi değişti; hiçbir paket uygulanmadı. Yeni liste için yeniden onay gerekli.'
+            self._ttl_timer.start(self._review_ttl_ms)
             text=self._output+'\n'+self.describe()
             self._record(self._state,text);self.changed.emit();self.finished.emit(text)
         elif kind=='backup_failed' and not code and self._review and not requires_snapshot(self._review):
             self._busy=False;self._final=True;self._receipt_timer.stop()
             self._backup_failed=True;self._state='Yedek onayı bekliyor';self._issued=time.time()
+            self._ttl_timer.start(self._review_ttl_ms)
             self._output=sanitize(str(event.get('text','Snapshot doğrulanamadı.')))
             self._record('Onay bekliyor',self._output);self.changed.emit();self.finished.emit(self._output)
         elif kind in ('result','backup_failed'):
@@ -569,10 +585,27 @@ class PackageService(QObject):
         if self._operation_id:
             self.operationChanged.emit(self._operation_id,self._operation_name,state,text)
 
+    def _expire_review(self):
+        if self._busy or not self._review or self._state not in ('Onay bekliyor', 'Yedek onayı bekliyor'):
+            return
+        self._clear_pending_progress()
+        self._ttl_timer.stop()
+        self._final = True
+        self._state = 'Süresi doldu'
+        self._output = 'Paket planının onay süresi doldu. Devam etmek için yeniden kontrol et.'
+        self._review = {}
+        self._meta = {}
+        self._digest = ''
+        self._backup_status = ''
+        self._backup_failed = False
+        self._record(self._state, self._output)
+        self.changed.emit()
+
     def _finish(self,state,text):
         if self._final and not self.active:
             return
         self._clear_pending_progress()
+        self._ttl_timer.stop()
         self._final=True;self._busy=False;self._receipt_timer.stop()
         self._state=state;self._output=sanitize(text)
         self._review={};self._meta={};self._digest='';self._backup_status='';self._backup_failed=False
@@ -643,6 +676,7 @@ class PackageService(QObject):
 
     def close(self):
         self._clear_pending_progress()
+        self._ttl_timer.stop()
         self._receipt_timer.stop()
         if hasattr(self.worker, 'close'): self.worker.close()
         else: self.worker.cancel()

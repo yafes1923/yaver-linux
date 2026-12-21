@@ -364,6 +364,9 @@ class Controller(QObject):
         self._proactive_items = []
         self._proactive_busy = False
         self._active_checkpoint_id = ''
+        self._last_turn_status = ''
+        self._turn_relation = 'new_independent_task'
+        self._explicit_redirect_text = ''
         self._fallback_handoff_context = ''
         self._fallback_return_after = 0.0
         self._preferred_provider_before_fallback: tuple[str, str] | None = None
@@ -3537,21 +3540,37 @@ class Controller(QObject):
                 # 1. Inject persistent, conversation-isolated structured task context (full on cold/rotated/reconnected
                 # sessions; compact verified-actions + corrections + constraints grounding on warm sessions).
                 try:
+                    _trel = str(getattr(self, '_turn_relation', '') or '')
                     ctx_txt, _ctx_meta = self._agent.task_context.build_prompt_context(
                         self._conversation_id,
                         current_request=self._turn_query,
                         compact=provider_has_warm_history,
                         max_chars=task_budget,
+                        task_relation=_trel,
                     )
                     if ctx_txt:
+                        if _trel == 'new_independent_task':
+                            dev_ctx_parts.append(
+                                "[YENİ BAĞIMSIZ GÖREV SINIRI: Bu istek yeni ve bağımsız bir görevdir. "
+                                "Önceki tamamlanmış görevler kapalıdır; eski görev adımlarını, hedeflerini veya "
+                                "tamamlanmış eylemlerini yeni görev planına (`task.update_plan`) ekleme ve "
+                                "tamamlanmış adım olarak gösterme.]\n"
+                                + ctx_txt
+                            )
+                        else:
+                            dev_ctx_parts.append(
+                                "[GÖREV SÜREKLİLİĞİ VE DOĞRULANMIŞ EYLEM BAĞLAMI: Aynı sohbetin önceki turlarında "
+                                "doğrulanmış işlemler, kullanıcı düzeltmeleri ve devralınan kısıtlardır. "
+                                "Tamamlanmış doğrulanmış eylemleri asla inkâr etme veya gereksiz yere tekrarlama; "
+                                "kullanıcının koyduğu ölçütleri ve uygulama/yöntem tercihini koru. "
+                                "earlier_requests_context_only önceki turlarda yanıtlanmış isteklerdir: yalnız bağlam için "
+                                "kullan, kullanıcı açıkça istemedikçe yeniden yanıtlama.]\n"
+                                + ctx_txt
+                            )
+                    elif _trel == 'new_independent_task':
                         dev_ctx_parts.append(
-                            "[GÖREV SÜREKLİLİĞİ VE DOĞRULANMIŞ EYLEM BAĞLAMI: Aynı sohbetin önceki turlarında "
-                            "doğrulanmış işlemler, kullanıcı düzeltmeleri ve devralınan kısıtlardır. "
-                            "Tamamlanmış doğrulanmış eylemleri asla inkâr etme veya gereksiz yere tekrarlama; "
-                            "kullanıcının koyduğu ölçütleri ve uygulama/yöntem tercihini koru. "
-                            "earlier_requests_context_only önceki turlarda yanıtlanmış isteklerdir: yalnız bağlam için "
-                            "kullan, kullanıcı açıkça istemedikçe yeniden yanıtlama.]\n"
-                            + ctx_txt
+                            "[YENİ BAĞIMSIZ GÖREV SINIRI: Bu istek yeni ve bağımsız bir görevdir. "
+                            "Önceki tamamlanmış görevlerin adımlarını yeni görev planına ekleme.]"
                         )
                 except Exception as exc:
                     self._record('görev_bağlamı_hata', f'Görev bağlamı okunamadı ({type(exc).__name__}).')
@@ -3604,6 +3623,7 @@ class Controller(QObject):
                         request=self._turn_query,
                         mode=self._mode.value,
                         workspace_root=ws_root_val,
+                        new_task=(str(getattr(self, '_turn_relation', '') or '') == 'new_independent_task'),
                     )
                     self._task_run_id = self._turn_id
                 except Exception as exc:
@@ -3735,6 +3755,7 @@ class Controller(QObject):
             )
             if hasattr(self._agent, "begin_task_scope") and getattr(self, "_turn_continuation_round", 0) == 0:
                 from .agent.contracts import TrustBoundary as _TB
+                _is_followup_scope = (str(getattr(self, '_turn_relation', '') or '') == 'active_task_followup')
                 self._agent.begin_task_scope(
                     conversation_id=self._conversation_id,
                     user_query=str(self._turn_query or ""),
@@ -3742,7 +3763,8 @@ class Controller(QObject):
                     origin=_TB.USER,
                     provider=self._chat_provider,
                     answered=next((str(m.get('text') or '') for m in reversed(self._messages[:self._assistant_index])
-                                   if m.get('role') == 'assistant'), ''),
+                                   if m.get('role') == 'assistant'), '') if _is_followup_scope else '',
+                    is_followup=_is_followup_scope,
                 )
             self._native_turn_id = self._turn_id
             if self._runtime.start_turn(req):
@@ -8595,6 +8617,23 @@ class Controller(QObject):
         if len(text) > 12000:
             self._provider_error("Mesaj en fazla 12.000 karakter olabilir."); return False
         if self.canRedirectTurn:
+            _red_rel = self._classify_incoming_turn_relation(text, active_turn_running=True)
+            _explicit_red = bool(getattr(self, '_explicit_redirect_text', ''))
+            self._explicit_redirect_text = ''
+            if _red_rel.kind == 'new_independent_task' and not _explicit_red:
+                # Independent new task arrived while a previous task is still running:
+                # NEVER merge it into the old turn via steer_turn / record_user_correction / checkpoint.
+                scope = (self._conversation_id, self.provider, self._mode, self._from_voice, self._turn_id)
+                self._active_checkpoint_id = ''
+                self._pending_seed_failed_methods = []
+                self._turn_ledger = None
+                self._turn_redirections = []
+                self._status = 'Önceki görev sonlandırılıyor; yeni görev temiz bağlamla başlatılıyor…'
+                self._record('sohbet', 'Yeni bağımsız görev nedeniyle önceki aktif tur kapatılıp temiz yeni görev başlatılıyor.')
+                self._cancel_active_turn(keep_voice_session=self._voice.continuous, reason='new_independent_task')
+                self._resume_redirection(text, scope, deadline=time.monotonic() + 15)
+                self.stateChanged.emit()
+                return True
             # Safe mid-task user redirection (Part 6E): NEVER silently expand permissions or bypass approvals.
             native_steer = bool(self._native_turn_id and self._native_turn_id == self._turn_id and self._runtime.active)
             if native_steer and hasattr(self.provider, 'steer_turn'):
@@ -8663,7 +8702,8 @@ class Controller(QObject):
                 self._packages.cancel()
                 return True
             if (decision == 'approve' and self._mode is Mode.ROOT and self._packages.canApprove
-                    and self._packages.presence() and self._voice.state != 'speaking'
+                    and self._packages.presence() and not (self._from_voice and self._is_voice_tts_echo(text))
+                    and len(self._collect_pending_approvals()) == 1
                     and time.time() - self._packages._issued <= 120):
                 self._packages.approve(False, self._packages.confirmationTarget, self._packages.reviewDigest)
                 return True
@@ -8753,7 +8793,14 @@ class Controller(QObject):
             pkg_decision = self._last_pkg_approval_decision
             pkg_op = str(self._packages.review.get('operation') or '')
             op_label = {'update': 'Sistem güncellemesi', 'install': 'Paket kurulumu', 'remove': 'Paket kaldırma'}.get(pkg_op, 'Paket işlemi')
-            if pkg_decision == 'need_explicit':
+            _all_pending = self._collect_pending_approvals()
+            if pkg_decision in ('approve', 'reject') and len(_all_pending) > 1 and not self._approval_text_mentions_target(text, 'package', self._packages.review):
+                names = ', '.join(str(p.get('label') or p.get('kind')) for p in _all_pending[:4])
+                local_response = (
+                    f'Şu anda birden fazla onay bekleyen işlem var ({names}). '
+                    'Belirsiz onayla hiçbirini çalıştırmadım; hangi işlemi onaylamak veya iptal etmek istediğini açıkça belirt.'
+                )
+            elif pkg_decision == 'need_explicit':
                 if self._mode == Mode.ADVICE:
                     local_response = (
                         f'Sadece Öneri modunda {op_label.lower()} çalıştırılmaz. '
@@ -8761,20 +8808,21 @@ class Controller(QObject):
                     )
                 else:
                     local_response = (
-                        f'{op_label} için açık onay gerekiyor. Pencere odaktayken doğrudan "onaylıyorum" veya '
-                        '"güncellemeyi başlat" diyebilir ya da yukarıdaki karttan onaylayabilirsin; '
-                        'ardından KDE yönetici şifre ekranı (Polkit) açılır.'
+                        f'{op_label} için açık onay gerekiyor. Pencere odaktayken doğrudan "onaylıyorum" '
+                        'diyebilir ya da yukarıdaki işlem kartından onaylayıp iptal edebilirsin; '
+                        'onay sonrasında KDE yetkilendirme ekranı (Polkit) açılır.'
                         if pkg_op == 'update' else
                         f'{op_label} için açık onay gerekiyor. Pencere odaktayken doğrudan "onaylıyorum" '
-                        'diyebilir ya da yukarıdaki karttan onaylayabilirsin.'
+                        'diyebilir ya da yukarıdaki işlem kartından onaylayabilirsin.'
                     )
             elif pkg_decision == 'reject':
                 self._op_notifier.mark_handled(getattr(self._packages, '_operation_id', ''), 'cancelled')
                 self._packages.cancel()
                 local_response = f'{op_label} isteği iptal edildi; sistemde hiçbir değişiklik yapılmadı.'
-            elif self._from_voice and self._voice.state == 'speaking':
-                # Reject any confirmation coinciding with active TTS output (echo defense).
-                local_response = 'Sesli yanıt sürerken onay işlenmedi; lütfen açıkça tekrar onayla veya işlem kartını kullan.'
+            elif self._from_voice and self._is_voice_tts_echo(text):
+                # Reject any confirmation coinciding with active TTS output or echo tail (echo defense).
+                self._record('sesli_onay_yanki_red', 'Hoparlör TTS yankı penceresindeki sesli onay reddedildi.')
+                local_response = 'Sesli yanıt yankısı nedeniyle onay işlenmedi; lütfen açıkça tekrar onayla veya işlem kartını kullan.'
             elif self._mode == Mode.ADVICE:
                 local_response = (
                     f'Sadece Öneri modunda {op_label.lower()} çalıştırılmaz. '
@@ -8797,10 +8845,12 @@ class Controller(QObject):
                     'İşlem kartından durumu kontrol edebilirsin.'
                 )
             elif callable(getattr(self._packages, 'presence', None)) and not self._packages.presence():
+                if self._from_voice and hasattr(self, 'presentMainWindow'):
+                    self.presentMainWindow()
                 local_response = (
                     f'{op_label} onayın alındı ancak güvenlik gereği yönetici yetkilendirmesi (Polkit) için '
-                    'Yaver penceresinin aktif olması gerekiyor. Pencereyi öne getirip tekrar "onaylıyorum" de '
-                    'ya da işlem kartından onayla.'
+                    'Yaver penceresinin aktif olması gerekiyor. Pencereyi öne getirdim; pencere odaktayken tekrar onayla '
+                    'ya da işlem kartından devam et.'
                 )
             else:
                 digest = self._packages.reviewDigest
@@ -8816,9 +8866,14 @@ class Controller(QObject):
                     if self._packages.review.get('provider') == 'flatpak' and self._packages.review.get('scope') == 'user':
                         local_response = f'{op_label} onayın alındı; kullanıcı alanında başlatıyorum.'
                     else:
+                        snap_note = (
+                            'İşlem öncesinde sistem yedeği hazırlanacak, ardından '
+                            if bool((self._packages.review or {}).get('requires_snapshot') or pkg_op == 'update')
+                            else ''
+                        )
                         local_response = (
-                            f'{op_label} onayın alındı. Yönetici yetkilendirmesi (Polkit) ekranını açıyorum; '
-                            'şifreni yalnızca sistem yetkilendirme penceresine gir.'
+                            f'{op_label} onayın alındı. {snap_note}KDE yönetici yetkilendirmesi (Polkit) '
+                            'ekranı açılacak; şifreni yalnızca sistem yetkilendirme penceresine gir.'
                         )
                 else:
                     local_response = self._packages.output or f'{op_label} başlatılamadı; sistemde değişiklik yapılmadı.'
@@ -8979,6 +9034,15 @@ class Controller(QObject):
             if local_route is not None and local_route.capability == "memory.recall":
                 recall = True
                 recall_params = dict(local_route.params)
+                local_route = None
+            elif (
+                local_route is not None
+                and local_route.capability == "system.local"
+                and str(local_route.params.get("aspect") or "") in ("time", "date", "datetime")
+            ):
+                # Answer pure local time/date directly (<1 ms, zero LLM, never overwrites pending action plans).
+                from .local_system import format_local_datetime as _fmt_local_dt
+                local_response = _fmt_local_dt(str(local_route.params.get("aspect")))
                 local_route = None
         if recall:local_response='Kayıtlı hafıza notların okunuyor…'
         if local_response is None and note is None:
@@ -9483,13 +9547,18 @@ class Controller(QObject):
         self._turn_continuation_issues = []
         self._turn_continuation_verified_count = 0
         self._turn_continuation_stagnant_rounds = 0
-        # "devam" / "bir daha dene" continues the previous task of this conversation: same goal, criteria,
-        # evidence and tried methods (2026-12-13). Any other message starts a new task ledger.
+        # Classify turn relation once per user turn: completed tasks stay closed, independent new tasks
+        # start with a clean checkpoint/ledger/scope, while explicit follow-ups inherit task state.
+        _incoming_rel = self._classify_incoming_turn_relation(text, active_turn_running=False)
+        self._turn_relation = _incoming_rel.kind
         prev_ledger = getattr(self, '_turn_ledger', None)
         self._turn_ledger = None
         self._resume_brief = ''
         self._turn_goal = text
-        if prev_ledger is not None and getattr(self, '_ledger_conversation', None) == self._conversation_id:
+        if _incoming_rel.kind == 'new_independent_task':
+            self._active_checkpoint_id = ''
+            self._pending_seed_failed_methods = []
+        elif prev_ledger is not None and getattr(self, '_ledger_conversation', None) == self._conversation_id:
             from .agent.continuation import is_continue_command
             if is_continue_command(text):
                 self._turn_ledger = prev_ledger.resume(text)
@@ -10109,6 +10178,11 @@ class Controller(QObject):
             self._forget_dialogue()
             self._turn_redirections = []
             self._turn_start_index = None
+            self._active_checkpoint_id = ''
+            self._turn_ledger = None
+            self._pending_seed_failed_methods = []
+            self._last_turn_status = ''
+            self._turn_relation = 'new_independent_task'
             self._network.reset_conversation_state()
             self._dialogue_domain=''
             self._active_guide = None
@@ -10779,7 +10853,11 @@ class Controller(QObject):
                         self._turn_ledger = CompletionLedger(
                             user_prompt=getattr(self, '_turn_goal', '') or self._turn_query)
                     _tc_store = getattr(self, '_task_contract_store', None)
-                    if _tc_store is not None and self._conversation_id:
+                    _inherit_contract = (
+                        str(getattr(self, '_turn_relation', '') or '') == 'active_task_followup'
+                        or getattr(self, '_turn_continuation_round', 0) > 0
+                    )
+                    if _tc_store is not None and self._conversation_id and _inherit_contract:
                         _persisted_crit = _tc_store.load_criteria(self._conversation_id)
                         if _persisted_crit:
                             self._turn_ledger.attach_contract_criteria([
@@ -10875,7 +10953,9 @@ class Controller(QObject):
                             workspace_root=attachment_workspace,
                         )
                         return
-                    if cont_dec.reason in ('plan_blocked', 'authorization_boundary') and cont_dec.detected_issues:
+                    if cont_dec.reason == 'awaiting_approval':
+                        status = 'awaiting_approval'
+                    elif cont_dec.reason in ('plan_blocked', 'authorization_boundary') and cont_dec.detected_issues:
                         status = 'failed' if no_tool_succeeded else 'partial'
                     if tool_budget_stop and status == 'completed' and cont_dec.reason != 'complete':
                         # An interim report at the tool limit is a finished task only when the ledger verified
@@ -10899,6 +10979,31 @@ class Controller(QObject):
                         )))
                         msg['text'] = answer
                         status = 'partial' if not no_tool_succeeded else 'failed'
+                _has_pkg_auth = bool(
+                    getattr(self._packages, 'busy', False)
+                    and getattr(self._packages, 'state', '') == 'Yetkilendirme bekleniyor'
+                )
+                _has_pkg_wait = bool(
+                    getattr(self._packages, 'review', None)
+                    and getattr(self._packages, 'state', '') in ('Onay bekliyor', 'Yedek onayı bekliyor')
+                )
+                _has_agent_wait = bool(
+                    getattr(self._agent, '_awaiting_approval', False)
+                    or getattr(self._runtime, 'pending_approvals', None)
+                )
+                _has_tool_wait = any(
+                    isinstance(getattr(r, 'data', None), dict)
+                    and (
+                        r.data.get('awaiting_approval')
+                        or r.data.get('ui_approval_card_opened')
+                        or (r.data.get('authorization_required') and r.data.get('executed') is False)
+                    )
+                    for r in rt_records
+                )
+                if _has_pkg_auth and not self._stream_cancelled:
+                    status = 'awaiting_authorization'
+                elif (_has_pkg_wait or _has_agent_wait or _has_tool_wait) and not self._stream_cancelled and status not in ('failed', 'interrupted'):
+                    status = 'awaiting_approval'
                 if (
                     status == 'completed' and only_denied and not unresolved
                     and not re.search(r'redd|onay|iptal|çalıştırılmadı|yapılmadı', answer or '', re.I)
@@ -11014,6 +11119,8 @@ class Controller(QObject):
                             'completed': 'Tamamlandı',
                             'interrupted': 'İptal edildi',
                             'failed': 'Başarısız',
+                            'awaiting_approval': 'Onay bekliyor',
+                            'awaiting_authorization': 'Yetkilendirme bekleniyor',
                         }.get(status, 'Kısmen tamamlandı')
                         mon = getattr(self._runtime, '_strategy_monitor', None)
                         arts = list(dict.fromkeys(list(self._turn_output_files) + list(getattr(mon, 'artifacts_created', []) or [])))
@@ -11117,6 +11224,7 @@ class Controller(QObject):
                             precondition_report=_cp_report,
                             ledger=getattr(self, '_turn_ledger', None),
                             strategy_monitor=_mon,
+                            current_goal=self._turn_query or '',
                         )
                 except Exception:
                     pass
@@ -11228,13 +11336,18 @@ class Controller(QObject):
                 self._finish_task_context_run(status, answer, [])
                 if status == 'failed' and provider_turn:
                     self._notify_chat_task_result(status, 0)
+            self._last_turn_status = status
             voice_turn = msg.get('source') == 'voice'
             if status == 'interrupted' and answer.strip() and not was_vision_cancelled:
                 msg["status"] = "Durduruldu (kısmi yanıt)"
             else:
                 msg["status"] = {
-                    "completed": "", "interrupted": "Durduruldu", "failed": "Tamamlanamadı",
+                    "completed": "",
+                    "interrupted": "Durduruldu",
+                    "failed": "Tamamlanamadı",
                     "partial": "Kısmen tamamlandı",
+                    "awaiting_approval": "Onay bekliyor",
+                    "awaiting_authorization": "Yetkilendirme bekleniyor",
                 }.get(status, "Tamamlanamadı")
         if self._assistant_index is not None:
             pair = deepcopy(self._messages[self._assistant_index-1:self._assistant_index+1])
@@ -11455,6 +11568,134 @@ class Controller(QObject):
             return True
         return False
 
+    def _is_voice_tts_echo(self, text: str) -> bool:
+        """Detect active TTS playback or post-TTS speaker echo so Yaver never self-approves."""
+        voice = getattr(self, '_voice', None)
+        if voice is None:
+            return False
+        fn = getattr(voice, 'is_likely_tts_echo', None)
+        if callable(fn):
+            try:
+                if fn(text):
+                    return True
+            except Exception:
+                pass
+        return str(getattr(voice, 'state', '') or '') == 'speaking'
+
+    def _collect_pending_approvals(self) -> list[dict]:
+        """Collect all currently active pending user approval gates across subsystems (provider-agnostic)."""
+        items: list[dict] = []
+        seen_ids: set[str] = set()
+        pkg = getattr(self, '_packages', None)
+        if pkg is not None:
+            rev = getattr(pkg, 'review', None) or {}
+            st = str(getattr(pkg, 'state', '') or '')
+            issued = float(getattr(pkg, '_issued', 0) or 0)
+            expired = bool(issued and (time.time() - issued > 120))
+            if rev and st in ('Onay bekliyor', 'Yedek onayı bekliyor') and not expired:
+                op = str(rev.get('operation') or '')
+                label = {'update': 'Sistem güncellemesi', 'install': 'Paket kurulumu', 'remove': 'Paket kaldırma'}.get(op, 'Paket işlemi')
+                digest = str(getattr(pkg, 'reviewDigest', '') or '')
+                items.append({
+                    'kind': 'package',
+                    'id': digest or f'pkg:{op}',
+                    'label': label,
+                    'review': rev,
+                    'state': st,
+                })
+                if digest:
+                    seen_ids.add(digest)
+        rt = getattr(self, '_runtime', None)
+        rt_pending = getattr(rt, 'pending_approvals', None) if rt is not None else None
+        if isinstance(rt_pending, dict):
+            for aid, rec in rt_pending.items():
+                aid_s = str(aid or '')
+                if not aid_s or aid_s in seen_ids:
+                    continue
+                seen_ids.add(aid_s)
+                title = str(
+                    (rec.get('title_tr') if isinstance(rec, dict) else getattr(rec, 'title_tr', ''))
+                    or (rec.get('capability') if isinstance(rec, dict) else getattr(rec, 'capability', ''))
+                    or 'Bekleyen işlem'
+                )
+                items.append({'kind': 'runtime', 'id': aid_s, 'label': title, 'record': rec})
+        elif isinstance(rt_pending, (list, tuple)):
+            for rec in rt_pending:
+                aid_s = str((rec.get('approval_id') if isinstance(rec, dict) else getattr(rec, 'approval_id', '')) or '')
+                if not aid_s or aid_s in seen_ids:
+                    continue
+                seen_ids.add(aid_s)
+                title = str(
+                    (rec.get('title_tr') if isinstance(rec, dict) else getattr(rec, 'title_tr', ''))
+                    or (rec.get('capability') if isinstance(rec, dict) else getattr(rec, 'capability', ''))
+                    or 'Bekleyen işlem'
+                )
+                items.append({'kind': 'runtime', 'id': aid_s, 'label': title, 'record': rec})
+        agent = getattr(self, '_agent', None)
+        if agent is not None and getattr(agent, '_awaiting_approval', False) and getattr(agent, '_plan', None) is not None:
+            aid_s = str(getattr(agent, '_runtime_approval_id', '') or '')
+            plan = getattr(agent, '_plan', None)
+            digest = str(getattr(plan, 'digest', '') or '')
+            key = aid_s or digest or 'agent_plan'
+            if key not in seen_ids:
+                seen_ids.add(key)
+                title = str(getattr(plan, 'summary_tr', '') or getattr(plan, 'title', '') or 'Ajan işlem planı')
+                items.append({
+                    'kind': 'runtime' if aid_s else 'agent_plan',
+                    'id': aid_s or digest,
+                    'digest': digest,
+                    'label': title,
+                })
+        actions = getattr(self, '_actions', None)
+        if actions is not None and getattr(actions, 'plan', None) is not None and str(getattr(actions, 'state', '') or '') == 'Onay bekliyor':
+            ap = actions.plan
+            items.append({'kind': 'action', 'id': str(getattr(ap, 'id', '') or 'action'), 'label': str(getattr(ap, 'title', '') or 'Masaüstü işlemi')})
+        dt = getattr(self, '_desktop_tasks', None)
+        if dt is not None and getattr(dt, 'plan', None) is not None and str(getattr(dt, 'state', '') or '') in ('Onay bekliyor', 'Seçim bekliyor'):
+            dp = dt.plan
+            items.append({'kind': 'desktop_task', 'id': str(getattr(dp, 'id', '') or 'desktop_task'), 'label': str(getattr(dp, 'title', '') or 'Adımlı görev')})
+        return items
+
+    @staticmethod
+    def _approval_text_mentions_target(text: str, kind: str, meta: dict | None = None) -> bool:
+        """Check whether the user explicitly named a specific pending approval when multiple exist."""
+        norm = str(text or '').replace('İ', 'i').replace('I', 'ı').casefold().replace('i\u0307', 'i')
+        if kind == 'package':
+            op = str((meta or {}).get('operation') or '')
+            pkg_name = str((meta or {}).get('package') or '').casefold()
+            if pkg_name and pkg_name in norm:
+                return True
+            if op == 'update' and re.search(r'\b(?:güncelle\w*|guncelle\w*|sistem\w*|paket\w*)\b', norm):
+                return True
+            if op == 'install' and re.search(r'\b(?:kurulum\w*|paket\w*)\b', norm):
+                return True
+            if op == 'remove' and re.search(r'\b(?:kaldır\w*|kaldir\w*|paket\w*)\b', norm):
+                return True
+            return False
+        label = str((meta or {}).get('label') or '').casefold()
+        toks = [w for w in re.findall(r'[a-zçğıöşü0-9]{4,}', label) if w not in ('işlem', 'islem', 'bekleyen', 'planı', 'plani')]
+        return any(t in norm for t in toks[:4])
+
+    def _classify_incoming_turn_relation(self, text: str, *, active_turn_running: bool = False):
+        from .agent.continuation import classify_turn_relation
+        pending = self._collect_pending_approvals()
+        has_collab = False
+        try:
+            if hasattr(self, '_agent') and self._agent is not None and hasattr(self._agent, 'task_context'):
+                doc = self._agent.task_context._load(self._conversation_id)
+                has_collab = bool((doc or {}).get('pending_collaboration'))
+        except Exception:
+            has_collab = False
+        return classify_turn_relation(
+            text,
+            active_turn_running=active_turn_running,
+            last_task_status=str(getattr(self, '_last_turn_status', '') or ''),
+            active_goal=str(getattr(self, '_turn_goal', '') or getattr(self, '_turn_query', '') or ''),
+            pending_approval=bool(pending or getattr(self, '_pending_followup', None)),
+            pending_collaboration=has_collab,
+            has_resumable_checkpoint=bool(getattr(self, '_active_checkpoint_id', '')),
+        )
+
     @staticmethod
     def _classify_runtime_voice_approval(text: str, *, low_confidence: bool = False) -> str:
         """Classify explicit Turkish voice approval/rejection for a pending Yaver tool approval.
@@ -11466,13 +11707,13 @@ class Controller(QObject):
         raw = str(text or '').strip()
         if not raw or '?' in raw:
             return ''
-        norm = raw.casefold()
+        norm = raw.replace('İ', 'i').replace('I', 'ı').casefold().replace('i\u0307', 'i')
         norm = re.sub(r'[^\w\sçğıöşü]', ' ', norm)
         norm = re.sub(r'\s+', ' ', norm).strip()
         norm = re.sub(r'^(?:hey\s+|selam\s+)?(?:yaver|jarvis|carvis)\s+', '', norm).strip()
         norm = re.sub(r'\s+(?:yaver|jarvis|carvis)$', '', norm).strip()
         norm = re.sub(r'\s+(?:lütfen|lutfen|şimdi|simdi|hemen|artık|artik)$', '', norm).strip()
-        if not norm or len(norm.split()) > 8:
+        if not norm or len(norm.split()) > 9:
             return ''
         # Uncertain / questioning / exploratory phrases must NEVER approve
         if re.search(
@@ -11486,18 +11727,168 @@ class Controller(QObject):
         # Explicit rejection checked BEFORE approval
         if re.search(
             r'\b(?:hayır|hayir|onaylamıyorum|onaylamiyorum|onaylamadım|onaylamadim|onaylama|'
-            r'reddediyorum|reddet|iptal\s+et|iptal|vazgeç\w*|vazgec\w*|yapma|istemiyorum)\b',
+            r'reddediyorum|reddet|iptal\s+et|iptal|vazgeç\w*|vazgec\w*|yapma|istemiyorum|başlatma|baslatma)\b',
             norm,
         ):
             return 'reject'
-        # Explicit approval verbs/phrases only (bare "tamam"/"evet" alone is NOT accepted as ambiguous)
+        # Explicit approval verbs/phrases (natural Turkish voice approvals; bare "tamam"/"evet" alone rejected)
         if re.search(
             r'\b(?:onaylıyorum|onayliyorum|onayladım|onayladim|onayla|onay\s+veriyorum|onay\s+verdim|'
-            r'kabul\s+ediyorum|izin\s+veriyorum|izin\s+verdim|sesli\s+onay|sözlü\s+onay)\b',
+            r'kabul\s+ediyorum|izin\s+veriyorum|izin\s+verdim|sesli\s+onay|sözlü\s+onay|sozlu\s+onay)\b',
+            norm,
+        ):
+            return 'approve'
+        if re.search(r'\b(?:evet|tamam|peki|hadi|olur)\b', norm) and re.search(
+            r'\b(?:devam\s+et\w*|devam\s+edebilirsin|yapabilirsin|başlat\w*|baslat\w*|uygula\w*|çalıştır\w*|calistir\w*)\b',
             norm,
         ):
             return 'approve'
         return ''
+
+    def _try_handle_voice_approval(self, text: str, *, stt_conf: dict) -> bool:
+        """Securely handle voice approval/rejection for any pending approval gate before generic voice filters.
+
+        Preserves Polkit, Btrfs snapshot, TTL, digest, echo defense, negative-phrase precedence,
+        and fail-closed ambiguity rejection when multiple approvals are pending.
+        """
+        pending = self._collect_pending_approvals()
+        if not pending:
+            return False
+
+        lp_val = stt_conf.get('avgLogprob')
+        very_low_conf = bool(
+            stt_conf.get('veryLowConfidence')
+            or float(stt_conf.get('noSpeechProb', 0.0) or 0.0) >= 0.48
+            or (isinstance(lp_val, (int, float)) and lp_val != 0.0 and lp_val < -1.10)
+        )
+
+        # Evaluate intent against pending candidates (never lets model self-approve; USER voice transcript only)
+        pkg_item = next((p for p in pending if p['kind'] == 'package'), None)
+        agent_items = [p for p in pending if p['kind'] in ('runtime', 'agent_plan')]
+
+        pkg_dec = self._match_package_approval_intent(text, pkg_item['review']) if pkg_item else ''
+        agent_dec = self._classify_runtime_voice_approval(text, low_confidence=False) if agent_items else ''
+        any_dec = pkg_dec or agent_dec
+        if not any_dec:
+            return False
+
+        # Speaker echo defense: never treat Yaver's own TTS output as user approval/rejection
+        if self._is_voice_tts_echo(text):
+            self._voice.clearTranscript()
+            self._record('sesli_onay_yanki_red', 'Hoparlör TTS yankısı sırasında gelen sesli onay/ret reddedildi.')
+            self._voice.reply('', False, voice_turn=True)
+            return True
+
+        # Low-confidence noise guard for affirmative approval (rejections still stay safe/honest)
+        if very_low_conf and any_dec == 'approve':
+            self._voice.clearTranscript()
+            self._record('sesli_onay_dusuk_guven', 'Düşük güvenilirlikli sesli onay algısı kabul edilmedi.')
+            self._voice.reply('Onayınız net anlaşılamadı; güvenlik gereği işlemi başlatmadım. Lütfen açıkça tekrar onaylayın veya iptal edin.', True, voice_turn=True)
+            return True
+
+        # Multiple pending approvals -> fail-closed unless user explicitly named the target
+        target_item = pending[0]
+        if len(pending) > 1:
+            explicit_matches = [
+                p for p in pending
+                if self._approval_text_mentions_target(text, p['kind'], p.get('review') or p)
+            ]
+            if len(explicit_matches) != 1:
+                names = ', '.join(str(p.get('label') or p.get('kind')) for p in pending[:4])
+                self._voice.clearTranscript()
+                self._record('sesli_onay_belirsiz', f'Birden fazla bekleyen işlem ({len(pending)}) nedeniyle belirsiz sesli onay reddedildi.')
+                self._voice.reply(
+                    f'Şu anda birden fazla onay bekleyen işlem var: {names}. Hangisini onaylamak veya iptal etmek istediğini söyler misin?',
+                    True,
+                    voice_turn=True,
+                )
+                return True
+            target_item = explicit_matches[0]
+
+        if target_item['kind'] == 'package':
+            dec = self._match_package_approval_intent(text, target_item['review'])
+            if not dec:
+                return False
+            pkg_op = str(target_item['review'].get('operation') or '')
+            op_label = {'update': 'Sistem güncellemesi', 'install': 'Paket kurulumu', 'remove': 'Paket kaldırma'}.get(pkg_op, 'Paket işlemi')
+            self._voice.clearTranscript()
+            if dec == 'reject':
+                if hasattr(self, '_op_notifier'):
+                    self._op_notifier.mark_handled(getattr(self._packages, '_operation_id', ''), 'cancelled')
+                self._packages.cancel()
+                self._record('sesli_onay_red', f'Sesli ret ile {op_label.lower()} iptal edildi.')
+                self._voice.reply(f'{op_label} iptal edildi; sistemde hiçbir değişiklik yapılmadı.', True, voice_turn=True)
+                return True
+            if dec == 'need_explicit':
+                self._voice.reply(f'{op_label} için açıkça onaylıyorum ya da iptal et diyebilirsin.', True, voice_turn=True)
+                return True
+            # Explicit approval path — preserve EVERY security gate (Mode.ROOT, snapshot, TTL, digest, presence, Polkit)
+            if self._mode == Mode.ADVICE:
+                self._voice.reply(f'Sadece Öneri modunda {op_label.lower()} çalıştırılmaz; önce Tam Yetki moduna geçmelisin.', True, voice_turn=True)
+                return True
+            if self._packages.state == 'Yedek onayı bekliyor':
+                self._voice.reply('Yedek denetimi başarısız olduğu için genel sesli onayla devam edilemez; işlem kartından ayrı karar vermen gerekir.', True, voice_turn=True)
+                return True
+            if time.time() - float(getattr(self._packages, '_issued', 0) or 0) > 120:
+                self._packages.cancel()
+                self._voice.reply(f'{op_label} onayının süresi doldu; eski plan çalıştırılmadı. İstersen yeniden hazırlayabilirim.', True, voice_turn=True)
+                return True
+            if not self._packages.canApprove:
+                self._voice.reply(f'Bekleyen {op_label.lower()} şu anda onaylanabilir durumda değil.', True, voice_turn=True)
+                return True
+            if callable(getattr(self._packages, 'presence', None)) and not self._packages.presence():
+                if hasattr(self, 'presentMainWindow'):
+                    self.presentMainWindow()
+                self._record('sesli_onay_odak_gerekli', f'Yaver penceresi odakta olmadığı için {op_label.lower()} öne getirildi.')
+                self._voice.reply(
+                    f'{op_label} onayın alındı ancak KDE yetkilendirmesi için Yaver penceresinin odakta olması gerekiyor. '
+                    'Pencereyi öne getirdim; tekrar onaylayabilir veya karttan devam edebilirsin.',
+                    True,
+                    voice_turn=True,
+                )
+                return True
+            digest = self._packages.reviewDigest
+            target = self._packages.confirmationTarget
+            self._record(
+                'sesli_onay_kabul',
+                f'Sesli onayla {op_label.lower()} Polkit yetkilendirmesine geçiriliyor (hedef={target}, özet={digest[:12]}).',
+            )
+            self._packages.approve(False, target, digest)
+            if self._packages.busy:
+                if (self._packages.review or {}).get('provider') == 'flatpak' and (self._packages.review or {}).get('scope') == 'user':
+                    reply_tr = f'{op_label} onayın alındı; kullanıcı alanında başlatıyorum.'
+                else:
+                    snap_note = 'İşlem öncesinde sistem yedeği hazırlanacak, ardından ' if bool((self._packages.review or {}).get('requires_snapshot') or pkg_op == 'update') else ''
+                    reply_tr = f'{op_label} onayın alındı. {snap_note}KDE yönetici yetkilendirmesi açılacak; şifreni yalnızca sistem penceresine gir.'
+            else:
+                reply_tr = self._packages.output or f'{op_label} başlatılamadı; sistemde değişiklik yapılmadı.'
+            self._voice.reply(reply_tr, True, voice_turn=True)
+            return True
+
+        if target_item['kind'] in ('runtime', 'agent_plan'):
+            dec = self._classify_runtime_voice_approval(text, low_confidence=False)
+            if not dec:
+                return False
+            self._voice.clearTranscript()
+            aid = str(target_item.get('id') or getattr(self._agent, '_runtime_approval_id', '') or '')
+            if dec == 'reject':
+                self._record('sesli_onay_red', f'Sesli ret ile bekleyen işlem reddedildi (id={aid}).')
+                self._agent.rejectPlan()
+                self._voice.reply('İşlem iptal edildi; hiçbir değişiklik yapılmadı.', True, voice_turn=True)
+                return True
+            if self._mode is not Mode.ROOT:
+                self._voice.reply('Sadece Öneri modunda bu işlem onaylanamaz; önce Tam Yetki moduna geçmelisin.', True, voice_turn=True)
+                return True
+            if not getattr(self._agent, 'canApprove', False) or getattr(self._agent, '_plan', None) is None:
+                self._voice.reply('Bekleyen işlem şu anda onaylanabilir durumda değil veya süresi dolmuş.', True, voice_turn=True)
+                return True
+            digest = str(getattr(self._agent._plan, 'digest', '') or target_item.get('digest') or '')
+            self._record('sesli_onay_kabul', f'Sesli onayla bekleyen işlem onaylandı (id={aid}, özet={digest[:12]}).')
+            self._agent.approvePlan(digest)
+            self._voice.reply('Onayın alındı, işlemi başlatıyorum.', True, voice_turn=True)
+            return True
+
+        return False
 
     def _voice_message(self, text):
         from .actions.portal import screen_control_intent
@@ -11510,27 +11901,11 @@ class Controller(QObject):
             or float(stt_conf.get('noSpeechProb', 0.0) or 0.0) >= 0.40
             or (isinstance(lp_val, (int, float)) and lp_val != 0.0 and lp_val < -0.72)
         )
-        # Voice approve / reject bound strictly to the active pending runtime tool approval (never bypasses OS Polkit/Portal)
-        if (
-            getattr(self._agent, '_awaiting_approval', False)
-            and getattr(self._agent, '_runtime_approval_id', '')
-            and getattr(self._agent, '_plan', None) is not None
-        ):
-            voice_decision = self._classify_runtime_voice_approval(text, low_confidence=low_conf_control)
-            if voice_decision == 'approve':
-                if self._agent.canApprove and self._mode is Mode.ROOT:
-                    aid = str(getattr(self._agent, '_runtime_approval_id', '') or '')
-                    digest = str(getattr(self._agent._plan, 'digest', '') or '')
-                    self._voice.clearTranscript()
-                    self._record('sesli_onay_kabul', f'Sesli onayla bekleyen işlem onaylandı (id={aid}).')
-                    self._agent.approvePlan(digest)
-                    return
-            elif voice_decision == 'reject':
-                aid = str(getattr(self._agent, '_runtime_approval_id', '') or '')
-                self._voice.clearTranscript()
-                self._record('sesli_onay_red', f'Sesli ret ile bekleyen işlem reddedildi (id={aid}).')
-                self._agent.rejectPlan()
-                return
+        # Voice approve / reject bound strictly to active pending approvals (packages, runtime tools, agent plans).
+        # Runs BEFORE low-confidence generic command blocking and busy voice_supersede so "Güncellemeyi onaylıyorum"
+        # and "Hayır, iptal et" reach the approval gate deterministically without cancelling the pending review.
+        if self._try_handle_voice_approval(text, stt_conf=stt_conf):
+            return
         # Normalize leading wake/address prefix so "Yaver durdur" / "Hey Yaver dur" match instantaneously
         cleaned_stop = re.sub(r'^(?:hey\s+|selam\s+)?(?:yaver|jarvis|carvis)\s+', '', cleaned_stop).strip(' .?!,:')
         if cleaned_stop in ('görüşmeyi bitir', 'sesli görüşmeyi bitir', 'sesli konuşmayı bitir'):
@@ -11566,8 +11941,8 @@ class Controller(QObject):
                 else:
                     self._voice.reply('Durduruldu.', True, voice_turn=True)
                 return
-            if self._packages.hasReview and not self._packages.busy:
-                self._packages.reject()
+            if getattr(self._packages, 'hasReview', bool(self._packages.review)) and not self._packages.busy:
+                self._packages.cancel()
                 self._voice.reply('Bekleyen paket önizlemesi iptal edildi.', True, voice_turn=True)
                 return
             self._voice.reply('Dinliyorum.', True, voice_turn=True)
@@ -11595,6 +11970,7 @@ class Controller(QObject):
             steered = m_steer.group(1).strip()
             if steered:
                 text = steered
+                self._explicit_redirect_text = steered
                 if self._busy or self._agent.busy:
                     self._record('ses', f'Açık sesli yönlendirme komutu anında uygulanıyor: {text[:120]}')
         control=screen_control_intent(text)

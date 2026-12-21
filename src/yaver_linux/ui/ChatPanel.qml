@@ -366,6 +366,18 @@ Rectangle {
                         readonly property bool isResponding: !messageRow.isUser && (modelData.status === "Yanıtlanıyor" || modelData.status === "Yanıt bekleniyor")
                         readonly property bool hasProgressData: (modelData.progressText || "").length > 0 || (modelData.planSteps || []).length > 0
                         readonly property bool showProgressStrip: isResponding && hasProgressData
+                        readonly property bool isAwaitingAuthorization: !messageRow.isUser && (
+                            modelData.status === "Yetkilendirme bekleniyor"
+                            || (!!modelData.taskSummary && modelData.taskSummary.status === "awaiting_authorization")
+                        )
+                        readonly property bool isAwaitingApprovalStatus: !messageRow.isUser && (
+                            modelData.status === "Onay bekliyor"
+                            || isAwaitingAuthorization
+                            || (!!modelData.taskSummary && modelData.taskSummary.status === "awaiting_approval")
+                        )
+                        readonly property string displayStatusText: isAwaitingAuthorization
+                            ? "Yetkilendirme bekleniyor"
+                            : (isAwaitingApprovalStatus ? "Onay bekliyor" : (modelData.status || ""))
                         RowLayout {
                             id: headerRow
                             spacing: 8
@@ -376,7 +388,16 @@ Rectangle {
                             }
                             Text { text: messageRow.isUser ? "Sen" : "Yaver"; color: messageRow.isUser ? theme.textSecondary : theme.accent; font.pixelSize: 11; font.weight: Font.DemiBold; font.letterSpacing: 0.6 }
                             Text { text: backend.displayMessageTime(modelData.time || ""); color: theme.subtle; font.pixelSize: 10 }
-                            Text { objectName: "messageStatusLabel"; visible: (modelData.status || "").length > 0 && !messageColumn.showProgressStrip; text: modelData.status || ""; color: theme.muted; font.pixelSize: 10 }
+                            Text {
+                                objectName: "messageStatusLabel"
+                                visible: messageColumn.displayStatusText.length > 0 && !messageColumn.showProgressStrip
+                                text: messageColumn.displayStatusText
+                                color: messageColumn.isAwaitingAuthorization
+                                    ? theme.info
+                                    : (messageColumn.isAwaitingApprovalStatus ? theme.warning : theme.muted)
+                                font.pixelSize: 10
+                                font.weight: messageColumn.isAwaitingApprovalStatus ? Font.DemiBold : Font.Normal
+                            }
                         }
                         readonly property bool hasStructuredWeather: (modelData.text || "").indexOf("```jarvis-weather") >= 0
                         WeatherCard {
@@ -416,7 +437,7 @@ Rectangle {
                         }
                         Text { visible: (modelData.diskWarnings || []).length > 0; Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText; color: theme.warning; text: (modelData.diskWarnings || []).join("\n") }
                         Text { visible: modelData.status === "Tamamlanamadı"; Layout.fillWidth: true; text: "İşlem tamamlanamadı"; color: theme.danger; font.pixelSize: 13; font.weight: Font.DemiBold }
-                        Text { visible: modelData.status === "Kısmen tamamlandı"; Layout.fillWidth: true; text: "İşlem kısmen tamamlandı"; color: theme.warning; font.pixelSize: 13; font.weight: Font.DemiBold }
+                        Text { visible: modelData.status === "Kısmen tamamlandı" && !messageColumn.isAwaitingApprovalStatus; Layout.fillWidth: true; text: "İşlem kısmen tamamlandı"; color: theme.warning; font.pixelSize: 13; font.weight: Font.DemiBold }
                         Text { objectName: "providerSwitchNote"; visible: !messageRow.isUser && (modelData.providerNote || "").length > 0; Layout.fillWidth: true; text: modelData.providerNote || ""; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 11; font.italic: true; textFormat: Text.PlainText }
                         Flow {
                             objectName: "messageAttachments"
@@ -577,6 +598,11 @@ Rectangle {
                             id: taskTransparencyCard
                             objectName: "taskTransparencyCard"
                             readonly property var ts: modelData.taskSummary || null
+                            readonly property bool approvalCardActive: (
+                                (!!backend.packages && backend.packages.active)
+                                || (!!backend.agent && backend.agent.active)
+                                || messageColumn.isAwaitingApprovalStatus
+                            )
                             readonly property bool hasContent: !messageRow.isUser && !!ts && (
                                 ((ts.completed_steps || []).length > 0)
                                 || ((ts.remaining_steps || []).length > 0)
@@ -584,7 +610,7 @@ Rectangle {
                                 || !!ts.can_resume
                                 || !!ts.has_side_effects
                             )
-                            visible: hasContent && modelData.status !== "Yanıtlanıyor" && modelData.status !== "Yanıt bekleniyor"
+                            visible: hasContent && !approvalCardActive && modelData.status !== "Yanıtlanıyor" && modelData.status !== "Yanıt bekleniyor"
                             Layout.fillWidth: true
                             implicitHeight: visible ? (tsCol.implicitHeight + 20) : 0
                             radius: theme.radiusControl
