@@ -100,8 +100,9 @@ class MuhafizV2AndCoverageTests(unittest.TestCase):
             p = Path(td) / "package-coverage.json"
             now = 1_800_000_000.0
             p.write_text(json.dumps({
-                "schema": 1, "attempted_at": now - 120, "checked_at": now - 120, "failed": [],
-                "packages": {"pkg-a": {"version": "1.0-1", "status": "audited", "open": [], "checked_at": now - 120}},
+                "schema": pc.SCHEMA, "checker_version": pc.CHECKER_VERSION,
+                "attempted_at": now - 120, "checked_at": now - 120, "failed": [],
+                "packages": {"pkg-a": {"version": "1.0-1", "status": "audited", "open": [], "checked_at": now - 120, "checker_version": pc.CHECKER_VERSION}},
             }), encoding="utf-8")
             self.assertFalse(pc.is_due(p, {"pkg-a": "1.0-1"}, now=now))
             self.assertTrue(pc.is_due(p, {"pkg-a": "1.1-1"}, now=now))

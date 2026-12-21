@@ -207,8 +207,10 @@ class GuardianAndHelpersTests(unittest.TestCase):
             )
             self.assertTrue(res["available"])
             # linux-cachyos 7.3.8-1 >= 6.12.5 -> NO false positive!
-            # linux-cachyos-lts 6.12.1-1 < 6.12.10-1 -> CAUGHT!
-            matched_pkgs = [m["package"] for m in res["matched"]]
+            # linux-cachyos-lts 6.12.1-1 < 6.12.10-1 -> CAUGHT (either active matched or standby_kernel_vulnerabilities)!
+            matched_pkgs = [m["package"] for m in res["matched"]] + [
+                m["package"] for m in res.get("standby_kernel_vulnerabilities", [])
+            ]
             self.assertNotIn("linux-cachyos", matched_pkgs)
             self.assertIn("linux-cachyos-lts", matched_pkgs)
             self.assertEqual(res["mapped_upstream_count"], 2)
