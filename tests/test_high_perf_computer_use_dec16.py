@@ -80,15 +80,24 @@ class HighPerfComputerUseTests(unittest.TestCase):
         self.assertTrue(no_boundary("desktop.run_batch", {}))
         self.assertTrue(no_boundary("media.generate_images_batch", {}))
 
-    def test_strategy_monitor_deduplicates_perceptually_unchanged_frames(self):
+    def test_strategy_monitor_deduplicates_only_identical_readonly_frames(self):
         mon = TurnStrategyMonitor()
         first = {"frame_signature": "aaa", "frame_changed_vs_previous": True}
         self.assertFalse(mon.should_deduplicate_frame("desktop.capture_screen", first))
         mon.record_sent_image("desktop.capture_screen", first)
-        # Even if re-encoding changed blake2s signature, frame_changed_vs_previous=False must dedup!
-        second = {"frame_signature": "bbb-different-encoding", "frame_changed_vs_previous": False}
-        self.assertTrue(mon.should_deduplicate_frame("desktop.capture_screen", second))
+        # Perceptually similar frames with a different signature must NOT be suppressed.
+        different_sig = {"frame_signature": "bbb-different-encoding", "frame_changed_vs_previous": False}
+        self.assertFalse(mon.should_deduplicate_frame("desktop.capture_screen", different_sig))
+        # Exact same signature on read-only capture_screen is deduplicated.
+        exact_dup = {"frame_signature": "aaa", "frame_changed_vs_previous": False}
+        self.assertTrue(mon.should_deduplicate_frame("desktop.capture_screen", exact_dup))
         self.assertEqual(mon.deduplicated_images, 1)
+        # Interactive actions always keep their visual feedback.
+        self.assertFalse(mon.should_deduplicate_frame("desktop.click", exact_dup))
+        self.assertFalse(mon.should_deduplicate_frame("desktop.run_batch", exact_dup))
+        # A click showed another screen in between: the same old screen is news again.
+        mon.record_sent_image("desktop.click", {"ok": True})
+        self.assertFalse(mon.should_deduplicate_frame("desktop.capture_screen", exact_dup))
 
     def test_wait_for_screen_change_returns_immediately_with_changed_region_crop(self):
         img1 = _make_png(640, 360, bg=(15, 20, 30))

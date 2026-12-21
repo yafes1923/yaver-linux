@@ -193,6 +193,30 @@ def _select_input_engine() -> str:
     return "v3" if isinstance(app, QGuiApplication) and app.platformName() == "wayland" else "v1"
 
 
+CURSOR_ELEMENT_BUDGET_S = 0.6
+
+
+class _DeadlineEvent(threading.Event):
+    """A cancel event that also fires by itself when a time budget is spent."""
+
+    def __init__(self, seconds: float, parent=None) -> None:
+        super().__init__()
+        self._deadline = time.monotonic() + seconds
+        self._parent = parent
+
+    @property
+    def expired(self) -> bool:
+        return time.monotonic() >= self._deadline
+
+    def is_set(self) -> bool:
+        return super().is_set() or self.expired or bool(self._parent is not None and self._parent.is_set())
+
+    def wait(self, timeout: float | None = None) -> bool:
+        left = max(0.0, self._deadline - time.monotonic())
+        super().wait(left if timeout is None else min(timeout, left))
+        return self.is_set()
+
+
 class DesktopBackendAdapter:
     # A human reads and answers the KDE consent dialog; never discard a slow approval.
     _portal_consent_wait_s: float = 120.0
@@ -823,22 +847,26 @@ class DesktopBackendAdapter:
     def native_windows(self) -> bool:
         """V3: KWin window model read directly over a persistent private connection."""
         return (getattr(self, "input_engine", "v1") == "v3" and getattr(self, "_native_kwin", False)
-                and not getattr(self, "_native_failed", False))
+                and not (getattr(self, "_native_failed", False)
+                         and time.monotonic() < getattr(self, "_native_retry_at", float("inf"))))
 
     def _native_snapshot(self):
         """Fresh KWin snapshot, or None when V3 must fall back to MCP. A locked session refuses."""
         from . import kwin_native
         try:
-            return kwin_native.snapshot()
+            snap = kwin_native.snapshot()
+            self._native_failures, self._native_failed = 0, False
+            return snap
         except kwin_native.LockedSession:
             return {"locked": True, "windows": [], "active": None}
         except (kwin_native.NativeUnavailable, TimeoutError, OSError, RuntimeError, ImportError):
             marker = getattr(self.portal_input, "presence_marker", None)
             if isinstance(marker, ControlPresence) and marker.sacrifice():
-                return self._native_snapshot()  # the marker is gone, so this retries once
+                return self._native_snapshot()  # the marker is paused briefly, so this retries once
             self._native_failures = getattr(self, "_native_failures", 0) + 1
             if self._native_failures >= 3:
-                self._native_failed = True
+                # The MCP fallback is ~10 times slower; a passing KWin fault must not keep it for the whole session.
+                self._native_failed, self._native_retry_at = True, time.monotonic() + 15.0
             return None
 
     def _read_focus(self, *, cancel_event=None, fresh=False):
@@ -1828,6 +1856,7 @@ class DesktopBackendAdapter:
         wait_after_seq: int | None = None,
         wait_for_stable: bool = False,
         max_frame_age_s: float = 4.0,
+        screen_settled: bool = False,
         cancel_event=None,
     ) -> dict[str, Any]:
         """Acquire a validated raw frame from the active authorized KDE ScreenCast session."""
@@ -1917,9 +1946,10 @@ class DesktopBackendAdapter:
 
         live = None
         if (fresh and wait_after_seq is None and hasattr(portal, "settled_frame")
-                and time.monotonic() - self._last_mutation_mono > 0.6):
+                and (screen_settled or time.monotonic() - self._last_mutation_mono > 0.6)):
             # Nothing was just sent and the screen is still: the buffered frame already is the current screen.
-            live = portal.settled_frame(cancel=cancel_event)
+            live = portal.settled_frame(cancel=cancel_event, **({"wait_timeout_s": 0.15} if screen_settled else {}))
+        proven_current = live is not None  # no newer frame than this one exists, whatever its number
         if live is None and hasattr(portal, "latest_frame"):
             live = portal.latest_frame(
                 max_age_s=0.35 if fresh else min(0.9, eff_max_age_s),
@@ -2123,7 +2153,8 @@ class DesktopBackendAdapter:
             "is_stale": is_stale,
             "screen_verified": screen_verified,
             "stale_refresh_attempted": stale_refresh_attempted,
-            "fresh": (not is_stale) and (eff_wait_seq is None or stream_mode == "oneshot_pipewire" or frame_seq > eff_wait_seq),
+            "fresh": (not is_stale) and (proven_current or eff_wait_seq is None or stream_mode == "oneshot_pipewire"
+                                         or frame_seq > eff_wait_seq),
             "settled": settled,
             "logical_size": log_size,
             "monitor_pos": tuple(mon_pos) if mon_pos else (0, 0),
@@ -2144,6 +2175,7 @@ class DesktopBackendAdapter:
         wait_after_seq: int | None = None,
         auto_recover: bool = True,
         max_frame_age_s: float = 4.0,
+        screen_settled: bool = False,
         cancel_event=None,
     ) -> dict[str, Any]:
         """Capture a live high-clarity overview frame strictly from an active user-authorized ScreenCast Portal session."""
@@ -2153,7 +2185,8 @@ class DesktopBackendAdapter:
             with self._lock:
                 prev_raw_entry = dict(self._last_raw_frame) if isinstance(self._last_raw_frame, dict) else None
             acq = self._acquire_authorized_raw_frame(
-                fresh=bool(fresh or (self._last_mutation_mono and (time.monotonic() - self._last_mutation_mono) < 1.5)),
+                screen_settled=screen_settled,
+                fresh=bool(fresh or screen_settled or (self._last_mutation_mono and (time.monotonic() - self._last_mutation_mono) < 1.5)),
                 wait_ms=wait_ms,
                 wait_after_seq=wait_after_seq,
                 wait_for_stable=wait_for_stable,
@@ -3389,8 +3422,12 @@ class DesktopBackendAdapter:
         self._pre_input_change = (time.monotonic(), getattr(self.portal_session, "generation", 0), latest)
 
     def _wait_change_fast(self, *, stream, region, logical_size, min_delta, settle_s, deadline,
-                          still_authorized, cancel_event):
-        """Event-driven change wait on the damage-driven GRAY8 channel. Returns None to use the JPEG path."""
+                          still_authorized, cancel_event, quiet_s=0.04, settle_past_deadline=False):
+        """Event-driven change wait on the damage-driven GRAY8 channel. Returns None to use the JPEG path.
+
+        A whole-screen wait also accepts a small local change (menu, dialog, field): averaged over the full
+        screen it stays below min_delta. quiet_s is how long the screen must stay still to count as settled.
+        settle_past_deadline: the deadline limits only the detection; the settling then gets its own settle_s."""
         import numpy as np
         cw, ch = stream.change_size
         if region is not None:
@@ -3406,7 +3443,14 @@ class DesktopBackendAdapter:
             return np.frombuffer(raw, dtype=np.uint8).reshape(ch, cw)[y0:y1, x0:x1].astype(np.int16)
 
         def delta(a, b):
-            return float(np.abs(a - b).mean())
+            diff = np.abs(a - b)
+            mean = float(diff.mean())
+            if region is None and mean < min_delta:
+                h, w = (diff.shape[0] // 8) * 8, (diff.shape[1] // 8) * 8
+                blocks = diff[:h, :w].reshape(h // 8, 8, w // 8, 8).mean(axis=(1, 3))
+                if int((blocks >= 6.0).sum()) >= 4:  # a blinking caret touches at most 2 blocks
+                    return float(min_delta)
+            return mean
 
         generation = getattr(self.portal_session, "generation", 0)
         pre = getattr(self, "_pre_input_change", None)
@@ -3441,11 +3485,15 @@ class DesktopBackendAdapter:
                 if d >= min_delta:
                     changed, best = True, d
                     detected_ms = round((time.monotonic() - started) * 1000, 1)
-                    settle_end = min(deadline, time.monotonic() + settle_s)
-                    # Settled when no damage arrives for ~2 frames or two frames match.
-                    while time.monotonic() < settle_end:
-                        nn = stream.latest_change(wait_after_seq=seq, cancel=cancel_event,
-                                                  wait_timeout_s=min(0.04, max(0.0, settle_end - time.monotonic())))
+                    settle_end = time.monotonic() + settle_s
+                    if not settle_past_deadline:
+                        settle_end = min(deadline, settle_end)
+                    last_move = time.monotonic()
+                    # Settled when nothing moves for quiet_s (default: ~2 frames, or two matching frames).
+                    while time.monotonic() < min(settle_end, last_move + quiet_s):
+                        nn = stream.latest_change(
+                            wait_after_seq=seq, cancel=cancel_event,
+                            wait_timeout_s=max(0.0, min(settle_end, last_move + quiet_s) - time.monotonic()))
                         if nn is None:
                             break
                         seq = nn[0]
@@ -3453,7 +3501,9 @@ class DesktopBackendAdapter:
                         cur = view(nn[2])
                         moving = delta(latest, cur)
                         latest = cur
-                        if moving < min_delta * 0.25:
+                        if moving >= min_delta * 0.25:
+                            last_move = time.monotonic()
+                        elif quiet_s <= 0.04:
                             break
                     final = delta(ref, latest)
                     settled_ms = round((time.monotonic() - started) * 1000, 1)
@@ -3648,6 +3698,16 @@ class DesktopBackendAdapter:
         if not isinstance(win, dict):
             return None
         bounds = win.get("bounds") or {}
+        # The name under the pointer is only a hint beside the screenshot, and screen questions gather it on the UI
+        # thread. A crowded page (GitHub, 2026-12-22) took 14 s to scan: give up early and leave that window alone.
+        slow = self.__dict__.setdefault("_slow_a11y_windows", {})
+        key = (win.get("pid"), win.get("window_id"), str(win.get("title") or ""))
+        budget = _DeadlineEvent(CURSOR_ELEMENT_BUDGET_S, cancel_event)
+        if slow.get(key, 0.0) > time.monotonic():
+            if out_meta is not None:
+                out_meta.update(a11y_checked=True, accessibility_unavailable=True)
+            return None
+        parent_event, cancel_event = cancel_event, budget
         try:
             st = self.get_app_state(
                 app_name=str(win.get("app_id") or win.get("wm_class") or ""),
@@ -3677,6 +3737,12 @@ class DesktopBackendAdapter:
                             return found
         except Exception:
             pass
+        if budget.expired and not (parent_event is not None and parent_event.is_set()):
+            slow.clear()
+            slow[key] = time.monotonic() + 120.0
+            if out_meta is not None:
+                out_meta.update(a11y_checked=True, accessibility_unavailable=True)
+            return None
         if self.atspi_bridge is not None and bounds:
             try:
                 t_a11y = time.monotonic()
@@ -3985,6 +4051,14 @@ class DesktopBackendAdapter:
             result["crop_image_data_url"] = crop_info["crop_image_data_url"]
         return result
 
+    @staticmethod
+    def _in_tab_strip(bounds: Any, y: float, screen: Any, monitor_pos: Any = None) -> bool:
+        """Title bar and tabs of a normal window. A full screen page starts at the top edge, so it has no such strip."""
+        if not isinstance(bounds, dict) or not bounds.get("height"):
+            return False
+        top = float(bounds.get("y") or 0) - float((monitor_pos or (0, 0))[1])
+        return float(bounds["height"]) < float(screen[1]) and top <= y <= top + 40
+
     def read_click_target(self, capability: str, params: dict[str, Any]) -> dict[str, Any]:
         """The words under a click in an app that can send things. Other apps are not read, so their clicks stay fast."""
         from PySide6.QtGui import QImage
@@ -4012,6 +4086,8 @@ class DesktopBackendAdapter:
         if image.isNull() or not size:
             return {"label": "", "editor": editor, "unreadable": True}
         lx, ly = self._to_logical_xy(int(params["x"]), int(params["y"]), str(params.get("coordinate_space") or "logical"))
+        if editor and self._in_tab_strip(window.get("bounds"), ly, size, frame.get("monitor_pos")):
+            editor = False  # a tab is named after its page ("Konu aç | Forum"); switching to it sends nothing
         sx, sy = image.width() / size[0], image.height() / size[1]
         x0, y0 = max(0, int((lx - 130) * sx)), max(0, int((ly - 24) * sy))
         read = extract_text_from_png(frame["raw_bytes"], crop_box=(x0, y0, int(260 * sx), int(48 * sy)), return_details=True)
@@ -4105,7 +4181,7 @@ class DesktopBackendAdapter:
 
         stream = self._change_stream() if self.native_windows else None
         fast_size = getattr(self.portal_input, "_stream_size", None) if stream is not None else None
-        if stream is not None and fast_size and len(fast_size) == 2 and not return_crop:
+        if stream is not None and fast_size and len(fast_size) == 2 and not (return_crop and region is not None):
             lw, lh = int(fast_size[0]), int(fast_size[1])
             if region is None or (
                     isinstance(region, list) and len(region) == 4 and all(type(v) is int for v in region)
@@ -4114,7 +4190,8 @@ class DesktopBackendAdapter:
                 fast = self._wait_change_fast(
                     stream=stream, region=region, logical_size=(lw, lh),
                     min_delta=max(0.4, min(40.0, float(min_delta or 1.6))),
-                    settle_s=max(0, min(600, int(settle_ms or 100))) / 1000.0,
+                    settle_s=1.5 if return_crop else max(0, min(600, int(settle_ms or 100))) / 1000.0,
+                    quiet_s=self._VISUAL_QUIET_S if return_crop else 0.04,
                     deadline=t0 + max(120, min(8000, int(timeout_ms or 2500))) / 1000.0,
                     still_authorized=still_authorized, cancel_event=cancel_event)
                 if fast is not None:
@@ -4124,7 +4201,14 @@ class DesktopBackendAdapter:
                         return {"ok": False, "verified": False, "summary": "Paylaşım değişti veya izleme durduruldu."}
                     elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
                     changed = bool(fast["changed"])
+                    shot = (self.capture_authorized_screen(detail=detail, screen_settled=True, auto_recover=False,
+                                                           cancel_event=cancel_event) if return_crop else {})
+                    picture = ({k: shot[k] for k in self._AFTER_IMAGE_KEYS if k in shot}
+                               if shot.get("ok") and shot.get("image_data_url") else {})
+                    if return_crop and not still_authorized():
+                        return {"ok": False, "verified": False, "summary": "Paylaşım değişti veya izleme durduruldu."}
                     return {
+                        **picture,
                         "ok": True, "verified": changed, "changed": changed, "elapsed_ms": elapsed_ms,
                         "samples": fast["samples"], "mean_pixel_delta": fast["delta"],
                         "changed_region": ({"changed": changed, "monitored_logical_region": list(region)}
@@ -4133,7 +4217,9 @@ class DesktopBackendAdapter:
                         "detected_ms": fast.get("detected_ms"), "settled_ms": fast.get("settled_ms"),
                         "summary": (f"İzlenen alanda ekran değişimi algılandı ({elapsed_ms} ms). Değişim tek başına "
                                     "istenen işlemin gerçekleştiğini kanıtlamaz." if changed else
-                                    f"İzlenen alanda {elapsed_ms} ms içinde görünür değişim olmadı."),
+                                    f"İzlenen alanda {elapsed_ms} ms içinde görünür değişim olmadı.")
+                                   + (" Güncel ekran bu yanıtta, yeniden yakalama gerekmez." if picture
+                                      else " Kare alınamadı; ekranı ayrıca yakala." if return_crop else ""),
                     }
 
         # Baseline frame: reuse fresh cached frame if recent (<1.5s), else acquire current frame
@@ -4309,6 +4395,27 @@ class DesktopBackendAdapter:
         return res
 
     _VISUAL_WORK_WINDOW_S = 90.0
+    _VISUAL_QUIET_S = 0.25  # a page that starts loading right after the click repaints within this gap
+    _AFTER_IMAGE_KEYS = ("image_data_url", "fresh_image", "width", "height", "image_to_logical_scale", "monitor_position",
+                         "frame_changed_vs_previous")
+
+    def _settle_after_input(self, cancel_event=None) -> bool | None:
+        """Wait for the visible reaction to the input just sent, then for the screen to come to rest.
+
+        True: it reacted. False: nothing visible happened in the detection time (the reaction may still come).
+        None: no change channel; the caller then uses the slower stable-frame capture."""
+        stream = self._change_stream() if self.native_windows else None
+        if stream is None:
+            return None
+        portal, now = self.portal_session, time.monotonic()
+        generation = getattr(portal, "generation", 0)
+        common = dict(stream=stream, region=None, logical_size=None, min_delta=1.6, quiet_s=self._VISUAL_QUIET_S,
+                      still_authorized=lambda: portal.active and getattr(portal, "generation", 0) == generation,
+                      cancel_event=cancel_event)
+        got = self._wait_change_fast(settle_s=1.5, deadline=now + 0.35, settle_past_deadline=True, **common)
+        if got is None or got.get("cancelled") or got.get("unauthorized"):
+            return None
+        return bool(got["changed"])
 
     def _with_after_image(self, res, capture_after, *, settle_s, cancel_event=None):
         """Attach the resulting screen to an input's answer so the model needs no extra turn to look at it.
@@ -4320,17 +4427,23 @@ class DesktopBackendAdapter:
         if capture_after is None:
             last = self._last_capture_mono
             capture_after = bool(last) and time.monotonic() - last < self._VISUAL_WORK_WINDOW_S
-        if not capture_after or not self._sleep_cancelable(settle_s, cancel_event):
+        if not capture_after:
             return res
-        shot = self.capture_authorized_screen(fresh=True, wait_for_stable=True, auto_recover=False, cancel_event=cancel_event)
+        reacted = self._settle_after_input(cancel_event)
+        if reacted is None and not self._sleep_cancelable(settle_s, cancel_event):
+            return res
+        shot = self.capture_authorized_screen(
+            auto_recover=False, cancel_event=cancel_event,
+            **({"fresh": True, "wait_for_stable": True} if reacted is None else {"screen_settled": True}))
         if not (shot.get("ok") and shot.get("image_data_url") and shot.get("fresh_image")):
             return res
-        keys = ("image_data_url", "fresh_image", "width", "height", "image_to_logical_scale", "monitor_position",
-                "frame_changed_vs_previous")
-        out = dict(res, **{k: shot[k] for k in keys if k in shot})
+        out = dict(res, **{k: shot[k] for k in self._AFTER_IMAGE_KEYS if k in shot})
         # First, because runtimes cut a summary at 200 characters.
         done = str(res.get("summary") or "").replace("Uygulama sonucunu yeniden oku/doğrula.", "Sonucu bu kareden doğrula.")
-        out["summary"] = f"Sonraki ekran bu yanıtta, yeniden yakalama gerekmez. {done}".strip()
+        lead = ("Ekranda henüz görünür tepki yok; kare şu anki ekran. Tepki bekliyorsan wait_for_change kullan."
+                if reacted is False else
+                "Sonraki ekran bu yanıtta, yeniden yakalama gerekmez (son adımsa sonucu ayrıca oku).")
+        out["summary"] = f"{lead} {done}".strip()
         return out
 
     def portal_click(self, *, x: int, y: int, button="left", click_count=1, app_id="",
@@ -5567,6 +5680,9 @@ class DesktopBackendAdapter:
         last_snapshot_id = ""
         last_tree = {}
         all_ok = True
+        nav_keys_sent = 0
+        consecutive_nav_keys = 0
+        _nav_key_names = frozenset({"tab", "shift+tab", "iso_left_tab", "up", "down", "left", "right"})
         has_physical = any(
             isinstance(s, dict) and str(s.get("action") or s.get("tool") or "").strip().lower() in (
                 "click", "type_text", "press_key", "scroll", "hover", "paste_image", "set_value", "perform_action"
@@ -5736,9 +5852,32 @@ class DesktopBackendAdapter:
                         cancel_event=cancel_event,
                     )
                 elif action == "press_key":
+                    key_name = str(args.get("key") or "")
+                    norm_key = key_name.strip().casefold().replace(" ", "")
+                    if norm_key in _nav_key_names:
+                        consecutive_nav_keys += 1
+                        if consecutive_nav_keys > 6:
+                            msg = (
+                                "Tekrarlanan yön/Tab tuşu zinciri (6+ ardışık adım) ilerleme sağlamadığı için durduruldu. "
+                                "Erişilebilirlik ağacıyla (`desktop.get_app_state` + `desktop.perform_action`) veya "
+                                "ekran görüntüsünden doğrudan tıklamayla (`desktop.click`) hedefi seç."
+                            )
+                            results.append({
+                                "index": idx,
+                                "action": action,
+                                "ok": False,
+                                "verified": False,
+                                "nav_key_loop_detected": True,
+                                "summary": msg,
+                            })
+                            all_ok = False
+                            break
+                        nav_keys_sent += 1
+                    else:
+                        consecutive_nav_keys = 0
                     r = self.portal_press_key(
                         window_id=args.get("window_id"),
-                        key=str(args.get("key") or ""),
+                        key=key_name,
                         app_id=str(args.get("app_id") or ""),
                         observe_title=bool(args.get("observe_title", False)),
                         expected_title_contains=str(args.get("expected_title_contains") or ""),
@@ -5773,29 +5912,17 @@ class DesktopBackendAdapter:
                         cancel_event=cancel_event,
                     )
                     if r.get("ok") and r.get("image_data_url"):
-                        last_screenshot = {**r, "_batch_wait_index": idx, "_batch_detail": req_detail}
+                        last_screenshot = r
                 else:  # capture_screen
                     cap_detail = str(args.get("detail") or "compact")
-                    if (
-                        last_screenshot
-                        and last_screenshot.get("_batch_wait_index") == idx - 1
-                        and last_screenshot.get("image_data_url")
-                        and not bool(args.get("changed_only", False))
-                        and (cap_detail == last_screenshot.get("_batch_detail") or cap_detail == "compact")
-                    ):
-                        r = {
-                            **last_screenshot,
-                            "summary": "Önceki wait_for_change karesi yeniden kullanıldı (çift yakalama atlandı).",
-                        }
-                    else:
-                        r = self.capture_authorized_screen(
-                            fresh=bool(args.get("fresh", True)),
-                            detail=cap_detail,
-                            changed_only=bool(args.get("changed_only", False)),
-                            cancel_event=cancel_event,
-                        )
-                        if r.get("ok"):
-                            last_screenshot = r
+                    r = self.capture_authorized_screen(
+                        fresh=bool(args.get("fresh", True)),
+                        detail=cap_detail,
+                        changed_only=bool(args.get("changed_only", False)),
+                        cancel_event=cancel_event,
+                    )
+                    if r.get("ok"):
+                        last_screenshot = r
                 ok_step = bool(r.get("ok"))
                 entry = {
                     "index": idx,
@@ -5813,6 +5940,8 @@ class DesktopBackendAdapter:
                             observation.source, observation.text, observation.origin_label, max_chars=2048,
                         ).to_safe_dict()
                     entry["snapshot_id"] = r.get("snapshot_id", "")
+                if action in ("get_app_state", "perform_action", "set_value", "click", "type_text", "focus_app", "activate_window") and ok_step:
+                    consecutive_nav_keys = 0
                 if r.get("user_takeover"):
                     entry["user_takeover"] = True
                 results.append(entry)
@@ -5837,6 +5966,7 @@ class DesktopBackendAdapter:
             # Not proof of the effect: it only says the interface was read after the last input of this call.
             "observed_after_input": all_ok and self._observed_after_input(results),
             "step_count": len(results),
+            "nav_keys_sent": nav_keys_sent,
             "elapsed_ms": elapsed_ms,
             "steps": results,
             "summary": f"Toplu masaüstü dizisi ({sum(1 for x in results if x.get('ok'))}/{len(results)} başarılı, {elapsed_ms} ms): "
@@ -6088,7 +6218,7 @@ class DesktopBackendAdapter:
             CapabilitySpec(
                 name="desktop.run_batch",
                 title_tr="Ardışık güvenli masaüstü adımlarını tek çağrıda yürüt",
-                description_tr="En fazla 16 doğrulanabilir masaüstü adımını tek araç çağrısında ve tek girdi kilidi altında yürütür (tıkla+kısayol+yaz+kaydır+wait_for_change+capture_screen veya AT-SPI perform_action/set_value). Her set_value veya perform_action öncesinde get_app_state kullan. target_id tam erişilebilir ad veya object_ref olmalı. Sonucu hedefli gözlemle doğrula.",
+                description_tr="En fazla 16 doğrulanabilir masaüstü adımını tek araç çağrısında ve tek girdi kilidi altında yürütür. Varsayılan değildir; dinamik veya belirsiz arayüzlerde tekil eylem + taze gözlem kullan. Yalnız hedefi doğrulanmış (örn. get_app_state sonrası perform_action/set_value), deterministik ve güvenli adımlarda kullan. target_id tam erişilebilir ad veya object_ref olmalı.",
                 category="desktop",
                 risk=RiskLevel.MEDIUM,
                 read_only=False,

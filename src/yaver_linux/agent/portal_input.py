@@ -220,6 +220,7 @@ class WaylandPortalInputController(QObject):
         self._devices = 0
         self._eis_fd = -1
         self._shared_session = False
+        self._backend_owner = ""
         self._stream_node = None
         self._stream_size = self._stream_position = None
         self._status = "Fiziksel fare/klavye portal oturumu kapalı. Kullanıcı izni olmadan girdi gönderilmez."
@@ -384,6 +385,8 @@ class WaylandPortalInputController(QObject):
             if store and devices == 3:
                 saved = store.remote_desktop(input_only=True).save(unpack_dbus(data.get("restore_token", "")))
                 if saved:
+                    from ..actions.screen_restore import portal_backend_owner
+                    self._backend_owner = portal_backend_owner(self._bus) or ""
                     self._status += " Kalıcı izin kaydedildi."
             # NOTE: Do NOT call ConnectToEIS here when using D-Bus Notify* methods:
             # per XDG RemoteDesktop v2 spec, ConnectToEIS permanently disables NotifyPointer*/NotifyKeyboard*.
@@ -479,10 +482,13 @@ class WaylandPortalInputController(QObject):
     @Slot()
     def on_session_closed(self) -> None:
         if self._active or self._pending:
-            if self._active and not self._shared_session and self.restore_store:
+            from ..actions.screen_restore import closed_by_owner
+            withdrawn = closed_by_owner(self._bus, self._backend_owner)
+            if self._active and not self._shared_session and self.restore_store and withdrawn:
                 self.restore_store.remote_desktop(input_only=True).forget()
             self.stop()
-            self._status = "Portal girdi oturumu masaüstü tarafından kapatıldı (izin iptal edildi)."
+            self._status = ("Portal girdi oturumu masaüstü tarafından kapatıldı (izin iptal edildi)." if withdrawn else
+                            "KDE portal hizmeti kapandığı için girdi oturumu sona erdi; kayıtlı izin korundu.")
             self.revoked.emit(self._status)
             self.changed.emit()
 
@@ -1041,6 +1047,7 @@ class WaylandPortalInputController(QObject):
     @Slot()
     def stop(self) -> None:
         was_shared = getattr(self, "_shared_session", False)
+        self._backend_owner = ""
         self._stream_node = None
         self._stream_size = self._stream_position = None
         self._epoch += 1

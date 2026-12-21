@@ -247,8 +247,8 @@ class _NoPlacement(QObject):
         self.calls.append(("place", a))
         return True
 
-    def guard(self):
-        self.calls.append(("guard",))
+    def guard(self, *a):
+        self.calls.append(("guard", a))
         return True
 
     def stop_guard(self):
@@ -398,7 +398,7 @@ class SettingsSectionTests(unittest.TestCase):
 class KWinScriptTests(unittest.TestCase):
     def test_script_only_touches_its_own_window_and_unloads(self):
         s = so._KWIN_SCRIPT
-        self.assertIn("w.pid === req.pid && w.caption === req.caption", s)
+        self.assertIn("w.pid === req.pid && w.caption.indexOf(req.caption) === 0", s)
         self.assertIn("w.closed.connect", s)
         self.assertIn("nonce: req.nonce", s)
         for prop in ("keepAbove", "skipTaskbar", "skipPager", "skipSwitcher", "interactiveMoveResizeFinished", "windowActivated",

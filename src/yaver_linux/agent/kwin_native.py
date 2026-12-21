@@ -24,6 +24,10 @@ from typing import Any
 KWIN = "org.kde.KWin"
 INTERFACE = "org.yaverlinux.NativeWindows"
 _TIMEOUT_MS = 400
+_COLLISION_MS = 60  # a healthy receipt arrives ~1 ms after run()
+_MAX_PAD = 4
+_PAD_TTL_S = 5.0
+_shifted = False
 
 _SNAPSHOT_BODY = """
 (() => {
@@ -156,6 +160,7 @@ class _Channel:
         self.dir = tempfile.mkdtemp(prefix="yaver-kwin-")
         os.chmod(self.dir, 0o700)
         self.base = self.bus.baseService()
+        self.pad, self.pad_at = 0, 0.0  # placeholder scripts needed to reach an unused KWin script number
 
     def close(self):
         from PySide6.QtDBus import QDBusConnection
@@ -168,6 +173,7 @@ class _Channel:
             os.rmdir(self.dir)
 
     def run(self, body: str, extra: dict[str, Any]) -> Any:
+        global _shifted
         from PySide6.QtCore import QTimer
         from PySide6.QtDBus import QDBus, QDBusMessage
         if self.lock.call("GetActive").arguments() != [False]:
@@ -181,30 +187,52 @@ class _Channel:
         req = dict(extra, token=token, bus=self.base, path=self.path, iface=INTERFACE)
         script = Path(self.dir) / f"{token}.js"
         script.write_text("const req = " + json.dumps(req) + ";\n" + body)
-        plugin = self.name + token
+        plugins: list[str] = []
         script_slot.acquire()
-        try:
+
+        def load() -> int:
+            plugin = f"{self.name}{token}n{len(plugins)}"
             loaded = self.scripting.call("loadScript", str(script), plugin).arguments()
             if not loaded or type(loaded[0]) is not int or loaded[0] < 0:
                 raise NativeUnavailable("KWin script unavailable")
-            try:
-                # A QDBusInterface would introspect the new object first, under Qt's 25 s default timeout:
-                # one late answer then blocked every later window read (2026-12-20).
-                self.bus.call(QDBusMessage.createMethodCall(
-                    KWIN, f"/Scripting/Script{loaded[0]}", "org.kde.kwin.Script", "run"), QDBus.CallMode.Block, 700)
-                if not rec.done:
-                    timer = QTimer()
-                    timer.setSingleShot(True)
-                    timer.timeout.connect(rec.loop.quit)
-                    timer.start(_TIMEOUT_MS)
-                    rec.loop.exec()
-                    timer.stop()
-                if not rec.done:
+            plugins.append(plugin)
+            return loaded[0]
+
+        def attempt(number: int, wait_ms: int) -> bool:
+            # A QDBusInterface would introspect the new object first, under Qt's 25 s default timeout:
+            # one late answer then blocked every later window read (2026-12-20).
+            self.bus.call(QDBusMessage.createMethodCall(
+                KWIN, f"/Scripting/Script{number}", "org.kde.kwin.Script", "run"), QDBus.CallMode.Block, 700)
+            if not rec.done:
+                timer = QTimer()
+                timer.setSingleShot(True)
+                timer.timeout.connect(rec.loop.quit)
+                timer.start(wait_ms)
+                rec.loop.exec()
+                timer.stop()
+            return rec.done
+
+        try:
+            if time.monotonic() - self.pad_at > _PAD_TTL_S:
+                self.pad = 0  # the numbering may be free again
+            for _ in range(self.pad):
+                load()
+            # Another process (an MCP server, a second Yaver) may have shifted the numbering, so that this script
+            # shares its number with a long-lived one and run() reaches the wrong script. The loaded copy then stays
+            # as a placeholder and the next copy gets the next number.
+            while True:
+                last = len(plugins) >= _MAX_PAD
+                if attempt(load(), _TIMEOUT_MS if last else _COLLISION_MS):
+                    if self.pad != len(plugins) - 1:
+                        self.pad, self.pad_at = len(plugins) - 1, time.monotonic()
+                    _shifted = self.pad > 0
+                    return owner, rec.result
+                if last:
+                    self.pad = 0
                     raise TimeoutError("KWin receipt missing")
-                return owner, rec.result
-            finally:
-                self.scripting.call("unloadScript", plugin)
         finally:
+            for plugin in plugins:
+                self.scripting.call("unloadScript", plugin)
             script_slot.release()
             rec.expect = None
             script.unlink(missing_ok=True)
@@ -295,6 +323,11 @@ def _call(body, extra):
                 _worker = None
         worker.q.put(None)
         raise
+
+
+def numbering_shifted() -> bool:
+    """Whether the last read met a long-lived script on its own number. Yaver steps over it, other programs cannot."""
+    return _shifted
 
 
 def shutdown() -> None:

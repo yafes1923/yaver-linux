@@ -304,33 +304,20 @@ class ControllerOrbSource(QObject):
 _KWIN_SCRIPT_NAMES: dict[str, str] = {
     "place": "yaver_status_orb_place",
     "guard": "yaver_status_orb_guard",
-}
+}                                    # prefixes: each instance appends _<pid>_<token> so two Yavers never collide
+_SCRIPT_FILE_RE = re.compile(r"^yaver_status_orb_(?:place|guard)_(\d+)_[0-9a-f]+$")
+GUARD_RETRY_MS = (500, 1000, 2000, 4000, 8000)      # only while KWin has not confirmed the guard; then stops
 _OUTPUT_NAME_SAFE_RE = re.compile(r"[^A-Za-z0-9._:-]+")
 
 _KWIN_SCRIPT = r"""
 (() => {
-    const found = workspace.windowList().filter(w => !w.deleted && w.pid === req.pid && w.caption === req.caption);
-    if (found.length !== 1) { send({kind: req.action, ok: false, matches: found.length, nonce: req.nonce}); return; }
-    const w = found[0];
-    w.keepAbove = true; w.skipTaskbar = true; w.skipPager = true; w.skipSwitcher = true; w.onAllDesktops = true;
+    // Aynı başlıklı ikinci pencerede KWin başlığa " <2>" ekler; bu yüzden başlık önekle eşlenir.
+    function mine(w) { return !!w && !w.deleted && w.pid === req.pid && w.caption.indexOf(req.caption) === 0; }
     function areaOf(out) { return workspace.clientArea(KWin.MaximizeArea, out, workspace.currentDesktop); }
-    function clampInto(w, a) {
-        const g = w.frameGeometry, m = req.margin;
-        const x = Math.min(Math.max(g.x, a.x + m), a.x + a.width - g.width - m);
-        const y = Math.min(Math.max(g.y, a.y + m), a.y + a.height - g.height - m);
-        if (x !== g.x || y !== g.y) w.frameGeometry = {x: x, y: y, width: g.width, height: g.height};
+    function dress(w) {
+        w.keepAbove = true; w.skipTaskbar = true; w.skipPager = true; w.skipSwitcher = true; w.onAllDesktops = true;
     }
-    let alive = true;
-    function report() {
-        if (!alive || w.deleted) return;
-        const out = w.output, a = areaOf(out), g = w.frameGeometry, m = req.margin;
-        clampInto(w, a);
-        const sx = Math.max(1, a.width - g.width - 2 * m), sy = Math.max(1, a.height - g.height - 2 * m);
-        const fx = Math.min(1, Math.max(0, (w.frameGeometry.x - a.x - m) / sx));
-        const fy = Math.min(1, Math.max(0, (w.frameGeometry.y - a.y - m) / sy));
-        send({kind: 'moved', ok: true, fx: fx, fy: fy, output: out ? out.name : '', nonce: req.nonce});
-    }
-    if (req.action === 'place') {
+    function position(w) {
         let out = null;
         for (const o of workspace.screens) { if (o.name === req.output) out = o; }
         if (out === null) out = workspace.activeScreen;
@@ -339,12 +326,28 @@ _KWIN_SCRIPT = r"""
         const x = Math.round(a.x + m + Math.min(1, Math.max(0, req.fx)) * sx);
         const y = Math.round(a.y + m + Math.min(1, Math.max(0, req.fy)) * sy);
         w.frameGeometry = {x: x, y: y, width: g.width, height: g.height};
+        return out;
+    }
+    function clampInto(w, a) {
+        const g = w.frameGeometry, m = req.margin;
+        const x = Math.min(Math.max(g.x, a.x + m), a.x + a.width - g.width - m);
+        const y = Math.min(Math.max(g.y, a.y + m), a.y + a.height - g.height - m);
+        if (x !== g.x || y !== g.y) w.frameGeometry = {x: x, y: y, width: g.width, height: g.height};
+    }
+    const found = workspace.windowList().filter(mine);
+    if (req.action === 'place') {
+        if (found.length !== 1) { send({kind: 'place', ok: false, matches: found.length, nonce: req.nonce}); return; }
+        const w = found[0];
+        dress(w);
+        if (w.move) { send({kind: 'place', ok: false, matches: 1, moving: true, nonce: req.nonce}); return; }
+        const out = position(w);
         send({kind: 'place', ok: true, x: w.frameGeometry.x, y: w.frameGeometry.y, keepAbove: w.keepAbove,
               output: out ? out.name : '', nonce: req.nonce});
     } else if (req.action === 'guard') {
-        // Kalıcı koruma (pencere ömrü boyunca): küre klavye odağını tutmaz; basıldığında odak önceki
-        // pencereye hemen geri verilir. Sürükleme bitince konum bildirilir ve çalışma alanına sığdırılır.
-        let last = workspace.activeWindow !== w ? workspace.activeWindow : null;
+        // Kalıcı koruma. Pencere henüz eşlenmemişse beklenir ve eşlendiği anda kayıtlı yerine konur; böylece
+        // yavaş açılışta KWin'in ortadaki ilk yerleşimi kalmaz. Küre klavye odağını tutmaz; basıldığında odak
+        // önceki pencereye verilir. Yalnız kullanıcının bitirdiği sürükleme bildirilir.
+        let w = null, last = mine(workspace.activeWindow) ? null : workspace.activeWindow;
         function topOther() {
             const order = workspace.stackingOrder;
             for (let i = order.length - 1; i >= 0; i--) {
@@ -355,21 +358,43 @@ _KWIN_SCRIPT = r"""
             return null;
         }
         function handBack() {
-            if (!alive || w.deleted) return;
+            if (w === null || w.deleted) return;
             const target = (last !== null && !last.deleted && !last.minimized) ? last : topOther();
             if (target !== null) workspace.activeWindow = target;
         }
-        if (w.closed && w.closed.connect) {
-            w.closed.connect(() => { alive = false; });
+        function attach(win) {
+            if (w !== null || !mine(win)) return;
+            w = win;
+            dress(w);
+            if (!w.move) position(w);
+            let from = null;
+            w.closed.connect(() => { if (w === win) w = null; });
+            w.interactiveMoveResizeStarted.connect(() => { from = {x: win.frameGeometry.x, y: win.frameGeometry.y}; });
+            w.interactiveMoveResizeFinished.connect(() => {
+                if (w !== win || win.deleted) return;
+                const start = from;
+                from = null;
+                // Vazgeçilen (Esc) veya yer değiştirmeyen sürükleme kayıtlı konumu ezmez.
+                if (start !== null && start.x === win.frameGeometry.x && start.y === win.frameGeometry.y) return;
+                const out = win.output, a = areaOf(out), m = req.margin;
+                clampInto(win, a);
+                const g = win.frameGeometry;
+                const sx = Math.max(1, a.width - g.width - 2 * m), sy = Math.max(1, a.height - g.height - 2 * m);
+                req.fx = Math.min(1, Math.max(0, (g.x - a.x - m) / sx));
+                req.fy = Math.min(1, Math.max(0, (g.y - a.y - m) / sy));
+                req.output = out ? out.name : '';
+                send({kind: 'moved', ok: true, fx: req.fx, fy: req.fy, output: req.output, nonce: req.nonce});
+            });
+            if (workspace.activeWindow === w) handBack();   // pencere eşlenirken odağı almışsa geri ver
+            send({kind: 'guard', ok: true, attached: true, nonce: req.nonce});
         }
         workspace.windowActivated.connect(a => {
-            if (!alive || !a || a.deleted) return;
-            if (a !== w) { last = a; return; }
-            handBack();
+            if (!a || a.deleted) return;
+            if (a === w) handBack(); else if (!mine(a)) last = a;
         });
-        if (workspace.activeWindow === w) handBack();   // pencere eşlenirken odağı almışsa geri ver
-        w.interactiveMoveResizeFinished.connect(report);
-        send({kind: 'guard', ok: true, nonce: req.nonce});
+        workspace.windowAdded.connect(attach);
+        if (found.length > 0) attach(found[0]);
+        else send({kind: 'guard', ok: true, attached: false, nonce: req.nonce});
     }
 })();
 """
@@ -432,7 +457,11 @@ def _write_private_script(path: Path, text: str) -> None:
 
 
 class KWinOrbPlacement(QObject):
-    """Temporary KWin scripts: place (keep-above, skip taskbar/pager/switcher, position) and a resident focus guard that also reports finished drags."""
+    """Temporary KWin scripts for the orb's own window.
+
+    ``guard`` is loaded before the window is shown: it positions the window the moment KWin maps it, hands
+    keyboard focus back and reports finished drags. ``place`` is a one-shot re-position (screen/size changes).
+    """
 
     placed = Signal(dict)
     moved = Signal(dict)
@@ -450,6 +479,16 @@ class KWinOrbPlacement(QObject):
         self._scripts: dict[str, str] = {}          # kind -> loaded script name
         self._script_dir, self._tmp_dir = _create_script_dir()
         self._script_paths: dict[str, Path] = {}
+        self._instance = f"{os.getpid()}_{secrets.token_hex(4)}"
+        self._service = ""
+        self._guard_request: dict | None = None
+        self._guard_tries = 0
+        self._spares: list[tuple[str, Path | None]] = []  # unanswered guard copies that keep their KWin number taken
+        self._guard_timer = QTimer(self)
+        self._guard_timer.setSingleShot(True)
+        self._guard_timer.timeout.connect(self._retry_guard)
+        self._missed_place: dict | None = None      # place asked before KWin had mapped the window
+        self._last_place: dict | None = None
         if self.available:
             self._connect()
 
@@ -463,20 +502,34 @@ class KWinOrbPlacement(QObject):
             return
         self._bus_name = name
         self._bus = bus
+        self._service = bus.baseService()
         self._iface = QDBusInterface("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", bus)
         self._iface.setTimeout(900)
-        # Clean any orphan scripts left behind by an earlier SIGKILL/crash.
-        for fixed_name in _KWIN_SCRIPT_NAMES.values():
+        self._remove_orphans()
+
+    def _remove_orphans(self) -> None:
+        """Unload scripts left behind by a killed Yaver; scripts of any living process are left alone."""
+        for path in self._script_dir.glob("yaver_status_orb_*.js"):
+            match = _SCRIPT_FILE_RE.match(path.stem)
+            if match is None or Path(f"/proc/{match.group(1)}").exists():
+                continue
             try:
-                self._iface.call("unloadScript", fixed_name)
+                self._iface.call("unloadScript", path.stem)
+                path.unlink(missing_ok=True)
             except Exception:
                 pass
+
+    def _start_script(self, script_id: int) -> None:
+        from PySide6.QtDBus import QDBusInterface
+        script = QDBusInterface("org.kde.KWin", f"/Scripting/Script{script_id}", "org.kde.kwin.Script", self._bus)
+        script.setTimeout(900)
+        script.call("run")
 
     def _run(self, kind: str, request: dict) -> bool:
         if not self.available or self._iface is None:
             return False
         self._unload(kind)
-        name = _KWIN_SCRIPT_NAMES.get(kind, f"yaver_status_orb_{kind}")
+        name = f"{_KWIN_SCRIPT_NAMES[kind]}_{self._instance}" + (f"{len(self._spares):x}" if self._spares else "")
         try:
             self._iface.call("unloadScript", name)
         except Exception:
@@ -485,28 +538,33 @@ class KWinOrbPlacement(QObject):
         req_payload["nonce"] = self._nonce
         header = ("const req = " + json.dumps(req_payload, ensure_ascii=True) + ";\n"
                   "function send(v) { callDBus(" + ",".join(json.dumps(x) for x in (
-                      self._bus.baseService(), "/YaverStatusOrb", "org.yaverlinux.StatusOrbReceipt", "receive"))
+                      self._service, "/YaverStatusOrb", "org.yaverlinux.StatusOrbReceipt", "receive"))
                   + ", JSON.stringify(v)); }\n")
-        path = self._script_dir / f"{name}_{os.getpid()}.js"
+        path = self._script_dir / f"{name}.js"
         try:
             _write_private_script(path, header + _KWIN_SCRIPT)
         except OSError:
             return False
-        result = self._iface.call("loadScript", str(path), name).arguments()
+        from .agent.kwin_native import script_slot
+        held = script_slot.acquire(timeout=0.3)  # an overlapping read would shift KWin's script numbers
+        try:
+            result = self._iface.call("loadScript", str(path), name).arguments()
+        finally:
+            if held:
+                script_slot.release()
         if not result or not isinstance(result[0], int) or result[0] < 0:
             path.unlink(missing_ok=True)
             return False
         self._scripts[kind] = name
         self._script_paths[kind] = path
-        from PySide6.QtDBus import QDBusInterface
-        script = QDBusInterface("org.kde.KWin", f"/Scripting/Script{result[0]}", "org.kde.kwin.Script", self._bus)
-        script.setTimeout(900)
-        script.call("run")
-        # KWin reads the JS source on loadScript/run; remove the file promptly for guard, or on unload for place.
+        self._start_script(result[0])
         if kind == "place":           # one-shot: unloaded as soon as it reports (or after 1,5 s)
             QTimer.singleShot(1500, lambda k=kind, n=name: self._unload(k, n))
-        else:
-            path.unlink(missing_ok=True)
+        else:                         # KWin has read the source; the empty file only marks the loaded script
+            try:
+                _write_private_script(path, "")
+            except OSError:
+                pass
         return True
 
     def _unload(self, kind: str, expected: str | None = None) -> None:
@@ -530,24 +588,71 @@ class KWinOrbPlacement(QObject):
         kind = data.get("kind")
         if kind == "place":
             self._unload("place")
+            self._missed_place = self._last_place if data.get("matches") == 0 else None
             self.placed.emit(data)
+        elif kind == "guard" and data.get("ok"):
+            self._guard_timer.stop()
+            self._drop_spares()
+            if data.get("attached") and self._missed_place is not None:
+                request, self._missed_place = self._missed_place, None
+                self._run("place", request)
         elif kind == "moved":
             self.moved.emit(data)
 
-    def place(self, fx: float, fy: float, output: str = "") -> bool:
-        return self._run("place", {"action": "place", "pid": os.getpid(), "caption": WINDOW_TITLE,
-                                   "fx": float(fx), "fy": float(fy), "output": str(output or ""),
-                                   "margin": PLACE_MARGIN_PX})
+    def _request(self, action: str, fx: float, fy: float, output: str) -> dict:
+        return {"action": action, "pid": os.getpid(), "caption": WINDOW_TITLE, "fx": float(fx), "fy": float(fy),
+                "output": str(output or ""), "margin": PLACE_MARGIN_PX}
 
-    def guard(self) -> bool:
-        """Resident while the orb window exists: hands keyboard focus back and reports finished drags."""
-        return self._run("guard", {"action": "guard", "pid": os.getpid(), "caption": WINDOW_TITLE,
-                                   "margin": PLACE_MARGIN_PX})
+    def place(self, fx: float, fy: float, output: str = "") -> bool:
+        self._last_place = self._request("place", fx, fy, output)
+        return self._run("place", self._last_place)
+
+    def guard(self, fx: float, fy: float, output: str = "") -> bool:
+        """Load before showing the window; resident until ``stop_guard``."""
+        if not self.available:
+            return False
+        self._guard_request, self._guard_tries = self._request("guard", fx, fy, output), 0
+        return self._load_guard()
+
+    def _load_guard(self) -> bool:
+        # The receipt arrives through the event loop, so arming the timer first cannot miss it.
+        if self._guard_tries < len(GUARD_RETRY_MS):
+            self._guard_timer.start(GUARD_RETRY_MS[self._guard_tries])
+        return self._run("guard", self._guard_request)
+
+    def _retry_guard(self) -> None:
+        self._guard_timer.stop()
+        if self._guard_request is not None:
+            self._guard_tries += 1
+            # KWin numbers a script by how many are loaded: unloading the unanswered copy first would give the next
+            # one the same number, possibly another program's. It stays loaded until a copy answers.
+            name = self._scripts.pop("guard", None)
+            if name:
+                self._spares.append((name, self._script_paths.pop("guard", None)))
+            self._load_guard()
+            if self._guard_tries >= len(GUARD_RETRY_MS):  # last copy: at least put the window in its place
+                self.place(*(self._guard_request[k] for k in ("fx", "fy", "output")))
+                self._drop_spares()
+
+    def _drop_spares(self) -> None:
+        spares, self._spares = self._spares, []
+        for name, path in spares:
+            try:
+                if self._iface is not None:
+                    self._iface.call("unloadScript", name)
+                if path is not None:
+                    path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
     def stop_guard(self) -> None:
+        self._guard_timer.stop()
+        self._drop_spares()
+        self._guard_request = self._missed_place = None
         self._unload("guard")
 
     def close(self) -> None:
+        self.stop_guard()
         for kind in list(self._scripts):
             self._unload(kind)
         for path in list(self._script_paths.values()):
@@ -848,9 +953,9 @@ class StatusOrb(QObject):
         self.bridge.update(shown=True)
         self._evaluate()
         self._update_mask()
+        if not self._placement.guard(*self._saved_position()):     # KWin puts it in place as soon as it is mapped
+            QTimer.singleShot(60, self._place)
         win.show()
-        QTimer.singleShot(60, self._place)
-        QTimer.singleShot(120, self._placement.guard)
 
     def _destroy_window(self) -> None:
         win, self._window = self._window, None
@@ -890,13 +995,17 @@ class StatusOrb(QObject):
             getattr(screen, sig).connect(lambda *_: self._screen_timer.start())
         self._screen_timer.start()
 
-    def _place(self) -> None:
-        if self._window is None:
-            return
+    def _saved_position(self) -> tuple[float, float, str]:
         pos = self._pref("statusOrbPosition")
         fx = float(pos.get("fx", 1.0)) if isinstance(pos.get("fx", 1.0), (int, float)) else 1.0
         fy = float(pos.get("fy", 1.0)) if isinstance(pos.get("fy", 1.0), (int, float)) else 1.0
-        if self._placement.place(fx, fy, str(pos.get("output", "") or "")):
+        return fx, fy, str(pos.get("output", "") or "")
+
+    def _place(self) -> None:
+        if self._window is None:
+            return
+        fx, fy, output = self._saved_position()
+        if self._placement.place(fx, fy, output):
             return
         if QGuiApplication.platformName() == "xcb":         # X11 lets a client position itself
             screen = self._window.screen() or QGuiApplication.primaryScreen()

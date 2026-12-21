@@ -512,17 +512,18 @@ class TurnStrategyMonitor:
         }
 
     def should_deduplicate_frame(self, capability: str, raw_data: dict[str, Any] | None) -> bool:
-        """Avoid uploading an already delivered overview or an identical region twice."""
+        """Avoid uploading a byte-identical read-only overview or region crop twice.
+
+        Interactive desktop actions (click, type_text, press_key, scroll, run_batch, etc.)
+        always keep their visual feedback so small but meaningful UI changes are never hidden.
+        """
         if not isinstance(raw_data, dict):
             return False
         if raw_data.get("force_image"):
             return False
         if capability == "desktop.inspect_region" and raw_data.get("crop_image_digest"):
             sig = "crop:" + str(raw_data["crop_image_digest"])
-        elif capability.startswith("desktop."):
-            if raw_data.get("frame_changed_vs_previous") is False and self.visual_images_sent > 0:
-                self.deduplicated_images += 1
-                return True
+        elif capability == "desktop.capture_screen":
             sig = str(raw_data.get("frame_signature") or "").strip()
         else:
             return False
@@ -533,13 +534,16 @@ class TurnStrategyMonitor:
 
     def record_sent_image(self, capability: str, raw_data: dict[str, Any] | None) -> None:
         self.visual_images_sent += 1
+        if capability != "desktop.inspect_region":
+            # Only the last screen the model saw counts: after click -> B, a return to screen A is news again.
+            self.sent_frame_signatures = {s for s in self.sent_frame_signatures if s.startswith("crop:")}
         if not isinstance(raw_data, dict):
             return
-        if capability.startswith("desktop."):
+        if capability == "desktop.capture_screen":
             sig = str(raw_data.get("frame_signature") or "").strip()
             if sig:
                 self.sent_frame_signatures.add(sig)
-        if capability == "desktop.inspect_region" and raw_data.get("crop_image_digest"):
+        elif capability == "desktop.inspect_region" and raw_data.get("crop_image_digest"):
             self.sent_frame_signatures.add("crop:" + str(raw_data["crop_image_digest"]))
 
     @property
@@ -812,6 +816,39 @@ class TurnStrategyMonitor:
         chain_block = self._consecutive_identical_guard(cap, digest_str, read_only)
         if chain_block is not None:
             return chain_block
+        if not read_only:
+            _nav_names = frozenset({"tab", "shift+tab", "iso_left_tab", "up", "down", "left", "right"})
+            consec_nav = int(getattr(self, "consecutive_nav_keys", 0) or 0)
+            if consec_nav >= 8:
+                p = params if isinstance(params, dict) else {}
+                wants_nav = False
+                if cap == "desktop.press_key":
+                    wants_nav = str(p.get("key") or "").strip().casefold().replace(" ", "") in _nav_names
+                elif cap == "desktop.run_batch":
+                    bsteps = p.get("steps") if isinstance(p.get("steps"), list) else []
+                    nav_cnt = sum(
+                        1 for s in bsteps if isinstance(s, dict)
+                        and str(s.get("action") or "").strip().lower() == "press_key"
+                        and str((s.get("args") or {}).get("key") or "").strip().casefold().replace(" ", "") in _nav_names
+                    )
+                    has_direct = any(
+                        isinstance(s, dict) and str(s.get("action") or "").strip().lower()
+                        in ("get_app_state", "perform_action", "set_value", "click")
+                        for s in bsteps
+                    )
+                    wants_nav = nav_cnt >= 2 and not has_direct
+                if wants_nav:
+                    self.breaker_trips += 1
+                    msg = (
+                        f"Ardışık {consec_nav} yön/Tab tuşu gönderildi; kör klavye gezinmesi durduruldu. "
+                        "Önce erişilebilirlik ağacını oku (`desktop.get_app_state`) ve `desktop.perform_action`/`desktop.set_value` "
+                        "kullan ya da ekran görüntüsünden hedefi `desktop.click` ile doğrudan tıkla."
+                    )
+                    return {
+                        "ok": False, "verified": False, "not_executed": True, "repetition_blocked": True,
+                        "safe_alternatives": ["desktop.get_app_state", "desktop.perform_action", "desktop.click"],
+                        "error": msg, "summary": msg,
+                    }
         if read_only or not cap.startswith("desktop.") or not arguments_digest:
             return None
         sig = (cap, str(arguments_digest))
@@ -856,6 +893,18 @@ class TurnStrategyMonitor:
         if cap == "task.update_plan":
             self.update_plan(data.get("steps"), data.get("hypotheses"))
             return ""
+
+        if cap in ("desktop.get_app_state", "desktop.perform_action", "desktop.set_value", "desktop.click", "desktop.open_url") or cap.startswith("browser."):
+            if bool(data.get("ok", True)):
+                self.consecutive_nav_keys = 0
+        elif cap == "desktop.run_batch" and bool(data.get("ok", True)):
+            nks = int(data.get("nav_keys_sent") or 0)
+            if nks > 0:
+                self.consecutive_nav_keys = int(getattr(self, "consecutive_nav_keys", 0) or 0) + nks
+            else:
+                self.consecutive_nav_keys = 0
+        elif cap == "desktop.run_batch" and any(isinstance(s, dict) and s.get("nav_key_loop_detected") for s in (data.get("steps") or ())):
+            self.consecutive_nav_keys = max(int(getattr(self, "consecutive_nav_keys", 0) or 0), 8)
 
         if cap in self._OBSERVATION_CAPS and bool(data.get("ok", True)):
             # A fresh observation re-arms one more attempt for each input held by the breaker.

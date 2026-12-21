@@ -228,15 +228,19 @@ class _Link:
                        **(extra or {}))
             script = Path(self.dir) / "presence.qml"
             script.write_text(qml.replace("__REQ__", json.dumps(req)), encoding="utf-8")
-            for _attempt in range(3):
+            for attempt in range(3):
                 with kwin_native.script_slot:
                     loaded = self.scripting.call("loadDeclarativeScript", str(script), self.plugin).arguments()
                     if not loaded or type(loaded[0]) is not int or loaded[0] < 0:
                         raise RuntimeError("KWin script unavailable")
                     QDBusInterface(KWIN, f"/Scripting/Script{loaded[0]}", "org.kde.kwin.Script", self.bus).call("run")
                 try:
-                    kwin_native.snapshot()  # another program's script may have shifted the numbering
-                    break
+                    kwin_native.snapshot()
+                    # Another program's script may have shifted the numbering. Yaver reads on regardless, but other
+                    # clients would time out, so move the marker; never drop it for that alone.
+                    if attempt == 2 or not kwin_native.numbering_shifted():
+                        break
+                    self.scripting.call("unloadScript", self.plugin)
                 except (TimeoutError, kwin_native.NativeUnavailable):
                     self.scripting.call("unloadScript", self.plugin)
             else:
@@ -286,6 +290,7 @@ class ControlPresence:
         self._thread: threading.Thread | None = None
         self._workers: list[threading.Thread] = []
         self._failures = 0
+        self._sacrificed_until = float("-inf")
         self.on_takeover: Callable[[str], None] | None = None
 
     @property
@@ -312,7 +317,8 @@ class ControlPresence:
             self._state = state
             if self._judge is None:
                 from PySide6.QtCore import QCoreApplication
-                if self._failures >= 2 or not self._available() or QCoreApplication.instance() is None:
+                if (self._failures >= 2 or now < self._sacrificed_until
+                        or not self._available() or QCoreApplication.instance() is None):
                     return
                 self._judge = MotionJudge(now, self._requested)
                 self._stop = threading.Event()
@@ -417,6 +423,8 @@ class ControlPresence:
         watch: list[Any] = []
         try:
             link = self._link_factory(self._samples)
+            with self._lock:
+                self._failures = 0
             try:
                 watch = [self._activity_factory()]
                 with self._lock:
@@ -475,15 +483,17 @@ class ControlPresence:
         with self._lock:
             self._requested = self._clock()
             self._taken_at = None
+            self._failures = 0
+            self._sacrificed_until = float("-inf")
             self._judge = self._keys = self._devices = None
             self._stop.set()
 
     def sacrifice(self) -> bool:
-        """Window reads failed while the marker is shown: remove it so the V3 path survives."""
+        """Window reads failed while the marker is shown: pause it briefly so the V3 path survives."""
         with self._lock:
             if self._judge is None:
                 return False
-            self._failures = 2
+            self._sacrificed_until = self._clock() + 30.0
             self._judge = self._keys = self._devices = None
             self._stop.set()
             thread = self._thread

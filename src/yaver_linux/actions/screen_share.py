@@ -153,6 +153,7 @@ class ScreenCastTransport(QtPortalTransport):
         self.portal_version = 0
         self.restore_attempted = False
         self._active_restore_record = None
+        self._backend_owner = ''
         self._portal_watcher = QDBusServiceWatcher(
             self.SERVICE, self.bus, QDBusServiceWatcher.WatchForOwnerChange, self,
         )
@@ -164,8 +165,9 @@ class ScreenCastTransport(QtPortalTransport):
 
     @Slot()
     def closed(self):
-        # KDE ended the session. Do not let the next task silently reopen that authorization.
-        if self._active_restore_record is not None:
+        # The owner ended the session in KDE. Do not let the next task silently reopen that authorization.
+        from .screen_restore import closed_by_owner
+        if self._active_restore_record is not None and closed_by_owner(self.bus, self._backend_owner):
             self._active_restore_record.forget()
         super().closed()
 
@@ -203,7 +205,9 @@ class ScreenCastTransport(QtPortalTransport):
             return False
         record = store.remote_desktop() if combined else store
         if record.save(unpack_dbus(data.get('restore_token', ''))):
+            from .screen_restore import portal_backend_owner
             self._active_restore_record = record
+            self._backend_owner = portal_backend_owner(self.bus) or ''
             return True
         return False
 
@@ -988,12 +992,12 @@ class ScreenShareSession(PortalSession):
         stream = getattr(self, '_live_stream', None)
         return int(stream.seq) if stream is not None else 0
 
-    def settled_frame(self, *, cancel=None):
+    def settled_frame(self, *, wait_timeout_s: float = 0.06, cancel=None):
         """The buffered frame if the shared screen is still and it is current; None otherwise."""
         stream = getattr(self, '_live_stream', None)
         if not self.active or self.locked or self.fd < 0 or stream is None:
             return None
-        return stream.settled_frame(cancel=cancel)
+        return stream.settled_frame(wait_timeout_s=wait_timeout_s, cancel=cancel)
 
     def latest_frame(self, *, max_age_s: float = 1.0, wait_after_seq: int | None = None, wait_timeout_s: float = 0.45, cancel=None):
         """Return (seq, ts_mono, raw_bytes) from the continuous local PipeWire buffer if running."""

@@ -41,6 +41,23 @@ def _portal_owner(bus):
     return reply.value() if reply.isValid() else ''
 
 
+def portal_backend_owner(bus) -> str | None:
+    """Unique bus name of the running KDE portal backend, '' when it is not running, None when the bus cannot say."""
+    interface = bus.interface() if bus is not None else None
+    if interface is None:
+        return None
+    reply = interface.serviceOwner('org.freedesktop.impl.portal.desktop.kde')
+    if reply.isValid():
+        return reply.value()
+    return '' if reply.error().name() == 'org.freedesktop.DBus.Error.NameHasNoOwner' else None
+
+
+def closed_by_owner(bus, backend_at_start: str) -> bool:
+    """Whether a Closed signal is a revocation. A crashed, restarted or logged-out backend closes the session too;
+    discarding the handle then would ask the owner again for a permission they never withdrew."""
+    return not backend_at_start or portal_backend_owner(bus) in (None, backend_at_start)
+
+
 def _identity_accepted(reply) -> bool:
     """True when this connection carries our application ID, whoever registered it.
 
