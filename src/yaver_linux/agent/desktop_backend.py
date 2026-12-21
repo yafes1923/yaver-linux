@@ -4941,6 +4941,7 @@ class DesktopBackendAdapter:
         intensity: str = "normal",
         browse_seconds: float = 0.0,
         app_id: str = "",
+        window_id: int | None = None,
         coordinate_space: str = "logical",
         capture_after: bool | None = False,
         cancel_event=None,
@@ -5184,7 +5185,7 @@ class DesktopBackendAdapter:
                 out["height"] = after_prep.get("height", 0)
             return out
         res = self._run_portal_input(
-            scroll, app_id=eff_app, cancel_event=cancel_event,
+            scroll, app_id=eff_app, window_id=window_id, cancel_event=cancel_event,
             coordinates=bool(x is not None and y is not None),
         )
         return self._with_after_image(res, capture_after, settle_s=0.05, cancel_event=cancel_event)
@@ -6824,6 +6825,7 @@ class DesktopBackendAdapter:
                         "pages": {"type": "integer", "minimum": 1, "maximum": 10},
                         "steps": {"type": "integer", "minimum": 1, "maximum": 120},
                         "app_id": {"type": "string", "maxLength": 120},
+                        "window_id": {"type": "integer", "minimum": 1},
                         "coordinate_space": {"type": "string", "enum": ["logical", "global", "image"]},
                         "capture_after": {"type": "boolean"},
                     },
@@ -6838,6 +6840,7 @@ class DesktopBackendAdapter:
                     pages=int(p.get("pages", 1)),
                     steps=p.get("steps"),
                     app_id=str(p.get("app_id", "")),
+                    window_id=p.get("window_id"),
                     coordinate_space=str(p.get("coordinate_space", "logical")),
                     capture_after=p.get("capture_after"),
                     cancel_event=h.cancel_event,

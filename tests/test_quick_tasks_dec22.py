@@ -96,7 +96,8 @@ class TypeTextWindowTests(unittest.TestCase):
         adapter = DesktopBackendAdapter()
         registry = CapabilityRegistry()
         adapter.register_capabilities(registry)
-        self.assertIn("window_id", registry.get("desktop.type_text").input_schema["properties"])
+        for name in ("type_text", "scroll", "click", "hover", "press_key", "paste_image"):
+            self.assertIn("window_id", registry.get(f"desktop.{name}").input_schema["properties"], name)
         with patch.object(adapter, "_run_portal_input", return_value={"ok": True}) as run:
             adapter.portal_type_text(text="merhaba", app_id="brave-browser", window_id=42)
         self.assertEqual(run.call_args.kwargs["window_id"], 42)

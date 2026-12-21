@@ -35,6 +35,7 @@ DOMAIN_GUIDES: dict[str, tuple[tuple[str, ...], str]] = {
             "klavye+pano (`Ctrl+A`, `Ctrl+C`, `clipboard_read` → `files_write_text`) ile yedekle, doğrula ve devam et. Diskteki düzenleme "
             "pencere içeriğini kanıtlamaz; açık pencereyle karşılaştır, dış değişiklikte kaydedilmemiş düzenlemeleri koru. Güvenli Yeniden "
             "Yükle ile aynı hedefte metni yeniden oku; benzer başlıklı başka pencereyi kanıt sayma. Tarayıcı editöründe önce DOM/AT-SPI. "
+            "Taslakta 'son paragraf', son düz yazı paragrafıdır; görsel, açıklaması ve kaynak satırı değildir. "
             "Taslağın başlık, kalın yazı, liste, kod ve bağlantı biçimini düz metne indirgeme. Zengin metni `desktop_type_text(html=...)` veya XenForo/BBCode editörlerinde doğrudan BBCode "
             "(`[SIZE=5][B][COLOR=#0ea5e9]Başlık[/COLOR][/B][/SIZE]`, `[CODE=bash]...[/CODE]`, `[IMG]https://...[/IMG]`, `[URL=...]...[/URL]`) "
             "ile sun; `html_offered` önizleme kanıtı değildir. Paylaşım etkin ama kare gelmiyorsa yeniden paylaşım onayı isteme. Biçim "

@@ -223,6 +223,35 @@ class CodexLifecycleTests(unittest.TestCase):
             cancel.assert_called_once()
             abort.assert_called_once()
 
+    def test_completely_silent_turn_is_sent_again_once_but_a_thinking_one_is_left_alone(self):
+        p = self.provider
+        payload = {"text": "merhaba", "model": "m", "image_url": "", "image_urls": [], "scope": "chat"}
+
+        def silent(**state):
+            p.busy, p.turn_id, p._turn_started_mono, p._active_thread_id = True, "t1", 100.0, "eski"
+            p._threads["chat"] = "eski"
+            p._last_send_payload = dict(payload)
+            p._got_turn_activity = p._turn_alive = p._cancel_requested = p._fresh_thread_retry_done = False
+            for name, value in state.items():
+                setattr(p, name, value)
+
+        with patch.object(p, "send") as send, patch.object(p, "_request") as request, patch.object(p, "_abort") as abort:
+            def at(now):
+                with patch("yaver_linux.providers.codex.time.monotonic", return_value=now):
+                    p._timeouts()
+            silent(); at(110.0)
+            for state in ({"_turn_alive": True}, {"_got_turn_activity": True}, {"_cancel_requested": True},
+                          {"_fresh_thread_retry_done": True}):
+                silent(**state); at(130.0)
+            send.assert_not_called()
+            silent(); at(130.0)
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[0], "merhaba")
+            self.assertTrue(send.call_args.kwargs["_is_fresh_retry"])
+            self.assertEqual(request.call_args.args[0], "turn/interrupt")
+            self.assertNotIn("chat", p._threads)
+            abort.assert_not_called()
+
     def test_unexpected_exit_fails_active_turn_and_clears_ui_state(self):
         p = self.provider
         p.connect_service()

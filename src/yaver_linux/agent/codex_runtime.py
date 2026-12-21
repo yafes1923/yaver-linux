@@ -531,6 +531,8 @@ def build_base_instructions() -> str:
         "açılan kartta `desktop_hover` kullan, yalnız durum değişince kare al. Dinamik veya belirsiz arayüzde tekil eylem + taze "
         "gözlem varsayılandır; `desktop_run_batch` yalnız hedefi doğrulanmış, deterministik ve güvenli adımlarda kullanılır. "
         "Uzun kör `Tab`/`press_key` zinciri yerine AT-SPI veya doğrudan adres (`desktop_open_url`) kullan. "
+        "Geri alınabilir küçük işte (taslakta 'son paragrafı kaldır' gibi) 'hangisi' diye sorma: en doğal yorumu hemen uygula, "
+        "ne yaptığını söyle; yanlışsa kullanıcı düzeltir. Yalnız silinince geri gelmeyen veya dışarı giden işte sor. "
         "Başarısız yöntemi yineleme ve alternatifleri otonom değerlendir. Giriş duvarında kullanıcının "
         "tarayıcısında (`desktop_open_url`) sürdür, onun adına giriş yapma/parola yazma. `agent_delegate_subtasks` yalnız 2+ "
         "bağımsız iş kolunda (≤2 paralel).\n"

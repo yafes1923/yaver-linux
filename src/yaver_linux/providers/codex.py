@@ -16,6 +16,8 @@ from ..security import safe_auth_url
 from ..time_format import TURKEY_TZ
 
 
+SILENT_TURN_S = 25.0  # the first sign of thinking normally comes within 1-6 s
+
 class CodexProvider(ChatProvider):
     transportLost = Signal()
     _writeOnOwnerThread = Signal(object)
@@ -72,6 +74,7 @@ class CodexProvider(ChatProvider):
         self._turn_started_mono = 0.0
         self._got_first_delta = False
         self._got_turn_activity = False
+        self._turn_alive = False
         self.last_thread_start_ms = 0
         self.last_first_delta_ms = 0
         self.turn_id = ""
@@ -939,6 +942,7 @@ class CodexProvider(ChatProvider):
         self._turn_started_mono = time.monotonic()
         self._got_first_delta = False
         self._got_turn_activity = False
+        self._turn_alive = False
         self._active_agent_item_id = ""
         self._needs_paragraph_sep = False
         self.last_first_delta_ms = 0
@@ -1174,29 +1178,7 @@ class CodexProvider(ChatProvider):
                         and not self._cancel_requested
                         and isinstance(self._last_send_payload, dict)
                     ):
-                        self._fresh_thread_retry_done = True
-                        self.busy = False
-                        self._active_turn_has_dynamic_tools = False
-                        self._in_flight_tool_req_ids.clear()
-                        self.turn_id = ""
-                        self._active_thread_id = ""
-                        retry_args = dict(self._last_send_payload)
-                        self.send(
-                            retry_args["text"],
-                            retry_args["model"],
-                            retry_args["image_url"],
-                            retry_args["image_urls"],
-                            scope=retry_args["scope"],
-                            reasoning_effort=retry_args["reasoning_effort"],
-                            output_schema=retry_args["output_schema"],
-                            dynamic_tools=retry_args["dynamic_tools"],
-                            developer_instructions=retry_args["developer_instructions"],
-                            base_instructions=retry_args["base_instructions"],
-                            web_search_mode=retry_args["web_search_mode"],
-                            turn_context=retry_args["turn_context"],
-                            recovery_context=retry_args["recovery_context"],
-                            _is_fresh_retry=True,
-                        )
+                        self._resend_on_fresh_thread()
                         return
             if status == "completed" and self._threads.get(completed_scope):
                 self._thread_completed_turns[completed_scope] = self._thread_completed_turns.get(completed_scope, 0) + 1
@@ -1214,6 +1196,8 @@ class CodexProvider(ChatProvider):
         elif method == "item/started" and self.busy:
             item = params.get("item", {})
             itype = item.get("type", "")
+            if itype != "userMessage":
+                self._turn_alive = True
             if itype == "agentMessage":
                 item_id = str(item.get("id") or "")
                 if self._text.strip() and not self._text.endswith("\n"):
@@ -1299,6 +1283,35 @@ class CodexProvider(ChatProvider):
         elif b"error loading config" in output or b"failed to load configuration" in output:
             self._startup_hint = "Codex güvenlik yapılandırması yüklenemedi."
 
+    def _resend_on_fresh_thread(self):
+        """Send the same request once more in a new thread. Only for a turn that has done nothing yet."""
+        self._fresh_thread_retry_done = True
+        self.busy = False
+        self._active_turn_has_dynamic_tools = False
+        self._in_flight_tool_req_ids.clear()
+        self.turn_id = ""
+        self._active_thread_id = ""
+        args = dict(self._last_send_payload)
+        self.send(args.pop("text"), args.pop("model"), args.pop("image_url"), args.pop("image_urls"),
+                  _is_fresh_retry=True, **args)
+
+    def _retry_silent_turn(self, now):
+        """The service accepted the turn and then sent nothing at all, not even that it is thinking (seen 2026-12-22:
+        75 s of silence, then a failure, while the next request was answered in 3 s)."""
+        if (self._got_turn_activity or self._turn_alive or self._cancel_requested or self._fresh_thread_retry_done
+                or not (self.busy and self.turn_id and self._turn_started_mono) or not isinstance(self._last_send_payload, dict)
+                or now - self._turn_started_mono < SILENT_TURN_S):
+            return False
+        scope = self._active_scope or "chat"
+        self._request("turn/interrupt", {"threadId": self._active_thread_id or self.thread_id, "turnId": self.turn_id},
+                      lambda _: None, optional=True)
+        for known in (self._threads, self._thread_models, self._thread_tool_fingerprints, self._thread_ws_modes,
+                      self._thread_completed_turns, self._compacting_scopes):
+            known.pop(scope, None)  # late events of the silent thread are dropped by their thread id
+        self.statusChanged.emit("ChatGPT sessiz kaldı; isteği yeniden gönderiyorum…")
+        self._resend_on_fresh_thread()
+        return True
+
     def _startup_timeout(self):
         self._abort("Codex süreç başlatma/sürüm kontrolü zaman aşımına uğradı. Bağlantıyı yeniden başlat.")
 
@@ -1313,6 +1326,8 @@ class CodexProvider(ChatProvider):
                     return
                 if method == "turn/steer":
                     callback(None)
+        if self._retry_silent_turn(now):
+            return
         effort = self._pending_turn_options.get("reasoning_effort")
         first_activity_limit = 120 if effort in ("high", "xhigh") else 75
         if (self.busy and self.turn_id and self._turn_started_mono and not self._got_turn_activity
