@@ -819,6 +819,8 @@ class YaverCoreMcpServer:
         from .policy import PERSONAL_MEMORY_CAPABILITIES
         safe_advice_extra = PERSONAL_MEMORY_CAPABILITIES | frozenset({"automation.create_task", "automation.control_task"})
         for spec in specs:
+            if spec.internal:
+                continue
             if sub_scope is not None:
                 if spec.name == "agent.delegate_subtasks":
                     continue

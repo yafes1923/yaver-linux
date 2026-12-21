@@ -398,6 +398,7 @@ class CapabilitySpec:
     timeout_s: float = 15.0
     source: str = "builtin"
     availability_check: Callable[[], tuple[bool, str]] | None = None
+    internal: bool = False  # Yaver's own local plans use it; it is never offered to a model
 
     def check_available(self) -> tuple[bool, str]:
         if self.availability_check is None:

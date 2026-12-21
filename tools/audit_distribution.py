@@ -58,6 +58,7 @@ EXPECTED_EXECUTABLES = frozenset({
     "kaldir.sh",
     "install.sh",
     "uninstall.sh",
+    "tools/tam_regresyon.sh",
     "tools/yaver-bilgisayar-denetimi",
     "tools/prepare_release.py",
     "tools/yaver_release_pipeline.py",

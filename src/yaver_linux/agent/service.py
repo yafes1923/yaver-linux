@@ -295,6 +295,9 @@ class AgentService(QObject):
         self.interaction.register_capabilities(self.registry)
         self.browser.register_capabilities(self.registry)
         self.media.register_capabilities(self.registry)
+        from .quick_tasks import QuickTasks
+        self.quick_tasks = QuickTasks(self.desktop, self.media)
+        self.quick_tasks.register_capabilities(self.registry)
         self.video_studio.register_capabilities(self.registry)
         self.media_generation.register_capabilities(self.registry)
         self.multi_agent.register_capabilities(self.registry)
@@ -1951,6 +1954,20 @@ class AgentService(QObject):
         return ExecutionPlan(
             plan_id, spec.title_tr, spec.title_tr, self._mode.value,
             (ActionPlanStep('read', capability, spec.title_tr, validated),),
+            spec.risk, time.monotonic(), workspace_root=self.workspace_root,
+        )
+
+    def local_quick_plan(self, text: str, plan_id: str, *, input_control: bool) -> ExecutionPlan | None:
+        """Plan for a short desktop request with one meaning; no model is asked. See `quick_tasks`."""
+        from .quick_tasks import needs_input_control, parse_quick_task
+        task = parse_quick_task(text)
+        if task is None or (needs_input_control(task) and not input_control):
+            return None
+        spec = self.registry.get("desktop.quick_task")
+        validated = self.registry.validate_params("desktop.quick_task", {**task, "instruction": text.strip()[:460]})
+        return ExecutionPlan(
+            plan_id, spec.title_tr, spec.title_tr, self._mode.value,
+            (ActionPlanStep("quick", "desktop.quick_task", spec.title_tr, validated, timeout_s=20.0, max_retries=0),),
             spec.risk, time.monotonic(), workspace_root=self.workspace_root,
         )
 

@@ -41,6 +41,13 @@ def _configure_bounded_cpu_env() -> None:
     os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
 
 
+def _detection_side(png_bytes: bytes) -> int:
+    """Shortest side the text detector works on. Its default, 736, blew a 260x48 button crop up to 3986x736: 430 ms
+    instead of 12, and white words on a red button were missed. Twice the real size reads interface text better."""
+    width, height = (int.from_bytes(png_bytes[i:i + 4], "big") for i in (16, 20))
+    return max(64, min(736, 2 * min(width, height)))
+
+
 def main() -> int:
     _configure_bounded_cpu_env()
     try:
@@ -105,6 +112,9 @@ def main() -> int:
                 except TypeError:
                     engine = RapidOCR()
                 engine_threads = target_threads
+            detector = getattr(engine, "text_det", None)
+            if hasattr(detector, "limit_side_len"):
+                detector.limit_side_len = _detection_side(png_bytes)
             res = engine(png_bytes)
             lines = list(getattr(res, "txts", None) or [])
             scores = list(getattr(res, "scores", None) or [])

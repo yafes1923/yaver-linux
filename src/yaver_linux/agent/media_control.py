@@ -117,9 +117,44 @@ class MprisMediaService:
             "summary": f"Aktif medya oynatıcıları ({len(players)}):\n" + "\n".join(lines),
         }
 
-    def control(self, action: str, *, player_filter: str = "") -> dict[str, Any]:
+    def _seek(self, target: dict[str, Any], seconds: float) -> dict[str, Any]:
+        from PySide6.QtDBus import QDBusMessage
+
+        def position() -> float | None:
+            value = self._get_prop(target["service"], self.PLAYER_IFACE, "Position")
+            return float(value) / 1e6 if isinstance(value, (int, float)) else None
+
+        before, at = position(), time.monotonic()
+        rep = self._bus().call(self._seek_message(target["service"], seconds), timeout=2000)
+        if rep.type() == QDBusMessage.MessageType.ErrorMessage:
+            return {"ok": False, "verified": False, "summary": f"{target['identity']} ileri/geri sarmayı desteklemiyor."}
+        moved = None
+        for wait_s in (0.15, 0.25, 0.4):
+            time.sleep(wait_s)
+            after = position()
+            if before is not None and after is not None:
+                played = (time.monotonic() - at) if target["status"] == "Playing" else 0.0
+                moved = after - before - played
+                wanted = max(seconds, -before) if seconds < 0 else seconds
+                if abs(moved - wanted) <= 2.5 or (seconds > 0 and moved > 1.0):
+                    return {"ok": True, "verified": True, "require_verified": True, "title": target["title"], "position_s": round(after),
+                            "summary": f"{target['identity']} {abs(seconds):.0f} saniye {'ileri' if seconds > 0 else 'geri'} sardı (şimdi {after:.0f}. saniye)."}
+        return {"ok": False, "verified": False, "summary": "Sarma komutu gönderildi ama konumun değiştiği doğrulanamadı."}
+
+    def _seek_message(self, service: str, seconds: float):
+        from PySide6.QtCore import QMetaType
+        from PySide6.QtDBus import QDBusArgument, QDBusMessage
+
+        offset = QDBusArgument()
+        offset.add(int(seconds * 1_000_000), QMetaType.Type.LongLong.value)  # a plain Python int would go out as int32
+        msg = QDBusMessage.createMethodCall(service, self.OBJ_PATH, self.PLAYER_IFACE, "Seek")
+        msg.setArguments([offset])
+        return msg
+
+    def control(self, action: str, *, player_filter: str = "", seconds: float = 0) -> dict[str, Any]:
         require_normal_user()
         action_map = {
+            "seek": "Seek",
             "play": "Play",
             "pause": "Pause",
             "play_pause": "PlayPause",
@@ -139,8 +174,12 @@ class MprisMediaService:
                 "error": "Kontrol edilecek aktif MPRIS medya oynatıcısı bulunamadı.",
                 "summary": "Aktif bir medya oynatıcısı (Haruna, mpv, Brave vb.) bulunamadı.",
             }
-        target = players[0]
+        # Several players may be open: act on the one that plays, or for "devam et" on a paused one.
+        order = ("Paused", "Playing") if method == "Play" else ("Playing", "Paused")
+        target = min(players, key=lambda p: order.index(p["status"]) if p["status"] in order else len(order))
         before_status = target["status"]
+        if method == "Seek":
+            return self._seek(target, seconds)
 
         from PySide6.QtDBus import QDBusMessage
         bus = self._bus()
@@ -174,6 +213,7 @@ class MprisMediaService:
             "require_verified": True,
             "service": target["service"],
             "identity": target["identity"],
+            "title": target["title"],
             "action": action,
             "before_status": before_status,
             "after_status": after_status,
@@ -206,7 +246,7 @@ class MprisMediaService:
             CapabilitySpec(
                 name="media.control",
                 title_tr="Medya oynatımını kontrol et",
-                description_tr="MPRIS2 D-Bus üzerinden aktif oynatıcıda oynat, duraklat, durdur, sonraki/önceki işlemlerini uygular ve doğrular.",
+                description_tr="MPRIS2 D-Bus üzerinden aktif oynatıcıda oynat, duraklat, durdur, sonraki/önceki ve `seek` + `seconds` ile ileri/geri sarma işlemlerini uygular ve doğrular.",
                 category="media",
                 risk=RiskLevel.LOW,
                 read_only=False,
@@ -217,12 +257,14 @@ class MprisMediaService:
                     "type": "object",
                     "required": ["action"],
                     "properties": {
-                        "action": {"type": "string", "enum": ["play", "pause", "play_pause", "stop", "next", "previous"]},
+                        "action": {"type": "string", "enum": ["play", "pause", "play_pause", "stop", "next", "previous", "seek"]},
+                        "seconds": {"type": "number", "minimum": -7200, "maximum": 7200},
                         "player": {"type": "string", "maxLength": 80},
                     },
                     "additionalProperties": False,
                 },
-                handler=lambda p, ctx, h: self.control(str(p["action"]), player_filter=str(p.get("player", ""))),
+                handler=lambda p, ctx, h: self.control(
+                    str(p["action"]), player_filter=str(p.get("player", "")), seconds=float(p.get("seconds") or 0)),
                 source="media",
             ),
         ]

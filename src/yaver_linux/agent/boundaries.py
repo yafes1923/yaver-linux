@@ -204,7 +204,7 @@ EDITOR_PAGE_RE = re.compile(
     r"(?i)(?:konu\s+(?:a[çc]|olu[şs]tur)|yeni\s+konu|cevap\s+yaz|(?:new|create|post)\s+(?:a\s+)?(?:new\s+)?(?:thread|topic|post|discussion|issue))")
 PUBLISH_TEXT_RE = re.compile(
     r"(?i)\b(?:(?:konu|cevab|yan[ıi]t|yorum|ileti|mesaj|g[öo]nderi)\w*\s+)?(?:g[öo]nder|yay[ıi][mn]la|payla[şs]|publish)(?!\w)|"
-    r"\b(?:post|submit|create)\s+(?:thread|reply|topic|comment|discussion|issue)\b")
+    r"\b(?:post|submit|create)\s+(?:a\s+)?(?:new\s+)?(?:thread|reply|topic|comment|discussion|issue)\b")
 _EDITOR_SUBMIT_RE = re.compile(r"(?i)\bkonu\w*\s+(?:a[çc]|olu[şs]tur)(?!\w)|\bcevap\s+yaz\b")
 
 

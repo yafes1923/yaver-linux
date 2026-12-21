@@ -1,0 +1,90 @@
+"""Modelsiz kısa masaüstü işleri (2026-12-22): hesap makinesinde bir çarpma 17 sn, bir sekmeye tıklama 15 sn sürüyordu."""
+import unittest
+from unittest import mock
+
+from yaver_linux.agent.quick_tasks import QuickTasks, parse_quick_task
+from yaver_linux.security import PolicyError
+
+
+class ParseTests(unittest.TestCase):
+    def test_natural_forms(self):
+        for text, want in {
+            "Hesap makinesini aç ve 45 çarpı 12 işlemini yap.": {"kind": "calculate", "keys": "45*12", "result": "540"},
+            "hesap makinesini açıp 1250 / 8 hesapla": {"kind": "calculate", "keys": "1250/8", "result": "156,25"},
+            "Hesap makinesinde 2 + 3 çarpı 4 kaç eder?": {"kind": "calculate", "keys": "2+3*4", "result": "14"},
+            "Pull requests sekmesine tıkla": {"kind": "click", "name": "Pull requests", "control": "sekme"},
+            "“Önizleme” düğmesine basar mısın": {"kind": "click", "name": "Önizleme", "control": "dugme"},
+            "ekrandaki Ayarlar menüsüne tıkla": {"kind": "click", "name": "Ayarlar", "control": "menu"},
+            "Videoyu durdur": {"kind": "media", "action": "pause"},
+            "videoyu devam ettir": {"kind": "media", "action": "play"},
+            "videoyu 30 saniye ileri sar": {"kind": "media", "action": "seek", "seconds": 30},
+            "2 dakika geri sar": {"kind": "media", "action": "seek", "seconds": -120},
+            "ileri sar": {"kind": "media", "action": "seek", "seconds": 10},
+            "sonraki şarkıya geç": {"kind": "media", "action": "next"},
+            "Bu pencereyi küçült": {"kind": "window", "action": "minimize"},
+            "pencereyi eski haline getir": {"kind": "window", "action": "restore"},
+            "Kate'i aç ve \"Alışveriş: süt, ekmek\" yaz": {"kind": "type_in_new", "app": "Kate", "text": "Alışveriş: süt, ekmek"},
+        }.items():
+            self.assertEqual(parse_quick_task(text), want, text)
+
+    def test_anything_open_to_interpretation_goes_to_the_model(self):
+        for text in (
+            "Hesap makinesini aç", "hesap makinesini aç ve 5 bölü 0 yap", "hesap makinesini aç ve maaşımın yüzde 18'ini hesapla",
+            "Kate'i aç ve kısa bir şiir yaz", "ilk sekmeye tıkla", "sonraki sekmeye geç", "uygun düğmeye tıkla",
+            "Pull requests sekmesine tıkla ve ilkini oku", "video hakkında bilgi ver", "videoyu durdurmadan sesi kıs",
+            "Bu pencereyi neden küçültemiyorum?", "Issues sekmesine tıklarsam ne olur?",
+        ):
+            self.assertIsNone(parse_quick_task(text), text)
+
+    def test_risky_buttons_are_never_quick(self):
+        for name in ("Gönder", "Konu oluştur", "Yayınla", "Satın al", "Sil", "Hesabı sil", "Giriş yap", "Oturum aç", "Fork",
+                     "Merge pull request", "İzin ver", "Onayla", "Post reply", "Delete", "Ödeme yap", "Dosyayı yükle", "Sepete ekle"):
+            self.assertIsNone(parse_quick_task(f"{name} düğmesine tıkla"), name)
+
+
+class ClickTests(unittest.TestCase):
+    def setUp(self):
+        self.b = mock.MagicMock()
+        self.b.portal_input._stream_position = (0, 0)
+        self.b._find_control_rect.return_value = []
+        self.b._quick_screen_sig.return_value = (None, None)
+        self.b.read_click_target.return_value = {"label": "Kod", "editor": False}
+        self.b.portal_click.return_value = {"ok": True, "state_changed": True}
+        self.q = QuickTasks(mock.MagicMock(desktop_backend=self.b), mock.MagicMock())
+        p = mock.patch("yaver_linux.agent.local_fast_path.app_in_front",
+                       return_value={"window_id": 7, "app_id": "brave-browser", "focused": True})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def click(self):
+        return self.q.run({"kind": "click", "name": "Kod"}, instruction="Kod sekmesine tıkla")
+
+    def test_clicks_the_one_visible_match(self):
+        self.b._find_text_rects.return_value = [[100, 200, 40, 20]]
+        self.assertTrue(self.click()["verified"])
+        self.assertEqual((self.b.portal_click.call_args.kwargs["x"], self.b.portal_click.call_args.kwargs["y"]), (120, 210))
+
+    def test_ambiguous_or_missing_name_is_not_clicked(self):
+        for places in ([], [[1, 1, 9, 9], [50, 50, 9, 9]]):
+            self.b._find_text_rects.return_value = places
+            with self.assertRaises(PolicyError):
+                self.click()
+        self.b.portal_click.assert_not_called()
+
+    def test_a_publishing_control_under_the_point_is_not_clicked(self):
+        self.b._find_text_rects.return_value = [[100, 200, 40, 20]]
+        self.b.read_click_target.return_value = {"label": "Yayınla", "editor": True}
+        with self.assertRaises(PolicyError):
+            self.click()
+        self.b.portal_click.assert_not_called()
+
+    def test_typing_never_goes_into_an_app_that_was_already_open(self):
+        self.q.desktop.resolve_app.return_value = {"ok": True}
+        self.q.desktop.is_running.return_value = {"running": True}
+        with self.assertRaises(PolicyError):
+            self.q.run({"kind": "type_in_new", "app": "Kate", "text": "x y"})
+        self.b.portal_type_text.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

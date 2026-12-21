@@ -7,6 +7,8 @@ selection (`cancelled`), exactly like a normal copy. It never reads anything bey
 
 Run detached: `python -m yaver_linux.agent.clipboard_owner` with a payload on stdin:
   4-byte big-endian JSON length, JSON {"types": [[mime, length], ...]}, then the concatenated bytes.
+With `--reads-fd N` one byte is written to that pipe for every representation another program finished reading, so
+the caller knows when a paste really happened. Secret hints are not counted: clipboard managers read those.
 """
 from __future__ import annotations
 
@@ -73,7 +75,7 @@ def _parse_str(payload: bytes, off: int = 0) -> tuple[str, int]:
     return s, off + 4 + n + ((-n) % 4)
 
 
-def serve(items: list[tuple[str, bytes]]) -> int:
+def serve(items: list[tuple[str, bytes]], reads_fd: int = -1) -> int:
     items = [(m, d) for m, d in items if m and m not in _SKIP_TYPES]
     if not items:
         return 2
@@ -137,6 +139,11 @@ def serve(items: list[tuple[str, bytes]]) -> int:
                         pass
                     finally:
                         os.close(fd)
+                    if reads_fd >= 0 and "passwordmanagerhint" not in mime.casefold():
+                        try:
+                            os.write(reads_fd, b".")
+                        except OSError:
+                            reads_fd = -1  # nobody is waiting any more
             elif obj == source and op == 1:  # cancelled: someone else owns the clipboard now
                 return 0
             elif obj == device and op == 0:
@@ -174,11 +181,12 @@ def main() -> int:
         items = decode_payload(raw)
     except (ValueError, KeyError, struct.error):
         return 2
+    reads_fd = int(sys.argv[2]) if len(sys.argv) == 3 and sys.argv[1] == "--reads-fd" else -1
     if os.fork() != 0:  # Parent returns at once (like wl-copy); the child keeps the selection.
         return 0
     os.setsid()
     try:
-        return serve(items)
+        return serve(items, reads_fd)
     except (OSError, RuntimeError, ConnectionError):
         return 1
 

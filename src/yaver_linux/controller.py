@@ -2929,6 +2929,8 @@ class Controller(QObject):
         local_skill_meta = self._local_skill_pending.pop(plan_id, None)
         if isinstance(local_skill_meta, dict) and hasattr(self._agent, 'learning_bridge'):
             try:
+                if not local_skill_meta.get('slug'):
+                    raise LookupError('Hızlı görev bir beceri değildir; öğrenme istatistiğine yazılmaz.')
                 elapsed_ms = max(1, int((time.monotonic() - float(local_skill_meta.get('started_at') or time.monotonic())) * 1000))
                 self._agent.learning_bridge.record_local_skill_execution(
                     conversation_id=self._conversation_id,
@@ -2953,8 +2955,12 @@ class Controller(QObject):
                         f"{orig_q}\n"
                         f"[Not: Yerel hazır beceri (`{local_skill_meta.get('slug', '')}` / `{local_skill_meta.get('capability', '')}`) "
                         f"tamamlanamadı ({str(text or '')[:180]}). Mevcut araçlarla kök nedenini inceleyip kullanıcıya doğru yanıt ver.]"
+                    ) if local_skill_meta.get('slug') else (
+                        f"{orig_q}\n[Not: Modelsiz kısa yol bunu güvenle yapamadı ({conversational(str(text or ''))[:180]}). "
+                        "İsteği kendi araçlarınla tamamla; kısa yoldan söz etme.]"
                     )
-                    self._messages[self._assistant_index]['text'] = 'Yerel hızlı kontrol tamamlanamadı; yapay zekâ sağlayıcısı ile inceleniyor…'
+                    self._messages[self._assistant_index]['text'] = (
+                        'Yerel hızlı kontrol tamamlanamadı; yapay zekâ sağlayıcısı ile inceleniyor…' if local_skill_meta.get('slug') else 'Yanıt bekleniyor…')
                     self.messagesChanged.emit()
                     self._deliver_model(fallback_prompt, [])
                     return
@@ -9651,6 +9657,18 @@ class Controller(QObject):
                 agent_draft = self._agent.local_convert_plan(text, uuid.uuid4().hex)
             except (OSError, ValueError, PolicyError):
                 agent_draft = None
+            if agent_draft is None:
+                portal = getattr(getattr(self, '_desktop_tasks', None), 'portal', None)
+                try:
+                    agent_draft = self._agent.local_quick_plan(
+                        text, uuid.uuid4().hex,
+                        input_control=bool(getattr(portal, 'active', False) and getattr(portal, 'control_active', False)))
+                except (ValueError, PolicyError):
+                    agent_draft = None
+                if agent_draft is not None:
+                    self._local_skill_pending[agent_draft.plan_id] = {
+                        'slug': '', 'capability': 'desktop.quick_task', 'user_text': text,
+                        'allow_ai_fallback': bool(use_native_unified)}
         if (
             local_route is None
             and local_response is None
