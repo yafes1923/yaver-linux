@@ -120,7 +120,8 @@ class PlanActionFlowTests(unittest.TestCase):
                 launcher.assert_not_called()
                 self.assertEqual(c.actions.preview['state'], 'Onay bekliyor')
                 self.assertEqual(c.actions.history[0]['state'], 'Onay bekliyor')
-                self.assertEqual(c.actions.history[0]['displayState'], 'Bekliyor')
+                self.assertEqual(c.actions.history[0]['displayState'], 'Onay bekliyor')
+                self.assertEqual(c.actions.history[0]['displayStatusKind'], 'pending')
                 # Explicit approval is required to launch (simulated)
                 c.actions._resolve_async = False
                 c.actions.setDesktopAllowed(True)

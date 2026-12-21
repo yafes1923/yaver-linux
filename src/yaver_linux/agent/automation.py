@@ -2912,7 +2912,7 @@ class AutomationService:
         if not enabled and not proactive_enabled and not briefing_enabled:
             return {"changed": False, "reason": "no_enabled_task"}
         if svc_p.is_file() and timer_p.is_file() and "--run-due-jobs" in svc_p.read_text(encoding="utf-8"):
-            if self.systemd_timer_status().get("active"):
+            if not shutil.which("systemctl") or self.systemd_timer_status().get("active"):
                 return {"changed": False, "reason": "installed"}
         status = self.set_systemd_timer_enabled(True)
         return {

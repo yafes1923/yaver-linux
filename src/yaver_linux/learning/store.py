@@ -887,8 +887,6 @@ class LearningStore:
         settings = self.get_settings()
         if not settings["enabled"]:
             return {"ok": False, "reason": "Öğrenme kapalı."}
-        if user_corrected:
-            verified = False
         if outcome_class in ("first_attempt_success", "recovered_success") and not verified:
             outcome_class = "partial"
         clean_goal = strip_internal_prompt_context(goal_signature)

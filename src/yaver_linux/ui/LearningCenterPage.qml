@@ -1719,333 +1719,336 @@ Item {
             // =================================================================
             // ANA SEKME 2: BECERİLER (6 Kategori Grubunda Gösterim)
             // =================================================================
-            UiScrollView {
-                id: skillsScroll
-                objectName: "skillsScrollView"
+            Loader {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                contentWidth: availableWidth
+                active: root.activeTab === 2 && !root.advancedDetailsOpen
+                sourceComponent: UiScrollView {
+                    id: skillsScroll
+                    objectName: "skillsScrollView"
+                    contentWidth: availableWidth
 
-                ColumnLayout {
-                    width: Math.max(0, skillsScroll.availableWidth - 10)
-                    spacing: 12
+                    ColumnLayout {
+                        width: Math.max(0, skillsScroll.availableWidth - 10)
+                        spacing: 12
 
-                    // Arama, ortam bilgisi ve 6 kategori filtresi
-                    SurfaceCard {
-                        objectName: "skillsHeaderCard"
-                        Layout.fillWidth: true
-                        implicitHeight: skHeadCol.implicitHeight + 28
+                        // Arama, ortam bilgisi ve 6 kategori filtresi
+                        SurfaceCard {
+                            objectName: "skillsHeaderCard"
+                            Layout.fillWidth: true
+                            implicitHeight: skHeadCol.implicitHeight + 28
 
-                        ColumnLayout {
-                            id: skHeadCol
-                            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 14 }
-                            spacing: 10
-
-                            Flow {
-                                Layout.fillWidth: true
+                            ColumnLayout {
+                                id: skHeadCol
+                                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 14 }
                                 spacing: 10
-                                Text {
-                                    width: Math.min(parent.width, Math.max(220, parent.width - 210))
-                                    text: "Yaver'in kullandığı beceriler 6 ana kategoride düzenlenir. Zorunlu temel ve korunan beceriler silinemez; yalnızca etkinleştirilebilir veya kapatılabilir."
-                                    color: theme.textSecondary
-                                    font.pixelSize: 12
-                                    wrapMode: Text.WordWrap
-                                    textFormat: Text.PlainText
-                                }
-                                Rectangle {
-                                    implicitWidth: envVerTxt.implicitWidth + 16
-                                    implicitHeight: 24
-                                    radius: 9
-                                    readonly property bool isVer: Boolean(root.envSummary && root.envSummary.verified_on_current_os)
-                                    readonly property color tc: isVer ? theme.success : theme.accent
-                                    color: Qt.rgba(tc.r, tc.g, tc.b, 0.14)
-                                    border.width: 1
-                                    border.color: Qt.rgba(tc.r, tc.g, tc.b, 0.40)
+
+                                Flow {
+                                    Layout.fillWidth: true
+                                    spacing: 10
                                     Text {
-                                        id: envVerTxt
-                                        anchors.centerIn: parent
-                                        text: String((root.envSummary && root.envSummary.verification_badge_tr) || "6 Beceri Kategorisi")
-                                        color: parent.tc
-                                        font.pixelSize: 11
-                                        font.weight: Font.DemiBold
+                                        width: Math.min(parent.width, Math.max(220, parent.width - 210))
+                                        text: "Yaver'in kullandığı beceriler 6 ana kategoride düzenlenir. Zorunlu temel ve korunan beceriler silinemez; yalnızca etkinleştirilebilir veya kapatılabilir."
+                                        color: theme.textSecondary
+                                        font.pixelSize: 12
+                                        wrapMode: Text.WordWrap
                                         textFormat: Text.PlainText
                                     }
-                                }
-                            }
-
-                            UiSearchField {
-                                objectName: "skillsSearchField"
-                                Layout.fillWidth: true
-                                placeholderText: "Becerilerde ara (ör. dosya, tarayıcı, haber, sistem, yedek)..."
-                                text: lrn ? String(lrn.skillSearchQuery || "") : ""
-                                onTextEdited: if (lrn) lrn.setSkillSearchQuery(text)
-                            }
-
-                            Flow {
-                                objectName: "skillCategoryFilterFlow"
-                                Layout.fillWidth: true
-                                spacing: 6
-
-                                TabAction {
-                                    objectName: "skillCat_all"
-                                    text: "Tüm kategoriler"
-                                    selected: root.selectedSkillCategoryKey === "all"
-                                    onClicked: root.selectedSkillCategoryKey = "all"
+                                    Rectangle {
+                                        implicitWidth: envVerTxt.implicitWidth + 16
+                                        implicitHeight: 24
+                                        radius: 9
+                                        readonly property bool isVer: Boolean(root.envSummary && root.envSummary.verified_on_current_os)
+                                        readonly property color tc: isVer ? theme.success : theme.accent
+                                        color: Qt.rgba(tc.r, tc.g, tc.b, 0.14)
+                                        border.width: 1
+                                        border.color: Qt.rgba(tc.r, tc.g, tc.b, 0.40)
+                                        Text {
+                                            id: envVerTxt
+                                            anchors.centerIn: parent
+                                            text: String((root.envSummary && root.envSummary.verification_badge_tr) || "6 Beceri Kategorisi")
+                                            color: parent.tc
+                                            font.pixelSize: 11
+                                            font.weight: Font.DemiBold
+                                            textFormat: Text.PlainText
+                                        }
+                                    }
                                 }
 
-                                Repeater {
-                                    model: root.skillCategoryGroups
-                                    delegate: TabAction {
-                                        required property var modelData
-                                        objectName: "skillCat_" + String(modelData.category_key || "")
-                                        text: String(modelData.category_label_tr || "") + " (" + String((modelData.items || []).length) + ")"
-                                        selected: root.selectedSkillCategoryKey === String(modelData.category_key || "")
-                                        onClicked: root.selectedSkillCategoryKey = String(modelData.category_key || "")
+                                UiSearchField {
+                                    objectName: "skillsSearchField"
+                                    Layout.fillWidth: true
+                                    placeholderText: "Becerilerde ara (ör. dosya, tarayıcı, haber, sistem, yedek)..."
+                                    text: lrn ? String(lrn.skillSearchQuery || "") : ""
+                                    onTextEdited: if (lrn) lrn.setSkillSearchQuery(text)
+                                }
+
+                                Flow {
+                                    objectName: "skillCategoryFilterFlow"
+                                    Layout.fillWidth: true
+                                    spacing: 6
+
+                                    TabAction {
+                                        objectName: "skillCat_all"
+                                        text: "Tüm kategoriler"
+                                        selected: root.selectedSkillCategoryKey === "all"
+                                        onClicked: root.selectedSkillCategoryKey = "all"
+                                    }
+
+                                    Repeater {
+                                        model: root.skillCategoryGroups
+                                        delegate: TabAction {
+                                            required property var modelData
+                                            objectName: "skillCat_" + String(modelData.category_key || "")
+                                            text: String(modelData.category_label_tr || "") + " (" + String((modelData.items || []).length) + ")"
+                                            selected: root.selectedSkillCategoryKey === String(modelData.category_key || "")
+                                            onClicked: root.selectedSkillCategoryKey = String(modelData.category_key || "")
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    // 6 kategori grubu
-                    Repeater {
-                        objectName: "skillCategoryGroupsRepeater"
-                        model: root.visibleSkillCategoryGroups
-                        delegate: SurfaceCard {
-                            id: skillGroupCard
-                            required property var modelData
-                            objectName: "skillCategoryGroup_" + String(modelData.category_key || "")
-                            Layout.fillWidth: true
-                            implicitHeight: catGroupCol.implicitHeight + 28
-                            readonly property var groupItems: modelData.items || []
+                        // 6 kategori grubu
+                        Repeater {
+                            objectName: "skillCategoryGroupsRepeater"
+                            model: root.visibleSkillCategoryGroups
+                            delegate: SurfaceCard {
+                                id: skillGroupCard
+                                required property var modelData
+                                objectName: "skillCategoryGroup_" + String(modelData.category_key || "")
+                                Layout.fillWidth: true
+                                implicitHeight: catGroupCol.implicitHeight + 28
+                                readonly property var groupItems: modelData.items || []
 
-                            ColumnLayout {
-                                id: catGroupCol
-                                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 14 }
-                                spacing: 10
+                                ColumnLayout {
+                                    id: catGroupCol
+                                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 14 }
+                                    spacing: 10
 
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    spacing: 8
-                                    Text {
-                                        objectName: "skillCategoryTitle_" + String(modelData.category_key || "")
+                                    RowLayout {
                                         Layout.fillWidth: true
-                                        text: String(modelData.category_label_tr || "Beceri Grubu")
-                                        color: theme.text
-                                        font.pixelSize: 15
-                                        font.weight: Font.DemiBold
+                                        spacing: 8
+                                        Text {
+                                            objectName: "skillCategoryTitle_" + String(modelData.category_key || "")
+                                            Layout.fillWidth: true
+                                            text: String(modelData.category_label_tr || "Beceri Grubu")
+                                            color: theme.text
+                                            font.pixelSize: 15
+                                            font.weight: Font.DemiBold
+                                            wrapMode: Text.WordWrap
+                                            textFormat: Text.PlainText
+                                        }
+                                        Text {
+                                            text: String(skillGroupCard.groupItems.length) + " beceri"
+                                            color: theme.muted
+                                            font.pixelSize: 11
+                                            textFormat: Text.PlainText
+                                        }
+                                    }
+
+                                    Text {
+                                        visible: skillGroupCard.groupItems.length === 0
+                                        Layout.fillWidth: true
+                                        text: "Bu kategoride mevcut filtreye uyan beceri yok."
+                                        color: theme.muted
+                                        font.pixelSize: 12
                                         wrapMode: Text.WordWrap
                                         textFormat: Text.PlainText
                                     }
-                                    Text {
-                                        text: String(skillGroupCard.groupItems.length) + " beceri"
-                                        color: theme.muted
-                                        font.pixelSize: 11
-                                        textFormat: Text.PlainText
-                                    }
-                                }
 
-                                Text {
-                                    visible: skillGroupCard.groupItems.length === 0
-                                    Layout.fillWidth: true
-                                    text: "Bu kategoride mevcut filtreye uyan beceri yok."
-                                    color: theme.muted
-                                    font.pixelSize: 12
-                                    wrapMode: Text.WordWrap
-                                    textFormat: Text.PlainText
-                                }
+                                    Repeater {
+                                        model: skillGroupCard.groupItems
+                                        delegate: Rectangle {
+                                            id: skillItemCard
+                                            required property var modelData
+                                            readonly property string skId: String(modelData.id || modelData.slug || "")
+                                            readonly property string protTier: String(modelData.protection_tier || (modelData.is_bundled ? "core" : "personal")).toLowerCase()
+                                            readonly property bool canDeleteSkill: Boolean(modelData.can_delete) && protTier !== "core" && protTier !== "mandatory" && protTier !== "protected" && !Boolean(modelData.is_bundled)
+                                            readonly property bool isSkillEnabled: (typeof modelData.enabled === "boolean") ? modelData.enabled : (modelData.status === "active")
 
-                                Repeater {
-                                    model: skillGroupCard.groupItems
-                                    delegate: Rectangle {
-                                        id: skillItemCard
-                                        required property var modelData
-                                        readonly property string skId: String(modelData.id || modelData.slug || "")
-                                        readonly property string protTier: String(modelData.protection_tier || (modelData.is_bundled ? "core" : "personal")).toLowerCase()
-                                        readonly property bool canDeleteSkill: Boolean(modelData.can_delete) && protTier !== "core" && protTier !== "mandatory" && protTier !== "protected" && !Boolean(modelData.is_bundled)
-                                        readonly property bool isSkillEnabled: (typeof modelData.enabled === "boolean") ? modelData.enabled : (modelData.status === "active")
+                                            objectName: "skillCard_" + skId
+                                            Layout.fillWidth: true
+                                            implicitHeight: skItemCol.implicitHeight + 24
+                                            radius: 12
+                                            color: theme.surfaceAlt
+                                            border.width: 1
+                                            border.color: isSkillEnabled ? theme.border : theme.borderSubtle
 
-                                        objectName: "skillCard_" + skId
-                                        Layout.fillWidth: true
-                                        implicitHeight: skItemCol.implicitHeight + 24
-                                        radius: 12
-                                        color: theme.surfaceAlt
-                                        border.width: 1
-                                        border.color: isSkillEnabled ? theme.border : theme.borderSubtle
-
-                                        ColumnLayout {
-                                            id: skItemCol
-                                            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
-                                            spacing: 8
-
-                                            RowLayout {
-                                                Layout.fillWidth: true
+                                            ColumnLayout {
+                                                id: skItemCol
+                                                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
                                                 spacing: 8
 
-                                                ColumnLayout {
+                                                RowLayout {
                                                     Layout.fillWidth: true
-                                                    spacing: 3
-                                                    Text {
+                                                    spacing: 8
+
+                                                    ColumnLayout {
                                                         Layout.fillWidth: true
-                                                        text: String(modelData.name || modelData.title_tr || "Beceri")
-                                                        color: theme.text
-                                                        font.pixelSize: 14
-                                                        font.weight: Font.DemiBold
-                                                        wrapMode: Text.WordWrap
-                                                        textFormat: Text.PlainText
+                                                        spacing: 3
+                                                        Text {
+                                                            Layout.fillWidth: true
+                                                            text: String(modelData.name || modelData.title_tr || "Beceri")
+                                                            color: theme.text
+                                                            font.pixelSize: 14
+                                                            font.weight: Font.DemiBold
+                                                            wrapMode: Text.WordWrap
+                                                            textFormat: Text.PlainText
+                                                        }
+                                                    }
+
+                                                    Rectangle {
+                                                        implicitWidth: skProtLbl.implicitWidth + 12
+                                                        implicitHeight: 22
+                                                        radius: 8
+                                                        readonly property color ptc: skillItemCard.protTier === "core"
+                                                            ? theme.info
+                                                            : (skillItemCard.protTier === "protected" ? theme.success : theme.accent)
+                                                        color: Qt.rgba(ptc.r, ptc.g, ptc.b, 0.14)
+                                                        border.width: 1
+                                                        border.color: Qt.rgba(ptc.r, ptc.g, ptc.b, 0.38)
+                                                        Text {
+                                                            id: skProtLbl
+                                                            anchors.centerIn: parent
+                                                            text: String(modelData.protection_label_tr || (skillItemCard.protTier === "core" ? "Zorunlu temel" : (skillItemCard.protTier === "protected" ? "Korunan" : "Kişisel")))
+                                                            color: parent.ptc
+                                                            font.pixelSize: 11
+                                                            font.weight: Font.DemiBold
+                                                            textFormat: Text.PlainText
+                                                        }
+                                                    }
+
+                                                    PillSwitch {
+                                                        objectName: "skillToggle_" + skillItemCard.skId
+                                                        checked: skillItemCard.isSkillEnabled
+                                                        enabled: modelData.integrity_ok !== false
+                                                        onToggled: if (lrn) lrn.setSkillEnabled(skillItemCard.skId, checked)
                                                     }
                                                 }
 
-                                                Rectangle {
-                                                    implicitWidth: skProtLbl.implicitWidth + 12
-                                                    implicitHeight: 22
-                                                    radius: 8
-                                                    readonly property color ptc: skillItemCard.protTier === "core"
-                                                        ? theme.info
-                                                        : (skillItemCard.protTier === "protected" ? theme.success : theme.accent)
-                                                    color: Qt.rgba(ptc.r, ptc.g, ptc.b, 0.14)
-                                                    border.width: 1
-                                                    border.color: Qt.rgba(ptc.r, ptc.g, ptc.b, 0.38)
-                                                    Text {
-                                                        id: skProtLbl
-                                                        anchors.centerIn: parent
-                                                        text: String(modelData.protection_label_tr || (skillItemCard.protTier === "core" ? "Zorunlu temel" : (skillItemCard.protTier === "protected" ? "Korunan" : "Kişisel")))
-                                                        color: parent.ptc
-                                                        font.pixelSize: 11
-                                                        font.weight: Font.DemiBold
-                                                        textFormat: Text.PlainText
-                                                    }
-                                                }
-
-                                                PillSwitch {
-                                                    objectName: "skillToggle_" + skillItemCard.skId
-                                                    checked: skillItemCard.isSkillEnabled
-                                                    enabled: modelData.integrity_ok !== false
-                                                    onToggled: if (lrn) lrn.setSkillEnabled(skillItemCard.skId, checked)
-                                                }
-                                            }
-
-                                            // Ne yaptığı
-                                            Text {
-                                                Layout.fillWidth: true
-                                                text: String(modelData.plain_summary_tr || modelData.description_tr || "Bu beceri günlük işlemlerinizi hızlandırır.")
-                                                color: theme.textSecondary
-                                                font.pixelSize: 12
-                                                wrapMode: Text.WordWrap
-                                                textFormat: Text.PlainText
-                                            }
-
-                                            // Örnek kullanıcı komutu
-                                            Rectangle {
-                                                visible: Boolean(modelData.example_command_tr)
-                                                Layout.fillWidth: true
-                                                implicitHeight: exCmdTxt.implicitHeight + 14
-                                                radius: 8
-                                                color: theme.codeBg
-                                                border.width: 1
-                                                border.color: theme.borderSubtle
+                                                // Ne yaptığı
                                                 Text {
-                                                    id: exCmdTxt
-                                                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 7 }
-                                                    text: "Örnek komut: " + String(modelData.example_command_tr || "")
-                                                    color: theme.accentSoft
+                                                    Layout.fillWidth: true
+                                                    text: String(modelData.plain_summary_tr || modelData.description_tr || "Bu beceri günlük işlemlerinizi hızlandırır.")
+                                                    color: theme.textSecondary
                                                     font.pixelSize: 12
                                                     wrapMode: Text.WordWrap
                                                     textFormat: Text.PlainText
                                                 }
-                                            }
 
-                                            // Alt eylemler (zorunlu/korunan becerilerde silme düğmesi YOK!)
-                                            Flow {
-                                                Layout.fillWidth: true
-                                                spacing: 8
-
-                                                ActionButton {
-                                                    visible: Boolean(modelData.technical_details_tr || modelData.content_md)
-                                                    compact: true
-                                                    quiet: true
-                                                    text: root.expandedSkillId === skillItemCard.skId ? "Ayrıntıları gizle" : "Ayrıntıları incele"
-                                                    onClicked: root.expandedSkillId = (root.expandedSkillId === skillItemCard.skId ? "" : skillItemCard.skId)
-                                                }
-
-                                                ActionButton {
-                                                    visible: Boolean(modelData.is_evolved)
-                                                    compact: true
-                                                    quiet: true
-                                                    text: "Varsayılana dön"
-                                                    onClicked: root.requestConfirm(
-                                                        "reset_bundled_skill",
-                                                        skillItemCard.skId,
-                                                        "Hazır beceriyi varsayılana döndür",
-                                                        "Bu beceri üzerindeki deneyim geliştirmesi kaldırılıp uygulamayla gelen özgün sürüme dönülecek.",
-                                                        false
-                                                    )
-                                                }
-
-                                                ActionButton {
-                                                    objectName: "approveSkillBtn_" + skillItemCard.skId
-                                                    visible: modelData.status === "candidate" && modelData.integrity_ok !== false
-                                                    compact: true
-                                                    accentFill: true
-                                                    consent: true
-                                                    text: "Beceriyi Onayla"
-                                                    onClicked: root.requestConfirm(
-                                                        "approve_skill",
-                                                        skillItemCard.skId,
-                                                        "Öğrenilmiş beceriyi etkinleştir",
-                                                        "Bu beceri yol gösterici rehber olarak etkinleştirilecek. Güvenlik ve onay kurallarını değiştiremez.",
-                                                        false
-                                                    )
-                                                }
-
-                                                ActionButton {
-                                                    objectName: "deleteSkillBtn_" + skillItemCard.skId
-                                                    visible: skillItemCard.canDeleteSkill
-                                                    compact: true
-                                                    tone: "danger"
-                                                    text: "Sil"
-                                                    onClicked: root.requestConfirm(
-                                                        "delete_skill",
-                                                        skillItemCard.skId,
-                                                        "Kişisel beceriyi kaldır",
-                                                        "Bu kişisel beceri kalıcı olarak kaldırılacak. Öncesinde yerel kurtarma yedeği saklanır.",
-                                                        true
-                                                    )
-                                                }
-                                            }
-
-                                            Rectangle {
-                                                visible: root.expandedSkillId === skillItemCard.skId
-                                                Layout.fillWidth: true
-                                                implicitHeight: skTechCol.implicitHeight + 16
-                                                clip: true
-                                                radius: 8
-                                                color: theme.codeBg
-                                                border.width: 1
-                                                border.color: theme.borderSubtle
-                                                ColumnLayout {
-                                                    id: skTechCol
-                                                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
-                                                    spacing: 6
+                                                // Örnek kullanıcı komutu
+                                                Rectangle {
+                                                    visible: Boolean(modelData.example_command_tr)
+                                                    Layout.fillWidth: true
+                                                    implicitHeight: exCmdTxt.implicitHeight + 14
+                                                    radius: 8
+                                                    color: theme.codeBg
+                                                    border.width: 1
+                                                    border.color: theme.borderSubtle
                                                     Text {
-                                                        visible: Boolean(modelData.technical_details_tr)
-                                                        Layout.fillWidth: true
-                                                        text: String(modelData.technical_details_tr || "")
+                                                        id: exCmdTxt
+                                                        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 7 }
+                                                        text: "Örnek komut: " + String(modelData.example_command_tr || "")
                                                         color: theme.accentSoft
-                                                        font.family: "monospace"
-                                                        font.pixelSize: 11
+                                                        font.pixelSize: 12
                                                         wrapMode: Text.WordWrap
                                                         textFormat: Text.PlainText
                                                     }
-                                                    Text {
-                                                        visible: Boolean(modelData.content_md)
-                                                        Layout.fillWidth: true
-                                                        text: String(modelData.content_md || "")
-                                                        color: theme.textSecondary
-                                                        font.family: "monospace"
-                                                        font.pixelSize: 11
-                                                        wrapMode: Text.WordWrap
-                                                        textFormat: Text.PlainText
+                                                }
+
+                                                // Alt eylemler (zorunlu/korunan becerilerde silme düğmesi YOK!)
+                                                Flow {
+                                                    Layout.fillWidth: true
+                                                    spacing: 8
+
+                                                    ActionButton {
+                                                        visible: Boolean(modelData.technical_details_tr || modelData.content_md)
+                                                        compact: true
+                                                        quiet: true
+                                                        text: root.expandedSkillId === skillItemCard.skId ? "Ayrıntıları gizle" : "Ayrıntıları incele"
+                                                        onClicked: root.expandedSkillId = (root.expandedSkillId === skillItemCard.skId ? "" : skillItemCard.skId)
+                                                    }
+
+                                                    ActionButton {
+                                                        visible: Boolean(modelData.is_evolved)
+                                                        compact: true
+                                                        quiet: true
+                                                        text: "Varsayılana dön"
+                                                        onClicked: root.requestConfirm(
+                                                            "reset_bundled_skill",
+                                                            skillItemCard.skId,
+                                                            "Hazır beceriyi varsayılana döndür",
+                                                            "Bu beceri üzerindeki deneyim geliştirmesi kaldırılıp uygulamayla gelen özgün sürüme dönülecek.",
+                                                            false
+                                                        )
+                                                    }
+
+                                                    ActionButton {
+                                                        objectName: "approveSkillBtn_" + skillItemCard.skId
+                                                        visible: modelData.status === "candidate" && modelData.integrity_ok !== false
+                                                        compact: true
+                                                        accentFill: true
+                                                        consent: true
+                                                        text: "Beceriyi Onayla"
+                                                        onClicked: root.requestConfirm(
+                                                            "approve_skill",
+                                                            skillItemCard.skId,
+                                                            "Öğrenilmiş beceriyi etkinleştir",
+                                                            "Bu beceri yol gösterici rehber olarak etkinleştirilecek. Güvenlik ve onay kurallarını değiştiremez.",
+                                                            false
+                                                        )
+                                                    }
+
+                                                    ActionButton {
+                                                        objectName: "deleteSkillBtn_" + skillItemCard.skId
+                                                        visible: skillItemCard.canDeleteSkill
+                                                        compact: true
+                                                        tone: "danger"
+                                                        text: "Sil"
+                                                        onClicked: root.requestConfirm(
+                                                            "delete_skill",
+                                                            skillItemCard.skId,
+                                                            "Kişisel beceriyi kaldır",
+                                                            "Bu kişisel beceri kalıcı olarak kaldırılacak. Öncesinde yerel kurtarma yedeği saklanır.",
+                                                            true
+                                                        )
+                                                    }
+                                                }
+
+                                                Rectangle {
+                                                    visible: root.expandedSkillId === skillItemCard.skId
+                                                    Layout.fillWidth: true
+                                                    implicitHeight: skTechCol.implicitHeight + 16
+                                                    clip: true
+                                                    radius: 8
+                                                    color: theme.codeBg
+                                                    border.width: 1
+                                                    border.color: theme.borderSubtle
+                                                    ColumnLayout {
+                                                        id: skTechCol
+                                                        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
+                                                        spacing: 6
+                                                        Text {
+                                                            visible: Boolean(modelData.technical_details_tr)
+                                                            Layout.fillWidth: true
+                                                            text: String(modelData.technical_details_tr || "")
+                                                            color: theme.accentSoft
+                                                            font.family: "monospace"
+                                                            font.pixelSize: 11
+                                                            wrapMode: Text.WordWrap
+                                                            textFormat: Text.PlainText
+                                                        }
+                                                        Text {
+                                                            visible: Boolean(modelData.content_md)
+                                                            Layout.fillWidth: true
+                                                            text: String(modelData.content_md || "")
+                                                            color: theme.textSecondary
+                                                            font.family: "monospace"
+                                                            font.pixelSize: 11
+                                                            wrapMode: Text.WordWrap
+                                                            textFormat: Text.PlainText
+                                                        }
                                                     }
                                                 }
                                             }

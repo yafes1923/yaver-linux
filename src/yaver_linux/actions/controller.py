@@ -24,7 +24,7 @@ _TASK_STATE_DISPLAY = {
     'Onay bekliyor': ('Onay bekliyor', 'pending'),
     'Yedek onayı bekliyor': ('Yedek onayı bekliyor', 'pending'),
     'Yetkilendirme bekleniyor': ('Yetkilendirme bekleniyor', 'authorization'),
-    'Planlandı': ('Planlandı', 'queued'),
+    'Planlandı': ('Bekliyor', 'queued'),
     'Seçim bekliyor': ('Seçim bekliyor', 'queued'),
     'Çalışıyor': ('Çalışıyor', 'running'),
 }

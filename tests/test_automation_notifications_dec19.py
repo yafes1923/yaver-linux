@@ -180,7 +180,11 @@ class BackgroundSchedulerEnsureTests(unittest.TestCase):
 
     def test_enabled_task_installs_user_timer_once_and_respects_opt_out(self):
         with tempfile.TemporaryDirectory() as td, \
-             mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(Path(td) / "cfg"), "YAVER_DESKTOP_SIDE_EFFECTS": "1"}), \
+             mock.patch.dict(os.environ, {
+                 "XDG_CONFIG_HOME": str(Path(td) / "cfg"),
+                 "YAVER_DESKTOP_SIDE_EFFECTS": "1",
+                 "YAVER_NO_DESKTOP_SIDE_EFFECTS": "0",
+             }), \
              mock.patch.object(A.shutil, "which", lambda name: None):
             os.environ.pop("YAVER_ISOLATED_PROFILE", None)
             svc = self._svc(td)

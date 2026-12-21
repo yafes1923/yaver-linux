@@ -4328,6 +4328,27 @@ class Controller(QObject):
             self.proactiveChanged.emit()
 
     @Slot(str)
+    def openProactiveItem(self, action_id):
+        if self._closed or not any(item.get('action_id') == action_id for item in self._proactive_items):
+            return
+        action, _, detail = action_id.partition(':')
+        if action == 'resume_checkpoint' and detail:
+            self.resumeTaskCheckpoint(detail)
+            return
+        page = {
+            'open_hardware_page': 'hardware',
+            'open_software_updates': 'software',
+            'open_health_security_page': 'health',
+            'open_automation_deferred': 'automation',
+            'open_automation_run': 'automation',
+            'open_automation_task': 'automation',
+            'open_learning_lesson': 'learning',
+            'suggest_automation': 'automation',
+        }.get(action)
+        if page:
+            self.notificationNavigateRequested.emit(page, '')
+
+    @Slot(str)
     def dismissProactiveItem(self, dedup_key):
         key = str(dedup_key or '').strip()
         if not key:

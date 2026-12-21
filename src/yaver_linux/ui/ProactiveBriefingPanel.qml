@@ -734,7 +734,8 @@ SurfaceCard {
                                 spacing: 8
                                 ActionButton {
                                     objectName: "inspectProactiveBtn"
-                                    text: "İncele"
+                                    text: String(cardItem.modelData.action_id || "").startsWith("resume_checkpoint:")
+                                        ? "Sürdür" : "İncele"
                                     primary: true
                                     compact: true
                                     onClicked: panelRoot.inspectItem(cardItem.modelData)

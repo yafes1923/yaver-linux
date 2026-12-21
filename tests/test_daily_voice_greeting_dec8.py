@@ -400,8 +400,8 @@ class DailyGreetingControllerIntegrationTests(unittest.TestCase):
                 audio.playbackDone.emit()
                 self.app.processEvents()
 
-                # Startup briefing with has_critical=True ALSO bypasses daily greeting cap
-                c._on_startup_briefing_ready({
+                # Guardian notices remain independent from the user's briefing preference.
+                critical_briefing = {
                     "delivered": True,
                     "text_tr": "Kritik güvenlik uyarısı",
                     "spoken_tr": "Kurulu OpenSSH paketini etkileyen kritik güvenlik açığı var.",
@@ -410,7 +410,14 @@ class DailyGreetingControllerIntegrationTests(unittest.TestCase):
                     "force": False,
                     "post_to_chat": False,
                     "date": "2026-12-08",
-                })
+                }
+                c.setStartupBriefingEnabled(False)
+                c._on_startup_briefing_ready(critical_briefing)
+                self.assertEqual(len(tts.submitted), 3)
+
+                # When enabled, a critical briefing bypasses the casual daily greeting cap.
+                c.setStartupBriefingEnabled(True)
+                c._on_startup_briefing_ready(critical_briefing)
                 self.assertEqual(len(tts.submitted), 4)
                 self.assertIn("OpenSSH", tts.submitted[3]["text"])
                 audio.playbackDone.emit()
