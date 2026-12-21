@@ -103,6 +103,10 @@ def main() -> int:
     parser.add_argument("--learning-observation-report", action="store_true",
                         help="24–48 saatlik gerçek kullanım gözlem telemetrisi özetini salt okunur yazdır ve çık")
     parser.add_argument("--profile", type=Path, help="Ayarlar, görevler ve hafıza için ayrı yerel profil dizini")
+    parser.add_argument("--open-page", type=str, default="",
+                        help="Yaver açıldığında veya öne getirildiğinde doğrulanmış hedef sayfayı aç")
+    parser.add_argument("--focus-detail", type=str, default="",
+                        help="Yaver açıldığında doğrulanmış bildirim ayrıntısına odaklan")
     args = parser.parse_args()
     os.umask(0o077)
     project = Path(__file__).resolve().parents[2]
@@ -221,7 +225,15 @@ def _run(args, project: Path, runtime: Path) -> int:
             _translators.append(_tr)
     app._jarvis_translators = _translators
     from PySide6.QtNetwork import QLocalServer, QLocalSocket
+    from .desktop_notifications import (
+        decode_activation_message,
+        encode_activation_message,
+        validate_activation_route,
+    )
     from .desktop_startup import profile_id
+    raw_open_page = str(getattr(args, "open_page", "") or "")
+    raw_focus_detail = str(getattr(args, "focus_detail", "") or "")
+    pending_route = validate_activation_route(raw_open_page, raw_focus_detail) if raw_open_page else None
     socket_name = f"yaver-{os.getuid()}-{profile_id(runtime)}"
     profile_lock = QLockFile(str(runtime / 'app.lock'))
     profile_lock.setStaleLockTime(0)
@@ -231,6 +243,9 @@ def _run(args, project: Path, runtime: Path) -> int:
         socket = QLocalSocket()
         socket.connectToServer(socket_name)
         if socket.waitForConnected(1500):
+            if pending_route is not None:
+                socket.write(encode_activation_message(pending_route[0], pending_route[1]))
+                socket.waitForBytesWritten(500)
             socket.disconnectFromServer()
             return 0
         print("Yaver'in bu profilde açık olan penceresine ulaşılamadı.", file=sys.stderr)
@@ -250,7 +265,7 @@ def _run(args, project: Path, runtime: Path) -> int:
     app.setFont(QFont("Noto Sans", 10))
     from .memory_store import data_directory
     isolated = args.smoke_test or getattr(args, "profile", None) is not None
-    background = automatic and Preferences(runtime).values["startInBackground"]
+    background = automatic and Preferences(runtime).values["startInBackground"] and pending_route is None
     controller = Controller(runtime, auto_connect=not args.smoke_test,
                             memory_directory=runtime / 'personal' if isolated else data_directory(),
                             background_launch=background,
@@ -312,16 +327,41 @@ def _run(args, project: Path, runtime: Path) -> int:
             try:
                 if hasattr(window, "releaseResources"):
                     window.releaseResources()
+                engine.collectGarbage()
                 engine.trimComponentCache()
             except Exception:
                 pass
         controller._release_ui_resources_cb = _release_ui_resources
+        def _apply_activation_route(route_page: str, route_detail: str) -> None:
+            validated = validate_activation_route(route_page, route_detail)
+            if validated is None:
+                return
+            vp, vd = validated
+            controller.tray_indicator.show_window()
+            if hasattr(controller, "openNotificationRoute"):
+                controller.openNotificationRoute(vp, vd)
+            elif hasattr(controller, "notificationNavigateRequested"):
+                controller.notificationNavigateRequested.emit(vp, vd)
+
         def reopen():
             while server.hasPendingConnections():
                 peer = server.nextPendingConnection()
-                peer.deleteLater()
-                controller.tray_indicator.show_window()
+                raw = b""
+                try:
+                    if peer.bytesAvailable() > 0 or peer.waitForReadyRead(120):
+                        raw = bytes(peer.read(512))
+                except Exception:
+                    raw = b""
+                finally:
+                    peer.deleteLater()
+                route = decode_activation_message(raw) if raw else None
+                if route is not None:
+                    _apply_activation_route(route[0], route[1])
+                else:
+                    controller.tray_indicator.show_window()
         server.newConnection.connect(reopen)
+        if pending_route is not None:
+            QTimer.singleShot(150, lambda r=pending_route: _apply_activation_route(r[0], r[1]))
         if not args.smoke_test:
             controller.backgroundResearch.start()
             controller._schedule_heap_trim(1500)

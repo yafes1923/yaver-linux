@@ -1254,7 +1254,7 @@ UiDialog {
                                 Text { text: "Bilgisayar kontrolü ve gizlilik izinleri"; color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold }
                                 UiSwitch {
                                     objectName: "wizardScreenSharingSwitch"
-                                    text: "KDE KDE ekran izniyle ekran paylaşımını kullanmaya izin ver"
+                                    text: "KDE ekran izniyle ekran paylaşımını kullanmaya izin ver"
                                     checked: Boolean(wizard.appBackend && wizard.appBackend.screenSharingAllowed)
                                     onToggled: if (wizard.appBackend) wizard.appBackend.setScreenSharingAllowed(checked)
                                 }

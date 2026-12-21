@@ -167,7 +167,8 @@ def render_daemon_unit(runtime_dir: Path, *, project_root: Path | None = None) -
     return (
         "[Unit]\n"
         "Description=Yaver Muhafız Kesintisiz Arka Plan Koruması\n"
-        "After=graphical-session.target\n\n"
+        "After=graphical-session.target\n"
+        "PartOf=graphical-session.target\n\n"
         "[Service]\n"
         "Type=simple\n"
         f"WorkingDirectory={Path.home()}\n"
@@ -193,7 +194,9 @@ def is_installed_daemon_unit(path: Path) -> bool:
     proj = Path(m.group(1))
     base = Path(m.group(2)) if m.group(2) else proj / ".runtime"
     try:
-        return text == render_daemon_unit(base, project_root=proj)
+        rendered = render_daemon_unit(base, project_root=proj)
+        legacy = rendered.replace("PartOf=graphical-session.target\n", "", 1)
+        return text in (rendered, legacy)
     except Exception:
         return False
 
@@ -261,7 +264,11 @@ def run_guardian_daemon(runtime_dir: Path, *, max_seconds: float | None = None) 
     """Main loop of `yaver --guardian-daemon`."""
     from .guardian import GuardianService, format_alert_tr
     from .automation import send_kde_notification
-    from ..desktop_notifications import desktop_side_effects_allowed
+    from ..desktop_notifications import (
+        HeadlessDbusNotificationRouter,
+        desktop_side_effects_allowed,
+        register_notification_router,
+    )
 
     base = Path(runtime_dir).resolve()
     base.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -276,6 +283,9 @@ def run_guardian_daemon(runtime_dir: Path, *, max_seconds: float | None = None) 
     except BlockingIOError:
         os.close(lock_fd)
         return 0
+
+    default_rt = (Path(__file__).resolve().parents[3] / ".runtime").resolve()
+    notification_router: HeadlessDbusNotificationRouter | None = None
 
     stop_flag = False
 
@@ -383,6 +393,12 @@ def run_guardian_daemon(runtime_dir: Path, *, max_seconds: float | None = None) 
                 _write_heartbeat(force=True)
 
     try:
+        notification_router = HeadlessDbusNotificationRouter(
+            runtime_dir=base,
+            profile_dir=None if base == default_rt else base,
+            start_monitor=desktop_side_effects_allowed(),
+        )
+        register_notification_router(notification_router)
         from .guardian_scan_cache import apply_low_io_and_cpu_priority, assess_system_load_and_thermals
         apply_low_io_and_cpu_priority(nice_inc=12)
         _sync_realtime_from_cfg(guardian.get_config())
@@ -509,6 +525,11 @@ def run_guardian_daemon(runtime_dir: Path, *, max_seconds: float | None = None) 
                     break
                 time.sleep(1.0)
     finally:
+        if notification_router is not None:
+            try:
+                notification_router.close()
+            except Exception:
+                pass
         guardian.close()
         hb_path.unlink(missing_ok=True)
         try:

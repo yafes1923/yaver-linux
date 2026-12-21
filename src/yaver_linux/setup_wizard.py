@@ -604,7 +604,7 @@ def component_catalog(
             "requiresPolkit": False,
             "actionType": "pip_extra",
             "extra": "voice",
-            "manualCommand": "./install.sh --extras voice",
+            "manualCommand": "./kur.sh --extras voice",
         },
         {
             "id": "piper_model",
@@ -635,7 +635,7 @@ def component_catalog(
             "requiresPolkit": False,
             "actionType": "pip_extra",
             "extra": "web",
-            "manualCommand": "./install.sh --extras web",
+            "manualCommand": "./kur.sh --extras web",
         },
         {
             "id": "guardian",
@@ -651,7 +651,7 @@ def component_catalog(
             "requiresPolkit": False,
             "actionType": "pip_extra",
             "extra": "guardian",
-            "manualCommand": "./install.sh --extras guardian",
+            "manualCommand": "./kur.sh --extras guardian",
         },
         {
             "id": "guardian_feeds",
@@ -666,7 +666,7 @@ def component_catalog(
             "installable": True,
             "requiresPolkit": False,
             "actionType": "guardian_feeds",
-            "manualCommand": "./jarvis --update-guardian-feeds",
+            "manualCommand": "./yaver --update-guardian-feeds",
         },
         {
             "id": "desktop_entry",
@@ -713,7 +713,7 @@ def component_catalog(
             "requiresPolkit": False,
             "actionType": "pip_extra",
             "extra": "ocr",
-            "manualCommand": "./install.sh --extras ocr",
+            "manualCommand": "./kur.sh --extras ocr",
         },
         {
             "id": "browser",
@@ -729,7 +729,7 @@ def component_catalog(
             "requiresPolkit": False,
             "actionType": "pip_extra",
             "extra": "browser",
-            "manualCommand": "./install.sh --extras browser",
+            "manualCommand": "./kur.sh --extras browser",
         },
         {
             "id": "computer_use",
@@ -759,7 +759,7 @@ def component_catalog(
             "installable": False,
             "requiresPolkit": False,
             "actionType": "",
-            "manualCommand": "./install.sh --with-pocket",
+            "manualCommand": "./kur.sh --with-pocket",
         },
         {
             "id": "clamav",

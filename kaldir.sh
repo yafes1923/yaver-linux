@@ -38,6 +38,7 @@ ok "Kullanıcı servisleri ve zamanlayıcıları kaldırıldı."
 # 2. KDE menü, otomatik başlatma, kullanıcı bağlantısı ve tüm boyutlardaki simge kayıtlarını kaldır
 rm -f "$YAVER_DATA_HOME/applications/yaver-linux.desktop"
 rm -f "$YAVER_CONFIG_HOME/autostart/yaver-linux.desktop"
+rm -f "$YAVER_CONFIG_HOME/autostart"/yaver-linux-*.desktop
 rm -f "$YAVER_DATA_HOME/icons/hicolor/scalable/apps/yaver-linux.svg"
 for sz in "${YAVER_ICON_SIZES[@]}"; do
   rm -f "$YAVER_DATA_HOME/icons/hicolor/$sz/apps/yaver-linux.png"
@@ -62,7 +63,7 @@ if [[ $TRASH_DATA -eq 1 ]]; then
     fi
   done
 else
-  ok "Kişisel veriler korundu ($YAVER_DATA_DIR)."
+  ok "Kişisel veriler korundu ($YAVER_DATA_DIR ve $ROOT/.runtime)."
 fi
 
 # 4. KWallet ve Polkit bilgilendirmesi (parola/sudo gerektirmez, kullanıcıya listeler)

@@ -147,7 +147,7 @@ info "[İsteğe Bağlı] Sağlayıcı CLI'ları, ClamAV, Polkit yardımcıları 
 have_pkg "clamav" && ok "clamav (Muhafız ek imza motoru)" || { info "clamav kurulu değil (isteğe bağlı; YARA-Forge yerleşiktir)"; SUGGEST_OPT+=(clamav); }
 command -v codex >/dev/null 2>&1 && ok "Codex CLI algılandı (ChatGPT aboneliği ile)" || info "Codex CLI yok (isteğe bağlı)"
 command -v agy >/dev/null 2>&1 && ok "Antigravity ACP (agy) algılandı (Google AI Pro ile)" || info "Antigravity ACP yok (isteğe bağlı; yerel/ücretsiz kullanım da mümkündür)"
-[[ -d "/usr/lib/yaver-linux" ]] && ok "Ayrıcalıklı Polkit yardımcıları kurulu (/usr/lib/yaver-linux)" || info "Ayrıcalıklı Polkit yardımcıları yok (isteğe bağlı; yalnız sistem güncelleme/yönetim görevleri için packaging/polkit üzerinden kurulur)"
+[[ -d "/usr/lib/yaver-linux" ]] && ok "Ayrıcalıklı Polkit yardımcıları kurulu (/usr/lib/yaver-linux)" || info "Ayrıcalıklı Polkit yardımcıları yok (isteğe bağlı; yalnız sistem güncelleme/yönetim görevleri için packaging/ üzerinden kurulur)"
 
 if [[ ${#SUGGEST_REC[@]} -gt 0 ]]; then
   echo; echo "  Önerilen sistem paketleri (kendin çalıştır; Yaver sudo kullanmaz):"
@@ -264,7 +264,7 @@ else
     info "Muhafız arka plan servisi atlandı (--no-services); ilk açılış sihirbazından veya './kur.sh --servisler' ile açılabilir"
   fi
   if [[ $SCHEDULER_SERVICE -eq 1 ]]; then
-    PYTHONPATH="$ROOT/src" "$VENV/bin/python" -c "from pathlib import Path; from yaver_linux.agent.automation import install_systemd_timer as t; r=t(Path('$ROOT/.runtime/actions')); print('  ✓ Zamanlayıcı:', r.get('message_tr', 'etkin'))" || warn "Zamanlayıcı servisi etkinleştirilemedi"
+    PYTHONPATH="$ROOT/src" "$VENV/bin/python" -c "import sys; from pathlib import Path; from yaver_linux.agent.automation import AutomationService; r=AutomationService(Path(sys.argv[1]), agent_service=None).set_systemd_timer_enabled(True); print('  ✓ Zamanlayıcı:', r.get('note_tr') or r.get('message_tr') or 'etkin')" "$ROOT/.runtime/actions" || warn "Zamanlayıcı servisi etkinleştirilemedi"
   else
     info "Zamanlayıcı arka plan servisi atlandı (--no-services)"
   fi
@@ -277,7 +277,7 @@ step "7/7 Kurulum doğrulaması"
 if [[ "${YAVER_SKIP_PIP:-0}" == "1" ]]; then
   PYTHONPATH="$ROOT/src" "$VENV/bin/python" -c "import yaver_linux; print('  ✓ yaver_linux çekirdeği doğrulandı (test modu)')"
 else
-  PYTHONPATH="$ROOT/src" "$VENV/bin/python" -c "import yaver_linux, yaver_linux.agent.guardian, yaver_linux.agent.automation, yaver_linux.agent.yaver_core_mcp, yaver_linux.agent.desktop_backend, yaver_linux.agent.desktop_control; print('  ✓ Yaver çekirdeği, Muhafız, Zamanlayıcı, MCP ve Computer Use modülleri doğrulandı')"
+  PYTHONPATH="$ROOT/src" "$VENV/bin/python" -c "import yaver_linux, yaver_linux.agent.guardian, yaver_linux.agent.automation, yaver_linux.agent.yaver_core_mcp, yaver_linux.agent.desktop_backend, yaver_linux.agent.desktop_control, yaver_linux.video_player_host, yaver_linux.video_player_worker; print('  ✓ Yaver çekirdeği, Muhafız, Zamanlayıcı, MCP, Video Oynatıcı ve Computer Use modülleri doğrulandı')"
 fi
 [[ -x "$ROOT/tools/yaver-bilgisayar-denetimi" ]] && ok "Computer Use başlatıcısı hazır (tools/yaver-bilgisayar-denetimi)"
 [[ -f "$YAVER_DATA_HOME/applications/yaver-linux.desktop" || $DESKTOP -eq 0 ]] && ok "Başlatıcı hazır"

@@ -23,8 +23,11 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
+import sys
 import threading
+import time
 from typing import Any, Callable
 
 _PR_SET_PDEATHSIG = 1
@@ -41,6 +44,7 @@ _SUPPRESSED_NOTIFICATION_CATEGORIES = frozenset({
     "yaver.intermediate",
 })
 _HIGH_SIGNAL_NOTIFICATION_CATEGORIES = frozenset({
+    "security_alert",
     "jarvis.security",
     "jarvis.guardian",
     "jarvis.approval",
@@ -51,6 +55,28 @@ _HIGH_SIGNAL_NOTIFICATION_CATEGORIES = frozenset({
     "jarvis.logs",
 })
 _NOTIFY_ACTION_WAIT_TIMEOUT_S = 90.0
+
+ALLOWED_ACTIVATION_PAGES = frozenset({
+    "overview",
+    "yaver",
+    "health",
+    "security",
+    "automation",
+    "learning",
+    "software",
+    "hardware",
+    "logs",
+    "settings",
+})
+_SAFE_DETAIL_ID_RE = re.compile(r"\A[A-Za-z0-9_.:/-]{0,160}\Z")
+_MAX_ACTIVATION_MESSAGE_BYTES = 512
+_GDBUS_UINT32_RET_RE = re.compile(r"\(\s*(?:uint32\s+)?(\d+)\s*,?\s*\)")
+_GDBUS_ACTION_INVOKED_RE = re.compile(
+    r"org\.freedesktop\.Notifications\.ActionInvoked\s*\(\s*(?:uint32\s+)?(\d+)\s*,\s*['\"]([^'\"]*)['\"]\s*\)"
+)
+_GDBUS_NOTIFICATION_CLOSED_RE = re.compile(
+    r"org\.freedesktop\.Notifications\.NotificationClosed\s*\(\s*(?:uint32\s+)?(\d+)\s*,\s*(?:uint32\s+)?(\d+)\s*\)"
+)
 
 
 def _set_parent_death_signal() -> None:
@@ -230,6 +256,7 @@ def route_for_category(category: str, *, route_page: str = "", detail_id: str = 
     if route_page:
         return {"page": route_page, "detail_id": str(detail_id or ""), "category": category}
     mapping = {
+        "security_alert": "security",
         "jarvis.security": "security",
         "jarvis.guardian": "health",
         "yaver.automation": "automation",
@@ -239,6 +266,138 @@ def route_for_category(category: str, *, route_page: str = "", detail_id: str = 
         "jarvis.logs": "logs",
     }
     return {"page": mapping.get(category, "overview"), "detail_id": str(detail_id or ""), "category": category}
+
+
+def validate_activation_route(page: str, detail_id: str = "") -> tuple[str, str] | None:
+    """Strictly validate a notification activation route (strict page allowlist, safe detail_id only).
+
+    Never allows shell metacharacters, path traversal (`..`), leading option flags, whitespace,
+    or arbitrary commands — only verified UI navigation targets.
+    """
+    if not isinstance(page, str) or page not in ALLOWED_ACTIVATION_PAGES:
+        return None
+    if detail_id is None:
+        detail = ""
+    elif isinstance(detail_id, str):
+        detail = detail_id
+    else:
+        return None
+    if detail:
+        if ".." in detail or detail.startswith("-") or not _SAFE_DETAIL_ID_RE.fullmatch(detail):
+            return None
+    return (page, detail)
+
+
+def encode_activation_message(page: str, detail_id: str = "") -> bytes:
+    """Encode a validated activation route into a bounded JSON packet (<=512 bytes) for QLocalSocket."""
+    validated = validate_activation_route(page, detail_id)
+    if validated is None:
+        raise ValueError("Geçersiz bildirim yönlendirme rotası.")
+    valid_page, valid_detail = validated
+    payload = (
+        json.dumps(
+            {"action": "open_route", "page": valid_page, "detail_id": valid_detail},
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("utf-8")
+        + b"\n"
+    )
+    if len(payload) > _MAX_ACTIVATION_MESSAGE_BYTES:
+        raise ValueError("Bildirim yönlendirme paketi boyut sınırını aşıyor.")
+    return payload
+
+
+def decode_activation_message(raw: bytes) -> tuple[str, str] | None:
+    """Decode and strictly validate a QLocalSocket activation packet (<=512 bytes, action=='open_route')."""
+    if not isinstance(raw, (bytes, bytearray)) or not raw or len(raw) > _MAX_ACTIVATION_MESSAGE_BYTES:
+        return None
+    try:
+        text = bytes(raw).decode("utf-8").strip()
+        if not text:
+            return None
+        data = json.loads(text)
+    except (UnicodeDecodeError, ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if not set(data.keys()).issubset({"action", "page", "detail_id"}):
+        return None
+    if data.get("action") != "open_route":
+        return None
+    return validate_activation_route(data.get("page"), data.get("detail_id", ""))
+
+
+def _activation_socket_candidates(runtime_dir: Path | None = None) -> list[Path]:
+    """Return candidate Unix domain socket paths matching Qt QLocalServer for `runtime_dir`."""
+    from .desktop_startup import profile_id
+
+    effective_rt = Path(runtime_dir).resolve() if runtime_dir is not None else (_REPO_ROOT / ".runtime").resolve()
+    socket_name = f"yaver-{os.getuid()}-{profile_id(effective_rt)}"
+    raw_dirs: list[Path] = [Path(tempfile.gettempdir()), Path("/tmp")]
+    xdg_rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg_rt:
+        raw_dirs.append(Path(xdg_rt))
+    candidates: list[Path] = []
+    seen: set[str] = set()
+    for base_dir in raw_dirs:
+        cand = base_dir / socket_name
+        key = str(cand)
+        if key not in seen:
+            seen.add(key)
+            candidates.append(cand)
+    return candidates
+
+
+def activate_or_launch_yaver_route(
+    page: str,
+    detail_id: str = "",
+    *,
+    runtime_dir: Path | None = None,
+    profile_dir: Path | None = None,
+    popen_factory: Any = None,
+) -> str:
+    """Activate an existing Yaver instance via its QLocalServer Unix socket, or launch Yaver cleanly.
+
+    Returns:
+      - `"rejected"` if `(page, detail_id)` fails strict validation (nothing is sent or launched).
+      - `"activated_existing"` if the running Yaver instance accepted the route over its socket
+        (a second instance is NEVER spawned).
+      - `"launched_new"` if Yaver was closed and a new validated GUI process was started.
+    """
+    validated = validate_activation_route(page, detail_id)
+    if validated is None:
+        return "rejected"
+    valid_page, valid_detail = validated
+    payload = encode_activation_message(valid_page, valid_detail)
+
+    effective_rt = Path(runtime_dir).resolve() if runtime_dir is not None else (
+        Path(profile_dir).resolve() if profile_dir is not None else (_REPO_ROOT / ".runtime").resolve()
+    )
+    for sock_path in _activation_socket_candidates(effective_rt):
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(0.5)
+                sock.connect(str(sock_path))
+                sock.sendall(payload)
+            return "activated_existing"
+        except OSError:
+            continue
+
+    cmd = [sys.executable, "-m", "yaver_linux", "--open-page", valid_page]
+    if valid_detail:
+        cmd.extend(["--focus-detail", valid_detail])
+    if profile_dir is not None:
+        cmd.extend(["--profile", str(Path(profile_dir).resolve())])
+    launcher = popen_factory if callable(popen_factory) else subprocess.Popen
+    launcher(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        shell=False,
+    )
+    return "launched_new"
 
 
 def register_notification_router(router: Any) -> None:
@@ -642,3 +801,282 @@ def create_qt_notification_router(
     router = QtDesktopNotificationRouter(on_activated, parent)
     register_notification_router(router)
     return router
+
+
+def _gvariant_quote(value: str) -> str:
+    """Format a safe GVariant single-quoted string literal (strips control chars, escapes quotes)."""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]", " ", str(value or ""))
+    escaped = cleaned.replace("\\", "\\\\").replace("'", "\\'")
+    return f"'{escaped}'"
+
+
+class HeadlessDbusNotificationRouter:
+    """Lightweight KDE/D-Bus clickable notification router for headless `yaver-muhafiz.service`.
+
+    Sends notifications via `gdbus call ... org.freedesktop.Notifications.Notify` (with `default`
+    action, `desktop-entry=yaver-linux`, `category`, `urgency` byte, and `replaces_id`), tracks
+    returned notification IDs in a bounded map (max 64, TTL 24h), and listens to `ActionInvoked`
+    and `NotificationClosed` via a single background `gdbus monitor` thread bound to parent death.
+    Only notifications originating from this router (registered `nid` with validated route) can
+    activate or launch Yaver; foreign/spoofed D-Bus signals are ignored.
+    """
+
+    def __init__(
+        self,
+        *,
+        runtime_dir: Path | None = None,
+        profile_dir: Path | None = None,
+        activate_cb: Callable[[str, str], Any] | None = None,
+        max_pending: int = 64,
+        ttl_seconds: float = 24.0 * 3600.0,
+        start_monitor: bool = True,
+    ) -> None:
+        self._runtime_dir = Path(runtime_dir).resolve() if runtime_dir is not None else (_REPO_ROOT / ".runtime").resolve()
+        self._profile_dir = Path(profile_dir).resolve() if profile_dir is not None else None
+        self._activate_cb = activate_cb
+        self._max_pending = max(1, int(max_pending))
+        self._ttl_seconds = max(1.0, float(ttl_seconds))
+        self._start_monitor_enabled = bool(start_monitor)
+        self._lock = threading.RLock()
+        self._pending_routes: dict[int, tuple[str, str, float]] = {}
+        self._closed = False
+        self._monitor_proc: subprocess.Popen | None = None
+        self._monitor_thread: threading.Thread | None = None
+        if self._start_monitor_enabled and desktop_side_effects_allowed() and shutil.which("gdbus"):
+            self._ensure_monitor_started()
+
+    def _prune_pending_locked(self, now_ts: float | None = None) -> None:
+        now = time.monotonic() if now_ts is None else now_ts
+        expired = [nid for nid, (_, _, ts) in self._pending_routes.items() if (now - ts) > self._ttl_seconds]
+        for nid in expired:
+            self._pending_routes.pop(nid, None)
+        while len(self._pending_routes) > self._max_pending:
+            oldest_nid = min(self._pending_routes.items(), key=lambda item: item[1][2])[0]
+            self._pending_routes.pop(oldest_nid, None)
+
+    def _record_pending(self, nid: int, page: str, detail_id: str) -> None:
+        if not (0 < nid < 2**32):
+            return
+        validated = validate_activation_route(page, detail_id)
+        if validated is None:
+            return
+        now = time.monotonic()
+        with self._lock:
+            self._pending_routes[nid] = (validated[0], validated[1], now)
+            self._prune_pending_locked(now)
+
+    def _ensure_monitor_started(self) -> None:
+        with self._lock:
+            if self._closed or not self._start_monitor_enabled:
+                return
+            if self._monitor_thread is not None and self._monitor_thread.is_alive():
+                return
+            gdbus_bin = shutil.which("gdbus")
+            if not gdbus_bin:
+                return
+            t = threading.Thread(
+                target=self._monitor_loop,
+                args=(gdbus_bin,),
+                daemon=True,
+                name="yaver-dbus-notify-monitor",
+            )
+            self._monitor_thread = t
+            t.start()
+
+    def _monitor_loop(self, gdbus_bin: str) -> None:
+        cmd = [
+            gdbus_bin,
+            "monitor",
+            "--session",
+            "--dest",
+            "org.freedesktop.Notifications",
+            "--object-path",
+            "/org/freedesktop/Notifications",
+        ]
+        while not self._closed:
+            proc: subprocess.Popen | None = None
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                    preexec_fn=_set_parent_death_signal,
+                )
+                with self._lock:
+                    if self._closed:
+                        try:
+                            proc.terminate()
+                        except OSError:
+                            pass
+                        return
+                    self._monitor_proc = proc
+                if proc.stdout is not None:
+                    for line in proc.stdout:
+                        if self._closed:
+                            break
+                        self.handle_monitor_line(line)
+            except Exception:
+                pass
+            finally:
+                with self._lock:
+                    if self._monitor_proc is proc:
+                        self._monitor_proc = None
+                if proc is not None and proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+            if self._closed:
+                break
+            for _ in range(10):
+                if self._closed:
+                    break
+                time.sleep(0.2)
+
+    def handle_monitor_line(self, line: str) -> bool:
+        """Process one `gdbus monitor` signal line. Returns True if a tracked notification was handled."""
+        if self._closed or not line:
+            return False
+        m_closed = _GDBUS_NOTIFICATION_CLOSED_RE.search(line)
+        if m_closed:
+            nid = int(m_closed.group(1))
+            with self._lock:
+                removed = self._pending_routes.pop(nid, None)
+            return removed is not None
+
+        m_act = _GDBUS_ACTION_INVOKED_RE.search(line)
+        if not m_act:
+            return False
+        nid = int(m_act.group(1))
+        action_key = str(m_act.group(2) or "")
+        if action_key != "default":
+            return False
+        with self._lock:
+            self._prune_pending_locked()
+            entry = self._pending_routes.get(nid)
+        if entry is None:
+            return False
+        validated = validate_activation_route(entry[0], entry[1])
+        if validated is None:
+            return False
+        try:
+            if callable(self._activate_cb):
+                self._activate_cb(validated[0], validated[1])
+            else:
+                activate_or_launch_yaver_route(
+                    validated[0],
+                    validated[1],
+                    runtime_dir=self._runtime_dir,
+                    profile_dir=self._profile_dir,
+                )
+            return True
+        except Exception:
+            return False
+
+    def send(
+        self,
+        title: str,
+        body: str,
+        *,
+        urgency: str = "normal",
+        app_name: str = "Yaver Linux",
+        category: str = "yaver.automation",
+        route: dict[str, str] | None = None,
+        replace_key: str = "",
+    ) -> bool:
+        if self._closed or not desktop_side_effects_allowed():
+            return False
+        urg = urgency if urgency in ("low", "normal", "critical") else "normal"
+        if not notification_category_allowed(category, urgency=urg):
+            return False
+
+        raw_page = str((route or {}).get("page") or "security")
+        raw_detail = str((route or {}).get("detail_id") or "")
+        validated = validate_activation_route(raw_page, raw_detail)
+        if validated is None:
+            validated = validate_activation_route(raw_page, "")
+        if validated is None:
+            validated = ("overview", "")
+
+        gdbus_bin = shutil.which("gdbus")
+        if not gdbus_bin:
+            return False
+
+        if self._start_monitor_enabled:
+            self._ensure_monitor_started()
+
+        icon = jarvis_icon_path()
+        session = _notification_session() if replace_key else ""
+        replaces_id = notification_id_for(replace_key, session=session) if replace_key else 0
+        urg_byte = {"low": 0, "normal": 1, "critical": 2}.get(urg, 1)
+        action_label = "Güvenlik kartını aç" if validated[0] == "security" else "Ayrıntıları aç"
+        actions_arg = f"['default', {_gvariant_quote(action_label)}]"
+        hints_arg = (
+            f"{{'desktop-entry': <'yaver-linux'>, "
+            f"'category': <{_gvariant_quote(category)}>, "
+            f"'urgency': <byte {urg_byte}>}}"
+        )
+        cmd = [
+            gdbus_bin,
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.Notifications",
+            "--object-path",
+            "/org/freedesktop/Notifications",
+            "--method",
+            "org.freedesktop.Notifications.Notify",
+            "--",
+            str(app_name),
+            str(int(replaces_id)),
+            icon,
+            str(title),
+            str(body),
+            actions_arg,
+            hints_arg,
+            "-1",
+        ]
+        try:
+            r = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+                preexec_fn=_set_parent_death_signal,
+            )
+        except Exception:
+            return False
+        if r.returncode != 0:
+            return False
+        m_id = _GDBUS_UINT32_RET_RE.search(r.stdout or "")
+        if m_id:
+            nid = int(m_id.group(1))
+            if 0 < nid < 2**32:
+                self._record_pending(nid, validated[0], validated[1])
+                if replace_key:
+                    remember_notification_id(replace_key, nid, session=session)
+        return True
+
+    def close(self) -> None:
+        self._closed = True
+        unregister_notification_router(self)
+        with self._lock:
+            proc = self._monitor_proc
+            self._monitor_proc = None
+            self._pending_routes.clear()
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
