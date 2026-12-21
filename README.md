@@ -22,6 +22,7 @@
   <a href="#kurulum">Kurulum</a> ·
   <a href="#yapay-zekâ-sağlayıcıları">Sağlayıcılar</a> ·
   <a href="#güvenlik-ve-gizlilik">Güvenlik</a> ·
+  <a href="#katkıda-bulunma-ve-sorun-bildirme">Katkı</a> ·
   <a href="#sürüm-indirme">Sürümler</a>
 </p>
 
@@ -170,9 +171,12 @@ Son kurulum yedeğine dönmek için `./kur.sh --geri-al` kullanın. Masaüstü k
 - Fiziksel mikrofon/hoparlör, KDE Portal ve Polkit onay adımları otomatik testlerle doğrulanamaz; bunları sahibin kendisi denemelidir.
 - Gömülü video oynatıcı Wayland sınırlamaları nedeniyle ayrı pencerede çalışır.
 
-## Sorun Bildirme
+## Katkıda Bulunma ve Sorun Bildirme
 
-Hata ve önerileri [GitHub Issues](https://github.com/yafes1923/yaver-linux/issues) üzerinden bildirebilirsiniz. Lütfen dağıtım, masaüstü, `./kur.sh --check` çıktısı ve hatanın adımlarını ekleyin; **API anahtarı, parola, kişisel dosya yolu veya sohbet içeriği paylaşmayın**. Güvenlik açıkları için [SECURITY.md](SECURITY.md) dosyasındaki yolu izleyin. Ayrıntılar: [SUPPORT.md](SUPPORT.md).
+- **Katkı rehberi:** Kod, belge veya çeviri katkısı göndermeden önce [CONTRIBUTING.md](CONTRIBUTING.md) dosyasını okuyun (güvenlik, gizlilik, `GPL-3.0-or-later` lisans uyumu ve mevcut özelliklerin korunması şartlarını içerir).
+- **Hata bildirimi ve özellik önerisi:** [GitHub Issues](https://github.com/yafes1923/yaver-linux/issues/new/choose) üzerinden uygun şablonu seçin. Lütfen dağıtım, masaüstü, `./kur.sh --check` çıktısı ve hatanın adımlarını ekleyin; **API anahtarı, parola, kişisel dosya yolu veya sohbet içeriği paylaşmayın**.
+- **Güvenlik açıkları:** Herkese açık Issue açmayın; [SECURITY.md](SECURITY.md) dosyasındaki özel bildirim yolunu izleyin.
+- **Destek:** Ayrıntılar için [SUPPORT.md](SUPPORT.md) dosyasına bakın.
 
 ---
 

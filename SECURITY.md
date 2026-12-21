@@ -419,3 +419,18 @@ OpenAI HTTP 400 kaydında durum kodu, tanınmış protokol hata kodu ve sabit ü
 Ağsız test ve özel pencerede yerel Python başlatma, Root modunda düşük risklidir. Başlatıcıdaki kabuk, D-Bus etkinleştirme, terminal ve ek argümanlar reddedilir. Çalışma alanı sınırları, dosya sahipliği ve etkin, kilitsiz yerel kullanıcı oturumu denetlenir. Uygulama normal UID ve ayrı süreç/ağ/montaj ad alanında çalışır. Ana ev dizini, masaüstü yuvaları ve D-Bus verisi uygulamanın ortamına bağlanmaz. İşlemci, dosya, bellek ve geçici depolama sınırları vardır. Yalnız uygulamaya ait çalışma verisi kontrollü kapanışta özel depoya kaydedilir.
 
 Konuşma içinde yeni oluşturulmuş dosyayı düzenleyen araç inode ve SHA-256 kanıtını birlikte arar. Mevcut sahip dosyaları, dış paylaşımlar, hassas silme ve ayrıcalıklı işlemler için önceki onay koşulları geçerlidir. Portal ve Polkit izinleri korunur.
+
+---
+
+## Güvenlik Açığı Bildirme Politikası
+
+Bir güvenlik açığı keşfederseniz lütfen herkese açık Issue veya Pull Request açmayın.
+
+1. **Özel Bildirim:** GitHub deposundaki **Security → Advisories → Report a vulnerability** (*Private Vulnerability Reporting*) yolunu kullanın.
+2. **Bildirimde Yer Alması Gerekenler:**
+   - Etkilenen bileşen veya dosya,
+   - Açığın kısa açıklaması ve olası etkisi,
+   - Kişisel veri ve gerçek anahtar içermeyen tekrarlama adımları,
+   - Dağıtım, masaüstü ve sürüm/commit bilgisi.
+3. **Gizlilik Kuralı:** Bildirimlere asla gerçek API anahtarı, parola, token, sohbet geçmişi veya özel dosya yolu eklemeyin.
+4. **Kapsam ve İlkeler:** Yalnızca en güncel `main` dalı aktif olarak desteklenir. Doğrulanan açıklar mevcut güvenlik sınırları (Polkit, KDE Portal, KWallet, kum havuzu) zayıflatılmadan düzeltilir ve kamuya açıklama düzeltme sonrasında yapılır.
