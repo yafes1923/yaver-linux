@@ -1777,7 +1777,7 @@ class WebResearchToolService:
         cancel_event=None,
     ) -> dict[str, Any]:
         """Gerçek video bağlantılarını bulur; video içeriğini izlemiş gibi davranmaz (`analyzed=False`)."""
-        from .video_research import search_videos
+        from .video_research import _default_fetch_text, search_videos
 
         clean_q, redactions = sanitize_external_query(query)
         lang = "tr" if prefer_turkish else "en"
@@ -1794,6 +1794,7 @@ class WebResearchToolService:
         out = search_videos(
             clean_q,
             search_fn=_search_fn,
+            fetch_fn=_default_fetch_text,
             prefer_turkish=prefer_turkish,
             max_results=max_results,
         )

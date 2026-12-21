@@ -1930,13 +1930,12 @@ class DesktopControlService:
                 if target and isolated and self.desktop_backend:
                     windows = self.desktop_backend.list_windows(limit=40, cancel_event=cancel_event).get("windows", [])
                 elif target:
-                    windows = self._matching_windows(
-                        target["id"],
-                        target["program"],
-                        startup_wm_class=str(target.get("startupWmClass") or ""),
-                        app_name=str(target.get("name") or ""),
-                        cancel_event=cancel_event,
-                    )
+                    # KDE's task list names a browser window only "Brave"; KWin gives the page title this check needs.
+                    # Without it every opened page waited out the full deadline and was reported as unverified.
+                    lookup = dict(startup_wm_class=str(target.get("startupWmClass") or ""),
+                                  app_name=str(target.get("name") or ""), cancel_event=cancel_event)
+                    windows = (self._kwin_matching_windows(target["id"], target["program"], **lookup)
+                               or self._matching_windows(target["id"], target["program"], **lookup))
                 else:
                     windows = (self.desktop_backend.list_windows(limit=40, cancel_event=cancel_event).get("windows", [])
                                if self.desktop_backend else [])

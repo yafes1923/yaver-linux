@@ -274,7 +274,19 @@ def search_videos(
                 "analyzed": False,
             })
 
+    # YouTube's own search answers in ~0.4 s with channel and duration; two web searches took 4.5 s, spent search
+    # quota and found fewer videos. The web is asked only when that is not enough.
+    yt_q = q + (" Türkçe" if prefer_turkish and "türkçe" not in q.casefold() else "")
+    asked_youtube = callable(fetch_fn)
+    if asked_youtube:
+        try:
+            _collect_rows(_search_youtube_public(yt_q, prefer_turkish=prefer_turkish, limit=limit, fetch_fn=fetch_fn))
+        except Exception:
+            pass
+
     for sq in queries:
+        if len(videos) >= min(limit, 3):
+            break
         try:
             raw_rows = search_fn(sq, limit * 2) or []
         except Exception:
@@ -287,8 +299,8 @@ def search_videos(
     # (aynı HTTPS istemcisi; API anahtarı veya anti-bot aşımı yok).
     if not videos:
         effective_fetch = fetch_fn if callable(fetch_fn) else _default_fetch_text
-        yt_q = q + (" Türkçe" if prefer_turkish and "türkçe" not in q.casefold() else "")
-        _collect_rows(_search_youtube_public(yt_q, prefer_turkish=prefer_turkish, limit=limit, fetch_fn=effective_fetch))
+        if not asked_youtube:
+            _collect_rows(_search_youtube_public(yt_q, prefer_turkish=prefer_turkish, limit=limit, fetch_fn=effective_fetch))
         if not videos and prefer_turkish:
             _collect_rows(_search_youtube_public(q, prefer_turkish=False, limit=limit, fetch_fn=effective_fetch))
 
