@@ -177,7 +177,8 @@ def classify_local_skill_route(
     if _HOW_OR_CONCEPT_RE.search(q):
         return None
     if re.search(
-        r"\b(?:tavsiye|oner\w*|neden\s+boyle|normal\s+mi|ne\s+anlama|"
+        r"\b(?:tavsiye|oner\w*|neden\w*|niye|nicin|acikla\w*|yorumla\w*|anlat\w*|tehlikeli|ciddi|endise\w*|"
+        r"ne\s+yap(?:ayim|mali\w*|mam)|sence|normal\s+mi|ne\s+anlama|"
         r"hangi\s+arac\w*|araclarin\w*|yetenek\w*|neler\s+yapabilir\w*|ne\s+yapabilir\w*)\b",
         q,
     ):
