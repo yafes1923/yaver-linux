@@ -720,8 +720,13 @@ _ANAPHORIC_FOLLOWUP_RE = re.compile(
 # before it ("klasöründeki görselleri") or an indefinite object ("bir e-posta metni") names something else.
 _WORK_PART_RE = re.compile(
     r"(?i)^\s*(?:(?!bana\b|bir\b|yeni\b|\S*[dt][ae]ki\b)\S+\s+){0,2}?"
-    r"(?:ba[şs]l[ıi][ğg]|i[çc]eri[ğg]|c[üu]mle|kelime|paragraf|madde|liste|giri[şs]|sonu[çc]|metn|yaz[ıi]|a[çc][ıi]klama|"
+    r"(?P<part>ba[şs]l[ıi][ğg]|i[çc]eri[ğg]|c[üu]mle|kelime|paragraf|madde|liste|giri[şs]|sonu[çc]|metn|yaz[ıi]|a[çc][ıi]klama|"
     r"taslak|tasla[ğg]|sat[ıi]r|etiket|g[öo]rsel)(?:ler|lar)?(?:[yns]?[ıiuü]n?[ıi]?|[yn]?[ae])\b(?!\s+(?:nedir|ne\s+demek))"
+)
+# "Alışveriş listesi hazırla", "Spotify çalma listesini aç", "kedi görseli oluştur": something new, not a part of the work.
+_NEW_THING_RE = re.compile(
+    r"(?i)^\s*(?!(?:ilk|son|birinci|ikinci|[üu][çc][üu]nc[üu]|d[öo]rd[üu]nc[üu]|bu|[şs]u|o|ana|alt|[üu]st|giri[şs]|konu(?:nun)?)\b)\S+\s+"
+    r".*\b(?:haz[ıi]rla|olu[şs]tur|a[çc]|oynat|[çc]al|[çc]iz|[üu]ret|ara|bul|indir)\w{0,3}(?:\s+(?:m[ıi]s[ıi]n|olur\s+mu|l[üu]tfen))?\s*[.!?]*\s*$"
 )
 _SHORT_REFINEMENT_RE = re.compile(
     r"(?i)\b(?:t[üu]rk[çc]e\s+yap\w*|ingilizce\s+yap\w*|k[ıi]salt\w*|uzat\w*|[öo]zetle\w*|"
@@ -742,8 +747,10 @@ _SIDE_QUESTION_RE = re.compile(
 )
 _COMMAND_VERB_RE = re.compile(
     r"(?i)\b(?:a[çc]|kapat|kur|y[üu]kle|kald[ıi]r|sil|g[üu]ncelle|olu[şs]tur|haz[ıi]rla|kaydet|indir|g[öo]nder|ba[şs]lat|"
-    r"oynat|[çc]al|t[ıi]kla|yaz|payla[şs]|yay[ıi]nla|ta[şs][ıi]|kopyala|ara[şs]t[ıi]r|denetle|tara|[çc]evir|d[öo]n[üu][şs]t[üu]r)"
-    r"(?:[ıiuü]?n[ıiuü]z|s[ae]na|[ıi]ver)?\s*[.!?]*\s*$"
+    r"oynat|[çc]al|t[ıi]kla|yaz|payla[şs]|yay[ıi]nla|ta[şs][ıi]|kopyala|ara[şs]t[ıi]r|denetle|tara|[çc]evir|d[öo]n[üu][şs]t[üu]r|"
+    r"bul|g[öo]ster|listele|ara|oku|hesapla|(?:kontrol|test|takip)\s+e[dt]|[çc]iz|durdur|ge[çc]|yap|[öo]l[çc])"
+    r"(?:[ıiuü]?n[ıiuü]z|s[ae]na|[ıi]ver|(?:[ae]?[ıiuü]?r|y?[ae]bilir)\s+m[ıiuü]s[ıiuü]n(?:[ıiuü]z)?)?"
+    r"(?:\s+(?:olur\s+mu|l[üu]tfen|bana))?\s*[.!?]*\s*$"
 )
 
 
@@ -754,6 +761,11 @@ _PROGRESS_QUESTION_RE = re.compile(
     r"bitti\s+mi|bitiyor\s+mu|(?:i[şs]|g[öo]rev)\s+ne\s+durumda"
     r")(?:\s+(?:[şs]u\s+an(?:da)?|[şs]imdi|orada|yaver))?\s*[?.!]*\s*$"
 )
+
+
+def names_earlier_task(text: str) -> bool:
+    """"Önceki işine devam et": the task that was put aside, not simply the last one."""
+    return bool(re.search(r"(?i)\b(?:[öo]nceki|yar[ıi]m|eski|as[ıi]l|ilk|b[ıi]rakt[ıi][ğg][ıi]n|kald[ıi][ğg][ıi]n)\b", str(text or "")))
 
 
 def is_progress_question(text: str) -> bool:
@@ -799,7 +811,8 @@ def classify_turn_relation(
         return TurnRelation(kind="cancel", reason="explicit_cancel")
 
     # 1b. A correction of the work in progress must never cancel it as an unrelated new command.
-    if active_turn_running and _WORK_PART_RE.match(raw):
+    part = _WORK_PART_RE.match(raw) if active_turn_running else None
+    if part and not (raw[:part.start("part")].strip() and _NEW_THING_RE.match(raw)):
         return TurnRelation(kind="active_task_followup", reason="part_of_running_work")
 
     # 2. Approval / collaboration reply when an approval card or collaboration choice is open

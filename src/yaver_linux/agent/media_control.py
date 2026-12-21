@@ -139,7 +139,8 @@ class MprisMediaService:
             after = position()
             if goal is not None and after is not None:
                 played = (time.monotonic() - at) if target["status"] == "Playing" else 0.0
-                if -2.5 <= after - goal <= 2.5 + played:
+                # Near the goal, and nearer to it than to where playback would be without any jump (small steps).
+                if -2.5 <= after - goal <= 2.5 + played and abs(after - goal - played) < abs(after - before - played):
                     return {"ok": True, "verified": True, "require_verified": True, "title": target["title"], "position_s": round(after),
                             "summary": f"{target['identity']} {abs(seconds):.0f} saniye {'ileri' if seconds > 0 else 'geri'} sardı (şimdi {after:.0f}. saniye)."}
         if before is not None and after is not None and abs(after - before) > 1.0:

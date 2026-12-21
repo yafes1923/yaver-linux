@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import os
 import re
 import unicodedata
 from typing import Any
@@ -185,20 +186,30 @@ def _outgoing_file(cap: str, p: dict[str, Any], whole: str) -> str:
 
 _ADD_PICTURES_RE = re.compile(
     r"(?i)\b(?:g[öo]rsel|resim|resm|foto|ekran\s+g[öo]r[üu]nt[üu]s)\w*\b[^.\n]{0,60}?\b(?:olsun|bulunsun|ekle|koy|yerle[şs]tir|kullan|y[üu]kle|payla[şs])(?!m[ae])")
-_NO_PICTURES_RE = re.compile(r"(?i)\b(?:olmas[ıi]n|ekleme(?!k)|koyma(?!k)|kullanma(?!k)|y[üu]kleme(?!k)|yerle[şs]tirme(?!k))\b")
+_NO_PICTURES_RE = re.compile(
+    r"(?i)\b(?:(?:ekle|koy|kullan|y[üu]kle|yerle[şs]tir|payla[şs]|se[çc]|al)m[ae](?!k\b)\w*|olma(?:s[ıi]n|dan)\w*|hari[çc]|d[ıi][şs][ıi]nda\w*|yasak\w*)")
 
 
-def _picture_from_named_folder(path: str, now: str) -> bool:
+def _picture_from_named_folder(path: str, now: str, root: str = "") -> bool:
     """The owner named this very folder ("docs/screenshots klasöründen 3 ekran görüntüsü olsun") for pictures in the post.
 
-    Two folder names are required, so a broad place such as "Resimler" still asks which file may leave."""
+    Two folder names are required, so a broad place such as "Resimler" still asks which file may leave. When the owner
+    wrote a longer path, all of it must fit: the same two names in another project are another folder."""
     file = Path(path).expanduser()
-    if file.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp") or file.is_symlink() or any(
-            part.startswith(".") for part in file.parts):
+    if not file.is_absolute() and root:
+        file = Path(root).expanduser() / file
+    if file.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp") or not file.is_absolute() or os.path.realpath(file) != str(file) \
+            or any(part.startswith(".") for part in file.parts) or len(file.parent.parts) <= 3:
         return False
-    folder = "/".join(file.parent.parts[-2:]).casefold()
-    named = re.search(rf"(?<![\w-]){re.escape(folder)}(?![\w/-])", now.casefold())
-    return bool(len(file.parent.parts) > 2 and named and _ADD_PICTURES_RE.search(now) and not _NO_PICTURES_RE.search(now))
+    if not _ADD_PICTURES_RE.search(now) or _NO_PICTURES_RE.search(now):
+        return False
+    folder, home = str(file.parent).casefold(), str(Path.home()).casefold()
+    named = re.findall(rf"([\w.~/-]*{re.escape('/'.join(file.parent.parts[-2:]).casefold())})(?![\w/-])", now.casefold())
+    for text in named:
+        full = home + text[1:] if text.startswith("~/") else text
+        if folder == full or (not full.startswith("/") and folder.endswith("/" + full)):
+            return True
+    return False
 
 
 def _transfer_boundary(path: str, now: str, whole: str, files: Any, root: str, conversation: str) -> Boundary | None:
@@ -211,7 +222,7 @@ def _transfer_boundary(path: str, now: str, whole: str, files: Any, root: str, c
     name = Path(path).name.casefold()
     if name and name in now.casefold() and _UPLOAD_REQUEST_RE.search(now):
         return None
-    if _SHARED_WORK_RE.search(whole) and _picture_from_named_folder(path, now):
+    if _SHARED_WORK_RE.search(whole) and _picture_from_named_folder(path, now, root):
         return None
     return Boundary("data_transfer", f"{Path(path).name or 'Dosya'} senin dosyan olabilir ve internete yüklenecek; onayın gerekiyor.")
 

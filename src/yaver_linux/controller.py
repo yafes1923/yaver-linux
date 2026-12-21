@@ -379,7 +379,6 @@ class Controller(QObject):
         self._yaverResourceUsageReady.connect(self._apply_yaver_resource_usage, Qt.ConnectionType.QueuedConnection)
         self._active_checkpoint_id = ''
         self._parked_checkpoint_id = ''  # a task the user interrupted with another one; "önceki işine devam et"
-        self._park_interrupted_task = False
         self._last_turn_status = ''
         self._turn_relation = 'new_independent_task'
         self._explicit_redirect_text = ''
@@ -1963,6 +1962,11 @@ class Controller(QObject):
         })
         self.messagesChanged.emit()
 
+    def _leave_answer_above(self) -> None:
+        """A new bubble opens below an answer that a completion round is checking: that answer must not be written twice."""
+        if self._continuation_shadow is not None:
+            self._continuation_shadow = ''
+
     def _answer_progress_question(self, question: str) -> None:
         """Say what the running task does right now, from what Yaver already knows; the task is not touched."""
         from .plain_turkish import capitalize_tr, humanize_capability
@@ -1996,6 +2000,7 @@ class Controller(QObject):
                 {"role": "assistant", "text": answer, "time": stamp, "status": "", "source": source,
                  "images": [], "sources": [], "showSources": False}]
         if str(asst.get('text') or '').strip():
+            self._leave_answer_above()
             self._messages.extend(pair)
             self._messages.append({
                 "role": "assistant", "text": "", "time": stamp, "status": "Yanıtlanıyor", "source": asst.get('source') or source,
@@ -3279,6 +3284,7 @@ class Controller(QObject):
             if 'error' in result: return
             self.provider.reset_conversation()
             self._conversation_id = value
+            self._parked_checkpoint_id = ''  # it belongs to the other conversation
             self._conversation_had_sensitive_context = False
             self._agent.set_active_conversation(value)
             self._attachments.set_conversation(value)
@@ -7110,7 +7116,7 @@ class Controller(QObject):
                      or (self._agent.plan.get('awaitingApproval') and not self._runtime.pending_approvals))
         )
 
-    def _resume_redirection(self, text, scope, *, deadline):
+    def _resume_redirection(self, text, scope, *, deadline, park=False):
         if (self._closed or scope[:3] != (self._conversation_id, self.provider, self._mode)
                 or scope[4] != self._turn_id):
             return
@@ -7118,10 +7124,9 @@ class Controller(QObject):
             if time.monotonic() >= deadline:
                 self._provider_error('Önceki tur sonlanmadı. Düzeltmeyi tekrar gönderebilirsin.')
                 return
-            QTimer.singleShot(75, lambda: self._resume_redirection(text, scope, deadline=deadline))
+            QTimer.singleShot(75, lambda: self._resume_redirection(text, scope, deadline=deadline, park=park))
             return
-        if self._park_interrupted_task:
-            self._park_interrupted_task = False
+        if park:
             self._parked_checkpoint_id = self._active_checkpoint_id  # saved when the interrupted turn closed
         if scope[3]:
             self._voice_message(text)
@@ -8969,7 +8974,7 @@ class Controller(QObject):
         control=screen_control_intent(text)
         from .command_text import cancel_request
         if (text and self._deferred_typed_command and not self._busy and not self._from_voice
-                and not cancel_request(text) and self._append_to_waiting_question(text)):
+                and not control and not cancel_request(text) and self._append_to_waiting_question(text)):
             return True
         if cancel_request(text) and (self._busy or self._network.busy) and not (self._vision_capture or self._vision_sending or self._pending_vision or self._watch_background):
             self._cancel_active_turn(keep_voice_session=self._voice.continuous, reason='text_cancel');return True
@@ -9074,8 +9079,9 @@ class Controller(QObject):
         if len(text) > 12000:
             self._provider_error("Mesaj en fazla 12.000 karakter olabilir."); return False
         if not self._busy and not has_pending_attachments and not getattr(self, '_sending_checkpoint_resume', False):
-            from .agent.continuation import is_continue_command
-            if is_continue_command(text) and not self._active_checkpoint_id and self._parked_checkpoint_id:
+            from .agent.continuation import is_continue_command, names_earlier_task
+            if (is_continue_command(text) and names_earlier_task(text) and not self._active_checkpoint_id
+                    and self._parked_checkpoint_id):
                 # "Önceki işine devam et" after another task was put in between.
                 self._active_checkpoint_id, self._parked_checkpoint_id = self._parked_checkpoint_id, ''
             if is_continue_command(text) and getattr(self, "_active_checkpoint_id", ""):
@@ -9086,7 +9092,7 @@ class Controller(QObject):
             from .agent.continuation import is_progress_question, is_side_question
             if is_progress_question(text):
                 self._answer_progress_question(text)
-                self._give_control_back()
+                self._give_control_back(new_instruction=False)
                 return True
             _red_rel = self._classify_incoming_turn_relation(text, active_turn_running=True)
             _explicit_red = bool(getattr(self, '_explicit_redirect_text', ''))
@@ -9113,15 +9119,14 @@ class Controller(QObject):
                 self._status = 'Önceki görev sonlandırılıyor; yeni görev temiz bağlamla başlatılıyor…'
                 self._record('sohbet', 'Yeni bağımsız görev nedeniyle önceki aktif tur kapatılıp temiz yeni görev başlatılıyor.')
                 self._cancel_active_turn(keep_voice_session=self._voice.continuous, reason='new_independent_task')
-                self._park_interrupted_task = True
-                self._resume_redirection(text, scope, deadline=time.monotonic() + 15)
+                self._resume_redirection(text, scope, deadline=time.monotonic() + 15, park=True)
                 self.stateChanged.emit()
                 return True
             # Safe mid-task user redirection (Part 6E): NEVER silently expand permissions or bypass approvals.
             if native_steer:
                 steer_note = (
-                    "[Araya giren kısa soru; süren görev iptal edilmedi ve değişmedi. Önce araç kullanmadan bu soruyu kısa "
-                    f"ve doğru yanıtla, sonra aynı turda göreve kaldığın adımdan devam edip bitir]: {text}"
+                    "[Araya giren kısa soru; süren görev iptal edilmedi ve değişmedi. Önce bu soruyu kısa ve doğru yanıtla "
+                    f"(güncel veya bu bilgisayara özgü bilgi gerekiyorsa yalnız salt okunur araçla bak), sonra aynı turda göreve kaldığın adımdan devam edip bitir]: {text}"
                 ) if side_question else (
                     f"[Kullanıcı canlı görev yönlendirmesi — mevcut güvenlik modu ({self._mode.value}) ve "
                     f"onay sınırları KESİNLİKLE değişmez, yeni yetki verilmez]: {text}"
@@ -9158,6 +9163,7 @@ class Controller(QObject):
                             # Partial assistant text already visible: preserve it above the redirect and open a clean continuation bubble below.
                             cur_asst["status"] = "" if side_question else "Yönlendirme ile güncellendi"
                             cur_asst["progressText"] = ""
+                            self._leave_answer_above()
                             self._messages.append(steer_msg)
                             self._messages.append({
                                 "role": "assistant", "text": "", "time": stamp, "status": "Yanıt bekleniyor",
@@ -10589,11 +10595,11 @@ class Controller(QObject):
         return (now - self._composing_at < 6.0
                 or (self._agent.control_presence.taken_over and now - self._own_window_since < 12.0))
 
-    def _give_control_back(self) -> None:
+    def _give_control_back(self, *, new_instruction: bool = True) -> None:
         """A message to the running task is a request like any other: Yaver may use the mouse and keyboard again."""
         self._composing_at = float('-inf')
         self._own_window_since = float('-inf')
-        self._agent.control_presence.end()
+        self._agent.control_presence.end(new_instruction=new_instruction)
         if self._assistant_index is not None and self._messages[self._assistant_index].get('progressText') == LISTENING_TR:
             self._show_control_text('')
 
@@ -11216,7 +11222,8 @@ class Controller(QObject):
                 round_text = self._continuation_buffer.strip()
                 self._continuation_shadow = None
                 self._continuation_buffer = ''
-                msg['text'] = integrate_round_answer(shadow, round_text)
+                msg['text'] = integrate_round_answer(shadow, round_text) or (
+                    msg['text'] or 'Ek bir değişiklik gerekmedi; yanıtım yukarıda.' if shadow == '' and status == 'completed' else '')
             from .learning.turkish_nlp import strip_internal_prompt_context
             msg['text'] = strip_internal_prompt_context(without_invisible(msg['text']), preserve_format=True)
             if status == 'completed' and self._review_turn_id and self._review_turn_id == self._turn_id and not task_turn:

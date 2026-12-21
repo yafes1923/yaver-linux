@@ -714,11 +714,14 @@ class FileOperationService:
             for m in matches[:15]
         ]
         summary = f"'{query}' için {len(matches)} eşleşme bulundu ({scanned} öge tarandı):\n" + "\n".join(lines)
+        if not complete:
+            summary += "\nArama süre sınırında kesildi; başka eşleşmeler de olabilir."
         return {
             "ok": True,
             "verified": True,
             "matches": matches,
             "scanned": scanned,
+            "complete": complete,
             "target_path": matches[0]["path"],
             "summary": summary,
         }

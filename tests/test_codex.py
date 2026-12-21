@@ -251,6 +251,11 @@ class CodexLifecycleTests(unittest.TestCase):
             self.assertEqual(request.call_args.args[0], "turn/interrupt")
             self.assertNotIn("chat", p._threads)
             abort.assert_not_called()
+            silent()
+            p.ready = p.authenticated = True
+            self.assertTrue(p.steer_turn("başlığı kısalt"))
+            at(130.0)
+            self.assertIn("başlığı kısalt", send.call_args.args[0])
 
     def test_unexpected_exit_fails_active_turn_and_clears_ui_state(self):
         p = self.provider

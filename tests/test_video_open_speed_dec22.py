@@ -79,6 +79,13 @@ class SeekTests(unittest.TestCase):
         self.assertTrue(done["verified"])
         self.assertEqual(call.call_args.args[1:], ("SetPosition", "ox", "/x/1", "93000000"))
 
+    def test_a_small_jump_that_never_happened_is_not_reported_as_done(self):
+        """Review finding: two seconds lie inside the tolerance, so a player that ignored them looked right."""
+        done, _ = self.seek([63, 63], 2)
+        self.assertFalse(done["ok"])
+        done, _ = self.seek([63, 65], 2)
+        self.assertTrue(done["ok"])
+
     def test_a_shorter_jump_is_not_reported_as_done(self):
         """Brave answered "30 saniye ileri" with 5 seconds and Yaver said it was done."""
         done, _ = self.seek([63, 68], 30, track="")

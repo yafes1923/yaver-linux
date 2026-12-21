@@ -47,10 +47,37 @@ def setUpModule():
 class OwnerTalksToYaverTests(unittest.TestCase):
     """2026-12-22: writing to Yaver counted as a takeover and the running task was given up."""
 
-    def wait(self, presence):
+    def wait(self, presence, limit_s=3.0):
         done = threading.Event()
-        threading.Thread(target=lambda: (presence.let_owner_finish(limit_s=3.0), done.set()), daemon=True).start()
+        done.may_send = None
+
+        def run():
+            done.may_send = presence.let_owner_finish(limit_s=limit_s)
+            done.set()
+
+        threading.Thread(target=run, daemon=True).start()
         return done
+
+    def test_input_chosen_before_a_new_instruction_is_not_sent(self):
+        """Review finding: "oraya yazma" was sent while the next key press waited, and then the key press went out."""
+        presence = cp.ControlPresence()
+        presence.owner_is_talking = lambda: True
+        done = self.wait(presence)
+        time.sleep(.2)
+        presence.end(new_instruction=True)
+        self.assertTrue(done.wait(1.0))
+        self.assertIs(done.may_send, False)
+        presence.owner_is_talking = lambda: False
+        after = self.wait(presence)
+        self.assertTrue(after.wait(1.0))
+        self.assertIs(after.may_send, True)
+
+    def test_input_is_dropped_when_the_user_is_still_writing_at_the_limit(self):
+        presence = cp.ControlPresence()
+        presence.owner_is_talking = lambda: True
+        done = self.wait(presence, limit_s=.2)
+        self.assertTrue(done.wait(1.5))
+        self.assertIs(done.may_send, False)
 
     def test_input_waits_until_the_message_is_sent(self):
         presence, talking = cp.ControlPresence(), [True]

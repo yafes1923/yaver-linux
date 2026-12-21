@@ -720,6 +720,8 @@ class CodexProvider(ChatProvider):
         clean = str(text or "").strip()
         if not tid or not clean or self._active_scope != scope_key:
             return False
+        if isinstance(self._last_send_payload, dict):  # a silent turn that is sent again must carry this too
+            self._last_send_payload["text"] = f"{self._last_send_payload.get('text') or ''}\n\nKullanıcının sonraki mesajı: {clean}"
         self._request(
             "turn/steer",
             {
@@ -946,7 +948,9 @@ class CodexProvider(ChatProvider):
         self._active_agent_item_id = ""
         self._needs_paragraph_sep = False
         self.last_first_delta_ms = 0
-        self._request("turn/start", params, self._turn_started, timeout=45)
+        # A late answer about the thread that was given up must not replace the id of the turn that runs now.
+        tid = params["threadId"]
+        self._request("turn/start", params, lambda r: self._turn_started(r) if self._active_thread_id == tid else None, timeout=45)
 
     def _turn_started(self, result):
         self.turn_id = result.get("turn", {}).get("id", self.turn_id)
@@ -1041,6 +1045,8 @@ class CodexProvider(ChatProvider):
                     )
                 return
             self._write({"id": req_id, "error": {"code": -32601, "message": "Yaver security gate: unauthorized server request denied."}})
+            if self._fresh_thread_retry_done and method_req == "item/tool/call" and req_params.get("threadId") not in (None, "", active_tid):
+                return  # a late request of the silent turn that was replaced; denied, and the new turn goes on
             self._fail("Model yetkisiz bir sistem/araç isteği gönderdi; güvenlik ilkesi gereği engellendi.")
             self.cancel()
             return

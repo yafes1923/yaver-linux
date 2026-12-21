@@ -24,7 +24,7 @@ import time
 from typing import Any
 
 from ..security import PolicyError
-from .control_presence import TAKEOVER_TR, ControlPresence, UserTakeover
+from .control_presence import NEW_MESSAGE_TR, TAKEOVER_TR, ControlPresence, UserTakeover
 from ..computer_use import DesktopInputLease, active_binary, editable_readback_query, qt_editable_matches
 from .contracts import CapabilitySpec, RiskLevel, TrustBoundary, UntrustedContent
 from .mcp_client import McpClientError, McpServerConfig, McpStdioClient
@@ -1442,7 +1442,8 @@ class DesktopBackendAdapter:
             args["title"] = title
         if not args:
             return {"ok": False, "verified": False, "error": "Hedef pencere belirtilmedi."}
-        self._let_owner_finish(cancel_event)
+        if (held := self._let_owner_finish(cancel_event)) is not None:
+            return held
         def _focus_matches(obs: dict[str, Any]) -> bool:
             w_pid = obs.get("pid")
             w_wid = obs.get("window_id")
@@ -3048,16 +3049,19 @@ class DesktopBackendAdapter:
             if scope:
                 scope.close()
 
-    def _let_owner_finish(self, cancel_event=None) -> None:
+    def _let_owner_finish(self, cancel_event=None) -> dict[str, Any] | None:
+        """None when the input may go; otherwise the answer that explains why it was not sent."""
         marker = getattr(self.portal_input, "presence_marker", None)
-        if isinstance(marker, ControlPresence):
-            marker.let_owner_finish(cancel_event)
+        if isinstance(marker, ControlPresence) and not marker.let_owner_finish(cancel_event):
+            return {"ok": False, "verified": False, "input_sent": False, "error": NEW_MESSAGE_TR, "summary": NEW_MESSAGE_TR}
+        return None
 
     def _run_portal_input(
         self, action, *, app_id: str, window_id: int | None = None, cancel_event=None, text: str = "", coordinates=False,
         expected_epoch=None, expected_fingerprint="", expected_title_contains: str = "", guard_tab_drift: bool = False,
     ) -> dict[str, Any]:
-        self._let_owner_finish(cancel_event)
+        if (held := self._let_owner_finish(cancel_event)) is not None:
+            return held
         try:
             with DesktopInputLease(), self._input_focus_scope(app_id, window_id, cancel_event):
                 return self._dispatch_portal_input(
@@ -3735,10 +3739,10 @@ class DesktopBackendAdapter:
                 state = st["state"]
                 if out_meta is not None:
                     out_meta["a11y_state"] = state
-                for key in ("accessibility_tree", "elements", "controls"):
-                    if state.get(key):
+                for part in ("accessibility_tree", "elements", "controls"):
+                    if state.get(part):
                         found = self._find_smallest_element_at_point(
-                            state[key], cx, cy, window_bounds=bounds,
+                            state[part], cx, cy, window_bounds=bounds,
                         )
                         if found is not None:
                             return found

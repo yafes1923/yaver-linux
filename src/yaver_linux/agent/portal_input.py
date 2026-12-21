@@ -1003,13 +1003,14 @@ class WaylandPortalInputController(QObject):
         snapshot = offer = None
         blocked = False
         try:
+            earlier = self._owner_snapshot(wl_paste) if self._late_paste is not None else None  # Yaver's own unread text
             types = subprocess.run([wl_paste, "--list-types"], capture_output=True, timeout=1.0, check=False)
             # Nothing was put on the clipboard yet: when refused, the restore step below must not touch or read it.
             blocked = True
             if b"passwordmanagerhint" in types.stdout.lower():
                 return {"ok": False, "verified": False, "blocked_by_policy": True,
                         "summary": "Parola yöneticisinin işaretlediği pano korunuyor."}
-            snapshot = self._owner_snapshot(wl_paste) if types.returncode == 0 else None
+            snapshot = self._owner_snapshot(wl_paste) if types.returncode == 0 and types.stdout.strip() else earlier
             if snapshot and snapshot.get("sensitive"):
                 return {"ok": False, "verified": False, "blocked_by_policy": True,
                         "summary": "Parola yöneticisinin işaretlediği pano korunuyor."}

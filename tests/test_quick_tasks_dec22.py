@@ -86,6 +86,19 @@ class ClickTests(unittest.TestCase):
         self.b.portal_type_text.assert_not_called()
 
 
+class QuickClickBoundaryTests(unittest.TestCase):
+    def test_a_button_that_may_send_or_buy_is_never_pressed_without_the_model(self):
+        """Review finding: "Post düğmesine tıkla" on a social page would have been pressed without a card."""
+        for name in ("Post", "Submit", "Share", "Comment", "Öde", "Tamam", "Evet", "Create", "Tweet", "Continue", "Kaydı bitir"):
+            for word in ("düğmesine", "butonuna"):
+                with self.subTest(name=name, word=word):
+                    self.assertIsNone(parse_quick_task(f"{name} {word} tıkla"))
+        self.assertIsNone(parse_quick_task("Post sekmesine tıkla"))
+        self.assertIsNone(parse_quick_task("hesap makinesini aç 99999999999 * 99999999999 hesapla"))
+        for text in ("Yenile düğmesine tıkla", "Issues sekmesine tıkla"):
+            self.assertIsNotNone(parse_quick_task(text), text)
+
+
 class TypeTextWindowTests(unittest.TestCase):
     def test_type_text_takes_the_window_the_other_input_tools_take(self):
         """The model writes a whole post, names the window like everywhere else, and must not write it all again."""

@@ -27,6 +27,10 @@ class NamedFolderTests(unittest.TestCase):
             ("Forumda konu hazırla, Resimler klasöründen 3 görsel ekle", "Resimler/a.png"),
             ("Forumda konu hazırla, docs/screenshots klasöründeki görselleri incele ama ekleme", "docs/screenshots/a.png"),
             ("Forumda konu hazırla", "docs/screenshots/a.png"),
+            # Review findings: other ways to say "not these", and the same two names in another project.
+            ("docs/screenshots klasöründeki görselleri kullanmadan foruma konu hazırla, kendi çizdiğin bir görsel ekle", "Projects/x/docs/screenshots/a.png"),
+            ("Foruma konu hazırla, görsel ekle; docs/screenshots klasöründekileri koymayın", "Projects/x/docs/screenshots/a.png"),
+            (ASK, "Projects/baska/docs/screenshots/a.png"),
         ):
             with self.subTest(now=now, path=path):
                 self.assertIn(self.boundary(now, path).kind, ("data_transfer", "user_prohibited"))

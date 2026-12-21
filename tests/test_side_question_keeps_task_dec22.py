@@ -87,8 +87,46 @@ class RunningTaskTests(base.InstructionWhileApprovalWaitsTests):
         self.c._active_checkpoint_id = ""
         self.c._agent.task_context.get_checkpoint = lambda cp: {"checkpoint_id": cp}
         self.c.resumeTaskCheckpoint = lambda cp: resumed.append(cp) or True
+        with base.mock.patch.object(type(self.c), "resumeTaskCheckpoint", lambda s, cp: resumed.append(cp)):
+            try:
+                self.c.sendMessage("devam et")  # the last answer may have asked for this; the parked task is another one
+            except Exception:
+                pass
+        self.assertEqual((resumed, self.c._parked_checkpoint_id), ([], "cp-eski"))
+        self.c._busy = False
+        self.c._active_checkpoint_id = ""
         self.assertTrue(self.c.sendMessage("önceki işine devam et"))
         self.assertEqual(resumed, ["cp-eski"])
+
+    def test_answer_under_review_is_not_written_twice(self):
+        asst = self.c._messages[self.c._assistant_index]
+        asst["text"] = "İlk yanıt"
+        self.c._continuation_shadow, self.c._continuation_buffer = "İlk yanıt", ""
+        self.c._answer_progress_question("ne yapıyorsun")
+        self.assertEqual(self.c._continuation_shadow, "")
+        self.assertEqual([m["text"] for m in self.c._messages].count("İlk yanıt"), 1)
+
+
+class SentenceRuleTests(unittest.TestCase):
+    """Review findings: work was taken for a question, and a new task for a correction of the running one."""
+
+    def test_work_is_not_a_side_question(self):
+        from yaver_linux.agent.continuation import is_side_question
+        for text in ("Hangi dosyalar en çok yer kaplıyor bul", "Hesap makinesini aç olur mu?", "Son mailimi okur musun?",
+                     "Sıcaklığı kontrol eder misin?"):
+            self.assertFalse(is_side_question(text), text)
+        for text in ("Bu arada pull request nedir", "fork ne demek?", "Dolar kaç TL?"):
+            self.assertTrue(is_side_question(text), text)
+
+    def test_a_new_thing_is_not_a_part_of_the_running_work(self):
+        from yaver_linux.agent.continuation import classify_turn_relation
+
+        def kind(text):
+            return classify_turn_relation(text, active_turn_running=True, last_task_status="running", active_goal="rehber").kind
+        for text in ("Alışveriş listesi hazırla", "Spotify çalma listesini aç", "Kedi görseli oluştur"):
+            self.assertEqual(kind(text), "new_independent_task", text)
+        for text in ("başlığı değiştir", "ikinci başlığı mavi yap", "son paragrafı kaldır", "içeriği Türkçe hazırla", "görsel ekle"):
+            self.assertEqual(kind(text), "active_task_followup", text)
 
 
 if __name__ == "__main__":

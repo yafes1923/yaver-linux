@@ -66,8 +66,15 @@ _MEDIA_RULES = (
 
 # Words in a control's name that mean something leaves this computer, money moves, an account opens or data goes away.
 _CAREFUL_RE = re.compile(
-    r"\b(?:sil\w*|kaldir\w*|bosalt\w*|sifirla\w*|delete|remove|discard|reset|merge|close\s+issue|kapat\w*|cikis\w*|log\s*out|sign\s*out|fork|star|"
+    r"\b(?:post|tweet|submit|share|send|reply|comment|yorum\w*|cevapla\w*|yanitla\w*|pay|buy|order|checkout|ode\w*|satin\w*|siparis\w*|"
+    r"create|olustur\w*|confirm|onay|evet|yes|ok|okay|tamam|devam|continue|"
+    r"sil\w*|kaldir\w*|bosalt\w*|sifirla\w*|delete|remove|discard|reset|merge|close\s+issue|kapat\w*|cikis\w*|log\s*out|sign\s*out|fork|star|"
     r"izin\s+ver|kabul\s+et\w*|onayla\w*|approve|accept|allow|abone\w*|subscribe|takip\s+et|follow|kaydol\w*|indir\w*|download|kur|yukle|install|upload)\b")
+
+# A button does something, a tab or a link shows something. Without the model only buttons known to be harmless are pressed.
+_HARMLESS_BUTTON_RE = re.compile(
+    r"(?:on\s*izle\w*|preview|ara|search|yenile|refresh|reload|geri|back|ileri|forward|menu\w*|ayarlar|settings|ana\s+sayfa|home|"
+    r"goster|show|gizle|hide|daha\s+fazla(?:\s+goster)?|show\s+more|more|kopyala|copy|yakinlastir|uzaklastir|zoom\s+(?:in|out))")
 
 
 def _calc(raw: str) -> tuple[str, str]:
@@ -93,9 +100,9 @@ def _calc(raw: str) -> tuple[str, str]:
                     terms[i - 1:i + 2] = [a * b if op == "*" else a / b if op == "/" else a + b if op == "+" else a - b]
                 else:
                     i += 2
+        value = terms[0].quantize(Decimal("1e-8")).normalize()  # too many digits for this also raises
     except (InvalidOperation, ZeroDivisionError):
         return "", ""
-    value = terms[0].quantize(Decimal("1e-8")).normalize()
     return keys, format(value, "f").replace(".", ",")
 
 
@@ -127,7 +134,8 @@ def parse_quick_task(text: str) -> dict[str, Any] | None:
     if m := _CLICK_RE.match(q):
         name, flat = raw[m.start("name"):m.end("name")].strip(" '\"“”"), m["name"]
         if (len(name.split()) > 5 or re.search(r"\b(?:ve|veya|sonra|ilk|son|ikinci|ucuncu|ustteki|alttaki|soldaki|sagdaki|sonraki|onceki|yeni|diger|ilgili|uygun|hangi|her)\b", flat)
-                or _CAREFUL_RE.search(flat) or any(r.search(name) or r.search(flat) for r in (
+                or _CAREFUL_RE.search(flat) or (re.match(r"(?:dugme|buton)", m["kind"]) and not _HARMLESS_BUTTON_RE.fullmatch(flat.strip(" '\"“”")))
+                or any(r.search(name) or r.search(flat) for r in (
                     _BROWSER_AUTH_RE, _BROWSER_BUY_RE, _BROWSER_SEND_RE, _EDITOR_SUBMIT_RE, PUBLISH_TEXT_RE))):
             return None
         return {"kind": "click", "name": name, "control": m["kind"]}

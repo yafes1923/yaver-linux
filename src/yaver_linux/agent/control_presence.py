@@ -33,6 +33,8 @@ KWIN = "org.kde.KWin"
 INTERFACE = "org.yaverlinux.ControlPresence"
 CAPTION = "yaver-kontrol"
 LINGER_S = 12.0          # control lapses when Yaver sends nothing for this long
+NEW_MESSAGE_TR = ("Bu girdi gönderilmedi: kullanıcı o sırada Yaver'e yazdı. Önce son mesajını uygula; "
+                  "girdi hâlâ gerekiyorsa ekrana yeniden bakıp yinele.")
 TALK_LIMIT_S = 40.0      # how long one input waits while the user writes to Yaver
 FOCUS_GRACE_S = 0.5      # a click on Yaver's window is seen as input before the window has the focus
 TAKEOVER_TTL_S = 600.0   # never keep an unattended automation blocked by an old takeover
@@ -294,22 +296,29 @@ class ControlPresence:
         self._failures = 0
         self._sacrificed_until = float("-inf")
         self.on_takeover: Callable[[str], None] | None = None
+        self._messages = 0  # new instructions the user gave to the running task
         self.owner_is_talking: Callable[[], bool] = lambda: False  # writing to Yaver in Yaver's own window
 
-    def let_owner_finish(self, cancel_event=None, *, limit_s: float = TALK_LIMIT_S) -> None:
+    def let_owner_finish(self, cancel_event=None, *, limit_s: float = TALK_LIMIT_S) -> bool:
         """The user went to Yaver's window to say something: hold the next input instead of giving the task up.
 
         Sending the message calls end(), which gives control back. Without a message the takeover stands. Input sent
-        meanwhile would also pull the focus away, and the rest of the sentence would land in another program."""
+        meanwhile would also pull the focus away, and the rest of the sentence would land in another program.
+        False: do not send this input. It was chosen before the user's new message, or they are still writing."""
         if threading.current_thread() is threading.main_thread():
-            return  # the window must stay responsive
-        until = self._clock() + limit_s
-        while self._clock() < until and not (cancel_event is not None and cancel_event.is_set()):
+            return True  # the window must stay responsive
+        until, messages = self._clock() + limit_s, self._messages
+        while not (cancel_event is not None and cancel_event.is_set()):
             with self._lock:
                 just_taken = self._taken_at is not None and self._clock() - self._taken_at < FOCUS_GRACE_S
+            if self._messages != messages:
+                return False
             if not (just_taken or self.owner_is_talking()):
-                return
+                return True
+            if self._clock() >= until:
+                return False
             time.sleep(0.05)
+        return True
 
     @property
     def taken_over(self) -> bool:
@@ -496,9 +505,10 @@ class ControlPresence:
                 except Exception:
                     pass
 
-    def end(self) -> None:
+    def end(self, *, new_instruction: bool = False) -> None:
         """The request is over (or a new one starts): hide the marker and forget a takeover."""
         with self._lock:
+            self._messages += bool(new_instruction)
             self._requested = self._clock()
             self._taken_at = None
             self._failures = 0
