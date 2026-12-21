@@ -109,8 +109,9 @@ class FasterWhisperSTT:
     # thirty. Measured on 72 Turkish samples: 15 s with a full decode below this confidence kept the accuracy;
     # 10 s and tighter windows changed words.
     WINDOW_MIN_FRAMES = 1500  # 10 ms each
-    WINDOW_MIN_LOGPROB = -0.3
+    WINDOW_MIN_LOGPROB = -0.48
     SHORT_WINDOW_MIN_LOGPROB = -0.55
+    SHORT_WINDOW_MAX_SECONDS = 4.0
 
     def __init__(self):
         self.short_window = True
@@ -166,7 +167,11 @@ class FasterWhisperSTT:
         try:
             text = self._transcribe(pcm, model_path, hints, language, extra_hints, wake=wake, bias=bias)
             audio_seconds = (len(pcm) / 32000.0) if pcm else 0.0
-            min_logprob = self.SHORT_WINDOW_MIN_LOGPROB if audio_seconds < 2.5 else self.WINDOW_MIN_LOGPROB
+            min_logprob = (
+                self.SHORT_WINDOW_MIN_LOGPROB
+                if audio_seconds < self.SHORT_WINDOW_MAX_SECONDS
+                else self.WINDOW_MIN_LOGPROB
+            )
             if not self._window_trimmed or (
                     text and not self.last_confidence.get('uncertain')
                     and self.last_confidence.get('avgLogprob', 0.0) >= min_logprob):
@@ -213,9 +218,9 @@ class FasterWhisperSTT:
                 gate.reset()
                 chunks = gate.feed_pcm(pcm)
                 if gate.available and chunks:
-                    min_p = 0.36 if wake else 0.45
-                    min_cnt = 3 if wake else 4
-                    min_peak = 0.42 if wake else 0.50
+                    min_p = 0.30 if wake else 0.45
+                    min_cnt = 2 if wake else 4
+                    min_peak = 0.36 if wake else 0.50
                     speech_chunks = [(p, r) for p, r in chunks if p >= min_p and r >= 0.0020]
                     peak_p = max((p for p, _ in chunks), default=0.0)
                     if len(speech_chunks) < min_cnt or peak_p < min_peak:
@@ -246,23 +251,20 @@ class FasterWhisperSTT:
         else:
             context = 'Yaver.' if hints else None
         hotwords = ('Yaver uyan' if bias else None) if wake else terms if hints and speech_confirmed else None
-        vad_params = (
-            {'threshold': 0.36, 'min_speech_duration_ms': 110, 'min_silence_duration_ms': 400}
-            if wake
-            else {'threshold': 0.48, 'min_speech_duration_ms': 110, 'min_silence_duration_ms': 450}
-        )
-        unbiased_confirm = bool(wake and not bias)
+        vad_params = {'threshold': 0.48, 'min_speech_duration_ms': 110, 'min_silence_duration_ms': 450}
+        # Wake bursts have already passed Silero VAD in WakeWordMonitor, so skip redundant inner VAD
+        # and use beam_size=3 on Pass 1 as well for reliable Turkish "Yaver uyan" decoding.
         segments, info = self.model.transcribe(audio, language=None if language=='auto' else language, task='transcribe',
-                                            beam_size=3 if unbiased_confirm else (1 if wake else 5),
-                                            vad_filter=not unbiased_confirm,
-                                            vad_parameters=None if unbiased_confirm else vad_params,
+                                            beam_size=3 if wake else 5,
+                                            vad_filter=not wake,
+                                            vad_parameters=None if wake else vad_params,
                                             initial_prompt=context,hotwords=hotwords,
                                             temperature=0.0,compression_ratio_threshold=2.2,
                                             log_prob_threshold=-1.0,no_speech_threshold=0.55,
                                             condition_on_previous_text=False,without_timestamps=True)
         self.last_language=getattr(info,'language',language)
         dur_after_vad = getattr(info, 'duration_after_vad', None)
-        if not unbiased_confirm and isinstance(dur_after_vad, (int, float)) and dur_after_vad < 0.12:
+        if not wake and isinstance(dur_after_vad, (int, float)) and dur_after_vad < 0.12:
             self.last_confidence = {
                 'avgLogprob': 0.0, 'noSpeechProb': 1.0, 'compressionRatio': 1.0,
                 'uncertain': True, 'veryLowConfidence': True, 'rms': round(pre_rms, 5), 'segments': 0,

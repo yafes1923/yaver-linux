@@ -11,9 +11,31 @@ from .wake_word import WakeWordMonitor
 
 
 def output_pcm(pcm, source_rate, target_rate, channels):
-    """Convert Piper mono int16 to the negotiated sink format, preserving L/R."""
+    """Convert mono int16 PCM to the negotiated sink format, preserving L/R."""
     if channels not in (1,2) or not 8000 <= source_rate <= 48000 or not 8000 <= target_rate <= 48000 or len(pcm)%2:
         raise ValueError('Desteklenmeyen ses çıkış biçimi.')
+    if not pcm:
+        return b''
+    try:
+        import numpy as np
+    except ImportError:
+        np = None
+    if np is not None:
+        arr = np.frombuffer(pcm, dtype='<i2')
+        if source_rate != target_rate and arr.size:
+            out_len = round(arr.size * target_rate / source_rate)
+            if out_len <= 0:
+                arr = np.empty(0, dtype='<i2')
+            else:
+                positions = np.arange(out_len, dtype=np.float64) * (source_rate / target_rate)
+                left = np.minimum(positions.astype(np.int64), arr.size - 1)
+                right = np.minimum(left + 1, arr.size - 1)
+                frac = positions - left
+                interp = arr[left].astype(np.float64) * (1.0 - frac) + arr[right].astype(np.float64) * frac
+                arr = np.clip(np.rint(interp), -32768, 32767).astype('<i2')
+        if channels == 2 and arr.size:
+            arr = np.repeat(arr, 2)
+        return arr.tobytes()
     values=array('h',pcm)
     if sys.byteorder!='little': values.byteswap()
     if source_rate!=target_rate and values:
@@ -219,10 +241,17 @@ class AudioDevices(QObject):
         self._open_input_stream(device_id, use_aec=False, standby=True)
 
     @Slot()
+    def clear_post_wake(self):
+        """Discard any buffered post-wake ambient audio (e.g. after an unmatched wake burst)."""
+        if hasattr(self, '_post_wake') and self._post_wake is not None:
+            self._post_wake.clear()
+
+    @Slot()
     def stop_wake_standby(self):
         was_standby = self._wake_standby
         self._wake_standby = False
         self.wake_monitor.reset_state()
+        self.clear_post_wake()
         if was_standby and self.source:
             self.stop_input()
 
@@ -267,14 +296,28 @@ class AudioDevices(QObject):
         encode = lambda d: {'id': bytes(d.id()).hex(), 'name': d.description()}
         self.devices.emit([encode(d) for d in self.media.audioInputs()], [encode(d) for d in self.media.audioOutputs()])
 
-    @staticmethod
-    def _system_sink():
+    _SYSTEM_SINK_TTL_S = 2.0
+    _system_sink_cache_mono = 0.0
+    _system_sink_cache_val = ""
+
+    @classmethod
+    def _invalidate_system_sink_cache(cls):
+        cls._system_sink_cache_mono = 0.0
+
+    @classmethod
+    def _system_sink(cls, *, force: bool = False):
+        now = time.monotonic()
+        if not force and cls._system_sink_cache_mono > 0.0 and (now - cls._system_sink_cache_mono) < cls._SYSTEM_SINK_TTL_S:
+            return cls._system_sink_cache_val
         try:
             result = subprocess.run(["/usr/bin/pactl", "get-default-sink"], capture_output=True,
                                     text=True, timeout=0.35, check=False)
-            return result.stdout.strip() if result.returncode == 0 else ""
+            val = result.stdout.strip() if result.returncode == 0 else ""
         except (OSError, subprocess.TimeoutExpired):
-            return ""
+            val = ""
+        cls._system_sink_cache_mono = now
+        cls._system_sink_cache_val = val
+        return val
 
     def _route_output(self, device_id, system_sink):
         outputs = self.media.audioOutputs()
@@ -303,6 +346,7 @@ class AudioDevices(QObject):
             self.play(pcm[offset:], rate, "", volume, keep_input=keep_input, epoch=epoch)
 
     def _changed(self):
+        self._invalidate_system_sink_cache()
         inputs = {bytes(d.id()).hex() for d in self.media.audioInputs()}
         outputs = {bytes(d.id()).hex() for d in self.media.audioOutputs()}
         self._next_route_check = 0
@@ -379,7 +423,7 @@ class AudioDevices(QObject):
         aec_ready = bool(aec_prepared and self.aec.active)
         self._wake_standby = False
         self.wake_monitor.reset_state()
-        self._open_input_stream(device_id, use_aec=self._full_duplex and not aec_ready, standby=False)
+        self._open_input_stream(device_id, use_aec=self._full_duplex and not aec_ready, standby=False, keep_aec=aec_ready)
         if carry and self.source:
             # Uyandırma sözüyle aynı nefeste söylenen komutun doğrulama sırasında okunan başı
             # kayda eklenir; yoksa "Bugün Erzurum'da hava" gibi ilk kelimeler kaybolur.
@@ -390,9 +434,9 @@ class AudioDevices(QObject):
                     break
                 self._feed_capture(carry[i:i + 1024])
 
-    def _open_input_stream(self, device_id, *, use_aec: bool = False, standby: bool = False):
+    def _open_input_stream(self, device_id, *, use_aec: bool = False, standby: bool = False, keep_aec: bool = False):
         self._init()
-        self.stop_input()
+        self.stop_input(keep_aec=bool(keep_aec))
         self._wake_standby = bool(standby)
         self.detector.reset()
         self._suppressed_epoch = -1
@@ -612,7 +656,7 @@ class AudioDevices(QObject):
             self.failed.emit('Anlaşılır konuşma algılanamadı.')
 
     @Slot()
-    def stop_input(self):
+    def stop_input(self, keep_aec: bool = False):
         self.detector.reset()
         source, self.source = self.source, None
         self.input_io = None
@@ -625,7 +669,7 @@ class AudioDevices(QObject):
             self.inputActive.emit(False)
         else:
             self.level.emit(0)
-        if not self.sink and self.aec.active:
+        if not keep_aec and not self.sink and self.aec.active:
             self._aec_transition_until = time.monotonic() + 0.6
             self.aec.stop()
 

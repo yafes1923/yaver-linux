@@ -11,13 +11,29 @@ from .providers import spoken_text
 
 
 class PocketJob(JsonWorker):
+    chunkReady = Signal(dict)
+
     def __init__(self,parent=None,idle_ms=45_000):
         super().__init__('',parent,idle_ms=idle_ms)
+        self._default_idle_ms = max(1_000, int(idle_ms))
+        self._keep_warm = False
         env = self.process.processEnvironment()
         env.insert('MALLOC_ARENA_MAX', '2')
         env.insert('OMP_NUM_THREADS', '4')
         self.process.setProcessEnvironment(env)
         self.identity=0
+
+    def set_keep_warm(self, warm: bool, *, warm_idle_ms: int = 180_000, default_idle_ms: int = 25_000) -> None:
+        """Keep Pocket subprocess warm during active voice sessions; restore short idle retirement afterwards."""
+        self._keep_warm = bool(warm)
+        self._default_idle_ms = max(1_000, int(default_idle_ms))
+        target_ms = max(1_000, int(warm_idle_ms)) if self._keep_warm else self._default_idle_ms
+        self.idle_timer.setInterval(target_ms)
+        env = self.process.processEnvironment()
+        env.insert('YAVER_POCKET_IDLE_UNLOAD_S', str(max(15, target_ms // 1000)))
+        self.process.setProcessEnvironment(env)
+        if not self._closed and not self.busy and self.process.state() != QProcess.ProcessState.NotRunning:
+            self.idle_timer.start(target_ms)
 
     def submit(self,request,timeout=90000):
         if self.busy: return False
@@ -46,6 +62,11 @@ class PocketJob(JsonWorker):
                 if not isinstance(value,dict): raise ValueError
             except (ValueError,TypeError): self._fail('Pocket TTS yanıtı geçersiz.');return
             if not self.busy or value.get('id')!=self.identity: continue
+            if value.get('chunk') is True and not value.get('error'):
+                if self.timer.interval() > 0:
+                    self.timer.start()
+                self.chunkReady.emit(value)
+                continue
             self.timer.stop();self.busy=False
             self._arm_idle()
             if value.get('error'): self.failed.emit('Pocket TTS üretimi başarısız; Piper yedeği deneniyor.')
@@ -64,7 +85,7 @@ class PocketJob(JsonWorker):
 
 
 class SpeechSynthesis(QObject):
-    result=Signal(dict);failed=Signal(str);diagnostic=Signal(str,dict)
+    result=Signal(dict);chunkReady=Signal(dict);failed=Signal(str);diagnostic=Signal(str,dict)
 
     def __init__(self,preferences,parent=None,pocket=None,piper=None,chirp3=None,clock=None):
         super().__init__(parent)
@@ -73,6 +94,8 @@ class SpeechSynthesis(QObject):
         self.piper=piper or JsonWorker('yaver_linux.audio.worker',self,idle_ms=30_000)
         self.chirp3=chirp3 or JsonWorker('yaver_linux.audio.chirp3_worker',self,idle_ms=45_000)
         self.pocket.result.connect(self._pocket_result)
+        if hasattr(self.pocket, 'chunkReady'):
+            self.pocket.chunkReady.connect(self._pocket_chunk)
         self.pocket.failed.connect(self._fallback)
         self.piper.result.connect(self._piper_result)
         self.piper.failed.connect(self._failed)
@@ -127,8 +150,15 @@ class SpeechSynthesis(QObject):
         try:
             python,model=assets(self.preferences.values)
             self.pocket.command=[python,str(Path(__file__).with_name('pocket_worker.py'))]
-            if self.pocket.submit(dict(self.request,model=model,text=spoken_text(self.request['text']),
-                                    voice=self.preferences.values.get('pocketVoice','male_1'))) is False:
+            payload = dict(
+                self.request,
+                model=model,
+                text=spoken_text(self.request['text']),
+                voice=self.preferences.values.get('pocketVoice','male_1'),
+            )
+            if 'stream' not in payload and hasattr(self.pocket, 'chunkReady'):
+                payload['stream'] = True
+            if self.pocket.submit(payload) is False:
                 self._fallback('Pocket TTS meşgul.')
         except (ValueError,OSError): self._fallback('Pocket TTS yerel ortamı hazır değil.')
 
@@ -167,6 +197,11 @@ class SpeechSynthesis(QObject):
         if self.piper.submit(self.request) is False:
             self._failed('Piper yedek motoru meşgul; ses bağlantısını yeniden dene.')
 
+    def _pocket_chunk(self, value):
+        if self.busy and self.engine == 'pocket':
+            self._restart_attempts = 0
+            self.chunkReady.emit(dict(value, engine='pocket'))
+
     def _pocket_result(self,value):
         if self.busy and self.engine=='pocket':
             self._restart_attempts=0
@@ -191,6 +226,16 @@ class SpeechSynthesis(QObject):
     def reset(self):
         self.cancel();self._pocket_unavailable=False;self._restart_attempts=0;self._retry_after=0
         self._chirp3_unavailable=False;self._chirp3_retry_after=0.0;self._chirp3_last_error=''
+
+    def set_keep_warm(self, warm: bool, *, warm_idle_ms: int = 180_000, default_idle_ms: int = 25_000) -> None:
+        """Keep local TTS workers warm across turns during active voice conversations."""
+        if hasattr(self.pocket, 'set_keep_warm'):
+            self.pocket.set_keep_warm(warm, warm_idle_ms=warm_idle_ms, default_idle_ms=default_idle_ms)
+        target_piper = max(1_000, int(warm_idle_ms)) if warm else 30_000
+        if isinstance(self.piper, JsonWorker) and not self.piper._closed:
+            self.piper.idle_timer.setInterval(target_piper)
+            if not self.piper.busy and self.piper.process.state() != QProcess.ProcessState.NotRunning:
+                self.piper.idle_timer.start(target_piper)
 
     def schedule_idle_unload(self, delay_ms: int = 15_000) -> None:
         """Arm a shorter idle retirement when no active voice session is running."""

@@ -50,8 +50,8 @@ WAKEWORD_SETUP_INFO_TR = (
 _WAKE_PHRASE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"^(?:[\s,.:;!?\"'’`-]*)(?:(?:hey|ee?|ha)\s+)?"
-        r"(?:yaver|yaverim|ya\s*ver|yav[eıi]r|yaber|yavır|yafer)"
-        r"[\s,.:;!?\"'’`-]+(?:uyan|uyansana|uyan[ıi]r\s*m[ıi]s[ıi]n|uyan[ıi]k\s*m[ıi]s[ıi]n|uyand[ıi]n\s*m[ıi]|weon|bu\s+ya)"
+        r"(?:yaver|yaverim|ya\s*ver|yav[aeıi]r|yaber|yavır|yafer|yalvar|yavru)"
+        r"[\s,.:;!?\"'’`-]+(?:uyan|uyand[ıi]|uyansana|uyan[ıi]r\s*m[ıi]s[ıi]n|uyan[ıi]k\s*m[ıi]s[ıi]n|uyand[ıi]n\s*m[ıi]|weon|bu\s+ya)"
         r"(?:[\s,.:;!?\"'’`-]+(.*))?$",
         re.IGNORECASE,
     ),
@@ -64,7 +64,7 @@ _WAKE_PHRASE_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"^(?:[\s,.:;!?\"'’`-]*)(?:(?:hey|ee?|ha)\s+)?(?:yaveruyan)"
+        r"^(?:[\s,.:;!?\"'’`-]*)(?:(?:hey|ee?|ha)\s+)?(?:yaveruyan|yavaruyan|yavruyan|yavaryan|yavarya|yavruya)"
         r"(?:[\s,.:;!?\"'’`-]+(.*))?$",
         re.IGNORECASE,
     ),
@@ -160,8 +160,8 @@ def confirm_unbiased_wake(text: str, *, first_confidence: dict[str, Any] | None 
         return True
     if len(words) == 1:
         # Reject short single-word false positives ("yarar", "yağar", "yara") while keeping
-        # explicit "Yaver/Yafer" and long fused Whisper wake variants like "Yavruyu'nun."
-        if first in ("yaver", "yaverim", "yafer", "yaferim"):
+        # explicit "Yaver/Yafer" and known fused Whisper wake variants like "yavarya" or "Yavruyu'nun."
+        if first in ("yaver", "yaverim", "yafer", "yaferim", "yavarya"):
             return True
         return len(first) >= 8 and first.startswith("yav") and bool(re.search(r"[uüoö]", first[3:]))
     return bool(_CONFIRM_NEXT.match(words[1]))
@@ -204,8 +204,10 @@ def wakeword_model_status(project_models: Path | str) -> dict[str, Any]:
                 missing.append(spec["filename"])
         except OSError:
             missing.append(spec["filename"])
+    onnx_ready = bool(WAKEWORD_MODEL_SPECS and len(missing) == 0)
     return {
         "installed": len(missing) == 0,
+        "onnx_installed": onnx_ready,
         "model_dir": str(mdir),
         "present": present,
         "missing": missing,
@@ -542,7 +544,7 @@ class WakeWordMonitor:
                 self._suppress_silent_chunks = 0
             return None
         if not self._speech_active and level < floor:
-            self._noise_floor = max(0.0012, min(0.015, self._noise_floor * 0.96 + level * 0.04))
+            self._noise_floor = max(0.0012, min(0.008, self._noise_floor * 0.96 + level * 0.04))
             if self._silero_warm:
                 self._silero_warm = False
                 if self._silero is not None and self._silero.available:
@@ -587,8 +589,8 @@ class WakeWordMonitor:
             self._silent_chunks += max(1, len(chunk_results))
         else:
             # Silero confirmed non-speech (e.g. steady fan/ambient hum): adapt floor gently
-            # so continuous room noise stops running Silero 31x/sec.
-            self._noise_floor = max(0.0012, min(0.015, self._noise_floor * 0.92 + min(level, 0.018) * 0.08))
+            # so continuous room noise stops running Silero 31x/sec without clipping quiet speech.
+            self._noise_floor = max(0.0012, min(0.008, self._noise_floor * 0.92 + min(level, 0.012) * 0.08))
             return None
 
         # 2. If openWakeWord ONNX models are loaded, score speech-gated PCM directly!
@@ -642,7 +644,7 @@ class WakeWordMonitor:
             self.reset_state()
             return None
 
-        if self._silent_chunks >= 17:
+        if self._silent_chunks >= 22:
             voiced_ok = self._voiced_chunks >= 4 and 0.28 <= burst_s <= 3.2
             peak_sc = self._peak_onnx_score
             lat = round((self._clock() - self._speech_start_mono) * 1000.0, 1)

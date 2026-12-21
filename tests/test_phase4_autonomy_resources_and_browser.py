@@ -263,9 +263,9 @@ class Phase4TokenAndResourceOptimizationTests(unittest.TestCase):
         with patch("yaver_linux.audio.providers.stt_files", return_value=Path("/tmp/fake")), \
              patch("faster_whisper.WhisperModel", side_effect=lambda *a, **kw: (captured_threads.append(kw.get("cpu_threads")), _FakeModel())[1]):
             stt.transcribe(b"\x00\x10" * 1600, "/tmp/fake", hints=False, wake=True)
-        # cpu_threads <= 2 and beam_size == 1 for wake bursts
+        # cpu_threads <= 2 and bounded beam_size (3 on biased wake pass 1 for Turkish accuracy)
         self.assertLessEqual(captured_threads[0], 2)
-        self.assertEqual(captured_threads[1], 1)
+        self.assertLessEqual(captured_threads[1], 3)
 
     def test_recovered_tool_retry_does_not_trigger_false_failure_banner(self):
         from yaver_linux.agent.runtime import RuntimeToolRecord

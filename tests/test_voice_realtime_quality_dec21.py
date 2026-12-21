@@ -235,8 +235,8 @@ class ProvidersAndTextRealtimeTests(unittest.TestCase):
         self.assertEqual(out_low, "Dur")
         self.assertEqual(widths_low, [1500, 3000])
 
-        # Longer recording (3.0 s >= 2.5 s) with avg_logprob=-0.45 (< -0.30) -> still uses strict -0.30 & re-decodes
-        out_long, widths_long = _run(_pcm_tone(3.0, amp=0.20), [("Sat kaş", -0.45), ("Saat kaç", -0.20)])
+        # Longer recording (4.5 s >= 4.0 s) with avg_logprob=-0.52 (< -0.48) -> uses -0.48 & re-decodes
+        out_long, widths_long = _run(_pcm_tone(4.5, amp=0.20), [("Sat kaş", -0.52), ("Saat kaç", -0.20)])
         self.assertEqual(out_long, "Saat kaç")
         self.assertEqual(widths_long, [1500, 3000])
 

@@ -32,7 +32,7 @@ SurfaceCard {
             visible: backend.voice.wakeWordEnabled
             Layout.fillWidth: true
             spacing: 8
-            Text { text: "Eşik · " + backend.voice.wakeWordSensitivity.toFixed(2); color: theme.textSecondary; font.pixelSize: 12 }
+            Text { objectName: "wakeWordSensitivityLabel"; text: "Hassasiyet · " + backend.voice.wakeWordSensitivity.toFixed(2); color: theme.textSecondary; font.pixelSize: 12 }
             UiSlider {
                 id: wakeSens
                 objectName: "wakeWordSensitivity"

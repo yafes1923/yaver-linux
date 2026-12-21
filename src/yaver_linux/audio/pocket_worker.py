@@ -13,6 +13,107 @@ import threading
 import time
 
 
+# First streaming chunk target: ~350 ms (~8,400 samples @ 24 kHz) for fast time-to-first-audio.
+DEFAULT_FIRST_CHUNK_MS = 350
+DEFAULT_NEXT_CHUNK_MS = 750
+
+
+def emit_streamed_pcm(
+    stream_iter,
+    *,
+    sample_rate: int,
+    identity: int,
+    send_fn,
+    cancelled: threading.Event,
+    stream_mode: bool = True,
+    first_chunk_ms: int = DEFAULT_FIRST_CHUNK_MS,
+    next_chunk_ms: int = DEFAULT_NEXT_CHUNK_MS,
+    loads: int = 1,
+    started: float = 0.0,
+    loaded: float = 0.0,
+) -> int:
+    """Drain a Pocket TTS float32 generator and emit either streaming chunks or a single PCM payload.
+
+    Returns total PCM bytes emitted (caller should perform heap trimming AFTER this returns).
+    """
+    import numpy as np
+
+    sr = max(8000, int(sample_rate or 24000))
+    max_bytes = sr * 2 * 90
+    first_chunk_bytes = max(2, int(sr * max(100, int(first_chunk_ms)) / 1000.0) * 2)
+    next_chunk_bytes = max(first_chunk_bytes, int(sr * max(200, int(next_chunk_ms)) / 1000.0) * 2)
+    total_size = 0
+    chunks: list[bytes] = []
+    pending = bytearray()
+    sent_chunks = 0
+
+    def _flush_chunk() -> None:
+        nonlocal sent_chunks
+        if not pending or cancelled.is_set():
+            pending.clear()
+            return
+        raw = bytes(pending)
+        pending.clear()
+        sent_chunks += 1
+        send_fn({
+            'ok': True,
+            'id': identity,
+            'chunk': True,
+            'index': sent_chunks,
+            'pcm_b64': base64.b64encode(raw).decode(),
+            'rate': sr,
+            'sampleRate': sr,
+            'engine': 'pocket',
+        })
+
+    try:
+        for piece in stream_iter:
+            if cancelled.is_set():
+                break
+            samples = np.nan_to_num(np.asarray(piece, dtype=np.float32).reshape(-1))
+            if samples.size == 0:
+                continue
+            pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype('<i2').tobytes()
+            total_size += len(pcm)
+            if total_size > max_bytes:
+                raise ValueError('Sesli cevap 90 saniye sınırını aştı.')
+            if stream_mode:
+                pending.extend(pcm)
+                threshold = first_chunk_bytes if sent_chunks == 0 else next_chunk_bytes
+                if len(pending) >= threshold:
+                    _flush_chunk()
+            else:
+                chunks.append(pcm)
+    finally:
+        close_fn = getattr(stream_iter, 'close', None)
+        if callable(close_fn):
+            close_fn()
+
+    if cancelled.is_set():
+        return total_size
+
+    now = time.monotonic()
+    meta = {
+        'ok': True,
+        'id': identity,
+        'sampleRate': sr,
+        'rate': sr,
+        'engine': 'pocket',
+        'modelLoads': loads,
+        'loadSeconds': round(max(0.0, loaded - started), 3) if started else 0.0,
+        'generationSeconds': round(max(0.0, now - loaded), 3) if loaded else 0.0,
+        'audioSeconds': total_size / (sr * 2),
+        'seconds': round(max(0.0, now - started), 3) if started else 0.0,
+    }
+    if stream_mode:
+        if pending:
+            _flush_chunk()
+        send_fn({**meta, 'done': True, 'chunks': sent_chunks})
+    else:
+        send_fn({**meta, 'pcm': base64.b64encode(b''.join(chunks)).decode()})
+    return total_size
+
+
 def main():
     os.environ.update(
         HF_HUB_OFFLINE='1',
@@ -46,6 +147,7 @@ def main():
                     _trim_heap()
                 continue
             identity=request.get('id')
+            trim_after_reply = False
             try:
                 if request.get('op')=='unload':
                     if model is not None:
@@ -65,41 +167,30 @@ def main():
                 import re
                 text=re.sub(r'^\s*\[(?:mutlu|üzgün|kızgın|şaşkın|sakin)\]\s*','',text,flags=re.I)
                 if not text or len(text)>3000: raise ValueError('Pocket TTS metin sınırı aşıldı.')
+                stream_mode = bool(request.get('stream', False))
                 with contextlib.redirect_stdout(sys.stderr):
-                    import gc
                     from pocket_tts_turkish import TurkishTTS
-                    import numpy as np
                     if model is None or model_path!=str(folder):
                         model=TurkishTTS.from_pretrained(str(folder),device='cpu',token=False)
                         model_path=str(folder);loads+=1
                     loaded=time.monotonic()
                     if cancelled.is_set(): continue
-                    chunks=[]; size=0
                     # No emotion argument means neutral in the installed API.
                     # Do NOT wrap in torch.inference_mode(): pocket_tts runs an internal
                     # generation thread that performs in-place KV-cache updates.
                     stream=model.stream(text,voice=voice)
-                    try:
-                        for piece in stream:
-                            if cancelled.is_set(): break
-                            samples=np.nan_to_num(np.asarray(piece,dtype=np.float32).reshape(-1))
-                            pcm=(np.clip(samples,-1,1)*32767).astype('<i2').tobytes()
-                            size+=len(pcm)
-                            if size>model.sample_rate*2*90: raise ValueError('Sesli cevap 90 saniye sınırını aştı.')
-                            chunks.append(pcm)
-                    finally: stream.close()
-                    gc.collect()
-                    try:
-                        import ctypes
-                        ctypes.CDLL('libc.so.6').malloc_trim(0)
-                    except Exception:
-                        pass
-                if not cancelled.is_set():
-                    send({'id':identity,'pcm':base64.b64encode(b''.join(chunks)).decode(),
-                          'sampleRate':model.sample_rate,'engine':'pocket','modelLoads':loads,
-                          'loadSeconds':round(loaded-started,3),'generationSeconds':round(time.monotonic()-loaded,3),
-                          'audioSeconds':size/(model.sample_rate*2),
-                          'seconds':round(time.monotonic()-started,3)})
+                    emit_streamed_pcm(
+                        stream,
+                        sample_rate=getattr(model, 'sample_rate', 24000),
+                        identity=identity,
+                        send_fn=send,
+                        cancelled=cancelled,
+                        stream_mode=stream_mode,
+                        loads=loads,
+                        started=started,
+                        loaded=loaded,
+                    )
+                    trim_after_reply = True
             except ModuleNotFoundError as exc:
                 if not cancelled.is_set():
                     missing = getattr(exc, 'name', '') or 'pocket_tts_turkish'
@@ -109,6 +200,9 @@ def main():
             finally:
                 with lock: pending.pop(identity,None)
                 jobs.task_done()
+                # Trim heap AFTER final response has been flushed to stdout so playback latency is zero-impact.
+                if trim_after_reply:
+                    _trim_heap()
     threading.Thread(target=run,daemon=True).start()
     for line in sys.stdin:
         try:

@@ -102,6 +102,7 @@ def main():
             continue
         if line is None:
             break
+        trim_after_reply = False
         try:
             if len(line) > 2_000_000:
                 raise ValueError('Ses girdi sınırı aşıldı.')
@@ -119,15 +120,14 @@ def main():
                 result = {'loaded': True, 'model': stt.path, 'turkish': 'tr' in model.supported_languages}
             elif data['op'] == 'stt':
                 result = stt_request(stt, data)
-                if stt.model is not None:
-                    _trim_heap()
+                trim_after_reply = stt.model is not None
             elif data['op'] == 'openai_stt':
                 from .openai_stt import transcribe
                 result = {'text': transcribe(base64.b64decode(data['pcm'], validate=True), data.get('confirmed', False))}
             elif data['op'] == 'tts':
                 pcm, rate = tts.synthesize(data['text'], data['model'], data.get('speed', 0.95))
                 result = {'pcm': base64.b64encode(pcm).decode(), 'sampleRate': rate}
-                _trim_heap()
+                trim_after_reply = True
             else:
                 raise ValueError('Bilinmeyen ses işlemi.')
         except ValueError as exc:
@@ -135,6 +135,8 @@ def main():
         except Exception:
             result = {'error': 'Yerel ses motoru çalışamadı. Model ve bağımlılık uyumluluğunu kontrol et.'}
         print(json.dumps(result), flush=True)
+        if trim_after_reply:
+            _trim_heap()
 
 
 if __name__ == '__main__':

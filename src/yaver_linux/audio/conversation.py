@@ -51,6 +51,8 @@ class VoiceConversation(QObject):
         self.tts = tts
         self.stt.result.connect(self._stt_result)
         self.tts.result.connect(self._synthesized)
+        if hasattr(self.tts, 'chunkReady'):
+            self.tts.chunkReady.connect(self._synthesized_chunk)
         self.stt.failed.connect(self._stt_failed)
         self.api_stt=JsonWorker('yaver_linux.audio.worker',self,idle_ms=30_000)
         self.api_stt.result.connect(self._transcribed)
@@ -61,9 +63,27 @@ class VoiceConversation(QObject):
         self._early_next = b''
         self._early_result = None
         self._early_running = False
+        self._early_started_mono = 0.0
+        self._early_commit_timer = QTimer(self)
+        self._early_commit_timer.setSingleShot(True)
+        self._early_commit_timer.timeout.connect(self._commit_early_utterance)
         self._reply_during_recognition = None
         self._api_requested=False
         self._mute_reply=False
+        # Real TTS playback & echo guard state
+        self._tts_playing: bool = False
+        self._last_tts_end_mono: float = 0.0
+        self._last_spoken_text_norm: str = ''
+        # Streaming Pocket chunk playback queue (for single-shot _speak calls)
+        self._pocket_stream_open: bool = False
+        self._pocket_chunk_playing: bool = False
+        self._pocket_chunk_played_any: bool = False
+        self._pocket_chunk_queue: list[tuple[bytes, int]] = []
+        # Bounded retry for transient tts.busy contention during _speak()
+        self._deferred_speak: tuple[str, bool, int] | None = None
+        self._deferred_speak_timer = QTimer(self)
+        self._deferred_speak_timer.setSingleShot(True)
+        self._deferred_speak_timer.timeout.connect(self._retry_deferred_speak)
         # Bounded incremental streaming speech state (never accumulates unbounded audio in RAM)
         self._stream_speech_active = False
         self._stream_speech_ended = False
@@ -865,14 +885,15 @@ class VoiceConversation(QObject):
         self._ensure_audio()
         if not hasattr(self.audio, 'start_wake_standby'):
             return
-        from .wake_word import wakeword_model_dir
+        from .wake_word import wakeword_model_dir, wakeword_model_status
         mdir = str(wakeword_model_dir(self._project_models))
+        ww_st = wakeword_model_status(self._project_models)
         if hasattr(self.audio, 'configure_wake_word'):
             self.audio.configure_wake_word(True, self.wakeWordSensitivity, mdir)
         self._wake_listening = True
         self.audio.start_wake_standby(self.input_id)
         self.diagnostic.emit('Uyandırma kelimesi dinleme başlatıldı', {
-            'onnx_installed': self.wakeWordModelsInstalled,
+            'onnx_installed': bool(ww_st.get('onnx_installed', False)),
             'sensitivity': self.wakeWordSensitivity,
         })
         self.changed.emit()
@@ -935,6 +956,10 @@ class VoiceConversation(QObject):
     def _wake_verification_failed(self, _):
         self._wake_verify_pending = False
         self.diagnostic.emit('Yerel uyandırma doğrulaması tamamlanamadı', {})
+        if self._wake_queued_burst is None:
+            clear_pw = getattr(self.audio, 'clear_post_wake', None)
+            if callable(clear_pw):
+                clear_pw()
         self._drain_queued_wake_burst()
 
     def _wake_transcribed(self, result):
@@ -945,18 +970,32 @@ class VoiceConversation(QObject):
             self._wake_queued_burst = None
             return
         from .wake_word import match_wake_phrase
-        matched, remainder = match_wake_phrase(str(result.get('text', '')).strip())
+        raw_text = str(result.get('text', '')).strip()
+        matched, remainder = match_wake_phrase(raw_text)
         rejected = bool(result.get('wakeRejected'))
         matched = matched and not rejected
-        self.diagnostic.emit('Yerel uyandırma doğrulandı' if matched else
-                             ('Yerel uyandırma ikinci çözümlemede reddedildi' if rejected else 'Yerel uyandırma eşleşmedi'),
-                             {'seconds': result.get('seconds', 0)})
+        conf = result.get('confidence') if isinstance(result.get('confidence'), dict) else {}
+        self.diagnostic.emit(
+            'Yerel uyandırma doğrulandı' if matched else
+            ('Yerel uyandırma ikinci çözümlemede reddedildi' if rejected else 'Yerel uyandırma eşleşmedi'),
+            {
+                'seconds': result.get('seconds', 0),
+                'empty': not bool(raw_text),
+                'avgLogprob': float(conf.get('avgLogprob', 0.0) or 0.0),
+                'noSpeechProb': float(conf.get('noSpeechProb', 0.0) or 0.0),
+                'rejected': rejected,
+            },
+        )
         if matched:
             self._wake_queued_burst = None
             score, engine, lat, start = self._wake_pending_meta
             lat += (time.monotonic() - start) * 1000
             self._on_wake_word_detected(max(score, 0.75), f'{engine}+local_phrase', lat, inline_command=remainder)
         else:
+            if self._wake_queued_burst is None:
+                clear_pw = getattr(self.audio, 'clear_post_wake', None)
+                if callable(clear_pw):
+                    clear_pw()
             self._drain_queued_wake_burst()
 
     def _on_wake_word_detected(self, score: float, engine: str, latency_ms: float, *, inline_command: str = ''):
@@ -1157,11 +1196,94 @@ class VoiceConversation(QObject):
         if not importlib.util.find_spec('piper'):
             raise ValueError('Yerel TTS için piper-tts bağımlılığı eksik.')
 
+    def _set_workers_keep_warm(self, warm: bool) -> None:
+        """Keep STT & TTS workers warm (180 s) during active continuous voice sessions; restore 25 s on stop."""
+        target_ms = 180_000 if warm else 25_000
+        if isinstance(self.stt, JsonWorker) and not self.stt._closed:
+            self.stt.idle_timer.setInterval(target_ms)
+            try:
+                env = self.stt.process.processEnvironment()
+                env.insert('YAVER_STT_IDLE_UNLOAD_S', str(target_ms // 1000))
+                self.stt.process.setProcessEnvironment(env)
+            except Exception:
+                pass
+            if warm and self.stt.idle_timer.isActive():
+                self.stt.idle_timer.start(target_ms)
+        set_warm = getattr(self.tts, 'set_keep_warm', None)
+        if callable(set_warm):
+            set_warm(warm, warm_idle_ms=180_000, default_idle_ms=25_000)
+
+    @staticmethod
+    def _norm_echo_text(text: str) -> str:
+        import re as _re
+        s = str(text or '').strip()
+        if not s:
+            return ''
+        s = s.replace('İ', 'i').replace('I', 'ı').casefold().replace('i\u0307', 'i')
+        s = _re.sub(r"[^\wçğıöşü ]+", ' ', s)
+        return _re.sub(r'\s+', ' ', s).strip()
+
+    def _record_spoken_text(self, text: str) -> None:
+        norm = self._norm_echo_text(text)
+        if not norm:
+            return
+        prev = str(getattr(self, '_last_spoken_text_norm', '') or '')
+        if getattr(self, '_stream_speech_active', False) and prev:
+            combined = f'{prev} {norm}'.strip()
+            self._last_spoken_text_norm = combined[-600:]
+        else:
+            self._last_spoken_text_norm = norm[-600:]
+
+    def _mark_tts_playback_started(self) -> None:
+        self._tts_playing = True
+
+    def _mark_tts_playback_ended(self) -> None:
+        if getattr(self, '_tts_playing', False):
+            self._tts_playing = False
+            self._last_tts_end_mono = time.monotonic()
+
+    def is_likely_tts_echo(self, text: str, *, window_sec: float = 1.1) -> bool:
+        """Return True if `text` is likely Yaver's own TTS audio bleeding back into STT."""
+        cand = self._norm_echo_text(text)
+        if not cand:
+            return False
+        if bool(getattr(self, '_tts_playing', False)):
+            return True
+        last_end = float(getattr(self, '_last_tts_end_mono', 0.0) or 0.0)
+        if last_end <= 0.0 or (time.monotonic() - last_end) > float(window_sec):
+            return False
+        spoken = str(getattr(self, '_last_spoken_text_norm', '') or '')
+        if not spoken:
+            return False
+        if cand in spoken:
+            return True
+        cand_words = [w for w in cand.split() if len(w) >= 2] or cand.split()
+        spoken_words = set(spoken.split())
+        if not cand_words or not spoken_words:
+            return False
+        overlap = sum(1 for w in cand_words if w in spoken_words) / len(cand_words)
+        return overlap >= 0.65
+
+    def _reset_pocket_chunk_stream(self) -> None:
+        self._pocket_stream_open = False
+        self._pocket_chunk_playing = False
+        self._pocket_chunk_played_any = False
+        queue_ref = getattr(self, '_pocket_chunk_queue', None)
+        if isinstance(queue_ref, list):
+            queue_ref.clear()
+
     @Slot(bool)
     def start(self, continuous=True):
         if self._closed or self._active or not self.enabled:
             return
         self._wake_resume_timer.stop()
+        if not self._wake_session:
+            if self._wake_listening:
+                self._stop_wake_standby()
+            else:
+                clear_pw = getattr(self.audio, 'clear_post_wake', None)
+                if callable(clear_pw):
+                    clear_pw()
         self._wake_listening = False
         self._wake_verify_pending = False
         self._active = True
@@ -1170,6 +1292,8 @@ class VoiceConversation(QObject):
         self._transcript = ''
         self._continuous = continuous
         self._ptt_held = not continuous
+        if continuous:
+            self._set_workers_keep_warm(True)
         if not self._wake_session:
             self._begin_capture()
 
@@ -1250,13 +1374,83 @@ class VoiceConversation(QObject):
             self.stop()
 
     def _forget_early(self):
+        timer = getattr(self, '_early_commit_timer', None)
+        if timer is not None:
+            timer.stop()
         self._early_pcm = self._early_next = b''
         self._early_result = None
+        self._early_started_mono = 0.0
 
     def _cancel_stt(self):
         self._forget_early()
         self._early_running = False
         self.stt.cancel()
+
+    @staticmethod
+    def _is_closed_early_utterance(result: dict) -> bool:
+        """True when an early STT decode is confident and looks syntactically complete."""
+        if not isinstance(result, dict):
+            return False
+        text = str(result.get('text', '') or '').strip()
+        if len(text) < 2:
+            return False
+        conf = result.get('confidence') if isinstance(result.get('confidence'), dict) else {}
+        if conf.get('veryLowConfidence') or conf.get('uncertain'):
+            return False
+        ns = float(conf.get('noSpeechProb', 0.0) or 0.0)
+        lp = float(conf.get('avgLogprob', 0.0) or 0.0)
+        if ns >= 0.35 or (lp != 0.0 and lp < -0.60):
+            return False
+        # Require explicit terminal punctuation so mid-sentence pauses ("Dosyayı sil... me") are never cut off.
+        if not text.endswith(('.', '?', '!', '…')) or text.endswith('...'):
+            return False
+        last_word = text.rstrip('.?!… ').split()[-1].casefold() if text.rstrip('.?!… ').split() else ''
+        if last_word in ('ve', 'veya', 'ama', 'fakat', 'çünkü', 'ile', 'için', 'ki', 'da', 'de', 'yani', 'şey'):
+            return False
+        return True
+
+    def _schedule_early_commit(self, result: dict) -> None:
+        timer = getattr(self, '_early_commit_timer', None)
+        if timer is None or self._closed or not self._active or self._state != 'listening':
+            return
+        if not self._continuous or self.silenceMs <= 750:
+            return
+        if not self._is_closed_early_utterance(result):
+            return
+        started = float(getattr(self, '_early_started_mono', 0.0) or 0.0)
+        elapsed_ms = (time.monotonic() - started) * 1000.0 if started > 0.0 else 0.0
+        # Early snapshot fires at 400 ms of silence; wait until at least 750 ms total silence.
+        remaining_ms = max(40, int(round(350.0 - elapsed_ms)))
+        timer.start(remaining_ms)
+
+    def _commit_early_utterance(self) -> None:
+        if self._closed or not self._active or self._state != 'listening':
+            return
+        if self._early_running or not self._early_pcm or self._early_result is None:
+            return
+        # If live mic input just rose above speech floor, do NOT cut the user off.
+        speech_floor = max(0.012, self.vadThreshold * 0.85)
+        if self._input_level >= speech_floor:
+            return
+        pcm = self._early_pcm
+        result = self._early_result
+        if self._full_duplex_active():
+            if hasattr(self.audio, 'set_barge_in'):
+                self.audio.set_barge_in(True)
+        else:
+            self.stopInput.emit()
+        self._transcript = ''
+        self._pending_pcm = pcm
+        self._api_requested = False
+        self._local_fallback = False
+        status_txt = (
+            'Anlıyor · Türkçe konuşma çözümleniyor · Kesinti dinleme açık'
+            if self._full_duplex_active()
+            else 'Anlıyor · Türkçe konuşma çözümleniyor · Mikrofon kapalı'
+        )
+        self._set('transcribing', status_txt)
+        self._maybe_emit_speech_prewarm()
+        self._use_early(result)
 
     def _recognize_early(self, pcm):
         """`pcm` is the recording so far, sent at the first pause; empty means the speaker went on."""
@@ -1273,6 +1467,7 @@ class VoiceConversation(QObject):
         self._forget_early()
         if self.stt.submit(self._stt_request(pcm)) is not False:
             self._early_pcm, self._early_running = pcm, True
+            self._early_started_mono = time.monotonic()
 
     def _stt_result(self, result):
         if not self._early_running:
@@ -1289,6 +1484,7 @@ class VoiceConversation(QObject):
             self._recognize_early(self._early_next)
         elif self._early_pcm:
             self._early_result = result
+            self._schedule_early_commit(result)
 
     def _stt_failed(self, message):
         if not self._early_running:
@@ -1546,11 +1742,48 @@ class VoiceConversation(QObject):
         if not text.strip():
             self._finish_greeting(False, 'empty_text')
             self._resume_after_turn();return
-        if self.tts.submit({'op': 'tts', 'model': self.ttsModel, 'text': text, 'speed': self.speechRate}) is False:
+        self._reset_pocket_chunk_stream()
+        self._pocket_stream_open = True
+        self._record_spoken_text(text)
+        payload = {'op': 'tts', 'model': self.ttsModel, 'text': text, 'speed': self.speechRate}
+        if self.tts.submit(payload) is False:
             if self._speaking_approval_notice:
+                self._pocket_stream_open = False
                 self._handle_approval_speech_failure('tts_busy')
                 return
-            self._error('Ses üretim motoru meşgul; Yeniden dene ile görüşmeyi sürdürebilirsin.')
+            if not getattr(self.tts, 'busy', False):
+                self._pocket_stream_open = False
+                self._finish_greeting(False, 'tts_submit_failed')
+                self._error('Sesli cevap hazırlanamadı; tekrar deneyebilirsin.')
+                return
+            # Recover cleanly from tts.busy contention: cancel stale synthesis and re-submit instead of erroring.
+            self.diagnostic.emit('Ses üretim motoru meşgul; önceki sentez iptal edilip yeniden gönderiliyor', self.snapshot())
+            try:
+                self.tts.cancel()
+            except Exception:
+                pass
+            if self.tts.submit(payload) is False:
+                self._pocket_stream_open = False
+                prev = getattr(self, '_deferred_speak', None)
+                attempts = (prev[2] + 1) if (prev and prev[0] == text) else 1
+                timer = getattr(self, '_deferred_speak_timer', None)
+                if attempts <= 3 and timer is not None and not self._closed:
+                    self._deferred_speak = (text, bool(detailed), attempts)
+                    timer.start(180)
+                    return
+                self._deferred_speak = None
+                self._finish_greeting(False, 'tts_busy')
+                self._resume_after_turn()
+
+    def _retry_deferred_speak(self) -> None:
+        item = getattr(self, '_deferred_speak', None)
+        self._deferred_speak = None
+        if not item or self._closed:
+            return
+        text, detailed, attempts = item
+        if self._state not in ('synthesizing', 'idle', 'listening', 'thinking'):
+            return
+        self._speak(text, detailed=detailed)
 
     @Slot()
     def preview(self):
@@ -1877,6 +2110,7 @@ class VoiceConversation(QObject):
         epoch = self._stream_speech_epoch
         self._stream_tts_in_flight = True
         self._stream_spoke_any = True
+        self._record_spoken_text(next_text)
         if self.tts.submit({'op': 'tts', 'model': self.ttsModel, 'text': next_text, 'speed': self.speechRate, '_stream_epoch': epoch}) is False:
             self._stream_tts_in_flight = False
             self._stream_text_queue.insert(0, next_text)
@@ -1894,6 +2128,7 @@ class VoiceConversation(QObject):
             return
         pcm, rate = self._stream_pcm_queue.pop(0)
         self._stream_playing = True
+        self._mark_tts_playback_started()
         fd_active = self._full_duplex_active()
         self._set('speaking', 'Konuşuyor · Sözünü kesmek için konuşabilirsin' if fd_active else 'Konuşuyor · Mikrofon kapalı')
         self.phase_timer.start(round(len(pcm) / (2 * rate) * 1000) + 10_000)
@@ -1909,6 +2144,57 @@ class VoiceConversation(QObject):
         # Pre-synthesize next queued sentence while current segment plays!
         self._pump_stream_tts()
 
+    def _play_next_pocket_chunk(self) -> None:
+        if self._closed or getattr(self, '_pocket_chunk_playing', False):
+            return
+        queue_ref = getattr(self, '_pocket_chunk_queue', None)
+        if not queue_ref:
+            return
+        pcm, rate = queue_ref.pop(0)
+        self._pocket_chunk_playing = True
+        self._pocket_chunk_played_any = True
+        self._mark_tts_playback_started()
+        fd_active = self._full_duplex_active()
+        self._set('speaking', 'Konuşuyor · Sözünü kesmek için konuşabilirsin' if fd_active else 'Konuşuyor · Mikrofon kapalı')
+        self.phase_timer.start(round(len(pcm) / (2 * rate) * 1000) + 10_000)
+        self._stream_speech_epoch += 1
+        if fd_active and hasattr(self.audio, 'play'):
+            try:
+                self.audio.play(pcm, rate, self.output_id, self.volume, keep_input=True, epoch=self._stream_speech_epoch)
+            except TypeError:
+                self.audio.play(pcm, rate, self.output_id, self.volume, keep_input=True)
+        else:
+            self.playOutput.emit(pcm, rate, self.output_id, self.volume)
+
+    def _synthesized_chunk(self, result):
+        """Play streaming Pocket TTS audio chunks immediately as they arrive (~350 ms first-audio)."""
+        if self._closed or not isinstance(result, dict):
+            return
+        try:
+            raw_b64 = result.get('pcm_b64') or result.get('pcm')
+            pcm = base64.b64decode(raw_b64, validate=True)
+            rate = int(result.get('rate') or result.get('sampleRate') or 24000)
+            if not pcm or not 8000 <= rate <= 48000 or len(pcm) > rate * 180:
+                return
+        except (ValueError, KeyError, TypeError):
+            return
+        if self._stream_speech_active and self._stream_tts_in_flight:
+            if self._stream_first_tts_ms is None and self._stream_started_mono > 0:
+                self._stream_first_tts_ms = round((time.monotonic() - self._stream_started_mono) * 1000.0, 1)
+            self._stream_pcm_queue.append((pcm, rate))
+            if not self._stream_playing:
+                self._play_next_stream_pcm()
+            return
+        if self._state not in ('synthesizing', 'speaking'):
+            return
+        if self._speaking_greeting:
+            self._greeting_engine = str(result.get('engine') or getattr(self.tts, 'engine', '') or self.ttsEngine)
+        if not hasattr(self, '_pocket_chunk_queue'):
+            self._pocket_chunk_queue = []
+        self._pocket_chunk_queue.append((pcm, rate))
+        if not getattr(self, '_pocket_chunk_playing', False):
+            self._play_next_pocket_chunk()
+
     def _synthesized(self, result):
         if self._closed:
             return
@@ -1917,6 +2203,12 @@ class VoiceConversation(QObject):
             self.changed.emit()
         if self._stream_speech_active and self._stream_tts_in_flight:
             self._stream_tts_in_flight = False
+            if isinstance(result, dict) and result.get('done') is True and 'pcm' not in result:
+                if not self._stream_playing:
+                    self._play_next_stream_pcm()
+                else:
+                    self._pump_stream_tts()
+                return
             try:
                 pcm = base64.b64decode(result['pcm'], validate=True)
                 rate = int(result['sampleRate'])
@@ -1934,8 +2226,25 @@ class VoiceConversation(QObject):
             else:
                 self._pump_stream_tts()
             return
+        if isinstance(result, dict) and result.get('done') is True and 'pcm' not in result:
+            self._pocket_stream_open = False
+            if self._state not in ('synthesizing', 'speaking'):
+                return
+            if getattr(self, '_pocket_chunk_playing', False):
+                return
+            if getattr(self, '_pocket_chunk_queue', None):
+                self._play_next_pocket_chunk()
+                return
+            if getattr(self, '_pocket_chunk_played_any', False):
+                self._pocket_chunk_played_any = False
+                self._set('speaking', 'Konuşuyor')
+                self._playback_done()
+                return
+            self._error('Ses motorunun yanıtı geçersiz.')
+            return
         if self._state != 'synthesizing':
             return
+        self._pocket_stream_open = False
         try:
             pcm = base64.b64decode(result['pcm'], validate=True)
             rate = int(result['sampleRate'])
@@ -1946,6 +2255,7 @@ class VoiceConversation(QObject):
             return
         if self._speaking_greeting:
             self._greeting_engine = str(result.get('engine') or getattr(self.tts, 'engine', '') or self.ttsEngine)
+        self._mark_tts_playback_started()
         fd_active = self._full_duplex_active()
         self._set('speaking', 'Konuşuyor · Sözünü kesmek için konuşabilirsin' if fd_active else 'Konuşuyor · Mikrofon kapalı')
         self.phase_timer.start(round(len(pcm)/(2*rate)*1000)+10_000)
@@ -2135,6 +2445,8 @@ class VoiceConversation(QObject):
             self._speaking_approval_notice = False
         self._finish_greeting(False, 'barge_in')
         self._clear_stream_speech()
+        self._reset_pocket_chunk_stream()
+        self._mark_tts_playback_ended()
         if was_speaking_or_streaming and self.awaiting_reply:
             self._mute_reply = True
         self.recovery_timer.stop()
@@ -2160,6 +2472,16 @@ class VoiceConversation(QObject):
         # Ignore late completion notifications from cancelled/old playback.
         if self._closed or self._state != 'speaking':
             return
+        if getattr(self, '_pocket_chunk_playing', False):
+            self._pocket_chunk_playing = False
+            if getattr(self, '_pocket_chunk_queue', None):
+                self._play_next_pocket_chunk()
+                return
+            if getattr(self, '_pocket_stream_open', False):
+                self._set('synthesizing', 'Konuşmanın devamı hazırlanıyor…')
+                return
+            self._pocket_chunk_played_any = False
+        self._mark_tts_playback_ended()
         self._speaking_announcement = False
         if self._speaking_greeting:
             self._finish_greeting(True, self._greeting_engine or self.ttsEngine)
@@ -2307,6 +2629,8 @@ class VoiceConversation(QObject):
         if turn_in_progress:
             self._mute_reply = True
         self._clear_stream_speech()
+        self._reset_pocket_chunk_stream()
+        self._mark_tts_playback_ended()
         self.diagnostic.emit('Ses kullanıcı tarafından kesildi (yanıt/görev iptal edilmedi)', self.snapshot())
         if self._state=='thinking' and self.awaiting_reply:
             self.tts.cancel();self.stopOutput.emit()
@@ -2469,6 +2793,12 @@ class VoiceConversation(QObject):
         self.recovery_timer.stop()
         self.phase_timer.stop()
         self.resume_timer.stop()
+        deferred_timer = getattr(self, '_deferred_speak_timer', None)
+        if deferred_timer is not None:
+            deferred_timer.stop()
+        self._deferred_speak = None
+        self._reset_pocket_chunk_stream()
+        self._mark_tts_playback_ended()
         self._reply_during_recognition = None
         self.awaiting_reply = False
         self._pending_pcm=b''
@@ -2514,6 +2844,7 @@ class VoiceConversation(QObject):
         if self._availability == 'error':
             self._availability = 'available' if self._inputs else 'unchecked'
         self._halt_io()
+        self._set_workers_keep_warm(False)
         if was_continuous:
             if isinstance(self.stt, JsonWorker):
                 self.stt.release_idle()
