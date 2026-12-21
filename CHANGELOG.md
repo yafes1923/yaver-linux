@@ -20,6 +20,16 @@ Bu dosya [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) düzenini ve [
 - **Gereksiz onay kartı (`desktop_backend.py`):** "Konu aç" adlı bir tarayıcı sekmesine geçmek yayınlama sayılmıyor. Sayfadaki yayınlama düğmesi hâlâ onay istiyor.
 - **Yanlış yönlendirme (`local_system.py`):** Forum, taslak veya sekme üzerinde iş isteyen metinler yerel sistem yanıtına düşmüyor.
 - **Güvenlik yanıtları (`app_context.py`):** Yalnız gerçekten eski olan veri eski diye anılıyor. İlk üç uyarının kanıtı, olası nedeni ve zamanı modele iletiliyor.
+- **Kısa işler modelsiz (`quick_tasks.py`, `media_control.py`):** Hesap makinesi, uygulama açma/kapatma, sekmeye geçme, pencere büyütme ve video denetimi modele sorulmadan 0,2–4 saniyede yapılıyor. Tanınmayan her istek modele gidiyor.
+- **Süren işe konuşarak karışma (`continuation.py`, `controller.py`, `control_presence.py`):** Araya giren ilgisiz soru görevi kapatmıyor. "Ne yapıyorsun" hemen yanıtlanıyor. Yaver'e yazmak "kontrolü devraldın" sayılmıyor. Başka bir iş istenirse yarım görev saklanıyor; "önceki işine devam et" ile sürüyor.
+- **Görsel yapıştırma (`image_match.py`, `clipboard_owner.py`, `portal_input.py`):** Metin, hedef uygulama okumadan panodan kaldırılmıyor. Yapıştırılan görselin ekranda göründüğü yerel olarak doğrulanıyor.
+- **İzin kuralı değişikliği (`boundaries.py`):** Tam erişimde, isteğinde klasörünü açıkça yazdığın görseller için ayrıca onay istenmiyor. Gizli dosya, sembolik bağlantı, görsel olmayan dosya ve adı geçmeyen klasör için onay sürüyor.
+- **Yanıtsız kalan istek (`providers/codex.py`):** ChatGPT isteği kabul edip 25 saniye hiçbir belirti vermezse istek bir kez yeniden gönderiliyor. Bir araç çalıştıysa veya düşünme başladıysa yinelenmiyor.
+- **Dosya arama (`files.py`):** Arama 6.000 ögede kesilip "yok" demiyor. Türkçe harf ve tire farkı aramayı etkilemiyor.
+- **Video (`media_control.py`, `video_research.py`):** "30 saniye ileri sar" istenen kadar sarıyor. Oynatıcı daha az atladıysa yapıldı denmiyor. Türkçe video aramasında önce konu, sonra dil eşleniyor.
+- **Muhafız açıklamaları (`app_context.py`, `local_skill_router.py`):** Kimliği belirlenemeyen bir erişimde, aynı saniyede başlayan sistem servisi olası kaynak olarak gösteriliyor. Uyarı ve önem düzeyi değişmiyor. "Neden" sorusu hazır özetle geçiştirilmiyor.
+- **Öğrenme istatistiği (`learning/store.py`, `distiller.py`):** Farklı büyüklükteki işler artık eşdeğer sayılıp karşılaştırılmıyor. Yeterli veri yoksa hız yüzdesi yazılmıyor.
+- **Küçük ekran bölgesi okuma (`ocr_worker.py`):** 430 ms yerine 12 ms sürüyor.
 - **Araçlar:** `tools/tam_regresyon.sh`, `docs/REGRESYON.md` ve gerçek forumlara dokunmadan deneme için `tools/yerel_forum/`.
 
 ### Gerçek Kullanım Hataları ve Sesli İletişim Düzeltmeleri (21 Aralık 2026)
