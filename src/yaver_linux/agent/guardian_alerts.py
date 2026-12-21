@@ -12,7 +12,10 @@ import json
 import os
 from pathlib import Path
 import re
-from typing import Any
+import shutil
+import subprocess
+import time
+from typing import Any, Callable
 
 # Generic interpreters/shells that execute arbitrary user/attacker code: NEVER eligible for permanent blanket allow.
 _GENERIC_INTERPRETER_RE = re.compile(
@@ -214,9 +217,41 @@ def _can_block_issue(issue: dict[str, Any], info: dict[str, Any]) -> bool:
     return False
 
 
+_HOME_PATH_RE = re.compile(r"/home/[^/\s\"'<>]+")
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(token|password|parola|sifre|şifre|secret|api[_-]?key|auth[_-]?key|authorization|cookie|bearer)\b(\s*[:=]\s*)(\S+)"
+)
+
+
+def mask_user_paths(value: Any) -> Any:
+    """Recursively replace `/home/<user>` with `~` and redact secret key=value tokens."""
+    if isinstance(value, str):
+        s = value
+        home = str(Path.home())
+        if home and home in s:
+            s = s.replace(home, "~")
+        s = _HOME_PATH_RE.sub("~", s)
+        s = _SECRET_KV_RE.sub(r"\1\2[MASKED]", s)
+        return s
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            ks = str(k)
+            if re.search(r"(?i)(token|password|parola|secret|api_?key|auth_?key|cookie_value|private_key)", ks):
+                out[ks] = "[MASKED]"
+            else:
+                out[ks] = mask_user_paths(v)
+        return out
+    if isinstance(value, list):
+        return [mask_user_paths(x) for x in value]
+    if isinstance(value, tuple):
+        return [mask_user_paths(x) for x in value]
+    return value
+
+
 def format_technical_details(issue: dict[str, Any], info: dict[str, Any]) -> str:
-    """Build concise, structured technical breakdown for the expandable drawer."""
-    ev = issue.get("evidence") if isinstance(issue.get("evidence"), dict) else {}
+    """Build concise, structured technical breakdown for the expandable drawer (home paths masked)."""
+    ev = mask_user_paths(issue.get("evidence") if isinstance(issue.get("evidence"), dict) else {})
     lines: list[str] = [
         f"Kural kimliği: {issue.get('rule_id') or '—'}",
         f"Olay anahtarı: {issue.get('key') or '—'}",
@@ -227,11 +262,11 @@ def format_technical_details(issue: dict[str, Any], info: dict[str, Any]) -> str
     if info["uid"] is not None:
         lines.append(f"Kullanıcı kimliği (UID): {info['uid']}")
     if info["exe"]:
-        lines.append(f"Yürütülebilir dosya: {info['exe']}")
+        lines.append(f"Yürütülebilir dosya: {_display_path(info['exe'])}")
     if info["package"]:
         lines.append(f"Sistem paketi: {info['package']}")
     if info["target_path"]:
-        lines.append(f"Hedef konum: {info['target_path']}")
+        lines.append(f"Hedef konum: {_display_path(info['target_path'])}")
     if ev.get("sha256"):
         lines.append(f"SHA-256: {ev['sha256']}")
     if ev.get("source"):
@@ -239,7 +274,7 @@ def format_technical_details(issue: dict[str, Any], info: dict[str, Any]) -> str
     lines.append("")
     lines.append("Ham kanıt:")
     lines.append(json.dumps(ev, ensure_ascii=False, indent=2))
-    return "\n".join(lines)
+    return mask_user_paths("\n".join(lines))
 
 
 # Rules whose finding_class "confirmed" only means the accessing/changing process was identified. That
@@ -271,8 +306,786 @@ def _display_path(path: str) -> str:
     """Path shown on alert cards: the home directory is written as ~ (no user name on screen captures)."""
     if not path:
         return ""
-    home = str(Path.home())
-    return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
+    return str(mask_user_paths(str(path)))
+
+
+def _severity_tier_and_label(severity: str, *, confirmed: bool, unverified: bool = False, is_standby: bool = False) -> tuple[str, str]:
+    sev = str(severity or "").strip().casefold()
+    if unverified:
+        return "unverified", "Doğrulanamadı — ek inceleme gerekiyor"
+    if is_standby:
+        return "attention", "Orta (yedek çekirdek; şu an aktif sistemde çalışmıyor)"
+    if sev == "critical" and confirmed:
+        return "critical", "Kritik — kısa sürede ilgilenmeniz önerilir"
+    if sev in ("critical", "high"):
+        return ("critical" if confirmed else "attention"), (
+            "Yüksek önem — doğrulama ve çözüm önerilir" if confirmed else "Dikkat gerekli — şüpheli olay, inceleme önerilir"
+        )
+    if sev == "medium":
+        return "attention", "Orta önem — fırsat bulduğunuzda gözden geçirin"
+    if sev == "low":
+        return "attention", "Düşük önem — bilgilendirme ve isteğe bağlı kontrol"
+    return "clean", "Normal — şu an ek işlem gerekmiyor"
+
+
+# ---- Bölüm 5: Definite Plain-Turkish Simple Card Data Model (8 Actions + Read-Only Removal Impact) ----
+
+SIMPLE_CARD_ACTIONS: tuple[str, ...] = (
+    "update_system",
+    "wait_security_update",
+    "consider_remove_package",
+    "quarantine_malware",
+    "restart_app",
+    "reboot_system",
+    "extra_investigation",
+    "no_action_needed",
+)
+
+PRIMARY_ACTION_LABELS_TR: dict[str, str] = {
+    "update_system": "Güncellemeyi önizle",
+    "wait_security_update": "Güncellemeyi takip et",
+    "consider_remove_package": "Paketi kaldırmayı değerlendir",
+    "quarantine_malware": "Karantinaya al",
+    "restart_app": "Uygulamayı yeniden başlat",
+    "reboot_system": "Bilgisayarı yeniden başlat",
+    "extra_investigation": "Ek inceleme yap",
+    "no_action_needed": "İşlem gerekmiyor",
+}
+
+SEVERITY_LABELS_TR: tuple[str, ...] = (
+    "Kritik",
+    "Yüksek",
+    "İncelenmeli",
+    "Düşük",
+    "Doğrulanamadı",
+    "Bilinen açık yok",
+)
+
+_PKG_NAME_RE = re.compile(r"^[a-zA-Z0-9@._+][a-zA-Z0-9@._+-]{0,127}$")
+_ESSENTIAL_SYSTEM_PACKAGES: frozenset[str] = frozenset({
+    "base", "base-devel", "glibc", "gcc-libs", "lib32-glibc", "systemd", "systemd-libs",
+    "systemd-sysvcompat", "bash", "coreutils", "pacman", "pacman-mirrorlist", "archlinux-keyring",
+    "cachyos-keyring", "filesystem", "linux", "linux-lts", "linux-zen", "linux-hardened",
+    "linux-cachyos", "linux-cachyos-lts", "linux-cachyos-bore", "linux-cachyos-eevdf",
+    "linux-firmware", "mkinitcpio", "dracut", "grub", "limine", "openssl", "ca-certificates",
+    "ca-certificates-mozilla", "dbus", "dbus-broker", "polkit", "sudo", "shadow", "util-linux",
+    "iproute2", "networkmanager", "plasma-desktop", "plasma-workspace", "kwin", "wayland",
+    "xorg-xwayland", "mesa", "python", "pipewire", "wireplumber", "sddm", "qt6-base", "pyside6",
+    "gnupg", "openssh", "btrfs-progs", "snapper", "e2fsprogs", "cryptsetup", "lvm2", "kmod",
+    "zlib", "zstd", "xz", "curl", "sqlite",
+})
+_PROTECTED_PACKAGE_PREFIXES: tuple[str, ...] = (
+    "linux-", "systemd-", "glibc", "pacman", "cachyos-", "plasma-", "kwin",
+    "mesa", "wayland", "xorg-", "pipewire", "wireplumber", "nvidia-", "amd-ucode",
+    "intel-ucode", "qt6-", "kf6-",
+)
+_PROTECTED_PACKAGE_GROUPS: frozenset[str] = frozenset({
+    "base", "base-devel", "plasma", "xorg", "cachyos", "kde-system", "kde-applications",
+})
+_REMOVAL_IMPACT_CACHE: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
+_REMOVAL_IMPACT_TTL_S = 60.0
+
+
+def _pacman_local_mtime_ns() -> int:
+    try:
+        return Path("/var/lib/pacman/local").stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _parse_pacman_qi_fields(stdout: str) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    last_key = ""
+    for line in str(stdout or "").splitlines():
+        if ":" in line and not line.startswith(" "):
+            k, v = line.split(":", 1)
+            last_key = k.strip().casefold()
+            fields[last_key] = v.strip()
+        elif last_key and line.startswith(" "):
+            fields[last_key] = (fields.get(last_key, "") + " " + line.strip()).strip()
+    return fields
+
+
+def _split_pacman_list(raw: str) -> list[str]:
+    clean = str(raw or "").strip()
+    if not clean or clean.casefold() in ("none", "yok", "—"):
+        return []
+    return [tok.strip() for tok in clean.split() if tok.strip() and tok.strip().casefold() != "none"]
+
+
+def inspect_package_removal_impact(
+    pkg: str,
+    *,
+    run_fn: Callable[..., Any] | None = None,
+    which_fn: Callable[[str], str | None] | None = None,
+    running_kernel_pkg: str = "",
+) -> dict[str, Any]:
+    """Read-only `pacman -Qi` dependency & essential-system protection inspection before suggesting removal."""
+    clean_pkg = str(pkg or "").strip()
+    if not clean_pkg or not _PKG_NAME_RE.match(clean_pkg):
+        return {
+            "package": clean_pkg,
+            "checked": False,
+            "installed": False,
+            "is_essential": False,
+            "safe_to_consider_removal": False,
+            "required_by": [],
+            "optional_for": [],
+            "install_reason": "unknown",
+            "note_tr": "Geçerli bir sistem paketi adı doğrulanamadığı için kaldırma önerilmez.",
+        }
+
+    low = clean_pkg.casefold()
+    is_essential = bool(
+        low in _ESSENTIAL_SYSTEM_PACKAGES
+        or any(low.startswith(pref) for pref in _PROTECTED_PACKAGE_PREFIXES)
+        or (running_kernel_pkg and clean_pkg == running_kernel_pkg)
+    )
+
+    use_cache = (run_fn is None and which_fn is None)
+    cache_key: tuple[str, int] | None = None
+    if use_cache:
+        cache_key = (clean_pkg, _pacman_local_mtime_ns())
+        cached = _REMOVAL_IMPACT_CACHE.get(cache_key)
+        if cached is not None and (time.monotonic() - cached[0]) < _REMOVAL_IMPACT_TTL_S:
+            return dict(cached[1])
+
+    if is_essential:
+        res = {
+            "package": clean_pkg,
+            "checked": True,
+            "installed": True,
+            "is_essential": True,
+            "safe_to_consider_removal": False,
+            "required_by": [],
+            "optional_for": [],
+            "install_reason": "system",
+            "note_tr": f"«{clean_pkg}» temel sistem, çekirdek veya masaüstü bileşenidir; kaldırılması sistem kararlılığını bozabileceğinden önerilmez.",
+        }
+        if cache_key is not None:
+            _REMOVAL_IMPACT_CACHE[cache_key] = (time.monotonic(), dict(res))
+        return res
+
+    which = which_fn or shutil.which
+    runner = run_fn or subprocess.run
+    if not which("pacman"):
+        return {
+            "package": clean_pkg,
+            "checked": False,
+            "installed": False,
+            "is_essential": False,
+            "safe_to_consider_removal": False,
+            "required_by": [],
+            "optional_for": [],
+            "install_reason": "unknown",
+            "note_tr": "Sistem paket yöneticisi (`pacman`) bulunamadığı için bağımlılık etkisi doğrulanamadı; kaldırma önerilmez.",
+        }
+
+    try:
+        env = {**os.environ, "LC_ALL": "C"}
+        proc = runner(
+            ["pacman", "-Qi", clean_pkg],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+            env=env,
+        )
+    except Exception:
+        return {
+            "package": clean_pkg,
+            "checked": False,
+            "installed": False,
+            "is_essential": False,
+            "safe_to_consider_removal": False,
+            "required_by": [],
+            "optional_for": [],
+            "install_reason": "unknown",
+            "note_tr": f"«{clean_pkg}» için salt-okunur bağımlılık sorgusu tamamlanamadı; kaldırma önerilmez.",
+        }
+
+    if getattr(proc, "returncode", 1) != 0 or not str(getattr(proc, "stdout", "") or "").strip():
+        res = {
+            "package": clean_pkg,
+            "checked": True,
+            "installed": False,
+            "is_essential": False,
+            "safe_to_consider_removal": False,
+            "required_by": [],
+            "optional_for": [],
+            "install_reason": "unknown",
+            "note_tr": f"«{clean_pkg}» sistem paket yöneticisinde kurulu görünmüyor; paket kaldırma önerilmez.",
+        }
+        if cache_key is not None:
+            _REMOVAL_IMPACT_CACHE[cache_key] = (time.monotonic(), dict(res))
+        return res
+
+    fields = _parse_pacman_qi_fields(str(getattr(proc, "stdout", "") or ""))
+    required_by = _split_pacman_list(fields.get("required by", ""))
+    optional_for = _split_pacman_list(fields.get("optional for", ""))
+    groups = _split_pacman_list(fields.get("groups", ""))
+    reason_raw = fields.get("install reason", "").casefold()
+    install_reason = (
+        "explicit" if "explicit" in reason_raw
+        else ("dependency" if "dependency" in reason_raw else "unknown")
+    )
+    in_protected_group = any(g.casefold() in _PROTECTED_PACKAGE_GROUPS for g in groups)
+
+    if in_protected_group:
+        res = {
+            "package": clean_pkg,
+            "checked": True,
+            "installed": True,
+            "is_essential": True,
+            "safe_to_consider_removal": False,
+            "required_by": required_by,
+            "optional_for": optional_for,
+            "install_reason": install_reason,
+            "note_tr": f"«{clean_pkg}» korumalı sistem grubuna ({', '.join(groups[:3])}) ait; kaldırılması önerilmez.",
+        }
+    elif required_by:
+        shown = ", ".join(required_by[:5]) + (f" (+{len(required_by) - 5})" if len(required_by) > 5 else "")
+        res = {
+            "package": clean_pkg,
+            "checked": True,
+            "installed": True,
+            "is_essential": False,
+            "safe_to_consider_removal": False,
+            "required_by": required_by,
+            "optional_for": optional_for,
+            "install_reason": install_reason,
+            "note_tr": f"«{clean_pkg}» şu paketler tarafından zorunlu bağımlılık olarak kullanılıyor: {shown}. Kaldırılması önerilmez.",
+        }
+    else:
+        opt_note = (
+            f" Yalnızca şu paketler için isteğe bağlı ek olarak kayıtlı: {', '.join(optional_for[:4])}."
+            if optional_for else ""
+        )
+        res = {
+            "package": clean_pkg,
+            "checked": True,
+            "installed": True,
+            "is_essential": False,
+            "safe_to_consider_removal": True,
+            "required_by": [],
+            "optional_for": optional_for,
+            "install_reason": install_reason,
+            "note_tr": (
+                f"«{clean_pkg}» temel sistem paketi değil ve başka hiçbir paket tarafından zorunlu olarak istenmiyor.{opt_note} "
+                "Kullanmıyorsan onaylı biçimde kaldırmayı değerlendirebilirsin."
+            ),
+        }
+
+    if cache_key is not None:
+        if len(_REMOVAL_IMPACT_CACHE) > 256:
+            _REMOVAL_IMPACT_CACHE.clear()
+        _REMOVAL_IMPACT_CACHE[cache_key] = (time.monotonic(), dict(res))
+    return res
+
+
+def _short_severity_label_and_tier(
+    severity: str,
+    *,
+    confirmed: bool,
+    unverified: bool = False,
+    needs_review: bool = False,
+    is_standby: bool = False,
+    is_clean: bool = False,
+    kev: bool = False,
+) -> tuple[str, str]:
+    """Return `(severity_tier, severity_label)` matching the 4-tier / 6-label contract."""
+    if is_clean:
+        return "clean", "Bilinen açık yok"
+    if unverified:
+        return "unverified", "Doğrulanamadı"
+    if is_standby:
+        return "attention", "İncelenmeli"
+    if needs_review:
+        return "attention", "İncelenmeli"
+    if kev:
+        return "critical", "Kritik"
+    sev = str(severity or "").strip().casefold()
+    if sev == "critical":
+        return ("critical" if confirmed else "attention"), ("Kritik" if confirmed else "İncelenmeli")
+    if sev == "high":
+        return ("critical" if confirmed else "attention"), ("Yüksek" if confirmed else "İncelenmeli")
+    if sev == "medium":
+        return "attention", "İncelenmeli"
+    if sev == "low":
+        return "attention", "Düşük"
+    return "attention", "İncelenmeli"
+
+
+def build_vulnerability_simple_card(
+    item: dict[str, Any],
+    *,
+    plain: dict[str, Any] | None = None,
+    removal_impact: dict[str, Any] | None = None,
+    check_removal_impact: bool = False,
+    removal_impact_fn: Callable[[str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build the strict plain-Turkish `simple_card` model dynamically for any package/vulnerability record."""
+    pkg = str(item.get("package") or item.get("name") or "paket").strip()
+    installed = str(item.get("installed") or item.get("version") or "").strip()
+    fixed = str(item.get("fixed") or item.get("fixed_version") or "").strip()
+    impact_scope = str(item.get("impact_scope") or "active_system").strip()
+    is_standby = impact_scope == "standby_kernel" or (
+        pkg.startswith("linux-") and item.get("is_running_kernel") is False
+    )
+    running_pkg = str(item.get("running_kernel_package") or "").strip()
+    status = str(item.get("status") or item.get("applicability") or "affected").strip().casefold()
+    is_clean = status in ("audited", "clean", "not_applicable", "resolved")
+    is_needs_review = status == "needs_review"
+    is_unverified = status in ("unverified", "unknown")
+    is_python = bool(
+        item.get("managed_by") in ("pacman", "venv", "system")
+        or item.get("origin") in ("system-site-packages", "venv")
+        or str(item.get("source") or "").casefold() == "osv pypi"
+    )
+    managed_by = str(item.get("managed_by") or ("pacman" if not is_python else "venv")).strip()
+    pacman_pkg = str(item.get("pacman_package") or (pkg if not is_python else "")).strip()
+    upstream_commit = str(item.get("upstream_fix_commit") or "").strip()
+    fix_avail_raw = item.get("fix_available")
+    if fix_avail_raw is None:
+        fix_available = bool(fixed and fixed.casefold() not in ("", "henüz yok", "yok", "unknown", "yeni sürüm", "belirsiz"))
+    else:
+        fix_available = bool(fix_avail_raw)
+    kev = bool(item.get("actively_exploited"))
+    raw_sev = str(item.get("severity") or "").strip().casefold()
+    reboot_required = bool(item.get("reboot_required") or item.get("needs_reboot"))
+    needs_app_restart = bool(item.get("needs_app_restart") or item.get("upgraded_while_running"))
+
+    tech = dict((plain or {}).get("technical_details") or {})
+    if not tech:
+        issues = [str(x) for x in (item.get("issues") or item.get("unverified_open") or []) if str(x)]
+        cve_aliases = [str(x) for x in (item.get("cve_aliases") or []) if str(x)]
+        identifiers = list(dict.fromkeys([*issues, *cve_aliases]))[:12]
+        if item.get("avg") and str(item["avg"]) not in identifiers:
+            identifiers.insert(0, str(item["avg"]))
+        tech = mask_user_paths({
+            "package": pkg,
+            "pacman_package": pacman_pkg,
+            "managed_by": managed_by,
+            "impact_scope": impact_scope,
+            "is_running_kernel": item.get("is_running_kernel"),
+            "running_kernel_package": running_pkg,
+            "running_kernel_release": str(item.get("running_kernel_release") or ""),
+            "identifiers": identifiers,
+            "installed_version": installed,
+            "fixed_version": fixed or ("henüz yok" if not fix_available else ""),
+            "upstream_fix_commit": upstream_commit,
+            "source_db": str(item.get("source") or ("OSV PyPI" if is_python else "Arch Security Tracker")),
+            "path_masked": _display_path(str(item.get("path_masked") or item.get("path") or "")),
+        })
+
+    card_key = f"{'python' if is_python else 'vuln'}:{pkg}"
+    impact: dict[str, Any] | None = (
+        dict(removal_impact) if isinstance(removal_impact, dict)
+        else (dict(item["removal_impact"]) if isinstance(item.get("removal_impact"), dict) else None)
+    )
+
+    if reboot_required:
+        tier, sev_label = "attention", "İncelenmeli"
+        short_title = f"{pkg} — Yeniden başlatma gerekiyor"
+        affects_tr = (
+            "Yeni çekirdek veya kritik sistem bileşeni kuruldu ancak bilgisayarın hâlâ önceki sürümle çalışıyor."
+        )
+        action = "reboot_system"
+        what_to_do = "Güncellemenin etkinleşmesi için uygun bir zamanda bilgisayarını yeniden başlat."
+    elif needs_app_restart:
+        tier, sev_label = "attention", "İncelenmeli"
+        short_title = f"{pkg} — Uygulamayı yeniden başlat"
+        affects_tr = (
+            "Güncel sürüm diskte kurulu ancak uygulama eski sürümle çalışmaya devam ediyor."
+        )
+        action = "restart_app"
+        what_to_do = "Açık pencerelerini kaydedip uygulamayı kapat ve yeniden aç."
+    elif is_clean:
+        tier, sev_label = _short_severity_label_and_tier("", confirmed=True, is_clean=True)
+        short_title = f"{pkg} — Bilinen açık bulunamadı"
+        affects_tr = (
+            "Mevcut güvenlik kayıtlarında bu paket için bilinen bir açık bulunamadı. "
+            "Bu sonuç yeni keşfedilmemiş risklerin olmadığı anlamına gelmez."
+        )
+        action = "no_action_needed"
+        what_to_do = "Şu an ek bir işlem gerekmiyor; Muhafız yeni kayıt yayımlanırsa seni bilgilendirecek."
+    elif is_unverified:
+        tier, sev_label = _short_severity_label_and_tier("", confirmed=False, unverified=True)
+        short_title = f"{pkg} — Doğrulanamayan paket"
+        affects_tr = (
+            "Bu paket otomatik güvenlik veritabanlarıyla tam eşleştirilemedi; güvenli ya da riskli olarak kesin sınıflandırılamaz."
+        )
+        action = "extra_investigation"
+        what_to_do = "Üreticinin resmî sürüm notlarını kontrol et veya Yaver ile salt-okunur incele."
+    elif is_needs_review:
+        tier, sev_label = _short_severity_label_and_tier("", confirmed=False, needs_review=True)
+        short_title = f"{pkg} — Güvenlik kaydı incelenmeli"
+        affects_tr = (
+            "Bu paket için güvenlik kaydı görünüyor ancak kurulu sürümün etkilenip etkilenmediği kaynak veride kesinleşmedi."
+        )
+        action = "extra_investigation"
+        what_to_do = "Kayıtları Yaver ile salt-okunur incele; kesinleşmeden gereksiz işlem yapma."
+    elif is_standby:
+        tier, sev_label = _short_severity_label_and_tier(raw_sev, confirmed=False, is_standby=True)
+        short_title = f"{pkg} — Yedek çekirdek açığı"
+        active_hint = f" ({running_pkg})" if running_pkg else ""
+        affects_tr = (
+            f"Aktif çalışan çekirdeğin{active_hint} etkilenmiyor; kayıtlar yalnızca kurulu yedek çekirdek için geçerli."
+        )
+        if fix_available:
+            action = "update_system"
+            what_to_do = "Acil değil; bir sonraki onaylı sistem güncellemesinde yedek çekirdeği yükseltebilirsin."
+        else:
+            action = "wait_security_update"
+            what_to_do = "Acil değil; yedek çekirdek için düzeltme yayımlandığında Muhafız sana haber verecek."
+    else:
+        # Active legitimate package vulnerability (NEVER malware, NEVER quarantine_malware!)
+        tier, sev_label = _short_severity_label_and_tier(
+            raw_sev,
+            confirmed=True,
+            kev=kev,
+        )
+        if is_python:
+            short_title = f"{pkg} — Python güvenlik açığı"
+        elif pkg.startswith("linux-"):
+            short_title = f"{pkg} — Çekirdek güvenlik açığı"
+        else:
+            short_title = f"{pkg} — Paket güvenlik açığı"
+
+        if fix_available:
+            ver_bit = f" ({fixed})" if fixed and fixed.casefold() not in ("yeni sürüm", "henüz yok") else ""
+            affects_tr = (
+                f"Bu paket bilgisayarında kurulu ve etkilenen sürüm aralığında. "
+                f"Doğrulanmış bir düzeltme sürümü{ver_bit} yayımlanmış."
+            )
+            action = "update_system"
+            if managed_by == "venv":
+                what_to_do = f"Sanal ortamdaki {pkg} paketini {fixed or 'güncel'} sürümüne yükselt."
+            else:
+                what_to_do = "Root modunda onaylı tam sistem güncellemesi önizlemesini açıp güncellemeyi uygula."
+        else:
+            if impact is None and check_removal_impact and managed_by == "pacman":
+                target_pkg = pacman_pkg or pkg
+                if target_pkg:
+                    fn = removal_impact_fn or (lambda p: inspect_package_removal_impact(p, running_kernel_pkg=running_pkg))
+                    impact = fn(target_pkg)
+
+            upstream_hint = " Üst kaynakta geliştirme düzeltmesi görünse de henüz kararlı paket yayımlanmamış." if upstream_commit else ""
+            affects_tr = (
+                "Bu paket bilgisayarında kurulu. Güvenlik kaydı mevcut ancak henüz doğrulanmış bir düzeltme yayımlanmamış."
+                + upstream_hint
+            )
+            if isinstance(impact, dict) and impact.get("safe_to_consider_removal") is True:
+                action = "consider_remove_package"
+                what_to_do = (
+                    "Bu paket başka bir sistem bileşeni tarafından zorunlu istenmiyor. "
+                    "Kullanmıyorsan kaldırmayı değerlendirebilir veya düzeltme güncellemesini takip edebilirsin."
+                )
+            else:
+                action = "wait_security_update"
+                what_to_do = "Şimdilik güncellemeyi bekle. Muhafız düzeltme yayımlandığında sana haber verecek."
+
+    return mask_user_paths({
+        "card_key": card_key,
+        "short_title": short_title,
+        "severity_label": sev_label,
+        "severity_tier": tier,
+        "affects_summary_tr": affects_tr,
+        "what_to_do_tr": what_to_do,
+        "recommended_action": action,
+        "primary_action_label_tr": PRIMARY_ACTION_LABELS_TR[action],
+        "removal_impact": impact,
+        "technical_details": tech,
+    })
+
+
+def build_issue_simple_card(
+    issue: dict[str, Any],
+    *,
+    enriched: dict[str, Any] | None = None,
+    info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build the strict plain-Turkish `simple_card` model dynamically for any Guardian runtime/security issue."""
+    src = enriched if isinstance(enriched, dict) else issue
+    actor_info = info if isinstance(info, dict) else extract_issue_actor_and_scope(issue)
+    rid = str(src.get("rule_id") or "")
+    domain = str(src.get("domain") or "health")
+    status = str(src.get("status") or "active")
+    sev = str(src.get("severity") or "medium").casefold()
+    ev = src.get("evidence") if isinstance(src.get("evidence"), dict) else {}
+    confirmed = is_confirmed_threat(src)
+    can_quarantine = bool(src.get("can_quarantine"))
+    tech = src.get("technical_details") if isinstance(src.get("technical_details"), dict) else {}
+    card_key = str(src.get("key") or rid or "guardian_issue")
+
+    is_malware_rule = bool(
+        rid.startswith("malware_")
+        or rid in ("suspicious_desktop_launcher", "ransomware_note_detected", "realtime_ransomware_behavior")
+    )
+    is_upgraded_running = bool(
+        ev.get("upgraded_while_running")
+        or rid in ("app_restart_required", "browser_upgraded_while_running")
+        or (actor_info.get("exe_deleted") and actor_info.get("package") and not is_malware_rule and not confirmed)
+    )
+    is_reboot_needed = bool(
+        ev.get("reboot_required")
+        or rid in ("kernel_reboot_required", "system_reboot_required")
+    )
+
+    if status != "active":
+        is_fp = bool(src.get("false_positive"))
+        tier, sev_label = ("clean", "Bilinen açık yok") if (is_fp or status == "resolved") else ("attention", "İncelenmeli")
+        short_title = _strip_technical_tokens(str(src.get("title_tr") or "Kapatılan kayıt"))[:64]
+        affects_tr = (
+            "Bu kayıt kapatıldı; mevcut incelemede aktif bir risk görünmüyor."
+            if (is_fp or status == "resolved") else
+            "Bu uyarı kullanıcı tarafından kapatıldı; sorunun giderildiği otomatik doğrulanmadı."
+        )
+        action = "no_action_needed"
+        what_to_do = "Şu an ek bir işlem gerekmiyor."
+    elif is_reboot_needed:
+        tier, sev_label = "attention", "İncelenmeli"
+        short_title = "Sistem yeniden başlatma gerekiyor"
+        affects_tr = "Yeni çekirdek veya kritik sistem bileşeni kuruldu; sistem hâlâ önceki sürümle çalışıyor."
+        action = "reboot_system"
+        what_to_do = "Güncellemenin etkinleşmesi için uygun bir zamanda bilgisayarını yeniden başlat."
+    elif is_upgraded_running:
+        app_lbl = str(actor_info.get("app_name") or ev.get("app_name") or "Uygulama").strip()
+        tier, sev_label = "attention", "İncelenmeli"
+        short_title = f"{app_lbl} — Uygulamayı yeniden başlat"
+        affects_tr = (
+            f"{app_lbl} güncellendi ancak hâlâ eski sürümle çalışmaya devam ediyor. "
+            "Yeni güvenlik düzeltmeleri yeniden başlatınca etkinleşir."
+        )
+        action = "restart_app"
+        what_to_do = f"Açık çalışmalarını kaydedip {app_lbl} uygulamasını kapat ve yeniden aç."
+    elif rid == "malware_eicar_test":
+        tier, sev_label = "attention", "İncelenmeli"
+        short_title = "EICAR test dosyası algılandı"
+        affects_tr = "Bu dosya zararsız bir antivirüs doğrulama imzasıdır; gerçek bir zararlı yazılım değildir."
+        action = "quarantine_malware" if can_quarantine else "no_action_needed"
+        what_to_do = (
+            "Korumayı doğrulamak için dosyayı karantinaya alabilir veya uyarıyı kapatabilirsin."
+            if can_quarantine else "Doğrulama tamamlandıysa uyarıyı kapatabilirsin."
+        )
+    elif is_malware_rule:
+        tier, sev_label = _short_severity_label_and_tier(
+            "critical" if confirmed else sev,
+            confirmed=confirmed,
+        )
+        short_title = "Doğrulanmış zararlı dosya" if confirmed else "Şüpheli dosya algılandı"
+        affects_tr = (
+            "Dosya bilinen bir zararlı yazılım imzasıyla eşleşti ve doğrudan sistem güvenliğini etkileyebilir."
+            if confirmed else
+            "Dosya şüpheli kalıplar içeriyor; kesin zararlı olduğu doğrulanana kadar açılmamalıdır."
+        )
+        action = "quarantine_malware" if can_quarantine else "extra_investigation"
+        what_to_do = (
+            "Dosyayı açmadan hemen karantinaya al."
+            if can_quarantine else
+            "Dosyayı açmadan Yaver ile ayrıntılı incele ve gerekirse tam tarama başlat."
+        )
+    elif rid == "arch_pkg_vulnerabilities":
+        # NEVER quarantine a legitimate package with CVEs!
+        kev_n = int(ev.get("kev_count") or 0)
+        tier, sev_label = _short_severity_label_and_tier(
+            "critical" if kev_n > 0 else sev,
+            confirmed=True,
+            kev=kev_n > 0,
+        )
+        short_title = "Sistem paketlerinde güvenlik açığı"
+        fix_avail = bool(ev.get("fix_available", True))
+        affects_tr = (
+            "Bilgisayarında kurulu sistem paketlerinde doğrulanmış güvenlik açığı kaydı eşleşti."
+        )
+        if fix_avail:
+            action = "update_system"
+            what_to_do = "Root modunda onaylı tam sistem güncellemesi önizlemesini açıp güncellemeyi uygula."
+        else:
+            action = "wait_security_update"
+            what_to_do = "Şimdilik güncellemeyi bekle. Muhafız düzeltme yayımlandığında sana haber verecek."
+    elif domain == "security":
+        title_map = {
+            "realtime_password_access": "Şüpheli kimlik erişimi",
+            "realtime_cookie_access": "Şüpheli tarayıcı çerez erişimi",
+            "persistence_changed": "Başlangıç kaydı değişikliği",
+            "realtime_persistence_event": "Başlangıç kaydı değişikliği",
+            "new_listening_port": "Yeni ağ dinleme noktası",
+            "realtime_suspicious_network": "Şüpheli ağ etkinliği",
+            "realtime_suspicious_process": "Şüpheli çalışan süreç",
+            "guardian_self_tampered": "Muhafız bütünlük uyarısı",
+        }
+        short_title = title_map.get(rid) or (
+            "Sistem bütünlüğü incelemesi" if rid.startswith("rootkit_")
+            else _strip_technical_tokens(str(src.get("title_tr") or "Güvenlik olayı"))[:64]
+        )
+        tier, sev_label = _short_severity_label_and_tier(sev, confirmed=confirmed)
+        if not confirmed:
+            tier = "attention" if sev in ("critical", "high", "medium") else "unverified"
+            sev_label = "İncelenmeli" if sev in ("critical", "high", "medium") else "Düşük"
+        affects_tr = str(
+            src.get("what_happened_tr") or src.get("plain_what") or "Hassas alanda olağandışı bir güvenlik olayı algılandı."
+        )
+        action = "extra_investigation"
+        what_to_do = (
+            "Bu işlemi sen başlatmadıysan Yaver ile salt-okunur ek inceleme yap."
+            if not confirmed else
+            str(src.get("what_to_do_tr") or "Yaver ile ayrıntılı inceleyip güvenli düzeltme adımını uygula.")
+        )
+    else:
+        tier, sev_label = _short_severity_label_and_tier(sev, confirmed=confirmed)
+        short_title = _strip_technical_tokens(str(src.get("title_tr") or "Sistem sağlığı uyarısı"))[:64]
+        affects_tr = str(src.get("what_happened_tr") or src.get("measurements_tr") or "Sistem sağlığı ölçümünde dikkat gerektiren durum görüldü.")
+        action = "no_action_needed" if sev == "low" else "extra_investigation"
+        what_to_do = str(src.get("what_to_do_tr") or src.get("recommended_action_tr") or "Ölçümleri gözden geçirip uygun adımı seç.")
+
+    return mask_user_paths({
+        "card_key": card_key,
+        "short_title": short_title,
+        "severity_label": sev_label,
+        "severity_tier": tier,
+        "affects_summary_tr": affects_tr,
+        "what_to_do_tr": what_to_do,
+        "recommended_action": action,
+        "primary_action_label_tr": PRIMARY_ACTION_LABELS_TR[action],
+        "removal_impact": None,
+        "technical_details": tech,
+    })
+
+
+def build_vulnerability_plain_card(
+    item: dict[str, Any],
+    *,
+    removal_impact: dict[str, Any] | None = None,
+    check_removal_impact: bool = False,
+    removal_impact_fn: Callable[[str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build 5-question plain-Turkish card + strict `simple_card` + structured technical drawer for any vulnerability item."""
+    pkg = str(item.get("package") or item.get("name") or "paket").strip()
+    installed = str(item.get("installed") or item.get("version") or "").strip()
+    fixed = str(item.get("fixed") or item.get("fixed_version") or "").strip()
+    impact_scope = str(item.get("impact_scope") or "active_system").strip()
+    is_standby = impact_scope == "standby_kernel" or (
+        pkg.startswith("linux-") and item.get("is_running_kernel") is False
+    )
+    running_pkg = str(item.get("running_kernel_package") or "").strip()
+    running_rel = str(item.get("running_kernel_release") or "").strip()
+    status = str(item.get("status") or item.get("applicability") or "affected").strip()
+    is_clean = status.casefold() in ("audited", "clean", "not_applicable", "resolved")
+    is_unverified = status in ("needs_review", "unverified", "unknown")
+    is_python = bool(item.get("managed_by") in ("pacman", "venv", "system") or item.get("origin") in ("system-site-packages", "venv"))
+    managed_by = str(item.get("managed_by") or ("pacman" if not is_python else "venv")).strip()
+    pacman_pkg = str(item.get("pacman_package") or (pkg if not is_python else "")).strip()
+    issues = [str(x) for x in (item.get("issues") or item.get("unverified_open") or []) if str(x)]
+    cve_aliases = [str(x) for x in (item.get("cve_aliases") or []) if str(x)]
+    identifiers = list(dict.fromkeys([*issues, *cve_aliases]))[:12]
+    if item.get("avg") and str(item["avg"]) not in identifiers:
+        identifiers.insert(0, str(item["avg"]))
+    upstream_commit = str(item.get("upstream_fix_commit") or "").strip()
+    fix_avail_raw = item.get("fix_available")
+    if fix_avail_raw is None:
+        fix_available = bool(fixed and fixed.casefold() not in ("", "henüz yok", "yok", "unknown", "yeni sürüm"))
+    else:
+        fix_available = bool(fix_avail_raw)
+    kev = bool(item.get("actively_exploited"))
+    sev = "" if is_clean else ("critical" if kev else str(item.get("severity") or ("medium" if is_standby else "high")))
+    if is_clean:
+        tier, sev_tr = "clean", "Bilinen açık yok — mevcut kayıtlarda eşleşme bulunamadı"
+    else:
+        tier, sev_tr = _severity_tier_and_label(sev, confirmed=(not is_unverified and not is_standby), unverified=is_unverified, is_standby=is_standby)
+        if kev:
+            sev_tr = "Kritik (aktif istismar edilen açık — CISA KEV)"
+            tier = "critical"
+
+    if is_clean:
+        plain_what = f"«{pkg}» ({installed}) için mevcut güvenlik veritabanlarında bilinen açık bulunamadı."
+        plain_affects_me = "Bilinen bir açık kaydı eşleşmedi; bu sonuç henüz keşfedilmemiş risklerin olmadığı anlamına gelmez."
+    elif is_standby:
+        plain_what = f"Yedek çekirdek paketi «{pkg}» ({installed}) için {len(issues) or 1} güvenlik kaydı bulunuyor."
+        running_hint = f" ({running_pkg} / {running_rel})" if (running_pkg or running_rel) else ""
+        plain_affects_me = (
+            f"Şu an hayır — bilgisayarınız şu anda bu çekirdekle değil, başka bir çekirdekle{running_hint} çalışıyor. "
+            "Yalnızca bu yedek çekirdekle açılış yaparsanız etkili olur."
+        )
+    elif is_unverified:
+        plain_what = f"«{pkg}» ({installed}) için güvenlik kayıtlarının kurulu sürümü etkileyip etkilemediği kesinleşmedi."
+        plain_affects_me = "Henüz kesin değil — kaynak veritabanında düzeltme sürümü veya kapsam bilgisi çelişkili; incelenmesi gerekiyor."
+    elif is_python:
+        plain_what = (
+            f"Python bağımlılığı «{pkg}» ({installed}) için {len(issues) or 1} güvenlik kaydı bulundu"
+            + (f" (sistem paketi: {pacman_pkg})" if pacman_pkg else "")
+            + "."
+        )
+        plain_affects_me = (
+            "Kısmen — bu kayıtlar yalnızca ilgili Python paketi için geçerlidir; diğer Python bağımlılıklarını kapsamaz."
+        )
+    else:
+        plain_what = f"«{pkg}» ({installed}) paketinde {len(issues) or 1} doğrulanmış güvenlik açığı kaydı eşleşti."
+        plain_affects_me = "Evet — kurulu sürümünüz etkilenen aralıkta görünüyor."
+
+    if item.get("remediation_tr"):
+        plain_how = str(mask_user_paths(str(item["remediation_tr"])))
+    elif managed_by == "pacman":
+        target_name = pacman_pkg or pkg
+        plain_how = (
+            f"Root modunda onaylı tam sistem güncellemesiyle `{target_name}` paketini güncelleyin (kısmi güncelleme veya `pip` kullanmayın)."
+            if fix_available else
+            f"`{target_name}` sistem paketi için kararlı güncelleme yayınlanmasını bekleyin (`pip` ile üzerine yazmayın)."
+        )
+    elif managed_by == "venv":
+        plain_how = (
+            f"`{pkg}` paketini sanal ortamda {fixed} veya üstüne güncelleyin."
+            if fix_available and fixed else
+            f"`{pkg}` için üst kaynakta kararlı düzeltme sürümü yayınlanmasını bekleyin."
+        )
+    else:
+        plain_how = "Üretici sürüm notlarını doğrulayıp onaylı sistem güncellemesi uygulayın."
+
+    if fix_available:
+        plain_fix_available = (
+            f"Evet — {fixed} sürümüyle düzeltme mevcut."
+            if fixed and fixed.casefold() not in ("yeni sürüm", "henüz yok")
+            else "Evet — onaylı sistem güncellemesiyle düzeltme mevcut."
+        )
+    elif upstream_commit:
+        plain_fix_available = (
+            f"Henüz kararlı paket yok — yalnızca üst kaynak git düzeltmesi ({upstream_commit[:12]}) mevcut."
+        )
+    else:
+        plain_fix_available = "Hayır — henüz kararlı düzeltme sürümü yayınlanmadı."
+
+    tech = {
+        "package": pkg,
+        "pacman_package": pacman_pkg,
+        "managed_by": managed_by,
+        "impact_scope": impact_scope,
+        "is_running_kernel": item.get("is_running_kernel"),
+        "running_kernel_package": running_pkg,
+        "running_kernel_release": running_rel,
+        "identifiers": identifiers,
+        "installed_version": installed,
+        "fixed_version": fixed or ("henüz yok" if not fix_available else ""),
+        "upstream_fix_commit": upstream_commit,
+        "source_db": str(item.get("source") or ("OSV PyPI" if is_python else "Arch Security Tracker")),
+        "path_masked": _display_path(str(item.get("path_masked") or item.get("path") or "")),
+    }
+    plain_out = {
+        "plain_what": plain_what,
+        "plain_affects_me": plain_affects_me,
+        "plain_severity": sev_tr,
+        "severity_tier": tier,
+        "plain_how_to_fix": plain_how,
+        "plain_fix_available": plain_fix_available,
+        "technical_details": mask_user_paths(tech),
+    }
+    plain_out["simple_card"] = build_vulnerability_simple_card(
+        item,
+        plain=plain_out,
+        removal_impact=removal_impact,
+        check_removal_impact=check_removal_impact,
+        removal_impact_fn=removal_impact_fn,
+    )
+    return plain_out
 
 
 def enrich_issue_for_ui(issue: dict[str, Any]) -> dict[str, Any]:
@@ -410,16 +1223,85 @@ def enrich_issue_for_ui(issue: dict[str, Any]) -> dict[str, Any]:
     can_investigate = domain == "security"
     can_remediate_health = is_active and domain == "health"
 
+    # ---- 5-question plain-Turkish contract + structured technical drawer ----
+    is_unverified_issue = (domain == "security" and not confirmed and rid in _ATTRIBUTION_ONLY_RULES)
+    tier, plain_sev = _severity_tier_and_label(sev, confirmed=confirmed, unverified=False)
+    if domain == "security" and not confirmed:
+        tier = "attention" if sev in ("critical", "high", "medium") else "unverified"
+        plain_sev = (
+            "Dikkat gerekli — şüpheli / belirsiz olay (kesin zararlı kanıtlanmadı)"
+            if sev in ("critical", "high", "medium")
+            else "İnceleme gerekiyor — düşük öncelikli belirsiz olay"
+        )
+    if rid == "malware_eicar_test":
+        tier = "attention"
+        plain_sev = "Test uyarısı — zararsız EICAR doğrulama dosyası"
+        plain_affects_me = "Hayır — bu dosya zararsız bir test imzasıdır; Muhafız korumasının çalıştığını doğrulamak için kullanılır."
+        plain_fix_available = "Evet — dosyayı karantinaya alabilir veya uyarıyı kapatabilirsiniz."
+    elif domain == "security" and confirmed:
+        plain_affects_me = (
+            "Evet — sisteminizde doğrulanmış bir güvenlik bulgusu var ve doğrudan mevcut oturumu/paketi etkiliyor."
+        )
+        plain_fix_available = (
+            "Evet — karantinaya alma, engelleme veya onaylı sistem güncellemesi uygulanabilir."
+            if (can_quarantine or can_block or rid == "arch_pkg_vulnerabilities")
+            else "Evet — Yaver ile inceleyip güvenli düzeltme adımı seçebilirsiniz."
+        )
+    elif domain == "security":
+        if is_unverified_issue:
+            plain_affects_me = (
+                "Kesin değil — bu kayıt tek başına bir saldırı kanıtı değildir; ancak hassas alana erişim/değişiklik "
+                "görüldüğü için kendi başlattığınız bir işlem değilse incelemeniz gerekir."
+            )
+        else:
+            plain_affects_me = "İnceleme gerekiyor — şüpheli etkinlik kesinleşmediği için doğrulamanız önerilir."
+        plain_fix_available = (
+            "Evet — işlemi siz başlattıysanız izin verebilir/kapatabilir, aksi hâlde Yaver ile inceleyebilirsiniz."
+        )
+    else:
+        plain_affects_me = "Evet — bilgisayarınızın mevcut sistem sağlığı ve performans ölçümlerinde gözlemlendi."
+        plain_fix_available = "Evet — önerilen adımla veya sistem kontrolüyle giderilebilir."
+
+    ev_masked = mask_user_paths(ev)
+    tech_structured = {
+        "rule_id": rid,
+        "key": str(out.get("key") or ""),
+        "identifiers": [
+            str(x) for x in (
+                ev_masked.get("issues")
+                or ev_masked.get("critical_fingerprints")
+                or ([ev_masked["threat_name"]] if ev_masked.get("threat_name") else [])
+            )
+            if str(x)
+        ][:10],
+        "installed_version": str(ev_masked.get("installed") or ""),
+        "fixed_version": str(ev_masked.get("fixed") or ""),
+        "source_db": str(ev_masked.get("source") or "Yaver Muhafız"),
+        "managed_by": "pacman" if info["package"] else "",
+        "package": info["package"],
+        "path_masked": _display_path(info["target_path"] or info["exe_clean"]),
+        "pid": int(info["pid"] or 0),
+        "sha256": str(ev_masked.get("sha256") or ""),
+        "summary_text": format_technical_details(out, info),
+    }
+
     out.update({
         "what_happened_tr": what,
         "risk_tr": risk,
         "what_to_do_tr": rec,
         "guardian_recommends_tr": rec,
         "permission_scope_tr": perm_scope_tr,
-        "technical_details_tr": format_technical_details(out, info),
+        "technical_details_tr": tech_structured["summary_text"],
+        "plain_what": what,
+        "plain_affects_me": plain_affects_me,
+        "plain_severity": plain_sev,
+        "severity_tier": tier,
+        "plain_how_to_fix": rec,
+        "plain_fix_available": plain_fix_available,
+        "technical_details": tech_structured,
         "actor_name": info["app_name"],
         "target_path_tr": _display_path(info["target_path"]),
-        "actor_exe": info["exe_clean"],
+        "actor_exe": _display_path(info["exe_clean"]),
         "actor_scope": info["scope"],
         "actor_scope_tr": friendly_scope_label(info["scope"]),
         "generic_interpreter": info["generic_interpreter"],
@@ -435,6 +1317,7 @@ def enrich_issue_for_ui(issue: dict[str, Any]) -> dict[str, Any]:
             (("Kesin tehdit" if confirmed else "Şüpheli olay") if domain == "security" else str(out.get("severity_tr") or ""))
         ),
     })
+    out["simple_card"] = build_issue_simple_card(issue, enriched=out, info=info)
     return out
 
 

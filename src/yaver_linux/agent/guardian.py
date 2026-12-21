@@ -191,10 +191,10 @@ def load_extended_coverage_summary(runtime_dir: Path) -> dict[str, Any]:
             ver = str(it.get("version") or it.get("installed") or "").strip()
             latest = str(it.get("latest") or "").strip()
             issues = it.get("issues") if isinstance(it.get("issues"), list) else []
-            detail = str(it.get("reason_tr") or "").strip()
-            if issues:
+            detail = str(it.get("reason_tr") or it.get("remediation_tr") or "").strip()
+            if issues and not detail:
                 detail = ", ".join(str(x) for x in issues[:4])
-            preview.append({
+            preview_row = {
                 "name": str(it.get("name") or ""),
                 "version": ver,
                 "latest": latest,
@@ -202,7 +202,31 @@ def load_extended_coverage_summary(runtime_dir: Path) -> dict[str, Any]:
                 "badge_tr": ibadge,
                 "tone": itone,
                 "detail_tr": detail,
-            })
+                "issues": [str(x) for x in issues[:8]],
+            }
+            if key == "python_deps":
+                from .guardian_alerts import build_vulnerability_plain_card
+                preview_row.update({
+                    "origin": str(it.get("origin") or ""),
+                    "managed_by": str(it.get("managed_by") or ("pacman" if it.get("origin") == "system-site-packages" else "venv")),
+                    "pacman_package": str(it.get("pacman_package") or ""),
+                    "cve_aliases": [str(x) for x in (it.get("cve_aliases") or [])[:6]],
+                    "severity": str(it.get("severity") or ""),
+                    "fixed_version": str(it.get("fixed_version") or ""),
+                    "fix_available": bool(it.get("fix_available", False)),
+                    "upstream_fix_commit": str(it.get("upstream_fix_commit") or ""),
+                    "remediation_tr": str(it.get("remediation_tr") or ""),
+                })
+                card_src = dict(preview_row)
+                card_src.setdefault("package", preview_row["name"])
+                card_src.setdefault("source", "OSV PyPI")
+                preview_row.update(
+                    build_vulnerability_plain_card(
+                        card_src,
+                        check_removal_impact=(ist == "affected" and not bool(it.get("fix_available", False))),
+                    )
+                )
+            preview.append(preview_row)
         for rt_name in eol_runtimes[:3]:
             preview.append({
                 "name": str(rt_name),
@@ -219,6 +243,11 @@ def load_extended_coverage_summary(runtime_dir: Path) -> dict[str, Any]:
             if entry.get("affected_count") is not None
             else (len(eol_runtimes) if eol_runtimes else sum(1 for x in items if isinstance(x, dict) and x.get("status") == "affected"))
         )
+        clean_cnt = int(
+            entry.get("clean_count")
+            if entry.get("clean_count") is not None
+            else (max(0, total_cnt - aff_cnt) if status in ("audited", "affected") else 0)
+        )
         categories.append({
             "id": key,
             "title_tr": title_tr,
@@ -226,6 +255,8 @@ def load_extended_coverage_summary(runtime_dir: Path) -> dict[str, Any]:
             "badge_tr": badge_tr,
             "tone": tone,
             "count": total_cnt,
+            "total_count": total_cnt,
+            "clean_count": clean_cnt,
             "affected_count": aff_cnt,
             "note_tr": str(entry.get("note_tr") or "").strip(),
             "items_preview": preview,
@@ -1418,12 +1449,19 @@ def _is_strictly_non_linux_advisory(text: str) -> bool:
     """Yalnızca açıkça Linux dışı platform(lar) belirtildiğinde True döner; 'linux' geçerse ASLA True dönmez."""
     if re.search(r"\blinux\b", text, re.I):
         return False
-    m = re.search(r"\bon\s+(?:on\s+)?([A-Za-z0-9 ,/&-]+?)\s+prior to\b", text, re.I)
-    if not m:
-        return False
-    tokens = [t.strip().lower() for t in re.split(r"[,/&]|\band\b", m.group(1)) if t.strip()]
-    non_linux = {"windows", "android", "mac", "macos", "ios", "chromeos"}
-    return bool(tokens) and all(t in non_linux for t in tokens)
+    non_linux = {"windows", "android", "mac", "macos", "ios", "chromeos", "chrome os"}
+    for pattern in (
+        r"\bon\s+(?:on\s+)?([A-Za-z0-9 ,/&-]+?)\s+prior to\b",
+        r"\bprior to\s+\d+(?:\.\d+)+\s+on\s+([A-Za-z0-9 ,/&-]+?)(?:[.;,]|$)",
+        r"\b(?:only\s+affects|affects\s+only|specific\s+to)\s+([A-Za-z0-9 ,/&-]+?)(?:[.;,]|$)",
+    ):
+        m = re.search(pattern, text, re.I)
+        if not m:
+            continue
+        tokens = [t.strip().lower() for t in re.split(r"[,/&]|\band\b", m.group(1)) if t.strip()]
+        if tokens and all(t in non_linux for t in tokens):
+            return True
+    return False
 
 
 def verify_osv_records_for_version(
@@ -1439,8 +1477,9 @@ def verify_osv_records_for_version(
     Kırmızı-takım güvenceleri (v2):
     - Çoklu 'prior to' sürümü (farklı dallar) varsa ASLA ilkini seçip güvenli ilan etmez -> `unverified`.
     - 'on Windows and Linux' veya 'on Linux, Mac, and Windows' asla elenmez; yalnız tamamen Linux dışı elenir.
-    - Yapısal `affected[].ranges` içinde açık `fixed` varsa önce o değerlendirilir.
-    - Düzeltme sürümü okunamayan veya ağ hatası veren kayıtlar ASLA gizlenmez -> `unverified`.
+    - Yapısal `affected[].ranges` içinde açık `fixed` varsa önce o değerlendirilir; açık uçlu Debian:12
+      aralıkları (`[{'introduced': '0'}]`) metindeki 4 parçalı upstream `prior to <fixed>` ile doğrulanır.
+    - Düzeltme sürümü okunamayan veya ağ hatası veren kayıtlar ASLA gizlenmez -> `unverified` (`needs_review`).
     """
     installed = _parse_dotted_version(installed_upstream_version)
     if installed is None:
@@ -1459,7 +1498,9 @@ def verify_osv_records_for_version(
         if not isinstance(detail, dict):
             unverified.append(vid)
             continue
-        text = str(detail.get("details") or detail.get("summary") or "")
+        text = " ".join(
+            part for part in (str(detail.get("summary") or ""), str(detail.get("details") or "")) if part
+        )
         if host_os.lower() == "linux" and _is_strictly_non_linux_advisory(text):
             not_applicable.append(vid)
             continue
@@ -1492,7 +1533,7 @@ def verify_osv_records_for_version(
             not_applicable.append(vid)
             continue
 
-        # 2. Açık uçlu metin doğrulaması: birden fazla farklı 'prior to' varsa belirsiz bırak!
+        # 2. Açık uçlu metin doğrulaması: birden fazla farklı 'prior to' varsa belirsiz bırak (needs_review)!
         matches = sorted(set(prior_to_re.findall(text)))
         if len(matches) != 1:
             unverified.append(vid)
@@ -1513,12 +1554,16 @@ def query_osv_for_third_party_packages(
     allow_network: bool = True,
     timeout_s: float = 5.0,
     chromium_version: str = "",
+    fetch_fn: Callable[..., Any] | None = None,
+    max_pages: int = 15,
 ) -> dict[str, Any]:
-    """Query OSV.dev ONLY with positive-control-verified ecosystem/version pairs.
+    """Query OSV.dev ONLY with positive-control-verified ecosystem/version pairs and full pagination.
 
     Security invariant (anti-silent-false-negative):
     - NEVER treats an HTTP 200 empty list as verified coverage unless the ecosystem/package pair
       passes a known-vulnerable positive control (`Debian:12` `chromium` `120.0.6099.109-1~deb12u1`).
+    - Follows `next_page_token` completely; if pagination or network fails partway, marks coverage
+      `unverified` (never `audited`).
     - `OSS-Fuzz` uses git commit hashes (not semver) and silently returns `[]` for semver strings,
       so it is NOT used for semver package auditing.
     - Packages without a positive-control-verified OSV ecosystem (e.g. `onlyoffice-bin`) are
@@ -1527,6 +1572,8 @@ def query_osv_for_third_party_packages(
     out: dict[str, Any] = {
         "available": False,
         "positive_control_verified": False,
+        "pagination_incomplete": False,
+        "coverage_status": "unverified",
         "source": "api.osv.dev/v1/querybatch",
         "checked_packages": [],
         "unverified_packages": [],
@@ -1558,25 +1605,30 @@ def query_osv_for_third_party_packages(
         out["note_tr"] = "Çevrimdışı modda OSV sorgusu çalıştırılmadı; üçüncü parti uygulamalar üretici duyurularından doğrulanmalıdır."
         return out
 
-    # Always include a known-vulnerable positive control in the same batch so we NEVER trust a silent [] response!
-    payload = {
-        "queries": [
-            {"package": {"ecosystem": "Debian:12", "name": "chromium"}, "version": "120.0.6099.109-1~deb12u1"},
-            {"package": {"ecosystem": "Debian:12", "name": "chromium"}, "version": f"{brave_chromium_ver}-1~deb12u1"},
-        ]
-    }
-    try:
-        req = urllib.request.Request(
-            "https://api.osv.dev/v1/querybatch",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "User-Agent": "YaverLinux-Guardian/0.1 (OSV Positive-Control Audit)",
-            },
-            method="POST",
-        )
+    def _default_fetch(url: str, body: Any = None) -> Any:
+        headers = {"User-Agent": "YaverLinux-Guardian/0.2 (OSV Positive-Control Audit)"}
+        data_b = None
+        method = "GET"
+        if body is not None:
+            data_b = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+            method = "POST"
+        req = urllib.request.Request(url, data=data_b, headers=headers, method=method)
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            data = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8"))
+            return json.loads(resp.read(2 * 1024 * 1024).decode("utf-8"))
+
+    fetcher = fetch_fn or _default_fetch
+
+    try:
+        # Page 1: always include known-vulnerable positive control in the same batch!
+        base_brave_query = {"package": {"ecosystem": "Debian:12", "name": "chromium"}, "version": f"{brave_chromium_ver}-1~deb12u1"}
+        payload = {
+            "queries": [
+                {"package": {"ecosystem": "Debian:12", "name": "chromium"}, "version": "120.0.6099.109-1~deb12u1"},
+                dict(base_brave_query),
+            ]
+        }
+        data = fetcher("https://api.osv.dev/v1/querybatch", payload)
         results = data.get("results") if isinstance(data, dict) else None
         if not isinstance(results, list) or len(results) != 2:
             return out
@@ -1586,24 +1638,72 @@ def query_osv_for_third_party_packages(
         if not ctrl_ok:
             out["note_tr"] = "OSV pozitif kontrol doğrulaması başarısız; boş sonuç güvenli kabul edilmedi."
             return out
+
+        raw_ids: list[str] = []
+        seen_ids: set[str] = set()
+
+        def _collect(entry: Any) -> str:
+            if not isinstance(entry, dict):
+                return ""
+            for v in entry.get("vulns") or ():
+                if isinstance(v, dict) and v.get("id"):
+                    vid = str(v["id"])
+                    if vid not in seen_ids:
+                        seen_ids.add(vid)
+                        raw_ids.append(vid)
+            return str(entry.get("next_page_token") or "")
+
+        next_tok = _collect(results[1])
+        pages_fetched = 1
+        pagination_incomplete = False
+        while next_tok:
+            if pages_fetched >= max(1, int(max_pages)):
+                pagination_incomplete = True
+                break
+            pages_fetched += 1
+            page_data = fetcher(
+                "https://api.osv.dev/v1/querybatch",
+                {"queries": [{**base_brave_query, "page_token": next_tok}]},
+            )
+            page_res = page_data.get("results") if isinstance(page_data, dict) else None
+            if not isinstance(page_res, list) or len(page_res) != 1:
+                pagination_incomplete = True
+                break
+            next_tok = _collect(page_res[0])
+
+        out["pagination_incomplete"] = pagination_incomplete
+        if pagination_incomplete:
+            out["available"] = False
+            out["coverage_status"] = "unverified"
+            out["note_tr"] = "OSV.dev sayfalama yanıtı tamamlanamadı; eksik liste güvenli kabul edilmedi (unverified)."
+            out["checked_packages"].append({
+                "package": "brave-bin",
+                "installed": brave_ver,
+                "chromium_engine_version": brave_chromium_ver,
+                "ecosystem": "Debian:12 (upstream sürüm doğrulamalı v2)",
+                "upstream_name": "chromium",
+                "positive_control_vulns": len(ctrl_vulns),
+                "raw_vuln_count": len(raw_ids),
+                "pages_fetched": pages_fetched,
+                "pagination_incomplete": True,
+                "coverage_status": "unverified",
+                "filtered_not_applicable_count": 0,
+                "unverified_vuln_ids": list(raw_ids),
+                "vuln_ids": [],
+            })
+            return out
+
         out["available"] = True
-        brave_entry = results[1] if isinstance(results[1], dict) else {}
-        brave_vulns = brave_entry.get("vulns") or []
-        has_more_pages = bool(brave_entry.get("next_page_token"))
-        raw_ids = [str(v.get("id") or "") for v in brave_vulns if isinstance(v, dict) and v.get("id")]
 
         def _fetch_osv_vuln(vid: str) -> dict[str, Any]:
-            vreq = urllib.request.Request(
-                f"https://api.osv.dev/v1/vulns/{vid}",
-                headers={"User-Agent": "YaverLinux-Guardian/0.1 (OSV Detail Verify)"},
-            )
-            with urllib.request.urlopen(vreq, timeout=timeout_s) as vr:
-                return json.loads(vr.read(2 * 1024 * 1024).decode("utf-8"))
+            return fetcher(f"https://api.osv.dev/v1/vulns/{vid}")
 
         verified = verify_osv_records_for_version(
-            raw_ids, brave_chromium_ver, fetch_detail=_fetch_osv_vuln, host_os="linux"
+            raw_ids, brave_chromium_ver, fetch_detail=_fetch_osv_vuln, host_os="linux", ecosystem_hint="Debian:12"
         )
         aff_ids, skip_ids, unk_ids = verified["affected"], verified["not_applicable"], verified["unverified"]
+        pkg_status = "affected" if aff_ids else ("needs_review" if unk_ids else "audited")
+        out["coverage_status"] = pkg_status
         out["checked_packages"].append({
             "package": "brave-bin",
             "installed": brave_ver,
@@ -1612,7 +1712,9 @@ def query_osv_for_third_party_packages(
             "upstream_name": "chromium",
             "positive_control_vulns": len(ctrl_vulns),
             "raw_vuln_count": len(raw_ids),
-            "pagination_incomplete": has_more_pages,
+            "pages_fetched": pages_fetched,
+            "pagination_incomplete": False,
+            "coverage_status": pkg_status,
             "filtered_not_applicable_count": len(skip_ids),
             "unverified_vuln_ids": unk_ids,
             "vuln_ids": aff_ids,
@@ -1633,7 +1735,9 @@ def query_osv_for_third_party_packages(
                 ),
             })
     except Exception as exc:
-        out["note_tr"] = f"OSV.dev sorgusuna erişilemedi: {exc}"
+        out["available"] = False
+        out["coverage_status"] = "unverified"
+        out["note_tr"] = f"OSV.dev sorgusuna erişilemedi (yarım/başarısız sorgu güvenli sayılmaz): {exc}"
     return out
 
 
@@ -1661,52 +1765,170 @@ def refresh_package_coverage(runtime_dir: Path, *, force: bool = False) -> dict[
     def brave() -> dict[str, Any]:
         exact = _brave_chromium_version(installed["brave-bin"])
         if not exact:
-            return {"status": "unverified", "open": [], "reason_tr": "Brave'in içindeki Chromium sürümü kesin belirlenemedi."}
+            return {"status": "unverified", "open": [], "unverified_open": [],
+                    "reason_tr": "Brave'in içindeki Chromium sürümü kesin belirlenemedi."}
         res = query_osv_for_third_party_packages(installed, timeout_s=30.0, chromium_version=exact)
         if not res.get("positive_control_verified"):
             raise ValueError("kaynak doğrulanamadı")
+        if res.get("pagination_incomplete") or not res.get("available"):
+            return {
+                "status": "unverified", "open": [], "unverified_open": [],
+                "reason_tr": str(res.get("note_tr") or "OSV sayfalama tamamlanamadı; doğrulanamadı olarak bırakıldı."),
+            }
+        checked_row = next((c for c in res.get("checked_packages") or () if c.get("package") == "brave-bin"), {})
         hit = next((m for m in res.get("matched") or () if m.get("package") == "brave-bin"), None)
         ids = list((hit or {}).get("issues") or [])
-        return {"status": "affected" if ids else "audited", "open": ids,
-                "reason_tr": (hit or {}).get("remediation_tr") or f"Brave'in Chromium {exact} sürümü için açık kayıt bulunmadı."}
+        unk_ids = list(checked_row.get("unverified_vuln_ids") or [])
+        skipped_n = int(checked_row.get("filtered_not_applicable_count") or 0)
+        if ids:
+            return {
+                "status": "affected", "open": ids, "unverified_open": unk_ids,
+                "chromium_version": exact,
+                "reason_tr": (hit or {}).get("remediation_tr") or f"Brave'in Chromium {exact} sürümünde açık kayıt var.",
+            }
+        if unk_ids:
+            shown = ", ".join(unk_ids[:3])
+            return {
+                "status": "needs_review", "open": [], "unverified_open": unk_ids,
+                "chromium_version": exact,
+                "reason_tr": (
+                    f"Brave (Chromium {exact}) için {len(unk_ids)} kaydın düzeltme sürümü kesinleştirilemedi "
+                    f"({shown}); incelenmesi gerekiyor ({skipped_n} eski/Linux dışı kayıt elendi)."
+                ),
+            }
+        return {
+            "status": "audited", "open": [], "unverified_open": [],
+            "chromium_version": exact,
+            "reason_tr": (
+                f"Brave'in Chromium {exact} sürümü için doğrulanmış açık kayıt bulunmadı"
+                + (f" ({skipped_n} eski veya Linux dışı kayıt elendi)." if skipped_n else ".")
+            ),
+        }
     data = pc.refresh(path, installed, brave=brave)
     return {"ok": not data["failed"], "failed": data["failed"], "count": len(data["packages"])}
 
 
-def _apply_package_coverage(out: dict[str, Any], rows: dict[str, dict[str, Any]]) -> None:
-    """Replace the name-based guess with the stored audit; keep every doubt visible."""
+def _running_kernel_info() -> tuple[str, str]:
+    """Return `(running_kernel_package, running_kernel_release)` without privilege."""
+    try:
+        rel = os.uname().release
+    except OSError:
+        rel = ""
+    pkg = ""
+    if rel:
+        try:
+            pkg = (Path("/usr/lib/modules") / rel / "pkgbase").read_text(encoding="utf-8").strip()
+        except OSError:
+            pkg = ""
+    return pkg, rel
+
+
+def _running_kernel_is(package: str) -> bool:
+    running_pkg, _ = _running_kernel_info()
+    return bool(running_pkg and running_pkg == package)
+
+
+def _apply_package_coverage(
+    out: dict[str, Any],
+    rows: dict[str, dict[str, Any]],
+    *,
+    running_kernel_pkg: str | None = None,
+    running_kernel_release: str | None = None,
+) -> None:
+    """Replace the name-based guess with the stored audit; separate standby kernels & needs_review honestly."""
     from .package_coverage import GAP_STATUSES, STATUS_TR
+    from .guardian_alerts import build_vulnerability_plain_card
+
+    if running_kernel_pkg is None or running_kernel_release is None:
+        detected_pkg, detected_rel = _running_kernel_info()
+        if running_kernel_pkg is None:
+            running_kernel_pkg = detected_pkg
+        if running_kernel_release is None:
+            running_kernel_release = detected_rel
+
+    out["running_kernel_package"] = running_kernel_pkg
+    out["running_kernel_release"] = running_kernel_release
+    out.setdefault("standby_kernel_vulnerabilities", [])
+    out.setdefault("needs_review", [])
+
     out["untracked_package_details"] = [
-        {"name": n, "version": r["version"], "coverage_status": r["status"], "status_tr": STATUS_TR[r["status"]],
-         "mapped_to": "", "reason_tr": r["reason_tr"]} for n, r in rows.items()]
+        {
+            "name": n,
+            "version": r["version"],
+            "coverage_status": r["status"],
+            "status_tr": STATUS_TR.get(r["status"], "Doğrulanamadı"),
+            "mapped_to": "",
+            "reason_tr": r["reason_tr"],
+            **({"unverified_open": list(r.get("unverified_open") or [])} if r.get("unverified_open") else {}),
+        }
+        for n, r in rows.items()
+    ]
     gap = sorted((n for n, r in rows.items() if r["status"] in GAP_STATUSES), key=lambda n: (not n.startswith("linux-"), n))
     out["coverage_gap_count"], out["coverage_gap_packages"] = len(gap), gap
     out["extra_audited_count"] = sum(r["status"] in ("audited", "affected", "covered_by") for r in rows.values())
     out["data_only_count"] = sum(r["status"] == "data_only" for r in rows.values())
+
     for name, row in rows.items():
-        if row["status"] != "affected":
+        status = str(row.get("status") or "")
+        unverified_open = list(row.get("unverified_open") or [])
+        if status == "needs_review" or (unverified_open and status != "affected"):
+            review_item = {
+                "package": name,
+                "installed": row["version"],
+                "fixed": "belirsiz",
+                "severity": "Unknown",
+                "avg": "OSV inceleme gerekir",
+                "issues": unverified_open,
+                "unverified_open": unverified_open,
+                "type": "application",
+                "applicability": "unknown",
+                "status": "needs_review",
+                "impact_scope": "active_system",
+                "source": "OSV / üretici duyurusu",
+                "remediation_tr": row.get("reason_tr") or "Düzeltme sürümü doğrulanamadı; üretici sürüm notlarını inceleyin.",
+            }
+            review_item.update(build_vulnerability_plain_card(review_item))
+            out["needs_review"].append(review_item)
+        if status != "affected":
             continue
         kernel = name.startswith("linux-")
         fixable = row.get("fixable") if kernel else row.get("open")
         if not fixable:
             continue  # nothing the owner can install yet: stays in the package detail, not an alarm
-        idle = kernel and not _running_kernel_is(name)
-        out["matched"].append({
-            "package": name, "installed": row["version"], "fixed": row.get("fixed_version") or "yeni sürüm",
+        is_running = (bool(running_kernel_pkg) and running_kernel_pkg == name) if kernel else None
+        is_standby = bool(kernel and is_running is False)
+        impact_scope = "standby_kernel" if is_standby else "active_system"
+        entry = {
+            "package": name,
+            "installed": row["version"],
+            "fixed": row.get("fixed_version") or "yeni sürüm",
+            "fix_available": bool(row.get("fixed_version")),
             # These records carry no agreed severity, so none is invented. A CISA KEV hit still raises it.
-            "severity": "Unknown", "avg": "kernel.org CVE" if kernel else "OSV / üretici duyurusu",
-            "issues": list(fixable), "type": "kernel" if kernel else "application", "applicability": "affected",
+            "severity": "Unknown",
+            "avg": "kernel.org CVE" if kernel else "OSV / üretici duyurusu",
+            "issues": list(fixable),
+            "type": "kernel" if kernel else "application",
+            "applicability": "affected",
+            "is_running_kernel": is_running,
+            "running_kernel_package": running_kernel_pkg,
+            "running_kernel_release": running_kernel_release,
+            "impact_scope": impact_scope,
             "source": "kernel.org CVE kayıtları (OSV)" if kernel else "OSV ve üretici duyurusu",
-            "remediation_tr": row["reason_tr"] + (" Bu çekirdek kurulu ama şu an çalışmıyor." if idle else "")
-            + " Düzeltme, onaylı tam sistem güncellemesiyle gelir.",
-        })
-
-
-def _running_kernel_is(package: str) -> bool:
-    try:
-        return (Path("/usr/lib/modules") / os.uname().release / "pkgbase").read_text(encoding="utf-8").strip() == package
-    except OSError:
-        return False
+            "remediation_tr": (
+                row["reason_tr"]
+                + (
+                    f" Bu çekirdek kurulu ama şu an çalışmıyor (aktif çekirdek: {running_kernel_pkg or running_kernel_release})."
+                    if is_standby else ""
+                )
+                + " Düzeltme, onaylı tam sistem güncellemesiyle gelir."
+            ),
+        }
+        entry.update(build_vulnerability_plain_card(entry))
+        if is_standby:
+            out["standby_kernel_vulnerabilities"].append(entry)
+            out["needs_review"].append(entry)
+        else:
+            out["matched"].append(entry)
 
 
 def check_arch_package_vulnerabilities(
@@ -2021,12 +2243,45 @@ def check_arch_package_vulnerabilities(
     out["total_matched_count"] = len(matched)
     out["matched_truncated"] = len(matched) > 40
     out["matched"] = matched[:40]
+    out["standby_kernel_vulnerabilities"] = []
+    out["needs_review"] = []
+    running_kpkg, running_krel = _running_kernel_info()
+    out["running_kernel_package"] = running_kpkg
+    out["running_kernel_release"] = running_krel
+    # Separate standby kernels and enrich active matched records with 5-question plain cards
+    from .guardian_alerts import build_vulnerability_plain_card
+    active_matched: list[dict[str, Any]] = []
+    for item in out["matched"]:
+        pkg_name = str(item.get("package") or "")
+        is_kernel = pkg_name.startswith("linux-") and not pkg_name.endswith("-headers")
+        if is_kernel and running_kpkg:
+            is_running = (pkg_name == running_kpkg)
+            item["is_running_kernel"] = is_running
+            item["running_kernel_package"] = running_kpkg
+            item["running_kernel_release"] = running_krel
+            item["impact_scope"] = "active_system" if is_running else "standby_kernel"
+        else:
+            item.setdefault("impact_scope", "active_system")
+        item.update(build_vulnerability_plain_card(item))
+        if item.get("impact_scope") == "standby_kernel":
+            out["standby_kernel_vulnerabilities"].append(item)
+            out["needs_review"].append(item)
+        else:
+            active_matched.append(item)
+    out["matched"] = active_matched
     out["pending_upstream_review_count"] = len(pending_upstream_review)
     out["pending_upstream_review"] = pending_upstream_review[:40]
     if coverage_rows:
-        _apply_package_coverage(out, coverage_rows)
-        matched = out["matched"]
-        out["total_matched_count"] = len(matched)
+        _apply_package_coverage(
+            out,
+            coverage_rows,
+            running_kernel_pkg=running_kpkg,
+            running_kernel_release=running_krel,
+        )
+    matched = out["matched"]
+    out["total_matched_count"] = len(matched)
+    out["standby_kernel_count"] = len(out["standby_kernel_vulnerabilities"])
+    out["needs_review_count"] = len(out["needs_review"])
     out["unaffected_critical_total"] = len(unaffected_critical)
     out["unaffected_critical"] = unaffected_critical[:20]
     if matched:
@@ -2041,6 +2296,303 @@ def check_arch_package_vulnerabilities(
         _ARCH_VULN_MEM_CACHE.clear()
         _ARCH_VULN_MEM_CACHE[final_key] = (time.time(), copy.deepcopy(out))
     return out
+
+
+_SECURITY_SENSITIVE_PKG_RE = re.compile(
+    r"^(?:linux(?:-|$)|openssl|gnutls|nss|ca-certificates|openssh|sudo|polkit|systemd|glibc|gnupg|gpgme|"
+    r"chromium|firefox|brave-bin|curl|libcurl|mesa|xorg|kwin|wayland|dbus|nftables|iptables|wireguard|"
+    r"networkmanager|pacman|libarchive|zlib|zstd|xz|expat|libxml2|sqlite|python-orjson|python-cryptography|"
+    r"python-urllib3|python-requests|chromium|electron|webkit2gtk|qt6-webengine|sudo-rs|pam|shadow|util-linux)",
+    re.I,
+)
+
+
+_PENDING_UPDATES_CACHE_LOCK = threading.Lock()
+_PENDING_UPDATES_CACHE: tuple[float, list[dict[str, str]]] = (0.0, [])
+_PENDING_UPDATES_INFLIGHT = False
+
+
+def _read_local_pending_updates(*, nonblocking: bool = False, ttl_s: float = 60.0) -> list[dict[str, str]]:
+    """Fast, read-only local `pacman -Qu` reader with 60s TTL cache and non-blocking GUI mode (zero network, zero root)."""
+    global _PENDING_UPDATES_CACHE, _PENDING_UPDATES_INFLIGHT
+    now = time.monotonic()
+    with _PENDING_UPDATES_CACHE_LOCK:
+        cached_ts, cached_rows = _PENDING_UPDATES_CACHE
+        if cached_ts > 0.0 and (now - cached_ts) < ttl_s:
+            return list(cached_rows)
+        if nonblocking:
+            if not _PENDING_UPDATES_INFLIGHT and shutil.which("pacman"):
+                _PENDING_UPDATES_INFLIGHT = True
+
+                def _bg_refresh() -> None:
+                    global _PENDING_UPDATES_CACHE, _PENDING_UPDATES_INFLIGHT
+                    rows_bg: list[dict[str, str]] = []
+                    try:
+                        r = subprocess.run(["pacman", "-Qu"], capture_output=True, text=True, timeout=2.5, check=False)
+                        if r.returncode in (0, 1):
+                            for ln in (r.stdout or "").splitlines():
+                                m = re.match(r"^(\S+)\s+(\S+)\s*(?:->|→)\s*(\S+)", ln.strip())
+                                if m:
+                                    rows_bg.append({"name": m.group(1), "old_version": m.group(2), "new_version": m.group(3)})
+                    except Exception:
+                        pass
+                    finally:
+                        with _PENDING_UPDATES_CACHE_LOCK:
+                            _PENDING_UPDATES_CACHE = (time.monotonic(), rows_bg)
+                            _PENDING_UPDATES_INFLIGHT = False
+
+                threading.Thread(target=_bg_refresh, name="yaver-pacman-qu-cache", daemon=True).start()
+            return list(cached_rows)
+
+    if not shutil.which("pacman"):
+        return []
+    try:
+        r = subprocess.run(["pacman", "-Qu"], capture_output=True, text=True, timeout=2.5, check=False)
+    except Exception:
+        return []
+    if r.returncode not in (0, 1):
+        return []
+    rows: list[dict[str, str]] = []
+    for ln in (r.stdout or "").splitlines():
+        m = re.match(r"^(\S+)\s+(\S+)\s*(?:->|→)\s*(\S+)", ln.strip())
+        if m:
+            rows.append({"name": m.group(1), "old_version": m.group(2), "new_version": m.group(3)})
+    with _PENDING_UPDATES_CACHE_LOCK:
+        _PENDING_UPDATES_CACHE = (time.monotonic(), list(rows))
+    return rows
+
+
+def classify_pending_security_updates(
+    runtime_dir: Path,
+    pending_rows: list[Any],
+    *,
+    running_kernel_pkg: str | None = None,
+) -> dict[str, Any]:
+    """Read-only cross-reference of pending package updates against local Arch/coverage/extended caches.
+
+    Classifies each pending update into:
+    - `confirmed_security_fix`: proven to close a known Arch Advisory, kernel.org/OSV package-coverage, or PyPI OSV fix.
+    - `security_sensitive_unverified`: security-sensitive or coverage-gap package without a verified advisory match (never claimed safe or confirmed CVE fix).
+    - `regular_update`: ordinary non-security update with no known open security advisory.
+    """
+    rt = Path(runtime_dir)
+    search_dirs = [rt] if rt.name == "actions" else [rt / "actions", rt]
+
+    def _load_first_json(fname: str) -> Any:
+        for d in search_dirs:
+            p = d / fname
+            if p.is_file():
+                try:
+                    return json.loads(p.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+        return None
+
+    advisories = _load_first_json("arch_advisories_cache.json")
+    adv_by_pkg: dict[str, list[dict[str, Any]]] = {}
+    if isinstance(advisories, list):
+        for adv in advisories:
+            if not isinstance(adv, dict):
+                continue
+            st = str(adv.get("status") or "").strip().lower()
+            if st not in ("vulnerable", "fixed", "testing"):
+                continue
+            for p_name in adv.get("packages") or ():
+                adv_by_pkg.setdefault(str(p_name), []).append(adv)
+
+    pkg_cov_raw = _load_first_json("package-coverage.json")
+    pkg_cov_map: dict[str, dict[str, Any]] = {}
+    if isinstance(pkg_cov_raw, dict) and isinstance(pkg_cov_raw.get("packages"), dict):
+        pkg_cov_map = {str(k): v for k, v in pkg_cov_raw["packages"].items() if isinstance(v, dict)}
+
+    ext_cov_raw = _load_first_json("extended-coverage.json")
+    py_by_pacman: dict[str, dict[str, Any]] = {}
+    if isinstance(ext_cov_raw, dict):
+        py_cat = (ext_cov_raw.get("categories") or {}).get("python_deps")
+        if isinstance(py_cat, dict):
+            for it in py_cat.get("items") or ():
+                if not isinstance(it, dict):
+                    continue
+                pm_pkg = str(it.get("pacman_package") or "").strip()
+                if pm_pkg:
+                    py_by_pacman[pm_pkg] = it
+                nm = str(it.get("name") or "").strip()
+                if nm and f"python-{nm}" not in py_by_pacman:
+                    py_by_pacman[f"python-{nm}"] = it
+
+    if running_kernel_pkg is None:
+        running_kernel_pkg, _ = _running_kernel_info()
+
+    def _norm_row(raw: Any) -> tuple[str, str, str] | None:
+        if isinstance(raw, str):
+            m = re.match(r"^(\S+)\s+(\S+)\s*(?:->|→)\s*(\S+)", raw.strip())
+            if m:
+                return m.group(1), m.group(2), m.group(3)
+            parts = raw.strip().split()
+            return (parts[0], "", "") if parts else None
+        if isinstance(raw, dict):
+            name = str(raw.get("name") or raw.get("package") or "").strip()
+            if not name:
+                return None
+            old_v = str(raw.get("old_version") or raw.get("old") or raw.get("installed") or raw.get("current") or "").strip()
+            new_v = str(raw.get("new_version") or raw.get("new") or raw.get("target") or "").strip()
+            return name, old_v, new_v
+        return None
+
+    def _strip_k(ver: str) -> str:
+        base = str(ver or "").split("-", 1)[0]
+        for marker in (".arch", ".cachyos", ".lqx", ".zen"):
+            if marker in base:
+                base = base.split(marker, 1)[0]
+        return base
+
+    confirmed: list[dict[str, Any]] = []
+    sensitive: list[dict[str, Any]] = []
+    regular: list[dict[str, Any]] = []
+    all_items: list[dict[str, Any]] = []
+
+    for raw in pending_rows or ():
+        parsed = _norm_row(raw)
+        if parsed is None:
+            continue
+        name, old_v, new_v = parsed
+        is_kernel = name.startswith("linux-") and not name.endswith("-headers")
+        is_standby_kernel = bool(is_kernel and running_kernel_pkg and name != running_kernel_pkg)
+        impact_scope = "standby_kernel" if is_standby_kernel else "active_system"
+
+        matched_ids: list[str] = []
+        matched_sources: list[str] = []
+        severity = ""
+
+        # 1. Arch Security Tracker cache check
+        for adv in adv_by_pkg.get(name, ()):
+            fixed_v = str(adv.get("fixed") or "").strip()
+            if not fixed_v or not old_v or not new_v:
+                continue
+            if _vercmp(old_v, fixed_v) < 0 and _vercmp(new_v, fixed_v) >= 0:
+                adv_id = str(adv.get("name") or "")
+                issues = [str(i) for i in (adv.get("issues") or [])[:4]]
+                for ident in ([adv_id] if adv_id else []) + issues:
+                    if ident not in matched_ids:
+                        matched_ids.append(ident)
+                if "Arch Security Tracker" not in matched_sources:
+                    matched_sources.append("Arch Security Tracker")
+                sev = str(adv.get("severity") or "")
+                if sev and (not severity or _SEV_RANK.get(sev.lower(), 0) > _SEV_RANK.get(severity.lower(), 0)):
+                    severity = sev
+
+        # 2. package-coverage.json (CachyOS kernel / OSV third-party)
+        cov_row = pkg_cov_map.get(name)
+        cov_status = str((cov_row or {}).get("status") or "")
+        if cov_row and cov_status == "affected":
+            fx = str(cov_row.get("fixed_version") or "").strip()
+            fixable = list(cov_row.get("fixable") or cov_row.get("open") or [])
+            if fixable and fx and new_v:
+                cmp_old = _strip_k(old_v) if is_kernel else old_v
+                cmp_new = _strip_k(new_v) if is_kernel else new_v
+                cmp_fx = _strip_k(fx) if is_kernel else fx
+                if (not cmp_old or _vercmp(cmp_old, cmp_fx) < 0) and _vercmp(cmp_new, cmp_fx) >= 0:
+                    for ident in fixable[:6]:
+                        if str(ident) not in matched_ids:
+                            matched_ids.append(str(ident))
+                    src = "kernel.org CVE (OSV)" if is_kernel else "OSV / paket kapsamı"
+                    if src not in matched_sources:
+                        matched_sources.append(src)
+
+        # 3. extended-coverage.json (system-site-packages Python -> pacman_package)
+        py_row = py_by_pacman.get(name)
+        if py_row and py_row.get("status") == "affected":
+            py_fx = str(py_row.get("fixed_version") or "").strip()
+            if py_row.get("fix_available") and py_fx and new_v:
+                new_up = _normalize_pacman_upstream_version(new_v)
+                old_up = _normalize_pacman_upstream_version(old_v) if old_v else ""
+                if (not old_up or _vercmp(old_up, py_fx) < 0) and _vercmp(new_up, py_fx) >= 0:
+                    for ident in list(py_row.get("issues") or [])[:6]:
+                        if str(ident) not in matched_ids:
+                            matched_ids.append(str(ident))
+                    if "OSV PyPI" not in matched_sources:
+                        matched_sources.append("OSV PyPI")
+
+        if matched_ids:
+            cls = "confirmed_security_fix"
+            label_tr = "Doğrulanmış güvenlik düzeltmesi"
+            reason_tr = (
+                f"{old_v} → {new_v} güncellemesi bilinen güvenlik kayıtlarını kapatıyor "
+                f"({', '.join(matched_ids[:3])})."
+                + (" (Yedek çekirdek; şu an çalışmıyor.)" if is_standby_kernel else "")
+            )
+        elif (
+            _SECURITY_SENSITIVE_PKG_RE.match(name)
+            or cov_status in ("unverified", "advisories_only", "needs_review")
+            or (py_row is not None and py_row.get("status") == "affected")
+        ):
+            cls = "security_sensitive_unverified"
+            label_tr = "Güvenlik açısından hassas (CVE düzeltmesi doğrulanmadı)"
+            if py_row is not None and py_row.get("status") == "affected" and not py_row.get("fix_available"):
+                reason_tr = (
+                    f"`{name}` için açık Python OSV kaydı var ancak yeni sürümün ({new_v}) bu kayıtları "
+                    "kapattığı doğrulanamadı (kararlı düzeltme sürümü doğrulanmadı)."
+                )
+            elif cov_status in ("unverified", "advisories_only", "needs_review"):
+                reason_tr = (
+                    f"`{name}` Arch güvenlik takipçisi dışında (`{cov_status}`); güvenlik düzeltmesi içerip "
+                    "içermediği sürüm notlarından doğrulanmalıdır."
+                )
+            else:
+                reason_tr = (
+                    f"`{name}` güvenlik açısından hassas bir sistem/ağ/tarayıcı bileşeni; yerel önbellekte "
+                    "doğrulanmış CVE eşleşmesi görünmese de öncelikli gözden geçirilmesi önerilir."
+                )
+        else:
+            cls = "regular_update"
+            label_tr = "Olağan güncelleme"
+            reason_tr = "Yerel güvenlik önbelleklerinde bilinen güvenlik açığı eşleşmesi görünmüyor."
+
+        entry = {
+            "name": name,
+            "old_version": old_v,
+            "new_version": new_v,
+            "classification": cls,
+            "classification_tr": label_tr,
+            "impact_scope": impact_scope,
+            "is_standby_kernel": is_standby_kernel,
+            "severity": severity,
+            "issues": matched_ids[:8],
+            "sources": matched_sources,
+            "reason_tr": reason_tr,
+        }
+        all_items.append(entry)
+        if cls == "confirmed_security_fix":
+            confirmed.append(entry)
+        elif cls == "security_sensitive_unverified":
+            sensitive.append(entry)
+        else:
+            regular.append(entry)
+
+    counts = {
+        "confirmed_security_fix": len(confirmed),
+        "security_sensitive_unverified": len(sensitive),
+        "regular_update": len(regular),
+    }
+    if not all_items:
+        summary_tr = "Yerel paket önbelleğinde bekleyen güncelleme görünmüyor."
+    else:
+        summary_tr = (
+            f"{len(all_items)} bekleyen güncelleme sınıflandırıldı: "
+            f"{counts['confirmed_security_fix']} doğrulanmış güvenlik düzeltmesi, "
+            f"{counts['security_sensitive_unverified']} güvenlik açısından hassas (doğrulanmamış), "
+            f"{counts['regular_update']} olağan güncelleme."
+        )
+    return {
+        "available": True,
+        "total_pending": len(all_items),
+        "counts": counts,
+        "confirmed_security_fixes": confirmed,
+        "security_sensitive_unverified": sensitive,
+        "regular_updates": regular,
+        "items": all_items,
+        "summary_tr": summary_tr,
+    }
 
 
 def verify_update_closed_vulnerabilities(cache_path: Path, changes: list[dict[str, Any]], *, allow_network: bool = True,
@@ -2219,8 +2771,10 @@ class GuardianService:
         self._last_remediation: dict[str, Any] = {}
         self._remediations: list[dict[str, Any]] = []
         from .guardian_feeds import GuardianFeedManager
+        from .guardian_notifications import GuardianNotificationTracker
         feed_base = self.runtime_dir.parent if self.runtime_dir.name == "actions" else self.runtime_dir
         self.feed_manager = GuardianFeedManager(feed_base)
+        self.notification_tracker = GuardianNotificationTracker(self.runtime_dir)
         self.scan_cache_path = feed_base / "guardian-scan-cache.sqlite3"
         self._init_schema()
 
@@ -4771,7 +5325,7 @@ class GuardianService:
             "investigate_card_id": "network",
         }
 
-        # Vulnerabilities: tracked vs untracked split + matched CVEs + honest partial-coverage note
+        # Vulnerabilities: tracked vs untracked split + matched CVEs + standby kernels + needs_review + honest partial-coverage note
         vuln_rows = []
         for m in vuln_matched[:10]:
             vuln_rows.append({
@@ -4779,6 +5333,14 @@ class GuardianService:
                 "risk": "Kritik · KEV" if m.get("actively_exploited") else {"Unknown": "Belirtilmemiş"}.get(str(m.get("severity") or "Orta"), str(m.get("severity") or "Orta")),
                 "source": str(m.get("source") or "Arch Security Tracker") + (" + CISA KEV" if m.get("actively_exploited") else ""),
                 "fix": str(m["remediation_tr"]) if m.get("source") else "Root modunda onaylı tam sistem güncellemesi (pacman -Syu)",
+                "impact_scope": str(m.get("impact_scope") or "active_system"),
+                "plain_what": str(m.get("plain_what") or ""),
+                "plain_affects_me": str(m.get("plain_affects_me") or ""),
+                "plain_severity": str(m.get("plain_severity") or ""),
+                "severity_tier": str(m.get("severity_tier") or "attention"),
+                "plain_how_to_fix": str(m.get("plain_how_to_fix") or ""),
+                "plain_fix_available": str(m.get("plain_fix_available") or ""),
+                "technical_details": m.get("technical_details") or {},
             })
         ext_cov = load_extended_coverage_summary(self.runtime_dir)
         vuln_card["view"] = {
@@ -4787,7 +5349,11 @@ class GuardianService:
             "data_only_count": int(vulns.get("data_only_count") or 0) if cov_known else None,
             "untracked_count": untracked_n if vuln_avail else None,
             "untracked_sample": (kernels + [n for n in untracked if n not in kernels])[:8],
+            "running_kernel_package": str(vulns.get("running_kernel_package") or ""),
+            "running_kernel_release": str(vulns.get("running_kernel_release") or ""),
             "matched": vuln_rows,
+            "standby_kernel_vulnerabilities": list(vulns.get("standby_kernel_vulnerabilities") or [])[:10],
+            "needs_review": list(vulns.get("needs_review") or [])[:10],
             "extended_coverage": ext_cov,
             "partial_note": (
                 f"{untracked_n} paket (CachyOS'a özel/AUR/yerel) Arch güvenlik takipçisinin kapsamı dışındadır; tam güvenlik garantisi verilmez."
@@ -4983,6 +5549,8 @@ class GuardianService:
             f"{len(suspected_findings)} şüpheli · İzleme kapsamı {cov_active}/{cov_total}."
         )
         ext_cov = load_extended_coverage_summary(self.runtime_dir)
+        dash_summary = self.build_dashboard_summary(snap=snap, active_issues=active_issues)
+        manifest = self.build_report_manifest(snap=snap, active_issues=active_issues)
         result = {
             "ok": True,
             "verified": True,
@@ -4995,6 +5563,9 @@ class GuardianService:
             "card_schema": 3,
             "health_cards": health_cards,
             "security_cards": security_cards,
+            "dashboard_summary": dash_summary,
+            "six_blocks": dash_summary["blocks"],
+            "report_manifest": manifest,
             "hw_profile": snap.get("hw_profile") or {},
             "effective_thresholds": thr,
             "realtime": self.realtime_status(),
@@ -5024,6 +5595,7 @@ class GuardianService:
                 "ssd_latency_state": snap.get("ssd_latency_state") or "",
                 "jarvis_pss_mib": snap.get("jarvis_pss_mib"),
                 "vuln_matched_count": len((snap.get("vulnerabilities") or {}).get("matched") or []),
+                "standby_kernel_vuln_count": len((snap.get("vulnerabilities") or {}).get("standby_kernel_vulnerabilities") or []),
                 "cachyos_specific_count": (snap.get("vulnerabilities") or {}).get("cachyos_specific_count", 0),
                 "advisory_fresh": bool((snap.get("vulnerabilities") or {}).get("advisory_fresh", False)),
             },
@@ -5038,6 +5610,11 @@ class GuardianService:
         if callable(self._on_changed):
             try:
                 self._on_changed()
+            except Exception:
+                pass
+        if snapshot_override is None and cfg.get("enabled", True):
+            try:
+                self.evaluate_security_notifications(snap=snap, active_issues=active_issues)
             except Exception:
                 pass
         return result
@@ -6638,8 +7215,12 @@ class GuardianService:
         unmeasured = sum(1 for c in coverage if not c.get("available"))
         if unmeasured:
             label += f" · Kısmi kapsam: {unmeasured} alan ölçülemedi"
+        dash_summary = self.build_dashboard_summary(snap=self._last_snap or None, active_issues=active_issues)
         last.update({"health": health, "security": security, "status_label": label,
                      "active_issue_count": len(active_issues),
+                     "dashboard_summary": dash_summary,
+                     "six_blocks": dash_summary["blocks"],
+                     "report_manifest": self.build_report_manifest(snap=self._last_snap or None, active_issues=active_issues),
                      "extended_coverage": load_extended_coverage_summary(self.runtime_dir)})
         if self._last_snap:
             thr = dict(last.get("effective_thresholds") or self.get_config()["thresholds"])
@@ -7340,6 +7921,1153 @@ class GuardianService:
                 pass
         return st
 
+    # ---- 6-Block Dashboard Summary, Paginated Report Inspection & Full Investigation Context ----
+
+    def _read_raw_extended_coverage(self) -> dict[str, Any]:
+        base = Path(self.runtime_dir)
+        candidates = [
+            base / "extended-coverage.json" if base.name == "actions" else base / "actions" / "extended-coverage.json",
+            base / "actions" / "extended-coverage.json",
+        ]
+        for cand in candidates:
+            if cand.is_file():
+                try:
+                    data = json.loads(cand.read_text(encoding="utf-8"))
+                    if isinstance(data, dict) and isinstance(data.get("categories"), dict):
+                        return data
+                except (OSError, ValueError):
+                    continue
+        return {}
+
+    def _current_vulnerabilities_view(self, snap: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Return current vulnerability view from snapshot or local stored package-coverage cache (zero network)."""
+        if isinstance(snap, dict) and isinstance(snap.get("vulnerabilities"), dict) and snap["vulnerabilities"]:
+            return dict(snap["vulnerabilities"])
+        if isinstance(self._last_snap, dict) and isinstance(self._last_snap.get("vulnerabilities"), dict) and self._last_snap["vulnerabilities"]:
+            return dict(self._last_snap["vulnerabilities"])
+        from . import package_coverage as pc
+        running_pkg, running_rel = _running_kernel_info()
+        out: dict[str, Any] = {
+            "available": False,
+            "matched": [],
+            "standby_kernel_vulnerabilities": [],
+            "needs_review": [],
+            "untracked_package_details": [],
+            "coverage_gap_count": 0,
+            "coverage_gap_packages": [],
+            "running_kernel_package": running_pkg,
+            "running_kernel_release": running_rel,
+        }
+        cov_path = Path(self.runtime_dir) / pc.FILE_NAME
+        stored = pc.load(cov_path)
+        pkgs = stored.get("packages") if isinstance(stored, dict) else None
+        if isinstance(pkgs, dict) and pkgs:
+            out["available"] = True
+            _apply_package_coverage(out, pkgs, running_kernel_pkg=running_pkg, running_kernel_release=running_rel)
+        return out
+
+    def _pending_security_summary(self, pending_rows: list[Any] | None = None, *, nonblocking: bool = False) -> dict[str, Any]:
+        rows = list(pending_rows) if pending_rows is not None else _read_local_pending_updates(nonblocking=nonblocking)
+        return classify_pending_security_updates(self.runtime_dir, rows)
+
+    def _build_cache_freshness(
+        self,
+        *,
+        snap: dict[str, Any] | None = None,
+        now_ts: float | None = None,
+        pacman_local_mtime: float | None = None,
+    ) -> dict[str, Any]:
+        """Compute honest local cache age and live-system diff warning (stat-only, zero network)."""
+        from . import package_coverage as pc
+
+        now = float(now_ts) if now_ts is not None else time.time()
+        base = Path(self.runtime_dir)
+        cov_path = base / pc.FILE_NAME
+        ext_path = base / "extended-coverage.json" if base.name == "actions" else base / "actions" / "extended-coverage.json"
+        adv_path = self.advisory_cache
+
+        def _json_checked_at(path: Path) -> tuple[float, bool]:
+            if not path.is_file():
+                return 0.0, False
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                ts = float(data.get("checked_at") or 0.0) if isinstance(data, dict) else 0.0
+                if ts <= 0.0:
+                    ts = float(path.stat().st_mtime)
+                return ts, True
+            except (OSError, ValueError):
+                try:
+                    return float(path.stat().st_mtime), True
+                except OSError:
+                    return 0.0, False
+
+        cov_ts, cov_exists = _json_checked_at(cov_path)
+        ext_ts, ext_exists = _json_checked_at(ext_path)
+        try:
+            adv_ts = float(adv_path.stat().st_mtime) if adv_path.is_file() else 0.0
+            adv_exists = adv_path.is_file()
+        except OSError:
+            adv_ts, adv_exists = 0.0, False
+
+        if pacman_local_mtime is not None:
+            pac_mtime = float(pacman_local_mtime)
+        else:
+            try:
+                pac_mtime = float(Path("/var/lib/pacman/local").stat().st_mtime)
+            except OSError:
+                pac_mtime = 0.0
+
+        def _age_min(ts: float) -> int | None:
+            if ts <= 0.0:
+                return None
+            return max(0, int(round((now - ts) / 60.0)))
+
+        cov_age_min = _age_min(cov_ts)
+        ext_age_min = _age_min(ext_ts)
+        adv_age_min = _age_min(adv_ts)
+        stale_limit_min = 12 * 60
+
+        pacman_changed_since_cache = bool(
+            pac_mtime > 0.0
+            and (
+                (cov_exists and cov_ts > 0.0 and pac_mtime > cov_ts + 5.0)
+                or (adv_exists and adv_ts > 0.0 and pac_mtime > adv_ts + 5.0)
+            )
+        )
+        stale_reasons: list[str] = []
+        if pacman_changed_since_cache:
+            stale_reasons.append("Son taramadan sonra kurulu sistem paketleri değişmiş; güncel sonuç için yeniden tarama önerilir.")
+        if not cov_exists:
+            stale_reasons.append("Paket kapsam önbelleği henüz oluşturulmadı.")
+        elif cov_age_min is not None and cov_age_min > stale_limit_min:
+            stale_reasons.append(f"Paket kapsam önbelleği eski ({cov_age_min // 60} saat önce).")
+        if not ext_exists:
+            stale_reasons.append("Genişletilmiş kapsam (Python/AUR/yerel) önbelleği henüz oluşturulmadı.")
+        elif ext_age_min is not None and ext_age_min > stale_limit_min:
+            stale_reasons.append(f"Genişletilmiş kapsam önbelleği eski ({ext_age_min // 60} saat önce).")
+        if adv_exists and adv_age_min is not None and adv_age_min > stale_limit_min:
+            stale_reasons.append(f"Arch güvenlik duyuru önbelleği eski ({adv_age_min // 60} saat önce).")
+
+        is_stale = bool(stale_reasons)
+        newest_age = min((x for x in (cov_age_min, ext_age_min, adv_age_min) if x is not None), default=None)
+        if not is_stale:
+            summary_tr = (
+                f"Önbellek güncel ({newest_age} dk önce güncellendi)."
+                if newest_age is not None else "Önbellek güncel."
+            )
+        else:
+            summary_tr = stale_reasons[0]
+
+        return {
+            "is_stale": is_stale,
+            "pacman_changed_since_cache": pacman_changed_since_cache,
+            "package_coverage_age_min": cov_age_min,
+            "extended_coverage_age_min": ext_age_min,
+            "arch_advisories_age_min": adv_age_min,
+            "stale_reasons_tr": stale_reasons[:3],
+            "summary_tr": summary_tr,
+        }
+
+    def evaluate_security_notifications(
+        self,
+        *,
+        snap: dict[str, Any] | None = None,
+        active_issues: list[dict[str, Any]] | None = None,
+        pending_rows: list[Any] | None = None,
+        deliver: bool = True,
+        send_fn: Callable[[dict[str, Any]], bool] | None = None,
+        now: datetime | None = None,
+        workload_state: dict[str, Any] | None = None,
+        defer_critical_in_quiet_hours: bool = False,
+    ) -> dict[str, Any]:
+        """Evaluate verified security findings & published fixes and emit deduplicated KDE notifications."""
+        vulns = self._current_vulnerabilities_view(snap)
+        ext_raw = self._read_raw_extended_coverage()
+        issues = list(active_issues) if active_issues is not None else self.list_issues("active")
+        pending_sec = self._pending_security_summary(pending_rows=pending_rows)
+        return self.notification_tracker.evaluate(
+            vulnerabilities=vulns,
+            extended_coverage=ext_raw,
+            active_issues=issues,
+            pending_updates=pending_sec,
+            deliver=deliver,
+            send_fn=send_fn,
+            now=now,
+            workload_state=workload_state,
+            defer_critical_in_quiet_hours=defer_critical_in_quiet_hours,
+        )
+
+    def follow_security_update(
+        self,
+        package: str,
+        *,
+        card_key: str = "",
+        issues: list[str] | None = None,
+        managed_by: str = "",
+        pacman_package: str = "",
+    ) -> dict[str, Any]:
+        """Subscribe to real-time notification when a security fix is published for `package`."""
+        res = self.notification_tracker.follow_package(
+            package,
+            card_key=card_key,
+            issues=issues,
+            managed_by=managed_by,
+            pacman_package=pacman_package,
+        )
+        if res.get("ok") and callable(self._on_changed):
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+        return res
+
+    def unfollow_security_update(self, package: str) -> dict[str, Any]:
+        res = self.notification_tracker.unfollow_package(package)
+        if res.get("ok") and callable(self._on_changed):
+            try:
+                self._on_changed()
+            except Exception:
+                pass
+        return res
+
+    def security_notification_status(self) -> dict[str, Any]:
+        return self.notification_tracker.get_status()
+
+    def build_dashboard_summary(
+        self,
+        *,
+        snap: dict[str, Any] | None = None,
+        active_issues: list[dict[str, Any]] | None = None,
+        pending_rows: list[Any] | None = None,
+        nonblocking_pending: bool = False,
+    ) -> dict[str, Any]:
+        """Build the 6-block plain-Turkish Guardian dashboard summary for UI, MCP, and investigation bundles."""
+        from .guardian_alerts import build_vulnerability_plain_card, is_confirmed_threat, mask_user_paths
+
+        issues = list(active_issues) if active_issues is not None else self.list_issues("active")
+        sec_issues = [i for i in issues if i.get("domain") == "security"]
+        vulns = self._current_vulnerabilities_view(snap)
+        ext_raw = self._read_raw_extended_coverage()
+        py_cat = (ext_raw.get("categories") or {}).get("python_deps") if isinstance(ext_raw.get("categories"), dict) else {}
+        if not isinstance(py_cat, dict):
+            py_cat = {}
+        py_items = [dict(x) for x in (py_cat.get("items") or []) if isinstance(x, dict)]
+        py_total = int(py_cat.get("total_count") or 0)
+        py_affected = int(py_cat.get("affected_count") if py_cat.get("affected_count") is not None else len(py_items))
+        py_clean = int(py_cat.get("clean_count") if py_cat.get("clean_count") is not None else max(0, py_total - py_affected))
+
+        # 1. Zararlı yazılım durumu
+        malware_issues = [
+            i for i in sec_issues
+            if str(i.get("rule_id") or "").startswith(("malware_", "realtime_ransomware"))
+            or str(i.get("rule_id") or "") in ("suspicious_desktop_launcher", "ransomware_note_detected")
+        ]
+        confirmed_malware = [i for i in malware_issues if is_confirmed_threat(i)]
+        last_file_scan = dict(self._last_malware_scan or self.get_state("last_malware_scan", {}) or {})
+        quarantine_items = self.list_quarantine_items()
+        if confirmed_malware:
+            b1_tier = "critical"
+            b1_headline = f"{len(confirmed_malware)} doğrulanmış zararlı dosya uyarısı var"
+            b1_detail = "Dosyayı açmadan karantinaya alın veya Yaver ile inceleyin."
+        elif malware_issues:
+            b1_tier = "attention"
+            b1_headline = f"{len(malware_issues)} şüpheli dosya inceleme bekliyor"
+            b1_detail = "Kesin zararlı olduğu kanıtlanmadı; karantina veya Yaver incelemesi önerilir."
+        else:
+            b1_tier = "clean"
+            b1_headline = "Aktif zararlı yazılım bulgusu yok"
+            b1_detail = (
+                f"Son dosya taraması: {last_file_scan.get('scanned_at_tr')} ({last_file_scan.get('scanned_files', 0)} dosya). "
+                f"Karantinada {len(quarantine_items)} öğe var."
+                if last_file_scan.get("scanned_at_tr")
+                else f"Gerçek zamanlı koruma izlemede; karantinada {len(quarantine_items)} öğe var."
+            )
+
+        # 2. Doğrulanmış açıklar (yalnız aktif sistem + etkilenen Python paketleri; yedek çekirdek HARİÇ!)
+        active_vulns = [m for m in (vulns.get("matched") or []) if isinstance(m, dict) and m.get("impact_scope") != "standby_kernel"]
+        verified_vuln_cards: list[dict[str, Any]] = []
+        for m in active_vulns:
+            card = dict(m)
+            if "plain_what" not in card or "simple_card" not in card:
+                card.update(build_vulnerability_plain_card(card, check_removal_impact=(not bool(card.get("fix_available", True)))))
+            verified_vuln_cards.append(card)
+        for pit in py_items:
+            pcard = dict(pit)
+            pcard.setdefault("package", pcard.get("name", ""))
+            pcard.setdefault("source", "OSV PyPI")
+            pcard.update(build_vulnerability_plain_card(pcard, check_removal_impact=(not bool(pcard.get("fix_available", False)))))
+            verified_vuln_cards.append(pcard)
+        has_kev_or_crit = any(
+            v.get("actively_exploited") or str(v.get("severity_tier") or "") == "critical"
+            for v in verified_vuln_cards
+        )
+        b2_count = len(verified_vuln_cards)
+        if b2_count == 0:
+            b2_tier = "clean"
+            b2_headline = "Aktif sistemde doğrulanmış açık yok"
+            b2_detail = (
+                f"{py_total} Python bağımlılığının tamamı temiz; aktif sistem paketlerinde açık eşleşmesi yok."
+                if py_total else "Aktif sistem paketlerinde doğrulanmış güvenlik açığı eşleşmedi."
+            )
+        else:
+            b2_tier = "critical" if has_kev_or_crit else "attention"
+            parts_b2: list[str] = []
+            if active_vulns:
+                parts_b2.append(f"{len(active_vulns)} sistem paketi")
+            if py_items:
+                py_names = ", ".join(str(x.get("pacman_package") or x.get("name") or "") for x in py_items[:2])
+                parts_b2.append(f"{py_total} Python paketinden {py_affected}'i ({py_names}; {py_clean} temiz)")
+            b2_headline = f"{b2_count} doğrulanmış güvenlik açığı kaydı"
+            b2_detail = " · ".join(parts_b2)
+
+        # 3. İncelenmesi gereken kayıtlar (yedek LTS çekirdek + belirsiz olaylar + needs_review CVE)
+        standby_vulns = [dict(x) for x in (vulns.get("standby_kernel_vulnerabilities") or []) if isinstance(x, dict)]
+        needs_review_vulns = [
+            dict(x) for x in (vulns.get("needs_review") or [])
+            if isinstance(x, dict) and x.get("impact_scope") != "standby_kernel"
+        ]
+        uncertain_events = [
+            i for i in sec_issues
+            if not is_confirmed_threat(i) and i not in malware_issues
+        ]
+        b3_count = len(standby_vulns) + len(needs_review_vulns) + len(uncertain_events)
+        if b3_count == 0:
+            b3_tier = "clean"
+            b3_headline = "İncelenmesi gereken belirsiz kayıt yok"
+            b3_detail = "Yedek çekirdek veya belirsiz güvenlik olayı görünmüyor."
+        else:
+            b3_tier = "attention"
+            bits_b3: list[str] = []
+            if standby_vulns:
+                names = ", ".join(str(x.get("package") or "") for x in standby_vulns[:2])
+                bits_b3.append(f"{len(standby_vulns)} yedek çekirdek ({names}; şu an aktif çalışmıyor)")
+            if uncertain_events:
+                bits_b3.append(f"{len(uncertain_events)} belirsiz güvenlik olayı")
+            if needs_review_vulns:
+                bits_b3.append(f"{len(needs_review_vulns)} düzeltmesi belirsiz CVE kaydı")
+            b3_headline = f"{b3_count} kayıt ek inceleme bekliyor"
+            b3_detail = " · ".join(bits_b3)
+
+        # 4. Doğrulanamayan paketler (asla güvenli ilan edilmez)
+        gap_pkgs = list(vulns.get("coverage_gap_packages") or [])
+        ext_unverified_cats = [
+            c for c in (load_extended_coverage_summary(self.runtime_dir).get("categories") or [])
+            if c.get("status") in ("unverified", "outdated_unknown") and int(c.get("count") or 0) > 0
+        ]
+        ext_unverified_count = sum(int(c.get("count") or 0) for c in ext_unverified_cats)
+        b4_count = len(gap_pkgs) + ext_unverified_count
+        if b4_count == 0 and vulns.get("available"):
+            b4_tier = "clean"
+            b4_headline = "Kapsam dışı paket yok"
+            b4_detail = "Tüm kurulu bileşenler güvenilir veritabanlarıyla eşleştirildi."
+        else:
+            b4_tier = "unverified"
+            b4_headline = f"{b4_count} paket/bileşen otomatik doğrulanamadı"
+            sample_g = ", ".join(gap_pkgs[:4])
+            b4_detail = (
+                f"{len(gap_pkgs)} sistem dışı paket"
+                + (f" (ör. {sample_g})" if sample_g else "")
+                + (f" ve {ext_unverified_count} genişletilmiş bileşen (AppImage/yerel/AI)" if ext_unverified_count else "")
+                + " güvenli ilan edilmez; üretici duyurularından doğrulanmalıdır."
+            )
+
+        # 5. Bekleyen güvenlik güncellemeleri
+        pending_sec = self._pending_security_summary(pending_rows=pending_rows, nonblocking=nonblocking_pending)
+        p_counts = pending_sec.get("counts") or {}
+        p_conf = int(p_counts.get("confirmed_security_fix") or 0)
+        p_sens = int(p_counts.get("security_sensitive_unverified") or 0)
+        p_reg = int(p_counts.get("regular_update") or 0)
+        if p_conf > 0:
+            b5_tier = "attention"
+            b5_headline = f"{p_conf} doğrulanmış güvenlik güncellemesi bekliyor"
+        elif p_sens > 0:
+            b5_tier = "unverified"
+            b5_headline = f"{p_sens} güvenlik-hassas güncelleme bekliyor"
+        elif p_reg > 0:
+            b5_tier = "clean"
+            b5_headline = f"{p_reg} olağan güncelleme var (açık güvenlik düzeltmesi yok)"
+        else:
+            b5_tier = "clean"
+            b5_headline = "Bekleyen güvenlik güncellemesi yok"
+        b5_detail = str(pending_sec.get("summary_tr") or "")
+
+        # 6. Önerilen güvenli işlemler
+        actions: list[dict[str, str]] = []
+        if confirmed_malware:
+            actions.append({"id": "quarantine_malware", "label_tr": "Doğrulanmış zararlı dosyayı karantinaya al", "risk": "safe"})
+        if p_conf > 0 or any(v.get("fix_available") for v in verified_vuln_cards):
+            actions.append({"id": "preview_system_update", "label_tr": "Root modunda onaylı tam sistem güncellemesi önizlemesini incele", "risk": "approval"})
+        if uncertain_events:
+            actions.append({"id": "investigate_events", "label_tr": "Belirsiz güvenlik olaylarını Yaver ile salt-okunur incele", "risk": "read_only"})
+        if standby_vulns:
+            actions.append({"id": "review_standby_kernel", "label_tr": "Yedek LTS çekirdeği bir sonraki sistem güncellemesinde yükselt (acil değil)", "risk": "approval"})
+        if any((it.get("managed_by") == "pacman" or it.get("origin") == "system-site-packages") and not it.get("fix_available") for it in py_items):
+            actions.append({"id": "wait_pacman_python", "label_tr": "Sistem Python paketleri (ör. python-orjson) için pip kullanma; pacman güncellemesini bekle", "risk": "read_only"})
+        elif py_items and not any(a["id"] == "preview_system_update" for a in actions):
+            actions.append({"id": "review_python_deps", "label_tr": "Etkilenen Python paketlerinin üst kaynak düzeltme durumunu Yaver ile incele", "risk": "read_only"})
+        if not actions:
+            actions.append({"id": "keep_monitoring", "label_tr": "Şu an acil bir işlem gerekmiyor; Muhafız arka planda izlemeye devam ediyor", "risk": "read_only"})
+        if len(actions) == 1 and actions[0]["id"] == "keep_monitoring":
+            b6_tier = "clean"
+        else:
+            b6_tier = "critical" if b1_tier == "critical" or b2_tier == "critical" else ("attention" if len(actions) > 1 or b2_count or b3_count else "clean")
+        b6_headline = actions[0]["label_tr"]
+        b6_detail = f"{len(actions)} önerilen güvenli adım hazır."
+
+        blocks = [
+            {
+                "id": "malware_status",
+                "title_tr": "Zararlı Yazılım Durumu",
+                "tier": b1_tier,
+                "count": len(malware_issues),
+                "headline_tr": b1_headline,
+                "detail_tr": b1_detail,
+                "items_preview": [{"title_tr": str(i.get("title_tr") or ""), "key": str(i.get("key") or "")} for i in malware_issues[:3]],
+            },
+            {
+                "id": "verified_vulnerabilities",
+                "title_tr": "Doğrulanmış Açıklar",
+                "tier": b2_tier,
+                "count": b2_count,
+                "headline_tr": b2_headline,
+                "detail_tr": b2_detail,
+                "items_preview": [
+                    {
+                        "package": str(v.get("package") or v.get("name") or ""),
+                        "plain_what": str(v.get("plain_what") or ""),
+                        "severity_tier": str(v.get("severity_tier") or "attention"),
+                        "plain_fix_available": str(v.get("plain_fix_available") or ""),
+                        "simple_card": dict(v.get("simple_card") or {}),
+                    }
+                    for v in verified_vuln_cards[:4]
+                ],
+            },
+            {
+                "id": "needs_review",
+                "title_tr": "İncelenmesi Gereken Kayıtlar",
+                "tier": b3_tier,
+                "count": b3_count,
+                "headline_tr": b3_headline,
+                "detail_tr": b3_detail,
+                "items_preview": (
+                    [{"kind": "standby_kernel", "title_tr": f"{x.get('package')} ({x.get('installed')}) — yedek çekirdek"} for x in standby_vulns[:2]]
+                    + [{"kind": "event", "title_tr": str(i.get("title_tr") or ""), "key": str(i.get("key") or "")} for i in uncertain_events[:2]]
+                    + [{"kind": "cve_review", "title_tr": f"{x.get('package')} — belirsiz kayıt"} for x in needs_review_vulns[:2]]
+                )[:4],
+            },
+            {
+                "id": "unverified_packages",
+                "title_tr": "Doğrulanamayan Paketler",
+                "tier": b4_tier,
+                "count": b4_count,
+                "headline_tr": b4_headline,
+                "detail_tr": b4_detail,
+                "items_preview": [{"name": n} for n in gap_pkgs[:5]],
+            },
+            {
+                "id": "pending_security_updates",
+                "title_tr": "Bekleyen Güvenlik Güncellemeleri",
+                "tier": b5_tier,
+                "count": p_conf + p_sens,
+                "confirmed_count": p_conf,
+                "sensitive_unverified_count": p_sens,
+                "regular_count": p_reg,
+                "headline_tr": b5_headline,
+                "detail_tr": b5_detail,
+                "items_preview": [
+                    {"name": x["name"], "old_version": x["old_version"], "new_version": x["new_version"], "classification": x["classification"]}
+                    for x in (pending_sec.get("confirmed_security_fixes") or [])[:3] + (pending_sec.get("security_sensitive_unverified") or [])[:2]
+                ][:4],
+            },
+            {
+                "id": "recommended_safe_actions",
+                "title_tr": "Önerilen Güvenli İşlemler",
+                "tier": b6_tier,
+                "count": len(actions),
+                "headline_tr": b6_headline,
+                "detail_tr": b6_detail,
+                "items_preview": actions[:4],
+            },
+        ]
+        tier_rank = {"critical": 3, "attention": 2, "unverified": 1, "clean": 0}
+        worst_tier = max((b["tier"] for b in blocks[:3]), key=lambda t: tier_rank.get(t, 0), default="clean")
+        overall_labels = {
+            "critical": "Kritik dikkat gerekiyor",
+            "attention": "İncelenmesi gereken kayıtlar var",
+            "unverified": "Kısmi doğrulama (kapsam dışı paketler var)",
+            "clean": "Aktif doğrulanmış tehdit yok",
+        }
+        simple_cards: list[dict[str, Any]] = []
+        for mi in malware_issues:
+            if isinstance(mi.get("simple_card"), dict):
+                simple_cards.append(dict(mi["simple_card"]))
+        for vc in verified_vuln_cards:
+            if isinstance(vc.get("simple_card"), dict):
+                simple_cards.append(dict(vc["simple_card"]))
+        for sv in standby_vulns:
+            if "simple_card" not in sv:
+                sv.update(build_vulnerability_plain_card(sv))
+            if isinstance(sv.get("simple_card"), dict):
+                simple_cards.append(dict(sv["simple_card"]))
+        for nr in needs_review_vulns:
+            if "simple_card" not in nr:
+                nr.update(build_vulnerability_plain_card(nr))
+            if isinstance(nr.get("simple_card"), dict):
+                simple_cards.append(dict(nr["simple_card"]))
+        for ue in uncertain_events:
+            if isinstance(ue.get("simple_card"), dict):
+                simple_cards.append(dict(ue["simple_card"]))
+
+        unified_counts = {
+            "active_issues": len(issues),
+            "active_security_issues": len(sec_issues),
+            "confirmed_vulnerabilities": len(active_vulns),
+            "verified_vulnerabilities": b2_count,
+            "standby_kernel_vulnerabilities": len(standby_vulns),
+            "needs_review": len(standby_vulns) + len(needs_review_vulns),
+            "python_deps_total": py_total,
+            "python_deps_clean": py_clean,
+            "python_deps_affected": py_affected,
+            "unverified_packages": len(gap_pkgs),
+            "extended_unverified_count": ext_unverified_count,
+            "unverified_total": b4_count,
+            "pending_security_updates": p_conf + p_sens,
+            "pending_total": int(pending_sec.get("total_pending") or 0),
+            "quarantine": len(quarantine_items),
+        }
+        freshness = self._build_cache_freshness(snap=snap)
+        return mask_user_paths({
+            "schema": 2,
+            "updated_at": _now_utc_iso(),
+            "updated_at_tr": _fmt_tr(_now_utc_iso()),
+            "overall_tier": worst_tier,
+            "overall_label_tr": overall_labels.get(worst_tier, "Durum hazır"),
+            "running_kernel": {
+                "package": str(vulns.get("running_kernel_package") or ""),
+                "release": str(vulns.get("running_kernel_release") or ""),
+            },
+            "counts": unified_counts,
+            "cache_freshness": freshness,
+            "simple_cards": simple_cards[:30],
+            "blocks": blocks,
+            "by_id": {b["id"]: b for b in blocks},
+        })
+
+    def build_report_manifest(
+        self,
+        *,
+        snap: dict[str, Any] | None = None,
+        active_issues: list[dict[str, Any]] | None = None,
+        pending_rows: list[Any] | None = None,
+        nonblocking_pending: bool = False,
+    ) -> dict[str, Any]:
+        """Lightweight manifest of all Guardian report sections and counts for lossless paginated reading."""
+        issues = list(active_issues) if active_issues is not None else self.list_issues("active")
+        sec_issues = [i for i in issues if i.get("domain") == "security"]
+        vulns = self._current_vulnerabilities_view(snap)
+        ext_raw = self._read_raw_extended_coverage()
+        cats = ext_raw.get("categories") if isinstance(ext_raw.get("categories"), dict) else {}
+        py_cat = cats.get("python_deps") if isinstance(cats.get("python_deps"), dict) else {}
+        py_total = int(py_cat.get("total_count") or 0)
+        py_affected = int(py_cat.get("affected_count") if py_cat.get("affected_count") is not None else len(py_cat.get("items") or []))
+        py_clean = int(py_cat.get("clean_count") if py_cat.get("clean_count") is not None else max(0, py_total - py_affected))
+        active_vulns = [m for m in (vulns.get("matched") or []) if isinstance(m, dict) and m.get("impact_scope") != "standby_kernel"]
+        gap_cnt = int(vulns.get("coverage_gap_count") or len(vulns.get("coverage_gap_packages") or []))
+        ext_unverified_cnt = sum(
+            int(c.get("count") or 0)
+            for c in (load_extended_coverage_summary(self.runtime_dir).get("categories") or [])
+            if c.get("status") in ("unverified", "outdated_unknown") and int(c.get("count") or 0) > 0
+        )
+        pending_sec = self._pending_security_summary(pending_rows=pending_rows, nonblocking=nonblocking_pending)
+        p_counts = pending_sec.get("counts") or {}
+        listeners = (snap or self._last_snap or {}).get("listeners") or []
+        return {
+            "report_generated_at": _now_utc_iso(),
+            "cache_freshness": self._build_cache_freshness(snap=snap),
+            "available_sections": [
+                "overview",
+                "vulnerabilities",
+                "python_deps",
+                "extended_coverage",
+                "unverified_packages",
+                "pending_security_updates",
+                "active_issues",
+                "issue_detail",
+                "quarantine",
+                "network",
+                "history",
+            ],
+            "counts": {
+                "active_issues": len(issues),
+                "active_security_issues": len(sec_issues),
+                "confirmed_vulnerabilities": len(active_vulns),
+                "verified_vulnerabilities": len(active_vulns) + py_affected,
+                "standby_kernel_vulnerabilities": len(vulns.get("standby_kernel_vulnerabilities") or []),
+                "needs_review": len(vulns.get("needs_review") or []),
+                "python_deps_total": py_total,
+                "python_deps_clean": py_clean,
+                "python_deps_affected": py_affected,
+                "unverified_packages": gap_cnt,
+                "extended_unverified_count": ext_unverified_cnt,
+                "unverified_total": gap_cnt + ext_unverified_cnt,
+                "pending_security_updates": int(p_counts.get("confirmed_security_fix") or 0) + int(p_counts.get("security_sensitive_unverified") or 0),
+                "pending_total": int(pending_sec.get("total_pending") or 0),
+                "quarantine": len(self.list_quarantine_items()),
+                "network_ports": len(listeners),
+                "history": len(self.list_history(limit=40)),
+            },
+            "hint_tr": "Kesilmeden tam ayrıntı okumak için `guardian.inspect_report(section=..., offset=0, limit=10)` veya `auto_collect_all=True` aracını çağır.",
+        }
+
+    def inspect_report(
+        self,
+        section: str = "overview",
+        *,
+        package: str = "",
+        issue_key: str = "",
+        offset: int = 0,
+        limit: int = 10,
+        include_technical: bool = False,
+        auto_collect_all: bool = False,
+        pending_rows: list[Any] | None = None,
+    ) -> dict[str, Any]:
+        """Paginated (<4500 char) or bounded auto-collected (<6000 char), secret-free reader for every Guardian report section."""
+        from .guardian_alerts import build_vulnerability_plain_card, mask_user_paths
+
+        valid_sections = {
+            "overview", "vulnerabilities", "python_deps", "extended_coverage",
+            "unverified_packages", "pending_security_updates", "active_issues",
+            "issue_detail", "quarantine", "network", "history",
+        }
+        sec = str(section or "overview").strip().casefold()
+        if sec not in valid_sections:
+            return {
+                "ok": False,
+                "verified": False,
+                "error": f"Geçersiz bölüm: {sec}. Desteklenen bölümler: {', '.join(sorted(valid_sections))}",
+                "available_sections": sorted(valid_sections),
+            }
+
+        off = max(0, int(offset or 0))
+        auto_all = bool(auto_collect_all)
+        lim = max(1, min(25, int(limit or 10)))
+        pkg_filter = str(package or "").strip().casefold()
+        tech_flag = bool(include_technical)
+
+        active_issues = self.list_issues("active")
+        vulns = self._current_vulnerabilities_view()
+        ext_raw = self._read_raw_extended_coverage()
+        ext_cats = ext_raw.get("categories") if isinstance(ext_raw.get("categories"), dict) else {}
+        manifest = self.build_report_manifest(active_issues=active_issues, pending_rows=pending_rows)
+        counts = dict(manifest["counts"])
+        freshness = dict(manifest.get("cache_freshness") or {})
+        generated_at = manifest["report_generated_at"]
+
+        def _compact_simple_card(sc: Any) -> dict[str, Any]:
+            if not isinstance(sc, dict):
+                return {}
+            keep = (
+                "card_key", "short_title", "severity_label", "severity_tier",
+                "affects_summary_tr", "what_to_do_tr", "recommended_action",
+                "primary_action_label_tr", "removal_impact",
+            )
+            out_sc = {k: sc.get(k) for k in keep if k in sc and sc.get(k) is not None}
+            if tech_flag and isinstance(sc.get("technical_details"), dict):
+                td = {k: v for k, v in sc["technical_details"].items() if k != "summary_text"}
+                out_sc["technical_details"] = td
+            return mask_user_paths(out_sc)
+
+        def _strip_tech(row: dict[str, Any]) -> dict[str, Any]:
+            out_r = dict(row)
+            if isinstance(out_r.get("simple_card"), dict):
+                out_r["simple_card"] = _compact_simple_card(out_r["simple_card"])
+            if tech_flag:
+                if isinstance(out_r.get("technical_details"), dict):
+                    out_r["technical_details"] = {
+                        k: v for k, v in out_r["technical_details"].items() if k != "summary_text"
+                    }
+                return mask_user_paths(out_r)
+            out_r = {k: v for k, v in out_r.items() if k not in ("technical_details", "technical_details_tr", "evidence", "issue_details")}
+            return mask_user_paths(out_r)
+
+        def _compact_auto_item(row: dict[str, Any]) -> dict[str, Any]:
+            """Compact lossless summary entry used in `auto_collect_all=True` mode."""
+            if not isinstance(row, dict):
+                return {}
+            if sec == "unverified_packages":
+                return mask_user_paths({
+                    "name": row.get("name") or "",
+                    "version": row.get("version") or "",
+                    "coverage_status": row.get("coverage_status") or "unverified",
+                })
+            if sec in ("vulnerabilities", "python_deps", "active_issues", "issue_detail"):
+                sc = _compact_simple_card(row.get("simple_card"))
+                out_c: dict[str, Any] = {}
+                for k in ("bucket", "package", "name", "pacman_package", "key", "rule_id", "installed", "version", "fixed", "fixed_version", "fix_available", "impact_scope", "status"):
+                    if k in row and row.get(k) not in (None, ""):
+                        out_c[k] = row.get(k)
+                if sc:
+                    out_c["simple_card"] = sc
+                return mask_user_paths(out_c)
+            if sec == "overview":
+                return mask_user_paths({
+                    "id": row.get("id"),
+                    "title_tr": row.get("title_tr"),
+                    "tier": row.get("tier"),
+                    "count": row.get("count"),
+                    "headline_tr": row.get("headline_tr"),
+                    "detail_tr": row.get("detail_tr"),
+                })
+            return mask_user_paths(row)
+
+        raw_items: list[dict[str, Any]] = []
+        extra_meta: dict[str, Any] = {
+            "cache_freshness": {
+                "is_stale": bool(freshness.get("is_stale")),
+                "pacman_changed_since_cache": bool(freshness.get("pacman_changed_since_cache")),
+                "package_coverage_age_min": freshness.get("package_coverage_age_min"),
+                "extended_coverage_age_min": freshness.get("extended_coverage_age_min"),
+                "summary_tr": str(freshness.get("summary_tr") or ""),
+            }
+        }
+
+        if sec == "overview":
+            dash = self.build_dashboard_summary(active_issues=active_issues, pending_rows=pending_rows)
+            raw_items = [dict(b) for b in dash.get("blocks") or ()]
+            extra_meta["overall_tier"] = dash.get("overall_tier")
+            extra_meta["overall_label_tr"] = dash.get("overall_label_tr")
+            extra_meta["running_kernel"] = dash.get("running_kernel")
+            if auto_all:
+                extra_meta["simple_cards"] = [_compact_simple_card(sc) for sc in (dash.get("simple_cards") or [])[:8]]
+        elif sec == "vulnerabilities":
+            combined: list[dict[str, Any]] = []
+            for bucket, src_list in (
+                ("active_system", vulns.get("matched") or []),
+                ("standby_kernel", vulns.get("standby_kernel_vulnerabilities") or []),
+                ("needs_review", [x for x in (vulns.get("needs_review") or []) if x.get("impact_scope") != "standby_kernel"]),
+            ):
+                for row in src_list:
+                    if not isinstance(row, dict):
+                        continue
+                    item = dict(row)
+                    if "plain_what" not in item or "simple_card" not in item:
+                        item.update(build_vulnerability_plain_card(item, check_removal_impact=(bucket == "active_system" and not bool(item.get("fix_available", True)))))
+                    item["bucket"] = bucket
+                    if pkg_filter and pkg_filter not in str(item.get("package") or "").casefold():
+                        continue
+                    combined.append(_strip_tech(item))
+            raw_items = combined
+            extra_meta["running_kernel"] = {
+                "package": str(vulns.get("running_kernel_package") or ""),
+                "release": str(vulns.get("running_kernel_release") or ""),
+            }
+        elif sec == "python_deps":
+            py_cat = ext_cats.get("python_deps") if isinstance(ext_cats.get("python_deps"), dict) else {}
+            py_total = int(py_cat.get("total_count") or 0)
+            py_affected = int(py_cat.get("affected_count") if py_cat.get("affected_count") is not None else len(py_cat.get("items") or []))
+            py_clean = int(py_cat.get("clean_count") if py_cat.get("clean_count") is not None else max(0, py_total - py_affected))
+            extra_meta["python_summary"] = {
+                "status": str(py_cat.get("status") or "unverified"),
+                "total_count": py_total,
+                "clean_count": py_clean,
+                "affected_count": py_affected,
+                "note_tr": str(py_cat.get("note_tr") or "Genişletilmiş Python kapsamı henüz üretilmedi."),
+            }
+            for it in py_cat.get("items") or ():
+                if not isinstance(it, dict):
+                    continue
+                nm = str(it.get("name") or "")
+                pm = str(it.get("pacman_package") or "")
+                if pkg_filter and pkg_filter not in nm.casefold() and pkg_filter not in pm.casefold():
+                    continue
+                row = dict(it)
+                row.setdefault("package", nm)
+                row.setdefault("source", "OSV PyPI")
+                row.update(build_vulnerability_plain_card(row, check_removal_impact=(not bool(row.get("fix_available", False)))))
+                raw_items.append(_strip_tech(row))
+        elif sec == "extended_coverage":
+            ext_sum = load_extended_coverage_summary(self.runtime_dir)
+            extra_meta["badge_counts"] = ext_sum.get("badge_counts") or {}
+            extra_meta["checked_at_tr"] = ext_sum.get("checked_at_tr") or ""
+            for cat in ext_sum.get("categories") or ():
+                if pkg_filter and pkg_filter not in str(cat.get("id") or "").casefold() and pkg_filter not in str(cat.get("title_tr") or "").casefold():
+                    continue
+                raw_items.append(mask_user_paths(dict(cat)))
+        elif sec == "unverified_packages":
+            details = [d for d in (vulns.get("untracked_package_details") or []) if isinstance(d, dict)]
+            for d in details:
+                st = str(d.get("coverage_status") or "")
+                if st not in ("unverified", "advisories_only", "needs_review", "vendor_or_osv_needed", "uncertain_third_party", "distro_config_uncovered"):
+                    continue
+                if pkg_filter and pkg_filter not in str(d.get("name") or "").casefold():
+                    continue
+                raw_items.append(mask_user_paths(dict(d)))
+            if not raw_items and vulns.get("coverage_gap_packages"):
+                for name in vulns["coverage_gap_packages"]:
+                    if pkg_filter and pkg_filter not in str(name).casefold():
+                        continue
+                    raw_items.append({"name": str(name), "coverage_status": "unverified", "reason_tr": "Otomatik doğrulanamadı."})
+        elif sec == "pending_security_updates":
+            pending_sec = self._pending_security_summary(pending_rows=pending_rows)
+            extra_meta["pending_counts"] = pending_sec.get("counts") or {}
+            extra_meta["pending_summary_tr"] = pending_sec.get("summary_tr") or ""
+            for it in pending_sec.get("items") or ():
+                if pkg_filter and pkg_filter not in str(it.get("name") or "").casefold():
+                    continue
+                raw_items.append(mask_user_paths(dict(it)))
+        elif sec == "active_issues":
+            for iss in active_issues:
+                if pkg_filter and pkg_filter not in str(iss.get("title_tr") or "").casefold() and pkg_filter not in str(iss.get("key") or "").casefold():
+                    continue
+                keep_cols = (
+                    "key", "rule_id", "domain", "domain_tr", "severity", "severity_tr", "severity_tier",
+                    "threat_badge_tr", "title_tr", "plain_what", "plain_affects_me", "plain_severity",
+                    "plain_how_to_fix", "plain_fix_available", "first_seen_tr", "last_seen_tr", "occurrences",
+                )
+                row = {k: iss.get(k) for k in keep_cols if k in iss}
+                if isinstance(iss.get("simple_card"), dict):
+                    row["simple_card"] = _compact_simple_card(iss["simple_card"])
+                if tech_flag:
+                    row["technical_details"] = {
+                        k: v for k, v in (iss.get("technical_details") or {}).items() if k != "summary_text"
+                    }
+                raw_items.append(mask_user_paths(row))
+        elif sec == "issue_detail":
+            target_key = str(issue_key or "").strip()
+            all_iss = self.list_issues("all", limit=500)
+            chosen = None
+            if target_key:
+                chosen = next((i for i in all_iss if str(i.get("key") or "") == target_key), None)
+                if chosen is None:
+                    chosen = next((i for i in all_iss if target_key.casefold() in str(i.get("key") or "").casefold() or target_key.casefold() in str(i.get("title_tr") or "").casefold()), None)
+            elif active_issues:
+                chosen = active_issues[0]
+            if chosen is not None:
+                row = {
+                    "key": chosen.get("key"),
+                    "rule_id": chosen.get("rule_id"),
+                    "status": chosen.get("status"),
+                    "domain": chosen.get("domain"),
+                    "severity": chosen.get("severity"),
+                    "severity_tier": chosen.get("severity_tier"),
+                    "threat_badge_tr": chosen.get("threat_badge_tr"),
+                    "title_tr": chosen.get("title_tr"),
+                    "plain_what": chosen.get("plain_what"),
+                    "plain_affects_me": chosen.get("plain_affects_me"),
+                    "plain_severity": chosen.get("plain_severity"),
+                    "plain_how_to_fix": chosen.get("plain_how_to_fix"),
+                    "plain_fix_available": chosen.get("plain_fix_available"),
+                    "first_seen_tr": chosen.get("first_seen_tr"),
+                    "last_seen_tr": chosen.get("last_seen_tr"),
+                    "occurrences": chosen.get("occurrences"),
+                    "target_path_tr": chosen.get("target_path_tr"),
+                    "actor_name": chosen.get("actor_name"),
+                }
+                if isinstance(chosen.get("simple_card"), dict):
+                    row["simple_card"] = _compact_simple_card(chosen["simple_card"])
+                if tech_flag:
+                    row["technical_details"] = {
+                        k: v for k, v in (chosen.get("technical_details") or {}).items() if k != "summary_text"
+                    }
+                raw_items.append(mask_user_paths(row))
+        elif sec == "quarantine":
+            for q in self.list_quarantine_items():
+                if pkg_filter and pkg_filter not in str(q.get("name") or "").casefold():
+                    continue
+                raw_items.append(mask_user_paths({
+                    "id": q.get("id"), "name": q.get("name"), "rule_id": q.get("rule_id"),
+                    "reason_tr": q.get("reason_tr"), "quarantined_at_tr": q.get("quarantined_at_tr"),
+                    "original_path": q.get("original_path"), "sha256": str(q.get("sha256") or "")[:16],
+                }))
+        elif sec == "network":
+            listeners = (self._last_snap or {}).get("listeners") or []
+            for ln in listeners:
+                if not isinstance(ln, dict):
+                    continue
+                if pkg_filter and pkg_filter not in str(ln.get("proc_name") or "").casefold() and pkg_filter not in str(ln.get("known_service") or "").casefold():
+                    continue
+                raw_items.append(mask_user_paths({
+                    "port": ln.get("port"), "ip": ln.get("ip"), "public": bool(ln.get("public")),
+                    "proc_name": ln.get("proc_name"), "known_service": ln.get("known_service"),
+                    "legitimate": bool(ln.get("legitimate")), "suspicious": bool(ln.get("suspicious")),
+                    "risk": ln.get("risk"), "reason_tr": ln.get("reason_tr"),
+                }))
+        elif sec == "history":
+            for h in self.list_history(limit=60):
+                if pkg_filter and pkg_filter not in str(h.get("title_tr") or "").casefold():
+                    continue
+                raw_items.append(mask_user_paths({
+                    "id": h.get("id"), "rule_id": h.get("rule_id"), "severity": h.get("severity"),
+                    "title_tr": h.get("title_tr"), "measurements_tr": str(h.get("measurements_tr") or "")[:180],
+                    "created_at_tr": h.get("created_at_tr"),
+                }))
+
+        total = len(raw_items)
+        if auto_all:
+            source_slice = [_compact_auto_item(x) for x in raw_items[off:]]
+            eff_limit = len(source_slice)
+            max_chars = 5850
+        else:
+            source_slice = list(raw_items[off:off + lim])
+            eff_limit = lim
+            max_chars = 4400
+
+        def _assemble(items_slice: list[dict[str, Any]], more: bool, nxt: int | None) -> dict[str, Any]:
+            doc = {
+                "ok": True,
+                "verified": True,
+                "section": sec,
+                "report_generated_at": generated_at,
+                "auto_collected": auto_all,
+                "complete": not more,
+                "total": total,
+                "offset": off,
+                "limit": eff_limit,
+                "returned": len(items_slice),
+                "has_more": more,
+                "next_offset": nxt,
+                "counts": counts,
+                **extra_meta,
+                "items": items_slice,
+                "summary": (
+                    f"Muhafız raporu [{sec}]: {len(items_slice)}/{total} kayıt gösteriliyor"
+                    + (f" (sonraki sayfa offset={nxt})." if more else " (tamamı okundu).")
+                ),
+            }
+            return doc
+
+        # Pack items safely within the strict char budget (4400 paginated / 5850 auto_collect_all)
+        if auto_all:
+            page_items: list[dict[str, Any]] = []
+            for cand_item in source_slice:
+                trial_items = page_items + [cand_item]
+                trial_more = (off + len(trial_items)) < total
+                trial_nxt = (off + len(trial_items)) if trial_more else None
+                trial_doc = _assemble(trial_items, trial_more, trial_nxt)
+                if len(json.dumps(trial_doc, ensure_ascii=False, separators=(",", ":"))) <= max_chars:
+                    page_items = trial_items
+                else:
+                    break
+            if not page_items and source_slice:
+                page_items = [source_slice[0]]
+            has_more = (off + len(page_items)) < total
+            next_offset = (off + len(page_items)) if has_more else None
+            result = _assemble(page_items, has_more, next_offset)
+        else:
+            page_items = list(source_slice)
+            has_more = (off + len(page_items)) < total
+            next_offset = (off + len(page_items)) if has_more else None
+            result = _assemble(page_items, has_more, next_offset)
+            while len(page_items) > 1 and len(json.dumps(result, ensure_ascii=False, separators=(",", ":"))) > max_chars:
+                page_items.pop()
+                has_more = (off + len(page_items)) < total
+                next_offset = (off + len(page_items)) if has_more else None
+                result = _assemble(page_items, has_more, next_offset)
+
+        if len(json.dumps(result, ensure_ascii=False, separators=(",", ":"))) > max_chars and page_items:
+            # Trim long string fields inside single oversized item while preserving schema & keys
+            def _trim_strings(node: Any, cap: int = 240) -> Any:
+                if isinstance(node, str):
+                    return node if len(node) <= cap else (node[:cap - 1] + "…")
+                if isinstance(node, dict):
+                    return {k: _trim_strings(v, cap) for k, v in node.items()}
+                if isinstance(node, list):
+                    return [_trim_strings(x, cap) for x in node[:10]]
+                return node
+            page_items = [_trim_strings(page_items[0], 220)]
+            result = _assemble(page_items, has_more, next_offset)
+            if len(json.dumps(result, ensure_ascii=False, separators=(",", ":"))) > max_chars:
+                page_items = [_trim_strings(page_items[0], 110)]
+                result = _assemble(page_items, has_more, next_offset)
+
+        return result
+
+    def build_investigation_bundle(
+        self,
+        kind: str = "overview",
+        *,
+        target_id: str = "",
+        pending_rows: list[Any] | None = None,
+    ) -> dict[str, Any]:
+        """Build visible short Turkish prompt + complete, ~-masked, secret-free structured context for 'Yaver ile incele'."""
+        from .guardian_alerts import mask_user_paths
+
+        k = str(kind or "overview").strip().casefold()
+        tid = str(target_id or "").strip()
+        active_issues = self.list_issues("active")
+        vulns = self._current_vulnerabilities_view()
+        ext_raw = self._read_raw_extended_coverage()
+        py_cat = (ext_raw.get("categories") or {}).get("python_deps") if isinstance(ext_raw.get("categories"), dict) else {}
+        if not isinstance(py_cat, dict):
+            py_cat = {}
+        py_items = [dict(x) for x in (py_cat.get("items") or []) if isinstance(x, dict)]
+        py_total = int(py_cat.get("total_count") or 0)
+        py_affected = int(py_cat.get("affected_count") if py_cat.get("affected_count") is not None else len(py_items))
+        py_clean = int(py_cat.get("clean_count") if py_cat.get("clean_count") is not None else max(0, py_total - py_affected))
+        pending_sec = self._pending_security_summary(pending_rows=pending_rows)
+        dash = self.build_dashboard_summary(active_issues=active_issues, pending_rows=pending_rows)
+
+        visible_prompt = ""
+        target_detail: dict[str, Any] = {}
+        if k == "issue":
+            visible_prompt = self.build_investigation_prompt_for_issue(tid)
+            chosen = next((i for i in self.list_issues("all", limit=500) if str(i.get("key") or "") == tid), None)
+            if chosen:
+                target_detail = {
+                    "key": chosen.get("key"), "rule_id": chosen.get("rule_id"),
+                    "title_tr": chosen.get("title_tr"), "severity_tier": chosen.get("severity_tier"),
+                    "plain_what": chosen.get("plain_what"), "plain_affects_me": chosen.get("plain_affects_me"),
+                    "plain_how_to_fix": chosen.get("plain_how_to_fix"),
+                    "target_path_tr": chosen.get("target_path_tr"), "actor_name": chosen.get("actor_name"),
+                    "first_seen_tr": chosen.get("first_seen_tr"), "last_seen_tr": chosen.get("last_seen_tr"),
+                }
+        elif k == "quarantine":
+            visible_prompt = self.build_investigation_prompt_for_quarantine(tid)
+            q_item = next((q for q in self.list_quarantine_items() if str(q.get("id") or "") == tid), None)
+            if q_item:
+                target_detail = {
+                    "id": q_item.get("id"), "name": q_item.get("name"),
+                    "rule_id": q_item.get("rule_id"), "reason_tr": q_item.get("reason_tr"),
+                    "original_path": q_item.get("original_path"), "sha256": str(q_item.get("sha256") or "")[:16],
+                }
+        elif k == "card":
+            visible_prompt = self.build_investigation_prompt_for_card(tid)
+            target_detail = {"card_id": tid}
+        elif k == "block":
+            blk = (dash.get("by_id") or {}).get(tid)
+            if blk:
+                visible_prompt = (
+                    f"Muhafız «{blk['title_tr']}» bölümünü ({blk['headline_tr']}) salt okunur incele; "
+                    "kök nedenleri, beni gerçekten etkileyip etkilemediğini ve güvenli çözüm adımlarını sade Türkçeyle özetle."
+                )
+                target_detail = dict(blk)
+        if not visible_prompt:
+            if k in ("issue", "quarantine", "card", "block") and tid:
+                return {}
+            visible_prompt = (
+                "Muhafız güncel güvenlik raporunu salt okunur incele; aktif sistem açıklarını, yedek çekirdekleri, "
+                "Python bağımlılık durumunu, belirsiz olayları ve bekleyen güvenlik güncellemelerini sade Türkçeyle özetle."
+            )
+
+        context_payload = mask_user_paths({
+            "schema": 1,
+            "generated_at": _now_utc_iso(),
+            "kind": k,
+            "target_id": tid,
+            "running_kernel": {
+                "package": str(vulns.get("running_kernel_package") or ""),
+                "release": str(vulns.get("running_kernel_release") or ""),
+            },
+            "verified_vulnerabilities": [
+                {
+                    "package": str(m.get("package") or ""),
+                    "installed": str(m.get("installed") or ""),
+                    "fixed": str(m.get("fixed") or ""),
+                    "severity_tier": str(m.get("severity_tier") or "attention"),
+                    "issues": list(m.get("issues") or [])[:6],
+                    "impact_scope": str(m.get("impact_scope") or "active_system"),
+                    "plain_fix_available": str(m.get("plain_fix_available") or ""),
+                }
+                for m in (vulns.get("matched") or [])[:10] if isinstance(m, dict)
+            ],
+            "standby_kernel_vulnerabilities": [
+                {
+                    "package": str(m.get("package") or ""),
+                    "installed": str(m.get("installed") or ""),
+                    "fixed": str(m.get("fixed") or ""),
+                    "impact_scope": "standby_kernel",
+                    "is_running_kernel": False,
+                    "fixable_count": len(m.get("issues") or []),
+                    "issues_sample": list(m.get("issues") or [])[:4],
+                }
+                for m in (vulns.get("standby_kernel_vulnerabilities") or [])[:6] if isinstance(m, dict)
+            ],
+            "python_deps": {
+                "status": str(py_cat.get("status") or "unverified"),
+                "total_count": py_total,
+                "clean_count": py_clean,
+                "affected_count": py_affected,
+                "items": [
+                    {
+                        "name": str(x.get("name") or ""),
+                        "version": str(x.get("version") or ""),
+                        "managed_by": str(x.get("managed_by") or ""),
+                        "pacman_package": str(x.get("pacman_package") or ""),
+                        "issues": list(x.get("issues") or [])[:6],
+                        "cve_aliases": list(x.get("cve_aliases") or [])[:6],
+                        "fix_available": bool(x.get("fix_available", False)),
+                        "fixed_version": str(x.get("fixed_version") or ""),
+                        "upstream_fix_commit": str(x.get("upstream_fix_commit") or "")[:12],
+                        "remediation_tr": str(x.get("remediation_tr") or ""),
+                    }
+                    for x in py_items[:5]
+                ],
+            },
+            "needs_review": [
+                {
+                    "package": str(x.get("package") or ""),
+                    "status": str(x.get("status") or "needs_review"),
+                    "issues": list(x.get("issues") or [])[:6],
+                }
+                for x in (vulns.get("needs_review") or [])
+                if isinstance(x, dict) and x.get("impact_scope") != "standby_kernel"
+            ][:8],
+            "active_issues": [
+                {
+                    "key": str(i.get("key") or ""),
+                    "rule_id": str(i.get("rule_id") or ""),
+                    "severity_tier": str(i.get("severity_tier") or "attention"),
+                    "threat_badge_tr": str(i.get("threat_badge_tr") or ""),
+                    "title_tr": str(i.get("title_tr") or ""),
+                    "plain_what": str(i.get("plain_what") or ""),
+                    "plain_affects_me": str(i.get("plain_affects_me") or ""),
+                    "target_path_tr": str(i.get("target_path_tr") or ""),
+                }
+                for i in active_issues[:8]
+            ],
+            "unverified_packages": {
+                "count": int(vulns.get("coverage_gap_count") or len(vulns.get("coverage_gap_packages") or [])),
+                "sample": list(vulns.get("coverage_gap_packages") or [])[:8],
+            },
+            "pending_security_updates": {
+                "total_pending": int(pending_sec.get("total_pending") or 0),
+                "counts": dict(pending_sec.get("counts") or {}),
+                "confirmed_sample": [
+                    {"name": x["name"], "old": x["old_version"], "new": x["new_version"], "issues": x["issues"][:3]}
+                    for x in (pending_sec.get("confirmed_security_fixes") or [])[:6]
+                ],
+                "sensitive_sample": [
+                    {"name": x["name"], "old": x["old_version"], "new": x["new_version"]}
+                    for x in (pending_sec.get("security_sensitive_unverified") or [])[:6]
+                ],
+            },
+            "six_blocks": [
+                {"id": b["id"], "title_tr": b["title_tr"], "tier": b["tier"], "count": b["count"], "headline_tr": b["headline_tr"]}
+                for b in (dash.get("blocks") or [])
+            ],
+            "target_detail": target_detail,
+            "inspect_report_hint": (
+                "Eksiksiz/sayfalı ayrıntı gerekiyorsa `guardian.inspect_report(section=...)` aracını çağır "
+                "(bölümler: overview, vulnerabilities, python_deps, extended_coverage, unverified_packages, "
+                "pending_security_updates, active_issues, issue_detail, quarantine, network, history)."
+            ),
+        })
+        ctx_json = json.dumps(context_payload, ensure_ascii=False, separators=(",", ":"))
+        if len(ctx_json) > 4200:
+            ctx_json = ctx_json[:4190] + "…"
+        context_text = (
+            "MUHAFIZ YAPILANDIRILMIŞ BAĞLAM (salt-okunur, güncel, maskeli; doğrulanmamış hiçbir kaydı güvenli ilan etme "
+            "ve belirsiz olayları kanıtsız beyaz listeleme):\n"
+            + ctx_json
+        )
+        return {
+            "kind": k,
+            "target_id": tid,
+            "prompt": str(mask_user_paths(visible_prompt)),
+            "context_payload": context_payload,
+            "context_text": context_text,
+        }
+
     def status_summary(self, *, compact: bool = False) -> dict[str, Any]:
         cfg = self.get_config()
         self._close_removed_test_files()
@@ -7347,19 +9075,22 @@ class GuardianService:
         if not compact:
             reconcile_guardian_notifications(active)  # acknowledge/dismiss from the GUI withdraws the toast too
         if compact:
-            keep = ("rule_id", "domain_tr", "severity_tr", "status_tr", "title_tr", "measurements_tr",
-                    "possible_cause_tr", "confidence", "recommended_action_tr", "first_seen_tr", "last_seen_tr",
-                    "resolved_at_tr", "occurrences")
+            keep = ("key", "rule_id", "domain_tr", "severity_tr", "severity_tier", "status_tr", "title_tr",
+                    "plain_what", "plain_affects_me", "plain_how_to_fix", "plain_fix_available",
+                    "measurements_tr", "possible_cause_tr", "confidence", "recommended_action_tr",
+                    "first_seen_tr", "last_seen_tr", "resolved_at_tr", "occurrences")
             last = self._live_last_scan(active)
             for k in ("findings", "coverage", "vulnerabilities"):
                 last.pop(k, None)
             return {
                 "enabled": cfg["enabled"], "interval_seconds": cfg["interval_seconds"],
                 "custom_rules": list(cfg.get("custom_rules") or []), "last_scan": last,
-                "active_issues": [{k: i.get(k) for k in keep} for i in active[:20]],
-                "acknowledged_issues": [{k: i.get(k) for k in keep} for i in self.list_issues("acknowledged", limit=10)],
-                "recently_resolved": [{k: i.get(k) for k in keep} for i in self.list_issues("resolved", limit=10)],
+                "report_manifest": self.build_report_manifest(active_issues=active, nonblocking_pending=True),
+                "active_issues": [{k: i.get(k) for k in keep if k in i} for i in active[:20]],
+                "acknowledged_issues": [{k: i.get(k) for k in keep if k in i} for i in self.list_issues("acknowledged", limit=10)],
+                "recently_resolved": [{k: i.get(k) for k in keep if k in i} for i in self.list_issues("resolved", limit=10)],
             }
+        dash_summary = self.build_dashboard_summary(active_issues=active, nonblocking_pending=True)
         return {
             "enabled": cfg["enabled"],
             "realtime_enabled": bool(cfg.get("realtime_enabled", True)),
@@ -7373,6 +9104,12 @@ class GuardianService:
             "thresholds": cfg["thresholds"],
             "custom_rules": list(cfg.get("custom_rules") or []),
             "last_scan": self._live_last_scan(active),
+            "dashboard_summary": dash_summary,
+            "six_blocks": dash_summary["blocks"],
+            "simple_cards": dash_summary.get("simple_cards") or [],
+            "cache_freshness": dash_summary.get("cache_freshness") or {},
+            "security_notifications": self.security_notification_status(),
+            "report_manifest": self.build_report_manifest(active_issues=active, nonblocking_pending=True),
             "extended_coverage": load_extended_coverage_summary(self.runtime_dir),
             "history": self.list_history(limit=25),
             "issues_active": active,
@@ -7582,13 +9319,59 @@ class GuardianService:
             CapabilitySpec(
                 name="guardian.status",
                 title_tr="Sistem sağlığı ve güvenlik özetini, aktif/çözülmüş bulguları oku",
-                description_tr="Son Guardian taramasını, izleme kapsamını, eşikleri ve uyarı geçmişini salt okunur döndürür.",
+                description_tr="Son Guardian taramasını, izleme kapsamını, report_manifest özetini ve uyarı geçmişini salt okunur döndürür.",
                 category="automation",
                 risk=RiskLevel.READ_ONLY,
                 read_only=True,
                 idempotent=True,
                 input_schema={"type": "object", "properties": {}, "additionalProperties": False},
                 handler=_guardian_status_handler,
+                source="guardian",
+            ),
+            replace=True,
+        )
+        registry.register(
+            CapabilitySpec(
+                name="guardian.inspect_report",
+                title_tr="Muhafız güvenlik raporunu bölüm bazlı ve sayfalı incele",
+                description_tr=(
+                    "Muhafız raporunun herhangi bir bölümünü (overview, vulnerabilities, python_deps, "
+                    "extended_coverage, unverified_packages, pending_security_updates, active_issues, "
+                    "issue_detail, quarantine, network, history) kesilmeden ve sayfalı (<4500 krk) salt okunur döndürür."
+                ),
+                category="automation",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                idempotent=True,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "section": {
+                            "type": "string",
+                            "enum": [
+                                "overview", "vulnerabilities", "python_deps", "extended_coverage",
+                                "unverified_packages", "pending_security_updates", "active_issues",
+                                "issue_detail", "quarantine", "network", "history",
+                            ],
+                        },
+                        "package": {"type": "string", "maxLength": 120},
+                        "issue_key": {"type": "string", "maxLength": 120},
+                        "offset": {"type": "integer", "minimum": 0, "maximum": 10000},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 25},
+                        "include_technical": {"type": "boolean"},
+                        "auto_collect_all": {"type": "boolean"},
+                    },
+                    "additionalProperties": False,
+                },
+                handler=lambda p, _ctx, _h: self.inspect_report(
+                    section=str(p.get("section") or "overview"),
+                    package=str(p.get("package") or ""),
+                    issue_key=str(p.get("issue_key") or ""),
+                    offset=int(p.get("offset") or 0),
+                    limit=int(p.get("limit") or 10),
+                    include_technical=bool(p.get("include_technical", False)),
+                    auto_collect_all=bool(p.get("auto_collect_all", False)),
+                ),
                 source="guardian",
             ),
             replace=True,

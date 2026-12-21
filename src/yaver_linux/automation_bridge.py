@@ -26,6 +26,7 @@ class AutomationBridge(QObject):
     securityUpdateProgressChanged = Signal()
     notificationEmitted = Signal(str, str, str)
     investigationRequested = Signal(str)
+    investigationContextRequested = Signal(str, dict)
     schedulerTick = Signal()
     _refreshRequested = Signal()
     _scanProgressUpdated = Signal(dict)
@@ -58,6 +59,7 @@ class AutomationBridge(QObject):
         self._runs: list[dict[str, Any]] = []
         self._timer_status: dict[str, Any] = {}
         self._guardian_state: dict[str, Any] = {}
+        self._last_investigation_context: dict[str, Any] = {}
 
         # Bind runtime callbacks onto services
         self._automation._mode_getter = mode_getter
@@ -593,6 +595,29 @@ class AutomationBridge(QObject):
         if isinstance(last.get("extended_coverage"), dict) and last["extended_coverage"].get("available"):
             return dict(last["extended_coverage"])
         return dict(self._guardian_state.get("extended_coverage") or {})
+
+    @Property("QVariantMap", notify=guardianChanged)
+    def guardianDashboardSummary(self):
+        last = self._guardian_state.get("last_scan") or {}
+        if isinstance(last.get("dashboard_summary"), dict) and last["dashboard_summary"].get("blocks"):
+            return dict(last["dashboard_summary"])
+        return dict(self._guardian_state.get("dashboard_summary") or {})
+
+    @Property("QVariantList", notify=guardianChanged)
+    def guardianSixBlocks(self):
+        dash = self.guardianDashboardSummary
+        return list(dash.get("blocks") or [])
+
+    @Property("QVariantMap", notify=guardianChanged)
+    def guardianReportManifest(self):
+        last = self._guardian_state.get("last_scan") or {}
+        if isinstance(last.get("report_manifest"), dict) and last["report_manifest"].get("available_sections"):
+            return dict(last["report_manifest"])
+        return dict(self._guardian_state.get("report_manifest") or {})
+
+    @Property("QVariantMap", notify=guardianChanged)
+    def lastInvestigationContext(self):
+        return dict(self._last_investigation_context or {})
 
     @Property("QVariantList", notify=guardianChanged)
     def guardianHistory(self):
@@ -1561,35 +1586,84 @@ class AutomationBridge(QObject):
         self._status_message = str(res.get("summary_tr") or "")
         self.refresh()
 
-    @Slot(str)
-    def investigateGuardianIssueWithYaver(self, key: str) -> None:
-        prompt = self._guardian.build_investigation_prompt_for_issue(str(key))
+    def _emit_investigation_bundle(self, bundle: dict[str, Any], *, status_ok_tr: str, empty_err_tr: str) -> None:
+        prompt = str((bundle or {}).get("prompt") or "").strip()
         if not prompt:
-            self._status_message = "İncelenecek uyarı bulunamadı."
+            self._status_message = empty_err_tr
             self.changed.emit()
             return
-        self._status_message = "Uyarı Yaver sohbetinde incelemeye açılıyor…"
+        self._last_investigation_context = dict(bundle)
+        self._status_message = status_ok_tr
         self.changed.emit()
+        self.guardianChanged.emit()
+        self.investigationContextRequested.emit(prompt, dict(bundle))
         self.investigationRequested.emit(prompt)
+
+    @Slot(str)
+    def investigateGuardianIssueWithYaver(self, key: str) -> None:
+        bundle = self._guardian.build_investigation_bundle("issue", target_id=str(key))
+        self._emit_investigation_bundle(
+            bundle,
+            status_ok_tr="Uyarı tam Muhafız bağlamıyla Yaver sohbetinde incelemeye açılıyor…",
+            empty_err_tr="İncelenecek uyarı bulunamadı.",
+        )
 
     @Slot(str)
     def investigateGuardianCardWithYaver(self, card_id: str) -> None:
-        prompt = self._guardian.build_investigation_prompt_for_card(str(card_id))
-        if not prompt:
-            self._status_message = "Bu bölüm için inceleme şablonu bulunamadı."
-            self.changed.emit()
-            return
-        self._status_message = "Bölüm Yaver sohbetinde gerçek günlük analiziyle incelemeye açılıyor…"
-        self.changed.emit()
-        self.investigationRequested.emit(prompt)
+        bundle = self._guardian.build_investigation_bundle("card", target_id=str(card_id))
+        self._emit_investigation_bundle(
+            bundle,
+            status_ok_tr="Bölüm tam Muhafız bağlamıyla Yaver sohbetinde incelemeye açılıyor…",
+            empty_err_tr="Bu bölüm için inceleme şablonu bulunamadı.",
+        )
+
+    @Slot(str)
+    def investigateGuardianBlockWithYaver(self, block_id: str) -> None:
+        bundle = self._guardian.build_investigation_bundle("block", target_id=str(block_id))
+        self._emit_investigation_bundle(
+            bundle,
+            status_ok_tr="Güvenlik bloğu tam Muhafız bağlamıyla Yaver sohbetinde incelemeye açılıyor…",
+            empty_err_tr="Bu güvenlik bloğu bulunamadı.",
+        )
+
+    @Slot()
+    def investigateGuardianOverviewWithYaver(self) -> None:
+        bundle = self._guardian.build_investigation_bundle("overview")
+        self._emit_investigation_bundle(
+            bundle,
+            status_ok_tr="Güncel Muhafız raporu tam bağlamıyla Yaver sohbetinde incelemeye açılıyor…",
+            empty_err_tr="Muhafız raporu hazırlanamadı.",
+        )
 
     @Slot(str)
     def investigateQuarantineItemWithYaver(self, item_id: str) -> None:
-        prompt = self._guardian.build_investigation_prompt_for_quarantine(str(item_id))
-        if not prompt:
-            self._status_message = "İncelenecek karantina öğesi bulunamadı."
-            self.changed.emit()
+        bundle = self._guardian.build_investigation_bundle("quarantine", target_id=str(item_id))
+        self._emit_investigation_bundle(
+            bundle,
+            status_ok_tr="Karantina öğesi tam Muhafız bağlamıyla Yaver sohbetinde incelemeye açılıyor…",
+            empty_err_tr="İncelenecek karantina öğesi bulunamadı.",
+        )
+
+    @Slot(str, str)
+    def followSecurityUpdate(self, package: str, card_key: str = "") -> None:
+        pkg = str(package or "").strip()
+        if not pkg:
             return
-        self._status_message = "Karantina öğesi Yaver sohbetinde incelemeye açılıyor…"
-        self.changed.emit()
-        self.investigationRequested.emit(prompt)
+        try:
+            res = self._guardian.follow_security_update(pkg, card_key=str(card_key or ""))
+            self._status = str(res.get("summary_tr") or f"«{pkg}» için güvenlik düzeltmesi takibe alındı.")
+        except Exception as exc:
+            self._status = f"Güvenlik takibi kaydedilemedi ({type(exc).__name__})."
+        self.refresh()
+
+    @Slot(str)
+    def unfollowSecurityUpdate(self, package: str) -> None:
+        pkg = str(package or "").strip()
+        if not pkg:
+            return
+        try:
+            res = self._guardian.unfollow_security_update(pkg)
+            self._status = str(res.get("summary_tr") or f"«{pkg}» güvenlik takibinden çıkarıldı.")
+        except Exception as exc:
+            self._status = f"Güvenlik takibi kaldırılamadı ({type(exc).__name__})."
+        self.refresh()

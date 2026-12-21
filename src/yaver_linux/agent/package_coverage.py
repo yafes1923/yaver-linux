@@ -21,7 +21,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
-SCHEMA = 1
+SCHEMA = 2
+CHECKER_VERSION = 2
 FILE_NAME = "package-coverage.json"
 REFRESH_S = 24 * 3600
 RETRY_S = 3600
@@ -288,7 +289,14 @@ def load(path: Path) -> dict[str, Any]:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    return data if isinstance(data, dict) and data.get("schema") == SCHEMA and isinstance(data.get("packages"), dict) else {}
+    if not isinstance(data, dict) or not isinstance(data.get("packages"), dict):
+        return {}
+    try:
+        schema_v = int(data.get("schema") or 0)
+        checker_v = int(data.get("checker_version") or 0)
+    except (TypeError, ValueError):
+        return {}
+    return data if (schema_v == SCHEMA and checker_v >= CHECKER_VERSION) else {}
 
 
 def is_due(path: Path, installed: dict[str, str], now: float | None = None) -> bool:
@@ -296,8 +304,19 @@ def is_due(path: Path, installed: dict[str, str], now: float | None = None) -> b
     data = load(path)
     if not data:
         return True
+    pkgs = data["packages"]
+    for name in installed:
+        row = pkgs.get(name)
+        if not isinstance(row, dict):
+            continue
+        try:
+            row_cv = int(row.get("checker_version") or 0)
+        except (TypeError, ValueError):
+            row_cv = 0
+        if row_cv < CHECKER_VERSION:
+            return True
     since_try = now - float(data.get("attempted_at") or 0)
-    versions_changed = {n: p.get("version") for n, p in data["packages"].items()} != installed
+    versions_changed = {n: p.get("version") for n, p in pkgs.items()} != installed
     # Paket sürümü değiştiyse 1 saatlik RETRY_S bekleme; yalnız 60 sn koruma süresi uygula.
     if versions_changed:
         return not (0 <= since_try < 60)
@@ -317,6 +336,7 @@ def refresh(path: Path, installed: dict[str, str], *, fetch: Callable[..., Any] 
     # A retry after an outage must not spend the hourly GitHub allowance on packages that already answered.
     fresh = {n: {k: v for k, v in old[n].items() if k != "version"} for n, v in installed.items()
              if n in old and n not in retry and old[n].get("version") == v
+             and int(old[n].get("checker_version") or 0) >= CHECKER_VERSION
              and 0 <= now - float(old[n].get("checked_at") or 0) < REFRESH_S - RETRY_S}
     rows: dict[str, dict[str, Any]] = {}
     failed: list[str] = []
@@ -375,8 +395,9 @@ def refresh(path: Path, installed: dict[str, str], *, fetch: Callable[..., Any] 
     rest = [n for n in installed if n not in rows]
     with ThreadPoolExecutor(max_workers=3, thread_name_prefix="yaver-paket") as pool:
         rows.update(zip(rest, pool.map(one, rest)))
-    data = {"schema": SCHEMA, "attempted_at": now, "checked_at": now, "failed": sorted(failed),
-            "packages": {n: {"version": installed[n], **rows[n]} for n in sorted(installed)}}
+    data = {"schema": SCHEMA, "checker_version": CHECKER_VERSION, "attempted_at": now, "checked_at": now,
+            "failed": sorted(failed),
+            "packages": {n: {"version": installed[n], "checker_version": CHECKER_VERSION, **rows[n]} for n in sorted(installed)}}
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.name + ".tmp")
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -388,10 +409,11 @@ def refresh(path: Path, installed: dict[str, str], *, fetch: Callable[..., Any] 
 
 STATUS_TR = {
     "audited": "Denetlendi", "affected": "Açık kayıt var", "covered_by": "Çekirdekle denetlenir",
-    "data_only": "Çalışan kod yok", "advisories_only": "Kısmen denetlendi", "unverified": "Doğrulanamadı",
+    "data_only": "Çalışan kod yok", "advisories_only": "Kısmen denetlendi",
+    "needs_review": "İnceleme gerekiyor", "unverified": "Doğrulanamadı",
 }
-# Only these leave a real blind spot. "advisories_only" stays here: no record is not proof of safety.
-GAP_STATUSES = frozenset({"advisories_only", "unverified"})
+# Only these leave a real blind spot. "advisories_only" and "needs_review" stay here: doubt is not proof of safety.
+GAP_STATUSES = frozenset({"advisories_only", "needs_review", "unverified"})
 
 
 def current_rows(path: Path, installed: dict[str, str], now: float | None = None) -> dict[str, dict[str, Any]]:
@@ -401,7 +423,12 @@ def current_rows(path: Path, installed: dict[str, str], now: float | None = None
     rows = {}
     for name, version in installed.items():
         row = stored.get(name)
-        if not isinstance(row, dict) or row.get("version") != version or row.get("status") not in STATUS_TR:
+        if (
+            not isinstance(row, dict)
+            or row.get("version") != version
+            or row.get("status") not in STATUS_TR
+            or int(row.get("checker_version") or 0) < CHECKER_VERSION
+        ):
             row = {"status": "unverified", "open": [], "reason_tr": "Bu sürüm henüz denetlenmedi; arka planda denetlenecek."}
         elif not 0 <= now - float(row.get("checked_at") or 0) < KEEP_S and row["status"] != "data_only":
             row = {"status": "unverified", "open": row.get("open") or [], "reason_tr": "Son denetim bir haftadan eski; sonuç artık geçerli sayılmaz."}

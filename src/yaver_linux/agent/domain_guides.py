@@ -103,6 +103,17 @@ DOMAIN_GUIDES: dict[str, tuple[tuple[str, ...], str]] = {
             "doğrula; yalnız paketleme (`pkgrel`) yenilemesi olanları ve sürüm notu doğrulanamayanları açıkça ayır, asla tahmin etme."
         ),
     ),
+    "guardian": (
+        (
+            "guardian.",
+            "security.",
+        ),
+        (
+            "Muhafız raporunda kesilme yaşamamak için bölüm ayrıntılarını ertelenmiş `guardian.inspect_report(section=...)` ile sayfalı oku "
+            "(overview, vulnerabilities, python_deps, extended_coverage, unverified_packages, pending_security_updates, active_issues, issue_detail). "
+            "Yedek çekirdeği aktif açıkla karıştırma, doğrulanamayan paketi güvenli ilan etme ve kesin kanıtı olmayan olayları beyaz listeleme."
+        ),
+    ),
 }
 
 

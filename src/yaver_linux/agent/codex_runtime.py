@@ -615,6 +615,53 @@ def model_tool_payload(capability: str, data: dict[str, Any]) -> dict[str, Any]:
         if isinstance(boot, dict) and isinstance(boot.get("slow_services"), list):
             payload["boot"] = dict(boot, slow_services=boot["slow_services"][:5])
         payload.pop("summary", None)
+    if capability == "guardian.scan":
+        dash = payload.get("dashboard_summary") if isinstance(payload.get("dashboard_summary"), dict) else {}
+        compact_blocks = [
+            {
+                "id": b.get("id"),
+                "title_tr": b.get("title_tr"),
+                "tier": b.get("tier"),
+                "count": b.get("count"),
+                "headline_tr": b.get("headline_tr"),
+            }
+            for b in (dash.get("blocks") or [])
+            if isinstance(b, dict)
+        ]
+        compact_scan: dict[str, Any] = {
+            k: payload[k]
+            for k in (
+                "ok", "verified", "scanned_at_tr", "status_label", "health", "security",
+                "active_issue_count", "coverage_active", "coverage_total", "coverage_label",
+                "metrics", "report_manifest", "summary_tr",
+            )
+            if k in payload
+        }
+        if dash:
+            compact_scan["dashboard_summary"] = {
+                "overall_tier": dash.get("overall_tier"),
+                "overall_label_tr": dash.get("overall_label_tr"),
+                "running_kernel": dash.get("running_kernel"),
+                "blocks": compact_blocks,
+            }
+        compact_scan["inspect_hint"] = (
+            "Kesilmeden bölüm ayrıntısı için `guardian.inspect_report(section=...)` aracını sayfalı çağır."
+        )
+        return compact_scan
+    if capability == "guardian.status":
+        last = payload.get("last_scan")
+        if isinstance(last, dict):
+            trimmed_last = {
+                k: v for k, v in last.items()
+                if k not in ("health_cards", "security_cards", "coverage", "findings", "vulnerabilities", "six_blocks")
+            }
+            payload["last_scan"] = trimmed_last
+        payload["inspect_hint"] = (
+            "Tam bölüm ayrıntıları için `guardian.inspect_report(section=...)` aracını sayfalı çağır."
+        )
+        return payload
+    if capability == "guardian.inspect_report":
+        return payload
     if capability in ("web.search", "web.read_page", "web.read_pages", "research.evidence_inspect"):
         # Their structured results already preserve the annotated text and source URLs.
         payload.pop("untrusted", None)

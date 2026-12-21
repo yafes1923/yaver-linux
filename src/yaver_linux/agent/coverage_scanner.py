@@ -36,6 +36,16 @@ _ALLOWED_HOSTS = frozenset({"api.osv.dev", "api.github.com"})
 _MAX_BYTES = 4 * 1024 * 1024
 _APPIMAGE_DIRS = ("Applications", ".local/bin", "Downloads", "İndirilenler", "Desktop", "Masaüstü")
 _NON_LINUX_OS_TOKENS = frozenset({"windows", "android", "mac", "macos", "ios", "chromeos"})
+_GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$", re.I)
+_HOME_PATH_RE = re.compile(r"/home/[^/\s\"'<>]+")
+
+
+def _mask_home_path(text: str) -> str:
+    raw = str(text or "")
+    home = str(Path.home())
+    if home and home in raw:
+        raw = raw.replace(home, "~")
+    return _HOME_PATH_RE.sub("~", raw)
 
 
 class _SameHostRedirect(urllib.request.HTTPRedirectHandler):
@@ -80,13 +90,151 @@ def _is_newer_version(candidate: str, current: str) -> bool:
 # ---------------------------------------------------------------------------
 # 1. Python / Yaver .venv bağımlılıkları (OSV PyPI batch + pozitif kontrol + sayfalama)
 # ---------------------------------------------------------------------------
+def _extract_osv_vuln_detail(vid: str, detail: Any) -> dict[str, Any]:
+    """Extract safe, structured OSV vulnerability detail distinguishing real semver fixes from git commits."""
+    if not isinstance(detail, dict):
+        return {
+            "id": vid,
+            "cve_aliases": [],
+            "severity": "",
+            "summary": "",
+            "fixed_version": "",
+            "fix_available": False,
+            "upstream_fix_commit": "",
+        }
+    aliases = [str(a).strip() for a in (detail.get("aliases") or ()) if str(a).strip()]
+    cve_aliases = [a for a in aliases if a.upper().startswith("CVE-")]
+    if not cve_aliases and aliases:
+        cve_aliases = aliases[:4]
+
+    severity = ""
+    db_spec = detail.get("database_specific")
+    if isinstance(db_spec, dict) and db_spec.get("severity"):
+        severity = str(db_spec["severity"]).strip()
+    if not severity:
+        sev_list = detail.get("severity")
+        if isinstance(sev_list, list):
+            for entry in sev_list:
+                if isinstance(entry, dict) and entry.get("score"):
+                    severity = str(entry["score"]).strip()
+                    break
+
+    summary = str(detail.get("summary") or "").strip()
+    if not summary:
+        details_txt = " ".join(str(detail.get("details") or "").split())
+        summary = details_txt[:220] + ("…" if len(details_txt) > 220 else "")
+    else:
+        summary = " ".join(summary.split())[:220]
+
+    fixed_versions: list[str] = []
+    fix_commits: list[str] = []
+    for aff in detail.get("affected") or ():
+        if not isinstance(aff, dict):
+            continue
+        for rng in aff.get("ranges") or ():
+            if not isinstance(rng, dict):
+                continue
+            rtype = str(rng.get("type") or "").upper()
+            for ev in rng.get("events") or ():
+                if not isinstance(ev, dict) or not ev.get("fixed"):
+                    continue
+                fx = str(ev["fixed"]).strip()
+                if not fx:
+                    continue
+                if rtype == "GIT" or _GIT_SHA_RE.match(fx):
+                    if fx not in fix_commits:
+                        fix_commits.append(fx)
+                else:
+                    if fx not in fixed_versions:
+                        fixed_versions.append(fx)
+
+    fixed_ver = fixed_versions[0] if fixed_versions else ""
+    fix_commit = fix_commits[0] if fix_commits else ""
+    return {
+        "id": vid,
+        "cve_aliases": cve_aliases[:6],
+        "severity": severity,
+        "summary": summary,
+        "fixed_version": fixed_ver,
+        "fix_available": bool(fixed_ver),
+        "upstream_fix_commit": fix_commit,
+    }
+
+
+def _resolve_pacman_owner(
+    pkg_name: str,
+    dist_path: str = "",
+    *,
+    run_fn: Callable[..., Any] = subprocess.run,
+    which_fn: Callable[[str], str | None] = shutil.which,
+) -> dict[str, str]:
+    """Read-only `pacman -Qo` lookup for system-site-packages Python distributions."""
+    if not which_fn("pacman"):
+        return {"pacman_package": "", "pacman_version": ""}
+    candidates: list[str] = []
+    if dist_path:
+        candidates.append(dist_path)
+    if not candidates:
+        py_glob = sorted(Path("/usr/lib").glob(f"python3.*/site-packages/{pkg_name}"))
+        candidates.extend(str(p) for p in py_glob[:2])
+    env = {**os.environ, "LC_ALL": "C"}
+    for cand in candidates:
+        if not cand:
+            continue
+        try:
+            r = run_fn(
+                ["pacman", "-Qo", cand],
+                capture_output=True, text=True, timeout=4.0, env=env, check=False,
+            )
+            out = str(getattr(r, "stdout", "") or "").strip()
+            if getattr(r, "returncode", 1) == 0 and out:
+                m = re.search(r"\bis owned by\s+(\S+)\s+(\S+)", out)
+                if m:
+                    return {"pacman_package": m.group(1), "pacman_version": m.group(2)}
+        except Exception:
+            continue
+    return {"pacman_package": "", "pacman_version": ""}
+
+
+def _python_remediation_tr(
+    *,
+    name: str,
+    managed_by: str,
+    pacman_package: str,
+    fixed_version: str,
+    fix_available: bool,
+    upstream_fix_commit: str,
+) -> str:
+    pkg_label = pacman_package or name
+    if managed_by == "pacman":
+        if fix_available and fixed_version:
+            return (
+                f"`{name}` sistem paket yöneticisi (`{pkg_label}`) ile kuruludur; `pip` ile üzerine yazmayın. "
+                f"Onaylı tam sistem güncellemesiyle `{pkg_label}` paketini {fixed_version} veya üstüne yükseltin."
+            )
+        commit_note = f" (üst kaynakta git düzeltme kaydı var: {upstream_fix_commit[:12]}, ancak kararlı sürüm etiketi yok)" if upstream_fix_commit else ""
+        return (
+            f"`{name}` sistem paket yöneticisi (`{pkg_label}`) ile kuruludur; `pip` ile değiştirmeyin. "
+            f"Henüz kararlı PyPI/pacman düzeltme sürümü yayınlanmadı{commit_note}; Arch/CachyOS güvenlik güncellemesini bekleyin."
+        )
+    if fix_available and fixed_version:
+        return f"`{name}` sanal ortam (`venv`) paketini {fixed_version} veya üstüne güncelleyin."
+    commit_note = f" (üst kaynak git düzeltmesi: {upstream_fix_commit[:12]})" if upstream_fix_commit else ""
+    return f"`{name}` için henüz kararlı PyPI düzeltme sürümü yayınlanmadı{commit_note}; üst kaynak sürümünü bekleyin."
+
+
 def audit_python_dependencies(
     *,
     packages: dict[str, tuple[str, str]] | None = None,
+    package_paths: dict[str, str] | None = None,
     fetch_fn: Callable[..., Any] = _fetch_json,
+    detail_fetch_fn: Callable[[str], Any] | None = None,
+    run_fn: Callable[..., Any] = subprocess.run,
+    which_fn: Callable[[str], str | None] = shutil.which,
     allow_network: bool = True,
 ) -> dict[str, Any]:
     """`packages`: `{ad: (sürüm, kaynak_katmani)}` ('venv' | 'system-site-packages')."""
+    discovered_paths: dict[str, str] = dict(package_paths or {})
     if packages is None:
         packages = {}
         for dist in md.distributions():
@@ -98,11 +246,19 @@ def audit_python_dependencies(
             key = name.lower()
             if key not in packages or origin == "venv":
                 packages[key] = (dist.version, origin)
+                discovered_paths[key] = loc
     if not packages:
-        return {"category": "python_deps", "status": "unverified", "items": [], "note_tr": "Python paketi okunamadı."}
+        return {
+            "category": "python_deps", "status": "unverified",
+            "total_count": 0, "clean_count": 0, "affected_count": 0,
+            "items": [], "note_tr": "Python paketi okunamadı.",
+        }
     if not allow_network:
-        return {"category": "python_deps", "status": "unverified", "checked_count": 0,
-                "total_count": len(packages), "items": [], "note_tr": "Çevrimdışı modda PyPI OSV sorgulanmadı."}
+        return {
+            "category": "python_deps", "status": "unverified", "checked_count": 0,
+            "total_count": len(packages), "clean_count": 0, "affected_count": 0,
+            "items": [], "note_tr": "Çevrimdışı modda PyPI OSV sorgulanmadı.",
+        }
 
     names = sorted(packages)
     queries = [{"package": {"ecosystem": "PyPI", "name": n}, "version": packages[n][0]} for n in names]
@@ -133,33 +289,126 @@ def audit_python_dependencies(
                 else:
                     pending[idx] = tok
         if pending:
-            return {"category": "python_deps", "status": "unverified", "total_count": len(names),
-                    "items": [], "note_tr": "OSV PyPI sayfalama tamamlanamadı; boş sonuç güvenli sayılmadı."}
+            return {
+                "category": "python_deps", "status": "unverified",
+                "total_count": len(names), "clean_count": 0, "affected_count": 0,
+                "items": [], "note_tr": "OSV PyPI sayfalama tamamlanamadı; boş sonuç güvenli sayılmadı.",
+            }
         if not found[ctrl_idx]:
-            return {"category": "python_deps", "status": "unverified", "total_count": len(names),
-                    "items": [], "note_tr": "OSV PyPI pozitif kontrol başarısız; sonuç güvenli sayılmadı."}
+            return {
+                "category": "python_deps", "status": "unverified",
+                "total_count": len(names), "clean_count": 0, "affected_count": 0,
+                "items": [], "note_tr": "OSV PyPI pozitif kontrol başarısız; sonuç güvenli sayılmadı.",
+            }
     except Exception as exc:
-        return {"category": "python_deps", "status": "unverified", "total_count": len(names),
-                "items": [], "note_tr": f"OSV PyPI sorgulanamadı: {exc}"}
+        return {
+            "category": "python_deps", "status": "unverified",
+            "total_count": len(names), "clean_count": 0, "affected_count": 0,
+            "items": [], "note_tr": f"OSV PyPI sorgulanamadı: {exc}",
+        }
 
+    def _fetch_vuln_detail(vid: str) -> Any:
+        if detail_fetch_fn is not None:
+            return detail_fetch_fn(vid)
+        url = f"https://api.osv.dev/v1/vulns/{urllib.parse.quote(vid, safe='')}"
+        try:
+            return fetch_fn(url, timeout_s=8.0)
+        except TypeError:
+            return fetch_fn(url)
+
+    detail_budget = 20
     affected = []
     for i, name in enumerate(names):
-        if found[i]:
-            ver, origin = packages[name]
-            affected.append({
-                "name": name, "version": ver, "origin": origin,
-                "issues": sorted(found[i]), "status": "affected",
-            })
+        if not found[i]:
+            continue
+        ver, origin = packages[name]
+        issue_ids = sorted(found[i])
+        issue_details: list[dict[str, Any]] = []
+        for vid in issue_ids:
+            if detail_budget > 0:
+                detail_budget -= 1
+                try:
+                    raw_det = _fetch_vuln_detail(vid)
+                except Exception:
+                    raw_det = None
+            else:
+                raw_det = None
+            issue_details.append(_extract_osv_vuln_detail(vid, raw_det))
+
+        all_cves: list[str] = []
+        severities: list[str] = []
+        fixed_versions: list[str] = []
+        fix_commits: list[str] = []
+        summaries: list[str] = []
+        for det in issue_details:
+            for a in det.get("cve_aliases") or ():
+                if a not in all_cves:
+                    all_cves.append(a)
+            if det.get("severity") and det["severity"] not in severities:
+                severities.append(det["severity"])
+            if det.get("fixed_version") and det["fixed_version"] not in fixed_versions:
+                fixed_versions.append(det["fixed_version"])
+            if det.get("upstream_fix_commit") and det["upstream_fix_commit"] not in fix_commits:
+                fix_commits.append(det["upstream_fix_commit"])
+            if det.get("summary") and det["summary"] not in summaries:
+                summaries.append(det["summary"])
+
+        dist_path = str(discovered_paths.get(name) or "")
+        pac_info = (
+            _resolve_pacman_owner(name, dist_path, run_fn=run_fn, which_fn=which_fn)
+            if origin == "system-site-packages" else {"pacman_package": "", "pacman_version": ""}
+        )
+        pacman_pkg = pac_info.get("pacman_package") or ""
+        managed_by = "pacman" if (origin == "system-site-packages" and (pacman_pkg or bool(which_fn("pacman")))) else (
+            "venv" if origin == "venv" else "system"
+        )
+        fixed_version = fixed_versions[0] if fixed_versions else ""
+        fix_available = bool(fixed_versions) and len(fixed_versions) >= len(issue_details)
+        if not fix_available and fixed_versions:
+            # Partial fix across multiple advisories: mark fix_available True only if a real semver fix exists for at least one
+            fix_available = True
+        upstream_fix_commit = fix_commits[0] if fix_commits else ""
+        remediation_tr = _python_remediation_tr(
+            name=name,
+            managed_by=managed_by,
+            pacman_package=pacman_pkg,
+            fixed_version=fixed_version,
+            fix_available=fix_available,
+            upstream_fix_commit=upstream_fix_commit,
+        )
+        affected.append({
+            "name": name,
+            "version": ver,
+            "origin": origin,
+            "managed_by": managed_by,
+            "pacman_package": pacman_pkg,
+            "pacman_version": pac_info.get("pacman_version") or "",
+            "path_masked": _mask_home_path(dist_path) if dist_path else "",
+            "issues": issue_ids,
+            "cve_aliases": all_cves[:8],
+            "severity": severities[0] if severities else "",
+            "summary": summaries[0] if summaries else "",
+            "fixed_version": fixed_version,
+            "fix_available": fix_available,
+            "upstream_fix_commit": upstream_fix_commit,
+            "issue_details": issue_details,
+            "remediation_tr": remediation_tr,
+            "status": "affected",
+        })
+
+    clean_count = max(0, len(names) - len(affected))
+    aff_names = ", ".join(f"{x['name']} {x['version']}" for x in affected[:3])
     return {
         "category": "python_deps",
         "status": "affected" if affected else "audited",
         "total_count": len(names),
+        "clean_count": clean_count,
         "positive_control_vulns": len(found[ctrl_idx]),
         "affected_count": len(affected),
         "items": affected,
         "note_tr": (
-            f"{len(names)} Python paketinden {len(affected)} tanesinde OSV PyPI kaydı bulundu."
-            if affected else f"{len(names)} Python paketi OSV PyPI ile denetlendi (bilinen açık yok)."
+            f"{len(names)} Python bağımlılığının {clean_count} tanesi temiz; yalnız {len(affected)} pakette ({aff_names}) OSV PyPI kaydı bulundu."
+            if affected else f"{len(names)} Python bağımlılığının tamamı ({clean_count}/{len(names)}) OSV PyPI ile denetlendi (bilinen açık yok)."
         ),
     }
 

@@ -4310,7 +4310,7 @@ class SystemOpsService:
             "summary": "\n".join(lines),
         }
 
-    def check_updates(self, *, cancel_event=None) -> dict[str, Any]:
+    def check_updates(self, *, cancel_event=None, runtime_dir: Path | None = None) -> dict[str, Any]:
         """Read-only check of pending Arch/CachyOS updates, critical packages, and installed kernels (zero root/mutation)."""
         method = "none"
         pending_lines: list[str] = []
@@ -4370,17 +4370,35 @@ class SystemOpsService:
                 pass
 
         parsed_rows: list[dict[str, str]] = []
-        for ln in pending_lines[:40]:
+        all_parsed_rows: list[dict[str, str]] = []
+        for idx, ln in enumerate(pending_lines):
             m_ln = re.match(r"^(\S+)\s+(\S+)\s*(?:->|→)\s*(\S+)", ln)
             if m_ln:
-                parsed_rows.append({"name": m_ln.group(1), "old_version": m_ln.group(2), "new_version": m_ln.group(3)})
+                row = {"name": m_ln.group(1), "old_version": m_ln.group(2), "new_version": m_ln.group(3)}
+                all_parsed_rows.append(row)
+                if idx < 40:
+                    parsed_rows.append(row)
         enriched = build_structured_updates(parsed_rows, fetch_local_meta=bool(parsed_rows), cancel_event=cancel_event)
+
+        sec_class: dict[str, Any] = {}
+        try:
+            from .guardian import classify_pending_security_updates
+            rt_dir = runtime_dir
+            if rt_dir is None:
+                cand = Path.cwd() / ".runtime"
+                if cand.is_dir():
+                    rt_dir = cand
+            sec_class = classify_pending_security_updates(rt_dir, all_parsed_rows)
+        except Exception:
+            sec_class = {}
 
         summary_lines = [
             f"Salt okunur güncelleme denetimi ({method}): {len(pending_lines)} bekleyen paket güncellemesi bulundu.",
             f"• Çalışan çekirdek: {running_kernel or 'bilinmiyor'} | Kurulu çekirdekler: {', '.join(installed_kernels) or 'bilinmiyor'}",
             f"• Son pacman güncelleme kaydı: {last_upgrade or 'okunamadı'}",
         ]
+        if sec_class.get("summary_tr"):
+            summary_lines.append(f"• Güvenlik ayrımı: {sec_class['summary_tr']}")
         if enriched["reboot_required"]:
             summary_lines.append("• Yeniden başlatma: Gerekli (" + "; ".join(enriched["reboot_reasons"][:4]) + ")")
         elif enriched["session_restart_recommended"]:
@@ -4412,6 +4430,9 @@ class SystemOpsService:
             "running_kernel": running_kernel,
             "installed_kernels": installed_kernels,
             "last_upgrade_log": last_upgrade,
+            "security_classification": sec_class,
+            "confirmed_security_fixes": list(sec_class.get("confirmed_security_fixes") or []),
+            "security_sensitive_unverified": list(sec_class.get("security_sensitive_unverified") or []),
             "summary": "\n".join(summary_lines),
         }
 
@@ -5074,7 +5095,10 @@ class SystemOpsService:
                 idempotent=True,
                 timeout_s=28.0,
                 input_schema={"type": "object", "properties": {}, "additionalProperties": False},
-                handler=lambda p, ctx, h: self.check_updates(cancel_event=h.cancel_event),
+                handler=lambda p, ctx, h: self.check_updates(
+                    cancel_event=h.cancel_event,
+                    runtime_dir=getattr(ctx, "runtime_dir", None),
+                ),
                 source="system",
             ),
             CapabilitySpec(

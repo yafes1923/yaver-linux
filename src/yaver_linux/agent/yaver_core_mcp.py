@@ -124,6 +124,7 @@ _DISCOVERY_SYNONYMS = {
     "unins": "kaldi", "remov": "kaldi", "updat": "gunce", "upgra": "gunce", "searc": "ara", "find": "bul",
     "file": "dosya", "folde": "klaso", "windo": "pence", "scree": "ekran", "sourc": "kaynak", "brows": "taray",
     "downl": "indir", "verif": "dogru", "theme": "tema", "wallp": "duvar", "clean": "temiz",
+    "repor": "rapor", "secur": "guven", "vulne": "acik", "guard": "muhaf",
 }
 _DISCOVERY_STOPWORDS = frozenset({
     "bir", "ile", "icin", "ve", "veya", "bu", "su", "the", "and", "for", "with", "from", "to", "of", "a", "an",
@@ -134,6 +135,7 @@ _DISCOVERY_CATEGORY_ALIASES = {
     "masaustu": "desktop", "pencere": "desktop", "dosya": "files", "file": "files", "tarayici": "browser",
     "sistem": "system", "web": "web", "internet": "web", "hafiza": "memory", "otomasyon": "automation",
     "gorev": "automation", "tema": "kde", "video": "video",
+    "guvenlik": "guardian", "security": "guardian", "muhafiz": "guardian", "guardian": "guardian",
 }
 
 

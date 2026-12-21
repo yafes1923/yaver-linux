@@ -237,6 +237,26 @@ def uninstall_daemon_service(runtime_dir: Path) -> dict[str, Any]:
     return {"ok": True, "status": daemon_service_status(runtime_dir)}
 
 
+def evaluate_daemon_security_notifications(
+    guardian: Any,
+    *,
+    send_fn: Any = None,
+    now: Any = None,
+    workload_state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run headless security notification & fix-published evaluation while Yaver GUI is closed."""
+    if guardian is None:
+        return {"ok": False, "delivered": [], "deferred": [], "flushed": []}
+    try:
+        return guardian.evaluate_security_notifications(
+            send_fn=send_fn,
+            now=now,
+            workload_state=workload_state,
+        )
+    except Exception:
+        return {"ok": False, "delivered": [], "deferred": [], "flushed": []}
+
+
 def run_guardian_daemon(runtime_dir: Path, *, max_seconds: float | None = None) -> int:
     """Main loop of `yaver --guardian-daemon`."""
     from .guardian import GuardianService, format_alert_tr
@@ -279,8 +299,18 @@ def run_guardian_daemon(runtime_dir: Path, *, max_seconds: float | None = None) 
         title, body = format_alert_tr(finding)
         urgency = "critical" if finding.get("severity") == "critical" else "normal"
         try:
-            from .guardian import guardian_notification_key
-            send_kde_notification(title, body, urgency=urgency, replace_key=guardian_notification_key(finding))
+            from .guardian import guardian_notification_key, rule_domain
+            from .guardian_notifications import SECURITY_ALERT_CATEGORY
+            is_sec = rule_domain(str(finding.get("rule_id") or "")) == "security"
+            send_kde_notification(
+                title,
+                body,
+                urgency=urgency,
+                category=SECURITY_ALERT_CATEGORY if is_sec else "jarvis.guardian",
+                route_page="security" if is_sec else "health",
+                detail_id=str(finding.get("_issue_key") or finding.get("key") or finding.get("rule_id") or ""),
+                replace_key=guardian_notification_key(finding),
+            )
         except Exception:
             pass
 
@@ -295,6 +325,7 @@ def run_guardian_daemon(runtime_dir: Path, *, max_seconds: float | None = None) 
     last_scan_ts = 0.0
     last_feed_check_ts = 0.0
     last_sched_scan_check_ts = 0.0
+    last_notif_eval_ts = 0.0
     last_hb_ts = 0.0
     last_hb_sig: tuple[Any, ...] | None = None
 
@@ -424,18 +455,23 @@ def run_guardian_daemon(runtime_dir: Path, *, max_seconds: float | None = None) 
                             did_heavy = True
                         if desktop_side_effects_allowed() and not did_heavy:
                             from .guardian import refresh_package_coverage
-                            refresh_package_coverage(guardian.runtime_dir)
-                            did_heavy = True
+                            pkg_cov_res = refresh_package_coverage(guardian.runtime_dir)
+                            if not (isinstance(pkg_cov_res, dict) and pkg_cov_res.get("skipped")):
+                                did_heavy = True
                         elif desktop_side_effects_allowed():
                             # Defer extended coverage to next slot instead of piling onto the same tick
                             ran_or_not_due = False
                         if desktop_side_effects_allowed() and not did_heavy:
                             from .coverage_scanner import refresh_extended_coverage_cache
-                            refresh_extended_coverage_cache(base)
-                            did_heavy = True
+                            ext_cov_res = refresh_extended_coverage_cache(base)
+                            if not (isinstance(ext_cov_res, dict) and ext_cov_res.get("skipped")):
+                                did_heavy = True
                         if did_heavy:
                             first_deferred_feed_ts = None
                             next_heavy_slot_ts = time.monotonic() + _HEAVY_SLOT_GAP_S
+                            if cfg.get("enabled", True):
+                                evaluate_daemon_security_notifications(guardian)
+                                last_notif_eval_ts = time.monotonic()
                             gc.collect()
                     else:
                         ran_or_not_due = False
@@ -458,6 +494,11 @@ def run_guardian_daemon(runtime_dir: Path, *, max_seconds: float | None = None) 
                         last_sched_scan_check_ts = now - 510.0
                 except Exception:
                     last_sched_scan_check_ts = now
+
+            # Periodic security notification & deferred-queue flush (runs even while Yaver GUI is closed)
+            if cfg.get("enabled", True) and (now - last_notif_eval_ts) >= 60.0:
+                last_notif_eval_ts = now
+                evaluate_daemon_security_notifications(guardian)
 
             _write_heartbeat(force=False)
             # Responsive sleep in 1s slices for clean SIGTERM exit
