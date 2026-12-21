@@ -1593,6 +1593,7 @@ class AgentService(QObject):
         origin: TrustBoundary = TrustBoundary.USER,
         provider: str = "",
         answered: str = "",
+        is_followup: bool = True,
     ):
         """Merkezi Tam Yetki V3 görev kapsamı başlatır veya devam turunda korur."""
         eff_mode = mode if mode is not None else self._mode
@@ -1603,6 +1604,7 @@ class AgentService(QObject):
             origin=origin,
             provider=provider,
             answered=answered,
+            is_followup=is_followup,
         )
 
     def mark_injection_tainted(self, conversation_id: str, reason: str, *, provider: str = "") -> None:

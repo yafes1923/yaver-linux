@@ -173,6 +173,8 @@ class YaverToolRuntime(AgentRuntime):
             self._seen_image_source_urls.clear()
             self._seen_files.clear()
         self.mcp.clear_turn_records()
+        if hasattr(self.mcp, "_strategy_monitor") and self.mcp._strategy_monitor is not None:
+            self.mcp._strategy_monitor.reset()
 
     @property
     def pending_approvals(self) -> list[PendingToolApproval]:

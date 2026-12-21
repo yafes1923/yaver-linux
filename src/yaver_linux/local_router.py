@@ -20,7 +20,7 @@ import json
 import re
 from typing import Any
 
-from .local_system import classify_local_query
+from .local_system import classify_local_query, classify_local_time_date
 from .request_shape import analyze_request
 from .memory_store import fold
 
@@ -164,6 +164,12 @@ def classify_local_capability(
     # A multi-sentence task or one naming files/paths is read by the model when one is connected.
     if provider_connected and _is_compound_request(raw):
         return None
+
+    # 0. Plain local R0 time/date queries ("saat kaç", "bugün tarih ne", "ayın kaçı", "hangi gündeyiz")
+    # Evaluated before hardware/cleanup routes; cities/timezones/events/compounds always return None -> model.
+    td_match = classify_local_time_date(raw)
+    if td_match is not None:
+        return LocalRoute(capability=td_match[0], params=dict(td_match[1]), domain="system")
 
     # 1. Stored-memory recall & topic-filtered memory search (evaluated BEFORE _AI_ONLY_VERBS
     # because memory recall questions often mention past commands/errors like "klavye hatası"!)

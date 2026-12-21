@@ -468,6 +468,7 @@ class AuthorizationEngine:
         provider: str = "",
         ttl_seconds: float | None = None,
         answered: str = "",
+        is_followup: bool = True,
     ) -> TaskAuthorizationScope | None:
         """Yeni bir kullanıcı talimatı için görev kapsamlı yetki başlatır veya devam turunda mevcut geçerli kapsamı sürdürür."""
         if not origin.is_trusted_authorization_source:
@@ -478,14 +479,15 @@ class AuthorizationEngine:
         now = self.clock()
 
         with self._lock:
-            if cid and q and not is_continuation_instruction(q):
+            if cid and q and (not is_followup or not is_continuation_instruction(q)):
                 self._last_user_instruction_by_conversation[cid] = q[:MAX_INSTRUCTION]
 
             existing = self.active_scope(cid, mode=mode)
             # Devam / tekrar deneme turları ("devam et", "tekrar dene", "geçtim aç", "izin verdim")
             # aktif, iptal edilmemiş görev kapsamını korur (ve lekeli ise lekeli kalır!).
-            confirmed = _confirmed_question(q, answered) if mode is Mode.ROOT else ""
-            if existing is not None and (not q or is_continuation_instruction(q)):
+            # Bağımsız yeni görevde (`is_followup=False`) önceki kapsam devralınmaz.
+            confirmed = _confirmed_question(q, answered) if (mode is Mode.ROOT and is_followup) else ""
+            if is_followup and existing is not None and (not q or is_continuation_instruction(q)):
                 if confirmed and not existing.tainted:
                     existing.instruction_text = f"{existing.instruction_text[:2000]}{FOLLOW_UP_MARK}{confirmed}"[:MAX_INSTRUCTION]
                     self.store.save_scope(existing)
@@ -495,7 +497,7 @@ class AuthorizationEngine:
                 return None
 
             effective_instruction = q
-            if is_continuation_instruction(q) and cid:
+            if is_followup and is_continuation_instruction(q) and cid:
                 # Örneğin görev Sadece Öneri modunda verilip sonra Tam Yetki'ye geçilerek "geçtim aç"
                 # veya "tekrar dene" dendiyse güvenilir son kullanıcı görev talimatını devral.
                 prior = self._last_user_instruction_by_conversation.get(cid, "").strip()
@@ -503,11 +505,10 @@ class AuthorizationEngine:
                     effective_instruction = prior
 
             domains, prohibitions, hints = self._derive_domains_and_prohibitions(effective_instruction)
-            # Aynı konuşmada aktif, iptal edilmemiş bir Root kapsamı varsa ve yeni kullanıcı turu
-            # daha önce yetkilendirilen alanları açıkça yasaklamıyorsa (örn. "yayınlama", "silme"),
-            # önceki görev alanlarını ve hedef ipuçlarını koru; böylece "olur aç" veya
-            # "Tamam başlık ve içeriği de düzelt" gibi doğal devam turları yetkiyi sıfırlamaz.
-            if existing is not None and not existing.revoked and existing.conversation_id == (cid or "default"):
+            # Aynı konuşmada aktif, iptal edilmemiş bir Root kapsamı varsa ve bu tur takip turuysa
+            # (`is_followup=True`), önceki görev alanlarını ve hedef ipuçlarını koru;
+            # bağımsız yeni görevde (`is_followup=False`) asla önceki alan/ipucu/talimatı taşıma!
+            if is_followup and existing is not None and not existing.revoked and existing.conversation_id == (cid or "default"):
                 merged_domains = list(domains)
                 for dom in existing.allowed_domains:
                     if dom in merged_domains:

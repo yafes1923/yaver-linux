@@ -403,6 +403,7 @@ class YaverCoreMcpServer:
             self._turn_records.clear()
             self._turn_verified_actions.clear()
             self._turn_active_target.clear()
+            self._strategy_monitor.reset()
 
     @property
     def turn_verified_actions(self) -> list[dict[str, Any]]:
@@ -1453,8 +1454,11 @@ class YaverCoreMcpServer:
     def _select_waiter_locked(self, approval_id: str) -> _PendingMcpWaiter | None:
         if approval_id and approval_id in self._waiters:
             return self._waiters[approval_id]
-        if not approval_id and self._waiters:
-            return next(iter(self._waiters.values()))
+        if not approval_id:
+            active = [w for w in self._waiters.values() if not w.approval.resolved]
+            if len(active) == 1:
+                return active[0]
+            return None  # Fail-closed when multiple pending approvals exist without explicit approval_id
         return None
 
     def _deny_waiter_locked(self, waiter: _PendingMcpWaiter, reason: str) -> None:

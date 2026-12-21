@@ -449,7 +449,12 @@ class AppInstallService:
                 if wait_for_result:
                     return self._wait_for_install(clean, cancel_event)
                 self.gui_invoke(lambda: self.package_service.prepare("install", clean, "pacman", direct_polkit=False))
-            return {**source, "authorization_required": True, "executed": False}
+            return {
+                **source,
+                "authorization_required": True,
+                "awaiting_approval": not preview_only,
+                "executed": False,
+            }
 
         resolved_from = ""
         alternatives: list[dict[str, Any]] = []
@@ -575,6 +580,7 @@ class AppInstallService:
             "already_installed": False,
             "executed": False,
             "authorization_required": True,
+            "awaiting_approval": not preview_only,
             "package": clean,
             "resolved_from": resolved_from,
             "alternatives": [a["package"] for a in alternatives],
@@ -590,7 +596,7 @@ class AppInstallService:
                 f"• İndirme / Kurulum boyutu: {dl or '?'} / {inst_sz or '?'}\n"
                 f"• Bağımlılıklar: {deps[:200] or 'Yok'}\n"
                 f"{alt_line}"
-                f"• Güvenlik sınırı: Gerçek kurulum yalnızca Root modunda, Yaver penceresi odaktayken sesli/yazılı açık onay ('onaylıyorum') veya önizleme kartı onayı ve ardından KDE Polkit yetkilendirmesi (#632 yönetim yardımcısı + Snapper/Limine koruması) ile yapılır."
+                f"• Güvenlik sınırı: Gerçek kurulum yalnızca Root modunda uygulanır. İşlem kartından inceleyebilir ya da Yaver penceresi odaktayken sesli olarak onay verebilir veya iptal edebilirsin; ardından KDE Polkit yetkilendirmesi (#632 yönetim yardımcısı + Snapper/Limine koruması) açılır."
             ),
         }
 
@@ -750,9 +756,8 @@ class AppInstallService:
             lines.append(f"  + {len(changes) - 20} paket daha (tam liste işlem kartında).")
         if ui_card_triggered:
             lines.append(
-                "• Onay kartı sohbette açıldı: Root modunda devam etmek için Yaver penceresi odaktayken "
-                "doğrudan sesli/yazılı 'onaylıyorum' veya 'güncellemeyi başlat' diyebilir ya da karttan "
-                "'İncele ve onayla' düğmesini kullanabilirsin; ardından KDE Polkit şifre ekranı açılır."
+                "• Onay kartı sohbette açıldı: İşlem kartından inceleyebilir ya da sesli olarak onay verebilir "
+                "veya iptal edebilirsin; onay sonrasında KDE Polkit şifre ekranı açılır."
             )
 
         return {
@@ -760,6 +765,7 @@ class AppInstallService:
             "verified": True,
             "executed": False,
             "authorization_required": True,
+            "awaiting_approval": not read_only_requested,
             "ui_approval_card_opened": ui_card_triggered,
             "distro": distro,
             "package_manager": "pacman",
@@ -1351,6 +1357,7 @@ class AppInstallService:
             "verified": True,
             "executed": False,
             "authorization_required": normalized_mode == "Root",
+            "awaiting_approval": normalized_mode == "Root",
             "ui_approval_card_opened": ui_card_opened,
             "provider": provider,
             "scope": scope,
@@ -1406,6 +1413,7 @@ class AppInstallService:
                 "verified": True,
                 "executed": False,
                 "authorization_required": normalized_mode == "Root",
+                "awaiting_approval": normalized_mode == "Root",
                 "ui_approval_card_opened": ui_card,
                 "provider": "flatpak",
                 "scope": scope,

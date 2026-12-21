@@ -896,6 +896,7 @@ class CodexAppServerRuntime(AgentRuntime):
             self._seen_image_urls.clear()
             self._seen_image_source_urls.clear()
             self._seen_file_paths.clear()
+            self._strategy_monitor.reset()
 
     @property
     def pending_approvals(self) -> list[PendingToolApproval]:
@@ -1229,8 +1230,11 @@ class CodexAppServerRuntime(AgentRuntime):
     def _select_pending_locked(self, approval_id: str) -> PendingToolApproval | None:
         if approval_id and approval_id in self._pending_approvals:
             return self._pending_approvals[approval_id]
-        if not approval_id and self._pending_approvals:
-            return next(iter(self._pending_approvals.values()))
+        if not approval_id:
+            active = [a for a in self._pending_approvals.values() if not a.resolved]
+            if len(active) == 1:
+                return active[0]
+            return None  # Fail-closed when multiple pending approvals exist without explicit approval_id
         return None
 
     def _resolve_denial_locked(self, approval: PendingToolApproval, message: str) -> None:

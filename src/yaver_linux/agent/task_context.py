@@ -1282,6 +1282,9 @@ def _default_context_doc(conversation_id: str, user_scope: str) -> dict[str, Any
         "authorization_boundaries": {},
         "completed_side_effects": [],
         "expected_result": "",
+        "active_task_id": "",
+        "active_task_closed": False,
+        "archived_tasks": [],
         "continuation_state": {
             "run_id": "",
             "status": "idle",
@@ -1294,6 +1297,28 @@ def _default_context_doc(conversation_id: str, user_scope: str) -> dict[str, Any
             "auto_replay_allowed": False,
         },
     }
+
+
+def _checkpoint_goals_match(prev_goal: str, new_goal: str) -> bool:
+    """Return True when two checkpoint/task goals refer to the same task (or either is empty)."""
+    a_raw = str(prev_goal or "").strip()
+    b_raw = str(new_goal or "").strip()
+    if not a_raw or not b_raw:
+        return True
+    from ..memory_store import fold as _fold
+
+    a = _fold(a_raw)
+    b = _fold(b_raw)
+    if a == b or a in b or b in a:
+        return True
+    toks_a = {t for t in re.findall(r"[a-z0-9]{3,}", a)}
+    toks_b = {t for t in re.findall(r"[a-z0-9]{3,}", b)}
+    if not toks_a or not toks_b:
+        return a == b
+    common = toks_a & toks_b
+    overlap_min = len(common) / min(len(toks_a), len(toks_b))
+    jaccard = len(common) / len(toks_a | toks_b)
+    return overlap_min >= 0.5 or jaccard >= 0.4
 
 
 class TaskContextStore:
@@ -1602,6 +1627,7 @@ class TaskContextStore:
         doc["unresolved_questions"] = list(doc.get("unresolved_questions") or [])[-MAX_QUESTIONS:]
         doc["verification_evidence"] = list(doc.get("verification_evidence") or [])[-MAX_VERIFICATIONS:]
         doc["completed_side_effects"] = list(dict.fromkeys(doc.get("completed_side_effects") or []))[-MAX_SIDE_EFFECTS:]
+        doc["archived_tasks"] = list(doc.get("archived_tasks") or [])[-3:]
 
         now = time.time()
         doc["updated_at"] = now
@@ -1653,6 +1679,7 @@ class TaskContextStore:
         request: str,
         mode: str,
         workspace_root: str = "",
+        new_task: bool = False,
     ) -> None:
         cid = str(conversation_id or "").strip()
         if not cid:
@@ -1663,14 +1690,59 @@ class TaskContextStore:
             conn = self._connect()
             try:
                 doc = self._load_unlocked(conn, cid)
+                prev_status = str((doc.get("continuation_state") or {}).get("status") or "").strip().lower()
+                prev_closed = bool(doc.get("active_task_closed")) or prev_status in ("completed", "cancelled")
+                has_pending_collab = bool(
+                    isinstance(doc.get("pending_collaboration"), dict) and doc["pending_collaboration"].get("kind")
+                )
+                from .continuation import is_continue_command
+
+                explicit_cont = bool(request) and (is_continue_command(request) or is_task_continuation(request))
+                should_start_new_task = bool(new_task) or (
+                    prev_closed and not has_pending_collab and not explicit_cont
+                )
+
+                new_cons = extract_user_constraints(request)
+                if should_start_new_task:
+                    prev_goal = str((doc.get("objectives") or [""])[-1] or "").strip()[:160]
+                    if prev_goal or doc.get("verified_actions") or doc.get("completed_subtasks"):
+                        archived = list(doc.get("archived_tasks") or [])
+                        archived.append({
+                            "task_id": str(
+                                doc.get("active_task_id")
+                                or (doc.get("continuation_state") or {}).get("run_id")
+                                or ""
+                            )[:64],
+                            "goal": prev_goal,
+                            "status": prev_status or "completed",
+                            "closed_at": now,
+                            "verified_actions_count": len(doc.get("verified_actions") or []),
+                            "completed_subtasks": list(doc.get("completed_subtasks") or [])[-4:],
+                        })
+                        doc["archived_tasks"] = archived[-3:]
+                    doc["active_task_id"] = f"task-{uuid.uuid4().hex[:10]}"
+                    doc["active_task_closed"] = False
+                    # Do NOT bleed previous task's active execution fields into the new independent task
+                    doc["verified_actions"] = []
+                    doc["active_target"] = {}
+                    doc["user_corrections"] = []
+                    doc["completed_subtasks"] = []
+                    doc["pending_subgoals"] = []
+                    doc["pending_collaboration"] = {}
+                    doc["failed_attempts"] = []
+                    doc["constraints"] = list(new_cons)
+                else:
+                    if not doc.get("active_task_id"):
+                        doc["active_task_id"] = f"task-{uuid.uuid4().hex[:10]}"
+                    doc["active_task_closed"] = False
+                    if new_cons:
+                        doc["constraints"] = _merge_constraints(list(doc.get("constraints") or []), new_cons)
+
                 if clean_req:
                     objs = list(doc.get("objectives") or [])
                     if not objs or objs[-1] != clean_req:
                         objs.append(clean_req)
                     doc["objectives"] = objs
-                new_cons = extract_user_constraints(request)
-                if new_cons:
-                    doc["constraints"] = _merge_constraints(list(doc.get("constraints") or []), new_cons)
                 doc["continuation_state"] = {
                     "run_id": str(run_id or "")[:60],
                     "status": "in_progress",
@@ -2011,6 +2083,17 @@ class TaskContextStore:
 
                 if expected_result:
                     doc["expected_result"] = sanitize_context_text(expected_result, max_len=200)[0]
+
+                if not doc.get("active_task_id"):
+                    doc["active_task_id"] = f"task-{uuid.uuid4().hex[:10]}"
+                has_open_collab = bool(
+                    isinstance(doc.get("pending_collaboration"), dict) and doc["pending_collaboration"].get("kind")
+                )
+                if persisted_status in ("completed", "cancelled") and not has_open_collab:
+                    doc["active_task_closed"] = True
+                    doc["pending_subgoals"] = []
+                else:
+                    doc["active_task_closed"] = False
 
                 doc["continuation_state"] = {
                     "run_id": str(run_id or "")[:60],
@@ -2701,6 +2784,15 @@ class TaskContextStore:
                     except Exception as exc:
                         self._record_error("save_checkpoint_prev_json", exc, conversation_id=cid)
 
+                incoming_goal_clean, _ = sanitize_checkpoint_text(goal, max_len=280)
+                prev_goal_str = str(prev_doc.get("goal") or "").strip()
+                if prev_doc and incoming_goal_clean and prev_goal_str and not _checkpoint_goals_match(prev_goal_str, incoming_goal_clean):
+                    # Goal clearly belongs to a different task: isolate completely and never merge old steps/artifacts/side-effects
+                    cp_id = f"cp-{uuid.uuid4().hex[:12]}"
+                    prev_doc = {}
+                    created_at = now
+                    prev_attempts = 0
+
                 clean_goal, _ = sanitize_checkpoint_text(goal or str(prev_doc.get("goal") or ""), max_len=280)
                 norm_provider = str(provider or prev_doc.get("provider") or "").strip()[:48]
                 norm_mode = str(mode or prev_doc.get("mode") or "").strip().lower()[:32]
@@ -3357,6 +3449,7 @@ class TaskContextStore:
         now: float | None = None,
         max_chars: int = 4200,
         compact: bool = False,
+        task_relation: str = "",
     ) -> tuple[str, dict[str, Any]]:
         """Build a bounded, freshness-tagged, UntrustedContent-wrapped structured context block for model reasoning.
 
@@ -3509,6 +3602,41 @@ class TaskContextStore:
         unresolved_out = list(doc.get("unresolved_questions") or [])[-3:]
         pending_subgoals_out = list(doc.get("pending_subgoals") or [])[-3:]
 
+        from .continuation import is_continue_command
+
+        rel_norm = str(task_relation or "").strip().lower()
+        doc_status = str((doc.get("continuation_state") or {}).get("status") or "").strip().lower()
+        active_task_closed = (
+            bool(doc.get("active_task_closed")) or doc_status in ("completed", "cancelled")
+        ) and not bool(pending_collab_out)
+        if rel_norm == "new_independent_task":
+            is_new_independent = True
+        elif rel_norm in ("active_task_followup", "approval_reply"):
+            is_new_independent = False
+        else:
+            is_new_independent = bool(
+                active_task_closed
+                and not wants_fresh_recheck
+                and not wants_reuse
+                and not is_continue_command(current_request)
+                and not is_task_continuation(current_request)
+            )
+
+        if is_new_independent:
+            # Closed previous task's execution state must NEVER leak as active context of a new independent task
+            verified_actions_out = []
+            active_target_out = {}
+            user_corrections_out = []
+            pending_subgoals_out = []
+            completed_subtasks_out: list[str] = []
+            intent_hint = "new_independent_task"
+        else:
+            completed_subtasks_out = list(doc.get("completed_subtasks") or [])[-8:]
+            intent_hint = (
+                "recheck_live_state" if wants_fresh_recheck
+                else ("reuse_verified_context_if_fresh" if wants_reuse else "contextual_continuation")
+            )
+
         if compact:
             # Lean grounding for warm provider sessions: durable objectives/constraints/corrections/
             # verified actions PLUS created_artifacts, relevant_files, and pending collaboration.
@@ -3525,6 +3653,7 @@ class TaskContextStore:
                 or pending_subgoals_out
                 or artifacts_out
                 or relevant_files_out
+                or is_new_independent
             ):
                 return "", {
                     "has_context": False,
@@ -3535,10 +3664,7 @@ class TaskContextStore:
                 }
             payload = {
                 "conversation_id": str(conversation_id)[:16],
-                "intent_hint": (
-                    "recheck_live_state" if wants_fresh_recheck
-                    else ("reuse_verified_context_if_fresh" if wants_reuse else "contextual_continuation")
-                ),
+                "intent_hint": intent_hint,
                 "objectives": list(doc.get("objectives") or [])[-3:],
                 "constraints": list(doc.get("constraints") or [])[-8:],
                 "user_corrections": user_corrections_out[-6:],
@@ -3559,10 +3685,7 @@ class TaskContextStore:
         else:
             payload = {
                 "conversation_id": str(conversation_id)[:16],
-                "intent_hint": (
-                    "recheck_live_state" if wants_fresh_recheck
-                    else ("reuse_verified_context_if_fresh" if wants_reuse else "contextual_continuation")
-                ),
+                "intent_hint": intent_hint,
                 "objectives": list(doc.get("objectives") or [])[-6:],
                 "constraints": list(doc.get("constraints") or [])[-10:],
                 "user_corrections": user_corrections_out,
@@ -3578,9 +3701,9 @@ class TaskContextStore:
                     for k in ("status", "outcome_class", "note_tr", "auto_replay_allowed")
                     if doc.get("continuation_state", {}).get(k) not in (None, "")
                 },
-                "completed_subtasks": list(doc.get("completed_subtasks") or [])[-8:],
-                "pending_subgoals": list(doc.get("pending_subgoals") or [])[-6:],
-                "failed_attempts": list(doc.get("failed_attempts") or [])[-6:],
+                "completed_subtasks": completed_subtasks_out,
+                "pending_subgoals": pending_subgoals_out,
+                "failed_attempts": [] if is_new_independent else list(doc.get("failed_attempts") or [])[-6:],
                 "unresolved_questions": list(doc.get("unresolved_questions") or [])[-6:],
                 "pending_collaboration": pending_collab_out,
                 "verified_findings": findings_out,

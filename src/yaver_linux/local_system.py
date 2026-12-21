@@ -4,6 +4,7 @@ Strictly read-only (R0). Never fabricates missing sensor values.
 Explicitly distinguishes installed local versions from online latest-release queries,
 and distinguishes missing fan sensors from 0 RPM readings.
 """
+from datetime import datetime
 import json
 import os
 import platform
@@ -12,6 +13,72 @@ import socket
 import subprocess
 
 from .memory_store import fold
+
+_TR_MONTHS: tuple[str, ...] = (
+    '', 'Ocak', 'Şubat', 'Mart', 'Nisan', 'Mayıs', 'Haziran',
+    'Temmuz', 'Ağustos', 'Eylül', 'Ekim', 'Kasım', 'Aralık',
+)
+_TR_WEEKDAYS: tuple[str, ...] = (
+    'Pazartesi', 'Salı', 'Çarşamba', 'Perşembe', 'Cuma', 'Cumartesi', 'Pazar',
+)
+
+_LOCAL_TIME_RE = re.compile(
+    r'^(?:(?:su\s+an|simdi|acaba|lutfen|bana)\s+){0,3}'
+    r'(?:saat\s+kac(?:\s+oldu)?|saat\s+nedir|saati\s+soyle(?:r\s+misin)?)'
+    r'(?:\s+(?:su\s+an|simdi|acaba|lutfen|soyler\s+misin|soyle|oldu)){0,2}$'
+)
+_LOCAL_DATE_RE = re.compile(
+    r'^(?:(?:acaba|lutfen|bana|su\s+an|simdi)\s+){0,2}'
+    r'(?:'
+    r'(?:bugun\s+)?tarih\s+(?:ne|nedir|kac)|'
+    r'bugunun\s+tarihi(?:\s+(?:ne|nedir|kac))?|'
+    r'(?:bugun\s+)?ayin\s+(?:kaci|kacindayiz|kacinci\s+gunu)|'
+    r'(?:bugun\s+)?hangi\s+(?:gun|gundeyiz|aydayiz)|'
+    r'(?:bugun\s+)?gunlerden\s+(?:ne|nedir|hangi\s+gun)|'
+    r'bugun\s+(?:ne\s+gunu|kaci)'
+    r')'
+    r'(?:\s+(?:acaba|lutfen|soyler\s+misin|soyle)){0,2}$'
+)
+_LOCAL_DATETIME_RE = re.compile(
+    r'^(?:(?:acaba|lutfen|bana|su\s+an|simdi|bugun)\s+){0,2}'
+    r'(?:tarih\s+ve\s+saat|saat\s+ve\s+tarih)'
+    r'(?:\s+(?:ne|nedir|kac))?'
+    r'(?:\s+(?:acaba|lutfen|soyler\s+misin|soyle)){0,2}$'
+)
+
+
+def classify_local_time_date(text: str):
+    """Strictly match plain local R0 Turkish time/date questions; defer cities/timezones/events/compounds to model."""
+    if not text or not isinstance(text, str):
+        return None
+    raw = text.strip()
+    if not raw or len(raw) > 80 or raw.count('?') >= 2:
+        return None
+    no_prefix = re.sub(r'(?i)^yaver[, ]+', '', raw).strip()
+    if any(sep in no_prefix for sep in (',', ';', ':')):
+        return None
+    q = fold(no_prefix).replace("'", '').replace('’', '').strip(' ?!.,')
+    if not q:
+        return None
+    if _LOCAL_TIME_RE.match(q):
+        return ('system.local', {'aspect': 'time'})
+    if _LOCAL_DATE_RE.match(q):
+        return ('system.local', {'aspect': 'date'})
+    if _LOCAL_DATETIME_RE.match(q):
+        return ('system.local', {'aspect': 'datetime'})
+    return None
+
+
+def format_local_datetime(aspect: str, now: datetime | None = None) -> str:
+    """Format local system time/date in natural Turkish without depending on OS locale."""
+    dt = now if now is not None else datetime.now()
+    if aspect == 'time':
+        return f"Saat {dt.strftime('%H:%M')}."
+    if aspect == 'date':
+        return f"Bugün {dt.day} {_TR_MONTHS[dt.month]} {dt.year} {_TR_WEEKDAYS[dt.weekday()]}."
+    if aspect == 'datetime':
+        return f"Bugün {dt.day} {_TR_MONTHS[dt.month]} {dt.year} {_TR_WEEKDAYS[dt.weekday()]}, saat {dt.strftime('%H:%M')}."
+    raise ValueError('Desteklenmeyen yerel zaman/tarih sorgusu.')
 
 
 def _assess_temp(
@@ -83,6 +150,7 @@ VALID_ASPECTS = frozenset({
     'gpu_temp', 'gpu_usage', 'gpu_info',
     'ram', 'disk', 'fans', 'temps',
     'os_desktop', 'kernel', 'network', 'summary', 'security',
+    'time', 'date', 'datetime',
 })
 
 MAX_COMPOUND_ASPECTS = 3
@@ -225,6 +293,11 @@ def classify_local_query(text: str, _compound: bool = True):
 
     if _SECURITY_INTENT_RE.search(q):
         return ('system.local', {'aspect': 'security'})
+
+    # 0. Plain local time/date queries (zero-LLM, R0; cities/timezones/events/compounds always defer to model)
+    time_date = classify_local_time_date(raw_q)
+    if time_date is not None:
+        return time_date
 
     if _compound and not re.search(
         r'\b(?:sistem\s+durum\w*|sistem\s+saglig\w*|sistem\s+ozet\w*|genel\s+(?:sistem|donanim)\s+\w+)\b', q
@@ -406,6 +479,9 @@ def execute_local_query(aspect: str) -> str:
         return '\n'.join(execute_local_query(part) for part in aspect.split('+'))
     if aspect not in VALID_ASPECTS:
         raise ValueError('Desteklenmeyen yerel sistem sorgusu.')
+
+    if aspect in ('time', 'date', 'datetime'):
+        return format_local_datetime(aspect)
 
     import psutil
     from .telemetry import TelemetryReader

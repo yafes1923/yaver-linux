@@ -2392,10 +2392,10 @@ class StreamingSpeechSegmenter:
                 cur = cur[cut:].lstrip()
                 continue
 
-            # For the very first spoken segment, if the opening sentence runs past 110 chars
+            # For the very first spoken segment, if the opening sentence runs past 75 chars
             # without a period yet, split early at a meaningful comma/colon/semicolon boundary
             # so audible TTS starts promptly instead of waiting for a 260-char wall.
-            if self._emitted_count == 0 and len(cur) >= 110:
+            if self._emitted_count == 0 and len(cur) >= 75:
                 window = cur[:min(len(cur), self._max)]
                 clause_cut = max(window.rfind(mark) + 1 for mark in (", ", "; ", ": "))
                 if clause_cut >= 32:

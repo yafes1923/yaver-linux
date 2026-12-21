@@ -194,9 +194,41 @@ def family(capability: str) -> str:
     return _FAMILY_BY_PREFIX.get(prefix, prefix)
 
 
+def _is_preview_or_awaiting_approval(record: RuntimeToolRecord) -> bool:
+    """True for preview/approval-card tool calls that did NOT mutate the system yet."""
+    data = record.data if isinstance(record.data, dict) else {}
+    if data.get("executed") is False:
+        return True
+    return any(
+        bool(data.get(flag))
+        for flag in (
+            "awaiting_approval",
+            "awaiting_authorization",
+            "authorization_required",
+            "ui_approval_card_opened",
+            "requires_approval",
+        )
+    )
+
+
+def _record_approval_status(record: RuntimeToolRecord) -> str:
+    """Return 'awaiting_approval' or 'awaiting_authorization' when a tool call opened/paused for confirmation."""
+    data = record.data if isinstance(record.data, dict) else {}
+    if (
+        data.get("awaiting_approval")
+        or data.get("ui_approval_card_opened")
+        or data.get("requires_approval")
+        or (data.get("authorization_required") and data.get("executed") is False)
+    ):
+        return "awaiting_approval"
+    if data.get("awaiting_authorization") or data.get("authorization_required"):
+        return "awaiting_authorization"
+    return ""
+
+
 @dataclass
 class TurnOutcome:
-    status: str  # completed | failed | declined
+    status: str  # completed | awaiting_approval | awaiting_authorization | failed | declined
     unresolved: list[RuntimeToolRecord] = field(default_factory=list)
     superseded: list[RuntimeToolRecord] = field(default_factory=list)
     denied: list[RuntimeToolRecord] = field(default_factory=list)
@@ -237,6 +269,7 @@ class TurnOutcome:
         ledger: Any | None = None,
         strategy_monitor: Any | None = None,
         interruption_reason: str = "",
+        current_goal: str = "",
     ) -> dict[str, Any]:
         """Build a factual, user-facing transparency summary from this `TurnOutcome`."""
         return build_task_transparency_summary(
@@ -251,6 +284,7 @@ class TurnOutcome:
             ledger=ledger,
             strategy_monitor=strategy_monitor,
             interruption_reason=interruption_reason,
+            current_goal=current_goal,
         )
 
 
@@ -388,7 +422,16 @@ def assess_turn_outcome(
         unresolved.append(r)
 
     no_tool_succeeded = bool(executed) and not any(r.ok for r in executed)
-    status = "failed" if (unresolved or no_tool_succeeded) else "completed"
+    if unresolved or no_tool_succeeded:
+        status = "failed"
+    else:
+        approval_statuses = [_record_approval_status(r) for r in executed if r.ok]
+        if "awaiting_approval" in approval_statuses:
+            status = "awaiting_approval"
+        elif "awaiting_authorization" in approval_statuses:
+            status = "awaiting_authorization"
+        else:
+            status = "completed"
     for idx, record in enumerate(recs):
         if not record.denied and is_read_only(record.capability) and failed_observation(record):
             later = recs[idx + 1:]
@@ -400,7 +443,7 @@ def assess_turn_outcome(
             # successful tool call (same family or verified progress) and the turn finished with zero unresolved items.
             fam_rec = family(record.capability)
             alt_recovered = (
-                status == "completed"
+                status in ("completed", "awaiting_approval", "awaiting_authorization")
                 and not unresolved
                 and any(
                     not other.denied and other.ok and (
@@ -412,7 +455,10 @@ def assess_turn_outcome(
             )
             if same_recovered or alt_recovered:
                 superseded.append(record)
-    completed_changes = sum(1 for _, r in executed_changes if r.ok and r not in unresolved and r not in superseded)
+    completed_changes = sum(
+        1 for _, r in executed_changes
+        if r.ok and r not in unresolved and r not in superseded and not _is_preview_or_awaiting_approval(r)
+    )
     return TurnOutcome(status=status, unresolved=unresolved, superseded=superseded, denied=denied,
                        no_tool_succeeded=no_tool_succeeded, completed_changes=completed_changes)
 
@@ -448,6 +494,9 @@ _TRANSPARENCY_STATUS_LABELS_TR: dict[str, str] = {
     "failed": "Tamamlanamadı",
     "declined": "Onaylanmadı",
     "cancelled": "İptal edildi",
+    "awaiting_approval": "Onay bekliyor",
+    "awaiting_authorization": "Yetkilendirme bekleniyor",
+    "running": "Çalışıyor",
 }
 
 
@@ -463,6 +512,7 @@ class TaskTransparencySummary:
     artifacts_created: list[dict[str, Any]] = field(default_factory=list)
     alternatives_tried: list[dict[str, Any]] = field(default_factory=list)
     can_resume: bool = False
+    show_resume_actions: bool = False
     resume_hint: str = ""
     has_side_effects: bool = False
     side_effects_summary: list[str] = field(default_factory=list)
@@ -479,6 +529,7 @@ class TaskTransparencySummary:
             "artifacts_created": [dict(a) for a in self.artifacts_created],
             "alternatives_tried": [dict(a) for a in self.alternatives_tried],
             "can_resume": bool(self.can_resume),
+            "show_resume_actions": bool(self.show_resume_actions),
             "resume_hint": self.resume_hint,
             "has_side_effects": bool(self.has_side_effects),
             "side_effects_summary": list(self.side_effects_summary),
@@ -518,6 +569,7 @@ def build_task_transparency_summary(
     ledger: Any | None = None,
     strategy_monitor: Any | None = None,
     interruption_reason: str = "",
+    current_goal: str = "",
 ) -> dict[str, Any]:
     """Build a truthful, real-data task transparency summary for UI & chat reporting.
 
@@ -528,6 +580,7 @@ def build_task_transparency_summary(
     from ..plain_turkish import humanize_capability
     from ..safety_constitution import _CREDENTIAL_PATH_RE
     from .task_context import (
+        _checkpoint_goals_match,
         _infer_artifact_kind,
         build_user_recovery_options,
         classify_side_effect_kind,
@@ -541,14 +594,23 @@ def build_task_transparency_summary(
     if eff_outcome is None and recs:
         eff_outcome = assess_turn_outcome(recs, is_read_only=ro_fn)
 
-    cp = checkpoint if isinstance(checkpoint, dict) else None
+    raw_cp = checkpoint if isinstance(checkpoint, dict) else None
+    active_goal = str(current_goal or "").strip() or str(getattr(ledger, "user_prompt", "") or "").strip()
+    cp_matches_turn = True
+    if raw_cp is not None and active_goal and str(raw_cp.get("goal") or "").strip():
+        cp_matches_turn = _checkpoint_goals_match(str(raw_cp.get("goal") or ""), active_goal)
+    cp = raw_cp if cp_matches_turn else None
     cp_id = str((cp or {}).get("checkpoint_id") or "")
 
-    # 1. Determine real status (never upgrade an incomplete/failed turn to completed)
+    # 1. Determine real status (never upgrade an incomplete/failed turn to completed;
+    # never downgrade awaiting_approval / awaiting_authorization / running to partial)
     eff_status = str(status or "").strip().lower()
     if not eff_status:
-        if cp and str(cp.get("status") or "").strip().lower() in (
+        if eff_outcome is not None and eff_outcome.status in ("awaiting_approval", "awaiting_authorization"):
+            eff_status = eff_outcome.status
+        elif cp and str(cp.get("status") or "").strip().lower() in (
             "interrupted", "paused", "partial", "cancelled", "failed", "completed",
+            "awaiting_approval", "awaiting_authorization", "running",
         ):
             eff_status = str(cp.get("status") or "").strip().lower()
         elif eff_outcome is not None:
@@ -776,7 +838,7 @@ def build_task_transparency_summary(
                 _add_se(f"Dosya yazıldı: {wf_name}")
 
     for r in recs:
-        if r.denied or not r.ok or ro_fn(r.capability):
+        if r.denied or not r.ok or ro_fn(r.capability) or _is_preview_or_awaiting_approval(r):
             continue
         kind = classify_side_effect_kind(r.capability)
         if kind in ("write", "send", "install", "publish", "delete", "modify"):
@@ -792,14 +854,30 @@ def build_task_transparency_summary(
 
     # 6. Resume eligibility & honest Turkish resume hint (grounded in checkpoint preconditions when available)
     can_resume = False
+    show_resume_actions = False
     resume_hint = ""
     recovery_options: list[dict[str, Any]] = []
 
     if eff_status == "completed":
         can_resume = False
+        show_resume_actions = False
+        resume_hint = ""
+    elif eff_status in ("awaiting_approval", "awaiting_authorization"):
+        can_resume = False
+        show_resume_actions = False
+        recovery_options = []
+        resume_hint = (
+            "İşlem kartından onay verdiğinizde devam eder."
+            if eff_status == "awaiting_approval"
+            else "Sistem yetkilendirmesi tamamlandığında işlem devam eder."
+        )
+    elif eff_status == "running":
+        can_resume = False
+        show_resume_actions = False
         resume_hint = ""
     elif eff_status == "cancelled":
         can_resume = False
+        show_resume_actions = False
         resume_hint = "Görev iptal edildi; mevcut dosyalar korunur, otomatik devam ettirilmez."
     elif cp is not None:
         report = precondition_report or verify_resume_preconditions(cp)
@@ -809,6 +887,7 @@ def build_task_transparency_summary(
             interruption_reason=interruption_reason or str(cp.get("interruption_reason") or ""),
         )
         can_resume = bool(rec_opts.get("can_resume", False))
+        show_resume_actions = can_resume
         recovery_options = list(rec_opts.get("options") or [])
         if can_resume:
             parts: list[str] = []
@@ -825,10 +904,12 @@ def build_task_transparency_summary(
             resume_hint = blocking[0] if blocking else "Kontrol noktası şu an doğrudan devam için uygun değil."
     elif eff_status == "declined":
         can_resume = True
+        show_resume_actions = True
         resume_hint = "İşlem kullanıcı onayı olmadan çalıştırılmadı; onay verdiğinizde devam edilebilir."
     else:
         # Partial / interrupted / paused / failed without a persisted checkpoint object
         can_resume = bool(remaining_steps or eff_status in ("partial", "interrupted", "paused"))
+        show_resume_actions = can_resume
         if can_resume:
             if artifacts_created:
                 resume_hint = (
@@ -852,6 +933,7 @@ def build_task_transparency_summary(
         artifacts_created=artifacts_created,
         alternatives_tried=alternatives_tried[:8],
         can_resume=can_resume,
+        show_resume_actions=show_resume_actions,
         resume_hint=resume_hint,
         has_side_effects=has_side_effects,
         side_effects_summary=side_effects_summary[:8],

@@ -204,6 +204,24 @@ def compute_dynamic_continuation_budget(
     return max(0, min(budget, cap))
 
 
+_APPROVAL_PENDING_FLAGS = (
+    "requires_approval",
+    "awaiting_approval",
+    "authorization_required",
+    "awaiting_authorization",
+    "ui_approval_card_opened",
+)
+
+
+def _record_awaits_approval(rec: Any) -> bool:
+    if getattr(rec, "denied", False):
+        return False
+    data = getattr(rec, "data", None)
+    if not isinstance(data, dict):
+        return False
+    return any(bool(data.get(flag)) for flag in _APPROVAL_PENDING_FLAGS)
+
+
 def _record_has_genuine_blocker(rec: Any) -> bool:
     if getattr(rec, "denied", False):
         return True
@@ -214,6 +232,9 @@ def _record_has_genuine_blocker(rec: Any) -> bool:
             "requires_screen_share",
             "requires_approval",
             "awaiting_approval",
+            "authorization_required",
+            "awaiting_authorization",
+            "ui_approval_card_opened",
             "deferred_due_to_active_game",
             "user_takeover",
             "captcha_detected",
@@ -252,6 +273,8 @@ def assess_turn_completion(
         return ContinuationDecision(should_continue=False, reason="no_tools_used")
 
     text = str(answer or "").strip()
+    if any(_record_awaits_approval(r) for r in rt_records):
+        return ContinuationDecision(should_continue=False, blocker_detected=True, reason="awaiting_approval")
     if any(_record_has_genuine_blocker(r) for r in rt_records):
         return ContinuationDecision(should_continue=False, blocker_detected=True, reason="tool_blocker")
 
@@ -618,8 +641,167 @@ _METHOD_FAMILIES: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
-_PENDING_USER_FLAGS = ("requires_portal_consent", "requires_screen_share", "requires_approval", "awaiting_approval",
-                       "deferred_due_to_active_game", "user_takeover")
+_PENDING_USER_FLAGS = (
+    "requires_portal_consent",
+    "requires_screen_share",
+    "requires_approval",
+    "awaiting_approval",
+    "authorization_required",
+    "awaiting_authorization",
+    "ui_approval_card_opened",
+    "deferred_due_to_active_game",
+    "user_takeover",
+)
+
+
+@dataclass(frozen=True)
+class TurnRelation:
+    """Relationship between an incoming user utterance and the prior task lifecycle."""
+
+    kind: str  # "cancel" | "approval_reply" | "active_task_followup" | "new_independent_task"
+    reason: str
+    explicit_continuation: bool = False
+    anaphoric: bool = False
+
+
+_REDIRECT_PREFIX_RE = re.compile(r"^\s*y[öo]nlendir\s*:", re.IGNORECASE)
+_CANCEL_UTTERANCE_RE = re.compile(
+    r"^\s*(?:(?:yaver|tamam|hay[ıi]r|yok|l[üu]tfen|art[ıi]k|hadi)\s*[, ]*\s*){0,2}"
+    r"(?:(?:g[öo]revi|i[şs]lemi|bunu|onu|[şs]unu)\s+)?"
+    r"(?:iptal(?:\s+et\w*)?|vazge[çc](?:tim|iyorum|elim)?|durdur\w*|dur\b|b[ıi]rak(?:\s+(?:bunu|onu|[şs]unu|gitsin))?|"
+    r"bo[şs]ver\w*|gerek\s+yok|yapma(?:\s+art[ıi]k)?|istemiyorum|cancel|stop|abort)"
+    r"(?:\s+(?:bunu|onu|[şs]unu|i[şs]lemi|g[öo]revi|l[üu]tfen|art[ıi]k|tamam|yaver)){0,2}\s*[.!?…]*\s*$",
+    re.IGNORECASE,
+)
+_APPROVAL_OR_CHOICE_REPLY_RE = re.compile(
+    r"^\s*(?:(?:yaver|tamam|peki|olur)\s*[, ]*\s*)?"
+    r"(?:"
+    r"evet(?:\s+(?:onayl[ıi]yorum|onayla|yap|ba[şs]lat|devam(?:\s+et)?|olur|tamam|uygula))?|"
+    r"hay[ıi]r(?:\s+(?:reddediyorum|reddet|yapma|istemiyorum|olmaz))?|"
+    r"onayl[ıi]yorum|onayla(?:\s+(?:l[üu]tfen|bunu|i[şs]lemi))?|kabul(?:\s+ediyorum)?|izin\s+veriyorum|"
+    r"reddet|reddediyorum|olmaz|istemiyorum|tamam|olur|peki|uygula|ba[şs]lat|devam(?:\s+et)?|"
+    r"[1-9](?:\s*\.?\s*(?:se[çc]enek|madde|olsun|uygula|se[çc]|tercih\w*))?|"
+    r"[a-d](?:\s*[.)]|\s+(?:se[çc]ene[ğg]i|olsun|uygula))|"
+    r"(?:ilk|birinci|ikinci|[üu][çc][üu]nc[üu]|son)(?:si|s[ıi]|ni|n[ıi])?(?:\s+(?:se[çc]enek|olsun|uygula|se[çc]))?"
+    r")\s*[.!?…]*\s*$",
+    re.IGNORECASE,
+)
+_INDEPENDENT_ACTION_OBJECT_RE = re.compile(
+    r"(?i)(?:"
+    r"\b\w{3,}\s+(?:a[çc]|kapat|ara|ara[şs]t[ıi]r|kur|y[üu]kle|kald[ıi]r|sil|g[üu]ncelle|kontrol\s+et|"
+    r"g[öo]ster|listele|yaz|olu[şs]tur|haz[ıi]rla|kaydet|indir|g[öo]nder|oku|hesapla|[çc]evir|"
+    r"bul|ba[şs]lat|oynat|[çc]al|[öo]l[çc]|denetle|tara)\b|"
+    r"\b(?:saat\s+ka[çc]|hava\s+nas[ıi]l|bug[üu]n\s+tarih|ay[ıi]n\s+ka[çc][ıi]|hangi\s+g[üu]ndeyiz|g[üu]nlerden\s+ne)\b|"
+    r"\b(?:nedir|ka[çc]\s+(?:derece|gb|tl|dolar|euro))\b"
+    r")"
+)
+_ANAPHORIC_FOLLOWUP_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:bunu|bunlar[ıi]|bunun|buna|bunda|bundan|onu|onlar[ıi]|onun|ona|onda|ondan|"
+    r"[şs]unu|[şs]unlar[ıi]|[şs]unun|[şs]una|ayn[ıi]|ayn[ıi]s[ıi]n[ıi]|ayn[ıi]s[ıi]ndan|"
+    r"[öo]nceki|[öo]ncekini|di[ğg]erini|di[ğg]erlerini|[öo]tekini|s[ıi]radaki|s[ıi]radakini|"
+    r"az\s+[öo]nceki|son\s+(?:yazd[ıi][ğg][ıi]n|olu[şs]turdu[ğg]un|haz[ıi]rlad[ıi][ğg][ıi]n))\b|"
+    r"\bd[ae]\s+ekle\w*|\bek\s+olarak\b|"
+    r"\byerine\s+\S+(?:\s+\S+){0,4}\s+(?:kullan\w*|yaz\w*|koy\w*|yap\w*|se[çc]\w*|getir\w*)\b"
+    r")"
+)
+_SHORT_REFINEMENT_RE = re.compile(
+    r"(?i)\b(?:t[üu]rk[çc]e\s+yap\w*|ingilizce\s+yap\w*|k[ıi]salt\w*|uzat\w*|[öo]zetle\w*|"
+    r"d[üu]zelt\w*|sadele[şs]tir\w*|maddele\w*|genişlet\w*|detayland[ıi]r\w*|"
+    r"(?:yeniden|tekrar|ba[şs]tan)\s+yaz\w*|bi[çc]imlendir\w*)\b"
+)
+
+_OPEN_TASK_STATUSES = frozenset({
+    "in_progress", "running", "partial", "paused", "interrupted", "failed",
+    "awaiting_approval", "awaiting_authorization",
+})
+_CLOSED_TASK_STATUSES = frozenset({"completed", "cancelled"})
+
+
+def classify_turn_relation(
+    text: str,
+    *,
+    active_turn_running: bool = False,
+    last_task_status: str = "",
+    active_goal: str = "",
+    pending_approval: bool = False,
+    pending_collaboration: bool = False,
+    has_resumable_checkpoint: bool = False,
+) -> TurnRelation:
+    """Classify an incoming user utterance against the current task lifecycle (fail-closed to new task)."""
+    raw = str(text or "").strip()
+    if not raw:
+        return TurnRelation(kind="new_independent_task", reason="empty_input")
+
+    st = str(last_task_status or "").strip().lower()
+    has_goal = bool(str(active_goal or "").strip())
+    has_open_task = bool(
+        active_turn_running
+        or pending_approval
+        or pending_collaboration
+        or has_resumable_checkpoint
+        or st in _OPEN_TASK_STATUSES
+    )
+    has_delivered_task = bool(st == "completed" and has_goal)
+
+    # 1. Explicit cancellation when an active turn, approval, collaboration, or resumable task exists
+    if has_open_task and _CANCEL_UTTERANCE_RE.match(raw):
+        return TurnRelation(kind="cancel", reason="explicit_cancel")
+
+    # 2. Approval / collaboration reply when an approval card or collaboration choice is open
+    if pending_approval or pending_collaboration:
+        if _APPROVAL_OR_CHOICE_REPLY_RE.match(raw) and not _INDEPENDENT_ACTION_OBJECT_RE.search(raw):
+            return TurnRelation(kind="approval_reply", reason="pending_decision_reply")
+        # Even if a message is brief while awaiting approval, an independent action verb+object starts a new task
+        if _INDEPENDENT_ACTION_OBJECT_RE.search(raw) and not _ANAPHORIC_FOLLOWUP_RE.search(raw):
+            return TurnRelation(kind="new_independent_task", reason="independent_action_during_pending_decision")
+
+    # 3. Explicit mid-task redirection prefix ("Yönlendir: ...")
+    if _REDIRECT_PREFIX_RE.match(raw):
+        return TurnRelation(
+            kind="active_task_followup",
+            reason="explicit_redirect_prefix",
+            explicit_continuation=True,
+        )
+
+    # 4. Explicit continuation command ("devam et", "kaldığın yerden", "bir daha dene", ...)
+    if is_continue_command(raw):
+        if has_open_task or (has_delivered_task and st != "cancelled"):
+            return TurnRelation(
+                kind="active_task_followup",
+                reason="explicit_continuation_command",
+                explicit_continuation=True,
+            )
+
+    # 5. Strong anaphoric reference / additive / replacement / concise deliverable refinement
+    if has_open_task or has_delivered_task:
+        if _ANAPHORIC_FOLLOWUP_RE.search(raw):
+            return TurnRelation(
+                kind="active_task_followup",
+                reason="anaphoric_or_constraint_followup",
+                anaphoric=True,
+            )
+        words = raw.split()
+        if _SHORT_REFINEMENT_RE.search(raw) and len(words) <= 5:
+            return TurnRelation(
+                kind="active_task_followup",
+                reason="concise_deliverable_refinement",
+                anaphoric=True,
+            )
+
+    # 5b. Active in-flight turn mid-task steering (Part 6E): while a task is actively running,
+    # a plain constraint/style/content adjustment ("başlığa yıl ekle", "görselleri eşit boyutta yap")
+    # steers the running task unless it explicitly initiates an unrelated independent command.
+    if active_turn_running and not _INDEPENDENT_ACTION_OBJECT_RE.search(raw):
+        return TurnRelation(
+            kind="active_task_followup",
+            reason="active_turn_mid_task_steering",
+        )
+
+    # 6. Default fail-closed: independent new task (especially when previous task completed/cancelled)
+    if st in _CLOSED_TASK_STATUSES:
+        return TurnRelation(kind="new_independent_task", reason=f"previous_task_{st}")
+    return TurnRelation(kind="new_independent_task", reason="no_followup_tie")
 _SITE_BLOCK_FLAGS = ("captcha_detected", "blocked_by_captcha")
 _NAVIGATION_CAPS = ("desktop.open_url", "desktop.open_local_device", "browser.navigate", "desktop.focus_app")
 
@@ -1203,6 +1385,8 @@ class CompletionLedger:
             return ContinuationDecision(False, reason="cancelled_or_approval", blocker_detected=True)
         if not rt_records and not untested_access:
             return ContinuationDecision(False, reason="no_tools_used")
+        if any(_record_awaits_approval(r) for r in rt_records):
+            return ContinuationDecision(False, reason="awaiting_approval", blocker_detected=True)
         if _stopping_blocker(rt_records):
             return ContinuationDecision(False, reason="tool_blocker", blocker_detected=True)
         for r in rt_records:
