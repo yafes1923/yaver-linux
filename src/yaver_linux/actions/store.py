@@ -155,7 +155,7 @@ class TaskStore:
     "AND json_type(metadata,'$.feedback') IS NULL",
     (json.dumps(data), identity))
   return cur.rowcount > 0
- def record_task_feedback(self, identity, choice):
+ def record_task_feedback(self, identity, choice, *, note=""):
   if self.db is None or choice not in ('wrong','satisfied','retry'):return False
   if choice=='retry':
    with self.db:
@@ -166,10 +166,10 @@ class TaskStore:
   else:
    with self.db:
     cur=self.db.execute(
-     "UPDATE tasks SET metadata=json_set(metadata,'$.feedback.rating',?), "
+     "UPDATE tasks SET metadata=json_set(metadata,'$.feedback.rating',?,'$.feedback.note',?), "
      "state=CASE WHEN ?='wrong' AND state='Tamamlandı' THEN 'Kısmen tamamlandı' ELSE state END "
      "WHERE id=? AND json_type(metadata,'$.feedback')='object' AND json_type(metadata,'$.feedback.rating') IS NULL",
-     (choice, choice, identity))
+     (choice, sanitize(str(note))[:240] if choice=="wrong" else "", choice, identity))
   return cur.rowcount > 0
  def query_history(self,*,period='today',only_artifacts=False,limit=25,now=None):
   """Return bounded task history filtered by Türkiye calendar day and optional artifacts.

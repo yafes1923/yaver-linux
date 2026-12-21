@@ -190,7 +190,7 @@ _ARCHIVE_TAIL_RE = re.compile(
 )
 
 
-def strip_internal_prompt_context(text: str) -> str:
+def strip_internal_prompt_context(text: str, *, preserve_format: bool = False) -> str:
     """Remove internal Yaver system/archive/advisory annotations (including nested brackets) before UI/FTS5/skill matching."""
     cleaned = _ADVISORY_TAG_RE.sub(" ", str(text or ""))
     cleaned = _ARCHIVE_TAIL_RE.sub(" ", cleaned)
@@ -212,4 +212,4 @@ def strip_internal_prompt_context(text: str) -> str:
                     end = idx + 1
                     break
         cleaned = cleaned[:start] + " " + cleaned[end:]
-    return " ".join(cleaned.split()).strip()
+    return cleaned.strip() if preserve_format else " ".join(cleaned.split()).strip()

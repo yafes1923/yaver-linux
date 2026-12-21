@@ -1026,6 +1026,10 @@ def verify_resume_preconditions(
         blocking.append("Görev kullanıcı tarafından iptal edildiği için otomatik devam ettirilemez.")
     elif status == "in_progress":
         warnings.append("Kontrol noktası hâlâ etkin görünüyor; paralel çalışan başka bir oturum olmadığından emin olun.")
+    if checkpoint.get("interruption_reason") == "policy_boundary":
+        blocking.append("Bir erişim sınırı nedeniyle görev durdu. Uygun kapsamı açıkça seçip yeni bir istek gönderin.")
+    elif attempts and checkpoint.get("interruption_reason") in ("stagnated", "no_new_action"):
+        blocking.append("Devam denemesinde yeni ilerleme olmadı. Farklı bir yöntem veya ek bilgiyle yeni bir istek gönderin.")
     if attempts >= max_attempts:
         blocking.append(
             f"Otomatik devam sınırı doldu ({attempts}/{max_attempts}); sonsuz döngüyü önlemek için görev durduruldu."

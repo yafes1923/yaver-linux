@@ -205,6 +205,7 @@ def scan_single_file(
     *,
     feed_manager: GuardianFeedManager | None = None,
     context: str = "scan",
+    opened_content: bytes | None = None,
 ) -> dict[str, Any] | None:
     """Scan one regular file locally. Returns a Guardian finding dict if matched, else None."""
     p = Path(path)
@@ -213,7 +214,8 @@ def scan_single_file(
     if any(low_name.endswith(ext) for ext in _PARTIAL_DOWNLOAD_EXTS):
         return None
 
-    data, size = _safe_read_regular(p, _MAX_CONTENT_SCAN_BYTES)
+    data, size = (_safe_read_regular(p, _MAX_CONTENT_SCAN_BYTES) if opened_content is None
+                  else (opened_content, len(opened_content)))
     if data is None or size == 0:
         return None
 
@@ -230,7 +232,7 @@ def scan_single_file(
     }
 
     sha256 = hashlib.sha256(data).hexdigest() if size <= _MAX_CONTENT_SCAN_BYTES else ""
-    if not sha256 and size <= _MAX_HASH_SCAN_BYTES:
+    if opened_content is None and not sha256 and size <= _MAX_HASH_SCAN_BYTES:
         full_data, _ = _safe_read_regular(p, _MAX_HASH_SCAN_BYTES)
         if full_data is not None:
             sha256 = hashlib.sha256(full_data).hexdigest()

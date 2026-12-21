@@ -32,6 +32,13 @@ Canvas {
         case "right": line(9,5,16,12);line(16,12,9,19);break
         case "close": line(6,6,18,18);line(18,6,6,18);break
         case "check": line(4,12,9,17);line(9,17,20,6);break
+        case "thumb_up":
+        case "thumb_down":
+            c.save()
+            if (kind === "thumb_down") { c.translate(24, 24); c.rotate(Math.PI) }
+            c.strokeRect(3, 10, 4, 10)
+            c.beginPath(); c.moveTo(7, 10); c.lineTo(12, 3); c.lineTo(15, 4); c.lineTo(14, 9); c.lineTo(21, 9); c.lineTo(19, 20); c.lineTo(7, 20); c.stroke()
+            c.restore(); break
         case "copy": c.strokeRect(8,7,12,14);line(4,17,4,3);line(4,3,16,3);break
         case "globe": circle(12,12,9);line(3,12,21,12);c.beginPath();c.ellipse(12,12,4,9,0,0,Math.PI*2);c.stroke();break
         case "key": circle(8,9,5);line(12,13,21,21);line(18,18,21,15);break

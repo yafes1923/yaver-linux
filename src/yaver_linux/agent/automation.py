@@ -824,9 +824,9 @@ def _infer_execution_class(steps: list[dict[str, Any]]) -> str:
     cls = "local_only"
     for st in steps:
         cap = str(st.get("capability") or "").strip()
-        if cap.startswith("agent."):
+        if cap.startswith("agent.") and cap != "agent.research_summary":
             return "ai_required"
-        if cap.startswith("web.") or cap.startswith("browser."):
+        if cap == "agent.research_summary" or cap.startswith("web.") or cap.startswith("browser."):
             cls = "network"
     return cls
 
@@ -963,8 +963,8 @@ class AutomationStore:
         d["misfire_label"] = MISFIRE_LABELS.get(d["misfire_policy"], MISFIRE_LABELS["coalesce"])
         d["schedule_label"] = describe_schedule_tr(d.get("schedule") or {}, d.get("condition") or {})
         # A paused/cancelled task has no next run, whatever stale timestamp the row still holds.
-        d["next_run_tr"] = format_istanbul(d.get("next_run_at")) if d["enabled"] and d.get("status") == "active" else "—"
-        if d["next_run_tr"] == "—" and d["enabled"] and (d["schedule"] or {}).get("kind") in LOGIN_SCHEDULES:
+        d["next_run_tr"] = format_istanbul(d.get("next_run_at")) if d["enabled"] and d.get("status") in ("active", "deferred_quota", "deferred_offline") else "—"
+        if d["next_run_tr"] == "—" and d["enabled"] and d.get("status") == "active" and (d["schedule"] or {}).get("kind") in LOGIN_SCHEDULES:
             d["next_run_tr"] = "Oturum açılışı bekleniyor"
         d["last_run_tr"] = format_istanbul(d.get("last_run_at"))
         return d
@@ -2290,7 +2290,13 @@ class AutomationService:
             return {"ok": False, "status": "deferred_offline", "summary": msg}
 
         # 3. Quota deferral check (never silently switches to paid API!)
-        if task.get("execution_class") == "ai_required" and callable(self._quota_checker):
+        steps = task.get("steps") or []
+        optional_summary = (_infer_execution_class(steps) == "network" and
+                            any(step.get("capability") == "agent.research_summary" for step in steps))
+        # Older saved research tasks may still have the former execution class.
+        if (task.get("execution_class") == "ai_required"
+                and not optional_summary
+                and callable(self._quota_checker)):
             exhausted, reason, resets_ts = self._quota_checker()
             if exhausted:
                 defer_dt = (

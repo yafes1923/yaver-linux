@@ -658,20 +658,6 @@ Rectangle {
                                     color: theme.muted; font.pixelSize: 11
                                 }
                                 Text {
-                                    visible: !!(taskTransparencyCard.ts && (taskTransparencyCard.ts.alternatives_tried || []).length > 0)
-                                    Layout.fillWidth: true
-                                    text: {
-                                        var arr = (taskTransparencyCard.ts && taskTransparencyCard.ts.alternatives_tried) ? taskTransparencyCard.ts.alternatives_tried : []
-                                        var parts = []
-                                        for (var i = 0; i < arr.length; i++) {
-                                            parts.push(String(arr[i].note_tr || ((arr[i].failed_method || "") + " -> " + (arr[i].alternative || ""))))
-                                        }
-                                        return "Alternatif yöntem: " + parts.join("; ")
-                                    }
-                                    textFormat: Text.PlainText; wrapMode: Text.WordWrap
-                                    color: theme.textSecondary; font.pixelSize: 11
-                                }
-                                Text {
                                     visible: !!(taskTransparencyCard.ts && (taskTransparencyCard.ts.resume_hint || "").length > 0)
                                     Layout.fillWidth: true
                                     text: String((taskTransparencyCard.ts && taskTransparencyCard.ts.resume_hint) || "")
@@ -711,9 +697,9 @@ Rectangle {
                             readonly property bool canRate: !feedback.rating
                             readonly property bool canRetry: feedback.canRetry === true
                             property bool showMethods: false
+                            property bool showNote: false
 
-                            visible: !messageRow.isUser && Boolean(feedback.id)
-                                && typeof backend.submitTaskFeedback === "function"
+                            visible: !messageRow.isUser && !messageColumn.isResponding && !!modelData.text
                             spacing: 6
 
                             function submit(choice, method) {
@@ -727,26 +713,31 @@ Rectangle {
                                 objectName: "taskFeedbackActions"
                                 spacing: 6
                                 ActionButton {
+                                    glyph: "copy"; compact: true; quiet: true
+                                    implicitWidth: 34; hint: "Yanıtı kopyala"; Accessible.name: hint
+                                    onClicked: backend.copyChatMessage(messageRow.index)
+                                }
+                                ActionButton {
                                     objectName: "taskFeedbackSatisfied"
-                                    visible: taskFeedback.canRate
-                                    text: "İstediğim gibi oldu"
-                                    compact: true; quiet: true
+                                    visible: !!taskFeedback.feedback.id && taskFeedback.canRate
+                                    glyph: "thumb_up"; compact: true; quiet: true
+                                    implicitWidth: 34; hint: "Beğen"; Accessible.name: hint
                                     enabled: !backend.busy
                                     onClicked: taskFeedback.submit("satisfied")
                                 }
                                 ActionButton {
                                     objectName: "taskFeedbackWrong"
-                                    visible: taskFeedback.canRate
-                                    text: "Yanlış yaptın"
-                                    compact: true; quiet: true
+                                    visible: !!taskFeedback.feedback.id && taskFeedback.canRate
+                                    glyph: "thumb_down"; compact: true; quiet: true
+                                    implicitWidth: 34; hint: "Beğenme"; Accessible.name: hint
                                     enabled: !backend.busy
-                                    onClicked: taskFeedback.submit("wrong")
+                                    onClicked: taskFeedback.showNote = !taskFeedback.showNote
                                 }
                                 ActionButton {
                                     objectName: "taskFeedbackRetry"
                                     visible: taskFeedback.canRetry
-                                    text: "Tekrar dene"
-                                    compact: true; quiet: true
+                                    glyph: "refresh"; compact: true; quiet: true
+                                    implicitWidth: 34; hint: "Tekrar dene"; Accessible.name: hint
                                     enabled: !backend.busy
                                     onClicked: taskFeedback.submit("retry")
                                 }
@@ -759,6 +750,25 @@ Rectangle {
                                     onClicked: {
                                         taskFeedback.showMethods = !taskFeedback.showMethods
                                         feedbackMethod.currentIndex = -1
+                                    }
+                                }
+                            }
+                            RowLayout {
+                                visible: taskFeedback.showNote && taskFeedback.canRate
+                                Layout.fillWidth: true
+                                TextField {
+                                    id: feedbackNote
+                                    Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
+                                    placeholderText: "Kısa açıklama (isteğe bağlı)"
+                                    maximumLength: 240
+                                }
+                                ActionButton {
+                                    text: "Kaydet"; compact: true; enabled: !backend.busy
+                                    onClicked: {
+                                        backend.submitTaskFeedback(String(taskFeedback.feedback.id), "wrong", "", "", feedbackNote.text)
+                                        feedbackNote.clear()
+                                        taskFeedback.showNote = false
                                     }
                                 }
                             }

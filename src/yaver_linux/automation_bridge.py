@@ -34,6 +34,7 @@ class AutomationBridge(QObject):
     _scanProgressUpdated = Signal(dict)
     _securityUpdateProgressUpdated = Signal(dict)
     _speakRequested = Signal(str, str)
+    _issueInvestigationReady = Signal(dict)
 
     def __init__(
         self,
@@ -109,6 +110,7 @@ class AutomationBridge(QObject):
         self._refreshRequested.connect(self._do_scheduled_refresh, Qt.ConnectionType.QueuedConnection)
         self._scanProgressUpdated.connect(self._apply_scan_progress, Qt.ConnectionType.QueuedConnection)
         self._securityUpdateProgressUpdated.connect(self._apply_security_update_progress, Qt.ConnectionType.QueuedConnection)
+        self._issueInvestigationReady.connect(self._finish_issue_investigation, Qt.ConnectionType.QueuedConnection)
         self._speakRequested.connect(self._do_speak_on_gui_thread, Qt.ConnectionType.QueuedConnection)
         self._dbus_connected = False
         self._connect_login1_sleep_signal()
@@ -757,10 +759,13 @@ class AutomationBridge(QObject):
                 ritems = current_results(self._extract_items_from_result(r.get("result")), previous=True)
                 if ritems:
                     latest_run_items_by_task[tid] = ritems
+        running_ids = {str(run.get("task_id")) for run in raw_runs if run.get("status") == "running"}
         enriched_tasks = []
         title_map: dict[str, str] = {}
         for t in raw_tasks:
             td = dict(t)
+            if td.get("claim_token") and str(td.get("id")) in running_ids:
+                td.update(status="running", next_run_tr="")
             cat_id, cat_lbl = self._classify_task_category(td)
             td["task_category"] = cat_id
             td["task_category_label_tr"] = cat_lbl
@@ -1013,7 +1018,7 @@ class AutomationBridge(QObject):
         def _worker():
             try:
                 res = self._automation.execute_task(task_id, trigger_source="manual")
-                self._automation_status_message = str(res.get("summary") or res.get("error") or "Tamamlandı.")
+                self._automation_status_message = str(res.get("summary") or res.get("error") or "Görev sonucu doğrulanamadı.")
             finally:
                 self._busy = False
                 self._schedule_refresh()
@@ -1619,7 +1624,17 @@ class AutomationBridge(QObject):
 
     @Slot(str)
     def investigateGuardianIssueWithYaver(self, key: str) -> None:
-        bundle = self._guardian.build_investigation_bundle("issue", target_id=str(key))
+        def work():
+            bundle = self._guardian.build_investigation_bundle("issue", target_id=str(key))
+            if not self._closed:
+                self._issueInvestigationReady.emit(bundle)
+
+        self._start_background(work, "yaver-guardian-issue")
+
+    @Slot(dict)
+    def _finish_issue_investigation(self, bundle):
+        if self._closed:
+            return
         self._emit_investigation_bundle(
             bundle,
             status_ok_tr="Uyarı tam Muhafız bağlamıyla Yaver sohbetinde incelemeye açılıyor…",

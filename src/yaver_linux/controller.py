@@ -4415,7 +4415,11 @@ class Controller(QObject):
             brief = str(bundle.get('resume_brief') or '').strip()
             if brief:
                 self._pending_one_turn_dev_context = brief
-            self.sendMessage("Yarım kalan görevden devam et.")
+            self._sending_checkpoint_resume = True
+            try:
+                return bool(self.sendMessage("Yarım kalan görevden devam et."))
+            finally:
+                self._sending_checkpoint_resume = False
         except Exception as exc:
             self._provider_error(f"Görev kontrol noktasından devam edilemedi ({type(exc).__name__}).")
 
@@ -4456,7 +4460,8 @@ class Controller(QObject):
                 'methods': methods}
 
     @Slot(str, str, str, str)
-    def submitTaskFeedback(self, task_id, choice, method_kind, method_id):
+    @Slot(str, str, str, str, str)
+    def submitTaskFeedback(self, task_id, choice, method_kind, method_id, note=""):
         if self._closed or self._busy or choice not in ('satisfied', 'wrong', 'retry', 'wrong_method'):
             return
         store = self._actions.store
@@ -4493,7 +4498,7 @@ class Controller(QObject):
                     return
             elif choice == 'wrong_method':
                 return
-            if choice != 'wrong_method' and not store.record_task_feedback(task_id, choice):
+            if choice != 'wrong_method' and not store.record_task_feedback(task_id, choice, note=note):
                 return
             if choice == 'wrong':
                 self._actions._history = store.recent(HISTORY_UI_LIMIT)
@@ -6230,7 +6235,14 @@ class Controller(QObject):
 
     @Slot()
     def _sync_messages(self):
-        self._chat_model.sync(self._messages)
+        from .learning.turkish_nlp import strip_internal_prompt_context
+
+        rows = [
+            dict(msg, text=strip_internal_prompt_context(msg.get('text', ''), preserve_format=True))
+            if msg.get('role') == 'assistant' and '[' in msg.get('text', '') else msg
+            for msg in self._messages
+        ]
+        self._chat_model.sync(rows)
 
     @Slot(str, result=str)
     def displayMessageTime(self, value):
@@ -8883,6 +8895,12 @@ class Controller(QObject):
             self._diagnose_screen('rejected','busy_or_empty',trace=incoming);return False
         if len(text) > 12000:
             self._provider_error("Mesaj en fazla 12.000 karakter olabilir."); return False
+        if not self._busy and not has_pending_attachments and not getattr(self, '_sending_checkpoint_resume', False):
+            from .agent.continuation import is_continue_command
+            if is_continue_command(text) and getattr(self, "_active_checkpoint_id", ""):
+                checkpoint = self._agent.task_context.get_checkpoint(self._active_checkpoint_id)
+                if checkpoint:
+                    return bool(self.resumeTaskCheckpoint(checkpoint.get('checkpoint_id') or ''))
         if self.canRedirectTurn:
             _red_rel = self._classify_incoming_turn_relation(text, active_turn_running=True)
             _explicit_red = bool(getattr(self, '_explicit_redirect_text', ''))
@@ -9822,10 +9840,11 @@ class Controller(QObject):
         self._turn_ledger = None
         self._resume_brief = ''
         self._turn_goal = text
-        if _incoming_rel.kind == 'new_independent_task':
+        if _incoming_rel.kind == 'new_independent_task' and not getattr(self, '_sending_checkpoint_resume', False):
             self._active_checkpoint_id = ''
             self._pending_seed_failed_methods = []
-        elif prev_ledger is not None and getattr(self, '_ledger_conversation', None) == self._conversation_id:
+        elif prev_ledger is not None and (getattr(self, '_sending_checkpoint_resume', False)
+                                          or getattr(self, '_ledger_conversation', None) == self._conversation_id):
             from .agent.continuation import is_continue_command
             if is_continue_command(text):
                 self._turn_ledger = prev_ledger.resume(text)
@@ -10945,7 +10964,8 @@ class Controller(QObject):
                 self._continuation_shadow = None
                 self._continuation_buffer = ''
                 msg['text'] = integrate_round_answer(shadow, round_text)
-            msg['text'] = without_invisible(msg['text'])
+            from .learning.turkish_nlp import strip_internal_prompt_context
+            msg['text'] = strip_internal_prompt_context(without_invisible(msg['text']), preserve_format=True)
             answer = msg['text']
             provider_turn = getattr(self, '_turn_requested_provider', '') == self._turn_id
             if status == 'failed' and provider_turn and not answer.strip():
@@ -11227,28 +11247,17 @@ class Controller(QObject):
                         return
                     if cont_dec.reason == 'awaiting_approval':
                         status = 'awaiting_approval'
-                    elif cont_dec.reason in ('plan_blocked', 'authorization_boundary') and cont_dec.detected_issues:
+                    elif cont_dec.reason in ('plan_blocked', 'authorization_boundary', 'policy_boundary', 'tool_blocker') and cont_dec.detected_issues:
                         status = 'failed' if no_tool_succeeded else 'partial'
                     if tool_budget_stop and status == 'completed' and cont_dec.reason != 'complete':
                         # An interim report at the tool limit is a finished task only when the ledger verified
                         # every criterion (e.g. the whole plan completed); otherwise it is shown as partial.
                         status = 'partial'
                     if cont_dec.reason in ('budget_exhausted', 'stagnated', 'no_new_action') and cont_dec.detected_issues:
-                        # "The answer itself reports a gap" adds nothing for the reader: the answer already says which.
-                        told = [i for i in cont_dec.detected_issues if not i.startswith('Önceki yanıtta kullanıcının istediği')]
-                        if re.search(r'(?m)^\s*(?:[*_]{1,2})?Kısmi sonuç\s*:', answer or ''):
-                            told = []  # the answer already says in plain words what is missing
-                        note_prefix = (
-                            'Kota tükendi. Tamamlanan adımları yinelemeden devam etmek için kalan ölçütler — '
-                            if rem_quota == 0 else
-                            'Yeni ilerleme doğrulanamadı. Kalan ölçütler — '
-                            if cont_dec.reason in ('stagnated', 'no_new_action')
-                            else 'Not: Tamamlama turu sınırına ulaşıldı; karşılanamayan kriterler: '
-                        )
-                        answer = '\n\n'.join(filter(None, (
-                            answer,
-                            note_prefix + self._plain_issue_list(told) if told or rem_quota == 0 else '',
-                        )))
+                        if rem_quota == 0:
+                            answer = '\n\n'.join(filter(None, (answer, 'Sağlayıcı kotası doldu.')))
+                        elif not answer.strip():
+                            answer = 'Kalan işlemin sonucu doğrulanamadı.'
                         msg['text'] = answer
                         status = 'partial' if not no_tool_succeeded else 'failed'
                 _has_pkg_auth = bool(
@@ -11463,7 +11472,12 @@ class Controller(QObject):
                             status=status,
                             provider=str(getattr(self, '_chat_provider', 'codex') or 'codex'),
                             mode=self._mode.value,
-                            interruption_reason=('user_paused' if status == 'interrupted' else ('tool_failure' if status == 'failed' else 'partial_completion')),
+                            interruption_reason=(
+                                self._turn_ledger.last_reason if self._turn_ledger and self._turn_ledger.last_reason in
+                                ('policy_boundary', 'stagnated', 'no_new_action') else
+                                'user_paused' if status == 'interrupted' else
+                                'tool_failure' if status == 'failed' else 'partial_completion'
+                            ),
                             checkpoint_id=str(getattr(self, '_active_checkpoint_id', '') or ''),
                             rt_records=rt_records,
                             plan_steps=_plan_steps,

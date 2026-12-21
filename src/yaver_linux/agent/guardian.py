@@ -9243,6 +9243,66 @@ class GuardianService:
 
         return result
 
+    def _inspect_reported_tmp_executable(self, issue: dict[str, Any]) -> dict[str, Any]:
+        """Inspect only the regular executable named by a stored process warning."""
+        from contextlib import ExitStack
+        from .guardian_alerts import extract_issue_actor_and_scope
+        from .guardian_scanner import scan_single_file
+
+        actor = extract_issue_actor_and_scope(issue)
+        exe = Path(actor["exe_clean"])
+        if issue.get("rule_id") != "realtime_suspicious_process" or not exe.is_relative_to("/tmp"):
+            return {}
+        parts = exe.relative_to("/tmp").parts
+        unavailable = {"durum": "Dosya doğrulanamadı. Süreç uyarısı geçmişteki gözlemi kaydeder."}
+        if (actor["exe_deleted"] or not parts or any(part.startswith(".") for part in parts)
+                or actor["uid"] not in (None, os.getuid())):
+            return unavailable
+        limit = 24 * 1024 * 1024
+        try:
+            with ExitStack() as stack:
+                directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                parent = os.open("/tmp", directory_flags)
+                stack.callback(os.close, parent)
+                for part in parts[:-1]:
+                    parent = os.open(part, directory_flags, dir_fd=parent)
+                    stack.callback(os.close, parent)
+                target = os.open(parts[-1], os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+                stack.callback(os.close, target)
+                before = os.fstat(target)
+                if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                        or before.st_nlink != 1 or not before.st_mode & stat.S_IXUSR
+                        or not 4 <= before.st_size <= limit):
+                    return unavailable
+                with open(f"/proc/self/fd/{target}", "rb") as stream:
+                    if stream.read(4) != b"\x7fELF":
+                        return unavailable
+                    stream.seek(0)
+                    data = stream.read(limit + 1)
+                    after = os.fstat(stream.fileno())
+                    if len(data) != before.st_size or (before.st_mtime_ns, before.st_ctime_ns) != (after.st_mtime_ns, after.st_ctime_ns):
+                        return unavailable
+                    active = False
+                    if actor["pid"] > 0:
+                        try:
+                            live = os.stat(f"/proc/{actor['pid']}/exe")
+                            active = (live.st_dev, live.st_ino) == (before.st_dev, before.st_ino)
+                        except OSError:
+                            pass
+            finding = scan_single_file(exe, feed_manager=self.feed_manager, context="investigation", opened_content=data)
+        except (OSError, ValueError):
+            return unavailable
+
+        return {
+            "boyut_bayt": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "kaynak": actor["package"] or "Paket kökeni doğrulanamadı",
+            "surec": ("Aynı dosyayı kullanan süreç görüldü." if active else
+                      "Kayıt geçmiş bir gözleme ait. Aynı sürecin hâlâ çalıştığı doğrulanamadı."),
+            "tarama": (finding.get("title_tr") or "Yerel taramada eşleşme bulundu.") if finding else
+                      "Yerel imza ve kural eşleşmesi bulunmadı. Dosyanın güvenli olduğu doğrulanmadı.",
+        }
+
     def build_investigation_bundle(
         self,
         kind: str = "overview",
@@ -9282,6 +9342,8 @@ class GuardianService:
                     "target_path_tr": chosen.get("target_path_tr"), "actor_name": chosen.get("actor_name"),
                     "first_seen_tr": chosen.get("first_seen_tr"), "last_seen_tr": chosen.get("last_seen_tr"),
                 }
+                if inspection := self._inspect_reported_tmp_executable(chosen):
+                    target_detail["yerel_dosya_incelemesi"] = inspection
         elif k == "quarantine":
             visible_prompt = self.build_investigation_prompt_for_quarantine(tid)
             q_item = next((q for q in self.list_quarantine_items() if str(q.get("id") or "") == tid), None)

@@ -179,6 +179,7 @@ def _inline(text, show_sources, sources, link_color='#22D3EE', code_color='#E2E2
         r'`([^`\n]+)`|!?\[([^\]\n]*)\]\((<[^>\n]*>|(?:file://|~/|/)[^)\n]*|[^\s)]*)(?:\s+"[^"]*")?\)|(https?://[^\s<>]+)'
         r'|\[Kaynak ([1-9][0-9]?)\]'
         r'|((?<![\w/.~])(?:file://|~/|/home/|/tmp/)[^\s<>`*"\')\]]+\.[A-Za-z0-9]{1,8}(?![\w/]))'
+        r'|\\([*`_{}\[\]()#+.!|>~-])'
     )
 
     def _semantic_badges(html_val):
@@ -213,7 +214,9 @@ def _inline(text, show_sources, sources, link_color='#22D3EE', code_color='#E2E2
     parts, position = [], 0
     for match in tokens.finditer(text):
         parts.append(emphasis(text[position:match.start()]))
-        if match[1] is not None:
+        if match[7] is not None:
+            parts.append(escape(match[7]))
+        elif match[1] is not None:
             literal = match[1] if command_preview_allowed(match[1]) else 'Gizli bilgi gizlendi.'
             local = '' if light_export else local_file_uri(literal)
             if local:

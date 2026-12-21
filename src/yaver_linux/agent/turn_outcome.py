@@ -668,9 +668,6 @@ def build_task_transparency_summary(
             completed_raw.append(str(s))
         for s in (getattr(ledger, "checked_steps", {}) or {}).values():
             completed_raw.append(str(s))
-        if eff_status != "completed":
-            for s in (getattr(ledger, "open", {}) or {}).values():
-                remaining_raw.append(str(s))
 
     # Fall back to observed verified tool records when no plan/checkpoint steps were declared
     if not completed_raw and recs:
@@ -907,22 +904,9 @@ def build_task_transparency_summary(
         show_resume_actions = True
         resume_hint = "İşlem kullanıcı onayı olmadan çalıştırılmadı; onay verdiğinizde devam edilebilir."
     else:
-        # Partial / interrupted / paused / failed without a persisted checkpoint object
-        can_resume = bool(remaining_steps or eff_status in ("partial", "interrupted", "paused"))
-        show_resume_actions = can_resume
-        if can_resume:
-            if artifacts_created:
-                resume_hint = (
-                    f"{len(artifacts_created)} çıktı korundu; 'devam et' yazarak kalan "
-                    f"{len(remaining_steps) or 1} adımı sürdürebilirsiniz."
-                )
-            elif completed_steps:
-                resume_hint = (
-                    f"{len(completed_steps)} tamamlanmış adım korundu; 'devam et' ile kalan "
-                    "bölümü sürdürebilirsiniz."
-                )
-            else:
-                resume_hint = "Kalan adımları farklı ve güvenli bir yöntemle sürdürmek için 'devam et' diyebilirsiniz."
+        # An unpersisted result has no checkpoint to resume.
+        can_resume = False
+        show_resume_actions = False
 
     summary = TaskTransparencySummary(
         status=eff_status,

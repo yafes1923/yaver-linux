@@ -107,7 +107,6 @@ def worker(profile, prompt):
     from ..preferences import Preferences
     from ..providers.codex import CodexProvider
     from ..providers.antigravity_acp import AntigravityAcpProvider
-    from ..providers.openai_api import OpenAIProvider
     from ..session import SessionManager
 
     app = QCoreApplication([])
@@ -120,8 +119,6 @@ def worker(profile, prompt):
     for key, model_key, enabled in (
         ("codex", "selectedModel", settings.get("rememberSession") and settings.get("autoConnect")),
         ("antigravity_acp", "acpModel", settings.get("acpAutoConnect")),
-        ("openai_api", "openaiApiModel", settings.get("autoFallbackAllowPaidApi")
-         and settings.get("openaiApiService") != "openrouter_free"),
     ):
         if not enabled or disconnected.get(key):
             continue
@@ -134,18 +131,12 @@ def worker(profile, prompt):
                 provider = CodexProvider()
                 session = SessionManager(provider)
                 start = lambda: session.connect_service(remember=True)
-            elif key == "antigravity_acp":
+            else:
                 provider = AntigravityAcpProvider()
                 start = provider.connect_service
-            else:
-                provider = OpenAIProvider(profile, prefs)
-                if not paid_allowed(settings, provider.usage_summary(), model, INSTRUCTIONS + prompt):
-                    continue
-                provider.output_token_limit = 768
-                start = provider.connect_service
-            result = attempt(provider, start, prompt, model, api=key == "openai_api")
+            result = validated_summary(attempt(provider, start, prompt, model), count)
             if result:
-                return validated_summary(result, count)
+                return result
         except (RuntimeError, OSError, ValueError):
             continue
         finally:

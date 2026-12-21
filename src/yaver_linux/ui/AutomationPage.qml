@@ -997,7 +997,9 @@ Item {
                                             color: theme.background; border.width: 1; border.color: theme.borderSubtle
                                             Text {
                                                 id: nextMetaTxt; anchors.centerIn: parent
-                                                text: "Sonraki çalışma: " + (modelData.next_run_tr || "Planlanmadı")
+                                                text: modelData.status === "running" ? "Çalışıyor"
+                                                    : (modelData.status === "deferred_quota" || modelData.status === "deferred_offline"
+                                                        ? "Yeniden değerlendirme: " : "Sonraki çalışma: ") + (modelData.next_run_tr || "Planlanmadı")
                                                 color: modelData.next_run_tr ? theme.accent : theme.muted
                                                 font.pixelSize: 11; textFormat: Text.PlainText
                                             }
