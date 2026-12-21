@@ -2976,6 +2976,7 @@ class LearningStore:
             grp["after" if has_learning else "before"].append(entry)
 
         comparisons: list[dict[str, Any]] = []
+        incomparable_groups = 0
         weighted_dur_ms: list[tuple[float, int]] = []
         weighted_dur_pct: list[tuple[float, int]] = []
         weighted_tok_delta: list[tuple[float, int]] = []
@@ -2995,6 +2996,14 @@ class LearningStore:
             bef = pair["before"]
             aft = pair["after"]
             if len(bef) < min_n or len(aft) < min_n:
+                continue
+
+            # One field holds both "open the calculator" (2 calls) and "write an illustrated guide" (30 calls). When the
+            # two sides did work of a different size, the difference in time says nothing about learning, in either
+            # direction, so it is counted here and never turned into a percentage.
+            work = sorted(float(statistics.median([x["tool_calls"] for x in side])) for side in (bef, aft))
+            if work[1] >= 2.0 * max(1.0, work[0]) and work[1] - work[0] >= 4.0:
+                incomparable_groups += 1
                 continue
 
             pair_weight = min(len(bef), len(aft))
@@ -3086,6 +3095,7 @@ class LearningStore:
                 f"{sum(1 for c in comparisons if c['sufficient_sample'])} eşdeğer görev/sağlayıcı/model grubunda "
                 f"gerçek önce/sonra ölçümü karşılaştırıldı ({comparison_sample_count} örneklem)."
                 if sufficient_sample
+                else "Dersli ve derssiz görevlerin büyüklüğü çok farklı; hız sonucu çıkarılmadı" if incomparable_groups
                 else "Yeterli karşılaştırma verisi henüz oluşmadı"
             ),
             "sufficient_sample_message_tr": (
@@ -3100,6 +3110,7 @@ class LearningStore:
             "tool_calls_saved": _weighted_avg(weighted_tool_delta, digits=2) if sufficient_sample else None,
             "success_rate_delta_pp": _weighted_avg(weighted_succ_delta, digits=1) if sufficient_sample else None,
             "comparisons": comparisons,
+            "incomparable_groups": incomparable_groups,
             "total_episodes": total_eps,
             "verified_episodes": verified_eps,
             "overall_success_count": succ_eps,

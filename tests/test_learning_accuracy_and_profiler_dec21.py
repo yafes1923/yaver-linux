@@ -89,6 +89,27 @@ class LearningStoreAccuracyTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_small_and_large_jobs_of_one_field_are_not_compared_as_equals(self) -> None:
+        """2026-12-22: "%132,9 daha yavaş" came from comparing short questions with long guided tasks."""
+        for before, after in ((2, 16), (16, 2)):
+            with self.subTest(before=before, after=after), tempfile.TemporaryDirectory() as td:
+                store = LearningStore(Path(td) / "learning.sqlite3")
+                try:
+                    for i in range(6):
+                        for calls, lessons in ((before, []), (after, ["les-x"])):
+                            store.record_episode(
+                                provider="codex", model_id="m", mode="advice", goal_signature=f"İş {i}", domain_tags=["desktop"],
+                                tool_chain=[], superseded_failures=[], applied_lesson_ids=lessons,
+                                outcome_class="first_attempt_success", verified=True,
+                                duration_ms=calls * 3000, tool_calls_count=calls)
+                    impact = store.compute_measurable_impact()
+                finally:
+                    store.close()
+                self.assertEqual(impact["incomparable_groups"], 1)
+                self.assertIsNone(impact["duration_saved_pct"])
+                self.assertFalse(impact["sufficient_sample"])
+                self.assertIn("büyüklüğü çok farklı", impact["message_tr"])
+
     def test_measurable_impact_provider_bucket_weighted_median_tokens_and_outcomes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             store = LearningStore(Path(td) / "learning.sqlite3")
