@@ -60,6 +60,21 @@ def _base_overrides() -> dict:
 
 
 class StartupBriefingAndGuardianTests(unittest.TestCase):
+    def test_manual_preview_does_not_consume_automatic_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = StartupBriefingService(Path(tmp))
+            now = datetime(2026, 12, 21, 11, 30, tzinfo=IST)
+            prefs = {"enabled": True, "frequency": "once_daily"}
+            inputs = _base_overrides()
+            del inputs["state"]
+            preview = service.run_briefing(prefs, now_dt=now, force=True, allow_network=False, overrides=inputs)
+            self.assertTrue(preview["delivered"])
+            self.assertEqual(service._load_state(), {})
+            automatic = service.run_briefing(prefs, now_dt=now, allow_network=False, overrides=inputs)
+            self.assertTrue(automatic["delivered"])
+            repeated = service.run_briefing(prefs, now_dt=now, allow_network=False, overrides=inputs)
+            self.assertTrue(repeated["suppressed"])
+
     def test_nine_controlled_scenarios(self):
         with tempfile.TemporaryDirectory() as tmp:
             svc = StartupBriefingService(Path(tmp))

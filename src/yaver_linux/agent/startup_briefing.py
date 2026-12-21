@@ -1603,7 +1603,7 @@ class StartupBriefingService:
             "scope_note_tr": scope_note_tr,
         }
 
-        if "state" not in ov:
+        if not force and "state" not in ov:
             new_state = {
                 "last_date": today_str,
                 "last_period": period,
