@@ -57,7 +57,7 @@
 <p align="center">
   <img src="docs/screenshots/setup-wizard.png" alt="Yaver Linux — Türkçe İlk Açılış Kurulum Sihirbazı" width="88%" />
   <br />
-  <em>İlk açılışta bileşenleri, ses altyapısını, Muhafız servisini ve güvenlik sınırlarını adım adım tanıtan 6 adımlı Türkçe Kurulum Sihirbazı.</em>
+  <em>İlk açılışta bileşenleri, ses altyapısını, Muhafız servisini ve güvenlik sınırlarını adım adım tanıtan 8 adımlı Türkçe Kurulum Sihirbazı.</em>
 </p>
 
 <table>
@@ -95,15 +95,31 @@
 
 ## Sistem Gereksinimleri ve Desteklenen Ortam
 
-Yaver Linux, **Arch / CachyOS tabanlı KDE Plasma 6 (Wayland)** sistemlerde geliştirilip doğrulanmaktadır. Diğer Linux dağıtımları henüz kapsamlı olarak doğrulanmamıştır.
+Yaver Linux; dosyalarınızı, sisteminizi ve güvenliğinizi Türkçe konuşarak yönetmenize yardım eden, yerel kontrol odaklı bir masaüstü asistanıdır.
 
-| Seviye | Gereksinimler |
+| Ortam | Durum |
 |---|---|
-| **Zorunlu** | Python **3.12+**, KDE Plasma 6 (Wayland), PySide6 (`>=6.8,<7`), `psutil`, `Pillow`, `numpy` (`>=2.0`), `packaging`, `openssl`, `libnotify` (`notify-send`) |
-| **Önerilen** | `xdg-desktop-portal-kde`, `at-spi2-core`, `python-gobject`, `ffmpeg`, `bubblewrap`, `libsecret` (KWallet), PipeWire/PulseAudio (`pactl`) |
-| **İsteğe Bağlı** | `clamav` (ek virüs imza motoru), `codex` CLI, `agy` (Antigravity ACP), `yaver-linux-helpers` (Polkit sistem yardımcıları), Pocket TTS (`pocket-tts-turkish`, Python 3.12) |
+| **CachyOS / Arch Linux + KDE Plasma 6 (Wayland)** | **Doğrulandı** — geliştirme ve gerçek arayüz kabulü bu ortamda yapılır |
+| Diğer dağıtımlar (Fedora, Debian/Ubuntu, openSUSE…) | **Doğrulanmadı** — çekirdek kurulabilir; `kur.sh` ortamı algılayıp "doğrulanmamış" uyarısı verir |
+| GNOME, X11 veya diğer masaüstleri | **Doğrulanmadı** — ekran paylaşımı, bilgisayar kontrolü ve bildirim yolları KDE Wayland içindir |
+| Gerçek temiz sanal makine kurulumu | **Henüz yapılmadı** — kurulumlar yalıtılmış HOME/XDG dizinlerinde sınanmıştır |
 
-Önerilen Arch / CachyOS sistem paketleri (`kur.sh` hiçbir zaman `sudo` çalıştırmaz):
+| | Minimum | Önerilen |
+|---|---|---|
+| Python | 3.12 | 3.13 / 3.14 |
+| Bellek (RAM) | 4 GB (Yaver boşta ≈ 260 MiB PSS) | 8 GB ve üzeri (yerel ses tanıma ve Muhafız taraması için) |
+| Disk | ≈ 1 GB (yalnız çekirdek, `--minimal`) | ≈ 2–3 GB (ses, OCR, web, Muhafız; ses modelleri ve isteğe bağlı Chromium ayrıca indirilir) |
+| Masaüstü | KDE Plasma 6 Wayland | KDE Plasma 6 Wayland + PipeWire |
+
+| Seviye | Bileşenler |
+|---|---|
+| **Zorunlu (Python)** | PySide6 (`>=6.8,<7`), `psutil`, `Pillow`, `numpy` (`>=2.0`), `packaging` |
+| **Varsayılan ek özellikler** | `voice` (faster-whisper, Piper, onnxruntime, av), `web` (trafilatura), `ocr` (RapidOCR, OpenCV headless), `documents` (pypdf), `guardian` (YARA-X, cryptography) |
+| **İsteğe bağlı** | `browser` (Playwright + Chromium; yalnız seçilirse indirilir), `chirp3` (Google Cloud TTS), Pocket TTS (`--with-pocket`) |
+| **Önerilen sistem paketleri** | `xdg-desktop-portal-kde`, `at-spi2-core`, `python-gobject`, `ffmpeg`, `bubblewrap`, `libsecret`, `libnotify`, `openssl` |
+| **İsteğe bağlı sistem paketleri** | `clamav`, `codex` CLI, `agy` (Antigravity), `yaver-linux-helpers` (Polkit yardımcıları, `packaging/PKGBUILD`) |
+
+Önerilen Arch / CachyOS sistem paketleri (`kur.sh` hiçbir zaman `sudo` çalıştırmaz; komutu siz çalıştırırsınız):
 
 ```bash
 sudo pacman -S --needed xdg-desktop-portal-kde at-spi2-core python-gobject ffmpeg bubblewrap libsecret libnotify openssl
@@ -113,7 +129,7 @@ sudo pacman -S --needed xdg-desktop-portal-kde at-spi2-core python-gobject ffmpe
 
 ## Kurulum
 
-Kurulum **tamamen kullanıcı alanında** çalışır, `sudo` istemez ve mevcut kişisel verilerinize dokunmaz:
+Kurulum **tamamen kullanıcı alanında** çalışır, `sudo` istemez, `curl | sh` kullanmaz ve mevcut kişisel verilerinize dokunmaz:
 
 ```bash
 git clone https://github.com/yafes1923/yaver-linux.git ~/Projects/yaver-linux
@@ -121,42 +137,70 @@ cd ~/Projects/yaver-linux
 ./kur.sh
 ```
 
-Kurulumdan sonra **KDE Uygulama Menüsü → Yaver Linux** üzerinden veya uçbirimden `yaver` komutuyla başlatabilirsiniz.
+`kur.sh` sırasıyla: dağıtımı ve masaüstünü algılar (doğrulanmış/doğrulanmamış diye açıkça yazar), Python ≥ 3.12 ve `venv` desteğini denetler, `.venv` sanal ortamını oluşturur, seçili bileşenleri kurar (kurulu olanları yeniden indirmez), KDE uygulama menüsüne **Yaver Linux** kaydını ve onaylı simgeleri (16–512 px, HiDPI `@2`, SVG) ekler, Muhafız ve Zamanlayıcı kullanıcı servislerini tercihinize göre yapılandırır ve sonunda kurulumu doğrular.
 
-**Diğer kurulum modları:**
+- **Kesintiye dayanıklıdır:** Kurulum yarıda kalırsa aynı komutu yeniden çalıştırın; adımlar tekrarlanabilir, yarım kalan sanal ortam silinmeden kenara alınıp onarılır.
+- **Hata olursa:** Hangi adımda durduğu ve Türkçe çözüm önerisi gösterilir.
+
 ```bash
-./kur.sh --check          # Hiçbir şey kurmadan sistemi ve PATH/OpenSSL durumunu denetle
-./kur.sh --no-services    # Arka plan servislerini etkinleştirmeden kur
-./kur.sh --minimal        # Yalnız zorunlu çekirdek ve masaüstü arayüzü
-./kur.sh --with-pocket    # Ayrı Python 3.12 ortamında isteğe bağlı Pocket TTS kur
-./kur.sh --extras all     # İzole tarayıcı (Playwright) dahil tüm Python bileşenleri
+./kur.sh --check            # Hiçbir şey kurmadan sistemi ve bileşenleri denetle
+./kur.sh --minimal          # Yalnız zorunlu çekirdek (arka plan servisleri kapalı)
+./kur.sh --no-services      # Muhafız/Zamanlayıcı servislerini açmadan kur
+./kur.sh --bilesen tarayici # Sonradan tek bileşen ekle (ses|tarayici|ocr|web|muhafiz|belgeler)
+./kur.sh --no-models        # Ses modellerini ve Chromium'u indirme
+./kur.sh --with-pocket      # Ayrı Python 3.12 ortamında isteğe bağlı Pocket TTS
 ```
+
+**Wheel / pip ile kurulum (deneysel):** Kaynak deposu olmadan da çalışır; veriler `~/.local/share/yaver-linux` altında tutulur.
+
+```bash
+python -m venv ~/.local/share/yaver-linux/venv
+~/.local/share/yaver-linux/venv/bin/pip install 'yaver-linux[voice,web,ocr,documents,guardian]'   # PyPI'de yayımlandığında; şimdilik yerel .whl dosyası
+~/.local/share/yaver-linux/venv/bin/python -m yaver_linux.desktop_entry                           # KDE menü kaydı ve simgeler
+```
+
+Wheel kurulumunu kaldırmak için kaynak deposundaki `./kaldir.sh` aynı servis, menü ve başlatıcı kayıtlarını temizler; ardından sanal ortam dizinini silebilirsiniz. Kişisel veriler (`~/.local/share/yaver-linux/.runtime`) yine korunur.
+
+**Ayrıcalıklı yardımcılar (isteğe bağlı, Arch/CachyOS):** Paket ve sistem yönetimi ile Muhafız'ın salt okunur SMART/erişim izleyicisi için `packaging/PKGBUILD` ile `yaver-linux-helpers` paketi derlenebilir (`makepkg -si`). Bu paket yalnız Polkit ile sınırlandırılmış root yardımcılarını içerir; Muhafız erişim izleyici servisi kurulur ama siz Yaver içinden onay verene kadar etkinleştirilmez.
+
+### İlk açılış
+
+İlk açılışta 8 adımlı Türkçe **Kurulum Sihirbazı** açılır: Hoş geldiniz → Uyumluluk → Sağlayıcı → Bağlantı → Ses → Ekran ve kontrol → Muhafız → Özet. Sağlayıcı bağlantısı yalnız gerçek bağlantı testi geçtiğinde "doğrulandı" görünür; geçmezse özet bunu açıkça yazar ve daha sonra **Ayarlar → Hesaplar ve Abonelikler** bölümünden bağlanabilirsiniz. Daha önce kullanılmış bir profilde sihirbaz kendiliğinden açılmaz; **Ayarlar → Genel → Kurulum sihirbazını aç** ile elle açılır.
 
 ---
 
 ## Güncelleme, Geri Alma ve Kaldırma
 
+**Uygulama güncellemesi** ile **sistem/paket güncellemesi** birbirinden ayrıdır. Yaver bir sistem güncellemesini (`pacman -Syu`) kendiliğinden yapmaz; yalnız önizleme gösterir ve Polkit onayı ister.
+
+- Uygulama içi güncelleyici yeni sürümü bildirir ve Türkçe sürüm notlarını gösterir; **sizin onayınız olmadan kurmaz**.
+- İndirilen arşiv, imzalı manifestodaki **Ed25519 imzası, SHA-256 özeti ve boyutu** doğrulanmadan kurulmaz; imzası geçersiz veya güvenilmeyen paket reddedilir. İndirme yarıda kalırsa çalışan uygulamaya dokunulmaz.
+- Kurulumdan önce yedek alınır; başarısız kurulumda önceki sürüme otomatik dönülür. Hesaplar, ayarlar, öğrenme verileri ve sohbet geçmişi (`.runtime`) paket dosyalarından ayrı tutulur ve korunur.
+- Wheel/pip kurulumlarında uygulama içi güncelleyici dosya yazmaz; `pip install --upgrade` veya paket yöneticinizi kullanmanızı söyler.
+- **Not:** İlk kararlı sürüm henüz yayımlanmadığı için üretim imza anahtarı tanımlı değildir; bu nedenle uygulama içi güncelleme şu an güvenli biçimde reddedilir. Kaynak deposundan aşağıdaki yolu kullanın.
+
 ```bash
-# Güvenli güncelleme (önce geri alma yedeği alır, seçili ekstralar ve kişisel veriler korunur)
+# Kaynak deposundan güvenli güncelleme (önce geri alma yedeği alınır; ekstralar ve kişisel veriler korunur)
 cd ~/Projects/yaver-linux && git pull --ff-only && ./kur.sh --guncelle
 
-# Önceki paket ve başlatıcı durumuna geri dönme
+# Son güncelleme öncesine dönme
 ./kur.sh --geri-al
 
-# Kaldırma (kişisel veriler varsayılan olarak korunur)
+# Kaldırma: servisler, zamanlayıcılar, Yaver süreçleri, menü/otomatik başlatma/simge kayıtları kaldırılır;
+# kişisel veriler (hafıza, sohbetler, ayarlar, öğrenme) KORUNUR, ortak sistem paketlerine dokunulmaz.
 ./kaldir.sh
 
-# Kişisel verileri de geri alınabilir biçimde KDE Çöp'e taşıyarak kaldırma
+# Kişisel verileri de geri alınabilir biçimde KDE Çöp'e taşıma (ayrıca "EVET" onayı ister)
 ./kaldir.sh --verileri-cope-tasi
 ```
 
-> KWallet içindeki `yaver-linux` kimlik kayıtları güvenlik gereği otomatik silinmez.
+Korunan verilerle yeniden kurulum için `./kur.sh` komutunu yeniden çalıştırmanız yeterlidir. KWallet içindeki `yaver-linux` kimlik kayıtları güvenlik gereği otomatik silinmez.
 
 ---
 
 ## Yapay Zekâ Sağlayıcıları
 
-**Ücretli API anahtarı zorunlu değildir.** Yaver Linux'ta yerel ses ve sistem araçları çevrimdışı çalışabilir; sohbet ve ajan yeteneği için mevcut aboneliğinizi veya isteğe bağlı API anahtarınızı kullanabilirsiniz:
+**Ücretli API anahtarı zorunlu değildir.** *Abonelik* (ChatGPT Plus/Pro ile Codex, Google AI Pro ile Antigravity) mevcut aylık planınızın kotasıyla çalışır ve istek başına ek ücret yoktur; *API* ise her istek için ayrıca ücretlendirilir (OpenRouter'da yalnız ücretsiz modeller kullanılır). Yaver Linux'ta yerel ses ve sistem araçları çevrimdışı çalışabilir; sohbet ve ajan yeteneği için mevcut aboneliğinizi veya isteğe bağlı API anahtarınızı kullanabilirsiniz:
 
 | Sağlayıcı | Maliyet / Erişim | Durum |
 |---|---|---|
@@ -169,6 +213,28 @@ cd ~/Projects/yaver-linux && git pull --ff-only && ./kur.sh --guncelle
 | **Google Cloud Chirp 3 HD TTS** *(isteğe bağlı)* | Kendi Cloud hizmet hesabınız, aylık yerel karakter sınırı ile | İsteğe bağlı |
 
 > **Ücretsiz OpenRouter kullanımı:** Ayarlar → Yapay Zekâ Sağlayıcıları bölümünden KWallet'a kaydedilen ücretsiz anahtarla kullanılabilir. Otomatik kota tasarrufu varsayılan olarak kapalıdır; açıldığında yalnızca hafif sohbet, özetleme, metin düzenleme ve temel araştırma görevlerinde sıfır fiyat + veri toplama reddi korumasıyla çalışır ve gerektiğinde güvenilir birincil/ikincil sağlayıcıya döngüsüz geçiş yapar.
+
+---
+
+## Sesli İletişim, Ekran Paylaşımı ve Muhafız
+
+- **Sesli iletişim** isteğe bağlıdır; konuşma tanıma (yerel Whisper) ve Türkçe ses (Piper) cihaz içinde, ücretsiz çalışır. Mikrofon yalnız siz başlattığınızda açılır. Ses bileşenleri sonradan `./kur.sh --bilesen ses` ile eklenebilir.
+- **Ekran paylaşımı ve bilgisayar kontrolü** yalnız KDE'nin kendi izin penceresinde verdiğiniz onayla açılır; fiziksel fare/klavye denetimi yalnız *Tam Yetki* modunda kullanılabilir. Parola ve Polkit pencerelerinde girdi engellenir.
+- **Muhafız** sistem sağlığını ve güvenliği yerel olarak izler. Yaver kapalıyken de korumak için kullanıcı servisi (`yaver-muhafiz.service`, Polkit gerekmez) açılabilir; root gerektiren erişim izleyicisi ve SMART denetimi yalnız `yaver-linux-helpers` paketi ve sizin Polkit onayınızla çalışır.
+
+---
+
+## Bilinen Sınırlamalar
+
+- Yalnız **CachyOS/Arch + KDE Plasma 6 Wayland** üzerinde doğrulanmıştır; gerçek temiz sanal makine kurulumu henüz yapılmamıştır.
+- İlk kararlı sürüm (`v1.0.0`) yayımlanmamıştır; uygulama içi güncelleme için üretim imza anahtarı henüz tanımlı değildir.
+- Sağlayıcı hesabı bağlantısı (ChatGPT/Codex, Google/Antigravity) tarayıcıda sizin yapmanız gereken bir giriştir; bağlantı olmadan sohbet istekleri gönderilmez, yerel araçlar ve Muhafız çalışmaya devam eder.
+- Fiziksel mikrofon/hoparlör, KDE Portal ve Polkit onay adımları otomatik testlerle doğrulanamaz; bunları sahibin kendisi denemelidir.
+- Gömülü video oynatıcı Wayland sınırlamaları nedeniyle ayrı pencerede çalışır.
+
+## Sorun Bildirme
+
+Hata ve önerileri [GitHub Issues](https://github.com/yafes1923/yaver-linux/issues) üzerinden bildirebilirsiniz. Lütfen dağıtım, masaüstü, `./kur.sh --check` çıktısı ve hatanın adımlarını ekleyin; **API anahtarı, parola, kişisel dosya yolu veya sohbet içeriği paylaşmayın**. Güvenlik açıkları için [SECURITY.md](SECURITY.md) dosyasındaki yolu izleyin. Ayrıntılar: [SUPPORT.md](SUPPORT.md).
 
 ---
 

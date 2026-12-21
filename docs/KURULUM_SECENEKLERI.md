@@ -26,4 +26,5 @@ sudo pacman -S --needed xdg-desktop-portal-kde at-spi2-core python-gobject ffmpe
 - **Güncelleme:** `git pull --ff-only && ./kur.sh --guncelle` (kişisel hafıza, konuşmalar ve ayarlar korunur).
 - **Geri alma:** `./kur.sh --geri-al`.
 - **Kaldırma (kişisel veriler korunur):** `./kaldir.sh` (veya `./uninstall.sh`).
-- **Kaldırma (kişisel verileri KDE Çöp'e taşıyarak):** `./kaldir.sh --verileri-cope-tasi`.
+- **Kaldırma (kişisel verileri KDE Çöp'e taşıyarak):** `./kaldir.sh --verileri-cope-tasi` (ayrıca "EVET" onayı ister; varsayılan `./kaldir.sh` verileri korur).
+- **Sonradan bileşen ekleme:** `./kur.sh --bilesen ses|tarayici|ocr|web|muhafiz|belgeler`.
