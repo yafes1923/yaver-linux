@@ -50,7 +50,7 @@ Rectangle {
         embedError = ""
         externalNavNotice = ""
         if (typeof backend !== "undefined" && backend && typeof backend.startVideoPlayback === "function") {
-            var started = backend.startVideoPlayback(videoId, embedUrl, title)
+            var started = backend.startVideoPlayback(videoId, embedUrl, title, sourceUrl)
             if (!started) {
                 if (embedError.length === 0) {
                     embedError = "Gömülü oynatıcı başlatılamadı. Tarayıcıda açabilirsiniz."

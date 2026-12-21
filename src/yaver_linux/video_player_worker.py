@@ -109,6 +109,22 @@ ApplicationWindow {
         playerBridge.notifyClosed()
     }
 
+    Shortcut {
+        sequence: "F11"
+        onActivated: playerWin.toggleFullscreen()
+    }
+
+    Shortcut {
+        sequence: "Escape"
+        enabled: playerWin.visibility === Window.FullScreen
+        onActivated: playerWin.showNormal()
+    }
+
+    function toggleFullscreen() {
+        if (playerWin.visibility === Window.FullScreen) playerWin.showNormal()
+        else playerWin.showFullScreen()
+    }
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
@@ -116,6 +132,7 @@ ApplicationWindow {
         Rectangle {
             Layout.fillWidth: true
             Layout.preferredHeight: 36
+            visible: playerWin.visibility !== Window.FullScreen
             color: "#121214"
             border.width: 0
 
@@ -149,6 +166,21 @@ ApplicationWindow {
                         color: "#A0A4B0"
                         font.pixelSize: 10
                     }
+                }
+
+                Button {
+                    text: "Tam Ekran"
+                    implicitHeight: 24
+                    font.pixelSize: 11
+                    onClicked: playerWin.toggleFullscreen()
+                }
+
+                Button {
+                    visible: playerBridge.hasSourceUrl
+                    text: "Tarayıcıda Aç"
+                    implicitHeight: 24
+                    font.pixelSize: 11
+                    onClicked: playerBridge.openInBrowser()
                 }
 
                 Button {
@@ -238,6 +270,7 @@ def main(argv: list[str] | None = None) -> int:
 
     args = list(sys.argv[1:] if argv is None else argv)
     embed_url = ""
+    source_url = ""
     title = "Video"
     video_id = ""
     i = 0
@@ -245,6 +278,9 @@ def main(argv: list[str] | None = None) -> int:
         tok = args[i]
         if tok == "--embed-url" and i + 1 < len(args):
             embed_url = args[i + 1]
+            i += 2
+        elif tok == "--source-url" and i + 1 < len(args):
+            source_url = args[i + 1]
             i += 2
         elif tok == "--title" and i + 1 < len(args):
             title = args[i + 1]
@@ -303,6 +339,9 @@ def main(argv: list[str] | None = None) -> int:
     app.setDesktopFileName("yaver-linux")
 
     clean_title = " ".join(str(title or "Video").split())[:120] or "Video"
+    clean_source_url = str(source_url or "").strip()
+    if not clean_source_url.startswith(("https://", "http://")):
+        clean_source_url = ""
 
     class _PlayerBridge(QObject):
         quitRequested = Signal()
@@ -314,6 +353,19 @@ def main(argv: list[str] | None = None) -> int:
         @Property(str, constant=True)
         def videoTitle(self) -> str:
             return clean_title
+
+        @Property(bool, constant=True)
+        def hasSourceUrl(self) -> bool:
+            return bool(clean_source_url)
+
+        @Slot()
+        def openInBrowser(self) -> None:
+            if clean_source_url:
+                try:
+                    from PySide6.QtGui import QDesktopServices
+                    QDesktopServices.openUrl(QUrl(clean_source_url))
+                except Exception:
+                    pass
 
         @Property(str, constant=True)
         def windowTitle(self) -> str:

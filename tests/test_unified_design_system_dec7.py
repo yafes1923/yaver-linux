@@ -133,10 +133,11 @@ engine.load(QUrl.fromLocalFile(str(ui_dir / "Main.qml")))
 assert engine.rootObjects(), f"Main.qml failed: {{warnings}}"
 win = engine.rootObjects()[0]
 
-# Visit all 8 pages across 3 window widths + verify Atatürk corner & classic_blue option
+# Visit all pages across 3 window widths + verify Atatürk corner & classic_blue option
+page_count = len(win.property("pageKeys").toVariant())
 for w, h in ((1420, 940), (980, 760), (760, 700)):
     win.setWidth(w); win.setHeight(h)
-    for page_idx in range(8):
+    for page_idx in range(page_count):
         win.setProperty("page", page_idx)
         for _ in range(4):
             app.processEvents()

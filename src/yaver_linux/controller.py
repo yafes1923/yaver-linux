@@ -1261,6 +1261,11 @@ class Controller(QObject):
         if hasattr(self._voice, 'stopAllSpeech'):
             self._voice.stopAllSpeech()
         self._desktop_window.hide()
+        if hasattr(self, '_schedule_heap_trim'):
+            try:
+                self._schedule_heap_trim(350)
+            except Exception:
+                pass
         return True
 
     def _on_wake_word_activated(self, _engine: str = '', _score: float = 0.0) -> None:
@@ -1271,6 +1276,15 @@ class Controller(QObject):
         elif self._provider_deferred and self._auto_connect_enabled:
             self._provider_deferred = False
             QTimer.singleShot(0, self._retry_auto_reconnect)
+
+    @Slot(str, str)
+    def openNotificationRoute(self, page_key: str, detail_id: str = '') -> None:
+        """Public validated slot invoked by D-Bus/QLocalServer notification activation without disturbing chat."""
+        from .desktop_notifications import validate_activation_route
+        validated = validate_activation_route(str(page_key or ''), str(detail_id or ''))
+        if validated is None:
+            return
+        self._handle_notification_activated(validated[0], validated[1])
 
     def _handle_notification_activated(self, page_key: str, detail_id: str = '') -> None:
         if self._closed:
@@ -3661,12 +3675,17 @@ class Controller(QObject):
                     )
                     if _si.get("kind") and _si["kind"] != "none":
                         _desktop_be = getattr(self._agent, 'desktop_backend', None)
+                        _model_supports_img = (
+                            self._chat_provider == 'antigravity_acp'
+                            or 'image' in model_info.get('inputModalities', [])
+                        )
                         _aw = gather_screen_awareness(
                             _desktop_be,
                             self._turn_query or "",
                             max_frame_age_s=4.0,
                             skip_capture=bool(_screen_frame_meta),
                             has_active_screen_context=_has_active_scr,
+                            model_supports_image=_model_supports_img,
                         )
                         self._last_screen_awareness = _aw
                         self._turn_screen_context_ms = float(_aw.get("duration_ms") or 0.0)
@@ -3676,10 +3695,16 @@ class Controller(QObject):
                         if _aw.get("image_data_url") and not image_urls:
                             image_urls = [_aw["image_data_url"]]
                             self._turn_has_image = True
-                        if _aw.get("screen_verified") and _si.get("is_simple_screen_question"):
-                            web_ok = False
-                            browser_ok = False
-                            if _si.get("kind") in ("cursor_point", "how_to_guide", "screen_summary", "next_step") and _effective_effort in ("medium", "high", "xhigh"):
+                        if _aw.get("screen_verified"):
+                            self._dialogue_domain = 'visual'
+                            if _si.get("is_simple_screen_question"):
+                                web_ok = False
+                                browser_ok = False
+                                if _si.get("kind") in ("cursor_point", "how_to_guide", "screen_summary", "next_step") and _effective_effort in ("", "medium", "high", "xhigh"):
+                                    _effective_effort = "low"
+                            elif _si.get("kind") == "error_fix" and _aw.get("visual_frame_verified") and _effective_effort in ("", "high", "xhigh"):
+                                web_ok = False
+                                browser_ok = False
                                 _effective_effort = "low"
                 except Exception:
                     pass
@@ -4039,11 +4064,19 @@ class Controller(QObject):
             self.activeVideoIdChanged.emit()
 
     @Slot(str, str, str, result=bool)
-    def startVideoPlayback(self, video_id, embed_url, title=''):
+    @Slot(str, str, str, str, result=bool)
+    def startVideoPlayback(self, video_id, embed_url, title='', source_url=''):
         player = getattr(self, '_video_player', None)
         if player is None:
             return False
-        return bool(player.start(str(video_id or ''), str(embed_url or ''), title=str(title or '')))
+        return bool(
+            player.start(
+                str(video_id or ''),
+                str(embed_url or ''),
+                title=str(title or ''),
+                source_url=str(source_url or ''),
+            )
+        )
 
     @Slot(str)
     def stopVideoPlayback(self, video_id=''):
@@ -9386,8 +9419,15 @@ class Controller(QObject):
             self._visual_topic_scope = self._visual_scope()
             self._dialogue_domain = 'visual'
         elif self._dialogue_domain == 'visual':
-            self._dialogue_domain = 'general'
-            self._visual_topic_scope = None
+            _keep_vis = False
+            try:
+                from .screen_awareness import classify_screen_intent
+                _keep_vis = classify_screen_intent(text, has_active_screen_context=True).get("kind") not in (None, "", "none")
+            except Exception:
+                _keep_vis = False
+            if not _keep_vis:
+                self._dialogue_domain = 'general'
+                self._visual_topic_scope = None
 
         self._turn_query=text
         self._system_field='summary'
@@ -10358,12 +10398,20 @@ class Controller(QObject):
             status_str = str(status or '').strip()
             if status_str and self._busy:
                 if status_str.startswith('Yanıt hazırlanıyor'):
-                    if msg.get('progressText'):
-                        msg['progressText'] = ''
+                    if msg.get('text'):
+                        if msg.get('progressText'):
+                            msg['progressText'] = ''
+                            self.messagesChanged.emit()
+                    elif msg.get('progressText') != 'Yanıt hazırlanıyor…':
+                        msg['progressText'] = 'Yanıt hazırlanıyor…'
+                        if msg.get('status') == 'Yanıt bekleniyor':
+                            msg['status'] = 'Yanıtlanıyor'
                         self.messagesChanged.emit()
                 elif not status_str.startswith('Onay bekleniyor'):
-                    if msg.get('progressText') != status_str:
+                    if msg.get('progressText') != status_str or msg.get('status') == 'Yanıt bekleniyor':
                         msg['progressText'] = status_str
+                        if msg.get('status') == 'Yanıt bekleniyor':
+                            msg['status'] = 'Yanıtlanıyor'
                         self.messagesChanged.emit()
                     from .rich_content import is_polkit_guidance_status, spoken_collaboration_notice
                     if is_polkit_guidance_status(status_str) and hasattr(self._voice, 'speak_live_guidance'):

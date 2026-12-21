@@ -118,7 +118,7 @@ class VideoPlayerHost(QObject):
                 return int(self._proc.pid)
             return None
 
-    def start(self, video_id: str, embed_url: str, *, title: str = "") -> bool:
+    def start(self, video_id: str, embed_url: str, *, title: str = "", source_url: str = "") -> bool:
         """Start isolated video playback for `video_id`, terminating any previous player first."""
         vid = str(video_id or "").strip()
         url = str(embed_url or "").strip()
@@ -145,6 +145,9 @@ class VideoPlayerHost(QObject):
             "--title",
             " ".join(str(title or "Video").split())[:120] or "Video",
         ]
+        src_clean = str(source_url or "").strip()
+        if src_clean.startswith(("https://", "http://")):
+            cmd.extend(["--source-url", src_clean])
         env = dict(os.environ)
         env.pop("YAVER_DISABLE_WEBENGINE", None)
 

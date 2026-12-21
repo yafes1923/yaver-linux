@@ -30,6 +30,7 @@ with tempfile.TemporaryDirectory() as runtime:
   try:
    voice.checkModels()
    assert window.property('settingsIndex')==list(window.property('pageKeys').toVariant()).index('settings')
+   window.setProperty('page',window.property('settingsIndex'));app.processEvents()
    assert window.findChild(QQuickItem,'sttModelSelector') is not None
    assert window.findChild(QQuickItem,'sttLanguageSelector').property('currentIndex')==0
    assert window.findChild(QQuickItem,'voiceResponseLength').property('currentIndex')==0

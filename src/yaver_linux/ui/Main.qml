@@ -43,6 +43,35 @@ ApplicationWindow {
             if (restoreMax) Qt.callLater(function() { window.showMaximized() })
         }
     }
+    property string _pendingSecurityIssue: ""
+    property string _pendingHealthIssue: ""
+    property int _pendingSettingsCategory: -1
+    property var _visitedPages: ({})
+    property bool _trayUnloaded: false
+
+    function _markPageVisited(idx) {
+        if (idx <= 0) return
+        if (_visitedPages && _visitedPages[idx]) return
+        var copy = Object.assign({}, _visitedPages || {})
+        copy[idx] = true
+        _visitedPages = copy
+    }
+
+    function _isPageActive(idx) {
+        if (_trayUnloaded) return false
+        return window.page === idx || Boolean(_visitedPages && _visitedPages[idx])
+    }
+
+    onVisibilityChanged: {
+        if (window.visibility === Window.Hidden) {
+            _trayUnloaded = true
+            _visitedPages = ({})
+        } else if (_trayUnloaded) {
+            _trayUnloaded = false
+            _markPageVisited(window.page)
+        }
+    }
+
     onPageChanged: {
         if (pageKeys[page] !== "yaver" && yaverFullscreen) {
             var restoreMax = _wasMaximizedBeforeFullscreen
@@ -51,8 +80,10 @@ ApplicationWindow {
             window.showNormal()
             if (restoreMax) Qt.callLater(function() { window.showMaximized() })
         }
+        _trayUnloaded = false
+        _markPageVisited(window.page)
+        var pk = pageKeys[page] || "overview"
         if (typeof backend.updateAppContextState === "function") {
-            var pk = pageKeys[page] || "overview"
             backend.updateAppContextState(pk === "overview" ? "chat" : pk, "", "", "")
         }
     }
@@ -495,21 +526,90 @@ ApplicationWindow {
         StackLayout {
             Layout.fillWidth: true; Layout.fillHeight: true; currentIndex: window.page
             OverviewPage { rootDialog: rootModeDialog; animate: !backend.reducedMotion && !backend.orbPaused && window.visibility !== Window.Minimized && window.visible && window.active }
-            YaverPage {
-                id: yaverEnergyPage
-                animate: !backend.reducedMotion && !backend.orbPaused && window.visibility !== Window.Minimized && window.visible && window.active
-                fullscreenActive: window.yaverFullscreen
-                onToggleFullscreenRequested: window.toggleYaverFullscreen()
-                onOpenVoiceSettingsRequested: { window.openPage("settings"); settingsPage.currentCategory = 2 }
+            Loader {
+                id: yaverPageLoader
+                active: window._isPageActive(1) || (backend.voice && (backend.voice.active || backend.voice.continuous))
+                source: active ? "YaverPage.qml" : ""
+                onLoaded: {
+                    if (!item) return
+                    item.animate = Qt.binding(function() { return !backend.reducedMotion && !backend.orbPaused && window.visibility !== Window.Minimized && window.visible && window.active })
+                    item.fullscreenActive = Qt.binding(function() { return window.yaverFullscreen })
+                    item.toggleFullscreenRequested.connect(window.toggleYaverFullscreen)
+                    item.openVoiceSettingsRequested.connect(function() {
+                        window._pendingSettingsCategory = 2
+                        window.openPage("settings")
+                        if (settingsPageLoader.item) {
+                            window._pendingSettingsCategory = -1
+                            settingsPageLoader.item.currentCategory = 2
+                        }
+                    })
+                }
             }
-            HealthSecurityPage { id: healthPage; scope: "health" }
-            HealthSecurityPage { id: securityPage; scope: "security" }
-            AutomationPage {}
-            LearningCenterPage {}
-            SoftwarePage {}
-            HardwarePage {}
-            LogsPage {}
-            SettingsPage { id: settingsPage }
+            Loader {
+                id: healthPageLoader
+                active: window._isPageActive(2)
+                source: active ? "HealthSecurityPage.qml" : ""
+                onLoaded: {
+                    if (!item) return
+                    item.scope = "health"
+                    if (window._pendingHealthIssue.length > 0 && typeof item.openIssue === "function") {
+                        var det = window._pendingHealthIssue
+                        window._pendingHealthIssue = ""
+                        item.openIssue(det)
+                    }
+                }
+            }
+            Loader {
+                id: securityPageLoader
+                active: window._isPageActive(3)
+                source: active ? "HealthSecurityPage.qml" : ""
+                onLoaded: {
+                    if (!item) return
+                    item.scope = "security"
+                    if (window._pendingSecurityIssue.length > 0 && typeof item.openIssue === "function") {
+                        var det = window._pendingSecurityIssue
+                        window._pendingSecurityIssue = ""
+                        item.openIssue(det)
+                    }
+                }
+            }
+            Loader {
+                id: automationPageLoader
+                active: window._isPageActive(4)
+                source: active ? "AutomationPage.qml" : ""
+            }
+            Loader {
+                id: learningPageLoader
+                active: window._isPageActive(5)
+                source: active ? "LearningCenterPage.qml" : ""
+            }
+            Loader {
+                id: softwarePageLoader
+                active: window._isPageActive(6)
+                source: active ? "SoftwarePage.qml" : ""
+            }
+            Loader {
+                id: hardwarePageLoader
+                active: window._isPageActive(7)
+                source: active ? "HardwarePage.qml" : ""
+            }
+            Loader {
+                id: logsPageLoader
+                active: window._isPageActive(8)
+                source: active ? "LogsPage.qml" : ""
+            }
+            Loader {
+                id: settingsPageLoader
+                active: window._isPageActive(9)
+                source: active ? "SettingsPage.qml" : ""
+                onLoaded: {
+                    if (window._pendingSettingsCategory >= 0 && item) {
+                        var cat = window._pendingSettingsCategory
+                        window._pendingSettingsCategory = -1
+                        item.currentCategory = cat
+                    }
+                }
+            }
         }
         Text {
             Layout.fillWidth: true
@@ -524,7 +624,14 @@ ApplicationWindow {
 
     Connections {
         target: backend
-        function onVoiceSetupRequested() { window.page=window.settingsIndex; settingsPage.currentCategory=2 }
+        function onVoiceSetupRequested() {
+            window._pendingSettingsCategory = 2
+            window.page = window.settingsIndex
+            if (settingsPageLoader.item) {
+                window._pendingSettingsCategory = -1
+                settingsPageLoader.item.currentCategory = 2
+            }
+        }
         function onConversationOpened() { window.page=0 }
         function onShowcasePageRequested(idx) {
             if (idx >= 0 && idx < window.settingsIndex) {
@@ -534,10 +641,25 @@ ApplicationWindow {
         function onNotificationNavigateRequested(pageKey, detailId) {
             var idx = window.pageKeys.indexOf(pageKey)
             if (idx >= 0) window.page = idx
-            if (detailId && pageKey === "security") securityPage.openIssue(detailId)
-            else if (detailId && pageKey === "health") healthPage.openIssue(detailId)
+            if (detailId && pageKey === "security") {
+                if (securityPageLoader.item && typeof securityPageLoader.item.openIssue === "function") {
+                    securityPageLoader.item.openIssue(detailId)
+                } else {
+                    window._pendingSecurityIssue = String(detailId)
+                }
+            } else if (detailId && pageKey === "health") {
+                if (healthPageLoader.item && typeof healthPageLoader.item.openIssue === "function") {
+                    healthPageLoader.item.openIssue(detailId)
+                } else {
+                    window._pendingHealthIssue = String(detailId)
+                }
+            }
             if (pageKey === "settings" && detailId === "updates") {
-                settingsPage.currentCategory = 6
+                if (settingsPageLoader.item) {
+                    settingsPageLoader.item.currentCategory = 6
+                } else {
+                    window._pendingSettingsCategory = 6
+                }
             }
         }
     }
