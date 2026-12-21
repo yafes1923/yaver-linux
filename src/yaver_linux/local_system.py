@@ -249,6 +249,14 @@ _BLOCKED_RE = re.compile(
     r')\b'
 )
 
+# Work on a page, message or draft that merely mentions a hardware/desktop word ("Masaüstü Ortamları bölümünde taslağım
+# var, yayınla"): a telemetry line would answer something nobody asked and leave the work undone.
+_WORK_ELSEWHERE_RE = re.compile(
+    r'\b(?:forum\w*|taslag\w*|taslak\w*|sekme\w*|gonderi\w*|yorum\w*|'
+    r'yayinla|paylas|gonder|duzenle|degistir|ekle|tikla|doldur|yapistir|kopyala|tasi|begen|cevapla|yanitla|ilet|'
+    r'(?!bana\b)\w+[ae]\s+yaz)\b'
+)
+
 _LATEST_VERSION_RE = re.compile(
     r'\b(?:son|en\s+son|en\s+guncel|guncel|kararli|yeni)\s+(?:kararli\s+)?(?:surum|versiyon|release)\b'
 )
@@ -270,7 +278,7 @@ def classify_local_query(text: str, _compound: bool = True):
                r'cevrimdisi olarak)[, ]+', '', q)
     if not q or len(q) > 160:
         return None
-    if _BLOCKED_RE.search(q):
+    if _BLOCKED_RE.search(q) or _WORK_ELSEWHERE_RE.search(q):
         return None
     # "steam yüklersem ne kadar yer kaplar" is a hypothetical about an action, not a disk query.
     from .request_shape import analyze_request

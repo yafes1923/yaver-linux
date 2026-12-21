@@ -288,6 +288,25 @@ _PAGE_DEICTIC_RE = re.compile(
 )
 
 
+_GUARDIAN_DATA_TR = {
+    "package-coverage.json": "paket kapsam taraması",
+    "extended-coverage.json": "Python/AUR/yerel bileşen taraması",
+    "last_scan_at": "son dosya taraması",
+    "last_vuln_scan_at": "güvenlik açığı taraması",
+    "last_coverage_at": "paket kapsam taraması",
+}
+
+
+def _local_time(value: Any) -> str:
+    epoch = _parse_timestamp_epoch(value)
+    return time.strftime("%d.%m %H:%M", time.localtime(epoch)) if epoch else ""
+
+
+def _age_tr(seconds: float) -> str:
+    minutes = int(seconds // 60)
+    return f"{minutes} dk önce" if minutes < 90 else f"{round(minutes / 60)} saat önce"
+
+
 class AppContextHub:
     """Central structured context provider shared across Yaver chat, Muhafız, and all UI pages."""
 
@@ -504,6 +523,7 @@ class AppContextHub:
         """Return `(oldest_epoch, cache_age_s)` from Guardian cache files/state."""
         now = time.time()
         epochs: list[float] = []
+        named: dict[str, float] = {}  # which data is old: one old file must not make everything look old
         rt_dir = getattr(guardian, "runtime_dir", None)
         if rt_dir:
             base = Path(rt_dir)
@@ -521,10 +541,8 @@ class AppContextHub:
                             or _parse_timestamp_epoch(raw.get("generated_at"))
                             or _parse_timestamp_epoch(raw.get("scanned_at"))
                         )
-                        if ts is not None:
-                            epochs.append(ts)
-                        else:
-                            epochs.append(p.stat().st_mtime)
+                        epochs.append(ts if ts is not None else p.stat().st_mtime)
+                        named[_GUARDIAN_DATA_TR[p.name]] = max(epochs[-1], named.get(_GUARDIAN_DATA_TR[p.name], 0.0))
                     except (OSError, ValueError):
                         try:
                             epochs.append(p.stat().st_mtime)
@@ -537,6 +555,7 @@ class AppContextHub:
                     ts = _parse_timestamp_epoch(get_state(key))
                     if ts is not None:
                         epochs.append(ts)
+                        named[_GUARDIAN_DATA_TR[key]] = max(ts, named.get(_GUARDIAN_DATA_TR[key], 0.0))
                 except Exception:
                     pass
         last_snap = getattr(guardian, "_last_snap", None)
@@ -544,6 +563,7 @@ class AppContextHub:
             ts = _parse_timestamp_epoch(last_snap.get("captured_at") or last_snap.get("updated_at"))
             if ts is not None:
                 epochs.append(ts)
+        self._guardian_data_ages = {k: max(0.0, now - v) for k, v in named.items()}
         if not epochs:
             ts = _parse_timestamp_epoch(dashboard.get("updated_at"))
             if ts is not None:
@@ -633,8 +653,12 @@ class AppContextHub:
                         )
 
         if cache_stale and not mismatch_warnings and cache_age_s is not None:
+            old = [f"{k} {_age_tr(a)}" for k, a in self._guardian_data_ages.items() if a > self._cache_max_age_s]
+            fresh = [f"{k} {_age_tr(a)}" for k, a in self._guardian_data_ages.items() if a <= self._cache_max_age_s]
             mismatch_warnings.append(
-                f"Muhafız önbelleği {int(cache_age_s // 60)} dakikadır güncellenmedi (bayat olabilir)."
+                (f"Eski olan Muhafız verisi: {', '.join(old)}." + (f" Güncel: {', '.join(fresh)}." if fresh else "")
+                 + " Yalnız adı geçen veriyi eski say.") if old
+                else f"Muhafız önbelleği {_age_tr(cache_age_s)} güncellendi (bayat olabilir)."
             )
 
         # Selected card & selected issue detail (direct lossless focus)
@@ -678,8 +702,12 @@ class AppContextHub:
                 "key": str(i.get("key") or ""),
                 "severity": str(i.get("severity") or ""),
                 "title_tr": str(i.get("title_tr") or "")[:100],
+                # Without these the model can only repeat the title and alarm the owner.
+                **({"evidence": str(i.get("measurements_tr") or "")[:190],
+                    "cause": str(i.get("possible_cause_tr") or "")[:150],
+                    "last_seen": _local_time(i.get("last_seen"))} if n < 3 else {}),
             }
-            for i in active_issues[:5]
+            for n, i in enumerate(active_issues[:5])
             if isinstance(i, dict)
         ]
 

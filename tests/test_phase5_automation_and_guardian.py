@@ -124,9 +124,9 @@ class Phase5AutomationAndGuardianTests(unittest.TestCase):
 
             # Quota deferral for AI task
             t_ai = svc.store.create_task(
-                title="AI Araştırma Özeti",
+                title="AI Metin Taslağı",
                 task_type="one_time",
-                steps=[{"id": "ai", "capability": "agent.research_summary", "arguments": {}}],
+                steps=[{"id": "ai", "capability": "agent.draft_text", "arguments": {}}],
             )
             quota_exhausted["flag"] = True
             r_q = svc.execute_task(t_ai["id"], trigger_source="schedule")

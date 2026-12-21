@@ -6,7 +6,8 @@ intermediate call:
 * A state-changing call whose result was independently verified is resolved.
 * An unverified call is resolved by later evidence in the same family of work: a successful
   read-only observation (screen/window read for UI input, a file read/listing for file
-  writes), a later verified change, or the input's own fresh screen frame.
+  writes) or a later verified change. The frame in an input's own answer counts only for scrolling, which is
+  reading; after a click it shows that the click was sent, not that the requested result was reached.
 * A failed attempt (refused, not executed, errored) is superseded when a later verified change
   reached the same goal: the same capability succeeded on retry, or another route produced the
   same output at the same path, or the same operation (identical arguments apart from its location)
@@ -33,6 +34,13 @@ _TRANSIENT_INPUT = frozenset({
     "browser.navigate", "browser.click_element", "desktop.set_value", "desktop.drag", "desktop.hover", "desktop.perform_action",
     "desktop.open_path", "desktop.launch_app",
 })
+
+# Read-only "ui" tools that never look at the screen, and families that cannot know what an input did there.
+_BLIND_UI_READS = frozenset({
+    "desktop.screen_share_status", "desktop.backend_status", "desktop.doctor", "desktop.discover_apps",
+    "desktop.request_control_permission", "desktop.ocr_image",
+})
+_REMOTE_FAMILIES = frozenset({"web", "research", "weather", "memory", "task", "tasks"})
 
 _FAMILY_BY_PREFIX = {
     "files": "file", "office": "file", "archive": "file", "documents": "file",
@@ -143,6 +151,8 @@ def _same_call(previous: RuntimeToolRecord, current: RuntimeToolRecord) -> bool:
 
 
 def failed_observation(record: RuntimeToolRecord) -> bool:
+    if record.ok and record.capability == "desktop.wait_for_change" and record.data.get("fresh_image"):
+        return False  # nothing changed while waiting, but the current screen was read
     if not record.ok or record.verified is False:
         return True
     count = record.data.get("read_failed")
@@ -302,21 +312,23 @@ def assess_turn_outcome(
     # Per family: index of the last successful read-only observation and last verified change.
     last_observation: dict[str, int] = {}
     last_verified_change: dict[str, int] = {}
-    last_any_evidence = -1
+    last_local_evidence = -1
     executed_changes: list[tuple[int, RuntimeToolRecord]] = []
     for idx, r in enumerate(recs):
         fam = family(r.capability)
         if r.denied:
             continue
         if is_read_only(r.capability):
-            if not failed_observation(r):
+            if not failed_observation(r) and r.capability not in _BLIND_UI_READS:
                 last_observation[fam] = idx
-                last_any_evidence = idx
+                if fam not in _REMOTE_FAMILIES:
+                    last_local_evidence = idx
             continue
         executed_changes.append((idx, r))
         if r.ok and r.verified is True:
             last_verified_change[fam] = idx
-            last_any_evidence = idx
+            if fam not in _REMOTE_FAMILIES:
+                last_local_evidence = idx
 
     unresolved: list[RuntimeToolRecord] = []
     superseded: list[RuntimeToolRecord] = []
@@ -400,10 +412,12 @@ def assess_turn_outcome(
             if fam == "file" and targets:
                 unresolved.append(r)
                 continue
-            if later_change or later_observation or bool((r.data or {}).get("fresh_image")):
+            own_frame = bool(data_r.get("fresh_image")) and (
+                r.capability == "desktop.scroll" or r.capability not in _TRANSIENT_INPUT)
+            if later_change or later_observation or own_frame:
                 continue
             # Typing/saving in an app is naturally confirmed by reading the saved file afterwards.
-            if r.capability in _TRANSIENT_INPUT and last_any_evidence > idx:
+            if r.capability in _TRANSIENT_INPUT and last_local_evidence > idx:
                 continue
             # A batch is the same UI input in one call: its effect may be read back through the clipboard or a file.
             # An observation inside the same call counts like one sent right after it.

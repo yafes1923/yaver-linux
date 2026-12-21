@@ -423,6 +423,10 @@ class AgentRuntime(ABC):
     def reject_pending(self, approval_id: str = "", reason: str = "") -> bool:
         """Deny the pending tool approval and return the denial to the model."""
 
+    def withdraw_pending(self, reason: str) -> int:
+        """Drop every waiting action made stale by a newer user instruction; none of them runs."""
+        return sum(bool(self.reject_pending(a.approval_id, reason=reason)) for a in list(self.pending_approvals))
+
     @abstractmethod
     def on_mode_changed(self, mode: Mode) -> None:
         """React to Advice <-> Root changes (immediately revoking pending approvals on downgrade)."""

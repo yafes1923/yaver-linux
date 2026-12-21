@@ -772,7 +772,7 @@ class MemoryStore:
         return True
 
     INTERRUPTED_STATUS = 'Yarım kaldı'
-    PENDING_STATUS_PREFIXES = ('Yanıt bekleniyor', 'Sağlayıcı uyandırılıyor', 'Tercih edilen sağlayıcıya bağlanılıyor')
+    PENDING_STATUS_PREFIXES = ('Yanıt bekleniyor', 'Sağlayıcı uyandırılıyor', 'Sağlayıcıya bağlanılıyor', 'Tercih edilen sağlayıcıya bağlanılıyor')
 
     @classmethod
     def _is_placeholder(cls, text, status):

@@ -7041,8 +7041,9 @@ class Controller(QObject):
             self._busy and self._turn_id and self._assistant_index is not None
             and not (self._network.busy or self._watch_background or self._vision_capture
                      or self._vision_sending or self._pending_vision or self._turn_attachment
-                     or self._packages.review or self._agent.plan.get('awaitingApproval')
-                     or self._runtime.pending_approvals)
+                     or self._packages.review
+                     # The card of a tool call inside this turn mirrors into the plan; only a separate plan blocks.
+                     or (self._agent.plan.get('awaitingApproval') and not self._runtime.pending_approvals))
         )
 
     def _resume_redirection(self, text, scope, *, deadline):
@@ -7889,23 +7890,28 @@ class Controller(QObject):
         if pref_provider == self._chat_provider:
             self._preferred_provider_before_fallback = None
             return False
-        if time.time() < self._fallback_return_after:
+        waiting = time.time() < self._fallback_return_after
+        on_paid_api = (self._chat_provider == 'openai_api'
+                       and getattr(self.openai_provider, 'is_free_service', False) is not True)
+        if waiting and not on_paid_api:
             return False
         codex_avail = bool(shutil.which('codex'))
         acp_avail = bool(check_agy_availability()[0])
-        ok, _reason = can_return_to_preferred(
-            pref_provider,
-            manual_disconnect=dict(self.preferences.values.get('manualDisconnect') or {}),
-            codex_available=codex_avail,
-            codex_provider=self.codex_provider,
-            acp_available=acp_avail,
-            acp_provider=self.acp_provider,
-            acp_model=pref_model,
-            openai_api_configured=bool(self.preferences.values.get(self._api_pref('configured'), False)),
-            openai_api_provider=self.openai_provider,
-        )
-        if not ok:
-            return False
+
+        def available(provider, acp_model=''):
+            return can_return_to_preferred(
+                provider,
+                manual_disconnect=dict(self.preferences.values.get('manualDisconnect') or {}),
+                codex_available=codex_avail,
+                codex_provider=self.codex_provider,
+                acp_available=acp_avail,
+                acp_provider=self.acp_provider,
+                acp_model=acp_model,
+                openai_api_configured=bool(self.preferences.values.get(self._api_pref('configured'), False)),
+                openai_api_provider=self.openai_provider,
+            )[0]
+        if waiting or not available(pref_provider, pref_model):
+            return on_paid_api and self._leave_paid_api(pref_provider, available)
         self._preferred_provider_before_fallback = None
         self._auto_fallback_notice = ""
         self.setChatProvider(pref_provider, preserve_conversation=True, automatic=True)
@@ -7915,6 +7921,31 @@ class Controller(QObject):
         self._pending_provider_note = f'Tercih edilen sağlayıcı yeniden müsait: {label} ile devam edildi.'
         self._record('sağlayıcı_yedekleme', f'Tercih edilen sağlayıcı müsait olduğu için geri dönüldü: {label}.')
         return True
+
+    def _leave_paid_api(self, pref_provider, available):
+        """The preferred provider is still exhausted: continue on another renewed subscription rather than paying.
+        The preferred provider stays recorded, so its own return still happens later."""
+        from .providers.fallback import PROVIDER_DISPLAY_NAMES, normalize_fallback_order, select_gemini_hydrogen_model
+        for provider in normalize_fallback_order(self.preferences.values.get('autoFallbackOrder')):
+            if provider in ('openai_api', pref_provider):
+                continue
+            model = (select_gemini_hydrogen_model(list(getattr(self.acp_provider, '_models', []) or []))
+                     if provider == 'antigravity_acp' else '')
+            if not available(provider, model):
+                continue
+            self._auto_fallback_notice = ""
+            self.setChatProvider(provider, preserve_conversation=True, automatic=True)
+            self._set_switch_model(model)
+            label = PROVIDER_DISPLAY_NAMES.get(provider, provider)
+            self._pending_provider_note = f'Abonelik kotası yenilendi: ücretli API yerine {label} ile devam edildi.'
+            self._record('sağlayıcı_yedekleme', f'Abonelik kotası yenilendiği için ücretli API bırakıldı: {label}.')
+            return True
+        return False
+
+    def _set_fallback_return_after(self, provider, reset_at):
+        """Only the preferred provider's own reset decides the return; a later hop must not postpone it."""
+        if self._preferred_provider_before_fallback and self._preferred_provider_before_fallback[0] == provider:
+            self._fallback_return_after = reset_at
 
     def _current_provider_quota_wall(self):
         """(exhausted, info) for the active provider from live state and the persistent ledger."""
@@ -8086,7 +8117,7 @@ class Controller(QObject):
         prev_provider, prev_model = self._chat_provider, self._model
         if self._preferred_provider_before_fallback is None:
             self._preferred_provider_before_fallback = (prev_provider, prev_model)
-        self._fallback_return_after = max(reset_ts, time.time() + 60.0)
+        self._set_fallback_return_after(prev_provider, max(reset_ts, time.time() + 60.0))
         self.setChatProvider(decision.target_provider, preserve_conversation=True, automatic=True)
         self._set_switch_model('' if decision.target_provider == 'codex' else decision.target_model)
         target_label = PROVIDER_DISPLAY_NAMES.get(decision.target_provider, decision.target_provider)
@@ -8097,6 +8128,21 @@ class Controller(QObject):
                      f'{decision.target_provider} ({decision.target_model or "varsayılan model"}) seçildi.')
         self.stateChanged.emit()
         return True
+
+    def _prewarm_available_subscription(self):
+        """The saved provider came up with its quota spent: connect the subscription that will answer now, so the first
+        question does not wait ~7 s for it. Never opens the paid API ahead of a question."""
+        if (self._closed or self._busy or self._turn_fallback_active or self._deferred_typed_command
+                or self._deferred_voice_command or self._preferred_provider_before_fallback is not None):
+            return
+        try:
+            if not self._current_provider_quota_wall()[0]:
+                return
+            decision = self._quota_fallback_choice()
+        except Exception:
+            return
+        if decision is not None and decision.target_provider != 'openai_api':
+            self._preroute_exhausted_provider()
 
     def _set_switch_model(self, model):
         """Model for an automatic provider switch. Unlike selectModel it never clears the conversation and does not
@@ -8181,10 +8227,11 @@ class Controller(QObject):
                 reset_at = max(reset_at, float(_li.get('reset_ts') or 0.0))
         except Exception:
             pass
-        self._fallback_return_after = reset_at if reset_at > now else now + self._FALLBACK_RETURN_COOLDOWN_S
         self._turn_fallback_tried.add(prev_provider)
         if self._preferred_provider_before_fallback is None:
             self._preferred_provider_before_fallback = (prev_provider, prev_model)
+        self._set_fallback_return_after(
+            prev_provider, reset_at if reset_at > now else now + self._FALLBACK_RETURN_COOLDOWN_S)
 
         # Clean up current failed turn state cleanly before re-dispatching on the fallback provider
         start = getattr(self, '_turn_start_index', None)
@@ -8267,7 +8314,7 @@ class Controller(QObject):
         self._fallback_replace_from = len(self._messages)
         defer_turn = 'defer-' + uuid.uuid4().hex
         status_txt = (f"Sağlayıcı uyandırılıyor ({label}); hazır olunca isteğin otomatik gönderilecek…"
-                      if wake or already_connecting else f"Tercih edilen sağlayıcıya bağlanılıyor: {label}…")
+                      if wake or already_connecting else f"Sağlayıcıya bağlanılıyor: {label}…")
         self._messages.append({"role": "user", "text": text, "time": stamp, "status": "", "source": source})
         self._messages.append({"role": "assistant", "text": "", "time": stamp, "source": source, 'images': [], 'sources': [],
                                'files': [], 'progressText': '', "status": status_txt, 'turn_id': defer_turn,
@@ -8299,6 +8346,21 @@ class Controller(QObject):
                           and self._expire_deferred_return(p, login_required=True))
         self.messagesChanged.emit()
         self.stateChanged.emit()
+        return True
+
+    def _append_to_waiting_question(self, text) -> bool:
+        """A second message typed while the provider is still connecting joins the waiting one; both are answered."""
+        waiting, conversation, provider, mode = self._deferred_typed_command
+        pair = self._messages[-2:]
+        if (conversation != self._conversation_id or len(pair) != 2 or pair[0].get('role') != 'user'
+                or str(pair[0].get('text') or '').strip() != str(waiting).strip()
+                or str(pair[1].get('text') or '').strip() or len(waiting) + len(text) > 11000):
+            return False
+        joined = f'{waiting}\n{text}'
+        pair[0]['text'] = joined
+        pending = self._deferred_typed_command = (joined, conversation, provider, mode)
+        QTimer.singleShot(60000, lambda: self._expire_deferred_return(pending))
+        self.messagesChanged.emit()
         return True
 
     def _deferred_wait_needs_login(self) -> bool:
@@ -8344,7 +8406,7 @@ class Controller(QObject):
             last['text'] = (
                 'Sağlayıcı hesabının oturumu kapalı olduğu için istek gönderilemedi. Aşağıdaki düğmeyle bağlandığında '
                 'isteğin otomatik sürdürülecek.' if login_required
-                else 'Tercih edilen sağlayıcıya bağlanılamadı; isteği yeniden gönderebilirsin.')
+                else 'Sağlayıcıya bağlanılamadı; isteği yeniden gönderebilirsin.')
             if str(last.get('turn_id') or '').startswith('defer-'):
                 self._memory.request({'op': 'finish_turn', 'conversation': self._conversation_id,
                                       'turn': last['turn_id'], 'active_conversation': self._conversation_id,
@@ -8839,6 +8901,9 @@ class Controller(QObject):
         from .actions.portal import screen_control_intent, screen_share_requested
         control=screen_control_intent(text)
         from .command_text import cancel_request
+        if (text and self._deferred_typed_command and not self._busy and not self._from_voice
+                and not cancel_request(text) and self._append_to_waiting_question(text)):
+            return True
         if cancel_request(text) and (self._busy or self._network.busy) and not (self._vision_capture or self._vision_sending or self._pending_vision or self._watch_background):
             self._cancel_active_turn(keep_voice_session=self._voice.continuous, reason='text_cancel');return True
         dropped = self._cancel_quota_wait(text)
@@ -8951,6 +9016,14 @@ class Controller(QObject):
             _red_rel = self._classify_incoming_turn_relation(text, active_turn_running=True)
             _explicit_red = bool(getattr(self, '_explicit_redirect_text', ''))
             self._explicit_redirect_text = ''
+            if self._runtime.pending_approvals and _red_rel.kind == 'approval_reply':
+                # Typed words never approve: only the card does. A clear "hayır" may still reject.
+                if (self._classify_runtime_voice_approval(text) == 'reject'
+                        and self._runtime.reject_pending()):
+                    self.stateChanged.emit()
+                    return True
+                self._provider_error('Bekleyen işlem yazıyla onaylanmaz; karttaki "Onayla ve çalıştır" veya "Reddet" düğmesini kullan.')
+                return False
             if _red_rel.kind == 'new_independent_task' and not _explicit_red:
                 # Independent new task arrived while a previous task is still running:
                 # NEVER merge it into the old turn via steer_turn / record_user_correction / checkpoint.
@@ -8980,6 +9053,11 @@ class Controller(QObject):
                         steer_msg["status"] = "Sağlayıcı yönlendirmeyi doğrulamadı"
                         self.messagesChanged.emit()
                 if self.provider.steer_turn(steer_note, scope='chat', on_result=steering_result):
+                    if self._runtime.pending_approvals:
+                        # The waiting action was prepared before this instruction: never run it as is.
+                        self._runtime.withdraw_pending(
+                            'Bu işlem çalıştırılmadı: kullanıcı onaylamadan önce yeni bir şey yazdı. Önce onu yanıtla veya '
+                            'uygula; işlem hâlâ gerekiyorsa yeniden iste, onay kartı yeniden açılır.')
                     self._turn_redirections.append(text)
                     self._note_user_method_hint(text)
                     if hasattr(self._agent, 'multi_agent') and self._agent.multi_agent is not None:
@@ -10705,6 +10783,8 @@ class Controller(QObject):
             QTimer.singleShot(0, lambda: self._resume_deferred_voice(self._models))
         if models and self._deferred_typed_command:
             QTimer.singleShot(0, lambda: self._resume_deferred_typed(self._models))
+        elif models and self._auto_connect_enabled:
+            QTimer.singleShot(0, self._prewarm_available_subscription)
         if not models:
             self._model = ""
             self._watch_portal_changed()
@@ -11491,7 +11571,8 @@ class Controller(QObject):
                             state=state_tr,
                             duration_ms=dur_ms,
                             actions=[{'capability': r.capability, 'ok': r.ok, 'verified': r.verified,
-                                      'elapsed_ms': r.elapsed_ms, **_audit_input_target(r)} for r in rt_records[:25]],
+                                      'elapsed_ms': r.elapsed_ms, **_audit_input_target(r)} for r in rt_records[-25:]],
+                            action_count=len(rt_records),
                             artifacts=arts,
                             verified_outcomes=ver_out,
                             failure_reason='; '.join(fail_reasons) if state_tr != 'Tamamlandı' else '',

@@ -304,7 +304,8 @@ class HumanAgentCollaborationTests(unittest.TestCase):
         self.assertIn("İŞBİRLİĞİ VE YETKİLENDİRME", base)
         self.assertIn("Polkit", base)
         self.assertIn("asla sohbette veya sesle parola isteme", base)
-        self.assertIn("tekrar tekrar kullanıcının adıyla başlama", base)
+        # The rule now travels with the name itself, so it is sent only when a name is known.
+        self.assertIn("Adını her yanıtın başında mekanik biçimde tekrarlama", (Path(__file__).resolve().parents[1] / "src/yaver_linux/controller.py").read_text(encoding="utf-8"))
         self.assertIn("onay sorma: yedek ve kartı Yaver yönetir", base)
 
         with tempfile.TemporaryDirectory(prefix="jarvis-collab-pol-") as td:

@@ -647,7 +647,8 @@ with tempfile.TemporaryDirectory(prefix="yaver-cp3-ui-") as tmp:
             assert find_one(sp, cname) is not None, f"Missing control: {cname}"
 
         # Verify MemAvailable note & default slider ranges
-        assert "MemAvailable" in find_one(sp, "perfMemAvailableNote").property("text")
+        mem_note = find_one(sp, "perfMemAvailableNote").property("text")
+        assert "Kullanılabilir bellek" in mem_note and "disk önbelleği bellek baskısı sayılmaz" in mem_note, mem_note
         arch_slider = find_one(sp, "perfArchiveRetentionSlider")
         assert arch_slider.property("from") == 7 and arch_slider.property("to") == 90 and arch_slider.property("value") == 30
         unused_slider = find_one(sp, "perfUnusedEvalDaysSlider")

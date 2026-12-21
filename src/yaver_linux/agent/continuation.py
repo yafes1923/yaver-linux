@@ -15,7 +15,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import re
 from typing import Any
-from .turn_outcome import declared_partial
+from ..plain_turkish import humanize_capability
+from .turn_outcome import _TRANSIENT_INPUT, declared_partial
 
 MAX_AUTONOMOUS_CONTINUATION_ROUNDS = 2
 HARD_MAX_CONTINUATION_ROUNDS = 6
@@ -41,6 +42,8 @@ _RECOVERABLE_TOOL_ERROR_RE = re.compile(
     r"geçersiz\s+parametre"
     r")"
 )
+
+_UNREAD_STEP = "Sonucu okunmamış adım"
 
 # Hard external/permission blockers where stopping IS mandatory
 _HARD_BLOCKER_RE = re.compile(
@@ -540,8 +543,10 @@ def collect_open_criteria(
             continue
         cap_u = str(u.get("capability") or "")
         if cap_u and not latest_tool_ok.get(cap_u, False):
-            from .turn_outcome import humanize_capability
             out.append(Criterion("tool:" + cap_u, f"Doğrulanmamış adım: {humanize_capability(cap_u)}", "tool"))
+        elif cap_u in _TRANSIENT_INPUT or cap_u == "desktop.run_batch":
+            out.append(Criterion("tool:" + cap_u, f"{_UNREAD_STEP}: {humanize_capability(cap_u)}. Girdiyi "
+                                 "yineleme; önce ekranı oku ve istenen sonuca ulaşıldığını denetle.", "tool"))
 
     def _record_partial_web_failure(rec: Any) -> bool:
         cap = str(getattr(rec, "capability", "") or "")
@@ -711,6 +716,13 @@ _ANAPHORIC_FOLLOWUP_RE = re.compile(
     r"\byerine\s+\S+(?:\s+\S+){0,4}\s+(?:kullan\w*|yaz\w*|koy\w*|yap\w*|se[çc]\w*|getir\w*)\b"
     r")"
 )
+# A definite part of the work in progress ("son cümleyi", "içeriği", "listeye"), at the start of the sentence. A place
+# before it ("klasöründeki görselleri") or an indefinite object ("bir e-posta metni") names something else.
+_WORK_PART_RE = re.compile(
+    r"(?i)^\s*(?:(?!bana\b|bir\b|yeni\b|\S*[dt][ae]ki\b)\S+\s+){0,2}?"
+    r"(?:ba[şs]l[ıi][ğg]|i[çc]eri[ğg]|c[üu]mle|kelime|paragraf|madde|liste|giri[şs]|sonu[çc]|metn|yaz[ıi]|a[çc][ıi]klama|"
+    r"taslak|tasla[ğg]|sat[ıi]r|etiket|g[öo]rsel)(?:ler|lar)?(?:[yns]?[ıiuü]n?[ıi]?|[yn]?[ae])\b(?!\s+(?:nedir|ne\s+demek))"
+)
 _SHORT_REFINEMENT_RE = re.compile(
     r"(?i)\b(?:t[üu]rk[çc]e\s+yap\w*|ingilizce\s+yap\w*|k[ıi]salt\w*|uzat\w*|[öo]zetle\w*|"
     r"d[üu]zelt\w*|sadele[şs]tir\w*|maddele\w*|genişlet\w*|detayland[ıi]r\w*|"
@@ -753,6 +765,10 @@ def classify_turn_relation(
     # 1. Explicit cancellation when an active turn, approval, collaboration, or resumable task exists
     if has_open_task and _CANCEL_UTTERANCE_RE.match(raw):
         return TurnRelation(kind="cancel", reason="explicit_cancel")
+
+    # 1b. A correction of the work in progress must never cancel it as an unrelated new command.
+    if active_turn_running and _WORK_PART_RE.match(raw):
+        return TurnRelation(kind="active_task_followup", reason="part_of_running_work")
 
     # 2. Approval / collaboration reply when an approval card or collaboration choice is open
     if pending_approval or pending_collaboration:
@@ -1497,7 +1513,10 @@ class CompletionLedger:
                 r"(?i)\b(?:root|yönetici|yükseltilmiş)\s+(?:modu|yetkisi|izni)\w*", text):
             return ContinuationDecision(False, reason="authorization_boundary", blocker_detected=True,
                                         detected_issues=list(current.values()))
-        if _HARD_BLOCKER_RE.search(text) and not separate_wall:
+        blockers = {m.group(0).casefold() for m in _HARD_BLOCKER_RE.finditer(text)}
+        # "Çevrimdışı" may be the very state the user asked for: read the unread step's result once before stopping.
+        only_unread = bool(current) and self.rounds == 0 and all(v.startswith(_UNREAD_STEP) for v in current.values())
+        if blockers and not separate_wall and not (only_unread and blockers == {"çevrimdışı"}):
             return ContinuationDecision(False, reason="text_blocker", blocker_detected=True,
                                         detected_issues=list(current.values()))
         if last_lines and _USER_QUESTION_RE.search(last_lines[-1]) and not current:

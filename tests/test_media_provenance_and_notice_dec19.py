@@ -44,7 +44,7 @@ class QuotaDeferralNoticeTests(unittest.TestCase):
     def test_one_notice_per_quota_wall_even_after_restart(self):
         svc = self._svc()
         t = svc.store.create_task(title="Günlük özet", task_type="recurring", schedule={"kind": "interval", "interval_seconds": 3600}, notify_desktop=True,
-                                  steps=[{"id": "ai", "capability": "agent.research_summary", "arguments": {}}])
+                                  steps=[{"id": "ai", "capability": "agent.draft_text", "arguments": {}}])
         self.assertEqual(self._run(svc, t["id"])["status"], "deferred_quota")
         self.assertEqual(self._run(svc, t["id"])["status"], "deferred_quota")
         self.assertEqual(self._run(self._svc(), t["id"])["status"], "deferred_quota")
@@ -54,10 +54,17 @@ class QuotaDeferralNoticeTests(unittest.TestCase):
         self._run(svc, t["id"])
         self.assertEqual(len(self.calls), 2)
 
-    def test_retry_waits_for_the_real_reset(self):
+    def test_research_summary_does_not_wait_for_the_quota(self):
+        # Since b5c0e29 the summary is optional: the search itself runs, so a full quota must not hold the task back.
         svc = self._svc()
         t = svc.store.create_task(title="Özet", task_type="one_time", notify_desktop=True,
                                   steps=[{"id": "ai", "capability": "agent.research_summary", "arguments": {}}])
+        self.assertNotEqual(self._run(svc, t["id"])["status"], "deferred_quota")
+
+    def test_retry_waits_for_the_real_reset(self):
+        svc = self._svc()
+        t = svc.store.create_task(title="Özet", task_type="one_time", notify_desktop=True,
+                                  steps=[{"id": "ai", "capability": "agent.draft_text", "arguments": {}}])
         self._run(svc, t["id"])
         nxt = A.parse_iso_dt(svc.store.get_task(t["id"])["next_run_at"]).timestamp()
         self.assertAlmostEqual(nxt, self.wall[2], delta=2)

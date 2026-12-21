@@ -441,7 +441,8 @@ class Phase47LifecycleAndSecurityTests(unittest.TestCase):
                 self.assertFalse(ctrl._attachments.externalConsent, "Provider switch must revoke attachment external consent!")
                 # Verify base instructions explicitly discourage starting every reply with the user's name
                 from yaver_linux.agent.codex_runtime import build_base_instructions
-                self.assertIn("tekrar tekrar kullanıcının adıyla başlama", build_base_instructions())
+                # The rule now travels with the name itself, so it is sent only when a name is known.
+                self.assertIn("Adını her yanıtın başında mekanik biçimde tekrarlama", (Path(__file__).resolve().parents[1] / "src/yaver_linux/controller.py").read_text(encoding="utf-8"))
             finally:
                 ctrl.close()
 

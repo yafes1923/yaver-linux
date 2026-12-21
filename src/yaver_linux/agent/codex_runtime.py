@@ -525,8 +525,8 @@ def build_base_instructions() -> str:
         "MASAÜSTÜ: Ekran gerekmiyorsa paylaşım açma. Sıra: yerel (`desktop_open_path` + `purpose`), AT-SPI (`desktop_list_windows`, "
         "`desktop_get_app_state`, `desktop_perform_action`, `desktop_set_value`), KDE D-Bus (`kde_inspect_desktop`), oturumsuz "
         "sayfada `browser_*`. Görselde `desktop_screen_share_start`, `desktop_capture_screen`; ayrıntıda `desktop_inspect_region`, "
-        "açılan kartta `desktop_hover` kullan, yalnız durum değişince kare al. Ardışık adımları `desktop_run_batch` ile birleştir, "
-        "`wait_for_change` zaten güncel kareyi döndürür; hemen arkasına gereksiz `capture_screen` ekleme. "
+        "açılan kartta `desktop_hover` kullan, yalnız durum değişince kare al. Dinamik veya belirsiz arayüzde tekil eylem + taze "
+        "gözlem varsayılandır; `desktop_run_batch` yalnız hedefi doğrulanmış, deterministik ve güvenli adımlarda kullanılır. "
         "Uzun kör `Tab`/`press_key` zinciri yerine AT-SPI veya doğrudan adres (`desktop_open_url`) kullan. "
         "Başarısız yöntemi yineleme ve alternatifleri otonom değerlendir. Giriş duvarında kullanıcının "
         "tarayıcısında (`desktop_open_url`) sürdür, onun adına giriş yapma/parola yazma. `agent_delegate_subtasks` yalnız 2+ "
@@ -1220,6 +1220,15 @@ class CodexAppServerRuntime(AgentRuntime):
         self._log("araç_ret", f"Kullanıcı '{approval.capability}' işlemini reddetti.")
         return True
 
+    def withdraw_pending(self, reason: str) -> int:
+        """Drop waiting actions that a newer user instruction made stale: they never run, but unlike a denial the
+        same kind of action may be proposed (and must be approved) again after the instruction is applied."""
+        with self._lock:
+            stale = [a for a in self._pending_approvals.values() if not a.resolved]
+            for approval in stale:
+                self._resolve_denial_locked(approval, reason, withdrawn=True)
+        return len(stale)
+
     def close(self) -> None:
         self.cancel_turn()
         try:
@@ -1239,7 +1248,7 @@ class CodexAppServerRuntime(AgentRuntime):
             return None  # Fail-closed when multiple pending approvals exist without explicit approval_id
         return None
 
-    def _resolve_denial_locked(self, approval: PendingToolApproval, message: str) -> None:
+    def _resolve_denial_locked(self, approval: PendingToolApproval, message: str, *, withdrawn: bool = False) -> None:
         message = screen_share_denial_message(approval.capability, message)
         approval.resolved = True
         self._pending_approvals.pop(approval.approval_id, None)
@@ -1250,7 +1259,7 @@ class CodexAppServerRuntime(AgentRuntime):
             namespace="",
             ok=False,
             summary_tr=message,
-            denied=True,
+            denied=not withdrawn,
             arguments_digest=tool_arguments_digest(approval.params),
             targets=record_targets(approval.params),
         )
