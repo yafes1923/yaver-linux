@@ -183,6 +183,24 @@ def _outgoing_file(cap: str, p: dict[str, Any], whole: str) -> str:
     return ""
 
 
+_ADD_PICTURES_RE = re.compile(
+    r"(?i)\b(?:g[öo]rsel|resim|resm|foto|ekran\s+g[öo]r[üu]nt[üu]s)\w*\b[^.\n]{0,60}?\b(?:olsun|bulunsun|ekle|koy|yerle[şs]tir|kullan|y[üu]kle|payla[şs])(?!m[ae])")
+_NO_PICTURES_RE = re.compile(r"(?i)\b(?:olmas[ıi]n|ekleme(?!k)|koyma(?!k)|kullanma(?!k)|y[üu]kleme(?!k)|yerle[şs]tirme(?!k))\b")
+
+
+def _picture_from_named_folder(path: str, now: str) -> bool:
+    """The owner named this very folder ("docs/screenshots klasöründen 3 ekran görüntüsü olsun") for pictures in the post.
+
+    Two folder names are required, so a broad place such as "Resimler" still asks which file may leave."""
+    file = Path(path).expanduser()
+    if file.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp") or file.is_symlink() or any(
+            part.startswith(".") for part in file.parts):
+        return False
+    folder = "/".join(file.parent.parts[-2:]).casefold()
+    named = re.search(rf"(?<![\w-]){re.escape(folder)}(?![\w/-])", now.casefold())
+    return bool(len(file.parent.parts) > 2 and named and _ADD_PICTURES_RE.search(now) and not _NO_PICTURES_RE.search(now))
+
+
 def _transfer_boundary(path: str, now: str, whole: str, files: Any, root: str, conversation: str) -> Boundary | None:
     """What Yaver made for a task that ends in a shared place belongs to that task; the owner's own files do not."""
     if _forbidden(whole, _SHARE_FORBIDDEN_RE, _SHARE_INTENT_RE):
@@ -192,6 +210,8 @@ def _transfer_boundary(path: str, now: str, whole: str, files: Any, root: str, c
         return None
     name = Path(path).name.casefold()
     if name and name in now.casefold() and _UPLOAD_REQUEST_RE.search(now):
+        return None
+    if _SHARED_WORK_RE.search(whole) and _picture_from_named_folder(path, now):
         return None
     return Boundary("data_transfer", f"{Path(path).name or 'Dosya'} senin dosyan olabilir ve internete yüklenecek; onayın gerekiyor.")
 

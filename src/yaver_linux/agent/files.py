@@ -2980,7 +2980,7 @@ class FileOperationService:
                         "directory": {"type": "string", "maxLength": 400},
                         "glob": {"type": "string", "maxLength": 80},
                         "case_sensitive": {"type": "boolean"},
-                        "context_lines": {"type": "integer", "minimum": 0, "maximum": 5},
+                        "context_lines": {"type": "integer", "minimum": 0, "maximum": 20},
                         "max_matches": {"type": "integer", "minimum": 1, "maximum": 100},
                     },
                     "additionalProperties": False,
@@ -3055,7 +3055,7 @@ class FileOperationService:
             targets = []
         skip_dirs = {".git", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache", ".pytest_cache", ".runtime", ".dev"}
         max_hits = max(1, min(100, int(max_matches or 40)))
-        ctx_n = max(0, min(5, int(context_lines if context_lines is not None else 2)))
+        ctx_n = max(0, min(20, int(context_lines if context_lines is not None else 2)))
 
         def _cmp(value: str) -> str:
             # Turkish capitals: "IŞIK" and "ışık", "İSTANBUL" and "istanbul" are the same word.

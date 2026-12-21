@@ -52,6 +52,22 @@ WORKLOAD_PAUSE_PHRASES_TR: dict[str, str] = {
 CAPABILITY_TITLES_TR: dict[str, str] = {}
 
 CAPABILITY_LABELS_TR: dict[str, str] = {
+    "desktop.open_url": "sayfa açma",
+    "desktop.open_path": "dosya veya klasör açma",
+    "desktop.focus_app": "uygulamayı öne getirme",
+    "desktop.focused_window": "öndeki pencereye bakma",
+    "desktop.screen_share_status": "ekran paylaşımını denetleme",
+    "desktop.wait_for_change": "ekranın değişmesini bekleme",
+    "desktop.paste_image": "görsel yapıştırma",
+    "desktop.file_dialog_select": "dosya seçme",
+    "desktop.drag": "sürükleme",
+    "desktop.set_value": "alana değer yazma",
+    "files.find": "dosya arama",
+    "files.search_text": "dosyalarda metin arama",
+    "media.control": "medya denetimi",
+    "media.status": "oynatılan medyaya bakma",
+    "task.update_plan": "iş planını güncelleme",
+    "web.download_file": "dosya indirme",
     "desktop.hover": "imleçle önizleme",
     "desktop.list_inspection.hover": "listelerde imleçle hızlı önizleme",
     "desktop.press_key": "klavye kısayolu gönderme",

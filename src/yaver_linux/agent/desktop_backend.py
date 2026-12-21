@@ -5288,6 +5288,48 @@ class DesktopBackendAdapter:
             raise PolicyError("Hedef normal bir görsel dosyası değil.")
         return resolved
 
+    def _window_picture(self, app_id: str, window_id: int, cancel_event=None):
+        """The window as it is on the shared screen now (PIL image), or None."""
+        import io
+        from PIL import Image
+        try:
+            frame = self._acquire_authorized_raw_frame(fresh=True, cancel_event=cancel_event)
+            window = next(w for w in self.list_windows(limit=40, cancel_event=cancel_event).get("windows", [])
+                          if w.get("window_id") == window_id)
+            bounds, size = window["bounds"], frame["logical_size"]
+            image = Image.open(io.BytesIO(frame["raw_bytes"])).convert("RGB")
+            left, top = frame.get("monitor_pos") or (0, 0)
+            sx, sy = image.width / size[0], image.height / size[1]
+            x, y = (bounds["x"] - left) * sx, (bounds["y"] - top) * sy
+            return image.crop((max(0, round(x)), max(0, round(y)), min(image.width, round(x + bounds["width"] * sx)),
+                               min(image.height, round(y + bounds["height"] * sy))))
+        except Exception:
+            return None
+
+    def _picture_appeared(self, payload: bytes, before, app_id: str, window_id: int, cancel_event=None) -> bool:
+        """True only when the pasted picture is seen in the window now and was not there before the paste."""
+        import io
+        from PIL import Image
+        from .image_match import visible_in
+        if before is None:
+            return False
+        try:
+            picture = Image.open(io.BytesIO(payload))
+            picture.load()
+            previous, deadline = before, time.monotonic() + 2.5
+            while time.monotonic() < deadline and self._sleep_cancelable(0.25, cancel_event):
+                now = self._window_picture(app_id, window_id, cancel_event)
+                if now is None:
+                    return False
+                if now.size == previous.size and now.tobytes() == previous.tobytes():
+                    continue
+                previous = now
+                if visible_in(picture, now):
+                    return not visible_in(picture, before)
+        except Exception:
+            pass
+        return False
+
     def portal_paste_image(self, *, path: str, app_id: str, window_id: int,
                            workspace_root: str, file_service, cancel_event=None):
         import io
@@ -5317,6 +5359,7 @@ class DesktopBackendAdapter:
                 payload = buf.getvalue()
         if len(payload) > 16 * 1024 * 1024:
             raise PolicyError("Dönüştürülen PNG dosyası 16 MiB sınırını aşıyor.")
+        before = self._window_picture(app_id, window_id, cancel_event)
         res = self._run_portal_input(
             lambda portal: portal.paste_png(
                 payload, target_app=app_id, window_id=window_id, cancel_event=cancel_event,
@@ -5327,9 +5370,13 @@ class DesktopBackendAdapter:
             res.setdefault("source_format", suffix.lstrip("."))
             res.setdefault("transferred_format", "png")
             res.setdefault("source_path", str(file_path))
-            # The portal can prove delivery of Ctrl+V, never editor acceptance.
-            res["verified"] = False
             res["image_offered"] = True
+            # The portal can prove delivery of Ctrl+V, never editor acceptance. Seeing the picture in the window can.
+            if self._picture_appeared(payload, before, app_id, window_id, cancel_event):
+                res.update(verified=True, image_visible=True,
+                           summary="Görsel yapıştırıldı ve pencerede göründüğü doğrulandı. Sonraki adıma geç; ayrıca bakma.")
+                return res
+            res["verified"] = False
             res["transfer_pipeline"] = {
                 "generated": True,
                 "transferred": True,
