@@ -1,6 +1,7 @@
 """Safe, boundary-enforced, reversible file and directory operations integrated with CapabilityRegistry."""
 from __future__ import annotations
 
+from collections import deque
 from contextlib import ExitStack
 from datetime import datetime
 import hashlib
@@ -8,12 +9,14 @@ import json
 import mimetypes
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
 import uuid
 from typing import Any
 
@@ -101,6 +104,17 @@ def _file_sha256(path: Path) -> str:
 MAX_BACKUP_BYTES = 2 * 1024 ** 3
 # Recordings, conversions, edits and documents can carry the owner's own data, so they are not listed.
 GENERATED_FROM_REQUEST = frozenset({"media.generate_image", "video.render_motion_graphic"})
+
+
+MAX_FIND_ENTRIES = 400_000
+FIND_SECONDS = 4.0
+_BULKY_DIRS = frozenset({"node_modules", "__pycache__", "site-packages", "steamapps", "target", "build", "dist", "vendor"})
+
+
+def _find_key(name: str) -> str:
+    """'Güneş Rozeti', 'gunes-rozeti' and 'gunes_rozeti' are the same name to the person who is looking for it."""
+    plain = unicodedata.normalize("NFKD", name.replace("I", "ı").casefold().replace("ı", "i"))
+    return re.sub(r"[\s_\-.]+", " ", "".join(c for c in plain if not unicodedata.combining(c))).strip()
 
 
 class FileOperationService:
@@ -637,39 +651,53 @@ class FileOperationService:
             directory, must_exist=True, allow_file=False, root_override=root_override
         ) if directory else (root_override or self.root).resolve()
         boundary = (root_override or self.root).resolve()
-        matches: list[dict[str, Any]] = []
+        found: list[tuple[int, str, bool]] = []
         scanned = 0
         limit_results = max(1, min(MAX_FIND_RESULTS, int(max_results)))
-        for dirpath, dirs, files in os.walk(base, followlinks=False):
+        words = _find_key(needle).split()
+        until = time.monotonic() + FIND_SECONDS
+        complete = True
+        # Level by level, bulky program folders last: a file the user can name is rarely deep inside one of them.
+        near, bulky = deque([str(base)]), deque()
+        while near or bulky:
             if cancel_event and cancel_event.is_set():
                 return {"ok": False, "error": "Dosya araması iptal edildi."}
-            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
-            for name in sorted(dirs) + sorted(files):
+            if scanned > MAX_FIND_ENTRIES or time.monotonic() > until:
+                complete = False
+                break
+            if sum(1 for rank, _, _ in found if rank == 0) >= limit_results:
+                break
+            try:
+                with os.scandir(near.popleft() if near else bulky.popleft()) as it:
+                    entries = sorted(it, key=lambda e: e.name)
+            except OSError:
+                continue
+            for entry in entries:
+                name = entry.name
                 if name.startswith("."):
                     continue
                 scanned += 1
-                if scanned > MAX_WALK_ENTRIES:
-                    break
-                full = Path(dirpath) / name
-                if full.is_symlink():
-                    continue
-                if needle in name.casefold():
-                    try:
-                        st = full.stat()
-                        kind = "klasör" if stat.S_ISDIR(st.st_mode) else "dosya"
-                        matches.append({
-                            "name": name,
-                            "path": str(full),
-                            "display": self.display_path(full, boundary),
-                            "kind": kind,
-                            "size": st.st_size if kind == "dosya" else 0,
-                        })
-                        if len(matches) >= limit_results:
-                            break
-                    except OSError:
+                try:
+                    if entry.is_symlink():
                         continue
-            if scanned > MAX_WALK_ENTRIES or len(matches) >= limit_results:
-                break
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    continue
+                if is_dir:
+                    (bulky if name in _BULKY_DIRS else near).append(entry.path)
+                if needle in name.casefold():
+                    found.append((0, entry.path, is_dir))
+                elif words and all(w in _find_key(name) for w in words):
+                    found.append((1, entry.path, is_dir))
+        matches: list[dict[str, Any]] = []
+        for _, found_path, is_dir in sorted(found, key=lambda m: m[0])[:limit_results]:
+            try:
+                size = 0 if is_dir else os.stat(found_path, follow_symlinks=False).st_size
+            except OSError:
+                continue
+            full = Path(found_path)
+            matches.append({"name": full.name, "path": found_path, "display": self.display_path(full, boundary),
+                            "kind": "klasör" if is_dir else "dosya", "size": size})
 
         if not matches:
             return {
@@ -677,7 +705,9 @@ class FileOperationService:
                 "verified": True,
                 "matches": [],
                 "scanned": scanned,
-                "summary": f"'{query}' ile eşleşen görünür dosya veya klasör bulunamadı ({scanned} öge tarandı).",
+                "complete": complete,
+                "summary": f"'{query}' ile eşleşen görünür dosya veya klasör bulunamadı ({scanned} öge tarandı)."
+                + ("" if complete else " Arama süre sınırında kesildi, tüm klasörler taranmadı: yok deme, olası bir alt klasörü directory ile ver."),
             }
         lines = [
             f"• {m['display']} ({m['kind']}" + (f", {format_bytes_tr(m['size'])}" if m["kind"] == "dosya" else "") + ")"

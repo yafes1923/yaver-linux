@@ -297,6 +297,45 @@ _GUARDIAN_DATA_TR = {
 }
 
 
+_services_at: dict[int, list[str]] = {}
+
+
+def _services_started_at(epoch: float) -> list[str]:
+    """System services systemd started within two seconds of `epoch`, read from its own journal entries."""
+    key = int(epoch)
+    if key not in _services_at:
+        names: list[str] = []
+        try:
+            out = subprocess.run(
+                ["journalctl", "--system", "-q", "_PID=1", "JOB_TYPE=start", f"--since=@{key - 2}", f"--until=@{key + 3}",
+                 "-o", "json", "--output-fields=UNIT,MESSAGE", "-n", "40"],
+                capture_output=True, text=True, timeout=2.0, check=False).stdout
+            for line in out.splitlines():
+                row = json.loads(line)
+                unit = str(row.get("UNIT") or "")
+                if unit.endswith(".service"):
+                    names.append(f"{unit}: {str(row.get('MESSAGE') or '')[:90]}")
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return []
+        while len(_services_at) >= 32:
+            _services_at.pop(next(iter(_services_at)))
+        _services_at[key] = list(dict.fromkeys(names))[:3]
+    return _services_at[key]
+
+
+def _same_moment_services(issue: dict[str, Any]) -> dict[str, Any]:
+    """An access whose program was gone before it could be named: tell what the system itself started just then.
+
+    This is a clue for the explanation. The finding, its severity and its state stay as they are."""
+    ev = issue.get("evidence") if isinstance(issue.get("evidence"), dict) else {}
+    epoch = ev.get("event_time_epoch")
+    if not isinstance(epoch, (int, float)) or any(isinstance(a, dict) and a.get("exe") for a in ev.get("accessors") or []):
+        return {}
+    services = _services_started_at(float(epoch))
+    return {"services_started_same_second": services,
+            "note": "Olası kaynak budur; süreç kimliği kesinleşmedi. Böyle anlat, telaşlandırma."} if services else {}
+
+
 def _local_time(value: Any) -> str:
     epoch = _parse_timestamp_epoch(value)
     return time.strftime("%d.%m %H:%M", time.localtime(epoch)) if epoch else ""
@@ -705,7 +744,8 @@ class AppContextHub:
                 # Without these the model can only repeat the title and alarm the owner.
                 **({"evidence": str(i.get("measurements_tr") or "")[:190],
                     "cause": str(i.get("possible_cause_tr") or "")[:150],
-                    "last_seen": _local_time(i.get("last_seen"))} if n < 3 else {}),
+                    "last_seen": _local_time(i.get("last_seen")),
+                    **_same_moment_services(i)} if n < 3 else {}),
             }
             for n, i in enumerate(active_issues[:5])
             if isinstance(i, dict)
