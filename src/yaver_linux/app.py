@@ -201,14 +201,9 @@ def _run(args, project: Path, runtime: Path) -> int:
     from shiboken6 import delete
     from .controller import Controller
 
-    if os.environ.get("YAVER_DISABLE_WEBENGINE", "0") != "1" and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
-        try:
-            QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
-            from PySide6.QtWebEngineQuick import QtWebEngineQuick
-            QtWebEngineQuick.initialize()
-        except Exception:
-            pass
-
+    # QtWebEngine is NEVER initialized in the main Yaver process; embedded videos run in an
+    # ephemeral isolated subprocess (`video_player_worker.py`) that exits when playback closes,
+    # releasing 100% of Chromium RAM back to the OS.
     QQuickStyle.setStyle("Basic")
     app = _QtAppClass(sys.argv[:1])
     app.setApplicationName("Yaver Linux")

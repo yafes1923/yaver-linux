@@ -49,6 +49,19 @@ Rectangle {
         if (!embedAllowed || webEngineFailed) return
         embedError = ""
         externalNavNotice = ""
+        if (typeof backend !== "undefined" && backend && typeof backend.startVideoPlayback === "function") {
+            var started = backend.startVideoPlayback(videoId, embedUrl, title)
+            if (!started) {
+                if (embedError.length === 0) {
+                    embedError = "Gömülü oynatıcı başlatılamadı. Tarayıcıda açabilirsiniz."
+                }
+                playing = false
+                return
+            }
+            playing = true
+            playRequested(videoId)
+            return
+        }
         playing = true
         playRequested(videoId)
         if (typeof backend !== "undefined" && backend && typeof backend.setActiveVideoId === "function") {
@@ -60,7 +73,9 @@ Rectangle {
         if (!playing) return
         playing = false
         stopRequested(videoId)
-        if (typeof backend !== "undefined" && backend && typeof backend.setActiveVideoId === "function"
+        if (typeof backend !== "undefined" && backend && typeof backend.stopVideoPlayback === "function") {
+            backend.stopVideoPlayback(videoId)
+        } else if (typeof backend !== "undefined" && backend && typeof backend.setActiveVideoId === "function"
                 && backend.activeVideoId === videoId) {
             backend.setActiveVideoId("")
         }
@@ -85,9 +100,9 @@ Rectangle {
         }
     }
 
-    // Enforce single active video playback across all cards
+    // Enforce single active video playback across all cards & sync with isolated player exit
     onCoordinatedActiveIdChanged: {
-        if (playing && coordinatedActiveId.length > 0 && coordinatedActiveId !== videoId) {
+        if (playing && coordinatedActiveId !== videoId) {
             playing = false
         }
     }
@@ -101,9 +116,30 @@ Rectangle {
     }
 
     Connections {
-        target: (typeof backend !== "undefined" && backend) ? backend.images : null
+        target: (typeof backend !== "undefined" && backend && backend.images) ? backend.images : null
         function onReady(url, result) {
             if (url === card.rawThumb && result && result.data) card.resolvedThumb = result.data
+        }
+    }
+
+    Connections {
+        target: (typeof backend !== "undefined" && backend) ? backend : null
+        ignoreUnknownSignals: true
+        function onVideoPlaybackError(vid, message) {
+            if (String(vid || "") === card.videoId) {
+                card.embedError = String(message || "Gömülü oynatıcı hatası. Tarayıcıda açabilirsiniz.")
+                card.playing = false
+            }
+        }
+        function onVideoPlaybackNotice(vid, message) {
+            if (String(vid || "") === card.videoId) {
+                card.externalNavNotice = String(message || "")
+            }
+        }
+        function onVideoPlaybackClosed(vid) {
+            if (String(vid || "") === card.videoId && card.playing) {
+                card.playing = false
+            }
         }
     }
 
@@ -130,7 +166,7 @@ Rectangle {
             // Closed Cover View (default, zero Chromium RAM)
             Item {
                 anchors.fill: parent
-                visible: !playerLoader.active
+                visible: !card.playing
 
                 Image {
                     anchors.fill: parent
@@ -242,127 +278,79 @@ Rectangle {
                 }
             }
 
-            // Lazy Sandboxed WebEngine Player (instantiated ONLY when user clicks Play)
+            // Active Isolated Player Stage Overlay (Chromium runs in an ephemeral isolated
+            // subprocess that exits completely when closed, releasing 100% of its RAM).
+            Item {
+                id: isolatedPlayingOverlay
+                objectName: "videoIsolatedPlayingOverlay"
+                anchors.fill: parent
+                visible: card.playing
+
+                Image {
+                    anchors.fill: parent
+                    visible: card.resolvedThumb.length > 0
+                    source: card.resolvedThumb
+                    fillMode: Image.PreserveAspectCrop
+                    asynchronous: true
+                    cache: false
+                    opacity: 0.25
+                    sourceSize.width: 640
+                    sourceSize.height: 360
+                }
+
+                Rectangle {
+                    anchors.fill: parent
+                    color: "#B80B0B0D"
+                }
+
+                ColumnLayout {
+                    anchors.centerIn: parent
+                    width: parent.width - 36
+                    spacing: 8
+
+                    Rectangle {
+                        Layout.alignment: Qt.AlignHCenter
+                        width: 48; height: 48; radius: 24
+                        color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.18)
+                        border.width: 1.5
+                        border.color: theme.accent
+                        LineIcon {
+                            anchors.centerIn: parent
+                            anchors.horizontalCenterOffset: 1
+                            width: 22; height: 22
+                            kind: "play"
+                            ink: theme.accent
+                        }
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        horizontalAlignment: Text.AlignHCenter
+                        text: "İzole gizli oynatıcıda oynatılıyor"
+                        textFormat: Text.PlainText
+                        color: theme.text
+                        font.pixelSize: 13
+                        font.weight: Font.DemiBold
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        horizontalAlignment: Text.AlignHCenter
+                        text: "Kapatıldığında oynatıcı süreci ve belleği tamamen serbest bırakılır."
+                        textFormat: Text.PlainText
+                        color: theme.textSecondary
+                        font.pixelSize: 11
+                        wrapMode: Text.WordWrap
+                    }
+                }
+            }
+
+            // Kept inactive by design: in-process QtWebEngine is never instantiated so main RAM stays flat.
             Loader {
                 id: playerLoader
                 objectName: "videoWebEngineLoader"
                 anchors.fill: parent
-                active: card.playing && card.embedAllowed && !card.webEngineFailed && card.visible
-                sourceComponent: Item {
-                    id: playerHost
-                    property var webView: null
-                    property bool loaded: false
-                    property bool htmlAcceptedOnce: false
-
-                    function isAllowedEmbedNavigation(rawUrl) {
-                        var u = String(rawUrl || "")
-                        if (u === "about:blank" || u === "https://yaver-linux.local/" || u === "https://yaver-linux.local") return true
-                        if (u.indexOf("https://") !== 0) return false
-                        var rest = u.slice(8)
-                        var slash = rest.indexOf("/")
-                        var host = (slash >= 0 ? rest.slice(0, slash) : rest).toLowerCase()
-                        var path = slash >= 0 ? rest.slice(slash) : "/"
-                        if ((host === "www.youtube-nocookie.com" || host === "youtube-nocookie.com"
-                                || host === "www.youtube.com" || host === "youtube.com")
-                                && path.indexOf("/embed/") === 0) {
-                            return true
-                        }
-                        if (host === "player.vimeo.com" && path.indexOf("/video/") === 0) {
-                            return true
-                        }
-                        if (host === "embed.ted.com" && path.indexOf("/talks/") === 0) {
-                            return true
-                        }
-                        return false
-                    }
-
-                    function escapeAttr(s) {
-                        return String(s || "")
-                            .replace(/&/g, "&amp;")
-                            .replace(/"/g, "&quot;")
-                            .replace(/</g, "&lt;")
-                            .replace(/>/g, "&gt;")
-                    }
-
-                    Component.onCompleted: {
-                        // Hardcoded, strictly isolated off-the-record WebEngineView.
-                        // ZERO QWebChannel, ZERO user string interpolation into QML source.
-                        var sandboxedQml = ""
-                            + "import QtQuick\n"
-                            + "import QtWebEngine\n"
-                            + "WebEngineView {\n"
-                            + "    anchors.fill: parent\n"
-                            + "    backgroundColor: '#0B0B0B'\n"
-                            + "    profile: WebEngineProfile {\n"
-                            + "        offTheRecord: true\n"
-                            + "        httpCacheType: WebEngineProfile.MemoryHttpCache\n"
-                            + "        persistentCookiesPolicy: WebEngineProfile.NoPersistentCookies\n"
-                            + "    }\n"
-                            + "    settings.localContentCanAccessFileUrls: false\n"
-                            + "    settings.localContentCanAccessRemoteUrls: false\n"
-                            + "    settings.localStorageEnabled: false\n"
-                            + "    settings.playbackRequiresUserGesture: true\n"
-                            + "    settings.allowRunningInsecureContent: false\n"
-                            + "    settings.javascriptCanOpenWindows: false\n"
-                            + "    settings.javascriptCanAccessClipboard: false\n"
-                            + "    settings.pluginsEnabled: false\n"
-                            + "}\n"
-                        try {
-                            var view = Qt.createQmlObject(sandboxedQml, playerHost, "YaverSandboxedVideoView")
-                            view.navigationRequested.connect(function(request) {
-                                var reqUrl = String(request.url || "")
-                                if (!playerHost.htmlAcceptedOnce && reqUrl.indexOf("data:text/html") === 0) {
-                                    playerHost.htmlAcceptedOnce = true
-                                    return
-                                }
-                                if (!playerHost.isAllowedEmbedNavigation(reqUrl)) {
-                                    request.action = 255 // WebEngineNavigationRequest.IgnoreRequest
-                                    card.externalNavNotice = "Harici sayfa gömülü oynatıcıda engellendi. Videoyu tarayıcıda açabilirsiniz."
-                                }
-                            })
-                            view.newWindowRequested.connect(function(request) {
-                                card.externalNavNotice = "Yeni pencere isteği engellendi. Tarayıcıda Aç düğmesini kullanabilirsiniz."
-                            })
-                            view.loadingChanged.connect(function(loadRequest) {
-                                // WebEngineLoadingInfo.LoadSucceededStatus === 2, LoadFailedStatus === 3
-                                if (loadRequest.status === 2) {
-                                    playerHost.loaded = true
-                                } else if (loadRequest.status === 3) {
-                                    card.embedError = "Video gömülü oynatıcıda yüklenemedi (gömme kısıtlaması veya hata 150/153 olabilir). Tarayıcıda açabilirsiniz."
-                                }
-                            })
-                            if (playerHost.isAllowedEmbedNavigation(card.embedUrl) && card.embedUrl.indexOf("https://") === 0) {
-                                var safeSrc = playerHost.escapeAttr(card.embedUrl)
-                                var wrapperHtml = "<!doctype html><html><head><meta charset='utf-8'>"
-                                    + "<meta name='referrer' content='strict-origin-when-cross-origin'>"
-                                    + "<style>html,body{margin:0;padding:0;width:100%;height:100%;background:#0B0B0B;overflow:hidden;}"
-                                    + "iframe{border:0;width:100%;height:100%;display:block;}</style></head><body>"
-                                    + "<iframe src=\"" + safeSrc + "\" referrerpolicy=\"strict-origin-when-cross-origin\" "
-                                    + "allow=\"encrypted-media; picture-in-picture; fullscreen\" allowfullscreen></iframe>"
-                                    + "</body></html>"
-                                view.loadHtml(wrapperHtml, "https://yaver-linux.local/")
-                            } else {
-                                card.embedError = "Bu video adresi gömülü oynatma izin listesinde değil. Tarayıcıda açabilirsiniz."
-                            }
-                            playerHost.webView = view
-                        } catch (err) {
-                            card.webEngineFailed = true
-                            card.embedError = "Gömülü oynatıcı yüklenemedi; tarayıcıda açabilirsiniz."
-                            card.playing = false
-                        }
-                    }
-
-                    Component.onDestruction: {
-                        if (webView) {
-                            try {
-                                webView.stop()
-                                webView.url = "about:blank"
-                                webView.destroy()
-                            } catch (e) {}
-                            webView = null
-                        }
-                    }
-                }
+                active: false
             }
         }
 
