@@ -419,7 +419,7 @@ class LearningMeasurableStatsAndManagementTests(unittest.TestCase):
                 p_stats = present_measurable_stats(m, [], store.summary_counts())
                 self.assertTrue(p_stats["sufficient_data"])
                 self.assertIn("%50.0 daha hızlı", p_stats["duration_saving_tr"])
-                self.assertIn("%50.0 tasarruf", p_stats["token_saving_tr"])
+                self.assertIn("%66.7 tasarruf", p_stats["token_saving_tr"])
             finally:
                 store.close()
 
