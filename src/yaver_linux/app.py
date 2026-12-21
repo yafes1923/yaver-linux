@@ -1,3 +1,4 @@
+from .paths import project_root as _yaver_root
 import argparse
 import json
 import os
@@ -109,7 +110,10 @@ def main() -> int:
                         help="Yaver açıldığında doğrulanmış bildirim ayrıntısına odaklan")
     args = parser.parse_args()
     os.umask(0o077)
-    project = Path(__file__).resolve().parents[2]
+    project = _yaver_root()
+    from .paths import ensure_installed_layout, is_source_checkout
+    if not is_source_checkout():
+        ensure_installed_layout(project)
     default_runtime = (project / ".runtime").resolve()
     is_default_profile = False
     if args.profile:

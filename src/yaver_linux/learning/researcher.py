@@ -18,6 +18,7 @@ Strict requirements:
 - NEVER mutates production code, system settings, security rules, or permissions without owner approval.
 """
 from __future__ import annotations
+from ..paths import project_root as _yaver_root
 
 from dataclasses import dataclass
 import fcntl
@@ -212,7 +213,7 @@ class AutonomousResearchService:
         text_fetcher: Callable[[str], str] | None = None,
     ) -> None:
         self.store = store
-        self.repo_root = Path(repo_root) if repo_root else Path(__file__).resolve().parents[3]
+        self.repo_root = Path(repo_root) if repo_root else _yaver_root()
         self.proposals = proposals or ControlledProposalManager(store, repo_root=self.repo_root)
         self._custom_fetcher = fetcher is not None
         self._fetcher = fetcher or _fetch_official_json

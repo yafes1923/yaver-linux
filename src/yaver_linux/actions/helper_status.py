@@ -7,6 +7,7 @@ Strictly unprivileged and read-only:
   source-module SHA-256 parity against the current Yaver codebase.
 """
 from __future__ import annotations
+from ..paths import project_root as _yaver_root
 
 from dataclasses import dataclass
 import hashlib
@@ -15,7 +16,7 @@ from pathlib import Path
 import stat
 from zipfile import BadZipFile, ZipFile
 
-_REPO_ROOT = Path(__file__).resolve().parents[3]
+_REPO_ROOT = _yaver_root()
 
 _MANAGEMENT_SOURCES = {
     "jarvis_management/native_alpm.py": "src/yaver_linux/actions/native_alpm.py",

@@ -1,12 +1,14 @@
 [build-system]
-requires = ["setuptools>=75"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "yaver-linux"
 version = "0.1.0"  # İlk kararlı sürümde tools/yaver_release_pipeline.py ile 1.0.0'a eşitlenecek
-license = {text = "GPL-3.0-or-later"}
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 description = "Yaver Linux — Türkçe, yerel kontrol odaklı açık kaynak KDE masaüstü asistanı"
+readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "PySide6>=6.8,<7",
@@ -34,6 +36,12 @@ browser = [
 ocr = [
     "rapidocr>=2.0",
     "Pillow>=10.0",
+    # agent/visual_perception.py: koyu arayüz ekran görüntülerinde CLAHE kontrast iyileştirmesi (yoksa atlanır)
+    "opencv-python-headless>=4.10",
+]
+# knowledge_hub.py: PDF metin çıkarımı (yoksa yerleşik sınırlı ayrıştırıcıya düşer)
+documents = [
+    "pypdf>=5",
 ]
 web = [
     "trafilatura>=1.12",
@@ -48,8 +56,12 @@ chirp3 = [
     "google-cloud-texttospeech>=2.20",
 ]
 all = [
-    "yaver-linux[voice,browser,ocr,web,guardian]",
+    "yaver-linux[voice,browser,ocr,web,guardian,documents]",
 ]
+
+[project.urls]
+Homepage = "https://github.com/yafes1923/yaver-linux"
+Issues = "https://github.com/yafes1923/yaver-linux/issues"
 
 [project.scripts]
 yaver = "yaver_linux.app:main"

@@ -11,6 +11,7 @@ Every check uses one of five honest states:
 - `owner_action` (Sahip İşlemi Gerekli)
 """
 from __future__ import annotations
+from .paths import project_root as _yaver_root
 
 from dataclasses import dataclass, asdict
 import importlib.util
@@ -79,7 +80,7 @@ def run_yaver_doctor(
     rt_dir = Path(runtime_dir) if runtime_dir is not None else (
         Path(getattr(agent_service, "runtime_dir", "")) if agent_service is not None else Path(".runtime")
     )
-    models_dir = Path(project_models) if project_models is not None else Path(__file__).resolve().parents[2] / ".models"
+    models_dir = Path(project_models) if project_models is not None else _yaver_root() / ".models"
 
     # 1. Provider connectivity, auth & quota
     if controller is not None:
@@ -353,7 +354,7 @@ def run_yaver_doctor(
         "rapidocr": bool(importlib.util.find_spec("rapidocr")),
         "psutil": bool(importlib.util.find_spec("psutil")),
     }
-    proj_root = Path(__file__).resolve().parents[2]
+    proj_root = _yaver_root()
     from .setup_wizard import _computer_use_ready
     bin_deps = {
         "bwrap": bool(shutil.which("bwrap")),

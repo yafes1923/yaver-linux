@@ -26,7 +26,7 @@ ColumnLayout {
                     Image {
                         objectName: "aboutLogoImage"
                         anchors.fill: parent
-                        source: Qt.resolvedUrl("../../../assets/yaver-linux.png")
+                        source: Qt.resolvedUrl("../assets/yaver-linux.png")
                         sourceSize.width: 144; sourceSize.height: 144
                         fillMode: Image.PreserveAspectFit
                         smooth: true; mipmap: true

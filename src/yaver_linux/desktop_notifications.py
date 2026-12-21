@@ -12,6 +12,7 @@ Design rules:
   while cleanly terminating any waiting helper process on full quit.
 """
 from __future__ import annotations
+from .paths import project_root as _yaver_root
 
 import ctypes
 import fcntl
@@ -101,7 +102,7 @@ def notification_category_allowed(category: str, *, urgency: str = "normal") -> 
         return False
     return True
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
+_REPO_ROOT = _yaver_root()
 _ICON_CANDIDATES = (
     _REPO_ROOT / "assets" / "yaver-linux.png",
     Path("/usr/share/icons/hicolor/256x256/apps/yaver-linux.png"),

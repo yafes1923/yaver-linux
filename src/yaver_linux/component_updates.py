@@ -1,5 +1,6 @@
 """Quota-free release discovery and transactional updates for project-owned binaries."""
 from __future__ import annotations
+from .paths import project_root as _yaver_root
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -338,7 +339,7 @@ def _non_updatable_reason_tr(ownership_kind: str, owner: str, installed: str, co
 
 def inventory(root=INSTALL, values=None, *, playwright_root=None, python_exe=None):
     values = values or {}
-    project = Path(__file__).resolve().parents[2]
+    project = _yaver_root()
     target_py = Path(python_exe or sys.executable)
     pacman = shutil.which("pacman")
     owned_names = {item.package for item in CATALOG if item.package and

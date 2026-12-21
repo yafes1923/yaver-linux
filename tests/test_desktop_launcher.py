@@ -13,7 +13,7 @@ class DesktopLauncherTests(unittest.TestCase):
    self.assertEqual(fields['Exec'],'"'+str(ROOT/'yaver')+'"')
    self.assertEqual(fields['Path'],str(ROOT))
    self.assertEqual(fields['Terminal'],'false');self.assertEqual(fields['StartupWMClass'],'yaver-linux')
-   self.assertEqual(Path(fields['Icon']),icon);self.assertTrue(icon.is_file())
+   self.assertEqual(fields['Icon'],'yaver-linux');self.assertTrue(icon.is_file())
    self.assertEqual(desktop.name,'yaver-linux.desktop')
    result=subprocess.run(['/usr/bin/desktop-file-validate',str(desktop)],capture_output=True,text=True)
    self.assertEqual(result.returncode,0,result.stdout+result.stderr)

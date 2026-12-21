@@ -147,7 +147,7 @@ ApplicationWindow {
                 objectName: "titleBarLogo"
                 Layout.preferredWidth: 18
                 Layout.preferredHeight: 18
-                source: Qt.resolvedUrl("../../../assets/yaver-linux.png")
+                source: Qt.resolvedUrl("../assets/yaver-linux.png")
                 sourceSize.width: 36
                 sourceSize.height: 36
                 fillMode: Image.PreserveAspectFit
@@ -320,7 +320,7 @@ ApplicationWindow {
                         id: sidebarLogo
                         objectName: "sidebarLogo"
                         anchors.fill: parent
-                        source: Qt.resolvedUrl("../../../assets/yaver-linux.png")
+                        source: Qt.resolvedUrl("../assets/yaver-linux.png")
                         sourceSize.width: 104
                         sourceSize.height: 104
                         fillMode: Image.PreserveAspectFit

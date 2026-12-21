@@ -12,6 +12,7 @@ Architecture (zero root required for Layer A, zero AI quota, <5 MiB RAM):
   with per-target cooldown deduplication so minor or repeated events never spam notifications.
 """
 from __future__ import annotations
+from ..paths import project_root as _yaver_root
 
 import stat
 import ctypes
@@ -83,7 +84,7 @@ _TRANSIENT_STORE_TEMP_RE = re.compile(
 _GNUPG_METADATA_NONSECRET_NAMES = frozenset({
     "trustdb.gpg", "pubring.kbx", "pubring.gpg", "tofu.db",
 })
-_AUTHORIZED_GPG_FENCE_FILE = Path(__file__).resolve().parents[3] / ".runtime" / "actions" / "authorized-gpg-op.json"
+_AUTHORIZED_GPG_FENCE_FILE = _yaver_root() / ".runtime" / "actions" / "authorized-gpg-op.json"
 
 
 def record_authorized_gpg_context(*, reason: str, gpg_exe: str = "/usr/bin/gpg", ttl_s: float = 15.0) -> None:

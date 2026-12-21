@@ -7,6 +7,7 @@ Gizlilik sınırı:
   IP adresi, e-posta, API anahtarı, konuşma geçmişi ve hafıza kayıtlarından arındırılır.
 """
 from __future__ import annotations
+from .paths import project_root as _yaver_root
 
 import os
 from pathlib import Path
@@ -139,7 +140,7 @@ class AboutBridge(QObject):
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
-        self.app_root = Path(app_root).resolve() if app_root is not None else Path(__file__).resolve().parents[2]
+        self.app_root = Path(app_root).resolve() if app_root is not None else _yaver_root()
         self._provider_getter = provider_getter or (lambda: "")
         self._tts_engine_getter = tts_engine_getter or (lambda: "")
         self._version_getter = version_getter or (lambda: APP_VERSION)

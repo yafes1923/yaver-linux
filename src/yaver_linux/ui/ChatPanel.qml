@@ -372,7 +372,7 @@ Rectangle {
                             Rectangle {
                                 width: 28; height: 28; radius: theme.radiusControl - 1; color: messageRow.isUser ? theme.navActiveTop : theme.background; border.color: messageRow.isUser ? theme.border : theme.accentBorder
                                 LineIcon { anchors.centerIn: parent; width: 17; height: 17; kind: modelData.status === "Tamamlanamadı" ? "alert" : "user"; visible: messageRow.isUser || modelData.status === "Tamamlanamadı"; ink: modelData.status === "Tamamlanamadı" ? theme.danger : theme.textSecondary }
-                                Image { anchors.fill: parent; anchors.margins: 3; visible: !messageRow.isUser && modelData.status !== "Tamamlanamadı"; source: Qt.resolvedUrl("../../../assets/yaver-linux.png"); sourceSize.width: 56; sourceSize.height: 56; fillMode: Image.PreserveAspectFit; smooth: true; mipmap: true }
+                                Image { anchors.fill: parent; anchors.margins: 3; visible: !messageRow.isUser && modelData.status !== "Tamamlanamadı"; source: Qt.resolvedUrl("../assets/yaver-linux.png"); sourceSize.width: 56; sourceSize.height: 56; fillMode: Image.PreserveAspectFit; smooth: true; mipmap: true }
                             }
                             Text { text: messageRow.isUser ? "Sen" : "Yaver"; color: messageRow.isUser ? theme.textSecondary : theme.accent; font.pixelSize: 11; font.weight: Font.DemiBold; font.letterSpacing: 0.6 }
                             Text { text: backend.displayMessageTime(modelData.time || ""); color: theme.subtle; font.pixelSize: 10 }

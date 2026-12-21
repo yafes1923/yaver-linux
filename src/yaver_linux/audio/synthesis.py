@@ -1,4 +1,5 @@
 """Warm Pocket subprocess + Google Chirp 3 HD worker + independent Piper fallback; stale replies cannot speak."""
+from ..paths import project_root as _yaver_root
 import json
 import time
 from pathlib import Path
@@ -87,7 +88,7 @@ class SpeechSynthesis(QObject):
         pref_path = getattr(self.preferences, 'path', None)
         if pref_path is not None:
             return str(Path(pref_path).parent / 'chirp3-usage.sqlite3')
-        return str(Path(__file__).resolve().parents[3] / '.runtime' / 'chirp3-usage.sqlite3')
+        return str(_yaver_root() / '.runtime' / 'chirp3-usage.sqlite3')
 
     def submit(self,request,**kwargs):
         if self.busy: return False

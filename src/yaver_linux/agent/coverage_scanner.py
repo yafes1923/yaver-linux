@@ -9,6 +9,7 @@ Tasarım ilkeleri:
 - Bilinmeyen kullanıcı ikililerini ASLA çalıştırmaz (yalnızca dosya/sürüm metaverisi okur).
 """
 from __future__ import annotations
+from ..paths import project_root as _yaver_root
 
 import importlib.metadata as md
 import json
@@ -696,7 +697,7 @@ def refresh_extended_coverage_cache(
     if codex_link.exists():
         m = re.search(r"/releases/(\d+\.\d+\.\d+)", os.path.realpath(codex_link))
         comp_vers["codex"] = m.group(1) if m else ""
-    cu_cur = Path(__file__).resolve().parents[3] / ".tools/computer-use/current"
+    cu_cur = _yaver_root() / ".tools/computer-use/current"
     if cu_cur.is_file():
         try:
             comp_vers["computer-use"] = cu_cur.read_text(encoding="utf-8").strip()

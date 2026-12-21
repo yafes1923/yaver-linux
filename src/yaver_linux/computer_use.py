@@ -1,5 +1,6 @@
 """Shared Computer Use install and per-session desktop input lease."""
 from __future__ import annotations
+from .paths import project_root as _yaver_root
 
 import ast
 import fcntl
@@ -15,7 +16,7 @@ import time
 _input_thread = threading.local()
 _inproc_input_lock = threading.Lock()
 
-PROJECT = Path(__file__).resolve().parents[2]
+PROJECT = _yaver_root()
 INSTALL = PROJECT / ".tools" / "computer-use"
 # Reviewed builds only. A digest is added after the published file, GitHub's asset digest and the release's own
 # .sha256 file agree and the binary passes the sandbox probe. v0.7.72: 2026-12-19.

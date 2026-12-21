@@ -10,6 +10,7 @@ Design & Safety:
   refusal, password-field refusal, tab limits, and UntrustedContent(TrustBoundary.BROWSER_DOM) wrapping.
 """
 from __future__ import annotations
+from ..paths import project_root as _yaver_root
 
 import importlib.util
 from importlib.metadata import PackageNotFoundError
@@ -35,7 +36,7 @@ def _find_playwright_browsers_dir() -> Path | None:
     env_dir = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
     if env_dir:
         candidates.append(Path(env_dir).expanduser())
-    project_root = Path(__file__).resolve().parents[3]
+    project_root = _yaver_root()
     candidates.append(project_root / ".playwright-browsers")
     candidates.append(Path.home() / ".cache" / "ms-playwright")
     for cand in candidates:

@@ -39,7 +39,10 @@ class IconQualityAndTrayTests(unittest.TestCase):
         from PySide6.QtGui import QGuiApplication, QIcon
         from yaver_linux.app import APP_ICON_SIZES, load_app_icon
 
-        QGuiApplication.instance() or QGuiApplication(["yaver-icon-test"])
+        app = QGuiApplication.instance() or QGuiApplication(["yaver-icon-test"])
+        if not isinstance(app, QGuiApplication):
+            # Önceki bir test GUI olmayan QCoreApplication açtıysa QPixmap üretilemez (üretimde hep QGuiApplication var).
+            self.skipTest("Aynı süreçte GUI olmayan QCoreApplication zaten açık")
         icon = load_app_icon(ROOT)
         self.assertFalse(icon.isNull())
 
@@ -105,7 +108,7 @@ class IconQualityAndTrayTests(unittest.TestCase):
 
             self.assertTrue((data_home / "icons/hicolor/scalable/apps/yaver-linux.svg").is_file())
             text = desktop_dst.read_text(encoding="utf-8")
-            self.assertIn(f"Icon={icon_dst}", text)
+            self.assertIn("Icon=yaver-linux\n", text)  # tema adı (mutlak yol değil)
             if Path("/usr/bin/desktop-file-validate").is_file():
                 res = subprocess.run(
                     ["/usr/bin/desktop-file-validate", str(desktop_dst)],

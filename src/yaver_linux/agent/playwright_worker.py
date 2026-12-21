@@ -8,6 +8,7 @@ Security boundaries:
   and deterministic teardown on close or stdin EOF.
 """
 from __future__ import annotations
+from ..paths import project_root as _yaver_root
 
 import base64
 import ipaddress
@@ -560,7 +561,7 @@ class PinnedForwardProxy:
 
 
 def main() -> int:
-    project_root = Path(__file__).resolve().parents[3]
+    project_root = _yaver_root()
     os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(project_root / ".playwright-browsers"))
 
     from playwright.sync_api import sync_playwright

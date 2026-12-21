@@ -16,6 +16,7 @@ Architecture & Safety Invariants:
 - Publishing and R2/R3 system mutations ALWAYS pause at `awaiting_user_approval`.
 """
 from __future__ import annotations
+from ..paths import project_root as _yaver_root
 
 from contextlib import closing
 import calendar
@@ -2677,7 +2678,7 @@ class AutomationService:
     def _render_systemd_units(self, *, discovery_only: bool, svc_name: str, interval_sec: int = 60,
                               boot_sec: int = 45, random_delay_sec: int = 5) -> tuple[str, str]:
         mode = "--discover-component-updates" if discovery_only else "--run-due-jobs"
-        launcher = Path(__file__).resolve().parents[3] / "yaver"
+        launcher = _yaver_root() / "yaver"
         if launcher.is_file() and os.access(launcher, os.X_OK):
             exec_cmd = f'"{launcher}" {mode} --profile "{self.runtime_dir.resolve()}"'
         else:

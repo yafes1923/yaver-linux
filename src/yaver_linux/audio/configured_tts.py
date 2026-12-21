@@ -9,6 +9,7 @@ for:
 Always shuts down temporary worker processes cleanly on exit so zero idle RAM remains.
 """
 from __future__ import annotations
+from ..paths import project_root as _yaver_root
 
 import base64
 import gc
@@ -42,7 +43,7 @@ def _resolve_piper_model_path(values: dict[str, Any]) -> Path:
     saved = str(values.get("ttsModel") or "").strip()
     if saved:
         candidates.append(saved)
-    repo_models = Path(__file__).resolve().parents[3] / ".models"
+    repo_models = _yaver_root() / ".models"
     candidates.append(str(repo_models / "tr_TR-dfki-medium.onnx"))
     for c in candidates:
         p = Path(c).expanduser()
@@ -265,7 +266,7 @@ class ConfiguredTTSSynthesizer:
                 from .chirp3 import Chirp3QuotaStore, GoogleChirp3TTSClient
                 iso = os.environ.get("YAVER_ISOLATED_PROFILE", "").strip()
                 qdb = Path(iso).resolve() / "chirp3-usage.sqlite3" if iso else (
-                    Path(__file__).resolve().parents[3] / ".runtime" / "chirp3-usage.sqlite3"
+                    _yaver_root() / ".runtime" / "chirp3-usage.sqlite3"
                 )
                 client = GoogleChirp3TTSClient(
                     Chirp3QuotaStore(qdb),

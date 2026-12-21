@@ -1,169 +1,38 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Kullanıcı alanı masaüstü başlatıcısı (.desktop) ve uygulama simgesi kurulumu.
+"""Kaynak deposundan masaüstü başlatıcısı kurulumu için ince sarmalayıcı.
 
-Not: Mevcut Yaver logosu (`assets/yaver-linux.png`, `assets/yaver-linux.svg`) değiştirilmez.
+Asıl uygulama paket içindedir (`yaver_linux.desktop_entry`); böylece wheel/PyPI kurulumları da
+`python -m yaver_linux.desktop_entry` ile aynı kurulumu yapar. Onaylı logolar değiştirilmez.
 """
-import argparse
-import os
 from pathlib import Path
-import shutil
-import subprocess
+import sys
+
+_SRC = Path(__file__).resolve().parents[1] / "src"
+if (_SRC / "yaver_linux").is_dir() and str(_SRC) not in sys.path:
+    sys.path.insert(0, str(_SRC))
+
+from yaver_linux import desktop_entry as _impl  # noqa: E402
+
+ROOT = _impl.ROOT
+PNG_SIZES = _impl.PNG_SIZES
+HIDPI_2X_SIZES = _impl.HIDPI_2X_SIZES
+ICON_NAME = _impl.ICON_NAME
+ASSET_DIRS = _impl.ASSET_DIRS
+asset_path = _impl.asset_path
 
 
-ROOT = Path(__file__).resolve().parents[1]
-PNG_SIZES = (16, 22, 24, 32, 48, 64, 96, 128, 256, 512)
-HIDPI_2X_SIZES = (16, 22, 24, 32, 48, 64, 128, 256)
-
-
-def _icon_render_targets(xdg_data: Path) -> list[tuple[int, Path]]:
-    targets: list[tuple[int, Path]] = []
-    for sz in PNG_SIZES:
-        targets.append((sz, xdg_data / f"icons/hicolor/{sz}x{sz}/apps/yaver-linux.png"))
-    for base_sz in HIDPI_2X_SIZES:
-        targets.append((base_sz * 2, xdg_data / f"icons/hicolor/{base_sz}x{base_sz}@2/apps/yaver-linux.png"))
-    return targets
-
-
-def _render_png_icons(icon_src: Path, xdg_data: Path) -> list[Path]:
-    created: list[Path] = []
-    png_master = ROOT / "assets/yaver-linux.png"
-    targets = _icon_render_targets(xdg_data)
-    if png_master.is_file():
-        try:
-            from PIL import Image
-            with Image.open(png_master) as opened:
-                base = opened.convert("RGBA")
-                for px_sz, dst in targets:
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    img = base if base.size == (px_sz, px_sz) else base.resize((px_sz, px_sz), Image.Resampling.LANCZOS)
-                    img.save(dst, "PNG", optimize=True)
-                    os.chmod(dst, 0o644)
-                    created.append(dst)
-            return created
-        except Exception:
-            pass
-        try:
-            os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-            from PySide6.QtCore import Qt
-            from PySide6.QtGui import QImage
-            qimg = QImage(str(png_master))
-            if not qimg.isNull():
-                for px_sz, dst in targets:
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    qimg.scaled(px_sz, px_sz, Qt.KeepAspectRatio, Qt.SmoothTransformation).save(str(dst), "PNG")
-                    os.chmod(dst, 0o644)
-                    created.append(dst)
-                return created
-        except Exception:
-            pass
-        if shutil.which("ffmpeg"):
-            for px_sz, dst in targets:
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                res = subprocess.run(
-                    ["ffmpeg", "-y", "-loglevel", "error", "-i", str(png_master),
-                     "-vf", f"scale={px_sz}:{px_sz}:flags=lanczos", str(dst)],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                )
-                if res.returncode == 0 and dst.is_file():
-                    os.chmod(dst, 0o644)
-                    created.append(dst)
-            if created:
-                return created
+def install_user_desktop(data_home=None, exec_path=None):
+    """Çağıranın bu modülde ezdiği ASSET_DIRS değerini uygular ve sonra eski hâline döndürür."""
+    previous = _impl.ASSET_DIRS
+    _impl.ASSET_DIRS = ASSET_DIRS
     try:
-        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        from PySide6.QtGui import QGuiApplication, QIcon
-        QGuiApplication.instance() or QGuiApplication(["yaver-icon-gen"])
-        icon_large = QIcon(str(icon_src))
-        if icon_large.isNull():
-            return created
-        for px_sz, dst in targets:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            pm = icon_large.pixmap(px_sz, px_sz)
-            if not pm.isNull():
-                pm.save(str(dst), "PNG")
-                os.chmod(dst, 0o644)
-                created.append(dst)
-    except Exception:
-        pass
-    return created
-
-
-def install_user_desktop(data_home: Path | None = None, exec_path: Path | None = None) -> tuple[Path, Path]:
-    xdg_data = data_home or Path(os.environ.get("XDG_DATA_HOME", "") or (Path.home() / ".local/share"))
-    apps_dir = xdg_data / "applications"
-    icons_dir = xdg_data / "icons/hicolor/scalable/apps"
-    apps_dir.mkdir(parents=True, exist_ok=True)
-    icons_dir.mkdir(parents=True, exist_ok=True)
-
-    icon_src = ROOT / "assets/yaver-linux.svg"
-    desktop_src = ROOT / "packaging/yaver-linux.desktop"
-    if not icon_src.is_file() or not desktop_src.is_file():
-        raise FileNotFoundError("assets/yaver-linux.svg veya packaging/yaver-linux.desktop bulunamadı.")
-
-    svg_dst = icons_dir / "yaver-linux.svg"
-    shutil.copy2(icon_src, svg_dst)
-    os.chmod(svg_dst, 0o644)
-    _render_png_icons(icon_src, xdg_data)
-
-    png_512 = xdg_data / "icons/hicolor/512x512/apps/yaver-linux.png"
-    icon_dst = png_512 if png_512.is_file() else svg_dst
-    os.chmod(icon_dst, 0o600)
-
-    if data_home is None and os.environ.get("YAVER_ISOLATED_TEST") != "1":
-        try:
-            local_bin = Path.home() / ".local/bin"
-            local_bin.mkdir(parents=True, exist_ok=True)
-            link_path = local_bin / "yaver"
-            target_launcher = (ROOT / "yaver").absolute()
-            if link_path.is_symlink() or not link_path.exists():
-                if link_path.is_symlink():
-                    link_path.unlink()
-                link_path.symlink_to(target_launcher)
-        except OSError:
-            pass
-
-    resolved_exec = (exec_path or (ROOT / "yaver")).absolute()
-    quoted = str(resolved_exec).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
-    exec_line = f'"{quoted}" -m yaver_linux' if resolved_exec.name.startswith("python") else f'"{quoted}"'
-    content = desktop_src.read_text(encoding="utf-8")
-    lines = [
-        f"Exec={exec_line}" if line.startswith("Exec=") else
-        f"Icon={icon_dst}" if line.startswith("Icon=") else
-        line
-        for line in content.splitlines()
-    ]
-    lines.append("Path=" + str(ROOT))
-    desktop_dst = apps_dir / "yaver-linux.desktop"
-    desktop_dst.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    os.chmod(desktop_dst, 0o600)
-
-    if data_home is None and os.environ.get("YAVER_ISOLATED_TEST") != "1":
-        cache_home = Path(os.environ.get("XDG_CACHE_HOME", "") or (Path.home() / ".cache"))
-        kde_icon_cache = cache_home / "icon-cache.kcache"
-        try:
-            if kde_icon_cache.is_file():
-                kde_icon_cache.unlink()
-        except OSError:
-            pass
-        for cmd in (
-            ["update-desktop-database", str(apps_dir)],
-            ["gtk-update-icon-cache", "-f", "-t", str(xdg_data / "icons/hicolor")],
-            ["kbuildsycoca6", "--noincremental"],
-        ):
-            if shutil.which(cmd[0]):
-                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-
-    return desktop_dst, icon_dst
+        return _impl.install_user_desktop(data_home, exec_path)
+    finally:
+        _impl.ASSET_DIRS = previous
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Yaver Linux kullanıcı masaüstü başlatıcısı ve simge kurulumu")
-    parser.add_argument("--data-home", type=Path, help="Özel XDG veri dizini")
-    parser.add_argument("--exec-path", type=Path, help="Çalıştırılacak ikili veya Python yolu")
-    args = parser.parse_args()
-    desktop_dst, icon_dst = install_user_desktop(args.data_home, args.exec_path)
-    print(f"Kuruldu:\n- {desktop_dst}\n- {icon_dst}")
-    return 0
+    return _impl.main()
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@
 pkgname=yaver-linux-helpers
 pkgver=0.1.0  # İlk kararlı sürümde pyproject.toml ile eşitlenecek (ör. 1.0.0)
 pkgrel=1
-pkgdesc="Yaver Linux için kapsamlı Polkit yetkili yardımcıları (paket ve sistem yönetimi)"
+pkgdesc="Yaver Linux için kapsamlı Polkit yetkili yardımcıları (paket, sistem yönetimi ve Muhafız)"
 arch=('any')
 url="https://github.com/yafes1923/yaver-linux"
 license=('GPL-3.0-or-later')
@@ -14,7 +14,12 @@ optdepends=(
   'snap-pac: güncelleme öncesi otomatik anlık görüntü entegrasyonu'
   'limine-snapper-sync: Limine açılış kurtarma doğrulaması'
   'power-profiles-daemon: kullanıcı alanı güç profili yönetimi'
+  'smartmontools: Muhafız salt okunur SMART/NVMe denetimi (guardian-helper)'
 )
+# Not: Yaver uygulamasının kendisi kullanıcı hesabıyla (kur.sh veya pip/wheel) kurulur;
+# bu paket yalnız root sahipli, Polkit ile sınırlandırılmış yardımcıları içerir.
+# yaver-muhafiz-erisim.service kurulur ama ETKİNLEŞTİRİLMEZ: izlenecek yollar yalnız
+# sahibin Yaver içinden verdiği açık onayla /etc/yaver-linux/guardian-access.json'a yazılır.
 # Yerel doğrulanmış kaynak ağacından YAVER_SRC_ROOT üzerinden derlenir (varsayılan: packaging/ üst dizini).
 source=()
 sha256sums=()
@@ -35,11 +40,20 @@ build() {
     --output "${srcdir}/built/management-helper"
   PYTHONPATH="${root}/src" python3 "${root}/tools/build_admin_helper.py" \
     --output "${srcdir}/built/admin-helper"
+  python3 "${root}/tools/build_guardian_helper.py" \
+    --output "${srcdir}/built/guardian-helper"
+  python3 "${root}/tools/build_guardian_access_monitor.py" \
+    --output "${srcdir}/built/guardian-access-monitor"
+  PYTHONPATH="${root}/tools" python3 -c \
+    'import install_guardian_access_monitor as m; print(m.UNIT_TEXT, end="")' \
+    > "${srcdir}/built/yaver-muhafiz-erisim.service"
 }
 
 check() {
   "${srcdir}/built/management-helper" --check | grep -qx "Yaver package helper protocol 2"
   "${srcdir}/built/admin-helper" --check | grep -qx "Yaver admin helper protocol 1"
+  "${srcdir}/built/guardian-helper" --check | grep -qx "Yaver guardian helper protocol 1"
+  "${srcdir}/built/guardian-access-monitor" --check | grep -q "Yaver guardian access monitor protocol 1"
 }
 
 package() {
@@ -52,9 +66,18 @@ package() {
     "${pkgdir}/usr/lib/yaver-linux/management-helper"
   install -m755 "${srcdir}/built/admin-helper" \
     "${pkgdir}/usr/lib/yaver-linux/admin-helper"
+  install -m755 "${srcdir}/built/guardian-helper" \
+    "${pkgdir}/usr/lib/yaver-linux/guardian-helper"
+  install -m755 "${srcdir}/built/guardian-access-monitor" \
+    "${pkgdir}/usr/lib/yaver-linux/guardian-access-monitor"
+  install -Dm644 "${srcdir}/built/yaver-muhafiz-erisim.service" \
+    "${pkgdir}/usr/lib/systemd/system/yaver-muhafiz-erisim.service"
 
   install -m644 "${root}/packaging/org.yaverlinux.paketler.policy" \
     "${pkgdir}/usr/share/polkit-1/actions/org.yaverlinux.paketler.policy"
   install -m644 "${root}/packaging/org.yaverlinux.yonetim.policy" \
     "${pkgdir}/usr/share/polkit-1/actions/org.yaverlinux.yonetim.policy"
+  install -m644 "${root}/packaging/org.yaverlinux.muhafiz.policy" \
+    "${pkgdir}/usr/share/polkit-1/actions/org.yaverlinux.muhafiz.policy"
+  install -Dm644 "${root}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }

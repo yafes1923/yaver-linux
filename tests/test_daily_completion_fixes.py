@@ -191,7 +191,7 @@ class DailyCompletionFixesTests(unittest.TestCase):
             self.assertGreater(icon_dst.stat().st_size, 100)
             text = desktop_dst.read_text(encoding='utf-8')
             self.assertIn('StartupWMClass=yaver-linux', text)
-            self.assertIn(f'Icon={icon_dst}', text)
+            self.assertIn('Icon=yaver-linux\n', text)  # tema adı (mutlak yol değil)
             self.assertIn('Exec="/usr/bin/python3" -m yaver_linux', text)
 
     # --- Area 4: Web Search Date Parsing, Multi-Post CachyOS, YouTube Subscribers & Inline Links ---

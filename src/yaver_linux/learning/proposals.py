@@ -9,6 +9,7 @@ Security invariants:
 - Supports isolated `git worktree` verification without touching the live working tree.
 """
 from __future__ import annotations
+from ..paths import project_root as _yaver_root
 
 import hashlib
 import json
@@ -44,7 +45,7 @@ class ControlledProposalManager:
 
     def __init__(self, store: LearningStore, *, repo_root: Path | None = None) -> None:
         self.store = store
-        self.repo_root = Path(repo_root) if repo_root else Path(__file__).resolve().parents[3]
+        self.repo_root = Path(repo_root) if repo_root else _yaver_root()
 
     def can_run_research_now(
         self,

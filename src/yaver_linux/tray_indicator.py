@@ -18,6 +18,7 @@ Requirements & invariants:
   mutates the owner's Plasma panel configuration.
 """
 from __future__ import annotations
+from .paths import project_root as _yaver_root
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -148,7 +149,7 @@ class YaverPrivacyTrayIndicator(QObject):
             if self._background_icon.isNull() or not self._background_icon.availableSizes():
                 try:
                     from .app import load_app_icon
-                    crisp = load_app_icon(Path(__file__).resolve().parents[2])
+                    crisp = load_app_icon(_yaver_root())
                     if not crisp.isNull():
                         self._background_icon = crisp
                 except Exception:

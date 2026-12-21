@@ -1,4 +1,5 @@
 """Explicit, half-duplex voice sessions; stale work is discarded on stop."""
+from ..paths import project_root as _yaver_root
 import base64
 import importlib.util
 import math
@@ -36,7 +37,7 @@ class VoiceConversation(QObject):
     def __init__(self, preferences, parent=None, audio=None, stt=None, tts=None, project_models=None):
         super().__init__(parent)
         self.preferences = preferences
-        self._project_models = Path(project_models) if project_models is not None else Path(__file__).resolve().parents[3] / '.models'
+        self._project_models = Path(project_models) if project_models is not None else _yaver_root() / '.models'
         self._setup_status = 'Ses modelleri henüz doğrulanmadı.'
         self._stt_issue=self._tts_issue='Henüz denetlenmedi'
         self._discover_models()
@@ -449,7 +450,7 @@ class VoiceConversation(QObject):
         pref_path = getattr(self.preferences, 'path', None)
         if pref_path is not None:
             return Path(pref_path).parent / 'chirp3-usage.sqlite3'
-        return Path(__file__).resolve().parents[3] / '.runtime' / 'chirp3-usage.sqlite3'
+        return _yaver_root() / '.runtime' / 'chirp3-usage.sqlite3'
 
     def _refresh_chirp3_usage_sync(self):
         try:

@@ -13,6 +13,7 @@ Preserves editable project timelines (`project.json`, `timeline.json`, `script.m
 so subsequent conversational turns can revise scenes, colors, timing, or audio without starting over.
 """
 from __future__ import annotations
+from ..paths import project_root as _yaver_root
 
 import base64
 import gc
@@ -517,7 +518,7 @@ class VideoStudioService:
                     candidates.append(val)
             except Exception:
                 pass
-        repo_models = Path(__file__).resolve().parents[3] / ".models"
+        repo_models = _yaver_root() / ".models"
         candidates.append(str(repo_models / "tr_TR-dfki-medium.onnx"))
         for c in candidates:
             p = Path(c)
@@ -1586,7 +1587,7 @@ class VideoStudioService:
         if check_speech and probe.get("has_audio"):
             stt_path = self._stt_model_getter() if callable(self._stt_model_getter) else ""
             if not stt_path:
-                cand_stt = Path(__file__).resolve().parents[3] / ".models" / "faster-whisper-large-v3-turbo"
+                cand_stt = _yaver_root() / ".models" / "faster-whisper-large-v3-turbo"
                 if cand_stt.is_dir():
                     stt_path = str(cand_stt)
             if stt_path and Path(stt_path).is_dir():

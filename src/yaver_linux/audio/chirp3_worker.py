@@ -6,6 +6,7 @@ Supports streaming clause-by-clause output (`chunk: True`) for low first-audio l
 and immediate cancellation.
 """
 from __future__ import annotations
+from ..paths import project_root as _yaver_root
 
 import base64
 import json
@@ -30,7 +31,7 @@ def _default_quota_db_path() -> Path:
     iso = os.environ.get("YAVER_ISOLATED_PROFILE", "").strip()
     if iso:
         return Path(iso).resolve() / "chirp3-usage.sqlite3"
-    project = Path(__file__).resolve().parents[3]
+    project = _yaver_root()
     return project / ".runtime" / "chirp3-usage.sqlite3"
 
 

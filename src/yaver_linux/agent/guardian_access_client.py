@@ -7,6 +7,7 @@
   (e.g. the browser for its profile, the wallet daemon for the wallet). Anything else is reported.
 """
 from __future__ import annotations
+from ..paths import project_root as _yaver_root
 
 import json
 import os
@@ -29,7 +30,7 @@ _LEGACY_MONITOR_PATH = Path("/usr/lib/jarvis-linux/guardian-access-monitor")
 _LEGACY_UNIT_PATH = Path("/etc/systemd/system") / _LEGACY_UNIT_NAME
 # World-readable; the config directory may be root-only (pkexec umask), so it cannot decide installed-ness.
 UNIT_PATH = Path("/etc/systemd/system") / UNIT_NAME
-_INSTALLER = Path(__file__).resolve().parents[3] / "tools" / "install_guardian_access_monitor.py"
+_INSTALLER = _yaver_root() / "tools" / "install_guardian_access_monitor.py"
 _ROOT_UID = 0
 
 

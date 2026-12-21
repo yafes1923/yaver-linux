@@ -11,6 +11,7 @@ Resource & coordination invariants:
 - Works offline with the last verified threat database; catches up missed updates automatically.
 """
 from __future__ import annotations
+from ..paths import project_root as _yaver_root
 
 from datetime import datetime, timezone
 import fcntl
@@ -157,7 +158,7 @@ def daemon_unit_profile(path: Path) -> Path | None:
 
 
 def render_daemon_unit(runtime_dir: Path, *, project_root: Path | None = None) -> str:
-    proj = project_root or Path(__file__).resolve().parents[3]
+    proj = project_root or _yaver_root()
     launcher = (proj / "yaver").resolve()
     base = Path(runtime_dir).resolve()
     if base.name == "actions":
@@ -284,7 +285,7 @@ def run_guardian_daemon(runtime_dir: Path, *, max_seconds: float | None = None) 
         os.close(lock_fd)
         return 0
 
-    default_rt = (Path(__file__).resolve().parents[3] / ".runtime").resolve()
+    default_rt = (_yaver_root() / ".runtime").resolve()
     notification_router: HeadlessDbusNotificationRouter | None = None
 
     stop_flag = False

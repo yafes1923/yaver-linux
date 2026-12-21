@@ -1,4 +1,5 @@
 """Codex owns credentials. Only a filtered Secret Service socket enters its jail."""
+from .paths import project_root as _yaver_root
 import os
 from pathlib import Path
 import shutil
@@ -50,7 +51,7 @@ class SessionManager(QObject):
             self.provider.connect_service()
             return
         binary = shutil.which('xdg-dbus-proxy')
-        local = Path(__file__).resolve().parents[2] / '.tools/bin/xdg-dbus-proxy'
+        local = _yaver_root() / '.tools/bin/xdg-dbus-proxy'
         if not binary and local.is_file():
             binary = str(local)
         address = os.environ.get('DBUS_SESSION_BUS_ADDRESS', '')

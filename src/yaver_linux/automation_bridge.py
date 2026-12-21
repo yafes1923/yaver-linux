@@ -5,6 +5,7 @@ tasks and opt-in Guardian scans off the GUI thread, connects `QtDBus` `PrepareFo
 events, and enforces zero idle AI consumption.
 """
 from __future__ import annotations
+from .paths import project_root as _yaver_root
 
 import json
 import threading
@@ -415,7 +416,7 @@ class AutomationBridge(QObject):
             from pathlib import Path
             ok, msg = False, ""
             try:
-                root = Path(__file__).resolve().parents[2]
+                root = _yaver_root()
                 stage = Path(tempfile.mkdtemp(prefix="jarvis-access-", dir=str(self._guardian.runtime_dir)))
                 os.chmod(stage, 0o700)
                 installer = stage / "installer.py"
