@@ -2185,8 +2185,16 @@ class StreamingSpeechSegmenter:
     - Never reads incomplete words; waits for clean sentence/paragraph boundaries.
     """
 
+    _SPEECH_PATH_RE = re.compile(
+        r'(?:~(?:/[A-Za-z0-9._-]+)+|(?:/[A-Za-z0-9._-]+){2,}|'
+        r'\b[A-Za-z0-9_-]+(?:/[A-Za-z0-9._-]+)+\.(?:md|html|pdf|py|qml|json|txt|csv|log|sh|cfg|vcfg|conf|sqlite3|yaml|yml|toml|ods|docx|pptx|mp4)\b)'
+    )
+    _SPEECH_CAP_ID_RE = re.compile(
+        r'\b(?:web|files|desktop|browser|system|office|packages|kde|task|tasks|memory|learning|guardian|admin|media|video|research|automation|clipboard)\.[a-z][a-z0-9_]{2,}\b'
+    )
+
     def __init__(self, *, min_segment_chars: int = 24, max_segment_chars: int = 260) -> None:
-        self._min = max(12, int(min_segment_chars))
+        self._min = max(10, int(min_segment_chars))
         self._max = max(80, int(max_segment_chars))
         self._buf = ""
         self._in_fence = False
@@ -2238,10 +2246,14 @@ class StreamingSpeechSegmenter:
         s = re.sub(r'!?\[([^\]\n]+)\]\([^)\n]+\)', r'\1', s)
         s = re.sub(r'https?://\S+', '', s)
         s = re.sub(r'`([^`\n]+)`', r'\1', s)
+        s = StreamingSpeechSegmenter._SPEECH_PATH_RE.sub('ilgili dosya', s)
+        s = StreamingSpeechSegmenter._SPEECH_CAP_ID_RE.sub('', s)
+        s = re.sub(r'\(\s*\)', '', s)
         s = re.sub(r'(?m)^\s{0,3}#{1,6}\s+', '', s)
         s = re.sub(r'(?m)^\s*[-*+•]\s+', '', s)
         s = re.sub(r'(?m)^\s*>\s?', '', s)
         s = re.sub(r'[*_~]+', '', s)
+        s = re.sub(r'\s+([.,!?;:])', r'\1', s)
         s = re.sub(r'\s+', ' ', s).strip()
         return s
 
@@ -2355,8 +2367,9 @@ class StreamingSpeechSegmenter:
             text = "".join(kept)
         return self._drain_sentences(text, out, final=final)
 
-    def _next_cut(self, text: str) -> int:
+    def _next_cut(self, text: str, *, min_chars: int | None = None) -> int:
         """End of the first complete sentence or list line that is long enough to speak, or 0."""
+        threshold = self._min if min_chars is None else min_chars
         cuts = [m.end() for m in _SENTENCE_BOUNDARY_RE.finditer(text)
                 if not _DOT_INSIDE_SENTENCE_RE.search(text[:m.start()])]
         start = 0
@@ -2364,13 +2377,14 @@ class StreamingSpeechSegmenter:
             if _LIST_OR_HEADING_RE.match(text[start:nl]) or _LIST_OR_HEADING_RE.match(text[nl + 1:]):
                 cuts.append(nl + 1)
             start = nl + 1
-        return min((c for c in cuts if len(text[:c].rstrip()) >= self._min), default=0)
+        return min((c for c in cuts if len(text[:c].rstrip()) >= threshold), default=0)
 
     def _drain_sentences(self, text: str, out: list[str], *, final: bool) -> str:
         cur = text
         while cur:
+            eff_min = min(self._min, 10) if self._emitted_count == 0 else self._min
             para = cur.find("\n\n")
-            cut = self._next_cut(cur if para < 0 else cur[:para + 1])
+            cut = self._next_cut(cur if para < 0 else cur[:para + 1], min_chars=eff_min)
             if not cut and para >= 0:
                 cut = para + 2  # a paragraph break always flushes
             if cut:
@@ -2378,13 +2392,27 @@ class StreamingSpeechSegmenter:
                 cur = cur[cut:].lstrip()
                 continue
 
+            # For the very first spoken segment, if the opening sentence runs past 110 chars
+            # without a period yet, split early at a meaningful comma/colon/semicolon boundary
+            # so audible TTS starts promptly instead of waiting for a 260-char wall.
+            if self._emitted_count == 0 and len(cur) >= 110:
+                window = cur[:min(len(cur), self._max)]
+                clause_cut = max(window.rfind(mark) + 1 for mark in (", ", "; ", ": "))
+                if clause_cut >= 32:
+                    out_before = len(out)
+                    self._emit_clean(cur[:clause_cut], out)
+                    if len(out) > out_before and cur[clause_cut - 1] not in ".!?…":
+                        out[-1] = out[-1].rstrip(".")
+                    cur = cur[clause_cut:].lstrip()
+                    continue
+
             # No boundary for a long time: split at a comma if there is one, else between words.
             if len(cur) >= self._max:
                 window = cur[:self._max]
                 cut = max(window.rfind(mark) + 1 for mark in (", ", "; ", ": "))
-                if cut <= self._min:
+                if cut <= eff_min:
                     cut = window.rfind(" ")
-                if cut > self._min:
+                if cut > eff_min:
                     out_before = len(out)
                     self._emit_clean(cur[:cut], out)
                     if len(out) > out_before and cur[cut - 1] not in ".!?…":

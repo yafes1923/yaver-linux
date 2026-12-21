@@ -13,6 +13,11 @@ import os
 from pathlib import Path
 import sys
 
+try:
+    import numpy as _np
+except ImportError:
+    _np = None
+
 
 def samples(pcm):
     values = array('h', pcm[:len(pcm) // 2 * 2])
@@ -22,6 +27,12 @@ def samples(pcm):
 
 
 def rms(pcm):
+    n_bytes = len(pcm) // 2 * 2
+    if not n_bytes:
+        return 0.0
+    if _np is not None:
+        arr = _np.frombuffer(pcm, dtype='<i2', count=n_bytes // 2).astype(_np.float64)
+        return float(_np.sqrt(_np.mean(arr * arr))) / 32768.0
     values = samples(pcm)
     return math.sqrt(sum(v * v for v in values) / max(1, len(values))) / 32768
 
@@ -151,20 +162,25 @@ class VoiceDetector:
         self._aec_echo_ratio = 0.08
         self._noise_floor = max(0.0015, min(0.0035, self.threshold * 0.20))
         self._settle_frames = 0
+        self._post_tts_guard_frames = 0
+        self._last_aec_active = False
         self._last_barge_thresh = round(self.threshold * 2.1, 5)
         if self._silero is not None and self._silero.available:
             self._silero.reset()
 
-    def set_barge_in_monitoring(self, enabled: bool):
+    def set_barge_in_monitoring(self, enabled: bool, *, aec_active: bool | None = None):
         target = bool(enabled)
         if target and self.monitoring_barge_in:
             # Idempotent while already monitoring: NEVER wipe accumulated speech frames/window
             # when streaming TTS transitions from sentence N to sentence N+1!
             return
+        was_monitoring = self.monitoring_barge_in
         self.monitoring_barge_in = target
         self._barge_window.clear()
         self._silero_window.clear()
         self._barge_pending = b''
+        if aec_active is not None:
+            self._last_aec_active = bool(aec_active)
         if self._silero is not None and self._silero.available:
             self._silero.reset()
         if target:
@@ -173,17 +189,44 @@ class VoiceDetector:
             self.silent = 0
             self.limit_reached = False
             self.pending = b''
+            self._post_tts_guard_frames = 0
             # Ignore 200ms of trailing breath/release noise right after an utterance ends
             # (bypassed immediately once TTS playback is active).
             self._settle_frames = 10
+        elif was_monitoring:
+            # Short post-TTS acoustic decay guard so speaker tail after playback finishes
+            # cannot false-trigger capture or create a "Tam anlayamadım" loop.
+            self.frames = []
+            self.preroll.clear()
+            self.voiced = 0
+            self.silent = 0
+            self._onset_hits = 0
+            self._last_silero_active = False
+            self._silero_speech_frames = 0
+            self._silero_peak_prob = 0.0
+            self._energy_peak_rms = 0.0
+            self.limit_reached = False
+            self.pending = b''
+            self._post_tts_guard_frames = 4 if self._last_aec_active else 9
 
     def _promote_barge_in(self) -> bool:
         """Promote rolling 500 ms pre-roll into active utterance capture so the first word is preserved."""
+        silero_hits = sum(self._silero_window)
+        barge_hits = sum(self._barge_window)
+        metrics = self.last_barge_metrics or {}
+        vad_prob = float(metrics.get('vad_prob', 0.0) or 0.0)
+        in_rms = float(metrics.get('in_rms', 0.0) or 0.0)
         self.frames = list(self.preroll)
         self.preroll.clear()
-        self.voiced = max(6, sum(self._barge_window), sum(self._silero_window) * 2)
+        self.voiced = max(7, barge_hits, silero_hits * 2)
+        self._silero_speech_frames = max(self._silero_speech_frames, 6, silero_hits * 2)
+        self._silero_peak_prob = max(self._silero_peak_prob, vad_prob, 0.55)
+        if in_rms > self._energy_peak_rms:
+            self._energy_peak_rms = in_rms
+        self._last_silero_active = bool(silero_hits > 0 or vad_prob >= 0.50)
         self.silent = 0
         self.limit_reached = False
+        self._post_tts_guard_frames = 0
         self.pending = self._barge_pending
         self._barge_pending = b''
         self._barge_window.clear()
@@ -214,6 +257,7 @@ class VoiceDetector:
         """
         if not pcm:
             return False
+        self._last_aec_active = bool(aec_active)
         self._barge_pending += pcm
         eff_play = playback_rms * max(0.25, float(output_volume)) if playback_rms > 0.002 else 0.0
 
@@ -319,6 +363,9 @@ class VoiceDetector:
         self.pending += pcm
         while len(self.pending) >= self.frame_bytes:
             frame, self.pending = self.pending[:self.frame_bytes], self.pending[self.frame_bytes:]
+            if self._post_tts_guard_frames > 0:
+                self._post_tts_guard_frames -= 1
+                continue
             level = rms(frame)
             if level > self._energy_peak_rms:
                 self._energy_peak_rms = level
@@ -357,6 +404,7 @@ class VoiceDetector:
             else:
                 active = level >= self.threshold
 
+            onset_bonus = 0
             if not self.frames:
                 self.preroll.append(frame)
                 if not active:
@@ -367,12 +415,13 @@ class VoiceDetector:
                     self._onset_hits += 1
                     if self._onset_hits < 2:
                         continue
+                    onset_bonus = self._onset_hits - 1
                 self._onset_hits = 0
                 self.frames = list(self.preroll)
                 self.preroll.clear()
             else:
                 self.frames.append(frame)
-            self.voiced += int(active)
+            self.voiced += int(active) + onset_bonus
             self.silent = 0 if active else self.silent + 1
             if self.automatic:
                 if self.silent == self.early_frames and self.silent < self.silence_frames:
@@ -393,10 +442,10 @@ class VoiceDetector:
     def _recording(self):
         silero_loaded = bool(self._silero is not None and self._silero.available)
         high_snr = self._energy_peak_rms >= max(0.085, self.threshold * 4.5)
-        has_real_speech = self.voiced >= 10
+        has_real_speech = self.voiced >= 7
         if has_real_speech and silero_loaded and not high_snr:
-            # Require at least ~120 ms (6 frames) of neural speech and peak prob >= 0.50
-            if self._silero_speech_frames < 6 or self._silero_peak_prob < 0.50:
+            # Require at least ~100 ms (5 frames) of neural speech and peak prob >= 0.50
+            if self._silero_speech_frames < 5 or self._silero_peak_prob < 0.50:
                 has_real_speech = False
         frames = list(self.frames)
         if has_real_speech and self.silent > 15 and len(frames) > self.silent:

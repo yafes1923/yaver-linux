@@ -44,6 +44,18 @@ def normalize(text):
     # Turkish writes decimals with a comma. A dot between digits (after dates and thousands above) is a
     # version or a foreign-style decimal: read each part as a number joined by "nokta" ("6.18", "1.28.10").
     text = re.sub(r'(?<![\w.])\d+(?:\.\d+)+(?![\w]|\.\d)', lambda m: ' nokta '.join(_part(p) for p in m[0].split('.')), text)
+    # Numeric ranges ("12-15 derece", "1-3 cümle", "12 - 15", "1–3", "-5 - -2") read as "ile",
+    # never "eksi", while keeping real standalone negative numbers ("-5 derece", "%42 -3,5") intact.
+    text = re.sub(
+        r'(?<![\w.–-])(-?\d+(?:,\d+)?)(?:[-–]|\s+[-–]\s+)(\d+(?:,\d+)?)(?![\w.–-])',
+        r'\1 ile \2',
+        text,
+    )
+    text = re.sub(
+        r'(?<![\w.–-])(-?\d+(?:,\d+)?)(?:–|\s+[-–]\s+)(-\d+(?:,\d+)?)(?![\w.–-])',
+        r'\1 ile \2',
+        text,
+    )
     text = re.sub(r'(?<!\w)(-?\d+),(\d+)(?!\w)', lambda m: number(m[1]) + ' virgül ' + ' '.join(ONES[int(c)] for c in m[2]), text)
     # Domains and file names ("itch.io", "rapor.pdf"): a dot directly followed by a lower-case word.
     text = re.sub(r'(?<=[A-Za-z0-9])\.(?=[a-z]{2,6}\b)', ' nokta ', text)

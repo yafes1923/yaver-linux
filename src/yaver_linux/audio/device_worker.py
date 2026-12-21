@@ -58,7 +58,7 @@ def main():
                 if op=='refresh': audio.refresh()
                 elif op=='capture_config': audio.configure_capture(bool(request['continuous']),int(request['silence_ms']),float(request['threshold']),output_device=str(request.get('output_device','')))
                 elif op=='set_barge_in': audio.set_barge_in(bool(request.get('enabled',False)))
-                elif op=='wake_config': audio.configure_wake_word(bool(request.get('enabled',False)),float(request.get('sensitivity',0.50)),str(request.get('model_dir','')))
+                elif op=='wake_config': audio.configure_wake_word(bool(request.get('enabled',False)),float(request.get('sensitivity',0.50)),str(request.get('model_dir','')),keep_input=bool(request.get('keep_input',False)))
                 elif op=='start_wake': audio.start_wake_standby(str(request.get('device','')))
                 elif op=='stop_wake': audio.stop_wake_standby()
                 elif op=='start': audio.start_input(request['device'])

@@ -47,7 +47,7 @@ class ShortWindow(unittest.TestCase):
 
     def test_empty_or_doubtful_text_is_decoded_again_in_full(self):
         self.assertEqual(self.run_stt([("", 0), ("Saat kaç", -0.2)]), ("Saat kaç", [1500, 3000]))
-        self.assertEqual(self.run_stt([("Sat kaş", -0.35), ("Saat kaç", -0.2)]), ("Saat kaç", [1500, 3000]))
+        self.assertEqual(self.run_stt([("Sat kaş", -0.65), ("Saat kaç", -0.2)]), ("Saat kaç", [1500, 3000]))
 
     def test_wake_word_and_language_detection_keep_the_full_window(self):
         self.assertEqual(self.run_stt([("Yaver uyan", -0.2)], wake=True)[1], [3000])

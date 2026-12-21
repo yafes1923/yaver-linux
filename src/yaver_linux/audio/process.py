@@ -160,12 +160,18 @@ class AudioProcess(QObject):
     def set_barge_in(self, enabled):
         if self.process.state()!=QProcess.ProcessState.NotRunning:
             self._send({'op':'set_barge_in','enabled':bool(enabled)})
-    def configure_wake_word(self, enabled, sensitivity=0.50, model_dir=''):
+    def configure_wake_word(self, enabled, sensitivity=0.50, model_dir='', *, keep_input=False):
         if enabled and self._capture_used and not self._input_active and not self._playing:
             # Drop native resampler, AEC and conversation VAD allocations before standby.
             self.close(permanent=False)
         if enabled or self.process.state()!=QProcess.ProcessState.NotRunning:
-            self._send({'op':'wake_config','enabled':bool(enabled),'sensitivity':float(sensitivity),'model_dir':str(model_dir or '')})
+            self._send({
+                'op': 'wake_config',
+                'enabled': bool(enabled),
+                'sensitivity': float(sensitivity),
+                'model_dir': str(model_dir or ''),
+                'keep_input': bool(keep_input),
+            })
     def start_wake_standby(self, device=''):
         self._input_active=True; self.idle_timer.stop()
         self._send({'op':'start_wake','device':str(device or '')})

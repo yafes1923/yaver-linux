@@ -110,6 +110,7 @@ class FasterWhisperSTT:
     # 10 s and tighter windows changed words.
     WINDOW_MIN_FRAMES = 1500  # 10 ms each
     WINDOW_MIN_LOGPROB = -0.3
+    SHORT_WINDOW_MIN_LOGPROB = -0.55
 
     def __init__(self):
         self.short_window = True
@@ -164,9 +165,11 @@ class FasterWhisperSTT:
         self._trim_window = self.short_window and not wake and language != 'auto'
         try:
             text = self._transcribe(pcm, model_path, hints, language, extra_hints, wake=wake, bias=bias)
+            audio_seconds = (len(pcm) / 32000.0) if pcm else 0.0
+            min_logprob = self.SHORT_WINDOW_MIN_LOGPROB if audio_seconds < 2.5 else self.WINDOW_MIN_LOGPROB
             if not self._window_trimmed or (
                     text and not self.last_confidence.get('uncertain')
-                    and self.last_confidence.get('avgLogprob', 0.0) >= self.WINDOW_MIN_LOGPROB):
+                    and self.last_confidence.get('avgLogprob', 0.0) >= min_logprob):
                 return text
             self._trim_window = False
             loaded = self.last_load_seconds
@@ -244,9 +247,9 @@ class FasterWhisperSTT:
             context = 'Yaver.' if hints else None
         hotwords = ('Yaver uyan' if bias else None) if wake else terms if hints and speech_confirmed else None
         vad_params = (
-            {'threshold': 0.36, 'min_speech_duration_ms': 120, 'min_silence_duration_ms': 400}
+            {'threshold': 0.36, 'min_speech_duration_ms': 110, 'min_silence_duration_ms': 400}
             if wake
-            else {'threshold': 0.48, 'min_speech_duration_ms': 160, 'min_silence_duration_ms': 450}
+            else {'threshold': 0.48, 'min_speech_duration_ms': 110, 'min_silence_duration_ms': 450}
         )
         unbiased_confirm = bool(wake and not bias)
         segments, info = self.model.transcribe(audio, language=None if language=='auto' else language, task='transcribe',
@@ -259,7 +262,7 @@ class FasterWhisperSTT:
                                             condition_on_previous_text=False,without_timestamps=True)
         self.last_language=getattr(info,'language',language)
         dur_after_vad = getattr(info, 'duration_after_vad', None)
-        if not unbiased_confirm and isinstance(dur_after_vad, (int, float)) and dur_after_vad < 0.18:
+        if not unbiased_confirm and isinstance(dur_after_vad, (int, float)) and dur_after_vad < 0.12:
             self.last_confidence = {
                 'avgLogprob': 0.0, 'noSpeechProb': 1.0, 'compressionRatio': 1.0,
                 'uncertain': True, 'veryLowConfidence': True, 'rms': round(pre_rms, 5), 'segments': 0,
@@ -361,8 +364,17 @@ def strip_technical_output(text: str, *, keep_code_placeholder: bool = False, st
     s = re.sub(r'\[([^\]]+)\]\((?:https?|file)://[^)]+\)', r'\1', s)
     # 2) Strip internal UI widget / data fenced blocks first (never announce as "code block")
     s = _FENCED_UI_OR_DATA_RE.sub(' ', s)
-    # 3) Strip remaining closed fenced blocks
-    s = re.sub(r'```.*?```', ' Kod bloğu ekranda gösteriliyor. ' if keep_code_placeholder else ' ', s, flags=re.S)
+    # 3) Strip remaining closed fenced blocks (emit code placeholder at most once)
+    seen_code = False
+
+    def _replace_code(_match):
+        nonlocal seen_code
+        if keep_code_placeholder and not seen_code:
+            seen_code = True
+            return ' Kod bloğu ekranda gösteriliyor. '
+        return ' '
+
+    s = re.sub(r'```.*?```', _replace_code, s, flags=re.S)
     # 4) Strip unclosed streaming fenced blocks (e.g., ```jarvis-weather\n{... still streaming)
     s = re.sub(r'```[^\n]*.*$', ' ', s, flags=re.S)
     # 5) Strip XML/tool tags
@@ -381,6 +393,7 @@ def strip_technical_output(text: str, *, keep_code_placeholder: bool = False, st
     s = re.sub(r'https?://\S+', ' ' if not keep_code_placeholder else ' kaynak bağlantısı ', s)
     # 8) Filter line-by-line: drop Markdown table rules, raw JSON lines, and technical metadata lines
     lines = []
+    seen_table = False
     for raw_line in s.splitlines():
         line = raw_line.strip()
         if not line:
@@ -389,12 +402,11 @@ def strip_technical_output(text: str, *, keep_code_placeholder: bool = False, st
             continue
         if re.match(r'^\|?[\s:-]+\|[\s|:-]*$', line):
             continue
-        if line.startswith('|') and line.endswith('|') and line.count('|') >= 3:
-            # Convert simple table row cells into clean comma-separated text only if short, else skip
-            cells = [c.strip() for c in line.strip('|').split('|') if c.strip()]
-            if not cells or all(re.match(r'^[-:]+$', c) for c in cells):
-                continue
-            line = ', '.join(cells)
+        if line.startswith('|') and line.count('|') >= 2:
+            if not seen_table:
+                seen_table = True
+                lines.append('Ayrıntılar tabloda gösteriliyor.')
+            continue
         if line in ('{', '}', '[', ']', '},', '],'):
             continue
         # Remove Markdown heading/quote/list prefixes

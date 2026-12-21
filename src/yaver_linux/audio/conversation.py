@@ -2,6 +2,7 @@
 import base64
 import importlib.util
 import math
+import os
 from pathlib import Path
 import time
 from PySide6.QtCore import QObject, Property, Signal, Slot, Qt, QCoreApplication, QFileSystemWatcher, QMicrophonePermission, QTimer, QUrl
@@ -136,7 +137,16 @@ class VoiceConversation(QObject):
         self._wake_listening = False
         self._wake_verify_pending = False
         self._wake_queued_burst: tuple[bytes, float, str, float, float] | None = None
-        self._wake_stt = JsonWorker('yaver_linux.audio.worker', self, idle_ms=180_000)
+        wake_idle_s = 60
+        try:
+            if 'YAVER_STT_IDLE_UNLOAD_S' in os.environ:
+                wake_idle_s = max(15, min(300, int(float(os.environ['YAVER_STT_IDLE_UNLOAD_S']))))
+        except (TypeError, ValueError):
+            wake_idle_s = 60
+        self._wake_stt = JsonWorker('yaver_linux.audio.worker', self, idle_ms=wake_idle_s * 1000)
+        wake_env = self._wake_stt.process.processEnvironment()
+        wake_env.insert('YAVER_STT_IDLE_UNLOAD_S', str(wake_idle_s))
+        self._wake_stt.process.setProcessEnvironment(wake_env)
         self._wake_stt.result.connect(self._wake_transcribed)
         self._wake_stt.failed.connect(self._wake_verification_failed)
         self._wake_installing = False
@@ -1438,6 +1448,7 @@ class VoiceConversation(QObject):
             return
         self._last_sent_transcript_norm = norm_tx
         self._last_sent_transcript_mono = now_tx
+        self._mute_reply = False
         self.await_command_reply()
         self.message.emit(self._transcript)
 

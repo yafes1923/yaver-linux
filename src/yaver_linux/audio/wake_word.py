@@ -436,6 +436,9 @@ class WakeWordMonitor:
         self._onnx_hits = 0
         self._peak_onnx_score = 0.0
         self._silero_warm = False
+        self._noise_floor = 0.0018
+        self._suppress_until_silence = False
+        self._suppress_silent_chunks = 0
         self.last_score = 0.0
         self.last_burst = {}
 
@@ -461,6 +464,7 @@ class WakeWordMonitor:
                 if cand.load():
                     self._onnx = cand
         if not self.enabled:
+            self._noise_floor = 0.0018
             self.reset_state()
 
     def notify_tts_activity(self, *, playing: bool) -> None:
@@ -489,6 +493,8 @@ class WakeWordMonitor:
         self._onnx_hits = 0
         self._peak_onnx_score = 0.0
         self._silero_warm = False
+        self._suppress_until_silence = False
+        self._suppress_silent_chunks = 0
         if self._silero is not None and self._silero.available:
             self._silero.reset()
         if self._onnx is not None and self._onnx.available:
@@ -519,8 +525,24 @@ class WakeWordMonitor:
     def _feed_frame(self, pcm_16k_int16: bytes, now: float) -> WakeWordEvent | None:
         self._preroll.append(pcm_16k_int16)
         level = rms(pcm_16k_int16)
-        floor = 0.0022
+        floor = max(0.0022, self._noise_floor * 1.35)
+        if self._suppress_until_silence:
+            if level < floor:
+                self._suppress_silent_chunks += 1
+            else:
+                if self._silero is not None and self._silero._ensure_loaded():
+                    res = self._silero.feed_pcm(pcm_16k_int16)
+                    silero_min_prob = max(0.22, min(0.55, 0.58 - 0.40 * float(self.sensitivity)))
+                    still_talking = any(prob >= silero_min_prob and c_rms >= floor for prob, c_rms in res)
+                else:
+                    still_talking = level >= 0.009
+                self._suppress_silent_chunks = 0 if still_talking else (self._suppress_silent_chunks + 1)
+            if self._suppress_silent_chunks >= 10:
+                self._suppress_until_silence = False
+                self._suppress_silent_chunks = 0
+            return None
         if not self._speech_active and level < floor:
+            self._noise_floor = max(0.0012, min(0.015, self._noise_floor * 0.96 + level * 0.04))
             if self._silero_warm:
                 self._silero_warm = False
                 if self._silero is not None and self._silero.available:
@@ -542,7 +564,8 @@ class WakeWordMonitor:
 
         # Higher sensitivity -> LOWER probability threshold (fixed inverted curve from 0.145 + 0.45*s)
         silero_min_prob = max(0.22, min(0.55, 0.58 - 0.40 * float(self.sensitivity)))
-        any_speech = any(prob >= silero_min_prob and c_rms >= floor for prob, c_rms in chunk_results)
+        speech_floor = 0.0022 if self._speech_active else floor
+        any_speech = any(prob >= silero_min_prob and c_rms >= speech_floor for prob, c_rms in chunk_results)
 
         if any_speech:
             if not self._speech_active:
@@ -563,6 +586,9 @@ class WakeWordMonitor:
             self._burst_chunks.append(pcm_16k_int16)
             self._silent_chunks += max(1, len(chunk_results))
         else:
+            # Silero confirmed non-speech (e.g. steady fan/ambient hum): adapt floor gently
+            # so continuous room noise stops running Silero 31x/sec.
+            self._noise_floor = max(0.0012, min(0.015, self._noise_floor * 0.92 + min(level, 0.018) * 0.08))
             return None
 
         # 2. If openWakeWord ONNX models are loaded, score speech-gated PCM directly!
@@ -586,10 +612,32 @@ class WakeWordMonitor:
                 else:
                     self._onnx_hits = 0
 
-        # 3. Check if a short isolated speech burst just ended (0.28 s – 2.2 s, <= 2.4 s max)
+        # 3. Check if a short isolated speech burst just ended (0.28 s – 3.2 s)
+        # Or if user spoke "Yaver uyan <long command>" in one continuous breath (>3.2 s):
+        # verify the leading ~2.2 s wake window instead of silently dropping the entire utterance.
         burst_s = len(self._burst_chunks) * 0.032
         if burst_s > 3.2:
-            # Long continuous speech (background TV/conversation) -> NOT a wake-word burst; drop cleanly!
+            if self._voiced_chunks >= 4:
+                head_chunks = self._burst_chunks[:69]  # ~2.208 s leading wake window
+                head_pcm = b"".join(head_chunks)
+                peak_sc = self._peak_onnx_score
+                lat = round((self._clock() - self._speech_start_mono) * 1000.0, 1)
+                self.last_burst = {
+                    "reason": "long_head_candidate",
+                    "milliseconds": round(len(head_chunks) * 32),
+                    "total_milliseconds": round(burst_s * 1000),
+                    "score": peak_sc,
+                }
+                self.reset_state()
+                self._suppress_until_silence = True
+                self._suppress_silent_chunks = 0
+                return WakeWordEvent(
+                    kind="verify_burst",
+                    score=round(peak_sc, 4),
+                    engine=self.engine_name,
+                    pcm=head_pcm,
+                    latency_ms=lat,
+                )
             self.last_burst = {"reason": "too_long", "milliseconds": round(burst_s * 1000), "score": self._peak_onnx_score}
             self.reset_state()
             return None
