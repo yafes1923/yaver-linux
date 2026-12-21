@@ -3425,7 +3425,15 @@ class DesktopBackendAdapter:
         _walk(tree)
         return best[1] if best is not None else None
 
-    def _find_cursor_element(self, win: dict[str, Any] | None, cx: int, cy: int, *, cancel_event=None) -> dict[str, Any] | None:
+    def _find_cursor_element(
+        self,
+        win: dict[str, Any] | None,
+        cx: int,
+        cy: int,
+        *,
+        cancel_event=None,
+        out_meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
         if not isinstance(win, dict):
             return None
         bounds = win.get("bounds") or {}
@@ -3439,8 +3447,16 @@ class DesktopBackendAdapter:
                 tree_detail="compact",
                 cancel_event=cancel_event,
             )
+            if out_meta is not None:
+                out_meta["a11y_checked"] = True
+                if isinstance(st, dict):
+                    out_meta["accessibility_unavailable"] = bool(st.get("accessibility_unavailable"))
+                    if isinstance(st.get("safe_alternatives"), list):
+                        out_meta["a11y_safe_alternatives"] = list(st["safe_alternatives"])
             if st.get("ok") and isinstance(st.get("state"), dict):
                 state = st["state"]
+                if out_meta is not None:
+                    out_meta["a11y_state"] = state
                 for key in ("accessibility_tree", "elements", "controls"):
                     if state.get(key):
                         found = self._find_smallest_element_at_point(
@@ -3452,13 +3468,16 @@ class DesktopBackendAdapter:
             pass
         if self.atspi_bridge is not None and bounds:
             try:
+                t_a11y = time.monotonic()
                 app_ref = self.atspi_bridge.find_application(
                     str(win.get("app_id") or win.get("wm_class") or ""), cancel_event=cancel_event,
                 )
                 if app_ref is not None:
                     top = self.atspi_bridge.find_toplevel(app_ref, str(win.get("title") or ""), cancel_event=cancel_event)
                     best: tuple[int, dict[str, Any]] | None = None
-                    for el in self.atspi_bridge.discover_for_app(top or app_ref, max_nodes=300, use_cache=False, cancel_event=cancel_event):
+                    for el in self.atspi_bridge.discover_for_app(top or app_ref, max_nodes=140, use_cache=True, cancel_event=cancel_event):
+                        if (time.monotonic() - t_a11y) > 0.14:
+                            break
                         ext = self.atspi_bridge.get_extents(el.bus_name, el.path, coord_type=1)
                         if not ext or ext.get("width", 0) <= 0 or ext.get("height", 0) <= 0:
                             continue
@@ -3488,6 +3507,7 @@ class DesktopBackendAdapter:
         *,
         max_frame_age_s: float = 4.0,
         fresh: bool = False,
+        run_ocr: bool = True,
         cancel_event=None,
     ) -> dict[str, Any]:
         """Crop a compact 320x200 region around (cx, cy) ONLY when an authorized screen share is already active."""
@@ -3545,22 +3565,25 @@ class DesktopBackendAdapter:
                 crop = img.crop((px0, py0, px1, py1))
                 if crop.mode in ("RGBA", "LA", "P"):
                     crop = crop.convert("RGB")
-                png_buf = io.BytesIO()
-                crop.save(png_buf, format="PNG")
-                crop_png = png_buf.getvalue()
+                crop_png = b""
+                if run_ocr:
+                    png_buf = io.BytesIO()
+                    crop.save(png_buf, format="PNG")
+                    crop_png = png_buf.getvalue()
                 jpg_buf = io.BytesIO()
                 crop.save(jpg_buf, format="JPEG", quality=78)
                 data_url = "data:image/jpeg;base64," + base64.b64encode(jpg_buf.getvalue()).decode("ascii")
         except Exception:
             return {}
         ocr_text = ""
-        try:
-            from .ocr import extract_text_from_png
-            ores = extract_text_from_png(crop_png, return_details=True)
-            if isinstance(ores, dict):
-                ocr_text = " ".join(str(ores.get("text") or "").split())[:300]
-        except Exception:
-            ocr_text = ""
+        if run_ocr and crop_png:
+            try:
+                from .ocr import extract_text_from_png
+                ores = extract_text_from_png(crop_png, return_details=True)
+                if isinstance(ores, dict):
+                    ocr_text = " ".join(str(ores.get("text") or "").split())[:300]
+            except Exception:
+                ocr_text = ""
         return {
             "crop_included": True,
             "crop_bounds": [mx + lx0, my + ly0, box_w, box_h],
@@ -3579,6 +3602,7 @@ class DesktopBackendAdapter:
         include_crop: bool = True,
         max_frame_age_s: float = 4.0,
         fresh: bool = False,
+        run_ocr: bool = True,
         cancel_event=None,
     ) -> dict[str, Any]:
         """Read physical Wayland mouse pointer coordinates, window under cursor, AT-SPI element, and optional crop.
@@ -3655,13 +3679,15 @@ class DesktopBackendAdapter:
                     "summary": f"Fare imleci ({cx}, {cy}) konumunda; altındaki pencere hassas/korumalı olduğu için içeriği okunmadı.",
                 }
 
-        element = self._find_cursor_element(win, cx, cy, cancel_event=cancel_event)
+        a11y_meta: dict[str, Any] = {}
+        element = self._find_cursor_element(win, cx, cy, cancel_event=cancel_event, out_meta=a11y_meta)
         crop_info = (
             self._crop_around_cursor(
                 cx,
                 cy,
                 max_frame_age_s=max_frame_age_s,
                 fresh=fresh,
+                run_ocr=run_ocr,
                 cancel_event=cancel_event,
             )
             if include_crop
@@ -3705,6 +3731,9 @@ class DesktopBackendAdapter:
             "window_under_cursor": win,
             "active_window": active,
             "element_under_cursor": element,
+            "a11y_checked": bool(a11y_meta.get("a11y_checked", False)),
+            "accessibility_unavailable": bool(a11y_meta.get("accessibility_unavailable", False)),
+            "a11y_state": a11y_meta.get("a11y_state"),
             "crop_included": crop_included,
             "ocr_text": str(crop_info.get("ocr_text") or ""),
             "duration_ms": pos.get("duration_ms", 0.0),
