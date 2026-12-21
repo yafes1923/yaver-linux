@@ -51,16 +51,41 @@ jobs:
       - name: Sır ve güven kökü ön-denetimi (fail-fast)
         env:
           YAVER_RELEASE_SIGNING_KEY: ${{ secrets.YAVER_RELEASE_SIGNING_KEY }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           if [[ -z "${YAVER_RELEASE_SIGNING_KEY:-}" ]]; then
             echo "HATA: YAVER_RELEASE_SIGNING_KEY GitHub Actions sırrı tanımlı değil." >&2
             exit 1
           fi
-          python3 - <<'PY'
+          VER="${INPUT_VERSION:-${GITHUB_REF_NAME#v}}"
+          python3 - "$VER" <<'PY'
+          import re
           import sys
+          from pathlib import Path
+
+          ver = sys.argv[1].strip()
           sys.path.insert(0, "src")
+          import yaver_linux
+          from yaver_linux.app_updates import is_stable_semver
           from yaver_linux.release_trust_root import TRUSTED_RELEASE_PUBLIC_KEYS
+
+          if not is_stable_semver(ver):
+              print(f"HATA: Geçersiz kararlı sürüm biçimi (X.Y.Z beklenir): {ver}", file=sys.stderr)
+              sys.exit(1)
+
+          init_ver = str(yaver_linux.__version__).strip()
+          pyproject_text = Path("pyproject.toml").read_text(encoding="utf-8")
+          m = re.search(r'^version\s*=\s*"([^"]+)"', pyproject_text, flags=re.MULTILINE)
+          pyproject_ver = m.group(1).strip() if m else ""
+          if not (ver == init_ver == pyproject_ver):
+              print(
+                  f"HATA: Sürüm tutarsız! istenen={ver}, __init__.py={init_ver}, pyproject.toml={pyproject_ver}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          print(f"Sürüm tutarlılığı doğrulandı: v{ver}")
+
           active = {k: v for k, v in TRUSTED_RELEASE_PUBLIC_KEYS.items() if str(v or "").strip()}
           if not active:
               print("HATA: release_trust_root.py içindeki TRUSTED_RELEASE_PUBLIC_KEYS boş!", file=sys.stderr)
@@ -89,12 +114,22 @@ jobs:
           done
           python -m unittest \
             tests/test_app_updates_and_release.py \
+            tests/test_app_update_safety_dec21.py \
+            tests/test_app_update_notifications.py \
+            tests/test_paths_and_packaging_dec21.py \
+            tests/test_install_scripts_dec21.py \
+            tests/test_distribution_audit_dec21.py \
             tests/test_root_v3_authorization_architecture.py \
             tests/test_root_v3_portal_upgrade_and_retry.py \
             tests/test_chirp3_tts.py \
             tests/test_about_and_media.py \
             tests/test_local_fast_path_dec20.py \
             tests/test_muhafiz_v2_and_clipboard_hardening.py -v
+
+      - name: sdist/wheel derle ve gizlilik/dağıtım denetimini çalıştır
+        run: |
+          python -m build --sdist --wheel --outdir dist .
+          python tools/audit_distribution.py --git --sdist dist/*.tar.gz --wheel dist/*.whl
 
       - name: İmzalı sürüm paketini ve CycloneDX SBOM'u oluştur
         env:
@@ -107,7 +142,31 @@ jobs:
           set -euo pipefail
           VER="${INPUT_VERSION:-${GITHUB_REF_NAME#v}}"
           LEVEL="${INPUT_LEVEL:-normal}"
-          NOTES="${INPUT_NOTES:-Yaver Linux v${VER} kararlı sürümü.}"
+          NOTES="${INPUT_NOTES:-}"
+          if [[ -z "${NOTES// }" ]]; then
+            NOTES="$(python3 - "$VER" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          ver = sys.argv[1].strip()
+          changelog = Path("CHANGELOG.md")
+          if changelog.is_file():
+              text = changelog.read_text(encoding="utf-8")
+              pat = re.compile(rf"^##\s+\[?v?{re.escape(ver)}\]?.*$", re.MULTILINE)
+              m = pat.search(text)
+              if m:
+                  rest = text[m.end():]
+                  nxt = re.search(r"^##\s+", rest, re.MULTILINE)
+                  section = rest[:nxt.start()] if nxt else rest
+                  section = section.strip()
+                  if section:
+                      print(section)
+                      sys.exit(0)
+          print(f"Yaver Linux v{ver} kararlı sürümü.")
+          PY
+          )"
+          fi
           KEY_DIR="$(mktemp -d)"
           trap 'rm -rf "$KEY_DIR"' EXIT
           chmod 700 "$KEY_DIR"
@@ -119,10 +178,12 @@ jobs:
             PUB_ARGS=(--public-key "$KEY_DIR/public.pem")
           fi
           OUT_DIR="$RUNNER_TEMP/yaver-release-v${VER}"
+          NOTES_FILE="$KEY_DIR/notes-tr.md"
+          printf '%s\n' "$NOTES" > "$NOTES_FILE"
           python3 tools/prepare_release.py \
             --version "$VER" \
             --level "$LEVEL" \
-            --notes "$NOTES" \
+            --notes-file "$NOTES_FILE" \
             --private-key "$KEY_DIR/private.pem" \
             "${PUB_ARGS[@]}" \
             --output-dir "$OUT_DIR"
