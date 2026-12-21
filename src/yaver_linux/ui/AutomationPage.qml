@@ -11,6 +11,36 @@ Item {
 
     // 0: Görevler, 1: Çalışma Geçmişi
     property int activeTab: 0
+    property int steamProductFilter: 0
+    property int steamOfferFilter: 0
+    property bool steamLinuxOnly: false
+    property bool hideNotifiedSteamOffers: false
+    readonly property bool hasSteamResults: allTasks.some(task =>
+        (task.cards || task.result_items || []).some(item => root.isSteamResult(item)))
+
+    function isSteamResult(item) {
+        return String(item.url || "").indexOf("https://store.steampowered.com/app/") === 0
+    }
+
+    function showResult(item) {
+        if (!isSteamResult(item)) return true
+        const product = String(item.official_app_type || "")
+        if (steamProductFilter === 1 && product !== "game") return false
+        if (steamProductFilter === 2 && !(["dlc", "mod"].includes(product))) return false
+        if (steamOfferFilter && item.offer_kind !== ["", "free_to_keep", "free_weekend", "free_to_play"][steamOfferFilter])
+            return false
+        if (steamLinuxOnly && item.linux_native !== true) return false
+        return !hideNotifiedSteamOffers || !item.previously_notified
+    }
+
+    function campaignLabel(kind) {
+        switch (kind) {
+        case "free_to_keep": return "Kalıcı lisans kampanyası"
+        case "free_weekend": return "Ücretsiz hafta sonu"
+        case "free_to_play": return "Her zaman ücretsiz"
+        default: return "Lisans türü doğrulanmadı"
+        }
+    }
     property string taskFilter: "all"       // "all" | "active" | "paused" | "attention"
     property string runFilter: "all"        // "all" | "result" | "failed"
     property bool showCreateForm: false
@@ -220,7 +250,21 @@ Item {
                     }
                     Text {
                         Layout.fillWidth: true
-                        text: modelData.ends_at ? ("Bitiş: " + Qt.formatDateTime(new Date(modelData.ends_at), "dd.MM.yyyy HH:mm")) : ""
+                        text: {
+                            const steam = root.isSteamResult(modelData)
+                            const parts = []
+                            if (steam) {
+                                parts.push(root.campaignLabel(modelData.offer_kind))
+                                if (modelData.linux_native === true)
+                                    parts.push("Linux")
+                            }
+                            const end = new Date(modelData.ends_at || "")
+                            if (!isNaN(end.getTime()) && (!steam || modelData.ends_at_source))
+                                parts.push("Bitiş " + Qt.formatDateTime(end, "dd.MM.yyyy HH:mm"))
+                            else if (steam && modelData.offer_kind !== "free_to_play")
+                                parts.push("Bitiş doğrulanmadı")
+                            return parts.join(" · ")
+                        }
                         visible: text.length > 0
                         color: theme.warning; font.pixelSize: 11; font.weight: Font.Medium; wrapMode: Text.Wrap; textFormat: Text.PlainText
                     }
@@ -783,6 +827,51 @@ Item {
                         : "Bu filtrede gösterilecek görev bulunmuyor."
                 }
 
+                SurfaceCard {
+                    visible: root.hasSteamResults
+                    Layout.fillWidth: true
+                    implicitHeight: steamFilters.implicitHeight + 24
+
+                    ColumnLayout {
+                        id: steamFilters
+                        anchors.fill: parent
+                        anchors.margins: 12
+                        Text { text: "Steam sonuçları"; color: theme.text; font.pixelSize: 14 }
+                        GridLayout {
+                            Layout.fillWidth: true
+                            columns: width >= 580 ? 2 : 1
+                            UiCombo {
+                                objectName: "steamProductFilter"
+                                label: "Steam ürün türü"
+                                Layout.fillWidth: true
+                                model: ["Tüm ürünler", "Ana oyun", "DLC ve mod"]
+                                currentIndex: root.steamProductFilter
+                                onActivated: root.steamProductFilter = currentIndex
+                            }
+                            UiCombo {
+                                objectName: "steamOfferFilter"
+                                label: "Steam kampanya türü"
+                                Layout.fillWidth: true
+                                model: ["Tüm ücretsiz teklifler", "Kalıcı lisans kampanyası", "Ücretsiz hafta sonu", "Her zaman ücretsiz"]
+                                currentIndex: root.steamOfferFilter
+                                onActivated: root.steamOfferFilter = currentIndex
+                            }
+                        }
+                        UiSwitch {
+                            objectName: "steamLinuxOnly"
+                            text: "Yalnızca yerel Linux desteği doğrulananlar"
+                            checked: root.steamLinuxOnly
+                            onToggled: root.steamLinuxOnly = checked
+                        }
+                        UiSwitch {
+                            objectName: "steamHideNotified"
+                            text: "Daha önce bildirilenleri gizle"
+                            checked: root.hideNotifiedSteamOffers
+                            onToggled: root.hideNotifiedSteamOffers = checked
+                        }
+                    }
+                }
+
                 Repeater {
                     model: root.filteredTasks
                     delegate: SurfaceCard {
@@ -792,7 +881,8 @@ Item {
                         property bool endedOpen: false
                         readonly property var endedItems: modelData.ended_cards || []
                         readonly property bool isTaskActive: Boolean(modelData.enabled && modelData.status !== "paused" && modelData.status !== "cancelled")
-                        readonly property var resultItems: modelData.cards || modelData.result_items || []
+                        readonly property var allResultItems: modelData.cards || modelData.result_items || []
+                        readonly property var resultItems: allResultItems.filter(item => root.showResult(item))
                         readonly property var newResultItems: Array.isArray(modelData.new_result_items) ? modelData.new_result_items : []
                         readonly property var seenResultItems: Array.isArray(modelData.seen_result_items) ? modelData.seen_result_items : []
                         readonly property int newItemsCount: resultItems.filter(x => x.is_new).length
@@ -927,6 +1017,14 @@ Item {
                                 }
                             }
 
+                            Text {
+                                Layout.fillWidth: true
+                                visible: taskCard.allResultItems.length > 0 && taskCard.resultItems.length === 0
+                                text: "Bu filtrelere uyan sonuç yok."
+                                wrapMode: Text.Wrap
+                                color: theme.textSecondary
+                            }
+
                             // Structured Modern Result Cards (for all automation types)
                             ColumnLayout {
                                 visible: taskCard.visibleResultItems.length > 0
@@ -990,7 +1088,7 @@ Item {
                                         }
                                         Text {
                                             readonly property date when: new Date(endedRow.modelData.ended_at || "")
-                                            text: isNaN(when.getTime()) ? "Bitti" : "Bitti: " + Qt.formatDateTime(when, "dd.MM.yyyy")
+                                            text: isNaN(when.getTime()) ? "Bitti" : (endedRow.modelData.ended_at_is_observation ? "Ücretli görüldü " : "Bitiş ") + Qt.formatDateTime(when, "dd.MM.yyyy")
                                             color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText
                                         }
                                     }
@@ -999,7 +1097,7 @@ Item {
 
                             // Readable fallback card when there are no structured items (reminders / error / plain text)
                             Rectangle {
-                                visible: (taskCard.visibleResultItems.length === 0 || Boolean(modelData.last_error)) && taskCard.resultText.length > 0
+                                visible: (taskCard.allResultItems.length === 0 || Boolean(modelData.last_error)) && taskCard.resultText.length > 0
                                 Layout.fillWidth: true
                                 implicitHeight: plainResTxt.implicitHeight + 18
                                 radius: 10

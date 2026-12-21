@@ -287,9 +287,10 @@ def presentation(items, summary):
     # Structured store/campaign items (e.g. Steam promotions): clean metadata & remove AppID clutter
     cleaned = []
     for item in rows.values():
-        if item["url"] in seen:
+        key = (item["url"], item.get("offer_kind")) if item.get("steam_app_id") else item["url"]
+        if key in seen:
             continue
-        seen.add(item["url"])
+        seen.add(key)
         clean_title = re.sub(r"\s*\(AppID\s*\d+\)\s*", "", str(item.get("title") or ""), flags=re.I).strip()
         clean_title = re.sub(r"^Steam\s+Ücretsiz\s+Promosyon\s*:\s*", "", clean_title, flags=re.I).strip()
         clean_title = re.sub(r"\s*\(\s*\)\s*", "", clean_title).strip()

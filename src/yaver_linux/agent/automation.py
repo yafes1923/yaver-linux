@@ -175,6 +175,20 @@ def current_results(items, *, previous=False, now=None):
 _STEAM_APP_URL_RE = re.compile(r"^https://store[.]steampowered[.]com/app/([0-9]{1,12})(?:/|$)")
 
 
+def _campaign_key(item):
+    url = str(item.get("url") or "")
+    if match := _STEAM_APP_URL_RE.match(url):
+        kind = item.get("offer_kind") or ("free_weekend" if item.get("item_type") == "temporary_free" else "")
+        return f"steam:{match[1]}:{kind}"
+    return url
+
+
+def _steam_offer_notification_key(item):
+    if not item.get("steam_app_id"):
+        return ""
+    return f"{_campaign_key(item)}:{item.get('ends_at') or ''}"
+
+
 def ended_results(previous_items, current_items, already_ended=(), *, now=None, details=None):
     """Split earlier campaigns that are not in the current list into (still_free, ended).
 
@@ -182,15 +196,17 @@ def ended_results(previous_items, current_items, already_ended=(), *, now=None, 
     ended only with a passed end date or an official "not free" answer. No answer means no claim.
     """
     now = now or now_utc()
-    current = {str(x.get("url") or "") for x in current_items if isinstance(x, dict)}
+    current = {_campaign_key(x) for x in current_items if isinstance(x, dict)}
     gone, unknown = [], []
     for item in previous_items if isinstance(previous_items, list) else ():
-        if not isinstance(item, dict) or not item.get("url") or str(item["url"]) in current:
+        if not isinstance(item, dict) or not item.get("url") or _campaign_key(item) in current:
             continue
         end = parse_iso_dt(item.get("ends_at"))
         if end and end <= now:
             gone.append(dict(item, ended_at=str(item["ends_at"])))
-        elif _STEAM_APP_URL_RE.match(str(item["url"])):
+        elif (_STEAM_APP_URL_RE.match(str(item["url"]))
+              and item.get("offer_kind") != "free_weekend"
+              and item.get("item_type") != "temporary_free"):
             unknown.append(dict(item))
     still = []
     if unknown:
@@ -200,17 +216,20 @@ def ended_results(previous_items, current_items, already_ended=(), *, now=None, 
         for item in unknown:
             info = found.get(_STEAM_APP_URL_RE.match(item["url"]).group(1)) or {}
             if info.get("free") is False:
-                gone.append(dict(item, ended_at=to_iso_utc(now)))
-            elif info.get("free"):
+                gone.append(dict(item, ended_at=to_iso_utc(now), ended_at_is_observation=True))
+            elif info.get("free") and (
+                not item.get("offer_kind") or item.get("offer_kind") == info.get("offer_kind")
+            ):
                 still.append(dict(item, is_new=False, ends_at=info.get("ends_at") or item.get("ends_at") or "",
                                   image_url=info.get("image_url") or item.get("image_url") or ""))
-    live = current | {x["url"] for x in still}
+    live = current | {_campaign_key(x) for x in still}
     kept, seen = [], set()
     for item in [*gone, *(x for x in already_ended or () if isinstance(x, dict))]:
         url = str(item.get("url") or "")
-        if not url or url in live or url in seen:
+        key = _campaign_key(item)
+        if not url or key in live or key in seen:
             continue
-        seen.add(url)
+        seen.add(key)
         kept.append(dict(item, is_new=False))
     return still, kept[:8]
 
@@ -1873,12 +1892,19 @@ class AutomationService:
                 t_s = str(it.get("title") or it.get("headline") or "").strip()
                 sn = str(it.get("snippet") or it.get("summary") or it.get("description") or "").strip()
                 dt = str(it.get("published") or it.get("date") or "").strip()
-                if safe_public_url(u) and "@" not in urlsplit(u).netloc and u not in urls and (t_s or sn):
-                    urls.add(u)
+                match = _STEAM_APP_URL_RE.match(u)
+                steam_app_id = match[1] if match and it.get("is_official") is True else ""
+                key = _campaign_key(it) if steam_app_id else u
+                if safe_public_url(u) and "@" not in urlsplit(u).netloc and key not in urls and (t_s or sn):
+                    urls.add(key)
                     verified_items.append({"title": t_s or u, "url": u, "snippet": sn, "published": dt,
                                            "provider": str(it.get("provider") or it.get("source") or ""),
                                            "content_kind": str(it.get("content_kind") or ""),
                                            "offer_kind": str(it.get("offer_kind") or ""),
+                                           "steam_app_id": steam_app_id,
+                                           "official_app_type": str(it.get("official_app_type") or "") if steam_app_id else "",
+                                           "linux_native": it.get("linux_native") if steam_app_id else None,
+                                           "ends_at_source": str(it.get("ends_at_source") or "") if steam_app_id else "",
                                            "ends_at": str(it.get("ends_at") or "")[:40],
                                            "is_official": it.get("is_official") is True,
                                            "item_type": str(it.get("item_type") or ""),
@@ -1911,10 +1937,24 @@ class AutomationService:
                 verified_items, user_excluded = _apply_user_exclusions(
                     verified_items, _user_exclusions(goal, str(task.get("description") or ""), query))
                 type_excluded_kinds = _excluded_item_types(goal, str(task.get("description") or ""), query)
-                if type_excluded_kinds:
-                    kept = [it for it in verified_items if it.get("item_type") not in type_excluded_kinds]
-                    user_excluded = user_excluded + [it for it in verified_items if it.get("item_type") in type_excluded_kinds]
-                    verified_items = kept
+                from ..learning.turkish_nlp import normalize_turkish_text
+                request = normalize_turkish_text(f"{goal} {task.get('description') or ''} {query}")
+                linux_only = bool(re.search(r"\b(?:linux(?: ile)? uyumlu|linux(?: ta)? calisan|native linux|linux only)\b", request))
+                free_to_keep_only = bool(re.search(r"\b(?:free to keep|kalici(?: kalan| olarak)? (?:ucretsiz|tam oyun)|kalici lisans)\b", request))
+                skip_types = set(type_excluded_kinds)
+                if free_to_keep_only:
+                    skip_types.update(("temporary_free", "demo"))
+                kept = []
+                for it in verified_items:
+                    kind = it.get("offer_kind")
+                    if (it.get("item_type") in skip_types
+                            or (it.get("steam_app_id") and linux_only and it.get("linux_native") is not True)
+                            or (it.get("steam_app_id") and free_to_keep_only
+                                and kind in ("free_weekend", "free_to_play", "unconfirmed_free"))):
+                        user_excluded.append(it)
+                    else:
+                        kept.append(it)
+                verified_items = kept
                 if user_excluded and not verified_items:
                     names = "; ".join(it["title"][:60] for it in user_excluded[:3])
                     return {
@@ -1974,7 +2014,10 @@ class AutomationService:
             # Deterministic cross-run duplicate fingerprint (price-aware for price_below, per-item for on_match/on_change)
             prev_last = task.get("last_result") if isinstance(task.get("last_result"), dict) else {}
             prev_seen = list(prev_last.get("seen_fingerprints") or [])
+            notified_offers = set(prev_last.get("steam_notified_offers") or [])
             def item_key(item):
+                if offer_key := _steam_offer_notification_key(item):
+                    return offer_key
                 key = f"{item['url']}::{item['title'][:80]}"
                 if item.get("ends_at"):
                     key += "::" + item["ends_at"]
@@ -2082,6 +2125,12 @@ class AutomationService:
                     "url": url_s[:400],
                     "published": str(it.get("published") or "")[:64],
                     "ends_at": it.get("ends_at") or "",
+                    "ends_at_source": it.get("ends_at_source") or "",
+                    "offer_kind": it.get("offer_kind") or "",
+                    "steam_app_id": it.get("steam_app_id") or "",
+                    "official_app_type": it.get("official_app_type") or "",
+                    "linux_native": it.get("linux_native") if isinstance(it.get("linux_native"), bool) else None,
+                    "previously_notified": _steam_offer_notification_key(it) in notified_offers,
                     "snippet": str(it.get("snippet") or "")[:240],
                     "item_type": itype,
                     "item_type_label_tr": itype_tr or "Sonuç",
@@ -2442,7 +2491,12 @@ class AutomationService:
         preserved_fps = seen_fps if seen_fps else prev_fps
         last_result = task.get("last_result") if isinstance(task.get("last_result"), dict) else {}
         prior_items = current_results(last_result.get("items"), previous=True, now=now_dt)
+        notified_offers = list(last_result.get("steam_notified_offers") or [])
+        if notified and final_status == "completed":
+            newly_notified = [_steam_offer_notification_key(item) for item in structured_items]
+            notified_offers = list(dict.fromkeys(notified_offers + [key for key in newly_notified if key]))[-80:]
         retained = {"items": prior_items, "previous_results": bool(prior_items), "new_items_count": 0,
+                    "steam_notified_offers": notified_offers,
                     "ended_items": last_result.get("ended_items") or []}
         if final_status == "awaiting_approval":
             self.store.release_claim(
@@ -2496,23 +2550,22 @@ class AutomationService:
                 v.get("result_fingerprint") and not v.get("ai_assisted")
                 for v in prev_outputs.values() if isinstance(v, dict)
             ):
-                fresh_urls = {str(x.get("url") or "") for x in fresh if x.get("url")}
-                by_url = {str(x.get("url") or ""): x for x in fresh}
+                fresh_by_offer = {_campaign_key(x): x for x in fresh}
                 still_active_prior = [
-                    dict(p, **{k: by_url[p["url"]][k] for k in ("image_url", "ends_at") if by_url[p["url"]].get(k)})
-                    for p in prior_items if str(p.get("url") or "") in fresh_urls
+                    dict(fresh_by_offer[_campaign_key(p)], is_new=False)
+                    for p in prior_items if _campaign_key(p) in fresh_by_offer
                 ]
                 if still_active_prior:
                     # An offer seen weeks ago that is free again is current too, just not "new".
-                    shown = {str(p.get("url") or "") for p in still_active_prior}
-                    fresh = [*still_active_prior, *(x for x in fresh if str(x.get("url") or "") not in shown)][:8]
+                    shown = {_campaign_key(p) for p in still_active_prior}
+                    fresh = [*still_active_prior, *(x for x in fresh if _campaign_key(x) not in shown)][:8]
             elif prior_items and not fresh:
                 used_previous = True
             still_free, ended_items = ended_results(
                 last_result.get("items"), fresh, last_result.get("ended_items"), now=now_dt)
             if used_previous:
-                gone_urls = {x["url"] for x in ended_items}
-                prior_items = [p for p in prior_items if p.get("url") not in gone_urls]
+                gone_offers = {_campaign_key(x) for x in ended_items}
+                prior_items = [p for p in prior_items if _campaign_key(p) not in gone_offers]
                 used_previous = bool(prior_items)
             else:
                 fresh = [*fresh, *still_free][:8]
@@ -2521,6 +2574,7 @@ class AutomationService:
                 "summary": summary,
                 "artifacts": artifacts,
                 "seen_fingerprints": seen_fps,
+                "steam_notified_offers": notified_offers,
                 "items": fresh or prior_items,
                 "ended_items": ended_items,
                 "previous_results": bool(used_previous),
@@ -2858,7 +2912,7 @@ class AutomationService:
         if not enabled and not proactive_enabled and not briefing_enabled:
             return {"changed": False, "reason": "no_enabled_task"}
         if svc_p.is_file() and timer_p.is_file() and "--run-due-jobs" in svc_p.read_text(encoding="utf-8"):
-            if not shutil.which("systemctl") or self.systemd_timer_status().get("active"):
+            if self.systemd_timer_status().get("active"):
                 return {"changed": False, "reason": "installed"}
         status = self.set_systemd_timer_enabled(True)
         return {

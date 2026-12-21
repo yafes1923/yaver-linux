@@ -227,44 +227,53 @@ _STEAM_APP_TYPES = {
 }
 
 
+def _steam_app_metadata(app_id: str, *, timeout: float, country: str = "TR") -> dict[str, Any]:
+    if not re.fullmatch(r"\d{1,10}", str(app_id or "")):
+        return {}
+    try:
+        raw = _http_get_bytes(
+            f"https://store.steampowered.com/api/appdetails?appids={app_id}&cc={country}&filters=basic,platforms",
+            timeout=timeout, accept="application/json")
+        node = (json.loads(raw.decode("utf-8", "replace")) or {}).get(str(app_id)) or {}
+        data = node.get("data") if node.get("success") else None
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 def steam_app_type(app_id: str, *, timeout: float = 5.0) -> str:
     """Official product type from the keyless store appdetails endpoint ('game', 'dlc', 'demo', ...); '' if unknown.
 
     Name heuristics called "Dying Light - Hellraid" a base game; the store itself says dlc (2026-12-13).
     """
-    if not re.fullmatch(r"\d{1,10}", str(app_id or "")):
-        return ""
-    try:
-        raw = _http_get_bytes(f"https://store.steampowered.com/api/appdetails?appids={app_id}&filters=basic",
-                              timeout=timeout, accept="application/json")
-        node = (json.loads(raw.decode("utf-8", "replace")) or {}).get(str(app_id)) or {}
-        if node.get("success"):
-            return str((node.get("data") or {}).get("type") or "").strip().lower()
-    except Exception:
-        pass
-    return ""
+    data = _steam_app_metadata(app_id, timeout=timeout)
+    return str(data.get("type") or "").strip().lower()
 
 
-def _apply_official_steam_types(hits: list[dict], *, timeout: float) -> None:
-    ids = [(h, m.group(1)) for h in hits if (m := re.search(r"/app/(\d+)", str(h.get("url") or "")))]
+def _apply_official_steam_types(hits: list[dict], *, timeout: float, country: str) -> None:
+    ids = list(dict.fromkeys(hit["steam_app_id"] for hit in hits if hit.get("steam_app_id")))
     if not ids:
         return
-    with ThreadPoolExecutor(max_workers=min(5, len(ids)), thread_name_prefix="jarvis-steamtype") as pool:
-        types = list(pool.map(lambda pair: steam_app_type(pair[1], timeout=timeout), ids))
-    for (hit, _app), kind in zip(ids, types):
-        if hit.get("item_type") == "temporary_free" or not kind:
-            continue
-        if kind in _STEAM_APP_TYPES:
-            hit["item_type"], hit["item_type_label_tr"] = _STEAM_APP_TYPES[kind]
-        elif kind == "game" and hit.get("item_type") in ("dlc", "demo"):
-            hit["item_type"], hit["item_type_label_tr"] = "base_game", "Ana Oyun"
-        hit["official_app_type"] = kind
+    with ThreadPoolExecutor(max_workers=min(5, len(ids)), thread_name_prefix="yaver-steamtype") as pool:
+        metadata = dict(zip(ids, pool.map(lambda app: _steam_app_metadata(app, timeout=timeout, country=country), ids)))
+    for hit in hits:
+        data = metadata.get(hit.get("steam_app_id"), {})
+        kind = str(data.get("type") or "").strip().lower()
+        if kind:
+            hit["official_app_type"] = kind
+            if kind in _STEAM_APP_TYPES:
+                hit["item_type"], hit["item_type_label_tr"] = _STEAM_APP_TYPES[kind]
+            elif kind == "game" and hit.get("item_type") in ("dlc", "demo"):
+                hit["item_type"], hit["item_type_label_tr"] = "base_game", "Ana Oyun"
+        platforms = data.get("platforms")
+        if isinstance(platforms, dict) and isinstance(platforms.get("linux"), bool):
+            hit["linux_native"] = platforms["linux"]
         hit["snippet"] = re.sub(r"\(([^()]*)\): ", f"({hit['item_type_label_tr']}): ", str(hit.get("snippet") or ""), count=1)
 
 
 def steam_offer_end(item: dict) -> str:
     """An explicit offer expiry only. A fetch/publication timestamp is not an end date."""
-    raw = item.get("discount_expiration") or item.get("expiration")
+    raw = item.get("expiration") or item.get("discount_expiration")
     try:
         ts = int(raw)
         if ts > 0:
@@ -274,7 +283,7 @@ def steam_offer_end(item: dict) -> str:
     return ""
 
 
-def steam_store_details(app_ids, *, timeout: float = 6.0) -> dict[str, dict[str, Any]]:
+def steam_store_details(app_ids, *, timeout: float = 6.0, country: str = "TR") -> dict[str, dict[str, Any]]:
     """Official keyless store record per app: full-size cover, whether it is free right now, offer end.
 
     The search endpoint only returns a 120 px thumbnail and no price state, so cards were blurry and a
@@ -285,7 +294,7 @@ def steam_store_details(app_ids, *, timeout: float = 6.0) -> dict[str, dict[str,
         return {}
     query = json.dumps({
         "ids": [{"appid": a} for a in ids],
-        "context": {"language": "turkish", "country_code": "TR"},
+        "context": {"language": "turkish" if country == "TR" else "english", "country_code": country},
         "data_request": {"include_assets": True, "include_all_purchase_options": True},
     })
     try:
@@ -303,6 +312,11 @@ def steam_store_details(app_ids, *, timeout: float = 6.0) -> dict[str, dict[str,
         options = [o for o in row.get("purchase_options") or () if isinstance(o, dict)]
         free_options = [o for o in options if str(o.get("final_price_in_cents")) == "0"]
         free = True if row.get("is_free") or free_options else (False if options else None)
+        discounted_to_zero = any(
+            str(o.get("discount_pct")) == "100" or str(o.get("original_price_in_cents") or "0").isdigit()
+            and int(o.get("original_price_in_cents") or 0) > 0
+            for o in free_options
+        )
         ends = [end for o in free_options for d in o.get("active_discounts") or ()
                 if isinstance(d, dict) and (end := steam_offer_end({"expiration": d.get("discount_end_date")}))]
         assets = row.get("assets") if isinstance(row.get("assets"), dict) else {}
@@ -310,24 +324,36 @@ def steam_store_details(app_ids, *, timeout: float = 6.0) -> dict[str, dict[str,
         image = ""
         if assets.get("header") and re.fullmatch(rf"steam/apps/{app}/[\w./-]+[.](?:jpg|png)(?:[?]t=\d+)?", path) and ".." not in path:
             image = "https://shared.fastly.steamstatic.com/store_item_assets/" + path
-        found[app] = {"image_url": image, "free": free, "ends_at": min(ends) if ends else ""}
+        found[app] = {
+            "image_url": image, "free": free, "ends_at": min(ends) if ends else "",
+            "offer_kind": "free_to_keep" if discounted_to_zero else ("free_to_play" if row.get("is_free") else ""),
+        }
     return found
 
 
-def _apply_official_steam_details(hits: list[dict], *, timeout: float) -> list[dict]:
+def _apply_official_steam_details(hits: list[dict], *, timeout: float, country: str = "TR") -> list[dict]:
     """Sharp cover and offer end for every hit; drop only what the store clearly sells at a price."""
     apps = [(h, m.group(1)) for h in hits if (m := re.search(r"/app/(\d+)", str(h.get("url") or "")))]
-    details = steam_store_details([a for _h, a in apps], timeout=timeout)
+    details = steam_store_details([a for _h, a in apps], timeout=timeout, country=country)
     drop = set()
     for hit, app in apps:
         info = details.get(app)
         if not info:
             continue
         hit["image_url"] = info["image_url"] or hit.get("image_url") or ""
-        hit["ends_at"] = hit.get("ends_at") or info["ends_at"]
-        # A free weekend is play access, not a price change; the store price says nothing about it.
-        if info["free"] is False and hit.get("item_type") != "temporary_free":
+        if hit.get("offer_kind") == "free_weekend" or hit.get("item_type") == "temporary_free":
+            continue
+        if info["free"] is False:
             drop.add(id(hit))
+            continue
+        if info.get("offer_kind"):
+            hit["offer_kind"] = info["offer_kind"]
+        if hit.get("offer_kind") == "free_to_play":
+            hit["ends_at"] = ""
+        elif info["ends_at"]:
+            hit["ends_at"] = info["ends_at"]
+            hit["ends_at_source"] = "steam_discount"
+
     return [h for h in hits if id(h) not in drop]
 
 
@@ -343,7 +369,7 @@ def search_steam_store_official(
     cc = "TR" if lang == "turkish" else "US"
     now_iso = datetime.now(TURKEY_TZ).isoformat()
     hits: list[dict[str, Any]] = []
-    seen_urls: set[str] = set()
+    seen_offers: set[tuple[str, str]] = set()
 
     # 1. Active limited-time free specials (maxprice=free&specials=1)
     try:
@@ -360,9 +386,9 @@ def search_steam_store_official(
                 continue
             app_id = m.group(1)
             app_url = f"https://store.steampowered.com/app/{app_id}/"
-            if app_url in seen_urls:
+            if (app_id, "discount") in seen_offers:
                 continue
-            seen_urls.add(app_url)
+            seen_offers.add((app_id, "discount"))
             item_type, item_type_tr = classify_steam_offer(name, "")
             image_url = (
                 logo.split("?", 1)[0]
@@ -374,7 +400,10 @@ def search_steam_store_official(
                 "url": app_url,
                 "target_url": app_url,
                 "image_url": image_url,
-                "ends_at": steam_offer_end(item),
+                "steam_app_id": app_id,
+                "offer_kind": "unconfirmed_free",
+                "ends_at": steam_offer_end({"discount_expiration": item.get("discount_expiration")}),
+                "ends_at_source": "steam_discount" if item.get("discount_expiration") else "",
                 "item_type": item_type,
                 "item_type_label_tr": item_type_tr,
                 "snippet": f"Steam resmî mağazasında şu anda ücretsiz kampanya kapsamında ({item_type_tr}): {name} (AppID {app_id}).",
@@ -410,17 +439,16 @@ def search_steam_store_official(
                 if not is_free_promo:
                     continue
                 raw_url = str(it.get("url") or "").strip()
-                app_id = it.get("id")
-                if not app_id and raw_url:
-                    m_u = re.search(r"/app/(\d+)", raw_url)
-                    if m_u:
-                        app_id = m_u.group(1)
-                target_url = raw_url if raw_url.startswith("https://store.steampowered.com/") else (
-                    f"https://store.steampowered.com/app/{app_id}/" if app_id else ""
-                )
-                if not target_url or target_url in seen_urls or not safe_public_url(target_url):
+                app_link = re.fullmatch(r"https://store[.]steampowered[.]com/app/(\d{1,10})(?:/[^?#]*)?(?:[?#].*)?", raw_url)
+                app_id = app_link[1] if app_link else str(it.get("id") or "") if not raw_url else ""
+                if not re.fullmatch(r"\d{1,10}", app_id):
                     continue
-                seen_urls.add(target_url)
+                is_weekend = bool(re.search(r"(?i)free\s+weekend|ücretsiz\s+hafta\s+sonu", f"{name} {body}"))
+                offer_slot = "free_weekend" if is_weekend else "discount"
+                if (app_id, offer_slot) in seen_offers:
+                    continue
+                seen_offers.add((app_id, offer_slot))
+                target_url = f"https://store.steampowered.com/app/{app_id}/"
                 clean_body = "" if re.search(r"%\d*\$?[sd]", body) else body
                 display_name = name
                 if app_id and re.fullmatch(r"(?i)(?:ücretsiz\s+hafta\s+sonu|free\s+weekend|midweek\s+deal|special\s+offer)", name):
@@ -457,11 +485,15 @@ def search_steam_store_official(
                     "url": target_url,
                     "target_url": target_url,
                     "image_url": image_url,
-                    "ends_at": steam_offer_end(it),
+                    "steam_app_id": app_id,
+                    "ends_at": steam_offer_end({"expiration": it.get("expiration")}) if is_weekend
+                        else steam_offer_end({"discount_expiration": it.get("discount_expiration") or it.get("expiration")}),
+                    "ends_at_source": ("steam_weekend" if it.get("expiration") else "") if is_weekend
+                        else ("steam_discount" if it.get("discount_expiration") or it.get("expiration") else ""),
                     "item_type": item_type,
                     "item_type_label_tr": item_type_tr,
                     "snippet": f"Steam Resmî Mağaza öne çıkan ücretsiz kampanya ({item_type_tr}): {display_name}. {clean_body}".strip(),
-                    "offer_kind": "free_weekend" if is_weekend else "free_event",
+                    "offer_kind": "free_weekend" if is_weekend else "free_to_keep" if discount >= 100 else "unconfirmed_free",
                     "published": now_iso,
                     "published_source": "official_api",
                     "provider": "Steam Resmî Mağaza API",
@@ -469,16 +501,27 @@ def search_steam_store_official(
                     "content_kind": "web",
                     "is_official": True,
                 })
-                if len(hits) >= limit:
+                if len(hits) >= min(20, limit * 2):
                     break
-            if len(hits) >= limit:
+            if len(hits) >= min(20, limit * 2):
                 break
-    except Exception:
+    except (ValueError, OSError, TypeError):
         pass
 
-    hits = _apply_official_steam_details(hits, timeout=min(timeout, 5.0))
-    _apply_official_steam_types([h for h in hits if h.get("item_type") != "temporary_free"], timeout=min(timeout, 5.0))
-    return hits[:limit]
+    hits = _apply_official_steam_details(hits, timeout=min(timeout, 5.0), country=cc)
+    _apply_official_steam_types(hits, timeout=min(timeout, 5.0), country=cc)
+    active = []
+    now = datetime.now(TURKEY_TZ)
+    for hit in hits:
+        end = hit["ends_at"]
+        if end and datetime.fromisoformat(end) <= now:
+            continue
+        if not end:
+            hit["ends_at_source"] = ""
+        active.append(hit)
+    # Reserve room for featured events when the free-specials page filled the initial limit.
+    active.sort(key=lambda hit: hit.get("offer_kind") not in ("free_weekend", "free_to_keep"))
+    return active[:limit]
 
 
 def search_github_official(
@@ -688,6 +731,8 @@ def search_public_web(
                 if "steam" not in blob:
                     continue
             key = _canonical_url_key(u)
+            if prio == 0 and h.get("steam_app_id"):
+                key += "#" + str(h.get("offer_kind") or "")
             if key in seen:
                 continue
             seen.add(key)
