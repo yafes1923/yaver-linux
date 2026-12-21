@@ -515,15 +515,15 @@ class TurnStrategyMonitor:
         """Avoid uploading an already delivered overview or an identical region twice."""
         if not isinstance(raw_data, dict):
             return False
-        if capability == "desktop.capture_screen" and raw_data.get("frame_changed_vs_previous") is False:
-            # Even if JPEG/PNG re-encoding shifted the byte hash slightly, a perceptually unchanged
-            # frame for the same window after we already sent a visual image adds zero new info.
-            if self.visual_images_sent > 0 and not raw_data.get("force_image"):
+        if raw_data.get("force_image"):
+            return False
+        if capability == "desktop.inspect_region" and raw_data.get("crop_image_digest"):
+            sig = "crop:" + str(raw_data["crop_image_digest"])
+        elif capability.startswith("desktop."):
+            if raw_data.get("frame_changed_vs_previous") is False and self.visual_images_sent > 0:
                 self.deduplicated_images += 1
                 return True
             sig = str(raw_data.get("frame_signature") or "").strip()
-        elif capability == "desktop.inspect_region" and raw_data.get("crop_image_digest"):
-            sig = "crop:" + str(raw_data["crop_image_digest"])
         else:
             return False
         if sig and sig in self.sent_frame_signatures:
@@ -533,11 +533,13 @@ class TurnStrategyMonitor:
 
     def record_sent_image(self, capability: str, raw_data: dict[str, Any] | None) -> None:
         self.visual_images_sent += 1
-        if capability == "desktop.capture_screen" and isinstance(raw_data, dict):
+        if not isinstance(raw_data, dict):
+            return
+        if capability.startswith("desktop."):
             sig = str(raw_data.get("frame_signature") or "").strip()
             if sig:
                 self.sent_frame_signatures.add(sig)
-        if capability == "desktop.inspect_region" and isinstance(raw_data, dict) and raw_data.get("crop_image_digest"):
+        if capability == "desktop.inspect_region" and raw_data.get("crop_image_digest"):
             self.sent_frame_signatures.add("crop:" + str(raw_data["crop_image_digest"]))
 
     @property
@@ -713,12 +715,20 @@ class TurnStrategyMonitor:
         consec = self.consecutive_method_failures.get(cap, 0) + 1
         self.consecutive_method_failures[cap] = consec
 
-        alt_info = self.suggest_alternative_method(
-            cap,
-            error_kind=error_kind,
-            error_text=error_text,
-            extra_alternatives=safe_alternatives,
-        )
+        err_low = str(error_text or "").casefold()
+        if error_kind == "user_takeover" or "kontrolü bıraktım" in err_low:
+            alt_info = {
+                "error_kind": "user_takeover",
+                "alternatives": [],
+                "suggestion_tr": "Kullanıcı müdahalesi nedeniyle kontrol duraklatıldı; sürdürmek için güncel görev kartındaki 'Devam Et' düğmesini kullanın.",
+            }
+        else:
+            alt_info = self.suggest_alternative_method(
+                cap,
+                error_kind=error_kind,
+                error_text=error_text,
+                extra_alternatives=safe_alternatives,
+            )
         limit = max(1, int(max_consecutive_failures))
         stop_retrying = (
             same_args >= limit

@@ -687,20 +687,48 @@ def build_task_transparency_summary(
             if label:
                 remaining_raw.append(f"{label} (tamamlanmadı)" if not r.ok else f"{label} (doğrulanmadı)")
 
-    completed_steps = _dedup_clean_steps(completed_raw, limit=12)
+    # 2b. Humanize raw technical identifiers for user-facing card text (logs keep raw names).
+    def _humanize_step_tr(text: str) -> str:
+        s = str(text or "").strip()
+        if not s:
+            return ""
+        s = s.replace("user_takeover", "kullanıcı müdahalesi")
+        for cap_tok in set(re.findall(r"\b(?:desktop|browser|files|media|office|admin|system|packages|kde|web)\.[a-z_]+\b", s)):
+            s = s.replace(cap_tok, humanize_capability(cap_tok))
+        return s
+
+    completed_steps = [_humanize_step_tr(s) for s in _dedup_clean_steps(completed_raw, limit=12)]
     completed_cf = {s.casefold() for s in completed_steps}
     if eff_status == "completed":
         remaining_steps: list[str] = []
         current_step = ""
     else:
         remaining_steps = [
-            s for s in _dedup_clean_steps(remaining_raw, limit=12)
-            if s.casefold() not in completed_cf
+            _humanize_step_tr(s) for s in _dedup_clean_steps(remaining_raw, limit=12)
+            if _humanize_step_tr(s).casefold() not in completed_cf
         ]
         if current_step:
-            current_step, _ = sanitize_checkpoint_text(current_step, max_len=180)
+            current_step, _ = sanitize_checkpoint_text(_humanize_step_tr(current_step), max_len=180)
         elif remaining_steps:
             current_step = remaining_steps[0]
+
+    # 2c. Independent multi-target goal verification via IndependentOutcomeVerifier (never trust bare tool counts).
+    goal_report: dict[str, Any] | None = None
+    _goal_targets = (cp.get("metadata") or {}).get("goal_targets") if isinstance(cp, dict) and isinstance(cp.get("metadata"), dict) else None
+    if isinstance(_goal_targets, list) and _goal_targets:
+        try:
+            from .hybrid_loop import IndependentOutcomeVerifier
+            goal_report = IndependentOutcomeVerifier().verify_goal_outcomes(_goal_targets)
+            if eff_status == "completed" and not goal_report.get("all_passed"):
+                eff_status = "partial"
+                if not remaining_steps:
+                    remaining_steps = [
+                        _humanize_step_tr(str(t.get("reason_tr") or t.get("target") or ""))
+                        for t in (goal_report.get("targets") or [])
+                        if not t.get("passed")
+                    ][:6]
+        except Exception:
+            goal_report = None
 
     # 3. Collect real created artifacts (disk-aware, secret-path filtered)
     artifacts_by_path: dict[str, dict[str, Any]] = {}
@@ -887,15 +915,15 @@ def build_task_transparency_summary(
         show_resume_actions = can_resume
         recovery_options = list(rec_opts.get("options") or [])
         if can_resume:
-            parts: list[str] = []
-            if artifacts_created:
-                parts.append(f"{len(artifacts_created)} doğrulanmış dosya korundu")
-            elif completed_steps:
-                parts.append(f"{len(completed_steps)} tamamlanmış adım korundu")
-            if has_side_effects:
-                parts.append("gerçekleşmiş yan etkiler tekrarlanmaz")
-            prefix = ("; ".join(parts) + ". ") if parts else ""
-            resume_hint = f"{prefix}'Devam Et' ile kalınan yerden sürdürebilirsiniz."
+            if goal_report and goal_report.get("total", 0) > 0:
+                resume_hint = (
+                    f"{goal_report['passed_count']}/{goal_report['total']} hedef doğrulandı. "
+                    "'Devam Et' ile kalan hedefleri sürdürebilirsiniz."
+                )
+            elif artifacts_created:
+                resume_hint = f"{len(artifacts_created)} dosya korundu. 'Devam Et' ile kalınan yerden sürdürebilirsiniz."
+            else:
+                resume_hint = "'Devam Et' ile kalınan yerden sürdürebilirsiniz."
         else:
             blocking = list(rec_opts.get("blocking_reasons") or [])
             resume_hint = blocking[0] if blocking else "Kontrol noktası şu an doğrudan devam için uygun değil."

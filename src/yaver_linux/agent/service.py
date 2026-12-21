@@ -1379,6 +1379,7 @@ class AgentService(QObject):
         """Surface an immutable digest-bound native tool approval on the standard QML approval card."""
         if approval is None or getattr(approval, "plan", None) is None:
             return
+        self.control_presence.end()
         plan = approval.plan
         self._plan = plan
         self._runtime_approval_id = str(approval.approval_id)
@@ -1422,6 +1423,7 @@ class AgentService(QObject):
         persist, self._runtime_approval_persist = self._runtime_approval_persist, True
         self._awaiting_approval = False
         if approved:
+            self.control_presence.end()
             self._state = ExecutionState.RUNNING
             self._status = summary or "Onaylanan araç çalıştırılıyor…"
         else:
@@ -1984,6 +1986,7 @@ class AgentService(QObject):
             self.changed.emit()
             return
         if self._runtime_approval_id and self._runtime is not None:
+            self.control_presence.end()
             aid = self._runtime_approval_id
             self._runtime.approve_pending(aid)
             return

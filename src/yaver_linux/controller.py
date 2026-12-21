@@ -4387,17 +4387,47 @@ class Controller(QObject):
         self._proactive_items = [it for it in self._proactive_items if str(it.get('dedup_key') or '') != key]
         self.proactiveChanged.emit()
 
+    def _deactivate_old_task_cards(self, *, keep_checkpoint_id: str = '', superseded_hint: bool = True) -> None:
+        changed_ui = False
+        for msg in self._messages:
+            ts = msg.get('taskSummary')
+            if not isinstance(ts, dict):
+                continue
+            card_cp = str(ts.get('checkpoint_id') or '')
+            if keep_checkpoint_id and card_cp == keep_checkpoint_id:
+                continue
+            if ts.get('can_resume') or ts.get('show_resume_actions'):
+                ts['can_resume'] = False
+                ts['show_resume_actions'] = False
+                if superseded_hint:
+                    ts['superseded'] = True
+                    ts['resume_hint'] = "Bu görev kartı güncelliğini yitirdi; güncel görev kartından devam edin."
+                changed_ui = True
+        if changed_ui:
+            self.messagesChanged.emit()
+
     # --- Task Checkpoint Resume / Cancel (Task Transparency) ---
     @Slot(str)
     def resumeTaskCheckpoint(self, checkpoint_id=''):
         if self._closed or self._busy:
             return
+        self._agent.control_presence.end()
         try:
             from .agent.continuation import build_continuation_context_from_checkpoint
             tc = self._agent.task_context
-            cp = tc.get_checkpoint(str(checkpoint_id or '')) if checkpoint_id else tc.load_latest_checkpoint(self._conversation_id)
+            requested_cp = str(checkpoint_id or '').strip()
+            active_cp = str(getattr(self, '_active_checkpoint_id', '') or '').strip()
+            if requested_cp and active_cp and requested_cp != active_cp:
+                self._deactivate_old_task_cards(keep_checkpoint_id=active_cp)
+                self._provider_error("Bu görev kartı güncelliğini yitirdi; lütfen güncel görev kartındaki 'Devam Et' düğmesini kullanın.")
+                return
+            cp = tc.get_checkpoint(requested_cp) if requested_cp else tc.load_latest_checkpoint(self._conversation_id)
             if not cp:
                 self._provider_error("Devam ettirilebilecek bir görev kontrol noktası bulunamadı.")
+                return
+            if str(cp.get('status') or '') in ('completed', 'cancelled', 'resumed'):
+                self._deactivate_old_task_cards(keep_checkpoint_id='')
+                self._provider_error("Bu görev kontrol noktası zaten işlendiği için yeniden başlatılmadı.")
                 return
             report = tc.verify_resume_preconditions(
                 cp,
@@ -4408,9 +4438,10 @@ class Controller(QObject):
                 cp,
                 precondition_report=report,
                 target_provider=self._chat_provider,
-                user_instruction="Yarım kalan görevden devam et; tamamlanmış aşamaları ve gerçekleşmiş yazma/gönderme/kurulum işlemlerini tekrar etme.",
+                user_instruction="Yarım kalan görevden devam et; mevcut durumu doğrula ve tamamlanmış aşamaları veya gerçekleşmiş yazma/gönderme/kurulum işlemlerini tekrar etme.",
             )
             if not bundle.get('can_resume'):
+                self._deactivate_old_task_cards(keep_checkpoint_id='')
                 self._provider_error(str(bundle.get('block_reason_tr') or "Önkoşullar sağlanmadığı için kontrol noktasından devam edilemedi."))
                 return
             self._active_checkpoint_id = str(cp.get('checkpoint_id') or '')
@@ -4421,6 +4452,7 @@ class Controller(QObject):
                     provider=self._chat_provider,
                     increment_resume_attempts=True,
                 )
+            self._deactivate_old_task_cards(keep_checkpoint_id='', superseded_hint=False)
             self._turn_ledger = bundle.get('ledger')
             self._pending_seed_failed_methods = list(cp.get('failed_methods') or bundle.get('failed_methods') or [])
             brief = str(bundle.get('resume_brief') or '').strip()
@@ -11505,17 +11537,59 @@ class Controller(QObject):
                         )
                         if _cp_doc and _cp_doc.get('checkpoint_id'):
                             self._active_checkpoint_id = str(_cp_doc['checkpoint_id'])
+                            self._deactivate_old_task_cards(keep_checkpoint_id=self._active_checkpoint_id)
                             _cp_report = self._agent.task_context.verify_resume_preconditions(
                                 _cp_doc,
                                 current_mode=self._mode.value,
                                 current_workspace_root=str(self._agent.workspace_root or ''),
                             )
                     elif status == 'completed' and getattr(self, '_active_checkpoint_id', ''):
-                        self._agent.task_context.mark_checkpoint_status(
-                            self._active_checkpoint_id, 'completed',
-                            provider=str(getattr(self, '_chat_provider', 'codex') or 'codex'),
+                        from .agent.hybrid_loop import IndependentOutcomeVerifier
+                        from .agent.task_context import extract_goal_targets_from_records
+                        _active_cp = self._agent.task_context.get_checkpoint(self._active_checkpoint_id)
+                        _stored_targets = (
+                            (_active_cp.get('metadata') or {}).get('goal_targets')
+                            if isinstance(_active_cp, dict) and isinstance(_active_cp.get('metadata'), dict)
+                            else None
                         )
-                        self._active_checkpoint_id = ''
+                        _live_targets = extract_goal_targets_from_records(
+                            rt_records, workspace_root=str(self._agent.workspace_root or '')
+                        )
+                        _merged_targets: dict[tuple[str, str], dict] = {}
+                        for _t in list(_stored_targets or ()) + list(_live_targets or ()):
+                            if isinstance(_t, dict):
+                                _tkey = (
+                                    str(_t.get('kind') or 'generic').strip().lower(),
+                                    str(_t.get('path') or _t.get('target') or '').strip().casefold(),
+                                )
+                                _merged_targets[_tkey] = _t
+                        _verify_targets = list(_merged_targets.values())
+                        _goal_check = IndependentOutcomeVerifier().verify_goal_outcomes(_verify_targets) if _verify_targets else None
+                        if _goal_check is not None and not _goal_check.get('all_passed'):
+                            status = 'partial'
+                            _cp_doc = self._agent.task_context.save_checkpoint_from_turn(
+                                self._conversation_id,
+                                goal=self._turn_query or '',
+                                status='partial',
+                                provider=str(getattr(self, '_chat_provider', 'codex') or 'codex'),
+                                mode=self._mode.value,
+                                interruption_reason='partial_completion',
+                                checkpoint_id=self._active_checkpoint_id,
+                                rt_records=rt_records,
+                                plan_steps=_plan_steps,
+                                strategy_monitor=_mon,
+                                ledger=getattr(self, '_turn_ledger', None),
+                                is_read_only=_is_read_only,
+                                workspace_root=str(self._agent.workspace_root or ''),
+                            ) or _active_cp
+                            self._deactivate_old_task_cards(keep_checkpoint_id=self._active_checkpoint_id)
+                        else:
+                            self._agent.task_context.mark_checkpoint_status(
+                                self._active_checkpoint_id, 'completed',
+                                provider=str(getattr(self, '_chat_provider', 'codex') or 'codex'),
+                            )
+                            self._active_checkpoint_id = ''
+                            self._deactivate_old_task_cards(keep_checkpoint_id='')
                     if hasattr(turn_outcome, 'build_transparency_summary') and (rt_records or _cp_doc is not None):
                         msg['taskSummary'] = turn_outcome.build_transparency_summary(
                             records=rt_records,

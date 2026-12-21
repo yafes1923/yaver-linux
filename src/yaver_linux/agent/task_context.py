@@ -835,6 +835,74 @@ def is_side_effect_recorded(
     return False
 
 
+def extract_goal_targets_from_records(
+    records: Iterable[Any],
+    *,
+    workspace_root: str = "",
+) -> list[dict[str, Any]]:
+    """Build independent verification targets strictly from real tool records (never model prose)."""
+    by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    _file_caps = frozenset({
+        "files.write_text", "files.patch_text", "files.copy", "files.move", "files.rename",
+        "office.create_document", "office.export_pdf", "office.create_presentation",
+        "office.create_spreadsheet", "archive.create",
+    })
+    _upload_caps = frozenset({
+        "browser.upload_file", "desktop.paste_image", "desktop.file_dialog_select", "media.transfer_image",
+    })
+    for rec in (records or ()):
+        cap = str(getattr(rec, "capability", "") or "").strip()
+        if not cap or getattr(rec, "denied", False):
+            continue
+        ok = bool(getattr(rec, "ok", False))
+        verified_flag = getattr(rec, "verified", None)
+        data = getattr(rec, "data", None)
+        data = data if isinstance(data, dict) else {}
+        targets = list(getattr(rec, "produced_targets", ()) or ()) or list(getattr(rec, "targets", ()) or ())
+        if cap in _file_caps:
+            for raw in targets[:4]:
+                p = str(raw or "").strip()
+                if not p:
+                    continue
+                if workspace_root and not os.path.isabs(p):
+                    p = os.path.join(workspace_root, p)
+                by_key[("file", os.path.normpath(p).casefold())] = {
+                    "target": os.path.basename(p) or p,
+                    "kind": "file",
+                    "path": os.path.normpath(p),
+                    "tool_steps_ok": ok,
+                    "evidence": {"source": "tool", "path": os.path.normpath(p)},
+                }
+        elif cap in _upload_caps:
+            raw = str(data.get("file_path") or data.get("path") or (targets[0] if targets else "") or cap).strip()
+            by_key[("upload", raw.casefold())] = {
+                "target": os.path.basename(raw) or raw,
+                "kind": "upload",
+                "tool_steps_ok": ok,
+                "side_effect_attempted": True,
+                "evidence": {
+                    "source": "tool",
+                    "verified_by_tool": bool(ok and verified_flag is True),
+                    "image_attached": ok,
+                },
+            }
+        elif data.get("published_url") or data.get("confirmation_seen") is True:
+            pub_url = str(data.get("published_url") or "").strip()
+            tgt = pub_url or str(data.get("url") or cap)
+            by_key[("publish", tgt.casefold())] = {
+                "target": tgt[:160],
+                "kind": "publish",
+                "tool_steps_ok": ok,
+                "side_effect_attempted": True,
+                "evidence": {
+                    "source": "tool",
+                    "published_url": pub_url,
+                    "confirmation_seen": bool(data.get("confirmation_seen") is True),
+                },
+            }
+    return list(by_key.values())[-12:]
+
+
 def build_checkpoint_payload_from_records(
     *,
     goal: str = "",
@@ -2877,6 +2945,7 @@ class TaskContextStore:
         resume_attempts: int | None = None,
         max_resume_attempts: int = DEFAULT_MAX_RESUME_ATTEMPTS,
         metadata: dict[str, Any] | None = None,
+        rt_records: Iterable[Any] | None = None,
     ) -> dict[str, Any]:
         """Persist a secret-free, artifact-verified task checkpoint into `task-context.db`."""
         cid = str(conversation_id or "").strip()[:80]
@@ -3027,10 +3096,15 @@ class TaskContextStore:
                 wf_list = wf_list[-MAX_ARTIFACTS:]
 
                 # Normalize failed_methods (idempotent when explicit count is passed; increments on fresh occurrence)
+                latest_cap_ok: dict[str, bool] = {}
+                for _rec in (rt_records or ()):
+                    _rcap = str(getattr(_rec, "capability", "") or "").strip()
+                    if _rcap:
+                        latest_cap_ok[_rcap] = bool(getattr(_rec, "ok", False) and not getattr(_rec, "denied", False))
                 fm_by_method: dict[str, dict[str, Any]] = {
                     str(fm.get("method")): dict(fm)
                     for fm in (prev_doc.get("failed_methods") or [])
-                    if isinstance(fm, dict) and fm.get("method")
+                    if isinstance(fm, dict) and fm.get("method") and not latest_cap_ok.get(str(fm.get("method")), False)
                 }
                 for raw_fm in (failed_methods or []):
                     explicit_count = isinstance(raw_fm, dict) and "count" in raw_fm and raw_fm.get("count") is not None
@@ -3039,6 +3113,9 @@ class TaskContextStore:
                     if fm_entry is None:
                         continue
                     mkey = fm_entry["method"]
+                    if latest_cap_ok.get(mkey, False):
+                        fm_by_method.pop(mkey, None)
+                        continue
                     if mkey in fm_by_method:
                         prev_fm = fm_by_method[mkey]
                         prev_cnt = int(prev_fm.get("count") or 0)
@@ -3077,10 +3154,22 @@ class TaskContextStore:
 
                 clean_meta: dict[str, Any] = dict(prev_doc.get("metadata") or {})
                 if isinstance(metadata, dict):
-                    san_meta, rej = sanitize_checkpoint_mapping(metadata, max_depth=3, max_str_len=200)
+                    san_meta, rej = sanitize_checkpoint_mapping(metadata, max_depth=4, max_str_len=260)
                     rejected_total += rej
                     if isinstance(san_meta, dict):
+                        prev_gt = clean_meta.get("goal_targets")
+                        new_gt = san_meta.get("goal_targets")
                         clean_meta.update(san_meta)
+                        if isinstance(prev_gt, list) and isinstance(new_gt, list):
+                            merged_gt: dict[tuple[str, str], dict[str, Any]] = {}
+                            for item in prev_gt + new_gt:
+                                if isinstance(item, dict):
+                                    tkey = (
+                                        str(item.get("kind") or "generic").strip().lower(),
+                                        str(item.get("path") or item.get("target") or "").strip().casefold(),
+                                    )
+                                    merged_gt[tkey] = item
+                            clean_meta["goal_targets"] = list(merged_gt.values())[-12:]
 
                 doc: dict[str, Any] = {
                     "checkpoint_id": cp_id,
@@ -3441,6 +3530,8 @@ class TaskContextStore:
         merged_pre = dict(snap.get("preconditions") or {})
         if isinstance(preconditions, dict):
             merged_pre.update(preconditions)
+        goal_targets = extract_goal_targets_from_records(records_list, workspace_root=workspace_root)
+        meta = {"goal_targets": goal_targets} if goal_targets else None
         return self.save_checkpoint(
             conversation_id,
             goal=snap["goal"],
@@ -3459,6 +3550,8 @@ class TaskContextStore:
             preconditions=merged_pre,
             verified_findings=verified_findings,
             citations=citations,
+            metadata=meta,
+            rt_records=records_list,
         )
 
     def verify_resume_preconditions(

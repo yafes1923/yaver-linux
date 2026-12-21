@@ -530,12 +530,18 @@ def collect_open_criteria(
         if user_wants_images or "expected_count: en az 1" not in prev_summary:
             out.append(Criterion("preview", "Önizlemedeki beklenen görseller henüz doğrulanmadı.", "preview"))
 
+    latest_tool_ok: dict[str, bool] = {}
+    for _r in rt_records:
+        _rc = str(getattr(_r, "capability", "") or "")
+        if _rc:
+            latest_tool_ok[_rc] = bool(getattr(_r, "ok", False) and not getattr(_r, "denied", False))
     for u in (unresolved_items or [])[:3]:
         if not isinstance(u, dict):
             continue
         cap_u = str(u.get("capability") or "")
-        if cap_u:
-            out.append(Criterion("tool:" + cap_u, f"Doğrulanmamış veya başarısız adım ({cap_u})", "tool"))
+        if cap_u and not latest_tool_ok.get(cap_u, False):
+            from .turn_outcome import humanize_capability
+            out.append(Criterion("tool:" + cap_u, f"Doğrulanmamış adım: {humanize_capability(cap_u)}", "tool"))
 
     def _record_partial_web_failure(rec: Any) -> bool:
         cap = str(getattr(rec, "capability", "") or "")

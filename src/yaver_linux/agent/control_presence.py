@@ -48,8 +48,8 @@ LISTEN_EVERY_S = 1.0     # longest stretch of own input without listening for th
 LISTEN_S = 0.06
 LISTEN_LIMIT_S = 0.4
 
-TAKEOVER_TR = ("Fareyi veya klavyeyi sen kullanmaya başladığın için bilgisayar kontrolünü bıraktım. "
-               "Sürdürmemi istersen “devam et” yazabilirsin.")
+TAKEOVER_TR = ("Fareyi veya klavyeyi sen kullanmaya başladığın için kontrolü bıraktım. "
+               "Sürdürmek için “Devam Et” düğmesini kullan.")
 
 
 class UserTakeover(PolicyError):

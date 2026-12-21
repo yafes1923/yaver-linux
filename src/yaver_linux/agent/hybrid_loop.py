@@ -324,3 +324,131 @@ class IndependentOutcomeVerifier:
                 if not chk.passed:
                     all_ok = False
         return all_ok, checks
+
+    def verify_goal_outcomes(self, targets: list[dict[str, Any]]) -> dict[str, Any]:
+        """Independently evaluate final user-requested outcome per target.
+
+        Tool execution success (opening a site, typing text, attaching an image) never counts as
+        publication or upload completion. Unverified targets are never reported as successful,
+        and targets where a side effect may have been attempted disallow blind retry.
+        """
+        per_target: list[dict[str, Any]] = []
+        passed_count = 0
+        failed_count = 0
+        unverified_count = 0
+
+        for item in (targets or []):
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("target") or "").strip()
+            kind = str(item.get("kind") or "generic").strip().lower()
+            ev = item.get("evidence") if isinstance(item.get("evidence"), dict) else {}
+            tool_only = bool(item.get("tool_steps_ok") or ev.get("site_opened") or ev.get("text_typed") or ev.get("image_attached"))
+            side_effect = bool(item.get("side_effect_attempted") or ev.get("submit_clicked") or ev.get("side_effect_sent"))
+            explicit_verified = item.get("verified") if isinstance(item.get("verified"), bool) else None
+
+            passed = False
+            status = "unverified"
+            reason_tr = ""
+            detail = ""
+
+            if kind in ("publish", "upload"):
+                import re
+                from urllib.parse import urlsplit
+                ev_source = str(ev.get("source") or "").strip().lower()
+                independent = ev_source in ("tool", "observation") or ev.get("verified_by_tool") is True
+                pub_url = str(ev.get("published_url") or "").strip()
+                url_ok = False
+                if independent and pub_url.startswith(("http://", "https://")):
+                    parts = urlsplit(pub_url)
+                    host = (parts.hostname or "").casefold().removeprefix("www.")
+                    exp_host = str(item.get("target_host") or ev.get("target_host") or "").casefold().removeprefix("www.")
+                    editor_like = bool(re.search(r"(?i)/(?:submit|compose|new|create|draft|edit)(?:[/?#]|$)", parts.path or ""))
+                    host_ok = (not exp_host) or host == exp_host or host.endswith("." + exp_host)
+                    url_ok = bool(host) and host_ok and not editor_like
+                conf_ok = independent and ev.get("confirmation_seen") is True
+                tool_verified = independent and explicit_verified is True
+                if explicit_verified is False:
+                    status = "failed"
+                    reason_tr = f"{name or kind}: yayın/yükleme sonucu doğrulanamadı (başarısız)."
+                elif url_ok or conf_ok or tool_verified:
+                    passed = True
+                    status = "verified"
+                    detail = f"url={pub_url[:140]}" if url_ok else f"source={ev_source or 'tool'}"
+                else:
+                    status = "unverified"
+                    reason_tr = (
+                        f"{name or kind}: ara adımlar tamamlandı ancak gerçek yayın/yükleme sonucu "
+                        "bağımsız araç veya gözlem kanıtıyla doğrulanmadı."
+                        if tool_only
+                        else f"{name or kind}: bağımsız araç veya gözlem kanıtı eksik."
+                    )
+            elif kind == "file":
+                raw_path = str(ev.get("path") or item.get("path") or name or "").strip()
+                p = Path(raw_path) if raw_path else None
+                exists_ok = bool(p and p.is_file() and not p.is_symlink())
+                nonempty_ok = (p.stat().st_size > 0) if (exists_ok and p is not None and item.get("require_nonempty", False)) else True
+                passed = exists_ok and nonempty_ok
+                status = "verified" if passed else "failed"
+                detail = f"exists={exists_ok} nonempty={nonempty_ok} path={raw_path}"
+                reason_tr = "" if passed else f"{name or raw_path}: hedef dosya diskte doğrulanamadı."
+            else:
+                if explicit_verified is True:
+                    passed = True
+                    status = "verified"
+                elif explicit_verified is False:
+                    status = "failed"
+                    reason_tr = f"{name or kind}: bağımsız doğrulama başarısız."
+                else:
+                    status = "unverified"
+                    reason_tr = f"{name or kind}: sonuç bağımsız olarak doğrulanmadı."
+
+            allow_blind_retry = True
+            if not passed and side_effect:
+                allow_blind_retry = False
+                if reason_tr:
+                    reason_tr += " Yan etki oluşmuş olabileceğinden körlemesine tekrarlanmaz."
+
+            if passed:
+                passed_count += 1
+            elif status == "failed":
+                failed_count += 1
+            else:
+                unverified_count += 1
+
+            per_target.append({
+                "target": name,
+                "kind": kind,
+                "status": status,
+                "passed": passed,
+                "tool_only": tool_only and not passed,
+                "allow_blind_retry": allow_blind_retry,
+                "reason_tr": reason_tr,
+                "check": IndependentCheckResult(
+                    capability=f"goal.{kind}",
+                    passed=passed,
+                    evidence=detail or f"status={status}",
+                    mismatch_reason=reason_tr,
+                ),
+            })
+
+        total = len(per_target)
+        all_passed = total > 0 and passed_count == total
+        if all_passed:
+            overall = "verified"
+        elif passed_count > 0:
+            overall = "partial"
+        elif failed_count > 0 and unverified_count == 0:
+            overall = "failed"
+        else:
+            overall = "unverified"
+
+        return {
+            "status": overall,
+            "all_passed": all_passed,
+            "total": total,
+            "passed_count": passed_count,
+            "failed_count": failed_count,
+            "unverified_count": unverified_count,
+            "targets": per_target,
+        }

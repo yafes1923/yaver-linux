@@ -5757,26 +5757,45 @@ class DesktopBackendAdapter:
                         cancel_event=cancel_event,
                     )
                 elif action == "wait_for_change":
+                    next_is_capture = (
+                        idx + 1 < len(steps)
+                        and isinstance(steps[idx + 1], dict)
+                        and str(steps[idx + 1].get("action") or "").strip().lower() == "capture_screen"
+                    )
+                    req_detail = str(args.get("detail") or "compact")
                     r = self.wait_for_screen_change(
                         timeout_ms=int(args.get("timeout_ms", 2000) or 2000),
                         min_delta=float(args.get("min_delta", 1.6) or 1.6),
                         settle_ms=int(args.get("settle_ms", 100)),
                         region=args.get("region"),
-                        return_crop=bool(args.get("return_crop", is_last_step)),
-                        detail=str(args.get("detail") or "compact"),
+                        return_crop=bool(args.get("return_crop", is_last_step or next_is_capture)),
+                        detail=req_detail,
                         cancel_event=cancel_event,
                     )
                     if r.get("ok") and r.get("image_data_url"):
-                        last_screenshot = r
+                        last_screenshot = {**r, "_batch_wait_index": idx, "_batch_detail": req_detail}
                 else:  # capture_screen
-                    r = self.capture_authorized_screen(
-                        fresh=bool(args.get("fresh", True)),
-                        detail=str(args.get("detail") or "compact"),
-                        changed_only=bool(args.get("changed_only", False)),
-                        cancel_event=cancel_event,
-                    )
-                    if r.get("ok"):
-                        last_screenshot = r
+                    cap_detail = str(args.get("detail") or "compact")
+                    if (
+                        last_screenshot
+                        and last_screenshot.get("_batch_wait_index") == idx - 1
+                        and last_screenshot.get("image_data_url")
+                        and not bool(args.get("changed_only", False))
+                        and (cap_detail == last_screenshot.get("_batch_detail") or cap_detail == "compact")
+                    ):
+                        r = {
+                            **last_screenshot,
+                            "summary": "Önceki wait_for_change karesi yeniden kullanıldı (çift yakalama atlandı).",
+                        }
+                    else:
+                        r = self.capture_authorized_screen(
+                            fresh=bool(args.get("fresh", True)),
+                            detail=cap_detail,
+                            changed_only=bool(args.get("changed_only", False)),
+                            cancel_event=cancel_event,
+                        )
+                        if r.get("ok"):
+                            last_screenshot = r
                 ok_step = bool(r.get("ok"))
                 entry = {
                     "index": idx,

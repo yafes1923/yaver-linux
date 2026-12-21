@@ -534,6 +534,20 @@ class YaverCoreMcpServer:
             ap.resolved = True
             self._waiters.pop(ap.approval_id, None)
             waiter.approved = True
+            mode_snapshot = self._mode
+            if ap.rule_id == "boundary:data_transfer":
+                from .authorization import engine_for
+
+                engine_for(self._agent).record_data_transfer_approval(
+                    conversation_id=ap.conversation_id,
+                    mode=mode_snapshot,
+                    capability=ap.capability,
+                    params=ap.params,
+                    workspace_root=str(getattr(ap.plan, "workspace_root", "") or ""),
+                )
+            presence = getattr(self._agent, "control_presence", None)
+            if presence is not None and callable(getattr(presence, "end", None)):
+                presence.end()
             waiter.event.set()
         if callable(self._on_approval_resolved):
             try:
@@ -1193,6 +1207,9 @@ class YaverCoreMcpServer:
                 self._waiters[approval.approval_id] = waiter
             # Diagnosable audit trail: capability + authoritative reason only (never tool arguments).
             self._log("mcp_onay_istendi", f"{capability} [{approval_rule_id or 'policy'}]: {gate_reason or verdict.reason_tr}"[:300])
+            presence = getattr(self._agent, "control_presence", None)
+            if presence is not None and callable(getattr(presence, "end", None)):
+                presence.end()
             if callable(self._on_approval_required):
                 try:
                     self._on_approval_required(approval)

@@ -415,6 +415,7 @@ class AuthorizationEngine:
         self._lock = threading.RLock()
         self._scopes_by_conversation: dict[str, TaskAuthorizationScope] = {}
         self._last_user_instruction_by_conversation: dict[str, str] = {}
+        self._approved_transfers: dict[str, set[tuple[str, str]]] = {}
         self.mandatory_update_active_fn: Callable[[], bool] | None = None
 
     def _emit_log(self, kind: str, detail: str) -> None:
@@ -581,6 +582,7 @@ class AuthorizationEngine:
                 scope.tainted = True
                 scope.taint_reason = str(reason or "Dış içerikte enjeksiyon kalıbı saptandı.")[:240]
                 self._scopes_by_conversation[cid] = scope
+                self._approved_transfers.pop(scope.scope_id, None)
                 self.store.save_scope(scope)
         self._emit_log(
             "enjeksiyon_lekeleme",
@@ -600,11 +602,83 @@ class AuthorizationEngine:
                     sc.revoked_reason = reason[:240]
                     self.store.save_scope(sc)
                     count += 1
+                self._approved_transfers.pop(sc.scope_id, None)
             if not cid:
+                self._approved_transfers.clear()
                 db_count = self.store.revoke_all_active(reason)
                 count = max(count, db_count)
         self._emit_log("yetki_geri_alindi", f"Yükseltilmiş yetkiler geri alındı ({reason}, kapsam={count}).")
         return count
+
+    @staticmethod
+    def _transfer_grant_key(capability: str, params: dict[str, Any], workspace_root: str = "") -> tuple[str, str] | None:
+        from urllib.parse import urlparse
+        from .boundaries import _outgoing_file
+
+        cap = str(capability or "").strip()
+        p = params if isinstance(params, dict) else {}
+        # Use a neutral non-empty hint only for desktop upload/paste capabilities that have no explicit URL.
+        raw_path = _outgoing_file(cap, p, "upload" if cap in ("desktop.paste_image", "desktop.file_dialog_select") else "")
+        if not raw_path:
+            return None
+        path = Path(raw_path).expanduser()
+        if not path.is_absolute() and workspace_root:
+            path = Path(workspace_root).expanduser() / path
+        canonical_path = str(path.resolve(strict=False))
+        target_scope = ""
+        for key in ("url", "destination_url", "endpoint", "host", "destination"):
+            val = str(p.get(key) or "").strip()
+            if not val:
+                continue
+            if "://" in val:
+                host = (urlparse(val).netloc or "").casefold()
+                if host:
+                    target_scope = host
+                    break
+            elif key == "host":
+                target_scope = val.casefold()
+                break
+        if not target_scope:
+            # Fail closed: never carry an approval whose target site/host is unknown across sites.
+            return None
+        return (canonical_path, target_scope)
+
+    def record_data_transfer_approval(
+        self,
+        *,
+        conversation_id: str,
+        mode: Mode,
+        capability: str,
+        params: dict[str, Any],
+        workspace_root: str = "",
+    ) -> bool:
+        """Record an explicit user approval for a file data-transfer within the active untainted task scope."""
+        scope = self.active_scope(conversation_id, mode=mode)
+        if scope is None or scope.tainted or scope.revoked:
+            return False
+        key = self._transfer_grant_key(capability, params, workspace_root)
+        if key is None:
+            return False
+        with self._lock:
+            self._approved_transfers.setdefault(scope.scope_id, set()).add(key)
+        return True
+
+    def has_data_transfer_approval(
+        self,
+        *,
+        scope: TaskAuthorizationScope | None,
+        capability: str,
+        params: dict[str, Any],
+        workspace_root: str = "",
+    ) -> bool:
+        """Return True when the exact file and target scope were already approved in this active scope."""
+        if scope is None or scope.tainted or scope.revoked:
+            return False
+        key = self._transfer_grant_key(capability, params, workspace_root)
+        if key is None:
+            return False
+        with self._lock:
+            return key in self._approved_transfers.get(scope.scope_id, ())
 
     def authorize(self, req: AuthorizationRequest) -> AuthorizationDecision:
         """Tek merkezi karar hattı; sınır kuralları `boundaries.find_boundary` içindedir."""
@@ -758,15 +832,25 @@ class AuthorizationEngine:
         if callable(req.target_reader) and cap in (
                 "browser.click_element", "desktop.click", "desktop.press_key", "desktop.perform_action"):
             seen = req.target_reader(cap, params)
+        effective_root = req.workspace_root or str(getattr(req.file_service, "root", "") or "")
         boundary = find_boundary(
             cap, params, spec=spec, verdict=verdict, instruction=effective_query,
             history=scope.instruction_text if scope is not None else effective_query,
             file_service=req.file_service, desktop_service=req.desktop_service, admin_service=req.admin_service,
-            workspace_root=req.workspace_root or str(getattr(req.file_service, "root", "") or ""),
+            workspace_root=effective_root,
             conversation_id=req.conversation_id,
             seen=seen,
         )
         if boundary is not None:
+            if boundary.kind == "data_transfer" and self.has_data_transfer_approval(
+                scope=scope, capability=cap, params=params, workspace_root=effective_root
+            ):
+                return _finish(
+                    "allow_direct_root",
+                    "approved_data_transfer",
+                    f"previously approved data_transfer in scope={scope_id} capability={cap}",
+                    "Bu görev ve hedef kapsamında aynı dosya aktarımı için verdiğiniz onay geçerli.",
+                )
             return _finish(
                 "require_approval",
                 f"boundary:{boundary.kind}",
