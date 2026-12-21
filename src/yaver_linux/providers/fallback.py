@@ -10,6 +10,7 @@ Safety invariants:
 - Respects actual provider quota groups (Codex rate limits, ACP Gemini vs 3P buckets, per-model cooldowns).
 - Never replays a turn that already executed mutating side effects (prevents duplicate actions).
 - Supports automatic return to the preferred provider on the next task once its quota recovers.
+- The paid API is chosen only after every usable subscription, and is left as soon as any subscription renews.
 """
 from __future__ import annotations
 
@@ -238,6 +239,9 @@ def build_handoff_context(records, mutating_actions, *, max_records: int = 25) -
 def _choose_target(ctx: FallbackContext) -> FallbackDecision:
 
     order = normalize_fallback_order(ctx.order)
+    if getattr(ctx.openai_api_provider, "is_free_service", False) is not True:
+        # The paid API comes after every subscription, whatever order was saved.
+        order.sort(key=lambda p: p == "openai_api")
     tried = set(ctx.tried_providers) | {ctx.current_provider}
     skipped: dict[str, str] = {}
 

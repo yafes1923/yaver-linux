@@ -149,7 +149,7 @@ class Item3FallbackUiAndBudgetTests(unittest.TestCase):
                 self.assertTrue(dec_no_paid.should_fallback)
                 self.assertEqual(dec_no_paid.target_provider, "codex")
 
-                # With explicit paid consent AND valid budget, #2 (openai_api) is chosen before #3 (codex)!
+                # Owner rule (2026-12-22): subscriptions come first even when the saved order puts the paid API ahead.
                 dec_with_paid = choose_fallback(FallbackContext(
                     enabled=True,
                     order=ctrl2.autoFallbackOrder,
@@ -167,7 +167,27 @@ class Item3FallbackUiAndBudgetTests(unittest.TestCase):
                     openai_api_provider=_FakeProvider(),
                 ))
                 self.assertTrue(dec_with_paid.should_fallback)
-                self.assertEqual(dec_with_paid.target_provider, "openai_api")
+                self.assertEqual(dec_with_paid.target_provider, "codex")
+
+                # Only when no subscription is left does the consented, budgeted paid API take over.
+                dec_paid_last = choose_fallback(FallbackContext(
+                    enabled=True,
+                    order=ctrl2.autoFallbackOrder,
+                    allow_paid_api=True,
+                    current_provider="antigravity_acp",
+                    tried_providers=set(),
+                    mutating_actions=[],
+                    manual_disconnect={},
+                    codex_available=False,
+                    codex_provider=_FakeProvider(),
+                    acp_available=True,
+                    acp_provider=_FakeProvider(),
+                    acp_models=[],
+                    openai_api_configured=True,
+                    openai_api_provider=_FakeProvider(),
+                ))
+                self.assertTrue(dec_paid_last.should_fallback)
+                self.assertEqual(dec_paid_last.target_provider, "openai_api")
             finally:
                 ctrl2.close()
 

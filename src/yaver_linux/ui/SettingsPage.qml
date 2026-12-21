@@ -1193,7 +1193,7 @@ Rectangle {
                                             Layout.fillWidth: true
                                             wrapMode: Text.WordWrap
                                             textFormat: Text.PlainText
-                                            text: "Öncelik sırası (1–3 arası doğrudan seçin; çakışan öncelikler otomatik yer değiştirir. Kotası müsait ilk sağlayıcı seçilir; değişiklik yapan işlemler tekrarlanmaz):"
+                                            text: "Öncelik sırası (1–3 arası doğrudan seçin; çakışan öncelikler otomatik yer değiştirir. Kotası müsait ilk sağlayıcı seçilir; ücretli API, sırası ne olursa olsun ancak kullanılabilir aboneliklerin tamamı tükenince seçilir ve bir abonelik yenilenince bırakılır; değişiklik yapan işlemler tekrarlanmaz):"
                                             color: theme.textSecondary
                                             font.pixelSize: 11
                                             lineHeight: 1.3
@@ -1253,7 +1253,7 @@ Rectangle {
                                 }
                                 Text {
                                     Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
-                                    text: "Sağlayıcılar birbirinden tamamen ayrıdır; sessiz sağlayıcı geçişi, otomatik hesap döndürme veya ücretli API'ye otomatik geçiş yapılmaz. Doğrulama kodları kaydedilmez ve günlüğe yazılmaz."
+                                    text: "Sağlayıcılar birbirinden tamamen ayrıdır; otomatik hesap döndürme yapılmaz. Sağlayıcı geçişi yalnız otomatik yedekleme açıksa olur ve sohbette bildirilir; ücretli API'ye geçiş ayrıca izin ve bütçe sınırı ister. Doğrulama kodları kaydedilmez ve günlüğe yazılmaz."
                                     color: theme.muted; font.pixelSize: theme.fontSmall; lineHeight: 1.35
                                 }
                                 Text {
