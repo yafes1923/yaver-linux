@@ -35,9 +35,34 @@ ALLOWED_WORKLOADS: frozenset[str] = frozenset({
     "gaming",
     "compile",
     "render",
+    "dev_ai",
     "browser",
     "normal",
 })
+
+# Metric-specific absolute drift floors combined with relative +25% ratio: max(abs_floor, anchor * 0.25)
+METRIC_DRIFT_ABSOLUTE_FLOORS: dict[str, float] = {
+    "gpu_temp_c": 15.0,
+    "cpu_temp_c": 15.0,
+    "cpu_pct": 20.0,
+    "ram_pct": 18.0,
+}
+
+# Normal gaming operating envelope strictly below immutable critical ceilings (never treated as fault/poisoning)
+_GAMING_NORMAL_ENVELOPE: dict[str, float] = {
+    "gpu_temp_c": 90.0,
+    "cpu_temp_c": 90.0,
+    "cpu_pct": 95.0,
+    "ram_pct": 92.0,
+}
+
+
+def workload_label_tr(workload_mode: str) -> str:
+    """Human-readable Turkish label for all guardian workload modes including `dev_ai`."""
+    w = str(workload_mode or "normal").strip().lower()
+    if w == "dev_ai":
+        return "Geliştirme / Yapay Zekâ"
+    return humanize_workload(w)
 
 # Security rule prefixes that learning MUST NEVER suppress or relax
 _IMMUTABLE_SECURITY_PREFIXES: tuple[str, ...] = (
@@ -76,6 +101,10 @@ _COMPILE_EXACT_NAMES: frozenset[str] = frozenset({
 _RENDER_EXACT_NAMES: frozenset[str] = frozenset({
     "ffmpeg", "resolve", "davinciresolve", "blender", "obs", "obs-studio", "kdenlive", "handbrake", "ghb",
 })
+# Development / AI assistant processes separated into `dev_ai` so they never pollute `normal` or `idle` profiles
+_DEV_AI_EXACT_NAMES: frozenset[str] = frozenset({
+    "agy", "antigravity", "claude", "codex", "node", "nodejs", "code", "code-oss", "codium", "opencode",
+})
 _BROWSER_EXACT_NAMES: frozenset[str] = frozenset({
     "brave", "brave-browser", "chromium", "firefox", "chrome", "google-chrome",
 })
@@ -84,6 +113,7 @@ _BROWSER_EXACT_NAMES: frozenset[str] = frozenset({
 _GAMING_PROCESS_TOKENS = tuple(sorted(_ACTIVE_GAME_EXACT_NAMES | _GAME_LAUNCHER_EXACT_NAMES | {"proton", "dxvk", "vkd3d"}))
 _COMPILE_PROCESS_TOKENS = tuple(sorted(_COMPILE_EXACT_NAMES))
 _RENDER_PROCESS_TOKENS = tuple(sorted(_RENDER_EXACT_NAMES))
+_DEV_AI_PROCESS_TOKENS = tuple(sorted(_DEV_AI_EXACT_NAMES))
 _BROWSER_PROCESS_TOKENS = tuple(sorted(_BROWSER_EXACT_NAMES))
 
 
@@ -193,6 +223,11 @@ def detect_active_workload(
         if process_names is not None and cpu_pct is None and gpu_busy_pct is None:
             return "render"
 
+    # 4. Development & AI coding assistant processes (`agy`, `claude`, `codex`, `node`, `code`, `opencode`)
+    # Separated into `dev_ai` so IDE / AI RAM & CPU footprints never pollute `normal` or `idle` profiles.
+    if any(nm in _DEV_AI_EXACT_NAMES for nm in names_low):
+        return "dev_ai"
+
     if cpu_pct is not None and cpu_pct < 12.0 and (gpu_busy_pct is None or gpu_busy_pct < 12.0):
         return "idle"
 
@@ -206,8 +241,10 @@ class GuardianBehaviorProfiler:
     """Learns normal per-workload hardware ranges while enforcing immutable security/critical ceilings."""
 
     MIN_BASELINE_SAMPLES = 5
+    ANCHOR_MIN_SAMPLES = 15
     MAX_WINDOW_SAMPLES = 48
-    DRIFT_FREEZE_RATIO = 0.25  # 25% above clean anchor freezes baseline against slow-drip poisoning
+    DRIFT_FREEZE_RATIO = 0.25  # Combined with metric-specific absolute floor: max(abs_floor, anchor * 0.25)
+    DRIFT_COOLDOWN_SECONDS = 24 * 3600.0  # Automatic cooldown / re-evaluation after 24 hours
 
     def __init__(self, store: LearningStore) -> None:
         self.store = store
@@ -217,6 +254,14 @@ class GuardianBehaviorProfiler:
         rid = str(rule_id or "").strip().lower()
         return any(rid.startswith(p) for p in _IMMUTABLE_SECURITY_PREFIXES)
 
+    @classmethod
+    def drift_threshold_delta(cls, metric_key: str, anchor: float) -> float:
+        """Return metric-specific combined absolute + relative drift allowance (`max(abs_floor, anchor * 25%)`)."""
+        mkey = str(metric_key or "").strip().lower()
+        abs_floor = float(METRIC_DRIFT_ABSOLUTE_FLOORS.get(mkey, 0.0))
+        rel_delta = max(0.0, float(anchor)) * cls.DRIFT_FREEZE_RATIO
+        return max(abs_floor, rel_delta)
+
     def observe_sample(
         self,
         *,
@@ -224,8 +269,9 @@ class GuardianBehaviorProfiler:
         metric_key: str,
         value: float,
         security_alert_active: bool = False,
+        now_ts: float | None = None,
     ) -> dict[str, Any]:
-        """Record a clean telemetry sample for `(workload_mode, metric_key)` with slow-drip poisoning defense."""
+        """Record a clean telemetry sample for `(workload_mode, metric_key)` with metric-aware anti-poisoning."""
         settings = self.store.get_settings()
         if not settings["enabled"] or not settings["guardian_baseline_learning"]:
             return {"ok": False, "reason": "Guardian davranış öğrenmesi kapalı."}
@@ -245,7 +291,7 @@ class GuardianBehaviorProfiler:
                 "reason": f"Kritik güvenlik tavanı ({ceiling}) üzerindeki değer normal profil olarak öğrenilmez.",
             }
 
-        now = time.time()
+        now = float(now_ts if now_ts is not None else time.time())
         with self.store._lock:
             row = self.store._conn.execute(
                 "SELECT * FROM guardian_behavior_profiles WHERE workload_mode=? AND metric_key=?",
@@ -258,18 +304,57 @@ class GuardianBehaviorProfiler:
                         """
                         INSERT INTO guardian_behavior_profiles(
                             workload_mode, metric_key, median_val, mad_val, frozen_anchor_val,
-                            sample_count, false_alarm_count, drift_flagged, samples_json, updated_at
-                        ) VALUES (?, ?, ?, 1.0, ?, 1, 0, 0, ?, ?)
+                            sample_count, false_alarm_count, drift_flagged, drift_flagged_at,
+                            drift_reason_tr, samples_json, updated_at
+                        ) VALUES (?, ?, ?, 1.0, ?, 1, 0, 0, 0.0, '', ?, ?)
                         """,
                         (wmode, mkey, round(val, 2), round(val, 2), json.dumps(samples), now),
                     )
-                return {"ok": True, "workload_mode": wmode, "metric_key": mkey, "median": round(val, 2), "drift_flagged": False}
+                return {
+                    "ok": True,
+                    "workload_mode": wmode,
+                    "metric_key": mkey,
+                    "median": round(val, 2),
+                    "drift_flagged": False,
+                }
 
+            rkeys = set(row.keys())
             if int(row["drift_flagged"]):
+                flagged_at = float(row["drift_flagged_at"] or 0.0) if "drift_flagged_at" in rkeys else 0.0
+                if flagged_at <= 0.0:
+                    flagged_at = float(row["updated_at"] or 0.0)
+                elapsed_s = max(0.0, now - flagged_at)
+                if elapsed_s >= self.DRIFT_COOLDOWN_SECONDS:
+                    # 24h automatic cooldown elapsed: restart clean baseline re-evaluation
+                    samples = [round(val, 2)]
+                    with self.store._conn:
+                        self.store._conn.execute(
+                            """
+                            UPDATE guardian_behavior_profiles
+                            SET median_val=?, mad_val=1.0, frozen_anchor_val=?, sample_count=1,
+                                drift_flagged=0, drift_flagged_at=0.0, drift_reason_tr='',
+                                samples_json=?, updated_at=?
+                            WHERE id=?
+                            """,
+                            (round(val, 2), round(val, 2), json.dumps(samples), now, row["id"]),
+                        )
+                    return {
+                        "ok": True,
+                        "auto_cooled_down": True,
+                        "workload_mode": wmode,
+                        "metric_key": mkey,
+                        "median": round(val, 2),
+                        "drift_flagged": False,
+                    }
+                rem_h = max(1, int(round((self.DRIFT_COOLDOWN_SECONDS - elapsed_s) / 3600.0)))
                 return {
                     "ok": False,
                     "drift_flagged": True,
-                    "reason": "Profil zehirlenme/kayma şüphesiyle donduruldu; elle sıfırlanmadan güncellenmez.",
+                    "cooldown_remaining_s": round(self.DRIFT_COOLDOWN_SECONDS - elapsed_s, 1),
+                    "reason": (
+                        f"Yalnız bu profil duraklatıldı (genel öğrenme etkin); "
+                        f"yaklaşık {rem_h} saat sonra otomatik yeniden değerlendirilir veya tekil sıfırlama ile hemen devam eder."
+                    ),
                 }
 
             samples = list(json.loads(row["samples_json"] or "[]"))
@@ -280,24 +365,49 @@ class GuardianBehaviorProfiler:
             mad = max(0.5, float(statistics.median(abs_devs)))
             anchor = float(row["frozen_anchor_val"])
             sample_cnt = int(row["sample_count"]) + 1
+            allowed_delta = self.drift_threshold_delta(mkey, anchor)
 
-            # Settle anchor during first 5 clean samples, then strictly enforce <=25% upward drift ceiling
-            if sample_cnt <= 5 and val < (ceiling or 1e9):
+            # Settle clean anchor over at least ANCHOR_MIN_SAMPLES (15) samples without letting
+            # sudden upward poisoning spikes drag the anchor up prematurely.
+            if sample_cnt <= self.MIN_BASELINE_SAMPLES and val < (ceiling or 1e9):
                 anchor = med
-            elif anchor > 0 and ((med - anchor) / anchor) > self.DRIFT_FREEZE_RATIO:
-                with self.store._conn:
-                    self.store._conn.execute(
-                        "UPDATE guardian_behavior_profiles SET drift_flagged=1, updated_at=? WHERE id=?",
-                        (now, row["id"]),
+            elif sample_cnt <= self.ANCHOR_MIN_SAMPLES and val < (ceiling or 1e9):
+                if anchor <= 0.0 or (val - anchor) <= (0.5 * allowed_delta):
+                    anchor = med
+            else:
+                # Normal gaming workload fluctuations strictly below the gaming envelope are NOT faults
+                gaming_env = _GAMING_NORMAL_ENVELOPE.get(mkey)
+                is_normal_gaming_load = (
+                    wmode == "gaming"
+                    and gaming_env is not None
+                    and val < gaming_env
+                    and med < gaming_env
+                )
+                if is_normal_gaming_load:
+                    # Gently track normal gaming load while staying strictly below critical ceilings
+                    if med > anchor:
+                        anchor = round(anchor + min(med - anchor, 2.0), 2)
+                elif anchor > 0.0 and (med - anchor) > allowed_delta:
+                    diff_val = med - anchor
+                    rel_pct = (diff_val / anchor) * 100.0
+                    reason_tr = (
+                        f"Medyan {med:.1f}, başlangıç çapası {anchor:.1f} değerinin "
+                        f"+{diff_val:.1f} (+%{rel_pct:.0f}) üzerine çıktı (izin verilen eşik: +{allowed_delta:.1f})."
                     )
-                return {
-                    "ok": False,
-                    "drift_flagged": True,
-                    "reason": (
-                        f"Yavaş kayma / veri zehirlenmesi koruması tetiklendi "
-                        f"(medyan {med:.1f}, temiz çapa {anchor:.1f} değerini %{int(self.DRIFT_FREEZE_RATIO * 100)} aştı)."
-                    ),
-                }
+                    with self.store._conn:
+                        self.store._conn.execute(
+                            "UPDATE guardian_behavior_profiles "
+                            "SET drift_flagged=1, drift_flagged_at=?, drift_reason_tr=?, updated_at=? WHERE id=?",
+                            (now, reason_tr, now, row["id"]),
+                        )
+                    return {
+                        "ok": False,
+                        "drift_flagged": True,
+                        "drift_reason_tr": reason_tr,
+                        "reason": (
+                            f"Yalnız bu profil duraklatıldı (genel öğrenme etkin): {reason_tr}"
+                        ),
+                    }
 
             with self.store._conn:
                 self.store._conn.execute(
@@ -314,6 +424,8 @@ class GuardianBehaviorProfiler:
                 "metric_key": mkey,
                 "median": round(med, 2),
                 "mad": round(mad, 2),
+                "anchor": round(anchor, 2),
+                "sample_count": sample_cnt,
                 "drift_flagged": False,
             }
 
@@ -366,8 +478,8 @@ class GuardianBehaviorProfiler:
         if ceiling is not None:
             learned_upper = min(learned_upper, ceiling - 5.0)
 
-        if val >= float(base_warn_threshold) and val <= learned_upper and wmode in ("gaming", "compile", "render"):
-            wlabel = humanize_workload(wmode)
+        if val >= float(base_warn_threshold) and val <= learned_upper and wmode in ("gaming", "compile", "render", "dev_ai"):
+            wlabel = workload_label_tr(wmode)
             return {
                 "suppress_warning": True,
                 "critical_ceiling_hit": False,
@@ -401,28 +513,55 @@ class GuardianBehaviorProfiler:
                 )
         return {"ok": cur.rowcount > 0}
 
-    def list_profiles(self) -> list[dict[str, Any]]:
+    def list_profiles(self, *, now_ts: float | None = None) -> list[dict[str, Any]]:
+        now = float(now_ts if now_ts is not None else time.time())
         with self.store._lock:
             rows = self.store._conn.execute(
                 "SELECT * FROM guardian_behavior_profiles ORDER BY workload_mode ASC, metric_key ASC"
             ).fetchall()
-        return [
-            {
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            rkeys = set(r.keys())
+            drift = bool(r["drift_flagged"])
+            flagged_at = float(r["drift_flagged_at"] or 0.0) if "drift_flagged_at" in rkeys else 0.0
+            if drift and flagged_at <= 0.0:
+                flagged_at = float(r["updated_at"] or 0.0)
+            rem_s = max(0.0, self.DRIFT_COOLDOWN_SECONDS - max(0.0, now - flagged_at)) if drift else 0.0
+            anchor = float(r["frozen_anchor_val"])
+            out.append({
                 "workload_mode": r["workload_mode"],
                 "metric_key": r["metric_key"],
                 "median_val": float(r["median_val"]),
                 "mad_val": float(r["mad_val"]),
-                "frozen_anchor_val": float(r["frozen_anchor_val"]),
+                "frozen_anchor_val": anchor,
+                "drift_threshold_delta": round(self.drift_threshold_delta(r["metric_key"], anchor), 2),
                 "sample_count": int(r["sample_count"]),
                 "min_samples": self.MIN_BASELINE_SAMPLES,
-                "ready": bool(int(r["sample_count"]) >= self.MIN_BASELINE_SAMPLES and not bool(r["drift_flagged"])),
+                "anchor_min_samples": self.ANCHOR_MIN_SAMPLES,
+                "ready": bool(int(r["sample_count"]) >= self.MIN_BASELINE_SAMPLES and not drift),
                 "false_alarm_count": int(r["false_alarm_count"]),
-                "drift_flagged": bool(r["drift_flagged"]),
+                "drift_flagged": drift,
+                "drift_flagged_at": flagged_at,
+                "drift_reason_tr": str(r["drift_reason_tr"] or "") if "drift_reason_tr" in rkeys else "",
+                "cooldown_remaining_s": round(rem_s, 1),
                 "critical_ceiling": IMMUTABLE_CRITICAL_CEILINGS.get(r["metric_key"]),
                 "updated_at": float(r["updated_at"]),
-            }
-            for r in rows
-        ]
+            })
+        return out
+
+    def reset_single_profile(self, workload_mode: str, metric_key: str) -> bool:
+        """Reset only a single `(workload_mode, metric_key)` profile without disturbing any other baselines."""
+        wmode = str(workload_mode or "").strip().lower()
+        mkey = str(metric_key or "").strip().lower()
+        if not wmode or not mkey:
+            return False
+        with self.store._lock:
+            with self.store._conn:
+                cur = self.store._conn.execute(
+                    "DELETE FROM guardian_behavior_profiles WHERE workload_mode=? AND metric_key=?",
+                    (wmode, mkey),
+                )
+        return cur.rowcount > 0
 
     def reset_profiles(self) -> None:
         with self.store._lock:

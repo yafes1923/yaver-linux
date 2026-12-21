@@ -18,6 +18,7 @@ from pathlib import Path
 import platform
 import re
 import sqlite3
+import statistics
 import threading
 import time
 from typing import Any
@@ -143,6 +144,54 @@ def current_os_fingerprint() -> str:
     return hashlib.sha256("|".join(parts).encode("utf-8", errors="ignore")).hexdigest()[:12]
 
 
+NON_TERMINAL_OUTCOME_CLASSES: frozenset[str] = frozenset({
+    "awaiting_approval",
+    "awaiting_authorization",
+    "approval_pending",
+    "cancelled",
+})
+
+LOW_SUCCESS_DISABLE_MIN_ATTEMPTS: int = 5
+LOW_SUCCESS_DISABLE_MAX_RATE: float = 0.40
+MIN_RELIABLE_AB_SAMPLES: int = 5
+
+
+def normalize_episode_tokens(
+    *,
+    provider: str,
+    input_tokens: int = 0,
+    cached_input_tokens: int = 0,
+    output_tokens: int = 0,
+    uncached_input_tokens: int = 0,
+) -> dict[str, int]:
+    """Normalize provider-specific token accounting into comparable uncached/cached/output fields.
+
+    - Antigravity ACP / Gemini (or any row where cached_input_tokens > input_tokens):
+      `input_tokens` is already the uncached prompt token count.
+    - Codex / OpenAI API and compatible providers:
+      `input_tokens` includes `cached_input_tokens`, so uncached = max(0, input_tokens - cached_input_tokens).
+    """
+    inp = max(0, int(input_tokens or 0))
+    cached = max(0, int(cached_input_tokens or 0))
+    out = max(0, int(output_tokens or 0))
+    explicit_uncached = max(0, int(uncached_input_tokens or 0))
+    prov = str(provider or "").strip().lower()
+    if explicit_uncached > 0:
+        uncached = explicit_uncached
+    elif prov in ("antigravity_acp", "gemini") or cached > inp:
+        uncached = inp
+    else:
+        uncached = max(0, inp - cached)
+    effective_tokens = uncached + out
+    return {
+        "input_tokens": inp,
+        "cached_input_tokens": cached,
+        "uncached_input_tokens": uncached,
+        "output_tokens": out,
+        "effective_tokens": effective_tokens,
+    }
+
+
 def fademem_confidence(
     alpha: float,
     beta: float,
@@ -152,18 +201,36 @@ def fademem_confidence(
     use_count: int = 0,
     half_life_days: float = 45.0,
     pinned: bool = False,
+    success_count: int = 0,
+    failure_count: int = 0,
 ) -> tuple[float, float]:
-    """Compute `(confidence, decay_weight)` using Beta-Binomial posterior + FadeMem exponential decay."""
+    """Compute `(confidence, decay_weight)` using Beta-Binomial posterior calibrated with real usage + FadeMem decay."""
     a = max(0.5, float(alpha))
     b = max(0.5, float(beta))
     raw_conf = a / (a + b)
+
+    # Calibrate confidence with real observed usage so artificially high alpha cannot mask real failures.
+    succ = max(0, int(success_count or 0))
+    fail = max(0, int(failure_count or 0))
+    total_real = succ + fail
+    if total_real > 0:
+        emp_rate = succ / total_real
+        emp_posterior = (succ + 1.0) / (total_real + 2.0)
+        emp_weight = total_real / (total_real + 3.0)
+        raw_conf = (1.0 - emp_weight) * raw_conf + emp_weight * emp_posterior
+        if total_real >= LOW_SUCCESS_DISABLE_MIN_ATTEMPTS and emp_rate < LOW_SUCCESS_DISABLE_MAX_RATE:
+            raw_conf = min(raw_conf, emp_rate + 0.08)
+
     if pinned:
-        return round(min(0.99, raw_conf), 4), 1.0
+        return round(max(0.05, min(0.99, raw_conf)), 4), 1.0
     age_days = max(0.0, (float(now_ts) - float(last_activity_ts)) / 86400.0)
     eff_hl = max(7.0, float(half_life_days)) * (1.0 + 0.15 * min(20, max(0, int(use_count))))
     decay_w = math.exp(-math.log(2.0) * age_days / eff_hl)
-    # Confidence gently regresses toward 0.50 as evidence ages
-    conf = 0.50 + (raw_conf - 0.50) * decay_w
+    # Confidence gently regresses toward 0.50 as evidence ages (never lifts a demonstrably failing lesson upward)
+    if total_real >= LOW_SUCCESS_DISABLE_MIN_ATTEMPTS and (succ / total_real) < LOW_SUCCESS_DISABLE_MAX_RATE:
+        conf = raw_conf * decay_w + raw_conf * (1.0 - decay_w)
+    else:
+        conf = 0.50 + (raw_conf - 0.50) * decay_w
     return round(max(0.05, min(0.99, conf)), 4), round(max(0.05, min(1.0, decay_w)), 4)
 
 
@@ -528,6 +595,8 @@ class LearningStore:
                 ("provider_switched", "INTEGER NOT NULL DEFAULT 0"),
                 ("fallback_from", "TEXT NOT NULL DEFAULT ''"),
                 ("continuation_rounds", "INTEGER NOT NULL DEFAULT 0"),
+                ("injected_context_chars", "INTEGER NOT NULL DEFAULT 0"),
+                ("corrected_episode_id", "TEXT NOT NULL DEFAULT ''"),
             ],
             "learned_lessons": [
                 ("last_used_at", "REAL NOT NULL DEFAULT 0.0"),
@@ -538,6 +607,7 @@ class LearningStore:
                 ("validity_status", "TEXT NOT NULL DEFAULT 'valid'"),
                 ("merged_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("archived_reason", "TEXT NOT NULL DEFAULT ''"),
+                ("disable_reason_tr", "TEXT NOT NULL DEFAULT ''"),
             ],
             "learned_skills": [
                 ("last_used_at", "REAL NOT NULL DEFAULT 0.0"),
@@ -549,6 +619,10 @@ class LearningStore:
             "desktop_method_profiles": [
                 ("os_fingerprint", "TEXT NOT NULL DEFAULT ''"),
                 ("last_used_at", "REAL NOT NULL DEFAULT 0.0"),
+            ],
+            "guardian_behavior_profiles": [
+                ("drift_flagged_at", "REAL NOT NULL DEFAULT 0.0"),
+                ("drift_reason_tr", "TEXT NOT NULL DEFAULT ''"),
             ],
         }
         with self._lock:
@@ -674,6 +748,8 @@ class LearningStore:
         provider_switched: bool = False,
         fallback_from: str = "",
         continuation_rounds: int = 0,
+        injected_context_chars: int = 0,
+        corrected_episode_id: str = "",
     ) -> dict[str, Any]:
         settings = self.get_settings()
         if not settings["enabled"]:
@@ -686,6 +762,13 @@ class LearningStore:
         eid = f"ep-{uuid.uuid4().hex[:12]}"
         now = time.time()
         tc_count = int(tool_calls_count) if tool_calls_count is not None else len(tool_chain or [])
+        tok_norm = normalize_episode_tokens(
+            provider=provider,
+            input_tokens=input_tokens,
+            cached_input_tokens=cached_input_tokens,
+            output_tokens=output_tokens,
+            uncached_input_tokens=uncached_input_tokens,
+        )
         with self._lock:
             with self._conn:
                 self._conn.execute(
@@ -698,8 +781,9 @@ class LearningStore:
                         os_fingerprint, created_at,
                         input_tokens, cached_input_tokens, uncached_input_tokens, output_tokens,
                         model_calls_count, ocr_calls_count, failed_calls_count, denied_calls_count,
-                        user_interventions_count, provider_switched, fallback_from, continuation_rounds
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        user_interventions_count, provider_switched, fallback_from, continuation_rounds,
+                        injected_context_chars, corrected_episode_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         eid,
@@ -721,10 +805,10 @@ class LearningStore:
                         max(0, int(screenshots_count or 0)),
                         self.os_fingerprint,
                         now,
-                        max(0, int(input_tokens or 0)),
-                        max(0, int(cached_input_tokens or 0)),
-                        max(0, int(uncached_input_tokens or 0)),
-                        max(0, int(output_tokens or 0)),
+                        tok_norm["input_tokens"],
+                        tok_norm["cached_input_tokens"],
+                        tok_norm["uncached_input_tokens"],
+                        tok_norm["output_tokens"],
                         max(0, int(model_calls_count or 0)),
                         max(0, int(ocr_calls_count or 0)),
                         max(0, int(failed_calls_count or 0)),
@@ -733,30 +817,70 @@ class LearningStore:
                         1 if provider_switched else 0,
                         str(fallback_from or "")[:40],
                         max(0, int(continuation_rounds or 0)),
+                        max(0, int(injected_context_chars or 0)),
+                        str(corrected_episode_id or "")[:64],
                     ),
                 )
         return {"ok": True, "id": eid}
+
+    def update_episode_metadata(
+        self,
+        episode_id: str,
+        *,
+        injected_context_chars: int | None = None,
+        corrected_episode_id: str | None = None,
+    ) -> bool:
+        """Update additive telemetry metadata on an already recorded episode."""
+        eid = str(episode_id or "").strip()
+        if not eid:
+            return False
+        updates: list[str] = []
+        params: list[Any] = []
+        if injected_context_chars is not None:
+            updates.append("injected_context_chars = ?")
+            params.append(max(0, int(injected_context_chars)))
+        if corrected_episode_id is not None:
+            updates.append("corrected_episode_id = ?")
+            params.append(str(corrected_episode_id)[:64])
+        if not updates:
+            return False
+        params.append(eid)
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                f"UPDATE learning_episodes SET {', '.join(updates)} WHERE id = ?",
+                params,
+            )
+            return cur.rowcount > 0
 
     def latest_episode(self, *, max_age_s: float = 1800.0, now_ts: float | None = None) -> dict[str, Any] | None:
         """Most recent episode, if it ended within `max_age_s` (the turn a follow-up can refer to)."""
         now = float(now_ts if now_ts is not None else time.time())
         with self._lock:
             r = self._conn.execute(
-                "SELECT id, created_at, verified, user_corrected, applied_skill_slugs_json FROM learning_episodes "
-                "ORDER BY created_at DESC LIMIT 1"
+                "SELECT id, created_at, verified, user_corrected, applied_skill_slugs_json, applied_lesson_ids_json "
+                "FROM learning_episodes ORDER BY created_at DESC LIMIT 1"
             ).fetchone()
         if r is None or now - float(r["created_at"] or 0) > max_age_s:
             return None
-        return {"id": r["id"], "verified": bool(r["verified"]), "user_corrected": bool(r["user_corrected"]),
-                "applied_skill_slugs": json.loads(r["applied_skill_slugs_json"] or "[]")}
+        return {
+            "id": r["id"],
+            "verified": bool(r["verified"]),
+            "user_corrected": bool(r["user_corrected"]),
+            "applied_skill_slugs": json.loads(r["applied_skill_slugs_json"] or "[]"),
+            "applied_lesson_ids": json.loads(r["applied_lesson_ids_json"] or "[]"),
+        }
 
     def mark_episode_corrected(self, episode_id: str) -> dict[str, Any]:
-        """The user said this episode's result was wrong: it is no longer a verified success, and lessons drawn
-        from it lose confidence (one failure observation each). Applied once per episode."""
+        """The user said this episode's result was wrong: un-verify it, penalize lessons drawn from it AND
+        lessons applied during it (`applied_lesson_ids`), and auto-disable consistently failing lessons."""
+        now = time.time()
+        applied_penalized = 0
+        disabled_ids: list[str] = []
         with self._lock:
             with self._conn:
                 row = self._conn.execute(
-                    "SELECT applied_skill_slugs_json, outcome_class FROM learning_episodes WHERE id=? AND user_corrected=0",
+                    "SELECT applied_skill_slugs_json, applied_lesson_ids_json, outcome_class "
+                    "FROM learning_episodes WHERE id=? AND user_corrected=0",
                     (str(episode_id),),
                 ).fetchone()
                 if row is None:
@@ -770,11 +894,60 @@ class LearningStore:
                 cur = self._conn.execute(
                     "UPDATE learned_lessons SET beta=beta+1.0, updated_at=? "
                     "WHERE instr(evidence_episode_ids, ?) > 0 AND trust_tier <> 'user_confirmed'",
-                    (time.time(), needle),
+                    (now, needle),
                 )
-        return {"ok": True, "lessons_penalized": cur.rowcount,
-                "was_success": row["outcome_class"] in ("first_attempt_success", "recovered_success"),
-                "applied_skill_slugs": json.loads(row["applied_skill_slugs_json"] or "[]")}
+                try:
+                    applied_lids = json.loads(row["applied_lesson_ids_json"] or "[]")
+                except ValueError:
+                    applied_lids = []
+                for raw_lid in list(dict.fromkeys(str(x) for x in (applied_lids or []) if str(x).strip()))[:15]:
+                    lrow = self._conn.execute(
+                        "SELECT id, alpha, beta, use_count, success_count, failure_count, status, pinned, trust_tier "
+                        "FROM learned_lessons WHERE id=? AND status IN ('active', 'candidate')",
+                        (raw_lid,),
+                    ).fetchone()
+                    if lrow is None or str(lrow["trust_tier"] or "") == "user_confirmed":
+                        continue
+                    a = float(lrow["alpha"] or 2.0)
+                    b = float(lrow["beta"] or 1.0) + 1.5
+                    succ_c = int(lrow["success_count"] or 0)
+                    fail_c = int(lrow["failure_count"] or 0) + 1
+                    attempts = succ_c + fail_c
+                    utility = round((succ_c - fail_c) / max(1, attempts), 4)
+                    pinned = bool(lrow["pinned"])
+                    low_rate = attempts >= LOW_SUCCESS_DISABLE_MIN_ATTEMPTS and (succ_c / attempts) < LOW_SUCCESS_DISABLE_MAX_RATE
+                    severe_beta = b >= 4.0 and (a / max(1.0, a + b)) < 0.35
+                    new_st = lrow["status"]
+                    val_st = "needs_review"
+                    disable_reason = ""
+                    if not pinned and (low_rate or severe_beta):
+                        new_st = "disabled"
+                        val_st = "low_success_disabled" if low_rate else "disproven"
+                        pct = int(round((succ_c / attempts) * 100)) if attempts > 0 else 0
+                        disable_reason = (
+                            f"Kullanıcı düzeltmesi sonrası düşük başarı oranı nedeniyle otomatik devre dışı bırakıldı "
+                            f"({succ_c}/{attempts} başarı, %{pct})."
+                        )
+                        disabled_ids.append(lrow["id"])
+                    self._conn.execute(
+                        "UPDATE learned_lessons SET beta=?, failure_count=?, measured_utility=?, "
+                        "validity_status=?, status=?, disable_reason_tr=CASE WHEN ? <> '' THEN ? ELSE disable_reason_tr END, "
+                        "updated_at=? WHERE id=?",
+                        (b, fail_c, utility, val_st, new_st, disable_reason, disable_reason, now, lrow["id"]),
+                    )
+                    if new_st not in ("active", "candidate"):
+                        self._delete_fts_row(lrow["id"])
+                    applied_penalized += 1
+        return {
+            "ok": True,
+            "lessons_penalized": cur.rowcount + applied_penalized,
+            "evidence_lessons_penalized": cur.rowcount,
+            "applied_lessons_penalized": applied_penalized,
+            "disabled_lesson_ids": disabled_ids,
+            "was_success": row["outcome_class"] in ("first_attempt_success", "recovered_success"),
+            "applied_skill_slugs": json.loads(row["applied_skill_slugs_json"] or "[]"),
+            "applied_lesson_ids": json.loads(row["applied_lesson_ids_json"] or "[]"),
+        }
 
     def list_episodes(self, *, limit: int = 40) -> list[dict[str, Any]]:
         with self._lock:
@@ -814,6 +987,8 @@ class LearningStore:
                 "provider_switched": bool(r["provider_switched"]) if "provider_switched" in r.keys() else False,
                 "fallback_from": str(r["fallback_from"] or "") if "fallback_from" in r.keys() else "",
                 "continuation_rounds": int(r["continuation_rounds"] or 0) if "continuation_rounds" in r.keys() else 0,
+                "injected_context_chars": int(r["injected_context_chars"] or 0) if "injected_context_chars" in r.keys() else 0,
+                "corrected_episode_id": str(r["corrected_episode_id"] or "") if "corrected_episode_id" in r.keys() else "",
                 "os_fingerprint": r["os_fingerprint"],
                 "created_at": float(r["created_at"]),
             })
@@ -1048,7 +1223,7 @@ class LearningStore:
             with self._conn:
                 for lid in lesson_ids[:10]:
                     row = self._conn.execute(
-                        "SELECT id, alpha, beta, use_count, success_count, failure_count, status "
+                        "SELECT id, alpha, beta, use_count, success_count, failure_count, status, pinned, trust_tier "
                         "FROM learned_lessons WHERE id=? AND status='active'",
                         (str(lid),),
                     ).fetchone()
@@ -1068,19 +1243,112 @@ class LearningStore:
                         utility = round((succ_c - fail_c - 0.25) / max(1.0, succ_c + fail_c + 0.5), 4)
                     else:
                         utility = round((succ_c - fail_c) / max(1, succ_c + fail_c), 4)
-                    # Auto-degrade if contradiction ratio becomes severe
-                    disproven = not succeeded and b >= 4.0 and (a / (a + b)) < 0.35
-                    new_st = "deprecated" if disproven else row["status"]
-                    val_st = "disproven" if disproven else "valid"
+                    pinned = bool(row["pinned"])
+                    is_user_confirmed = str(row["trust_tier"] or "") == "user_confirmed"
+                    attempts = succ_c + fail_c
+                    low_real_rate = (
+                        not pinned
+                        and not is_user_confirmed
+                        and attempts >= LOW_SUCCESS_DISABLE_MIN_ATTEMPTS
+                        and (succ_c / attempts) < LOW_SUCCESS_DISABLE_MAX_RATE
+                    )
+                    disproven = (
+                        not pinned
+                        and not is_user_confirmed
+                        and not succeeded
+                        and not partial
+                        and b >= 4.0
+                        and (a / (a + b)) < 0.35
+                    )
+                    disable_reason = ""
+                    if low_real_rate:
+                        new_st = "disabled"
+                        val_st = "low_success_disabled"
+                        pct = int(round((succ_c / attempts) * 100))
+                        disable_reason = (
+                            f"Gerçek kullanımda düşük başarı oranı nedeniyle otomatik devre dışı bırakıldı "
+                            f"({succ_c}/{attempts} başarı, %{pct})."
+                        )
+                    elif disproven:
+                        new_st = "disabled"
+                        val_st = "disproven"
+                        disable_reason = (
+                            "Tekrarlayan başarısız kullanımlar nedeniyle otomatik devre dışı bırakıldı."
+                        )
+                    else:
+                        new_st = row["status"]
+                        val_st = "valid"
                     self._conn.execute(
                         "UPDATE learned_lessons SET alpha=?, beta=?, use_count=?, success_count=?, failure_count=?, "
-                        "measured_utility=?, last_used_at=?, validity_status=?, status=?, last_verified_at=?, updated_at=? WHERE id=?",
-                        (a, b, use_c, succ_c, fail_c, utility, now, val_st, new_st, now, now, row["id"]),
+                        "measured_utility=?, last_used_at=?, validity_status=?, status=?, "
+                        "disable_reason_tr=CASE WHEN ? <> '' THEN ? ELSE disable_reason_tr END, "
+                        "last_verified_at=?, updated_at=? WHERE id=?",
+                        (
+                            a, b, use_c, succ_c, fail_c, utility, now, val_st, new_st,
+                            disable_reason, disable_reason, now, now, row["id"],
+                        ),
                     )
                     if new_st != "active":
                         self._delete_fts_row(row["id"])
                     updated += 1
         return updated
+
+    def auto_disable_low_success_lessons(
+        self,
+        *,
+        min_attempts: int = LOW_SUCCESS_DISABLE_MIN_ATTEMPTS,
+        max_success_rate: float = LOW_SUCCESS_DISABLE_MAX_RATE,
+        now_ts: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Automatically disable non-protected active/candidate lessons with <40% real success over >=5 attempts."""
+        now = float(now_ts if now_ts is not None else time.time())
+        usage_map = self.get_lessons_usage_summary()
+        disabled: list[dict[str, Any]] = []
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, kind, status, pinned, trust_tier, success_count, failure_count
+                FROM learned_lessons
+                WHERE superseded_by = '' AND status IN ('active', 'candidate')
+                """
+            ).fetchall()
+            with self._conn:
+                for r in rows:
+                    if int(r["pinned"] or 0) == 1 or str(r["trust_tier"] or "") == "user_confirmed":
+                        continue
+                    if str(r["kind"] or "") == "user_correction" and str(r["status"] or "") == "active":
+                        continue
+                    lid = str(r["id"])
+                    u = usage_map.get(lid, {})
+                    succ = max(int(r["success_count"] or 0), int(u.get("episode_success_count") or 0))
+                    fail = max(int(r["failure_count"] or 0), int(u.get("episode_failure_count") or 0))
+                    attempts = succ + fail
+                    if attempts < max(1, int(min_attempts)):
+                        continue
+                    rate = succ / attempts
+                    if rate >= float(max_success_rate):
+                        continue
+                    pct = int(round(rate * 100))
+                    reason_tr = (
+                        f"Gerçek kullanımda düşük başarı oranı nedeniyle otomatik devre dışı bırakıldı "
+                        f"({succ}/{attempts} başarı, %{pct})."
+                    )
+                    self._conn.execute(
+                        "UPDATE learned_lessons SET status='disabled', validity_status='low_success_disabled', "
+                        "disable_reason_tr=?, archived_reason='dusuk_basari_otomatik_devre_disi', "
+                        "success_count=?, failure_count=?, updated_at=? WHERE id=?",
+                        (reason_tr, succ, fail, now, lid),
+                    )
+                    self._delete_fts_row(lid)
+                    disabled.append({
+                        "id": lid,
+                        "attempts": attempts,
+                        "success_count": succ,
+                        "failure_count": fail,
+                        "success_rate_pct": round(rate * 100.0, 1),
+                        "disable_reason_tr": reason_tr,
+                    })
+        return disabled
 
     def set_lesson_state(self, lesson_id: str, *, status: str | None = None, pinned: bool | None = None) -> bool:
         with self._lock:
@@ -1375,6 +1643,8 @@ class LearningStore:
         rkeys = set(r.keys())
         last_used_at = float(r["last_used_at"] or 0.0) if "last_used_at" in rkeys else 0.0
         last_act = max(last_used_at, float(r["last_verified_at"] or r["updated_at"] or now))
+        succ_c = int(r["success_count"] or 0) if "success_count" in rkeys else 0
+        fail_c = int(r["failure_count"] or 0) if "failure_count" in rkeys else 0
         conf, weight = fademem_confidence(
             float(r["alpha"]),
             float(r["beta"]),
@@ -1383,9 +1653,9 @@ class LearningStore:
             use_count=int(r["use_count"]),
             half_life_days=float(r["half_life_days"]),
             pinned=bool(r["pinned"]),
+            success_count=succ_c,
+            failure_count=fail_c,
         )
-        succ_c = int(r["success_count"] or 0) if "success_count" in rkeys else 0
-        fail_c = int(r["failure_count"] or 0) if "failure_count" in rkeys else 0
         total_outcomes = succ_c + fail_c
         success_rate_pct = round((succ_c / total_outcomes) * 100.0, 1) if total_outcomes > 0 else None
         return {
@@ -1411,6 +1681,7 @@ class LearningStore:
             "last_used_at": last_used_at,
             "measured_utility": float(r["measured_utility"] or 0.0) if "measured_utility" in rkeys else 0.0,
             "validity_status": str(r["validity_status"] or "valid") if "validity_status" in rkeys else "valid",
+            "disable_reason_tr": str(r["disable_reason_tr"] or "") if "disable_reason_tr" in rkeys else "",
             "half_life_days": float(r["half_life_days"]),
             "last_verified_at": float(r["last_verified_at"]),
             "valid_from": r["valid_from"],
@@ -1646,12 +1917,21 @@ class LearningStore:
     # ---- Real Measured Impact Metrics (Zero Fabrication) ----
 
     def compute_impact_metrics(self) -> dict[str, Any]:
-        """Compute strictly real, measured speed / error-prevention / quota-saving / screenshot-reduction metrics."""
+        """Compute strictly honest, equivalent speed / first-try / quota-saving metrics.
+
+        - NEVER compares `recovered_success` against `first_attempt_success`.
+        - NEVER suppresses negative or zero speed deltas (`if avg_cold > avg_learned:` removed).
+        - Uses `compute_measurable_impact(min_samples_per_group=5)` for episode A/B comparisons and
+          refuses to claim a definitive speed percentage when `sufficient_sample` is False.
+        """
         with self._lock:
             dp_rows = self._conn.execute(
                 "SELECT app_id, action_kind, method_tier, success_count, ewma_latency_ms, screenshots_ema "
                 "FROM desktop_method_profiles WHERE success_count >= 1"
             ).fetchall()
+            ep_cols = {
+                r["name"] for r in self._conn.execute("PRAGMA table_info(learning_episodes)").fetchall()
+            }
             ep_rows = self._conn.execute(
                 "SELECT outcome_class, domain_tags_json, applied_lesson_ids_json, applied_skill_slugs_json, "
                 "superseded_failures_json, user_corrected, duration_ms, tool_calls_count, screenshots_count "
@@ -1664,8 +1944,8 @@ class LearningStore:
                 (r["method_tier"], float(r["ewma_latency_ms"]), float(r["screenshots_ema"] or 0.0))
             )
 
-        speed_deltas_ms: list[float] = []
-        speed_ratios: list[float] = []
+        dp_speed_deltas_ms: list[float] = []
+        dp_speed_ratios: list[float] = []
         saved_screenshots_dp = 0.0
         for _key, tiers in grouped_dp.items():
             if len(tiers) >= 2:
@@ -1673,91 +1953,131 @@ class LearningStore:
                 if len(lats) >= 2 and max(lats) > min(lats):
                     slowest = max(lats)
                     fastest = min(lats)
-                    speed_deltas_ms.append(slowest - fastest)
-                    speed_ratios.append((slowest - fastest) / slowest)
+                    dp_speed_deltas_ms.append(slowest - fastest)
+                    dp_speed_ratios.append((slowest - fastest) / slowest)
                 shots = [t[2] for t in tiers]
                 if max(shots) > min(shots):
                     saved_screenshots_dp += max(shots) - min(shots)
 
-        recovery_durs: list[int] = []
-        cold_durs_by_domain: dict[str, list[int]] = {}
-        learned_durs_by_domain: dict[str, list[int]] = {}
-        learned_fast_durs: list[int] = []
-        recovery_shots: list[int] = []
-        learned_shots: list[int] = []
         first_try_with_lesson = 0
         cold_steps: dict[str, list[int]] = {}
         learned_steps: dict[str, list[int]] = {}
-
         for r in ep_rows:
-            oc = str(r["outcome_class"])
-            dur = int(r["duration_ms"] or 0)
-            shots = int(r["screenshots_count"] or 0)
+            oc = str(r["outcome_class"] or "")
+            if oc in NON_TERMINAL_OUTCOME_CLASSES:
+                continue
+            corrected = bool(int(r["user_corrected"] or 0))
             applied = json.loads(r["applied_lesson_ids_json"] or "[]")
             applied_sk = json.loads(r["applied_skill_slugs_json"] or "[]")
             tags = json.loads(r["domain_tags_json"] or "[]") if "domain_tags_json" in r.keys() else []
             dom_key = str(tags[0]) if tags else "general"
-            if oc == "recovered_success":
-                if dur > 0:
-                    recovery_durs.append(dur)
-                recovery_shots.append(shots)
-            elif oc == "first_attempt_success" and not (applied or applied_sk):
+            if oc == "first_attempt_success" and not corrected and not (applied or applied_sk):
                 cold_steps.setdefault(dom_key, []).append(int(r["tool_calls_count"] or 0))
-                if dur > 0:
-                    cold_durs_by_domain.setdefault(dom_key, []).append(dur)
-            if (applied or applied_sk) and oc == "first_attempt_success" and not int(r["user_corrected"]):
-                # A first-try success with a lesson is a fact; that an error was prevented is not measurable.
+            if (applied or applied_sk) and oc == "first_attempt_success" and not corrected:
                 first_try_with_lesson += 1
                 learned_steps.setdefault(dom_key, []).append(int(r["tool_calls_count"] or 0))
-                if dur > 0:
-                    learned_fast_durs.append(dur)
-                    learned_durs_by_domain.setdefault(dom_key, []).append(dur)
-                learned_shots.append(shots)
 
-        if not speed_deltas_ms and recovery_durs and learned_fast_durs:
-            avg_cold = sum(recovery_durs) / len(recovery_durs)
-            avg_learned = sum(learned_fast_durs) / len(learned_fast_durs)
-            if avg_cold > avg_learned:
-                speed_deltas_ms.append(avg_cold - avg_learned)
-                speed_ratios.append((avg_cold - avg_learned) / avg_cold)
+        # Use full equivalent A/B engine when running on a real LearningStore schema
+        measurable: dict[str, Any] | None = None
+        has_full_schema = {"provider", "model_id", "input_tokens", "cached_input_tokens", "output_tokens"} <= ep_cols
+        if has_full_schema and hasattr(self, "compute_measurable_impact"):
+            try:
+                measurable = self.compute_measurable_impact(min_samples_per_group=MIN_RELIABLE_AB_SAMPLES)
+            except Exception:
+                measurable = None
 
-        if not speed_deltas_ms:
-            for dom, l_durs in learned_durs_by_domain.items():
-                c_durs = cold_durs_by_domain.get(dom)
-                if c_durs and l_durs:
-                    avg_c = sum(c_durs) / len(c_durs)
-                    avg_l = sum(l_durs) / len(l_durs)
-                    if avg_c > avg_l:
-                        speed_deltas_ms.append(avg_c - avg_l)
-                        speed_ratios.append((avg_c - avg_l) / avg_c)
+        sufficient_sample = False
+        comparison_sample_count = 0
+        speed_measured = False
+        avg_saved_ms = 0.0
+        avg_pct: float | None = None
+        speed_samples = 0
+        speed_display_value = ""
+        speed_display_detail = "Yeterli eşdeğer karşılaştırma verisi henüz yok"
 
-        if saved_screenshots_dp <= 0 and recovery_shots and learned_shots:
-            diff_sh = (sum(recovery_shots) / len(recovery_shots)) - (sum(learned_shots) / len(learned_shots))
-            if diff_sh > 0:
-                saved_screenshots_dp = diff_sh
+        if dp_speed_deltas_ms:
+            speed_measured = True
+            sufficient_sample = True
+            speed_samples = len(dp_speed_deltas_ms)
+            comparison_sample_count = speed_samples
+            avg_saved_ms = sum(dp_speed_deltas_ms) / speed_samples
+            avg_pct = (sum(dp_speed_ratios) / speed_samples) * 100.0
+            speed_display_value = f"%{round(avg_pct)} daha hızlı"
+            speed_display_detail = f"Ortalama {avg_saved_ms / 1000.0:.2f} sn kazanç ({speed_samples} katman karşılaştırması)"
+        elif measurable is not None:
+            sufficient_sample = bool(measurable.get("sufficient_sample"))
+            comparison_sample_count = int(measurable.get("comparison_sample_count") or 0)
+            dur_pct = measurable.get("duration_saved_pct")
+            dur_ms = measurable.get("duration_saved_ms")
+            if sufficient_sample and dur_pct is not None and dur_ms is not None:
+                speed_measured = True
+                speed_samples = len(measurable.get("comparisons") or [])
+                avg_saved_ms = float(dur_ms)
+                avg_pct = float(dur_pct)
+                if avg_pct > 0.05:
+                    speed_display_value = f"%{round(avg_pct)} daha hızlı"
+                    speed_display_detail = (
+                        f"Medyan {avg_saved_ms / 1000.0:.2f} sn kazanç "
+                        f"({comparison_sample_count} eşdeğer örneklem)"
+                    )
+                elif avg_pct < -0.05:
+                    speed_display_value = f"%{abs(round(avg_pct))} daha yavaş"
+                    speed_display_detail = (
+                        f"Medyan {abs(avg_saved_ms) / 1000.0:.2f} sn artış "
+                        f"({comparison_sample_count} eşdeğer örneklem)"
+                    )
+                else:
+                    speed_display_value = "%0 (fark yok)"
+                    speed_display_detail = f"Eşdeğer görevlerde süre farkı yok ({comparison_sample_count} örneklem)"
+            else:
+                speed_measured = False
+                avg_pct = None
+                speed_display_value = ""
+                speed_display_detail = "Yeterli eşdeğer karşılaştırma verisi henüz yok"
 
-        # Fewer tool calls count as saved only against unaided tasks of the same kind.
-        step_deltas = [sum(cold_steps[d]) / len(cold_steps[d]) - sum(v) / len(v)
-                       for d, v in learned_steps.items() if len(v) >= 2 and len(cold_steps.get(d, ())) >= 2]
-        saved_steps = round(max(0.0, sum(step_deltas) / len(step_deltas)), 1) if step_deltas else 0.0
+        # Tool call delta: prefer reliable measurable A/B on full schema; keep minimal schema contract for unit stubs
+        if measurable is not None:
+            raw_tool_saved = measurable.get("tool_calls_saved")
+            saved_steps = round(float(raw_tool_saved), 1) if (sufficient_sample and raw_tool_saved is not None) else 0.0
+        else:
+            step_deltas = [
+                sum(cold_steps[d]) / len(cold_steps[d]) - sum(v) / len(v)
+                for d, v in learned_steps.items()
+                if len(v) >= 2 and len(cold_steps.get(d, ())) >= 2
+            ]
+            saved_steps = round(sum(step_deltas) / len(step_deltas), 1) if step_deltas else 0.0
 
-        speed_measured = len(speed_deltas_ms) > 0
-        avg_saved_ms = (sum(speed_deltas_ms) / len(speed_deltas_ms)) if speed_measured else 0.0
-        avg_pct = (sum(speed_ratios) / len(speed_ratios)) * 100.0 if speed_measured else 0.0
         shots_saved = round(saved_screenshots_dp, 1)
+        quota_measured = (saved_steps != 0.0) or (shots_saved > 0.0)
+        if saved_steps > 0 and shots_saved > 0:
+            quota_val = f"{saved_steps:g} az adım · {shots_saved:g} az ekran görüntüsü"
+        elif saved_steps > 0:
+            quota_val = f"{saved_steps:g} az adım"
+        elif saved_steps < 0:
+            quota_val = f"{abs(saved_steps):g} fazla adım"
+        elif shots_saved > 0:
+            quota_val = f"{shots_saved:g} az ekran görüntüsü"
+        else:
+            quota_val = ""
 
         return {
-            "any_measured": bool(speed_measured or first_try_with_lesson > 0 or saved_steps > 0 or shots_saved > 0),
+            "any_measured": bool(speed_measured or first_try_with_lesson > 0 or quota_measured),
+            "sufficient_sample": sufficient_sample,
+            "comparison_sample_count": comparison_sample_count,
+            "message_tr": (
+                speed_display_detail
+                if sufficient_sample
+                else "Yeterli eşdeğer karşılaştırma verisi henüz yok"
+            ),
             "speed_gain": {
                 "measured": speed_measured,
-                "samples": len(speed_deltas_ms),
-                "avg_saved_ms": round(avg_saved_ms, 1),
-                "avg_faster_pct": round(avg_pct, 1),
-                "display_value": f"%{round(avg_pct)} daha hızlı" if speed_measured else "",
-                "display_detail": (
-                    f"Ortalama {avg_saved_ms / 1000.0:.2f} sn kazanç ({len(speed_deltas_ms)} karşılaştırma)"
-                    if speed_measured else ""
-                ),
+                "sufficient_sample": sufficient_sample,
+                "samples": speed_samples,
+                "comparison_sample_count": comparison_sample_count,
+                "avg_saved_ms": round(avg_saved_ms, 1) if speed_measured else None,
+                "avg_faster_pct": round(avg_pct, 1) if avg_pct is not None else None,
+                "display_value": speed_display_value,
+                "display_detail": speed_display_detail,
             },
             "error_prevention": {
                 "measured": first_try_with_lesson > 0,
@@ -1769,22 +2089,14 @@ class LearningStore:
                 ),
             },
             "quota_saving": {
-                "measured": saved_steps > 0 or shots_saved > 0,
+                "measured": quota_measured,
                 "avoided_steps": saved_steps,
                 "saved_screenshots": shots_saved,
                 "extra_learning_tokens": 0,
-                "display_value": (
-                    f"{saved_steps:g} az adım · {shots_saved:g} az ekran görüntüsü"
-                    if (saved_steps > 0 and shots_saved > 0)
-                    else (
-                        f"{saved_steps:g} az adım"
-                        if saved_steps > 0
-                        else (f"{shots_saved:g} az ekran görüntüsü" if shots_saved > 0 else "")
-                    )
-                ),
+                "display_value": quota_val,
                 "display_detail": (
-                    "Benzer görevlerin ortalamasına göre"
-                    if (saved_steps > 0 or shots_saved > 0) else ""
+                    "Eşdeğer görev karşılaştırmasına göre"
+                    if quota_measured else "Yeterli eşdeğer karşılaştırma verisi henüz yok"
                 ),
             },
         }
@@ -1802,7 +2114,8 @@ class LearningStore:
                 """
                 SELECT id, provider, model_id, goal_signature, domain_tags_json,
                        outcome_class, verified, user_corrected, duration_ms,
-                       tool_calls_count, input_tokens, cached_input_tokens, output_tokens, created_at
+                       tool_calls_count, input_tokens, cached_input_tokens, uncached_input_tokens,
+                       output_tokens, denied_calls_count, created_at
                 FROM learning_episodes
                 WHERE instr(applied_lesson_ids_json, ?) > 0
                 ORDER BY created_at DESC
@@ -1812,9 +2125,13 @@ class LearningStore:
             ).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
-            in_tok = int(r["input_tokens"] or 0)
-            cached_tok = int(r["cached_input_tokens"] or 0)
-            out_tok = int(r["output_tokens"] or 0)
+            tn = normalize_episode_tokens(
+                provider=str(r["provider"] or ""),
+                input_tokens=int(r["input_tokens"] or 0),
+                cached_input_tokens=int(r["cached_input_tokens"] or 0),
+                uncached_input_tokens=int(r["uncached_input_tokens"] or 0),
+                output_tokens=int(r["output_tokens"] or 0),
+            )
             out.append({
                 "episode_id": r["id"],
                 "provider": r["provider"],
@@ -1824,24 +2141,28 @@ class LearningStore:
                 "outcome_class": r["outcome_class"],
                 "verified": bool(r["verified"]),
                 "user_corrected": bool(r["user_corrected"]),
+                "denied_calls_count": int(r["denied_calls_count"] or 0),
                 "duration_ms": int(r["duration_ms"] or 0),
                 "tool_calls_count": int(r["tool_calls_count"] or 0),
-                "input_tokens": in_tok,
-                "cached_tokens": cached_tok,
-                "output_tokens": out_tok,
-                "total_tokens": in_tok + out_tok,
+                "input_tokens": tn["input_tokens"],
+                "cached_input_tokens": tn["cached_input_tokens"],
+                "cached_tokens": tn["cached_input_tokens"],
+                "uncached_input_tokens": tn["uncached_input_tokens"],
+                "output_tokens": tn["output_tokens"],
+                "total_tokens": tn["effective_tokens"],
                 "created_at": float(r["created_at"] or 0.0),
             })
         return out
 
     def get_lessons_usage_summary(self) -> dict[str, dict[str, Any]]:
-        """Aggregate real episode usage, success/failure counts, duration, and token stats per lesson_id."""
+        """Aggregate real episode usage, success/failure counts, duration, and provider-normalized token stats per lesson_id."""
         with self._lock:
             ep_rows = self._conn.execute(
                 """
                 SELECT id, provider, model_id, goal_signature, applied_lesson_ids_json,
                        outcome_class, verified, user_corrected, duration_ms,
-                       tool_calls_count, input_tokens, cached_input_tokens, output_tokens, created_at
+                       tool_calls_count, input_tokens, cached_input_tokens, uncached_input_tokens,
+                       output_tokens, denied_calls_count, created_at
                 FROM learning_episodes
                 WHERE applied_lesson_ids_json <> '[]' AND applied_lesson_ids_json <> ''
                 ORDER BY created_at DESC
@@ -1856,24 +2177,42 @@ class LearningStore:
             if not isinstance(lids, list) or not lids:
                 continue
             oc = str(r["outcome_class"] or "")
-            is_succ = oc in ("first_attempt_success", "recovered_success") and not int(r["user_corrected"] or 0)
-            is_fail = oc in ("failed", "partial") or bool(int(r["user_corrected"] or 0))
+            denied_cnt = int(r["denied_calls_count"] or 0)
+            corrected = bool(int(r["user_corrected"] or 0))
+            is_non_terminal = (oc in NON_TERMINAL_OUTCOME_CLASSES) or (denied_cnt > 0 and not corrected)
+            if corrected:
+                is_succ = False
+                is_fail = True
+            elif is_non_terminal:
+                is_succ = False
+                is_fail = False
+            else:
+                is_succ = oc in ("first_attempt_success", "recovered_success")
+                is_fail = oc in ("failed", "partial")
             dur_ms = int(r["duration_ms"] or 0)
-            in_tok = int(r["input_tokens"] or 0)
-            cached_tok = int(r["cached_input_tokens"] or 0)
-            out_tok = int(r["output_tokens"] or 0)
-            tot_tok = in_tok + out_tok
+            tn = normalize_episode_tokens(
+                provider=str(r["provider"] or ""),
+                input_tokens=int(r["input_tokens"] or 0),
+                cached_input_tokens=int(r["cached_input_tokens"] or 0),
+                uncached_input_tokens=int(r["uncached_input_tokens"] or 0),
+                output_tokens=int(r["output_tokens"] or 0),
+            )
+            eff_tok = tn["effective_tokens"]
+            cached_tok = tn["cached_input_tokens"]
+            uncached_tok = tn["uncached_input_tokens"]
             created_at = float(r["created_at"] or 0.0)
             for raw_lid in dict.fromkeys(str(x) for x in lids if str(x).strip()):
                 entry = agg.setdefault(raw_lid, {
                     "episode_usage_count": 0,
                     "episode_success_count": 0,
                     "episode_failure_count": 0,
+                    "excluded_non_terminal_count": 0,
                     "duration_sum_ms": 0,
                     "duration_samples": 0,
                     "token_sum": 0,
                     "token_samples": 0,
                     "cached_token_sum": 0,
+                    "uncached_token_sum": 0,
                     "last_episode_at": 0.0,
                     "used_tasks": [],
                 })
@@ -1882,13 +2221,16 @@ class LearningStore:
                     entry["episode_success_count"] += 1
                 elif is_fail:
                     entry["episode_failure_count"] += 1
-                if dur_ms > 0:
+                elif is_non_terminal:
+                    entry["excluded_non_terminal_count"] += 1
+                if dur_ms > 0 and not is_non_terminal:
                     entry["duration_sum_ms"] += dur_ms
                     entry["duration_samples"] += 1
-                if tot_tok > 0:
-                    entry["token_sum"] += tot_tok
+                if eff_tok > 0 and not is_non_terminal:
+                    entry["token_sum"] += eff_tok
                     entry["token_samples"] += 1
                     entry["cached_token_sum"] += cached_tok
+                    entry["uncached_token_sum"] += uncached_tok
                 if created_at > entry["last_episode_at"]:
                     entry["last_episode_at"] = created_at
                 if len(entry["used_tasks"]) < 5:
@@ -1899,7 +2241,9 @@ class LearningStore:
                         "model_id": r["model_id"],
                         "outcome_class": oc,
                         "duration_ms": dur_ms,
-                        "total_tokens": tot_tok,
+                        "total_tokens": eff_tok,
+                        "cached_input_tokens": cached_tok,
+                        "uncached_input_tokens": uncached_tok,
                         "created_at": created_at,
                     })
 
@@ -1910,10 +2254,12 @@ class LearningStore:
                 "episode_usage_count": e["episode_usage_count"],
                 "episode_success_count": e["episode_success_count"],
                 "episode_failure_count": e["episode_failure_count"],
+                "excluded_non_terminal_count": e["excluded_non_terminal_count"],
                 "episode_success_rate_pct": round((e["episode_success_count"] / decided) * 100.0, 1) if decided > 0 else None,
                 "avg_duration_ms": round(e["duration_sum_ms"] / e["duration_samples"], 1) if e["duration_samples"] > 0 else None,
                 "avg_tokens": round(e["token_sum"] / e["token_samples"], 1) if e["token_samples"] > 0 else None,
                 "avg_cached_tokens": round(e["cached_token_sum"] / e["token_samples"], 1) if e["token_samples"] > 0 else None,
+                "avg_uncached_tokens": round(e["uncached_token_sum"] / e["token_samples"], 1) if e["token_samples"] > 0 else None,
                 "last_episode_at": e["last_episode_at"],
                 "used_tasks": e["used_tasks"],
             }
@@ -2040,14 +2386,21 @@ class LearningStore:
     def compute_measurable_impact(
         self,
         *,
-        min_samples_per_group: int = 2,
+        min_samples_per_group: int = MIN_RELIABLE_AB_SAMPLES,
         stale_days: int = 30,
         now_ts: float | None = None,
     ) -> dict[str, Any]:
-        """Strictly measured before/after (A/B) comparison for equivalent task kind + model.
+        """Strictly measured before/after (A/B) comparison for equivalent (domain_key, provider, model_id).
 
-        NEVER fabricates improvement percentages or savings. When equivalent before/after data
-        is insufficient, returns `sufficient_data: False` and `None` for every percentage/delta.
+        - Uses `(domain_key, provider, model_id)` bucket keys (never mixes providers).
+        - Uses median per bucket and sample-weighted aggregation (never unweighted average of percentages).
+        - Requires `min_n >= 5` per group for `sufficient_sample=True`; never claims definitive percentages
+          when sample size is insufficient.
+        - Provider-normalized token accounting (`uncached_input_tokens + output_tokens`), reporting
+          `cached_input_tokens` and `uncached_input_tokens` separately.
+        - Separates non-terminal outcomes (`awaiting_approval`, `awaiting_authorization`,
+          `approval_pending`, `cancelled`, and `denied_calls_count > 0`) into `excluded_non_terminal_count`
+          instead of counting them as task failures; counts `user_corrected=1` strictly as failed/corrected.
         """
         min_n = max(1, int(min_samples_per_group))
         with self._lock:
@@ -2055,7 +2408,8 @@ class LearningStore:
                 """
                 SELECT provider, model_id, domain_tags_json, applied_lesson_ids_json, applied_skill_slugs_json,
                        outcome_class, verified, user_corrected, duration_ms, tool_calls_count,
-                       screenshots_count, input_tokens, cached_input_tokens, output_tokens
+                       screenshots_count, input_tokens, cached_input_tokens, uncached_input_tokens,
+                       output_tokens, denied_calls_count
                 FROM learning_episodes
                 """
             ).fetchall()
@@ -2074,39 +2428,63 @@ class LearningStore:
 
         stale_list = self.detect_stale_lessons(stale_days=stale_days, now_ts=now_ts)
 
-        # Group episodes by (domain_key, model_key) -> {"before": [...], "after": [...]}
-        buckets: dict[tuple[str, str], dict[str, list[dict[str, Any]]]] = {}
+        # Group terminal episodes by (domain_key, provider, model_id) -> {"before": [...], "after": [...]}
+        buckets: dict[tuple[str, str, str], dict[str, list[dict[str, Any]]]] = {}
         total_eps = len(ep_rows)
         verified_eps = 0
         succ_eps = 0
         decided_eps = 0
+        excluded_non_terminal_count = 0
+        user_corrected_count = 0
         tot_in_tok = 0
         tot_cached_tok = 0
+        tot_uncached_tok = 0
         tot_out_tok = 0
         dur_vals_all: list[int] = []
 
         for r in ep_rows:
-            oc = str(r["outcome_class"] or "")
+            oc = str(r["outcome_class"] or "").strip().lower()
             corrected = bool(int(r["user_corrected"] or 0))
             ver = bool(int(r["verified"] or 0))
-            if ver:
+            denied_cnt = int(r["denied_calls_count"] or 0)
+            if ver and not corrected:
                 verified_eps += 1
-            is_succ = oc in ("first_attempt_success", "recovered_success") and not corrected
-            if oc in ("first_attempt_success", "recovered_success", "failed", "partial"):
+
+            tn = normalize_episode_tokens(
+                provider=str(r["provider"] or ""),
+                input_tokens=int(r["input_tokens"] or 0),
+                cached_input_tokens=int(r["cached_input_tokens"] or 0),
+                uncached_input_tokens=int(r["uncached_input_tokens"] or 0),
+                output_tokens=int(r["output_tokens"] or 0),
+            )
+            tot_in_tok += tn["input_tokens"]
+            tot_cached_tok += tn["cached_input_tokens"]
+            tot_uncached_tok += tn["uncached_input_tokens"]
+            tot_out_tok += tn["output_tokens"]
+
+            # Separate non-terminal turns and policy denials from real task failure denominator
+            is_non_terminal = (oc in NON_TERMINAL_OUTCOME_CLASSES) or (denied_cnt > 0 and not corrected)
+            if is_non_terminal:
+                excluded_non_terminal_count += 1
+                continue
+
+            if corrected:
+                user_corrected_count += 1
+                is_succ = False
                 decided_eps += 1
+            elif oc in ("first_attempt_success", "recovered_success", "failed", "partial"):
+                decided_eps += 1
+                is_succ = oc in ("first_attempt_success", "recovered_success")
                 if is_succ:
                     succ_eps += 1
+            else:
+                excluded_non_terminal_count += 1
+                continue
 
             dur_ms = int(r["duration_ms"] or 0)
             if dur_ms > 0:
                 dur_vals_all.append(dur_ms)
             tools = int(r["tool_calls_count"] or 0)
-            in_tok = int(r["input_tokens"] or 0)
-            cached_tok = int(r["cached_input_tokens"] or 0)
-            out_tok = int(r["output_tokens"] or 0)
-            tot_in_tok += in_tok
-            tot_cached_tok += cached_tok
-            tot_out_tok += out_tok
 
             try:
                 tags = json.loads(r["domain_tags_json"] or "[]")
@@ -2131,113 +2509,155 @@ class LearningStore:
                 "model_id": model_id,
                 "duration_ms": dur_ms,
                 "tool_calls": tools,
-                "input_tokens": in_tok,
-                "cached_tokens": cached_tok,
-                "output_tokens": out_tok,
-                "total_tokens": in_tok + out_tok,
+                "input_tokens": tn["input_tokens"],
+                "cached_input_tokens": tn["cached_input_tokens"],
+                "uncached_input_tokens": tn["uncached_input_tokens"],
+                "output_tokens": tn["output_tokens"],
+                "effective_tokens": tn["effective_tokens"],
                 "succeeded": is_succ,
             }
-            grp = buckets.setdefault((domain_key, model_id), {"before": [], "after": []})
+            grp = buckets.setdefault((domain_key, provider, model_id), {"before": [], "after": []})
             grp["after" if has_learning else "before"].append(entry)
 
         comparisons: list[dict[str, Any]] = []
-        dur_pct_vals: list[float] = []
-        dur_ms_deltas: list[float] = []
-        tok_pct_vals: list[float] = []
-        tok_deltas: list[float] = []
-        tool_deltas: list[float] = []
-        succ_deltas: list[float] = []
+        weighted_dur_ms: list[tuple[float, int]] = []
+        weighted_dur_pct: list[tuple[float, int]] = []
+        weighted_tok_delta: list[tuple[float, int]] = []
+        weighted_tok_pct: list[tuple[float, int]] = []
+        weighted_tool_delta: list[tuple[float, int]] = []
+        weighted_succ_delta: list[tuple[float, int]] = []
 
-        for (dom_key, model_key), pair in sorted(buckets.items()):
+        def _weighted_avg(pairs: list[tuple[float, int]], *, digits: int = 1) -> float | None:
+            if not pairs:
+                return None
+            total_w = sum(w for _, w in pairs if w > 0)
+            if total_w <= 0:
+                return None
+            return round(sum(v * w for v, w in pairs if w > 0) / total_w, digits)
+
+        for (dom_key, prov_key, model_key), pair in sorted(buckets.items()):
             bef = pair["before"]
             aft = pair["after"]
             if len(bef) < min_n or len(aft) < min_n:
                 continue
 
+            pair_weight = min(len(bef), len(aft))
+            row_sufficient = len(bef) >= MIN_RELIABLE_AB_SAMPLES and len(aft) >= MIN_RELIABLE_AB_SAMPLES
+
             bef_durs = [x["duration_ms"] for x in bef if x["duration_ms"] > 0]
             aft_durs = [x["duration_ms"] for x in aft if x["duration_ms"] > 0]
-            bef_avg_dur = round(sum(bef_durs) / len(bef_durs), 1) if len(bef_durs) >= min_n else None
-            aft_avg_dur = round(sum(aft_durs) / len(aft_durs), 1) if len(aft_durs) >= min_n else None
+            bef_med_dur = round(float(statistics.median(bef_durs)), 1) if len(bef_durs) >= min_n else None
+            aft_med_dur = round(float(statistics.median(aft_durs)), 1) if len(aft_durs) >= min_n else None
             dur_delta_ms: float | None = None
             dur_saved_pct: float | None = None
-            if bef_avg_dur is not None and aft_avg_dur is not None and bef_avg_dur > 0:
-                dur_delta_ms = round(bef_avg_dur - aft_avg_dur, 1)
-                dur_saved_pct = round((dur_delta_ms / bef_avg_dur) * 100.0, 1)
-                dur_ms_deltas.append(dur_delta_ms)
-                dur_pct_vals.append(dur_saved_pct)
+            if bef_med_dur is not None and aft_med_dur is not None and bef_med_dur > 0:
+                dur_delta_ms = round(bef_med_dur - aft_med_dur, 1)
+                dur_saved_pct = round((dur_delta_ms / bef_med_dur) * 100.0, 1)
+                if row_sufficient:
+                    weighted_dur_ms.append((dur_delta_ms, pair_weight))
+                    weighted_dur_pct.append((dur_saved_pct, pair_weight))
 
-            bef_toks = [x["total_tokens"] for x in bef if x["total_tokens"] > 0]
-            aft_toks = [x["total_tokens"] for x in aft if x["total_tokens"] > 0]
-            bef_avg_tok = round(sum(bef_toks) / len(bef_toks), 1) if len(bef_toks) >= min_n else None
-            aft_avg_tok = round(sum(aft_toks) / len(aft_toks), 1) if len(aft_toks) >= min_n else None
+            bef_toks = [x["effective_tokens"] for x in bef if x["effective_tokens"] > 0]
+            aft_toks = [x["effective_tokens"] for x in aft if x["effective_tokens"] > 0]
+            bef_med_tok = round(float(statistics.median(bef_toks)), 1) if len(bef_toks) >= min_n else None
+            aft_med_tok = round(float(statistics.median(aft_toks)), 1) if len(aft_toks) >= min_n else None
+            bef_med_cached = round(float(statistics.median([x["cached_input_tokens"] for x in bef])), 1) if bef else None
+            aft_med_cached = round(float(statistics.median([x["cached_input_tokens"] for x in aft])), 1) if aft else None
+            bef_med_uncached = round(float(statistics.median([x["uncached_input_tokens"] for x in bef])), 1) if bef else None
+            aft_med_uncached = round(float(statistics.median([x["uncached_input_tokens"] for x in aft])), 1) if aft else None
             tok_delta: float | None = None
             tok_saved_pct: float | None = None
-            if bef_avg_tok is not None and aft_avg_tok is not None and bef_avg_tok > 0:
-                tok_delta = round(bef_avg_tok - aft_avg_tok, 1)
-                tok_saved_pct = round((tok_delta / bef_avg_tok) * 100.0, 1)
-                tok_deltas.append(tok_delta)
-                tok_pct_vals.append(tok_saved_pct)
+            if bef_med_tok is not None and aft_med_tok is not None and bef_med_tok > 0:
+                tok_delta = round(bef_med_tok - aft_med_tok, 1)
+                tok_saved_pct = round((tok_delta / bef_med_tok) * 100.0, 1)
+                if row_sufficient:
+                    weighted_tok_delta.append((tok_delta, pair_weight))
+                    weighted_tok_pct.append((tok_saved_pct, pair_weight))
 
-            bef_avg_tools = round(sum(x["tool_calls"] for x in bef) / len(bef), 2)
-            aft_avg_tools = round(sum(x["tool_calls"] for x in aft) / len(aft), 2)
-            tool_delta = round(bef_avg_tools - aft_avg_tools, 2)
-            tool_deltas.append(tool_delta)
+            bef_med_tools = round(float(statistics.median([x["tool_calls"] for x in bef])), 2)
+            aft_med_tools = round(float(statistics.median([x["tool_calls"] for x in aft])), 2)
+            tool_delta = round(bef_med_tools - aft_med_tools, 2)
+            if row_sufficient:
+                weighted_tool_delta.append((tool_delta, pair_weight))
 
             bef_succ_pct = round((sum(1 for x in bef if x["succeeded"]) / len(bef)) * 100.0, 1)
             aft_succ_pct = round((sum(1 for x in aft if x["succeeded"]) / len(aft)) * 100.0, 1)
             succ_delta_pp = round(aft_succ_pct - bef_succ_pct, 1)
-            succ_deltas.append(succ_delta_pp)
+            if row_sufficient:
+                weighted_succ_delta.append((succ_delta_pp, pair_weight))
 
             comparisons.append({
                 "domain_key": dom_key,
+                "provider": prov_key,
                 "model_id": model_key,
-                "provider": aft[0]["provider"],
                 "before_count": len(bef),
                 "after_count": len(aft),
-                "before_avg_duration_ms": bef_avg_dur,
-                "after_avg_duration_ms": aft_avg_dur,
-                "duration_saved_ms": dur_delta_ms,
-                "duration_saved_pct": dur_saved_pct,
-                "before_avg_tokens": bef_avg_tok,
-                "after_avg_tokens": aft_avg_tok,
-                "token_saved_count": tok_delta,
-                "token_saved_pct": tok_saved_pct,
-                "before_avg_tool_calls": bef_avg_tools,
-                "after_avg_tool_calls": aft_avg_tools,
-                "tool_calls_saved": tool_delta,
+                "sample_count": len(bef) + len(aft),
+                "sufficient_sample": row_sufficient,
+                "before_avg_duration_ms": bef_med_dur,
+                "after_avg_duration_ms": aft_med_dur,
+                "duration_saved_ms": dur_delta_ms if row_sufficient else None,
+                "duration_saved_pct": dur_saved_pct if row_sufficient else None,
+                "before_avg_tokens": bef_med_tok,
+                "after_avg_tokens": aft_med_tok,
+                "before_avg_cached_tokens": bef_med_cached,
+                "after_avg_cached_tokens": aft_med_cached,
+                "before_avg_uncached_tokens": bef_med_uncached,
+                "after_avg_uncached_tokens": aft_med_uncached,
+                "token_saved_count": tok_delta if row_sufficient else None,
+                "token_saved_pct": tok_saved_pct if row_sufficient else None,
+                "before_avg_tool_calls": bef_med_tools,
+                "after_avg_tool_calls": aft_med_tools,
+                "tool_calls_saved": tool_delta if row_sufficient else None,
                 "before_success_rate_pct": bef_succ_pct,
                 "after_success_rate_pct": aft_succ_pct,
-                "success_rate_delta_pp": succ_delta_pp,
+                "success_rate_delta_pp": succ_delta_pp if row_sufficient else None,
             })
 
-        sufficient = len(comparisons) > 0
+        comparison_sample_count = sum(int(c["sample_count"]) for c in comparisons)
+        sufficient_sample = any(bool(c["sufficient_sample"]) for c in comparisons)
+        sufficient = sufficient_sample
         overall_succ_pct = round((succ_eps / decided_eps) * 100.0, 1) if decided_eps > 0 else None
-        avg_ep_dur = round(sum(dur_vals_all) / len(dur_vals_all), 1) if dur_vals_all else None
+        avg_ep_dur = round(float(statistics.median(dur_vals_all)), 1) if dur_vals_all else None
 
         return {
             "sufficient_data": sufficient,
+            "sufficient_sample": sufficient_sample,
+            "comparison_sample_count": comparison_sample_count,
             "min_samples_per_group": min_n,
+            "min_reliable_samples": MIN_RELIABLE_AB_SAMPLES,
             "message_tr": (
-                f"{len(comparisons)} eşdeğer görev/model grubunda gerçek önce/sonra ölçümü karşılaştırıldı."
-                if sufficient
+                f"{sum(1 for c in comparisons if c['sufficient_sample'])} eşdeğer görev/sağlayıcı/model grubunda "
+                f"gerçek önce/sonra ölçümü karşılaştırıldı ({comparison_sample_count} örneklem)."
+                if sufficient_sample
                 else "Yeterli karşılaştırma verisi henüz oluşmadı"
             ),
-            "duration_saved_ms": round(sum(dur_ms_deltas) / len(dur_ms_deltas), 1) if dur_ms_deltas else None,
-            "duration_saved_pct": round(sum(dur_pct_vals) / len(dur_pct_vals), 1) if dur_pct_vals else None,
-            "token_saved_count": round(sum(tok_deltas) / len(tok_deltas), 1) if tok_deltas else None,
-            "token_saved_pct": round(sum(tok_pct_vals) / len(tok_pct_vals), 1) if tok_pct_vals else None,
-            "tool_calls_saved": round(sum(tool_deltas) / len(tool_deltas), 2) if tool_deltas else None,
-            "success_rate_delta_pp": round(sum(succ_deltas) / len(succ_deltas), 1) if succ_deltas else None,
+            "sufficient_sample_message_tr": (
+                f"{comparison_sample_count} eşdeğer örneklemle doğrulandı."
+                if sufficient_sample
+                else "Yeterli eşdeğer karşılaştırma verisi henüz yok"
+            ),
+            "duration_saved_ms": _weighted_avg(weighted_dur_ms, digits=1) if sufficient_sample else None,
+            "duration_saved_pct": _weighted_avg(weighted_dur_pct, digits=1) if sufficient_sample else None,
+            "token_saved_count": _weighted_avg(weighted_tok_delta, digits=1) if sufficient_sample else None,
+            "token_saved_pct": _weighted_avg(weighted_tok_pct, digits=1) if sufficient_sample else None,
+            "tool_calls_saved": _weighted_avg(weighted_tool_delta, digits=2) if sufficient_sample else None,
+            "success_rate_delta_pp": _weighted_avg(weighted_succ_delta, digits=1) if sufficient_sample else None,
             "comparisons": comparisons,
             "total_episodes": total_eps,
             "verified_episodes": verified_eps,
             "overall_success_count": succ_eps,
             "overall_decided_count": decided_eps,
+            "excluded_non_terminal_count": excluded_non_terminal_count,
+            "user_corrected_count": user_corrected_count,
             "overall_success_rate_pct": overall_succ_pct,
             "avg_episode_duration_ms": avg_ep_dur,
             "total_input_tokens": tot_in_tok,
             "total_cached_tokens": tot_cached_tok,
+            "total_cached_input_tokens": tot_cached_tok,
+            "total_uncached_input_tokens": tot_uncached_tok,
             "total_output_tokens": tot_out_tok,
+            "total_effective_tokens": tot_uncached_tok + tot_out_tok,
             "lessons_active": les_active,
             "lessons_disabled": les_disabled,
             "lessons_used": les_used,

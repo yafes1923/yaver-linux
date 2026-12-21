@@ -24,7 +24,7 @@ import time
 from typing import Any
 
 from .store import DEFAULT_SETTINGS, LearningStore, fademem_confidence
-from .turkish_nlp import build_fts_search_text, normalize_turkish_text, turkish_light_stem
+from .turkish_nlp import _TR_STOPWORDS, build_fts_search_text, normalize_turkish_text, turkish_light_stem
 
 
 CADENCE_INTERVAL_S: dict[str, float] = {
@@ -36,8 +36,14 @@ CADENCE_INTERVAL_S: dict[str, float] = {
 
 def _stem_set(text: str) -> set[str]:
     norm = normalize_turkish_text(text)
-    tokens = [turkish_light_stem(tok) for tok in norm.split() if len(tok) >= 3]
-    return {t for t in tokens if len(t) >= 3}
+    out: set[str] = set()
+    for tok in norm.split():
+        if len(tok) < 3 or tok in _TR_STOPWORDS:
+            continue
+        st = turkish_light_stem(tok)
+        if len(st) >= 3 and st not in _TR_STOPWORDS:
+            out.add(st)
+    return out
 
 
 def _jaccard(a: set[str], b: set[str]) -> float:
@@ -188,7 +194,8 @@ class LearningMaintenanceEngine:
         return due
 
     def merge_similar_lessons(self, *, now_ts: float | None = None, threshold: float = 0.72) -> int:
-        """Merge near-duplicate active/candidate lessons in the same kind instead of keeping duplicates."""
+        """Merge near-duplicate active/candidate lessons (`Jaccard >= threshold`, including different domain
+        prefixes) while strictly preserving pinned and user-protected lessons."""
         now = float(now_ts if now_ts is not None else time.time())
         with self.store._lock:
             rows = [
@@ -200,6 +207,7 @@ class LearningMaintenanceEngine:
         if len(rows) < 2:
             return 0
         stems = {r["id"]: _stem_set(f"{r.get('title_tr', '')} {r.get('lesson_tr', '')}") for r in rows}
+        body_stems = {r["id"]: _stem_set(str(r.get("lesson_tr") or "")) for r in rows}
         consumed: set[str] = set()
         merged_count = 0
 
@@ -216,23 +224,26 @@ class LearningMaintenanceEngine:
                     continue
                 if dup.get("kind") != keeper.get("kind"):
                     continue
-                k_scope = str(keeper.get("scope_key") or "").strip()
-                d_scope = str(dup.get("scope_key") or "").strip()
-                # Never archive a pinned/user_confirmed lesson into a lower-trust auto lesson
-                if _is_protected_lesson(dup) and not _is_protected_lesson(keeper):
+                # Never touch pinned or user-protected lessons as merge victims
+                if _is_protected_lesson(dup):
                     continue
-                sim = _jaccard(k_stems, stems[did])
+                k_scope = str(keeper.get("scope_key") or "").strip().casefold()
+                d_scope = str(dup.get("scope_key") or "").strip().casefold()
+                sim_full = _jaccard(k_stems, stems[did])
+                sim_body = _jaccard(body_stems[kid], body_stems[did])
+                sim = max(sim_full, sim_body)
                 same_norm = normalize_turkish_text(dup.get("lesson_tr", "")) == normalize_turkish_text(keeper.get("lesson_tr", ""))
-                # Two distinct protected user preferences are only merged if their normalized text is identical
-                if _is_protected_lesson(dup) and _is_protected_lesson(keeper) and not same_norm:
-                    continue
                 same_scope = bool(k_scope and k_scope == d_scope)
                 if k_scope and d_scope and not same_scope:
-                    # Distinct scopes only merge when truly near-identical in the same domain and not app/version-pinned
-                    k_dom = k_scope.split(":", 1)[0]
-                    d_dom = d_scope.split(":", 1)[0]
-                    has_compat = bool(str(keeper.get("app_version_compat") or "").strip() or str(dup.get("app_version_compat") or "").strip())
-                    if k_dom != d_dom or has_compat or sim < 0.80 or k_dom in ("desktop", "misc", "general"):
+                    # Keep distinct per-app scopes separate (e.g. app:kcalc vs app:dolphin) and respect version locks
+                    if k_scope.startswith("app:") and d_scope.startswith("app:"):
+                        continue
+                    k_compat = str(keeper.get("app_version_compat") or "").strip()
+                    d_compat = str(dup.get("app_version_compat") or "").strip()
+                    if k_compat and d_compat and k_compat != d_compat:
+                        continue
+                    # Different domain prefixes merge when normalized token Jaccard >= threshold (default 0.72) or exact norm match
+                    if not (same_norm or sim >= threshold):
                         continue
                 k_rel = float(keeper.get("alpha") or 2.0) / max(1.0, float(keeper.get("alpha") or 2.0) + float(keeper.get("beta") or 1.0))
                 d_rel = float(dup.get("alpha") or 2.0) / max(1.0, float(dup.get("alpha") or 2.0) + float(dup.get("beta") or 1.0))
@@ -345,6 +356,10 @@ class LearningMaintenanceEngine:
                         return True
             return False
 
+        # 0. Automatically disable non-protected lessons with low real success rate (>=5 uses, <40% success)
+        low_succ_disabled = self.store.auto_disable_low_success_lessons(now_ts=now_ts)
+        disabled += len(low_succ_disabled)
+
         with self.store._lock:
             with self.store._conn:
                 # 1. Disable demonstrably disproven non-protected active/candidate lessons
@@ -362,6 +377,7 @@ class LearningMaintenanceEngine:
                     if b >= 3.0 and conf < 0.35:
                         self.store._conn.execute(
                             "UPDATE learned_lessons SET status='deprecated', validity_status='disproven', "
+                            "disable_reason_tr='Tekrarlayan çelişkili veya başarısız denemeler nedeniyle devre dışı bırakıldı.', "
                             "archived_reason='yanlis_kanitlandi', updated_at=? WHERE id=?",
                             (now_ts, r["id"]),
                         )

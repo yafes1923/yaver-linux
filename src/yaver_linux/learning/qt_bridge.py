@@ -11,7 +11,7 @@ from PySide6.QtCore import Property, QObject, QTimer, Qt, Signal, Slot
 from ..desktop_notifications import desktop_side_effects_allowed
 from ..plain_turkish import humanize_error, humanize_workload
 from .desktop_profiler import DesktopMethodProfiler, METHOD_LABELS_TR
-from .guardian_profiler import GuardianBehaviorProfiler, detect_active_workload
+from .guardian_profiler import GuardianBehaviorProfiler, detect_active_workload, workload_label_tr
 from .observation import LearningObservationTracker
 from .presenter import (
     MIN_DESKTOP_PROFILE_SAMPLES,
@@ -412,16 +412,31 @@ class LearningCenterBridge(QObject):
         guardian_out: list[dict[str, Any]] = []
         for g in self.guardian_profiler.list_profiles():
             m_label, unit = _METRIC_LABELS.get(str(g["metric_key"]), (str(g["metric_key"]), ""))
-            w_label = humanize_workload(str(g["workload_mode"]))
+            w_label = workload_label_tr(str(g["workload_mode"]))
             sample_cnt = int(g["sample_count"])
             min_s = int(g.get("min_samples", MIN_GUARDIAN_BASELINE_SAMPLES))
             drift = bool(g["drift_flagged"])
             ready = bool(g.get("ready", sample_cnt >= min_s and not drift))
 
             if drift:
-                normal_tr = "Anormal artış algılandı — öğrenme durduruldu"
-                status_tone = "danger"
-                progress_tr = f"Beklenmeyen sürekli yükselme nedeniyle profil donduruldu · {sample_cnt} ölçüm · {fmt_ts_tr(g['updated_at'])}"
+                normal_tr = "Yalnız bu profil duraklatıldı (genel öğrenme etkin)"
+                status_tone = "warning"
+                med_val = float(g["median_val"])
+                anch_val = float(g["frozen_anchor_val"])
+                rem_s = float(g.get("cooldown_remaining_s") or 0.0)
+                rem_h = max(1, int(round(rem_s / 3600.0))) if rem_s > 0 else 0
+                drift_reason = str(g.get("drift_reason_tr") or "").strip()
+                cause_txt = (
+                    drift_reason
+                    if drift_reason
+                    else f"{w_label} modunda {m_label.lower()} ölçümü ~{anch_val:.1f}{unit} temelinden ~{med_val:.1f}{unit} düzeyine sürekli yükseldi."
+                )
+                resume_txt = (
+                    f"Yaklaşık {rem_h} saat sonra otomatik yeniden değerlendirilir veya bu profili tekil sıfırlayarak hemen devam ettirebilirsiniz."
+                    if rem_h > 0
+                    else "Bir sonraki temiz ölçümde otomatik yeniden değerlendirilir veya bu profili tekil sıfırlayarak hemen devam ettirebilirsiniz."
+                )
+                progress_tr = f"{cause_txt} {resume_txt} ({sample_cnt} ölçüm · {fmt_ts_tr(g['updated_at'])})"
             elif not ready:
                 normal_tr = "Öğrenme devam ediyor"
                 status_tone = "muted"
@@ -1123,6 +1138,26 @@ class LearningCenterBridge(QObject):
             "Arşivlenen ders yeniden etkinleştirildi." if ok else "Ders yeniden etkinleştirilemedi.",
             "success" if ok else "warning",
         )
+
+    @Slot(str, str)
+    def resetSingleGuardianProfile(self, workload_mode: str, metric_key: str) -> None:
+        try:
+            self.store.backup("before-single-guardian-profile-reset")
+        except (OSError, sqlite3.Error):
+            self._set_status("Yedek alınamadı; profil sıfırlanmadı.", "error")
+            return
+        ok = self.guardian_profiler.reset_single_profile(workload_mode, metric_key)
+        self._cache_refresh()
+        self.changed.emit()
+        if ok:
+            m_label, _ = _METRIC_LABELS.get(str(metric_key), (str(metric_key), ""))
+            w_label = workload_label_tr(str(workload_mode))
+            self._set_status(
+                f"«{w_label} · {m_label}» profili sıfırlandı; yeni ölçümlerle öğrenmeye devam edecek.",
+                "success",
+            )
+        else:
+            self._set_status("Sıfırlanacak eşleşen donanım profili bulunamadı.", "warning")
 
     @Slot()
     def resetGuardianProfiles(self) -> None:

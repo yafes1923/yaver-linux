@@ -94,12 +94,20 @@ def _paired_alternative(records, failed, verified, *, is_read_only=None) -> str:
 _CONTINUATION_PROMPT_RE = re.compile(
     r"(?i)(?:otonom\s+düzeltme|eksik\s+kriter|tamamlama\s+turu|kalan\s+ölçüt|önceki\s+turda\s+tamamlanmayan)"
 )
+_EXPLICIT_PREV_CORRECTION_RE = re.compile(
+    r"(?:^(?:hayır|hayir|yanlış|yanlis|düzeltme|duzeltme|öyle\s+değil|oyle\s+degil|böyle\s+yapma|boyle\s+yapma)\b"
+    r"|\bdoğrusu\s*[:\-]|\bdüzelt(?:me)?\s*[:\-])",
+    re.I,
+)
 _FAMILY_QUERY_CUES: tuple[tuple[str, frozenset[str]], ...] = (
-    ("web.", frozenset({"arastir", "internet", "web", "kaynak", "haber", "rapor", "video", "sayfa", "guncel"})),
-    ("research.", frozenset({"arastir", "internet", "web", "kaynak", "haber", "rapor", "surum"})),
-    ("desktop.", frozenset({"pencere", "ekran", "tikla", "uygulama", "masa", "klavye"})),
-    ("browser.", frozenset({"tarayici", "sayfa", "onizleme", "html", "forum", "site"})),
-    ("system.", frozenset({"sistem", "donanim", "disk", "smart", "bellek", "cpu", "ag", "dns", "servis", "gunluk"})),
+    ("web.", frozenset({"arastir", "internet", "web", "kaynak", "haber", "rapor", "video", "sayfa", "guncel", "link", "url"})),
+    ("research.", frozenset({"arastir", "internet", "web", "kaynak", "haber", "rapor", "surum", "dokuman"})),
+    ("desktop.", frozenset({"pencere", "ekran", "tikla", "uygulama", "masa", "masaustu", "klavye", "imlec", "hover", "pano"})),
+    ("browser.", frozenset({"tarayici", "sayfa", "onizleme", "html", "forum", "site", "taslak", "brave", "firefox", "chromium"})),
+    ("system.", frozenset({"sistem", "donanim", "disk", "smart", "bellek", "ram", "cpu", "gpu", "sicaklik", "ag", "dns", "servis", "systemd", "gunluk", "journal", "performans"})),
+    ("office.", frozenset({"docx", "pdf", "xlsx", "pptx", "donustur", "tablo", "csv", "slayt", "sunum", "belge"})),
+    ("files.", frozenset({"dosya", "klasor", "dizin", "arsiv", "zip", "kopyala", "tasi", "sil", "yedek"})),
+    ("kde.", frozenset({"kde", "plasma", "kwin", "tema", "panel", "widget", "duvar", "renk", "simge", "ikon", "ozellestir"})),
 )
 
 
@@ -122,6 +130,7 @@ class SharedLearningRuntimeBridge:
         self.store = store
         self._previous_turn: tuple[str, str] | None = None
         self._last_advisory_by_conv: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]] = {}
+        self._last_advisory_chars_by_conv: dict[str, int] = {}
         self.distiller = distiller or LearningDistiller(store)
         self.skills = skills or SkillCompiler(store)
         self.desktop_profiler = desktop_profiler or DesktopMethodProfiler(store)
@@ -162,6 +171,7 @@ class SharedLearningRuntimeBridge:
                 "lesson_ids": [],
                 "skill_slugs": [],
                 "chars": 0,
+                "injected_context_chars": 0,
             }
 
         clean_query = strip_internal_prompt_context(user_query)
@@ -179,6 +189,7 @@ class SharedLearningRuntimeBridge:
                 "skill_slugs": [],
                 "contract_criteria": [],
                 "chars": 0,
+                "injected_context_chars": 0,
             }
 
         eff_lesson_cap = max(1, min(4, int(lesson_limit)))
@@ -199,22 +210,90 @@ class SharedLearningRuntimeBridge:
             and t not in GENERIC_WORKFLOW_STEMS
             and turkish_light_stem(t) not in GENERIC_WORKFLOW_STEMS
         }
-        active_families = {fam for fam, cues in _FAMILY_QUERY_CUES if q_toks & cues}
-        is_web_research_q = bool(q_toks & {"arastir", "kaynak", "internet", "web", "haber", "btrfs", "pipewire"})
-        wants_office_convert = bool(q_toks & {"docx", "pdf", "xlsx", "pptx", "donustur", "tablo", "csv", "slayt", "sunum"})
-        wants_desktop_ui = bool(q_toks & {"pencere", "ekran", "tikla", "uygulama", "masa", "masaustu", "klavye", "imlec", "pano", "kwrite", "kate", "dolphin", "kcalc"})
-        wants_kde_ui = bool(q_toks & {"kde", "plasma", "kwin", "tema", "panel", "widget", "duvar", "renk", "simge", "ikon", "ozellestir"})
+        q_all_stems = q_toks | q_topic_stems
+        active_families = {fam for fam, cues in _FAMILY_QUERY_CUES if q_all_stems & cues}
+        is_web_research_q = bool(q_all_stems & {"arastir", "kaynak", "internet", "web", "haber", "btrfs", "pipewire", "url", "link"})
+        wants_office_convert = bool(q_all_stems & {"docx", "pdf", "xlsx", "pptx", "donustur", "tablo", "csv", "slayt", "sunum", "belge"})
+        wants_desktop_ui = bool(
+            app_id
+            or (q_all_stems & {"pencere", "ekran", "tikla", "uygulama", "masa", "masaustu", "klavye", "imlec", "hover", "pano", "kwrite", "kate", "dolphin", "kcalc", "steam"})
+        )
+        wants_hover_ui = bool(q_all_stems & {"imlec", "hover", "liste", "fare", "mouse", "kart", "masaustu", "pencere"})
+        wants_kde_ui = bool(q_all_stems & {"kde", "plasma", "kwin", "tema", "panel", "widget", "duvar", "renk", "simge", "ikon", "ozellestir"})
+        wants_browser_ui = bool(q_all_stems & {"tarayici", "sayfa", "onizleme", "onizle", "html", "forum", "site", "taslak", "brave", "firefox", "chromium"})
+        wants_system_ops = bool(q_all_stems & {"sistem", "donanim", "disk", "smart", "bellek", "ram", "cpu", "gpu", "sicaklik", "ag", "dns", "servis", "systemd", "gunluk", "journal", "performans", "paket", "pacman", "yay", "flatpak", "ses", "pil", "batarya"})
+        wants_files_ops = bool(q_all_stems & {"dosya", "klasor", "dizin", "arsiv", "zip", "kopyala", "tasi", "sil", "yedek", "taslak", "html"})
+        wants_python_ops = bool(q_all_stems & {"python", "betik", "script", "pip", "venv", "pytest", "modul", "modulu"})
+        app_id_low = str(app_id or "").strip().casefold()
 
         def _scope_excluded(les: dict[str, Any]) -> bool:
-            scope = str(les.get("scope_key") or "").casefold()
+            kind = str(les.get("kind") or "").strip().lower()
+            scope = str(les.get("scope_key") or "").strip().casefold()
             if scope.startswith("efficiency:"):
                 return True
-            if scope.startswith("office:") and is_web_research_q and not wants_office_convert:
-                return True
-            if scope.startswith(("desktop:", "desktop.", "interaction:", "clipboard:")) and is_web_research_q and not wants_desktop_ui:
-                return True
-            if scope.startswith(("kde:", "kde.")) and not wants_kde_ui:
-                return True
+            if kind == "user_correction":
+                return False
+
+            # Strict isolation for missing_dependency / tool_error / app_limitation lessons:
+            # only allow when the turn's domain/tool family genuinely matches the failing capability.
+            is_dep_or_err = (
+                ":missing_dependency" in scope
+                or ":unsupported_capability" in scope
+                or ":infrastructure_defect" in scope
+                or kind in ("tool_error", "app_limitation")
+            )
+            if is_dep_or_err:
+                if "python" in scope and not wants_python_ops:
+                    return True
+                if scope.startswith(("desktop.", "desktop:", "interaction.", "interaction:")) and not wants_desktop_ui:
+                    return True
+                if scope.startswith(("browser.", "browser:")) and not wants_browser_ui:
+                    return True
+                if scope.startswith(("office.", "office:")) and not wants_office_convert:
+                    return True
+                if scope.startswith(("kde.", "kde:")) and not wants_kde_ui:
+                    return True
+                if scope.startswith(("web.", "web:", "research.", "research:")) and not (is_web_research_q or wants_browser_ui):
+                    return True
+                if scope.startswith(("system.", "system:", "packages.", "packages:")) and not (wants_system_ops or wants_python_ops):
+                    return True
+                if scope.startswith(("files.", "files:")) and not (wants_files_ops or wants_office_convert):
+                    return True
+
+            # Strict domain/tool-family matching so desktop.hover / desktop.* never leaks into web/kde/system turns
+            if "desktop.hover" in scope or "list_inspection" in scope:
+                if not (wants_desktop_ui and wants_hover_ui):
+                    return True
+            if scope.startswith("app:"):
+                app_slug = scope.split(":", 1)[1].strip()
+                if app_id_low and (app_slug in app_id_low or app_id_low in app_slug):
+                    return False
+                if app_slug and app_slug not in q_all_stems and not any(app_slug in t for t in q_toks):
+                    return True
+            if scope.startswith(("desktop:", "desktop.", "interaction:", "interaction.", "clipboard:")):
+                if not wants_desktop_ui:
+                    return True
+            if scope.startswith(("kde:", "kde.")):
+                if not wants_kde_ui:
+                    return True
+            if scope.startswith(("office:", "office.")):
+                if not wants_office_convert:
+                    return True
+            if scope.startswith(("browser:", "browser.")):
+                if not (wants_browser_ui or is_web_research_q):
+                    return True
+            if scope.startswith(("web:", "web.", "research:", "research.")):
+                if not (is_web_research_q or wants_browser_ui):
+                    return True
+            if scope.startswith(("system:", "system.", "packages:", "packages.")):
+                if "python" in scope:
+                    if not wants_python_ops:
+                        return True
+                elif not wants_system_ops:
+                    return True
+            if scope.startswith(("files:", "files.")):
+                if not (wants_files_ops or wants_office_convert):
+                    return True
             return False
 
         def _user_correction_relevant(les: dict[str, Any]) -> bool:
@@ -378,10 +457,13 @@ class SharedLearningRuntimeBridge:
 
         res_lids = list(kept_lids)
         res_slugs = list(kept_slugs)
+        injected_chars = len(combined_block)
         if conversation_id:
             if len(self._last_advisory_by_conv) >= 64:
                 self._last_advisory_by_conv.clear()
+                self._last_advisory_chars_by_conv.clear()
             self._last_advisory_by_conv[conversation_id] = (clean_query[:160], tuple(res_lids), tuple(res_slugs))
+            self._last_advisory_chars_by_conv[conversation_id] = injected_chars
         return {
             "provider": provider,
             "injected": bool(combined_block),
@@ -389,7 +471,8 @@ class SharedLearningRuntimeBridge:
             "lesson_ids": res_lids,
             "skill_slugs": res_slugs,
             "contract_criteria": contract_criteria,
-            "chars": len(combined_block),
+            "chars": injected_chars,
+            "injected_context_chars": injected_chars,
         }
 
     def on_turn_completed(self, episode: EpisodeInput) -> dict[str, Any]:
@@ -465,25 +548,28 @@ class SharedLearningRuntimeBridge:
         return res
 
     def correct_previous_episode(self, *, conversation_id: str, max_age_s: float = 1800.0) -> dict[str, Any]:
-        """A follow-up reported the previous result as wrong: un-verify that episode and count a failure for the
-        skills it applied, so a wrong "success" never keeps teaching."""
+        """A follow-up reported the previous result as wrong: un-verify that episode and penalize
+        the skills & lessons it applied, so a wrong 'success' never keeps teaching."""
         prev = self.store.latest_episode(max_age_s=max_age_s)
         if (not conversation_id or prev is None or prev["user_corrected"]
                 or self._previous_turn != (conversation_id, prev["id"])):
             return {"ok": False, "reason": "no_recent_episode"}
         res = self.store.mark_episode_corrected(prev["id"])
-        if res.get("ok") and res.get("was_success"):
-            for slug in res.get("applied_skill_slugs", [])[:5]:
-                try:
-                    self.skills.record_skill_outcome(slug, succeeded=False)
-                except Exception:
-                    pass
+        if res.get("ok"):
+            res["episode_id"] = prev["id"]
+            if res.get("was_success"):
+                for slug in res.get("applied_skill_slugs", [])[:5]:
+                    try:
+                        self.skills.record_skill_outcome(slug, succeeded=False)
+                    except Exception:
+                        pass
         return res
 
     def record_runtime_turn(
         self, *, status, provider, model_id, mode, scope, query, records, registry,
         lesson_ids, skill_slugs, duration_ms, conversation_id="",
         usage_metrics: dict[str, Any] | None = None,
+        injected_context_chars: int | None = None,
     ) -> dict[str, Any]:
         """Derive one learning result from the terminal turn and host tool evidence."""
         from ..agent.operational_memory import classify_failure
@@ -498,11 +584,21 @@ class SharedLearningRuntimeBridge:
         if scope == "attachment":
             self._previous_turn = None
             return {"ok": False, "reason": "private_turn"}
-        if detect_followup_dissatisfaction(query):
-            self.correct_previous_episode(conversation_id=conversation_id)
-        self._previous_turn = None
+
+        clean_query = strip_internal_prompt_context(query).strip()
         corrected, correction = detect_user_correction_turn(query)
-        if not (records or corrected or skill_slugs):
+        dissatisfied = detect_followup_dissatisfaction(query)
+        explicit_prev_corr = bool(corrected and _EXPLICIT_PREV_CORRECTION_RE.search(clean_query))
+        corrected_prev_id = ""
+        if dissatisfied or explicit_prev_corr:
+            corr_res = self.correct_previous_episode(conversation_id=conversation_id)
+            if corr_res.get("ok"):
+                corrected_prev_id = str(corr_res.get("episode_id") or "")
+        self._previous_turn = None
+
+        status_norm = str(status or "").strip().lower()
+        is_approval_wait = status_norm in ("awaiting_approval", "awaiting_authorization", "approval_pending")
+        if not (records or corrected or skill_slugs or is_approval_wait or corrected_prev_id):
             return {"ok": False, "reason": "no_learning_evidence"}
 
         def read_only(capability):
@@ -527,12 +623,14 @@ class SharedLearningRuntimeBridge:
             or (outcome.status == "completed" and not outcome.unresolved and outcome.completed_changes > 0)
         )
         had_recovery = bool(outcome.superseded) or bool(outcome.denied)
-        if status in ("interrupted", "cancelled"):
+        if status_norm in ("interrupted", "cancelled"):
             outcome_class = "cancelled"
-        elif status == "failed" or outcome.only_denied:
+        elif is_approval_wait:
+            outcome_class = "approval_pending"
+        elif status_norm == "failed" or outcome.only_denied:
             outcome_class = "failed"
         elif (
-            status != "completed"
+            status_norm != "completed"
             or outcome.unresolved
             or failed_check
             or not verified
@@ -626,6 +724,23 @@ class SharedLearningRuntimeBridge:
             fallback_from=str(um.get("fallback_from") or ""),
             continuation_rounds=int(um.get("continuation_rounds") or 0),
         ))
+        eff_injected_chars = (
+            max(0, int(injected_context_chars))
+            if injected_context_chars is not None
+            else max(
+                0,
+                int(um.get("injected_context_chars") or self._last_advisory_chars_by_conv.get(conversation_id, 0) or 0),
+            )
+        )
+        if result.get("episode_id"):
+            self.store.update_episode_metadata(
+                str(result["episode_id"]),
+                injected_context_chars=eff_injected_chars,
+                corrected_episode_id=corrected_prev_id,
+            )
+        result["injected_context_chars"] = eff_injected_chars
+        result["corrected_previous_episode_id"] = corrected_prev_id
+        result["previous_episode_corrected"] = bool(corrected_prev_id)
         if conversation_id and result.get("episode_id"):
             self._previous_turn = (conversation_id, result["episode_id"])
         return result

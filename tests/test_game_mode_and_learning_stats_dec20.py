@@ -375,8 +375,8 @@ class LearningMeasurableStatsAndManagementTests(unittest.TestCase):
                 )
                 lid = les["id"]
 
-                # Before (without lesson): avg duration = 4000 ms, avg total tokens = 2000, avg tools = 4.0
-                for i, dur in enumerate((3800, 4200), start=1):
+                # Before (without lesson): 5 equivalent runs, median duration = 4000 ms, uncached+out = (1600-200)+400 = 1800, tools = 4.0
+                for i, dur in enumerate((3800, 3900, 4000, 4100, 4200), start=1):
                     store.record_episode(
                         provider="codex", model_id="gpt-6.1-terra", mode="advice",
                         goal_signature=f"Klasör analizi öncesi {i}", domain_tags=["files"],
@@ -386,8 +386,8 @@ class LearningMeasurableStatsAndManagementTests(unittest.TestCase):
                         input_tokens=1600, cached_input_tokens=200, output_tokens=400,
                     )
 
-                # After (with lesson): avg duration = 2000 ms (50% faster), avg total tokens = 1000 (50% saved), avg tools = 2.0
-                for i, dur in enumerate((1900, 2100), start=1):
+                # After (with lesson): 5 equivalent runs, median duration = 2000 ms (50% faster), uncached+out = (800-400)+200 = 600 (66.7% saved), tools = 2.0
+                for i, dur in enumerate((1900, 1950, 2000, 2050, 2100), start=1):
                     store.record_episode(
                         provider="codex", model_id="gpt-6.1-terra", mode="advice",
                         goal_signature=f"Klasör analizi sonrası {i}", domain_tags=["files"],
@@ -402,19 +402,19 @@ class LearningMeasurableStatsAndManagementTests(unittest.TestCase):
                 self.assertEqual(len(m["comparisons"]), 1)
                 self.assertAlmostEqual(m["duration_saved_ms"], 2000.0, places=1)
                 self.assertAlmostEqual(m["duration_saved_pct"], 50.0, places=1)
-                self.assertAlmostEqual(m["token_saved_count"], 1000.0, places=1)
-                self.assertAlmostEqual(m["token_saved_pct"], 50.0, places=1)
+                self.assertAlmostEqual(m["token_saved_count"], 1200.0, places=1)
+                self.assertAlmostEqual(m["token_saved_pct"], 66.7, places=1)
                 self.assertAlmostEqual(m["tool_calls_saved"], 2.0, places=2)
 
                 # Lesson usage history & presenter output
                 hist = store.get_lesson_usage_history(lid)
-                self.assertEqual(len(hist), 2)
+                self.assertEqual(len(hist), 5)
                 usage_map = store.get_lessons_usage_summary()
                 les_row = [x for x in store.list_lessons(status="active") if x["id"] == lid][0]
                 presented = present_lesson(les_row, usage_info=usage_map.get(lid))
-                self.assertEqual(presented["episode_usage_count"], 2)
-                self.assertEqual(len(presented["usage_tasks"]), 2)
-                self.assertIn("2 görevde kullanıldı", presented["usage_summary_tr"])
+                self.assertEqual(presented["episode_usage_count"], 5)
+                self.assertEqual(len(presented["usage_tasks"]), 5)
+                self.assertIn("5 görevde kullanıldı", presented["usage_summary_tr"])
 
                 p_stats = present_measurable_stats(m, [], store.summary_counts())
                 self.assertTrue(p_stats["sufficient_data"])
