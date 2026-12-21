@@ -350,8 +350,12 @@ class LearningCenterBridge(QObject):
             present_episode(ep)
             for ep in self.store.list_episodes(limit=40)
         ]
+        try:
+            trend_episodes = self.store.list_episode_outcomes_since(datetime.now().timestamp() - 30 * 86400.0)
+        except Exception:
+            trend_episodes = self._episodes
         self._learning_trend_summary = build_learning_trend_summary(
-            self._episodes,
+            trend_episodes,
             all_lessons_presented,
         )
 
@@ -436,7 +440,23 @@ class LearningCenterBridge(QObject):
         self._counts["skills_bundled_active"] = bundled_active_cnt
         self._counts["skills_bundled_evolved"] = bundled_evolved_cnt
         self._counts["skills_learned_total"] = int(self._counts.get("skills_active", 0)) + int(self._counts.get("skills_candidate", 0))
-        self._counts["skills_total_active"] = int(self._counts.get("skills_active", 0)) + bundled_active_cnt
+        # Mandatory core skills are part of the catalogue shown in the category groups;
+        # the tab total must equal the sum of those groups (core + bundled + learned).
+        core_all = self.skills.list_core_skills()
+        core_active_cnt = sum(1 for c in core_all if c.get("status", "active") == "active")
+        self._counts["skills_core_total"] = len(core_all)
+        self._counts["skills_core_active"] = core_active_cnt
+        self._counts["skills_total_active"] = (
+            int(self._counts.get("skills_active", 0)) + bundled_active_cnt + core_active_cnt
+        )
+        try:
+            self._counts["skills_catalog_total"] = sum(
+                int(g.get("count") or 0) for g in self.skills.list_skills_by_category()
+            )
+        except Exception:
+            self._counts["skills_catalog_total"] = (
+                len(core_all) + len(all_bundled) + int(self._counts["skills_learned_total"])
+            )
 
         cat_counts: dict[str, int] = {}
         for b in all_bundled:

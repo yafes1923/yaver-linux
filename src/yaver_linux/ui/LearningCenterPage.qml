@@ -486,7 +486,7 @@ Item {
                 }
                 TabAction {
                     objectName: "tabLearningSkills"
-                    text: root.countLabel("Beceriler", (root.cnt.skills_bundled_active || 0) + (root.cnt.skills_active || 0) + (root.cnt.skills_candidate || 0))
+                    text: root.countLabel("Beceriler", root.cnt.skills_catalog_total !== undefined ? root.cnt.skills_catalog_total : ((root.cnt.skills_core_total || 0) + (root.cnt.skills_bundled_total || 0) + (root.cnt.skills_active || 0) + (root.cnt.skills_candidate || 0)))
                     selected: !root.advancedDetailsOpen && root.activeTab === 2
                     onClicked: root.selectMainTab(2)
                 }
@@ -765,18 +765,26 @@ Item {
                                     radius: 10
                                     color: theme.surfaceAlt
                                     border.width: 1
-                                    border.color: root.speedMeasured ? theme.accentBorder : theme.borderSubtle
+                                    // Olumsuz (yavaşlama) değerler gizlenmez; uyarı rengiyle gösterilir.
+                                    readonly property real speedPct: root.speedMeasured
+                                        ? Number(root.impact.speed_gain.avg_faster_pct || 0)
+                                        : Number(root.measurable.duration_saved_pct || 0)
+                                    readonly property color speedTone: speedPct <= -25 ? theme.danger
+                                        : (speedPct < -0.05 ? theme.warning : theme.accent)
+                                    border.color: speedPct < -0.05 ? Qt.rgba(speedTone.r, speedTone.g, speedTone.b, 0.55)
+                                        : (root.speedMeasured ? theme.accentBorder : theme.borderSubtle)
                                     ColumnLayout {
                                         id: spCol
                                         anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
                                         spacing: 3
                                         Text { text: "Hız ve Süre Farkı"; color: theme.muted; font.pixelSize: 11; font.weight: Font.Medium; textFormat: Text.PlainText }
                                         Text {
+                                            objectName: "impactSpeedValue"
                                             Layout.fillWidth: true
                                             text: root.speedMeasured
                                                 ? String(root.impact.speed_gain.display_value || "")
                                                 : String(root.measurable.duration_saving_tr || "Ölçüm sürüyor")
-                                            color: theme.accent
+                                            color: parent.parent.speedTone
                                             font.pixelSize: 15
                                             font.weight: Font.DemiBold
                                             wrapMode: Text.WordWrap
@@ -820,10 +828,13 @@ Item {
                                             textFormat: Text.PlainText
                                         }
                                         Text {
+                                            objectName: "impactErrorDetail"
                                             Layout.fillWidth: true
-                                            text: root.errorMeasured
-                                                ? String(root.impact.error_prevention.display_detail || "")
-                                                : ("Toplam " + String(root.measurable.total_episodes || 0) + " görev")
+                                            text: (root.errorMeasured
+                                                    ? String(root.impact.error_prevention.display_detail || "") + "\n"
+                                                    : "")
+                                                + "Tüm görevler: " + String(root.measurable.total_episodes || 0)
+                                                + " · Genel başarı " + String(root.measurable.overall_success_rate_tr || "—")
                                             color: theme.textSecondary
                                             font.pixelSize: 11
                                             wrapMode: Text.WordWrap
@@ -845,12 +856,13 @@ Item {
                                         anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
                                         spacing: 3
                                         Text { text: "Kota ve Token Farkı"; color: theme.muted; font.pixelSize: 11; font.weight: Font.Medium; textFormat: Text.PlainText }
+                                        // Yalnız token farkı; işlem adımı (araç çağrısı) karşılaştırma satırlarında ayrı gösterilir.
                                         Text {
+                                            objectName: "impactQuotaValue"
+                                            readonly property real tokPct: Number(root.measurable.token_saved_pct || 0)
                                             Layout.fillWidth: true
-                                            text: root.quotaMeasured
-                                                ? String(root.impact.quota_saving.display_value || "")
-                                                : String(root.measurable.token_saving_tr || "Ölçüm sürüyor")
-                                            color: theme.text
+                                            text: String(root.measurable.token_saving_tr || "Ölçüm sürüyor")
+                                            color: tokPct > 0.05 ? theme.success : (tokPct < -0.05 ? theme.warning : theme.text)
                                             font.pixelSize: 15
                                             font.weight: Font.DemiBold
                                             wrapMode: Text.WordWrap
@@ -858,9 +870,8 @@ Item {
                                         }
                                         Text {
                                             Layout.fillWidth: true
-                                            text: root.quotaMeasured
-                                                ? String(root.impact.quota_saving.display_detail || "")
-                                                : String(root.measurable.total_tokens_tr || "Doğrulanmış ölçüm")
+                                            text: "Yalnız token ölçümü olan eşdeğer gruplar · Toplam: "
+                                                + String(root.measurable.total_tokens_tr || "Token ölçümü yok")
                                             color: theme.textSecondary
                                             font.pixelSize: 11
                                             wrapMode: Text.WordWrap
@@ -918,6 +929,17 @@ Item {
                                     textFormat: Text.PlainText
                                 }
 
+                                Text {
+                                    objectName: "abComplexityNote"
+                                    visible: text.length > 0
+                                    Layout.fillWidth: true
+                                    text: String(root.measurable.complexity_note_tr || "")
+                                    color: theme.warning
+                                    font.pixelSize: 11
+                                    wrapMode: Text.WordWrap
+                                    textFormat: Text.PlainText
+                                }
+
                                 Repeater {
                                     model: root.comparisonRowsModel
                                     delegate: Rectangle {
@@ -934,7 +956,9 @@ Item {
                                             spacing: 3
                                             Text {
                                                 Layout.fillWidth: true
-                                                text: String(modelData.task_label_tr || modelData.task_key || "Görev") + " · " + String(modelData.model_label || "")
+                                                text: String(modelData.domain_label_tr || modelData.domain_key || "Görev türü")
+                                                    + " · " + String(modelData.provider_tr || "") + " " + String(modelData.model_id || "")
+                                                    + " · " + String(modelData.samples_tr || "")
                                                 color: theme.text
                                                 font.pixelSize: 12
                                                 font.weight: Font.DemiBold
@@ -943,8 +967,30 @@ Item {
                                             }
                                             Text {
                                                 Layout.fillWidth: true
-                                                text: String(modelData.summary_tr || "")
+                                                text: "Süre: " + String(modelData.before_duration_tr || "—") + " → " + String(modelData.after_duration_tr || "—")
+                                                    + " (" + String(modelData.duration_diff_tr || "—") + ")"
+                                                color: Boolean(modelData.duration_improved) ? theme.success
+                                                    : (String(modelData.duration_diff_tr || "").indexOf("yavaş") >= 0 ? theme.warning : theme.textSecondary)
+                                                font.pixelSize: 11
+                                                wrapMode: Text.WordWrap
+                                                textFormat: Text.PlainText
+                                            }
+                                            Text {
+                                                Layout.fillWidth: true
+                                                text: "Token: " + String(modelData.before_tokens_tr || "—") + " → " + String(modelData.after_tokens_tr || "—")
+                                                    + " (" + String(modelData.token_diff_tr || "Ölçüm yok") + ")"
+                                                    + " · İşlem adımı (araç çağrısı): " + String(modelData.tools_tr || "—")
+                                                    + " · Başarı: " + String(modelData.success_diff_tr || "—")
                                                 color: theme.textSecondary
+                                                font.pixelSize: 11
+                                                wrapMode: Text.WordWrap
+                                                textFormat: Text.PlainText
+                                            }
+                                            Text {
+                                                visible: Boolean(modelData.complexity_mismatch)
+                                                Layout.fillWidth: true
+                                                text: String(modelData.comparability_tr || "")
+                                                color: theme.warning
                                                 font.pixelSize: 11
                                                 wrapMode: Text.WordWrap
                                                 textFormat: Text.PlainText
@@ -1040,7 +1086,7 @@ Item {
                         MetricSummaryTile {
                             objectName: "kpiSkills"
                             label: "Etkin Beceriler"
-                            value: String((root.cnt.skills_bundled_active || 0) + (root.cnt.skills_active || 0))
+                            value: String(root.cnt.skills_total_active !== undefined ? root.cnt.skills_total_active : ((root.cnt.skills_core_active || 0) + (root.cnt.skills_bundled_active || 0) + (root.cnt.skills_active || 0)))
                             glyph: "layers"
                             toneColor: theme.accent
                             onClicked: root.selectMainTab(2)
@@ -1053,6 +1099,17 @@ Item {
                             toneColor: theme.accentSoft
                             onClicked: root.openAdvancedSubTab(1)
                         }
+                    }
+
+                    Text {
+                        objectName: "learningScopeNote"
+                        visible: text.length > 0
+                        Layout.fillWidth: true
+                        text: String((root.trendSummary && root.trendSummary.scopeNoteTr) || "")
+                        color: theme.textSecondary
+                        font.pixelSize: 11
+                        wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
                     }
 
                     // 4. Son 7 / 30 Günlük Gelişim Özeti Kartı

@@ -171,7 +171,7 @@ class LearningAutoCurator:
             if any(tok in low for tok in _FORBIDDEN_SKILL_CAP_TOKENS):
                 return {"eligible": False, "reason_tr": "Yetki genişleten beceri otomatik etkinleştirilemez."}
 
-        os_drifted = str(row.get("os_fingerprint") or "") != self.store.os_fingerprint
+        os_drifted = not self.store.os_fingerprint_matches(row.get("os_fingerprint"))
         succ = int(row.get("success_count") or 0)
         consec_fail = int(row.get("consecutive_failures") or 0)
         conf = float(row.get("confidence") or 0.0)

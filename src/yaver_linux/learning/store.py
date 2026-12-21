@@ -250,14 +250,45 @@ def classify_lesson_protection(row: dict[str, Any]) -> str:
     return "cleanable"
 
 
-def current_os_fingerprint() -> str:
-    parts = [
+def _fingerprint_hash(system: str, release: str, desktop: str, session: str) -> str:
+    raw = "|".join((system, release, desktop, session))
+    return hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()[:12]
+
+
+def _os_fingerprint_parts() -> tuple[str, str, str, str]:
+    return (
         platform.system(),
         platform.release().split("-")[0],
         os.environ.get("XDG_CURRENT_DESKTOP", ""),
         os.environ.get("XDG_SESSION_TYPE", ""),
-    ]
-    return hashlib.sha256("|".join(parts).encode("utf-8", errors="ignore")).hexdigest()[:12]
+    )
+
+
+def _kernel_series(release: str) -> str:
+    """'7.3.10' -> '7.3': patch releases do not change learned desktop methods."""
+    nums = release.split(".")
+    return ".".join(nums[:2]) if len(nums) >= 2 else release
+
+
+def current_os_fingerprint() -> str:
+    system, release, desktop, session = _os_fingerprint_parts()
+    return _fingerprint_hash(system, "k" + _kernel_series(release), desktop, session)
+
+
+def compatible_legacy_os_fingerprints() -> frozenset[str]:
+    """Legacy (full kernel version) fingerprints of the same kernel series, desktop and session.
+
+    Older records hashed the full ``X.Y.Z`` release, so every patch update flagged all of them.
+    A desktop, session or kernel series change still yields a different fingerprint.
+    """
+    system, release, desktop, session = _os_fingerprint_parts()
+    series = _kernel_series(release)
+    if series == release and "." not in release:
+        return frozenset({_fingerprint_hash(system, release, desktop, session)})
+    out = {_fingerprint_hash(system, series, desktop, session), _fingerprint_hash(system, release, desktop, session)}
+    for patch in range(0, 400):
+        out.add(_fingerprint_hash(system, f"{series}.{patch}", desktop, session))
+    return frozenset(out)
 
 
 NON_TERMINAL_OUTCOME_CLASSES: frozenset[str] = frozenset({
@@ -424,6 +455,10 @@ class LearningStore:
         self.learning_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.guard = guard or LearningSecurityGuard(key_dir=self.learning_dir)
         self.os_fingerprint = str(os_fingerprint or current_os_fingerprint())
+        # Explicit fingerprints (tests, imports) keep exact matching only.
+        self._compatible_fingerprints: frozenset[str] = (
+            frozenset() if os_fingerprint else compatible_legacy_os_fingerprints()
+        )
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(self.db_path), timeout=10.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
@@ -433,6 +468,13 @@ class LearningStore:
                 os.chmod(self.db_path, 0o600)
             except OSError:
                 pass
+
+    def os_fingerprint_matches(self, stored: Any) -> bool:
+        """True when a record was verified on the same OS/desktop/session and kernel series."""
+        fp = str(stored or "")
+        if not fp:
+            return False
+        return fp == self.os_fingerprint or fp in self._compatible_fingerprints
 
     def close(self) -> None:
         with self._lock:
@@ -1187,6 +1229,22 @@ class LearningStore:
             "applied_skill_slugs": json.loads(row["applied_skill_slugs_json"] or "[]"),
             "applied_lesson_ids": json.loads(row["applied_lesson_ids_json"] or "[]"),
         }
+
+    def list_episode_outcomes_since(self, since_ts: float) -> list[dict[str, Any]]:
+        """Light outcome rows for trend windows (not capped like list_episodes)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT created_at, outcome_class, user_corrected FROM learning_episodes WHERE created_at >= ?",
+                (float(since_ts),),
+            ).fetchall()
+        return [
+            {
+                "created_at": float(r["created_at"] or 0.0),
+                "outcome_class": str(r["outcome_class"] or ""),
+                "user_corrected": bool(int(r["user_corrected"] or 0)),
+            }
+            for r in rows
+        ]
 
     def list_episodes(self, *, limit: int = 40) -> list[dict[str, Any]]:
         with self._lock:
@@ -2063,7 +2121,7 @@ class LearningStore:
             "valid_until": r["valid_until"],
             "superseded_by": r["superseded_by"],
             "os_fingerprint": r["os_fingerprint"],
-            "needs_revalidation": r["os_fingerprint"] != self.os_fingerprint,
+            "needs_revalidation": not self.os_fingerprint_matches(r["os_fingerprint"]),
             "quarantine_reason": r["quarantine_reason"],
             "evidence_episode_ids": json.loads(r["evidence_episode_ids"] or "[]"),
             "created_at": float(r["created_at"]),
@@ -2335,6 +2393,7 @@ class LearningStore:
                     saved_screenshots_dp += max(shots) - min(shots)
 
         first_try_with_lesson = 0
+        with_learning_total = 0
         cold_steps: dict[str, list[int]] = {}
         learned_steps: dict[str, list[int]] = {}
         for r in ep_rows:
@@ -2348,6 +2407,8 @@ class LearningStore:
             dom_key = str(tags[0]) if tags else "general"
             if oc == "first_attempt_success" and not corrected and not (applied or applied_sk):
                 cold_steps.setdefault(dom_key, []).append(int(r["tool_calls_count"] or 0))
+            if applied or applied_sk:
+                with_learning_total += 1
             if (applied or applied_sk) and oc == "first_attempt_success" and not corrected:
                 first_try_with_lesson += 1
                 learned_steps.setdefault(dom_key, []).append(int(r["tool_calls_count"] or 0))
@@ -2457,9 +2518,19 @@ class LearningStore:
             "error_prevention": {
                 "measured": first_try_with_lesson > 0,
                 "count": first_try_with_lesson,
-                "display_value": f"{first_try_with_lesson} görev" if first_try_with_lesson > 0 else "",
+                "with_learning_total": with_learning_total,
+                "rate_pct": (
+                    round(first_try_with_lesson * 100.0 / with_learning_total, 1)
+                    if with_learning_total > 0 else None
+                ),
+                "display_value": (
+                    f"{first_try_with_lesson}/{with_learning_total} görev · "
+                    f"%{first_try_with_lesson * 100.0 / with_learning_total:.0f}"
+                    if first_try_with_lesson > 0 and with_learning_total > 0 else ""
+                ),
                 "display_detail": (
-                    "Öğrenilen bir ders veya beceri kullanılarak ilk denemede tamamlandı"
+                    "Öğrenilen ders veya beceri kullanılan sonuçlanmış görevlerden ilk denemede, "
+                    "düzeltme gerekmeden tamamlananlar"
                     if first_try_with_lesson > 0 else ""
                 ),
             },

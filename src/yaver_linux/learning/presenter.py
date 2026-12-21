@@ -1118,7 +1118,21 @@ def present_measurable_stats(
         b_tools = c.get("before_avg_tool_calls")
         a_tools = c.get("after_avg_tool_calls")
         sd = c.get("success_rate_delta_pp")
+        # Same domain/provider/model does not mean equal task size: when the median
+        # tool-call count differs >=2x the duration delta mostly reflects task
+        # complexity, not learning. Flag it; never hide the measured value.
+        mismatch = False
+        if b_tools is not None and a_tools is not None:
+            lo, hi = sorted((float(b_tools), float(a_tools)))
+            mismatch = hi >= 3.0 and (lo <= 0.0 or hi / lo >= 2.0)
+        comparability_tr = (
+            f"Gruplar eşdeğer değil: araç çağrısı {float(b_tools):.1f} → {float(a_tools):.1f}; "
+            "süre farkı büyük ölçüde görev karmaşıklığından kaynaklanabilir."
+            if mismatch else ""
+        )
         comp_rows.append({
+            "complexity_mismatch": mismatch,
+            "comparability_tr": comparability_tr,
             "domain_key": str(c.get("domain_key") or "general"),
             "domain_label_tr": _domain_label_tr(str(c.get("domain_key") or "general")),
             "model_id": str(c.get("model_id") or "—"),
@@ -1182,6 +1196,12 @@ def present_measurable_stats(
         "stale_count": len(stale_out),
         "cleanable_stale_count": sum(1 for x in stale_out if x.get("cleanable")),
         "comparisons": comp_rows,
+        "complexity_mismatch_count": sum(1 for r in comp_rows if r["complexity_mismatch"]),
+        "complexity_note_tr": (
+            f"{sum(1 for r in comp_rows if r['complexity_mismatch'])}/{len(comp_rows)} karşılaştırma grubunda "
+            "görev karmaşıklığı (araç çağrısı sayısı) farklı; hız farkı yalnız öğrenmenin etkisi değildir."
+            if any(r["complexity_mismatch"] for r in comp_rows) else ""
+        ),
         "stale_lessons": stale_out,
         "duration_saved_pct": dur_pct,
         "token_saved_pct": tok_pct,
@@ -1199,9 +1219,19 @@ def build_learning_trend_summary(
     c7 = now - 7 * 86400.0
     c30 = now - 30 * 86400.0
 
+    # Archived, deprecated and disabled records are intentionally out of use:
+    # they are neither useful nor awaiting review.
+    in_scope_statuses = ("active", "candidate", "quarantined")
+    in_scope = [
+        l for l in presented_lessons
+        if str(l.get("status") or "").strip().lower() in in_scope_statuses
+    ]
+    out_of_scope = len(presented_lessons) - len(in_scope)
+
     def _window_stats(cutoff: float) -> dict[str, Any]:
         eps = [e for e in episodes if float(e.get("created_at") or 0.0) >= cutoff]
-        les = [l for l in presented_lessons if float(l.get("updated_at") or l.get("created_at") or 0.0) >= cutoff]
+        # Maintenance bumps updated_at; only lessons first learned in the window count.
+        les = [l for l in in_scope if float(l.get("created_at") or 0.0) >= cutoff]
         succ = sum(
             1 for e in eps
             if str(e.get("outcome_class") or "") in ("first_attempt_success", "recovered_success")
@@ -1223,22 +1253,28 @@ def build_learning_trend_summary(
 
     useful_lessons: list[dict[str, Any]] = []
     review_needed = 0
-    for les in presented_lessons:
+    revalidation_pending = 0
+    for les in in_scope:
         st = str(les.get("status") or "").strip().lower()
         val_st = str(les.get("validity_status") or "valid").strip().lower()
         rate = les.get("success_rate_pct")
         needs_rev = bool(
             st in ("candidate", "quarantined")
             or les.get("is_stale")
-            or les.get("needs_revalidation")
-            or val_st in ("needs_revalidation", "needs_review", "low_success_disabled")
+            or val_st in ("needs_review", "low_success_disabled")
             or (rate is not None and float(rate) < 50.0)
         )
+        # OS/app drift is re-verified automatically on next use; it is neither
+        # a user review item nor proven useful on the current environment.
+        env_drift = bool(les.get("needs_revalidation") or val_st == "needs_revalidation")
         if needs_rev:
             review_needed += 1
+        elif env_drift:
+            revalidation_pending += 1
         is_useful = bool(
             st == "active"
             and not needs_rev
+            and not env_drift
             and (
                 les.get("pinned")
                 or les.get("protected")
@@ -1270,5 +1306,14 @@ def build_learning_trend_summary(
         "last30d": _window_stats(c30),
         "usefulCount": len(useful_lessons),
         "reviewNeededCount": review_needed,
+        "revalidationPendingCount": revalidation_pending,
+        "inScopeLessonCount": len(in_scope),
+        "outOfScopeLessonCount": out_of_scope,
+        "scopeNoteTr": (
+            f"Kullanımdaki {len(in_scope)} kayıt sayılır: {len(useful_lessons)} faydalı, "
+            f"{review_needed} incelenmeli, {revalidation_pending} sistem/uygulama güncellemesi "
+            f"sonrası ilk kullanımda yeniden doğrulanacak. "
+            f"Arşivlenmiş veya kullanımdan kaldırılmış {out_of_scope} kayıt bu sayılara katılmaz."
+        ),
         "recentHighlights": highlights,
     }

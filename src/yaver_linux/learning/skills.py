@@ -390,7 +390,7 @@ class SkillCompiler:
             fail = int(row["failure_count"]) + (0 if succeeded else 1)
             consec_fail = 0 if succeeded else (int(row["consecutive_failures"]) + 1)
             conf = round(max(0.05, min(0.99, (succ + 1.0) / (succ + fail + 2.0))), 4)
-            os_changed = row["os_fingerprint"] != self.store.os_fingerprint
+            os_changed = not self.store.os_fingerprint_matches(row["os_fingerprint"])
             needs_reval = bool(os_changed or consec_fail >= 2 or conf < 0.55)
             new_status = row["status"]
             reval_reason = ""
@@ -627,7 +627,7 @@ class SkillCompiler:
         for r in rows:
             chk = self.verify_skill_integrity(r["slug"])
             integrity_ok = bool(chk.get("ok"))
-            os_drifted = r["os_fingerprint"] != self.store.os_fingerprint
+            os_drifted = not self.store.os_fingerprint_matches(r["os_fingerprint"])
             item = {
                 "slug": r["slug"],
                 "title_tr": r["title_tr"],
@@ -705,11 +705,16 @@ class SkillCompiler:
         out: list[dict[str, Any]] = []
         for ck, label in USER_SKILL_CATEGORIES:
             items = buckets[ck]
+            # QML reads category_key / category_label_tr / items; key/label_tr/skills
+            # stay for existing Python callers.
             out.append({
                 "key": ck,
                 "label_tr": label,
                 "count": len(items),
                 "skills": items,
+                "category_key": ck,
+                "category_label_tr": label,
+                "items": items,
             })
         return out
 

@@ -344,7 +344,6 @@ class LearningMaintenanceEngine:
         """Flag OS-drifted or app-version-drifted lessons/skills for revalidation and disable disproven records."""
         updated = 0
         disabled = 0
-        cur_fp = self.store.os_fingerprint
         ver_map = {str(k).strip().casefold(): str(v).strip() for k, v in (app_versions or {}).items() if k and v}
 
         def _app_version_drifted(compat_raw: Any) -> bool:
@@ -389,11 +388,26 @@ class LearningMaintenanceEngine:
                         disabled += 1
                         continue
                     fp = str(r.get("os_fingerprint") or "")
-                    drifted = (bool(fp) and fp != cur_fp) or _app_version_drifted(r.get("app_version_compat"))
-                    if drifted and str(r.get("validity_status") or "valid") == "valid":
+                    os_drifted = bool(fp) and not self.store.os_fingerprint_matches(fp)
+                    drifted = os_drifted or _app_version_drifted(r.get("app_version_compat"))
+                    val_st = str(r.get("validity_status") or "valid")
+                    if drifted and val_st == "valid":
                         self.store._conn.execute(
                             "UPDATE learned_lessons SET validity_status='needs_revalidation', updated_at=? WHERE id=?",
                             (now_ts, r["id"]),
+                        )
+                        updated += 1
+                    elif (
+                        val_st == "needs_revalidation"
+                        and fp
+                        and not os_drifted
+                        and (not r.get("app_version_compat") or (ver_map and not drifted))
+                    ):
+                        # Flag came only from a kernel patch update (old full-version fingerprint);
+                        # environment is unchanged, so restore without touching evidence or counters.
+                        self.store._conn.execute(
+                            "UPDATE learned_lessons SET validity_status='valid' WHERE id=?",
+                            (r["id"],),
                         )
                         updated += 1
                 # 2. Flag OS-drifted or app-version-drifted learned skills for revalidation
@@ -402,7 +416,7 @@ class LearningMaintenanceEngine:
                 ).fetchall()
                 for sr in s_rows:
                     fp = str(sr["os_fingerprint"] or "")
-                    drifted = (bool(fp) and fp != cur_fp) or _app_version_drifted(sr["app_version_compat"])
+                    drifted = (bool(fp) and not self.store.os_fingerprint_matches(fp)) or _app_version_drifted(sr["app_version_compat"])
                     if drifted and not int(sr["needs_revalidation"] or 0):
                         self.store._conn.execute(
                             "UPDATE learned_skills SET needs_revalidation=1, validity_status='needs_revalidation', "
