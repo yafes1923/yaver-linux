@@ -5,6 +5,7 @@ with independent post-action state verification.
 """
 from __future__ import annotations
 
+import json
 import subprocess
 import time
 from typing import Any
@@ -124,31 +125,50 @@ class MprisMediaService:
             return float(value) / 1e6 if isinstance(value, (int, float)) else None
 
         before, at = position(), time.monotonic()
-        if not self._send_seek(target["service"], seconds):
+        track, length = self._track(target["service"]) if before is not None else ("", 0.0)
+        goal = None if before is None else max(0.0, before + seconds)
+        if goal is not None and length:
+            goal = min(goal, max(0.0, length - 1.0))
+        # Brave answers Seek with a fixed 5 s jump whatever the offset is; an absolute position is exact.
+        sent = bool(track) and self._player_call(target["service"], "SetPosition", "ox", track, str(int(goal * 1_000_000)))
+        if not sent and not self._send_seek(target["service"], seconds):
             return {"ok": False, "verified": False, "summary": f"{target['identity']} ileri/geri sarmayı desteklemiyor."}
-        moved = None
-        for wait_s in (0.15, 0.25, 0.4):
+        after = None
+        for wait_s in (0.15, 0.25, 0.4, 0.6):
             time.sleep(wait_s)
             after = position()
-            if before is not None and after is not None:
+            if goal is not None and after is not None:
                 played = (time.monotonic() - at) if target["status"] == "Playing" else 0.0
-                moved = after - before - played
-                wanted = max(seconds, -before) if seconds < 0 else seconds
-                if abs(moved - wanted) <= 2.5 or (seconds > 0 and moved > 1.0):
+                if -2.5 <= after - goal <= 2.5 + played:
                     return {"ok": True, "verified": True, "require_verified": True, "title": target["title"], "position_s": round(after),
                             "summary": f"{target['identity']} {abs(seconds):.0f} saniye {'ileri' if seconds > 0 else 'geri'} sardı (şimdi {after:.0f}. saniye)."}
+        if before is not None and after is not None and abs(after - before) > 1.0:
+            return {"ok": False, "verified": False, "position_s": round(after),
+                    "summary": f"{target['identity']} istenen kadar sarmadı; şimdi {after:.0f}. saniyede."}
         return {"ok": False, "verified": False, "summary": "Sarma komutu gönderildi ama konumun değiştiği doğrulanamadı."}
 
-    def _send_seek(self, service: str, seconds: float) -> bool:
-        """MPRIS wants a 64-bit offset; PySide sends a Python int as 32 bits and players refuse it."""
+    def _track(self, service: str) -> tuple[str, float]:
+        """Id and length (s) of what is playing; an absolute position needs both."""
         try:
-            done = subprocess.run(
-                ["busctl", "--user", "--timeout=2", "call", service, self.OBJ_PATH, self.PLAYER_IFACE, "Seek", "x", "--",
-                 str(int(seconds * 1_000_000))],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+            out = subprocess.run(["busctl", "--user", "--timeout=2", "--json=short", "get-property", service, self.OBJ_PATH,
+                                  self.PLAYER_IFACE, "Metadata"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3)
+            data = json.loads(out.stdout).get("data") or {}
+            track = str((data.get("mpris:trackid") or {}).get("data") or "")
+            return (track if track.startswith("/") else ""), float((data.get("mpris:length") or {}).get("data") or 0) / 1e6
+        except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError, TypeError):
+            return "", 0.0
+
+    def _player_call(self, service: str, method: str, signature: str, *args: str) -> bool:
+        """PySide sends a Python int as 32 bits and players refuse it, so busctl sends the 64-bit values."""
+        try:
+            return subprocess.run(
+                ["busctl", "--user", "--timeout=2", "call", service, self.OBJ_PATH, self.PLAYER_IFACE, method, signature, "--", *args],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3).returncode == 0
         except (OSError, subprocess.TimeoutExpired):
             return False
-        return done.returncode == 0
+
+    def _send_seek(self, service: str, seconds: float) -> bool:
+        return self._player_call(service, "Seek", "x", str(int(seconds * 1_000_000)))
 
     def control(self, action: str, *, player_filter: str = "", seconds: float = 0) -> dict[str, Any]:
         require_normal_user()

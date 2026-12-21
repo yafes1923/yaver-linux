@@ -57,6 +57,39 @@ class SeekTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[0][-4:], ["Seek", "x", "--", "30000000"])
 
 
+    def seek(self, positions, seconds, *, track="/x/1", length=500.0, status="Paused"):
+        from yaver_linux.agent.media_control import MprisMediaService
+
+        service = MprisMediaService.__new__(MprisMediaService)
+        values = iter([p * 1_000_000 for p in positions])
+        last = [0]
+
+        def position(*_):
+            last[0] = next(values, last[0])
+            return last[0]
+
+        with mock.patch.object(service, "_get_prop", side_effect=position), \
+                mock.patch.object(service, "_track", return_value=(track, length)), \
+                mock.patch.object(service, "_player_call", return_value=True) as call, \
+                mock.patch("yaver_linux.agent.media_control.time.sleep"):
+            return service._seek({"service": "s", "identity": "Brave", "status": status, "title": ""}, seconds), call
+
+    def test_seek_uses_an_exact_position(self):
+        done, call = self.seek([63, 93], 30)
+        self.assertTrue(done["verified"])
+        self.assertEqual(call.call_args.args[1:], ("SetPosition", "ox", "/x/1", "93000000"))
+
+    def test_a_shorter_jump_is_not_reported_as_done(self):
+        """Brave answered "30 saniye ileri" with 5 seconds and Yaver said it was done."""
+        done, _ = self.seek([63, 68], 30, track="")
+        self.assertFalse(done["ok"])
+        self.assertIn("istenen kadar sarmadı", done["summary"])
+
+    def test_seek_stays_inside_the_video(self):
+        self.assertEqual(self.seek([490, 499], 30)[1].call_args.args[-1], "499000000")
+        self.assertEqual(self.seek([5, 0], -30)[1].call_args.args[-1], "0")
+
+
 class OpenedPageTests(unittest.TestCase):
     def test_page_title_from_kwin_ends_the_wait(self):
         service = desktop_control.DesktopControlService.__new__(desktop_control.DesktopControlService)
