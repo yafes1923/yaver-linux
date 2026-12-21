@@ -1542,9 +1542,23 @@ Rectangle {
                                         }
                                         Text {
                                             Layout.fillWidth: true
-                                            text: "Mevcut durum: " + learningPerfRoot.stateLabel + (learningPerfRoot.pauseReason.length > 0 ? (" · " + learningPerfRoot.pauseReason) : "")
+                                            text: "Mevcut durum: " + learningPerfRoot.stateLabel + (learningPerfRoot.pauseReason.length > 0 ? (" · Neden: " + learningPerfRoot.pauseReason) : "")
                                             color: learningPerfRoot.stateKey === "active" ? theme.success : (learningPerfRoot.stateKey === "manually_off" ? theme.muted : theme.warning)
                                             font.pixelSize: 12
+                                            wrapMode: Text.WordWrap
+                                            textFormat: Text.PlainText
+                                        }
+                                        Text {
+                                            objectName: "learningPerfResumeNote"
+                                            Layout.fillWidth: true
+                                            visible: learningPerfRoot.stateKey !== "active"
+                                            text: learningPerfRoot.stateKey === "auto_paused"
+                                                ? "Yeniden başlama koşulu: Kullanılabilir bellek %28'in üzerine çıktığında, işlemci kullanımı %70'in altına indiğinde ve oyun sona erdiğinde otomatik devam eder."
+                                                : (learningPerfRoot.stateKey === "manually_paused"
+                                                    ? "Yeniden başlama koşulu: Aşağıdaki «Manuel yeniden başlat» düğmesine bastığınızda devam eder."
+                                                    : "Yeniden başlama koşulu: «Otomatik öğrenmeyi etkinleştir» anahtarını açtığınızda devam eder.")
+                                            color: theme.muted
+                                            font.pixelSize: 11
                                             wrapMode: Text.WordWrap
                                             textFormat: Text.PlainText
                                         }
@@ -1633,8 +1647,17 @@ Rectangle {
                                             checked: learningPerfRoot.pauseInGamesVal
                                             onToggled: settings._updateLearningPerfSetting("pauseInGames", checked)
                                         }
+                                        Text {
+                                            Layout.fillWidth: true
+                                            Layout.leftMargin: 4
+                                            text: "Oyun algılandığında duraklar; oyun ve kısa bekleme süresi bittiğinde otomatik devam eder."
+                                            color: theme.muted
+                                            font.pixelSize: 11
+                                            wrapMode: Text.WordWrap
+                                            textFormat: Text.PlainText
+                                        }
 
-                                        // 5. Yüksek RAM kullanımında duraklat (MemAvailable gerçek baskı notuyla)
+                                        // 5. Yüksek RAM kullanımında duraklat (gerçek bellek baskısı ve eşikler)
                                         UiSwitch {
                                             objectName: "perfPauseHighRamSwitch"
                                             text: "Yüksek RAM kullanımında duraklat"
@@ -1645,7 +1668,7 @@ Rectangle {
                                             objectName: "perfMemAvailableNote"
                                             Layout.fillWidth: true
                                             Layout.leftMargin: 4
-                                            text: "Linux disk önbelleğini değil, MemAvailable ve gerçek bellek baskısını esas alır; gereksiz duraklatma yapmaz."
+                                            text: "Kullanılabilir bellek %20'nin altına indiğinde duraklar, %28'in üzerine çıktığında devam eder. Linux disk önbelleği bellek baskısı sayılmaz."
                                             color: theme.muted
                                             font.pixelSize: 11
                                             wrapMode: Text.WordWrap
@@ -1658,6 +1681,16 @@ Rectangle {
                                             text: "Yüksek CPU kullanımında duraklat"
                                             checked: learningPerfRoot.pauseOnHighCpuVal
                                             onToggled: settings._updateLearningPerfSetting("pauseOnHighCpu", checked)
+                                        }
+                                        Text {
+                                            objectName: "perfCpuThresholdNote"
+                                            Layout.fillWidth: true
+                                            Layout.leftMargin: 4
+                                            text: "İşlemci kullanımı %85'in üzerine çıktığında duraklar, %70'in altına indiğinde devam eder."
+                                            color: theme.muted
+                                            font.pixelSize: 11
+                                            wrapMode: Text.WordWrap
+                                            textFormat: Text.PlainText
                                         }
                                     }
                                 }

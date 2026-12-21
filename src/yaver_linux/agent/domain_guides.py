@@ -109,8 +109,8 @@ DOMAIN_GUIDES: dict[str, tuple[tuple[str, ...], str]] = {
             "security.",
         ),
         (
-            "Muhafız raporunda kesilme yaşamamak için bölüm ayrıntılarını ertelenmiş `guardian.inspect_report(section=...)` ile sayfalı oku "
-            "(overview, vulnerabilities, python_deps, extended_coverage, unverified_packages, pending_security_updates, active_issues, issue_detail). "
+            "Muhafız özetini kullan; bölüm ayrıntılarını (`guardian.inspect_report(section=...)`, sayfalı) yalnız kullanıcı ayrıntı isterse "
+            "veya özet soruyu yanıtlamaya yetmezse oku. "
             "Yedek çekirdeği aktif açıkla karıştırma, doğrulanamayan paketi güvenli ilan etme ve kesin kanıtı olmayan olayları beyaz listeleme."
         ),
     ),

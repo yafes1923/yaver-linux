@@ -30,9 +30,23 @@ def lasting_length(text):
     return found[0] if len(found)==1 else ''
 
 
-def response_instructions(voice,values,query):
+def response_instructions(voice,values,query,review=False):
     detail=wants_detail(query)
+    if review and not voice and not detail and values.get('textResponseLength','balanced')!='detailed':
+        return REVIEW_RULE+' '+CONVERSATION_RULE
     return _length_rule(voice,values,detail)+' '+CONVERSATION_RULE
+
+
+# "Yaver ile incele" turları: kullanıcı sonucu, riski ve yapacağını görmeli; teknik döküm açılır ayrıntıda kalır.
+REVIEW_RULE=('İnceleme yanıtı (bu tur için yanıt uzunluğu tercihinin yerine geçer): gövde varsayılan olarak 60–100 kelime, en çok 3 kısa bölüm: '
+             '**Sonuç** (1 cümle), **Risk** (beni gerçekten etkiliyor mu, ne kadar), **Ne yapmalı** (1–3 somut adım). '
+             'CVE/PYSEC numaraları, paket sürümleri, dosya yolları, paket listeleri, önbellek yaşları ve ham ölçümler gövdeye yazılmaz; '
+             'gerekiyorsa yanıtın EN SONUNA tek bir ```yaver-details``` kod bloğu ekle; içeriği JSON: '
+             '{"title":"Teknik ayrıntılar","items":[{"label":"...","value":"..."}]}. '
+             'Kullanıcı ayrıntı isterse kapsamlı anlat. "Bilinen açık bulunmadı" sistemin güvenli/temiz olduğu anlamına gelmez; '
+             '"güvenli", "temiz" deme. Veri önbellekten geliyor ve eskiyse bunu tek cümleyle söyle, kesin hüküm verme, yeniden taramayı öner. '
+             'Uygulanabilir düzeltme varsa mevcut onaylı işlemi (ör. güncelleme önizlemesi, Akıllı Tarama) doğrudan öner; '
+             'uygulanıp sonucu doğrulanmadan "tamamlandı/düzeldi" deme. Veride olmayan bilgi üretme.')
 
 
 CONVERSATION_RULE=('Konuşur gibi yaz: sonucu ve kullanıcıya etkisini söyle; PID, süre, sürüm listesi, günlük, snapshot ve doğrulama '
@@ -112,3 +126,70 @@ def image_terms(query):
     stop={'ara','göster','goster','bana','bir','ve','yaver','jarvis','için','ile','lütfen','nin','nın','nun','nün'}
     return {word for word in re.findall(r'[\w]+',query.casefold()) if len(word)>2 and word not in stop
             and not re.match(r'^(?:görsel|gorsel|resim|resm|fotoğraf|fotograf)',word)}
+
+
+_FENCE_RE=re.compile(r"```.*?(?:```|$)",re.S)
+_SENT_RE=re.compile(r"(?<=[.!?…])\s+(?=[A-ZÇĞİÖŞÜ0-9*`(“\"])")
+_HEAD_RE=re.compile(r"^\s*(?:#{1,4}\s+.+|\*\*[^*]{2,80}\*\*\s*:?)\s*$")
+_ACTION_RE=re.compile(r"(?i)yapmal|çözüm|öneri|adım|what to do")
+_RISK_RE=re.compile(r"(?i)risk|etkil")
+_LIST_RE=re.compile(r"^\s*(?:\d+[.)]|[-•*])\s+")
+
+
+def review_body_words(text):
+    """Visible body words of an answer; fenced blocks (collapsible details) excluded."""
+    return len(_FENCE_RE.sub(' ',str(text or '')).split())
+
+
+def _plain(s):
+    return re.sub(r"\s+"," ",str(s).replace('**','').replace('`','')).strip()
+
+
+def _chunks(text,size=240):
+    out,cur=[],''
+    for sent in _SENT_RE.split(_plain(text)):
+        while len(sent)>size:
+            cut=sent.rfind(' ',0,size) if ' ' in sent[:size] else size
+            cut=cut if cut>0 else size
+            if cur:out.append(cur);cur=''
+            out.append(sent[:cut].strip());sent=sent[cut:].strip()
+        if cur and len(cur)+1+len(sent)>size:out.append(cur);cur=sent
+        else:cur=(cur+' '+sent).strip()
+    if cur:out.append(cur)
+    return out
+
+
+def fold_review_answer(text,limit=110):
+    """A 'Yaver ile incele' answer the model wrote too long: keep result, risk and actions in the body and move
+    every other sentence, unchanged, into one collapsed `yaver-details` block. Nothing is dropped; when it cannot
+    be folded safely the answer is returned as is."""
+    import json
+    value=str(text or '').strip()
+    if not value or '```yaver-details' in value or '```details' in value or review_body_words(value)<=limit:
+        return text
+    if '```' in value:return text
+    keep,moved=[],[]
+    blocks=[b for b in re.split(r"\n\s*\n",value) if b.strip()]
+    action_seen=any(_HEAD_RE.match(b.splitlines()[0]) and _ACTION_RE.search(b.splitlines()[0]) for b in blocks)
+    for i,block in enumerate(blocks):
+        lines=block.splitlines()
+        head=lines[0] if _HEAD_RE.match(lines[0]) else ''
+        body='\n'.join(lines[1:] if head else lines).strip()
+        is_list=bool(body) and all(_LIST_RE.match(l) for l in body.splitlines() if l.strip())
+        if (head and _ACTION_RE.search(head)) or (not action_seen and is_list):
+            keep.append(block);continue
+        sentences=[s for s in _SENT_RE.split(body) if s.strip()]
+        take=2 if i==0 and not head else 1 if head and _RISK_RE.search(head) else 0
+        if take==1 and len(sentences)>1 and len(sentences[0].split())<6:take=2
+        if take:
+            keep.append(((head+'\n') if head else '')+' '.join(sentences[:take]))
+            rest=' '.join(sentences[take:])
+            if rest.strip():moved.append(rest)
+        else:
+            moved.append(((_plain(head).rstrip(':')+': ') if head else '')+body)
+    if not moved or not any(_ACTION_RE.search(b.splitlines()[0]) or _LIST_RE.search(b) for b in keep):
+        return text
+    items=[c for m in moved for c in _chunks(m)]
+    if len(items)>24:return text
+    details={'title':'Teknik ayrıntılar','items':[{'label':'','value':c} for c in items]}
+    return '\n\n'.join(keep)+'\n\n```yaver-details\n'+json.dumps(details,ensure_ascii=False)+'\n```'

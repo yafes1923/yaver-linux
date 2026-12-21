@@ -738,7 +738,7 @@ Window {{
         py_hdr = find_item("guardianPythonDepsHeader")
         st_sec = find_item("guardianStandbyKernelSection")
         assert rk_banner is not None and bool(rk_banner.property("visible")), "Running kernel banner missing"
-        assert py_hdr is not None and "79 paketten 1'i etkilendi (78'i temiz)" in str(py_hdr.property("text")), py_hdr.property("text")
+        assert py_hdr is not None and "79 paketten 1'i etkilendi (78 tanesinde bilinen açık kaydı yok)" in str(py_hdr.property("text")), py_hdr.property("text")
         assert st_sec is not None and bool(st_sec.property("visible")), "Standby kernel section missing"
 
         # Standby kernel card MUST force tier == 'attention' (amber), even when raw item had severity_tier == 'critical'

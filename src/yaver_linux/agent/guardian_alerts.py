@@ -404,6 +404,9 @@ def _severity_tier_and_label(severity: str, *, confirmed: bool, unverified: bool
         return "attention", "Orta önem — fırsat bulduğunuzda gözden geçirin"
     if sev == "low":
         return "attention", "Düşük önem — bilgilendirme ve isteğe bağlı kontrol"
+    if sev == "unknown":
+        # Source gives no severity: never invent "high"/"critical"; it is still a real finding.
+        return "attention", "Önem derecesi kaynakta belirtilmemiş — açık gerçek, takip edilmeli"
     return "clean", "Normal — şu an ek işlem gerekmiyor"
 
 
@@ -1228,7 +1231,8 @@ def build_vulnerability_plain_card(
     else:
         fix_available = bool(fix_avail_raw)
     kev = bool(item.get("actively_exploited"))
-    sev = "" if is_clean else ("critical" if kev else str(item.get("severity") or ("medium" if is_standby else "high")))
+    sev_raw = str(item.get("severity") or "").strip().casefold()
+    sev = "" if is_clean else ("critical" if kev else (sev_raw or ("medium" if is_standby else "unknown")))
     if is_clean:
         if v_status == "fixed":
             tier, sev_tr = "clean", "Düzeltildi — kurulu sürüm etkilenen aralığın dışında"
@@ -1288,7 +1292,8 @@ def build_vulnerability_plain_card(
         plain_how = (
             f"Root modunda onaylı tam sistem güncellemesiyle `{target_name}` paketini güncelleyin (kısmi güncelleme veya `pip` kullanmayın)."
             if fix_available else
-            f"`{target_name}` sistem paketi için kararlı güncelleme yayınlanmasını bekleyin (`pip` ile üzerine yazmayın)."
+            f"`{target_name}` için düzeltilmiş paket henüz yok. `pip` ile üzerine yazmayın; Muhafız güncellemeyi izler, "
+            "paket yayınlanınca onaylı tam sistem güncellemesiyle kurun."
         )
     elif managed_by == "venv":
         plain_how = (
@@ -1329,7 +1334,34 @@ def build_vulnerability_plain_card(
         "verification_label_tr": v_label,
         "path_masked": _display_path(str(item.get("path_masked") or item.get("path") or "")),
     }
+    sev_names = {"critical": "Kritik", "high": "Yüksek", "medium": "Orta", "moderate": "Orta", "low": "Düşük"}
+    if is_clean:
+        severity_label_tr = "Yok (eşleşen kayıt yok)"
+        system_risk_tr = "Bilinen açık kaydı yok; bu, sistemin tamamen güvenli olduğu anlamına gelmez."
+    else:
+        severity_label_tr = (
+            "Kritik (etkin istismar bildirildi — CISA KEV)" if kev
+            else sev_names.get(sev_raw, "Belirtilmemiş (kaynak önem derecesi vermiyor)")
+        )
+        if is_standby:
+            system_risk_tr = "Düşük: yedek çekirdek şu an çalışmıyor."
+        elif is_unverified or is_potential_match:
+            system_risk_tr = "Kesinleşmedi: kurulu sürümün etkilenip etkilenmediği doğrulanamadı."
+        elif kev:
+            system_risk_tr = "Yüksek: açık kurulu sürümü etkiliyor ve etkin istismar bildirildi."
+        elif is_python:
+            system_risk_tr = "Etkilenen sürüm kurulu; yalnız bu kütüphaneyi kullanan programlar etkilenir. Etkin istismar bildirilmedi."
+        else:
+            system_risk_tr = "Etkilenen sürüm kurulu. Etkin istismar bildirilmedi."
+    update_status_tr = (
+        "Düzeltilmiş sürüm mevcut." if fix_available
+        else ("Düzeltilmiş paket henüz yok; üst kaynakta düzeltme var." if upstream_commit
+              else "Düzeltilmiş sürüm henüz yayınlanmadı.")
+    )
     plain_out = {
+        "severity_label_tr": severity_label_tr,
+        "system_risk_tr": system_risk_tr,
+        "update_status_tr": update_status_tr,
         "plain_what": plain_what,
         "plain_affects_me": plain_affects_me,
         "plain_risk": sev_tr,

@@ -35,11 +35,17 @@ Item {
 
     function campaignLabel(kind) {
         switch (kind) {
-        case "free_to_keep": return "Kalıcı lisans kampanyası"
+        case "free_to_keep": return "Süreli ücretsiz edinme"
         case "free_weekend": return "Ücretsiz hafta sonu"
-        case "free_to_play": return "Her zaman ücretsiz"
-        default: return "Lisans türü doğrulanmadı"
+        case "free_to_play": return "Kalıcı ücretsiz"
+        default: return "Doğrulanmamış kampanya"
         }
+    }
+
+    function isUnverifiedSteamOffer(item) {
+        if (!isSteamResult(item)) return false
+        const k = String(item.offer_kind || "")
+        return k !== "free_to_keep" && k !== "free_weekend" && k !== "free_to_play"
     }
     property string taskFilter: "all"       // "all" | "active" | "paused" | "attention"
     property string runFilter: "all"        // "all" | "result" | "failed"
@@ -214,10 +220,16 @@ Item {
                         Layout.fillWidth: true
                         spacing: 6
                         Rectangle {
-                            visible: Boolean(modelData.is_new)
+                            visible: Boolean(modelData.is_new) && modelData.offer_kind !== "free_to_play"
                             radius: 5; implicitHeight: 18; implicitWidth: newTagTxt.implicitWidth + 10
                             color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.16)
                             Text { id: newTagTxt; anchors.centerIn: parent; text: "Yeni"; color: theme.accent; font.pixelSize: 10; font.weight: Font.DemiBold }
+                        }
+                        Rectangle {
+                            visible: root.isUnverifiedSteamOffer(modelData)
+                            radius: 5; implicitHeight: 18; implicitWidth: unvTagTxt.implicitWidth + 10
+                            color: Qt.rgba(theme.warning.r, theme.warning.g, theme.warning.b, 0.14)
+                            Text { id: unvTagTxt; anchors.centerIn: parent; text: "Doğrulanmadı"; color: theme.warning; font.pixelSize: 10; font.weight: Font.DemiBold }
                         }
                         Rectangle {
                             visible: {
@@ -295,7 +307,8 @@ Item {
         if (!item) return ""
         if (item.item_type_label_tr) return String(item.item_type_label_tr)
         var t = String(item.item_type || "")
-        if (t === "permanent_free") return "Kalıcı promosyon"
+        if (t === "permanent_free") return "Süreli ücretsiz edinme"
+        if (t === "free_to_play") return "Kalıcı ücretsiz"
         if (t === "base_game") return "Ana Oyun"
         if (t === "dlc") return "DLC / Ek Paket"
         if (t === "demo") return "Demo"
@@ -308,6 +321,7 @@ Item {
     function itemTypeColor(itemType) {
         var t = String(itemType || "")
         if (t === "permanent_free") return theme.success
+        if (t === "free_to_play") return theme.muted
         if (t === "base_game" || t === "dlc") return theme.info
         if (t === "temporary_free") return theme.warning
         if (t === "demo") return theme.muted
@@ -885,7 +899,8 @@ Item {
                         readonly property var resultItems: allResultItems.filter(item => root.showResult(item))
                         readonly property var newResultItems: Array.isArray(modelData.new_result_items) ? modelData.new_result_items : []
                         readonly property var seenResultItems: Array.isArray(modelData.seen_result_items) ? modelData.seen_result_items : []
-                        readonly property int newItemsCount: resultItems.filter(x => x.is_new).length
+                        readonly property int newItemsCount: resultItems.filter(x => x.is_new && x.offer_kind !== "free_to_play").length
+                        readonly property int unverifiedSteamCount: resultItems.filter(x => root.isUnverifiedSteamOffer(x)).length
                         readonly property string resultText: modelData.last_error
                             ? ("Hata: " + modelData.last_error)
                             : (modelData.caption || "")
@@ -1037,8 +1052,12 @@ Item {
                                     Layout.fillWidth: true
                                     spacing: 8
                                     Text {
-                                        text: [taskCard.newItemsCount > 0 ? "Yeni (" + taskCard.newItemsCount + ")" : "",
-                                            taskCard.resultItems.length > taskCard.newItemsCount ? "Devam eden (" + (taskCard.resultItems.length - taskCard.newItemsCount) + ")" : ""].filter(Boolean).join("  ·  ")
+                                        text: [
+                                            taskCard.newItemsCount > 0 ? "Yeni (" + taskCard.newItemsCount + ")" : "",
+                                            taskCard.resultItems.length > (taskCard.newItemsCount + taskCard.unverifiedSteamCount)
+                                                ? "Doğrulanmış / devam eden (" + (taskCard.resultItems.length - taskCard.newItemsCount - taskCard.unverifiedSteamCount) + ")" : "",
+                                            taskCard.unverifiedSteamCount > 0 ? "Doğrulanmadı (" + taskCard.unverifiedSteamCount + ")" : ""
+                                        ].filter(Boolean).join("  ·  ")
                                         color: taskCard.newItemsCount > 0 ? theme.accent : theme.textSecondary
                                         font.pixelSize: 12; font.weight: Font.DemiBold
                                     }

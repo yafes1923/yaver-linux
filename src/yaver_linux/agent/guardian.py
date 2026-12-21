@@ -5148,7 +5148,7 @@ class GuardianService:
             app_st, app_lbl = "attention", f"{inv_sus} inceleme bulgusu"
         app_card = {
             "id": "suspicious_apps", "title": "Zararlı ve Şüpheli Etkinlik", "icon": "app_scan",
-            "status": app_st, "status_tr": app_lbl if (app_issues or inv_sus) else ("Temiz" if (rt_active or inv or self._last_malware_scan) else "Bekliyor"),
+            "status": app_st, "status_tr": app_lbl if (app_issues or inv_sus) else ("Bulgu yok" if (rt_active or inv or self._last_malware_scan) else "Bekliyor"),
             "measured": rt_active or bool(inv) or bool(self._last_malware_scan),
             "headline": f"{len(app_issues)} aktif uyarı" if app_issues else (f"{inv_sus} inceleme bulgusu" if inv_sus else "Tehdit saptanmadı"),
             "subtitle": (
@@ -5253,21 +5253,35 @@ class GuardianService:
         kernels = [n for n in untracked if n.startswith("linux-")]
         feed_st = self.feed_manager.get_state()
         kev_total = int(((feed_st.get("feeds") or {}).get("cisa_kev") or {}).get("count") or 0)
+        # Python bağımlılık açıkları (OSV PyPI) da bu kartın kapsamındadır; özet bloklarıyla aynı sayıyı göster.
+        _ext_raw = self._read_raw_extended_coverage()
+        _py_cat = (_ext_raw.get("categories") or {}).get("python_deps") if isinstance(_ext_raw.get("categories"), dict) else {}
+        py_vuln_n = len([x for x in ((_py_cat or {}).get("items") or []) if isinstance(x, dict)]) if isinstance(_py_cat, dict) else 0
+        active_matched = [m for m in vuln_matched if isinstance(m, dict) and m.get("impact_scope") != "standby_kernel"]
+        total_vuln_n = len(active_matched) + py_vuln_n
+        ext_unv_n = sum(
+            int(c.get("count") or 0)
+            for c in (load_extended_coverage_summary(self.runtime_dir).get("categories") or [])
+            if c.get("status") in ("unverified", "outdated_unknown") and int(c.get("count") or 0) > 0
+        )
+        if total_vuln_n and vuln_st in ("ok", "partial"):
+            vuln_st = "attention"
         vuln_card = {
             "id": "vulnerabilities", "title": "Güvenlik Açıkları", "icon": "bug_shield",
             "status": vuln_st,
             "status_tr": (
                 ("Kısmi · açık kaydı var" if untracked_n > 0 else "Açık kaydı var")
-                if (vuln_avail and vuln_matched and not vuln_issues)
-                else ("Kısmi" if vuln_gap else (vuln_lbl if (vuln_issues or not vuln_avail or not vuln_fresh) else "Temiz"))
+                if (vuln_avail and total_vuln_n and not vuln_issues)
+                else ("Kısmi" if vuln_gap else (vuln_lbl if (vuln_issues or not vuln_avail or not vuln_fresh) else "Bilinen açık kaydı yok"))
             ),
             "measured": vuln_avail and vuln_fresh,
             "headline": (
-                f"{len(vuln_matched)} açık" + (f" ({kev_matched} KEV)" if kev_matched else "")
-                if vuln_matched else "Açık saptanmadı"
+                f"{total_vuln_n} doğrulanmış açık" + (f" ({kev_matched} KEV)" if kev_matched else "")
+                if total_vuln_n else "Bilinen açık kaydı yok"
             ) if vuln_avail else "Ölçülemedi",
-            "subtitle": ((f"{audited_n} paket denetlendi · {untracked_n} {unseen_tr}"
-                          + (" (çekirdek dâhil)" if kernels else "")) if untracked_n
+            "subtitle": ((f"{audited_n} paket denetlendi · {untracked_n + ext_unv_n} {unseen_tr}"
+                          + (f" ({untracked_n} paket + {ext_unv_n} bileşen)" if ext_unv_n else "")
+                          + (" (çekirdek dâhil)" if kernels else "")) if (untracked_n or ext_unv_n)
                          else f"{vulns.get('installed_count', 0)} paket tarandı") if vuln_avail else "Duyuru kaynağına ulaşılamadı",
             "summary_tr": "Paketler Arch, kernel.org, OSV, üretici duyuruları ve CISA KEV kayıtlarıyla karşılaştırılır.",
             "details": [
@@ -7932,16 +7946,16 @@ class GuardianService:
 
     def build_investigation_prompt_for_card(self, card_id: str) -> str:
         prompts = {
-            "stability": "Sistem kararlılığı, son uygulama çökmeleri (coredump) ve OOM kayıtlarını journalctl ile salt okunur incele; kök nedenleri, etkilenen uygulamaları ve güvenli çözüm önerilerini özetle.",
-            "hardware_errors": "Son 7 günlük AMDGPU, DRM ve KWin sürücü hata kayıtlarını salt okunur incele; gerçek bir sürücü veya donanım sorunu olup olmadığını kök nedenleriyle açıkla.",
-            "storage": "Disk sağlığı, SMART verileri ve yüksek disk kullanımını salt okunur incele; gerçek bir sağlık riski varsa güvenli çözüm seçeneklerini sun.",
-            "services": "Başarısız sistem ve kullanıcı systemd servislerini salt okunur incele; her başarısız servisin kök nedenini günlüklerden çıkar ve güvenli düzeltme öner.",
-            "network": "Açık dinleyen portları ve özellikle tanınmayan ağ bağlantılarını salt okunur incele; hangi uygulamaya ait olduklarını ve gerçek bir risk oluşturup oluşturmadıklarını kök nedenleriyle raporla.",
-            "suspicious_apps": "Çalışan süreçleri, dış bağlantıları ve son güvenlik bulgularını salt okunur incele ve kök nedenini değerlendir; şüpheli bir etkinlik varsa kanıtıyla açıkla.",
-            "integrity": "Sistem bütünlüğü, başlangıç öğeleri ve son kimlik doğrulama hatalarını salt okunur incele ve kök nedenini doğrula; olağandışı bir değişiklik varsa raporla.",
-            "vulnerabilities": "Güvenlik açığı denetimi sonuçlarını, kapsam dışı paketleri ve bekleyen güvenlik güncellemelerini salt okunur incele ve kök nedenini özetle; güvenli güncelleme adımlarını belirt.",
-            "realtime": "Muhafız gerçek zamanlı koruma modüllerinin (antivirüs, parola/gizlilik, sistem bütünlüğü, ağ izleme) güncel durumunu ve son olayları salt okunur incele ve doğrula; eksik veya dikkat gerektiren noktaları özetle.",
-            "privacy": "Muhafız parola kasası ve tarayıcı profili gizlilik izleme kapsamını salt okunur incele ve doğrula; parola veya gizli dosya içeriği okumadan güvenlik durumunu ve önerilerini özetle.",
+            "stability": "Sistem kararlılığını (çökmeler, bellek yetersizliği) salt okunur incele ve doğrula; sonucu, riski ve yapmam gerekeni kısaca söyle.",
+            "hardware_errors": "Son sürücü ve donanım hata kayıtlarını salt okunur incele ve doğrula; gerçek bir sorun var mı, ne yapmalıyım, kısaca söyle.",
+            "storage": "Disk sağlığını ve doluluğunu salt okunur incele ve doğrula; gerçek bir risk var mı, ne yapmalıyım, kısaca söyle.",
+            "services": "Başarısız servisleri salt okunur incele ve doğrula; nedenini, etkisini ve güvenli çözümü kısaca söyle.",
+            "network": "Açık portları ve tanınmayan bağlantıları salt okunur incele ve doğrula; gerçek bir risk var mı, ne yapmalıyım, kısaca söyle.",
+            "suspicious_apps": "Çalışan uygulamaları ve son güvenlik bulgularını salt okunur incele ve doğrula; şüpheli bir şey var mı, kısaca söyle.",
+            "integrity": "Sistem bütünlüğünü ve başlangıç öğelerini salt okunur incele ve doğrula; olağandışı bir değişiklik var mı, kısaca söyle.",
+            "vulnerabilities": "Güvenlik açığı durumunu salt okunur incele ve doğrula; beni etkileyen bir risk var mı ve ne yapmalıyım, kısaca söyle.",
+            "realtime": "Gerçek zamanlı koruma durumunu salt okunur incele ve doğrula; eksik veya dikkat gereken bir şey var mı, kısaca söyle.",
+            "privacy": "Parola ve tarayıcı gizlilik korumasını içerik okumadan incele ve doğrula; bir risk var mı, kısaca söyle.",
         }
         return prompts.get(str(card_id or "").strip(), "")
 
@@ -8520,6 +8534,7 @@ class GuardianService:
         confirmed_malware = [i for i in malware_issues if is_confirmed_threat(i)]
         last_file_scan = dict(self._last_malware_scan or self.get_state("last_malware_scan", {}) or {})
         quarantine_items = self.list_quarantine_items()
+        active_quarantine = [q for q in quarantine_items if q.get("status") == "quarantined"]
         if confirmed_malware:
             b1_tier = "critical"
             b1_headline = f"{len(confirmed_malware)} doğrulanmış zararlı dosya uyarısı var"
@@ -8531,11 +8546,15 @@ class GuardianService:
         else:
             b1_tier = "clean"
             b1_headline = "Aktif zararlı yazılım bulgusu yok"
+            q_tail = (
+                f"Karantinada {len(active_quarantine)} öğe var."
+                if active_quarantine
+                else "Karantinada dosya bulunmuyor."
+            )
             b1_detail = (
-                f"Son dosya taraması: {last_file_scan.get('scanned_at_tr')} ({last_file_scan.get('scanned_files', 0)} dosya). "
-                f"Karantinada {len(quarantine_items)} öğe var."
+                f"Son dosya taraması: {last_file_scan.get('scanned_at_tr')} ({last_file_scan.get('scanned_files', 0)} dosya). {q_tail}"
                 if last_file_scan.get("scanned_at_tr")
-                else f"Gerçek zamanlı koruma izlemede; karantinada {len(quarantine_items)} öğe var."
+                else f"Gerçek zamanlı koruma izlemede; {q_tail.lower()}"
             )
 
         # 2. Doğrulanmış açıklar (yalnız aktif sistem + etkilenen Python paketleri; yedek çekirdek HARİÇ!)
@@ -8561,7 +8580,7 @@ class GuardianService:
             b2_tier = "clean"
             b2_headline = "Aktif sistemde doğrulanmış açık yok"
             b2_detail = (
-                f"{py_total} Python bağımlılığının tamamı temiz; aktif sistem paketlerinde açık eşleşmesi yok."
+                f"{py_total} Python bağımlılığında ve aktif sistem paketlerinde bilinen açık kaydı eşleşmedi."
                 if py_total else "Aktif sistem paketlerinde doğrulanmış güvenlik açığı eşleşmedi."
             )
         else:
@@ -8571,9 +8590,27 @@ class GuardianService:
                 parts_b2.append(f"{len(active_vulns)} sistem paketi")
             if py_items:
                 py_names = ", ".join(str(x.get("pacman_package") or x.get("name") or "") for x in py_items[:2])
-                parts_b2.append(f"{py_total} Python paketinden {py_affected}'i ({py_names}; {py_clean} temiz)")
+                parts_b2.append(f"{py_total} Python paketinden {py_affected} tanesi ({py_names}); {py_clean} tanesinde bilinen açık kaydı yok")
             b2_headline = f"{b2_count} doğrulanmış güvenlik açığı kaydı"
             b2_detail = " · ".join(parts_b2)
+        # Önem derecesi (kaynağın verdiği), mevcut sistem riski ve güncelleme durumu ayrı gösterilir.
+        b2_facts: list[str] = []
+        if verified_vuln_cards:
+            sev_labels = sorted({str(v.get("severity_label_tr") or "Belirtilmemiş") for v in verified_vuln_cards})
+            kev_n = sum(1 for v in verified_vuln_cards if v.get("actively_exploited"))
+            fix_n = sum(1 for v in verified_vuln_cards if v.get("fix_available"))
+            b2_facts = [
+                "Önem derecesi: " + ", ".join(sev_labels),
+                "Sistem riski: " + (
+                    f"{kev_n} açık için etkin istismar bildirildi" if kev_n
+                    else "etkilenen sürüm kurulu; etkin istismar bildirilmedi"
+                ),
+                "Güncelleme: " + (
+                    "düzeltilmiş sürüm mevcut" if fix_n == len(verified_vuln_cards)
+                    else ("düzeltilmiş sürüm henüz yok; Muhafız takip ediyor" if fix_n == 0
+                          else f"{fix_n}/{len(verified_vuln_cards)} açık için düzeltme mevcut")
+                ),
+            ]
 
         # 3. İncelenmesi gereken kayıtlar (yedek LTS çekirdek + belirsiz olaylar + needs_review CVE)
         standby_vulns = [dict(x) for x in (vulns.get("standby_kernel_vulnerabilities") or []) if isinstance(x, dict)]
@@ -8618,12 +8655,10 @@ class GuardianService:
         else:
             b4_tier = "unverified"
             b4_headline = f"{b4_count} paket/bileşen otomatik doğrulanamadı"
-            sample_g = ", ".join(gap_pkgs[:4])
             b4_detail = (
-                f"{len(gap_pkgs)} sistem dışı paket"
-                + (f" (ör. {sample_g})" if sample_g else "")
-                + (f" ve {ext_unverified_count} genişletilmiş bileşen (AppImage/yerel/AI)" if ext_unverified_count else "")
-                + " güvenli ilan edilmez; üretici duyurularından doğrulanmalıdır."
+                f"Toplam {b4_count} = {len(gap_pkgs)} sistem paketi (resmî veritabanında yok)"
+                + (f" + {ext_unverified_count} diğer bileşen (AppImage, yerel araç, AI)" if ext_unverified_count else "")
+                + ". Bunlar için açık olup olmadığı bilinmiyor."
             )
 
         # 5. Bekleyen güvenlik güncellemeleri
@@ -8657,7 +8692,11 @@ class GuardianService:
         if standby_vulns:
             actions.append({"id": "review_standby_kernel", "label_tr": "Yedek LTS çekirdeği bir sonraki sistem güncellemesinde yükselt (acil değil)", "risk": "approval"})
         if any((it.get("managed_by") == "pacman" or it.get("origin") == "system-site-packages") and not it.get("fix_available") for it in py_items):
-            actions.append({"id": "wait_pacman_python", "label_tr": "Sistem Python paketleri (ör. python-orjson) için pip kullanma; pacman güncellemesini bekle", "risk": "read_only"})
+            wait_names = ", ".join(dict.fromkeys(
+                str(it.get("pacman_package") or it.get("name") or "") for it in py_items
+                if (it.get("managed_by") == "pacman" or it.get("origin") == "system-site-packages") and not it.get("fix_available")
+            ))
+            actions.append({"id": "wait_pacman_python", "label_tr": f"{wait_names}: düzeltilmiş paket henüz yok. pip ile değiştirme; Muhafız güncellemeyi izliyor, gelince onaylı sistem güncellemesiyle kur", "risk": "read_only"})
         elif py_items and not any(a["id"] == "preview_system_update" for a in actions):
             actions.append({"id": "review_python_deps", "label_tr": "Etkilenen Python paketlerinin üst kaynak düzeltme durumunu Yaver ile incele", "risk": "read_only"})
         if not actions:
@@ -8669,11 +8708,20 @@ class GuardianService:
         b6_headline = actions[0]["label_tr"]
         b6_detail = f"{len(actions)} önerilen güvenli adım hazır."
 
+        def _badge(tier: str, count: int, clean_tr: str) -> str:
+            if tier == "clean":
+                return clean_tr
+            if tier == "unverified":
+                return f"{count} · Doğrulanamadı" if count else "Doğrulanamadı"
+            lbl = "Kritik" if tier == "critical" else "İncelenmeli"
+            return f"{count} · {lbl}" if count else lbl
+
         blocks = [
             {
                 "id": "malware_status",
                 "title_tr": "Zararlı Yazılım Durumu",
                 "tier": b1_tier,
+                "badge_tr": _badge(b1_tier, len(malware_issues), "Bulgu yok"),
                 "count": len(malware_issues),
                 "headline_tr": b1_headline,
                 "detail_tr": b1_detail,
@@ -8683,6 +8731,8 @@ class GuardianService:
                 "id": "verified_vulnerabilities",
                 "title_tr": "Doğrulanmış Açıklar",
                 "tier": b2_tier,
+                "badge_tr": _badge(b2_tier, b2_count, "Bilinen açık kaydı yok"),
+                "facts_tr": b2_facts,
                 "count": b2_count,
                 "headline_tr": b2_headline,
                 "detail_tr": b2_detail,
@@ -8701,6 +8751,7 @@ class GuardianService:
                 "id": "needs_review",
                 "title_tr": "İncelenmesi Gereken Kayıtlar",
                 "tier": b3_tier,
+                "badge_tr": _badge(b3_tier, b3_count, "Kayıt yok"),
                 "count": b3_count,
                 "headline_tr": b3_headline,
                 "detail_tr": b3_detail,
@@ -8714,6 +8765,7 @@ class GuardianService:
                 "id": "unverified_packages",
                 "title_tr": "Doğrulanamayan Paketler",
                 "tier": b4_tier,
+                "badge_tr": _badge(b4_tier, b4_count, "Kapsam tam"),
                 "count": b4_count,
                 "headline_tr": b4_headline,
                 "detail_tr": b4_detail,
@@ -8723,6 +8775,7 @@ class GuardianService:
                 "id": "pending_security_updates",
                 "title_tr": "Bekleyen Güvenlik Güncellemeleri",
                 "tier": b5_tier,
+                "badge_tr": _badge(b5_tier, p_conf + p_sens, "Bekleyen yok"),
                 "count": p_conf + p_sens,
                 "confirmed_count": p_conf,
                 "sensitive_unverified_count": p_sens,
@@ -8738,6 +8791,7 @@ class GuardianService:
                 "id": "recommended_safe_actions",
                 "title_tr": "Önerilen Güvenli İşlemler",
                 "tier": b6_tier,
+                "badge_tr": "Acil işlem yok" if b6_tier == "clean" else f"{len(actions)} adım",
                 "count": len(actions),
                 "headline_tr": b6_headline,
                 "detail_tr": b6_detail,
@@ -8748,6 +8802,7 @@ class GuardianService:
         worst_tier = max((b["tier"] for b in blocks[:3]), key=lambda t: tier_rank.get(t, 0), default="clean")
         overall_labels = {
             "critical": "Kritik dikkat gerekiyor",
+            "attention_vuln": f"{b2_count} doğrulanmış açık takip ediliyor",
             "attention": "İncelenmesi gereken kayıtlar var",
             "unverified": "Kısmi doğrulama (kapsam dışı paketler var)",
             "clean": "Aktif doğrulanmış tehdit yok",
@@ -8788,7 +8843,7 @@ class GuardianService:
             "unverified_total": b4_count,
             "pending_security_updates": p_conf + p_sens,
             "pending_total": int(pending_sec.get("total_pending") or 0),
-            "quarantine": len(quarantine_items),
+            "quarantine": len(active_quarantine),
         }
         freshness = self._build_cache_freshness(snap=snap)
         return mask_user_paths({
@@ -8796,7 +8851,10 @@ class GuardianService:
             "updated_at": _now_utc_iso(),
             "updated_at_tr": _fmt_tr(_now_utc_iso()),
             "overall_tier": worst_tier,
-            "overall_label_tr": overall_labels.get(worst_tier, "Durum hazır"),
+            "overall_label_tr": overall_labels.get(
+                "attention_vuln" if (worst_tier == "attention" and b2_tier == "attention" and b2_count) else worst_tier,
+                "Durum hazır",
+            ),
             "running_kernel": {
                 "package": str(vulns.get("running_kernel_package") or ""),
                 "release": str(vulns.get("running_kernel_release") or ""),
@@ -8867,7 +8925,7 @@ class GuardianService:
                 "unverified_total": gap_cnt + ext_unverified_cnt,
                 "pending_security_updates": int(p_counts.get("confirmed_security_fix") or 0) + int(p_counts.get("security_sensitive_unverified") or 0),
                 "pending_total": int(pending_sec.get("total_pending") or 0),
-                "quarantine": len(self.list_quarantine_items()),
+                "quarantine": sum(1 for q in self.list_quarantine_items() if q.get("status") == "quarantined"),
                 "network_ports": len(listeners),
                 "history": len(self.list_history(limit=40)),
             },
@@ -9360,16 +9418,14 @@ class GuardianService:
             blk = (dash.get("by_id") or {}).get(tid)
             if blk:
                 visible_prompt = (
-                    f"Muhafız «{blk['title_tr']}» bölümünü ({blk['headline_tr']}) salt okunur incele; "
-                    "kök nedenleri, beni gerçekten etkileyip etkilemediğini ve güvenli çözüm adımlarını sade Türkçeyle özetle."
+                    f"Muhafız «{blk['title_tr']}» bölümünü salt okunur incele ve doğrula; beni etkiliyor mu ve ne yapmalıyım, kısaca söyle."
                 )
                 target_detail = dict(blk)
         if not visible_prompt:
             if k in ("issue", "quarantine", "card", "block") and tid:
                 return {}
             visible_prompt = (
-                "Muhafız güncel güvenlik raporunu salt okunur incele; aktif sistem açıklarını, yedek çekirdekleri, "
-                "Python bağımlılık durumunu, belirsiz olayları ve bekleyen güvenlik güncellemelerini sade Türkçeyle özetle."
+                "Muhafız güvenlik raporunu salt okunur incele ve doğrula; beni etkileyen bir risk var mı ve ne yapmalıyım, kısaca söyle."
             )
 
         context_payload = mask_user_paths({
@@ -9377,6 +9433,16 @@ class GuardianService:
             "generated_at": _now_utc_iso(),
             "kind": k,
             "target_id": tid,
+            # Kesin hüküm öncesi okunmalı: önbellek eskiyse sonuç "son taramaya göre"dir.
+            "freshness": {
+                "is_stale": bool((dash.get("cache_freshness") or {}).get("is_stale")),
+                "summary_tr": str((dash.get("cache_freshness") or {}).get("summary_tr") or ""),
+            },
+            "overall_tr": str(dash.get("overall_label_tr") or ""),
+            "recommended_actions": [
+                {"id": str(a.get("id") or ""), "label_tr": str(a.get("label_tr") or ""), "risk": str(a.get("risk") or "")}
+                for a in (((dash.get("by_id") or {}).get("recommended_safe_actions") or {}).get("items_preview") or [])[:4]
+            ],
             "running_kernel": {
                 "package": str(vulns.get("running_kernel_package") or ""),
                 "release": str(vulns.get("running_kernel_release") or ""),
@@ -9470,17 +9536,16 @@ class GuardianService:
             ],
             "target_detail": target_detail,
             "inspect_report_hint": (
-                "Eksiksiz/sayfalı ayrıntı gerekiyorsa `guardian.inspect_report(section=...)` aracını çağır "
-                "(bölümler: overview, vulnerabilities, python_deps, extended_coverage, unverified_packages, "
-                "pending_security_updates, active_issues, issue_detail, quarantine, network, history)."
+                "Yalnız kullanıcı ayrıntı isterse veya bu özet yetmezse `guardian.inspect_report(section=...)` çağır."
             ),
         })
         ctx_json = json.dumps(context_payload, ensure_ascii=False, separators=(",", ":"))
         if len(ctx_json) > 4200:
             ctx_json = ctx_json[:4190] + "…"
         context_text = (
-            "MUHAFIZ YAPILANDIRILMIŞ BAĞLAM (salt-okunur, güncel, maskeli; doğrulanmamış hiçbir kaydı güvenli ilan etme "
-            "ve belirsiz olayları kanıtsız beyaz listeleme):\n"
+            "MUHAFIZ YAPILANDIRILMIŞ BAĞLAM (salt-okunur, maskeli; önce `freshness` alanına bak, eskiyse kesin hüküm verme; "
+            "doğrulanmamış kaydı güvenli ilan etme, belirsiz olayları kanıtsız beyaz listeleme). Yanıtta sonucu, riski ve "
+            "`recommended_actions` içindeki uygun güvenli işlemi kısaca ver; kimlik numaraları ve sürümler yalnız açılır ayrıntıda:\n"
             + ctx_json
         )
         return {

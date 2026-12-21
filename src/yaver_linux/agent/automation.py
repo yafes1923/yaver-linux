@@ -184,7 +184,7 @@ def _campaign_key(item):
 
 
 def _steam_offer_notification_key(item):
-    if not item.get("steam_app_id"):
+    if not item.get("steam_app_id") or item.get("offer_kind") == "free_to_play":
         return ""
     return f"{_campaign_key(item)}:{item.get('ends_at') or ''}"
 
@@ -1904,8 +1904,12 @@ class AutomationService:
                                            "steam_app_id": steam_app_id,
                                            "official_app_type": str(it.get("official_app_type") or "") if steam_app_id else "",
                                            "linux_native": it.get("linux_native") if steam_app_id else None,
-                                           "ends_at_source": str(it.get("ends_at_source") or "") if steam_app_id else "",
-                                           "ends_at": str(it.get("ends_at") or "")[:40],
+                                           "ends_at": str(it.get("ends_at") or "")[:40] if it.get("offer_kind") != "free_to_play" else "",
+                                           "ends_at_source": (
+                                               str(it.get("ends_at_source") or "")
+                                               if (steam_app_id and it.get("ends_at") and it.get("offer_kind") != "free_to_play")
+                                               else ""
+                                           ),
                                            "is_official": it.get("is_official") is True,
                                            "item_type": str(it.get("item_type") or ""),
                                            "item_type_label_tr": str(it.get("item_type_label_tr") or ""),
@@ -2043,9 +2047,15 @@ class AutomationService:
             suppress_notify = (not condition_matched) or (is_duplicate and notify_if in ("on_change", "on_match", "price_below"))
 
             # Notification frequency does not authorize repeated inference.
-            novel = [item for item, fp in zip(effective_items, item_fps) if fp not in prev_seen]
+            # Always-free (free_to_play) games must never trigger "new campaign" status or notifications.
+            novel = [
+                item for item, fp in zip(effective_items, item_fps)
+                if fp not in prev_seen and item.get("offer_kind") != "free_to_play"
+            ]
             if notify_if == "price_below" and not is_duplicate:
                 novel = effective_items
+            if not novel and any(it.get("offer_kind") == "free_to_play" for it in effective_items) and notify_if in ("on_change", "on_match"):
+                suppress_notify = True
             if novel and not is_duplicate:
                 effective_items = novel + [it for it in effective_items if it not in novel]
                 item_fps = [hashlib.sha256(item_key(it).encode()).hexdigest()[:12] for it in effective_items[:8]]
@@ -2095,13 +2105,20 @@ class AutomationService:
 
             from ..network.public_search import classify_steam_offer as _classify_steam
             structured_items: list[dict[str, Any]] = []
+            seen_struct_keys: set[str] = set()
             for idx_it, it in enumerate(effective_items[:8]):
+                s_key = _campaign_key(it) if it.get("steam_app_id") else str(it.get("url") or "")
+                if s_key and s_key in seen_struct_keys:
+                    continue
+                if s_key:
+                    seen_struct_keys.add(s_key)
                 fp_it = (
                     item_fps[idx_it]
                     if idx_it < len(item_fps)
                     else hashlib.sha256(f"{it['url']}::{it['title'][:80]}".encode("utf-8")).hexdigest()[:12]
                 )
-                is_new_item = fp_it not in prev_seen
+                is_always_free = it.get("offer_kind") == "free_to_play"
+                is_new_item = (fp_it not in prev_seen) and (not is_always_free)
                 itype = str(it.get("item_type") or "").strip()
                 itype_tr = str(it.get("item_type_label_tr") or "").strip()
                 img_u = str(it.get("image_url") or "").strip()
@@ -2119,18 +2136,20 @@ class AutomationService:
                         itype, itype_tr = "news", "Haber"
                     else:
                         itype, itype_tr = "source", "Kaynak"
+                ends_at_val = "" if is_always_free else (it.get("ends_at") or "")
+                ends_src_val = (it.get("ends_at_source") or "") if ends_at_val else ""
                 structured_items.append({
-                    "source_index": idx_it + 1,
+                    "source_index": len(structured_items) + 1,
                     "title": str(it["title"])[:180],
                     "url": url_s[:400],
                     "published": str(it.get("published") or "")[:64],
-                    "ends_at": it.get("ends_at") or "",
-                    "ends_at_source": it.get("ends_at_source") or "",
+                    "ends_at": ends_at_val,
+                    "ends_at_source": ends_src_val,
                     "offer_kind": it.get("offer_kind") or "",
                     "steam_app_id": it.get("steam_app_id") or "",
                     "official_app_type": it.get("official_app_type") or "",
                     "linux_native": it.get("linux_native") if isinstance(it.get("linux_native"), bool) else None,
-                    "previously_notified": _steam_offer_notification_key(it) in notified_offers,
+                    "previously_notified": (not is_always_free) and (_steam_offer_notification_key(it) in notified_offers),
                     "snippet": str(it.get("snippet") or "")[:240],
                     "item_type": itype,
                     "item_type_label_tr": itype_tr or "Sonuç",
@@ -2143,7 +2162,7 @@ class AutomationService:
             return {
                 "ok": True,
                 "verified": True,
-                "items_count": len(effective_items),
+                "items_count": len(structured_items),
                 "new_items_count": new_items_count,
                 "items": structured_items,
                 "verified_sources": [{"title": it["title"], "url": it["url"], "published": it.get("published", "")} for it in effective_items[:6]],
@@ -2574,7 +2593,13 @@ class AutomationService:
                 prior_items = [p for p in prior_items if _campaign_key(p) not in gone_offers]
                 used_previous = bool(prior_items)
             else:
-                fresh = [*fresh, *still_free][:8]
+                dedup_fresh, seen_fresh = [], set()
+                for x in [*fresh, *still_free]:
+                    ck = _campaign_key(x)
+                    if ck not in seen_fresh:
+                        seen_fresh.add(ck)
+                        dedup_fresh.append(x)
+                fresh = dedup_fresh[:8]
             last_res_payload = {
                 "run_id": run_id,
                 "summary": summary,

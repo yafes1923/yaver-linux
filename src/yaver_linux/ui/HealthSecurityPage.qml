@@ -56,12 +56,23 @@ Item {
     }
     function countLabel(label, n) { return n > 0 ? label + " (" + n + ")" : label }
     readonly property var daemonStatus: (backend && backend.automation) ? (backend.automation.guardianDaemonStatus || ({})) : ({})
-    readonly property int quarantineActiveCount: {
-        var n = 0
-        for (var i = 0; i < root.quarantineItems.length; i++)
-            if (root.quarantineItems[i].status === "quarantined") n++
-        return n
+    readonly property var quarantineActiveItems: {
+        var out = []
+        for (var i = 0; i < root.quarantineItems.length; i++) {
+            var it = root.quarantineItems[i]
+            if (it && it.status === "quarantined") out.push(it)
+        }
+        return out
     }
+    readonly property var quarantineHistoryItems: {
+        var out = []
+        for (var i = 0; i < root.quarantineItems.length; i++) {
+            var it = root.quarantineItems[i]
+            if (it && it.status !== "quarantined") out.push(it)
+        }
+        return out
+    }
+    readonly property int quarantineActiveCount: root.quarantineActiveItems.length
     // Desktop notification click: open the exact event (issue key, or its rule id) with its evidence shown.
     property string focusIssueKey: ""
     function openIssue(key) {
@@ -1007,7 +1018,8 @@ Item {
                     Text {
                         id: blkCntTxt
                         anchors.centerIn: parent
-                        text: blk.itemCount > 0 ? (String(blk.itemCount) + " · " + root.tierLabel(blk.tier)) : root.tierLabel(blk.tier)
+                        text: blk.blockData.badge_tr ? String(blk.blockData.badge_tr)
+                            : (blk.itemCount > 0 ? (String(blk.itemCount) + " · " + root.tierLabel(blk.tier)) : root.tierLabel(blk.tier))
                         color: blk.toneInk; font.pixelSize: 10; font.weight: Font.DemiBold
                         textFormat: Text.PlainText
                     }
@@ -1028,6 +1040,17 @@ Item {
                 text: String(blk.blockData.detail_tr || "")
                 color: theme.textSecondary; font.pixelSize: 12
                 wrapMode: Text.WordWrap; textFormat: Text.PlainText
+            }
+            // Önem derecesi, mevcut sistem riski ve güncelleme durumu ayrı satırlar
+            Repeater {
+                model: blk.blockData.facts_tr || []
+                delegate: Text {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    text: String(modelData)
+                    color: theme.text; font.pixelSize: 11
+                    wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                }
             }
 
             // Compact plain-Turkish preview items (max 3)
@@ -2286,14 +2309,6 @@ Item {
                             }
                         }
 
-                        Text {
-                            objectName: "guardianReportManifestHint"
-                            visible: Boolean(root.reportManifest && root.reportManifest.hint_tr)
-                            Layout.fillWidth: true
-                            text: String((root.reportManifest && root.reportManifest.hint_tr) || "")
-                            color: theme.subtle; font.pixelSize: 11
-                            wrapMode: Text.WordWrap; textFormat: Text.PlainText
-                        }
                     }
 
                     Text {
@@ -3144,7 +3159,7 @@ Item {
                                             Layout.fillWidth: true
                                             text: Number(modelData.total_count || 0) + " Python paketinden "
                                                 + Number(modelData.affected_count || 0) + "'i etkilendi ("
-                                                + Number(modelData.clean_count || 0) + "'i temiz)."
+                                                + Number(modelData.clean_count || 0) + " tanesinde bilinen açık kaydı yok)."
                                             color: Number(modelData.affected_count || 0) > 0 ? theme.warning : theme.success
                                             font.pixelSize: 11; font.weight: Font.Medium; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                                         }
@@ -3181,22 +3196,42 @@ Item {
                         }
                     }
 
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Text {
+                            text: "Aktif Karantina"
+                            color: theme.text
+                            font.pixelSize: 13
+                            font.weight: Font.DemiBold
+                        }
+                        Text {
+                            text: root.quarantineActiveItems.length > 0
+                                ? ("(" + root.quarantineActiveItems.length + " dosya)")
+                                : ""
+                            color: theme.muted
+                            font.pixelSize: 12
+                            visible: text.length > 0
+                        }
+                        Item { Layout.fillWidth: true }
+                    }
+
                     EmptyState {
                         objectName: "quarantineEmptyState"
                         Layout.fillWidth: true
-                        visible: root.quarantineItems.length === 0
+                        visible: root.quarantineActiveItems.length === 0
                         glyph: "shield"
-                        text: "Karantinada öğe bulunmuyor."
+                        text: "Karantinada dosya bulunmuyor"
                     }
 
                     Repeater {
-                        model: root.quarantineItems
+                        model: root.quarantineActiveItems
                         delegate: SurfaceCard {
                             id: qCard
                             required property var modelData
                             property bool evOpen: false
-                            readonly property string qTier: modelData.status === "quarantined" ? "attention" : "clean"
-                            readonly property color qTone: modelData.status === "quarantined" ? theme.warning : (modelData.status === "restored" ? theme.info : theme.muted)
+                            readonly property string qTier: "attention"
+                            readonly property color qTone: theme.warning
                             objectName: "quarantineItem_" + (modelData.id || "")
                             Layout.fillWidth: true
                             implicitHeight: qCol.implicitHeight + 28
@@ -3216,30 +3251,22 @@ Item {
                                     }
                                     Rectangle {
                                         radius: 8; implicitHeight: 22; implicitWidth: qStLbl.implicitWidth + 14
-                                        color: modelData.status === "quarantined"
-                                            ? Qt.rgba(theme.warning.r, theme.warning.g, theme.warning.b, 0.13)
-                                            : theme.surfaceAlt
+                                        color: Qt.rgba(theme.warning.r, theme.warning.g, theme.warning.b, 0.13)
                                         border.width: 1
-                                        border.color: modelData.status === "quarantined"
-                                            ? Qt.rgba(theme.warning.r, theme.warning.g, theme.warning.b, 0.36)
-                                            : theme.border
+                                        border.color: Qt.rgba(theme.warning.r, theme.warning.g, theme.warning.b, 0.36)
                                         Text {
                                             id: qStLbl
                                             anchors.centerIn: parent
-                                            text: modelData.status_tr || ""
-                                            color: modelData.status === "quarantined" ? theme.warning : theme.muted
+                                            text: modelData.status_tr || "Karantinada"
+                                            color: theme.warning
                                             font.pixelSize: 11; font.weight: Font.DemiBold
                                         }
                                     }
                                 }
 
                                 SimpleFindingBody {
-                                    affectsSummary: modelData.status === "quarantined"
-                                        ? (String(modelData.reason_tr || "Şüpheli dosya yalıtıldı ve çalıştırılması engellendi.")
-                                           + (modelData.isolation_tr ? " (" + modelData.isolation_tr + ")" : ""))
-                                        : (modelData.status === "restored"
-                                            ? "Dosya özgün konumuna geri yüklendi."
-                                            : "Dosya sistemden kalıcı olarak silindi.")
+                                    affectsSummary: String(modelData.reason_tr || "Şüpheli dosya yalıtıldı ve çalıştırılması engellendi.")
+                                        + (modelData.isolation_tr ? " (" + modelData.isolation_tr + ")" : "")
                                     whatToDo: String(modelData.next_step_tr || "Dosyayı tanıyorsanız geri yükleyebilir, tanımıyorsanız Yaver ile inceleyip kalıcı silebilirsiniz.")
                                 }
 
@@ -3293,8 +3320,6 @@ Item {
                                                 + "\nTarih: " + (modelData.quarantined_at_tr || "—")
                                                 + (modelData.size_bytes ? " · Boyut: " + modelData.size_bytes + " bayt" : "")
                                                 + (modelData.sha256 ? "\nSHA-256: " + String(modelData.sha256) : "")
-                                                + (modelData.restored_at_tr ? "\nGeri yüklendi: " + modelData.restored_at_tr : "")
-                                                + (modelData.deleted_at_tr ? "\nKalıcı silindi: " + modelData.deleted_at_tr : "")
                                             color: theme.muted; font.pixelSize: 11; font.family: "monospace"; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                                         }
                                         TextEdit {
@@ -3303,6 +3328,150 @@ Item {
                                             readOnly: true; selectByMouse: true; wrapMode: TextEdit.Wrap
                                             color: theme.textSecondary; font.pixelSize: 11; font.family: "monospace"
                                             text: JSON.stringify(modelData.evidence || {}, null, 2)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ---- İşlem Geçmişi (Geri yüklenen / kaldırılan kayıtlar — kompakt görünüm) ----
+                    ColumnLayout {
+                        objectName: "quarantineHistorySection"
+                        Layout.fillWidth: true
+                        Layout.topMargin: 8
+                        spacing: 6
+                        visible: root.quarantineHistoryItems.length > 0
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            Text {
+                                text: "İşlem Geçmişi"
+                                color: theme.muted
+                                font.pixelSize: 13
+                                font.weight: Font.DemiBold
+                            }
+                            Text {
+                                text: "(" + root.quarantineHistoryItems.length + " kayıt)"
+                                color: theme.muted
+                                font.pixelSize: 12
+                            }
+                            Item { Layout.fillWidth: true }
+                        }
+
+                        SurfaceCard {
+                            Layout.fillWidth: true
+                            implicitHeight: qHistCol.implicitHeight + 12
+                            border.color: theme.borderSubtle
+                            ColumnLayout {
+                                id: qHistCol
+                                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 6 }
+                                spacing: 0
+
+                                Repeater {
+                                    model: root.quarantineHistoryItems
+                                    delegate: ColumnLayout {
+                                        id: qHistRow
+                                        required property var modelData
+                                        required property int index
+                                        property bool detailOpen: false
+                                        readonly property string actionDateText: modelData.restored_at_tr
+                                            || modelData.deleted_at_tr
+                                            || modelData.quarantined_at_tr
+                                            || "—"
+                                        readonly property color badgeColor: modelData.status === "restored"
+                                            ? theme.info : theme.muted
+                                        objectName: "quarantineHistoryItem_" + (modelData.id || "")
+                                        Layout.fillWidth: true
+                                        spacing: 0
+
+                                        Rectangle {
+                                            Layout.fillWidth: true
+                                            height: 1
+                                            color: theme.borderSubtle
+                                            visible: qHistRow.index > 0
+                                        }
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            Layout.leftMargin: 8
+                                            Layout.rightMargin: 6
+                                            Layout.topMargin: 7
+                                            Layout.bottomMargin: 7
+                                            spacing: 8
+
+                                            Text {
+                                                Layout.fillWidth: true
+                                                text: modelData.name || modelData.id || ""
+                                                color: theme.textSecondary
+                                                font.pixelSize: 12
+                                                font.weight: Font.Medium
+                                                elide: Text.ElideMiddle
+                                                textFormat: Text.PlainText
+                                            }
+                                            Rectangle {
+                                                radius: 6; implicitHeight: 20; implicitWidth: qHistStLbl.implicitWidth + 12
+                                                color: modelData.status === "restored"
+                                                    ? Qt.rgba(theme.info.r, theme.info.g, theme.info.b, 0.12)
+                                                    : theme.surfaceAlt
+                                                border.width: 1
+                                                border.color: modelData.status === "restored"
+                                                    ? Qt.rgba(theme.info.r, theme.info.g, theme.info.b, 0.30)
+                                                    : theme.borderSubtle
+                                                Text {
+                                                    id: qHistStLbl
+                                                    anchors.centerIn: parent
+                                                    text: modelData.status_tr || (modelData.status === "restored" ? "Geri yüklendi" : (modelData.status === "deleted" ? "Kalıcı silindi" : "Kaldırıldı"))
+                                                    color: qHistRow.badgeColor
+                                                    font.pixelSize: 10; font.weight: Font.DemiBold
+                                                }
+                                            }
+                                            Text {
+                                                text: qHistRow.actionDateText
+                                                color: theme.muted
+                                                font.pixelSize: 11
+                                                textFormat: Text.PlainText
+                                            }
+                                            ActionButton {
+                                                objectName: "quarantineHistoryToggle_" + (modelData.id || "")
+                                                compact: true; quiet: true
+                                                text: qHistRow.detailOpen ? "Gizle ▴" : "Detay ▾"
+                                                onClicked: qHistRow.detailOpen = !qHistRow.detailOpen
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            Layout.fillWidth: true
+                                            Layout.leftMargin: 8
+                                            Layout.rightMargin: 8
+                                            Layout.bottomMargin: 8
+                                            visible: qHistRow.detailOpen
+                                            radius: 8; color: theme.codeBg; border.color: theme.borderSubtle; border.width: 1
+                                            implicitHeight: qHistDetCol.implicitHeight + 14
+                                            ColumnLayout {
+                                                id: qHistDetCol
+                                                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
+                                                spacing: 6
+                                                Text {
+                                                    Layout.fillWidth: true
+                                                    text: (modelData.reason_tr ? modelData.reason_tr + "\n" : "")
+                                                        + "Özgün konum: " + (modelData.original_path || "—")
+                                                        + "\nKarantina tarihi: " + (modelData.quarantined_at_tr || "—")
+                                                        + (modelData.restored_at_tr ? "\nGeri yüklendi: " + modelData.restored_at_tr : "")
+                                                        + (modelData.deleted_at_tr ? "\nKalıcı silindi: " + modelData.deleted_at_tr : "")
+                                                        + (modelData.size_bytes ? " · Boyut: " + modelData.size_bytes + " bayt" : "")
+                                                        + (modelData.sha256 ? "\nSHA-256: " + String(modelData.sha256) : "")
+                                                    color: theme.muted; font.pixelSize: 11; font.family: "monospace"; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                                }
+                                                ActionButton {
+                                                    objectName: "investigateQuarantine_" + (modelData.id || "")
+                                                    compact: true; quiet: true
+                                                    enabled: !backend.automation.busy
+                                                    text: "Yaver ile incele"
+                                                    onClicked: backend.automation.investigateQuarantineItemWithYaver(modelData.id)
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -4310,7 +4479,7 @@ Item {
                             }
                         }
 
-                        // 2) Python dependencies split (e.g. 79 paketten 1'i etkilendi, 78'i temiz)
+                        // 2) Python dependencies split (e.g. 79 paketten 1'i etkilendi, 78'inde bilinen açık yok)
                         ColumnLayout {
                             objectName: "guardianPythonDepsSection"
                             visible: vulnSection.pyTotal > 0
@@ -4319,7 +4488,7 @@ Item {
                             Text {
                                 objectName: "guardianPythonDepsHeader"
                                 Layout.fillWidth: true
-                                text: "Python Bağımlılıkları: " + vulnSection.pyTotal + " paketten " + vulnSection.pyAffected + "'i etkilendi (" + vulnSection.pyClean + "'i temiz)"
+                                text: "Python Bağımlılıkları: " + vulnSection.pyTotal + " paketten " + vulnSection.pyAffected + "'i etkilendi (" + vulnSection.pyClean + " tanesinde bilinen açık kaydı yok)"
                                 color: vulnSection.pyAffected > 0 ? theme.warning : theme.success
                                 font.pixelSize: 13; font.weight: Font.DemiBold
                                 wrapMode: Text.WordWrap; textFormat: Text.PlainText

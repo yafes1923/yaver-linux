@@ -59,6 +59,20 @@ SurfaceCard {
         return (b / (1024 * 1024)).toFixed(2) + " MB"
     }
 
+    function formatTurkishDate(rawVal) {
+        var s = String(rawVal || "").trim()
+        if (!s) return ""
+        var m = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}:\d{2}))?/.exec(s)
+        if (m) {
+            return m[3] + "." + m[2] + "." + m[1] + (m[4] ? (" " + m[4]) : "")
+        }
+        var d = new Date(s)
+        if (!isNaN(d.getTime())) {
+            return Qt.formatDateTime(d, "dd.MM.yyyy HH:mm")
+        }
+        return s
+    }
+
     function runAddFolder() {
         var trimmed = folderInput.text.trim()
         if (!trimmed.length) return
@@ -142,7 +156,7 @@ SurfaceCard {
             textFormat: Text.PlainText
             color: theme.textSecondary
             font.pixelSize: theme.fontBody
-            text: "İndekslenmiş tüm klasör bağlantıları, yerel FTS5 arama kayıtları ve belge ilişkileri silinecek. Disk üzerindeki gerçek belgeleriniz etkilenmez."
+            text: "İndekslenmiş tüm klasör bağlantıları, yerel arama kayıtları ve belge ilişkileri silinecek. Disk üzerindeki gerçek belgeleriniz etkilenmez."
         }
     }
 
@@ -300,8 +314,8 @@ SurfaceCard {
         Notice {
             Layout.fillWidth: true
             tone: "info"
-            text: "Gizlilik koruması etkin: Ev dizini (~) varsayılan olarak indekslenmez. .ssh, .gnupg, .env, özel anahtarlar (*.key, *.pem), parola depoları (*.kdbx) ve tarayıcı çerezleri her zaman hariç tutulur."
-                + (hubRoot.statsData.lastScannedAt ? (" · Son tarama: " + hubRoot.statsData.lastScannedAt) : "")
+            text: "Gizlilik koruması etkin: Ev klasörünüz varsayılan olarak taranmaz. Parola depoları, özel anahtarlar, gizli ayar dosyaları (.env, .ssh, .gnupg) ve tarayıcı çerezleri her zaman hariç tutulur."
+                + (hubRoot.statsData.lastScannedAt ? (" · Son tarama: " + hubRoot.formatTurkishDate(hubRoot.statsData.lastScannedAt)) : "")
         }
 
         Notice {
@@ -422,7 +436,7 @@ SurfaceCard {
                             Layout.fillWidth: true
                             text: String(modelData.fileCount || 0) + " belge · "
                                 + String(modelData.excludedCount || 0) + " gizli dosya hariç tutuldu"
-                                + (modelData.lastScannedAt ? (" · " + modelData.lastScannedAt) : "")
+                                + (modelData.lastScannedAt ? (" · Son tarama: " + hubRoot.formatTurkishDate(modelData.lastScannedAt)) : "")
                             textFormat: Text.PlainText
                             elide: Text.ElideRight
                             color: theme.subtle
@@ -449,7 +463,7 @@ SurfaceCard {
             objectName: "knowledgeHubEmptyRoots"
             visible: hubRoot.indexedRoots.length === 0
             glyph: "layers"
-            text: "Henüz indekslenen klasör yok. Aramaya dahil etmek istediğiniz belge veya proje klasörünü yukarıdan ekleyin."
+            text: "Henüz eklenmiş klasör yok. Aramaya belge eklemek için yukarıdaki «Gözat» düğmesiyle bir klasör seçin ya da klasör yolunu (ör. ~/Belgeler/Notlar) yazıp «Klasör Ekle»ye basın."
         }
 
         // ---- Divider ----
@@ -629,7 +643,7 @@ SurfaceCard {
 
                         Text {
                             visible: Boolean(modelData.timestamp)
-                            text: String(modelData.timestamp || "").slice(0, 16).replace("T", " ")
+                            text: hubRoot.formatTurkishDate(modelData.timestamp)
                             textFormat: Text.PlainText
                             color: theme.subtle
                             font.pixelSize: 11
@@ -689,7 +703,7 @@ SurfaceCard {
                         Layout.fillWidth: true
                         visible: Boolean(modelData.injection_detected)
                         tone: "warning"
-                        text: "Güvenilmeyen belge içeriği: Şüpheli talimat kalıbı tespit edildi (yalnızca veri olarak gösterilir)."
+                        text: "Bu belgede şüpheli talimat metni bulundu; güvenlik nedeniyle yalnızca içerik olarak gösteriliyor."
                     }
                 }
             }

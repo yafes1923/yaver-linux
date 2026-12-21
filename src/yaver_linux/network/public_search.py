@@ -192,7 +192,7 @@ def search_google_news_rss(
 
 
 def classify_steam_offer(title: str, snippet: str = "", offer_kind: str = "") -> tuple[str, str]:
-    """Distinguish product type and explicit temporary or keep-forever offers."""
+    """Distinguish product type and explicit temporary, keep-forever, or always-free offers."""
     blob = f"{title} {snippet} {offer_kind}".casefold()
     if (
         offer_kind == "free_weekend"
@@ -208,10 +208,14 @@ def classify_steam_offer(title: str, snippet: str = "", offer_kind: str = "") ->
         blob,
     ):
         return "dlc", "DLC / Ek Paket"
+    if offer_kind == "free_to_play" or re.search(
+        r"\b(?:free[- ]to[- ]play|her zaman ücretsiz|kalıcı ücretsiz)\b", blob
+    ):
+        return "free_to_play", "Kalıcı Ücretsiz"
     if (offer_kind == "free_to_keep" or re.search(
             r"\b(?:free to keep|keep it forever|keep forever|kalıcı olarak ücretsiz|kalıcı olarak ekle|"
-            r"sonsuza kadar sende|ücretsiz al ve sakla)\b", blob)):
-        return "permanent_free", "Kalıcı promosyon"
+            r"sonsuza kadar sende|ücretsiz al ve sakla|süreli ücretsiz edinme)\b", blob)):
+        return "permanent_free", "Süreli ücretsiz edinme"
     return "base_game", "Ana Oyun"
 
 
@@ -350,6 +354,18 @@ def _apply_official_steam_details(hits: list[dict], *, timeout: float, country: 
             hit["offer_kind"] = info["offer_kind"]
         if hit.get("offer_kind") == "free_to_play":
             hit["ends_at"] = ""
+            hit["ends_at_source"] = ""
+            if hit.get("item_type") not in ("dlc", "demo"):
+                hit["item_type"], hit["item_type_label_tr"] = "free_to_play", "Kalıcı Ücretsiz"
+            raw_title = str(hit.get("title") or "")
+            if raw_title.startswith("Steam Ücretsiz Promosyon: "):
+                hit["title"] = raw_title.replace("Steam Ücretsiz Promosyon: ", "Steam Kalıcı Ücretsiz: ", 1)
+            raw_snip = str(hit.get("snippet") or "")
+            if "ücretsiz kampanya kapsamında" in raw_snip:
+                hit["snippet"] = raw_snip.replace(
+                    "şu anda ücretsiz kampanya kapsamında",
+                    "her zaman ücretsiz (süreli kampanya değil)",
+                )
         elif info["ends_at"]:
             hit["ends_at"] = info["ends_at"]
             hit["ends_at_source"] = "steam_discount"
@@ -519,8 +535,15 @@ def search_steam_store_official(
         if not end:
             hit["ends_at_source"] = ""
         active.append(hit)
-    # Reserve room for featured events when the free-specials page filled the initial limit.
-    active.sort(key=lambda hit: hit.get("offer_kind") not in ("free_weekend", "free_to_keep"))
+    # Reserve room for verified limited-time offers ahead of unconfirmed/always-free items.
+    def _offer_rank(hit: dict[str, Any]) -> int:
+        k = hit.get("offer_kind")
+        if k in ("free_weekend", "free_to_keep"):
+            return 0
+        if k == "unconfirmed_free":
+            return 1
+        return 2
+    active.sort(key=_offer_rank)
     return active[:limit]
 
 
