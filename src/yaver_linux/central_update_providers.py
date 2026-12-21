@@ -244,8 +244,10 @@ def inspect_yaver_app_component(app_manager: Any | None, *, allow_network: bool 
     available = installed
     status = "Güncel"
     updatable = False
-    mandatory = bool(getattr(app_manager, "is_mandatory_restriction_active", False)) if app_manager else False
-    has_backup = bool(getattr(app_manager, "has_rollback_backup", False)) if app_manager else False
+    _mra = getattr(app_manager, "is_mandatory_restriction_active", None) if app_manager else None
+    mandatory = bool(_mra() if callable(_mra) else _mra)
+    _hrb = getattr(app_manager, "has_rollback_backup", None) if app_manager else None
+    has_backup = bool(_hrb() if callable(_hrb) else _hrb)
     stale = False
     highlights: list[str] = []
     notes_tr = ""

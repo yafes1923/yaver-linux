@@ -1,5 +1,6 @@
 """Qt presentation and idle scheduling for Component Updates."""
 from __future__ import annotations
+from .paths import project_root as _yaver_root
 
 from datetime import datetime
 import os
@@ -366,7 +367,7 @@ class ComponentUpdateBridge(QObject):
                 msg = update_yaver_helpers_signed()
                 new_v = str(row.get("available") or "")
             elif component_id == "yaver-muhafiz-erisim":
-                repo_root = Path(__file__).resolve().parents[2]
+                repo_root = _yaver_root()
                 msg = update_muhafiz_erisim_service(repo_root, self._service.profile)
                 new_v = "v1"
             elif component_id == "guardian-feeds":
@@ -430,7 +431,7 @@ class ComponentUpdateBridge(QObject):
         if cid == "yaver-app":
             def _rb_app():
                 mgr = self._service.app_update_manager
-                if mgr is None or not mgr.has_rollback_backup:
+                if mgr is None or not mgr.has_rollback_backup():
                     raise ValueError("Yaver Linux için geri alma yedeği bulunamadı.")
                 res = mgr.rollback_last_update()
                 if not res.ok:

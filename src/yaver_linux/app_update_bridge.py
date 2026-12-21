@@ -143,6 +143,14 @@ class AppUpdateBridge(QObject):
     def canRollback(self) -> bool:
         return self.manager.has_rollback_backup()
 
+    @Property(bool, notify=changed)
+    def selfUpdateSupported(self) -> bool:
+        return bool(self.manager.self_update_support()[0])
+
+    @Property(str, notify=changed)
+    def installGuidance(self) -> str:
+        return str(self.manager.self_update_support()[1])
+
     @Property(str, notify=changed)
     def lastBackupVersion(self) -> str:
         return self.manager.last_backup_version()
@@ -206,6 +214,13 @@ class AppUpdateBridge(QObject):
             return
         if not self.updateAvailable:
             self._error_message = "Kurulabilecek imzası doğrulanmış yeni sürüm yok."
+            self.changed.emit()
+            return
+        supported, guidance = self.manager.self_update_support()
+        if not supported:
+            # Wheel/paket kurulumu: site-packages üzerine yazılmaz, Türkçe yol gösterilir.
+            self._error_message = guidance
+            self._status_message = guidance
             self.changed.emit()
             return
         self._installing = True

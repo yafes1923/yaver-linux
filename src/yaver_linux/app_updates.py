@@ -15,7 +15,9 @@ Temel ilkeler:
 - Bilgisayarı asla yeniden başlatmaz; yalnız Yaver uygulamasını yeniden başlatır.
 """
 from __future__ import annotations
+from .paths import is_source_checkout, project_root
 
+import base64
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
@@ -106,6 +108,19 @@ MANAGED_APP_ENTRIES = (
     "THIRD_PARTY_NOTICES.md",
 )
 
+# İmzalı manifestodaki arşiv adı yalnız düz bir dosya adı olabilir (yol/ayraç içeremez).
+_ARCHIVE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,159}\.tar\.gz$")
+
+WHEEL_INSTALL_GUIDANCE_TR = (
+    "Yaver Linux bu bilgisayarda pip/wheel veya dağıtım paketi olarak kurulu. Uygulama içi "
+    "güncelleyici, paket yöneticisinin dosyalarını (site-packages) bozmamak için kaynak ağacı "
+    "yazmaz; bu nedenle kurulum güvenle durduruldu. Güncellemek için kurduğunuz yolu kullanın: "
+    "pipx ile kurduysanız `pipx upgrade yaver-linux`, sanal ortama pip ile kurduysanız "
+    "`python -m pip install --upgrade yaver-linux`, dağıtım paketiyle kurduysanız paket "
+    "yöneticinizin güncelleme komutu. Hesaplarınız, ayarlarınız, öğrenme ve sohbet verileriniz "
+    "(.runtime) paketten ayrı tutulur ve korunur."
+)
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -177,6 +192,11 @@ class AppUpdateResult:
     restart_required: bool = False
     message_tr: str = ""
     error: str = ""
+
+    @property
+    def old_version(self) -> str:
+        """Merkezi bileşen güncelleme köprüsüyle uyumluluk adı (``previous_version``)."""
+        return self.previous_version
 
 
 def _validate_download_url(url: str, *, allow_local_test_urls: bool = False) -> str:
@@ -252,6 +272,10 @@ def _default_download_file(
                 fh.write(chunk)
                 if progress_cb is not None:
                     progress_cb(downloaded, total)
+    if total and downloaded != total:
+        raise ValueError(
+            f"Güncelleme paketi yarım indirildi ({downloaded}/{total} bayt); hiçbir dosya değiştirilmedi."
+        )
     return downloaded
 
 
@@ -330,7 +354,8 @@ class AppUpdateManager:
         post_install_hook: Callable[[Path, str], None] | None = None,
         run_kur_sh: bool = True,
     ) -> None:
-        self.app_root = Path(app_root).resolve() if app_root is not None else Path(__file__).resolve().parents[2]
+        self._app_root_explicit = app_root is not None
+        self.app_root = Path(app_root).resolve() if app_root is not None else project_root()
         default_state = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local" / "state"))) / "yaver-linux"
         self.state_dir = Path(state_dir).resolve() if state_dir is not None else default_state
         self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -424,11 +449,105 @@ class AppUpdateManager:
             self.state["dismissed_version"] = str(version or "").strip()
             self._save_state()
 
-    def check_for_updates(self, *, timeout: float = 8.0) -> AppReleaseInfo:
+    def self_update_support(self) -> tuple[bool, str]:
+        """Uygulama içi (kaynak ağacı) güncellemenin bu kurulumda güvenli olup olmadığını söyler.
+
+        Yalnız ``./kur.sh`` ile kurulmuş kaynak deposunda (``pyproject.toml`` + ``src/yaver_linux``)
+        desteklenir. Wheel/pip/dağıtım paketi kurulumunda site-packages veya veri kökü üzerine
+        kaynak ağacı yazılmaz; Türkçe yol gösterilir.
+        """
+        root = self.app_root
+        parts = {p.lower() for p in root.parts}
+        if "site-packages" in parts or "dist-packages" in parts:
+            return False, WHEEL_INSTALL_GUIDANCE_TR
+        if not self._app_root_explicit and not os.environ.get("YAVER_HOME", "").strip() and not is_source_checkout():
+            return False, WHEEL_INSTALL_GUIDANCE_TR
+        if not (root / "pyproject.toml").is_file() or not (root / "src" / "yaver_linux" / "__init__.py").is_file():
+            return False, WHEEL_INSTALL_GUIDANCE_TR
+        return True, ""
+
+    def _store_verified_manifest(self, manifest_bytes: bytes, sig_bytes: bytes, version: str) -> None:
+        self.state["verified_manifest"] = {
+            "version": version,
+            "manifest_b64": base64.b64encode(manifest_bytes).decode("ascii"),
+            "signature_b64": base64.b64encode(sig_bytes).decode("ascii"),
+        }
+
+    def _reverify_release_info(self, info: AppReleaseInfo) -> None:
+        """Kurulumdan hemen önce imzalı manifestoyu güven köküyle YENİDEN doğrular.
+
+        Durum dosyasındaki veya çağırandan gelen ``AppReleaseInfo`` alanlarına (SHA-256, dosya adı,
+        sürüm) tek başına güvenilmez; bunlar imzalı manifestoyla birebir eşleşmelidir.
+        """
+        manifest_bytes = b""
+        sig_bytes = b""
+        stored = self.state.get("verified_manifest") or {}
+        if isinstance(stored, dict) and str(stored.get("version") or "") == info.available_version:
+            try:
+                manifest_bytes = base64.b64decode(str(stored.get("manifest_b64") or ""), validate=True)
+                sig_bytes = base64.b64decode(str(stored.get("signature_b64") or ""), validate=True)
+            except Exception:
+                manifest_bytes, sig_bytes = b"", b""
+        if not manifest_bytes or not sig_bytes:
+            if not info.manifest_url or not info.signature_url:
+                raise ValueError("İmzalı sürüm manifestosu bulunamadı; kurulum güvenlik nedeniyle reddedildi.")
+            manifest_bytes = self._fetch_bytes(
+                info.manifest_url, limit=MAX_MANIFEST_BYTES, timeout=10.0,
+                allow_local_test_urls=self.allow_local_test_urls,
+            )
+            sig_bytes = self._fetch_bytes(
+                info.signature_url, limit=MAX_SIGNATURE_BYTES, timeout=10.0,
+                allow_local_test_urls=self.allow_local_test_urls,
+            )
+        try:
+            manifest = json.loads(manifest_bytes.decode("utf-8"))
+        except Exception as exc:
+            raise ValueError("İmzalı sürüm manifestosu çözümlenemedi; kurulum reddedildi.") from exc
+        if not isinstance(manifest, dict):
+            raise ValueError("İmzalı sürüm manifestosu geçersiz; kurulum reddedildi.")
+        ok, detail = verify_manifest_signature(
+            manifest_bytes, sig_bytes,
+            key_id=str(manifest.get("key_id") or "").strip(),
+            trusted_keys=self.trusted_public_keys,
+        )
+        if not ok:
+            raise ValueError(f"Kurulum öncesi Ed25519 imza doğrulaması başarısız: {detail}")
+        archive = manifest.get("archive") if isinstance(manifest.get("archive"), dict) else {}
+        m_ver = str(manifest.get("version") or "").strip().lstrip("vV")
+        m_name = str(archive.get("filename") or "").strip()
+        m_sha = str(archive.get("sha256") or "").strip().lower()
+        if (
+            m_ver != info.available_version
+            or m_name != info.archive_name
+            or m_sha != str(info.archive_sha256 or "").lower()
+            or not _ARCHIVE_NAME_RE.fullmatch(m_name)
+            or not re.fullmatch(r"[0-9a-f]{64}", m_sha)
+        ):
+            raise ValueError(
+                "Güncelleme bilgisi imzalı manifestoyla uyuşmuyor (sürüm, dosya adı veya SHA-256); kurulum reddedildi."
+            )
+        try:
+            m_size = int(archive.get("size") or 0)
+        except (TypeError, ValueError):
+            m_size = 0
+        if m_size and info.archive_size and m_size != int(info.archive_size):
+            raise ValueError("Güncelleme paketi boyutu imzalı manifestoyla uyuşmuyor; kurulum reddedildi.")
+        if m_size and not info.archive_size:
+            info.archive_size = m_size
+
+    def download_and_apply_update(self, release_info: AppReleaseInfo | None = None, **kwargs: Any) -> AppUpdateResult:
+        """Merkezi bileşen güncelleme köprüsüyle uyumlu ad; ``install_update`` ile aynıdır."""
+        return self.install_update(release_info, **kwargs)
+
+    def check_for_updates(self, *, timeout: float = 8.0, allow_network: bool = True) -> AppReleaseInfo:
         """GitHub Releases üzerinde yeni kararlı ve imzalı sürümü denetler.
 
-        Ağ erişilemezse çevrimdışı durum döndürür ve uygulamayı kilitlemez.
+        Ağ erişilemezse çevrimdışı durum döndürür ve uygulamayı kilitlemez. Yalnız bildirir;
+        hiçbir zaman kendiliğinden kurulum başlatmaz (kurulum kullanıcının açık onayıyla
+        ``install_update`` üzerinden yapılır). ``allow_network=False`` son kaydı döndürür.
         """
+        if not allow_network:
+            return self.last_release_info
         checked_at = utc_now_iso()
         with self._lock:
             self.current_version = str(_read_version_from_source_tree(self.app_root) or self.current_version)
@@ -638,7 +757,12 @@ class AppUpdateManager:
         sbom_url = assets.get(str(sbom_info.get("filename") or ""), "")
         notes_tr = str(manifest.get("notes_tr") or body_notes or "").strip()
 
-        if not archive_name or not archive_url or not re.fullmatch(r"[0-9a-f]{64}", archive_sha256):
+        if (
+            not archive_name
+            or not _ARCHIVE_NAME_RE.fullmatch(archive_name)
+            or not archive_url
+            or not re.fullmatch(r"[0-9a-f]{64}", archive_sha256)
+        ):
             info = AppReleaseInfo(
                 current_version=self.current_version,
                 available_version=ver_str,
@@ -678,6 +802,7 @@ class AppUpdateManager:
         )
         with self._lock:
             self.state["last_check"] = info.to_dict()
+            self._store_verified_manifest(manifest_bytes, sig_bytes, m_ver)
             self._save_state()
         return info
 
@@ -688,11 +813,13 @@ class AppUpdateManager:
         files_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
 
         backed_up: list[str] = []
+        absent: list[str] = []
         for entry in MANAGED_APP_ENTRIES:
             if entry in PROTECTED_USER_PATHS:
                 continue
             src = self.app_root / entry
             if not src.exists():
+                absent.append(entry)
                 continue
             dst = files_dir / entry
             if src.is_dir():
@@ -712,6 +839,9 @@ class AppUpdateManager:
             "created_at": utc_now_iso(),
             "app_root": str(self.app_root),
             "entries": backed_up,
+            # Yedek anında olmayan yönetilen girdiler: geri dönüşte yeni sürümün eklediği
+            # bu girdiler kaldırılır (kullanıcı verisi yolları hiçbir zaman bu listede olmaz).
+            "absent_entries": absent,
         }
         (backup_dir / "backup-meta.json").write_text(
             json.dumps(meta, ensure_ascii=False, indent=2) + "\n",
@@ -749,7 +879,21 @@ class AppUpdateManager:
                 shutil.copytree(src, dst, symlinks=False)
             else:
                 shutil.copy2(src, dst)
-        restored_ver = str(meta.get("previous_version") or _read_version_from_source_tree(self.app_root))
+        for entry in list(meta.get("absent_entries") or []):
+            if entry in PROTECTED_USER_PATHS or entry not in MANAGED_APP_ENTRIES or entry in entries:
+                continue
+            dst = self.app_root / entry
+            if dst.is_symlink() or dst.is_file():
+                dst.unlink()
+            elif dst.is_dir():
+                shutil.rmtree(dst)
+        for entry in MANAGED_APP_ENTRIES:
+            for stale in (self.app_root / f".{entry}.yaver-new", self.app_root / f".{entry}.yaver-old"):
+                if stale.is_dir() and not stale.is_symlink():
+                    shutil.rmtree(stale, ignore_errors=True)
+                elif stale.exists() or stale.is_symlink():
+                    stale.unlink()
+        restored_ver =str(meta.get("previous_version") or _read_version_from_source_tree(self.app_root))
         self.current_version = restored_ver
         return restored_ver
 
@@ -816,6 +960,22 @@ class AppUpdateManager:
                 error="İmzası doğrulanmış geçerli bir güncelleme bulunamadı; kurulum güvenlik nedeniyle engellendi.",
             )
 
+        supported, guidance = self.self_update_support()
+        if not supported:
+            return AppUpdateResult(
+                ok=False,
+                previous_version=self.current_version,
+                message_tr=guidance,
+                error=guidance,
+            )
+
+        if not _ARCHIVE_NAME_RE.fullmatch(str(info.archive_name or "")):
+            return AppUpdateResult(
+                ok=False,
+                previous_version=self.current_version,
+                error="Güncelleme paketi adı güvenli değil; kurulum reddedildi.",
+            )
+
         with self._lock:
             prev_ver = self.current_version
             backup_dir: Path | None = None
@@ -825,6 +985,10 @@ class AppUpdateManager:
                     os.chmod(td, 0o700)
                     stage = Path(td)
                     archive_path = stage / info.archive_name
+                    partial_path = stage / f"{info.archive_name}.part"
+
+                    _prog(0.03, "İmzalı sürüm manifestosu yeniden doğrulanıyor…")
+                    self._reverify_release_info(info)
 
                     _prog(0.05, f"Sürüm {info.available_version} indiriliyor…")
 
@@ -832,9 +996,11 @@ class AppUpdateManager:
                         ratio = (done / total) if total > 0 else 0.5
                         _prog(0.05 + 0.35 * min(1.0, ratio), f"İndiriliyor ({done // 1024} KiB)…")
 
+                    # Yarım indirme hiçbir zaman uygulanmaz: önce geçici .part dosyasına iner,
+                    # boyut + SHA-256 doğrulanmadan kurulum adımına geçilmez.
                     self._download_file(
                         info.archive_url,
-                        archive_path,
+                        partial_path,
                         max_bytes=MAX_ARCHIVE_BYTES,
                         allow_local_test_urls=self.allow_local_test_urls,
                         progress_cb=_dl_prog,
@@ -843,6 +1009,14 @@ class AppUpdateManager:
 
                     if cancel_event is not None and cancel_event.is_set():
                         raise InterruptedError("Güncelleme indirme sonrasında iptal edildi.")
+
+                    got_size = partial_path.stat().st_size if partial_path.is_file() else -1
+                    if got_size <= 0 or (info.archive_size and got_size != int(info.archive_size)):
+                        raise ValueError(
+                            f"Güncelleme paketi eksik veya yarım indirildi ({max(got_size, 0)}/"
+                            f"{info.archive_size or '?'} bayt); mevcut sürüm değiştirilmedi."
+                        )
+                    os.replace(partial_path, archive_path)
 
                     _prog(0.45, "SHA-256 bütünlük ve imza doğrulanıyor…")
                     actual_sha = sha256_file(archive_path)
@@ -877,8 +1051,10 @@ class AppUpdateManager:
                     self._save_state()
 
                     _prog(0.75, f"Yaver Linux {info.available_version} kuruluyor…")
-                    self._apply_extracted_tree(staged_root)
+                    # Yedek hazır: kısmi uygulama hatasında da geri dönüş yapılabilmesi için
+                    # bayrak dosya yazımından ÖNCE kalkar.
                     swapped = True
+                    self._apply_extracted_tree(staged_root)
 
                     if cancel_event is not None and cancel_event.is_set():
                         raise InterruptedError("Güncelleme kurulum sırasında yarıda kesildi; otomatik geri dönülüyor.")
