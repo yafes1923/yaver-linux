@@ -113,7 +113,26 @@ Dizüstündeki süreleri ana bilgisayarın ölçümleriyle karşılaştırma. Ya
 
 ## 7. Bilinen sorunlar ve sıradaki işler
 
-<!-- BILINEN -->
+### Bilinen sorunlar
+
+| Sorun | Durum | Nerede bakılır |
+|---|---|---|
+| Uzun taslakta tek paragraf silmek ya da eklemek 30–90 sn sürüyor; model çok sayıda küçük ekran okuması yapıyor | açık | `desktop.inspect_region`, `agent/domain_guides.py` |
+| Fiziksel ses, konuşurken sözünü kesme ve hoparlör yankısı denenmedi | sahibin denemesi gerekiyor | `src/yaver_linux/audio` |
+| Öğrenmenin işi hızlandırdığı kanıtlanamadı. Eski "%132,9 daha yavaş" değeri farklı büyüklükteki işlerin karşılaştırılmasından geliyordu; artık gösterilmiyor | ölçüm bekliyor | `learning/store.py::compute_measurable_impact` |
+| Uyandırma sözü testi ara sıra düşüyor (9 koşuda 1); üretilen ses her koşuda biraz farklı | açık, test değiştirilmedi | `tests/test_strategic_improvements.py` |
+| `desktop.run_batch` 6'dan fazla ardışık tuşta kesilebiliyor | açık | `agent/desktop_backend.py` |
+| Ekran paylaşımı başlarken KDE portalı çökerse izin yeniden sorulabilir; gerçek çökme denenmedi | açık | `actions/screen_restore.py` |
+| ChatGPT isteği kabul edip hiç yanıt vermezse 25 sn sonra bir kez yeniden gönderilir; gerçek bir sessizlikte yeniden görülmedi | birim testli | `providers/codex.py::_retry_silent_turn` |
+| Muhafız, gece 00:00'daki sistem denetimini (`shadow.service`) uyarı olarak gösteriyor; Yaver artık olası kaynağı açıklıyor, uyarı kapanmıyor | sahibin kararı | `app_context.py`, `agent/guardian.py` |
+
+### Sıra önerisi
+
+1. **1. hafta:** Dizüstünde kurulum, sohbet, araya girme ve küçük ekran denemesi. Çıkan sorunları issue olarak yaz.
+2. **2–3. hafta:** Taslak düzenlemeyi hızlandır: metni bir kez oku, değişikliği tek adımda uygula, sonucu bir kez denetle. Bulutta birim testleriyle geliştir.
+3. **4–5. hafta:** Öğrenme ölçümünü "aynı iş, ilk ve ikinci deneme" düzenine çevir.
+4. **6–7. hafta:** Belge, çeviri ve arayüz düzeltmeleri. Büyük masaüstü değişikliği yapma; ana bilgisayar olmadan doğrulanamaz.
+5. Ana bilgisayar gerektiren her değişikliği ayrı dalda tut ve adına `bekleyen/` öneki ver.
 
 ## 8. Döndüğünde
 

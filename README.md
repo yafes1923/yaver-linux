@@ -205,7 +205,7 @@ Ayrıntılar için [SECURITY.md](SECURITY.md) dosyasına bakın.
 - [Bilgisayar Kontrolü V2](docs/COMPUTER_USE_V2.md) · [V3 Yerel Wayland Mimarisi](docs/COMPUTER_USE_V3.md)
 - [İmzalı Yetkili Yardımcılar (`yaver-local`)](docs/YETKILI_YARDIMCILAR.md)
 - [Geliştirici Sürüm Yayınlama Rehberi](docs/SURUM_YAYINLAMA.md)
-- [Regresyon Testleri](docs/REGRESYON.md) · [Geliştirmeye Başka Bilgisayarda Devam](docs/BASKA_BILGISAYARDA_DEVAM.md)
+- [Regresyon Testleri](docs/REGRESYON.md) · [Geliştirmeye Başka Bilgisayarda Devam](docs/BASKA_BILGISAYARDA_DEVAM.md) · [50 Günlük Devam Planı](docs/50_GUN_DEVAM.md)
 - [Destek ve Sorun Giderme](SUPPORT.md)
 - [Değişiklik Günlüğü](CHANGELOG.md)
 - [Güvenlik Modeli](SECURITY.md)

@@ -103,5 +103,26 @@ class TypeTextWindowTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["window_id"], 42)
 
 
+class DocumentPicturePathTests(unittest.TestCase):
+    def test_full_path_inside_the_workspace_is_the_same_picture_and_outside_stays_refused(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import MagicMock, patch
+        from yaver_linux.agent import documents
+        from yaver_linux.security import PolicyError
+
+        service = next(v for v in vars(documents).values() if isinstance(v, type) and hasattr(v, "_document_markdown"))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            obj = service.__new__(service)
+            obj.files = MagicMock()
+            with patch.object(service, "_encode_safe_image_data_uri", return_value=("data:,", 1, 1)):
+                obj._document_markdown("t", f"![a]({root}/alt/a.png)", root)
+                self.assertEqual(obj.files.resolve_safe_path.call_args.args[0], "alt/a.png")
+                for outside in ("/etc/a.png", f"{root}/../a.png", "~/../a.png"):
+                    with self.subTest(outside), self.assertRaises(PolicyError):
+                        obj._document_markdown("t", f"![a]({outside})", root)
+
+
 if __name__ == "__main__":
     unittest.main()

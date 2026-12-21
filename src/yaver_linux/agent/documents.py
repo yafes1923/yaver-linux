@@ -1146,6 +1146,9 @@ class ArchiveAndDocumentService:
             nonlocal images
             if images >= 8:
                 raise PolicyError("Bir belgede en fazla sekiz çalışma alanı görseli kullanılabilir.")
+            full = Path(os.path.normpath(Path.home() / reference[2:] if reference.startswith("~/") else reference))
+            if full.is_absolute() and full.is_relative_to(Path(boundary).resolve()):
+                reference = str(full.relative_to(Path(boundary).resolve()))  # the same file; every check below still runs
             if Path(reference).is_absolute() or ":" in reference or reference.startswith("~"):
                 raise PolicyError("Belge görseli için çalışma alanına göre göreli dosya yolu gerekli.")
             path = self.files.resolve_safe_path(reference, must_exist=True, allow_dir=False, root_override=boundary)
