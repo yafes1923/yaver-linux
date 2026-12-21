@@ -2,7 +2,8 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// Modern obsidian/anthracite/cyan Turkish setup wizard with hardware detection,
+// 8-step first-run wizard: welcome, compatibility, provider, connection test, voice,
+// screen/computer control, Muhafız, summary. Modern obsidian/anthracite/cyan Turkish wizard with hardware detection,
 // Mandatory/Recommended/Optional component tiers, safe user-space install + rollback,
 // free vs paid AI & search guides, voice/mic/speaker/wake-word, Muhafız/Portal permissions,
 // resumable state, and final-stage real operational verification.
@@ -17,7 +18,9 @@ UiDialog {
 
     readonly property var wiz: typeof setupWizard !== "undefined" ? setupWizard : null
     readonly property var appBackend: typeof backend !== "undefined" ? backend : null
-    readonly property var steps: ["Sistem", "Bileşenler", "Yapay Zekâ", "Ses", "Muhafız", "Doğrulama"]
+    readonly property var steps: (wiz && wiz.stepTitles && wiz.stepTitles.length > 0)
+        ? wiz.stepTitles
+        : ["Hoş geldiniz", "Uyumluluk", "Sağlayıcı", "Bağlantı", "Ses", "Ekran ve kontrol", "Muhafız", "Özet"]
     property int step: wiz ? wiz.currentStep : 0
     property string componentFilter: "all"
     property int selectedSearchKeyIdx: 0
@@ -31,12 +34,42 @@ UiDialog {
     readonly property var feedState: (appBackend && appBackend.automation && appBackend.automation.guardianFeedState) ? appBackend.automation.guardianFeedState : ({})
     readonly property var daemonStatus: (appBackend && appBackend.automation && appBackend.automation.guardianDaemonStatus) ? appBackend.automation.guardianDaemonStatus : ({})
     readonly property var allChecks: (wiz && wiz.checks) ? wiz.checks : []
+    readonly property string laterHint: wiz ? wiz.laterInstallHint : ""
+    // Honest connection state: "verified" only after a real test (see setup_wizard.connection_summary).
+    readonly property var connSummary: (wiz && appBackend)
+        ? wiz.connectionSummary(appBackend.chatProvider || "", appBackend.accountTestState || "",
+                                Boolean(appBackend.authenticated), Boolean(appBackend.serviceReady),
+                                appBackend.apiService || "")
+        : ({ verified: false, tone: "muted", provider: "", title: "Sağlayıcı seçilmedi", detail: "" })
+    readonly property bool apiFree: Boolean(appBackend && appBackend.apiService === "openrouter_free")
+    readonly property bool apiKeySaved: Boolean(appBackend && appBackend.integrations
+        && (apiFree ? appBackend.integrations.openrouterFreeConfigured : appBackend.integrations.openaiApiConfigured))
+
+    function toneColor(tone) {
+        return tone === "success" ? theme.success : (tone === "warning" ? theme.warning : (tone === "danger" ? theme.danger : theme.textSecondary))
+    }
+
+    function providerSelected(g) {
+        if (!appBackend || !g.providerId) return false
+        if (appBackend.chatProvider !== g.providerId) return false
+        return !g.apiService || appBackend.apiService === g.apiService
+    }
+
+    function selectProvider(g) {
+        if (!appBackend || !g.providerId) return
+        if (appBackend.chatProvider !== g.providerId) appBackend.setChatProvider(g.providerId)
+        if (g.apiService && appBackend.apiService !== g.apiService) appBackend.setApiService(g.apiService)
+    }
     readonly property var verifyResult: (wiz && wiz.verificationResult) ? wiz.verificationResult : ({})
     readonly property var verifyItems: (wiz && wiz.verificationItems) ? wiz.verificationItems : []
     readonly property int readyChecksCount: {
         var n = 0
         for (var i = 0; i < allChecks.length; i++) if (allChecks[i].ok) n++
         return n
+    }
+    function checkOk(checkId) {
+        for (var i = 0; i < allChecks.length; i++) if (allChecks[i].id === checkId) return !!allChecks[i].ok
+        return true
     }
     readonly property int missingRecommendedInstallableCount: {
         var n = 0
@@ -69,7 +102,7 @@ UiDialog {
     function goToStep(idx) {
         var clamped = Math.max(0, Math.min(steps.length - 1, idx))
         step = clamped
-        if (clamped === 3 && appBackend && appBackend.voice)
+        if (clamped === 4 && appBackend && appBackend.voice)
             appBackend.voice.refreshDevices()
         if (wiz) {
             wiz.setStep(clamped)
@@ -165,6 +198,9 @@ UiDialog {
                             text: (index + 1) + ". " + modelData
                             color: active ? theme.accentTextOn : (done ? theme.accentSoft : theme.muted)
                             font.pixelSize: 11
+                            // Dar sekmede ad kesilmek yerine sığacak kadar küçülür (ör. "Ekran ve kontrol").
+                            fontSizeMode: Text.HorizontalFit
+                            minimumPixelSize: 9
                             font.weight: active ? Font.DemiBold : Font.Medium
                             elide: Text.ElideRight
                         }
@@ -230,7 +266,53 @@ UiDialog {
                 currentIndex: wizard.step
 
                 // =============================================================
-                // STEP 0 — SİSTEM (Otomatik Sistem ve Donanım Tespiti)
+                // STEP 0 — HOŞ GELDİNİZ (Kısa tanıtım)
+                // =============================================================
+                UiScrollView {
+                    id: welcomeScroll
+                    clip: true
+                    contentWidth: availableWidth
+                    ColumnLayout {
+                        width: Math.max(240, welcomeScroll.availableWidth - 6)
+                        spacing: 12
+                        Text {
+                            objectName: "wizardWelcomeTitle"
+                            text: "Yaver Linux'a hoş geldiniz"
+                            color: theme.text; font.pixelSize: 18; font.weight: Font.DemiBold
+                        }
+                        Text {
+                            Layout.fillWidth: true; wrapMode: Text.WordWrap
+                            color: theme.textSecondary; font.pixelSize: 12; lineHeight: 1.4
+                            text: "Yaver, KDE Plasma masaüstünüz için Türkçe konuşan bir yapay zekâ yardımcısıdır: soru yanıtlar, internetten kaynaklı araştırma yapar, sistemi izler ve izin verdiğiniz ölçüde bilgisayarınızda iş yapar."
+                        }
+                        Rectangle {
+                            Layout.fillWidth: true
+                            implicitHeight: welcomeList.implicitHeight + 18
+                            radius: 12
+                            color: theme.surface
+                            border.color: theme.borderSubtle
+                            Text {
+                                id: welcomeList
+                                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 11 }
+                                wrapMode: Text.WordWrap
+                                color: theme.textSecondary; font.pixelSize: 12; lineHeight: 1.45
+                                text: "Bu sihirbaz birkaç dakikada şunları ayarlar:\n"
+                                    + "• Sisteminizin ve gerekli bileşenlerin uyumluluğu\n"
+                                    + "• Yapay zekâ sağlayıcısı ve hesap bağlantısı (ücretli API anahtarı zorunlu değildir)\n"
+                                    + "• İsteğe bağlı sesli konuşma ve ekran paylaşımı / bilgisayar kontrolü\n"
+                                    + "• Muhafız güvenlik tercihleri ve son özet"
+                            }
+                        }
+                        Text {
+                            Layout.fillWidth: true; wrapMode: Text.WordWrap
+                            color: theme.muted; font.pixelSize: 11
+                            text: "Hiçbir adım zorunlu değildir. 'Sonra devam et' ile çıkarsanız bir sonraki açılışta kaldığınız yerden devam edersiniz; sihirbazı dilediğiniz zaman Ayarlar → Genel → Kurulum sihirbazını aç ile yeniden açabilirsiniz."
+                        }
+                    }
+                }
+
+                // =============================================================
+                // STEP 1 — UYUMLULUK (Sistem/donanım tespiti + Zorunlu/Önerilen/İsteğe bağlı bileşenler)
                 // =============================================================
                 UiScrollView {
                     id: step0Scroll
@@ -247,7 +329,7 @@ UiDialog {
                                 Layout.fillWidth: true
                                 spacing: 2
                                 Text {
-                                    text: "Otomatik sistem ve donanım tespiti"
+                                    text: "Sistem ve bağımlılık uyumluluğu"
                                     color: theme.text; font.pixelSize: 16; font.weight: Font.DemiBold
                                 }
                                 Text {
@@ -360,19 +442,8 @@ UiDialog {
                                 }
                             }
                         }
-                    }
-                }
 
-                // =============================================================
-                // STEP 1 — BİLEŞENLER (Zorunlu / Önerilen / İsteğe Bağlı + Kurulum & Geri Alma)
-                // =============================================================
-                UiScrollView {
-                    id: step1Scroll
-                    clip: true
-                    contentWidth: availableWidth
-                    ColumnLayout {
-                        width: Math.max(240, step1Scroll.availableWidth - 6)
-                        spacing: 10
+                        Rectangle { Layout.fillWidth: true; height: 1; color: theme.borderSubtle }
 
                         RowLayout {
                             Layout.fillWidth: true
@@ -642,11 +713,20 @@ UiDialog {
                                 }
                             }
                         }
+
+                        // Optional components can be installed later (path depends on source vs wheel install)
+                        Text {
+                            objectName: "wizardLaterInstallHint"
+                            visible: wizard.laterHint.length > 0
+                            Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                            color: theme.muted; font.pixelSize: 11
+                            text: wizard.laterHint
+                        }
                     }
                 }
 
                 // =============================================================
-                // STEP 2 — YAPAY ZEKÂ (Codex / Gemini, API Rehberi, Ücretsiz / Ücretli)
+                // STEP 2 — SAĞLAYICI SEÇİMİ (Abonelik / API / ücretsiz)
                 // =============================================================
                 UiScrollView {
                     id: step2Scroll
@@ -659,62 +739,25 @@ UiDialog {
                         ColumnLayout {
                             Layout.fillWidth: true
                             spacing: 2
-                            Text { text: "Yapay zekâ hesapları, API rehberi ve ücretsiz/ücretli seçenekler"; color: theme.text; font.pixelSize: 16; font.weight: Font.DemiBold; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                            Text { text: "Yapay zekâ sağlayıcısını seçin"; color: theme.text; font.pixelSize: 16; font.weight: Font.DemiBold; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                             Text {
-                                Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
-                                color: theme.textSecondary; font.pixelSize: 12
-                                text: "Mevcut abonelik hesabınızla başlayabilir veya isteğe bağlı API anahtarı ekleyebilirsiniz. Durum: " + (wizard.appBackend ? wizard.appBackend.status : "Hazır")
+                                Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                color: theme.textSecondary; font.pixelSize: 12; lineHeight: 1.35
+                                text: "Abonelik: ChatGPT veya Google hesabınızın aylık planıyla çalışır, istek başına ücret yoktur. API: her istek ayrıca ücretlendirilir (OpenRouter'da yalnız ücretsiz modeller kullanılır). Ücretli API anahtarı zorunlu değildir; seçiminizi daha sonra Ayarlar'dan değiştirebilirsiniz."
                             }
                         }
 
-                        // Quick account connect buttons (only triggered when explicitly clicked by user)
-                        Rectangle {
-                            Layout.fillWidth: true
-                            implicitHeight: acctCol.implicitHeight + 18
-                            radius: 12
-                            color: theme.surface
-                            border.color: theme.border
-                            ColumnLayout {
-                                id: acctCol
-                                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 11 }
-                                spacing: 8
-                                Text { text: "Abonelik ile hızlı bağlantı (tarayıcıda resmî oturum)"; color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold }
-                                Flow {
-                                    Layout.fillWidth: true
-                                    spacing: 10
-                                    ActionButton {
-                                        objectName: "wizardConnectCodex"
-                                        text: "ChatGPT (Codex) ile bağlan"
-                                        accentFill: true
-                                        glyph: "key"
-                                        onClicked: if (wizard.appBackend) { wizard.appBackend.setChatProvider("codex"); wizard.appBackend.connectCodex() }
-                                    }
-                                    ActionButton {
-                                        objectName: "wizardConnectAcp"
-                                        text: "Google AI Pro ile bağlan"
-                                        glyph: "key"
-                                        onClicked: if (wizard.appBackend) { wizard.appBackend.setChatProvider("antigravity_acp"); wizard.appBackend.connectAntigravityAcp() }
-                                    }
-                                }
-                                Text {
-                                    Layout.fillWidth: true; wrapMode: Text.WordWrap
-                                    color: theme.muted; font.pixelSize: 11
-                                    text: "Giriş sağlayıcının kendi sayfasında yapılır; Yaver parolanızı görmez. Bilgisayar başında değilseniz bu adımı atlayıp Ayarlar → Hesaplar üzerinden daha sonra bağlanabilirsiniz."
-                                }
-                            }
-                        }
-
-                        // Free vs Paid guide cards
                         Repeater {
                             model: wizard.wiz ? wizard.wiz.providerGuides : []
                             delegate: Rectangle {
                                 required property var modelData
+                                readonly property bool chosen: wizard.providerSelected(modelData)
                                 objectName: "wizardProviderGuide_" + modelData.id
                                 Layout.fillWidth: true
                                 implicitHeight: gCol.implicitHeight + 16
                                 radius: 12
-                                color: theme.surface
-                                border.color: theme.borderSubtle
+                                color: chosen ? theme.selectedBg : theme.surface
+                                border.color: chosen ? theme.accent : theme.borderSubtle
                                 ColumnLayout {
                                     id: gCol
                                     anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 10 }
@@ -760,20 +803,154 @@ UiDialog {
                                     }
                                     RowLayout {
                                         Layout.fillWidth: true
-                                        Item { Layout.fillWidth: true }
+                                        spacing: 8
+                                        Text {
+                                            Layout.fillWidth: true
+                                            visible: Boolean(modelData.availability)
+                                            text: modelData.availability || ""
+                                            textFormat: Text.PlainText
+                                            color: modelData.available ? theme.muted : theme.warning
+                                            font.pixelSize: 11
+                                            elide: Text.ElideRight
+                                        }
+                                        Item { Layout.fillWidth: !Boolean(modelData.availability) }
                                         ActionButton {
                                             visible: Boolean(modelData.url)
-                                            text: "Resmî rehber / sayfa ↗"
+                                            text: "Resmî sayfa ↗"
                                             compact: true
                                             quiet: true
                                             onClicked: if (wizard.appBackend) wizard.appBackend.openSource(modelData.url)
+                                        }
+                                        ActionButton {
+                                            objectName: "wizardSelectProvider_" + modelData.id
+                                            visible: Boolean(modelData.providerId)
+                                            text: chosen ? "Seçildi" : "Bunu kullan"
+                                            compact: true
+                                            primary: chosen
+                                            enabled: !chosen && Boolean(wizard.appBackend && !wizard.appBackend.busy)
+                                            onClicked: wizard.selectProvider(modelData)
                                         }
                                     }
                                 }
                             }
                         }
 
-                        // Direct safe KWallet API key storage (OpenAI + Search providers)
+                        Text {
+                            Layout.fillWidth: true; wrapMode: Text.WordWrap
+                            color: theme.muted; font.pixelSize: 11
+                            text: "Bilgisayarda çalışan yerel model sağlayıcısı henüz desteklenmiyor; yukarıdaki seçeneklerden biriyle başlayabilirsiniz."
+                        }
+                    }
+                }
+
+                // =============================================================
+                // STEP 3 — HESAP BAĞLANTISI VE GERÇEK BAĞLANTI TESTİ
+                // =============================================================
+                UiScrollView {
+                    id: step3ConnScroll
+                    clip: true
+                    contentWidth: availableWidth
+                    ColumnLayout {
+                        width: Math.max(240, step3ConnScroll.availableWidth - 6)
+                        spacing: 12
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 2
+                            Text { text: "Hesabı bağlayın ve bağlantıyı test edin"; color: theme.text; font.pixelSize: 16; font.weight: Font.DemiBold; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                            Text {
+                                Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                color: theme.textSecondary; font.pixelSize: 12
+                                text: "Seçili sağlayıcı: " + (wizard.connSummary.provider || "yok") + " · Durum: " + (wizard.appBackend ? wizard.appBackend.status : "")
+                            }
+                        }
+
+                        // Honest connection result: success only after a real test
+                        Rectangle {
+                            objectName: "wizardConnectionSummary"
+                            Layout.fillWidth: true
+                            implicitHeight: connSumCol.implicitHeight + 16
+                            radius: 12
+                            color: theme.background
+                            border.color: wizard.connSummary.verified ? wizard.toneColor(wizard.connSummary.tone) : theme.border
+                            ColumnLayout {
+                                id: connSumCol
+                                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 10 }
+                                spacing: 3
+                                Text {
+                                    objectName: "wizardConnectionSummaryTitle"
+                                    text: wizard.connSummary.title || ""
+                                    textFormat: Text.PlainText
+                                    color: wizard.toneColor(wizard.connSummary.tone)
+                                    font.pixelSize: 13; font.weight: Font.DemiBold
+                                }
+                                Text {
+                                    Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                    text: wizard.connSummary.detail || ""
+                                    color: theme.muted; font.pixelSize: 11
+                                }
+                            }
+                        }
+
+                        // Subscription sign-in (only triggered when explicitly clicked by user)
+                        Rectangle {
+                            Layout.fillWidth: true
+                            implicitHeight: acctCol.implicitHeight + 18
+                            radius: 12
+                            color: theme.surface
+                            border.color: theme.border
+                            ColumnLayout {
+                                id: acctCol
+                                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 11 }
+                                spacing: 8
+                                Text { text: "Abonelik hesabıyla giriş (tarayıcıda resmî sayfa)"; color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold }
+                                Flow {
+                                    Layout.fillWidth: true
+                                    spacing: 10
+                                    ActionButton {
+                                        objectName: "wizardConnectCodex"
+                                        text: "ChatGPT (Codex) ile bağlan"
+                                        accentFill: Boolean(wizard.appBackend && wizard.appBackend.chatProvider === "codex")
+                                        glyph: "key"
+                                        enabled: Boolean(wizard.appBackend && !wizard.appBackend.busy)
+                                        onClicked: if (wizard.appBackend) { wizard.appBackend.setChatProvider("codex"); wizard.appBackend.connectCodex() }
+                                    }
+                                    ActionButton {
+                                        objectName: "wizardConnectAcp"
+                                        text: "Google ile bağlan (agy)"
+                                        accentFill: Boolean(wizard.appBackend && wizard.appBackend.chatProvider === "antigravity_acp")
+                                        glyph: "key"
+                                        enabled: Boolean(wizard.appBackend && !wizard.appBackend.busy)
+                                        onClicked: if (wizard.appBackend) { wizard.appBackend.setChatProvider("antigravity_acp"); wizard.appBackend.connectAntigravityAcp() }
+                                    }
+                                    ActionButton {
+                                        objectName: "wizardTestConnectionBtn"
+                                        text: (wizard.appBackend && wizard.appBackend.accountTesting) ? "Test ediliyor…" : "Bağlantıyı test et"
+                                        glyph: "refresh"
+                                        enabled: Boolean(wizard.appBackend && !wizard.appBackend.busy && !wizard.appBackend.accountTesting
+                                            && (wizard.appBackend.chatProvider === "codex" || wizard.appBackend.chatProvider === "antigravity_acp"))
+                                        onClicked: if (wizard.appBackend) wizard.appBackend.testAccountConnection()
+                                    }
+                                }
+                                Text {
+                                    objectName: "wizardAccountTestText"
+                                    visible: text.length > 0
+                                    Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                    color: (wizard.appBackend && wizard.appBackend.accountTestState === "ok") ? theme.success
+                                        : ((wizard.appBackend && (wizard.appBackend.accountTestState === "quota_limited" || wizard.appBackend.accountTestState === "testing")) ? theme.warning : theme.danger)
+                                    font.pixelSize: 11
+                                    text: (wizard.appBackend && (wizard.appBackend.chatProvider === "codex" || wizard.appBackend.chatProvider === "antigravity_acp"))
+                                        ? (wizard.appBackend.accountTestMessage || "") : ""
+                                }
+                                Text {
+                                    Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                    color: theme.muted; font.pixelSize: 11
+                                    text: "Giriş sağlayıcının kendi sayfasında yapılır; Yaver parolanızı görmez. Bilgisayar başında değilseniz bu adımı atlayıp daha sonra Ayarlar → Hesaplar ve Abonelikler bölümünden bağlanabilirsiniz."
+                                }
+                            }
+                        }
+
+                        // API key (OpenAI API or OpenRouter free) + optional search keys, stored only in KWallet
                         Rectangle {
                             Layout.fillWidth: true
                             implicitHeight: keyCol.implicitHeight + 18
@@ -784,11 +961,13 @@ UiDialog {
                                 id: keyCol
                                 anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 11 }
                                 spacing: 8
-                                Text { text: "İsteğe bağlı API anahtarı ekle (yalnız KWallet)"; color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold }
+                                Text { text: "API anahtarı (isteğe bağlı · yalnız KWallet)"; color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold }
                                 Text {
                                     Layout.fillWidth: true; wrapMode: Text.WordWrap
                                     color: theme.muted; font.pixelSize: 11
-                                    text: "OpenAI API (ücretli · bütçe sınırı " + (wizard.appBackend ? wizard.appBackend.openaiBudgetDisplay : "") + ") veya isteğe bağlı internet arama anahtarlarını güvenle kaydedebilirsiniz."
+                                    text: wizard.apiFree
+                                        ? "OpenRouter seçili: yalnız ücretsiz (':free') modeller kullanılır."
+                                        : ("OpenAI API kullanım başına ücretlendirilir (bütçe sınırı " + (wizard.appBackend ? wizard.appBackend.openaiBudgetDisplay : "") + "). Abonelikle bağlandıysanız bu alanı boş bırakın.")
                                 }
                                 RowLayout {
                                     Layout.fillWidth: true; spacing: 8
@@ -798,9 +977,9 @@ UiDialog {
                                         Layout.fillWidth: true
                                         echoMode: TextInput.Password
                                         maximumLength: 512
-                                        placeholderText: (wizard.appBackend && wizard.appBackend.integrations && wizard.appBackend.integrations.openaiApiConfigured)
-                                            ? "OpenAI API anahtarı KWallet'ta kayıtlı (değiştirmek için yenisini girin)"
-                                            : "OpenAI API anahtarı (sk-...) — isteğe bağlı, ücretli"
+                                        placeholderText: wizard.apiKeySaved
+                                            ? "Anahtar KWallet'ta kayıtlı (değiştirmek için yenisini girin)"
+                                            : (wizard.apiFree ? "OpenRouter anahtarı (sk-or-...)" : "OpenAI API anahtarı (sk-...) — isteğe bağlı, ücretli")
                                     }
                                     ActionButton {
                                         objectName: "wizardSaveOpenAiKeyBtn"
@@ -808,10 +987,24 @@ UiDialog {
                                         text: "KWallet'a kaydet"
                                         enabled: Boolean(wizard.appBackend && wizard.appBackend.integrations && !wizard.appBackend.integrations.busy && wizardOpenAiKey.text.trim().length >= 8)
                                         onClicked: {
-                                            wizard.appBackend.integrations.saveKey("openai-api", wizardOpenAiKey.text.trim())
+                                            wizard.appBackend.integrations.saveKey(wizard.apiFree ? "openrouter-free" : "openai-api", wizardOpenAiKey.text.trim())
                                             wizardOpenAiKey.text = ""
                                         }
                                     }
+                                    ActionButton {
+                                        objectName: "wizardConnectApiBtn"
+                                        compact: true
+                                        primary: true
+                                        text: "Bağlan ve doğrula"
+                                        enabled: Boolean(wizard.appBackend && wizard.appBackend.chatProvider === "openai_api" && wizard.apiKeySaved
+                                            && !wizard.appBackend.busy && !(wizard.appBackend.integrations && wizard.appBackend.integrations.busy))
+                                        onClicked: if (wizard.appBackend) wizard.appBackend.connectOpenAiApi()
+                                    }
+                                }
+                                Text {
+                                    Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                    color: theme.muted; font.pixelSize: 11
+                                    text: "İnternet araması anahtarsız da çalışır; daha yüksek kapsam için isteğe bağlı arama anahtarı ekleyebilirsiniz."
                                 }
                                 RowLayout {
                                     Layout.fillWidth: true; spacing: 8
@@ -856,7 +1049,7 @@ UiDialog {
                 }
 
                 // =============================================================
-                // STEP 3 — SES (Ses Motoru, Mikrofon, Hoparlör, Uyandırma Kelimesi)
+                // STEP 4 — SES (İsteğe bağlı: ses motoru, mikrofon, hoparlör, uyandırma kelimesi)
                 // =============================================================
                 UiScrollView {
                     id: step3Scroll
@@ -868,11 +1061,18 @@ UiDialog {
 
                         ColumnLayout {
                             Layout.fillWidth: true; spacing: 2
-                            Text { text: "Ses motoru, mikrofon, hoparlör ve uyandırma kelimesi"; color: theme.text; font.pixelSize: 16; font.weight: Font.DemiBold }
+                            Text { text: "Sesli iletişim (isteğe bağlı)"; color: theme.text; font.pixelSize: 16; font.weight: Font.DemiBold }
                             Text {
                                 Layout.fillWidth: true; wrapMode: Text.WordWrap
-                                text: "Varsayılan konuşma tanıma ve Türkçe ses sentezi tamamen ücretsiz ve cihaz içindedir. Sihirbaz mikrofonu otomatik açmaz."
+                                text: "Yaver'le yazarak da konuşabilirsiniz; ses kapalı kalabilir. Varsayılan konuşma tanıma ve Türkçe ses sentezi ücretsizdir ve cihaz içinde çalışır. Sihirbaz mikrofonu kendiliğinden açmaz."
                                 color: theme.textSecondary; font.pixelSize: 12
+                            }
+                            Text {
+                                objectName: "wizardVoiceLaterHint"
+                                visible: wizard.laterHint.length > 0
+                                Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                text: wizard.laterHint
+                                color: theme.muted; font.pixelSize: 11
                             }
                         }
 
@@ -1096,23 +1296,91 @@ UiDialog {
                 }
 
                 // =============================================================
-                // STEP 4 — GUARDIAN (Muhafız Tercihleri & Bilgisayar Kontrolü İzinleri)
+                // STEP 5 — EKRAN PAYLAŞIMI VE BİLGİSAYAR KONTROLÜ (İsteğe bağlı)
                 // =============================================================
                 UiScrollView {
-                    id: step4Scroll
+                    id: step5ScreenScroll
                     clip: true
                     contentWidth: availableWidth
                     ColumnLayout {
-                        width: Math.max(240, step4Scroll.availableWidth - 6)
+                        width: Math.max(240, step5ScreenScroll.availableWidth - 6)
                         spacing: 12
 
                         ColumnLayout {
                             Layout.fillWidth: true; spacing: 2
-                            Text { text: "Muhafız koruması ve bilgisayar kontrolü izinleri"; color: theme.text; font.pixelSize: 16; font.weight: Font.DemiBold }
+                            Text { text: "Ekran paylaşımı ve bilgisayar kontrolü (isteğe bağlı)"; color: theme.text; font.pixelSize: 16; font.weight: Font.DemiBold }
                             Text {
                                 Layout.fillWidth: true; wrapMode: Text.WordWrap
-                                text: "Güvenlik düzeyini ve masaüstü kontrol sınırlarını belirleyin. Polkit veya KDE Uzaktan Denetim izni burada otomatik istenmez."
+                                text: "Bu özellikleri kullanmak zorunda değilsiniz. Ekran paylaşımı ve fare/klavye denetimi yalnız sizin KDE penceresinde vereceğiniz izinle açılır; sihirbaz bu izni kendiliğinden istemez."
                                 color: theme.textSecondary; font.pixelSize: 12
+                            }
+                        }
+
+                        // Computer control & privacy permissions card
+                        Rectangle {
+                            Layout.fillWidth: true
+                            implicitHeight: permCol.implicitHeight + 18
+                            radius: 12
+                            color: theme.surface
+                            border.color: theme.borderSubtle
+                            ColumnLayout {
+                                id: permCol
+                                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 11 }
+                                spacing: 8
+                                Text { text: "Bilgisayar kontrolü ve gizlilik izinleri"; color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold }
+                                UiSwitch {
+                                    objectName: "wizardScreenSharingSwitch"
+                                    text: "KDE ekran izniyle ekran paylaşımını kullanmaya izin ver"
+                                    checked: Boolean(wizard.appBackend && wizard.appBackend.screenSharingAllowed)
+                                    onToggled: if (wizard.appBackend) wizard.appBackend.setScreenSharingAllowed(checked)
+                                }
+                                UiSwitch {
+                                    objectName: "wizardShareMetricsSwitch"
+                                    text: "Sistem ölçümlerinin sayısal özetini modele gönder"
+                                    checked: Boolean(wizard.appBackend && wizard.appBackend.shareMetrics)
+                                    onToggled: if (wizard.appBackend) wizard.appBackend.setShareMetrics(checked)
+                                }
+                                UiSwitch {
+                                    objectName: "wizardNotificationsSwitch"
+                                    text: "Uzun görevler bitince yerel masaüstü bildirimi göster"
+                                    checked: Boolean(wizard.appBackend && wizard.appBackend.desktopNotifications)
+                                    onToggled: if (wizard.appBackend) wizard.appBackend.setDesktopNotifications(checked)
+                                }
+                                Text {
+                                    Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                    color: theme.muted; font.pixelSize: 11; lineHeight: 1.4
+                                    text: "Fiziksel fare/klavye denetimi yalnızca Tam Yetki modunda ve KDE 'Uzaktan Denetim' penceresinde vereceğiniz fiziksel onayla açılır. /dev/uinput atlatması kapalıdır; parola ve Polkit pencerelerinde girdi otomatik engellenir."
+                                }
+                                Text {
+                                    objectName: "wizardPortalStatusText"
+                                    visible: text.length > 0
+                                    Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                    color: (wizard.appBackend && wizard.appBackend.agent && wizard.appBackend.agent.portalInputActive) ? theme.success : theme.accentSoft
+                                    font.pixelSize: 11
+                                    text: (wizard.appBackend && wizard.appBackend.agent) ? wizard.appBackend.agent.portalInputStatus : ""
+                                }
+                                Flow {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+                                    ActionButton {
+                                        objectName: "wizardRequestPortalBtn"
+                                        text: (wizard.appBackend && wizard.appBackend.agent && wizard.appBackend.agent.portalInputPending) ? "KDE Portal onayı bekleniyor…" : "KDE Portal kontrol izni iste"
+                                        glyph: "screen"
+                                        compact: true
+                                        consent: true
+                                        tone: "root"
+                                        enabled: Boolean(wizard.appBackend && wizard.appBackend.mode === "Root" && wizard.appBackend.agent && !wizard.appBackend.agent.portalInputActive && !wizard.appBackend.agent.portalInputPending)
+                                        onClicked: if (wizard.appBackend && wizard.appBackend.agent) wizard.appBackend.agent.requestPortalInput()
+                                    }
+                                    ActionButton {
+                                        objectName: "wizardStopPortalBtn"
+                                        text: "Portal kontrolünü durdur"
+                                        compact: true
+                                        quiet: true
+                                        enabled: Boolean(wizard.appBackend && wizard.appBackend.agent && (wizard.appBackend.agent.portalInputActive || wizard.appBackend.agent.portalInputPending))
+                                        onClicked: if (wizard.appBackend && wizard.appBackend.agent) wizard.appBackend.agent.stopPortalInput()
+                                    }
+                                }
                             }
                         }
 
@@ -1165,6 +1433,30 @@ UiDialog {
                                         onClicked: if (wizard.appBackend) wizard.appBackend.setMode("Root")
                                     }
                                 }
+                            }
+                        }
+
+                    }
+                }
+
+                // =============================================================
+                // STEP 6 — MUHAFIZ (Güvenlik tercihleri)
+                // =============================================================
+                UiScrollView {
+                    id: step6GuardScroll
+                    clip: true
+                    contentWidth: availableWidth
+                    ColumnLayout {
+                        width: Math.max(240, step6GuardScroll.availableWidth - 6)
+                        spacing: 12
+
+                        ColumnLayout {
+                            Layout.fillWidth: true; spacing: 2
+                            Text { text: "Muhafız güvenlik tercihleri"; color: theme.text; font.pixelSize: 16; font.weight: Font.DemiBold }
+                            Text {
+                                Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                text: "Muhafız sistem sağlığını ve güvenliği yerel olarak izler. Polkit gerektiren kök yardımcıları burada otomatik kurulmaz."
+                                color: theme.textSecondary; font.pixelSize: 12
                             }
                         }
 
@@ -1240,78 +1532,11 @@ UiDialog {
                             }
                         }
 
-                        // Computer control & privacy permissions card
-                        Rectangle {
-                            Layout.fillWidth: true
-                            implicitHeight: permCol.implicitHeight + 18
-                            radius: 12
-                            color: theme.surface
-                            border.color: theme.borderSubtle
-                            ColumnLayout {
-                                id: permCol
-                                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 11 }
-                                spacing: 8
-                                Text { text: "Bilgisayar kontrolü ve gizlilik izinleri"; color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold }
-                                UiSwitch {
-                                    objectName: "wizardScreenSharingSwitch"
-                                    text: "KDE ekran izniyle ekran paylaşımını kullanmaya izin ver"
-                                    checked: Boolean(wizard.appBackend && wizard.appBackend.screenSharingAllowed)
-                                    onToggled: if (wizard.appBackend) wizard.appBackend.setScreenSharingAllowed(checked)
-                                }
-                                UiSwitch {
-                                    objectName: "wizardShareMetricsSwitch"
-                                    text: "Sistem ölçümlerinin sayısal özetini modele gönder"
-                                    checked: Boolean(wizard.appBackend && wizard.appBackend.shareMetrics)
-                                    onToggled: if (wizard.appBackend) wizard.appBackend.setShareMetrics(checked)
-                                }
-                                UiSwitch {
-                                    objectName: "wizardNotificationsSwitch"
-                                    text: "Uzun görevler bitince yerel masaüstü bildirimi göster"
-                                    checked: Boolean(wizard.appBackend && wizard.appBackend.desktopNotifications)
-                                    onToggled: if (wizard.appBackend) wizard.appBackend.setDesktopNotifications(checked)
-                                }
-                                Text {
-                                    Layout.fillWidth: true; wrapMode: Text.WordWrap
-                                    color: theme.muted; font.pixelSize: 11; lineHeight: 1.4
-                                    text: "Fiziksel fare/klavye denetimi yalnızca Tam Yetki modunda ve KDE 'Uzaktan Denetim' penceresinde vereceğiniz fiziksel onayla açılır. /dev/uinput atlatması kapalıdır; parola ve Polkit pencerelerinde girdi otomatik engellenir."
-                                }
-                                Text {
-                                    objectName: "wizardPortalStatusText"
-                                    visible: text.length > 0
-                                    Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
-                                    color: (wizard.appBackend && wizard.appBackend.agent && wizard.appBackend.agent.portalInputActive) ? theme.success : theme.accentSoft
-                                    font.pixelSize: 11
-                                    text: (wizard.appBackend && wizard.appBackend.agent) ? wizard.appBackend.agent.portalInputStatus : ""
-                                }
-                                Flow {
-                                    Layout.fillWidth: true
-                                    spacing: 8
-                                    ActionButton {
-                                        objectName: "wizardRequestPortalBtn"
-                                        text: (wizard.appBackend && wizard.appBackend.agent && wizard.appBackend.agent.portalInputPending) ? "KDE Portal onayı bekleniyor…" : "KDE Portal kontrol izni iste"
-                                        glyph: "screen"
-                                        compact: true
-                                        consent: true
-                                        tone: "root"
-                                        enabled: Boolean(wizard.appBackend && wizard.appBackend.mode === "Root" && wizard.appBackend.agent && !wizard.appBackend.agent.portalInputActive && !wizard.appBackend.agent.portalInputPending)
-                                        onClicked: if (wizard.appBackend && wizard.appBackend.agent) wizard.appBackend.agent.requestPortalInput()
-                                    }
-                                    ActionButton {
-                                        objectName: "wizardStopPortalBtn"
-                                        text: "Portal kontrolünü durdur"
-                                        compact: true
-                                        quiet: true
-                                        enabled: Boolean(wizard.appBackend && wizard.appBackend.agent && (wizard.appBackend.agent.portalInputActive || wizard.appBackend.agent.portalInputPending))
-                                        onClicked: if (wizard.appBackend && wizard.appBackend.agent) wizard.appBackend.agent.stopPortalInput()
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
 
                 // =============================================================
-                // STEP 5 — DOĞRULAMA (Son Aşama Gerçek Çalışma Doğrulaması)
+                // STEP 7 — ÖZET VE BAŞLATMA (Seçimlerin özeti + gerçek çalışma doğrulaması)
                 // =============================================================
                 UiScrollView {
                     id: step5Scroll
@@ -1321,12 +1546,46 @@ UiDialog {
                         width: Math.max(240, step5Scroll.availableWidth - 6)
                         spacing: 10
 
+                        Text { text: "Özet"; color: theme.text; font.pixelSize: 16; font.weight: Font.DemiBold }
+                        Rectangle {
+                            objectName: "wizardFinalSummary"
+                            Layout.fillWidth: true
+                            implicitHeight: finalCol.implicitHeight + 16
+                            radius: 12
+                            color: theme.surface
+                            border.color: wizard.connSummary.verified ? theme.borderSubtle : theme.warning
+                            ColumnLayout {
+                                id: finalCol
+                                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 10 }
+                                spacing: 4
+                                Text {
+                                    objectName: "wizardFinalConnectionText"
+                                    Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                    color: wizard.connSummary.verified ? wizard.toneColor(wizard.connSummary.tone) : theme.warning
+                                    font.pixelSize: 12; font.weight: Font.DemiBold
+                                    text: "Yapay zekâ: " + (wizard.connSummary.provider ? (wizard.connSummary.provider + " · ") : "") + (wizard.connSummary.title || "")
+                                        + (wizard.connSummary.verified ? "" : " — bağlantı doğrulanmadı; Yaver'i açtıktan sonra Ayarlar → Hesaplar ve Abonelikler bölümünden bağlanabilirsiniz.")
+                                }
+                                Text {
+                                    Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                    color: theme.textSecondary; font.pixelSize: 11; lineHeight: 1.35
+                                    text: "Sesli iletişim: " + ((wizard.appBackend && wizard.appBackend.voice && wizard.appBackend.voice.enabled)
+                                            ? (wizard.checkOk("voice") ? "açık" : "açık, ancak ses bileşenleri kurulu değil (2. adımdan veya sonradan kurulabilir)")
+                                            : "kapalı")
+                                        + "\nEkran paylaşımı: " + ((wizard.appBackend && wizard.appBackend.screenSharingAllowed) ? "izinli (her seferinde KDE onayı)" : "kapalı")
+                                        + " · Çalışma modu: " + (wizard.appBackend ? wizard.appBackend.mode : "")
+                                        + "\nMuhafız: " + ((wizard.appBackend && wizard.appBackend.automation && wizard.appBackend.automation.guardianEnabled) ? "açık" : "kapalı")
+                                        + "\nBileşenler: " + wizard.readyChecksCount + "/" + wizard.allChecks.length + " hazır"
+                                }
+                            }
+                        }
+
                         RowLayout {
                             Layout.fillWidth: true
                             spacing: 10
                             ColumnLayout {
                                 Layout.fillWidth: true; spacing: 2
-                                Text { text: "Gerçek çalışma doğrulaması"; color: theme.text; font.pixelSize: 16; font.weight: Font.DemiBold }
+                                Text { text: "Yerel çalışma doğrulaması"; color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold }
                                 Text {
                                     objectName: "wizardVerifySummaryText"
                                     Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
@@ -1434,7 +1693,7 @@ UiDialog {
                                 anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 10 }
                                 wrapMode: Text.WordWrap
                                 color: theme.textSecondary; font.pixelSize: 11
-                                text: "Kurulumu tamamladıktan sonra bu sihirbazı dilediğiniz zaman Ayarlar → Genel → Kurulum sihirbazını aç üzerinden yeniden çalıştırabilirsiniz."
+                                text: "'Yaver'i başlat' ile sihirbaz kapanır ve sohbet ekranı açılır. Sihirbazı dilediğiniz zaman Ayarlar → Genel → Kurulum sihirbazını aç üzerinden yeniden çalıştırabilirsiniz."
                             }
                         }
                     }
@@ -1474,7 +1733,7 @@ UiDialog {
             objectName: "wizardNext"
             accentFill: true
             enabled: !(wizard.wiz && wizard.wiz.installBusy)
-            text: wizard.step === wizard.steps.length - 1 ? "Kurulumu tamamla" : "İleri"
+            text: wizard.step === wizard.steps.length - 1 ? "Yaver'i başlat" : "İleri"
             onClicked: {
                 if (wizard.step === wizard.steps.length - 1) {
                     if (wizard.wiz) wizard.wiz.finish()

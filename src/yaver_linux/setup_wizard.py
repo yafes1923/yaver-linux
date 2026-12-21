@@ -10,6 +10,8 @@ Capabilities:
 - Existing profiles without an in-progress wizard state are marked completed silently so the owner's working setup is never interrupted.
 """
 from __future__ import annotations
+from .paths import project_root as _yaver_root
+from .paths import is_source_checkout
 
 from datetime import datetime
 import hashlib
@@ -19,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import shlex
 import shutil
 import sqlite3
 import stat
@@ -36,11 +39,131 @@ from PySide6.QtCore import Property, QObject, Qt, Signal, Slot
 
 from .time_format import TURKEY_TZ
 
-_PROJECT = Path(__file__).resolve().parents[2]
+_PROJECT = _yaver_root()
 _STATE_FILENAME = "setup-wizard-state.json"
 _ROLLBACK_DIRNAME = ".wizard-rollback"
-_STEP_COUNT = 6
+STEP_TITLES = (
+    "Hoş geldiniz",
+    "Uyumluluk",
+    "Sağlayıcı",
+    "Bağlantı",
+    "Ses",
+    "Ekran ve kontrol",
+    "Muhafız",
+    "Özet",
+)
+_STEP_COUNT = len(STEP_TITLES)
+_STATE_VERSION = 3
+# Sürüm 2 (6 adım: Sistem, Bileşenler, Yapay Zekâ, Ses, Muhafız, Doğrulama) → sürüm 3 (8 adım) karşılığı.
+_V2_STEP_MAP = (1, 1, 2, 4, 6, 7)
 _MAX_HISTORY = 30
+
+
+def install_command(source_command: str) -> str:
+    """Kaynak deposu komutunu kurulum biçimine uyarlar.
+
+    Kaynak deposunda ``./kur.sh`` ve ``./yaver`` olduğu gibi kalır. Wheel/PyPI kurulumunda bu
+    dosyalar yoktur: eklentiler Yaver'i çalıştıran Python ortamına ``pip`` ile, akış güncellemesi
+    ``yaver`` komutuyla yapılır; yalnız depoda bulunan araçlar için komut gösterilmez (arayüzden kurulur).
+    """
+    cmd = str(source_command or "")
+    if not cmd or is_source_checkout() or cmd.startswith("sudo ") or cmd.startswith("npm "):
+        return cmd
+    if cmd.startswith("./kur.sh --extras "):
+        extra = cmd.split("--extras ", 1)[1].strip()
+        return f"{shlex.quote(sys.executable)} -m pip install 'yaver-linux[{extra}]'"
+    if cmd.startswith("./yaver "):
+        return "yaver " + cmd[len("./yaver "):]
+    if cmd.endswith("tools/install_desktop_entry.py"):
+        return f"{shlex.quote(sys.executable)} -m yaver_linux.desktop_entry"
+    return ""
+
+
+def later_install_hint() -> str:
+    """İsteğe bağlı bileşenlerin sonradan nasıl kurulacağını kurulum biçimine göre anlatır."""
+    where = "Ayarlar → Genel → Kurulum sihirbazını aç → 2. adım (Uyumluluk)"
+    if is_source_checkout():
+        return f"Ses, tarayıcı otomasyonu ve OCR gibi isteğe bağlı bileşenleri daha sonra {where} bölümünden veya proje klasöründe `./kur.sh --extras voice,browser,ocr` komutuyla kurabilirsiniz."
+    return (
+        f"Ses, tarayıcı otomasyonu ve OCR gibi isteğe bağlı bileşenleri daha sonra {where} bölümünden veya "
+        f"`{install_command('./kur.sh --extras voice,browser,ocr')}` komutuyla kurabilirsiniz."
+    )
+
+
+def profile_has_user_history(profile_dir: Path) -> bool:
+    """Profilde kayıtlı sohbet veya hafıza varsa True (salt okunur; dosya oluşturmaz)."""
+    db = Path(profile_dir) / "memory.sqlite3"
+    if not db.is_file() or db.is_symlink():
+        return False
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.5)
+    except sqlite3.Error:
+        return False
+    try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for table in ("conversations", "messages", "memories", "notes"):
+            if table in tables and conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+                return True
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+    return False
+
+
+_PROVIDER_LABELS = {
+    "codex": "ChatGPT (Codex)",
+    "antigravity_acp": "Google (Antigravity · agy)",
+    "openai_api": "OpenAI API",
+    "openrouter_free": "OpenRouter (ücretsiz modeller)",
+}
+
+
+def connection_summary(
+    provider: str,
+    test_state: str,
+    authenticated: bool,
+    service_ready: bool,
+    api_service: str = "",
+) -> dict[str, Any]:
+    """Sağlayıcı bağlantısının dürüst özeti.
+
+    "Doğrulandı" yalnız gerçek denetimden sonra gösterilir: Codex/Antigravity için
+    ``testAccountConnection`` sonucu (ok / quota_limited), API için anahtarla gerçek model
+    listesi isteğinin başarısı (``authenticated`` ve ``serviceReady``). Oturumun açık
+    görünmesi tek başına başarı sayılmaz.
+    """
+    provider = str(provider or "")
+    state = str(test_state or "")
+    key = "openrouter_free" if provider == "openai_api" and api_service == "openrouter_free" else provider
+    label = _PROVIDER_LABELS.get(key, "")
+    later = " İsterseniz şimdi atlayın; Ayarlar → Hesaplar ve Abonelikler bölümünden daha sonra bağlanabilirsiniz."
+    if not label:
+        return {"verified": False, "tone": "muted", "provider": "", "title": "Sağlayıcı seçilmedi",
+                "detail": "Henüz bir yapay zekâ sağlayıcısı seçilmedi." + later}
+    if provider in ("codex", "antigravity_acp"):
+        if state == "ok":
+            return {"verified": True, "tone": "success", "provider": label, "title": "Bağlantı doğrulandı",
+                    "detail": f"{label}: gerçek bağlantı testi geçti (kimlik, model listesi ve kota okundu)."}
+        if state == "quota_limited":
+            return {"verified": True, "tone": "warning", "provider": label, "title": "Hesap doğrulandı · kota dolu",
+                    "detail": f"{label}: kimlik ve bağlantı doğrulandı, ancak abonelik kotası şu an dolu."}
+        if state == "testing":
+            return {"verified": False, "tone": "muted", "provider": label, "title": "Bağlantı test ediliyor…",
+                    "detail": f"{label}: kimlik, bağlantı ve kota denetleniyor."}
+        if state:
+            return {"verified": False, "tone": "danger", "provider": label, "title": "Bağlantı testi geçmedi",
+                    "detail": f"{label}: test başarısız oldu; ayrıntı yukarıda." + later}
+        if authenticated:
+            return {"verified": False, "tone": "muted", "provider": label, "title": "Oturum açık · henüz test edilmedi",
+                    "detail": f"{label}: 'Bağlantıyı test et' ile gerçek denetimi çalıştırın."}
+        return {"verified": False, "tone": "muted", "provider": label, "title": "Henüz bağlanmadı",
+                "detail": f"{label} seçildi ama bağlantı kurulmadı." + later}
+    if authenticated and service_ready:
+        return {"verified": True, "tone": "success", "provider": label, "title": "Bağlantı doğrulandı",
+                "detail": f"{label}: kayıtlı anahtarla gerçek model listesi alındı."}
+    return {"verified": False, "tone": "muted", "provider": label, "title": "Henüz bağlanmadı",
+            "detail": f"{label} seçildi; anahtarı kaydedip 'Bağlan ve doğrula' deyin." + later}
 
 _PIPER_BASE = "https://huggingface.co/rhasspy/piper-voices/resolve/main/tr/tr_TR/dfki/medium/"
 _PIPER_FILES = {
@@ -88,7 +211,7 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 
 def _default_state() -> dict[str, Any]:
     return {
-        "version": 2,
+        "version": _STATE_VERSION,
         "status": "not_started",
         "currentStep": 0,
         "completedSteps": [],
@@ -131,12 +254,21 @@ class WizardStateStore:
             step = int(raw.get("currentStep", 0))
         except (TypeError, ValueError):
             step = 0
-        state["currentStep"] = max(0, min(_STEP_COUNT - 1, step))
+        try:
+            old_layout = int(raw.get("version", _STATE_VERSION)) < _STATE_VERSION
+        except (TypeError, ValueError):
+            old_layout = False
+
+        def _remap(idx: int) -> int:
+            return _V2_STEP_MAP[idx] if old_layout and 0 <= idx < len(_V2_STEP_MAP) else idx
+
+        state["currentStep"] = max(0, min(_STEP_COUNT - 1, _remap(step)))
         completed = raw.get("completedSteps")
         if isinstance(completed, list):
-            state["completedSteps"] = sorted({
-                int(x) for x in completed if isinstance(x, int) and 0 <= x < _STEP_COUNT
-            })
+            done = {_remap(int(x)) for x in completed if isinstance(x, int) and x >= 0}
+            if old_layout and done:
+                done.add(0)  # eski düzende "Hoş geldiniz" yoktu; ilerlemiş kullanıcı onu geçmiş sayılır
+            state["completedSteps"] = sorted(x for x in done if 0 <= x < _STEP_COUNT)
         if isinstance(raw.get("components"), dict):
             state["components"] = dict(raw["components"])
         if isinstance(raw.get("activeTransaction"), dict):
@@ -151,6 +283,7 @@ class WizardStateStore:
         return state
 
     def save(self, state: dict[str, Any]) -> None:
+        state["version"] = _STATE_VERSION
         state["updatedAt"] = _now_iso()
         if isinstance(state.get("installHistory"), list) and len(state["installHistory"]) > _MAX_HISTORY:
             state["installHistory"] = state["installHistory"][-_MAX_HISTORY:]
@@ -495,7 +628,7 @@ def component_catalog(
         chat_parts.append("Antigravity (agy)")
     if has_openai_key:
         chat_parts.append("OpenAI API")
-    chat_ok_detail = "Hazır: " + " · ".join(chat_parts) if chat_parts else ""
+    chat_ok_detail = ("Kurulu: " + " · ".join(chat_parts) + " (hesap bağlantısı 4. adımda gerçek testle doğrulanır)") if chat_parts else ""
 
     voice_pkg_ok = _module("faster_whisper") and _module("piper")
     web_ok = _module("trafilatura")
@@ -577,7 +710,7 @@ def component_catalog(
             "tierLabel": "Önerilen",
             "label": "Yapay zekâ sağlayıcısı (Codex / Gemini / API)",
             "ok": chat_ok,
-            "detail": chat_ok_detail if chat_ok else "Codex CLI, Antigravity (agy) veya OpenAI API anahtarı eklenebilir (3. adımda rehber var)",
+            "detail": chat_ok_detail if chat_ok else "Codex CLI, Antigravity (agy) veya OpenAI API / OpenRouter anahtarı eklenebilir (3. adımda rehber var)",
             "costLabel": "Abonelik veya Ücretli API",
             "license": "Sağlayıcı koşulları",
             "sizeHint": "CLI / API",
@@ -794,6 +927,7 @@ def component_catalog(
     ]
 
     for item in raw_items:
+        item["manualCommand"] = install_command(item.get("manualCommand") or "")
         saved = comp_state.get(item["id"]) or {}
         rb = saved.get("rollback")
         item["rollbackAvailable"] = bool(isinstance(rb, dict) and (rb.get("createdPaths") or rb.get("backups")))
@@ -808,54 +942,94 @@ def readiness_checks(values: dict[str, Any] | None = None) -> list[dict[str, Any
 
 
 def provider_guides() -> list[dict[str, Any]]:
-    """Clear Turkish free vs paid explanation and official API key acquisition guides."""
+    """Sağlayıcı seçenekleri: abonelik (aylık sabit ücret) ve API (kullanım başına ücret) farkı açıkça yazılır.
+
+    ``available`` yalnız ilgili CLI'nin kurulu olup olmadığını söyler; bağlantı başarısı değildir.
+    Yerel model sağlayıcısı henüz yoktur; bu yüzden listede yer almaz.
+    """
+    has_codex = bool(shutil.which("codex"))
+    has_agy = bool(shutil.which("agy"))
     return [
         {
             "id": "codex",
-            "title": "ChatGPT Aboneliği (Codex CLI)",
-            "costBadge": "Abonelik · Ücretsiz / Plus / Pro",
+            "providerId": "codex",
+            "apiService": "",
+            "available": has_codex,
+            "availability": "Codex CLI kurulu" if has_codex else "Codex CLI kurulu değil (`npm i -g @openai/codex`)",
+            "title": "ChatGPT aboneliği (Codex CLI)",
+            "costBadge": "Abonelik · ek API ücreti yok",
             "costTone": "accent",
-            "summary": "Mevcut ChatGPT hesabınızla ek API ücreti ödemeden çalışır. Giriş tarayıcıda OpenAI sayfasında yapılır; Yaver parolanızı görmez.",
+            "summary": "ChatGPT aboneliğinizin Codex kotasıyla çalışır; kullanım başına ücret alınmaz. Giriş tarayıcıda OpenAI'nin kendi sayfasında yapılır (`codex login` ile aynı akış); Yaver parolanızı görmez.",
             "url": "https://chatgpt.com",
             "keyService": "",
             "steps": [
-                "Bilgisayarda `codex` CLI kurulu olmalıdır (gerekirse: `npm i -g @openai/codex`).",
-                "Yukarıdaki 'ChatGPT (Codex) ile bağlan' düğmesine basın.",
-                "Açılan resmî OpenAI sayfasında oturum açıp yetkilendirin; Yaver oturumu otomatik algılar.",
+                "Codex CLI kurulu olmalıdır (gerekirse: `npm i -g @openai/codex`).",
+                "Bağlantı adımında 'ChatGPT (Codex) ile bağlan' düğmesine basın (veya terminalde `codex login`).",
+                "Açılan OpenAI sayfasında ChatGPT hesabınızla giriş yapın, ardından 'Bağlantıyı test et' ile doğrulayın.",
             ],
         },
         {
             "id": "antigravity_acp",
-            "title": "Google AI Pro (Gemini · Antigravity ACP)",
-            "costBadge": "Abonelik · Ücretsiz / AI Pro",
+            "providerId": "antigravity_acp",
+            "apiService": "",
+            "available": has_agy,
+            "availability": "agy CLI kurulu" if has_agy else "Antigravity CLI (`agy`) kurulu değil",
+            "title": "Google hesabı / Google AI Pro (Antigravity · agy)",
+            "costBadge": "Abonelik · ek API ücreti yok",
             "costTone": "accent",
-            "summary": "Google hesabınızla Antigravity CLI (`agy`) üzerinden Gemini modellerini kullanır. Abonelik kotanızla çalışır.",
+            "summary": "Google hesabınızla Antigravity CLI (`agy`) üzerinden Gemini modellerini kullanır; hesabınızın (ör. Google AI Pro) kotasıyla çalışır, kullanım başına ücret alınmaz.",
             "url": "https://antigravity.google",
             "keyService": "",
             "steps": [
-                "Resmî `agy` CLI kurulu olmalıdır.",
-                "Yukarıdaki 'Google AI Pro ile bağlan' düğmesine basın.",
-                "Google doğrulama bağlantısında giriş yapın ve gerekiyorsa doğrulama kodunu Ayarlar → Hesaplar alanına yapıştırın.",
+                "Resmî Antigravity CLI (`agy`) kurulu olmalıdır.",
+                "Bağlantı adımında 'Google ile bağlan' düğmesine basın.",
+                "Google sayfasında giriş yapın; istenirse doğrulama kodunu Ayarlar → Hesaplar alanına yapıştırın, sonra 'Bağlantıyı test et' deyin.",
             ],
         },
         {
             "id": "openai_api",
-            "title": "OpenAI API (Kullandıkça Öde)",
-            "costBadge": "Ücretli · Bütçe Sınırlı",
+            "providerId": "openai_api",
+            "apiService": "openai",
+            "available": True,
+            "availability": "API anahtarı gerekir",
+            "title": "OpenAI API (kullandıkça öde)",
+            "costBadge": "Ücretli · kullanım başına",
             "costTone": "warning",
-            "summary": "ChatGPT aboneliğinden tamamen ayrıdır ve kullanım başı ücretlenir. Yaver varsayılan bütçe sınırı ve açık onay olmadan ücretli API'ye asla sessiz geçiş yapmaz.",
+            "summary": "ChatGPT aboneliğinden ayrıdır: her istek API hesabınızdan ücretlendirilir. Zorunlu değildir. Yaver bütçe sınırı uygular ve ücretli API'ye kendiliğinden geçmez.",
             "url": "https://platform.openai.com/api-keys",
             "keyService": "openai-api",
             "steps": [
-                "Tarayıcıda platform.openai.com/api-keys adresine girin ve faturalandırma bütçe sınırınızı belirleyin.",
-                "'Create new secret key' ile yeni bir anahtar oluşturup kopyalayın (sk-...).",
-                "Aşağıdaki alana yapıştırıp 'KWallet'a kaydet' deyin; anahtar düz metin dosyasına yazılmaz.",
+                "platform.openai.com/api-keys adresinde bütçe sınırınızı belirleyin.",
+                "'Create new secret key' ile bir anahtar oluşturup kopyalayın (sk-...).",
+                "Bağlantı adımında anahtarı KWallet'a kaydedin ve 'Bağlan ve doğrula' deyin; anahtar düz metin dosyasına yazılmaz.",
+            ],
+        },
+        {
+            "id": "openrouter_free",
+            "providerId": "openai_api",
+            "apiService": "openrouter_free",
+            "available": True,
+            "availability": "Ücretsiz OpenRouter anahtarı gerekir",
+            "title": "OpenRouter (yalnız ücretsiz modeller)",
+            "costBadge": "Ücretsiz · sınırlı kota",
+            "costTone": "success",
+            "summary": "Yaver OpenRouter'da yalnız ':free' modelleri kullanır ve ücretli modele istek göndermez. Günlük istek sınırı vardır; ağır görevler için abonelik seçenekleri daha uygundur.",
+            "url": "https://openrouter.ai/keys",
+            "keyService": "openrouter-free",
+            "steps": [
+                "openrouter.ai/keys adresinde ücretsiz bir anahtar oluşturun (sk-or-...).",
+                "Bağlantı adımında anahtarı KWallet'a kaydedin.",
+                "'Bağlan ve doğrula' ile ücretsiz model listesini gerçek istekle doğrulayın.",
             ],
         },
         {
             "id": "search_free_paid",
-            "title": "İnternet Araştırması (Ücretsiz & İsteğe Bağlı API)",
-            "costBadge": "Ücretsiz hazır · İsteğe bağlı API",
+            "providerId": "",
+            "apiService": "",
+            "available": True,
+            "availability": "",
+            "title": "İnternet araştırması (ücretsiz, isteğe bağlı anahtar)",
+            "costBadge": "Ücretsiz hazır · isteğe bağlı API",
             "costTone": "success",
             "summary": "Yaver ek anahtar olmadan da ücretsiz çalışır (kamu SearXNG, Open-Meteo, Steam, Wikipedia, RSS). Daha yüksek hız ve kapsam için ücretsiz kotalı/ücretli arama anahtarları isteğe bağlı eklenebilir.",
             "url": "https://serper.dev",
@@ -1033,6 +1207,7 @@ def run_operational_verification(
         f"agy CLI: {'var' if agy_ok else 'yok'}",
         f"OpenAI API: {'kayıtlı' if openai_cfg else 'yok'}",
         f"KWallet (secret-tool): {'hazır' if secret_ok else 'yok'}",
+        "hesap bağlantısı ayrıca 4. adımdaki gerçek testle doğrulanır",
     ]
     _add(
         "providers_status",
@@ -1134,6 +1309,11 @@ class SetupWizardBridge(QObject):
             and not bool(self._prefs.values.get("setupCompleted"))
         )
 
+        # A profile that already holds conversations or memories is an existing installation even when
+        # preferences.json is missing (for example after the owner removed it): never force the wizard on it.
+        if fresh_profile and not has_in_progress and profile_has_user_history(self._profile_dir):
+            fresh_profile = False
+
         if has_in_progress and not skip_env:
             self._resumed = True
             if not self._state.get("lastNotice"):
@@ -1218,6 +1398,18 @@ class SetupWizardBridge(QObject):
     @Property(bool, notify=changed)
     def resumed(self) -> bool:
         return self._resumed
+
+    @Property("QVariantList", constant=True)
+    def stepTitles(self) -> list[str]:
+        return list(STEP_TITLES)
+
+    @Property(str, constant=True)
+    def laterInstallHint(self) -> str:
+        return later_install_hint()
+
+    @Property(bool, constant=True)
+    def sourceCheckout(self) -> bool:
+        return is_source_checkout()
 
     @Property(int, notify=changed)
     def currentStep(self) -> int:
@@ -1315,6 +1507,10 @@ class SetupWizardBridge(QObject):
             self._state["status"] = "in_progress"
         self._safe_save_state()
         self.changed.emit()
+
+    @Slot(str, str, bool, bool, str, result="QVariantMap")
+    def connectionSummary(self, provider: str, test_state: str, authenticated: bool, service_ready: bool, api_service: str) -> dict[str, Any]:
+        return connection_summary(provider, test_state, authenticated, service_ready, api_service)
 
     @Slot()
     def pauseForLater(self) -> None:
@@ -1604,11 +1800,8 @@ class SetupWizardBridge(QObject):
             progress_cb(0.35, "KDE menü başlatıcısı oluşturuluyor…")
             if self._cancel_event.is_set():
                 return False, self._abort_transaction(comp_id, tx, "Kurulum iptal edildi.")
-            tools_dir = str(self._project_root / "tools")
-            if tools_dir not in sys.path:
-                sys.path.insert(0, tools_dir)
-            import install_desktop_entry as ide
-            d_path, i_path = ide.install_user_desktop(data_home=data_home)
+            from .desktop_entry import install_user_desktop
+            d_path, i_path = install_user_desktop(data_home=data_home)
             progress_cb(0.9, "Masaüstü dosyası doğrulanıyor…")
             if not (d_path.is_file() and i_path.is_file()):
                 return False, self._abort_transaction(comp_id, tx, "Masaüstü başlatıcı dosyaları doğrulanamadı.")
@@ -1703,8 +1896,10 @@ class SetupWizardBridge(QObject):
 
         before_pkgs = {d.metadata["Name"].lower(): d.version for d in importlib_metadata.distributions() if d.metadata.get("Name")}
         progress_cb(0.2, f"Python eklentisi kuruluyor: [{extra}]…")
-        spec = f"{self._project_root}[{extra}]"
-        cmd = [sys.executable, "-m", "pip", "install", "--no-input", "--disable-pip-version-check", "-e", spec]
+        if (self._project_root / "pyproject.toml").is_file():
+            cmd = [sys.executable, "-m", "pip", "install", "--no-input", "--disable-pip-version-check", "-e", f"{self._project_root}[{extra}]"]
+        else:  # wheel/PyPI kurulumu: kökte kaynak yok, kurulu paketin eklentisi istenir
+            cmd = [sys.executable, "-m", "pip", "install", "--no-input", "--disable-pip-version-check", f"yaver-linux[{extra}]"]
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             self._active_proc = proc

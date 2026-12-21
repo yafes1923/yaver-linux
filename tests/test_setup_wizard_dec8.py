@@ -235,7 +235,7 @@ class SetupWizardUpgradedTests(unittest.TestCase):
     def test_provider_guides_cover_free_and_paid_options_clearly(self) -> None:
         guides = provider_guides()
         ids = {g["id"] for g in guides}
-        self.assertEqual(ids, {"codex", "antigravity_acp", "openai_api", "search_free_paid"})
+        self.assertEqual(ids, {"codex", "antigravity_acp", "openai_api", "openrouter_free", "search_free_paid"})
         by_id = {g["id"]: g for g in guides}
         self.assertIn("Ücretli", by_id["openai_api"]["costBadge"])
         self.assertIn("Ücretsiz", by_id["search_free_paid"]["costBadge"])
@@ -243,7 +243,7 @@ class SetupWizardUpgradedTests(unittest.TestCase):
             self.assertTrue(g["url"].startswith("https://"))
             self.assertGreaterEqual(len(g["steps"]), 3)
 
-    def test_setup_wizard_all_6_steps_render_zero_qml_warnings_across_sizes(self) -> None:
+    def test_setup_wizard_all_steps_render_zero_qml_warnings_across_sizes(self) -> None:
         script = f"""
 import os, sys, tempfile
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -282,7 +282,7 @@ for _ in range(5):
 
 for w, h in ((1420, 940), (760, 700)):
     win.setWidth(w); win.setHeight(h)
-    for step_idx in range(6):
+    for step_idx in range(len(wiz.stepTitles)):
         wiz.setStep(step_idx)
         for _ in range(5):
             app.processEvents()
@@ -299,13 +299,14 @@ for name in (
 
 assert not warnings, f"QML warnings: {{warnings}}"
 ctrl.close()
-print("WIZARD_QML_6STEPS_OK")
+assert len(wiz.stepTitles) == 8
+print("WIZARD_QML_ALLSTEPS_OK")
 """
         env = dict(os.environ)
         env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
         r = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=45, env=env, check=False)
         self.assertEqual(r.returncode, 0, f"STDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}")
-        self.assertIn("WIZARD_QML_6STEPS_OK", r.stdout)
+        self.assertIn("WIZARD_QML_ALLSTEPS_OK", r.stdout)
 
 
 if __name__ == "__main__":
