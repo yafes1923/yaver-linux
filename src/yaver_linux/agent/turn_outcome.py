@@ -400,6 +400,9 @@ def assess_turn_outcome(
             if r.verified is True:
                 continue
             if r.capability == "desktop.paste_image" and data_r.get("image_offered"):
+                # Read back from the screen later: this very picture was found in the window it was pasted into.
+                if any(data_r.get("source_path") in ((other.data or {}).get("pictures_seen") or ()) for other in recs[idx + 1:]):
+                    continue
                 # A later unrelated UI observation cannot prove image insertion. The attempt is replaced only when this
                 # same image was verifiably handed over another way and the screen was read again after that.
                 replaced = any(

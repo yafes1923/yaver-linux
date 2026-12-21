@@ -38,7 +38,7 @@ DOMAIN_GUIDES: dict[str, tuple[tuple[str, ...], str]] = {
             "Taslağın başlık, kalın yazı, liste, kod ve bağlantı biçimini düz metne indirgeme. Zengin metni `desktop_type_text(html=...)` veya XenForo/BBCode editörlerinde doğrudan BBCode "
             "(`[SIZE=5][B][COLOR=#0ea5e9]Başlık[/COLOR][/B][/SIZE]`, `[CODE=bash]...[/CODE]`, `[IMG]https://...[/IMG]`, `[URL=...]...[/URL]`) "
             "ile sun; `html_offered` önizleme kanıtı değildir. Paylaşım etkin ama kare gelmiyorsa yeniden paylaşım onayı isteme. Biçim "
-            "kaybolursa araç çubuğu/BBCode/klavye kullan. Görsel için hedefi incele. İzole tarayıcıda browser_aria_snapshot "
+            "önizlemede görünmüyorsa yapıldı deme; araç çubuğu/BBCode/klavye kullan. Görsel için hedefi incele. İzole tarayıcıda browser_aria_snapshot "
             "transfer_candidates yalnız ipucudur. Pano, dosya seçici (`desktop_file_dialog_select`), desteklenen bırakma alanı veya "
             "harici aktarım (`media_transfer_image` → EXIF temizlenmiş doğrulanmış HTTPS `[IMG]...[/IMG]`) yollarını hedef editörün yeteneğine "
             "göre dinamik seç. Bir aktarım yöntemi başarısız olursa aynı yöntemi tekrarlama, anında çalışan alternatife geç. Görselleri konu "

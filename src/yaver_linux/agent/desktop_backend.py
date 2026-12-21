@@ -5313,7 +5313,28 @@ class DesktopBackendAdapter:
         except Exception:
             return None
 
-    def _picture_appeared(self, payload: bytes, before, app_id: str, window_id: int, cancel_event=None) -> bool:
+    def _with_seen_pictures(self, cancel_event, res: dict[str, Any]) -> dict[str, Any]:
+        """A pasted picture may load late or below the edge: look for it again whenever the screen is read."""
+        waiting = getattr(self, "_unseen_pictures", {})
+        if not waiting or not isinstance(res, dict) or not res.get("ok"):
+            return res
+        from .image_match import visible_in
+        windows: dict[int, Any] = {}
+        seen = []
+        for path, (picture, app_id, window_id) in list(waiting.items()):
+            if window_id not in windows:
+                windows[window_id] = self._window_picture(app_id, window_id, cancel_event)
+            try:
+                if windows[window_id] is not None and visible_in(picture, windows[window_id]):
+                    seen.append(path)
+                    del waiting[path]
+            except Exception:
+                waiting.pop(path, None)
+        if seen:
+            res["pictures_seen"] = seen
+        return res
+
+    def _picture_appeared(self, payload: bytes, path: str, before, app_id: str, window_id: int, cancel_event=None) -> bool:
         """True only when the pasted picture is seen in the window now and was not there before the paste."""
         import io
         from PIL import Image
@@ -5323,6 +5344,10 @@ class DesktopBackendAdapter:
         try:
             picture = Image.open(io.BytesIO(payload))
             picture.load()
+            if visible_in(picture, before):
+                return False  # already on the screen: seeing it proves nothing, now or later
+            self._unseen_pictures = {**dict(list(getattr(self, "_unseen_pictures", {}).items())[-5:]),
+                                     path: (picture, app_id, window_id)}
             previous, deadline = before, time.monotonic() + 2.5
             while time.monotonic() < deadline and self._sleep_cancelable(0.25, cancel_event):
                 now = self._window_picture(app_id, window_id, cancel_event)
@@ -5332,7 +5357,8 @@ class DesktopBackendAdapter:
                     continue
                 previous = now
                 if visible_in(picture, now):
-                    return not visible_in(picture, before)
+                    self._unseen_pictures.pop(path, None)
+                    return True
         except Exception:
             pass
         return False
@@ -5379,7 +5405,7 @@ class DesktopBackendAdapter:
             res.setdefault("source_path", str(file_path))
             res["image_offered"] = True
             # The portal can prove delivery of Ctrl+V, never editor acceptance. Seeing the picture in the window can.
-            if self._picture_appeared(payload, before, app_id, window_id, cancel_event):
+            if self._picture_appeared(payload, str(file_path), before, app_id, window_id, cancel_event):
                 res.update(verified=True, image_visible=True,
                            summary="Görsel yapıştırıldı ve pencerede göründüğü doğrulandı. Sonraki adıma geç; ayrıca bakma.")
                 return res
@@ -6435,7 +6461,7 @@ class DesktopBackendAdapter:
                     },
                     "additionalProperties": False,
                 },
-                handler=lambda p, ctx, h: self.capture_authorized_screen(
+                handler=lambda p, ctx, h: self._with_seen_pictures(h.cancel_event, self.capture_authorized_screen(
                     run_ocr=bool(p.get("run_ocr", False)),
                     fresh=bool(p.get("fresh", False)),
                     wait_ms=int(p.get("wait_ms", 0) or 0),
@@ -6444,7 +6470,7 @@ class DesktopBackendAdapter:
                     changed_only=bool(p.get("changed_only", False)),
                     progress_tr=str(p.get("progress_tr", "") or ""),
                     cancel_event=h.cancel_event,
-                ),
+                )),
                 source="desktop_backend",
             ),
             CapabilitySpec(
@@ -6475,7 +6501,7 @@ class DesktopBackendAdapter:
                     },
                     "additionalProperties": False,
                 },
-                handler=lambda p, ctx, h: self.inspect_screen_region(
+                handler=lambda p, ctx, h: self._with_seen_pictures(h.cancel_event, self.inspect_screen_region(
                     x=p.get("x"),
                     y=p.get("y"),
                     width=p.get("width"),
@@ -6491,7 +6517,7 @@ class DesktopBackendAdapter:
                     include_atspi=bool(p.get("include_atspi", False)),
                     progress_tr=str(p.get("progress_tr", "") or ""),
                     cancel_event=h.cancel_event,
-                ),
+                )),
                 source="desktop_backend",
             ),
             CapabilitySpec(

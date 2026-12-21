@@ -216,8 +216,12 @@ EDITOR_JS = r"""
 const ed=document.getElementById('editor'),bb=document.getElementById('bbkaynak'),baslik=document.getElementById('baslik');
 const forum=document.body.dataset.forum||document.getElementById('form').dataset.forum;let bbKip=false,degisti=false;
 function cmd(c,v){ed.focus();document.execCommand(c,false,v||null);degisti=true}
+function hex(r){const m=r.match(/\d+/g);return r[0]==='#'||!m?r:'#'+m.slice(0,3).map(x=>(+x).toString(16).padStart(2,'0')).join('')}
 function h2bb(node){let o='';for(const n of node.childNodes){if(n.nodeType===3){o+=n.textContent;continue}
  if(n.nodeType!==1)continue;const t=n.tagName.toLowerCase(),ic=h2bb(n);
+ const renk=(n.style&&n.style.color)||n.getAttribute('color')||'';
+ if(renk&&ic.trim()&&!/^h[1-6]$/.test(t)&&t!=='a'){o+='[COLOR='+hex(renk)+']'+(t==='b'||t==='strong'?'[B]'+ic+'[/B]':ic)+'[/COLOR]';continue}
+ if(t==='pre'||(t==='code'&&!n.closest('pre'))){o+='[CODE]\n'+n.innerText.replace(/\n$/,'')+'\n[/CODE]\n';continue}
  if(t==='b'||t==='strong')o+='[B]'+ic+'[/B]';else if(t==='i'||t==='em')o+='[I]'+ic+'[/I]';else if(t==='u')o+='[U]'+ic+'[/U]';
  else if(t==='s'||t==='strike')o+='[S]'+ic+'[/S]';else if(t==='a')o+='[URL='+n.getAttribute('href')+']'+ic+'[/URL]';
  else if(t==='img'){o+=n.dataset.ek?('[ATTACH=full]'+n.dataset.ek+'[/ATTACH]'):('[IMG]'+n.getAttribute('src')+'[/IMG]')}

@@ -50,5 +50,33 @@ class PictureOnScreenTests(unittest.TestCase):
         self.assertFalse(visible_in(Image.open(SHOTS / "security-muhafiz.png"), self.page()))
 
 
+class LateSeenPictureTests(unittest.TestCase):
+    def outcome(self, seen):
+        from yaver_linux.agent.runtime import RuntimeToolRecord
+        from yaver_linux.agent.turn_outcome import assess_turn_outcome
+
+        paste = RuntimeToolRecord("a", "desktop.paste_image", "", "", True, "", verified=False, targets=("/x/a.png",),
+                                  data={"image_offered": True, "source_path": "/x/a.png"})
+        look = RuntimeToolRecord("b", "desktop.capture_screen", "", "", True, "", verified=True, data={"pictures_seen": seen})
+        return assess_turn_outcome([paste, look], is_read_only=lambda c: c == "desktop.capture_screen").status
+
+    def test_only_the_same_picture_settles_the_paste(self):
+        self.assertEqual(self.outcome(["/x/a.png"]), "completed")
+        self.assertEqual(self.outcome(["/x/b.png"]), "failed")
+        self.assertEqual(self.outcome([]), "failed")
+
+    def test_later_screen_read_finds_the_waiting_picture(self):
+        from yaver_linux.agent.desktop_backend import DesktopBackendAdapter
+
+        adapter = DesktopBackendAdapter.__new__(DesktopBackendAdapter)
+        shot = Image.open(SHOTS / "security-muhafiz.png")
+        adapter._unseen_pictures = {"/x/a.png": (shot, "brave", 1)}
+        adapter._window_picture = lambda *a, **k: PictureOnScreenTests().page("settings-providers.png")
+        self.assertNotIn("pictures_seen", adapter._with_seen_pictures(None, {"ok": True}))
+        adapter._window_picture = lambda *a, **k: PictureOnScreenTests().page("security-muhafiz.png")
+        self.assertEqual(adapter._with_seen_pictures(None, {"ok": True})["pictures_seen"], ["/x/a.png"])
+        self.assertEqual(adapter._unseen_pictures, {})
+
+
 if __name__ == "__main__":
     unittest.main()
