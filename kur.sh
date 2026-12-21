@@ -3,16 +3,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Kullanım:
-#   ./kur.sh                     # önerilen eksiksiz kullanıcı kurulumu (çekirdek + ses + uyandırma + web + OCR + Muhafız + Zamanlayıcı + KDE menü + Computer Use köprüsü)
+#   ./kur.sh                     # önerilen eksiksiz kullanıcı kurulumu (çekirdek + ses + uyandırma + web + OCR + belgeler + Muhafız + Zamanlayıcı + KDE menü + Computer Use köprüsü)
 #   ./kur.sh --no-services       # arka plan systemd servislerini etkinleştirmeden kur
 #   ./kur.sh --minimal           # yalnız zorunlu çekirdek ve masaüstü arayüzü (arka plan servisleri kapalı)
+#   ./kur.sh --bilesen tarayici  # mevcut kuruluma tek bileşen ekle (ses|tarayici|ocr|web|muhafiz|belgeler; virgülle çoklu)
 #   ./kur.sh --guncelle          # sürüm yedeği alarak güvenli güncelleme (seçili ekstralar ve kişisel veriler korunur)
 #   ./kur.sh --geri-al           # son güncelleme öncesindeki paket ve başlatıcı durumuna geri dön
 #   ./kur.sh --check             # hiçbir şey kurmadan Zorunlu / Önerilen / İsteğe Bağlı bileşenleri denetle
 #
 # Seçenekler:
-#   --venv DIR              Sanal ortam yeri (varsayılan: <proje>/.venv). Var olan ortam korunur.
-#   --extras LİSTE          voice,web,ocr,browser,guardian (virgülle) veya "all"
+#   --venv DIR              Sanal ortam yeri (varsayılan: <proje>/.venv). Var olan sağlam ortam korunur.
+#   --extras LİSTE          voice,web,ocr,documents,browser,guardian (virgülle) veya "all"; önceki seçimlere eklenir
+#   --bilesen LİSTE         Yalnız bileşen ekle: ses, tarayici, ocr, web, muhafiz, belgeler (menü/servis ayarı değişmez)
 #   --minimal               Yalnız zorunlu çekirdek (ek özellik ve arka plan servisi kurma)
 #   --with-pocket           İsteğe bağlı Pocket TTS'yi (pocket-tts-turkish) ~/.local/share/yaver-linux/pocket-tts altına kur (~1 GB, Python 3.12)
 #   --servisler             Muhafız ve Zamanlayıcı servislerini etkinleştir (varsayılan olarak açıktır)
@@ -21,28 +23,56 @@
 #   --guncelle | --update   Önce geri alma yedeği al, ardından paketleri, modelleri ve menü kaydını güncelle
 #   --geri-al | --rollback  Son güncelleme yedeğine geri dön (kullanıcı verilerine dokunmaz)
 #   --no-desktop            KDE menü ve simge kaydını oluşturma
-#   --no-models             Yerel ses modelini indirme
+#   --no-models             Yerel ses modellerini ve Playwright Chromium'u indirme
 #   --check                 Yalnız sistem ve bileşen denetimi
 #
+# Varsayılan özellikler: voice, web, ocr, documents (PDF metni, saf Python), guardian. Chromium (browser) isteğe bağlıdır.
+# Kurulum kesilirse aynı komutu yeniden çalıştırın: adımlar idempotenttir, durum $XDG_STATE_HOME/yaver-linux/install-progress
+# dosyasında tutulur, kurulu bağımlılıklar ve modeller yeniden indirilmez, yarım kalan sanal ortam onarılır.
 # Ücretli API zorunlu değildir; mevcut kullanıcı verisi (hafıza, konuşmalar, ayarlar) hiçbir koşulda silinmez.
 # Sistem geneli ayrıcalıklı Polkit yardımcıları (/usr/lib/yaver-linux) isteğe bağlıdır; kur.sh sudo çalıştırmaz.
 # Eski Jarvis Linux kurulumuna ve verilerine dokunulmaz.
-set -euo pipefail
+set -Eeuo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib_yaver_paths.sh
 source "$ROOT/lib_yaver_paths.sh"
 
 VENV="$ROOT/.venv"
-EXTRAS="voice,web,ocr,guardian"
+DEFAULT_EXTRAS="voice,web,ocr,documents,guardian"
+ALL_EXTRAS="voice,web,ocr,documents,browser,guardian"
+EXTRAS="$DEFAULT_EXTRAS"
 EXTRAS_EXPLICIT=0
+COMPONENT_MODE=0
 WITH_POCKET=0; MUHAFIZ_SERVICE=1; SCHEDULER_SERVICE=1; DESKTOP=1; MODELS=1; CHECK_ONLY=0
 UPDATE_MODE=0; ROLLBACK_MODE=0
 
+component_to_extra() {
+  case "$1" in
+    ses|voice) echo voice ;;
+    tarayici|tarayıcı|browser|chromium) echo browser ;;
+    ocr) echo ocr ;;
+    web) echo web ;;
+    muhafiz|muhafız|guardian) echo guardian ;;
+    belgeler|belge|documents|pdf) echo documents ;;
+    *) echo "Bilinmeyen bileşen: $1 (ses|tarayici|ocr|web|muhafiz|belgeler)" >&2; return 2 ;;
+  esac
+}
+
+ADD_EXTRAS=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --venv) VENV="$(realpath -m -- "$2")"; shift 2 ;;
     --extras) EXTRAS="$2"; EXTRAS_EXPLICIT=1; shift 2 ;;
+    --bilesen|--bileşen|--component)
+      COMPONENT_MODE=1; EXTRAS_EXPLICIT=1
+      IFS=',' read -r -a _parts <<< "$2"
+      for _p in "${_parts[@]}"; do
+        [[ -n "$_p" ]] || continue
+        _e="$(component_to_extra "$_p")" || exit 2
+        ADD_EXTRAS="${ADD_EXTRAS:+$ADD_EXTRAS,}$_e"
+      done
+      shift 2 ;;
     --minimal) EXTRAS=""; EXTRAS_EXPLICIT=1; MUHAFIZ_SERVICE=0; SCHEDULER_SERVICE=0; shift ;;
     --with-pocket) WITH_POCKET=1; shift ;;
     --muhafiz-servisi|--guardian-service) MUHAFIZ_SERVICE=1; shift ;;
@@ -53,20 +83,87 @@ while [[ $# -gt 0 ]]; do
     --no-desktop) DESKTOP=0; shift ;;
     --no-models) MODELS=0; shift ;;
     --check) CHECK_ONLY=1; shift ;;
-    -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,34p' "$0"; exit 0 ;;
     *) echo "Bilinmeyen seçenek: $1 (--help)" >&2; exit 2 ;;
   esac
 done
-[[ "$EXTRAS" == "all" ]] && EXTRAS="voice,web,ocr,browser,guardian"
+[[ "$EXTRAS" == "all" ]] && EXTRAS="$ALL_EXTRAS"
 
-# Güncelleme modunda kullanıcının ilk kurulumdaki ekstra seçimini koru (--minimal dahil)
+# Virgüllü listeleri birleştirir, tekrarları atar, sırayı korur.
+merge_extras() {
+  local out="" item
+  IFS=',' read -r -a _items <<< "$(printf '%s,' "$@")"
+  for item in "${_items[@]}"; do
+    item="${item// /}"
+    [[ -n "$item" ]] || continue
+    [[ ",$out," == *",$item,"* ]] || out="${out:+$out,}$item"
+  done
+  printf '%s' "$out"
+}
+
+# Ekstra seçimleri birikimlidir: pip daha önce kurulan paketi kaldırmaz, kayıt da gerçeği yansıtır.
 EXTRAS_FILE="$YAVER_STATE_DIR/installed-extras"
-if [[ $UPDATE_MODE -eq 1 && $EXTRAS_EXPLICIT -eq 0 && -f "$EXTRAS_FILE" ]]; then
-  EXTRAS="$(cat "$EXTRAS_FILE")"
+PREV_EXTRAS=""
+[[ -f "$EXTRAS_FILE" ]] && PREV_EXTRAS="$(cat "$EXTRAS_FILE")"
+if [[ $COMPONENT_MODE -eq 1 ]]; then
+  EXTRAS="$(merge_extras "$PREV_EXTRAS" "$ADD_EXTRAS")"
+  DESKTOP=0
+elif [[ -f "$EXTRAS_FILE" ]]; then
+  if [[ $EXTRAS_EXPLICIT -eq 0 && $UPDATE_MODE -eq 1 ]]; then
+    # Güncelleme modunda kullanıcının ilk kurulumdaki ekstra seçimini koru (--minimal dahil)
+    EXTRAS="$PREV_EXTRAS"
+  elif [[ $EXTRAS_EXPLICIT -eq 1 ]]; then
+    EXTRAS="$(merge_extras "$PREV_EXTRAS" "$EXTRAS")"
+  fi
 fi
 
 SUGGEST_REC=()
 SUGGEST_OPT=()
+
+# --- Hata yakalama: hangi adımda düştüğünü ve çözüm önerisini göster ---
+CURRENT_STEP="0"
+CURRENT_STEP_NAME="Başlangıç"
+step_hint() {
+  case "$1" in
+    1) echo "Eksik sistem bileşenini yukarıdaki öneriyle kurun ve yeniden deneyin." ;;
+    2) echo "Diskte yer olduğunu ve Python venv modülünün kurulu olduğunu doğrulayın ($(yaver_pkg_hint python)); sonra yeniden çalıştırın — yarım kalan ortam otomatik onarılır." ;;
+    3) echo "İnternet bağlantısını ve PyPI erişimini denetleyin; ardından './kur.sh' komutunu yeniden çalıştırın (kurulu paketler yeniden indirilmez)." ;;
+    4) echo "Model/Chromium indirmesi başarısız; bağlantıyı denetleyip yeniden deneyin ya da '--no-models' ile atlayın." ;;
+    5) echo "Masaüstü kaydı yazılamadı; ~/.local/share/applications yazılabilir mi denetleyin veya '--no-desktop' kullanın." ;;
+    6) echo "Servis kurulamadı; 'systemctl --user status yaver-muhafiz.service' çıktısını inceleyin veya '--no-services' ile kurun." ;;
+    7) echo "Doğrulama başarısız; './kur.sh --guncelle' ile paketleri onarın." ;;
+    *) echo "Komut çıktısını inceleyin ve yeniden çalıştırın." ;;
+  esac
+}
+on_error() {
+  local code=$? line="$1"
+  trap - ERR
+  printf '\n\e[31m✗ Kurulum "%s" adımında durdu (adım %s, satır %s, çıkış kodu %s).\e[0m\n' \
+    "$CURRENT_STEP_NAME" "$CURRENT_STEP" "$line" "$code" >&2
+  echo "  Çözüm önerisi: $(step_hint "$CURRENT_STEP")" >&2
+  echo "  Düzelttikten sonra aynı komutu yeniden çalıştırın; tamamlanan adımlar korunur, kurulum kaldığı yerden devam eder." >&2
+  yaver_progress_set durum "hata:$CURRENT_STEP" 2>/dev/null || true
+  exit "$code"
+}
+fail() {  # fail "neden" "çözüm"
+  trap - ERR
+  printf '\n\e[31m✗ %s\e[0m\n' "$1" >&2
+  [[ -n "${2:-}" ]] && echo "  Çözüm önerisi: $2" >&2
+  if [[ $CHECK_ONLY -eq 0 ]]; then yaver_progress_set durum "hata:$CURRENT_STEP" 2>/dev/null || true; fi
+  exit 1
+}
+begin_step() {  # begin_step N "ad"
+  CURRENT_STEP="$1"; CURRENT_STEP_NAME="$2"
+  step "$1/7 $2"
+  yaver_progress_set "adim$1" basladi
+  # Yalnız yalıtılmış testte: kesinti senaryosu için adımı kasıtlı başarısız kıl.
+  if [[ "${YAVER_ISOLATED_TEST:-0}" == "1" && "${YAVER_TEST_FAIL_STEP:-}" == "$1" ]]; then
+    echo "  (test) $1. adım kasıtlı olarak başarısız kılındı" >&2
+    false
+  fi
+}
+end_step() { yaver_progress_set "adim$CURRENT_STEP" tamam; }
+trap 'on_error $LINENO' ERR
 
 # --- Geri Alma (Rollback) ---
 if [[ $ROLLBACK_MODE -eq 1 ]]; then
@@ -96,20 +193,53 @@ if [[ $ROLLBACK_MODE -eq 1 ]]; then
     mkdir -p "$YAVER_STATE_DIR"
     cp -f "$SNAP_TARGET/installed-extras" "$EXTRAS_FILE"
   fi
+  rm -f "$YAVER_STATE_DIR/install-fingerprint"
   ok "Kişisel veriler (hafıza, konuşmalar, ayarlar) hiç değiştirilmeden korundu."
   exit 0
 fi
 
+# --- Önceki yarım kurulumu algıla ---
+FORCE_PIP=0
+if [[ $CHECK_ONLY -eq 0 ]]; then
+  PREV_STATE="$(yaver_progress_get durum)"
+  if [[ -n "$PREV_STATE" && "$PREV_STATE" != "tamamlandi" ]]; then
+    PREV_STEP=""
+    for n in 1 2 3 4 5 6 7; do
+      [[ "$(yaver_progress_get "adim$n")" == "basladi" ]] && { PREV_STEP="$n"; break; }
+    done
+    warn "Önceki kurulum yarıda kalmış (durum: $PREV_STATE${PREV_STEP:+, adım $PREV_STEP}); tamamlanan adımlar doğrulanarak kaldığı yerden devam ediliyor."
+    [[ "$(yaver_progress_get adim3)" != "tamam" ]] && FORCE_PIP=1
+  fi
+  yaver_progress_set durum suruyor
+fi
+
+CURRENT_STEP=1; CURRENT_STEP_NAME="Sistem ve bileşen denetimi"
 step "1/7 Sistem ve bileşen denetimi (Zorunlu / Önerilen / İsteğe Bağlı)"
-if [[ $EUID -eq 0 ]]; then echo "Kurulumu root olarak çalıştırma; kullanıcı hesabınla çalıştır." >&2; exit 1; fi
-PY="$(command -v python3 || true)"
-if [[ -z "$PY" ]] || ! "$PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)'; then
-  echo "Python 3.12 veya üstü gerekli. Arch/CachyOS: sudo pacman -S python" >&2; exit 1
+[[ $CHECK_ONLY -eq 0 ]] && yaver_progress_set adim1 basladi
+if [[ $EUID -eq 0 ]]; then fail "Kurulumu root olarak çalıştırma; kullanıcı hesabınla çalıştır." "sudo olmadan './kur.sh' çalıştırın."; fi
+if [[ "${YAVER_ISOLATED_TEST:-0}" == "1" && "${YAVER_TEST_FAIL_STEP:-}" == "1" ]]; then
+  echo "  (test) 1. adım kasıtlı olarak başarısız kılındı" >&2
+  false
+fi
+yaver_detect_platform
+info "Dağıtım: $YAVER_OS_NAME · Masaüstü: $YAVER_DESKTOP${YAVER_PLASMA_MAJOR:+ (Plasma $YAVER_PLASMA_MAJOR)} · Oturum: $YAVER_SESSION"
+if [[ $YAVER_PLATFORM_VERIFIED -eq 1 ]]; then
+  ok "Doğrulanmış platform: CachyOS/Arch + KDE Plasma 6 Wayland"
+else
+  warn "Doğrulanmamış platform: yalnız CachyOS/Arch + KDE Plasma 6 Wayland doğrulanmıştır; bu ortamda kurulum sürer ancak bazı özellikler (Portal, KWallet, KDE menüsü, Computer Use) beklendiği gibi çalışmayabilir."
+fi
+
+PY="${YAVER_PYTHON:-$(command -v python3 || true)}"
+if [[ -z "$PY" ]] || ! "$PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null; then
+  fail "Python 3.12 veya üstü bulunamadı${PY:+ ($PY uygun değil)}." "$(yaver_pkg_hint python) — ardından './kur.sh' komutunu yeniden çalıştırın."
+fi
+if ! command -v uv >/dev/null 2>&1 && ! "$PY" -c 'import venv, ensurepip' >/dev/null 2>&1; then
+  fail "Python venv/ensurepip modülü eksik; sanal ortam oluşturulamaz." "$(yaver_pkg_hint python3-venv) (Arch/CachyOS'ta 'python' paketine dahildir)."
 fi
 have_pkg() { command -v pacman >/dev/null 2>&1 && pacman -Qq "$1" >/dev/null 2>&1; }
 
 info "[Zorunlu] Çekirdek ve doğrulama temeli"
-ok "Python $("$PY" -c 'import platform; print(platform.python_version())')"
+ok "Python $("$PY" -c 'import platform; print(platform.python_version())') (venv modülü hazır)"
 command -v openssl >/dev/null 2>&1 && ok "OpenSSL (Ed25519 sürüm imza doğrulaması)" || { warn "openssl bulunamadı — imzalı sürüm doğrulaması çalışmaz"; SUGGEST_REC+=(openssl); }
 [[ "${XDG_SESSION_TYPE:-}" == "wayland" ]] && ok "Wayland oturumu" || warn "Wayland oturumu algılanmadı (KDE Plasma Wayland önerilir)"
 [[ "${XDG_CURRENT_DESKTOP:-}" == *KDE* ]] && ok "KDE Plasma masaüstü" || warn "KDE Plasma algılanmadı (diğer masaüstü ortamları henüz doğrulanmadı)"
@@ -144,6 +274,7 @@ command -v pactl >/dev/null 2>&1 && ok "PipeWire/PulseAudio ses denetimi (pactl)
 ok "Yerleşik MCP çekirdek sunucusu (YaverCoreMcpServer) dahil"
 
 info "[İsteğe Bağlı] Sağlayıcı CLI'ları, ClamAV, Polkit yardımcıları ve ek motorlar (ücretli API zorunlu değildir)"
+info "Python özellikleri: varsayılan $DEFAULT_EXTRAS; isteğe bağlı browser (Playwright Chromium, ~300 MB). Sonradan ekleme: './kur.sh --bilesen ses|tarayici|ocr|web|muhafiz|belgeler'"
 have_pkg "clamav" && ok "clamav (Muhafız ek imza motoru)" || { info "clamav kurulu değil (isteğe bağlı; YARA-Forge yerleşiktir)"; SUGGEST_OPT+=(clamav); }
 command -v codex >/dev/null 2>&1 && ok "Codex CLI algılandı (ChatGPT aboneliği ile)" || info "Codex CLI yok (isteğe bağlı)"
 command -v agy >/dev/null 2>&1 && ok "Antigravity ACP (agy) algılandı (Google AI Pro ile)" || info "Antigravity ACP yok (isteğe bağlı; yerel/ücretsiz kullanım da mümkündür)"
@@ -151,16 +282,18 @@ command -v agy >/dev/null 2>&1 && ok "Antigravity ACP (agy) algılandı (Google 
 
 if [[ ${#SUGGEST_REC[@]} -gt 0 ]]; then
   echo; echo "  Önerilen sistem paketleri (kendin çalıştır; Yaver sudo kullanmaz):"
-  echo "    sudo pacman -S --needed ${SUGGEST_REC[*]}"
+  echo "    $(yaver_pkg_hint "${SUGGEST_REC[*]}")"
 fi
 if [[ ${#SUGGEST_OPT[@]} -gt 0 ]]; then
   echo "  İsteğe bağlı sistem paketleri:"
-  echo "    sudo pacman -S --needed ${SUGGEST_OPT[*]}"
+  echo "    $(yaver_pkg_hint "${SUGGEST_OPT[*]}")"
 fi
 if [[ $CHECK_ONLY -eq 1 ]]; then
   [[ -x "$VENV/bin/python" ]] && ok "Sanal ortam hazır: $VENV" || warn "Sanal ortam henüz kurulmadı: $VENV"
+  [[ -n "$PREV_EXTRAS" ]] && info "Kurulu Python özellikleri: $PREV_EXTRAS"
   exit 0
 fi
+end_step
 
 # Güncelleme modunda geri alma yedeği al
 if [[ $UPDATE_MODE -eq 1 && -x "$VENV/bin/python" ]]; then
@@ -180,38 +313,86 @@ if [[ $UPDATE_MODE -eq 1 && -x "$VENV/bin/python" ]]; then
   ok "Geri alma yedeği kaydedildi: $CUR_SNAP"
 fi
 
-step "2/7 Python sanal ortamı"
-if [[ -x "$VENV/bin/python" ]]; then
+begin_step 2 "Python sanal ortamı"
+venv_python_ok() { [[ -x "$VENV/bin/python" ]] && "$VENV/bin/python" -c 'import sys, encodings, venv' >/dev/null 2>&1; }
+if [[ -e "$VENV" ]] && ! venv_python_ok; then
+  BROKEN="$VENV.bozuk-$(date +%Y%m%d-%H%M%S)"
+  mv -- "$VENV" "$BROKEN"
+  warn "Yarım kalmış veya bozuk sanal ortam algılandı; silinmeden kenara alındı: $BROKEN"
+  FORCE_PIP=1
+fi
+if venv_python_ok; then
   ok "Var olan ortam korunarak kullanılıyor: $VENV"
 elif command -v uv >/dev/null 2>&1; then
-  uv venv --system-site-packages "$VENV" >/dev/null
+  uv venv --quiet --python "$PY" --system-site-packages "$VENV" >/dev/null
   ok "uv ile oluşturuldu: $VENV"
+  FORCE_PIP=1
 else
   "$PY" -m venv --system-site-packages "$VENV"
   ok "Oluşturuldu: $VENV"
+  FORCE_PIP=1
 fi
+end_step
 
-step "3/7 Yaver Linux çekirdeği ve seçili özellikler"
+begin_step 3 "Yaver Linux çekirdeği ve seçili özellikler"
 SPEC="$ROOT"; [[ -n "$EXTRAS" ]] && SPEC="$ROOT[$EXTRAS]"
 echo "  Özellikler: ${EXTRAS:-yalnız zorunlu çekirdek}"
+FP_FILE="$YAVER_STATE_DIR/install-fingerprint"
+FINGERPRINT="$( { cat "$ROOT/pyproject.toml"; printf '%s\n%s\n' "$EXTRAS" "$VENV"; "$VENV/bin/python" -c 'import sys; print(sys.version)'; } | sha256sum | cut -d' ' -f1)"
+yaver_importable() { (cd / && "$VENV/bin/python" -c 'import yaver_linux' >/dev/null 2>&1); }
 if [[ "${YAVER_SKIP_PIP:-0}" == "1" ]]; then
   info "Paket kurulumu (YAVER_SKIP_PIP=1) test modu nedeniyle atlandı"
-elif command -v uv >/dev/null 2>&1; then
-  uv pip install --quiet --python "$VENV/bin/python" -e "$SPEC"
-  ok "Paketler uv ile kuruldu ve doğrulandı"
+elif [[ $UPDATE_MODE -eq 0 && $FORCE_PIP -eq 0 && -f "$FP_FILE" && "$(cat "$FP_FILE")" == "$FINGERPRINT" ]] && yaver_importable; then
+  ok "Bağımlılıklar zaten kurulu ve güncel; yeniden indirilmedi"
 else
-  "$VENV/bin/python" -m pip install --quiet --upgrade pip
-  "$VENV/bin/python" -m pip install --quiet -e "$SPEC"
-  ok "Paketler pip ile kuruldu ve doğrulandı"
+  if [[ -x "$VENV/bin/python" ]] && ! yaver_importable; then
+    info "yaver_linux sanal ortamdan içe aktarılamıyor; paketler kurulup onarılıyor"
+  fi
+  if command -v uv >/dev/null 2>&1; then
+    uv pip install --quiet --python "$VENV/bin/python" -e "$SPEC"
+    ok "Paketler uv ile kuruldu ve doğrulandı"
+  else
+    [[ $UPDATE_MODE -eq 1 ]] && "$VENV/bin/python" -m pip install --quiet --upgrade pip
+    "$VENV/bin/python" -m pip install --quiet -e "$SPEC"
+    ok "Paketler pip ile kuruldu ve doğrulandı"
+  fi
+  yaver_importable || fail "Paketler kuruldu ancak yaver_linux içe aktarılamadı." "'./kur.sh --guncelle' ile yeniden deneyin."
+  printf '%s\n' "$FINGERPRINT" > "$FP_FILE"
 fi
 mkdir -p "$YAVER_STATE_DIR"
 printf '%s\n' "$EXTRAS" > "$EXTRAS_FILE"
+end_step
 
-step "4/7 Yerel ses tanıma, seslendirme ve 'Yaver uyan' uyandırma altyapısı"
+begin_step 4 "Yerel ses tanıma, seslendirme ve 'Yaver uyan' uyandırma altyapısı"
 if [[ $MODELS -eq 1 && ",$EXTRAS," == *",voice,"* && "${YAVER_SKIP_PIP:-0}" != "1" ]]; then
+  # fetch_voice_model.py SHA-256 eşleşen modeli yeniden indirmez.
   "$VENV/bin/python" "$ROOT/tools/fetch_voice_model.py" && ok "Türkçe Piper ses modeli ve yerel 'Yaver uyan' (Silero VAD + faster-whisper) hazır" || warn "Ses modeli indirilemedi; ilk kullanımda yeniden denenebilir"
 else
   info "Ses modeli adımı atlandı"
+fi
+if [[ $MODELS -eq 1 && ",$EXTRAS," == *",browser,"* && "${YAVER_SKIP_PIP:-0}" != "1" ]]; then
+  PW_DIR="${PLAYWRIGHT_BROWSERS_PATH:-$ROOT/.playwright-browsers}"
+  # Sanal ortamdaki Playwright sürücüsünün browsers.json revizyonuna göre (playwright_updates.py ile aynı düzen) denetle.
+  if "$VENV/bin/python" - "$PW_DIR" <<'PY'
+import importlib.metadata as m, json, sys
+from pathlib import Path
+p = Path(m.distribution("playwright").locate_file("playwright")) / "driver/package/browsers.json"
+revs = {b.get("name"): str(b.get("revision")) for b in json.loads(p.read_text())["browsers"]}
+d = Path(sys.argv[1])
+ok = (d / f"chromium-{revs['chromium']}" / "chrome-linux64" / "chrome").is_file()
+if "chromium-headless-shell" in revs:
+    ok = ok and (d / f"chromium_headless_shell-{revs['chromium-headless-shell']}").is_dir()
+sys.exit(0 if ok else 1)
+PY
+  then
+    ok "Playwright Chromium zaten kurulu ($PW_DIR); yeniden indirilmedi"
+  else
+    PLAYWRIGHT_BROWSERS_PATH="$PW_DIR" "$VENV/bin/python" -m playwright install chromium chromium-headless-shell ffmpeg \
+      && ok "Playwright Chromium kuruldu ($PW_DIR)" \
+      || warn "Chromium indirilemedi; './kur.sh --bilesen tarayici' ile yeniden deneyin"
+  fi
+elif [[ ",$EXTRAS," == *",browser,"* ]]; then
+  info "Chromium indirme adımı atlandı"
 fi
 if [[ $WITH_POCKET -eq 1 ]]; then
   POCKET_DIR="$YAVER_DATA_HOME/yaver-linux/pocket-tts"
@@ -222,6 +403,8 @@ if [[ $WITH_POCKET -eq 1 ]]; then
     [[ -x "$POCKET_DIR/.venv/bin/python" ]] || "$PY312" -m venv "$POCKET_DIR/.venv"
     if [[ "${YAVER_SKIP_PIP:-0}" == "1" ]]; then
       info "Pocket TTS paket kurulumu (YAVER_SKIP_PIP=1) test modu nedeniyle atlandı"
+    elif "$POCKET_DIR/.venv/bin/python" -c "import pocket_tts, pocket_tts_turkish" >/dev/null 2>&1; then
+      ok "Pocket TTS zaten kurulu; yeniden indirilmedi: $POCKET_DIR"
     elif "$POCKET_DIR/.venv/bin/python" -m pip install --quiet pocket-tts-turkish \
       && "$POCKET_DIR/.venv/bin/python" -c "import pocket_tts, pocket_tts_turkish" >/dev/null 2>&1; then
       ok "Pocket TTS (pocket-tts-turkish + pocket-tts) kuruldu ve doğrulandı: $POCKET_DIR"
@@ -230,8 +413,9 @@ if [[ $WITH_POCKET -eq 1 ]]; then
     fi
   fi
 fi
+end_step
 
-step "5/7 KDE uygulama simgeleri, menü kaydı ve komut satırı kısayolu"
+begin_step 5 "KDE uygulama simgeleri, menü kaydı ve komut satırı kısayolu"
 if [[ $DESKTOP -eq 1 ]]; then
   EXEC_ARGS=(); [[ "$VENV" != "$ROOT/.venv" ]] && EXEC_ARGS=(--exec-path "$VENV/bin/python")
   if [[ "${YAVER_ISOLATED_TEST:-0}" == "1" ]]; then
@@ -239,12 +423,17 @@ if [[ $DESKTOP -eq 1 ]]; then
   else
     "$VENV/bin/python" "$ROOT/tools/install_desktop_entry.py" "${EXEC_ARGS[@]}" >/dev/null && ok "KDE menüsü, çok boyutlu simgeler (16–512px + SVG) ve $YAVER_LOCAL_BIN/yaver kuruldu"
   fi
+elif [[ $COMPONENT_MODE -eq 1 ]]; then
+  info "Bileşen ekleme kipi: masaüstü kaydı değiştirilmedi"
 else
   info "Masaüstü kaydı atlandı (--no-desktop)"
 fi
+end_step
 
-step "6/7 Muhafız güvenlik ve Zamanlayıcı arka plan servisleri"
-if [[ "${YAVER_ISOLATED_TEST:-0}" == "1" ]]; then
+begin_step 6 "Muhafız güvenlik ve Zamanlayıcı arka plan servisleri"
+if [[ $COMPONENT_MODE -eq 1 ]]; then
+  info "Bileşen ekleme kipi: servis yapılandırması değiştirilmedi"
+elif [[ "${YAVER_ISOLATED_TEST:-0}" == "1" ]]; then
   mkdir -p "$YAVER_SYSTEMD_USER_DIR"
   [[ $MUHAFIZ_SERVICE -eq 1 ]] && printf '[Unit]\nDescription=Yaver Muhafiz (izole test)\n' > "$YAVER_SYSTEMD_USER_DIR/yaver-muhafiz.service"
   [[ $SCHEDULER_SERVICE -eq 1 ]] && printf '[Unit]\nDescription=Yaver Zamanlayici (izole test)\n' > "$YAVER_SYSTEMD_USER_DIR/yaver-zamanlayici.timer"
@@ -272,8 +461,9 @@ else
     PYTHONPATH="$ROOT/src" "$VENV/bin/python" -c "from pathlib import Path; from yaver_linux.agent.automation import adopt_legacy_scheduler as a; r=a(Path('$ROOT/.runtime/actions')); print('  · Zamanlayıcı devri:', 'yapıldı (' + str(r['active_tasks']) + ' etkin görev)' if r['adopted'] else r['reason'])" || warn "Zamanlayıcı devri yapılamadı"
   fi
 fi
+end_step
 
-step "7/7 Kurulum doğrulaması"
+begin_step 7 "Kurulum doğrulaması"
 if [[ "${YAVER_SKIP_PIP:-0}" == "1" ]]; then
   PYTHONPATH="$ROOT/src" "$VENV/bin/python" -c "import yaver_linux; print('  ✓ yaver_linux çekirdeği doğrulandı (test modu)')"
 else
@@ -281,10 +471,13 @@ else
 fi
 [[ -x "$ROOT/tools/yaver-bilgisayar-denetimi" ]] && ok "Computer Use başlatıcısı hazır (tools/yaver-bilgisayar-denetimi)"
 [[ -f "$YAVER_DATA_HOME/applications/yaver-linux.desktop" || $DESKTOP -eq 0 ]] && ok "Başlatıcı hazır"
+end_step
+yaver_progress_set durum tamamlandi
 
 echo
 echo "Kurulum tamamlandı!"
 echo "  Başlat:    YAVER_VENV=\"$VENV\" \"$ROOT/yaver\"   (veya KDE menüsünden 'Yaver Linux')"
+echo "  Bileşen:   \"$ROOT/kur.sh\" --bilesen ses|tarayici|ocr|web|muhafiz|belgeler"
 echo "  Güncelle:  \"$ROOT/kur.sh\" --guncelle"
 echo "  Geri al:   \"$ROOT/kur.sh\" --geri-al"
 echo "  Kaldır:    \"$ROOT/kaldir.sh\"   (kişisel veriler varsayılan olarak korunur)"

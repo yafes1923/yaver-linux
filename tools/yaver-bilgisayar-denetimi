@@ -1,4 +1,30 @@
 #!/bin/sh
+# Yaver Bilgisayar Denetimi (Computer Use MCP) stdio başlatıcısı.
+# Yorumlayıcı sırası: $YAVER_VENV → <proje>/.venv → PATH'teki python3 (yaver_linux içe aktarılabiliyorsa).
+# stdout MCP protokolüne ayrılmıştır; tanılama iletileri yalnız stderr'e yazılır.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-PYTHONPATH="$root/src" exec "$root/.venv/bin/python" -m yaver_linux.computer_use_mcp
+pp="$root/src${PYTHONPATH:+:$PYTHONPATH}"
+py=""
+if [ -n "${YAVER_VENV:-}" ]; then
+  if [ -x "$YAVER_VENV/bin/python" ]; then
+    py="$YAVER_VENV/bin/python"
+  else
+    echo "Yaver Bilgisayar Denetimi başlatılamadı: YAVER_VENV ile verilen sanal ortamda Python yok ($YAVER_VENV/bin/python)." >&2
+    echo "Çözüm: YAVER_VENV değerini düzeltin veya kaldırın; ya da '$root/kur.sh' ile kurulumu tamamlayın." >&2
+    exit 127
+  fi
+elif [ -x "$root/.venv/bin/python" ]; then
+  py="$root/.venv/bin/python"
+else
+  cand=$(command -v python3 2>/dev/null || true)
+  if [ -n "$cand" ] && PYTHONPATH="$pp" "$cand" -c 'import yaver_linux' >/dev/null 2>&1; then
+    py="$cand"
+  fi
+fi
+if [ -z "$py" ]; then
+  echo "Yaver Bilgisayar Denetimi başlatılamadı: Yaver Linux kurulu bir Python bulunamadı (YAVER_VENV tanımsız, $root/.venv yok, PATH'teki python3 yaver_linux'u içe aktaramıyor)." >&2
+  echo "Çözüm: '$root/kur.sh' ile kurun veya YAVER_VENV=/sanal/ortam/yolu tanımlayın." >&2
+  exit 127
+fi
+PYTHONPATH="$pp" exec "$py" -m yaver_linux.computer_use_mcp
