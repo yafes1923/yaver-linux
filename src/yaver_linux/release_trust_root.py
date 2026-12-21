@@ -27,7 +27,11 @@ from typing import Any, Mapping
 # `tools/prepare_release.py --generate-keypair` ile ürettiği açık anahtarı buraya ekler;
 # özel anahtar asla depoya eklenmez.
 TRUSTED_RELEASE_PUBLIC_KEYS: dict[str, str] = {
-    "yaver-release-2026-primary": "",
+    "yaver-release-2026-primary": (
+        "-----BEGIN PUBLIC KEY-----\n"
+        "MCowBQYDK2VwAyEAAA3ca0EwxVG+45a5nSZuaV0tWfKbvBeAs1j5Tj8ZKjc=\n"
+        "-----END PUBLIC KEY-----\n"
+    ),
 }
 
 
