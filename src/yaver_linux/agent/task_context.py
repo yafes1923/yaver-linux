@@ -29,7 +29,8 @@ import sqlite3
 import stat
 import threading
 import time
-from typing import Any
+from typing import Any, Iterable
+import uuid
 
 from ..safety_constitution import _CREDENTIAL_PATH_RE
 from ..intents import no_web_search
@@ -47,6 +48,56 @@ MAX_QUESTIONS = 12
 MAX_VERIFICATIONS = 24
 MAX_SIDE_EFFECTS = 40
 MAX_CONTEXT_JSON_BYTES = 28_000
+MAX_CHECKPOINTS = 60
+MAX_CHECKPOINT_JSON_BYTES = 24_000
+MAX_CHECKPOINT_ARTIFACT_HASH_BYTES = 128 * 1024 * 1024
+DEFAULT_MAX_RESUME_ATTEMPTS = 3
+
+CHECKPOINT_VALID_STATUSES = frozenset({
+    "in_progress", "paused", "interrupted", "partial", "resumed", "completed", "cancelled", "failed",
+})
+CHECKPOINT_RESUMABLE_STATUSES = frozenset({"paused", "interrupted", "partial", "failed", "resumed"})
+SIDE_EFFECT_KINDS = frozenset({"write", "send", "install", "publish", "delete", "modify", "other"})
+
+# Keys that must NEVER be persisted into checkpoints (credentials, cookies, tokens, raw OCR / screen dumps)
+_SENSITIVE_CHECKPOINT_KEY_RE = re.compile(
+    r"(?i)(?:^|_|-)(?:"
+    r"password|passwd|passphrase|pwd|parola|sifre|şifre|"
+    r"cookie|cookies|set_cookie|session_cookie|session_id|sessionid|csrftoken|"
+    r"api_key|apikey|access_token|refresh_token|auth_token|id_token|bearer|token|authorization|"
+    r"secret|client_secret|private_key|approval_token|credential|credentials|"
+    r"raw_ocr|ocr_text|ocr_dump|screen_ocr|raw_screen_ocr|ocr_boxes|boxes|"
+    r"screenshot_base64|raw_screenshot|screenshot_b64|base64_image|"
+    r"image_data_url|data_url|png_data_url|screenshot_data_url|"
+    r"clipboard_text|raw_html"
+    r")(?:$|_|-)"
+)
+_INLINE_COOKIE_KV_RE = re.compile(
+    r"(?i)\b(?:sessionid|csrftoken|phpsessid|jsessionid|auth_session|sid|connect\.sid)\s*=\s*[^\s;,\"']{4,}"
+)
+_INLINE_OCR_HEADER_RE = re.compile(r"(?i)\b(?:raw_ocr|ocr_dump|screen_ocr)\s*[:=].*")
+
+_MODE_RANK: dict[str, int] = {
+    "read_only": 0,
+    "safe": 0,
+    "normal": 1,
+    "standard": 1,
+    "full_access": 2,
+    "full": 2,
+    "root": 3,
+}
+
+_INTERRUPTION_REASON_LABELS_TR: dict[str, str] = {
+    "connection_lost": "bağlantı kesintisi",
+    "quota_exhausted": "sağlayıcı kotasının dolması",
+    "model_error": "yapay zekâ model/sağlayıcı hatası",
+    "tool_failure": "araç veya yöntem hatası",
+    "provider_switch": "sağlayıcı değişikliği",
+    "app_restart": "uygulama kapanışı veya yeniden başlatma",
+    "timeout": "zaman aşımı",
+    "user_paused": "kullanıcı duraklatması",
+    "approval_required": "onay veya izin gereksinimi",
+}
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 _DATA_IMG_RE = re.compile(r"data:image/[a-zA-Z0-9+.\-]+;base64,[A-Za-z0-9+/=]{32,}", re.I)
@@ -347,6 +398,840 @@ def extract_pending_collaboration(
     }
 
 
+def _compute_file_sha256(path: Path) -> str:
+    """Compute SHA-256 hex digest of a regular, non-symlink file within a safe size bound."""
+    try:
+        if path.is_symlink():
+            return ""
+        st = path.stat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_CHECKPOINT_ARTIFACT_HASH_BYTES:
+            return ""
+        h = hashlib.sha256()
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return ""
+
+
+def _infer_artifact_kind(path_str: str, explicit_kind: str = "") -> str:
+    if explicit_kind:
+        return str(explicit_kind).strip().lower()[:32]
+    ext = Path(path_str).suffix.lower()
+    if ext in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"):
+        return "image"
+    if ext in (".pdf", ".docx", ".odt", ".md", ".txt", ".html", ".rtf"):
+        return "document"
+    if ext in (".ods", ".xlsx", ".csv"):
+        return "spreadsheet"
+    if ext in (".odp", ".pptx"):
+        return "presentation"
+    if ext in (".mp4", ".mkv", ".mov", ".webm"):
+        return "video"
+    if ext in (".json", ".yaml", ".yml"):
+        return "research"
+    return "file"
+
+
+def sanitize_checkpoint_text(text: str, *, max_len: int = 320) -> tuple[str, bool]:
+    """Strict checkpoint text sanitizer: masks secrets/PII/cookies/OCR markers & neutralizes injections."""
+    raw = str(text or "")
+    if not raw.strip():
+        return "", False
+    flagged = False
+    if _INLINE_OCR_HEADER_RE.search(raw):
+        raw = _INLINE_OCR_HEADER_RE.sub("[ekran-ocr-çıkarıldı]", raw)
+        flagged = True
+    if _INLINE_COOKIE_KV_RE.search(raw):
+        raw = _INLINE_COOKIE_KV_RE.sub("[ÇEREZ-MASKELENDİ]", raw)
+        flagged = True
+    cleaned, base_flagged = sanitize_context_text(raw, max_len=max_len)
+    return cleaned, (flagged or base_flagged)
+
+
+def sanitize_checkpoint_mapping(
+    data: Any,
+    *,
+    max_depth: int = 4,
+    max_str_len: int = 240,
+) -> tuple[Any, int]:
+    """Recursively strip sensitive keys and sanitize values before storing inside a checkpoint.
+
+    Returns `(cleaned_value, rejected_sensitive_key_count)`.
+    """
+    if max_depth <= 0:
+        return "", 0
+    if isinstance(data, dict):
+        out: dict[str, Any] = {}
+        rejected = 0
+        for raw_k, raw_v in list(data.items())[:32]:
+            key = str(raw_k or "").strip()[:64]
+            if not key or _SENSITIVE_CHECKPOINT_KEY_RE.search(key):
+                rejected += 1
+                continue
+            val, sub_rej = sanitize_checkpoint_mapping(raw_v, max_depth=max_depth - 1, max_str_len=max_str_len)
+            rejected += sub_rej
+            if val not in ("", None, [], {}):
+                out[key] = val
+        return out, rejected
+    if isinstance(data, (list, tuple)):
+        items: list[Any] = []
+        rejected = 0
+        for item in list(data)[:24]:
+            val, sub_rej = sanitize_checkpoint_mapping(item, max_depth=max_depth - 1, max_str_len=max_str_len)
+            rejected += sub_rej
+            if val not in ("", None, [], {}):
+                items.append(val)
+        return items, rejected
+    if isinstance(data, (bool, int, float)) or data is None:
+        return data, 0
+    cleaned, _ = sanitize_checkpoint_text(str(data), max_len=max_str_len)
+    return cleaned, 0
+
+
+def _inspect_verified_artifact(raw_art: Any, *, workspace_root: str = "") -> tuple[dict[str, Any] | None, int]:
+    """Normalize and verify a checkpoint artifact on disk (path + SHA-256 + existence)."""
+    rejected = 0
+    if isinstance(raw_art, str):
+        p_raw = raw_art.strip()
+        meta: dict[str, Any] = {}
+    elif isinstance(raw_art, dict):
+        cleaned_meta, rejected = sanitize_checkpoint_mapping(raw_art, max_depth=2, max_str_len=240)
+        meta = cleaned_meta if isinstance(cleaned_meta, dict) else {}
+        p_raw = str(raw_art.get("path") or "").strip()
+    else:
+        return None, 0
+    if not p_raw:
+        return None, rejected
+    if workspace_root and not Path(p_raw).is_absolute():
+        p_raw = str(Path(workspace_root) / p_raw)
+    if _CREDENTIAL_PATH_RE.search(p_raw):
+        return None, rejected + 1
+    p_obj = Path(p_raw)
+    if p_obj.is_symlink():
+        return None, rejected + 1
+
+    exists = False
+    size_b = int(meta.get("bytes") or 0)
+    mtime_ns = int(meta.get("mtime_ns") or 0)
+    sha256 = str(meta.get("sha256") or "").strip().lower()
+    if p_obj.is_file():
+        try:
+            st = p_obj.stat()
+            exists = True
+            size_b = st.st_size
+            mtime_ns = st.st_mtime_ns
+            computed = _compute_file_sha256(p_obj)
+            if computed:
+                sha256 = computed
+        except OSError:
+            exists = False
+
+    kind = _infer_artifact_kind(p_raw, str(meta.get("kind") or ""))
+    label_src = str(meta.get("label") or meta.get("summary_tr") or meta.get("summary") or p_obj.name)
+    label, _ = sanitize_checkpoint_text(label_src, max_len=180)
+    verified = bool(exists and (size_b > 0 or meta.get("verified", True)))
+    entry: dict[str, Any] = {
+        "path": p_raw[:320],
+        "kind": kind,
+        "label": label,
+        "sha256": sha256[:64],
+        "bytes": size_b,
+        "mtime_ns": mtime_ns,
+        "exists": exists,
+        "verified": verified,
+        "reusable": verified,
+    }
+    if meta.get("capability"):
+        entry["capability"] = str(meta["capability"])[:64]
+    return entry, rejected
+
+
+def classify_side_effect_kind(action_or_capability: str, explicit_kind: str = "") -> str:
+    """Classify a side effect into a stable idempotency category (`write`, `send`, `install`, etc.)."""
+    ek = str(explicit_kind or "").strip().lower()
+    if ek in SIDE_EFFECT_KINDS:
+        return ek
+    low = str(action_or_capability or "").strip().casefold()
+    if not low:
+        return "other"
+    if any(k in low for k in (
+        "publish", "yayınla", "yayinla", "submit", "post_topic", "send_post",
+    )):
+        return "publish"
+    if any(k in low for k in (
+        "packages.install", "packages.update", "packages.upgrade", "app.install",
+        "flatpak.", "pacman", "install", "kurulum", "paket_kur",
+    )):
+        return "install"
+    if any(k in low for k in (
+        "email.", "mail.", "message.", "send", "invite", "upload", "transfer_image",
+        "gönder", "gonder", "davet", "paylaş", "paylas",
+    )):
+        return "send"
+    if any(k in low for k in (
+        "files.trash", "delete", "remove", "uninstall", "sil", "kaldır", "kaldir",
+    )):
+        return "delete"
+    if any(k in low for k in (
+        "files.write", "files.patch", "files.copy", "files.move", "files.rename",
+        "files.export", "office.create", "office.export", "archive.create",
+        "media.generate", "media.edit", "video.render", "video.tts_export",
+        "web.download_file", "write", "yaz", "kaydet", "save",
+    )):
+        return "write"
+    if any(k in low for k in (
+        "kde.apply", "system.", "desktop.type_text", "desktop.set_value",
+        "browser.fill", "modify", "ayar", "düzenle", "duzenle",
+    )):
+        return "modify"
+    return "other"
+
+
+def _normalize_side_effect_target(target: str) -> str:
+    raw = str(target or "").strip()[:180]
+    if not raw:
+        return ""
+    if raw.startswith(("/", "~/")):
+        return os.path.normpath(os.path.expanduser(raw))[:180]
+    return raw
+
+
+def _normalize_side_effect(raw_se: Any, *, now: float) -> tuple[dict[str, Any] | None, int]:
+    """Normalize an irreversible / one-shot completed side effect so it is never repeated."""
+    if isinstance(raw_se, str):
+        summary, _ = sanitize_checkpoint_text(raw_se, max_len=200)
+        if not summary:
+            return None, 0
+        kind = classify_side_effect_kind(summary)
+        sig = hashlib.sha256(summary.casefold().encode("utf-8")).hexdigest()[:20]
+        return {
+            "signature": sig,
+            "kind": kind,
+            "action": "side_effect",
+            "target": "",
+            "summary_tr": summary,
+            "irreversible": True,
+            "do_not_repeat": True,
+            "at": now,
+        }, 0
+    if not isinstance(raw_se, dict):
+        return None, 0
+    cleaned, rejected = sanitize_checkpoint_mapping(raw_se, max_depth=2, max_str_len=200)
+    if not isinstance(cleaned, dict):
+        return None, rejected
+    action = str(cleaned.get("action") or cleaned.get("capability") or cleaned.get("kind") or "side_effect")[:64]
+    kind = classify_side_effect_kind(action, str(cleaned.get("kind") or cleaned.get("side_effect_kind") or ""))
+    target = _normalize_side_effect_target(str(cleaned.get("target") or cleaned.get("path") or cleaned.get("destination") or ""))
+    if target and _CREDENTIAL_PATH_RE.search(target):
+        target = "[HASSAS-YOL-MASKELENDİ]"
+        rejected += 1
+    summary = str(cleaned.get("summary_tr") or cleaned.get("summary") or f"{action}: {target}".strip(": "))[:220]
+    if not summary and not action:
+        return None, rejected
+    sig_seed = f"{kind}|{action}|{target}" if target else f"{kind}|{action}|{summary}"
+    sig_raw = str(cleaned.get("signature") or cleaned.get("id") or sig_seed.casefold())
+    sig = hashlib.sha256(sig_raw.encode("utf-8")).hexdigest()[:20] if len(sig_raw) > 40 else sig_raw[:40]
+    return {
+        "signature": sig,
+        "kind": kind,
+        "action": action,
+        "target": target,
+        "summary_tr": summary,
+        "irreversible": bool(cleaned.get("irreversible", True)),
+        "do_not_repeat": True,
+        "at": float(cleaned.get("at") or now),
+    }, rejected
+
+
+def is_side_effect_recorded(
+    checkpoint: dict[str, Any] | None,
+    *,
+    action: str = "",
+    target: str = "",
+    signature: str = "",
+    kind: str = "",
+) -> bool:
+    """Return True when a write/send/install/publish side effect was already recorded in `checkpoint`."""
+    if not isinstance(checkpoint, dict) or not checkpoint:
+        return False
+    norm_sig = str(signature or "").strip()
+    norm_action = str(action or "").strip().casefold()
+    norm_target = _normalize_side_effect_target(target).casefold()
+    norm_kind = classify_side_effect_kind(action, kind) if (action or kind) else ""
+
+    recorded_list: list[dict[str, Any]] = []
+    for key in ("completed_side_effects", "executed_side_effects"):
+        for item in (checkpoint.get(key) or []):
+            if isinstance(item, dict):
+                recorded_list.append(item)
+
+    for se in recorded_list:
+        se_sig = str(se.get("signature") or "").strip()
+        if norm_sig and se_sig and se_sig == norm_sig:
+            return True
+        se_action = str(se.get("action") or "").strip().casefold()
+        se_target = _normalize_side_effect_target(str(se.get("target") or "")).casefold()
+        se_kind = classify_side_effect_kind(se_action, str(se.get("kind") or ""))
+        if norm_target and se_target and norm_target == se_target:
+            if not norm_action and not norm_kind:
+                return True
+            if norm_action and se_action == norm_action:
+                return True
+            if norm_kind and se_kind == norm_kind:
+                return True
+        elif not norm_target and norm_action and se_action == norm_action and not se_target:
+            return True
+
+    # For write side effects (or pure path lookup), also consult written_files and verified_artifacts
+    if norm_target and norm_kind in ("", "write"):
+        for wf in (checkpoint.get("written_files") or []):
+            if _normalize_side_effect_target(str(wf or "")).casefold() == norm_target:
+                return True
+        for art in (checkpoint.get("verified_artifacts") or []):
+            if isinstance(art, dict) and _normalize_side_effect_target(str(art.get("path") or "")).casefold() == norm_target:
+                if art.get("verified", True):
+                    return True
+    return False
+
+
+def build_checkpoint_payload_from_records(
+    *,
+    goal: str = "",
+    rt_records: Iterable[Any] | None = None,
+    plan_steps: list[dict[str, Any]] | None = None,
+    strategy_monitor: Any | None = None,
+    ledger: Any | None = None,
+    is_read_only: Any = None,
+    workspace_root: str = "",
+) -> dict[str, Any]:
+    """Extract a clean, secret-free checkpoint payload from live turn records, monitor, and ledger."""
+    completed_steps: list[str] = []
+    pending_steps: list[str] = []
+    verified_artifacts: list[dict[str, Any]] = []
+    written_files: list[str] = []
+    completed_side_effects: list[dict[str, Any]] = []
+    failed_methods: list[dict[str, Any]] = []
+
+    for step in (plan_steps or []):
+        if not isinstance(step, dict):
+            continue
+        title = str(step.get("step") or step.get("title") or "").strip()
+        st = str(step.get("status") or "").strip().lower()
+        if not title:
+            continue
+        if st == "completed":
+            if title not in completed_steps:
+                completed_steps.append(title)
+        elif st in ("pending", "in_progress", "blocked"):
+            if title not in pending_steps and title not in completed_steps:
+                pending_steps.append(title)
+
+    if ledger is not None:
+        for val in (getattr(ledger, "met", {}) or {}).values():
+            s = str(val or "").strip()
+            if s and s not in completed_steps:
+                completed_steps.append(s)
+        for val in (getattr(ledger, "open", {}) or {}).values():
+            s = str(val or "").strip()
+            if s and s not in pending_steps and s not in completed_steps:
+                pending_steps.append(s)
+
+    seen_art: set[str] = set()
+    for rec in (rt_records or ()):
+        cap = str(getattr(rec, "capability", "") or "").strip()
+        if not cap or getattr(rec, "denied", False):
+            continue
+        ok = bool(getattr(rec, "ok", False))
+        ro = bool(is_read_only(cap)) if callable(is_read_only) else False
+        targets = tuple(getattr(rec, "targets", ()) or ())
+        produced = tuple(getattr(rec, "produced_targets", ()) or ())
+        summary = str(getattr(rec, "summary_tr", "") or "").strip()
+        if ok:
+            for p in produced:
+                p_norm = _normalize_side_effect_target(str(p))
+                if p_norm and not _CREDENTIAL_PATH_RE.search(p_norm) and p_norm not in seen_art:
+                    seen_art.add(p_norm)
+                    verified_artifacts.append({
+                        "path": p_norm,
+                        "capability": cap,
+                        "label": summary or Path(p_norm).name,
+                        "verified": getattr(rec, "verified", True) is not False,
+                    })
+                    if p_norm not in written_files:
+                        written_files.append(p_norm)
+            if not ro:
+                kind = classify_side_effect_kind(cap)
+                primary_target = str(produced[0] if produced else (targets[0] if targets else ""))
+                if kind in ("write", "send", "install", "publish", "delete"):
+                    completed_side_effects.append({
+                        "action": cap,
+                        "kind": kind,
+                        "target": primary_target,
+                        "summary_tr": summary or f"{cap}: {primary_target}".strip(": "),
+                        "irreversible": kind in ("send", "install", "publish", "delete"),
+                    })
+                    if kind == "write" and primary_target and primary_target not in written_files:
+                        if not _CREDENTIAL_PATH_RE.search(primary_target):
+                            written_files.append(primary_target)
+        else:
+            failed_methods.append({
+                "method": cap,
+                "error_tr": summary,
+            })
+
+    if strategy_monitor is not None:
+        if hasattr(strategy_monitor, "export_failed_methods"):
+            mon_failed = strategy_monitor.export_failed_methods()
+            if isinstance(mon_failed, list) and mon_failed:
+                failed_methods = mon_failed
+        for ap in (getattr(strategy_monitor, "artifacts_created", ()) or ()):
+            p_norm = _normalize_side_effect_target(str(ap))
+            if p_norm and not _CREDENTIAL_PATH_RE.search(p_norm) and p_norm not in seen_art:
+                seen_art.add(p_norm)
+                verified_artifacts.append({"path": p_norm, "label": Path(p_norm).name})
+                if p_norm not in written_files:
+                    written_files.append(p_norm)
+
+    preconditions: dict[str, Any] = {}
+    if workspace_root:
+        preconditions["workspace_root"] = str(workspace_root)[:240]
+
+    return {
+        "goal": str(goal or ""),
+        "completed_steps": completed_steps,
+        "pending_steps": pending_steps,
+        "verified_artifacts": verified_artifacts,
+        "written_files": written_files,
+        "completed_side_effects": completed_side_effects,
+        "failed_methods": failed_methods,
+        "preconditions": preconditions,
+    }
+
+
+def _normalize_failed_method(raw_fm: Any, *, now: float) -> tuple[dict[str, Any] | None, int]:
+    """Normalize a failed method/tool attempt for checkpoint loop-prevention."""
+    if isinstance(raw_fm, str):
+        m_clean, _ = sanitize_checkpoint_text(raw_fm, max_len=120)
+        if not m_clean:
+            return None, 0
+        return {
+            "method": m_clean[:80],
+            "error_kind": "tool_failure",
+            "error_tr": "",
+            "count": 1,
+            "suggested_alternative_tr": "",
+            "at": now,
+        }, 0
+    if not isinstance(raw_fm, dict):
+        return None, 0
+    cleaned, rejected = sanitize_checkpoint_mapping(raw_fm, max_depth=2, max_str_len=220)
+    if not isinstance(cleaned, dict):
+        return None, rejected
+    method = str(cleaned.get("method") or cleaned.get("capability") or cleaned.get("tool") or "")[:80]
+    if not method:
+        return None, rejected
+    err_kind = str(cleaned.get("error_kind") or cleaned.get("category") or "tool_failure")[:48]
+    err_tr = str(cleaned.get("error_tr") or cleaned.get("error") or cleaned.get("summary_tr") or "")[:200]
+    alt_tr = str(
+        cleaned.get("suggested_alternative_tr") or cleaned.get("alternative_tr") or cleaned.get("suggestion_tr") or ""
+    )[:220]
+    count = max(1, int(cleaned.get("count") or 1))
+    return {
+        "method": method,
+        "error_kind": err_kind,
+        "error_tr": err_tr,
+        "count": count,
+        "suggested_alternative_tr": alt_tr,
+        "at": float(cleaned.get("at") or now),
+    }, rejected
+
+
+def verify_resume_preconditions(
+    checkpoint: dict[str, Any],
+    *,
+    current_mode: str = "",
+    current_workspace_root: str = "",
+    active_window: dict[str, Any] | None = None,
+    available_permissions: Iterable[str] | None = None,
+    verify_artifacts: bool = True,
+) -> dict[str, Any]:
+    """Verify whether a checkpoint's targets, artifacts, mode, and permissions still hold before resuming."""
+    if not isinstance(checkpoint, dict) or not checkpoint:
+        return {
+            "ok": False,
+            "can_resume": False,
+            "blocking_reasons": ["Geçerli bir görev kontrol noktası bulunamadı."],
+            "warnings": [],
+            "reusable_artifacts": [],
+            "missing_artifacts": [],
+            "modified_artifacts": [],
+            "protected_side_effects": [],
+            "resume_attempts": 0,
+            "max_resume_attempts": DEFAULT_MAX_RESUME_ATTEMPTS,
+            "remaining_attempts": 0,
+        }
+
+    status = str(checkpoint.get("status") or "").strip().lower()
+    attempts = max(0, int(checkpoint.get("resume_attempts") or 0))
+    max_attempts = max(1, int(checkpoint.get("max_resume_attempts") or DEFAULT_MAX_RESUME_ATTEMPTS))
+    remaining = max(0, max_attempts - attempts)
+
+    blocking: list[str] = []
+    warnings: list[str] = []
+
+    if status == "completed":
+        blocking.append("Görev zaten tamamlanmış görünüyor; tekrar devam ettirilmesine gerek yok.")
+    elif status == "cancelled":
+        blocking.append("Görev kullanıcı tarafından iptal edildiği için otomatik devam ettirilemez.")
+    elif status == "in_progress":
+        warnings.append("Kontrol noktası hâlâ etkin görünüyor; paralel çalışan başka bir oturum olmadığından emin olun.")
+    if attempts >= max_attempts:
+        blocking.append(
+            f"Otomatik devam sınırı doldu ({attempts}/{max_attempts}); sonsuz döngüyü önlemek için görev durduruldu."
+        )
+
+    pre = checkpoint.get("preconditions") if isinstance(checkpoint.get("preconditions"), dict) else {}
+
+    # 1. Mode / privilege precondition
+    req_mode = str(pre.get("mode") or checkpoint.get("mode") or "").strip().lower()
+    cur_mode = str(current_mode or "").strip().lower()
+    if req_mode and cur_mode and req_mode in _MODE_RANK and cur_mode in _MODE_RANK:
+        if _MODE_RANK[cur_mode] < _MODE_RANK[req_mode]:
+            blocking.append(
+                f"Mevcut güvenlik modu ({cur_mode}), kontrol noktasının gerektirdiği moddan ({req_mode}) daha kısıtlı."
+            )
+
+    # 2. Permission scope precondition
+    req_perms_raw = pre.get("permission_scope")
+    if isinstance(req_perms_raw, str):
+        req_perms = [p.strip() for p in req_perms_raw.split(",") if p.strip()]
+    elif isinstance(req_perms_raw, (list, tuple, set)):
+        req_perms = [str(p).strip() for p in req_perms_raw if str(p).strip()]
+    else:
+        req_perms = []
+    if req_perms and available_permissions is not None:
+        avail_set = {str(p).strip() for p in available_permissions if str(p).strip()}
+        missing_perms = [p for p in req_perms if p not in avail_set]
+        if missing_perms:
+            blocking.append(
+                f"Gerekli izin kapsamı artık etkin değil: {', '.join(missing_perms[:4])}."
+            )
+
+    # 3. Workspace precondition
+    req_ws = str(pre.get("workspace_root") or "").strip()
+    if req_ws:
+        ws_path = Path(req_ws)
+        if not ws_path.exists():
+            blocking.append(f"Hedef çalışma alanı artık mevcut değil: {req_ws}")
+        elif current_workspace_root and os.path.normpath(current_workspace_root) != os.path.normpath(req_ws):
+            warnings.append(
+                f"Etkin çalışma alanı değişti ({req_ws} → {current_workspace_root}); devam etmeden önce yollar yeniden doğrulanmalı."
+            )
+
+    # 4. Required file/dir paths precondition
+    for rp in (pre.get("required_paths") or []):
+        rp_str = str(rp or "").strip()
+        if not rp_str or _CREDENTIAL_PATH_RE.search(rp_str):
+            continue
+        p_obj = Path(rp_str)
+        if p_obj.is_symlink() or not p_obj.exists():
+            blocking.append(f"Gerekli hedef dosya veya klasör artık bulunamıyor: {p_obj.name}")
+
+    # 5. Target window precondition (warning so agent re-verifies focus before UI input)
+    req_win = pre.get("target_window") if isinstance(pre.get("target_window"), dict) else {}
+    if req_win and isinstance(active_window, dict) and active_window:
+        req_app = str(req_win.get("app_id") or "").strip().casefold().removesuffix(".desktop")
+        cur_app = str(active_window.get("app_id") or active_window.get("wm_class") or "").strip().casefold().removesuffix(".desktop")
+        req_wid = req_win.get("window_id")
+        cur_wid = active_window.get("window_id")
+        if req_app and cur_app and req_app != cur_app:
+            warnings.append(
+                f"Hedef pencere değişmiş görünüyor (beklenen: {req_app}, açık olan: {cur_app}); "
+                "girdi göndermeden önce doğru pencereye odaklanılmalı."
+            )
+        elif req_wid is not None and cur_wid is not None and str(req_wid) != str(cur_wid):
+            warnings.append("Hedef pencere kimliği değişmiş; devam etmeden önce odak ve sayfa durumu doğrulanmalı.")
+
+    # 6. Verified artifact disk existence + SHA-256 verification
+    reusable: list[dict[str, Any]] = []
+    missing: list[dict[str, Any]] = []
+    modified: list[dict[str, Any]] = []
+    for art in (checkpoint.get("verified_artifacts") or []):
+        if not isinstance(art, dict) or not art.get("path"):
+            continue
+        art_copy = dict(art)
+        p_str = str(art.get("path") or "")
+        if _CREDENTIAL_PATH_RE.search(p_str):
+            continue
+        p_obj = Path(p_str)
+        if not verify_artifacts:
+            art_copy["disk_verified"] = bool(art.get("verified"))
+            art_copy["sha256_match"] = True
+            if art_copy["disk_verified"]:
+                reusable.append(art_copy)
+            else:
+                missing.append(art_copy)
+            continue
+        if p_obj.is_symlink() or not p_obj.is_file():
+            art_copy["exists"] = False
+            art_copy["disk_verified"] = False
+            art_copy["sha256_match"] = False
+            art_copy["reusable"] = False
+            missing.append(art_copy)
+            warnings.append(f"Önceki çıktı diskte bulunamadı (yeniden üretilmesi gerekebilir): {p_obj.name}")
+            continue
+        recorded_sha = str(art.get("sha256") or "").strip().lower()
+        current_sha = _compute_file_sha256(p_obj) if recorded_sha else ""
+        sha_ok = (not recorded_sha) or (bool(current_sha) and current_sha == recorded_sha)
+        art_copy["exists"] = True
+        art_copy["sha256_match"] = sha_ok
+        if sha_ok:
+            art_copy["disk_verified"] = True
+            art_copy["reusable"] = True
+            reusable.append(art_copy)
+        else:
+            art_copy["disk_verified"] = False
+            art_copy["reusable"] = False
+            modified.append(art_copy)
+            warnings.append(f"Önceki çıktı son kayıttan sonra değişmiş (SHA-256 uyuşmadı): {p_obj.name}")
+
+    protected_se = [
+        dict(se) for se in (checkpoint.get("completed_side_effects") or []) if isinstance(se, dict)
+    ]
+    reusable_paths = {_normalize_side_effect_target(str(a.get("path") or "")).casefold() for a in reusable}
+    protected_written_files: list[str] = []
+    for raw_wf in (checkpoint.get("written_files") or []):
+        wf_norm = _normalize_side_effect_target(str(raw_wf or ""))
+        if not wf_norm or _CREDENTIAL_PATH_RE.search(wf_norm):
+            continue
+        if wf_norm not in protected_written_files:
+            protected_written_files.append(wf_norm)
+        if verify_artifacts and wf_norm.casefold() not in reusable_paths:
+            wf_obj = Path(wf_norm)
+            if wf_obj.is_absolute() and not wf_obj.is_symlink() and not wf_obj.exists():
+                warnings.append(f"Daha önce yazılmış dosya diskte bulunamadı: {wf_obj.name}")
+
+    ok = len(blocking) == 0
+    return {
+        "ok": ok,
+        "can_resume": ok,
+        "blocking_reasons": blocking,
+        "warnings": warnings,
+        "reusable_artifacts": reusable,
+        "missing_artifacts": missing,
+        "modified_artifacts": modified,
+        "protected_side_effects": protected_se,
+        "protected_written_files": protected_written_files,
+        "resume_attempts": attempts,
+        "max_resume_attempts": max_attempts,
+        "remaining_attempts": remaining,
+    }
+
+
+def build_resume_brief(
+    checkpoint: dict[str, Any],
+    *,
+    target_provider: str = "",
+    precondition_report: dict[str, Any] | None = None,
+    user_instruction: str = "",
+    max_chars: int = 3800,
+) -> str:
+    """Build a bounded, secret-free, provider-agnostic Turkish resume prompt from a checkpoint."""
+    if not isinstance(checkpoint, dict) or not checkpoint:
+        return ""
+    report = precondition_report or verify_resume_preconditions(checkpoint)
+    goal = str(checkpoint.get("goal") or "").strip()
+    cp_id = str(checkpoint.get("checkpoint_id") or "")[:36]
+    src_prov = str(checkpoint.get("provider") or "").strip()
+    tgt_prov = str(target_provider or src_prov).strip()
+    reason_key = str(checkpoint.get("interruption_reason") or "").strip().lower()
+    reason_tr = _INTERRUPTION_REASON_LABELS_TR.get(reason_key, reason_key or "kesinti")
+
+    lines: list[str] = [
+        f"[GÖREV KONTROL NOKTASINDAN DEVAM — kimlik={cp_id}]",
+        f"Asıl hedef: {goal or '(belirtilmedi)'}",
+        f"Durma nedeni: {reason_tr}",
+    ]
+    if src_prov and tgt_prov and src_prov.casefold() != tgt_prov.casefold():
+        lines.append(
+            f"Sağlayıcı geçişi: {src_prov} → {tgt_prov}. Önceki sağlayıcının doğruladığı çıktıları ve tamamlanmış adımları koru, baştan başlama."
+        )
+
+    completed = [str(s) for s in (checkpoint.get("completed_steps") or []) if str(s).strip()]
+    if completed:
+        lines.append("Tamamlanmış aşamalar (TEKRARLAMA):")
+        lines.extend(f"- {s}" for s in completed[-10:])
+
+    reusable = report.get("reusable_artifacts") or []
+    reusable_path_set = {_normalize_side_effect_target(str(a.get("path") or "")).casefold() for a in reusable}
+    if reusable:
+        lines.append("Diskte doğrulanan HAZIR çıktılar (KESİNLİKLE YENİDEN ÜRETME, doğrudan kullan):")
+        for art in reusable[-12:]:
+            sha_short = str(art.get("sha256") or "")[:12]
+            sha_tag = f" [sha256:{sha_short}]" if sha_short else ""
+            lines.append(f"- ({art.get('kind', 'file')}) {art.get('path')} — {art.get('label', '')}{sha_tag}")
+
+    extra_written = [
+        wf for wf in (report.get("protected_written_files") or checkpoint.get("written_files") or [])
+        if str(wf or "").strip() and _normalize_side_effect_target(str(wf)).casefold() not in reusable_path_set
+    ]
+    if extra_written:
+        lines.append("Daha önce yazılmış dosyalar (baştan yazma, yalnız eksik kalan kısmı güncelle):")
+        for wf in extra_written[-8:]:
+            lines.append(f"- {wf}")
+
+    findings = [str(f).strip() for f in (checkpoint.get("verified_findings") or []) if str(f).strip()]
+    if findings:
+        lines.append("Korunan doğrulanmış araştırma/bulgular (yeniden araştırma):")
+        for fnd in findings[-5:]:
+            lines.append(f"- {fnd}")
+
+    missing_or_mod = list(report.get("missing_artifacts") or []) + list(report.get("modified_artifacts") or [])
+    if missing_or_mod:
+        lines.append("Eksik veya değişmiş çıktılar (yalnız bunları kontrol et / gerekirse yeniden üret):")
+        for art in missing_or_mod[-6:]:
+            lines.append(f"- {art.get('path')} ({art.get('label', '')})")
+
+    side_effects = report.get("protected_side_effects") or []
+    if side_effects:
+        lines.append("Gerçekleşmiş tek-seferlik / yan-etkili işlemler (ASLA TEKRARLAMA):")
+        for se in side_effects[-10:]:
+            kind_tag = str(se.get("kind") or "").strip()
+            act_tag = str(se.get("action") or "işlem").strip()
+            label_tag = f"{kind_tag}:{act_tag}" if kind_tag and kind_tag != act_tag else act_tag
+            lines.append(f"- [{label_tag}] {se.get('summary_tr', '')}")
+
+    failed_methods = [fm for fm in (checkpoint.get("failed_methods") or []) if isinstance(fm, dict)]
+    if failed_methods:
+        lines.append("Başarısız olmuş yöntemler (AYNEN TEKRARLAMA; güvenli alternatif kullan):")
+        for fm in failed_methods[-8:]:
+            alt = f" → Önerilen alternatif: {fm['suggested_alternative_tr']}" if fm.get("suggested_alternative_tr") else ""
+            err = f" ({fm['error_tr']})" if fm.get("error_tr") else ""
+            lines.append(f"- {fm.get('method', '')} ×{fm.get('count', 1)}{err}{alt}")
+
+    pending = [str(s) for s in (checkpoint.get("pending_steps") or []) if str(s).strip()]
+    if pending:
+        lines.append("Kalan adımlar (yalnız bunları tamamla ve bağımsız doğrula):")
+        lines.extend(f"- {s}" for s in pending[:10])
+
+    warnings = list(report.get("warnings") or [])
+    if warnings:
+        lines.append("Önkoşul uyarıları (işlem öncesi doğrula):")
+        lines.extend(f"- {w}" for w in warnings[:6])
+
+    if user_instruction:
+        clean_ui, _ = sanitize_checkpoint_text(user_instruction, max_len=240)
+        if clean_ui:
+            lines.append(f"Kullanıcının ek yönlendirmesi: {clean_ui}")
+
+    lines.append(
+        "Güvenlik sınırı: İzin, Polkit, KDE Portal, CAPTCHA ve yayınlama/gönderme onay sınırlarını asla aşma; "
+        "doğrulanmamış adımı tamamlanmış gibi bildirme."
+    )
+
+    body = "\n".join(lines)
+    body = SECRET_VALUE_RE.sub("[GİZLİ-MASKELENDİ]", body)
+    body = mask_secrets(body)
+    body = _EMAIL_RE.sub("[EPOSTA-MASKELENDİ]", body)
+    if len(body) > max_chars:
+        body = body[: max_chars - 1].rstrip() + "…"
+    return body
+
+
+def build_user_recovery_options(
+    checkpoint: dict[str, Any] | None,
+    *,
+    precondition_report: dict[str, Any] | None = None,
+    interruption_reason: str = "",
+) -> dict[str, Any]:
+    """Build plain-Turkish user-facing recovery summary and Devam Et / Yeniden Dene / İptal Et options."""
+    cp = checkpoint if isinstance(checkpoint, dict) else {}
+    report = precondition_report or (verify_resume_preconditions(cp) if cp else None)
+
+    reason_key = str(interruption_reason or cp.get("interruption_reason") or "").strip().lower()
+    reason_tr = _INTERRUPTION_REASON_LABELS_TR.get(reason_key, "kesinti veya hata")
+
+    reusable = list((report or {}).get("reusable_artifacts") or [])
+    completed_steps = [str(s) for s in (cp.get("completed_steps") or []) if str(s).strip()]
+    side_effects = list((report or {}).get("protected_side_effects") or [])
+    pending_steps = [str(s) for s in (cp.get("pending_steps") or []) if str(s).strip()]
+    blocking = list((report or {}).get("blocking_reasons") or [])
+
+    ready_items: list[str] = []
+    if reusable:
+        ready_items.append(f"{len(reusable)} doğrulanmış dosya/çıktı diskte hazır")
+        for art in reusable[:5]:
+            lbl = str(art.get("label") or Path(str(art.get("path") or "")).name).strip()
+            if lbl:
+                ready_items.append(f"Hazır: {lbl}")
+    for step in completed_steps[:5]:
+        ready_items.append(f"Tamamlandı: {step}")
+
+    will_not_repeat: list[str] = []
+    if reusable:
+        will_not_repeat.append(f"Hazır olan {len(reusable)} çıktı/görsel/belge yeniden üretilmeyecek.")
+    for se in side_effects[:5]:
+        s_txt = str(se.get("summary_tr") or se.get("action") or "").strip()
+        if s_txt:
+            will_not_repeat.append(f"Tekrarlanmayacak işlem: {s_txt}")
+
+    can_resume = bool(report.get("can_resume", False)) if report is not None else False
+    summary_parts = [f"Görev {reason_tr} nedeniyle yarım kaldı ve tamamlanmış olarak işaretlenmedi."]
+    if reusable:
+        summary_parts.append(f"{len(reusable)} doğrulanmış çıktı korundu; devam edildiğinde yeniden üretilmez.")
+    elif completed_steps:
+        summary_parts.append(f"{len(completed_steps)} tamamlanmış adım korundu.")
+    if side_effects:
+        summary_parts.append(f"Gerçekleşmiş {len(side_effects)} yazma/gönderme/kurulum işlemi tekrarlanmaz.")
+    if pending_steps:
+        summary_parts.append(f"Kalan adım sayısı: {len(pending_steps)}.")
+    if blocking:
+        summary_parts.append(blocking[0])
+
+    resume_desc = (
+        "Hazır çıktıları koruyarak ve tamamlanmış işlemleri tekrarlamadan kalınan yerden sürdür."
+        if can_resume
+        else (blocking[0] if blocking else "Kontrol noktasından doğrudan devam şu an uygun değil.")
+    )
+    options = [
+        {
+            "id": "resume",
+            "label": "Devam Et",
+            "enabled": can_resume,
+            "description_tr": resume_desc,
+        },
+        {
+            "id": "retry",
+            "label": "Yeniden Dene",
+            "enabled": True,
+            "description_tr": "Kalan adımı (gerekiyorsa farklı ve güvenli bir yöntemle) yeniden dene.",
+        },
+        {
+            "id": "cancel",
+            "label": "İptal Et",
+            "enabled": True,
+            "description_tr": "Görevi sonlandır; mevcut kayıtlı dosyalar silinmez.",
+        },
+    ]
+    return {
+        "checkpoint_id": str(cp.get("checkpoint_id") or ""),
+        "can_resume": can_resume,
+        "interruption_reason": reason_key,
+        "summary_tr": " ".join(summary_parts),
+        "ready_items": ready_items,
+        "will_not_repeat": will_not_repeat,
+        "remaining_items": pending_steps[:8],
+        "blocking_reasons": blocking,
+        "warnings": list((report or {}).get("warnings") or []),
+        "options": options,
+    }
+
+
 def compute_args_hash(args: dict[str, Any] | None) -> str:
     payload = json.dumps(args or {}, sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha256(payload.encode("utf-8", errors="ignore")).hexdigest()[:24]
@@ -459,7 +1344,7 @@ class TaskContextStore:
             conn = self._connect()
             try:
                 ver = conn.execute("PRAGMA user_version").fetchone()[0]
-                if ver not in (0, 1):
+                if ver not in (0, 1, 2):
                     raise ValueError("Görev bağlamı veritabanı daha yeni şema sürümünde.")
                 conn.execute(
                     """
@@ -501,9 +1386,35 @@ class TaskContextStore:
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_artifact_registry_updated ON artifact_registry (user_scope, updated_at DESC)"
                 )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS task_checkpoints (
+                        user_scope TEXT NOT NULL,
+                        checkpoint_id TEXT NOT NULL,
+                        conversation_id TEXT NOT NULL,
+                        task_id TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'paused',
+                        provider TEXT NOT NULL DEFAULT '',
+                        mode TEXT NOT NULL DEFAULT '',
+                        interruption_reason TEXT NOT NULL DEFAULT '',
+                        resume_attempts INTEGER NOT NULL DEFAULT 0,
+                        owner_pid INTEGER NOT NULL DEFAULT 0,
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        PRIMARY KEY (user_scope, checkpoint_id)
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_task_checkpoints_conv ON task_checkpoints (user_scope, conversation_id, updated_at DESC)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_task_checkpoints_status ON task_checkpoints (user_scope, status, updated_at DESC)"
+                )
                 self._migrate_legacy_artifacts(conn)
-                if ver < 1:
-                    conn.execute("PRAGMA user_version = 1")
+                if ver < 2:
+                    conn.execute("PRAGMA user_version = 2")
                     conn.commit()
                 elif conn.in_transaction:
                     conn.commit()
@@ -590,6 +1501,47 @@ class TaskContextStore:
                         (my_pid, now, json.dumps(doc, ensure_ascii=False)[:MAX_CONTEXT_JSON_BYTES], self.user_scope, cid),
                     )
                     changed += 1
+
+                # Also safely mark any active in_progress checkpoints from a dead process as `interrupted`
+                cp_rows = conn.execute(
+                    """
+                    SELECT checkpoint_id, owner_pid, payload_json
+                    FROM task_checkpoints
+                    WHERE user_scope = ? AND status = 'in_progress'
+                    """,
+                    (self.user_scope,),
+                ).fetchall()
+                for cprow in cp_rows:
+                    cp_id = str(cprow["checkpoint_id"])
+                    prev_pid = int(cprow["owner_pid"] or 0)
+                    if prev_pid > 0 and prev_pid != my_pid and self._pid_is_alive(prev_pid):
+                        continue
+                    try:
+                        cp_doc = json.loads(cprow["payload_json"])
+                        if not isinstance(cp_doc, dict):
+                            cp_doc = {}
+                    except Exception as exc:
+                        self._record_error("mark_interrupted_checkpoint_json", exc, conversation_id=cp_id)
+                        continue
+                    cp_doc["status"] = "interrupted"
+                    cp_doc["interruption_reason"] = cp_doc.get("interruption_reason") or "app_restart"
+                    cp_doc["auto_replay_allowed"] = False
+                    cp_doc["updated_at"] = now
+                    conn.execute(
+                        """
+                        UPDATE task_checkpoints
+                        SET status = 'interrupted', interruption_reason = ?, owner_pid = ?, updated_at = ?, payload_json = ?
+                        WHERE user_scope = ? AND checkpoint_id = ?
+                        """,
+                        (
+                            str(cp_doc["interruption_reason"])[:48],
+                            my_pid,
+                            now,
+                            self._serialize_checkpoint(cp_doc),
+                            self.user_scope,
+                            cp_id,
+                        ),
+                    )
                 conn.commit()
             finally:
                 conn.close()
@@ -1634,6 +2586,10 @@ class TaskContextStore:
                     "DELETE FROM task_contexts WHERE user_scope = ? AND conversation_id = ?",
                     (self.user_scope, cid),
                 )
+                conn.execute(
+                    "DELETE FROM task_checkpoints WHERE user_scope = ? AND conversation_id = ?",
+                    (self.user_scope, cid),
+                )
                 conn.commit()
             finally:
                 conn.close()
@@ -1647,9 +2603,669 @@ class TaskContextStore:
             conn = self._connect()
             try:
                 conn.execute("DELETE FROM task_contexts WHERE user_scope = ?", (self.user_scope,))
+                conn.execute("DELETE FROM task_checkpoints WHERE user_scope = ?", (self.user_scope,))
                 conn.commit()
             finally:
                 conn.close()
+
+    # ------------------------------------------------------------------
+    # General-purpose, secret-free task checkpoints (Section 4)
+    # ------------------------------------------------------------------
+
+    def _serialize_checkpoint(self, doc: dict[str, Any]) -> str:
+        raw = json.dumps(doc, ensure_ascii=False)
+        while len(raw.encode("utf-8")) > MAX_CHECKPOINT_JSON_BYTES:
+            if len(doc.get("verified_findings") or []) > 4:
+                doc["verified_findings"] = list(doc["verified_findings"])[2:]
+            elif len(doc.get("citations") or []) > 6:
+                doc["citations"] = list(doc["citations"])[2:]
+            elif len(doc.get("failed_methods") or []) > 4:
+                doc["failed_methods"] = list(doc["failed_methods"])[2:]
+            elif len(doc.get("completed_steps") or []) > 8:
+                doc["completed_steps"] = list(doc["completed_steps"])[2:]
+            else:
+                break
+            raw = json.dumps(doc, ensure_ascii=False)
+        return raw
+
+    def save_checkpoint(
+        self,
+        conversation_id: str,
+        *,
+        goal: str = "",
+        task_id: str = "",
+        checkpoint_id: str = "",
+        status: str = "paused",
+        provider: str = "",
+        mode: str = "",
+        interruption_reason: str = "",
+        completed_steps: list[Any] | None = None,
+        pending_steps: list[Any] | None = None,
+        verified_artifacts: list[Any] | None = None,
+        written_files: list[Any] | None = None,
+        completed_side_effects: list[Any] | None = None,
+        executed_side_effects: list[Any] | None = None,
+        failed_methods: list[Any] | None = None,
+        preconditions: dict[str, Any] | None = None,
+        verified_findings: list[Any] | None = None,
+        citations: list[Any] | None = None,
+        resume_attempts: int | None = None,
+        max_resume_attempts: int = DEFAULT_MAX_RESUME_ATTEMPTS,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Persist a secret-free, artifact-verified task checkpoint into `task-context.db`."""
+        cid = str(conversation_id or "").strip()[:80]
+        if not cid:
+            raise ValueError("Kontrol noktası için conversation_id gereklidir.")
+        now = time.time()
+        cp_id = str(checkpoint_id or f"cp-{uuid.uuid4().hex[:12]}").strip()[:64]
+        norm_status = str(status or "paused").strip().lower()
+        if norm_status not in CHECKPOINT_VALID_STATUSES:
+            norm_status = "paused"
+
+        rejected_total = 0
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                existing_row = conn.execute(
+                    "SELECT created_at, resume_attempts, payload_json FROM task_checkpoints WHERE user_scope = ? AND checkpoint_id = ?",
+                    (self.user_scope, cp_id),
+                ).fetchone()
+                prev_doc: dict[str, Any] = {}
+                created_at = now
+                prev_attempts = 0
+                if existing_row is not None:
+                    created_at = float(existing_row["created_at"] or now)
+                    prev_attempts = int(existing_row["resume_attempts"] or 0)
+                    try:
+                        parsed = json.loads(existing_row["payload_json"])
+                        if isinstance(parsed, dict):
+                            prev_doc = parsed
+                    except Exception as exc:
+                        self._record_error("save_checkpoint_prev_json", exc, conversation_id=cid)
+
+                clean_goal, _ = sanitize_checkpoint_text(goal or str(prev_doc.get("goal") or ""), max_len=280)
+                norm_provider = str(provider or prev_doc.get("provider") or "").strip()[:48]
+                norm_mode = str(mode or prev_doc.get("mode") or "").strip().lower()[:32]
+                norm_reason = str(interruption_reason or prev_doc.get("interruption_reason") or "").strip().lower()[:48]
+                norm_task_id = str(task_id or prev_doc.get("task_id") or "").strip()[:64]
+                eff_attempts = max(0, int(prev_attempts if resume_attempts is None else resume_attempts))
+                eff_max_attempts = max(1, int(max_resume_attempts or prev_doc.get("max_resume_attempts") or DEFAULT_MAX_RESUME_ATTEMPTS))
+
+                # Normalize completed_steps (preserve existing + append new deduplicated)
+                comp_list: list[str] = list(prev_doc.get("completed_steps") or [])
+                for raw_step in (completed_steps or []):
+                    if isinstance(raw_step, dict):
+                        step_txt = str(raw_step.get("step") or raw_step.get("title") or raw_step.get("summary_tr") or "")
+                        _, rej = sanitize_checkpoint_mapping(raw_step, max_depth=2)
+                        rejected_total += rej
+                    else:
+                        step_txt = str(raw_step or "")
+                    clean_step, _ = sanitize_checkpoint_text(step_txt, max_len=180)
+                    if clean_step and clean_step not in comp_list:
+                        comp_list.append(clean_step)
+                comp_list = comp_list[-MAX_SUBTASKS:]
+
+                # Normalize pending_steps (replace when explicitly provided, else keep previous)
+                if pending_steps is not None:
+                    pend_list: list[str] = []
+                    for raw_ps in pending_steps:
+                        ps_txt = str(raw_ps.get("step") or raw_ps.get("title") or "") if isinstance(raw_ps, dict) else str(raw_ps or "")
+                        clean_ps, _ = sanitize_checkpoint_text(ps_txt, max_len=180)
+                        if clean_ps and clean_ps not in pend_list and clean_ps not in comp_list:
+                            pend_list.append(clean_ps)
+                else:
+                    pend_list = [p for p in (prev_doc.get("pending_steps") or []) if p not in comp_list]
+                pend_list = pend_list[:16]
+
+                # Normalize preconditions (strictly rejecting sensitive keys)
+                raw_pre = dict(prev_doc.get("preconditions") or {})
+                if isinstance(preconditions, dict):
+                    clean_pre, rej = sanitize_checkpoint_mapping(preconditions, max_depth=3, max_str_len=240)
+                    rejected_total += rej
+                    if isinstance(clean_pre, dict):
+                        raw_pre.update(clean_pre)
+                ws_root = str(raw_pre.get("workspace_root") or "")
+
+                # Normalize verified_artifacts (merge by path, compute SHA-256 on disk)
+                art_by_path: dict[str, dict[str, Any]] = {
+                    str(a.get("path")): a
+                    for a in (prev_doc.get("verified_artifacts") or [])
+                    if isinstance(a, dict) and a.get("path")
+                }
+                for raw_art in (verified_artifacts or []):
+                    art_entry, rej = _inspect_verified_artifact(raw_art, workspace_root=ws_root)
+                    rejected_total += rej
+                    if art_entry is not None:
+                        art_by_path[art_entry["path"]] = art_entry
+                arts_list = list(art_by_path.values())[-MAX_ARTIFACTS:]
+
+                # Normalize completed_side_effects / executed_side_effects (merge by signature; NEVER drop recorded effects)
+                se_by_sig: dict[str, dict[str, Any]] = {
+                    str(se.get("signature")): se
+                    for se in (prev_doc.get("completed_side_effects") or [])
+                    if isinstance(se, dict) and se.get("signature")
+                }
+                incoming_se = list(completed_side_effects or []) + list(executed_side_effects or [])
+                for raw_se in incoming_se:
+                    se_entry, rej = _normalize_side_effect(raw_se, now=now)
+                    rejected_total += rej
+                    if se_entry is not None:
+                        se_by_sig[se_entry["signature"]] = se_entry
+                se_list = list(se_by_sig.values())[-MAX_SIDE_EFFECTS:]
+
+                # Normalize written_files (preserve previous + verified_artifacts + explicit written_files + write side effects)
+                wf_list: list[str] = []
+                seen_wf: set[str] = set()
+                raw_wf_candidates: list[str] = list(prev_doc.get("written_files") or [])
+                for raw_wf in (written_files or []):
+                    if isinstance(raw_wf, dict):
+                        raw_wf_candidates.append(str(raw_wf.get("path") or ""))
+                    else:
+                        raw_wf_candidates.append(str(raw_wf or ""))
+                for art in arts_list:
+                    if isinstance(art, dict) and art.get("path"):
+                        raw_wf_candidates.append(str(art["path"]))
+                for se in se_list:
+                    if se.get("kind") == "write" and se.get("target"):
+                        raw_wf_candidates.append(str(se["target"]))
+                for raw_p in raw_wf_candidates:
+                    p_str = str(raw_p or "").strip()
+                    if not p_str:
+                        continue
+                    if ws_root and not Path(p_str).is_absolute():
+                        p_str = str(Path(ws_root) / p_str)
+                    p_norm = _normalize_side_effect_target(p_str)
+                    if not p_norm or _CREDENTIAL_PATH_RE.search(p_norm):
+                        rejected_total += 1
+                        continue
+                    try:
+                        if Path(p_norm).is_symlink():
+                            rejected_total += 1
+                            continue
+                    except OSError:
+                        pass
+                    p_key = p_norm.casefold()
+                    if p_key not in seen_wf:
+                        seen_wf.add(p_key)
+                        wf_list.append(p_norm[:320])
+                wf_list = wf_list[-MAX_ARTIFACTS:]
+
+                # Normalize failed_methods (idempotent when explicit count is passed; increments on fresh occurrence)
+                fm_by_method: dict[str, dict[str, Any]] = {
+                    str(fm.get("method")): dict(fm)
+                    for fm in (prev_doc.get("failed_methods") or [])
+                    if isinstance(fm, dict) and fm.get("method")
+                }
+                for raw_fm in (failed_methods or []):
+                    explicit_count = isinstance(raw_fm, dict) and "count" in raw_fm and raw_fm.get("count") is not None
+                    fm_entry, rej = _normalize_failed_method(raw_fm, now=now)
+                    rejected_total += rej
+                    if fm_entry is None:
+                        continue
+                    mkey = fm_entry["method"]
+                    if mkey in fm_by_method:
+                        prev_fm = fm_by_method[mkey]
+                        prev_cnt = int(prev_fm.get("count") or 0)
+                        if explicit_count:
+                            fm_entry["count"] = max(prev_cnt, int(fm_entry.get("count") or 1))
+                        else:
+                            fm_entry["count"] = max(prev_cnt + 1, int(fm_entry.get("count") or 1))
+                        if not fm_entry.get("suggested_alternative_tr") and prev_fm.get("suggested_alternative_tr"):
+                            fm_entry["suggested_alternative_tr"] = prev_fm["suggested_alternative_tr"]
+                    fm_by_method[mkey] = fm_entry
+                fm_list = list(fm_by_method.values())[-16:]
+
+                # Optional findings & citations (sanitized)
+                findings_list: list[str] = list(prev_doc.get("verified_findings") or [])
+                for raw_f in (verified_findings or []):
+                    f_txt = str(raw_f.get("summary_tr") or raw_f.get("summary") or "") if isinstance(raw_f, dict) else str(raw_f or "")
+                    clean_f, _ = sanitize_checkpoint_text(f_txt, max_len=240)
+                    if clean_f and clean_f not in findings_list:
+                        findings_list.append(clean_f)
+                findings_list = findings_list[-16:]
+
+                cit_by_url: dict[str, dict[str, Any]] = {
+                    str(c.get("url")): c
+                    for c in (prev_doc.get("citations") or [])
+                    if isinstance(c, dict) and c.get("url")
+                }
+                for raw_c in (citations or []):
+                    if not isinstance(raw_c, dict):
+                        continue
+                    u = str(raw_c.get("url") or "").strip()[:400]
+                    if not u.startswith(("http://", "https://")):
+                        continue
+                    t_clean, _ = sanitize_checkpoint_text(str(raw_c.get("title") or ""), max_len=160)
+                    cit_by_url[u] = {"url": u, "title": t_clean}
+                cit_list = list(cit_by_url.values())[-16:]
+
+                clean_meta: dict[str, Any] = dict(prev_doc.get("metadata") or {})
+                if isinstance(metadata, dict):
+                    san_meta, rej = sanitize_checkpoint_mapping(metadata, max_depth=3, max_str_len=200)
+                    rejected_total += rej
+                    if isinstance(san_meta, dict):
+                        clean_meta.update(san_meta)
+
+                doc: dict[str, Any] = {
+                    "checkpoint_id": cp_id,
+                    "conversation_id": cid,
+                    "task_id": norm_task_id,
+                    "goal": clean_goal,
+                    "status": norm_status,
+                    "provider": norm_provider,
+                    "mode": norm_mode,
+                    "interruption_reason": norm_reason,
+                    "resume_attempts": eff_attempts,
+                    "max_resume_attempts": eff_max_attempts,
+                    "auto_replay_allowed": False,
+                    "created_at": created_at,
+                    "updated_at": now,
+                    "completed_steps": comp_list,
+                    "pending_steps": pend_list,
+                    "verified_artifacts": arts_list,
+                    "written_files": wf_list,
+                    "completed_side_effects": se_list,
+                    "failed_methods": fm_list,
+                    "preconditions": raw_pre,
+                    "verified_findings": findings_list,
+                    "citations": cit_list,
+                    "metadata": clean_meta,
+                    "redacted_sensitive_fields": int(prev_doc.get("redacted_sensitive_fields") or 0) + rejected_total,
+                }
+                raw_json = self._serialize_checkpoint(doc)
+                conn.execute(
+                    """
+                    INSERT INTO task_checkpoints (
+                        user_scope, checkpoint_id, conversation_id, task_id, status,
+                        provider, mode, interruption_reason, resume_attempts, owner_pid,
+                        created_at, updated_at, payload_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(user_scope, checkpoint_id) DO UPDATE SET
+                        task_id = excluded.task_id,
+                        status = excluded.status,
+                        provider = excluded.provider,
+                        mode = excluded.mode,
+                        interruption_reason = excluded.interruption_reason,
+                        resume_attempts = excluded.resume_attempts,
+                        owner_pid = excluded.owner_pid,
+                        updated_at = excluded.updated_at,
+                        payload_json = excluded.payload_json
+                    """,
+                    (
+                        self.user_scope, cp_id, cid, norm_task_id, norm_status,
+                        norm_provider, norm_mode, norm_reason, eff_attempts, os.getpid(),
+                        created_at, now, raw_json,
+                    ),
+                )
+                # Bounded retention per user_scope
+                conn.execute(
+                    """
+                    DELETE FROM task_checkpoints
+                    WHERE user_scope = ?
+                      AND checkpoint_id NOT IN (
+                          SELECT checkpoint_id FROM task_checkpoints
+                          WHERE user_scope = ?
+                          ORDER BY updated_at DESC
+                          LIMIT ?
+                      )
+                    """,
+                    (self.user_scope, self.user_scope, MAX_CHECKPOINTS),
+                )
+                conn.commit()
+                return doc
+            finally:
+                conn.close()
+
+    def _get_checkpoint_by_id(self, checkpoint_id: str) -> dict[str, Any] | None:
+        cp_id = str(checkpoint_id or "").strip()
+        if not cp_id:
+            return None
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT payload_json FROM task_checkpoints WHERE user_scope = ? AND checkpoint_id = ?",
+                    (self.user_scope, cp_id),
+                ).fetchone()
+                if row is None:
+                    return None
+                doc = json.loads(row["payload_json"])
+                return doc if isinstance(doc, dict) else None
+            except Exception as exc:
+                self._record_error("get_checkpoint_by_id", exc, conversation_id=cp_id)
+                return None
+            finally:
+                conn.close()
+
+    def load_latest_checkpoint(
+        self,
+        conversation_id: str,
+        *,
+        task_id: str = "",
+        statuses: tuple[str, ...] | None = None,
+        include_completed: bool = False,
+    ) -> dict[str, Any] | None:
+        """Load the newest checkpoint for `(user_scope, conversation_id)` (isolated per conversation)."""
+        cid = str(conversation_id or "").strip()
+        if not cid:
+            return None
+        with self._lock:
+            conn = self._connect()
+            try:
+                query = "SELECT payload_json FROM task_checkpoints WHERE user_scope = ? AND conversation_id = ?"
+                params: list[Any] = [self.user_scope, cid]
+                if task_id:
+                    query += " AND task_id = ?"
+                    params.append(str(task_id).strip())
+                if statuses:
+                    placeholders = ",".join("?" for _ in statuses)
+                    query += f" AND status IN ({placeholders})"
+                    params.extend(str(s).strip().lower() for s in statuses)
+                elif not include_completed:
+                    query += " AND status NOT IN ('completed', 'cancelled')"
+                query += " ORDER BY updated_at DESC LIMIT 1"
+                row = conn.execute(query, params).fetchone()
+                if row is None:
+                    return None
+                doc = json.loads(row["payload_json"])
+                return doc if isinstance(doc, dict) else None
+            except Exception as exc:
+                self._record_error("load_latest_checkpoint", exc, conversation_id=cid)
+                return None
+            finally:
+                conn.close()
+
+    def list_resumable_checkpoints(
+        self,
+        *,
+        conversation_id: str = "",
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """List resumable checkpoints (`paused`, `interrupted`, `partial`, `failed`, `resumed`) ordered newest first."""
+        resumable = tuple(sorted(CHECKPOINT_RESUMABLE_STATUSES))
+        placeholders = ",".join("?" for _ in resumable)
+        with self._lock:
+            conn = self._connect()
+            try:
+                query = (
+                    f"SELECT payload_json FROM task_checkpoints "
+                    f"WHERE user_scope = ? AND status IN ({placeholders})"
+                )
+                params: list[Any] = [self.user_scope, *resumable]
+                if conversation_id:
+                    query += " AND conversation_id = ?"
+                    params.append(str(conversation_id).strip())
+                query += " ORDER BY updated_at DESC LIMIT ?"
+                params.append(max(1, min(int(limit), 50)))
+                rows = conn.execute(query, params).fetchall()
+                out: list[dict[str, Any]] = []
+                for row in rows:
+                    try:
+                        doc = json.loads(row["payload_json"])
+                        if isinstance(doc, dict):
+                            out.append(doc)
+                    except Exception as exc:
+                        self._record_error("list_resumable_checkpoints_json", exc)
+                return out
+            finally:
+                conn.close()
+
+    def mark_checkpoint_status(
+        self,
+        checkpoint_id: str,
+        status: str,
+        *,
+        note_tr: str = "",
+        provider: str = "",
+        interruption_reason: str = "",
+        increment_resume_attempts: bool = False,
+    ) -> dict[str, Any] | None:
+        """Transition a checkpoint's status safely and optionally increment `resume_attempts`."""
+        cp_id = str(checkpoint_id or "").strip()
+        norm_status = str(status or "").strip().lower()
+        if not cp_id or norm_status not in CHECKPOINT_VALID_STATUSES:
+            return None
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT payload_json FROM task_checkpoints WHERE user_scope = ? AND checkpoint_id = ?",
+                    (self.user_scope, cp_id),
+                ).fetchone()
+                if row is None:
+                    return None
+                doc = json.loads(row["payload_json"])
+                if not isinstance(doc, dict):
+                    return None
+                doc["status"] = norm_status
+                doc["updated_at"] = now
+                if provider:
+                    doc["provider"] = str(provider).strip()[:48]
+                if interruption_reason:
+                    doc["interruption_reason"] = str(interruption_reason).strip().lower()[:48]
+                if increment_resume_attempts:
+                    doc["resume_attempts"] = int(doc.get("resume_attempts") or 0) + 1
+                if note_tr:
+                    clean_note, _ = sanitize_checkpoint_text(note_tr, max_len=240)
+                    doc["status_note_tr"] = clean_note
+                raw_json = self._serialize_checkpoint(doc)
+                conn.execute(
+                    """
+                    UPDATE task_checkpoints
+                    SET status = ?, provider = ?, interruption_reason = ?, resume_attempts = ?,
+                        owner_pid = ?, updated_at = ?, payload_json = ?
+                    WHERE user_scope = ? AND checkpoint_id = ?
+                    """,
+                    (
+                        norm_status,
+                        str(doc.get("provider") or "")[:48],
+                        str(doc.get("interruption_reason") or "")[:48],
+                        int(doc.get("resume_attempts") or 0),
+                        os.getpid(),
+                        now,
+                        raw_json,
+                        self.user_scope,
+                        cp_id,
+                    ),
+                )
+                conn.commit()
+                return doc
+            finally:
+                conn.close()
+
+    def get_checkpoint(self, checkpoint_id: str) -> dict[str, Any] | None:
+        """Public lookup for a checkpoint by its exact `checkpoint_id` within this `user_scope`."""
+        return self._get_checkpoint_by_id(checkpoint_id)
+
+    def record_checkpoint_side_effect(
+        self,
+        checkpoint_id: str,
+        *,
+        action: str,
+        target: str = "",
+        summary_tr: str = "",
+        kind: str = "",
+        signature: str = "",
+        irreversible: bool = True,
+        written_file: str = "",
+    ) -> dict[str, Any] | None:
+        """Idempotently append a completed side effect (`write`/`send`/`install`/etc.) to an existing checkpoint."""
+        cp = self._get_checkpoint_by_id(checkpoint_id)
+        if cp is None:
+            return None
+        se_payload: dict[str, Any] = {
+            "action": str(action or "side_effect"),
+            "kind": classify_side_effect_kind(action, kind),
+            "target": str(target or written_file or ""),
+            "summary_tr": str(summary_tr or ""),
+            "irreversible": bool(irreversible),
+        }
+        if signature:
+            se_payload["signature"] = str(signature)
+        wf_arg = [written_file] if written_file else ([target] if se_payload["kind"] == "write" and target else None)
+        return self.save_checkpoint(
+            str(cp.get("conversation_id") or ""),
+            checkpoint_id=str(cp.get("checkpoint_id") or checkpoint_id),
+            status=str(cp.get("status") or "paused"),
+            completed_side_effects=[se_payload],
+            written_files=wf_arg,
+        )
+
+    def is_side_effect_recorded(
+        self,
+        checkpoint: dict[str, Any] | str | None,
+        *,
+        action: str = "",
+        target: str = "",
+        signature: str = "",
+        kind: str = "",
+    ) -> bool:
+        """Store wrapper for side-effect idempotency lookup by checkpoint dict or checkpoint_id."""
+        cp_doc = self._get_checkpoint_by_id(checkpoint) if isinstance(checkpoint, str) else checkpoint
+        return is_side_effect_recorded(
+            cp_doc,
+            action=action,
+            target=target,
+            signature=signature,
+            kind=kind,
+        )
+
+    def record_checkpoint_failed_method(
+        self,
+        checkpoint_id: str,
+        *,
+        method: str,
+        error_kind: str = "",
+        error_tr: str = "",
+        suggested_alternative_tr: str = "",
+    ) -> dict[str, Any] | None:
+        """Record a failed method into an existing checkpoint so resume turns switch strategy."""
+        cp = self._get_checkpoint_by_id(checkpoint_id)
+        if cp is None or not str(method or "").strip():
+            return None
+        return self.save_checkpoint(
+            str(cp.get("conversation_id") or ""),
+            checkpoint_id=str(cp.get("checkpoint_id") or checkpoint_id),
+            status=str(cp.get("status") or "paused"),
+            failed_methods=[{
+                "method": str(method).strip(),
+                "error_kind": str(error_kind or "tool_failure"),
+                "error_tr": str(error_tr or ""),
+                "suggested_alternative_tr": str(suggested_alternative_tr or ""),
+            }],
+        )
+
+    def save_checkpoint_from_turn(
+        self,
+        conversation_id: str,
+        *,
+        goal: str,
+        status: str = "partial",
+        provider: str = "",
+        mode: str = "",
+        interruption_reason: str = "",
+        checkpoint_id: str = "",
+        task_id: str = "",
+        rt_records: Iterable[Any] | None = None,
+        plan_steps: list[dict[str, Any]] | None = None,
+        strategy_monitor: Any | None = None,
+        ledger: Any | None = None,
+        is_read_only: Any = None,
+        workspace_root: str = "",
+        preconditions: dict[str, Any] | None = None,
+        verified_findings: list[Any] | None = None,
+        citations: list[Any] | None = None,
+    ) -> dict[str, Any]:
+        """One-call helper for `controller.py` to persist a turn's real progress, files, and side effects."""
+        snap = build_checkpoint_payload_from_records(
+            goal=goal,
+            rt_records=rt_records,
+            plan_steps=plan_steps,
+            strategy_monitor=strategy_monitor,
+            ledger=ledger,
+            is_read_only=is_read_only,
+            workspace_root=workspace_root,
+        )
+        merged_pre = dict(snap.get("preconditions") or {})
+        if isinstance(preconditions, dict):
+            merged_pre.update(preconditions)
+        return self.save_checkpoint(
+            conversation_id,
+            goal=snap["goal"],
+            task_id=task_id,
+            checkpoint_id=checkpoint_id,
+            status=status,
+            provider=provider,
+            mode=mode,
+            interruption_reason=interruption_reason,
+            completed_steps=snap["completed_steps"],
+            pending_steps=snap["pending_steps"],
+            verified_artifacts=snap["verified_artifacts"],
+            written_files=snap["written_files"],
+            completed_side_effects=snap["completed_side_effects"],
+            failed_methods=snap["failed_methods"],
+            preconditions=merged_pre,
+            verified_findings=verified_findings,
+            citations=citations,
+        )
+
+    def verify_resume_preconditions(
+        self,
+        checkpoint: dict[str, Any] | str,
+        *,
+        current_mode: str = "",
+        current_workspace_root: str = "",
+        active_window: dict[str, Any] | None = None,
+        available_permissions: Iterable[str] | None = None,
+        verify_artifacts: bool = True,
+    ) -> dict[str, Any]:
+        """Store method wrapper around module-level `verify_resume_preconditions`."""
+        cp_doc = self._get_checkpoint_by_id(checkpoint) if isinstance(checkpoint, str) else checkpoint
+        return verify_resume_preconditions(
+            cp_doc or {},
+            current_mode=current_mode,
+            current_workspace_root=current_workspace_root,
+            active_window=active_window,
+            available_permissions=available_permissions,
+            verify_artifacts=verify_artifacts,
+        )
+
+    def build_resume_brief(
+        self,
+        checkpoint: dict[str, Any] | str,
+        *,
+        target_provider: str = "",
+        precondition_report: dict[str, Any] | None = None,
+        user_instruction: str = "",
+        max_chars: int = 3800,
+    ) -> str:
+        """Store method wrapper around module-level `build_resume_brief`."""
+        cp_doc = self._get_checkpoint_by_id(checkpoint) if isinstance(checkpoint, str) else checkpoint
+        return build_resume_brief(
+            cp_doc or {},
+            target_provider=target_provider,
+            precondition_report=precondition_report,
+            user_instruction=user_instruction,
+            max_chars=max_chars,
+        )
+
+    def build_user_recovery_options(
+        self,
+        checkpoint: dict[str, Any] | str | None,
+        *,
+        precondition_report: dict[str, Any] | None = None,
+        interruption_reason: str = "",
+    ) -> dict[str, Any]:
+        """Store method wrapper around module-level `build_user_recovery_options`."""
+        cp_doc = self._get_checkpoint_by_id(checkpoint) if isinstance(checkpoint, str) else checkpoint
+        return build_user_recovery_options(
+            cp_doc,
+            precondition_report=precondition_report,
+            interruption_reason=interruption_reason,
+        )
 
     def list_interrupted(self, *, conversation_id: str = "") -> list[dict[str, Any]]:
         """List safely preserved interrupted runs (never auto-replayed)."""

@@ -290,9 +290,124 @@ class DesktopBackendAdapter:
     @staticmethod
     def _normalize_tab_title(title: str) -> str:
         s = str(title or "").strip()
-        # Strip harmless unread badges "(3) " or dirty-editor markers "* " / "• "
-        s = re.sub(r"^(?:\(\d+\+?\)\s*|[*•●]\s*)+", "", s).strip()
+        # Strip harmless unread badges "(3) ", dirty-editor markers "* " / "• ", or draft prefixes
+        s = re.sub(r"^(?:\(\d+\+?\)\s*|[*•●]\s*|(?:\[?(?:taslak|draft)\]?\s*[-:|]\s*))+", "", s, flags=re.IGNORECASE).strip()
+        s = re.sub(r"\s*[-–|]\s*(?:taslak kaydedildi|draft saved|otomatik kaydedildi)\s*$", "", s, flags=re.IGNORECASE).strip()
         return re.sub(r"\s+", " ", s).casefold()
+
+    @staticmethod
+    def _is_rich_editor_payload(text: str, html: str = "") -> bool:
+        h = str(html or "").casefold()
+        if h and any(tok in h for tok in ("style=", "<img", "<font", "<span", "<a ", "color:", "background")):
+            return True
+        t = str(text or "").casefold()
+        if t and any(tok in t for tok in ("[color=", "[img]", "[url=", "[b]", "[size=", "![", "](http")):
+            return True
+        return False
+
+    def _build_fallback_guidance(
+        self,
+        *,
+        failed_method: str,
+        app_id: str = "",
+        window: dict[str, Any] | None = None,
+        accessibility_off: bool = False,
+        screen_sharing_active: bool = False,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Tekrarlayan başarısız denemeler yerine güvenli, genel alternatif yöntem zinciri üret."""
+        win = window if isinstance(window, dict) else {}
+        eff_app = str(app_id or win.get("app_id") or win.get("wm_class") or "").strip()
+        is_browser = self._is_multitab_browser(eff_app) or bool(accessibility_off)
+        sharing = bool(screen_sharing_active or getattr(self.portal_session, "active", False))
+
+        if failed_method == "atspi":
+            if is_browser:
+                alts = [
+                    "desktop.capture_screen" if sharing else "browser.aria_snapshot",
+                    "browser.discover_elements",
+                    "desktop.inspect_region",
+                    "desktop.press_key",
+                    "desktop.click",
+                ]
+                # Deduplicate preserving order
+                alts = list(dict.fromkeys(alts))
+                hint = (
+                    "Tarayıcıda AT-SPI erişilebilirlik ağacı boş veya kapalı; aynı `desktop.get_app_state` "
+                    "çağrısını tekrarlama. Güvenli alternatif yöntem zincirine geç: "
+                    "(1) Sayfa DOM/ARIA okuması (`browser.aria_snapshot` / `browser.discover_elements`), "
+                    "(2) Yetkili ekran görüntüsü + bölge/OCR incelemesi (`desktop.capture_screen` / `desktop.inspect_region`), "
+                    "(3) Doğrulanmış pencere odağında klavye kısayolu veya taze koordinatlı tıklama (`desktop.press_key` / `desktop.click`)."
+                )
+            else:
+                alts = ["desktop.capture_screen", "desktop.inspect_region", "desktop.press_key", "desktop.click"]
+                hint = (
+                    "Uygulamanın AT-SPI erişilebilirlik ağacı okunamadı; aynı `desktop.get_app_state` çağrısını "
+                    "yineleme. Yetkili ekran görüntüsü/OCR (`desktop.capture_screen` / `desktop.inspect_region`) "
+                    "veya doğrulanmış pencere odağında klavye/koordinat yoluyla ilerle."
+                )
+            return {
+                "safe_alternatives": alts,
+                "alternative_read_paths": alts[:3],
+                "fallback_hint": hint,
+            }
+
+        if failed_method == "screen_capture":
+            if is_browser:
+                alts = ["desktop.get_app_state", "browser.aria_snapshot", "browser.read_content", "desktop.focused_window"]
+            else:
+                alts = ["desktop.get_app_state", "desktop.focused_window", "desktop.list_windows"]
+            hint = (
+                "PipeWire ekran karesi alınamadı; aynı `desktop.capture_screen` çağrısını sonsuz döngüde "
+                "tekrarlama. "
+                + (
+                    "Paylaşım etkin görünüyor; önce `desktop.get_app_state` / `desktop.focused_window`"
+                    + (" veya tarayıcı DOM/ARIA (`browser.aria_snapshot` / `browser.read_content`)" if is_browser else "")
+                    + " ile devam et, ekran görüntüsü şartsa kullanıcıya tek seferlik paylaşımı yenilemesini öner."
+                    if sharing
+                    else "Önce erişilebilirlik/pencere bilgisiyle ilerle veya kullanıcıdan açık KDE ekran paylaşımı iste."
+                )
+            )
+            return {
+                "safe_alternatives": alts,
+                "alternative_read_paths": alts[:3],
+                "fallback_hint": hint,
+            }
+
+        if failed_method == "semantic_action":
+            alts = (
+                ["browser.click_element", "browser.fill_input", "desktop.capture_screen", "desktop.click", "desktop.press_key"]
+                if is_browser
+                else ["desktop.get_app_state", "desktop.capture_screen", "desktop.click", "desktop.press_key"]
+            )
+            hint = (
+                "Semantik AT-SPI eylemi başarısız oldu; aynı çağrıyı yinelemek yerine "
+                + ("tarayıcı DOM etkileşimi (`browser.click_element` / `browser.fill_input`), " if is_browser else "")
+                + "güncel ekran görüntüsü + koordinatlı tıklama (`desktop.capture_screen` -> `desktop.click`) "
+                "veya klavye kısayolu (`desktop.press_key`) yoluna geç."
+            )
+            return {"safe_alternatives": alts, "fallback_hint": hint}
+
+        if failed_method == "editor_input":
+            alts = (
+                ["desktop.activate_window", "desktop.focused_window", "desktop.capture_screen", "desktop.press_key", "browser.aria_snapshot"]
+                if is_browser
+                else ["desktop.activate_window", "desktop.focused_window", "desktop.capture_screen", "desktop.press_key"]
+            )
+            hint = (
+                "Editör girdisi veya odak doğrulaması başarısız oldu; aynı yazma/yapıştırma çağrısını "
+                "tekrarlamadan önce hedef pencere ve sekme odağını doğrula (`desktop.focused_window` / "
+                "`desktop.activate_window`), editör içine tıkla veya ekran görüntüsüyle metin alanının "
+                "hazır olduğunu kontrol et."
+            )
+            if reason:
+                hint = f"{reason} {hint}"
+            return {"safe_alternatives": alts, "fallback_hint": hint}
+
+        return {
+            "safe_alternatives": ["desktop.focused_window", "desktop.get_app_state", "desktop.capture_screen"],
+            "fallback_hint": "Aynı yöntemi tekrarlama; farklı bir güvenli gözlem veya etkileşim yöntemine geç.",
+        }
 
     @staticmethod
     def _is_data_or_submit_key(key: str) -> bool:
@@ -903,6 +1018,14 @@ class DesktopBackendAdapter:
                     "summary": f"Uygulama durumu okundu ({app_name or pid or 'aktif'}):\n{wrapped.text[:1800]}",
                 }
             if ok and not has_accessibility and isinstance(win_info, dict):
+                from ..desktop_session_env import BROWSER_ACCESSIBILITY_OFF_HINT, chromium_accessibility_state
+                a11y_state = chromium_accessibility_state(win_info.get("pid"))
+                fb = self._build_fallback_guidance(
+                    failed_method="atspi",
+                    app_id=str(win_info.get("app_id") or win_info.get("wm_class") or app_name),
+                    window=win_info,
+                    accessibility_off=(a11y_state == "off"),
+                )
                 window_only = {
                     "ok": True,
                     "verified": True,
@@ -913,14 +1036,13 @@ class DesktopBackendAdapter:
                     "accessibility_error": str(data.get("accessibility_error") or "AT-SPI ağacı boş.")[:200],
                     "state": {"window": win_info},
                     "image_data_url": data.get("_image_data_url", "") if include_screenshot else "",
+                    **fb,
                     "summary": (
                         f"Pencere konumu okundu ({win_info.get('title') or app_name}); "
-                        "AT-SPI denetimleri bulunamadı. Doğrulanmış odakta klavye kullanılabilir. "
-                        "Hedefi veya etkisini saptamak için gerekirse tek bir kare al."
+                        "AT-SPI denetimleri bulunamadı. " + fb["fallback_hint"]
                     ),
                 }
-                from ..desktop_session_env import BROWSER_ACCESSIBILITY_OFF_HINT, chromium_accessibility_state
-                if chromium_accessibility_state(win_info.get("pid")) == "off":
+                if a11y_state == "off":
                     window_only["browser_accessibility"] = "off"
                     window_only["summary"] += " " + BROWSER_ACCESSIBILITY_OFF_HINT
         except Exception:
@@ -1006,7 +1128,14 @@ class DesktopBackendAdapter:
                 return {"ok": False, "verified": False, "error": str(exc)[:240], "summary": f"Uygulama durumu alınamadı: {exc}"}
         if window_only:
             return window_only
-        return {"ok": False, "verified": False, "error": "Uygulama durumu okunamadı.", "summary": "Uygulama durumu okunamadı."}
+        fb = self._build_fallback_guidance(failed_method="atspi", app_id=app_name)
+        return {
+            "ok": False,
+            "verified": False,
+            "error": "Uygulama durumu okunamadı.",
+            **fb,
+            "summary": "Uygulama durumu okunamadı. " + fb["fallback_hint"],
+        }
 
     def _remember_elements(self, snapshot_id: str, nodes) -> None:
         if not snapshot_id:
@@ -1472,6 +1601,42 @@ class DesktopBackendAdapter:
                 time.sleep(min(0.04, max(0.005, rem)))
         return not (cancel_event is not None and cancel_event.is_set())
 
+    def _read_oneshot_frame_guarded(self, portal, *, cancel_event=None, timeout: float = 1.5) -> tuple[bytes | None, bool]:
+        """Tek aktif PipeWire tüketicisi değişmezi: canlı akış açıkken eşzamanlı 2. PipeWireFrameReader.read() açmaz.
+
+        Dönüş: (raw_bytes, consumer_acquired). Canlı tüketici durdurulup kilitlenemezse (None, False) döner.
+        """
+        live_stream = getattr(portal, "_live_stream", None)
+        exclusive_ctx = None
+        if hasattr(portal, "exclusive_pipewire_consumer") and callable(portal.exclusive_pipewire_consumer):
+            exclusive_ctx = portal.exclusive_pipewire_consumer(timeout=timeout)
+        elif live_stream is not None and callable(getattr(live_stream, "exclusive_consumer", None)):
+            exclusive_ctx = live_stream.exclusive_consumer(timeout=timeout)
+
+        if exclusive_ctx is not None:
+            with exclusive_ctx as acquired:
+                if not acquired:
+                    return None, False
+                return self._perform_oneshot_read(portal, cancel_event=cancel_event), True
+
+        if live_stream is not None and getattr(live_stream, "has_active_consumer", False):
+            suspend = getattr(live_stream, "suspend_continuous", None)
+            if not (callable(suspend) and suspend(timeout=timeout)):
+                return None, False
+        return self._perform_oneshot_read(portal, cancel_event=cancel_event), True
+
+    def _perform_oneshot_read(self, portal, *, cancel_event=None) -> bytes:
+        if hasattr(portal, "frame_snapshot"):
+            fd, stream, serial, epoch = self._on_gui(portal.frame_snapshot)
+            try:
+                raw_img = portal.frames.read(fd, stream, serial=serial, cancel=cancel_event)
+            finally:
+                os.close(fd)
+            if not portal.active or portal.generation != epoch or portal.locked:
+                raise PolicyError("Ekran paylaşımı kare alınırken değişti; görüntü gönderilmedi.")
+            return raw_img
+        return portal.capture(target=None)
+
     def _acquire_authorized_raw_frame(
         self,
         *,
@@ -1479,6 +1644,7 @@ class DesktopBackendAdapter:
         wait_ms: int = 0,
         wait_after_seq: int | None = None,
         wait_for_stable: bool = False,
+        max_frame_age_s: float = 4.0,
         cancel_event=None,
     ) -> dict[str, Any]:
         """Acquire a validated raw frame from the active authorized KDE ScreenCast session."""
@@ -1487,10 +1653,22 @@ class DesktopBackendAdapter:
         if ((self._screen_allowed is not None and not self._screen_allowed())
                 or self.portal_session is None or not getattr(self.portal_session, "active", False)):
             self.clear_raw_frame_cache()
+            fw_now = self.focused_window(cancel_event=cancel_event, fresh=False)
+            win_now = fw_now.get("window") if isinstance(fw_now, dict) and fw_now.get("ok") else {}
+            fb = self._build_fallback_guidance(
+                failed_method="screen_capture",
+                window=win_now,
+                screen_sharing_active=False,
+            )
             return {
                 "ok": False,
                 "verified": False,
+                "screen_verified": False,
+                "is_stale": False,
+                "captured_at": None,
+                "frame_age_s": None,
                 "authorization_required": True,
+                **fb,
                 "error": "Etkin kullanıcı onaylı KDE ekran paylaşımı oturumu yok; gizli ekran görüntüsü alınmadı.",
                 "summary": "Ekran görüntüsü alınmadı: Önce Yaver arayüzünden KDE ekran paylaşımını başlatmalısın.",
             }
@@ -1507,7 +1685,12 @@ class DesktopBackendAdapter:
                 return {
                     "ok": False,
                     "verified": True,
+                    "screen_verified": False,
+                    "is_stale": False,
+                    "captured_at": None,
+                    "frame_age_s": None,
                     "blocked_by_policy": True,
+                    "safe_alternatives": ["desktop.focused_window"],
                     "error": f"Kalıcı Güvenlik Anayasası ({sens_cat}): Hassas parola/yetkilendirme/ödeme penceresi odaktayken ekran görüntüsü alınmaz.",
                     "blocked_window_app": str(w.get("app_id") or w.get("wm_class") or "")[:80],
                     "blocks_only": "screen_capture",
@@ -1520,7 +1703,17 @@ class DesktopBackendAdapter:
 
         if wait_ms and int(wait_ms) > 0:
             if not self._sleep_cancelable(min(3000, int(wait_ms)) / 1000.0, cancel_event):
-                return {"ok": False, "verified": False, "cancelled": True, "error": "Ekran karesi beklemesi iptal edildi.", "summary": "Ekran karesi iptal edildi."}
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "screen_verified": False,
+                    "is_stale": False,
+                    "captured_at": None,
+                    "frame_age_s": None,
+                    "cancelled": True,
+                    "error": "Ekran karesi beklemesi iptal edildi.",
+                    "summary": "Ekran karesi iptal edildi.",
+                }
 
         portal = self.portal_session
         raw_img = None
@@ -1528,7 +1721,9 @@ class DesktopBackendAdapter:
         frame_seq = 0
         frame_ts = time.monotonic()
         frame_age_ms = 0.0
+        stale_refresh_attempted = False
         last_exc = None
+        eff_max_age_s = max(0.2, float(max_frame_age_s or 4.0))
 
         eff_wait_seq = wait_after_seq
         # If fresh is requested (or a desktop mutation happened recently), prefer a newer live frame
@@ -1544,7 +1739,7 @@ class DesktopBackendAdapter:
             live = portal.settled_frame(cancel=cancel_event)
         if live is None and hasattr(portal, "latest_frame"):
             live = portal.latest_frame(
-                max_age_s=0.35 if fresh else 0.9,
+                max_age_s=0.35 if fresh else min(0.9, eff_max_age_s),
                 wait_after_seq=eff_wait_seq,
                 wait_timeout_s=0.45 if (fresh or eff_wait_seq is not None) else 0.35,
                 cancel=cancel_event,
@@ -1552,7 +1747,12 @@ class DesktopBackendAdapter:
             # If waiting for a newer seq timed out on a static screen, grab the latest buffered frame cleanly
             # rather than spawning a competing second pipewiresrc consumer on the same KWin ScreenCast node.
             if live is None and not (cancel_event and cancel_event.is_set()):
-                live = portal.latest_frame(max_age_s=3.5, wait_after_seq=None, wait_timeout_s=0.25, cancel=cancel_event)
+                live = portal.latest_frame(
+                    max_age_s=min(3.5, eff_max_age_s),
+                    wait_after_seq=None,
+                    wait_timeout_s=0.25,
+                    cancel=cancel_event,
+                )
         if live is not None:
             frame_seq, frame_ts, raw_img = live
             live_stream = getattr(portal, "_live_stream", None)
@@ -1562,18 +1762,23 @@ class DesktopBackendAdapter:
         if raw_img is None:
             for attempt in range(2):
                 if cancel_event and cancel_event.is_set():
-                    return {"ok": False, "verified": False, "cancelled": True, "error": "Ekran karesi iptal edildi.", "summary": "Ekran karesi iptal edildi."}
+                    return {
+                        "ok": False,
+                        "verified": False,
+                        "screen_verified": False,
+                        "is_stale": False,
+                        "captured_at": None,
+                        "frame_age_s": None,
+                        "cancelled": True,
+                        "error": "Ekran karesi iptal edildi.",
+                        "summary": "Ekran karesi iptal edildi.",
+                    }
                 try:
-                    if hasattr(portal, "frame_snapshot"):
-                        fd, stream, serial, epoch = self._on_gui(portal.frame_snapshot)
-                        try:
-                            raw_img = portal.frames.read(fd, stream, serial=serial, cancel=cancel_event)
-                        finally:
-                            os.close(fd)
-                        if not portal.active or portal.generation != epoch or portal.locked:
-                            raise PolicyError("Ekran paylaşımı kare alınırken değişti; görüntü gönderilmedi.")
-                    else:
-                        raw_img = portal.capture(target=None)
+                    raw_cand, acquired = self._read_oneshot_frame_guarded(portal, cancel_event=cancel_event, timeout=1.5)
+                    if not acquired:
+                        raise PipeWireFrameReadError("Canlı PipeWire akışı meşgul; ikinci tüketici açılmadı.")
+                    raw_img = raw_cand
+                    stream_mode = "oneshot_pipewire"
                     frame_ts = time.monotonic()
                     frame_age_ms = 0.0
                     break
@@ -1592,9 +1797,19 @@ class DesktopBackendAdapter:
                                 or getattr(portal, "generation", 0) != authorized_generation):
                             raise PolicyError("KDE ekran paylaşımı kare alınırken değişti; görüntü gönderilmedi.")
                         if not self._sleep_cancelable(0.2, cancel_event):
-                            return {"ok": False, "verified": False, "cancelled": True, "error": "Ekran karesi iptal edildi.", "summary": "Ekran karesi iptal edildi."}
+                            return {
+                                "ok": False,
+                                "verified": False,
+                                "screen_verified": False,
+                                "is_stale": False,
+                                "captured_at": None,
+                                "frame_age_s": None,
+                                "cancelled": True,
+                                "error": "Ekran karesi iptal edildi.",
+                                "summary": "Ekran karesi iptal edildi.",
+                            }
                         if hasattr(portal, "latest_frame"):
-                            live = portal.latest_frame(max_age_s=0.9, wait_timeout_s=0.25, cancel=cancel_event)
+                            live = portal.latest_frame(max_age_s=min(0.9, eff_max_age_s), wait_timeout_s=0.35, cancel=cancel_event)
                             if live is not None:
                                 if (not portal.active or getattr(portal, "locked", False)
                                         or getattr(portal, "generation", 0) != authorized_generation):
@@ -1607,6 +1822,61 @@ class DesktopBackendAdapter:
         if raw_img is None:
             raise last_exc or RuntimeError("Ekran karesi alınamadı.")
 
+        # Stale-frame detection & ONE safe refresh without violating the single PipeWire consumer invariant.
+        # Only evaluate staleness against real monotonic timestamps from continuous PipeWire buffer
+        # (freshly captured one-shot frames and synthetic small test timestamps are already current).
+        now_m = time.monotonic()
+        has_real_ts = (
+            stream_mode == "continuous_pipewire_buffer"
+            and isinstance(frame_ts, (int, float))
+            and frame_ts > 0.0
+            and now_m >= frame_ts
+            and (now_m - frame_ts) < 86_400.0
+            and (now_m < 100.0 or frame_ts >= 100.0)
+        )
+        cur_age_s = max(0.0, now_m - frame_ts) if has_real_ts else 0.0
+        if has_real_ts and cur_age_s > eff_max_age_s and not (cancel_event and cancel_event.is_set()):
+            stale_refresh_attempted = True
+            if hasattr(portal, "latest_frame"):
+                try:
+                    refreshed = portal.latest_frame(
+                        max_age_s=eff_max_age_s,
+                        wait_after_seq=frame_seq if frame_seq > 0 else None,
+                        wait_timeout_s=0.45,
+                        cancel=cancel_event,
+                    )
+                except StopIteration:
+                    refreshed = None
+                if refreshed is not None:
+                    r_seq, r_ts, r_raw = refreshed
+                    if r_ts > frame_ts or (time.monotonic() - r_ts) <= eff_max_age_s:
+                        frame_seq, frame_ts, raw_img = r_seq, r_ts, r_raw
+                        cur_age_s = max(0.0, time.monotonic() - frame_ts)
+            if cur_age_s > eff_max_age_s and hasattr(portal, "recover_stream") and not (cancel_event and cancel_event.is_set()):
+                authorized_generation = getattr(portal, "generation", 0)
+                try:
+                    portal.recover_stream()
+                except Exception:
+                    pass
+                if (not portal.active or getattr(portal, "locked", False)
+                        or getattr(portal, "generation", 0) != authorized_generation):
+                    raise PolicyError("KDE ekran paylaşımı bayat kare yenilenirken değişti; görüntü gönderilmedi.")
+                if hasattr(portal, "latest_frame"):
+                    try:
+                        refreshed2 = portal.latest_frame(
+                            max_age_s=eff_max_age_s,
+                            wait_timeout_s=0.45,
+                            cancel=cancel_event,
+                        )
+                    except StopIteration:
+                        refreshed2 = None
+                    if refreshed2 is not None:
+                        r_seq, r_ts, r_raw = refreshed2
+                        if r_ts > frame_ts or (time.monotonic() - r_ts) <= eff_max_age_s:
+                            frame_seq, frame_ts, raw_img = r_seq, r_ts, r_raw
+                            cur_age_s = max(0.0, time.monotonic() - frame_ts)
+            frame_age_ms = round(max(0.0, cur_age_s * 1000.0), 1)
+
         # Bounded stability wait (max 2 samples, ~220ms apart) so newly loaded pages/profiles finish painting
         settled = True
         if wait_for_stable and hasattr(portal, "latest_frame"):
@@ -1615,7 +1885,17 @@ class DesktopBackendAdapter:
             prev_seq = frame_seq
             for _ in range(2):
                 if not self._sleep_cancelable(0.22, cancel_event):
-                    return {"ok": False, "verified": False, "cancelled": True, "error": "Ekran beklemesi iptal edildi.", "summary": "Ekran karesi iptal edildi."}
+                    return {
+                        "ok": False,
+                        "verified": False,
+                        "screen_verified": False,
+                        "is_stale": False,
+                        "captured_at": None,
+                        "frame_age_s": None,
+                        "cancelled": True,
+                        "error": "Ekran beklemesi iptal edildi.",
+                        "summary": "Ekran karesi iptal edildi.",
+                    }
                 nxt = portal.latest_frame(max_age_s=0.6, wait_after_seq=prev_seq if prev_seq > 0 else None, wait_timeout_s=0.30, cancel=cancel_event)
                 if nxt is None:
                     settled = True
@@ -1629,6 +1909,12 @@ class DesktopBackendAdapter:
                     break
                 settled = False
                 prev_raw, prev_seq = n_raw, n_seq
+
+        frame_age_s = round(max(0.0, time.monotonic() - frame_ts), 3)
+        frame_age_ms = round(frame_age_s * 1000.0, 1)
+        is_stale = bool(frame_age_s > eff_max_age_s)
+        captured_at = round(time.time() - frame_age_s, 3)
+        screen_verified = bool(raw_img is not None and not is_stale)
 
         # Resolve logical monitor geometry & origin
         log_size = getattr(self.portal_input, "_stream_size", None) if self.portal_input is not None else None
@@ -1648,8 +1934,13 @@ class DesktopBackendAdapter:
             "stream_mode": stream_mode,
             "frame_seq": frame_seq,
             "frame_ts": frame_ts,
+            "captured_at": captured_at,
+            "frame_age_s": frame_age_s,
             "frame_age_ms": frame_age_ms,
-            "fresh": eff_wait_seq is None or stream_mode == "oneshot_pipewire" or frame_seq > eff_wait_seq,
+            "is_stale": is_stale,
+            "screen_verified": screen_verified,
+            "stale_refresh_attempted": stale_refresh_attempted,
+            "fresh": (not is_stale) and (eff_wait_seq is None or stream_mode == "oneshot_pipewire" or frame_seq > eff_wait_seq),
             "settled": settled,
             "logical_size": log_size,
             "monitor_pos": tuple(mon_pos) if mon_pos else (0, 0),
@@ -1669,6 +1960,7 @@ class DesktopBackendAdapter:
         progress_tr: str = "",
         wait_after_seq: int | None = None,
         auto_recover: bool = True,
+        max_frame_age_s: float = 4.0,
         cancel_event=None,
     ) -> dict[str, Any]:
         """Capture a live high-clarity overview frame strictly from an active user-authorized ScreenCast Portal session."""
@@ -1682,6 +1974,7 @@ class DesktopBackendAdapter:
                 wait_ms=wait_ms,
                 wait_after_seq=wait_after_seq,
                 wait_for_stable=wait_for_stable,
+                max_frame_age_s=max_frame_age_s,
                 cancel_event=cancel_event,
             )
             if not acq.get("ok"):
@@ -1704,10 +1997,23 @@ class DesktopBackendAdapter:
                 and cached_prep.get("_cache_key") == cache_key
             ):
                 reused = dict(cached_prep["payload"])
+                reused["captured_at"] = acq.get("captured_at")
+                reused["frame_age_s"] = acq.get("frame_age_s")
                 reused["frame_age_ms"] = acq["frame_age_ms"]
+                reused["is_stale"] = bool(acq.get("is_stale", False))
+                reused["screen_verified"] = bool(acq.get("screen_verified", not reused["is_stale"]))
+                reused["stale_refresh_attempted"] = bool(acq.get("stale_refresh_attempted", False))
                 reused["frame_changed_vs_previous"] = False
                 reused["changed_region"] = {"changed": False}
                 reused["reused_prepared_frame"] = True
+                if reused["is_stale"]:
+                    fb_stale = self._build_fallback_guidance(
+                        failed_method="screen_capture",
+                        window=focused_info,
+                        screen_sharing_active=True,
+                    )
+                    reused["safe_alternatives"] = fb_stale["safe_alternatives"]
+                    reused["fallback_hint"] = fb_stale["fallback_hint"]
                 return reused
 
             # Detect blank/black/stale application views and perform ONE safe non-destructive repaint recovery
@@ -1962,15 +2268,31 @@ class DesktopBackendAdapter:
                         if ocr_key[1] > 0:
                             with self._lock:
                                 self._last_ocr_cache = {"_ocr_key": ocr_key, "text": ocr_text, "backend": ocr_backend}
+            is_stale_frame = bool(acq.get("is_stale", False))
+            screen_verified_flag = bool(acq.get("screen_verified", not is_stale_frame))
+            stale_fb = (
+                self._build_fallback_guidance(
+                    failed_method="screen_capture",
+                    window=focused_info,
+                    screen_sharing_active=True,
+                )
+                if is_stale_frame
+                else {}
+            )
             payload = {
                 "ok": True,
-                "verified": True,
+                "verified": screen_verified_flag,
+                "screen_verified": screen_verified_flag,
+                "captured_at": acq.get("captured_at"),
+                "frame_age_s": acq.get("frame_age_s"),
+                "is_stale": is_stale_frame,
+                "stale_refresh_attempted": bool(acq.get("stale_refresh_attempted", False)),
                 "source": "authorized_screencast_portal",
                 "stream_mode": acq["stream_mode"],
                 "frame_seq": acq["frame_seq"],
                 "frame_age_ms": acq["frame_age_ms"],
                 "frame_settled": acq["settled"],
-                "fresh_image": bool(acq.get("fresh")),
+                "fresh_image": bool(acq.get("fresh")) and not is_stale_frame,
                 "frame_signature": hashlib.blake2s(data_url.encode("ascii"), digest_size=12).hexdigest(),
                 "image_data_url": data_url,
                 "image_format": prepared.get("format", "png"),
@@ -2003,12 +2325,20 @@ class DesktopBackendAdapter:
                 "ocr_text": ocr_text,
                 "ocr_is_text_only_not_full_visual_understanding": bool(run_ocr),
                 "adaptive_zoom_available": True,
+                **stale_fb,
                 "summary": (
-                    f"Yetkili KDE ekran paylaşımından güncel kare alındı ({img_w}×{img_h}, ham {orig_w}×{orig_h}, {prepared.get('format','png')}, {int(prepared.get('bytes',0))//1024} KB"
+                    f"Yetkili KDE ekran paylaşımından {'BAYAT' if is_stale_frame else 'güncel'} kare alındı ({img_w}×{img_h}, ham {orig_w}×{orig_h}, {prepared.get('format','png')}, {int(prepared.get('bytes',0))//1024} KB"
+                    + (f", kare yaşı {acq.get('frame_age_s')} sn" if acq.get("frame_age_s") is not None else "")
                     + (f", mantıksal ekran {log_size[0]}×{log_size[1]}, ölçek {scale_x}×{scale_y}" if log_size else "")
                     + (f", önceki kareye göre değişim={'EVET' if frame_changed else 'HAYIR'} (delta={mean_delta})" if mean_delta is not None else "")
                     + (f", odaktaki pencere: {focused_info.get('app_id') or focused_info.get('wm_class')} bounds={focused_info.get('bounds')}" if focused_info else "")
-                    + "). Küçük sayı, rozet veya metin belirsizse desktop.inspect_region ile ilgili bölgeyi özgün çözünürlükte büyütüp OCR ile doğrulayabilirsin."
+                    + ")."
+                    + (
+                        f" UYARI (Bayat Kare): Kare {acq.get('frame_age_s')} sn eski; güncel ekran doğrulanamadı (screen_verified=False). "
+                        + str(stale_fb.get("fallback_hint") or "")
+                        if is_stale_frame
+                        else " Küçük sayı, rozet veya metin belirsizse desktop.inspect_region ile ilgili bölgeyi özgün çözünürlükte büyütüp OCR ile doğrulayabilirsin."
+                    )
                     + (f"\nUYARI (Siyah/Boş Görünüm): {suggested_recovery}" if suggested_recovery else "")
                     + _portal_window_note(focused_info)
                     + (f"\nOCR metin çıkarımı ({ocr_backend}, {ocr_ms} ms):\n{ocr_text[:1000]}" if ocr_text else "")
@@ -2020,15 +2350,29 @@ class DesktopBackendAdapter:
             return payload
         except Exception as exc:
             sharing_active = bool(getattr(self.portal_session, "active", False))
+            recovery_detail = str(getattr(self.portal_session, "last_recovery_detail", "") or "")
+            fw_now = self.focused_window(cancel_event=cancel_event, fresh=False)
+            win_now = fw_now.get("window") if isinstance(fw_now, dict) and fw_now.get("ok") else {}
+            fb = self._build_fallback_guidance(
+                failed_method="screen_capture",
+                window=win_now,
+                screen_sharing_active=sharing_active,
+            )
             return {
                 "ok": False,
                 "verified": False,
+                "screen_verified": False,
+                "is_stale": False,
+                "captured_at": None,
+                "frame_age_s": None,
                 "screen_sharing_active": sharing_active,
+                "recovery_detail": recovery_detail,
+                "do_not_retry_same_method": True,
                 "error": str(exc)[:240],
+                **fb,
                 "summary": (
-                    f"Yetkili ekran karesi alınamadı: {exc}"
-                    + (" Paylaşım hâlâ etkin. Yeni izin istemeden pencere durumu veya erişilebilirlik ile ilerle."
-                       if sharing_active else "")
+                    f"Yetkili ekran karesi alınamadı: {exc} "
+                    + fb["fallback_hint"]
                 ),
             }
 
@@ -2356,15 +2700,19 @@ class DesktopBackendAdapter:
                     ok = ok and bool(data.get("ok", True))
             if ok:
                 self._notify_desktop_mutation(f"perform_semantic_action:{action}")
-            return {
+            out = {
                 "ok": ok,
                 "verified": ok and bool(data.get("verified", True)),
                 "backend": "computer_use_linux_mcp",
                 "data": data,
                 "summary": f"Semantik eylem uygulandı ({action})." if ok else f"Semantik eylem başarısız: {data.get('error', '')}",
             }
+            if not ok:
+                out.update(self._build_fallback_guidance(failed_method="semantic_action", app_id=app_id))
+            return out
         except Exception as exc:
-            return {"ok": False, "verified": False, "error": str(exc)[:240]}
+            fb = self._build_fallback_guidance(failed_method="semantic_action", app_id=app_id)
+            return {"ok": False, "verified": False, "error": str(exc)[:240], **fb, "summary": f"Semantik eylem başarısız: {exc}. {fb['fallback_hint']}"}
 
     def set_semantic_value(
         self,
@@ -2422,15 +2770,19 @@ class DesktopBackendAdapter:
             ok = ok and bool(data.get("ok", True))
             if ok:
                 self._notify_desktop_mutation("set_semantic_value")
-            return {
+            out = {
                 "ok": ok,
                 "verified": ok and bool(data.get("verified", True)),
                 "backend": "computer_use_linux_mcp",
                 "data": data,
                 "summary": "Semantik metin alanı güncellendi." if ok else f"Semantik değer atanamadı: {data.get('message') or data.get('error', '')}",
             }
+            if not ok:
+                out.update(self._build_fallback_guidance(failed_method="semantic_action", app_id=app_id))
+            return out
         except Exception as exc:
-            return {"ok": False, "verified": False, "error": str(exc)[:240]}
+            fb = self._build_fallback_guidance(failed_method="semantic_action", app_id=app_id)
+            return {"ok": False, "verified": False, "error": str(exc)[:240], **fb, "summary": f"Semantik değer atanamadı: {exc}. {fb['fallback_hint']}"}
 
     @contextmanager
     def _input_focus_scope(self, app_id, window_id, cancel_event):
@@ -2587,7 +2939,12 @@ class DesktopBackendAdapter:
                         "`desktop.navigate_yaver_showcase(page=...)` kullan veya başka uygulamayı hedefle."
                     ),
                 }
-            return {**failed("Hedef uygulama şu anda odakta değil; yanlış pencereye girdi gönderilmedi."), "input_sent": False}
+            fb_focus = self._build_fallback_guidance(failed_method="editor_input", app_id=app_id)
+            return {
+                **failed("Hedef uygulama şu anda odakta değil; yanlış pencereye girdi gönderilmedi."),
+                "input_sent": False,
+                **fb_focus,
+            }
         self._last_target_app = app_id
         if isinstance(verified_win.get("window_id"), int):
             self._last_target_window_id = int(verified_win["window_id"])
@@ -2595,6 +2952,7 @@ class DesktopBackendAdapter:
         cur_title = str(focused_win.get("title") or "").strip()
         exp_sub = str(expected_title_contains or "").strip()
         if exp_sub and exp_sub.casefold() not in cur_title.casefold():
+            fb_drift = self._build_fallback_guidance(failed_method="editor_input", app_id=app_id, window=focused_win)
             return {
                 **failed(
                     f"Hedef sekme veya pencere başlığı uyuşmuyor (beklenen: '{exp_sub[:60]}', şu an odakta: '{cur_title[:80]}'); "
@@ -2603,10 +2961,12 @@ class DesktopBackendAdapter:
                 "input_sent": False,
                 "focus_drift": True,
                 "actual_title": cur_title[:120],
+                **fb_drift,
             }
         if guard_tab_drift and self._is_multitab_browser(app_id) and isinstance(focused_win.get("window_id"), int):
             prev_title = self._last_observed_window_title.get(int(focused_win["window_id"]), "")
             if prev_title and cur_title and self._normalize_tab_title(prev_title) != self._normalize_tab_title(cur_title):
+                fb_tab = self._build_fallback_guidance(failed_method="editor_input", app_id=app_id, window=focused_win)
                 return {
                     **failed(
                         f"Hedef tarayıcı sekmesi değişti (beklenen: '{prev_title[:80]}', şu an odakta: '{cur_title[:80]}'); "
@@ -2616,6 +2976,7 @@ class DesktopBackendAdapter:
                     "tab_drift": True,
                     "expected_title": prev_title[:120],
                     "actual_title": cur_title[:120],
+                    **fb_tab,
                 }
         if coordinates:
             fresh, reason = self.validate_coordinates_fresh(
@@ -2711,25 +3072,20 @@ class DesktopBackendAdapter:
         try:
             from ..actions.portal import prepare_vision_png
             from ..actions.screen_watch import signature as frame_signature
-            if callable(getattr(type(portal), "latest_frame", None)):
+            live_stream = getattr(portal, "_live_stream", None)
+            if callable(getattr(portal, "latest_frame", None)) and (live_stream is not None or not hasattr(portal, "frame_snapshot")):
                 # The running stream already holds the screen. A second one-shot reader on the same node sometimes got no
                 # frame and kept the interface waiting about 7 seconds (2026-12-20).
                 epoch = portal.generation
-                live = portal.settled_frame(cancel=cancel_event) or portal.latest_frame(
+                live = (portal.settled_frame(cancel=cancel_event) if callable(getattr(portal, "settled_frame", None)) else None) or portal.latest_frame(
                     max_age_s=3.5, wait_timeout_s=0.6, cancel=cancel_event)
                 if live is None or not portal.active or portal.generation != epoch or portal.locked:
                     return None, None
                 raw_png = live[2]
-            elif hasattr(portal, "frame_snapshot"):
-                fd, stream, serial, epoch = self._on_gui(portal.frame_snapshot)
-                try:
-                    raw_png = portal.frames.read(fd, stream, serial=serial, cancel=cancel_event)
-                finally:
-                    os.close(fd)
-                if not portal.active or portal.generation != epoch or portal.locked:
-                    return None, None
             else:
-                raw_png = portal.capture(target=None)
+                raw_png, acquired = self._read_oneshot_frame_guarded(portal, cancel_event=cancel_event, timeout=1.0)
+                if not acquired or raw_png is None:
+                    return None, None
             prep = prepare_vision_png(raw_png)
             return frame_signature(prep), prep
         except Exception:
@@ -3125,17 +3481,42 @@ class DesktopBackendAdapter:
                 pass
         return None
 
-    def _crop_around_cursor(self, cx: int, cy: int, *, cancel_event=None) -> dict[str, Any]:
+    def _crop_around_cursor(
+        self,
+        cx: int,
+        cy: int,
+        *,
+        max_frame_age_s: float = 4.0,
+        fresh: bool = False,
+        cancel_event=None,
+    ) -> dict[str, Any]:
         """Crop a compact 320x200 region around (cx, cy) ONLY when an authorized screen share is already active."""
         if ((self._screen_allowed is not None and not self._screen_allowed())
                 or self.portal_session is None or not getattr(self.portal_session, "active", False)):
             return {}
         try:
-            frame = self._acquire_authorized_raw_frame(fresh=False, cancel_event=cancel_event)
+            frame = self._acquire_authorized_raw_frame(
+                fresh=fresh,
+                max_frame_age_s=max_frame_age_s,
+                cancel_event=cancel_event,
+            )
         except Exception:
             return {}
         if not isinstance(frame, dict) or not frame.get("ok") or not frame.get("raw_bytes"):
             return {}
+        if frame.get("frame_age_s") is not None:
+            f_age_s = round(max(0.0, float(frame["frame_age_s"])), 3)
+        elif frame.get("frame_ts") is not None:
+            f_age_s = round(max(0.0, time.monotonic() - float(frame["frame_ts"])), 3)
+        else:
+            f_age_s = 0.0
+        f_is_stale = bool(frame.get("is_stale", f_age_s > max(0.2, float(max_frame_age_s or 4.0))))
+        f_captured_at = (
+            float(frame["captured_at"])
+            if frame.get("captured_at") is not None
+            else round(time.time() - f_age_s, 3)
+        )
+        f_verified = bool(frame.get("screen_verified", not f_is_stale))
         try:
             import base64
             import io
@@ -3185,9 +3566,21 @@ class DesktopBackendAdapter:
             "crop_bounds": [mx + lx0, my + ly0, box_w, box_h],
             "crop_image_data_url": data_url,
             "ocr_text": ocr_text,
+            "captured_at": f_captured_at,
+            "frame_age_s": f_age_s,
+            "is_stale": f_is_stale,
+            "screen_verified": f_verified,
+            "stale_refresh_attempted": bool(frame.get("stale_refresh_attempted", False)),
         }
 
-    def get_cursor_context(self, *, include_crop: bool = True, cancel_event=None) -> dict[str, Any]:
+    def get_cursor_context(
+        self,
+        *,
+        include_crop: bool = True,
+        max_frame_age_s: float = 4.0,
+        fresh: bool = False,
+        cancel_event=None,
+    ) -> dict[str, Any]:
         """Read physical Wayland mouse pointer coordinates, window under cursor, AT-SPI element, and optional crop.
 
         Strictly read-only (zero physical input, never opens a new KDE Portal consent dialog)."""
@@ -3197,23 +3590,36 @@ class DesktopBackendAdapter:
         try:
             pos = kwin_native.cursor_position()
         except kwin_native.LockedSession:
+            fb = self._build_fallback_guidance(failed_method="screen_capture", screen_sharing_active=False)
             return {
                 "ok": False,
                 "verified": False,
+                "screen_verified": False,
+                "captured_at": None,
+                "frame_age_s": None,
+                "is_stale": False,
                 "error": "session_locked",
+                **fb,
                 "summary": "Oturum kilitli olduğu için fare imleci konumu okunamadı.",
             }
         except (kwin_native.NativeUnavailable, TimeoutError, OSError, RuntimeError, ImportError) as exc:
+            fb = self._build_fallback_guidance(failed_method="screen_capture", screen_sharing_active=bool(getattr(self.portal_session, "active", False)))
             return {
                 "ok": False,
                 "verified": False,
+                "screen_verified": False,
+                "captured_at": None,
+                "frame_age_s": None,
+                "is_stale": False,
                 "error": str(exc)[:180],
+                **fb,
                 "summary": "KWin fiziksel fare imleci konumu okunamadı.",
             }
 
         cx, cy = int(pos["x"]), int(pos["y"])
         win = pos.get("window_under_cursor")
         active = pos.get("active_window")
+        obs_epoch = round(time.time(), 3)
 
         if isinstance(win, dict):
             is_sens, _cat = is_sensitive_or_financial_window(
@@ -3223,6 +3629,11 @@ class DesktopBackendAdapter:
                 return {
                     "ok": True,
                     "verified": True,
+                    "screen_verified": False,
+                    "captured_at": obs_epoch,
+                    "frame_age_s": None,
+                    "is_stale": False,
+                    "safe_alternatives": ["desktop.focused_window"],
                     "backend": "kwin_native",
                     "x": cx,
                     "y": cy,
@@ -3245,7 +3656,22 @@ class DesktopBackendAdapter:
                 }
 
         element = self._find_cursor_element(win, cx, cy, cancel_event=cancel_event)
-        crop_info = self._crop_around_cursor(cx, cy, cancel_event=cancel_event) if include_crop else {}
+        crop_info = (
+            self._crop_around_cursor(
+                cx,
+                cy,
+                max_frame_age_s=max_frame_age_s,
+                fresh=fresh,
+                cancel_event=cancel_event,
+            )
+            if include_crop
+            else {}
+        )
+        crop_included = bool(crop_info.get("crop_included", False))
+        crop_is_stale = bool(crop_info.get("is_stale", False)) if crop_included else False
+        crop_frame_age_s = crop_info.get("frame_age_s") if crop_included else None
+        crop_captured_at = crop_info.get("captured_at") if crop_included else obs_epoch
+        screen_verified = bool(crop_info.get("screen_verified", not crop_is_stale)) if crop_included else False
 
         bits = [f"Fiziksel fare imleci ({cx}, {cy}) konumunda."]
         if isinstance(win, dict):
@@ -3260,10 +3686,18 @@ class DesktopBackendAdapter:
             bits.append(f"Erişilebilirlik öğesi: {element.get('role') or 'öğe'} “{element.get('name') or '-'}”.")
         if crop_info.get("ocr_text"):
             bits.append(f"İmleç çevresi metin: “{crop_info['ocr_text'][:180]}”.")
+        if crop_is_stale:
+            bits.append(f"UYARI: Ekran karesi bayat ({crop_frame_age_s} sn); güncel görüntü doğrulanamadı.")
 
         result: dict[str, Any] = {
             "ok": True,
             "verified": True,
+            "screen_verified": screen_verified,
+            "a11y_verified": element is not None,
+            "window_verified": isinstance(win, dict) and bool(win),
+            "captured_at": crop_captured_at,
+            "frame_age_s": crop_frame_age_s,
+            "is_stale": crop_is_stale,
             "backend": "kwin_native",
             "x": cx,
             "y": cy,
@@ -3271,11 +3705,19 @@ class DesktopBackendAdapter:
             "window_under_cursor": win,
             "active_window": active,
             "element_under_cursor": element,
-            "crop_included": bool(crop_info.get("crop_included", False)),
+            "crop_included": crop_included,
             "ocr_text": str(crop_info.get("ocr_text") or ""),
             "duration_ms": pos.get("duration_ms", 0.0),
             "summary": " ".join(bits),
         }
+        if not screen_verified:
+            fb = self._build_fallback_guidance(
+                failed_method="screen_capture",
+                window=win if isinstance(win, dict) else (active if isinstance(active, dict) else {}),
+                screen_sharing_active=bool(getattr(self.portal_session, "active", False)),
+            )
+            result["safe_alternatives"] = fb["safe_alternatives"]
+            result["fallback_hint"] = fb["fallback_hint"]
         if crop_info.get("crop_bounds"):
             result["crop_bounds"] = crop_info["crop_bounds"]
         if crop_info.get("crop_image_data_url"):
@@ -4080,26 +4522,29 @@ class DesktopBackendAdapter:
             return {"verified": False, "shift_px": 0, "viewport_fraction": 0.0}
 
     def _grab_live_frame_raw(self, *, wait_after_seq: int | None = None, cancel_event=None) -> tuple[int, bytes | None]:
-        """Fast local frame grab from continuous PipeWire stream, or fallback single-shot read."""
+        """Fast local frame grab from shared continuous PipeWire buffer; never spawns a competing 2nd consumer."""
         portal = self.portal_session
         if portal is None or not getattr(portal, "active", False):
             return 0, None
+        live_stream = getattr(portal, "_live_stream", None)
         if hasattr(portal, "latest_frame"):
             live = portal.latest_frame(max_age_s=0.9, wait_after_seq=wait_after_seq, wait_timeout_s=0.32, cancel=cancel_event)
             if live is not None:
                 return int(live[0]), live[2]
-        # Fallback to one-shot read only when continuous stream isn't active
+            # Statik ekranda veya sayfa sonunda wait_after_seq zaman aşımına uğrarsa 2. tüketici açmak yerine
+            # paylaşılan tampondaki son geçerli kareyi oku.
+            if wait_after_seq is not None and not (cancel_event and cancel_event.is_set()):
+                live = portal.latest_frame(max_age_s=3.5, wait_after_seq=None, wait_timeout_s=0.15, cancel=cancel_event)
+                if live is not None:
+                    return int(live[0]), live[2]
+        # Canlı akış hâlâ etkin/tüketici tutuyorsa scroll/hızlı gözlem döngüsünde asla 2. PipeWireFrameReader.read() açma.
+        if live_stream is not None and (getattr(live_stream, "running", False) or getattr(live_stream, "has_active_consumer", False)):
+            return 0, None
+        # Fallback to one-shot read only when no continuous stream consumer is active (guarded).
         try:
-            if hasattr(portal, "frame_snapshot"):
-                fd, stream, serial, epoch = self._on_gui(portal.frame_snapshot)
-                try:
-                    raw = portal.frames.read(fd, stream, serial=serial, cancel=cancel_event)
-                finally:
-                    os.close(fd)
-                if portal.active and portal.generation == epoch and not portal.locked:
-                    return 0, raw
-            elif hasattr(portal, "capture"):
-                return 0, portal.capture(target=None)
+            raw, acquired = self._read_oneshot_frame_guarded(portal, cancel_event=cancel_event, timeout=1.0)
+            if acquired and raw is not None:
+                return 0, raw
         except Exception:
             pass
         return 0, None
@@ -4375,19 +4820,19 @@ class DesktopBackendAdapter:
             app_id=eff_app, cancel_event=cancel_event, text=f"{text}\n{html}" if html else text,
             expected_title_contains=expected_title_contains, guard_tab_drift=True,
         )
-        if (
-            isinstance(res, dict)
-            and res.get("ok")
-            and html
-            and self._is_multitab_browser(eff_app)
-            and ("style=" in html.casefold() or "<img" in html.casefold())
-        ):
-            res["format_transfer_hint"] = (
-                "Tarayıcı zengin metin editörleri yapıştırılan HTML içindeki `style=\"color:...\"` veya `width=...` "
-                "özniteliklerini güvenlik temizleyicisiyle silebilir. Önizlemede renk ve görsel boyutlarının "
-                "gerçekten korunduğunu doğrula; korunduysa devam et, silindiyse editörün kendi biçimlendirme "
-                "yöntemine (BBCode/Markdown/araç çubuğu) geç."
-            )
+        if isinstance(res, dict):
+            if res.get("ok") and self._is_multitab_browser(eff_app) and self._is_rich_editor_payload(text, html):
+                hint = (
+                    "Tarayıcı zengin metin editörleri yapıştırılan HTML/biçimlendirme içindeki renk (`style=\"color:...\"`), "
+                    "görsel boyutu veya kaynak bağlantısı özniteliklerini güvenlik temizleyicisiyle silebilir. "
+                    "Önizlemede renk, görsel ve kaynak bağlantılarının gerçekten korunduğunu doğrula; silindiyse "
+                    "aynı yapıştırmayı tekrarlama, editörün kendi biçimlendirme/kaynak moduna (BBCode/Markdown/araç çubuğu) geç."
+                )
+                res["format_transfer_hint"] = hint
+                res.setdefault("fallback_hint", hint)
+                res.setdefault("safe_alternatives", ["desktop.capture_screen", "desktop.inspect_region", "desktop.press_key", "browser.aria_snapshot"])
+            elif not res.get("ok") and "fallback_hint" not in res:
+                res.update(self._build_fallback_guidance(failed_method="editor_input", app_id=eff_app))
         return res
 
     def _resolve_safe_image_transfer_path(self, *, path: str, workspace_root: str, file_service) -> Path:
@@ -4528,6 +4973,15 @@ class DesktopBackendAdapter:
                 "kabul etmiyorsa aynı Ctrl+V işlemini tekrarlama; yerel dosya yükleme (`browser.upload_file` / "
                 "`desktop.file_dialog_select`) veya kullanıcı izniyle desteklenen URL yerleştirme yoluna geç."
             )
+            res.setdefault("fallback_hint", res["verification_hint"])
+            res.setdefault("safe_alternatives", ["desktop.capture_screen", "desktop.file_dialog_select", "browser.upload_file"])
+        elif isinstance(res, dict) and not res.get("ok"):
+            res.setdefault("safe_alternatives", ["desktop.file_dialog_select", "browser.upload_file", "desktop.capture_screen"])
+            res.setdefault(
+                "fallback_hint",
+                "Panodan görsel yapıştırma tamamlanamadı; aynı Ctrl+V denemesini tekrarlamak yerine "
+                "dosya yükleme penceresi (`desktop.file_dialog_select`) veya tarayıcı dosya yükleme (`browser.upload_file`) yoluna geç.",
+            )
         return res
 
     _ALLOWED_SHOWCASE_PAGES: frozenset[str] = frozenset({
@@ -4627,8 +5081,15 @@ class DesktopBackendAdapter:
                     "error": f"Tehlikeli sistem kısayolu ({key}) fiziksel klavye ile gönderilemez."}
         from .clipboard import is_copy_key, is_paste_key
         if is_paste_key(key) and self._copy_mark and time.monotonic() - self._copy_mark["at"] < 180.0 and not self.own_copy_ready():
-            return {"ok": False, "verified": False, "input_sent": False, "blocked_by_policy": True,
-                    "error": "Kopyalama gerçekleşmemiş; panoda hâlâ kullanıcının kendi içeriği var, yapıştırılmadı. Metni doğrudan yaz."}
+            return {
+                "ok": False,
+                "verified": False,
+                "input_sent": False,
+                "blocked_by_policy": True,
+                "safe_alternatives": ["desktop.type_text", "desktop.set_value"],
+                "fallback_hint": "Kullanıcının panosunu korumak için Ctrl+V engellendi; metni doğrudan `desktop.type_text` ile yaz.",
+                "error": "Kopyalama gerçekleşmemiş; panoda hâlâ kullanıcının kendi içeriği var, yapıştırılmadı. Metni doğrudan yaz.",
+            }
         eff_app = self._resolve_target_app(app_id)
         before = {}
         post = {}

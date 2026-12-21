@@ -1,5 +1,6 @@
 """Permission-bound Wayland sessions. No X11 fallback or implicit screen/model upload."""
 import base64,ctypes,math,os,re,subprocess,threading,time,uuid,struct,selectors
+from contextlib import contextmanager
 from pathlib import Path
 from PySide6.QtCore import QObject,Signal,Slot,QTimer,SLOT,Property,ClassInfo,QMetaType
 from ..security import Mode,PolicyError,require_normal_user
@@ -215,6 +216,13 @@ class PipeWireFrameReader:
 def _detect_high_gpu_or_gaming_load() -> bool:
  """Hafif (<2 ms, sıfır alt süreç) oyun veya yüksek GPU yükü algılayıcısı."""
  try:
+  from ..workload_state import is_gaming_active, is_high_gpu_load
+  if is_high_gpu_load(threshold=60) or is_gaming_active():
+   return True
+  return False
+ except Exception:
+  pass
+ try:
   from ..agent.guardian_scan_cache import _detect_gaming_and_heavy_fast, read_gpu_busy_percent
   games, _heavy = _detect_gaming_and_heavy_fast()
   if games:
@@ -234,9 +242,13 @@ class LivePipeWireStream:
  never uploaded automatically). Immediately terminates the GStreamer child and
  wipes the RAM buffer when stop() is called.
 
- Under active gaming or high GPU load (>=60% GPU busy or sustained >45 Hz compositor damage),
- automatically suspends the continuous 12 FPS + change-channel child so KWin restores direct
- scanout (near-zero FPS impact) and serves explicit frame reads via bounded on-demand single JPEG.
+ Under active gaming or high GPU load (>=60% GPU busy), automatically suspends the
+ continuous 12 FPS + change-channel child so KWin restores direct scanout (near-zero FPS
+ impact) and serves explicit frame reads via bounded on-demand single JPEG.
+
+ Single-consumer invariant: never runs two concurrent ``pipewiresrc`` consumers against
+ the same authorized ``self._source_fd``. Continuous and on-demand GStreamer children
+ are strictly serialized with ``self._consumer_lock``.
  """
 
  # Change channel: damage-driven, downscaled GRAY8 frames for sub-millisecond change detection.
@@ -261,13 +273,15 @@ class LivePipeWireStream:
   self._last_read_mono=time.monotonic()
   self._idle_paused=False
   self._adaptive_ondemand=False
+  self._ondemand_active=False
+  self._active_consumer=''
+  self._pause_requested=False
   self._load_cache_ts=0.0
   self._load_cache_val=False
   self._proc_scan_ts=0.0
   self._proc_scan_val=False
-  self._fast_change_streak=0
-  self._burst_high_rate_until=0.0
-  self._ondemand_lock=threading.Lock()
+  self._consumer_lock=threading.Lock()
+  self._ondemand_lock=self._consumer_lock
   self._seq=0
   self._running=False
   self._process=None
@@ -282,12 +296,10 @@ class LivePipeWireStream:
    self.start()
 
  def _high_load_active(self, *, force: bool = False) -> bool:
-  """Oyun, >=%60 GPU yükü veya sürekli >45 Hz ekran yenileme akışı etkin mi?"""
+  """Gerçek oyun modu veya >=%60 GPU yükü etkin mi? Normal kaydırma/tarayıcı etkileşimi bunu tetiklemez."""
   if not self._adaptive_load:
    return False
   now = time.monotonic()
-  if now < self._burst_high_rate_until:
-   return True
   if callable(self._load_checker):
    if not force and (now - self._load_cache_ts) < 2.0:
     return self._load_cache_val
@@ -303,111 +315,228 @@ class LivePipeWireStream:
    return self._load_cache_val
   val = False
   try:
-   from ..agent.guardian_scan_cache import _detect_gaming_and_heavy_fast, read_gpu_busy_percent
-   gpu = read_gpu_busy_percent()
-   if gpu is not None and gpu >= 60.0:
+   from ..workload_state import is_gaming_active, is_high_gpu_load
+   if is_high_gpu_load(threshold=60, force=force):
     val = True
    elif force or (now - self._proc_scan_ts) >= 2.0:
-    games, _heavy = _detect_gaming_and_heavy_fast()
     self._proc_scan_ts = now
-    self._proc_scan_val = bool(games)
+    self._proc_scan_val = bool(is_gaming_active(force=force))
     val = self._proc_scan_val
    else:
     val = self._proc_scan_val
   except Exception:
-   val = False
+   try:
+    from ..agent.guardian_scan_cache import _detect_gaming_and_heavy_fast, read_gpu_busy_percent
+    gpu = read_gpu_busy_percent()
+    if gpu is not None and gpu >= 60.0:
+     val = True
+    elif force or (now - self._proc_scan_ts) >= 2.0:
+     games, _heavy = _detect_gaming_and_heavy_fast()
+     self._proc_scan_ts = now
+     self._proc_scan_val = bool(games)
+     val = self._proc_scan_val
+    else:
+     val = self._proc_scan_val
+   except Exception:
+    val = False
   self._load_cache_ts = now
   self._load_cache_val = val
   return val
+
+ def _acquire_consumer_slot(self, owner: str, *, timeout: float = 2.0, adaptive_ondemand: bool = False) -> bool:
+  """Deadlock-free tekil PipeWire tüketici sahipliği al; çalışan sürekli tüketici varsa kesin sonlandır."""
+  deadline = time.monotonic() + max(0.2, float(timeout))
+  with self._lock:
+   self._pause_requested = True
+   self._idle_paused = True
+   if adaptive_ondemand:
+    self._adaptive_ondemand = True
+   self._running = False
+   self._change = b''
+   self._change_ts = 0.0
+   proc = self._process
+   self._cond.notify_all()
+  if proc is not None:
+   self._terminate_proc(proc)
+  while True:
+   proc_to_kill = None
+   with self._lock:
+    cur_proc = self._process
+    proc_alive = False
+    if cur_proc is not None:
+     try:
+      proc_alive = cur_proc.poll() is None
+     except Exception:
+      proc_alive = True
+     if not proc_alive:
+      self._process = None
+    if self._active_consumer == '' and not proc_alive:
+     self._active_consumer = owner
+     if owner == 'ondemand':
+      self._ondemand_active = True
+     self._pause_requested = False
+     self._cond.notify_all()
+     return True
+    if proc_alive and self._active_consumer in ('', 'continuous'):
+     proc_to_kill = cur_proc
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+     self._pause_requested = False
+     self._cond.notify_all()
+     return False
+    if proc_to_kill is None:
+     self._cond.wait(timeout=min(0.05, rem))
+     continue
+   self._terminate_proc(proc_to_kill)
+
+ def _release_consumer_slot(self, owner: str) -> None:
+  with self._lock:
+   if self._active_consumer == owner:
+    self._active_consumer = ''
+   if owner == 'ondemand':
+    self._ondemand_active = False
+   self._pause_requested = False
+   self._cond.notify_all()
+
+ def _stop_continuous_locked(self, *, timeout: float = 2.0, adaptive_ondemand: bool = False) -> bool:
+  """Sürekli çalışan PipeWire alt sürecini deadlock olmadan kesin sonlandırıp serbest bırakır."""
+  if not self._acquire_consumer_slot('stop_continuous', timeout=timeout, adaptive_ondemand=adaptive_ondemand):
+   return False
+  self._release_consumer_slot('stop_continuous')
+  thread = self._thread
+  if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+   thread.join(timeout=min(0.4, max(0.05, float(timeout) * 0.25)))
+  with self._lock:
+   proc_alive = self._process is not None and (getattr(self._process, 'poll', lambda: 0)() is None)
+   if not proc_alive:
+    self._process = None
+   return not proc_alive and self._active_consumer == ''
+
+ @contextmanager
+ def exclusive_consumer(self, *, timeout: float = 2.0):
+  """Harici one-shot okuma boyunca aynı PipeWire fd üzerinde başka tüketici açılmasını kesin engeller."""
+  acquired = self._acquire_consumer_slot('external', timeout=timeout, adaptive_ondemand=False)
+  try:
+   yield acquired
+  finally:
+   if acquired:
+    self._release_consumer_slot('external')
+
+ def suspend_continuous(self, *, timeout: float = 2.0) -> bool:
+  """Harici one-shot okuma veya kurtarma öncesinde sürekli PipeWire tüketicisini güvenle durdur."""
+  return self._stop_continuous_locked(timeout=timeout, adaptive_ondemand=False)
+
+ @property
+ def has_active_consumer(self) -> bool:
+  """Aynı PipeWire fd üzerinde şu an çalışan sürekli, on-demand veya harici tüketici var mı?"""
+  with self._lock:
+   if self._active_consumer or self._ondemand_active:
+    return True
+   proc = self._process
+   if proc is not None:
+    try:
+     if proc.poll() is None:
+      return True
+    except Exception:
+     return True
+   thread = self._thread
+   if thread is not None and thread.is_alive() and self._running:
+    return True
+   return False
 
  def _capture_single_jpeg_ondemand(self, *, cancel=None):
   """Oyun/yüksek GPU yükünde sürekli PipeWire akışı açmadan tek bir JPEG karesi okuyup bağlantıyı anında bırakır."""
   if self._stop_event.is_set() or self._source_fd < 0 or not Path(self._binary).is_file():
    return None
-  with self._ondemand_lock:
+  if cancel is not None and cancel.is_set():
+   return None
+  # Tek aktif PipeWire tüketicisi değişmezi: on-demand açılmadan önce sürekli alt süreç kesin sonlandırılır.
+  if not self._acquire_consumer_slot('ondemand', timeout=2.0, adaptive_ondemand=True):
+   return None
+  dup_fd = -1
+  proc = None
+  try:
    if self._stop_event.is_set() or (cancel is not None and cancel.is_set()):
     return None
-   dup_fd = -1
-   proc = None
+   dup_fd = os.dup(self._source_fd)
+   os.set_inheritable(dup_fd, True)
+   target = (
+    f'target-object={self._serial}'
+    if isinstance(self._serial, (int, str)) and re.fullmatch(r'[0-9]{1,20}', str(self._serial))
+    else f'path={self._node}'
+   )
+   cmd = [
+    self._binary, '-q', '-e',
+    'pipewiresrc', f'fd={dup_fd}', target, 'always-copy=true',
+    'keepalive-time=100', 'resend-last=true', 'num-buffers=1',
+    '!', 'videoconvert',
+    '!', 'avenc_mjpeg', 'pass=quant', 'quantizer=4',
+    '!', 'fdsink', 'fd=1',
+   ]
+   env = {k: v for k, v in os.environ.items() if k in ('PATH', 'HOME', 'XDG_RUNTIME_DIR', 'PIPEWIRE_REMOTE', 'WAYLAND_DISPLAY', 'DISPLAY')}
+   proc = subprocess.Popen(
+    cmd,
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.DEVNULL,
+    env=env,
+    pass_fds=(dup_fd,),
+   )
    try:
-    dup_fd = os.dup(self._source_fd)
-    os.set_inheritable(dup_fd, True)
-    target = (
-     f'target-object={self._serial}'
-     if isinstance(self._serial, (int, str)) and re.fullmatch(r'[0-9]{1,20}', str(self._serial))
-     else f'path={self._node}'
-    )
-    cmd = [
-     self._binary, '-q', '-e',
-     'pipewiresrc', f'fd={dup_fd}', target, 'always-copy=true',
-     'keepalive-time=100', 'resend-last=true', 'num-buffers=1',
-     '!', 'videoconvert',
-     '!', 'avenc_mjpeg', 'pass=quant', 'quantizer=4',
-     '!', 'fdsink', 'fd=1',
-    ]
-    env = {k: v for k, v in os.environ.items() if k in ('PATH', 'HOME', 'XDG_RUNTIME_DIR', 'PIPEWIRE_REMOTE', 'WAYLAND_DISPLAY', 'DISPLAY')}
-    proc = subprocess.Popen(
-     cmd,
-     stdin=subprocess.DEVNULL,
-     stdout=subprocess.PIPE,
-     stderr=subprocess.DEVNULL,
-     env=env,
-     pass_fds=(dup_fd,),
-    )
+    os.close(dup_fd)
+   except OSError:
+    pass
+   dup_fd = -1
+   buf = bytearray()
+   deadline = time.monotonic() + 3.0
+   fd_no = proc.stdout.fileno()
+   with selectors.DefaultSelector() as selector:
+    selector.register(proc.stdout, selectors.EVENT_READ)
+    while not self._stop_event.is_set():
+     if cancel is not None and cancel.is_set():
+      return None
+     rem = deadline - time.monotonic()
+     if rem <= 0:
+      break
+     if not selector.select(min(0.05, rem)):
+      if proc.poll() is not None:
+       break
+      continue
+     chunk = os.read(fd_no, 65536)
+     if not chunk:
+      break
+     buf.extend(chunk)
+     if len(buf) > 8_000_000:
+      return None
+     soi_idx = buf.find(b'\xff\xd8')
+     if soi_idx >= 0 and buf.find(b'\xff\xd9', soi_idx + 2) >= 0:
+      deadline = min(deadline, time.monotonic() + 0.04)
+   soi = buf.find(b'\xff\xd8')
+   eoi = buf.find(b'\xff\xd9', soi + 2) if soi >= 0 else -1
+   if soi < 0 or eoi < 0:
+    return None
+   frame = bytes(buf[soi:eoi + 2])
+   if not (128 <= len(frame) <= 8_000_000):
+    return None
+   now = time.monotonic()
+   with self._lock:
+    if self._stop_event.is_set():
+     return None
+    self._frame = frame
+    self._frame_ts = now
+    self._seq += 1
+    self._cond.notify_all()
+    return (self._seq, self._frame_ts, self._frame)
+  except Exception:
+   return None
+  finally:
+   if dup_fd >= 0:
     try:
      os.close(dup_fd)
     except OSError:
      pass
-    dup_fd = -1
-    buf = bytearray()
-    deadline = time.monotonic() + 3.0
-    fd_no = proc.stdout.fileno()
-    with selectors.DefaultSelector() as selector:
-     selector.register(proc.stdout, selectors.EVENT_READ)
-     while not self._stop_event.is_set():
-      if cancel is not None and cancel.is_set():
-       return None
-      rem = deadline - time.monotonic()
-      if rem <= 0:
-       break
-      if not selector.select(min(0.05, rem)):
-       if proc.poll() is not None:
-        break
-       continue
-      chunk = os.read(fd_no, 65536)
-      if not chunk:
-       break
-      buf.extend(chunk)
-      if len(buf) > 8_000_000:
-       return None
-      soi_idx = buf.find(b'\xff\xd8')
-      if soi_idx >= 0 and buf.find(b'\xff\xd9', soi_idx + 2) >= 0:
-       deadline = min(deadline, time.monotonic() + 0.04)
-    soi = buf.find(b'\xff\xd8')
-    eoi = buf.find(b'\xff\xd9', soi + 2) if soi >= 0 else -1
-    if soi < 0 or eoi < 0:
-     return None
-    frame = bytes(buf[soi:eoi + 2])
-    if not (128 <= len(frame) <= 8_000_000):
-     return None
-    now = time.monotonic()
-    with self._lock:
-     if self._stop_event.is_set():
-      return None
-     self._frame = frame
-     self._frame_ts = now
-     self._seq += 1
-     self._cond.notify_all()
-     return (self._seq, self._frame_ts, self._frame)
-   except Exception:
-    return None
-   finally:
-    if dup_fd >= 0:
-     try:
-      os.close(dup_fd)
-     except OSError:
-      pass
-    self._terminate_proc(proc)
+   self._terminate_proc(proc)
+   self._release_consumer_slot('ondemand')
 
  @property
  def seq(self):
@@ -428,7 +557,7 @@ class LivePipeWireStream:
   with self._lock:
    if self._thread is not None and self._thread.is_alive():
     return
-   if self._stop_event.is_set():
+   if self._stop_event.is_set() or self._pause_requested or self._active_consumer:
     return
    self._idle_paused=False
    self._last_read_mono=time.monotonic()
@@ -486,13 +615,6 @@ class LivePipeWireStream:
        self._change_gap=gap
        self._change_ts=now
        self._change_seq+=1
-       if self._adaptive_load and 0.0 < gap < 0.022:
-        self._fast_change_streak += 1
-        if self._fast_change_streak >= 14:
-         self._burst_high_rate_until = now + 5.0
-         self._fast_change_streak = 0
-       else:
-        self._fast_change_streak = 0
        self._cond.notify_all()
   except OSError:
    pass
@@ -554,12 +676,18 @@ class LivePipeWireStream:
  def _run_once(self,*,y444=True):
   proc=None
   dup_fd=-1
+  slot_acquired=False
   try:
    if self._process_factory is None and self._high_load_active():
     with self._lock:
      self._idle_paused = True
      self._adaptive_ondemand = True
     return
+   with self._lock:
+    if self._stop_event.is_set() or self._idle_paused or self._pause_requested or self._active_consumer:
+     return
+    self._active_consumer='continuous'
+    slot_acquired=True
    if self._process_factory is not None:
     proc=self._process_factory(self._source_fd,self._node,self._fps)
    else:
@@ -599,8 +727,9 @@ class LivePipeWireStream:
     with self._lock:
      self._dup_fd=-1
    with self._lock:
-    if self._stop_event.is_set():
+    if self._stop_event.is_set() or self._idle_paused or self._pause_requested:
      self._terminate_proc(proc)
+     proc=None
      return
     self._process=proc
    stdout=getattr(proc,'stdout',None)
@@ -616,6 +745,8 @@ class LivePipeWireStream:
      selector.register(stdout,selectors.EVENT_READ)
      last_load_probe = time.monotonic()
      while not self._stop_event.is_set():
+      if self._idle_paused or self._pause_requested:
+       break
       now_loop = time.monotonic()
       if self._process_factory is None and (now_loop - last_load_probe) >= 0.5:
        last_load_probe = now_loop
@@ -643,7 +774,7 @@ class LivePipeWireStream:
        break
       self._consume_bytes(buf,chunk)
    else:
-    while not self._stop_event.is_set():
+    while not self._stop_event.is_set() and not self._idle_paused and not self._pause_requested:
      chunk=stdout.read(65536)
      if not chunk:
       break
@@ -658,6 +789,9 @@ class LivePipeWireStream:
    with self._lock:
     self._process=None
     self._dup_fd=-1
+    if slot_acquired and self._active_consumer == 'continuous':
+     self._active_consumer=''
+    self._cond.notify_all()
 
  def _consume_bytes(self,buf,chunk):
   buf.extend(chunk)
@@ -760,7 +894,7 @@ class LivePipeWireStream:
   with self._lock:
    self._last_read_mono=time.monotonic()
    self._adaptive_ondemand=False
-   need_wake=bool(self._idle_paused and not self._stop_event.is_set())
+   need_wake=bool(self._idle_paused and not self._stop_event.is_set() and not self._active_consumer and not self._pause_requested)
   if need_wake:
    self.start()
    wait_timeout_s=max(float(wait_timeout_s or 0.45),1.2)
@@ -807,27 +941,27 @@ class LivePipeWireStream:
    os.fstat(self._source_fd)
   except OSError:
    return False
-  with self._lock:
-   proc = self._process
-   self._process = None
-   self._frame = b''
-   self._frame_ts = 0.0
-   self._change = b''
-   self._change_ts = 0.0
-   self._running = False
-   self._idle_paused = False
-   self._last_read_mono = time.monotonic()
-   self._cond.notify_all()
-  self._terminate_proc(proc)
-  thread = self._thread
-  if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-   thread.join(timeout=1.0)
+  if not self._acquire_consumer_slot('recover', timeout=1.5, adaptive_ondemand=False):
+   return False
+  try:
+   with self._lock:
+    self._frame = b''
+    self._frame_ts = 0.0
+    self._change = b''
+    self._change_ts = 0.0
+    self._idle_paused = False
+    self._adaptive_ondemand = False
+    self._last_read_mono = time.monotonic()
+    self._cond.notify_all()
+  finally:
+   self._release_consumer_slot('recover')
   self.start()
   return True
 
  def stop(self):
   self._stop_event.set()
   with self._lock:
+   self._pause_requested=True
    proc=self._process
    self._frame=b''
    self._frame_ts=0.0
@@ -840,7 +974,10 @@ class LivePipeWireStream:
   thread=self._thread
   if thread is not None and thread.is_alive() and thread is not threading.current_thread():
    thread.join(timeout=1.5)
+  deadline=time.monotonic()+1.5
   with self._lock:
+   while self._active_consumer and time.monotonic()<deadline:
+    self._cond.wait(timeout=0.05)
    self._frame=b''
    self._frame_ts=0.0
    self._seq=0
@@ -920,40 +1057,37 @@ class PortalSession(QObject):
   self.frameReady.emit(frame);return frame
  @Slot()
  def recover(self):
-  """Restart a stalled or exited PipeWire child process using the existing authorized Portal fd (with backoff)."""
-  if self._stop_event.is_set() or self._source_fd < 0:
+  """Verify or refresh the active Portal session's PipeWire fd without requesting new user consent."""
+  if not self.active or self.locked or not self.streams:
    return False
-  now_m = time.monotonic()
-  last_rec = float(getattr(self, '_last_recover_mono', 0.0) or 0.0)
-  attempts = int(getattr(self, '_recover_attempts', 0) or 0)
-  if now_m - last_rec > 30.0:
-   attempts = 0
-  min_gap = min(8.0, 0.5 * (2 ** min(attempts, 4))) if attempts > 0 else 0.0
-  if min_gap > 0.0 and (now_m - last_rec) < min_gap:
+  if self.transport is not None and hasattr(self.transport, 'reopen_pipewire_remote') and self.handle:
+   try:
+    new_fd = int(self.transport.reopen_pipewire_remote(self.handle))
+   except Exception:
+    new_fd = -1
+   if new_fd >= 0:
+    try:
+     os.fstat(new_fd)
+    except OSError:
+     try:os.close(new_fd)
+     except OSError:pass
+     new_fd = -1
+   if new_fd >= 0:
+    old_fd = self.fd
+    self.fd = new_fd
+    if hasattr(self.transport, 'fd') and getattr(self.transport, 'fd', -1) == old_fd:
+     self.transport.fd = new_fd
+    if old_fd >= 0 and old_fd != new_fd:
+     try:os.close(old_fd)
+     except OSError:pass
+    return True
+  if self.fd < 0:
    return False
-  self._last_recover_mono = now_m
-  self._recover_attempts = attempts + 1
   try:
-   os.fstat(self._source_fd)
+   os.fstat(self.fd)
+   return True
   except OSError:
    return False
-  with self._lock:
-   proc = self._process
-   self._process = None
-   self._frame = b''
-   self._frame_ts = 0.0
-   self._change = b''
-   self._change_ts = 0.0
-   self._running = False
-   self._idle_paused = False
-   self._last_read_mono = time.monotonic()
-   self._cond.notify_all()
-  self._terminate_proc(proc)
-  thread = self._thread
-  if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-   thread.join(timeout=1.0)
-  self.start()
-  return True
 
  def stop(self):
   self.generation+=1;self.timer.stop();self.active=False;self.pending=False
@@ -1051,6 +1185,31 @@ class QtPortalTransport(QObject):
  @Slot()
  def closed(self):
   if self.lock_callback:self.lock_callback()
+ def reopen_pipewire_remote(self,session_handle='',*,timeout_ms=3000):
+  """Open a fresh PipeWire remote fd on an already-authorized active Portal session (no user dialog)."""
+  from PySide6.QtDBus import QDBus,QDBusMessage,QDBusObjectPath
+  handle=str(session_handle or self.session or '')
+  if not handle.startswith('/org/freedesktop/portal/desktop/session/'):
+   self.last_error='ScreenCast.OpenPipeWireRemote: geçerli aktif portal oturumu yok.'
+   return -1
+  msg=QDBusMessage.createMethodCall(self.SERVICE,self.PATH,self.SCREEN,'OpenPipeWireRemote')
+  msg.setArguments([QDBusObjectPath(handle),{}])
+  reply=self.bus.call(msg,QDBus.CallMode.Block,max(500,int(timeout_ms or 3000)))
+  if reply.type()==QDBusMessage.MessageType.ErrorMessage:
+   from ..diagnostics import sanitize
+   self.last_error=self.SCREEN+'.OpenPipeWireRemote: '+sanitize(reply.errorName()+' '+reply.errorMessage())
+   return -1
+  args=reply.arguments() if hasattr(reply,'arguments') else []
+  if not args or not hasattr(args[0],'fileDescriptor'):
+   self.last_error=self.SCREEN+'.OpenPipeWireRemote: geçerli dosya tanıtıcısı dönmedi.'
+   return -1
+  try:
+   new_fd=os.dup(args[0].fileDescriptor())
+   os.fstat(new_fd)
+   return new_fd
+  except OSError as exc:
+   self.last_error=self.SCREEN+f'.OpenPipeWireRemote: fd kopyalanamadı ({exc}).'
+   return -1
  def pointer(self,handle,node,x,y):
   from PySide6.QtDBus import QDBusObjectPath
   self.call(self.REMOTE,'NotifyPointerMotionAbsolute',[QDBusObjectPath(handle),{},node,x,y],lambda result:self.closed() if result is None else None)

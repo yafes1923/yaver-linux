@@ -14,6 +14,8 @@ Behavior:
   or closed. Switching Advice -> Root NEVER silently escalates an observation-only session.
 """
 import base64
+from contextlib import contextmanager
+import logging
 import os
 import re
 import subprocess
@@ -25,6 +27,8 @@ from PySide6.QtQuick import QQuickImageProvider
 
 from .portal import LivePipeWireStream, PipeWireFrameReader, PortalSession, QtPortalTransport, prepare_vision_image, prepare_vision_png, unpack_dbus
 from ..security import Mode, PolicyError
+
+logger = logging.getLogger(__name__)
 
 
 def detect_connected_monitors() -> list[dict]:
@@ -409,6 +413,24 @@ class ScreenCastTransport(QtPortalTransport):
 LIVE_FPS = 12
 
 
+@contextmanager
+def _exclusive_live_consumer(live_stream, *, timeout: float = 1.5):
+    """Tek aktif PipeWire tüketicisi değişmezi: one-shot okuma süresince sürekli tüketiciyi kilitleyip serbest bırak."""
+    if live_stream is None:
+        yield True
+        return
+    exclusive = getattr(live_stream, 'exclusive_consumer', None)
+    if callable(exclusive):
+        with exclusive(timeout=timeout) as acquired:
+            yield bool(acquired)
+        return
+    if getattr(live_stream, 'has_active_consumer', False):
+        suspend = getattr(live_stream, 'suspend_continuous', None)
+        yield bool(callable(suspend) and suspend(timeout=timeout))
+        return
+    yield True
+
+
 class FrameJob(QThread):
     result = Signal(int, dict)
 
@@ -440,22 +462,28 @@ class FrameJob(QThread):
                         'frame_age_ms': round(max(0.0, (_t.monotonic() - ts_mono) * 1000.0), 1),
                     }
             if frame is None:
-                serial = self.stream[1].get('pipewire-serial')
-                frame = self.reader.read(self.fd, self.stream[0], serial=serial, cancel=self.cancelled)
-                frame_meta = {'stream_mode': 'oneshot_pipewire', 'frame_age_ms': 0.0}
+                # Tek aktif PipeWire tüketicisi değişmezi: canlı akış açıkken eşzamanlı one-shot okuma açma.
+                with _exclusive_live_consumer(self.live_stream, timeout=1.5) as can_oneshot:
+                    if not can_oneshot:
+                        raise PolicyError('Canlı PipeWire akışı meşgul; ikinci tüketici açılmadı.')
+                    serial = self.stream[1].get('pipewire-serial')
+                    frame = self.reader.read(self.fd, self.stream[0], serial=serial, cancel=self.cancelled)
+                    frame_meta = {'stream_mode': 'oneshot_pipewire', 'frame_age_ms': 0.0}
             if not self.cancelled.is_set():
                 # Validate frame health (detect black/blank/corrupt frames) and retry once via fresh oneshot read
                 from ..agent.visual_perception import analyze_frame_health
                 health = analyze_frame_health(frame)
                 if not health.get('healthy', True) and frame_meta.get('stream_mode') == 'continuous_pipewire_buffer':
                     try:
-                        serial = self.stream[1].get('pipewire-serial')
-                        retry_frame = self.reader.read(self.fd, self.stream[0], serial=serial, cancel=self.cancelled)
-                        retry_health = analyze_frame_health(retry_frame)
-                        if retry_health.get('healthy', False):
-                            frame = retry_frame
-                            health = retry_health
-                            frame_meta = {'stream_mode': 'oneshot_recovery', 'frame_age_ms': 0.0}
+                        with _exclusive_live_consumer(self.live_stream, timeout=1.5) as can_retry:
+                            if can_retry:
+                                serial = self.stream[1].get('pipewire-serial')
+                                retry_frame = self.reader.read(self.fd, self.stream[0], serial=serial, cancel=self.cancelled)
+                                retry_health = analyze_frame_health(retry_frame)
+                                if retry_health.get('healthy', False):
+                                    frame = retry_frame
+                                    health = retry_health
+                                    frame_meta = {'stream_mode': 'oneshot_recovery', 'frame_age_ms': 0.0}
                     except Exception:
                         pass
                 prepared = prepare_vision_image(frame, detail='balanced')
@@ -495,6 +523,8 @@ class ScreenShareSession(PortalSession):
         self.stream_health = 'inactive'
         self.last_frame_ts = 0.0
         self.last_frame_error = ''
+        self.last_recovery_detail = ''
+        self._recover_lock = threading.Lock()
         self._warmReady.connect(self._on_warm_ready)
 
     def has_saved_restore_token(self, mode=Mode.ROOT) -> bool:
@@ -682,7 +712,9 @@ class ScreenShareSession(PortalSession):
                     if got is not None:
                         raw = got[2]
                 if raw is None:
-                    raw = reader.read(dup_fd, stream_node, serial=serial)
+                    with _exclusive_live_consumer(live_ref, timeout=1.5) as can_oneshot:
+                        if can_oneshot:
+                            raw = reader.read(dup_fd, stream_node, serial=serial)
                 if raw:
                     from ..agent.visual_perception import analyze_frame_health
                     h = analyze_frame_health(raw)
@@ -733,12 +765,129 @@ class ScreenShareSession(PortalSession):
             self.last_frame_error = error
         self.visionReadyChanged.emit()
 
+    def _reopen_pipewire_fd(self) -> tuple[int, str]:
+        """Aktif Portal oturumu üzerinden yeni izin penceresi açmadan ScreenCast.OpenPipeWireRemote ile taze fd al."""
+        if not self.handle or not str(self.handle).startswith('/org/freedesktop/portal/desktop/session/'):
+            return -1, 'geçerli aktif Portal oturum yolu yok'
+        if self.transport is None or not hasattr(self.transport, 'reopen_pipewire_remote'):
+            return -1, 'Portal taşıyıcısı OpenPipeWireRemote yenilemesini desteklemiyor'
+        try:
+            new_fd = int(self.transport.reopen_pipewire_remote(self.handle))
+        except Exception as exc:
+            return -1, f'OpenPipeWireRemote çağrısı hata verdi: {exc}'
+        if new_fd < 0:
+            err = str(getattr(self.transport, 'last_error', '') or 'OpenPipeWireRemote geçerli fd döndürmedi')
+            return -1, err
+        try:
+            os.fstat(new_fd)
+        except OSError as exc:
+            try:
+                os.close(new_fd)
+            except OSError:
+                pass
+            return -1, f'OpenPipeWireRemote dönen fd doğrulanamadı: {exc}'
+        return new_fd, ''
+
     def recover_stream(self) -> bool:
         """Attempt bounded local PipeWire stream recovery preserving valid Portal permissions."""
-        if not self.active or self.locked or self.fd < 0 or not self.streams:
+        with self._recover_lock:
+            return self._recover_stream_locked()
+
+    def _recover_stream_locked(self) -> bool:
+        if not self.active or self.locked or not self.streams:
             self.frame_verified = False
             self.stream_health = 'broken'
+            self.last_recovery_detail = 'inactive_or_locked_session'
             self.last_frame_error = 'Etkin PipeWire oturumu bulunamadı; yeniden izin gerekiyor.'
+            self.visionReadyChanged.emit()
+            return False
+        self.stream_health = 'recovering'
+        self.last_recovery_detail = ''
+        self.visionReadyChanged.emit()
+        live = getattr(self, '_live_stream', None)
+
+        # 1) Mevcut aktif Portal oturumu (self.handle) üzerinden YENİ izin penceresi açmadan
+        #    ScreenCast.OpenPipeWireRemote ile taze PipeWire fd yenile.
+        new_fd, reopen_err = self._reopen_pipewire_fd()
+        if new_fd >= 0:
+            if live is not None:
+                try:
+                    live.stop()
+                except Exception:
+                    pass
+                self._live_stream = None
+                live = None
+            old_fd = self.fd
+            self.fd = new_fd
+            if self.transport is not None and hasattr(self.transport, 'fd') and getattr(self.transport, 'fd', -1) == old_fd:
+                self.transport.fd = new_fd
+            if old_fd >= 0 and old_fd != new_fd:
+                try:
+                    os.close(old_fd)
+                except OSError:
+                    pass
+            self.last_recovery_detail = 'open_pipewire_remote_fd_refreshed'
+            logger.info(
+                'PipeWire akışı aktif Portal oturumu (%s) üzerinden OpenPipeWireRemote ile taze fd (%d) alınarak yenilendi.',
+                self.handle,
+                new_fd,
+            )
+            if isinstance(self.frames, PipeWireFrameReader) and getattr(self.frames, 'runner', None) is None:
+                try:
+                    self._live_stream = LivePipeWireStream(
+                        self.fd,
+                        self.streams[0][0],
+                        serial=self.streams[0][1].get('pipewire-serial'),
+                        fps=LIVE_FPS,
+                        binary=self.frames.binary,
+                    )
+                    got = self._live_stream.latest_frame(max_age_s=1.5, wait_timeout_s=1.4)
+                    if got is not None:
+                        from ..agent.visual_perception import analyze_frame_health
+                        if analyze_frame_health(got[2]).get('healthy', True):
+                            self.mark_frame_verified(True)
+                            return True
+                    # Statik masaüstünde sürekli akış ilk kareyi henüz göndermediyse tekil tüketici altında 1 kez doğrula.
+                    with _exclusive_live_consumer(self._live_stream, timeout=1.5) as can_probe:
+                        if can_probe:
+                            try:
+                                probe_raw = self.frames.read(
+                                    self.fd,
+                                    self.streams[0][0],
+                                    serial=self.streams[0][1].get('pipewire-serial'),
+                                )
+                                from ..agent.visual_perception import analyze_frame_health
+                                if probe_raw and analyze_frame_health(probe_raw).get('healthy', True):
+                                    self.last_recovery_detail = 'open_pipewire_remote_fd_refreshed -> oneshot_verified'
+                                    self.mark_frame_verified(True)
+                                    return True
+                            except Exception:
+                                pass
+                    self.mark_frame_verified(
+                        False,
+                        'OpenPipeWireRemote ile taze PipeWire bağlantısı alındı ancak sağlıklı kare okunamadı.',
+                    )
+                    return False
+                except Exception as exc:
+                    logger.warning('Yeni PipeWire fd ile LivePipeWireStream başlatılamadı: %s', exc)
+                    self.mark_frame_verified(
+                        False,
+                        f'OpenPipeWireRemote sonrası canlı akış başlatılamadı: {exc}',
+                    )
+                    return False
+            self.mark_frame_verified(True)
+            return True
+
+        # 2) OpenPipeWireRemote başarısızsa açıkça logla ve mevcut fd üzerinde os.fstat yedeğine düş.
+        logger.warning(
+            'OpenPipeWireRemote ile taze PipeWire fd yenilenemedi (%s); mevcut fd (os.fstat) yedeğine düşülüyor.',
+            reopen_err,
+        )
+        self.last_recovery_detail = f'open_pipewire_remote_failed_fallback_fstat: {reopen_err}'
+        if self.fd < 0:
+            self.frame_verified = False
+            self.stream_health = 'broken'
+            self.last_frame_error = f'PipeWire bağlantısı koptu ({reopen_err}); yeniden ekran paylaşımı izni gerekiyor.'
             self.visionReadyChanged.emit()
             return False
         try:
@@ -746,12 +895,9 @@ class ScreenShareSession(PortalSession):
         except OSError:
             self.frame_verified = False
             self.stream_health = 'broken'
-            self.last_frame_error = 'PipeWire bağlantısı koptu; yeniden ekran paylaşımı izni gerekiyor.'
+            self.last_frame_error = f'PipeWire bağlantısı koptu ({reopen_err}); yeniden ekran paylaşımı izni gerekiyor.'
             self.visionReadyChanged.emit()
             return False
-        self.stream_health = 'recovering'
-        self.visionReadyChanged.emit()
-        live = getattr(self, '_live_stream', None)
         if live is not None:
             try:
                 if live.recover():
@@ -759,6 +905,7 @@ class ScreenShareSession(PortalSession):
                     if got is not None:
                         from ..agent.visual_perception import analyze_frame_health
                         if analyze_frame_health(got[2]).get('healthy', True):
+                            self.last_recovery_detail += ' -> live_recover_ok'
                             self.mark_frame_verified(True)
                             return True
             except Exception:
@@ -779,11 +926,15 @@ class ScreenShareSession(PortalSession):
                 if got is not None:
                     from ..agent.visual_perception import analyze_frame_health
                     if analyze_frame_health(got[2]).get('healthy', True):
+                        self.last_recovery_detail += ' -> fresh_stream_ok'
                         self.mark_frame_verified(True)
                         return True
             except Exception:
                 pass
-        self.mark_frame_verified(False, 'PipeWire akışı kurtarılamadı; yeniden ekran paylaşımı izni gerekebilir.')
+        self.mark_frame_verified(
+            False,
+            f'PipeWire akışı kurtarılamadı ({reopen_err}); yeniden ekran paylaşımı izni gerekebilir.',
+        )
         return False
 
     def lift_user_revocation(self) -> bool:
@@ -858,6 +1009,10 @@ class ScreenShareSession(PortalSession):
             cancel=cancel,
         )
 
+    def exclusive_pipewire_consumer(self, *, timeout: float = 1.5):
+        """One-shot PipeWire okuması için tekil tüketici bağlamı (canlı akış açıksa durdurup kilitler)."""
+        return _exclusive_live_consumer(getattr(self, '_live_stream', None), timeout=timeout)
+
     def frame_snapshot(self):
         """Pin the current PipeWire stream before a background read."""
         self._guard(None, require_focus=False)
@@ -910,6 +1065,7 @@ class ScreenShareSession(PortalSession):
         self.stream_health = 'inactive'
         self.last_frame_ts = 0.0
         self.last_frame_error = ''
+        self.last_recovery_detail = ''
         super().stop()
         if was_control:
             self.controlChanged.emit(False, '', 0, None)

@@ -224,6 +224,35 @@ class TurnOutcome:
             return f"Kısmi sonuç: {self.completed_changes} işlem tamamlandı; " + "; ".join(parts) + "."
         return "En az bir işlemin sonucu doğrulanamadı." if not failed else "; ".join(parts).capitalize() + "."
 
+    def build_transparency_summary(
+        self,
+        *,
+        records: Iterable[RuntimeToolRecord] | None = None,
+        is_read_only: Callable[[str], bool] | None = None,
+        answer: str = "",
+        status: str = "",
+        plan_steps: list[dict[str, Any]] | None = None,
+        checkpoint: dict[str, Any] | None = None,
+        precondition_report: dict[str, Any] | None = None,
+        ledger: Any | None = None,
+        strategy_monitor: Any | None = None,
+        interruption_reason: str = "",
+    ) -> dict[str, Any]:
+        """Build a factual, user-facing transparency summary from this `TurnOutcome`."""
+        return build_task_transparency_summary(
+            outcome=self,
+            records=records,
+            is_read_only=is_read_only,
+            answer=answer,
+            status=status,
+            plan_steps=plan_steps,
+            checkpoint=checkpoint,
+            precondition_report=precondition_report,
+            ledger=ledger,
+            strategy_monitor=strategy_monitor,
+            interruption_reason=interruption_reason,
+        )
+
 
 def assess_turn_outcome(
     records: Iterable[RuntimeToolRecord],
@@ -409,3 +438,424 @@ def incomplete_status(
         for r in records or ()
     )
     return "partial" if observed and declared_partial(answer) else "failed"
+
+
+_TRANSPARENCY_STATUS_LABELS_TR: dict[str, str] = {
+    "completed": "Tamamlandı",
+    "partial": "Kısmi sonuç",
+    "paused": "Duraklatıldı",
+    "interrupted": "Kesintiye uğradı",
+    "failed": "Tamamlanamadı",
+    "declined": "Onaylanmadı",
+    "cancelled": "İptal edildi",
+}
+
+
+@dataclass
+class TaskTransparencySummary:
+    """Factual user-facing task status summary (strictly no fabricated percentage or ETA)."""
+
+    status: str
+    status_label_tr: str
+    completed_steps: list[str] = field(default_factory=list)
+    current_step: str = ""
+    remaining_steps: list[str] = field(default_factory=list)
+    artifacts_created: list[dict[str, Any]] = field(default_factory=list)
+    alternatives_tried: list[dict[str, Any]] = field(default_factory=list)
+    can_resume: bool = False
+    resume_hint: str = ""
+    has_side_effects: bool = False
+    side_effects_summary: list[str] = field(default_factory=list)
+    checkpoint_id: str = ""
+    recovery_options: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "status_label_tr": self.status_label_tr,
+            "completed_steps": list(self.completed_steps),
+            "current_step": self.current_step,
+            "remaining_steps": list(self.remaining_steps),
+            "artifacts_created": [dict(a) for a in self.artifacts_created],
+            "alternatives_tried": [dict(a) for a in self.alternatives_tried],
+            "can_resume": bool(self.can_resume),
+            "resume_hint": self.resume_hint,
+            "has_side_effects": bool(self.has_side_effects),
+            "side_effects_summary": list(self.side_effects_summary),
+            "checkpoint_id": self.checkpoint_id,
+            "recovery_options": [dict(o) for o in self.recovery_options],
+        }
+
+
+def _dedup_clean_steps(items: Iterable[str], *, limit: int = 12) -> list[str]:
+    from .task_context import sanitize_checkpoint_text
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in items:
+        clean, _ = sanitize_checkpoint_text(str(raw or ""), max_len=180)
+        if not clean:
+            continue
+        key = clean.casefold()
+        if key not in seen:
+            seen.add(key)
+            out.append(clean)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def build_task_transparency_summary(
+    *,
+    outcome: TurnOutcome | None = None,
+    records: Iterable[RuntimeToolRecord] | None = None,
+    is_read_only: Callable[[str], bool] | None = None,
+    answer: str = "",
+    status: str = "",
+    plan_steps: list[dict[str, Any]] | None = None,
+    checkpoint: dict[str, Any] | None = None,
+    precondition_report: dict[str, Any] | None = None,
+    ledger: Any | None = None,
+    strategy_monitor: Any | None = None,
+    interruption_reason: str = "",
+) -> dict[str, Any]:
+    """Build a truthful, real-data task transparency summary for UI & chat reporting.
+
+    Never fabricates completion percentages or estimated completion times (ETA).
+    All fields are derived strictly from observed plan steps, tool records, strategy monitor
+    alternative attempts, completion ledger criteria, and persisted checkpoints.
+    """
+    from ..plain_turkish import humanize_capability
+    from ..safety_constitution import _CREDENTIAL_PATH_RE
+    from .task_context import (
+        _infer_artifact_kind,
+        build_user_recovery_options,
+        classify_side_effect_kind,
+        sanitize_checkpoint_text,
+        verify_resume_preconditions,
+    )
+
+    recs = list(records or ())
+    ro_fn = is_read_only if callable(is_read_only) else (lambda _cap: False)
+    eff_outcome = outcome
+    if eff_outcome is None and recs:
+        eff_outcome = assess_turn_outcome(recs, is_read_only=ro_fn)
+
+    cp = checkpoint if isinstance(checkpoint, dict) else None
+    cp_id = str((cp or {}).get("checkpoint_id") or "")
+
+    # 1. Determine real status (never upgrade an incomplete/failed turn to completed)
+    eff_status = str(status or "").strip().lower()
+    if not eff_status:
+        if cp and str(cp.get("status") or "").strip().lower() in (
+            "interrupted", "paused", "partial", "cancelled", "failed", "completed",
+        ):
+            eff_status = str(cp.get("status") or "").strip().lower()
+        elif eff_outcome is not None:
+            if eff_outcome.status == "failed":
+                eff_status = incomplete_status(eff_outcome, answer, recs, is_read_only=ro_fn)
+            elif eff_outcome.status == "declined":
+                eff_status = "declined"
+            elif declared_partial(answer, changed=bool(eff_outcome.completed_changes)):
+                eff_status = "partial"
+            else:
+                eff_status = "completed"
+        else:
+            eff_status = "partial" if declared_partial(answer, changed=False) else "completed"
+    if eff_status not in _TRANSPARENCY_STATUS_LABELS_TR:
+        eff_status = "partial"
+
+    # 2. Collect real completed, active (`current_step`), and remaining steps
+    completed_raw: list[str] = []
+    remaining_raw: list[str] = []
+    current_step = ""
+
+    eff_plan = list(plan_steps or ())
+    if not eff_plan and strategy_monitor is not None:
+        mon_plan = getattr(strategy_monitor, "plan_steps", None)
+        if isinstance(mon_plan, list):
+            eff_plan = list(mon_plan)
+
+    for step in eff_plan:
+        if not isinstance(step, dict):
+            continue
+        title = str(step.get("step") or step.get("title") or "").strip()
+        st = str(step.get("status") or "").strip().lower()
+        if not title:
+            continue
+        if st == "completed":
+            completed_raw.append(title)
+        elif st == "in_progress":
+            if not current_step:
+                current_step = title
+            remaining_raw.append(title)
+        elif st in ("pending", "blocked"):
+            remaining_raw.append(title)
+
+    if cp:
+        for s in (cp.get("completed_steps") or []):
+            if str(s or "").strip():
+                completed_raw.append(str(s))
+        if eff_status != "completed":
+            for s in (cp.get("pending_steps") or []):
+                if str(s or "").strip():
+                    remaining_raw.append(str(s))
+
+    if ledger is not None:
+        for s in (getattr(ledger, "checkpoint_completed_steps", ()) or ()):
+            completed_raw.append(str(s))
+        for s in (getattr(ledger, "checked_steps", {}) or {}).values():
+            completed_raw.append(str(s))
+        if eff_status != "completed":
+            for s in (getattr(ledger, "open", {}) or {}).values():
+                remaining_raw.append(str(s))
+
+    # Fall back to observed verified tool records when no plan/checkpoint steps were declared
+    if not completed_raw and recs:
+        superseded_ids = {id(r) for r in (eff_outcome.superseded if eff_outcome else ())}
+        unresolved_ids = {id(r) for r in (eff_outcome.unresolved if eff_outcome else ())}
+        for r in recs:
+            if r.denied or not r.ok or id(r) in superseded_ids or id(r) in unresolved_ids:
+                continue
+            if r.verified is True or not ro_fn(r.capability):
+                label = humanize_capability(r.capability)
+                if label:
+                    completed_raw.append(label)
+
+    if eff_outcome is not None and eff_status != "completed":
+        for r in eff_outcome.unresolved:
+            label = humanize_capability(r.capability)
+            if label:
+                remaining_raw.append(f"{label} (tamamlanmadı)" if not r.ok else f"{label} (doğrulanmadı)")
+
+    completed_steps = _dedup_clean_steps(completed_raw, limit=12)
+    completed_cf = {s.casefold() for s in completed_steps}
+    if eff_status == "completed":
+        remaining_steps: list[str] = []
+        current_step = ""
+    else:
+        remaining_steps = [
+            s for s in _dedup_clean_steps(remaining_raw, limit=12)
+            if s.casefold() not in completed_cf
+        ]
+        if current_step:
+            current_step, _ = sanitize_checkpoint_text(current_step, max_len=180)
+        elif remaining_steps:
+            current_step = remaining_steps[0]
+
+    # 3. Collect real created artifacts (disk-aware, secret-path filtered)
+    artifacts_by_path: dict[str, dict[str, Any]] = {}
+
+    def _add_artifact(path_str: str, *, kind: str = "", label: str = "", verified: bool = True) -> None:
+        p = str(path_str or "").strip()
+        if not p or _CREDENTIAL_PATH_RE.search(p):
+            return
+        p_norm = os.path.normpath(p) if os.path.isabs(p) else p
+        exists = False
+        try:
+            exists = os.path.isfile(p_norm) and not os.path.islink(p_norm)
+        except OSError:
+            exists = False
+        name = os.path.basename(p_norm) or p_norm
+        clean_lbl, _ = sanitize_checkpoint_text(label or name, max_len=140)
+        artifacts_by_path[p_norm] = {
+            "path": p_norm[:320],
+            "name": name[:120],
+            "kind": _infer_artifact_kind(p_norm, kind),
+            "label": clean_lbl,
+            "verified": bool(verified),
+            "exists": exists,
+        }
+
+    if cp:
+        for art in (cp.get("verified_artifacts") or []):
+            if isinstance(art, dict) and art.get("path"):
+                _add_artifact(
+                    str(art.get("path")),
+                    kind=str(art.get("kind") or ""),
+                    label=str(art.get("label") or ""),
+                    verified=bool(art.get("verified", True)),
+                )
+    if strategy_monitor is not None:
+        for ap in (getattr(strategy_monitor, "artifacts_created", ()) or ()):
+            _add_artifact(str(ap))
+    for r in recs:
+        if r.denied or not r.ok:
+            continue
+        for p in (r.produced_targets or ()):
+            _add_artifact(str(p), verified=(r.verified is not False))
+        if family(r.capability) == "file" and r.capability not in _FILE_REMOVALS and r.verified is True:
+            for t in (r.targets or ()):
+                if os.path.isabs(str(t)):
+                    _add_artifact(str(t), verified=True)
+    artifacts_created = list(artifacts_by_path.values())[-12:]
+
+    # 4. Collect real alternatives tried after failures (no fabricated attempts)
+    alt_seen: set[tuple[str, str]] = set()
+    alternatives_tried: list[dict[str, Any]] = []
+
+    def _add_alt(failed_method: str, alternative: str, *, succeeded: bool | None, note_tr: str) -> None:
+        fm = str(failed_method or "").strip()
+        alt = str(alternative or "").strip()
+        if not fm or not alt:
+            return
+        key = (fm.casefold(), alt.casefold())
+        if key in alt_seen:
+            return
+        alt_seen.add(key)
+        clean_note, _ = sanitize_checkpoint_text(note_tr, max_len=200)
+        entry: dict[str, Any] = {
+            "failed_method": fm,
+            "alternative": alt,
+            "note_tr": clean_note,
+        }
+        if succeeded is not None:
+            entry["succeeded"] = bool(succeeded)
+        alternatives_tried.append(entry)
+
+    if strategy_monitor is not None and hasattr(strategy_monitor, "export_alternatives_tried"):
+        for item in (strategy_monitor.export_alternatives_tried() or ()):
+            if isinstance(item, dict):
+                _add_alt(
+                    str(item.get("failed_method") or ""),
+                    str(item.get("alternative") or ""),
+                    succeeded=item.get("succeeded"),
+                    note_tr=str(item.get("note_tr") or ""),
+                )
+
+    # Also detect real cross-tool recovery from superseded failures -> later successful different tool
+    if eff_outcome is not None and eff_outcome.superseded and recs:
+        for sup in eff_outcome.superseded:
+            if sup.ok:
+                continue
+            sup_fam = family(sup.capability)
+            try:
+                sup_idx = recs.index(sup)
+            except ValueError:
+                sup_idx = -1
+            for later in recs[sup_idx + 1:] if sup_idx >= 0 else ():
+                if later.denied or not later.ok or later.capability == sup.capability:
+                    continue
+                if family(later.capability) == sup_fam or later.capability.startswith(("browser.", "desktop.", "files.")):
+                    _add_alt(
+                        sup.capability,
+                        later.capability,
+                        succeeded=True,
+                        note_tr=f"'{sup.capability}' başarısız olduktan sonra '{later.capability}' ile devam edildi.",
+                    )
+                    break
+
+    if cp:
+        for fm in (cp.get("failed_methods") or []):
+            if not isinstance(fm, dict):
+                continue
+            m_name = str(fm.get("method") or "").strip()
+            sugg = str(fm.get("suggested_alternative_tr") or "").strip()
+            if m_name and sugg and not any(a.get("failed_method") == m_name for a in alternatives_tried):
+                _add_alt(m_name, "önerilen alternatif", succeeded=None, note_tr=sugg)
+
+    # 5. Real side effects (write/send/install/publish/delete/modify)
+    side_effects_summary: list[str] = []
+    seen_se: set[str] = set()
+
+    def _add_se(text_tr: str) -> None:
+        clean, _ = sanitize_checkpoint_text(text_tr, max_len=180)
+        if clean and clean.casefold() not in seen_se:
+            seen_se.add(clean.casefold())
+            side_effects_summary.append(clean)
+
+    if cp:
+        for se in (cp.get("completed_side_effects") or []):
+            if isinstance(se, dict):
+                k = str(se.get("kind") or "").strip()
+                txt = str(se.get("summary_tr") or se.get("action") or "").strip()
+                _add_se(f"[{k}] {txt}" if k and txt and not txt.startswith("[") else txt)
+        for wf in (cp.get("written_files") or []):
+            wf_name = os.path.basename(str(wf or "").strip())
+            if wf_name:
+                _add_se(f"Dosya yazıldı: {wf_name}")
+
+    for r in recs:
+        if r.denied or not r.ok or ro_fn(r.capability):
+            continue
+        kind = classify_side_effect_kind(r.capability)
+        if kind in ("write", "send", "install", "publish", "delete", "modify"):
+            lbl = humanize_capability(r.capability)
+            tgt = os.path.basename(str(r.produced_targets[0])) if r.produced_targets else ""
+            _add_se(f"{lbl}: {tgt}" if tgt else lbl)
+
+    has_side_effects = bool(
+        side_effects_summary
+        or (eff_outcome is not None and eff_outcome.completed_changes > 0)
+        or (cp and (cp.get("completed_side_effects") or cp.get("written_files")))
+    )
+
+    # 6. Resume eligibility & honest Turkish resume hint (grounded in checkpoint preconditions when available)
+    can_resume = False
+    resume_hint = ""
+    recovery_options: list[dict[str, Any]] = []
+
+    if eff_status == "completed":
+        can_resume = False
+        resume_hint = ""
+    elif eff_status == "cancelled":
+        can_resume = False
+        resume_hint = "Görev iptal edildi; mevcut dosyalar korunur, otomatik devam ettirilmez."
+    elif cp is not None:
+        report = precondition_report or verify_resume_preconditions(cp)
+        rec_opts = build_user_recovery_options(
+            cp,
+            precondition_report=report,
+            interruption_reason=interruption_reason or str(cp.get("interruption_reason") or ""),
+        )
+        can_resume = bool(rec_opts.get("can_resume", False))
+        recovery_options = list(rec_opts.get("options") or [])
+        if can_resume:
+            parts: list[str] = []
+            if artifacts_created:
+                parts.append(f"{len(artifacts_created)} doğrulanmış dosya korundu")
+            elif completed_steps:
+                parts.append(f"{len(completed_steps)} tamamlanmış adım korundu")
+            if has_side_effects:
+                parts.append("gerçekleşmiş yan etkiler tekrarlanmaz")
+            prefix = ("; ".join(parts) + ". ") if parts else ""
+            resume_hint = f"{prefix}'Devam Et' ile kalınan yerden sürdürebilirsiniz."
+        else:
+            blocking = list(rec_opts.get("blocking_reasons") or [])
+            resume_hint = blocking[0] if blocking else "Kontrol noktası şu an doğrudan devam için uygun değil."
+    elif eff_status == "declined":
+        can_resume = True
+        resume_hint = "İşlem kullanıcı onayı olmadan çalıştırılmadı; onay verdiğinizde devam edilebilir."
+    else:
+        # Partial / interrupted / paused / failed without a persisted checkpoint object
+        can_resume = bool(remaining_steps or eff_status in ("partial", "interrupted", "paused"))
+        if can_resume:
+            if artifacts_created:
+                resume_hint = (
+                    f"{len(artifacts_created)} çıktı korundu; 'devam et' yazarak kalan "
+                    f"{len(remaining_steps) or 1} adımı sürdürebilirsiniz."
+                )
+            elif completed_steps:
+                resume_hint = (
+                    f"{len(completed_steps)} tamamlanmış adım korundu; 'devam et' ile kalan "
+                    "bölümü sürdürebilirsiniz."
+                )
+            else:
+                resume_hint = "Kalan adımları farklı ve güvenli bir yöntemle sürdürmek için 'devam et' diyebilirsiniz."
+
+    summary = TaskTransparencySummary(
+        status=eff_status,
+        status_label_tr=_TRANSPARENCY_STATUS_LABELS_TR.get(eff_status, "Kısmi sonuç"),
+        completed_steps=completed_steps,
+        current_step=current_step,
+        remaining_steps=remaining_steps,
+        artifacts_created=artifacts_created,
+        alternatives_tried=alternatives_tried[:8],
+        can_resume=can_resume,
+        resume_hint=resume_hint,
+        has_side_effects=has_side_effects,
+        side_effects_summary=side_effects_summary[:8],
+        checkpoint_id=cp_id,
+        recovery_options=recovery_options,
+    )
+    return summary.to_dict()

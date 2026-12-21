@@ -726,6 +726,16 @@ class CompletionLedger:
     user_hints: list[str] = field(default_factory=list)
     contract_criteria: list[dict[str, Any]] = field(default_factory=list)
     checked_steps: dict[str, str] = field(default_factory=dict)
+    checkpoint_id: str = ""
+    checkpoint_completed_steps: list[str] = field(default_factory=list)
+    checkpoint_artifacts: list[dict[str, Any]] = field(default_factory=list)
+    checkpoint_written_files: list[str] = field(default_factory=list)
+    checkpoint_side_effects: list[dict[str, Any]] = field(default_factory=list)
+    checkpoint_failed_methods: list[dict[str, Any]] = field(default_factory=list)
+    checkpoint_findings: list[str] = field(default_factory=list)
+    checkpoint_precondition_warnings: list[str] = field(default_factory=list)
+    checkpoint_provider: str = ""
+    checkpoint_interruption_reason: str = ""
 
     def attach_contract_criteria(self, criteria: list[dict[str, Any]] | None) -> None:
         if not criteria:
@@ -737,12 +747,174 @@ class CompletionLedger:
                 self.contract_criteria.append(dict(c))
                 existing.add(cid)
 
-    def resume(self, instruction: str = "") -> "CompletionLedger":
+    def attach_checkpoint(
+        self,
+        checkpoint: dict[str, Any] | None,
+        *,
+        precondition_report: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Bind a persisted task checkpoint to this ledger so resumed/continued turns never repeat work."""
+        if not isinstance(checkpoint, dict) or not checkpoint:
+            return {"ok": False, "can_resume": False, "blocking_reasons": [], "warnings": []}
+        from .task_context import verify_resume_preconditions
+
+        report = precondition_report or verify_resume_preconditions(checkpoint)
+        self.checkpoint_id = str(checkpoint.get("checkpoint_id") or self.checkpoint_id)[:64]
+        if not self.user_prompt and checkpoint.get("goal"):
+            self.user_prompt = str(checkpoint.get("goal") or "").strip()
+        self.checkpoint_provider = str(checkpoint.get("provider") or self.checkpoint_provider)[:48]
+        self.checkpoint_interruption_reason = str(
+            checkpoint.get("interruption_reason") or self.checkpoint_interruption_reason
+        )[:48]
+
+        # Completed steps -> preserve & mark met so they are never redone
+        for raw_s in (checkpoint.get("completed_steps") or []):
+            step_s = str(raw_s or "").strip()
+            if not step_s:
+                continue
+            if step_s not in self.checkpoint_completed_steps:
+                self.checkpoint_completed_steps.append(step_s)
+            ckey = "checkpoint:" + step_s.casefold()[:100]
+            self.met.setdefault(ckey, step_s)
+            self.checked_steps.setdefault(ckey, step_s)
+
+        # Pending steps -> seed open criteria when not already closed
+        for raw_p in (checkpoint.get("pending_steps") or []):
+            pend_s = str(raw_p or "").strip()
+            if not pend_s:
+                continue
+            pkey = "checkpoint_pending:" + pend_s.casefold()[:100]
+            if pend_s not in self.checkpoint_completed_steps:
+                self.open.setdefault(pkey, pend_s)
+
+        # Disk-verified reusable artifacts & written files
+        reusable = list(report.get("reusable_artifacts") or [])
+        if not reusable:
+            reusable = [
+                dict(a) for a in (checkpoint.get("verified_artifacts") or [])
+                if isinstance(a, dict) and a.get("path") and a.get("verified", True)
+            ]
+        art_by_path: dict[str, dict[str, Any]] = {
+            str(a.get("path")): dict(a) for a in self.checkpoint_artifacts if isinstance(a, dict) and a.get("path")
+        }
+        for art in reusable:
+            p = str(art.get("path") or "").strip()
+            if p:
+                art_by_path[p] = dict(art)
+        self.checkpoint_artifacts = list(art_by_path.values())[-20:]
+
+        wf_seen = {w.casefold() for w in self.checkpoint_written_files}
+        for wf in list(report.get("protected_written_files") or []) + list(checkpoint.get("written_files") or []):
+            wf_s = str(wf or "").strip()
+            if wf_s and wf_s.casefold() not in wf_seen:
+                wf_seen.add(wf_s.casefold())
+                self.checkpoint_written_files.append(wf_s)
+        self.checkpoint_written_files = self.checkpoint_written_files[-20:]
+
+        # Completed side effects (write/send/install/publish/delete) -> idempotency protection
+        se_by_sig: dict[str, dict[str, Any]] = {
+            str(se.get("signature")): dict(se)
+            for se in self.checkpoint_side_effects
+            if isinstance(se, dict) and se.get("signature")
+        }
+        for se in list(report.get("protected_side_effects") or []) + list(checkpoint.get("completed_side_effects") or []):
+            if not isinstance(se, dict):
+                continue
+            sig = str(se.get("signature") or f"{se.get('action', '')}|{se.get('target', '')}")
+            if sig:
+                se_by_sig[sig] = dict(se)
+        self.checkpoint_side_effects = list(se_by_sig.values())[-30:]
+
+        # Failed methods -> guide model away from repeating failed tool/method & seed tried_caps
+        fm_by_method: dict[str, dict[str, Any]] = {
+            str(fm.get("method")): dict(fm)
+            for fm in self.checkpoint_failed_methods
+            if isinstance(fm, dict) and fm.get("method")
+        }
+        for fm in (checkpoint.get("failed_methods") or []):
+            if not isinstance(fm, dict):
+                continue
+            m = str(fm.get("method") or "").strip()
+            if not m:
+                continue
+            fm_by_method[m] = dict(fm)
+            cnt = max(1, int(fm.get("count") or 1))
+            self.tried_caps[m] = max(self.tried_caps.get(m, 0), cnt)
+        self.checkpoint_failed_methods = list(fm_by_method.values())[-16:]
+
+        # Verified findings & precondition warnings
+        for fnd in (checkpoint.get("verified_findings") or []):
+            f_s = str(fnd or "").strip()
+            if f_s and f_s not in self.checkpoint_findings:
+                self.checkpoint_findings.append(f_s)
+        self.checkpoint_findings = self.checkpoint_findings[-10:]
+
+        self.checkpoint_precondition_warnings = [
+            str(w).strip() for w in (report.get("warnings") or []) if str(w or "").strip()
+        ][:8]
+        return report
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        checkpoint: dict[str, Any],
+        *,
+        precondition_report: dict[str, Any] | None = None,
+        user_instruction: str = "",
+    ) -> "CompletionLedger":
+        """Create a resumed `CompletionLedger` directly from a persisted checkpoint (e.g. after restart)."""
+        goal = str((checkpoint or {}).get("goal") or "").strip()
+        ledger = cls(user_prompt=goal)
+        ledger.attach_checkpoint(checkpoint, precondition_report=precondition_report)
+        ledger.resumed = max(1, int((checkpoint or {}).get("resume_attempts") or 0) + 1)
+        if ledger.checkpoint_failed_methods:
+            # Previously failed methods exist -> first resumed turn must switch strategy instead of repeating.
+            ledger.stagnant = 1
+        instr = str(user_instruction or "").strip()
+        if instr:
+            m = _CONTINUE_COMMAND_RE.match(instr)
+            hint = (m.group("hint") if m else instr) or ""
+            if hint.strip():
+                ledger.user_hints.append(hint.strip()[:300])
+        return ledger
+
+    def has_recorded_side_effect(
+        self,
+        *,
+        action: str = "",
+        target: str = "",
+        signature: str = "",
+        kind: str = "",
+    ) -> bool:
+        """Return True if this ledger's checkpoint already executed the given write/send/install side effect."""
+        from .task_context import is_side_effect_recorded
+
+        synthetic_cp = {
+            "completed_side_effects": self.checkpoint_side_effects,
+            "written_files": self.checkpoint_written_files,
+            "verified_artifacts": self.checkpoint_artifacts,
+        }
+        return is_side_effect_recorded(
+            synthetic_cp,
+            action=action,
+            target=target,
+            signature=signature,
+            kind=kind,
+        )
+
+    def resume(
+        self,
+        instruction: str = "",
+        *,
+        checkpoint: dict[str, Any] | None = None,
+        precondition_report: dict[str, Any] | None = None,
+    ) -> "CompletionLedger":
         """The user said "devam"/"bir daha dene": the same task continues with everything learned so far.
 
-        The goal stays the original request; met/open criteria, verified evidence, denials and tried
-        methods carry over. The round budget restarts (the user explicitly asked for more effort), but a
-        previous stop for lack of progress makes the first new round a method switch.
+        The goal stays the original request; met/open criteria, verified evidence, denials, checkpoint
+        protections (completed steps, artifacts, side effects, failed methods) and tried methods carry over.
+        The round budget restarts (the user explicitly asked for more effort), but a previous stop for lack
+        of progress makes the first new round a method switch.
         """
         nxt = CompletionLedger(user_prompt=self.user_prompt)
         nxt.met = dict(self.met)
@@ -757,11 +929,23 @@ class CompletionLedger:
         nxt.last_reason = self.last_reason
         nxt.user_hints = list(self.user_hints)
         nxt.contract_criteria = [dict(c) for c in self.contract_criteria]
+        nxt.checkpoint_id = self.checkpoint_id
+        nxt.checkpoint_completed_steps = list(self.checkpoint_completed_steps)
+        nxt.checkpoint_artifacts = [dict(a) for a in self.checkpoint_artifacts]
+        nxt.checkpoint_written_files = list(self.checkpoint_written_files)
+        nxt.checkpoint_side_effects = [dict(se) for se in self.checkpoint_side_effects]
+        nxt.checkpoint_failed_methods = [dict(fm) for fm in self.checkpoint_failed_methods]
+        nxt.checkpoint_findings = list(self.checkpoint_findings)
+        nxt.checkpoint_precondition_warnings = list(self.checkpoint_precondition_warnings)
+        nxt.checkpoint_provider = self.checkpoint_provider
+        nxt.checkpoint_interruption_reason = self.checkpoint_interruption_reason
+        if checkpoint is not None:
+            nxt.attach_checkpoint(checkpoint, precondition_report=precondition_report)
         m = _CONTINUE_COMMAND_RE.match(str(instruction or "").strip())
         hint = (m.group("hint") if m else "") or ""
         if hint.strip():
             nxt.user_hints.append(hint.strip()[:300])
-        if self.last_reason in ("no_new_action", "stagnated"):
+        if self.last_reason in ("no_new_action", "stagnated") or nxt.checkpoint_failed_methods:
             nxt.stagnant = 1
         return nxt
 
@@ -786,19 +970,95 @@ class CompletionLedger:
     def untried_methods(self) -> list[str]:
         return [label for label, caps in _METHOD_FAMILIES if not any(c in self.tried_caps for c in caps)]
 
-    def resume_brief(self) -> str:
+    def _checkpoint_guidance_block(self, *, target_provider: str = "", max_chars: int = 1800) -> str:
+        """Render concise checkpoint constraints (artifacts, written files, side effects, failed methods)."""
+        has_cp = bool(
+            self.checkpoint_id
+            or self.checkpoint_completed_steps
+            or self.checkpoint_artifacts
+            or self.checkpoint_written_files
+            or self.checkpoint_side_effects
+            or self.checkpoint_failed_methods
+            or self.checkpoint_findings
+        )
+        if not has_cp:
+            return ""
+        lines: list[str] = []
+        if self.checkpoint_id:
+            lines.append(f"Kontrol noktası kimliği: {self.checkpoint_id}")
+        if (
+            self.checkpoint_provider
+            and target_provider
+            and self.checkpoint_provider.casefold() != target_provider.casefold()
+        ):
+            lines.append(
+                f"Sağlayıcı geçişi ({self.checkpoint_provider} → {target_provider}): "
+                "önceki sağlayıcının doğruladığı çıktıları ve adımları koru, baştan başlama."
+            )
+        if self.checkpoint_completed_steps:
+            lines.append("Kontrol noktasında tamamlanmış aşamalar (BAŞTAN YAPMA):")
+            lines.extend(f"- {s}" for s in self.checkpoint_completed_steps[-8:])
+        art_paths: set[str] = set()
+        if self.checkpoint_artifacts:
+            lines.append("Korunacak hazır dosyalar/çıktılar (YENİDEN ÜRETME, doğrudan kullan):")
+            for art in self.checkpoint_artifacts[-8:]:
+                p = str(art.get("path") or "").strip()
+                if p:
+                    art_paths.add(p.casefold())
+                lbl = str(art.get("label") or "").strip()
+                sha = str(art.get("sha256") or "")[:10]
+                tag = f" [sha256:{sha}]" if sha else ""
+                lines.append(f"- {p}" + (f" ({lbl})" if lbl else "") + tag)
+        extra_wf = [w for w in self.checkpoint_written_files if w.casefold() not in art_paths]
+        if extra_wf:
+            lines.append("Daha önce yazılmış dosyalar (üzerine baştan yazma):")
+            lines.extend(f"- {w}" for w in extra_wf[-6:])
+        if self.checkpoint_side_effects:
+            lines.append("Gerçekleşmiş yan etkiler (write/send/install vb. — ASLA TEKRARLAMA):")
+            for se in self.checkpoint_side_effects[-8:]:
+                k = str(se.get("kind") or "").strip()
+                a = str(se.get("action") or "işlem").strip()
+                tag = f"{k}:{a}" if k and k != a else a
+                s_txt = str(se.get("summary_tr") or se.get("target") or "").strip()
+                lines.append(f"- [{tag}] {s_txt}")
+        if self.checkpoint_failed_methods:
+            lines.append("Önceki denemelerde başarısız olan yöntemler (AYNEN TEKRARLAMA; alternatif kullan):")
+            for fm in self.checkpoint_failed_methods[-6:]:
+                m = str(fm.get("method") or "").strip()
+                cnt = int(fm.get("count") or 1)
+                alt = str(fm.get("suggested_alternative_tr") or "").strip()
+                err = str(fm.get("error_tr") or "").strip()
+                lines.append(
+                    f"- {m} ×{cnt}"
+                    + (f" ({err})" if err else "")
+                    + (f" → Alternatif: {alt}" if alt else "")
+                )
+        if self.checkpoint_findings:
+            lines.append("Korunan araştırma/bulgular (yeniden araştırma):")
+            lines.extend(f"- {f}" for f in self.checkpoint_findings[-4:])
+        if self.checkpoint_precondition_warnings:
+            lines.append("Devam öncesi doğrulama uyarıları:")
+            lines.extend(f"- {w}" for w in self.checkpoint_precondition_warnings[-4:])
+        body = "\n".join(lines)
+        if len(body) > max_chars:
+            body = body[: max_chars - 1].rstrip() + "…"
+        return body
+
+    def resume_brief(self, *, target_provider: str = "", max_chars: int = 3800) -> str:
         """Context for the model when the user asks to continue the same task."""
         open_lines = "\n".join(f"- {t}" for t in self.open.values()) or "- (önceki yanıtta bildirilen eksikler)"
         met_lines = "\n".join(f"- {t}" for t in list(self.met.values())[-6:]) or "- (henüz yok)"
         tried = ", ".join(f"{c}×{n}" for c, n in sorted(self.tried_caps.items(), key=lambda kv: -kv[1])[:12])
         untried = "\n".join(f"- {m}" for m in self.untried_methods()) or "- (tümü denendi; farklı hedef/parametre seç)"
         hints = "\n".join(f"- {h}" for h in self.user_hints[-3:])
-        return (
+        cp_block = self._checkpoint_guidance_block(target_provider=target_provider, max_chars=min(1800, max_chars // 2))
+        body = (
             "[AYNI GÖREVE DEVAM — kullanıcı sürdürmeni istedi]\n"
             f"Asıl istek: {self.user_prompt}\n"
             f"Hâlâ AÇIK kriterler:\n{open_lines}\n"
             f"Karşılanmış (koru, yeniden doğrulama):\n{met_lines}\n"
-            f"Doğrulanmış sonuçlar (aynı hedefi tekrar işleme): {list(self.evidence.values())[-6:]}\n"
+            + (f"{cp_block}\n" if cp_block else "")
+            + f"Doğrulanmış sonuçlar (aynı hedefi tekrar işleme): {list(self.evidence.values())[-6:]}\n"
             f"Reddedilen işlemler (tekrarlama): {', '.join(sorted(self.denied)) or 'yok'}\n"
             f"Önceki denemelerde kullanılan araçlar: {tried or '(yok)'}\n"
             "Sonuç vermeyen yöntemi aynı biçimde TEKRARLAMA. Kalan kısmı tamamlamak için gerekirse şu DENENMEMİŞ "
@@ -806,6 +1066,18 @@ class CompletionLedger:
             + (f"Kullanıcının yöntem önerisi (önce bunu uygula):\n{hints}\n" if hints else "")
             + "Yalnız kanıtlı gerçek engelde (izin/onay, Polkit, KDE Portal, CAPTCHA, platform hız sınırı) dur."
         )
+        from .task_context import sanitize_checkpoint_text
+
+        # Keep multiline structure while stripping any leaked secret/cookie/email pattern line by line
+        safe_lines: list[str] = []
+        for ln in body.splitlines():
+            clean_ln, _ = sanitize_checkpoint_text(ln, max_len=480)
+            if clean_ln:
+                safe_lines.append(clean_ln)
+        result = "\n".join(safe_lines)
+        if len(result) > max_chars:
+            result = result[: max_chars - 1].rstrip() + "…"
+        return result
 
     def evaluate(self, latest_text: str, rt_records: list[Any], **kwargs: Any) -> ContinuationDecision:
         # Pre-check general preference/content contract criteria so they participate in ContinuationDecision!
@@ -1160,12 +1432,15 @@ class CompletionLedger:
         if len(report) > 1200:
             report = report[:1200].rstrip() + "…"
         report_block = (f"Önceki bölümün raporu (yapılanlar burada; bunları yineleme):\n{report}\n" if report else "")
+        cp_block = self._checkpoint_guidance_block(max_chars=900)
+        cp_section = f"{cp_block}\n" if cp_block else ""
         return (
             f"[GÖREV TAMAMLAMA — eksik kriterler için tur {self.rounds}/{budget}]\n"
             f"{goal_line}"
             f"{report_block}"
             f"Hâlâ AÇIK kriterler (yalnız bunlar için işlem yap):\n{open_lines}\n"
             f"Karşılanmış kriterler (yeniden doğrulama YAPMA, koru):\n{met_lines}\n"
+            f"{cp_section}"
             f"Bu görevde zaten doğrulanmış kanıtlar (yeniden okuma, ilerleme sayılmaz):\n{evidence_lines}\n"
             f"{hint_lines}{list_hint}{switch_hint}{denied_hint}{web_hint}"
             "İzin, Polkit, KDE Portal, CAPTCHA ve yayınlama onay sınırlarını asla aşma. "
@@ -1179,3 +1454,44 @@ class CompletionLedger:
         if not self.open:
             return ""
         return "Karşılanamayan kriterler: " + "; ".join(self.open.values())
+
+
+def build_continuation_context_from_checkpoint(
+    checkpoint: dict[str, Any] | None,
+    *,
+    precondition_report: dict[str, Any] | None = None,
+    target_provider: str = "",
+    user_instruction: str = "",
+    max_chars: int = 3800,
+) -> dict[str, Any]:
+    """Build a ready-to-use continuation bundle (ledger + resume_brief + idempotency guards) from a checkpoint."""
+    if not isinstance(checkpoint, dict) or not checkpoint:
+        return {
+            "can_resume": False,
+            "ledger": None,
+            "resume_brief": "",
+            "precondition_report": {"ok": False, "can_resume": False, "blocking_reasons": [], "warnings": []},
+            "reusable_artifacts": [],
+            "protected_written_files": [],
+            "protected_side_effects": [],
+            "failed_methods": [],
+        }
+    from .task_context import verify_resume_preconditions
+
+    report = precondition_report or verify_resume_preconditions(checkpoint)
+    ledger = CompletionLedger.from_checkpoint(
+        checkpoint,
+        precondition_report=report,
+        user_instruction=user_instruction,
+    )
+    brief = ledger.resume_brief(target_provider=target_provider, max_chars=max_chars)
+    return {
+        "can_resume": bool(report.get("can_resume", False)),
+        "ledger": ledger,
+        "resume_brief": brief,
+        "precondition_report": report,
+        "reusable_artifacts": list(report.get("reusable_artifacts") or []),
+        "protected_written_files": list(report.get("protected_written_files") or checkpoint.get("written_files") or []),
+        "protected_side_effects": list(report.get("protected_side_effects") or checkpoint.get("completed_side_effects") or []),
+        "failed_methods": list(ledger.checkpoint_failed_methods),
+    }

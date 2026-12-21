@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 import re
-from typing import Any
+from typing import Any, Iterable
 
 
 def _elide_middle(text: str, budget: int) -> tuple[str, int]:
@@ -206,7 +206,167 @@ def compact_record_data(raw_data: dict[str, Any] | None) -> dict[str, Any]:
 
 
 CONSECUTIVE_IDENTICAL_CALL_LIMIT = 2
+CONSECUTIVE_FAILURE_LIMIT = 2
+CONSECUTIVE_METHOD_HARD_STOP = 3
 _REPEATABLE_CALL_RE = re.compile(r"(?:wait|poll|sleep|scroll|press_key|next_page|tree_page)")
+
+_METHOD_ALTERNATIVES: tuple[tuple[tuple[str, ...], tuple[str, ...], str], ...] = (
+    (
+        ("web.search", "web.read_page", "web.read_pages", "web.fetch", "web.fetch_news"),
+        ("browser.navigate", "desktop.open_url", "web.search", "web.read_pages"),
+        "Aynı web/arama çağrısını yinelemek yerine farklı arama terimi dene veya sayfayı görünür/yalıtılmış tarayıcıyla açıp doğrula.",
+    ),
+    (
+        ("browser.upload_file", "desktop.paste_image", "desktop.file_dialog_select", "media.transfer_image"),
+        ("browser.upload_file", "desktop.file_dialog_select", "desktop.paste_image", "browser.open_local_preview"),
+        "Aynı görsel/dosya aktarım yöntemini tekrarlama; dosya yükleme penceresi, dosya seçici veya yerel önizleme doğrulaması gibi farklı bir aktarım yoluna geç.",
+    ),
+    (
+        ("browser.click", "browser.click_element", "browser.fill", "browser.fill_input", "browser.navigate"),
+        ("browser.discover_elements", "browser.aria_snapshot", "desktop.open_url", "desktop.capture_screen"),
+        "Tarayıcı öğesi bulunamadıysa önce sayfa yapısını keşfet (`browser.discover_elements` / `browser.aria_snapshot`) veya kullanıcının açık tarayıcısında gözlemle ilerle.",
+    ),
+    (
+        ("desktop.click", "desktop.double_click", "desktop.type_text", "desktop.set_value"),
+        ("desktop.get_app_state", "desktop.perform_action", "desktop.press_key", "desktop.inspect_region"),
+        "Aynı fiziksel girdiyi tekrarlamak yerine erişilebilirlik ağacıyla (`desktop.get_app_state` + `desktop.perform_action`), klavye kısayoluyla (`desktop.press_key`) veya bölge incelemesiyle hedefi doğrula.",
+    ),
+    (
+        ("media.generate_image", "media.edit_image", "media.generate_images_batch"),
+        ("media.generate_image", "media.edit_image", "web.search_images"),
+        "Görsel üretimini aynı parametrelerle yineleme; daha sade kompozisyon/parametrelerle farklı bir görsel yöntemi dene veya kullanıcı izin veriyorsa doğrulanmış kaynak görseli kullan.",
+    ),
+    (
+        ("office.create_document", "office.export_pdf", "office.create_spreadsheet", "office.create_presentation"),
+        ("files.write_text", "convert.files", "files.list_dir"),
+        "Belge oluşturma aracı başarısız olduysa hedef klasörü kontrol et veya önce temiz HTML/Markdown üretip dönüştürme yolunu dene.",
+    ),
+    (
+        ("files.write_text", "files.patch_text", "files.copy", "files.move"),
+        ("files.list_dir", "files.read_text", "files.write_text"),
+        "Aynı dosya işlemini tekrarlama; hedef klasörün varlığını ve çalışma alanı sınırlarını (`files.list_dir`) doğrulayıp izinli konuma yaz.",
+    ),
+    (
+        ("video.render_slides", "video.render_timeline", "video.tts_export", "video.verify_output"),
+        ("video.verify_output", "files.list_dir", "desktop.capture_screen"),
+        "Video üretim adımını aynı parametrelerle tekrarlama; mevcut proje çıktısını ve çalışma alanı yollarını kontrol edip yalnızca bozuk aşamayı yenile.",
+    ),
+    (
+        ("packages.install", "packages.search", "packages.update", "app.install"),
+        ("packages.search", "system.check_command", "web.search"),
+        "Aynı paket/kurulum çağrısını tekrarlama; önce paketin kurulu/mevcut durumunu doğrula veya yetki/depo engelini kullanıcıya açıkça bildir.",
+    ),
+    (
+        ("system.service_status", "system.journal_tail", "system.diagnose_performance"),
+        ("system.diagnose_performance", "system.service_status", "files.read_text"),
+        "Aynı sistem sorgusunu tekrarlamak yerine daha dar kapsamlı veya farklı bir salt-okunur tanı aracıyla doğrulama yap.",
+    ),
+)
+
+
+def _normalize_error_kind(error_kind: str, error_text: str) -> str:
+    raw = str(error_kind or "").strip().lower()
+    if raw:
+        return raw[:48]
+    low = str(error_text or "").casefold()
+    if any(k in low for k in ("kota", "quota", "rate limit", "429", "limit doldu")):
+        return "quota_exhausted"
+    if any(k in low for k in ("timeout", "zaman aşım", "timed out")):
+        return "timeout"
+    if any(k in low for k in ("polkit", "portal", "izin", "yetki", "permission", "denied", "onay")):
+        return "permission"
+    if any(k in low for k in ("bağlantı", "connection", "network", "offline", "dns", "ssl")):
+        return "connection_lost"
+    if any(k in low for k in ("bulunamadı", "not found", "no such file", "selector")):
+        return "not_found"
+    return "tool_failure"
+
+
+def suggest_alternative_method(
+    capability: str,
+    *,
+    error_kind: str = "",
+    error_text: str = "",
+    tried_capabilities: Iterable[str] = (),
+    extra_alternatives: Iterable[str] = (),
+) -> dict[str, Any]:
+    """Return a safe, untried alternative method suggestion when a tool/method fails repeatedly."""
+    cap = str(capability or "").strip()
+    norm_kind = _normalize_error_kind(error_kind, error_text)
+    tried = {str(c or "").strip() for c in tried_capabilities if str(c or "").strip()}
+    if cap:
+        tried.add(cap)
+
+    if norm_kind == "permission":
+        return {
+            "failed_method": cap,
+            "error_kind": norm_kind,
+            "alternatives": [],
+            "suggestion_tr": (
+                "İzin, Polkit, KDE Portal veya kullanıcı onayı sınırını aşmaya çalışma; "
+                "gerekiyorsa salt-okunur/izinli bir yol kullan ya da gerçek izin gereksinimini kullanıcıya açıkça bildir."
+            ),
+            "should_stop_retrying": True,
+        }
+    if norm_kind == "quota_exhausted":
+        return {
+            "failed_method": cap,
+            "error_kind": norm_kind,
+            "alternatives": [],
+            "suggestion_tr": (
+                "Kota dolduğu için aynı çağrıyı tekrarlama; mevcut doğrulanmış çıktıları kontrol noktasında koru "
+                "ve kota yenilendiğinde ya da başka sağlayıcıyla kalınan yerden devam et."
+            ),
+            "should_stop_retrying": True,
+        }
+
+    candidates: list[str] = []
+    for ext in extra_alternatives:
+        e_str = str(ext or "").strip()
+        if e_str and e_str not in tried and e_str not in candidates:
+            candidates.append(e_str)
+
+    suggestion_tr = ""
+    for triggers, alts, note in _METHOD_ALTERNATIVES:
+        if cap in triggers:
+            for a in alts:
+                if a not in tried and a not in candidates:
+                    candidates.append(a)
+            suggestion_tr = note
+            break
+
+    if not suggestion_tr:
+        prefix = cap.split(".", 1)[0] if "." in cap else ""
+        for triggers, alts, note in _METHOD_ALTERNATIVES:
+            if prefix and any(t.startswith(prefix + ".") for t in triggers):
+                for a in alts:
+                    if a not in tried and a not in candidates:
+                        candidates.append(a)
+                suggestion_tr = note
+                break
+
+    if not suggestion_tr:
+        if norm_kind in ("timeout", "connection_lost"):
+            suggestion_tr = (
+                "Bağlantı veya zaman aşımı nedeniyle aynı adımı körlemesine tekrarlama; "
+                "yerel/alternatif bir kaynak kontrol et veya kontrol noktasını saklayıp kullanıcıya bildir."
+            )
+        else:
+            suggestion_tr = (
+                f"'{cap or 'ilgili yöntem'}' ardışık başarısız oldu; aynı parametrelerle yeniden deneme, "
+                "farklı ve güvenli bir araç/yönteme geç veya gerçek engeli kullanıcıya dürüstçe bildir."
+            )
+
+    if candidates:
+        suggestion_tr = f"{suggestion_tr} Önerilen güvenli alternatifler: {', '.join(candidates[:3])}."
+
+    return {
+        "failed_method": cap,
+        "error_kind": norm_kind,
+        "alternatives": candidates[:4],
+        "suggestion_tr": suggestion_tr,
+        "should_stop_retrying": True,
+    }
 
 
 @dataclass
@@ -230,6 +390,9 @@ class TurnStrategyMonitor:
     plan_steps: list[dict[str, str]] = field(default_factory=list)
     hypotheses: list[dict[str, str]] = field(default_factory=list)
     failed_call_counts: dict[tuple[str, str], int] = field(default_factory=dict)
+    consecutive_method_failures: dict[str, int] = field(default_factory=dict)
+    method_failure_log: list[dict[str, Any]] = field(default_factory=list)
+    alternatives_tried: list[dict[str, Any]] = field(default_factory=list)
     unresolved_failures: list[dict[str, str]] = field(default_factory=list)
     unverified_mutations: list[str] = field(default_factory=list)
     repeated_input_counts: dict[tuple[str, str], int] = field(default_factory=dict)
@@ -261,6 +424,9 @@ class TurnStrategyMonitor:
         self.plan_steps.clear()
         self.hypotheses.clear()
         self.failed_call_counts.clear()
+        self.consecutive_method_failures.clear()
+        self.method_failure_log.clear()
+        self.alternatives_tried.clear()
         self.unresolved_failures.clear()
         self.unverified_mutations.clear()
         self.repeated_input_counts.clear()
@@ -426,6 +592,167 @@ class TurnStrategyMonitor:
         return {"ok": False, "verified": False, "not_executed": True, "repetition_blocked": True,
                 "repeat_count": self.consecutive_identical_calls, "error": msg, "summary": msg}
 
+    def suggest_alternative_method(
+        self,
+        capability: str,
+        *,
+        error_kind: str = "",
+        error_text: str = "",
+        extra_alternatives: Iterable[str] = (),
+    ) -> dict[str, Any]:
+        """Suggest a safe, untried alternative method using this turn's failure history."""
+        failed_caps = {c for c, cnt in self.consecutive_method_failures.items() if cnt > 0}
+        return suggest_alternative_method(
+            capability,
+            error_kind=error_kind,
+            error_text=error_text,
+            tried_capabilities=failed_caps,
+            extra_alternatives=extra_alternatives,
+        )
+
+    def seed_failed_methods(self, failed_methods: Iterable[Any] | None) -> None:
+        """Load previously failed methods from a task checkpoint so resumed turns avoid repeating them."""
+        for item in (failed_methods or ()):
+            if isinstance(item, str):
+                cap = item.strip()
+                err_kind = "tool_failure"
+                err_tr = ""
+                cnt = CONSECUTIVE_FAILURE_LIMIT
+                sugg = ""
+            elif isinstance(item, dict):
+                cap = str(item.get("method") or item.get("capability") or item.get("tool") or "").strip()
+                err_kind = str(item.get("error_kind") or item.get("category") or "tool_failure").strip()
+                err_tr = str(item.get("error_tr") or item.get("error") or "")[:180]
+                cnt = max(1, int(item.get("count") or 1))
+                sugg = str(item.get("suggested_alternative_tr") or item.get("alternative_tr") or "")[:220]
+            else:
+                continue
+            if not cap:
+                continue
+            self.consecutive_method_failures[cap] = max(
+                self.consecutive_method_failures.get(cap, 0),
+                cnt,
+            )
+            alt_info = self.suggest_alternative_method(cap, error_kind=err_kind, error_text=err_tr)
+            entry = {
+                "method": cap,
+                "error_kind": alt_info["error_kind"],
+                "error_tr": err_tr,
+                "count": self.consecutive_method_failures[cap],
+                "suggested_alternative_tr": sugg or alt_info["suggestion_tr"],
+                "alternatives": list(alt_info["alternatives"]),
+            }
+            self.method_failure_log = [
+                m for m in self.method_failure_log if m.get("method") != cap
+            ][-11:] + [entry]
+
+    def export_failed_methods(self) -> list[dict[str, Any]]:
+        """Return a checkpoint-ready copy of failed methods recorded during this turn."""
+        return [dict(m) for m in self.method_failure_log]
+
+    def export_alternatives_tried(self) -> list[dict[str, Any]]:
+        """Return genuinely attempted alternative methods observed after a failure in this turn."""
+        return [dict(a) for a in self.alternatives_tried]
+
+    def _last_failure_entry(self, capability: str) -> dict[str, Any]:
+        for entry in reversed(self.method_failure_log):
+            if entry.get("method") == capability:
+                return entry
+        return {}
+
+    def _record_alternative_attempt(self, capability: str, *, succeeded: bool) -> None:
+        """Record when a genuinely different alternative method was tried after an earlier failure."""
+        if not self.method_failure_log or not capability:
+            return
+        matched_failed: dict[str, Any] | None = None
+        for entry in reversed(self.method_failure_log):
+            failed_cap = str(entry.get("method") or "")
+            if not failed_cap or failed_cap == capability:
+                continue
+            suggested = entry.get("alternatives") or ()
+            same_prefix = "." in failed_cap and "." in capability and failed_cap.split(".", 1)[0] == capability.split(".", 1)[0]
+            if capability in suggested or same_prefix:
+                matched_failed = entry
+                break
+        if matched_failed is None:
+            return
+        failed_cap = str(matched_failed.get("method") or "")
+        note = (
+            f"'{failed_cap}' başarısız olduktan sonra alternatif olarak '{capability}' denendi "
+            + ("ve başarılı oldu." if succeeded else "ancak bu alternatif de başarısız oldu.")
+        )
+        rec = {
+            "failed_method": failed_cap,
+            "alternative": capability,
+            "succeeded": bool(succeeded),
+            "note_tr": note,
+        }
+        self.alternatives_tried = [
+            a for a in self.alternatives_tried
+            if not (a.get("failed_method") == failed_cap and a.get("alternative") == capability)
+        ][-11:] + [rec]
+
+    def record_method_failure(
+        self,
+        capability: str,
+        *,
+        error_kind: str = "",
+        error_text: str = "",
+        arguments_digest: str = "",
+        safe_alternatives: Iterable[str] = (),
+        max_consecutive_failures: int = CONSECUTIVE_FAILURE_LIMIT,
+    ) -> dict[str, Any]:
+        """Record a method/tool failure and decide whether to stop retrying and switch strategy."""
+        cap = str(capability or "").strip()
+        digest_str = str(arguments_digest or "").strip()
+        same_args = 0
+        if digest_str:
+            sig = (cap, digest_str)
+            same_args = self.failed_call_counts.get(sig, 0) + 1
+            self.failed_call_counts[sig] = same_args
+        consec = self.consecutive_method_failures.get(cap, 0) + 1
+        self.consecutive_method_failures[cap] = consec
+
+        alt_info = self.suggest_alternative_method(
+            cap,
+            error_kind=error_kind,
+            error_text=error_text,
+            extra_alternatives=safe_alternatives,
+        )
+        limit = max(1, int(max_consecutive_failures))
+        stop_retrying = (
+            same_args >= limit
+            or consec >= limit
+            or alt_info["error_kind"] in ("permission", "quota_exhausted")
+        )
+        entry = {
+            "method": cap,
+            "error_kind": alt_info["error_kind"],
+            "error_tr": str(error_text or "")[:180],
+            "count": consec,
+            "suggested_alternative_tr": alt_info["suggestion_tr"],
+            "alternatives": list(alt_info["alternatives"]),
+        }
+        self.method_failure_log = [
+            m for m in self.method_failure_log if m.get("method") != cap
+        ][-11:] + [entry]
+        note_tr = ""
+        if stop_retrying:
+            note_tr = (
+                f"[Tekrarlanan hata engeli: '{cap}' art arda {consec}. kez başarısız oldu. "
+                f"Sonsuz yeniden deneme durduruldu. {alt_info['suggestion_tr']}]"
+            )
+        return {
+            "capability": cap,
+            "consecutive_failures": consec,
+            "same_args_failures": same_args,
+            "stop_retrying": stop_retrying,
+            "error_kind": alt_info["error_kind"],
+            "alternatives": list(alt_info["alternatives"]),
+            "suggestion_tr": alt_info["suggestion_tr"],
+            "note_tr": note_tr,
+        }
+
     def preflight(
         self,
         capability: str,
@@ -440,7 +767,39 @@ class TurnStrategyMonitor:
         twice the limit is a hard stop for the turn. Returns a tool result dict when blocked, else None.
         """
         cap = str(capability or "")
-        chain_block = self._consecutive_identical_guard(cap, str(arguments_digest or ""), read_only)
+        digest_str = str(arguments_digest or "")
+        # Stop infinite retry loops on consecutive failures of the exact same method/arguments
+        same_fail_count = self.failed_call_counts.get((cap, digest_str), 0) if digest_str else 0
+        consec_fail_count = self.consecutive_method_failures.get(cap, 0)
+        last_fail = self._last_failure_entry(cap)
+        last_err_kind = str(last_fail.get("error_kind") or "")
+        last_err_tr = str(last_fail.get("error_tr") or "")
+        hard_boundary_repeat = last_err_kind in ("permission", "quota_exhausted") and same_fail_count >= 1
+        if (
+            hard_boundary_repeat
+            or same_fail_count >= CONSECUTIVE_FAILURE_LIMIT
+            or consec_fail_count >= CONSECUTIVE_METHOD_HARD_STOP
+        ):
+            alt = self.suggest_alternative_method(cap, error_kind=last_err_kind, error_text=last_err_tr)
+            attempts_n = max(same_fail_count, consec_fail_count)
+            msg = (
+                f"'{cap}' yöntemi art arda {attempts_n} kez başarısız olduğu için "
+                f"sonsuz döngüyü önlemek amacıyla tekrar çalıştırılmadı. {alt['suggestion_tr']}"
+            )
+            return {
+                "ok": False,
+                "verified": False,
+                "not_executed": True,
+                "repetition_blocked": True,
+                "alternative_suggested": bool(alt["alternatives"]),
+                "error_kind": alt["error_kind"],
+                "repeat_count": attempts_n,
+                "safe_alternatives": list(alt["alternatives"]),
+                "suggestion_tr": alt["suggestion_tr"],
+                "error": msg,
+                "summary": msg,
+            }
+        chain_block = self._consecutive_identical_guard(cap, digest_str, read_only)
         if chain_block is not None:
             return chain_block
         if read_only or not cap.startswith("desktop.") or not arguments_digest:
@@ -497,21 +856,28 @@ class TurnStrategyMonitor:
 
         ok = bool(data.get("ok", True))
         if not ok:
-            sig = (cap, str(arguments_digest or ""))
-            self.failed_call_counts[sig] = self.failed_call_counts.get(sig, 0) + 1
+            self._record_alternative_attempt(cap, succeeded=False)
             err_msg = str(data.get("error") or data.get("message") or data.get("summary") or "")[:180]
+            err_cat = str(data.get("error_category") or data.get("error_kind") or "")
             self.unresolved_failures = [
                 u for u in self.unresolved_failures if u.get("capability") != cap
             ][-7:] + [{"capability": cap, "error": err_msg}]
-            if self.failed_call_counts[sig] >= 2:
-                alts = [str(a) for a in (data.get("safe_alternatives") or []) if str(a) and str(a) != cap][:3]
-                alt_txt = f" Güvenli alternatifler: {', '.join(alts)}." if alts else ""
-                return (
-                    f"[Tekrarlanan hata engeli: '{cap}' aynı parametrelerle {self.failed_call_counts[sig]}. kez başarısız oldu. "
-                    f"Aynı çağrıyı tekrarlama; hipotezini revize et, farklı bir tanılama/alternatif araç dene "
-                    f"veya gerçek engeli kullanıcıya dürüstçe raporla.{alt_txt}]"
-                )
+            fail_decision = self.record_method_failure(
+                cap,
+                error_kind=err_cat,
+                error_text=err_msg,
+                arguments_digest=str(arguments_digest or ""),
+                safe_alternatives=data.get("safe_alternatives") or (),
+            )
+            if fail_decision["stop_retrying"]:
+                return fail_decision["note_tr"]
         else:
+            self._record_alternative_attempt(cap, succeeded=True)
+            # Successful execution resets consecutive failure counter & failed call digests for this capability
+            if cap in self.consecutive_method_failures:
+                self.consecutive_method_failures[cap] = 0
+            for fsig in [k for k in self.failed_call_counts if k[0] == cap]:
+                self.failed_call_counts.pop(fsig, None)
             # Successful execution clears unresolved failure for this capability (bounded recovery!),
             # AND fallback to browser/desktop tools recovers earlier web/browser search failures.
             if self.unresolved_failures:
