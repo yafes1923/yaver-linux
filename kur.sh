@@ -335,7 +335,7 @@ fi
 end_step
 
 begin_step 3 "Yaver Linux çekirdeği ve seçili özellikler"
-SPEC="$ROOT"; [[ -n "$EXTRAS" ]] && SPEC="$ROOT[$EXTRAS]"
+SPEC="$ROOT"; [[ -n "$EXTRAS" ]] && SPEC="${ROOT}[$EXTRAS]"
 echo "  Özellikler: ${EXTRAS:-yalnız zorunlu çekirdek}"
 FP_FILE="$YAVER_STATE_DIR/install-fingerprint"
 FINGERPRINT="$( { cat "$ROOT/pyproject.toml"; printf '%s\n%s\n' "$EXTRAS" "$VENV"; "$VENV/bin/python" -c 'import sys; print(sys.version)'; } | sha256sum | cut -d' ' -f1)"
