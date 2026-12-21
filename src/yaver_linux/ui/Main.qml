@@ -19,6 +19,11 @@ ApplicationWindow {
     color: theme.background
     property int page: 0
     property bool yaverFullscreen: false
+    property bool _wasMaximizedBeforeFullscreen: false
+    readonly property bool isMaximized: window.visibility === Window.Maximized
+        || ((window.windowStates & Qt.WindowMaximized) !== 0
+            && window.visibility !== Window.Hidden
+            && window.visibility !== Window.Minimized)
     readonly property int settingsIndex: sections.length - 1
     // Stable page identities: tests and navigation use keys, never numeric positions.
     readonly property var pageKeys: ["overview", "yaver", "health", "security", "automation", "learning", "software", "hardware", "logs", "settings"]
@@ -26,13 +31,25 @@ ApplicationWindow {
     function pageIndex(key) { return pageKeys.indexOf(key) }
     function openPage(key) { var i = pageKeys.indexOf(key); if (i >= 0) page = i }
     function toggleYaverFullscreen() {
-        yaverFullscreen = !yaverFullscreen
-        window.visibility = yaverFullscreen ? Window.FullScreen : Window.Windowed
+        if (!yaverFullscreen) {
+            _wasMaximizedBeforeFullscreen = window.isMaximized
+            yaverFullscreen = true
+            window.showFullScreen()
+        } else {
+            var restoreMax = _wasMaximizedBeforeFullscreen
+            _wasMaximizedBeforeFullscreen = false
+            yaverFullscreen = false
+            window.showNormal()
+            if (restoreMax) Qt.callLater(function() { window.showMaximized() })
+        }
     }
     onPageChanged: {
         if (pageKeys[page] !== "yaver" && yaverFullscreen) {
+            var restoreMax = _wasMaximizedBeforeFullscreen
+            _wasMaximizedBeforeFullscreen = false
             yaverFullscreen = false
-            window.visibility = Window.Windowed
+            window.showNormal()
+            if (restoreMax) Qt.callLater(function() { window.showMaximized() })
         }
         if (typeof backend.updateAppContextState === "function") {
             var pk = pageKeys[page] || "overview"
@@ -68,8 +85,12 @@ ApplicationWindow {
         MouseArea {
             id: titleDragArea
             objectName: "titleDragArea"
-            anchors.fill: parent
-            anchors.rightMargin: windowControlsRow.width + (window.visibility === Window.Maximized ? 0 : 6)
+            anchors.left: parent.left
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            anchors.right: windowControlsRow.left
+            anchors.rightMargin: window.isMaximized ? 0 : 2
+            z: 1
             acceptedButtons: Qt.LeftButton
             onPressed: function(mouse) {
                 if (mouse.button === Qt.LeftButton && window.startSystemMove) {
@@ -77,15 +98,18 @@ ApplicationWindow {
                 }
             }
             onDoubleClicked: {
-                if (window.visibility === Window.Maximized) window.showNormal()
+                if (window.isMaximized) window.showNormal()
                 else window.showMaximized()
             }
         }
 
         RowLayout {
-            anchors.fill: parent
+            anchors.left: parent.left
             anchors.leftMargin: 10
-            anchors.rightMargin: window.visibility === Window.Maximized ? 0 : 4
+            anchors.right: windowControlsRow.left
+            anchors.rightMargin: 8
+            anchors.verticalCenter: parent.verticalCenter
+            z: 1
             spacing: 7
 
             Image {
@@ -128,112 +152,120 @@ ApplicationWindow {
                 }
             }
             Item { Layout.fillWidth: true }
+        }
 
-            Row {
-                id: windowControlsRow
-                spacing: window.visibility === Window.Maximized ? 0 : 2
-                Layout.fillHeight: window.visibility === Window.Maximized
-                Layout.alignment: window.visibility === Window.Maximized ? Qt.AlignTop : Qt.AlignVCenter
+        // Anchored directly to customTitleBar's top-right edge so fractional text/DPI
+        // layout rounding inside RowLayout can never introduce a 1px right-edge gap.
+        Row {
+            id: windowControlsRow
+            objectName: "windowControlsRow"
+            anchors.right: parent.right
+            anchors.rightMargin: window.isMaximized ? 0 : 4
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            z: 2
+            spacing: window.isMaximized ? 0 : 2
 
-                // Minimize
+            // Minimize
+            Rectangle {
+                objectName: "winMinimizeBtn"
+                y: Math.round((parent.height - height) / 2)
+                width: 34; height: 24; radius: 4
+                color: minMouse.containsMouse ? theme.titleBarBtnHover : "transparent"
+                Accessible.role: Accessible.Button
+                Accessible.name: "Pencereyi küçült"
+                Accessible.onPressAction: window.showMinimized()
                 Rectangle {
-                    objectName: "winMinimizeBtn"
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: 34; height: 24; radius: 4
-                    color: minMouse.containsMouse ? theme.titleBarBtnHover : "transparent"
-                    Accessible.role: Accessible.Button
-                    Accessible.name: "Pencereyi küçült"
-                    Accessible.onPressAction: window.showMinimized()
-                    Rectangle {
-                        anchors.centerIn: parent
-                        anchors.verticalCenterOffset: 2
-                        width: 9; height: 1.2; radius: 0.6
-                        color: minMouse.containsMouse ? theme.titleBarIconHover : theme.titleBarIcon
-                    }
-                    MouseArea {
-                        id: minMouse
-                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                        onClicked: window.showMinimized()
-                    }
+                    anchors.centerIn: parent
+                    anchors.verticalCenterOffset: 2
+                    width: 9; height: 1.2; radius: 0.6
+                    color: minMouse.containsMouse ? theme.titleBarIconHover : theme.titleBarIcon
                 }
+                MouseArea {
+                    id: minMouse
+                    anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                    onClicked: window.showMinimized()
+                }
+            }
 
-                // Maximize / Restore
-                Rectangle {
-                    objectName: "winMaximizeBtn"
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: 34; height: 24; radius: 4
-                    color: maxMouse.containsMouse ? theme.titleBarBtnHover : "transparent"
-                    Accessible.role: Accessible.Button
-                    Accessible.name: window.visibility === Window.Maximized ? "Pencereyi eski boyutuna getir" : "Pencereyi büyüt"
-                    Accessible.onPressAction: window.visibility === Window.Maximized ? window.showNormal() : window.showMaximized()
+            // Maximize / Restore
+            Rectangle {
+                objectName: "winMaximizeBtn"
+                y: Math.round((parent.height - height) / 2)
+                width: 34; height: 24; radius: 4
+                color: maxMouse.containsMouse ? theme.titleBarBtnHover : "transparent"
+                Accessible.role: Accessible.Button
+                Accessible.name: window.isMaximized ? "Pencereyi eski boyutuna getir" : "Pencereyi büyüt"
+                Accessible.onPressAction: window.isMaximized ? window.showNormal() : window.showMaximized()
+                Item {
+                    anchors.centerIn: parent
+                    width: 9; height: 9
+                    Rectangle {
+                        visible: !window.isMaximized
+                        anchors.fill: parent
+                        radius: 1.5
+                        color: "transparent"
+                        border.width: 1.2
+                        border.color: maxMouse.containsMouse ? theme.titleBarIconHover : theme.titleBarIcon
+                    }
                     Item {
-                        anchors.centerIn: parent
-                        width: 9; height: 9
+                        visible: window.isMaximized
+                        anchors.fill: parent
                         Rectangle {
-                            visible: window.visibility !== Window.Maximized
-                            anchors.fill: parent
-                            radius: 1.5
+                            x: 2; y: 0; width: 7; height: 7; radius: 1
                             color: "transparent"
-                            border.width: 1.2
+                            border.width: 1.1
                             border.color: maxMouse.containsMouse ? theme.titleBarIconHover : theme.titleBarIcon
                         }
-                        Item {
-                            visible: window.visibility === Window.Maximized
-                            anchors.fill: parent
-                            Rectangle {
-                                x: 2; y: 0; width: 7; height: 7; radius: 1
-                                color: "transparent"
-                                border.width: 1.1
-                                border.color: maxMouse.containsMouse ? theme.titleBarIconHover : theme.titleBarIcon
-                            }
-                            Rectangle {
-                                x: 0; y: 2; width: 7; height: 7; radius: 1
-                                color: maxMouse.containsMouse ? theme.titleBarBtnHover : theme.titleBarBg
-                                border.width: 1.1
-                                border.color: maxMouse.containsMouse ? theme.titleBarIconHover : theme.titleBarIcon
-                            }
+                        Rectangle {
+                            x: 0; y: 2; width: 7; height: 7; radius: 1
+                            color: maxMouse.containsMouse ? theme.titleBarBtnHover : theme.titleBarBg
+                            border.width: 1.1
+                            border.color: maxMouse.containsMouse ? theme.titleBarIconHover : theme.titleBarIcon
                         }
-                    }
-                    MouseArea {
-                        id: maxMouse
-                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                        onClicked: window.visibility === Window.Maximized ? window.showNormal() : window.showMaximized()
                     }
                 }
+                MouseArea {
+                    id: maxMouse
+                    anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                    onClicked: window.isMaximized ? window.showNormal() : window.showMaximized()
+                }
+            }
 
-                // Close (Fitts's Law: flush to exact top-right pixel when maximized)
-                Rectangle {
-                    objectName: "winCloseBtn"
-                    width: window.visibility === Window.Maximized ? 40 : 34
-                    height: window.visibility === Window.Maximized ? customTitleBar.height : 24
-                    radius: window.visibility === Window.Maximized ? 0 : 4
-                    color: closeMouse.containsMouse ? "#dc2626" : "transparent"
-                    Accessible.role: Accessible.Button
-                    Accessible.name: "Pencereyi kapat"
-                    Accessible.onPressAction: window.close()
-                    Item {
+            // Close (Fitts's Law: flush to exact top-right pixel when maximized)
+            Rectangle {
+                objectName: "winCloseBtn"
+                y: window.isMaximized ? 0 : Math.round((parent.height - height) / 2)
+                width: window.isMaximized ? 40 : 34
+                height: window.isMaximized ? parent.height : 24
+                radius: window.isMaximized ? 0 : 4
+                antialiasing: !window.isMaximized
+                color: closeMouse.containsMouse ? "#dc2626" : "transparent"
+                Accessible.role: Accessible.Button
+                Accessible.name: "Pencereyi kapat"
+                Accessible.onPressAction: window.close()
+                Item {
+                    anchors.centerIn: parent
+                    width: 9; height: 9
+                    Rectangle {
                         anchors.centerIn: parent
-                        width: 9; height: 9
-                        Rectangle {
-                            anchors.centerIn: parent
-                            width: 11; height: 1.25; radius: 0.6
-                            rotation: 45
-                            antialiasing: true
-                            color: closeMouse.containsMouse ? "#ffffff" : theme.titleBarIcon
-                        }
-                        Rectangle {
-                            anchors.centerIn: parent
-                            width: 11; height: 1.25; radius: 0.6
-                            rotation: -45
-                            antialiasing: true
-                            color: closeMouse.containsMouse ? "#ffffff" : theme.titleBarIcon
-                        }
+                        width: 11; height: 1.25; radius: 0.6
+                        rotation: 45
+                        antialiasing: true
+                        color: closeMouse.containsMouse ? "#ffffff" : theme.titleBarIcon
                     }
-                    MouseArea {
-                        id: closeMouse
-                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                        onClicked: window.close()
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: 11; height: 1.25; radius: 0.6
+                        rotation: -45
+                        antialiasing: true
+                        color: closeMouse.containsMouse ? "#ffffff" : theme.titleBarIcon
                     }
+                }
+                MouseArea {
+                    id: closeMouse
+                    anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                    onClicked: window.close()
                 }
             }
         }
@@ -605,7 +637,7 @@ ApplicationWindow {
     Item {
         id: waylandResizeHandles
         objectName: "waylandResizeHandles"
-        visible: !window.yaverFullscreen && window.visibility === Window.Windowed
+        visible: !window.yaverFullscreen && !window.isMaximized && window.visibility === Window.Windowed
         anchors.fill: parent
         z: 100
         readonly property int edgeSize: 5

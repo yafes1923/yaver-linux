@@ -316,6 +316,7 @@ class Controller(QObject):
         self.preferences = Preferences(runtime)
         self._desktop_startup_error = ''
         self._desktop_window = None
+        self._last_visible_window_state = None
         self._alternate_profile = alternate_profile
         self._metrics = {"available": False, "gpu": {}, "temperatures": [], "fans": []}
         self._metric_history = {"cpu": [], "gpu": [], "ram": []}
@@ -990,17 +991,45 @@ class Controller(QObject):
 
     def attachWindow(self, window):
         self._desktop_window = window
+        self._last_visible_window_state = None
         self.tray_indicator.attach_window(window)
         window.visibilityChanged.connect(self._desktop_visibility_changed)
         # Defer the initial visibility check slightly so Wayland commits the mapped surface first
         # and does not misclassify startup as a hidden/minimized suspend event.
         QTimer.singleShot(150, self._desktop_visibility_changed)
 
+    def _remember_window_state(self, win=None) -> None:
+        win = win or self._desktop_window
+        if win is None:
+            return
+        from PySide6.QtGui import QWindow
+        vis = win.visibility()
+        states = win.windowStates() if hasattr(win, 'windowStates') else Qt.WindowState.WindowNoState
+        if vis == QWindow.FullScreen or bool(states & Qt.WindowState.WindowFullScreen):
+            self._last_visible_window_state = 'fullscreen'
+        elif vis == QWindow.Maximized or bool(states & Qt.WindowState.WindowMaximized):
+            self._last_visible_window_state = 'maximized'
+        elif vis == QWindow.Windowed:
+            self._last_visible_window_state = 'windowed'
+
+    def _restore_window_visibility(self, win) -> None:
+        states = win.windowStates() if hasattr(win, 'windowStates') else Qt.WindowState.WindowNoState
+        saved = getattr(self, '_last_visible_window_state', None)
+        if saved == 'fullscreen' or bool(states & Qt.WindowState.WindowFullScreen):
+            win.showFullScreen()
+        elif saved == 'maximized' or bool(states & Qt.WindowState.WindowMaximized):
+            win.showMaximized()
+        else:
+            win.showNormal()
+
     def _desktop_visibility_changed(self, *_):
         if self._closed or self._desktop_window is None:
             return
         from PySide6.QtGui import QWindow
-        sleeping = self._desktop_window.visibility() in (QWindow.Hidden, QWindow.Minimized)
+        vis = self._desktop_window.visibility()
+        sleeping = vis in (QWindow.Hidden, QWindow.Minimized)
+        if not sleeping:
+            self._remember_window_state(self._desktop_window)
         self.telemetryIntervalChanged.emit(30000 if sleeping else 5000)
         if sleeping:
             self._waiting_for_explicit_open = False
@@ -1215,6 +1244,8 @@ class Controller(QObject):
     def hideWindowToTray(self):
         if self._desktop_window is None or not self.tray_indicator.native_available:
             return False
+        # Preserve maximized/fullscreen state before hiding so reopening from tray restores it cleanly.
+        self._remember_window_state(self._desktop_window)
         # X closes the window only: speech stops, tray, Guardian and scheduled tasks keep running.
         if hasattr(self._voice, 'stopAllSpeech'):
             self._voice.stopAllSpeech()
@@ -1252,7 +1283,7 @@ class Controller(QObject):
         vis = win.visibility()
         was_hidden_or_min = (not win.isVisible()) or vis in (QWindow.Hidden, QWindow.Minimized)
         if was_hidden_or_min:
-            win.showNormal()
+            self._restore_window_visibility(win)
             if hasattr(win, 'setVisible'):
                 win.setVisible(True)
         if hasattr(win, 'raise_'):
@@ -1273,7 +1304,7 @@ class Controller(QObject):
         if win.isVisible() and win.visibility() != QWindow.Minimized and win.isActive():
             return
         if not win.isVisible() or win.visibility() == QWindow.Minimized:
-            win.showNormal()
+            self._restore_window_visibility(win)
             if hasattr(win, 'setVisible'):
                 win.setVisible(True)
         if hasattr(win, 'raise_'):

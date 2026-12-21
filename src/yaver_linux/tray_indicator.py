@@ -198,7 +198,14 @@ class YaverPrivacyTrayIndicator(QObject):
             self._controller.presentMainWindow()
             return
         if self._window is not None:
-            self._window.showNormal()
+            from PySide6.QtCore import Qt
+            states = self._window.windowStates() if hasattr(self._window, "windowStates") else Qt.WindowState.WindowNoState
+            if bool(states & Qt.WindowState.WindowFullScreen):
+                self._window.showFullScreen()
+            elif bool(states & Qt.WindowState.WindowMaximized):
+                self._window.showMaximized()
+            else:
+                self._window.showNormal()
             self._window.raise_()
             self._window.requestActivate()
 
