@@ -93,108 +93,46 @@
 
 ---
 
-## Sistem Gereksinimleri ve Desteklenen Ortam
+## Sistem gereksinimleri
 
-Yaver Linux; dosyalarınızı, sisteminizi ve güvenliğinizi Türkçe konuşarak yönetmenize yardım eden, yerel kontrol odaklı bir masaüstü asistanıdır.
+Hedef ortam Arch Linux veya CachyOS üzerinde **KDE Plasma 6 Wayland**. Görünür kabul CachyOS üzerinde yapıldı. Diğer dağıtımlar, masaüstleri ve X11 için destek doğrulanmadı.
 
-| Ortam | Durum |
-|---|---|
-| **CachyOS / Arch Linux + KDE Plasma 6 (Wayland)** | **Doğrulandı** — geliştirme ve gerçek arayüz kabulü bu ortamda yapılır |
-| Diğer dağıtımlar (Fedora, Debian/Ubuntu, openSUSE…) | **Doğrulanmadı** — çekirdek kurulabilir; `kur.sh` ortamı algılayıp "doğrulanmamış" uyarısı verir |
-| GNOME, X11 veya diğer masaüstleri | **Doğrulanmadı** — ekran paylaşımı, bilgisayar kontrolü ve bildirim yolları KDE Wayland içindir |
-| Gerçek temiz sanal makine kurulumu | **Henüz yapılmadı** — kurulumlar yalıtılmış HOME/XDG dizinlerinde sınanmıştır |
-
-| | Minimum | Önerilen |
+| | Başlangıç | Önerilen |
 |---|---|---|
-| Python | 3.12 | 3.13 / 3.14 |
-| Bellek (RAM) | 4 GB (Yaver boşta ≈ 260 MiB PSS) | 8 GB ve üzeri (yerel ses tanıma ve Muhafız taraması için) |
-| Disk | ≈ 1 GB (yalnız çekirdek, `--minimal`) | ≈ 2–3 GB (ses, OCR, web, Muhafız; ses modelleri ve isteğe bağlı Chromium ayrıca indirilir) |
-| Masaüstü | KDE Plasma 6 Wayland | KDE Plasma 6 Wayland + PipeWire |
+| Python | 3.12 veya üstü | 3.13 / 3.14 |
+| RAM | 4 GB, yalnız çekirdek için planlama değeri | 8 GB veya üzeri |
+| Boş alan | Çekirdek için yaklaşık 1 GB | Ek bileşenler için yaklaşık 2–3 GB, ses modelleri ve Chromium hariç |
 
-| Seviye | Bileşenler |
-|---|---|
-| **Zorunlu (Python)** | PySide6 (`>=6.8,<7`), `psutil`, `Pillow`, `numpy` (`>=2.0`), `packaging` |
-| **Varsayılan ek özellikler** | `voice` (faster-whisper, Piper, onnxruntime, av), `web` (trafilatura), `ocr` (RapidOCR, OpenCV headless), `documents` (pypdf), `guardian` (YARA-X, cryptography) |
-| **İsteğe bağlı** | `browser` (Playwright + Chromium; yalnız seçilirse indirilir), `chirp3` (Google Cloud TTS), Pocket TTS (`--with-pocket`) |
-| **Önerilen sistem paketleri** | `xdg-desktop-portal-kde`, `at-spi2-core`, `python-gobject`, `ffmpeg`, `bubblewrap`, `libsecret`, `libnotify`, `openssl` |
-| **İsteğe bağlı sistem paketleri** | `clamav`, `codex` CLI, `agy` (Antigravity), `yaver-linux-helpers` (Polkit yardımcıları, `packaging/PKGBUILD`) |
+4 GB alt sınırı temiz donanımda ölçülmedi. KDE Portal ekran paylaşımı için, PipeWire ses için, KWallet ve Secret Service hesap ve anahtar saklamak için gerekir.
 
-Önerilen Arch / CachyOS sistem paketleri (`kur.sh` hiçbir zaman `sudo` çalıştırmaz; komutu siz çalıştırırsınız):
+## GitHub’dan kurulum
+
+KDE Plasma Wayland oturumunda bir terminal açın. Git ve Python kurulu olmalı. Eksikse Arch veya CachyOS paket yöneticisini kullanın. Paket kurulumunu kendi sistem güncelleme düzeniniz içinde yapın.
 
 ```bash
-sudo pacman -S --needed xdg-desktop-portal-kde at-spi2-core python-gobject ffmpeg bubblewrap libsecret libnotify openssl
+git clone https://github.com/yafes1923/yaver-linux.git
+cd yaver-linux
+./kur.sh --check
+./kur.sh --minimal --no-models
+./yaver
 ```
 
----
+`--check` eksik bağımlılıkları gösterir. `--minimal --no-models` çekirdeği yerel sanal ortama kurar. Ağır ses modelleri, Chromium ve arka plan servisleri bu kurulumda etkinleştirilmez. Kurulum betiği kullanıcı yetkileriyle çalışır. Kurulum kesilirse aynı komutu yeniden çalıştırın.
 
-## Kurulum
+İlk açılışta Türkçe kurulum sihirbazı uyumluluğu ve eksik bileşenleri gösterir. Yerel ekranları sağlayıcı bağlamadan kullanabilirsiniz. Sohbet için sihirbazda veya **Ayarlar → Hesaplar ve Abonelikler** bölümünde kendi sağlayıcınızı seçip oturum açın. Ücretli API anahtarı zorunlu değildir. Kullanıcı hesabı, izinler ve kişisel veriler bu bilgisayarda yeniden yapılandırılır.
 
-Kurulum **tamamen kullanıcı alanında** çalışır, `sudo` istemez, `curl | sh` kullanmaz ve mevcut kişisel verilerinize dokunmaz:
+Ses gerekirse `./kur.sh --bilesen ses` komutuyla sonradan ekleyin. Ekran paylaşımı ve ayrıcalıklı sistem işlemleri için KDE Portal ve Polkit onaylarını cihazda verin.
+
+## Güncelleme ve kaldırma
+
+Çekirdek kurulumunu koruyarak güncelleyin.
 
 ```bash
-git clone https://github.com/yafes1923/yaver-linux.git ~/Projects/yaver-linux
-cd ~/Projects/yaver-linux
-./kur.sh
+git pull --ff-only
+./kur.sh --minimal --no-models --guncelle
 ```
 
-`kur.sh` sırasıyla: dağıtımı ve masaüstünü algılar (doğrulanmış/doğrulanmamış diye açıkça yazar), Python ≥ 3.12 ve `venv` desteğini denetler, `.venv` sanal ortamını oluşturur, seçili bileşenleri kurar (kurulu olanları yeniden indirmez), KDE uygulama menüsüne **Yaver Linux** kaydını ve onaylı simgeleri (16–512 px, HiDPI `@2`, SVG) ekler, Muhafız ve Zamanlayıcı kullanıcı servislerini tercihinize göre yapılandırır ve sonunda kurulumu doğrular.
-
-- **Kesintiye dayanıklıdır:** Kurulum yarıda kalırsa aynı komutu yeniden çalıştırın; adımlar tekrarlanabilir, yarım kalan sanal ortam silinmeden kenara alınıp onarılır.
-- **Hata olursa:** Hangi adımda durduğu ve Türkçe çözüm önerisi gösterilir.
-
-```bash
-./kur.sh --check            # Hiçbir şey kurmadan sistemi ve bileşenleri denetle
-./kur.sh --minimal          # Yalnız zorunlu çekirdek (arka plan servisleri kapalı)
-./kur.sh --no-services      # Muhafız/Zamanlayıcı servislerini açmadan kur
-./kur.sh --bilesen tarayici # Sonradan tek bileşen ekle (ses|tarayici|ocr|web|muhafiz|belgeler)
-./kur.sh --no-models        # Ses modellerini ve Chromium'u indirme
-./kur.sh --with-pocket      # Ayrı Python 3.12 ortamında isteğe bağlı Pocket TTS
-```
-
-**Wheel / pip ile kurulum (deneysel):** Kaynak deposu olmadan da çalışır; veriler `~/.local/share/yaver-linux` altında tutulur.
-
-```bash
-python -m venv ~/.local/share/yaver-linux/venv
-~/.local/share/yaver-linux/venv/bin/pip install 'yaver-linux[voice,web,ocr,documents,guardian]'   # PyPI'de yayımlandığında; şimdilik yerel .whl dosyası
-~/.local/share/yaver-linux/venv/bin/python -m yaver_linux.desktop_entry                           # KDE menü kaydı ve simgeler
-```
-
-Wheel kurulumunu kaldırmak için kaynak deposundaki `./kaldir.sh` aynı servis, menü ve başlatıcı kayıtlarını temizler; ardından sanal ortam dizinini silebilirsiniz. Kişisel veriler (`~/.local/share/yaver-linux/.runtime`) yine korunur.
-
-**Ayrıcalıklı yardımcılar (isteğe bağlı, Arch/CachyOS):** Paket ve sistem yönetimi ile Muhafız'ın salt okunur SMART/erişim izleyicisi için `packaging/PKGBUILD` ile `yaver-linux-helpers` paketi derlenebilir (`makepkg -si`). Bu paket yalnız Polkit ile sınırlandırılmış root yardımcılarını içerir; Muhafız erişim izleyici servisi kurulur ama siz Yaver içinden onay verene kadar etkinleştirilmez.
-
-### İlk açılış
-
-İlk açılışta 8 adımlı Türkçe **Kurulum Sihirbazı** açılır: Hoş geldiniz → Uyumluluk → Sağlayıcı → Bağlantı → Ses → Ekran ve kontrol → Muhafız → Özet. Sağlayıcı bağlantısı yalnız gerçek bağlantı testi geçtiğinde "doğrulandı" görünür; geçmezse özet bunu açıkça yazar ve daha sonra **Ayarlar → Hesaplar ve Abonelikler** bölümünden bağlanabilirsiniz. Daha önce kullanılmış bir profilde sihirbaz kendiliğinden açılmaz; **Ayarlar → Genel → Kurulum sihirbazını aç** ile elle açılır.
-
----
-
-## Güncelleme, Geri Alma ve Kaldırma
-
-**Uygulama güncellemesi** ile **sistem/paket güncellemesi** birbirinden ayrıdır. Yaver bir sistem güncellemesini (`pacman -Syu`) kendiliğinden yapmaz; yalnız önizleme gösterir ve Polkit onayı ister.
-
-- Uygulama içi güncelleyici yeni sürümü bildirir ve Türkçe sürüm notlarını gösterir; **sizin onayınız olmadan kurmaz**.
-- İndirilen arşiv, imzalı manifestodaki **Ed25519 imzası, SHA-256 özeti ve boyutu** doğrulanmadan kurulmaz; imzası geçersiz veya güvenilmeyen paket reddedilir. İndirme yarıda kalırsa çalışan uygulamaya dokunulmaz.
-- Kurulumdan önce yedek alınır; başarısız kurulumda önceki sürüme otomatik dönülür. Hesaplar, ayarlar, öğrenme verileri ve sohbet geçmişi (`.runtime`) paket dosyalarından ayrı tutulur ve korunur.
-- Wheel/pip kurulumlarında uygulama içi güncelleyici dosya yazmaz; `pip install --upgrade` veya paket yöneticinizi kullanmanızı söyler.
-- **Not:** İlk kararlı sürüm henüz yayımlanmadığı için üretim imza anahtarı tanımlı değildir; bu nedenle uygulama içi güncelleme şu an güvenli biçimde reddedilir. Kaynak deposundan aşağıdaki yolu kullanın.
-
-```bash
-# Kaynak deposundan güvenli güncelleme (önce geri alma yedeği alınır; ekstralar ve kişisel veriler korunur)
-cd ~/Projects/yaver-linux && git pull --ff-only && ./kur.sh --guncelle
-
-# Son güncelleme öncesine dönme
-./kur.sh --geri-al
-
-# Kaldırma: servisler, zamanlayıcılar, Yaver süreçleri, menü/otomatik başlatma/simge kayıtları kaldırılır;
-# kişisel veriler (hafıza, sohbetler, ayarlar, öğrenme) KORUNUR, ortak sistem paketlerine dokunulmaz.
-./kaldir.sh
-
-# Kişisel verileri de geri alınabilir biçimde KDE Çöp'e taşıma (ayrıca "EVET" onayı ister)
-./kaldir.sh --verileri-cope-tasi
-```
-
-Korunan verilerle yeniden kurulum için `./kur.sh` komutunu yeniden çalıştırmanız yeterlidir. KWallet içindeki `yaver-linux` kimlik kayıtları güvenlik gereği otomatik silinmez.
+Son kurulum yedeğine dönmek için `./kur.sh --geri-al` kullanın. Masaüstü kayıtlarını ve Yaver servislerini kaldırmak için depo içinden `./kaldir.sh` çalıştırın. Normal kaldırma kişisel verileri, KWallet kayıtlarını ve ortak sistem paketlerini korur.
 
 ---
 
