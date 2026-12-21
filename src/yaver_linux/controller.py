@@ -375,6 +375,8 @@ class Controller(QObject):
         self._yaver_resource_pending = False
         self._yaverResourceUsageReady.connect(self._apply_yaver_resource_usage, Qt.ConnectionType.QueuedConnection)
         self._active_checkpoint_id = ''
+        self._parked_checkpoint_id = ''  # a task the user interrupted with another one; "önceki işine devam et"
+        self._park_interrupted_task = False
         self._last_turn_status = ''
         self._turn_relation = 'new_independent_task'
         self._explicit_redirect_text = ''
@@ -7062,6 +7064,9 @@ class Controller(QObject):
                 return
             QTimer.singleShot(75, lambda: self._resume_redirection(text, scope, deadline=deadline))
             return
+        if self._park_interrupted_task:
+            self._park_interrupted_task = False
+            self._parked_checkpoint_id = self._active_checkpoint_id  # saved when the interrupted turn closed
         if scope[3]:
             self._voice_message(text)
         else:
@@ -9014,11 +9019,15 @@ class Controller(QObject):
             self._provider_error("Mesaj en fazla 12.000 karakter olabilir."); return False
         if not self._busy and not has_pending_attachments and not getattr(self, '_sending_checkpoint_resume', False):
             from .agent.continuation import is_continue_command
+            if is_continue_command(text) and not self._active_checkpoint_id and self._parked_checkpoint_id:
+                # "Önceki işine devam et" after another task was put in between.
+                self._active_checkpoint_id, self._parked_checkpoint_id = self._parked_checkpoint_id, ''
             if is_continue_command(text) and getattr(self, "_active_checkpoint_id", ""):
                 checkpoint = self._agent.task_context.get_checkpoint(self._active_checkpoint_id)
                 if checkpoint:
                     return bool(self.resumeTaskCheckpoint(checkpoint.get('checkpoint_id') or ''))
         if self.canRedirectTurn:
+            from .agent.continuation import is_side_question
             _red_rel = self._classify_incoming_turn_relation(text, active_turn_running=True)
             _explicit_red = bool(getattr(self, '_explicit_redirect_text', ''))
             self._explicit_redirect_text = ''
@@ -9030,7 +9039,10 @@ class Controller(QObject):
                     return True
                 self._provider_error('Bekleyen işlem yazıyla onaylanmaz; karttaki "Onayla ve çalıştır" veya "Reddet" düğmesini kullan.')
                 return False
-            if _red_rel.kind == 'new_independent_task' and not _explicit_red:
+            native_steer = bool(self._native_turn_id and self._native_turn_id == self._turn_id and self._runtime.active
+                                and hasattr(self.provider, 'steer_turn'))
+            side_question = _red_rel.kind == 'new_independent_task' and native_steer and is_side_question(text)
+            if _red_rel.kind == 'new_independent_task' and not _explicit_red and not side_question:
                 # Independent new task arrived while a previous task is still running:
                 # NEVER merge it into the old turn via steer_turn / record_user_correction / checkpoint.
                 scope = (self._conversation_id, self.provider, self._mode, self._from_voice, self._turn_id)
@@ -9041,19 +9053,22 @@ class Controller(QObject):
                 self._status = 'Önceki görev sonlandırılıyor; yeni görev temiz bağlamla başlatılıyor…'
                 self._record('sohbet', 'Yeni bağımsız görev nedeniyle önceki aktif tur kapatılıp temiz yeni görev başlatılıyor.')
                 self._cancel_active_turn(keep_voice_session=self._voice.continuous, reason='new_independent_task')
+                self._park_interrupted_task = True
                 self._resume_redirection(text, scope, deadline=time.monotonic() + 15)
                 self.stateChanged.emit()
                 return True
             # Safe mid-task user redirection (Part 6E): NEVER silently expand permissions or bypass approvals.
-            native_steer = bool(self._native_turn_id and self._native_turn_id == self._turn_id and self._runtime.active)
-            if native_steer and hasattr(self.provider, 'steer_turn'):
+            if native_steer:
                 steer_note = (
+                    "[Araya giren kısa soru; süren görev iptal edilmedi ve değişmedi. Önce araç kullanmadan bu soruyu kısa "
+                    f"ve doğru yanıtla, sonra aynı turda göreve kaldığın adımdan devam edip bitir]: {text}"
+                ) if side_question else (
                     f"[Kullanıcı canlı görev yönlendirmesi — mevcut güvenlik modu ({self._mode.value}) ve "
                     f"onay sınırları KESİNLİKLE değişmez, yeni yetki verilmez]: {text}"
                 )
                 stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 src = 'voice' if self._from_voice else 'typed'
-                steer_msg = {"role": "user", "text": text, "time": stamp, "status": "Yönlendirme gönderildi", "source": src}
+                steer_msg = {"role": "user", "text": text, "time": stamp, "status": "" if side_question else "Yönlendirme gönderildi", "source": src}
                 def steering_result(result):
                     if result is None and any(row is steer_msg for row in self._messages):
                         steer_msg["status"] = "Sağlayıcı yönlendirmeyi doğrulamadı"
@@ -9064,14 +9079,15 @@ class Controller(QObject):
                         self._runtime.withdraw_pending(
                             'Bu işlem çalıştırılmadı: kullanıcı onaylamadan önce yeni bir şey yazdı. Önce onu yanıtla veya '
                             'uygula; işlem hâlâ gerekiyorsa yeniden iste, onay kartı yeniden açılır.')
-                    self._turn_redirections.append(text)
-                    self._note_user_method_hint(text)
-                    if hasattr(self._agent, 'multi_agent') and self._agent.multi_agent is not None:
-                        self._agent.multi_agent.broadcast_redirection(text)
-                    try:
-                        self._agent.task_context.record_user_correction(self._conversation_id, text)
-                    except Exception:
-                        pass
+                    if not side_question:
+                        self._turn_redirections.append(text)
+                        self._note_user_method_hint(text)
+                        if hasattr(self._agent, 'multi_agent') and self._agent.multi_agent is not None:
+                            self._agent.multi_agent.broadcast_redirection(text)
+                        try:
+                            self._agent.task_context.record_user_correction(self._conversation_id, text)
+                        except Exception:
+                            pass
                     if self._assistant_index is not None and 0 <= self._assistant_index < len(self._messages):
                         cur_asst = self._messages[self._assistant_index]
                         if not str(cur_asst.get("text") or "").strip():
@@ -9080,7 +9096,7 @@ class Controller(QObject):
                             self._assistant_index += 1
                         else:
                             # Partial assistant text already visible: preserve it above the redirect and open a clean continuation bubble below.
-                            cur_asst["status"] = "Yönlendirme ile güncellendi"
+                            cur_asst["status"] = "" if side_question else "Yönlendirme ile güncellendi"
                             cur_asst["progressText"] = ""
                             self._messages.append(steer_msg)
                             self._messages.append({
@@ -10607,6 +10623,7 @@ class Controller(QObject):
             self._turn_redirections = []
             self._turn_start_index = None
             self._active_checkpoint_id = ''
+            self._parked_checkpoint_id = ''
             self._turn_ledger = None
             self._pending_seed_failed_methods = []
             self._last_turn_status = ''

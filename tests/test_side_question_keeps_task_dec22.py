@@ -1,0 +1,56 @@
+"""Süren görev sırasında ilgisiz soru görevi kapatmaz; araya giren iş bitince "önceki işine devam et" çalışır."""
+import unittest
+
+import test_instruction_while_approval_waits_dec22 as base
+from yaver_linux.agent.continuation import is_continue_command, is_side_question
+
+
+class SideQuestionTextTests(unittest.TestCase):
+    def test_questions_and_commands(self):
+        for text in ("bu arada pull request nedir", "GitHub'da fork ne demek?", "İstanbul'da hava nasıl?", "saat kaç"):
+            self.assertTrue(is_side_question(text), text)
+        for text in ("hesap makinesini aç", "nasıl yapıldığını anlatan bir dosya oluştur", "Bana kaç tane dosya varsa hepsini sil"):
+            self.assertFalse(is_side_question(text), text)
+
+    def test_previous_work_can_be_named_as_job_or_task(self):
+        for text in ("önceki işine devam et", "Yarım kalan işe devam et", "önceki göreve devam et", "asıl işine dön"):
+            self.assertTrue(is_continue_command(text), text)
+        self.assertFalse(is_continue_command("iş ilanlarını listele"))
+
+
+class RunningTaskTests(base.InstructionWhileApprovalWaitsTests):
+    def test_question_goes_into_the_running_turn(self):
+        self.rt._pending_approvals.clear()
+        self.c._agent._awaiting_approval = False
+        self.c._agent._plan = None
+        cancelled = []
+        self.c._cancel_active_turn = lambda **k: cancelled.append(k)
+        self.assertTrue(self.c.sendMessage("bu arada pull request nedir"))
+        self.assertEqual(cancelled, [])
+        self.assertIn("devam", self.order[0][1])
+        self.assertEqual(self.c._turn_redirections, [], "a side question is not a correction of the work")
+
+    def test_unrelated_command_parks_the_task_and_it_resumes(self):
+        self.rt._pending_approvals.clear()
+        self.c._agent._awaiting_approval = False
+        self.c._agent._plan = None
+
+        def cancel(**k):
+            self.c._active_checkpoint_id = "cp-eski"
+            self.c._busy = False
+        self.c._cancel_active_turn = cancel
+        real, sent, resumed = self.c.sendMessage, [], []
+        self.c.provider = base.SimpleNamespace(busy=False, steer_turn=lambda *a, **k: True, close=lambda: None, cancel=lambda: None)
+        with base.mock.patch.object(type(self.c), "sendMessage", lambda s, text: sent.append(text)):
+            real("hesap makinesini aç")
+        self.assertEqual(sent, ["hesap makinesini aç"])
+        self.assertEqual(self.c._parked_checkpoint_id, "cp-eski")
+        self.c._active_checkpoint_id = ""
+        self.c._agent.task_context.get_checkpoint = lambda cp: {"checkpoint_id": cp}
+        self.c.resumeTaskCheckpoint = lambda cp: resumed.append(cp) or True
+        self.assertTrue(self.c.sendMessage("önceki işine devam et"))
+        self.assertEqual(resumed, ["cp-eski"])
+
+
+if __name__ == "__main__":
+    unittest.main()

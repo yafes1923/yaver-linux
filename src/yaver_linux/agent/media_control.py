@@ -5,6 +5,7 @@ with independent post-action state verification.
 """
 from __future__ import annotations
 
+import subprocess
 import time
 from typing import Any
 
@@ -118,15 +119,12 @@ class MprisMediaService:
         }
 
     def _seek(self, target: dict[str, Any], seconds: float) -> dict[str, Any]:
-        from PySide6.QtDBus import QDBusMessage
-
         def position() -> float | None:
             value = self._get_prop(target["service"], self.PLAYER_IFACE, "Position")
             return float(value) / 1e6 if isinstance(value, (int, float)) else None
 
         before, at = position(), time.monotonic()
-        rep = self._bus().call(self._seek_message(target["service"], seconds), timeout=2000)
-        if rep.type() == QDBusMessage.MessageType.ErrorMessage:
+        if not self._send_seek(target["service"], seconds):
             return {"ok": False, "verified": False, "summary": f"{target['identity']} ileri/geri sarmayı desteklemiyor."}
         moved = None
         for wait_s in (0.15, 0.25, 0.4):
@@ -141,15 +139,16 @@ class MprisMediaService:
                             "summary": f"{target['identity']} {abs(seconds):.0f} saniye {'ileri' if seconds > 0 else 'geri'} sardı (şimdi {after:.0f}. saniye)."}
         return {"ok": False, "verified": False, "summary": "Sarma komutu gönderildi ama konumun değiştiği doğrulanamadı."}
 
-    def _seek_message(self, service: str, seconds: float):
-        from PySide6.QtCore import QMetaType
-        from PySide6.QtDBus import QDBusArgument, QDBusMessage
-
-        offset = QDBusArgument()
-        offset.add(int(seconds * 1_000_000), QMetaType.Type.LongLong.value)  # a plain Python int would go out as int32
-        msg = QDBusMessage.createMethodCall(service, self.OBJ_PATH, self.PLAYER_IFACE, "Seek")
-        msg.setArguments([offset])
-        return msg
+    def _send_seek(self, service: str, seconds: float) -> bool:
+        """MPRIS wants a 64-bit offset; PySide sends a Python int as 32 bits and players refuse it."""
+        try:
+            done = subprocess.run(
+                ["busctl", "--user", "--timeout=2", "call", service, self.OBJ_PATH, self.PLAYER_IFACE, "Seek", "x", "--",
+                 str(int(seconds * 1_000_000))],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return done.returncode == 0
 
     def control(self, action: str, *, player_filter: str = "", seconds: float = 0) -> dict[str, Any]:
         require_normal_user()

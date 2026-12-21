@@ -607,7 +607,7 @@ _CONTINUE_COMMAND_RE = re.compile(
     r"^\s*(?:hadi\s+|lütfen\s+|yaver[, ]+)?(?:"
     r"devam(?:\s+et\w*)?(?:\s+(?:lütfen|hadi))?|"
     r"kaldığın\s+yerden(?:\s+devam(?:\s+et\w*)?)?|"
-    r"(?:yarım\s+kalan|önceki)\s+görev(?:den|e|i|inden)?\s+(?:devam(?:\s+et\w*)?|sürdür\w*)|"
+    r"(?:(?:yarım\s+kalan|az\s+önceki|önceki|eski|asıl)\s+)(?:görev|iş)(?:in)?(?:den|e|i)?\s+(?:devam(?:\s+et\w*)?|sürdür\w*|dön\w*)|"
     r"sürdür\w*|"
     r"(?:bir\s+daha|tekrar|yeniden)\s+dene\w*|(?:niye|neden)\s+dur\w*"
     r")(?:\s+(?:niye|neden)\s+dur\w*)?(?:\s*[,.;:!?-]\s*(?P<hint>.*))?\s*[.!?]*\s*$",
@@ -734,6 +734,24 @@ _OPEN_TASK_STATUSES = frozenset({
     "awaiting_approval", "awaiting_authorization",
 })
 _CLOSED_TASK_STATUSES = frozenset({"completed", "cancelled"})
+
+
+_SIDE_QUESTION_RE = re.compile(
+    r"(?i)(?:\?\s*$|\b(?:nedir|kimdir|ne\s+demek|ne\s+i[şs]e\s+yarar|ne\s+zaman|nas[ıi]l|neden|ni[çc]in|hangi|"
+    r"ka[çc](?:[ıi]nc[ıi])?|kim|nerede|fark[ıi]\s+ne)\b)"
+)
+_COMMAND_VERB_RE = re.compile(
+    r"(?i)\b(?:a[çc]|kapat|kur|y[üu]kle|kald[ıi]r|sil|g[üu]ncelle|olu[şs]tur|haz[ıi]rla|kaydet|indir|g[öo]nder|ba[şs]lat|"
+    r"oynat|[çc]al|t[ıi]kla|yaz|payla[şs]|yay[ıi]nla|ta[şs][ıi]|kopyala|ara[şs]t[ıi]r|denetle|tara|[çc]evir|d[öo]n[üu][şs]t[üu]r)"
+    r"(?:[ıiuü]?n[ıiuü]z|s[ae]na|[ıi]ver)?\s*[.!?]*\s*$"
+)
+
+
+def is_side_question(text: str) -> bool:
+    """A short question that only wants an answer ("bu arada pull request nedir"): the running work can go on."""
+    raw = str(text or "").strip()
+    return (len(raw) <= 200 and len(raw.split()) <= 20 and bool(_SIDE_QUESTION_RE.search(raw))
+            and not _COMMAND_VERB_RE.search(raw))
 
 
 def classify_turn_relation(

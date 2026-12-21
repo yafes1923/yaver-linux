@@ -13,6 +13,7 @@ from __future__ import annotations
 import html
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 import urllib.error
 import urllib.parse
@@ -279,10 +280,17 @@ def search_videos(
     yt_q = q + (" Türkçe" if prefer_turkish and "türkçe" not in q.casefold() else "")
     asked_youtube = callable(fetch_fn)
     if asked_youtube:
-        try:
-            _collect_rows(_search_youtube_public(yt_q, prefer_turkish=prefer_turkish, limit=limit, fetch_fn=fetch_fn))
-        except Exception:
-            pass
+        # The word "Türkçe" pulls YouTube away from the subject, so the plain query is asked too and goes first.
+        plain = re.sub(r"(?i)\s*\bt[üu]rk[çc]e\b", "", q).strip() or q
+        asked = list(dict.fromkeys((plain, yt_q))) if prefer_turkish else [q]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for rows in pool.map(lambda one: _search_youtube_public(
+                    one, prefer_turkish=prefer_turkish, limit=limit, fetch_fn=fetch_fn), asked):
+                _collect_rows(rows)
+        words = {w[:5] for w in re.findall(r"\w{4,}", plain.casefold())}
+        for video in videos:
+            text = f"{video['title']} {video['description']}".casefold()
+            video["_match"] = sum(w in text for w in words)
 
     for sq in queries:
         if len(videos) >= min(limit, 3):
@@ -305,9 +313,12 @@ def search_videos(
             _collect_rows(_search_youtube_public(q, prefer_turkish=False, limit=limit, fetch_fn=effective_fetch))
 
     if prefer_turkish:
-        videos.sort(key=lambda v: (-int(v.get("_tr_score", 0)),))
+        # On the subject first, Turkish second: a Turkish video about something else is not an answer.
+        best = max((int(v.get("_match", 0)) for v in videos), default=0)
+        videos.sort(key=lambda v: (int(v.get("_match", 0)) * 2 < best, -int(v.get("_tr_score", 0)), -int(v.get("_match", 0))))
     for v in videos:
         v.pop("_tr_score", None)
+        v.pop("_match", None)
     videos = videos[:limit]
     if not videos:
         return {

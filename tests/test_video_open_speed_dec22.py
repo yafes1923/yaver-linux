@@ -27,6 +27,36 @@ class VideoSearchTests(unittest.TestCase):
         web.assert_called()
 
 
+    def test_subject_comes_before_language(self):
+        def rows(*titles):
+            return "<script>var ytInitialData = " + json.dumps({"contents": [
+                {"videoRenderer": {"videoId": f"{abs(hash(t)) % 10**11:011d}", "title": {"runs": [{"text": t}]}}} for t in titles]}) + ";</script>"
+
+        def fetch(url):
+            if "rk%C3%A7e" in url:
+                return rows("Linux kurulumu için Türkçe anlatım ve öneriler", "BTRFS snapshot nasıl alınır, Türkçe anlatım")
+            return rows("Btrfs snapshot guide")
+
+        found = [v["title"] for v in search_videos("Btrfs snapshot", search_fn=mock.Mock(return_value=[]), fetch_fn=fetch)["videos"]]
+        self.assertEqual(found, ["BTRFS snapshot nasıl alınır, Türkçe anlatım", "Btrfs snapshot guide",
+                                 "Linux kurulumu için Türkçe anlatım ve öneriler"])
+
+
+class SeekTests(unittest.TestCase):
+    def test_seek_sends_a_64_bit_offset(self):
+        from yaver_linux.agent.media_control import MprisMediaService
+
+        service = MprisMediaService.__new__(MprisMediaService)
+        positions = iter([10_000_000, 40_100_000])
+        with mock.patch.object(service, "_get_prop", side_effect=lambda *a: next(positions)), \
+                mock.patch("yaver_linux.agent.media_control.subprocess.run") as run, \
+                mock.patch("yaver_linux.agent.media_control.time.sleep"):
+            run.return_value.returncode = 0
+            done = service._seek({"service": "org.mpris.MediaPlayer2.x", "identity": "X", "status": "Paused", "title": ""}, 30)
+        self.assertTrue(done["verified"], done)
+        self.assertEqual(run.call_args.args[0][-4:], ["Seek", "x", "--", "30000000"])
+
+
 class OpenedPageTests(unittest.TestCase):
     def test_page_title_from_kwin_ends_the_wait(self):
         service = desktop_control.DesktopControlService.__new__(desktop_control.DesktopControlService)
