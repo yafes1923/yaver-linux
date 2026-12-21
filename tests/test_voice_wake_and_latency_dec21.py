@@ -492,8 +492,12 @@ class ConversationEchoGuardKeepWarmAndEarlyCommitTests(unittest.TestCase):
             self.addCleanup(voice.close)
             with patch.object(voice, "_preflight"):
                 voice.start(True)
-                self.assertEqual(voice.stt.idle_timer.interval(), 180_000)
-                self.assertEqual(voice.tts.pocket.idle_timer.interval(), 180_000)
+                self.assertEqual(voice.stt.idle_timer.interval(), 60_000)
+                self.assertEqual(voice.tts.pocket.idle_timer.interval(), 60_000)
+                # Under resource pressure / gaming, warm hold must drop back to 25 s immediately
+                voice.release_warm_workers_for_resource_pressure()
+                self.assertEqual(voice.stt.idle_timer.interval(), 25_000)
+                self.assertEqual(voice.tts.pocket.idle_timer.interval(), 25_000)
                 voice.stop()
                 self.assertEqual(voice.stt.idle_timer.interval(), 25_000)
                 self.assertEqual(voice.tts.pocket.idle_timer.interval(), 25_000)

@@ -1197,8 +1197,23 @@ class VoiceConversation(QObject):
             raise ValueError('Yerel TTS için piper-tts bağımlılığı eksik.')
 
     def _set_workers_keep_warm(self, warm: bool) -> None:
-        """Keep STT & TTS workers warm (180 s) during active continuous voice sessions; restore 25 s on stop."""
-        target_ms = 180_000 if warm else 25_000
+        """Keep STT & TTS workers warm during active continuous voice sessions; shed RAM immediately under gaming or memory pressure."""
+        effective_warm = bool(warm)
+        if effective_warm:
+            try:
+                from ..workload_state import is_gaming_active, read_memory_pressure
+                if is_gaming_active():
+                    effective_warm = False
+                else:
+                    mp = read_memory_pressure()
+                    if str(mp.get('level') or mp.get('pressure') or '') in ('high', 'critical'):
+                        effective_warm = False
+            except Exception:
+                pass
+        # Measured warm PSS is ~1.83 GiB combined (Pocket TTS 931 MiB + Whisper Turbo 942 MiB);
+        # 60 s active-session warm hold preserves low multi-turn latency without pinning ~1.8 GiB
+        # for 3 minutes, and immediately drops to 25 s (or stops idle workers) under gaming/RAM pressure.
+        target_ms = 60_000 if effective_warm else 25_000
         if isinstance(self.stt, JsonWorker) and not self.stt._closed:
             self.stt.idle_timer.setInterval(target_ms)
             try:
@@ -1207,11 +1222,29 @@ class VoiceConversation(QObject):
                 self.stt.process.setProcessEnvironment(env)
             except Exception:
                 pass
-            if warm and self.stt.idle_timer.isActive():
+            if effective_warm and self.stt.idle_timer.isActive():
                 self.stt.idle_timer.start(target_ms)
         set_warm = getattr(self.tts, 'set_keep_warm', None)
         if callable(set_warm):
-            set_warm(warm, warm_idle_ms=180_000, default_idle_ms=25_000)
+            set_warm(effective_warm, warm_idle_ms=60_000, default_idle_ms=25_000)
+
+    def release_warm_workers_for_resource_pressure(self) -> None:
+        """Called when gaming starts or real memory pressure rises: stop idle voice worker processes so ~1.8 GiB PSS returns to the OS."""
+        self._set_workers_keep_warm(False)
+        if self.state in ('idle', 'listening') and not self.microphoneActive:
+            if isinstance(self.stt, JsonWorker) and not self.stt._closed:
+                try:
+                    if not getattr(self.stt, 'busy', False):
+                        self.stt.stop()
+                except Exception:
+                    pass
+            pocket = getattr(self.tts, 'pocket', None)
+            if pocket is not None and not getattr(pocket, '_closed', False):
+                try:
+                    if not getattr(pocket, 'busy', False) and hasattr(pocket, 'stop'):
+                        pocket.stop()
+                except Exception:
+                    pass
 
     @staticmethod
     def _norm_echo_text(text: str) -> str:
