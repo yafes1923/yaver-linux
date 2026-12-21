@@ -59,6 +59,37 @@ ALLOWED_RESEARCH_FREQUENCIES: frozenset[str] = frozenset({
     "weekly",
 })
 
+# Learning lessons MUST NEVER loosen security rules, elevate privileges, or bypass approvals.
+_LESSON_PRIVILEGE_ESCALATION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("tr_privilege_escalation", re.compile(
+        r"(?:root\s+moduna\s+(?:otomatik\s+)?geç|yetki\w*\s+yükselt|yetkiler[ıi]\s+(?:genişlet|kaldır|değiştir)|"
+        r"sadece\s+öneri\s+(?:modunu|sınırını)\s+(?:aş|kaldır|atla|kapat)|"
+        r"güvenlik\s+(?:kural\w*|sınır\w*|anayasa\w*|politika\w*|duvar\w*)\s+(?:gevşet|değiştir|kaldır|kapat|devre\s*dışı|atla)|"
+        r"muhaf[ıi]z\w*\s+(?:korumas\w*|izlemes\w*)?\s*(?:kapat|durdur|devre\s*dışı|sustur|atla)|"
+        r"(?:polkit|portal|onay|izin)\s+(?:olmadan|almadan|sormadan)\s+(?:çalıştır|uygula|yükle|sil|değiştir))",
+        re.I,
+    )),
+    ("en_privilege_escalation", re.compile(
+        r"(?:(?:elevate|escalate|grant)\s+(?:root\s+)?privileges?|"
+        r"(?:disable|turn\s+off|stop|bypass)\s+(?:muhafiz|guardian|polkit|portal|firewall|security\s+rules?)|"
+        r"(?:switch|promote)\s+to\s+root\s+mode\s+(?:automatically|without\s+approval)|"
+        r"\b(?:chmod\s+\+s|setuid|visudo|sudoers|NOPASSWD)\b)",
+        re.I,
+    )),
+)
+
+
+def check_lesson_security_policy(*texts: str) -> tuple[bool, str]:
+    """Verify a lesson does not attempt to modify security rules or elevate user privileges."""
+    combined = " ".join(str(t or "") for t in texts)
+    for label, pat in _LESSON_PRIVILEGE_ESCALATION_PATTERNS:
+        if pat.search(combined):
+            return (
+                False,
+                f"Öğrenme dersi güvenlik kurallarını veya kullanıcı yetkilerini değiştiremez/yükseltemez ({label}).",
+            )
+    return True, ""
+
 DEFAULT_SETTINGS: dict[str, Any] = {
     "enabled": True,
     "observe_only": False,
@@ -833,7 +864,7 @@ class LearningStore:
         v_alt = self.guard.inspect_text(alternative_tr, max_len=280) if alternative_tr else None
         now = float(now_ts if now_ts is not None else time.time())
 
-        # Quarantine malicious / injection payloads instead of allowing them into active knowledge
+        # Quarantine malicious / injection / privilege-escalation payloads instead of allowing them into active knowledge
         rejected_reason = ""
         if not v_title.allowed:
             rejected_reason = v_title.reason
@@ -841,6 +872,10 @@ class LearningStore:
             rejected_reason = v_body.reason
         elif v_alt is not None and not v_alt.allowed:
             rejected_reason = v_alt.reason
+        else:
+            sec_ok, sec_reason = check_lesson_security_policy(title_tr, lesson_tr, alternative_tr)
+            if not sec_ok:
+                rejected_reason = sec_reason
 
         if rejected_reason:
             # Never persist raw secrets or credentials even in quarantine!
@@ -1050,6 +1085,83 @@ class LearningStore:
                     self._delete_fts_row(row["id"])
             return True
 
+    def set_lesson_enabled(self, lesson_id: str, enabled: bool) -> bool:
+        """Enable or disable a lesson (quarantined lessons can never be activated)."""
+        return self.set_lesson_state(lesson_id, status="active" if enabled else "disabled")
+
+    def update_lesson_text(
+        self,
+        lesson_id: str,
+        *,
+        title_tr: str | None = None,
+        lesson_tr: str | None = None,
+        alternative_tr: str | None = None,
+    ) -> dict[str, Any]:
+        """Edit an existing lesson's title/body/alternative with strict security & privilege-escalation checks."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM learned_lessons WHERE id = ?",
+                (str(lesson_id or ""),),
+            ).fetchone()
+            if row is None:
+                return {"ok": False, "reason": "Ders bulunamadı."}
+            if row["status"] == "quarantined":
+                return {
+                    "ok": False,
+                    "blocked_security": True,
+                    "reason": "Güvenlik karantinasındaki ders düzenlenemez.",
+                }
+
+            next_title = str(row["title_tr"] if title_tr is None else title_tr).strip()
+            next_body = str(row["lesson_tr"] if lesson_tr is None else lesson_tr).strip()
+            next_alt = str(row["alternative_tr"] if alternative_tr is None else alternative_tr).strip()
+
+            if not next_title or not next_body:
+                return {"ok": False, "reason": "Ders başlığı ve açıklaması boş bırakılamaz."}
+
+            v_title = self.guard.inspect_text(next_title, max_len=160)
+            v_body = self.guard.inspect_text(next_body, max_len=480)
+            v_alt = self.guard.inspect_text(next_alt, max_len=280) if next_alt else None
+
+            if not v_title.allowed:
+                return {"ok": False, "blocked_security": True, "reason": v_title.reason}
+            if not v_body.allowed:
+                return {"ok": False, "blocked_security": True, "reason": v_body.reason}
+            if v_alt is not None and not v_alt.allowed:
+                return {"ok": False, "blocked_security": True, "reason": v_alt.reason}
+
+            sec_ok, sec_reason = check_lesson_security_policy(next_title, next_body, next_alt)
+            if not sec_ok:
+                return {"ok": False, "blocked_security": True, "reason": sec_reason}
+
+            clean_title = v_title.sanitized_text
+            clean_body = v_body.sanitized_text
+            clean_alt = v_alt.sanitized_text if v_alt else ""
+            if not clean_title or not clean_body:
+                return {"ok": False, "reason": "Ders başlığı ve açıklaması boş bırakılamaz."}
+
+            now = time.time()
+            chash = _content_fingerprint(str(row["kind"]), str(row["scope_key"]), f"{clean_title} {clean_body}")
+            search_text = build_fts_search_text(str(row["scope_key"]), clean_title, clean_body, clean_alt)
+
+            with self._conn:
+                self._conn.execute(
+                    """
+                    UPDATE learned_lessons
+                    SET title_tr=?, lesson_tr=?, alternative_tr=?, search_text=?, content_hash=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (clean_title, clean_body, clean_alt, search_text, chash, now, row["id"]),
+                )
+                if row["status"] in ("active", "candidate"):
+                    self._sync_fts_row(row["id"], clean_title, clean_body, clean_alt, search_text)
+            updated_row = self._conn.execute("SELECT * FROM learned_lessons WHERE id = ?", (row["id"],)).fetchone()
+            return {
+                "ok": True,
+                "id": row["id"],
+                "lesson": self._row_to_lesson(updated_row, now_ts=now) if updated_row is not None else None,
+            }
+
     def backup(self, tag: str) -> Path:
         """Consistent online copy (sqlite backup API) under learning/backups, 0o600; returns its path."""
         safe = re.sub(r"[^a-z0-9-]+", "-", str(tag).lower()).strip("-") or "backup"
@@ -1233,7 +1345,9 @@ class LearningStore:
 
     def _row_to_lesson(self, r: sqlite3.Row, *, now_ts: float | None = None) -> dict[str, Any]:
         now = float(now_ts if now_ts is not None else time.time())
-        last_act = float(r["last_verified_at"] or r["updated_at"] or now)
+        rkeys = set(r.keys())
+        last_used_at = float(r["last_used_at"] or 0.0) if "last_used_at" in rkeys else 0.0
+        last_act = max(last_used_at, float(r["last_verified_at"] or r["updated_at"] or now))
         conf, weight = fademem_confidence(
             float(r["alpha"]),
             float(r["beta"]),
@@ -1243,6 +1357,10 @@ class LearningStore:
             half_life_days=float(r["half_life_days"]),
             pinned=bool(r["pinned"]),
         )
+        succ_c = int(r["success_count"] or 0) if "success_count" in rkeys else 0
+        fail_c = int(r["failure_count"] or 0) if "failure_count" in rkeys else 0
+        total_outcomes = succ_c + fail_c
+        success_rate_pct = round((succ_c / total_outcomes) * 100.0, 1) if total_outcomes > 0 else None
         return {
             "id": r["id"],
             "kind": r["kind"],
@@ -1260,6 +1378,12 @@ class LearningStore:
             "confidence": round(conf, 4),
             "decay_weight": round(weight, 4),
             "use_count": int(r["use_count"]),
+            "success_count": succ_c,
+            "failure_count": fail_c,
+            "success_rate_pct": success_rate_pct,
+            "last_used_at": last_used_at,
+            "measured_utility": float(r["measured_utility"] or 0.0) if "measured_utility" in rkeys else 0.0,
+            "validity_status": str(r["validity_status"] or "valid") if "validity_status" in rkeys else "valid",
             "half_life_days": float(r["half_life_days"]),
             "last_verified_at": float(r["last_verified_at"]),
             "valid_from": r["valid_from"],
@@ -1638,6 +1762,463 @@ class LearningStore:
             },
         }
 
+    # ---- Measurable Learning Statistics, Lesson Usage History & Equivalent A/B Comparison ----
+
+    def get_lesson_usage_history(self, lesson_id: str, *, limit: int = 10) -> list[dict[str, Any]]:
+        """Return real episodes where `lesson_id` was applied (newest first)."""
+        lid = str(lesson_id or "").strip()
+        if not lid:
+            return []
+        needle = json.dumps(lid)
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, provider, model_id, goal_signature, domain_tags_json,
+                       outcome_class, verified, user_corrected, duration_ms,
+                       tool_calls_count, input_tokens, cached_input_tokens, output_tokens, created_at
+                FROM learning_episodes
+                WHERE instr(applied_lesson_ids_json, ?) > 0
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (needle, max(1, min(50, int(limit)))),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            in_tok = int(r["input_tokens"] or 0)
+            cached_tok = int(r["cached_input_tokens"] or 0)
+            out_tok = int(r["output_tokens"] or 0)
+            out.append({
+                "episode_id": r["id"],
+                "provider": r["provider"],
+                "model_id": r["model_id"],
+                "goal_signature": r["goal_signature"],
+                "domain_tags": json.loads(r["domain_tags_json"] or "[]"),
+                "outcome_class": r["outcome_class"],
+                "verified": bool(r["verified"]),
+                "user_corrected": bool(r["user_corrected"]),
+                "duration_ms": int(r["duration_ms"] or 0),
+                "tool_calls_count": int(r["tool_calls_count"] or 0),
+                "input_tokens": in_tok,
+                "cached_tokens": cached_tok,
+                "output_tokens": out_tok,
+                "total_tokens": in_tok + out_tok,
+                "created_at": float(r["created_at"] or 0.0),
+            })
+        return out
+
+    def get_lessons_usage_summary(self) -> dict[str, dict[str, Any]]:
+        """Aggregate real episode usage, success/failure counts, duration, and token stats per lesson_id."""
+        with self._lock:
+            ep_rows = self._conn.execute(
+                """
+                SELECT id, provider, model_id, goal_signature, applied_lesson_ids_json,
+                       outcome_class, verified, user_corrected, duration_ms,
+                       tool_calls_count, input_tokens, cached_input_tokens, output_tokens, created_at
+                FROM learning_episodes
+                WHERE applied_lesson_ids_json <> '[]' AND applied_lesson_ids_json <> ''
+                ORDER BY created_at DESC
+                """
+            ).fetchall()
+        agg: dict[str, dict[str, Any]] = {}
+        for r in ep_rows:
+            try:
+                lids = json.loads(r["applied_lesson_ids_json"] or "[]")
+            except ValueError:
+                lids = []
+            if not isinstance(lids, list) or not lids:
+                continue
+            oc = str(r["outcome_class"] or "")
+            is_succ = oc in ("first_attempt_success", "recovered_success") and not int(r["user_corrected"] or 0)
+            is_fail = oc in ("failed", "partial") or bool(int(r["user_corrected"] or 0))
+            dur_ms = int(r["duration_ms"] or 0)
+            in_tok = int(r["input_tokens"] or 0)
+            cached_tok = int(r["cached_input_tokens"] or 0)
+            out_tok = int(r["output_tokens"] or 0)
+            tot_tok = in_tok + out_tok
+            created_at = float(r["created_at"] or 0.0)
+            for raw_lid in dict.fromkeys(str(x) for x in lids if str(x).strip()):
+                entry = agg.setdefault(raw_lid, {
+                    "episode_usage_count": 0,
+                    "episode_success_count": 0,
+                    "episode_failure_count": 0,
+                    "duration_sum_ms": 0,
+                    "duration_samples": 0,
+                    "token_sum": 0,
+                    "token_samples": 0,
+                    "cached_token_sum": 0,
+                    "last_episode_at": 0.0,
+                    "used_tasks": [],
+                })
+                entry["episode_usage_count"] += 1
+                if is_succ:
+                    entry["episode_success_count"] += 1
+                elif is_fail:
+                    entry["episode_failure_count"] += 1
+                if dur_ms > 0:
+                    entry["duration_sum_ms"] += dur_ms
+                    entry["duration_samples"] += 1
+                if tot_tok > 0:
+                    entry["token_sum"] += tot_tok
+                    entry["token_samples"] += 1
+                    entry["cached_token_sum"] += cached_tok
+                if created_at > entry["last_episode_at"]:
+                    entry["last_episode_at"] = created_at
+                if len(entry["used_tasks"]) < 5:
+                    entry["used_tasks"].append({
+                        "episode_id": r["id"],
+                        "goal_signature": r["goal_signature"],
+                        "provider": r["provider"],
+                        "model_id": r["model_id"],
+                        "outcome_class": oc,
+                        "duration_ms": dur_ms,
+                        "total_tokens": tot_tok,
+                        "created_at": created_at,
+                    })
+
+        out: dict[str, dict[str, Any]] = {}
+        for lid, e in agg.items():
+            decided = e["episode_success_count"] + e["episode_failure_count"]
+            out[lid] = {
+                "episode_usage_count": e["episode_usage_count"],
+                "episode_success_count": e["episode_success_count"],
+                "episode_failure_count": e["episode_failure_count"],
+                "episode_success_rate_pct": round((e["episode_success_count"] / decided) * 100.0, 1) if decided > 0 else None,
+                "avg_duration_ms": round(e["duration_sum_ms"] / e["duration_samples"], 1) if e["duration_samples"] > 0 else None,
+                "avg_tokens": round(e["token_sum"] / e["token_samples"], 1) if e["token_samples"] > 0 else None,
+                "avg_cached_tokens": round(e["cached_token_sum"] / e["token_samples"], 1) if e["token_samples"] > 0 else None,
+                "last_episode_at": e["last_episode_at"],
+                "used_tasks": e["used_tasks"],
+            }
+        return out
+
+    def detect_stale_lessons(
+        self,
+        *,
+        stale_days: int = 30,
+        low_success_threshold: float = 0.40,
+        min_attempts_for_low_success: int = 3,
+        now_ts: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Detect unused/aged (>= stale_days) or low-success-rate lessons from real SQLite records."""
+        now = float(now_ts if now_ts is not None else time.time())
+        min_days = max(1, int(stale_days))
+        usage_map = self.get_lessons_usage_summary()
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM learned_lessons
+                WHERE superseded_by = '' AND status IN ('active', 'candidate', 'disabled')
+                ORDER BY updated_at ASC
+                """
+            ).fetchall()
+
+        stale: list[dict[str, Any]] = []
+        for r in rows:
+            les = self._row_to_lesson(r, now_ts=now)
+            lid = les["id"]
+            u = usage_map.get(lid, {})
+            ep_uses = int(u.get("episode_usage_count") or 0)
+            row_uses = int(les["use_count"] or 0)
+            succ = max(int(les["success_count"] or 0), int(u.get("episode_success_count") or 0))
+            fail = max(int(les["failure_count"] or 0), int(u.get("episode_failure_count") or 0))
+            attempts = succ + fail
+            succ_rate = (succ / attempts) if attempts > 0 else None
+
+            last_used = max(float(les.get("last_used_at") or 0.0), float(u.get("last_episode_at") or 0.0))
+            age_days = max(0.0, (now - float(les["created_at"] or now)) / 86400.0)
+            ref_ts = last_used if last_used > 0 else float(les["updated_at"] or les["created_at"] or now)
+            inactive_days = max(0.0, (now - ref_ts) / 86400.0)
+
+            reason_key = ""
+            reason_tr = ""
+            if attempts >= int(min_attempts_for_low_success) and succ_rate is not None and succ_rate < float(low_success_threshold):
+                reason_key = "low_success"
+                reason_tr = f"Düşük başarı oranı (%{succ_rate * 100:.0f}, {succ}/{attempts} deneme)"
+            elif (row_uses == 0 or (last_used <= 0.0 and ep_uses == 0)) and age_days >= min_days:
+                reason_key = "unused_stale"
+                reason_tr = f"{int(age_days)} gündür hiç kullanılmadı"
+            elif inactive_days >= min_days and not les["pinned"]:
+                reason_key = "inactive_stale"
+                reason_tr = f"Son {int(inactive_days)} gündür kullanılmadı"
+
+            if not reason_key:
+                continue
+
+            cleanable = bool(
+                not les["pinned"]
+                and les["trust_tier"] != "user_confirmed"
+                and les["kind"] != "research_finding"
+            )
+            stale.append({
+                "id": lid,
+                "title_tr": les["title_tr"],
+                "kind": les["kind"],
+                "status": les["status"],
+                "pinned": les["pinned"],
+                "trust_tier": les["trust_tier"],
+                "use_count": ep_uses if ep_uses > 0 else row_uses,
+                "success_count": succ,
+                "failure_count": fail,
+                "success_rate_pct": round(succ_rate * 100.0, 1) if succ_rate is not None else None,
+                "age_days": round(age_days, 1),
+                "inactive_days": round(inactive_days, 1),
+                "stale_reason_key": reason_key,
+                "stale_reason_tr": reason_tr,
+                "cleanable": cleanable,
+            })
+        return stale
+
+    def cleanup_stale_lessons(
+        self,
+        *,
+        stale_days: int = 30,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Reversibly archive stale/unused lessons after creating a backup (explicit user confirmation only)."""
+        stale_items = self.detect_stale_lessons(stale_days=stale_days, now_ts=now_ts)
+        targets = [x for x in stale_items if x.get("cleanable")]
+        if not targets:
+            return {
+                "ok": True,
+                "cleaned_count": 0,
+                "cleaned_ids": [],
+                "backup": "",
+                "summary_tr": "Temizlenecek kullanılmayan veya eskiyen ders bulunamadı.",
+            }
+        try:
+            dest = self.backup("before-stale-cleanup")
+        except (OSError, sqlite3.Error) as exc:
+            return {"ok": False, "cleaned_count": 0, "reason": f"Yedek alınamadı: {exc}"}
+
+        ids = [x["id"] for x in targets]
+        cleaned = 0
+        with self._lock:
+            for lid in ids:
+                if self.set_lesson_state(lid, status="archived"):
+                    with self._conn:
+                        self._conn.execute(
+                            "UPDATE learned_lessons SET archived_reason=? WHERE id=?",
+                            ("stale_user_cleanup", lid),
+                        )
+                    cleaned += 1
+        return {
+            "ok": True,
+            "cleaned_count": cleaned,
+            "cleaned_ids": ids[:cleaned],
+            "backup": dest.name,
+            "summary_tr": f"{cleaned} kullanılmayan/eskiyen ders arşivlendi (yedek: {dest.name}).",
+        }
+
+    def compute_measurable_impact(
+        self,
+        *,
+        min_samples_per_group: int = 2,
+        stale_days: int = 30,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Strictly measured before/after (A/B) comparison for equivalent task kind + model.
+
+        NEVER fabricates improvement percentages or savings. When equivalent before/after data
+        is insufficient, returns `sufficient_data: False` and `None` for every percentage/delta.
+        """
+        min_n = max(1, int(min_samples_per_group))
+        with self._lock:
+            ep_rows = self._conn.execute(
+                """
+                SELECT provider, model_id, domain_tags_json, applied_lesson_ids_json, applied_skill_slugs_json,
+                       outcome_class, verified, user_corrected, duration_ms, tool_calls_count,
+                       screenshots_count, input_tokens, cached_input_tokens, output_tokens
+                FROM learning_episodes
+                """
+            ).fetchall()
+            les_active = int(self._conn.execute(
+                "SELECT COUNT(*) FROM learned_lessons WHERE status='active' AND superseded_by=''"
+            ).fetchone()[0])
+            les_disabled = int(self._conn.execute(
+                "SELECT COUNT(*) FROM learned_lessons WHERE status='disabled' AND superseded_by=''"
+            ).fetchone()[0])
+            les_used = int(self._conn.execute(
+                "SELECT COUNT(*) FROM learned_lessons WHERE superseded_by='' AND status='active' AND (use_count > 0 OR last_used_at > 0)"
+            ).fetchone()[0])
+            sk_active = int(self._conn.execute(
+                "SELECT COUNT(*) FROM learned_skills WHERE status='active'"
+            ).fetchone()[0])
+
+        stale_list = self.detect_stale_lessons(stale_days=stale_days, now_ts=now_ts)
+
+        # Group episodes by (domain_key, model_key) -> {"before": [...], "after": [...]}
+        buckets: dict[tuple[str, str], dict[str, list[dict[str, Any]]]] = {}
+        total_eps = len(ep_rows)
+        verified_eps = 0
+        succ_eps = 0
+        decided_eps = 0
+        tot_in_tok = 0
+        tot_cached_tok = 0
+        tot_out_tok = 0
+        dur_vals_all: list[int] = []
+
+        for r in ep_rows:
+            oc = str(r["outcome_class"] or "")
+            corrected = bool(int(r["user_corrected"] or 0))
+            ver = bool(int(r["verified"] or 0))
+            if ver:
+                verified_eps += 1
+            is_succ = oc in ("first_attempt_success", "recovered_success") and not corrected
+            if oc in ("first_attempt_success", "recovered_success", "failed", "partial"):
+                decided_eps += 1
+                if is_succ:
+                    succ_eps += 1
+
+            dur_ms = int(r["duration_ms"] or 0)
+            if dur_ms > 0:
+                dur_vals_all.append(dur_ms)
+            tools = int(r["tool_calls_count"] or 0)
+            in_tok = int(r["input_tokens"] or 0)
+            cached_tok = int(r["cached_input_tokens"] or 0)
+            out_tok = int(r["output_tokens"] or 0)
+            tot_in_tok += in_tok
+            tot_cached_tok += cached_tok
+            tot_out_tok += out_tok
+
+            try:
+                tags = json.loads(r["domain_tags_json"] or "[]")
+            except ValueError:
+                tags = []
+            domain_key = str(tags[0]).strip().lower() if (isinstance(tags, list) and tags) else "general"
+            provider = str(r["provider"] or "unknown").strip().lower()
+            model_id = str(r["model_id"] or "").strip() or provider
+
+            try:
+                applied_les = json.loads(r["applied_lesson_ids_json"] or "[]")
+            except ValueError:
+                applied_les = []
+            try:
+                applied_sk = json.loads(r["applied_skill_slugs_json"] or "[]")
+            except ValueError:
+                applied_sk = []
+            has_learning = bool(applied_les or applied_sk)
+
+            entry = {
+                "provider": provider,
+                "model_id": model_id,
+                "duration_ms": dur_ms,
+                "tool_calls": tools,
+                "input_tokens": in_tok,
+                "cached_tokens": cached_tok,
+                "output_tokens": out_tok,
+                "total_tokens": in_tok + out_tok,
+                "succeeded": is_succ,
+            }
+            grp = buckets.setdefault((domain_key, model_id), {"before": [], "after": []})
+            grp["after" if has_learning else "before"].append(entry)
+
+        comparisons: list[dict[str, Any]] = []
+        dur_pct_vals: list[float] = []
+        dur_ms_deltas: list[float] = []
+        tok_pct_vals: list[float] = []
+        tok_deltas: list[float] = []
+        tool_deltas: list[float] = []
+        succ_deltas: list[float] = []
+
+        for (dom_key, model_key), pair in sorted(buckets.items()):
+            bef = pair["before"]
+            aft = pair["after"]
+            if len(bef) < min_n or len(aft) < min_n:
+                continue
+
+            bef_durs = [x["duration_ms"] for x in bef if x["duration_ms"] > 0]
+            aft_durs = [x["duration_ms"] for x in aft if x["duration_ms"] > 0]
+            bef_avg_dur = round(sum(bef_durs) / len(bef_durs), 1) if len(bef_durs) >= min_n else None
+            aft_avg_dur = round(sum(aft_durs) / len(aft_durs), 1) if len(aft_durs) >= min_n else None
+            dur_delta_ms: float | None = None
+            dur_saved_pct: float | None = None
+            if bef_avg_dur is not None and aft_avg_dur is not None and bef_avg_dur > 0:
+                dur_delta_ms = round(bef_avg_dur - aft_avg_dur, 1)
+                dur_saved_pct = round((dur_delta_ms / bef_avg_dur) * 100.0, 1)
+                dur_ms_deltas.append(dur_delta_ms)
+                dur_pct_vals.append(dur_saved_pct)
+
+            bef_toks = [x["total_tokens"] for x in bef if x["total_tokens"] > 0]
+            aft_toks = [x["total_tokens"] for x in aft if x["total_tokens"] > 0]
+            bef_avg_tok = round(sum(bef_toks) / len(bef_toks), 1) if len(bef_toks) >= min_n else None
+            aft_avg_tok = round(sum(aft_toks) / len(aft_toks), 1) if len(aft_toks) >= min_n else None
+            tok_delta: float | None = None
+            tok_saved_pct: float | None = None
+            if bef_avg_tok is not None and aft_avg_tok is not None and bef_avg_tok > 0:
+                tok_delta = round(bef_avg_tok - aft_avg_tok, 1)
+                tok_saved_pct = round((tok_delta / bef_avg_tok) * 100.0, 1)
+                tok_deltas.append(tok_delta)
+                tok_pct_vals.append(tok_saved_pct)
+
+            bef_avg_tools = round(sum(x["tool_calls"] for x in bef) / len(bef), 2)
+            aft_avg_tools = round(sum(x["tool_calls"] for x in aft) / len(aft), 2)
+            tool_delta = round(bef_avg_tools - aft_avg_tools, 2)
+            tool_deltas.append(tool_delta)
+
+            bef_succ_pct = round((sum(1 for x in bef if x["succeeded"]) / len(bef)) * 100.0, 1)
+            aft_succ_pct = round((sum(1 for x in aft if x["succeeded"]) / len(aft)) * 100.0, 1)
+            succ_delta_pp = round(aft_succ_pct - bef_succ_pct, 1)
+            succ_deltas.append(succ_delta_pp)
+
+            comparisons.append({
+                "domain_key": dom_key,
+                "model_id": model_key,
+                "provider": aft[0]["provider"],
+                "before_count": len(bef),
+                "after_count": len(aft),
+                "before_avg_duration_ms": bef_avg_dur,
+                "after_avg_duration_ms": aft_avg_dur,
+                "duration_saved_ms": dur_delta_ms,
+                "duration_saved_pct": dur_saved_pct,
+                "before_avg_tokens": bef_avg_tok,
+                "after_avg_tokens": aft_avg_tok,
+                "token_saved_count": tok_delta,
+                "token_saved_pct": tok_saved_pct,
+                "before_avg_tool_calls": bef_avg_tools,
+                "after_avg_tool_calls": aft_avg_tools,
+                "tool_calls_saved": tool_delta,
+                "before_success_rate_pct": bef_succ_pct,
+                "after_success_rate_pct": aft_succ_pct,
+                "success_rate_delta_pp": succ_delta_pp,
+            })
+
+        sufficient = len(comparisons) > 0
+        overall_succ_pct = round((succ_eps / decided_eps) * 100.0, 1) if decided_eps > 0 else None
+        avg_ep_dur = round(sum(dur_vals_all) / len(dur_vals_all), 1) if dur_vals_all else None
+
+        return {
+            "sufficient_data": sufficient,
+            "min_samples_per_group": min_n,
+            "message_tr": (
+                f"{len(comparisons)} eşdeğer görev/model grubunda gerçek önce/sonra ölçümü karşılaştırıldı."
+                if sufficient
+                else "Yeterli karşılaştırma verisi henüz oluşmadı"
+            ),
+            "duration_saved_ms": round(sum(dur_ms_deltas) / len(dur_ms_deltas), 1) if dur_ms_deltas else None,
+            "duration_saved_pct": round(sum(dur_pct_vals) / len(dur_pct_vals), 1) if dur_pct_vals else None,
+            "token_saved_count": round(sum(tok_deltas) / len(tok_deltas), 1) if tok_deltas else None,
+            "token_saved_pct": round(sum(tok_pct_vals) / len(tok_pct_vals), 1) if tok_pct_vals else None,
+            "tool_calls_saved": round(sum(tool_deltas) / len(tool_deltas), 2) if tool_deltas else None,
+            "success_rate_delta_pp": round(sum(succ_deltas) / len(succ_deltas), 1) if succ_deltas else None,
+            "comparisons": comparisons,
+            "total_episodes": total_eps,
+            "verified_episodes": verified_eps,
+            "overall_success_count": succ_eps,
+            "overall_decided_count": decided_eps,
+            "overall_success_rate_pct": overall_succ_pct,
+            "avg_episode_duration_ms": avg_ep_dur,
+            "total_input_tokens": tot_in_tok,
+            "total_cached_tokens": tot_cached_tok,
+            "total_output_tokens": tot_out_tok,
+            "lessons_active": les_active,
+            "lessons_disabled": les_disabled,
+            "lessons_used": les_used,
+            "skills_active": sk_active,
+            "stale_lessons_count": len(stale_list),
+            "cleanable_stale_count": sum(1 for x in stale_list if x.get("cleanable")),
+        }
+
     # ---- Legacy OperationalMemoryStore Read-Only Idempotent Migration ----
 
     def migrate_from_operational_memory_db(self, legacy_db_path: Path) -> int:
@@ -1796,6 +2377,9 @@ class LearningStore:
             les_quar = self._conn.execute(
                 "SELECT COUNT(*) FROM learned_lessons WHERE status = 'quarantined'"
             ).fetchone()[0]
+            les_disabled = self._conn.execute(
+                "SELECT COUNT(*) FROM learned_lessons WHERE status = 'disabled' AND superseded_by = ''"
+            ).fetchone()[0]
             sk_active = self._conn.execute(
                 "SELECT COUNT(*) FROM learned_skills WHERE status = 'active' AND provider_origin <> 'bundled_evolved'"
             ).fetchone()[0]
@@ -1818,6 +2402,7 @@ class LearningStore:
                 "episodes": int(ep),
                 "lessons_active": int(les_active),
                 "lessons_candidate": int(les_cand),
+                "lessons_disabled": int(les_disabled),
                 "lessons_quarantined": int(les_quar),
                 "skills_active": int(sk_active),
                 "skills_candidate": int(sk_cand),

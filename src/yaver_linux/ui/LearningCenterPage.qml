@@ -28,11 +28,17 @@ Item {
     property string pendingActionTarget: ""
     property string pendingActionTitle: ""
     property string pendingActionBody: ""
+    property string editingLessonId: ""
+    property string editingLessonTitle: ""
+    property string editingLessonBody: ""
 
     readonly property var lrn: (typeof learning !== "undefined" && learning) ? learning : null
     readonly property var cfg: lrn ? (lrn.settings || ({})) : ({})
     readonly property var cnt: lrn ? (lrn.counts || ({})) : ({})
     readonly property var impact: lrn ? (lrn.impactMetrics || ({})) : ({})
+    readonly property var measurable: lrn ? (lrn.measurableStats || ({})) : ({})
+    readonly property var staleLessonsModel: lrn ? (lrn.staleLessons || []) : []
+    readonly property var comparisonRowsModel: lrn ? (lrn.comparisonRows || []) : []
     readonly property var episodesModel: lrn ? (lrn.episodes || []) : []
     readonly property var lessonsModel: lrn ? (lrn.lessons || []) : []
     readonly property var skillsModel: lrn ? (lrn.learnedSkillsList || lrn.skillsList || []) : []
@@ -70,9 +76,18 @@ Item {
         confirmDialog.open()
     }
 
+    function openEditLesson(les) {
+        if (!les) return
+        root.editingLessonId = String(les.id || "")
+        root.editingLessonTitle = String(les.raw_title_tr || les.title_tr || "")
+        root.editingLessonBody = String(les.raw_lesson_tr || les.lesson_tr || "")
+        editLessonDialog.open()
+    }
+
     function executeConfirmedAction() {
         if (!lrn) return
         if (root.pendingActionKind === "delete_lesson") lrn.deleteLesson(root.pendingActionTarget)
+        else if (root.pendingActionKind === "cleanup_stale_lessons") lrn.cleanupStaleLessons()
         else if (root.pendingActionKind === "delete_episode") lrn.deleteEpisode(root.pendingActionTarget)
         else if (root.pendingActionKind === "approve_skill") lrn.approveSkill(root.pendingActionTarget)
         else if (root.pendingActionKind === "delete_skill") lrn.deleteSkill(root.pendingActionTarget)
@@ -517,6 +532,264 @@ Item {
                                         Text { text: "Kota ve Ekran Görüntüsü Tasarrufu"; color: theme.muted; font.pixelSize: 12; font.weight: Font.Medium; textFormat: Text.PlainText }
                                         Text { text: root.quotaMeasured ? String(root.impact.quota_saving.display_value || "") : ""; color: theme.text; font.pixelSize: 18; font.weight: Font.DemiBold; textFormat: Text.PlainText }
                                         Text { Layout.fillWidth: true; text: root.quotaMeasured ? String(root.impact.quota_saving.display_detail || "") : ""; color: theme.textSecondary; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Ölçülebilir İstatistikler, Öncesi/Sonrası (A/B) Karşılaştırma ve Eskiyen Ders Özeti
+                    SurfaceCard {
+                        objectName: "measurableStatsCard"
+                        Layout.fillWidth: true
+                        implicitHeight: mStatsCol.implicitHeight + 32
+                        ColumnLayout {
+                            id: mStatsCol
+                            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 16 }
+                            spacing: 12
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 10
+                                ColumnLayout {
+                                    Layout.fillWidth: true; spacing: 2
+                                    Text {
+                                        text: "İstatistikler ve Gelişim Özeti"
+                                        color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold
+                                        textFormat: Text.PlainText
+                                    }
+                                    Text {
+                                        objectName: "measurableStatusText"
+                                        Layout.fillWidth: true
+                                        text: String(root.measurable.status_message_tr || "Yeterli karşılaştırma verisi henüz oluşmadı")
+                                        color: Boolean(root.measurable.sufficient_data) ? theme.success : theme.muted
+                                        font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                    }
+                                }
+                                Rectangle {
+                                    implicitWidth: mBadgeTxt.implicitWidth + 14; implicitHeight: 22; radius: 9
+                                    readonly property color tc: Boolean(root.measurable.sufficient_data) ? theme.success : theme.muted
+                                    color: Qt.rgba(tc.r, tc.g, tc.b, 0.14)
+                                    border.width: 1; border.color: Qt.rgba(tc.r, tc.g, tc.b, 0.42)
+                                    Text {
+                                        id: mBadgeTxt
+                                        anchors.centerIn: parent
+                                        text: Boolean(root.measurable.sufficient_data) ? "Eşdeğer A/B Ölçümü" : "Veri Toplanıyor"
+                                        color: parent.tc; font.pixelSize: 11; font.weight: Font.DemiBold
+                                        textFormat: Text.PlainText
+                                    }
+                                }
+                            }
+
+                            GridLayout {
+                                Layout.fillWidth: true
+                                columns: root.width >= 760 ? 4 : 2
+                                columnSpacing: 10; rowSpacing: 10
+
+                                Rectangle {
+                                    objectName: "statSuccessRateBox"
+                                    Layout.fillWidth: true; implicitHeight: srCol.implicitHeight + 20
+                                    radius: 10; color: theme.surfaceAlt; border.width: 1; border.color: theme.borderSubtle
+                                    ColumnLayout {
+                                        id: srCol
+                                        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
+                                        spacing: 3
+                                        Text { text: "Genel Başarı Oranı"; color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: String(root.measurable.overall_success_rate_tr || "Henüz ölçüm yok")
+                                            color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold
+                                            wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                        }
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: "Toplam " + String(root.measurable.total_episodes || 0) + " görev · Ort. süre: " + String(root.measurable.avg_episode_duration_tr || "—")
+                                            color: theme.muted; font.pixelSize: 10; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    objectName: "statDurationSavingBox"
+                                    Layout.fillWidth: true; implicitHeight: dsCol.implicitHeight + 20
+                                    radius: 10; color: theme.surfaceAlt; border.width: 1; border.color: theme.borderSubtle
+                                    ColumnLayout {
+                                        id: dsCol
+                                        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
+                                        spacing: 3
+                                        Text { text: "Süre Farkı (Önce/Sonra)"; color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: String(root.measurable.duration_saving_tr || "Henüz yeterli eşdeğer ölçüm yok")
+                                            color: Boolean(root.measurable.sufficient_data) ? theme.accent : theme.textSecondary
+                                            font.pixelSize: 13; font.weight: Font.DemiBold
+                                            wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                        }
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: "Aynı görev türü ve aynı model"
+                                            color: theme.muted; font.pixelSize: 10; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    objectName: "statTokenSavingBox"
+                                    Layout.fillWidth: true; implicitHeight: tsCol.implicitHeight + 20
+                                    radius: 10; color: theme.surfaceAlt; border.width: 1; border.color: theme.borderSubtle
+                                    ColumnLayout {
+                                        id: tsCol
+                                        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
+                                        spacing: 3
+                                        Text { text: "Token Farkı (Önce/Sonra)"; color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: String(root.measurable.token_saving_tr || "Henüz yeterli eşdeğer ölçüm yok")
+                                            color: Boolean(root.measurable.sufficient_data) ? theme.success : theme.textSecondary
+                                            font.pixelSize: 13; font.weight: Font.DemiBold
+                                            wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                        }
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: String(root.measurable.total_tokens_tr || "Token ölçümü yok")
+                                            color: theme.muted; font.pixelSize: 10; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    objectName: "statStaleLessonsBox"
+                                    Layout.fillWidth: true; implicitHeight: slCol.implicitHeight + 20
+                                    radius: 10; color: theme.surfaceAlt
+                                    border.width: 1; border.color: Number(root.measurable.stale_count || 0) > 0 ? theme.warning : theme.borderSubtle
+                                    ColumnLayout {
+                                        id: slCol
+                                        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
+                                        spacing: 3
+                                        Text { text: "Kullanılmayan / Eskiyen"; color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: String(root.measurable.stale_count || 0) + " ders"
+                                            color: Number(root.measurable.stale_count || 0) > 0 ? theme.warning : theme.text
+                                            font.pixelSize: 13; font.weight: Font.DemiBold
+                                            wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                        }
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: "Araç farkı: " + String(root.measurable.tool_saving_tr || "Henüz yeterli eşdeğer ölçüm yok")
+                                            color: theme.muted; font.pixelSize: 10; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Eşdeğer görev öncesi / sonrası karşılaştırma tablosu
+                            ColumnLayout {
+                                objectName: "abComparisonSection"
+                                Layout.fillWidth: true
+                                spacing: 6
+                                visible: root.comparisonRowsModel.length > 0
+
+                                Text {
+                                    text: "Öğrenme Öncesi / Sonrası Karşılaştırma Tablosu"
+                                    color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold
+                                    textFormat: Text.PlainText
+                                }
+
+                                Repeater {
+                                    model: root.comparisonRowsModel
+                                    delegate: Rectangle {
+                                        required property var modelData
+                                        Layout.fillWidth: true
+                                        implicitHeight: cmpRowCol.implicitHeight + 16
+                                        radius: 9; color: theme.surfaceAlt
+                                        border.width: 1; border.color: theme.borderSubtle
+                                        ColumnLayout {
+                                            id: cmpRowCol
+                                            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
+                                            spacing: 4
+                                            RowLayout {
+                                                Layout.fillWidth: true; spacing: 8
+                                                Text {
+                                                    Layout.fillWidth: true
+                                                    text: String(modelData.domain_label_tr || "") + " · " + String(modelData.model_id || "")
+                                                    color: theme.text; font.pixelSize: 12; font.weight: Font.DemiBold
+                                                    wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                                }
+                                                Text {
+                                                    text: String(modelData.samples_tr || "")
+                                                    color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText
+                                                }
+                                            }
+                                            Text {
+                                                Layout.fillWidth: true
+                                                text: "Süre: " + String(modelData.before_duration_tr || "—") + " → " + String(modelData.after_duration_tr || "—")
+                                                    + " (" + String(modelData.duration_diff_tr || "—") + ")"
+                                                    + " · Token: " + String(modelData.before_tokens_tr || "—") + " → " + String(modelData.after_tokens_tr || "—")
+                                                    + " (" + String(modelData.token_diff_tr || "—") + ")"
+                                                    + " · Araç: " + String(modelData.tools_tr || "—")
+                                                    + " · Başarı: " + String(modelData.success_diff_tr || "—")
+                                                color: theme.textSecondary; font.pixelSize: 11
+                                                wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Kullanılmayan / eskiyen dersler özet listesi ve onaylı temizlik düğmesi
+                            Rectangle {
+                                objectName: "staleLessonsPanel"
+                                visible: root.staleLessonsModel.length > 0
+                                Layout.fillWidth: true
+                                implicitHeight: stalePanelCol.implicitHeight + 20
+                                radius: 10; color: theme.surfaceAlt
+                                border.width: 1; border.color: Qt.rgba(theme.warning.r, theme.warning.g, theme.warning.b, 0.45)
+                                ColumnLayout {
+                                    id: stalePanelCol
+                                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
+                                    spacing: 6
+                                    RowLayout {
+                                        Layout.fillWidth: true; spacing: 8
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: "Kullanılmayan veya Eskiyen Dersler (" + root.staleLessonsModel.length + ")"
+                                            color: theme.warning; font.pixelSize: 12; font.weight: Font.DemiBold
+                                            textFormat: Text.PlainText
+                                        }
+                                        ActionButton {
+                                            objectName: "inspectStaleLessonsBtn"
+                                            compact: true; quiet: true
+                                            text: "Derslerde göster"
+                                            onClicked: {
+                                                if (lrn) lrn.setLessonFilter("stale")
+                                                root.activeTab = 2
+                                            }
+                                        }
+                                        ActionButton {
+                                            objectName: "cleanupStaleLessonsBtn"
+                                            visible: Number(root.measurable.cleanable_stale_count || 0) > 0
+                                            compact: true; tone: "warning"
+                                            text: "Eskiyenleri Arşivle"
+                                            onClicked: root.requestConfirm(
+                                                "cleanup_stale_lessons",
+                                                "",
+                                                "Eskiyen dersleri arşivle",
+                                                "30 günden uzun süredir kullanılmayan veya düşük başarı oranlı sabitlenmemiş dersler yedek alındıktan sonra Arşiv'e taşınacak.",
+                                                false
+                                            )
+                                        }
+                                    }
+                                    Repeater {
+                                        model: root.staleLessonsModel.slice(0, 5)
+                                        delegate: Text {
+                                            required property var modelData
+                                            Layout.fillWidth: true
+                                            text: "• " + String(modelData.title_tr || "") + " — " + String(modelData.stale_reason_tr || "")
+                                                + (modelData.pinned ? " (Sabitli · korunur)" : "")
+                                            color: theme.textSecondary; font.pixelSize: 11
+                                            wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                        }
                                     }
                                 }
                             }
@@ -1117,6 +1390,7 @@ Item {
                         TabAction { text: "Etkin"; selected: lrn && lrn.lessonFilter === "active"; onClicked: if (lrn) lrn.setLessonFilter("active") }
                         TabAction { text: "Bekleyen"; selected: lrn && lrn.lessonFilter === "candidate"; onClicked: if (lrn) lrn.setLessonFilter("candidate") }
                         TabAction { text: "Sabitli"; selected: lrn && lrn.lessonFilter === "pinned"; onClicked: if (lrn) lrn.setLessonFilter("pinned") }
+                        TabAction { objectName: "filterStaleBtn"; text: root.countLabel("Eskiyen", root.cnt.lessons_stale); selected: lrn && lrn.lessonFilter === "stale"; onClicked: if (lrn) lrn.setLessonFilter("stale") }
                         TabAction { objectName: "filterArchivedBtn"; text: "Arşiv"; selected: lrn && lrn.lessonFilter === "archived"; onClicked: if (lrn) lrn.setLessonFilter("archived") }
                         TabAction { objectName: "filterQuarantinedBtn"; text: root.countLabel("Engellenen", root.cnt.lessons_quarantined); selected: lrn && lrn.lessonFilter === "quarantined"; onClicked: if (lrn) lrn.setLessonFilter("quarantined") }
                     }
@@ -1273,6 +1547,18 @@ Item {
                                                 color: parent.ct; font.pixelSize: 11; font.weight: Font.DemiBold; textFormat: Text.PlainText
                                             }
                                         }
+                                        Rectangle {
+                                            visible: Boolean(modelData.is_stale && modelData.stale_badge_tr)
+                                            implicitWidth: staleLbl.implicitWidth + 14; implicitHeight: 22; radius: 9
+                                            color: Qt.rgba(theme.warning.r, theme.warning.g, theme.warning.b, 0.16)
+                                            border.width: 1; border.color: Qt.rgba(theme.warning.r, theme.warning.g, theme.warning.b, 0.48)
+                                            Text {
+                                                id: staleLbl
+                                                anchors.centerIn: parent
+                                                text: String(modelData.stale_badge_tr || "")
+                                                color: theme.warning; font.pixelSize: 11; font.weight: Font.DemiBold; textFormat: Text.PlainText
+                                            }
+                                        }
                                     }
 
                                     // 3 net açıklama satırı: Ne öğrendi / Neden öğrendi / Gelecekte nasıl kullanacak
@@ -1301,6 +1587,14 @@ Item {
                                             text: String(modelData.confidence_meaning_tr || "")
                                             color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                                         }
+                                        Text {
+                                            visible: modelData.status !== "quarantined" && Boolean(modelData.usage_summary_tr)
+                                            Layout.fillWidth: true
+                                            text: "Kullanım ve başarı: " + String(modelData.usage_summary_tr || "")
+                                                + (modelData.is_stale && modelData.stale_reason_tr ? (" · " + String(modelData.stale_reason_tr)) : "")
+                                            color: modelData.is_stale ? theme.warning : theme.muted
+                                            font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                        }
                                     }
 
                                     Text {
@@ -1321,8 +1615,15 @@ Item {
                                         }
                                         ActionButton {
                                             compact: true; quiet: true
-                                            text: root.expandedLessonId === modelData.id ? "Ayrıntıyı gizle" : "Teknik ayrıntılar"
+                                            text: root.expandedLessonId === modelData.id ? "Ayrıntıyı gizle" : "Kullanım ve ayrıntılar"
                                             onClicked: root.expandedLessonId = (root.expandedLessonId === modelData.id ? "" : modelData.id)
+                                        }
+                                        ActionButton {
+                                            objectName: "editLessonBtn_" + modelData.id
+                                            visible: modelData.status !== "quarantined"
+                                            compact: true; quiet: true
+                                            text: "Düzenle"
+                                            onClicked: root.openEditLesson(modelData)
                                         }
                                         ActionButton {
                                             visible: modelData.status !== "quarantined"
@@ -1343,11 +1644,18 @@ Item {
                                             text: "Etkinleştir"
                                             onClicked: if (lrn) lrn.setLessonStatus(modelData.id, "active")
                                         }
+                                        ActionButton {
+                                            objectName: "toggleLessonBtn_" + modelData.id
+                                            visible: modelData.status === "active" || modelData.status === "disabled"
+                                            compact: true; quiet: true
+                                            text: modelData.status === "active" ? "Devre Dışı Bırak" : "Etkinleştir"
+                                            onClicked: if (lrn) lrn.toggleLessonEnabled(modelData.id, modelData.status !== "active")
+                                        }
                                         PillSwitch {
                                             objectName: "lessonToggle_" + modelData.id
                                             visible: modelData.status === "active" || modelData.status === "disabled"
                                             checked: modelData.status === "active"
-                                            onToggled: if (lrn) lrn.setLessonEnabled(modelData.id, checked)
+                                            onToggled: if (lrn) lrn.toggleLessonEnabled(modelData.id, checked)
                                         }
                                         ActionButton {
                                             objectName: "deleteLessonBtn_" + modelData.id
@@ -1365,14 +1673,44 @@ Item {
                                     Rectangle {
                                         visible: root.expandedLessonId === modelData.id
                                         Layout.fillWidth: true
-                                        implicitHeight: lesTechTxt.implicitHeight + 16
+                                        implicitHeight: lesDetailCol.implicitHeight + 16
                                         clip: true; radius: 8; color: theme.codeBg; border.width: 1; border.color: theme.borderSubtle
-                                        Text {
-                                            id: lesTechTxt
+                                        ColumnLayout {
+                                            id: lesDetailCol
                                             anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
-                                            text: String(modelData.technical_details_tr || "")
-                                            color: theme.textSecondary; font.family: "monospace"; font.pixelSize: 11
-                                            wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                            spacing: 6
+                                            Text {
+                                                visible: Boolean(modelData.usage_tasks && modelData.usage_tasks.length > 0)
+                                                Layout.fillWidth: true
+                                                text: "Kullanıldığı son görevler:"
+                                                color: theme.text; font.pixelSize: 11; font.weight: Font.DemiBold
+                                                textFormat: Text.PlainText
+                                            }
+                                            Repeater {
+                                                model: modelData.usage_tasks || []
+                                                delegate: Text {
+                                                    required property var modelData
+                                                    Layout.fillWidth: true
+                                                    text: "• " + String(modelData.goal_tr || "Görev")
+                                                        + " · " + String(modelData.outcome_tr || "")
+                                                        + " · Süre: " + String(modelData.duration_tr || "—")
+                                                        + " · " + String(modelData.tokens_tr || "—")
+                                                        + " · " + String(modelData.created_tr || "")
+                                                    color: theme.textSecondary; font.pixelSize: 11
+                                                    wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                                }
+                                            }
+                                            Rectangle {
+                                                visible: Boolean(modelData.usage_tasks && modelData.usage_tasks.length > 0)
+                                                Layout.fillWidth: true; height: 1; color: theme.borderSubtle
+                                            }
+                                            Text {
+                                                id: lesTechTxt
+                                                Layout.fillWidth: true
+                                                text: String(modelData.technical_details_tr || "")
+                                                color: theme.textSecondary; font.family: "monospace"; font.pixelSize: 11
+                                                wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                            }
                                         }
                                     }
                                 }
@@ -2258,5 +2596,61 @@ Item {
             textFormat: Text.PlainText
         }
         onAccepted: root.executeConfirmedAction()
+    }
+
+    // Ders düzenleme penceresi (güvenlik kuralı / yetki yükseltme denetimiyle)
+    UiDialog {
+        id: editLessonDialog
+        objectName: "editLessonDialog"
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        title: "Dersi Düzenle"
+        hasActions: true
+        glyph: "bulb"
+        confirmText: "Kaydet"
+        preferredWidth: 560
+        contentItem: ColumnLayout {
+            spacing: 10
+            Text {
+                Layout.fillWidth: true
+                text: "Başlık"
+                color: theme.textSecondary; font.pixelSize: 12; font.weight: Font.Medium
+                textFormat: Text.PlainText
+            }
+            SettingInput {
+                id: editLessonTitleField
+                objectName: "editLessonTitleField"
+                Layout.fillWidth: true
+                text: root.editingLessonTitle
+                placeholderText: "Ders başlığı..."
+                onTextEdited: root.editingLessonTitle = text
+            }
+            Text {
+                Layout.fillWidth: true
+                text: "Ders açıklaması"
+                color: theme.textSecondary; font.pixelSize: 12; font.weight: Font.Medium
+                textFormat: Text.PlainText
+            }
+            SettingArea {
+                id: editLessonBodyField
+                objectName: "editLessonBodyField"
+                Layout.fillWidth: true
+                Layout.preferredHeight: 110
+                wrapMode: TextEdit.Wrap
+                text: root.editingLessonBody
+                placeholderText: "Öğrenilen yöntem veya kullanıcı tercihi..."
+                onTextChanged: root.editingLessonBody = text
+            }
+            Text {
+                Layout.fillWidth: true
+                text: "Güvenlik sınırı: Öğrenme dersleri güvenlik kurallarını, onay sınırlarını veya kullanıcı yetkilerini değiştiremez."
+                color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+            }
+        }
+        onAccepted: {
+            if (lrn && root.editingLessonId.length > 0) {
+                lrn.editLesson(root.editingLessonId, root.editingLessonTitle, root.editingLessonBody)
+            }
+        }
     }
 }

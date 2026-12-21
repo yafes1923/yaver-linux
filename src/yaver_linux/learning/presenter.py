@@ -370,7 +370,22 @@ def describe_lesson_confidence(les: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def present_lesson(les: dict[str, Any]) -> dict[str, Any]:
+def _outcome_short_tr(oc: str) -> str:
+    return {
+        "first_attempt_success": "İlk denemede başarı",
+        "recovered_success": "Alternatifle başarı",
+        "partial": "Kısmi",
+        "failed": "Başarısız",
+        "cancelled": "İptal",
+    }.get(str(oc or ""), "Tamamlandı")
+
+
+def present_lesson(
+    les: dict[str, Any],
+    *,
+    usage_info: dict[str, Any] | None = None,
+    stale_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Return UI-ready plain-Turkish lesson dict while preserving ALL raw technical fields."""
     conf_meta = describe_lesson_confidence(les)
     display_title = _humanize_lesson_title(les)
@@ -385,10 +400,58 @@ def present_lesson(les: dict[str, Any]) -> dict[str, Any]:
     q_reason_raw = str(les.get("quarantine_reason") or "")
     q_reason_plain = strip_technical_jargon(re.sub(r"\s*\([a-z0-9_]+\)\.?$", ".", q_reason_raw)) if q_reason_raw else ""
 
+    u = usage_info if isinstance(usage_info, dict) else {}
+    ep_uses = int(u.get("episode_usage_count") or 0)
+    succ = max(int(les.get("success_count") or 0), int(u.get("episode_success_count") or 0))
+    fail = max(int(les.get("failure_count") or 0), int(u.get("episode_failure_count") or 0))
+    decided = succ + fail
+    succ_rate_pct = round((succ / decided) * 100.0, 1) if decided > 0 else None
+    success_rate_tr = f"%{succ_rate_pct:.0f} ({succ}/{decided})" if succ_rate_pct is not None else "Ölçüm yok"
+
+    used_tasks_out: list[dict[str, Any]] = []
+    for t in (u.get("used_tasks") or [])[:5]:
+        tot_tok = int(t.get("total_tokens") or 0)
+        used_tasks_out.append({
+            "episode_id": str(t.get("episode_id") or ""),
+            "goal_tr": strip_technical_jargon(str(t.get("goal_signature") or "Görev"), max_len=110) or "Görev",
+            "outcome_tr": _outcome_short_tr(str(t.get("outcome_class") or "")),
+            "duration_tr": fmt_duration_tr(int(t.get("duration_ms") or 0)),
+            "tokens_tr": f"{tot_tok} token" if tot_tok > 0 else "—",
+            "created_tr": fmt_ts_tr(t.get("created_at")),
+        })
+
+    if ep_uses > 0:
+        avg_d = u.get("avg_duration_ms")
+        avg_t = u.get("avg_tokens")
+        parts = [f"{ep_uses} görevde kullanıldı"]
+        if succ_rate_pct is not None:
+            parts.append(f"Başarı {success_rate_tr}")
+        if avg_d is not None and float(avg_d) > 0:
+            parts.append(f"Ort. süre {fmt_duration_tr(int(round(float(avg_d))))}")
+        if avg_t is not None and float(avg_t) > 0:
+            parts.append(f"Ort. {int(round(float(avg_t)))} token")
+        usage_summary_tr = " · ".join(parts)
+    elif decided > 0:
+        usage_summary_tr = f"Başarı {success_rate_tr} · Kullanım: {int(les.get('use_count') or 0)}"
+    else:
+        usage_summary_tr = "Henüz görevlerde kullanılmadı"
+
+    st_info = stale_info if isinstance(stale_info, dict) else {}
+    is_stale = bool(st_info)
+    stale_reason_key = str(st_info.get("stale_reason_key") or "")
+    stale_reason_tr = str(st_info.get("stale_reason_tr") or "")
+    if stale_reason_key == "low_success":
+        stale_badge_tr = "Düşük başarı"
+    elif stale_reason_key in ("unused_stale", "inactive_stale"):
+        stale_badge_tr = "Eskiyen · kullanılmıyor"
+    else:
+        stale_badge_tr = ""
+
     tech_lines = [
         f"Ders ID: {les['id']} · Kapsam: {les['scope_key']} · Tür: {les['kind']}",
         f"Güven sınıfı: {les['trust_tier']} · α={les['alpha']:.1f} / β={les['beta']:.1f} · Tazelik: %{decay_pct} · Kullanım: {les['use_count']}",
-        f"Kaynak: {les['source_origin']} ({les['provider_origin']}) · Sistem imzası: {les.get('os_fingerprint') or '—'}",
+        f"Görev kullanımı: {ep_uses} · Başarı/Hata: {succ}/{fail} · Kaynak: {les['source_origin']} ({les['provider_origin']})",
+        f"Sistem imzası: {les.get('os_fingerprint') or '—'}",
     ]
     if raw_title:
         tech_lines.append(f"Ham başlık: {raw_title}")
@@ -401,6 +464,9 @@ def present_lesson(les: dict[str, Any]) -> dict[str, Any]:
 
     return {
         **les,
+        "raw_title_tr": raw_title,
+        "raw_lesson_tr": raw_body,
+        "raw_alternative_tr": raw_alt,
         "display_title_tr": display_title,
         "what_learned_tr": what_learned,
         "why_learned_tr": why_learned,
@@ -409,6 +475,15 @@ def present_lesson(les: dict[str, Any]) -> dict[str, Any]:
         "updated_tr": fmt_ts_tr(les.get("updated_at")),
         "provider_tr": provider_tr(les.get("provider_origin", "")),
         "decay_pct": decay_pct,
+        "episode_usage_count": ep_uses,
+        "success_rate_pct": succ_rate_pct,
+        "success_rate_tr": success_rate_tr,
+        "usage_summary_tr": usage_summary_tr,
+        "usage_tasks": used_tasks_out,
+        "is_stale": is_stale,
+        "stale_reason_key": stale_reason_key,
+        "stale_reason_tr": stale_reason_tr,
+        "stale_badge_tr": stale_badge_tr,
         **conf_meta,
         "technical_details_tr": "\n".join(tech_lines),
     }
@@ -883,4 +958,173 @@ def build_research_status_summary(
         "min_quota_reserve_pct": reserve_pct,
         "daily_quota_budget_pct": daily_budget,
         "frequency": freq,
+    }
+
+
+_DOMAIN_LABELS_TR: dict[str, str] = {
+    "general": "Genel görevler",
+    "files": "Dosya işlemleri",
+    "desktop": "Masaüstü kontrolü",
+    "browser": "Tarayıcı işlemleri",
+    "system": "Sistem kontrolleri",
+    "packages": "Paket yönetimi",
+    "office": "Belge ve ofis",
+    "web": "Web ve araştırma",
+    "guardian": "Güvenlik ve Muhafız",
+    "video": "Video ve medya",
+    "audio": "Ses ve konuşma",
+    "network": "Ağ ve bağlantı",
+}
+
+
+def _domain_label_tr(key: str) -> str:
+    k = str(key or "general").strip().lower()
+    if k in _DOMAIN_LABELS_TR:
+        return _DOMAIN_LABELS_TR[k]
+    return humanize_capability(k) or k
+
+
+def _fmt_signed_pct_tr(val: float | None, *, positive_label: str, negative_label: str) -> str:
+    if val is None:
+        return "Henüz yeterli eşdeğer ölçüm yok"
+    if abs(val) < 0.05:
+        return "%0,0 (fark yok)"
+    if val > 0:
+        return f"%{val:.1f} {positive_label}"
+    return f"%{abs(val):.1f} {negative_label}"
+
+
+def present_measurable_stats(
+    measurable: dict[str, Any],
+    stale_lessons: list[dict[str, Any]],
+    counts: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Present strictly real SQLite learning statistics & before/after A/B table for QML (zero fabrication)."""
+    cnt = counts or {}
+    sufficient = bool(measurable.get("sufficient_data"))
+    no_data_tr = "Henüz yeterli eşdeğer ölçüm yok"
+
+    dur_pct = measurable.get("duration_saved_pct")
+    dur_ms = measurable.get("duration_saved_ms")
+    if sufficient and dur_pct is not None and dur_ms is not None:
+        sec_abs = abs(float(dur_ms)) / 1000.0
+        if float(dur_pct) > 0:
+            duration_saving_tr = f"%{float(dur_pct):.1f} daha hızlı (-{sec_abs:.2f} sn)"
+        elif float(dur_pct) < 0:
+            duration_saving_tr = f"%{abs(float(dur_pct)):.1f} daha yavaş (+{sec_abs:.2f} sn)"
+        else:
+            duration_saving_tr = "Fark yok (0,00 sn)"
+    else:
+        duration_saving_tr = no_data_tr
+
+    tok_pct = measurable.get("token_saved_pct")
+    tok_cnt = measurable.get("token_saved_count")
+    if sufficient and tok_pct is not None and tok_cnt is not None:
+        tok_abs = int(round(abs(float(tok_cnt))))
+        if float(tok_pct) > 0:
+            token_saving_tr = f"%{float(tok_pct):.1f} tasarruf (-{tok_abs} token)"
+        elif float(tok_pct) < 0:
+            token_saving_tr = f"%{abs(float(tok_pct)):.1f} artış (+{tok_abs} token)"
+        else:
+            token_saving_tr = "Fark yok (0 token)"
+    else:
+        token_saving_tr = no_data_tr
+
+    tool_saved = measurable.get("tool_calls_saved")
+    if sufficient and tool_saved is not None:
+        if float(tool_saved) > 0:
+            tool_saving_tr = f"-{float(tool_saved):.1f} araç çağrısı"
+        elif float(tool_saved) < 0:
+            tool_saving_tr = f"+{abs(float(tool_saved)):.1f} araç çağrısı"
+        else:
+            tool_saving_tr = "Fark yok"
+    else:
+        tool_saving_tr = no_data_tr
+
+    overall_rate = measurable.get("overall_success_rate_pct")
+    succ_cnt = int(measurable.get("overall_success_count") or 0)
+    dec_cnt = int(measurable.get("overall_decided_count") or 0)
+    if overall_rate is not None and dec_cnt > 0:
+        overall_success_rate_tr = f"%{float(overall_rate):.1f} ({succ_cnt}/{dec_cnt})"
+    else:
+        overall_success_rate_tr = "Henüz ölçüm yok"
+
+    comp_rows: list[dict[str, Any]] = []
+    for c in (measurable.get("comparisons") or []):
+        bd = c.get("before_avg_duration_ms")
+        ad = c.get("after_avg_duration_ms")
+        dp = c.get("duration_saved_pct")
+        bt = c.get("before_avg_tokens")
+        at = c.get("after_avg_tokens")
+        tp = c.get("token_saved_pct")
+        b_tools = c.get("before_avg_tool_calls")
+        a_tools = c.get("after_avg_tool_calls")
+        sd = c.get("success_rate_delta_pp")
+        comp_rows.append({
+            "domain_key": str(c.get("domain_key") or "general"),
+            "domain_label_tr": _domain_label_tr(str(c.get("domain_key") or "general")),
+            "model_id": str(c.get("model_id") or "—"),
+            "provider_tr": provider_tr(str(c.get("provider") or "")),
+            "samples_tr": f"Önce {int(c.get('before_count') or 0)} · Sonra {int(c.get('after_count') or 0)}",
+            "before_duration_tr": fmt_duration_tr(int(round(float(bd)))) if bd is not None else "—",
+            "after_duration_tr": fmt_duration_tr(int(round(float(ad)))) if ad is not None else "—",
+            "duration_diff_tr": _fmt_signed_pct_tr(dp, positive_label="daha hızlı", negative_label="daha yavaş") if dp is not None else "—",
+            "before_tokens_tr": f"{int(round(float(bt)))}" if bt is not None else "—",
+            "after_tokens_tr": f"{int(round(float(at)))}" if at is not None else "—",
+            "token_diff_tr": _fmt_signed_pct_tr(tp, positive_label="tasarruf", negative_label="artış") if tp is not None else "Ölçüm yok",
+            "tools_tr": f"{float(b_tools):.1f} → {float(a_tools):.1f}" if (b_tools is not None and a_tools is not None) else "—",
+            "success_diff_tr": (
+                f"{float(c.get('before_success_rate_pct') or 0):.0f}% → {float(c.get('after_success_rate_pct') or 0):.0f}%"
+                + (f" ({float(sd):+.1f} puan)" if sd is not None else "")
+            ),
+            "duration_improved": bool(dp is not None and float(dp) > 0),
+            "token_improved": bool(tp is not None and float(tp) > 0),
+        })
+
+    stale_out: list[dict[str, Any]] = []
+    for s in (stale_lessons or []):
+        stale_out.append({
+            "id": str(s.get("id") or ""),
+            "title_tr": strip_technical_jargon(str(s.get("title_tr") or "Ders"), max_len=100),
+            "status": str(s.get("status") or ""),
+            "stale_reason_key": str(s.get("stale_reason_key") or ""),
+            "stale_reason_tr": str(s.get("stale_reason_tr") or ""),
+            "age_days": int(round(float(s.get("age_days") or 0))),
+            "use_count": int(s.get("use_count") or 0),
+            "pinned": bool(s.get("pinned")),
+            "cleanable": bool(s.get("cleanable")),
+        })
+
+    avg_dur = measurable.get("avg_episode_duration_ms")
+    tot_tokens = int(measurable.get("total_input_tokens") or 0) + int(measurable.get("total_output_tokens") or 0)
+    cached_tokens = int(measurable.get("total_cached_tokens") or 0)
+
+    return {
+        "sufficient_data": sufficient,
+        "status_message_tr": str(
+            measurable.get("message_tr") or "Yeterli karşılaştırma verisi henüz oluşmadı"
+        ),
+        "duration_saving_tr": duration_saving_tr,
+        "token_saving_tr": token_saving_tr,
+        "tool_saving_tr": tool_saving_tr,
+        "overall_success_rate_tr": overall_success_rate_tr,
+        "avg_episode_duration_tr": fmt_duration_tr(int(round(float(avg_dur)))) if avg_dur else "—",
+        "total_tokens_tr": (
+            f"{tot_tokens:,} token (önbellekli: {cached_tokens:,})".replace(",", ".")
+            if tot_tokens > 0
+            else "Token ölçümü yok"
+        ),
+        "total_episodes": int(measurable.get("total_episodes") or 0),
+        "verified_episodes": int(measurable.get("verified_episodes") or 0),
+        "lessons_active": int(measurable.get("lessons_active") or cnt.get("lessons_active") or 0),
+        "lessons_disabled": int(measurable.get("lessons_disabled") or cnt.get("lessons_disabled") or 0),
+        "lessons_used": int(measurable.get("lessons_used") or 0),
+        "skills_learned_active": int(cnt.get("skills_active") or measurable.get("skills_active") or 0),
+        "skills_bundled_active": int(cnt.get("skills_bundled_active") or 0),
+        "stale_count": len(stale_out),
+        "cleanable_stale_count": sum(1 for x in stale_out if x.get("cleanable")),
+        "comparisons": comp_rows,
+        "stale_lessons": stale_out,
+        "duration_saved_pct": dur_pct,
+        "token_saved_pct": tok_pct,
     }

@@ -34,6 +34,10 @@ ApplicationWindow {
             yaverFullscreen = false
             window.visibility = Window.Windowed
         }
+        if (typeof backend.updateAppContextState === "function") {
+            var pk = pageKeys[page] || "overview"
+            backend.updateAppContextState(pk === "overview" ? "chat" : pk, "", "", "")
+        }
     }
     palette.window: theme.windowBg
     palette.windowText: theme.text
@@ -102,6 +106,26 @@ ApplicationWindow {
                 font.pixelSize: 12
                 font.weight: Font.Medium
                 font.letterSpacing: 0.2
+            }
+            Rectangle {
+                objectName: "gameModeTitleBadge"
+                visible: !!backend.gameModeActive
+                radius: 8
+                color: theme.raised
+                border.color: theme.warning
+                implicitWidth: gmBadgeLbl.implicitWidth + 14
+                implicitHeight: 19
+                Text {
+                    id: gmBadgeLbl
+                    anchors.centerIn: parent
+                    text: (backend.gameModeStatus && backend.gameModeStatus.status_label_tr)
+                        ? String(backend.gameModeStatus.status_label_tr)
+                        : "Oyun Modu"
+                    textFormat: Text.PlainText
+                    color: theme.warning
+                    font.pixelSize: 10
+                    font.weight: Font.DemiBold
+                }
             }
             Item { Layout.fillWidth: true }
 
@@ -458,7 +482,10 @@ ApplicationWindow {
         Text {
             Layout.fillWidth: true
             horizontalAlignment: Text.AlignRight
-            text: backend.packages.busy ? backend.packages.state : backend.network.busy ? "Web verisi alınıyor…" : backend.busy ? "Yanıt hazırlanıyor…" : ""
+            visible: text.length > 0
+            text: backend.packages.busy ? backend.packages.state
+                : (backend.network.busy && window.page !== 0) ? "Web verisi alınıyor…"
+                : (backend.busy && window.page !== 0) ? "Yanıt hazırlanıyor…" : ""
             color: theme.subtle; font.pixelSize: 10
         }
     }

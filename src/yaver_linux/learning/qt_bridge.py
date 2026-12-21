@@ -22,6 +22,7 @@ from .presenter import (
     partition_and_coalesce_research_runs,
     present_episode,
     present_lesson,
+    present_measurable_stats,
     present_proposal,
     proposal_status_tr,
 )
@@ -152,6 +153,8 @@ class LearningCenterBridge(QObject):
         self._research_progress: dict[str, Any] = _empty_progress()
         self._observation = LearningObservationTracker(store)
         self._observation_summary: dict[str, Any] = {}
+        self._measurable_stats: dict[str, Any] = {}
+        self._stale_lessons: list[dict[str, Any]] = []
         self._researchDone.connect(self._on_research_done, Qt.ConnectionType.QueuedConnection)
         self._researchProgressUpdated.connect(self._on_research_progress, Qt.ConnectionType.QueuedConnection)
 
@@ -208,6 +211,10 @@ class LearningCenterBridge(QObject):
         self._settings = self.store.get_settings()
         self._counts = self.store.summary_counts()
         self._impact_metrics = self.store.compute_impact_metrics()
+        usage_map = self.store.get_lessons_usage_summary()
+        stale_raw = self.store.detect_stale_lessons()
+        stale_by_id = {str(x["id"]): x for x in stale_raw}
+        self._counts["lessons_stale"] = len(stale_raw)
         try:
             self._maintenance_summary = self.maintenance.plain_summary()
         except Exception:
@@ -215,7 +222,14 @@ class LearningCenterBridge(QObject):
         # The overview is independent of the search and archive filters.
         recent = sorted(self.store.list_lessons(status="active", limit=100),
                         key=lambda lesson: lesson.get("updated_at", 0), reverse=True)
-        self._recent_lessons = [present_lesson(lesson) for lesson in recent[:3]]
+        self._recent_lessons = [
+            present_lesson(
+                lesson,
+                usage_info=usage_map.get(lesson["id"]),
+                stale_info=stale_by_id.get(lesson["id"]),
+            )
+            for lesson in recent[:3]
+        ]
 
         self._episodes = [
             present_episode(ep)
@@ -233,6 +247,8 @@ class LearningCenterBridge(QObject):
                     les for les in self.store.list_lessons(status="quarantined", include_quarantined=True)
                     if self._search_query.casefold() in f"{les['title_tr']} {les['lesson_tr']}".casefold()
                 ]
+            elif self._lesson_filter == "stale":
+                raw_lessons = [les for les in raw_lessons if les["id"] in stale_by_id]
         else:
             if self._lesson_filter == "quarantined":
                 raw_lessons = self.store.list_lessons(status="quarantined", include_quarantined=True)
@@ -240,10 +256,19 @@ class LearningCenterBridge(QObject):
                 raw_lessons = self.store.list_lessons(status=self._lesson_filter)
             elif self._lesson_filter == "pinned":
                 raw_lessons = [les for les in self.store.list_lessons(limit=100) if les["pinned"]]
+            elif self._lesson_filter == "stale":
+                raw_lessons = [les for les in self.store.list_lessons(limit=200) if les["id"] in stale_by_id]
             else:
                 raw_lessons = self.store.list_lessons(include_quarantined=True, limit=100)
 
-        self._lessons = [present_lesson(les) for les in raw_lessons]
+        self._lessons = [
+            present_lesson(
+                les,
+                usage_info=usage_map.get(les["id"]),
+                stale_info=stale_by_id.get(les["id"]),
+            )
+            for les in raw_lessons
+        ]
 
         learned_out: list[dict[str, Any]] = []
         sq = self._skill_search_query.strip().casefold()
@@ -452,6 +477,9 @@ class LearningCenterBridge(QObject):
             last_refreshed_tr=self._last_refreshed_tr,
         )
         self._observation_summary = self._observation.summarize()
+        measurable_raw = self.store.compute_measurable_impact()
+        self._measurable_stats = present_measurable_stats(measurable_raw, stale_raw, self._counts)
+        self._stale_lessons = list(self._measurable_stats.get("stale_lessons") or [])
 
     def _read_current_quota_pct(self) -> float | None:
         if callable(self._quota_pct_getter):
@@ -480,6 +508,18 @@ class LearningCenterBridge(QObject):
     @Property("QVariantMap", notify=changed)
     def impactMetrics(self) -> dict[str, Any]:
         return dict(self._impact_metrics)
+
+    @Property("QVariantMap", notify=changed)
+    def measurableStats(self) -> dict[str, Any]:
+        return dict(self._measurable_stats)
+
+    @Property("QVariantList", notify=changed)
+    def staleLessons(self) -> list[dict[str, Any]]:
+        return list(self._stale_lessons)
+
+    @Property("QVariantList", notify=changed)
+    def comparisonRows(self) -> list[dict[str, Any]]:
+        return list(self._measurable_stats.get("comparisons") or [])
 
     @Property("QVariantList", notify=changed)
     def episodes(self) -> list[dict[str, Any]]:
@@ -808,14 +848,43 @@ class LearningCenterBridge(QObject):
 
     @Slot(str, bool)
     def setLessonEnabled(self, lesson_id: str, enabled: bool) -> None:
-        target_st = "active" if enabled else "disabled"
-        ok = self.store.set_lesson_state(lesson_id, status=target_st)
+        self.toggleLessonEnabled(lesson_id, enabled)
+
+    @Slot(str, bool)
+    def toggleLessonEnabled(self, lesson_id: str, enabled: bool) -> None:
+        ok = self.store.set_lesson_enabled(lesson_id, bool(enabled))
         self._cache_refresh()
         self.changed.emit()
         if ok:
-            self._set_status("Ders etkinleştirildi." if enabled else "Ders devre dışı bırakıldı (silinmedi; istediğinizde tekrar açabilirsiniz).", "success")
+            self._set_status(
+                "Ders etkinleştirildi." if enabled else "Ders devre dışı bırakıldı (silinmedi; istediğinizde tekrar açabilirsiniz).",
+                "success",
+            )
         else:
             self._set_status("Güvenlik filtresine takılan ders etkinleştirilemez.", "error")
+
+    @Slot(str, str, str)
+    def editLesson(self, lesson_id: str, title: str, body: str) -> None:
+        res = self.store.update_lesson_text(lesson_id, title_tr=title, lesson_tr=body)
+        self._cache_refresh()
+        self.changed.emit()
+        if res.get("ok"):
+            self._set_status("Ders güncellendi.", "success")
+        else:
+            self._set_status(str(res.get("reason") or "Ders güncellenemedi."), "error")
+
+    @Slot()
+    def cleanupStaleLessons(self) -> None:
+        res = self.store.cleanup_stale_lessons()
+        self._cache_refresh()
+        self.changed.emit()
+        if res.get("ok"):
+            self._set_status(
+                str(res.get("summary_tr") or "Kullanılmayan ve eskiyen dersler temizlendi."),
+                "success",
+            )
+        else:
+            self._set_status(str(res.get("reason") or "Eskiyen ders temizliği tamamlanamadı."), "error")
 
     @Slot(str, str)
     def setLessonStatus(self, lesson_id: str, status: str) -> None:

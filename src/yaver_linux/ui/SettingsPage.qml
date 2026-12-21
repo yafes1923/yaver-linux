@@ -377,6 +377,46 @@ Rectangle {
                         }
 
                         CollapsibleCard {
+                            id: proactiveBriefingCard
+                            objectName: "generalProactiveBriefingCard"
+                            toggleObjectName: "toggleGeneralProactiveBriefing"
+                            Layout.fillWidth: true
+                            title: "Proaktif Asistan ve Kişisel Sabah Brifingi"
+                            subtitle: (backend.proactivePrefs && backend.proactivePrefs.enabled ? "Proaktif etkin" : "Proaktif kapalı") + " · Brifing saati " + ((backend.briefingPrefs && backend.briefingPrefs.scheduled_time) ? backend.briefingPrefs.scheduled_time : "08:30")
+                            glyph: "bell"
+                            expanded: false
+
+                            Loader {
+                                active: proactiveBriefingCard.expanded
+                                visible: active
+                                Layout.fillWidth: true
+                                sourceComponent: ProactiveBriefingPanel {
+                                    embedded: true
+                                }
+                            }
+                        }
+
+                        CollapsibleCard {
+                            id: knowledgeHubCard
+                            objectName: "generalKnowledgeHubCard"
+                            toggleObjectName: "toggleGeneralKnowledgeHub"
+                            Layout.fillWidth: true
+                            title: "Kişisel Bilgi Merkezi ve Birleşik Arama"
+                            subtitle: (backend.knowledgeHub && backend.knowledgeHub.stats ? (backend.knowledgeHub.stats.documentCount + " belge · " + backend.knowledgeHub.stats.rootCount + " klasör (tamamen yerel)") : "Yerel FTS5 klasör indeksi ve hızlı arama")
+                            glyph: "search"
+                            expanded: false
+
+                            Loader {
+                                active: knowledgeHubCard.expanded
+                                visible: active
+                                Layout.fillWidth: true
+                                sourceComponent: KnowledgeHubPanel {
+                                    embedded: true
+                                }
+                            }
+                        }
+
+                        CollapsibleCard {
                             id: memoryCard
                             objectName: "generalMemoryCard"
                             toggleObjectName: "toggleGeneralMemory"
@@ -1342,6 +1382,17 @@ Rectangle {
 
                                 UiCheck { id: privacyDetails; objectName: "privacyDetailsCheck"; text: "Yerel tanılama araçları"; checked: false }
                                 DiagnosticActions { visible: privacyDetails.checked }
+                            }
+                        }
+
+                        Loader {
+                            active: category.currentIndex === 5
+                            visible: active
+                            Layout.fillWidth: true
+                            sourceComponent: PrivacyRollbackPanel {
+                                objectName: "settingsPrivacyRollbackPanel"
+                                embedded: false
+                                activeTab: 0
                             }
                         }
 

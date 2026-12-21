@@ -3250,6 +3250,61 @@ def run_due_jobs_cli(runtime_dir: Path) -> int:
                 autonomous_research = {"ok": False, "error": type(exc).__name__}
         elif defer_heavy_now:
             autonomous_research = {"skipped": True, "code": "deferred_workload"}
+
+        scheduled_briefing = {"skipped": True, "reason": "disabled"}
+        try:
+            prefs_obj = Preferences(profile_root)
+            if bool(prefs_obj.values.get("startupBriefingEnabled", False)):
+                from .startup_briefing import run_scheduled_briefing_tick
+                b_prefs = {
+                    "enabled": True,
+                    "user_name": str(prefs_obj.values.get("addressName") or ""),
+                    "frequency": str(prefs_obj.values.get("startupBriefingFrequency") or "once_daily"),
+                    "scheduled_time": str(prefs_obj.values.get("startupBriefingScheduledTime") or "08:30"),
+                    "notify_desktop": bool(prefs_obj.values.get("startupBriefingNotifyDesktop", True)),
+                    "reminders": bool(prefs_obj.values.get("startupBriefingReminders", True)),
+                    "interrupted_tasks": bool(prefs_obj.values.get("startupBriefingInterruptedTasks", True)),
+                    "weather": bool(prefs_obj.values.get("startupBriefingWeather", True)),
+                    "news": bool(prefs_obj.values.get("startupBriefingNews", True)),
+                    "security": bool(prefs_obj.values.get("startupBriefingSecurity", True)),
+                    "system_health": bool(prefs_obj.values.get("startupBriefingSystemHealth", True)),
+                    "updates": bool(prefs_obj.values.get("startupBriefingUpdates", True)),
+                    "tasks": bool(prefs_obj.values.get("startupBriefingTasks", True)),
+                    "spoken": bool(prefs_obj.values.get("startupBriefingSpoken", False)),
+                    "city": str(prefs_obj.values.get("savedLocation") or ""),
+                    "weather_place": prefs_obj.values.get("weatherPlace") if isinstance(prefs_obj.values.get("weatherPlace"), dict) else None,
+                }
+                scheduled_briefing = run_scheduled_briefing_tick(
+                    auto_dir,
+                    prefs=b_prefs,
+                    allow_network=desktop_side_effects_allowed(),
+                    send_notification=desktop_side_effects_allowed(),
+                )
+        except Exception as exc:
+            scheduled_briefing = {"ok": False, "error": type(exc).__name__}
+
+        proactive_tick = {"skipped": True, "reason": "disabled"}
+        try:
+            prefs_obj = Preferences(profile_root)
+            if bool(prefs_obj.values.get("proactiveEnabled", False)):
+                from ..proactive_assistant import ProactiveAssistantEngine
+                p_prefs = {
+                    "enabled": True,
+                    "quiet_hours_enabled": bool(prefs_obj.values.get("proactiveQuietHoursEnabled", True)),
+                    "quiet_hours_start": str(prefs_obj.values.get("proactiveQuietHoursStart") or "23:00"),
+                    "quiet_hours_end": str(prefs_obj.values.get("proactiveQuietHoursEnd") or "08:00"),
+                    "respect_game_mode": bool(prefs_obj.values.get("proactiveRespectGameMode", True)),
+                    "min_severity": str(prefs_obj.values.get("proactiveMinSeverity") or "attention"),
+                    "cooldown_minutes": int(prefs_obj.values.get("proactiveCooldownMinutes") or 90),
+                    "categories": dict(prefs_obj.values.get("proactiveCategories") or {}),
+                }
+                proactive_tick = ProactiveAssistantEngine(profile_root).evaluate_and_dispatch(
+                    p_prefs,
+                    dispatch_notify=desktop_side_effects_allowed(),
+                )
+        except Exception as exc:
+            proactive_tick = {"ok": False, "error": type(exc).__name__}
+
         print(json.dumps({
             "ok": True,
             "executed": len(results),
@@ -3258,6 +3313,8 @@ def run_due_jobs_cli(runtime_dir: Path) -> int:
             "guardian_feeds": feed_update,
             "components": components,
             "autonomous_research": autonomous_research,
+            "scheduled_briefing": scheduled_briefing,
+            "proactive": proactive_tick,
         }, ensure_ascii=False))
         return 0
     finally:

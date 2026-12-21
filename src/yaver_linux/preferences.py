@@ -30,9 +30,20 @@ DEFAULTS = {'selectedMode':'Sadece Öneri','selectedModel':'','chatProvider':'co
             'backgroundResearchDisabledCategories':[],
             'reducedMotion':False,'orbPaused':False,'orbPanelOpen':False,'yaverViewMode':'orb','shareMetrics':False,'screenSharingAllowed':True,'desktopNotifications':True,'voiceEnabled':True,'defaultLanguage':'tr',
             'startupBriefingEnabled':False,'startupBriefingFrequency':'once_daily',
+            'startupBriefingScheduledTime':'08:30','startupBriefingNotifyDesktop':True,
+            'startupBriefingReminders':True,'startupBriefingInterruptedTasks':True,
             'startupBriefingWeather':True,'startupBriefingNews':True,'startupBriefingSecurity':True,
             'startupBriefingSystemHealth':True,'startupBriefingUpdates':True,'startupBriefingTasks':True,
             'startupBriefingSpoken':False,
+            'proactiveEnabled':False,'proactiveQuietHoursEnabled':True,
+            'proactiveQuietHoursStart':'23:00','proactiveQuietHoursEnd':'08:00',
+            'proactiveRespectGameMode':True,'proactiveMinSeverity':'attention',
+            'proactiveCooldownMinutes':90,
+            'proactiveCategories':{
+                'hardware_thermal':True,'security_updates':True,'storage_health':True,
+                'interrupted_tasks':True,'failed_automations':True,'useful_lessons':True,
+                'upcoming_reminders':True,'game_deferred_jobs':True,
+            },
             'inputDevice': '', 'outputDevice': '', 'outputRouting': 'system', 'autoLocation': False, 'autoOpenApps': False, 'searchEndpoint': DEFAULT_SEARCH_ENDPOINT}
 
 

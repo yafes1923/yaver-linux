@@ -3,6 +3,11 @@
 Replaces scattered /proc game lists across guardian, realtime_guardian,
 automation, portal, screen_watch, ocr_worker, and learning/maintenance so
 every background subsystem throttles consistently during gameplay or high GPU load.
+
+Read-only invariants:
+- NEVER touches game settings, Steam/CS2 `fps_max`, Linux kernel sysctls, or swap/zram policy.
+- All telemetry is collected strictly read-only from `/proc` and `/sys` with zero subprocesses.
+- Real-time Guardian (`Muhafız`) security protection is NEVER disabled or deferred during gaming.
 """
 from __future__ import annotations
 
@@ -39,6 +44,86 @@ HEAVY_WORKLOAD_NAMES: frozenset[str] = frozenset({
 
 DEFAULT_POST_GAME_COOLDOWN_S = 45.0
 
+# Deferrable background job categories vs. protected real-time security services.
+DEFERRABLE_JOB_CATEGORIES_TR: dict[str, str] = {
+    "heavy_scan": "ağır tarama",
+    "ocr": "OCR",
+    "learning_maintenance": "öğrenme bakımı",
+    "background_research": "arka plan araştırma",
+    "automation": "uygun otomasyonlar",
+}
+
+NON_DEFERRABLE_CATEGORIES: frozenset[str] = frozenset({
+    "realtime_guardian",
+    "muhafiz_realtime",
+    "security_monitor",
+    "guardian_realtime",
+})
+
+PROTECTED_GAME_MODE_SERVICES_TR: tuple[str, ...] = (
+    "gerçek zamanlı Muhafız koruması",
+)
+
+GAME_MODE_POLICY_NOTE_TR = (
+    "Oyun ayarlarına, Steam/CS2 fps_max değerine, Linux çekirdeğine ve swap/zram politikasına dokunulmaz."
+)
+
+# Process group markers for separate component PSS / CPU accounting (strictly read-only /proc scan).
+_MUHAFIZ_COMMS: frozenset[str] = frozenset({
+    "yaver-muhafiz",
+    "guardian_scan_worker",
+    "clamscan",
+    "clamd",
+    "freshclam",
+    "guardian-access-monitor",
+    "guardian_daemon",
+})
+_MUHAFIZ_CMD_MARKERS: tuple[str, ...] = (
+    "yaver-muhafiz",
+    "guardian-daemon",
+    "guardian_daemon",
+    "update-guardian-feeds",
+    "guardian_scan_worker",
+    "guardian-access-monitor",
+    "realtime_guardian",
+    "clamscan",
+    "clamd",
+)
+_EXCLUDED_NON_AGENT_COMMS: frozenset[str] = frozenset({
+    "brave", "brave-browser", "chromium", "chrome", "firefox", "librewolf", "vivaldi", "opera",
+})
+
+_DEV_AGENT_COMMS: frozenset[str] = frozenset({
+    "codex",
+    "agy",
+    "antigravity",
+    "claude",
+    "computer-use-linux",
+    "yaver-bilgisayar-denetimi",
+})
+_DEV_AGENT_CMD_MARKERS: tuple[str, ...] = (
+    "computer-use-linux",
+    "yaver-bilgisayar-denetimi",
+    "codex app-server",
+    "/codex",
+    "agy acp",
+    "/agy",
+    "antigravity",
+    "/claude",
+    "@anthropic-ai/claude",
+)
+
+_YAVER_COMMS: frozenset[str] = frozenset({
+    "yaver",
+    "yaver-linux",
+    "yaver_linux",
+})
+_YAVER_CMD_MARKERS: tuple[str, ...] = (
+    "yaver_linux",
+    "yaver-linux",
+    "yaver.py",
+)
+
 _CACHE_LOCK = threading.Lock()
 _CACHE_TS = 0.0
 _CACHE_TTL_S = 2.0
@@ -49,6 +134,12 @@ _LAST_GAMING_ENDED_MONOTONIC = 0.0
 _GPU_CACHE_TS = 0.0
 _GPU_CACHE_TTL_S = 0.35
 _GPU_CACHE_VALUE = -1
+
+_CPU_STAT_LOCK = threading.Lock()
+_LAST_CPU_TOTALS: tuple[int, int] | None = None
+
+_DEFERRED_LOCK = threading.Lock()
+_DEFERRED_JOBS: dict[str, dict[str, Any]] = {}
 
 
 def read_gpu_busy_percent(*, force: bool = False) -> int:
@@ -240,6 +331,7 @@ def is_high_gpu_load(threshold: int = 60, *, force: bool = False) -> bool:
 
 def reset_cache() -> None:
     global _CACHE_TS, _CACHE_VALUE, _GPU_CACHE_TS, _GPU_CACHE_VALUE, _WAS_GAMING, _LAST_GAMING_ENDED_MONOTONIC
+    global _LAST_CPU_TOTALS
     with _CACHE_LOCK:
         _CACHE_TS = 0.0
         _CACHE_VALUE = {}
@@ -247,6 +339,10 @@ def reset_cache() -> None:
         _LAST_GAMING_ENDED_MONOTONIC = 0.0
     _GPU_CACHE_TS = 0.0
     _GPU_CACHE_VALUE = -1
+    with _CPU_STAT_LOCK:
+        _LAST_CPU_TOTALS = None
+    with _DEFERRED_LOCK:
+        _DEFERRED_JOBS.clear()
 
 
 def apply_background_priority(nice_inc: int = 12) -> None:
@@ -263,3 +359,656 @@ def apply_background_priority(nice_inc: int = 12) -> None:
         libc.syscall(251, 1, 0, ioprio_idle)
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------------------
+# Read-only system resource snapshot (zero subprocesses, zero system writes)
+# ---------------------------------------------------------------------------
+
+def _parse_psi_file(path: Path) -> dict[str, float | None]:
+    out: dict[str, float | None] = {
+        "some_avg10": None,
+        "some_avg60": None,
+        "full_avg10": None,
+        "full_avg60": None,
+    }
+    try:
+        lines = path.read_text(encoding="ascii", errors="ignore").splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        parts = line.split()
+        if not parts or parts[0] not in ("some", "full"):
+            continue
+        prefix = parts[0]
+        for tok in parts[1:]:
+            if tok.startswith("avg10="):
+                try:
+                    out[f"{prefix}_avg10"] = round(float(tok.split("=", 1)[1]), 2)
+                except ValueError:
+                    pass
+            elif tok.startswith("avg60="):
+                try:
+                    out[f"{prefix}_avg60"] = round(float(tok.split("=", 1)[1]), 2)
+                except ValueError:
+                    pass
+    return out
+
+
+def _read_cpu_totals(proc_root: Path) -> tuple[int, int] | None:
+    try:
+        first = (proc_root / "stat").read_text(encoding="ascii", errors="ignore").splitlines()
+        if not first or not first[0].startswith("cpu "):
+            return None
+        vals = [int(x) for x in first[0].split()[1:10]]
+        if len(vals) < 4:
+            return None
+        idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+        total = sum(vals)
+        return total, idle
+    except (OSError, ValueError):
+        return None
+
+
+def _read_ram_info(proc_root: Path) -> dict[str, Any]:
+    total_kb: int | None = None
+    avail_kb: int | None = None
+    try:
+        for line in (proc_root / "meminfo").read_text(encoding="ascii", errors="ignore").splitlines()[:24]:
+            if line.startswith("MemTotal:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    total_kb = int(parts[1])
+            elif line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    avail_kb = int(parts[1])
+            if total_kb is not None and avail_kb is not None:
+                break
+    except (OSError, ValueError):
+        pass
+    total_mib = round(total_kb / 1024.0, 1) if total_kb is not None else None
+    avail_mib = round(avail_kb / 1024.0, 1) if avail_kb is not None else None
+    used_mib: float | None = None
+    used_pct: float | None = None
+    if total_mib is not None and avail_mib is not None and total_mib > 0:
+        used_mib = round(max(0.0, total_mib - avail_mib), 1)
+        used_pct = round(max(0.0, min(100.0, (used_mib / total_mib) * 100.0)), 1)
+    return {
+        "total_mib": total_mib,
+        "available_mib": avail_mib,
+        "used_mib": used_mib,
+        "used_pct": used_pct,
+    }
+
+
+def _read_cpu_info(proc_root: Path, *, sample_ms: int = 0) -> dict[str, Any]:
+    global _LAST_CPU_TOTALS
+    load1 = load5 = load15 = None
+    try:
+        parts = (proc_root / "loadavg").read_text(encoding="ascii", errors="ignore").split()
+        if len(parts) >= 3:
+            load1 = round(float(parts[0]), 2)
+            load5 = round(float(parts[1]), 2)
+            load15 = round(float(parts[2]), 2)
+    except (OSError, ValueError):
+        pass
+
+    cpu_count = os.cpu_count() or 1
+    usage_pct: float | None = None
+    cur = _read_cpu_totals(proc_root)
+    if cur is not None:
+        if sample_ms > 0:
+            time.sleep(min(0.25, max(0.01, sample_ms / 1000.0)))
+            nxt = _read_cpu_totals(proc_root)
+            if nxt is not None:
+                d_total = nxt[0] - cur[0]
+                d_idle = nxt[1] - cur[1]
+                if d_total > 0:
+                    usage_pct = round(max(0.0, min(100.0, (1.0 - d_idle / d_total) * 100.0)), 1)
+                with _CPU_STAT_LOCK:
+                    _LAST_CPU_TOTALS = nxt
+        else:
+            with _CPU_STAT_LOCK:
+                prev = _LAST_CPU_TOTALS
+                _LAST_CPU_TOTALS = cur
+            if prev is not None:
+                d_total = cur[0] - prev[0]
+                d_idle = cur[1] - prev[1]
+                if d_total > 0:
+                    usage_pct = round(max(0.0, min(100.0, (1.0 - d_idle / d_total) * 100.0)), 1)
+
+    return {
+        "usage_pct": usage_pct,
+        "loadavg_1m": load1,
+        "loadavg_5m": load5,
+        "loadavg_15m": load15,
+        "cpu_count": int(cpu_count),
+    }
+
+
+def _read_gpu_info(sys_root: Path) -> dict[str, Any]:
+    drm = sys_root / "class" / "drm"
+    cards: list[dict[str, Any]] = []
+    try:
+        if drm.is_dir():
+            for card in sorted(drm.iterdir(), key=lambda p: p.name):
+                name = card.name
+                if not name.startswith("card") or "-" in name:
+                    continue
+                dev = card / "device"
+                if not dev.is_dir():
+                    continue
+                busy_pct: int | None = None
+                busy_f = dev / "gpu_busy_percent"
+                if busy_f.is_file():
+                    try:
+                        v = int(busy_f.read_text(encoding="ascii").strip())
+                        if 0 <= v <= 100:
+                            busy_pct = v
+                    except (OSError, ValueError):
+                        pass
+
+                vram_used_mib: float | None = None
+                vram_total_mib: float | None = None
+                vram_used_pct: float | None = None
+                vu_f = dev / "mem_info_vram_used"
+                vt_f = dev / "mem_info_vram_total"
+                try:
+                    if vu_f.is_file():
+                        vram_used_mib = round(int(vu_f.read_text(encoding="ascii").strip()) / (1024.0 * 1024.0), 1)
+                    if vt_f.is_file():
+                        vram_total_mib = round(int(vt_f.read_text(encoding="ascii").strip()) / (1024.0 * 1024.0), 1)
+                    if vram_used_mib is not None and vram_total_mib and vram_total_mib > 0:
+                        vram_used_pct = round(max(0.0, min(100.0, (vram_used_mib / vram_total_mib) * 100.0)), 1)
+                except (OSError, ValueError):
+                    pass
+
+                temp_c: float | None = None
+                hwmon_dir = dev / "hwmon"
+                if hwmon_dir.is_dir():
+                    try:
+                        for hm in sorted(hwmon_dir.iterdir(), key=lambda p: p.name):
+                            for tf in sorted(hm.glob("temp*_input")):
+                                try:
+                                    raw_t = int(tf.read_text(encoding="ascii").strip())
+                                    cand_c = round(raw_t / 1000.0, 1)
+                                    if 0.0 <= cand_c <= 130.0:
+                                        temp_c = cand_c
+                                        break
+                                except (OSError, ValueError):
+                                    continue
+                            if temp_c is not None:
+                                break
+                    except OSError:
+                        pass
+
+                if busy_pct is not None or vram_total_mib is not None or temp_c is not None:
+                    cards.append({
+                        "card": name,
+                        "busy_pct": busy_pct,
+                        "vram_used_mib": vram_used_mib,
+                        "vram_total_mib": vram_total_mib,
+                        "vram_used_pct": vram_used_pct,
+                        "temp_c": temp_c,
+                    })
+    except OSError:
+        pass
+
+    if not cards:
+        return {
+            "present": False,
+            "busy_pct": None,
+            "vram_used_mib": None,
+            "vram_total_mib": None,
+            "vram_used_pct": None,
+            "temp_c": None,
+            "cards": [],
+        }
+
+    primary = max(cards, key=lambda c: (c["busy_pct"] if c["busy_pct"] is not None else -1, c["vram_total_mib"] or 0.0))
+    return {
+        "present": True,
+        "card": primary["card"],
+        "busy_pct": primary["busy_pct"],
+        "vram_used_mib": primary["vram_used_mib"],
+        "vram_total_mib": primary["vram_total_mib"],
+        "vram_used_pct": primary["vram_used_pct"],
+        "temp_c": primary["temp_c"],
+        "cards": cards,
+    }
+
+
+def _read_zram_info(sys_root: Path) -> dict[str, Any]:
+    mm_stat = sys_root / "block" / "zram0" / "mm_stat"
+    if not mm_stat.is_file():
+        return {
+            "present": False,
+            "orig_data_mib": None,
+            "compr_data_mib": None,
+            "mem_used_mib": None,
+            "compression_ratio": None,
+        }
+    try:
+        parts = mm_stat.read_text(encoding="ascii", errors="ignore").split()
+        if len(parts) < 3:
+            raise ValueError("incomplete mm_stat")
+        orig_b = int(parts[0])
+        compr_b = int(parts[1])
+        mem_b = int(parts[2])
+        orig_mib = round(orig_b / (1024.0 * 1024.0), 1)
+        compr_mib = round(compr_b / (1024.0 * 1024.0), 1)
+        mem_mib = round(mem_b / (1024.0 * 1024.0), 1)
+        ratio = round(orig_b / compr_b, 2) if compr_b > 0 else None
+        return {
+            "present": True,
+            "orig_data_mib": orig_mib,
+            "compr_data_mib": compr_mib,
+            "mem_used_mib": mem_mib,
+            "compression_ratio": ratio,
+        }
+    except (OSError, ValueError):
+        return {
+            "present": False,
+            "orig_data_mib": None,
+            "compr_data_mib": None,
+            "mem_used_mib": None,
+            "compression_ratio": None,
+        }
+
+
+def _is_whole_block_device(dev_name: str) -> bool:
+    if not dev_name:
+        return False
+    if dev_name.startswith(("loop", "ram", "zram", "dm-", "sr", "fd")):
+        return False
+    if dev_name.startswith("nvme"):
+        return "p" not in dev_name.split("n", 1)[-1]
+    if dev_name.startswith("mmcblk"):
+        return "p" not in dev_name[6:]
+    if dev_name.startswith(("sd", "vd", "hd", "xvd")):
+        return not dev_name[-1].isdigit()
+    return False
+
+
+def _read_disk_io_info(proc_root: Path, psi_io: dict[str, float | None]) -> dict[str, Any]:
+    sectors_read = 0
+    sectors_written = 0
+    io_in_progress = 0
+    io_time_ms = 0
+    devices: list[str] = []
+    try:
+        for line in (proc_root / "diskstats").read_text(encoding="ascii", errors="ignore").splitlines():
+            parts = line.split()
+            if len(parts) < 13:
+                continue
+            dev_name = parts[2]
+            if not _is_whole_block_device(dev_name):
+                continue
+            devices.append(dev_name)
+            sectors_read += int(parts[5])
+            sectors_written += int(parts[9])
+            io_in_progress += int(parts[11])
+            io_time_ms += int(parts[12])
+    except (OSError, ValueError):
+        pass
+
+    io_some = psi_io.get("some_avg10")
+    io_full = psi_io.get("full_avg10")
+    io_pressure = bool(
+        (io_some is not None and io_some >= 10.0)
+        or (io_full is not None and io_full >= 5.0)
+    )
+    return {
+        "devices": devices,
+        "read_mib_total": round((sectors_read * 512.0) / (1024.0 * 1024.0), 1),
+        "written_mib_total": round((sectors_written * 512.0) / (1024.0 * 1024.0), 1),
+        "io_in_progress": int(io_in_progress),
+        "io_time_ms": int(io_time_ms),
+        "psi_some_avg10": io_some,
+        "psi_full_avg10": io_full,
+        "io_pressure": io_pressure,
+    }
+
+
+def read_system_resource_snapshot(
+    *,
+    proc_root: Path = Path("/proc"),
+    sys_root: Path = Path("/sys"),
+    sample_cpu_ms: int = 0,
+) -> dict[str, Any]:
+    """Read-only, zero-subprocess snapshot of RAM, CPU, GPU, zram, PSI, and Disk I/O."""
+    proc_p = Path(proc_root)
+    sys_p = Path(sys_root)
+    psi_mem = _parse_psi_file(proc_p / "pressure" / "memory")
+    psi_cpu = _parse_psi_file(proc_p / "pressure" / "cpu")
+    psi_io = _parse_psi_file(proc_p / "pressure" / "io")
+    return {
+        "read_only": True,
+        "captured_at": time.time(),
+        "ram": _read_ram_info(proc_p),
+        "cpu": _read_cpu_info(proc_p, sample_ms=sample_cpu_ms),
+        "gpu": _read_gpu_info(sys_p),
+        "zram": _read_zram_info(sys_p),
+        "psi": {
+            "memory": psi_mem,
+            "cpu": psi_cpu,
+            "io": psi_io,
+        },
+        "disk_io": _read_disk_io_info(proc_p, psi_io),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Separate component consumption: Yaver vs Muhafız vs Developer Agents
+# ---------------------------------------------------------------------------
+
+def _classify_process_group(comm_low: str, cmdline_low: str) -> str | None:
+    """Classify a process into `muhafiz`, `dev_agents`, or `yaver` (strictly mutually exclusive)."""
+    if comm_low in _EXCLUDED_NON_AGENT_COMMS:
+        return None
+    # 1. Muhafız must be checked BEFORE generic Yaver because guardian workers run under yaver_linux.
+    if comm_low in _MUHAFIZ_COMMS or any(m in cmdline_low for m in _MUHAFIZ_CMD_MARKERS):
+        return "muhafiz"
+    # 2. Developer agents / MCP helpers must also be checked before generic Yaver.
+    if comm_low in _DEV_AGENT_COMMS or any(m in cmdline_low for m in _DEV_AGENT_CMD_MARKERS):
+        return "dev_agents"
+    # 3. Yaver GUI / core runtime.
+    if comm_low in _YAVER_COMMS or any(m in cmdline_low for m in _YAVER_CMD_MARKERS):
+        return "yaver"
+    return None
+
+
+def _read_proc_pss_mib(pid_dir: Path) -> tuple[float | None, bool]:
+    """Read PSS (MiB) from `/proc/<pid>/smaps_rollup`. Returns `(pss_mib, readable)`."""
+    try:
+        for line in (pid_dir / "smaps_rollup").read_text(encoding="ascii", errors="ignore").splitlines():
+            if line.startswith("Pss:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return round(int(parts[1]) / 1024.0, 2), True
+    except (OSError, ValueError):
+        pass
+    return None, False
+
+
+def _read_proc_cpu_time_s(pid_dir: Path, clk_tck: float) -> float:
+    try:
+        raw = (pid_dir / "stat").read_text(encoding="ascii", errors="ignore")
+        rparen = raw.rfind(")")
+        if rparen < 0:
+            return 0.0
+        fields = raw[rparen + 1:].split()
+        if len(fields) < 13:
+            return 0.0
+        utime = int(fields[11])
+        stime = int(fields[12])
+        return round((utime + stime) / max(1.0, clk_tck), 2)
+    except (OSError, ValueError):
+        return 0.0
+
+
+def measure_component_consumption(*, proc_root: Path = Path("/proc")) -> dict[str, Any]:
+    """Measure PSS (MiB), process count, and CPU seconds separately for Yaver, Muhafız, and Dev Agents."""
+    proc_p = Path(proc_root)
+    try:
+        clk_tck = float(os.sysconf("SC_CLK_TCK"))
+    except (AttributeError, ValueError, OSError):
+        clk_tck = 100.0
+
+    groups: dict[str, dict[str, Any]] = {
+        "yaver": {
+            "group": "yaver",
+            "label_tr": "Yaver (GUI ve Çekirdek)",
+            "process_count": 0,
+            "pss_mib": 0.0,
+            "pss_unreadable_count": 0,
+            "cpu_time_s": 0.0,
+            "pids": [],
+            "processes": [],
+        },
+        "muhafiz": {
+            "group": "muhafiz",
+            "label_tr": "Muhafız (Güvenlik İzleme)",
+            "process_count": 0,
+            "pss_mib": 0.0,
+            "pss_unreadable_count": 0,
+            "cpu_time_s": 0.0,
+            "pids": [],
+            "processes": [],
+        },
+        "dev_agents": {
+            "group": "dev_agents",
+            "label_tr": "Geliştirici Ajanlar",
+            "process_count": 0,
+            "pss_mib": 0.0,
+            "pss_unreadable_count": 0,
+            "cpu_time_s": 0.0,
+            "pids": [],
+            "processes": [],
+        },
+    }
+
+    try:
+        entries = list(proc_p.iterdir())
+    except OSError:
+        entries = []
+
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            continue
+        if not comm:
+            continue
+        try:
+            raw_cmd = (entry / "cmdline").read_bytes()[:1024]
+            cmdline = raw_cmd.replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+        except OSError:
+            cmdline = ""
+
+        grp_key = _classify_process_group(comm.casefold(), cmdline.casefold())
+        if grp_key is None:
+            continue
+
+        pid = int(entry.name)
+        pss_mib, readable = _read_proc_pss_mib(entry)
+        cpu_s = _read_proc_cpu_time_s(entry, clk_tck)
+        bucket = groups[grp_key]
+        bucket["process_count"] += 1
+        bucket["pids"].append(pid)
+        if readable and pss_mib is not None:
+            bucket["pss_mib"] += pss_mib
+        else:
+            bucket["pss_unreadable_count"] += 1
+        bucket["cpu_time_s"] += cpu_s
+        bucket["processes"].append({
+            "pid": pid,
+            "comm": comm,
+            "pss_mib": pss_mib,
+            "cpu_time_s": cpu_s,
+        })
+
+    total_pss = 0.0
+    total_procs = 0
+    total_cpu = 0.0
+    for bucket in groups.values():
+        bucket["pss_mib"] = round(bucket["pss_mib"], 1)
+        bucket["cpu_time_s"] = round(bucket["cpu_time_s"], 2)
+        bucket["pids"].sort()
+        total_pss += bucket["pss_mib"]
+        total_procs += bucket["process_count"]
+        total_cpu += bucket["cpu_time_s"]
+
+    return {
+        "read_only": True,
+        "measured_at": time.time(),
+        "yaver": groups["yaver"],
+        "muhafiz": groups["muhafiz"],
+        "dev_agents": groups["dev_agents"],
+        "total_pss_mib": round(total_pss, 1),
+        "total_process_count": total_procs,
+        "total_cpu_time_s": round(total_cpu, 2),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Deferred job queue during game mode (never allows deferring realtime Muhafız)
+# ---------------------------------------------------------------------------
+
+def is_category_deferrable(category: str) -> bool:
+    """Return False for real-time Guardian security monitoring (never disabled or deferred)."""
+    key = str(category or "").strip().lower()
+    if key in NON_DEFERRABLE_CATEGORIES:
+        return False
+    return key in DEFERRABLE_JOB_CATEGORIES_TR
+
+
+def record_deferred_job(
+    job_id: str,
+    category: str,
+    title_tr: str,
+    *,
+    reason_tr: str = "",
+    resume_hint_tr: str = "",
+) -> dict[str, Any]:
+    """Record a background job deferred during Game Mode. Refuses real-time Guardian monitoring."""
+    key = str(category or "").strip().lower()
+    jid = str(job_id or "").strip()
+    if not jid:
+        return {"deferred": False, "reason_tr": "Geçersiz görev kimliği."}
+    if key in NON_DEFERRABLE_CATEGORIES:
+        return {
+            "deferred": False,
+            "protected": True,
+            "category": key,
+            "reason_tr": "Gerçek zamanlı Muhafız güvenlik izlemesi oyun modunda asla ertelenmez veya kapatılmaz.",
+        }
+    cat_label = DEFERRABLE_JOB_CATEGORIES_TR.get(key, key or "arka plan işi")
+    item = {
+        "job_id": jid,
+        "category": key,
+        "category_label_tr": cat_label,
+        "title_tr": str(title_tr or cat_label).strip()[:160],
+        "reason_tr": str(reason_tr or "Oyun modu etkin olduğu için ertelendi.").strip()[:200],
+        "resume_hint_tr": str(
+            resume_hint_tr or "Oyun kapandıktan sonra kademeli olarak devam edecek."
+        ).strip()[:200],
+        "deferred_at": time.time(),
+    }
+    with _DEFERRED_LOCK:
+        _DEFERRED_JOBS[jid] = item
+    return {"deferred": True, "job": dict(item)}
+
+
+def list_deferred_jobs(*, category: str = "") -> list[dict[str, Any]]:
+    cat_f = str(category or "").strip().lower()
+    with _DEFERRED_LOCK:
+        rows = list(_DEFERRED_JOBS.values())
+    if cat_f:
+        rows = [r for r in rows if r.get("category") == cat_f]
+    rows.sort(key=lambda r: float(r.get("deferred_at") or 0.0), reverse=True)
+    return [dict(r) for r in rows]
+
+
+def clear_deferred_jobs(job_id: str | None = None, *, category: str = "") -> int:
+    cat_f = str(category or "").strip().lower()
+    with _DEFERRED_LOCK:
+        if job_id is not None:
+            removed = 1 if _DEFERRED_JOBS.pop(str(job_id), None) is not None else 0
+            return removed
+        if cat_f:
+            keys = [k for k, v in _DEFERRED_JOBS.items() if v.get("category") == cat_f]
+            for k in keys:
+                _DEFERRED_JOBS.pop(k, None)
+            return len(keys)
+        count = len(_DEFERRED_JOBS)
+        _DEFERRED_JOBS.clear()
+        return count
+
+
+# ---------------------------------------------------------------------------
+# Plain-Turkish UI status summary for Smart Game Mode
+# ---------------------------------------------------------------------------
+
+def game_mode_status_summary(
+    *,
+    force: bool = False,
+    cooldown_s: float = DEFAULT_POST_GAME_COOLDOWN_S,
+    include_consumption: bool = True,
+    include_resources: bool = False,
+    proc_root: Path = Path("/proc"),
+    sys_root: Path = Path("/sys"),
+) -> dict[str, Any]:
+    """Plain-Turkish status summary for Controller / top-bar indicator and proactive assistant."""
+    st = detect_workload(force=force, cooldown_s=cooldown_s)
+    gaming = bool(st.get("gaming"))
+    cooldown_active = bool(st.get("cooldown_active"))
+    since_end = st.get("seconds_since_game_end")
+    cooldown_remaining_s = (
+        round(max(0.0, float(cooldown_s) - float(since_end)), 1)
+        if (cooldown_active and since_end is not None)
+        else 0.0
+    )
+    games = list(st.get("active_games") or [])
+    game_display = ", ".join(games[:2]) if games else ""
+
+    if gaming:
+        mode = "active"
+        status_label_tr = "Oyun Modu Etkin"
+        game_part = f" ({game_display})" if game_display else ""
+        status_detail_tr = (
+            f"Oyun algılandı{game_part}; ağır arka plan işleri ertelendi, "
+            "gerçek zamanlı Muhafız koruması etkin kalmaya devam ediyor."
+        )
+    elif cooldown_active:
+        mode = "cooldown"
+        status_label_tr = "Oyun Sonrası Kademeli Devam"
+        status_detail_tr = (
+            f"Oyun kapandı; ertelenen işler yaklaşık {int(round(cooldown_remaining_s))} sn sonra "
+            "kademeli olarak devam edecek. Gerçek zamanlı Muhafız koruması etkin."
+        )
+    else:
+        mode = "normal"
+        status_label_tr = "Normal Mod"
+        status_detail_tr = "Etkin oyun algılanmadı; tüm bileşenler normal düzende çalışıyor."
+
+    deferred_jobs = list_deferred_jobs()
+    consumption = measure_component_consumption(proc_root=proc_root) if include_consumption else None
+    resources = (
+        read_system_resource_snapshot(proc_root=proc_root, sys_root=sys_root)
+        if include_resources
+        else None
+    )
+
+    consumption_summary_tr = ""
+    if consumption is not None:
+        consumption_summary_tr = (
+            f"Yaver: {consumption['yaver']['pss_mib']:.1f} MiB ({consumption['yaver']['process_count']} süreç) · "
+            f"Muhafız: {consumption['muhafiz']['pss_mib']:.1f} MiB ({consumption['muhafiz']['process_count']} süreç) · "
+            f"Geliştirici Ajanlar: {consumption['dev_agents']['pss_mib']:.1f} MiB ({consumption['dev_agents']['process_count']} süreç)"
+        )
+
+    return {
+        "mode": mode,
+        "active": gaming,
+        "cooldown_active": cooldown_active,
+        "defer_heavy": bool(st.get("defer_heavy")),
+        "status_label_tr": status_label_tr,
+        "status_detail_tr": status_detail_tr,
+        "detected_games": games,
+        "detected_game_display": game_display,
+        "cooldown_remaining_s": cooldown_remaining_s,
+        "cooldown_total_s": round(float(cooldown_s), 1),
+        "deferred_categories": list(DEFERRABLE_JOB_CATEGORIES_TR.values()),
+        "protected_services": list(PROTECTED_GAME_MODE_SERVICES_TR),
+        "realtime_guardian_active": True,
+        "deferred_jobs": deferred_jobs,
+        "deferred_jobs_count": len(deferred_jobs),
+        "component_consumption": consumption,
+        "consumption_summary_tr": consumption_summary_tr,
+        "resource_snapshot": resources,
+        "policy_note_tr": GAME_MODE_POLICY_NOTE_TR,
+    }

@@ -4,12 +4,14 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import statistics
 import subprocess
-from typing import Any
+from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
 from .automation import AutomationStore
@@ -21,12 +23,16 @@ DEFAULT_BRIEFING_PREFS: dict[str, Any] = {
     "enabled": False,
     "user_name": "",
     "frequency": "once_daily",  # once_daily | morning_and_evening | every_start
+    "scheduled_time": "08:30",  # HH:MM (Europe/Istanbul) for scheduled morning briefing
+    "notify_desktop": True,     # Desktop notification via yaver-zamanlayici.timer when GUI is closed
     "weather": True,
     "news": True,
     "security": True,
     "system_health": True,
     "updates": True,
     "tasks": True,
+    "reminders": True,          # Upcoming reminders
+    "interrupted_tasks": True,  # Resumable interrupted work from task_checkpoints
     "spoken": False,
     "city": "",
     "weather_place": None,
@@ -232,45 +238,101 @@ def evaluate_boot_against_baseline(
     )
 
 
-def read_pending_updates(*, timeout_s: float = 3.0) -> dict[str, Any]:
-    """Read pending package updates without modifying the pacman database or installing anything."""
+def read_pending_updates(
+    *,
+    timeout_s: float = 3.0,
+    runtime_dir: Path | None = None,
+    raw_lines_override: list[str] | None = None,
+) -> dict[str, Any]:
+    """Read pending package updates without modifying the pacman database or installing anything.
+
+    When `runtime_dir` is supplied, cross-references pending packages with
+    `guardian.classify_pending_security_updates` so verified security fixes are cleanly separated
+    from ordinary package updates.
+    """
     out: dict[str, Any] = {
         "available": False,
         "total_count": 0,
         "security_packages": [],
+        "confirmed_security_fixes": [],
+        "security_sensitive_unverified": [],
+        "regular_count": 0,
+        "security_classified": False,
+        "classification_summary_tr": "",
         "sample_packages": [],
         "source": "",
     }
-    cmd = None
-    if shutil.which("checkupdates"):
-        cmd = ["checkupdates"]
-        out["source"] = "checkupdates"
-    elif shutil.which("pacman"):
-        cmd = ["pacman", "-Qu"]
-        out["source"] = "pacman -Qu"
+    lines: list[str] | None = None
+    if raw_lines_override is not None:
+        lines = [str(ln).strip() for ln in raw_lines_override if str(ln).strip()]
+        out["available"] = True
+        out["source"] = "override"
     else:
+        cmd = None
+        if shutil.which("checkupdates"):
+            cmd = ["checkupdates"]
+            out["source"] = "checkupdates"
+        elif shutil.which("pacman"):
+            cmd = ["pacman", "-Qu"]
+            out["source"] = "pacman -Qu"
+        else:
+            return out
+
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+            no_update_code = 2 if out["source"] == "checkupdates" else 1
+            if r.returncode == 0 or (r.returncode == no_update_code and not r.stderr.strip()):
+                lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+                out["available"] = True
+        except Exception:
+            return out
+
+    if lines is None:
         return out
 
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
-        no_update_code = 2 if out["source"] == "checkupdates" else 1
-        if r.returncode == 0 or (r.returncode == no_update_code and not r.stderr.strip()):
-            lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
-            out["available"] = True
-            out["total_count"] = len(lines)
-            sec_pkgs: list[str] = []
-            samples: list[str] = []
-            for ln in lines:
-                pkg = ln.split()[0]
-                if len(samples) < 6:
-                    samples.append(pkg)
-                low = pkg.lower()
-                if any(low == s or low.startswith(s + "-") for s in _SECURITY_SENSITIVE_PKGS):
-                    sec_pkgs.append(pkg)
-            out["security_packages"] = sec_pkgs[:8]
-            out["sample_packages"] = samples
-    except Exception:
-        pass
+    out["total_count"] = len(lines)
+    sec_pkgs: list[str] = []
+    samples: list[str] = []
+    for ln in lines:
+        pkg = ln.split()[0]
+        if len(samples) < 6:
+            samples.append(pkg)
+        low = pkg.lower()
+        if any(low == s or low.startswith(s + "-") for s in _SECURITY_SENSITIVE_PKGS):
+            sec_pkgs.append(pkg)
+    out["sample_packages"] = samples
+
+    if runtime_dir is not None and lines:
+        try:
+            from . import guardian as guardian_mod
+            classify_fn = getattr(guardian_mod, "classify_pending_security_updates", None)
+            if callable(classify_fn):
+                classified = classify_fn(Path(runtime_dir), lines)
+                if isinstance(classified, dict) and classified.get("available"):
+                    confirmed = [
+                        it for it in (classified.get("confirmed_security_fixes") or [])
+                        if isinstance(it, dict)
+                    ]
+                    sensitive = [
+                        it for it in (classified.get("security_sensitive_unverified") or [])
+                        if isinstance(it, dict)
+                    ]
+                    counts = classified.get("counts") or {}
+                    out["confirmed_security_fixes"] = confirmed[:10]
+                    out["security_sensitive_unverified"] = sensitive[:10]
+                    out["regular_count"] = int(counts.get("regular_update") or 0)
+                    out["security_classified"] = True
+                    out["classification_summary_tr"] = str(classified.get("summary_tr") or "")
+                    # Populate `security_packages` with verified security fixes only when classification succeeded
+                    out["security_packages"] = [
+                        str(it.get("name") or "") for it in confirmed if str(it.get("name") or "")
+                    ][:8]
+                    return out
+        except Exception:
+            pass
+
+    out["security_packages"] = sec_pkgs[:8]
+    out["regular_count"] = max(0, len(lines) - len(sec_pkgs))
     return out
 
 
@@ -458,11 +520,37 @@ def collect_major_news_brief(runtime_dir: Path, *, max_items: int = 2) -> dict[s
     return out
 
 
+def _resolve_runtime_roots(runtime_dir: Path) -> tuple[Path, Path]:
+    rt = Path(runtime_dir)
+    if rt.name == "actions":
+        return rt.parent, rt
+    if (rt / "actions").is_dir():
+        return rt, rt / "actions"
+    return rt, rt
+
+
+def _task_is_reminder(task: dict[str, Any]) -> bool:
+    steps = task.get("steps") or []
+    if isinstance(steps, list) and steps:
+        caps = {str(s.get("capability") or "") for s in steps if isinstance(s, dict)}
+        if caps == {"reminder.notify"}:
+            return True
+    return bool(task.get("is_reminder"))
+
+
 def collect_upcoming_tasks(runtime_dir: Path, *, now_dt: datetime) -> list[dict[str, Any]]:
-    """Collect ONLY relevant future upcoming tasks within 24 hours (excludes expired/completed/cancelled)."""
+    """Collect ONLY relevant future upcoming tasks/reminders within 24 hours (excludes expired/completed/cancelled)."""
+    profile_root, actions_dir = _resolve_runtime_roots(Path(runtime_dir))
+    db_path = None
+    for cand in (actions_dir / "tasks.sqlite3", Path(runtime_dir) / "tasks.sqlite3", profile_root / "tasks.sqlite3"):
+        if cand.is_file():
+            db_path = cand
+            break
+    if db_path is None:
+        return []
     try:
-        store = AutomationStore(Path(runtime_dir))
-        tasks = store.list_tasks(include_disabled=False)
+        store = AutomationStore(db_path)
+        tasks = store.list_tasks(limit=100)
     except Exception:
         return []
     now_utc = now_dt.astimezone(timezone.utc)
@@ -472,7 +560,10 @@ def collect_upcoming_tasks(runtime_dir: Path, *, now_dt: datetime) -> list[dict[
         if not t.get("enabled"):
             continue
         st = str(t.get("last_status") or t.get("status") or "").strip().lower()
-        if st in ("completed", "done", "cancelled", "expired") and str(t.get("schedule_type") or "") in ("once", "one_time"):
+        sched_kind = str((t.get("schedule") or {}).get("kind") or t.get("schedule_type") or "")
+        if st in ("completed", "done", "cancelled", "expired") and sched_kind in ("once", "one_time"):
+            continue
+        if str(t.get("status") or "").strip().lower() in ("completed", "done", "cancelled", "expired", "paused"):
             continue
         nxt = str(t.get("next_run_at") or "").strip()
         if not nxt:
@@ -488,11 +579,244 @@ def collect_upcoming_tasks(runtime_dir: Path, *, now_dt: datetime) -> list[dict[
                     "title": str(t.get("title") or "Zamanlanmış görev"),
                     "due_local": local_dt.strftime("%H:%M"),
                     "due_iso": local_dt.isoformat(),
+                    "is_reminder": _task_is_reminder(t),
                 })
         except Exception:
             continue
     upcoming.sort(key=lambda x: x.get("due_iso") or "")
-    return upcoming[:4]
+    return upcoming[:6]
+
+
+_CHECKPOINT_STATUS_LABELS_TR: dict[str, str] = {
+    "paused": "duraklatıldı",
+    "interrupted": "kesintiye uğradı",
+    "partial": "kısmen tamamlandı",
+    "failed": "hata nedeniyle durdu",
+    "resumed": "devam bekliyor",
+}
+
+
+def collect_interrupted_tasks(runtime_dir: Path, *, limit: int = 4) -> list[dict[str, Any]]:
+    """Collect resumable interrupted work from `task-context.db` (`task_checkpoints`) strictly read-only."""
+    profile_root, actions_dir = _resolve_runtime_roots(Path(runtime_dir))
+    db_candidates = [
+        Path(runtime_dir) / "task-context.db",
+        profile_root / "agent" / "task-context.db",
+        actions_dir / "task-context.db",
+        profile_root / "task-context.db",
+    ]
+    checkpoints: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for db_path in db_candidates:
+        if not db_path.is_file():
+            continue
+        loaded = False
+        try:
+            from . import task_context as tc_mod
+            store_cls = getattr(tc_mod, "TaskContextStore", None)
+            if store_cls is not None:
+                store = store_cls(db_path)
+                list_fn = getattr(store, "list_resumable_checkpoints", None)
+                if callable(list_fn):
+                    for cp in list_fn(limit=max(1, int(limit))):
+                        cid = str(cp.get("checkpoint_id") or "")
+                        if cid and cid not in seen:
+                            seen.add(cid)
+                            checkpoints.append(cp)
+                    loaded = True
+        except Exception:
+            loaded = False
+        if not loaded:
+            try:
+                with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0) as conn:
+                    conn.row_factory = sqlite3.Row
+                    rows = conn.execute(
+                        "SELECT payload_json FROM task_checkpoints "
+                        "WHERE status IN ('paused','interrupted','partial','failed','resumed') "
+                        "ORDER BY updated_at DESC LIMIT ?",
+                        (max(1, int(limit)),),
+                    ).fetchall()
+                    for r in rows:
+                        doc = json.loads(r["payload_json"] or "{}")
+                        cid = str(doc.get("checkpoint_id") or "")
+                        if isinstance(doc, dict) and cid and cid not in seen:
+                            seen.add(cid)
+                            checkpoints.append(doc)
+            except Exception:
+                continue
+
+    out: list[dict[str, Any]] = []
+    for cp in checkpoints[:limit]:
+        goal = str(cp.get("goal") or "").strip()
+        if not goal:
+            continue
+        st = str(cp.get("status") or "interrupted").strip().lower()
+        out.append({
+            "checkpoint_id": str(cp.get("checkpoint_id") or ""),
+            "conversation_id": str(cp.get("conversation_id") or ""),
+            "goal": goal[:120],
+            "status": st,
+            "status_tr": _CHECKPOINT_STATUS_LABELS_TR.get(st, "devam ettirilebilir"),
+            "interruption_reason": str(cp.get("interruption_reason") or "").strip(),
+            "updated_at": cp.get("updated_at"),
+        })
+    return out
+
+
+def collect_system_vitals() -> dict[str, Any]:
+    """Read compact local system vitals (CPU/NVMe temp, RAM free, `/` disk %) with zero subprocesses."""
+    vitals: dict[str, Any] = {
+        "cpu_c": None,
+        "gpu_c": None,
+        "nvme_c": None,
+        "ram_available_gib": None,
+        "ram_total_gib": None,
+        "ram_used_pct": None,
+        "disk_root_pct": None,
+        "disk_root_free_gib": None,
+    }
+    try:
+        mem_total_kb = None
+        mem_avail_kb = None
+        for line in Path("/proc/meminfo").read_text(encoding="ascii", errors="ignore").splitlines()[:16]:
+            if line.startswith("MemTotal:"):
+                mem_total_kb = int(line.split()[1])
+            elif line.startswith("MemAvailable:"):
+                mem_avail_kb = int(line.split()[1])
+        if mem_total_kb and mem_avail_kb is not None and mem_total_kb > 0:
+            vitals["ram_total_gib"] = round(mem_total_kb / (1024 * 1024), 1)
+            vitals["ram_available_gib"] = round(mem_avail_kb / (1024 * 1024), 1)
+            vitals["ram_used_pct"] = round((1.0 - (mem_avail_kb / mem_total_kb)) * 100.0, 1)
+    except (OSError, ValueError):
+        pass
+
+    try:
+        du = shutil.disk_usage("/")
+        if du.total > 0:
+            vitals["disk_root_pct"] = round((du.used / du.total) * 100.0, 1)
+            vitals["disk_root_free_gib"] = round(du.free / (1024 ** 3), 1)
+    except OSError:
+        pass
+
+    try:
+        hwmon = Path("/sys/class/hwmon")
+        if hwmon.is_dir():
+            for dev in hwmon.iterdir():
+                try:
+                    nm = (dev / "name").read_text(encoding="utf-8", errors="ignore").strip().lower()
+                except OSError:
+                    nm = ""
+                for inp in dev.glob("temp*_input"):
+                    try:
+                        val = int(inp.read_text(encoding="ascii", errors="ignore").strip()) / 1000.0
+                    except (OSError, ValueError):
+                        continue
+                    if not (0.0 < val < 140.0):
+                        continue
+                    if "nvme" in nm:
+                        vitals["nvme_c"] = max(vitals["nvme_c"] or 0.0, round(val, 1))
+                    elif any(k in nm for k in ("amdgpu", "nvidia", "radeon", "nouveau")):
+                        vitals["gpu_c"] = max(vitals["gpu_c"] or 0.0, round(val, 1))
+                    elif any(k in nm for k in ("k10temp", "coretemp", "zenpower")):
+                        vitals["cpu_c"] = max(vitals["cpu_c"] or 0.0, round(val, 1))
+    except OSError:
+        pass
+    return vitals
+
+
+def parse_briefing_time(raw: str | None, *, default: tuple[int, int] = (8, 30)) -> tuple[int, int]:
+    """Parse `HH:MM` morning briefing time safely."""
+    m = re.match(r"^(\d{1,2}):(\d{2})$", str(raw or "").strip())
+    if not m:
+        return default
+    h, mn = int(m.group(1)), int(m.group(2))
+    if 0 <= h <= 23 and 0 <= mn <= 59:
+        return h, mn
+    return default
+
+
+def is_briefing_due_now(
+    prefs: dict[str, Any] | None,
+    state: dict[str, Any] | None,
+    *,
+    now_dt: datetime | None = None,
+) -> tuple[bool, str]:
+    """Check whether the scheduled morning briefing should fire now (once per day, never if disabled)."""
+    cfg = dict(DEFAULT_BRIEFING_PREFS)
+    if isinstance(prefs, dict):
+        cfg.update(prefs)
+    if not bool(cfg.get("enabled", False)):
+        return False, "disabled"
+
+    now_local = (now_dt or datetime.now(ISTANBUL_TZ)).astimezone(ISTANBUL_TZ)
+    today_str = now_local.strftime("%Y-%m-%d")
+    st = state if isinstance(state, dict) else {}
+
+    if st.get("scheduled_last_date") == today_str or st.get("last_date") == today_str:
+        return False, "already_delivered_today"
+
+    sched_h, sched_m = parse_briefing_time(str(cfg.get("scheduled_time") or "08:30"))
+    sched_dt = now_local.replace(hour=sched_h, minute=sched_m, second=0, microsecond=0)
+    if now_local < sched_dt:
+        return False, "before_scheduled_time"
+
+    return True, "due"
+
+
+def _load_briefing_prefs_from_profile(runtime_dir: Path) -> dict[str, Any]:
+    """Read briefing preferences strictly read-only from `preferences.json` (defaults remain OFF)."""
+    cfg = dict(DEFAULT_BRIEFING_PREFS)
+    profile_root, _ = _resolve_runtime_roots(Path(runtime_dir))
+    pref_file = profile_root / "preferences.json"
+    if not pref_file.is_file():
+        return cfg
+    try:
+        vals = json.loads(pref_file.read_text(encoding="utf-8"))
+        if not isinstance(vals, dict):
+            return cfg
+    except (OSError, ValueError):
+        return cfg
+
+    use_location = bool(vals.get("locationUseAllowed", True))
+    cfg.update({
+        "enabled": bool(vals.get("startupBriefingEnabled", False)),
+        "user_name": str(vals.get("addressName") or ""),
+        "frequency": str(vals.get("startupBriefingFrequency") or "once_daily"),
+        "scheduled_time": str(vals.get("startupBriefingScheduledTime") or DEFAULT_BRIEFING_PREFS["scheduled_time"]),
+        "notify_desktop": bool(vals.get("startupBriefingNotifyDesktop", True)),
+        "weather": use_location and bool(vals.get("startupBriefingWeather", True)),
+        "news": bool(vals.get("startupBriefingNews", True)),
+        "security": bool(vals.get("startupBriefingSecurity", True)),
+        "system_health": bool(vals.get("startupBriefingSystemHealth", True)),
+        "updates": bool(vals.get("startupBriefingUpdates", True)),
+        "tasks": bool(vals.get("startupBriefingTasks", True)),
+        "reminders": bool(vals.get("startupBriefingReminders", True)),
+        "interrupted_tasks": bool(vals.get("startupBriefingInterruptedTasks", True)),
+        "spoken": bool(vals.get("startupBriefingSpoken", False)),
+        "city": str(vals.get("savedLocation") or "") if use_location else "",
+        "weather_place": dict(vals["weatherPlace"]) if use_location and isinstance(vals.get("weatherPlace"), dict) else None,
+    })
+    return cfg
+
+
+def _write_json_0600(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        os.write(fd, raw)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def _day_period(now_local: datetime) -> str:
@@ -675,12 +999,45 @@ class StartupBriefingService:
 
         updates_data: dict[str, Any] | None = None
         if cfg.get("updates", True):
-            updates_data = dict(ov["updates"]) if "updates" in ov else read_pending_updates()
+            updates_data = (
+                dict(ov["updates"])
+                if "updates" in ov
+                else read_pending_updates(runtime_dir=self.runtime_dir)
+            )
 
         tasks_list: list[dict[str, Any]] = []
-        if cfg.get("tasks", True):
-            raw_tasks = list(ov["tasks"]) if "tasks" in ov else collect_upcoming_tasks(self.runtime_dir, now_dt=now_local)
-            tasks_list = _filter_relevant_tasks(raw_tasks, now_local)
+        reminders_list: list[dict[str, Any]] = []
+        if cfg.get("tasks", True) or cfg.get("reminders", True):
+            raw_tasks = (
+                list(ov["tasks"])
+                if "tasks" in ov
+                else collect_upcoming_tasks(self.runtime_dir, now_dt=now_local)
+            )
+            filtered_tasks = _filter_relevant_tasks(raw_tasks, now_local)
+            if cfg.get("tasks", True):
+                tasks_list = filtered_tasks
+            if cfg.get("reminders", True):
+                if "reminders" in ov:
+                    reminders_list = _filter_relevant_tasks(list(ov["reminders"] or []), now_local)
+                else:
+                    reminders_list = [t for t in filtered_tasks if t.get("is_reminder")]
+
+        interrupted_list: list[dict[str, Any]] = []
+        if cfg.get("interrupted_tasks", True):
+            raw_interrupted = (
+                list(ov["interrupted_tasks"])
+                if "interrupted_tasks" in ov
+                else collect_interrupted_tasks(self.runtime_dir)
+            )
+            interrupted_list = [c for c in raw_interrupted if isinstance(c, dict) and str(c.get("goal") or "").strip()][:4]
+
+        system_vitals: dict[str, Any] | None = None
+        if cfg.get("system_health", True):
+            system_vitals = (
+                dict(ov["system_vitals"])
+                if isinstance(ov.get("system_vitals"), dict)
+                else collect_system_vitals()
+            )
 
         # 2. Analyze findings, coverage completeness, and critical alert fingerprints
         critical_alerts: list[str] = []
@@ -927,12 +1284,55 @@ class StartupBriefingService:
                 )
                 spoken_parts.append(f"Ayrıca açılış da yaklaşık {int(round(float(boot_eval['total_s'])))} saniye sürdü.")
 
-        # --- Pending Updates (safe Arch/CachyOS full-system update recommendation) ---
+            # Compact local vitals summary when explicitly injected or notable values exist
+            if isinstance(system_vitals, dict):
+                vital_parts: list[str] = []
+                if isinstance(system_vitals.get("cpu_c"), (int, float)):
+                    vital_parts.append(f"CPU {float(system_vitals['cpu_c']):.0f}°C")
+                if isinstance(system_vitals.get("ram_used_pct"), (int, float)):
+                    vital_parts.append(f"RAM %{float(system_vitals['ram_used_pct']):.0f}")
+                elif isinstance(system_vitals.get("ram_available_gib"), (int, float)):
+                    vital_parts.append(f"boş RAM {float(system_vitals['ram_available_gib']):.1f} GiB")
+                if isinstance(system_vitals.get("disk_root_pct"), (int, float)):
+                    vital_parts.append(f"Disk %{float(system_vitals['disk_root_pct']):.0f}")
+                is_notable_vital = bool(
+                    "system_vitals" in ov
+                    or (isinstance(system_vitals.get("cpu_c"), (int, float)) and float(system_vitals["cpu_c"]) >= 80.0)
+                    or (isinstance(system_vitals.get("disk_root_pct"), (int, float)) and float(system_vitals["disk_root_pct"]) >= 85.0)
+                    or (isinstance(system_vitals.get("ram_used_pct"), (int, float)) and float(system_vitals["ram_used_pct"]) >= 85.0)
+                )
+                if vital_parts and is_notable_vital:
+                    written_lines.append(f"Sistem Özeti: {' · '.join(vital_parts)}.")
+
+        # --- Pending Updates (verified security fixes separated from regular updates; zero auto-install) ---
         if updates_data is not None:
             if updates_data.get("available"):
                 tot = int(updates_data.get("total_count") or 0)
+                confirmed_fixes = [
+                    it for it in (updates_data.get("confirmed_security_fixes") or [])
+                    if isinstance(it, dict) and it.get("name")
+                ]
                 sec_p = list(updates_data.get("security_packages") or [])
-                if sec_p:
+                if confirmed_fixes:
+                    fix_names = [str(it["name"]) for it in confirmed_fixes[:4]]
+                    fix_issues: list[str] = []
+                    for it in confirmed_fixes[:4]:
+                        for iss in (it.get("issues") or [])[:2]:
+                            if str(iss) not in fix_issues:
+                                fix_issues.append(str(iss))
+                    iss_note = f" ({', '.join(fix_issues[:3])})" if fix_issues else ""
+                    written_lines.append(
+                        f"Güncellemeler: {tot} paket bekliyor; doğrulanmış güvenlik güncellemesi: {', '.join(fix_names)}{iss_note}. "
+                        "Öneri: Güvenli tam sistem güncellemesi (onayın olmadan kurulmaz)."
+                    )
+                    card_items.append({
+                        "label": "Güncellemeler",
+                        "value": f"{len(confirmed_fixes)} doğrulanmış güvenlik düzeltmesi ({', '.join(fix_names[:3])})",
+                        "tone": "warning",
+                    })
+                    if not has_critical:
+                        update_sentence = f"Doğrulanmış güvenlik düzeltmeleri dâhil {tot} güncelleme bekliyor."
+                elif sec_p and not updates_data.get("security_classified"):
                     written_lines.append(
                         f"Güncellemeler: {tot} paket güncellemesi bekliyor; güvenlik açısından önemli paketler: {', '.join(sec_p[:4])}. "
                         "Öneri: Güvenli tam sistem güncellemesi (onayın olmadan kurulmaz)."
@@ -945,8 +1345,10 @@ class StartupBriefingService:
                     if not has_critical:
                         update_sentence = f"Güvenlik açısından önemli paketler dâhil {tot} güncelleme bekliyor."
                 elif tot > 0:
-                    written_lines.append(f"Güncellemeler: {tot} bekleyen paket güncellemesi var; kritik güvenlik paketi görünmüyor.")
-                    card_items.append({"label": "Güncellemeler", "value": f"{tot} paket bekliyor", "tone": "muted"})
+                    written_lines.append(
+                        f"Güncellemeler: {tot} bekleyen paket güncellemesi var; doğrulanmış güvenlik düzeltmesi görünmüyor."
+                    )
+                    card_items.append({"label": "Güncellemeler", "value": f"{tot} olağan paket bekliyor", "tone": "muted"})
                     if not has_critical:
                         update_sentence = f"{tot} paket güncellemesi bekliyor."
                 else:
@@ -1006,14 +1408,45 @@ class StartupBriefingService:
             else:
                 written_lines.append("Gündem: Şu an acil veya olağanüstü bir son dakika başlığı görünmüyor.")
 
-        # --- Relevant Upcoming Tasks (ONLY future, non-expired, non-completed) ---
-        if cfg.get("tasks", True) and tasks_list:
-            t_str = ", ".join(f"{t['due_local']} {t['title']}" for t in tasks_list[:3])
+        # --- Relevant Upcoming Reminders & Tasks (ONLY future, non-expired, non-completed) ---
+        shown_reminder_ids: set[str] = set()
+        if cfg.get("reminders", True) and reminders_list:
+            r_str = ", ".join(f"{r['due_local']} {r['title']}" for r in reminders_list[:3])
+            written_lines.append(f"Yaklaşan Hatırlatmalar: {r_str}.")
+            card_items.append({"label": "Hatırlatmalar", "value": r_str, "tone": "accent"})
+            shown_reminder_ids = {str(r.get("id") or r.get("title") or "") for r in reminders_list}
+            if not has_critical and not tasks_list:
+                r0 = reminders_list[0]
+                spoken_parts.append(f"Ayrıca saat {r0['due_local']}'de {r0['title'].lower()} hatırlatman var.")
+
+        non_dup_tasks = [
+            t for t in tasks_list
+            if str(t.get("id") or t.get("title") or "") not in shown_reminder_ids
+        ]
+        if cfg.get("tasks", True) and non_dup_tasks:
+            t_str = ", ".join(f"{t['due_local']} {t['title']}" for t in non_dup_tasks[:3])
             written_lines.append(f"Yaklaşan Görevler: {t_str}.")
             card_items.append({"label": "Görevler", "value": t_str, "tone": "accent"})
             if not has_critical:
-                t0 = tasks_list[0]
+                t0 = non_dup_tasks[0]
                 spoken_parts.append(f"Ayrıca saat {t0['due_local']}'de {t0['title'].lower()} görevin var.")
+
+        # --- Resumable Interrupted Work (`task_checkpoints`) ---
+        if cfg.get("interrupted_tasks", True) and interrupted_list:
+            cp_str = "; ".join(
+                f"{c['goal']}" + (f" ({c['status_tr']})" if c.get("status_tr") else "")
+                for c in interrupted_list[:3]
+            )
+            written_lines.append(f"Yarım Kalan Çalışmalar: {cp_str}.")
+            card_items.append({
+                "label": "Yarım Kalan",
+                "value": f"{len(interrupted_list)} çalışma devam bekliyor: {interrupted_list[0]['goal'][:64]}",
+                "tone": "accent",
+            })
+            if not has_critical:
+                spoken_parts.append(
+                    f"Kaldığın yerden devam ettirebileceğin {len(interrupted_list)} yarım kalan çalışma bulunuyor."
+                )
 
         # --- Single, Deduplicated, Non-Contradictory Scope Note ---
         dedup_notes = list(dict.fromkeys(str(n).strip() for n in incomplete_notes if str(n).strip()))[:3]
@@ -1053,7 +1486,7 @@ class StartupBriefingService:
         }
 
         if "state" not in ov:
-            self._save_state({
+            new_state = {
                 "last_date": today_str,
                 "last_period": period,
                 "last_bucket": bucket,
@@ -1061,7 +1494,10 @@ class StartupBriefingService:
                 "last_alert_fingerprints": sorted(set(alert_fingerprints))[:50],
                 "last_briefing_hash": hashlib.sha256(text_tr.encode("utf-8")).hexdigest()[:16],
                 "updated_at": datetime.now(timezone.utc).isoformat(),
-            })
+            }
+            if state.get("scheduled_last_date"):
+                new_state["scheduled_last_date"] = state["scheduled_last_date"]
+            self._save_state(new_state)
 
         notif_title = (
             "Yaver Başlangıç Özeti (Öncelikli Uyarı)"
@@ -1090,9 +1526,138 @@ class StartupBriefingService:
                 "news": news_data,
                 "security": vuln_status,
                 "boot": boot_eval,
+                "system_vitals": system_vitals,
                 "updates": updates_data,
                 "tasks": tasks_list,
+                "reminders": reminders_list,
+                "interrupted_tasks": interrupted_list,
                 "hw_findings_count": len(hw_findings),
                 "incomplete_notes": incomplete_notes,
             },
         }
+
+
+def run_scheduled_briefing_tick(
+    runtime_dir: Path,
+    prefs: dict[str, Any] | None = None,
+    *,
+    now_dt: datetime | None = None,
+    allow_network: bool = True,
+    send_notification: bool = True,
+    notifier: Callable[[str, str, str], Any] | None = None,
+    overrides: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Headless entry point for `yaver-zamanlayici.timer` when Yaver GUI is closed.
+
+    Invariants:
+    - If `enabled` is False, does NOTHING (zero side effects, never enables briefing automatically).
+    - Runs at most ONCE per calendar day (Europe/Istanbul) after `scheduled_time` (`HH:MM`).
+    - Persists latest delivered briefing to `last_scheduled_briefing.json` (`0o600`) and optionally
+      dispatches a single desktop notification when `notify_desktop` is enabled.
+    """
+    rt = Path(runtime_dir)
+    cfg = _load_briefing_prefs_from_profile(rt)
+    if isinstance(prefs, dict):
+        cfg.update(prefs)
+
+    if not bool(cfg.get("enabled", False)):
+        return {
+            "triggered": False,
+            "delivered": False,
+            "notified": False,
+            "reason": "disabled",
+            "reason_tr": "Sabah brifingi kapalı; kullanıcı izni olmadan çalıştırılmaz.",
+        }
+
+    now_local = (now_dt or datetime.now(ISTANBUL_TZ)).astimezone(ISTANBUL_TZ)
+    today_str = now_local.strftime("%Y-%m-%d")
+    svc = StartupBriefingService(rt)
+    state = svc._load_state()
+    due, reason = is_briefing_due_now(cfg, state, now_dt=now_local)
+    if not due:
+        return {
+            "triggered": False,
+            "delivered": False,
+            "notified": False,
+            "reason": reason,
+            "reason_tr": (
+                "Seçili sabah brifingi saati henüz gelmedi."
+                if reason == "before_scheduled_time"
+                else "Bugünün sabah brifingi daha önce sunuldu."
+            ),
+        }
+
+    result = svc.run_briefing(
+        cfg,
+        now_dt=now_local,
+        force=False,
+        allow_network=allow_network,
+        overrides=overrides,
+    )
+    if not result.get("delivered"):
+        return {
+            "triggered": False,
+            "delivered": False,
+            "notified": False,
+            "reason": "suppressed",
+            "reason_tr": str(result.get("reason_tr") or "Brifing bastırıldı."),
+            "briefing": result,
+        }
+
+    # Mark scheduled_last_date so repeated timer ticks on the same day never re-fire
+    updated_state = svc._load_state()
+    updated_state["scheduled_last_date"] = today_str
+    updated_state["last_date"] = today_str
+    svc._save_state(updated_state)
+
+    try:
+        _write_json_0600(
+            rt / "last_scheduled_briefing.json",
+            {
+                "date": today_str,
+                "scheduled_time": str(cfg.get("scheduled_time") or "08:30"),
+                "delivered_at": now_local.isoformat(),
+                "notification_title": result.get("notification_title") or "Yaver Sabah Brifingi",
+                "notification_body": result.get("notification_body") or "",
+                "text_tr": result.get("text_tr") or "",
+                "spoken_tr": result.get("spoken_tr") or "",
+                "card": result.get("card") or {},
+            },
+        )
+    except OSError:
+        pass
+
+    notified = False
+    if send_notification and bool(cfg.get("notify_desktop", True)):
+        title = str(result.get("notification_title") or "Yaver Sabah Brifingi")
+        body = str(result.get("notification_body") or result.get("spoken_tr") or "")[:240]
+        urgency = "critical" if result.get("has_critical") else "normal"
+        if callable(notifier):
+            try:
+                notifier(title, body, urgency)
+                notified = True
+            except Exception:
+                notified = False
+        else:
+            try:
+                from ..desktop_notifications import send_desktop_notification
+                send_desktop_notification(
+                    title,
+                    body,
+                    urgency=urgency,
+                    category="yaver.briefing",
+                    route_page="chat",
+                )
+                notified = True
+            except Exception:
+                notified = False
+
+    return {
+        "triggered": True,
+        "delivered": True,
+        "notified": notified,
+        "reason": "delivered",
+        "reason_tr": "Kişisel sabah brifingi oluşturuldu.",
+        "date": today_str,
+        "briefing": result,
+    }
