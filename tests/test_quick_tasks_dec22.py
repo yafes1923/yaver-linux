@@ -86,5 +86,21 @@ class ClickTests(unittest.TestCase):
         self.b.portal_type_text.assert_not_called()
 
 
+class TypeTextWindowTests(unittest.TestCase):
+    def test_type_text_takes_the_window_the_other_input_tools_take(self):
+        """The model writes a whole post, names the window like everywhere else, and must not write it all again."""
+        from unittest.mock import patch
+        from yaver_linux.agent.registry import CapabilityRegistry
+        from yaver_linux.agent.desktop_backend import DesktopBackendAdapter
+
+        adapter = DesktopBackendAdapter()
+        registry = CapabilityRegistry()
+        adapter.register_capabilities(registry)
+        self.assertIn("window_id", registry.get("desktop.type_text").input_schema["properties"])
+        with patch.object(adapter, "_run_portal_input", return_value={"ok": True}) as run:
+            adapter.portal_type_text(text="merhaba", app_id="brave-browser", window_id=42)
+        self.assertEqual(run.call_args.kwargs["window_id"], 42)
+
+
 if __name__ == "__main__":
     unittest.main()

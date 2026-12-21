@@ -5189,7 +5189,8 @@ class DesktopBackendAdapter:
         )
         return self._with_after_image(res, capture_after, settle_s=0.05, cancel_event=cancel_event)
 
-    def portal_type_text(self, *, text: str, html: str = "", sanitize_symbols: bool = False, app_id="", expected_title_contains: str = "", cancel_event=None):
+    def portal_type_text(self, *, text: str, html: str = "", sanitize_symbols: bool = False, app_id="", window_id: int | None = None,
+                         expected_title_contains: str = "", cancel_event=None):
         if len(text) > 8000:
             return {"ok": False, "verified": False, "error": "Tek bir KDE girdi isteği en fazla 8.000 karakter içerebilir."}
         eff_app = self._resolve_target_app(app_id)
@@ -5198,7 +5199,7 @@ class DesktopBackendAdapter:
             payload["html"] = str(html)
         res = self._run_portal_input(
             lambda p: p.execute_action("type_text", payload, cancel_event=cancel_event),
-            app_id=eff_app, cancel_event=cancel_event, text=f"{text}\n{html}" if html else text,
+            app_id=eff_app, window_id=window_id, cancel_event=cancel_event, text=f"{text}\n{html}" if html else text,
             expected_title_contains=expected_title_contains, guard_tab_drift=True,
         )
         if isinstance(res, dict):
@@ -6859,6 +6860,7 @@ class DesktopBackendAdapter:
                         "text": {"type": "string", "minLength": 1, "maxLength": 8000},
                         "html": {"type": "string", "maxLength": 250000},
                         "app_id": {"type": "string", "maxLength": 120},
+                        "window_id": {"type": "integer", "minimum": 1},
                     },
                     "additionalProperties": False,
                 },
@@ -6866,6 +6868,7 @@ class DesktopBackendAdapter:
                     text=str(p["text"]),
                     html=str(p.get("html", "") or ""),
                     app_id=str(p.get("app_id", "")),
+                    window_id=p.get("window_id"),
                     cancel_event=h.cancel_event,
                 ),
                 source="desktop_backend",
