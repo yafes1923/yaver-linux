@@ -270,32 +270,26 @@ ok "Python $("$PY" -c 'import platform; print(platform.python_version())') (venv
 command -v openssl >/dev/null 2>&1 && ok "OpenSSL (Ed25519 sürüm imza doğrulaması)" || { warn "openssl bulunamadı — imzalı sürüm doğrulaması çalışmaz"; SUGGEST_REC+=(openssl); }
 [[ "${XDG_SESSION_TYPE:-}" == "wayland" ]] && ok "Wayland oturumu" || warn "Wayland oturumu algılanmadı (KDE Plasma Wayland önerilir)"
 [[ "${XDG_CURRENT_DESKTOP:-}" == *KDE* ]] && ok "KDE Plasma masaüstü" || warn "KDE Plasma algılanmadı (diğer masaüstü ortamları henüz doğrulanmadı)"
-command -v notify-send >/dev/null 2>&1 && ok "Masaüstü bildirim altyapısı (notify-send / libnotify)" || { warn "notify-send yok — sistem bildirimleri kısıtlı olur"; SUGGEST_REC+=(libnotify); }
+command -v notify-send >/dev/null 2>&1 && ok "Masaüstü bildirim altyapısı (notify-send / libnotify)" || { warn "notify-send yok — sistem bildirimleri kısıtlı olur"; SUGGEST_REC+=("$([[ ${YAVER_OS_FAMILY:-} == debian ]] && echo libnotify-bin || echo libnotify)"); }
 yaver_path_has_local_bin && ok "$YAVER_LOCAL_BIN PATH içinde" || warn "$YAVER_LOCAL_BIN PATH içinde değil — uçbirimde 'yaver' için: export PATH=\"\$HOME/.local/bin:\$PATH\""
 
 info "[Önerilen] KDE Wayland, Computer Use, Ses, Uyandırma, Muhafız ve MCP/ACP"
-if command -v pacman >/dev/null 2>&1; then
-  for pair in \
-    "xdg-desktop-portal-kde:KDE Wayland ekran paylaşımı ve uzaktan denetim izni" \
-    "at-spi2-core:Erişilebilirlik ağacı (Computer Use)" \
-    "python-gobject:AT-SPI2 Python köprüsü (gi)" \
-    "ffmpeg:Ses dönüştürme ve medya işleme" \
-    "bubblewrap:Güvenli kum havuzu yalıtımı" \
-    "xdg-dbus-proxy:Antigravity hesabının ve kalıcı girişin yalıtılmış anahtarlık erişimi" \
-    "libsecret:KWallet / Secret Service anahtar saklama"; do
-    pkg="${pair%%:*}"; why="${pair#*:}"
-    if [[ "$pkg" == "libsecret" ]]; then
-      command -v secret-tool >/dev/null 2>&1 && ok "secret-tool (API anahtarları KWallet'ta güvenle saklanır)" || { warn "secret-tool yok — $why"; SUGGEST_REC+=(libsecret); }
-    elif have_pkg "$pkg"; then
-      ok "$pkg ($why)"
-    else
-      warn "$pkg kurulu değil — $why"
-      SUGGEST_REC+=("$pkg")
-    fi
-  done
-else
-  warn "Arch/CachyOS (pacman) algılanmadı — diğer dağıtımlar henüz kapsamlı doğrulanmamıştır. Sisteminizde eşdeğer paketleri (xdg-desktop-portal-kde, at-spi2-core, python3-gi, ffmpeg, bubblewrap, xdg-dbus-proxy, libsecret-tools, libnotify-bin, openssl) kurmanız önerilir."
-fi
+# Paketin adına değil getirdiği dosyaya bakılır; ad dağıtıma göre yazılır (src/yaver_linux/system_packages.py ile aynı adlar).
+gst_var() { compgen -G "/usr/lib*/gstreamer-1.0/libgst$1*.so" >/dev/null || compgen -G "/usr/lib/*-linux-gnu/gstreamer-1.0/libgst$1*.so" >/dev/null; }
+ihtiyac() {  # neden, arch paketleri, debian paketleri, fedora paketleri, denetim...
+  local neden="$1" arch="$2" deb="$3" fed="$4" ad; shift 4
+  if "$@" >/dev/null 2>&1; then ok "$neden"; return; fi
+  case "${YAVER_OS_FAMILY:-other}" in debian) ad="$deb" ;; fedora) ad="$fed" ;; *) ad="$arch" ;; esac
+  warn "Eksik: $ad — $neden"; SUGGEST_REC+=($ad)
+}
+ihtiyac "KDE Wayland ekran paylaşımı ve uzaktan denetim izni" xdg-desktop-portal-kde xdg-desktop-portal-kde xdg-desktop-portal-kde test -f /usr/share/xdg-desktop-portal/portals/kde.portal
+ihtiyac "Ekran görüntüsü aktarımı (GStreamer · PipeWire)" "gstreamer gst-plugins-base gst-plugin-pipewire" "gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-pipewire" "gstreamer1 gstreamer1-plugins-base pipewire-gstreamer" eval '[[ -x /usr/bin/gst-launch-1.0 ]] && gst_var pipewire && gst_var videoconvert'
+ihtiyac "Erişilebilirlik ağacı (Computer Use)" at-spi2-core at-spi2-core at-spi2-core eval 'compgen -G "/usr/lib*/at-spi*bus-launcher" || compgen -G "/usr/lib*/at-spi2-core/at-spi-bus-launcher" || compgen -G "/usr/libexec/at-spi*bus-launcher"'
+ihtiyac "Ses dönüştürme ve medya işleme" ffmpeg ffmpeg ffmpeg-free command -v ffmpeg
+ihtiyac "Güvenli kum havuzu yalıtımı" bubblewrap bubblewrap bubblewrap command -v bwrap
+ihtiyac "Kalıcı oturum için yalıtılmış anahtarlık erişimi" xdg-dbus-proxy xdg-dbus-proxy xdg-dbus-proxy eval 'command -v xdg-dbus-proxy || [[ -x "$ROOT/.tools/bin/xdg-dbus-proxy" ]]'
+ihtiyac "API anahtarlarını KWallet'ta saklama (secret-tool)" libsecret libsecret-tools libsecret command -v secret-tool
+ihtiyac "Sağlayıcı kurulumu için indirme aracı" curl curl curl eval 'command -v curl || command -v wget'
 command -v pactl >/dev/null 2>&1 && ok "PipeWire/PulseAudio ses denetimi (pactl)" || warn "pactl bulunamadı — ses akışı denetimi sınırlı olabilir"
 [[ -x "$ROOT/tools/yaver-bilgisayar-denetimi" ]] && ok "Computer Use köprüsü (tools/yaver-bilgisayar-denetimi)" || warn "Computer Use sarmalayıcısı eksik"
 [[ -f "$ROOT/.tools/computer-use/current" ]] && ok "Computer Use ikilisi ($(cat "$ROOT/.tools/computer-use/current"))" || info "Computer Use ikilisi yok: normal kurulum kurar; minimalde sihirbazdan eklenir"
@@ -303,7 +297,7 @@ ok "Yerleşik MCP çekirdek sunucusu (YaverCoreMcpServer) dahil"
 
 info "[İsteğe Bağlı] Sağlayıcı CLI'ları, ClamAV, Polkit yardımcıları ve ek motorlar (ücretli API zorunlu değildir)"
 info "Python özellikleri: varsayılan $DEFAULT_EXTRAS; isteğe bağlı browser (Playwright Chromium, ~300 MB). Sonradan ekleme: './kur.sh --bilesen ses|tarayici|ocr|web|muhafiz|belgeler'"
-have_pkg "clamav" && ok "clamav (Muhafız ek imza motoru)" || { info "clamav kurulu değil (isteğe bağlı; YARA-Forge yerleşiktir)"; SUGGEST_OPT+=(clamav); }
+command -v clamscan >/dev/null 2>&1 && ok "clamav (Muhafız ek imza motoru)" || { info "clamav kurulu değil (isteğe bağlı; YARA-Forge yerleşiktir)"; SUGGEST_OPT+=(clamav); }
 command -v codex >/dev/null 2>&1 && ok "Codex CLI algılandı (ChatGPT aboneliği ile)" || info "Codex CLI yok (isteğe bağlı)"
 command -v agy >/dev/null 2>&1 && ok "Antigravity ACP (agy) algılandı (Google AI Pro ile)" || info "Antigravity ACP yok (isteğe bağlı; yerel/ücretsiz kullanım da mümkündür)"
 [[ -d "/usr/lib/yaver-linux" ]] && ok "Ayrıcalıklı Polkit yardımcıları kurulu (/usr/lib/yaver-linux)" || info "Ayrıcalıklı Polkit yardımcıları yok (isteğe bağlı; yalnız sistem güncelleme/yönetim görevleri için packaging/ üzerinden kurulur)"
