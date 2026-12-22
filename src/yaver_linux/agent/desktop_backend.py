@@ -4093,7 +4093,7 @@ class DesktopBackendAdapter:
     def read_click_target(self, capability: str, params: dict[str, Any]) -> dict[str, Any]:
         """The words under a click in an app that can send things. Other apps are not read, so their clicks stay fast."""
         from PySide6.QtGui import QImage
-        from .boundaries import CHAT_APPS_RE, CHAT_PAGE_RE, EDITOR_PAGE_RE, SENDING_APPS_RE, is_plain_enter, text_at_point
+        from .boundaries import CHAT_APPS_RE, CHAT_PAGE_RE, EDITOR_PAGE_RE, SENDING_APPS_RE, enter_press, text_at_point
         from .ocr import extract_text_from_png
 
         if capability == "desktop.file_dialog_select":
@@ -4105,14 +4105,15 @@ class DesktopBackendAdapter:
             return {}
         editor = bool(EDITOR_PAGE_RE.search(str(window.get("title") or "")))
         if capability == "desktop.press_key":
-            keys = str(params.get("key") or params.get("keys") or "").casefold()
-            if is_plain_enter(keys) and (CHAT_APPS_RE.search(f"{app} {window.get('app_id') or ''}") or CHAT_PAGE_RE.search(
-                    str(window.get("title") or ""))) and self._entry_kind not in ("search", "find"):
+            press = enter_press(params.get("key") or params.get("keys"))
+            if press == "plain" and (CHAT_APPS_RE.search(f"{app} {window.get('app_id') or ''}") or CHAT_PAGE_RE.search(
+                    str(window.get("title") or ""))) and self._entry_field(window) not in ("search", "find"):
                 return {"label": "Gönder", "editor": False}  # Enter sends the message there
-            return {"label": "Gönder", "editor": editor} if "ctrl" in keys and ("enter" in keys or "return" in keys) else {}
+            return {"label": "Gönder", "editor": editor} if press == "combo" else {}
         if capability == "desktop.perform_action":
             names = self._live_element(str(params.get("snapshot_id") or ""), params.get("element_index"))
             label = (names[1] or names[0]) if names else str(params.get("name") or params.get("target_id") or "")
+            self._entry_kind, self._entry_click = "", None  # the caret may be in another field now
             return {"label": label, "editor": editor, "unreadable": not label}
         if str(params.get("button") or "left") != "left":
             return {}
@@ -4139,8 +4140,10 @@ class DesktopBackendAdapter:
         from .ocr import extract_text_from_png
 
         where = (window.get("window_id"), str(window.get("title") or ""))
-        if self._entry_kind in ("message", "title") and self._entry_where != where:
-            self._entry_kind = ""  # another page since then
+        # A key such as Ctrl+T changes the title itself, so the address and find bars are tied to the window alone.
+        if self._entry_kind and self._entry_where[:1 if self._entry_kind in ("search", "find") and not self._entry_click else 2] != \
+                where[:1 if self._entry_kind in ("search", "find") and not self._entry_click else 2]:
+            self._entry_kind = ""  # another window or page since then
         click = self._entry_click
         if not self._entry_kind and click and (click["window_id"], click["title"]) == where:
             wide, high = int(480 * click["scale"]), int(26 * click["scale"])
@@ -4169,7 +4172,8 @@ class DesktopBackendAdapter:
 
         2026-12-22: a forum's "new topic" title was taken for its search box; Enter submitted that form, and only the
         site's own "message is empty" check kept it from being published. Enter is free in a search or address field and
-        in a text body; in a one-line form field, or in an unknown field beside a publish button, it is refused."""
+        in a text body; in a one-line form field, in a comment or reply (many sites send it on Enter), or in an unknown
+        field beside a publish button, it is refused."""
         from .boundaries import _EDITOR_SUBMIT_RE, PUBLISH_TEXT_RE, SENDING_APPS_RE, visible_text
         from .ocr import extract_text_from_png
 
@@ -4177,31 +4181,39 @@ class DesktopBackendAdapter:
         if not SENDING_APPS_RE.search(f"{app} {window.get('app_id') or ''} {window.get('wm_class') or ''}"):
             return ""
         kind = self._entry_field(window)
-        if kind == "find":
+        if kind in ("search", "find", "message"):
             return ""
-        if kind in ("search", "message"):
-            return ""
-        if kind != "title":
+        if kind not in ("title", "comment"):
             frame = self._acquire_authorized_raw_frame(fresh=True, cancel_event=cancel_event)
             seen = extract_text_from_png(frame["raw_bytes"], return_details=True).get("items") or [] if frame.get("ok") else []
             lines = [visible_text(i.get("text")) for i in seen]
             if frame.get("ok") and not any(PUBLISH_TEXT_RE.search(line) or _EDITOR_SUBMIT_RE.search(line) for line in lines):
                 return ""
-        return ("Enter gönderilmedi: " + ("imleç bir başlık/form alanında" if kind == "title" else
+        return ("Enter gönderilmedi: " + ("imleç bir başlık/form alanında" if kind == "title" else "imleç bir yorum/mesaj alanında" if kind == "comment" else
                 "imlecin hangi alanda olduğu bilinmiyor ve sayfada yayımlama düğmesi var") + "; Enter bu formu gönderebilir. Arama için önce "
-                "sitenin arama kutusuna tıkla. Sonraki alana geçmek için tıkla, metinde yeni satır için `desktop_type_text` ile satır sonu yaz.")
+                "sitenin arama kutusuna tıkla. Sonraki alana geçmek için tıkla; çok satırlı metni `desktop_type_text` ile tek seferde yaz.")
 
-    def _note_entry_key(self, key: str) -> None:
+    def _note_entry_key(self, key: str, window_id: int | None = None) -> None:
         """Shortcuts that move the caret to a known field, or away from the clicked one."""
+        from .boundaries import enter_press
+
         k = re.sub(r"\s+", "", str(key or "").casefold()).replace("control", "ctrl")
-        if k in ("ctrl+l", "alt+d", "f6", "ctrl+t", "ctrl+k", "ctrl+e"):
-            self._entry_kind = "search"
-        elif k in ("ctrl+f", "f3"):
-            self._entry_kind = "find"
-        elif k in ("enter", "return") and self._entry_kind in ("find", "message"):
+        opens = "search" if k in ("ctrl+l", "alt+d", "f6", "ctrl+t", "ctrl+k", "ctrl+e") else "find" if k in ("ctrl+f", "f3") else ""
+        if opens:
+            self._entry_kind, self._entry_click, self._entry_where = opens, None, (window_id, "")
+        elif enter_press(k) and self._entry_kind in ("find", "message"):
             pass  # the caret is still in the find bar or in the text
-        elif k in ("tab", "shift+tab", "escape", "esc", "ctrl+tab", "ctrl+shift+tab", "ctrl+w", "enter", "return"):
+        elif enter_press(k) or k in ("tab", "shift+tab", "escape", "esc", "ctrl+tab", "ctrl+shift+tab", "ctrl+w"):
             self._entry_kind, self._entry_click = "", None
+
+    def _note_typed_lines(self, text: str, app: str, window_id: int | None) -> None:
+        """A field that took several lines is a text body. A line end after the text proves nothing: one-line fields drop it."""
+        if "\n" not in text.strip():
+            return
+        window = self.focused_target(app, window_id=window_id) or {}
+        if self._entry_field(window) == "":
+            self._entry_kind = "message"
+            self._entry_where = (window.get("window_id"), str(window.get("title") or ""))
 
     def _find_text_rects(self, window: dict[str, Any], name: str, cancel_event) -> list[list[int]]:
         """Where this text is visible in the window, read locally from the screen the user shares."""
@@ -5315,10 +5327,8 @@ class DesktopBackendAdapter:
             precheck=lambda: self._title_in_a_lookup(eff_app, window_id),
         )
         if isinstance(res, dict):
-            if res.get("ok") and "\n" in text and self._entry_kind == "":
-                self._entry_kind = "message"  # a one-line field cannot hold several lines
-                target = self.focused_target(eff_app, window_id=window_id) or {}
-                self._entry_where = (target.get("window_id"), str(target.get("title") or ""))
+            if res.get("ok"):
+                self._note_typed_lines(text, eff_app, window_id)
             if res.get("ok") and self._is_multitab_browser(eff_app) and self._is_rich_editor_payload(text, html):
                 hint = (
                     "Tarayıcı zengin metin editörleri yapıştırılan HTML/biçimlendirme içindeki renk (`style=\"color:...\"`), "
@@ -5650,7 +5660,7 @@ class DesktopBackendAdapter:
         if is_dangerous_shortcut(key):
             return {"ok": False, "verified": False, "blocked_by_policy": True,
                     "error": f"Tehlikeli sistem kısayolu ({key}) fiziksel klavye ile gönderilemez."}
-        from .boundaries import is_plain_enter
+        from .boundaries import enter_press
         from .clipboard import is_copy_key, is_paste_key
         if is_paste_key(key) and self._copy_mark and time.monotonic() - self._copy_mark["at"] < 180.0 and not self.own_copy_ready():
             return {
@@ -5687,7 +5697,7 @@ class DesktopBackendAdapter:
             send, app_id=eff_app, window_id=window_id, cancel_event=cancel_event,
             expected_title_contains=expected_title_contains, guard_tab_drift=guard_drift,
             file_dialog=key.strip().casefold() in ("escape", "esc"),
-            precheck=(lambda: self._enter_would_submit(eff_app, window_id, cancel_event)) if is_plain_enter(key) else None,
+            precheck=(lambda: self._enter_would_submit(eff_app, window_id, cancel_event)) if enter_press(key) in ("plain", "shift") else None,
         )
         if not guard_drift and isinstance(result, dict) and result.get("ok"):
             # Navigation shortcuts (e.g. Ctrl+Tab, Ctrl+L) intentionally change the active tab title.
@@ -5700,7 +5710,7 @@ class DesktopBackendAdapter:
         if isinstance(result, dict):
             result.setdefault("key", str(key)[:40])
             if result.get("ok"):
-                self._note_entry_key(key)
+                self._note_entry_key(key, (result.get("target_window") or {}).get("window_id"))
         if not result.get("ok") or not before:
             return result
         title = str(before.get("title") or "")

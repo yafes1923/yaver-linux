@@ -944,12 +944,17 @@ _OWN_BROWSER_RE = re.compile(
     r"(?i)\b(?:taray[ıi]c[ıi](?:m|n)?(?:da|dan|[ıi]nda|[ıi]mda|y[ıi])|(?:brave|firefox|chrome|chromium|vivaldi|edge)['’]?\s?(?:de|da|te|ta|i|ı))\b")
 
 
+_NOT_OWN_BROWSER_RE = re.compile(
+    r"(?i)(?:taray[ıi]c[ıi]\w*|brave|firefox|chrome|chromium|vivaldi|edge)(?:['’]\w+)?\s+(?:\w+\s+)?(?:a[çc]|kullan|dokun)ma\w*")
+
+
 def own_browser_untried(rt_records: list[Any], user_prompt: str) -> bool:
     """The user asked for the page in their browser, but only Yaver's separate browser was tried and met a bot wall.
 
     Opening the page where it was asked for is not a way around the wall: a check shown there is left to the user."""
     walls = [rec for rec in rt_records if _site_blocked(rec)]
-    return bool(walls and _OWN_BROWSER_RE.search(user_prompt or "")) and all(
+    asked = bool(_OWN_BROWSER_RE.search(user_prompt or "")) and not _NOT_OWN_BROWSER_RE.search(user_prompt or "")
+    return bool(walls and asked) and all(
         not getattr(rec, "denied", False) and str(getattr(rec, "capability", "")).startswith(_ISOLATED_PREFIXES) for rec in walls
     ) and not any(str(getattr(rec, "capability", "")) in _USER_BROWSER_CAPS for rec in rt_records)
 

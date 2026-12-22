@@ -37,6 +37,18 @@ class BanOnOneFile(unittest.TestCase):
                       "Kodu düzelt, mevcut dosyaları değiştirme.", "Test dosyasını değiştirme, yalnız incele."):
             self.assertTrue(self.forbidden(query, "indirim.py"), query)
 
+    def test_a_ban_on_several_things_or_on_a_number_is_not_narrowed(self):
+        for query in ("ozet.md'yi düzenle. liste.csv ve config.yaml dosyalarını değiştirme.",
+                      "ozet.md'yi düzenle. config.yaml, liste.csv dosyalarını değiştirme.",
+                      "ozet.md'yi düzenle, sürüm 2.0'ı değiştirme.", "ozet.md'yi düzenle. ayar ve test dosyalarını değiştirme."):
+            for name in ("config.yaml", "liste.csv"):
+                self.assertTrue(self.forbidden(query, name), (query, name))
+
+    def test_working_on_the_whole_folder_touches_the_protected_file_too(self):
+        said = "kod klasörünü düzenle, liste.csv'ye dokunma"
+        self.assertTrue(_edit_forbidden(said, [self.dir]))
+        self.assertIsNotNone(_file_boundary("files.organize", {"directory": str(self.dir)}, said, said, None, str(self.dir.parent)))
+
     def test_one_protected_file_among_several_is_enough(self):
         self.assertTrue(_edit_forbidden(FIX, [self.dir / "indirim.py", self.dir / "test_indirim.py"]))
 

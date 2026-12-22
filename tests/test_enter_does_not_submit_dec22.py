@@ -4,7 +4,7 @@ import unittest
 from unittest import mock
 
 from yaver_linux.agent import desktop_backend as backend_module
-from yaver_linux.agent.boundaries import _seen_boundary, field_kind, is_plain_enter
+from yaver_linux.agent.boundaries import _seen_boundary, field_kind, enter_press
 
 PAGE = "Projeleriniz | Forum - Brave"
 
@@ -17,7 +17,7 @@ def item(text, x, y, width=None):
 class FieldKind(unittest.TestCase):
     def test_fields(self):
         for text, kind in (("Ara...", "search"), ("Search Reddit", "search"), ("Konu başlığı", "title"), ("Title*", "title"),
-                           ("Mesajınız", "message"), ("Yorumunu yaz", "message"), ("Ayarlar", "")):
+                           ("Mesajınız", "comment"), ("Yorumunu yaz", "comment"), ("Gövde metni", "message"), ("Ayarlar", "")):
             self.assertEqual(field_kind([item(text, 100, 100)], 300, 108), kind, text)
 
     def test_the_nearest_words_on_the_same_row_decide(self):
@@ -25,10 +25,10 @@ class FieldKind(unittest.TestCase):
         self.assertEqual(field_kind(row, 260, 108), "title")
         self.assertEqual(field_kind(row, 915, 108), "search")
 
-    def test_plain_enter(self):
-        self.assertTrue(is_plain_enter(" Return "))
-        for key in ("shift+enter", "ctrl+enter", "Tab", ""):
-            self.assertFalse(is_plain_enter(key), key)
+    def test_every_spelling_of_enter_is_recognised(self):
+        for key, press in ((" Return ", "plain"), ("KP_Enter", "plain"), ("enter+enter", "plain"), ("shift+enter", "shift"),
+                           ("ctrl+enter", "combo"), ("Control + Return", "combo"), ("meta+enter", "combo"), ("Tab", ""), ("", "")):
+            self.assertEqual(enter_press(key), press, key)
 
 
 class Enter(unittest.TestCase):
@@ -79,7 +79,7 @@ class Enter(unittest.TestCase):
 
     def test_address_bar_and_text_body_are_free_until_the_page_changes(self):
         self.screen_items = [item("Paylaş", 900, 700)]
-        self.b._note_entry_key("ctrl+l")
+        self.b._note_entry_key("ctrl+l", 7)
         self.assertEqual(self.refused(), "")
         self.b._note_entry_key("Return")
         self.assertTrue(self.refused())  # the caret left the address bar with the new page
@@ -87,6 +87,26 @@ class Enter(unittest.TestCase):
         self.assertEqual(self.refused(), "")
         self.window["title"] = "Başka sayfa - Brave"
         self.assertTrue(self.refused())
+
+    def test_a_line_end_after_a_title_does_not_open_the_way(self):
+        self.screen_items = [item("Konu oluştur", 900, 700)]
+        for label, typed, free in (("Konu başlığı", "Başlık\n", False), ("Konu başlığı", "Bir\nİki", False),
+                                   ("Linux", "Başlık\n", False), ("Linux", "Bir\nİki", True), ("Yorum yaz", "Bir\nİki", False)):
+            self.click(item(label, 300, 18))
+            with mock.patch("yaver_linux.agent.ocr.extract_text_from_png", lambda *a, **k: {"items": self.click_items}):
+                self.b._note_typed_lines(typed, "brave-browser", None)
+            self.assertEqual(self.refused() == "", free, (label, typed))
+
+    def test_a_find_bar_in_one_window_says_nothing_about_a_chat(self):
+        self.b._note_entry_key("ctrl+f", 7)
+        self.assertEqual(self.refused(), "")
+        self.window.update(window_id=9, app_id="discord", title="#genel")
+        seen = self.b.read_click_target("desktop.press_key", {"key": "Return"})
+        self.assertEqual(seen.get("label"), "Gönder")
+
+    def test_control_enter_sends_however_it_is_spelled(self):
+        for key in ("ctrl+enter", "control+enter", "Control+Return"):
+            self.assertEqual(self.b.read_click_target("desktop.press_key", {"key": key}).get("label"), "Gönder", key)
 
     def test_other_apps_are_not_read(self):
         self.window["app_id"] = "org.kde.kate"

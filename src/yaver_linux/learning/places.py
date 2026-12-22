@@ -17,6 +17,9 @@ _WORK = frozenset({"desktop.type_text", "desktop.set_value", "desktop.paste_imag
 _OPENS = frozenset({"desktop.open_url", "browser.navigate"})
 # Ids, tokens and one-off pages say something about one visit, not about where this kind of work is done.
 _ONE_OFF_RE = re.compile(r"(?i)[0-9a-f]{16,}|[A-Za-z0-9_-]{28,}|\d{7,}|token|session|auth|login|giris|reset|invite")
+# Pages of one person: the address carries their name.
+_PERSON_RE = re.compile(r"(?i)(?:^|/)(?:u|user|users|uye|uyeler|member|members|profile|profil|kullanici|people)(?:/|\.|$)|/@")
+_SECOND_LEVEL = frozenset({"com", "org", "net", "gov", "edu", "co", "gen", "web", "bel", "k12", "av", "dr", "info", "ac"})
 _SKIP_WORDS = frozenset({"www", "com", "org", "net", "html", "php", "index", "http", "https"})
 
 # Every section of a site has these in its address, so they do not tell one section from another.
@@ -28,9 +31,11 @@ def _words(text: str) -> set[str]:
 
 
 def site_name(url: str) -> str:
-    """'https://old.reddit.com/r/x' -> 'reddit'."""
-    labels = [p for p in (urlsplit(url).hostname or "").casefold().split(".") if p not in ("www", "m", "old")]
-    return max(labels[:-1], key=len, default="") if len(labels) > 1 else ""
+    """'https://old.reddit.com/r/x' -> 'reddit'. The registered name, never a subdomain anyone can choose."""
+    labels = (urlsplit(url).hostname or "").casefold().split(".")
+    if len(labels) > 2 and len(labels[-1]) == 2 and labels[-2] in _SECOND_LEVEL:
+        labels = labels[:-1]
+    return labels[-2] if len(labels) > 1 else ""
 
 
 def named_site(request: str, url: str) -> bool:
@@ -51,7 +56,7 @@ def clean_address(url: str) -> str:
     path = parts.path.rstrip("/")
     if parts.scheme != "https" or not parts.hostname or parts.username or parts.password or port not in (None, 443):
         return ""
-    if len(path) < 2 or len(path) > 120 or _ONE_OFF_RE.search(unquote(path)):
+    if len(path) < 2 or len(path) > 120 or _ONE_OFF_RE.search(unquote(path)) or _PERSON_RE.search(unquote(path)):
         return ""
     return f"https://{parts.hostname}{path}"
 

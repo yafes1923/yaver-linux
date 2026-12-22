@@ -56,7 +56,7 @@ _SHARED_WORK_RE = re.compile(
     r"yay[ıi][nm]la\w*|y[üu]kle\w*|upload\w*|e-?posta\w*)\b")
 # Wider words for the same idea. They only explain why a picture may travel; whether a file leaves is told by the app it goes to.
 _POSTING_RE = re.compile(
-    _SHARED_WORK_RE.pattern + r"|\b(?:g[öo]nderi\w*|konu(?:su|yu|ya|nun|lar\w*)?|ba[şs]l[ıi]k\s+a[çc]\w*|ileti\w*|mesaj\w*|tweet\w*|topluluk\w*|"
+    _SHARED_WORK_RE.pattern + r"|\b(?:g[öo]nderi(?:si|yi|ye)?|(?:konu|ba[şs]l[ıi]k)(?:su|yu)?\s+(?:a[çc]|olu[şs]tur|haz[ıi]rla|tasla[ğgk])\w*|tweet\w*|"
     r"reddit\w*|discord\w*|mastodon\w*|github\w*|gitlab\w*)\b", re.I)
 _UPLOAD_REQUEST_RE = re.compile(r"(?i)\b(?:y[üu]kle|payla[şs]|g[öo]nder|aktar|upload|share|send)(?!m[ae])\w*")
 
@@ -123,19 +123,29 @@ _ANY_THING_RE = re.compile(
 def _one_protected_thing(m: re.Match[str], touched: list[Path]) -> str:
     """The name this ban is limited to, or "" when it cannot be told apart from what the call touches.
 
-    A bare word counts only if a file beside the touched one really carries it: "ayar dosyasını değiştirme" says
-    nothing about config.yaml by name, so that ban stays a general one and the owner is asked."""
+    A name counts only if a file beside the touched one really carries it: "ayar dosyasını değiştirme" says nothing
+    about config.yaml by name, so that ban stays a general one and the owner is asked. So does a ban on several things
+    ("a.txt ve b.txt dosyalarını") and any call that works on a whole folder."""
+    from .authorization import _FILE_TOKEN_RE
+
     name = m.group("name").casefold().strip(".-_")
-    if re.search(r"\w\.\w{1,8}$", name):
-        return name
-    if not m.group("noun") or len(name) < 3 or _ANY_THING_RE.match(name):
+    before = re.split(r"[.;:!?](?=\s)|\n", m.string[:m.start()])[-1]
+    verbs = list(_EDIT_INTENT_RE.finditer(_FILE_TOKEN_RE.sub(lambda t: "x" * len(t.group(0)), before)))
+    before = before[verbs[-1].end():] if verbs else before
+    if re.search(r"(?i)\b(?:ve|ile|veya|ya\s+da|hem|ne)\b|\w['’]?\w*\s*,", before) or _FILE_TOKEN_RE.search(before):
+        return ""
+    if any(t.is_dir() for t in touched):
+        return ""
+    exact = bool(re.search(r"\w\.\w{1,8}$", name))
+    if not exact and (not m.group("noun") or len(name) < 3 or _ANY_THING_RE.match(name)):
         return ""
     for t in touched:
         try:
             near = [n.name for n, _ in zip(t.parent.iterdir(), range(500))]
         except OSError:
             return ""
-        if not any(w.startswith(name) for n in near for w in re.split(r"[\W_]+", n.casefold())):
+        if not any(n.casefold() == name if exact else any(w.startswith(name) for w in re.split(r"[\W_]+", n.casefold()))
+                   for n in near):
             return ""
     return name
 
@@ -148,7 +158,7 @@ def _edit_forbidden(instruction: str, touched: list[Path]) -> bool:
         for m in list(_ONE_THING_RE.finditer(rest)):
             if thing := _one_protected_thing(m, touched):
                 named.add(thing)
-                rest = rest.replace(m.group(0), " ")
+                rest = rest[:m.start()] + " " * len(m.group(0)) + rest[m.end():]
         rest = _words(rest)
         asked = bool(_EDIT_INTENT_RE.search(rest))
         if _EDIT_FORBIDDEN_RE.search(rest) or (named and not asked):
@@ -312,12 +322,18 @@ CHAT_PAGE_RE = re.compile(r"(?i)^\s*(?:\(\d+\+?\)\s*)?(?:[•*]\s*)?(?:discord|w
 _FIELD_KINDS = (
     ("search", re.compile(r"(?i)(?<!\w)(?:ara|arama\w*|arat\w*|search\w*|find|filtre\w*|filter\w*|sorgu\w*|https?://\S*)(?!\w)|/\S*(?:ara|search)\b")),
     ("title", re.compile(r"(?i)(?<!\w)(?:ba[sş]l[ıi][kğg]\w*|title|subject|topic|konu\s+ad[ıi]|etiket\w*|tags?)(?!\w)")),
-    ("message", re.compile(r"(?i)(?<!\w)(?:mesaj\w*|ileti\w*|message|yan[ıi]t\w*|cevap\w*|cevab\w*|reply|yorum\w*|comment\w*|g[öo]vde\w*|body|a[çc][ıi]klama\w*|description)(?!\w)")),
+    ("comment", re.compile(r"(?i)(?<!\w)(?:mesaj\w*|ileti\w*|message|yan[ıi]t\w*|cevap\w*|cevab\w*|reply|yorum\w*|comment\w*)(?!\w)")),
+    ("message", re.compile(r"(?i)(?<!\w)(?:g[öo]vde\w*|body|a[çc][ıi]klama\w*|description)(?!\w)")),
 )
 
 
-def is_plain_enter(key: Any) -> bool:
-    return re.sub(r"\s+", "", str(key or "")).casefold() in ("enter", "return", "kp_enter", "num_enter")
+def enter_press(key: Any) -> str:
+    """"" for keys without Enter, "plain" for Enter alone, "shift" with Shift, "combo" with Ctrl/Alt/Meta (sends in most editors)."""
+    parts = [p for p in re.split(r"[\s+]+", str(key or "").casefold()) if p]
+    if not any(p in ("enter", "return", "kp_enter", "num_enter") for p in parts):
+        return ""
+    rest = {p for p in parts if p not in ("enter", "return", "kp_enter", "num_enter")}
+    return "plain" if not rest else "shift" if rest <= {"shift", "shift_l"} else "combo"
 
 
 def field_kind(items: list[dict[str, Any]], x: float, y: float) -> str:
