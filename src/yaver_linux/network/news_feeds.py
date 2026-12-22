@@ -561,15 +561,14 @@ def detect_historical_event_reference(title, text, published_iso=''):
 
 
 def _cluster_match(terms, previous, names, old_names, families, old_families, context, old_context, stems=None, old_stems=None):
-    common = len(terms & previous)
-    related = bool(families & old_families and context & old_context) and len(names & old_names) >= 2
-    shared_topic = (terms & previous) - names - old_names - _EVENT_CONTEXT_STOP
-    headlines = (
-        bool(shared_topic)
-        and common >= 4
-        and (common / max(1, len(terms | previous)) >= 0.44 or common / max(1, min(len(terms), len(previous))) >= 0.75)
-    )
-    if related or headlines:
+    # Every new entry meets every group so far: what is cheap and rarely true is asked first.
+    if families and not families.isdisjoint(old_families) and len(names & old_names) >= 2 and not context.isdisjoint(old_context):
+        return True
+    shared = terms & previous
+    common = len(shared)
+    if (common >= 4
+            and (common / max(1, len(terms | previous)) >= 0.44 or common / max(1, min(len(terms), len(previous))) >= 0.75)
+            and shared - names - old_names - _EVENT_CONTEXT_STOP):
         return True
     stems = _stem_terms(terms) if stems is None else stems
     old_stems = _stem_terms(previous) if old_stems is None else old_stems
