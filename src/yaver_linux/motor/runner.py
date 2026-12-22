@@ -6,10 +6,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+import re
 import time
 from typing import Any, Protocol
 
-from ..agent.boundaries import PUBLISH_TEXT_RE, _pressed_boundary
+from ..agent.boundaries import PUBLISH_TEXT_RE, _DESKTOP_BUY_RE, _DESKTOP_DELETE_RE, _pressed_boundary
+from ..safety_constitution import _DISPATCH_LABEL_RE
 from .fields import FIELD_TR
 from .program import MOVES, ProgramError, Step
 from .world import Ambiguous, Element, Reading, World, fold
@@ -45,8 +47,20 @@ class Outcome:
     first_action_s: float | None = None
 
 
+# What a model calls a picture without words. It is judged by the words of the button it stands for.
+_ICONS = tuple((re.compile(rf"(?i)(?<!\w)(?:{words})(?!\w)"), button) for words, button in (
+    (r"g[öo]nder|send|post|submit|publish|share|payla[şs]|yay[ıi][mn]la|(?:ka[ğg][ıi]t|paper)\s*(?:u[çc]ak|plane)", "Gönder"),
+    (r"sil|delete|remove|trash|bin|[çc][öo]p(?:\s+kutusu)?", "Sil"),
+    (r"sat[ıi]n\s+al|[öo]de(?:me\s+yap)?|buy|pay|checkout|order", "Satın al")))
+
+
 def _limited(name: str) -> bool:
-    return bool(_pressed_boundary({"purpose": name}, None, "") or PUBLISH_TEXT_RE.fullmatch(name.strip()))
+    return bool(_pressed_boundary({"purpose": name}, None, "") or PUBLISH_TEXT_RE.fullmatch(name.strip()) or _DISPATCH_LABEL_RE.fullmatch(name))
+
+
+def _one_label(words: list[str]) -> bool:
+    """Buttons in a row each begin with a capital ("Kaydet Sil"); one button goes on in small letters ("Dosyayı sil")."""
+    return not any(w[:1].isupper() for w in words[1:]) and (len(words) > 1 or words[0][:1].isupper())
 
 
 def pressed_name(element: Element, x: int, said: str = "") -> str:
@@ -57,6 +71,8 @@ def pressed_name(element: Element, x: int, said: str = "") -> str:
         return ""
     if said and _limited(said):
         return said[:160]
+    if not said and x == element.x and _limited(element.text):
+        return element.text[:160]
     words, spans, at = element.text.split(), [], 0
     letter = element.width / max(1, len(element.text))
     left, slack = element.x - element.width / 2, letter + 6
@@ -65,12 +81,25 @@ def pressed_name(element: Element, x: int, said: str = "") -> str:
         spans.append((left + at * letter - slack, left + (at + len(word)) * letter + slack))
         at += len(word)
     cut = len(element.text) >= 160 or not element.width  # where each word stands is not known
+    # Pressed by its number, a short line is pressed as a whole: a sending or deleting button in it counts wherever it stands.
+    whole = not said and x == element.x and len(words) <= 4
     for size in range(min(5, len(words)), 0, -1):
         for i in range(len(words) - size + 1):
-            name = " ".join(words[i:i + size])
-            if (cut or spans[i][0] <= x <= spans[i + size - 1][1]) and _limited(name):
+            run = words[i:i + size]
+            name = " ".join(run)
+            if not (cut or whole or spans[i][0] <= x <= spans[i + size - 1][1]) or not _limited(name):
+                continue
+            if _DESKTOP_DELETE_RE.fullmatch(name) or _DESKTOP_BUY_RE.fullmatch(name) or PUBLISH_TEXT_RE.fullmatch(name) or _one_label(run):
                 return name
-    return (said or element.text)[:160]
+    if said or not _limited(element.text):
+        return (said or element.text)[:160]
+    # Several buttons that only together read like a deleting one: the word under x is the one pressed.
+    return next((w for w, (a, b) in zip(words, spans) if a <= x <= b), element.text)[:160]
+
+
+def icon_name(said: str) -> str:
+    """What a named point means for the limits."""
+    return next((button for rule, button in _ICONS if rule.search(said)), said[:160])
 
 
 def name_at(elements: Iterable[Element], x: int, y: int) -> str:
@@ -191,6 +220,8 @@ class Runner:
             place = {"x": step.point[0], "y": step.point[1], "coordinate_space": "image"}
             x, y = self.desk.spot(*step.point)
             name = name_at(self.world.elements.values(), x, y)
+            if not (name and _limited(name)):
+                name = icon_name(step.text)  # what the model says it is, unless the words there say more
         else:
             element = self._target(step.target)
             place = {"x": element.x if isinstance(step.target, int) else element.middle_of(step.target), "y": element.y}

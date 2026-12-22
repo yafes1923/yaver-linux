@@ -68,6 +68,13 @@ class BrainTest(unittest.TestCase):
             time.sleep(.01)
         self.assertEqual([(r["input_tokens"], r["output_tokens"], r["status"]) for r in records], [(5, 1, "completed")])
 
+    def test_a_stop_while_the_connection_opens_sends_nothing(self):
+        records, cancel = [], threading.Event()
+        brain = ResponsesBrain(provider(Line, records), "gpt-6-luna", "low", cancel)
+        threading.Timer(.03, cancel.set).start()
+        self.assertEqual(list(brain.write("x")), [])
+        self.assertEqual(([line.asked for line in Line.made if line.asked], records), ([], []))
+
     def test_what_never_left_is_not_counted_as_spent(self):
         def none(*_a, **_k):
             raise OSError("ağ yok")

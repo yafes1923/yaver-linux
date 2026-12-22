@@ -61,6 +61,13 @@ class ProgramTest(unittest.TestCase):
             self.assertEqual((step.verb, step.text), ("type", sign))
         self.assertEqual(parse("key ctrl+l")[0].verb, "key")
 
+    def test_a_point_says_what_is_there(self):
+        step = parse('click @640,410 "gönder simgesi"')[0]
+        self.assertEqual((step.point, step.text), ((640, 410), "gönder simgesi"))
+        for line in ("click @640,410", 'click @640,410 " "', 'type @640,410 "x"'):
+            with self.assertRaises(ProgramError, msg=line):
+                parse(line)
+
 
 if __name__ == "__main__":
     unittest.main()

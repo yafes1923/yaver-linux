@@ -52,6 +52,8 @@ class Pilot:
                 self.result = engine.result
                 self.result.status, self.result.text = "failed", "Yeni kontrol motoru durdu."
             self.refusals = engine.runner.refusals
+            if self.result.status == "refused":
+                self.runtime.motor_refused_turn = self.request.turn_id
             self.runtime.motor_chat = self.request.conversation_id if self.result.steps else ""
             if self.result.status in ("done", "ask") and self.result.steps:
                 try:

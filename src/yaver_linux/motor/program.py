@@ -1,7 +1,7 @@
 """The engine's step language: one short line per step, so that a step can run while the model still writes the next one.
 
     click 12                 the element with this number in the last reading (or: click "Donanım")
-    click @640,410           a point on the picture that was just shown, for things without words
+    click @640,410 "send icon"  a point on the picture that was just shown, for things without words
     type 14 "Linux"          into that element (or: type "Linux" where the cursor is)
     key Enter
     scroll down 2
@@ -30,9 +30,9 @@ _KEY = re.compile(r"(?i)(?:(?:ctrl|control|alt|shift|super|meta)\s*\+\s*){0,3}(?
                   r"delete|insert|home|end|page_?up|page_?down|up|down|left|right|[-+=/.,])")
 #: The same language for providers that can hold a model to a grammar (Lark).
 GRAMMAR = r"""start: step (NL step)* NL?
-step: "click " target | "type " (target " ")? STRING | "key " KEY | "scroll " DIRECTION (" " NUMBER)? | "open " (URL | STRING)
+step: "click " (target | POINT " " STRING) | "type " (target " ")? STRING | "key " KEY | "scroll " DIRECTION (" " NUMBER)? | "open " (URL | STRING)
     | "window " STRING | "wait " STRING (" " NUMBER)? | "need " STRING | "look" | "pass" | "note " STRING | "say " STRING | "ask " STRING | "done " STRING
-target: NUMBER | POINT | STRING
+target: NUMBER | STRING
 NL: "\n"
 NUMBER: /[0-9]{1,4}/
 POINT: /@[0-9]{1,4},[0-9]{1,4}/
@@ -120,8 +120,14 @@ def parse_line(line: str) -> Step | None:
     if verb == "click":
         if m := re.fullmatch(r"\[?(\d{1,4})\]?", rest):
             return Step(verb, int(m.group(1)))
-        if re.fullmatch(r"@\d{1,4},\d{1,4}", rest):
-            return Step(verb, rest)
+        if m := re.match(r"(@\d{1,4},\d{1,4})(?:\s+(?=\")|$)", rest):
+            if not rest[m.end():]:
+                raise ProgramError('noktanın ne olduğu yazılmalı: click @x,y "gönder simgesi"')
+            text, after = _quoted(rest[m.end():])
+            _nothing_after(after)
+            if not text.strip():
+                raise ProgramError("noktanın adı boş")
+            return Step(verb, m.group(1), text.strip()[:120])
         text, after = _quoted(rest)
         _nothing_after(after)
         if not text.strip():
@@ -131,8 +137,8 @@ def parse_line(line: str) -> Step | None:
         target: int | str = ""
         if m := re.match(r"\[?(\d{1,4})\]?\s+(?=\")", rest):
             target, rest = int(m.group(1)), rest[m.end():]
-        elif m := re.match(r"(@\d{1,4},\d{1,4})\s+(?=\")", rest):
-            target, rest = m.group(1), rest[m.end():]
+        elif rest.startswith("@"):
+            raise ProgramError("noktaya önce click @x,y \"alanın adı\" ile tıkla, sonra type yaz")
         text, after = _quoted(rest)
         if target == "" and after.startswith('"'):  # type "Ara" "Linux": into the field with this name
             target, (text, after) = text.strip()[:200], _quoted(after)

@@ -101,6 +101,7 @@ class ShareTest(unittest.TestCase):
         desk, calls = self.desk(False, allowed=False)
         self.assertEqual(desk.act("desktop.click", {"x": 1, "y": 1}), (False, "KDE izni yok"))
         self.assertIsNone(desk.picture())
+        self.assertEqual(calls, ["desktop.screen_share_start"])  # KDE is asked once, not again and again
         self.assertNotIn("desktop.click", calls)
 
 
@@ -141,6 +142,66 @@ class TurnTest(unittest.TestCase):
         self.assertTrue(ended)
         me._chunkReceived.emit.assert_not_called()
         me._turnFinished.emit.assert_called_once_with(7, "interrupted")
+
+
+class SameTaskTest(unittest.TestCase):
+    """The real controller: a half-done task and a refused one do not start again in the new engine."""
+
+    def setUp(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtGui import QGuiApplication
+        self.app = QGuiApplication.instance() or QGuiApplication([])
+        from yaver_linux.controller import Controller
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.ctrl = c = Controller(root / "rt", auto_connect=False, memory_directory=root / "mem")
+        self.addCleanup(c.close)
+        c._mode = Mode.ROOT
+        c._messages = [{"role": "user", "text": "Formu doldur"}, {"role": "assistant", "text": ""}]
+        c._assistant_index, c._busy, c._turn_id, c._turn_query = 1, True, "t2", "Formu doldur"
+
+    def sent(self, handoff):
+        from unittest.mock import patch
+        asked = []
+        self.ctrl._fallback_handoff_context = handoff
+        with patch.object(type(self.ctrl), "_use_native_runtime", lambda _self: True), \
+                patch.object(type(self.ctrl._runtime), "start_turn", lambda _self, request: asked.append(request) or True):
+            self.ctrl._deliver_model("Formu doldur", [])
+        self.assertEqual(len(asked), 1)
+        return asked[0].first_delivery
+
+    def test_a_task_from_another_provider_is_not_a_new_one(self):
+        self.assertFalse(self.sent("Yapılanlar: form dolduruldu."))
+
+    def test_a_new_task_is_new(self):
+        self.assertTrue(self.sent(""))
+
+    def rounds_after(self, refused_turn):
+        from unittest.mock import patch
+        from yaver_linux.agent.continuation import ContinuationDecision
+        c = self.ctrl
+        c._messages[1]["text"], c._native_turn_id = "Reddettiğin için durdum.", "t2"
+        c._runtime.motor_refused_turn = refused_turn
+        records = [types.SimpleNamespace(
+            capability="desktop.click", tool_name="desktop.click", ok=False, verified=False, denied=True, summary_tr="Reddedildi",
+            data={}, elapsed_ms=5, error="", params={})]
+        go_on = ContinuationDecision(True, reason="incomplete_without_blocker", continuation_prompt="başka yol dene")
+        from yaver_linux.agent.continuation import CompletionLedger as ledger
+        with patch.object(ledger, "evaluate", lambda *a, **k: go_on), \
+                patch.object(type(c), "_use_native_runtime", lambda _self: True), \
+                patch.object(type(c._runtime), "turn_records", records), patch.object(type(c), "_deliver_model") as deliver:
+            c._completed("completed")
+        return deliver.call_count
+
+    def test_the_users_no_ends_the_task(self):
+        self.assertEqual(self.rounds_after("t2"), 0)
+
+    def test_another_turns_no_changes_nothing(self):
+        self.assertEqual(self.rounds_after("t1"), 1)
 
 
 if __name__ == "__main__":

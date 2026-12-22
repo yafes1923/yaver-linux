@@ -14,7 +14,7 @@ from .program import GRAMMAR, PART_END
 
 SYSTEM = """You operate the user's Linux desktop by writing a short program. One step per line, nothing else: no comments, no Markdown.
 click 12            element number from the screen list; or click "exact words on it"
-click @640,410      a point on the picture, only if a picture is attached; for icons and empty fields without words
+click @640,410 "trash icon"   a point on the picture and what is there, only if a picture is attached; for icons and fields without words
 type 14 "text"      into that field; or type "text" where the cursor already is
 key Enter           also ctrl+l, Escape, Page_Down
 scroll down 2       pages; also up, top, bottom
@@ -104,6 +104,8 @@ class ResponsesBrain:
         for fresh in (False, True):
             try:
                 self.warm()
+                if self.cancel.is_set():
+                    raise ConnectionAbortedError("durduruldu")  # stopped while the connection was being opened
                 self._conn.request("POST", "/v1/responses", body=body, headers=headers)
                 self._sent = True
                 return self._conn.getresponse()
@@ -183,6 +185,8 @@ class ResponsesBrain:
     def _rest(self, events, conn, call: Call, length: int, image: bool) -> None:
         usage, label, ended, until = {}, "", False, time.monotonic() + 8
         try:
+            if getattr(conn, "sock", None) is not None:
+                conn.sock.settimeout(8)
             for event in events:
                 if str((event or {}).get("type") or "") in ("response.completed", "response.incomplete", "response.failed"):
                     answer = event.get("response") or {}

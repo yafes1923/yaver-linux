@@ -111,7 +111,7 @@ Bilinen eksikler:
 
 | Bulgu | Yapılan |
 |---|---|
-| Tıklama yalnız koordinatla gidiyor, adla çalışan sınırlar atlanıyordu; uzun satırdaki "Sil" yine kaçıyordu | Basılan yerin altındaki sözcükler her uzunlukta satırda sınıra gider |
+| Tıklama yalnız koordinatla gidiyor, adla çalışan sınırlar atlanıyordu; uzun satırdaki "Sil" yine kaçıyordu | Basılan yerin altındaki sözcükler sınıra gider (ilk düzeltme "Dosyayı sil" ve "Cancel Send" gibi satırlarda yetmedi, aşağıya bak) |
 | Görüntü noktası adsız kalabiliyordu | Yakındaki silme, satın alma, gönderme düğmesinin adı geçerli sayılır; politika reddinden sonra nokta kapanır |
 | Kullanıcı reddinden sonra başka yol denenebiliyordu | Ret işi bitirir, eski motora da devredilmez |
 | Otomatik devam turunda V2 işi baştan yapabiliyordu | V2 yalnız turun ilk tesliminde çalışır |
@@ -119,6 +119,21 @@ Bilinen eksikler:
 | Okuma, tur bittikten veya kip değiştikten sonra sürebiliyordu | Her okuma turun belirtecini denetler |
 | Erken biten yanıtın harcaması tahminle yazılıyordu | Kalan yanıt yanda okunur, gerçek sayı yazılır |
 | Gidilen yollar sohbetler arasında paylaşılıyordu | Sohbete bağlı |
+
+### İkinci inceleme (aynı gün, düzeltmelerden sonra)
+
+Yalnız kod okundu. Bulgular kodda doğrulandı; ilk ikisi `main` için engeldi.
+
+| Bulgu | Önem | Yapılan |
+|---|---|---|
+| Yazısız gönder/sil simgesine adsız basılabiliyordu | Yüksek | Nokta tıklaması ad ister (`click @x,y "çöp kutusu simgesi"`); ad gönderme, silme, satın alma sınırına çevrilir. Ad modelin sözüdür: model simgeyi yanlış adlandırırsa sınır görmez |
+| Kota veya sağlayıcı geçişinden sonra V2 işi baştan yapabiliyordu | Yüksek | Devir kaydı olan tur ilk teslim sayılmaz, eski motorla sürer |
+| "Cancel Send" gibi birleşik satırda gönderme düğmesi kaçıyordu | Orta | Numarayla basılan kısa satırdaki her düğme adı sınıra gider |
+| "Dosyayı sil", "Sil (12 öğe)" kalıba uymuyordu (eski motorda da) | Orta | Ortak kalıp genişletildi; alan temizleyen adlar ("Son karakteri sil") sorulmaz |
+| Kullanıcı reddinden sonra otomatik devam turu başka yol arayabiliyordu | Orta | V2'de biten ret turunda devam turu açılmaz |
+| Bağlantı kurulurken gelen "dur" ücretli isteği durdurmuyordu | Düşük | Gönderimden önce iptale bakılır |
+
+Açık kalanlar: erken biten yanıtın harcaması en çok birkaç saniye geç yazılır, bu arada yeni istek bütçe denetiminden geçebilir; başlığında "KWallet" geçen sıradan bir bağlantı reddedilir ve o görevde nokta tıklaması kapanır. Bu düzeltmeler üçüncü kez bağımsız incelenmedi.
 
 Eski motorda da olan ve açık kalan: model koordinatla tıklarken düğmeyi adlandırmazsa web dışı uygulamada silme düğmesi okunmaz.
 

@@ -5,7 +5,7 @@ from test_motor_engine import FakeBrain
 from test_motor_runner import FakeDesk, page
 from yaver_linux.agent.boundaries import _pressed_boundary, find_boundary
 from yaver_linux.motor.engine import Engine
-from yaver_linux.motor.runner import Runner, name_at, pressed_name
+from yaver_linux.motor.runner import Runner, icon_name, name_at, pressed_name
 from yaver_linux.motor.program import Step
 from yaver_linux.motor.world import Element
 from yaver_linux.safety_constitution import assess_step_constitution
@@ -42,6 +42,26 @@ class NameTest(unittest.TestCase):
             self.assertEqual(limit({"purpose": name_at(rows, x, y)}), kind, (x, y))
         self.assertEqual(name_at(rows, 700, 500), "")
 
+    def test_a_button_with_what_it_deletes_or_beside_another(self):
+        for text, kind in (("Dosyayı sil", "irreversible"), ("Seçilenleri sil", "irreversible"), ("Sil (12 öğe)", "irreversible"),
+                           ("Delete 3 files", "irreversible"), ("Cancel Send", "publish"), ("İptal Gönder", "publish"),
+                           ("Blog post about Linux", ""), ("Kaydet Vazgeç", ""), ("Silinen dosyayı bul", "")):
+            line = Element(4, text, 200, 100, width=8 * len(text))
+            self.assertEqual(limit({"purpose": pressed_name(line, 200)}), kind, text)
+        line = Element(4, "Cancel Send", 200, 100, width=88)
+        self.assertEqual(limit({"purpose": pressed_name(line, line.middle_of("Cancel"), "Cancel")}), "")
+
+    def test_emptying_a_field_needs_no_card(self):
+        for text in ("Arama metnini sil", "Adres çubuğundaki yazıyı sil", "Son karakteri sil", "Filtreyi sil", "Delete previous word"):
+            self.assertEqual(limit({"purpose": text}), "", text)
+        for text in ("Yazıyı sil", "Arama geçmişini sil", "Mesajı sil", "Son mesajı sil", "Delete filter history"):
+            self.assertEqual(limit({"purpose": text}), "irreversible", text)
+
+    def test_a_picture_is_judged_by_what_the_model_calls_it(self):
+        for said, kind in (("gönder simgesi", "publish"), ("paper plane icon", "publish"), ("çöp kutusu simgesi", "irreversible"),
+                           ("trash icon", "irreversible"), ("arama simgesi", ""), ("mesaj alanı", ""), ("cabinet icon", "")):
+            self.assertEqual(limit({"purpose": icon_name(said)}), kind, said)
+
     def test_half_of_a_name_does_not_hide_it(self):
         button = Element(4, "Satın al", 200, 100, width=80)
         self.assertEqual(limit({"purpose": pressed_name(button, button.middle_of("al"))}), "purchase")
@@ -72,8 +92,16 @@ class ClickTest(unittest.TestCase):
         runner = Runner(desk)
         runner.look()
         runner.picture = True
-        runner.run([Step("click", "@104,203")])
+        runner.run([Step("click", "@104,203", "simge")])
         self.assertEqual(desk.sent[0][1]["purpose"], "Sil")
+
+    def test_a_point_on_a_picture_carries_the_name_given(self):
+        desk = FakeDesk(page("Sohbet", (100, 200, "Merhaba")))
+        runner = Runner(desk)
+        runner.look()
+        runner.picture = True
+        runner.run([Step("click", "@900,700", "gönder simgesi")])
+        self.assertEqual(desk.sent[0][1]["purpose"], "Gönder")
 
     def test_a_no_of_the_user_is_the_end(self):
         desk = FakeDesk(page("Sayfa", (100, 200, "Sil"), (100, 260, "Kapat")), refuse=("desktop.click",))
@@ -86,7 +114,7 @@ class ClickTest(unittest.TestCase):
         desk = FakeDesk(page("Sayfa", (100, 200, "Sil", 24)), refuse=("desktop.click",))
         desk.refusal = "policy"
         desk.picture = lambda: self.fail("no picture after a refusal")
-        brain = FakeBrain('click "Sil"\n', "click @130,200\n", 'done "Olmadı."')
+        brain = FakeBrain('click "Sil"\n', "click @130,200 \"düğmenin kenarı\"\n", 'done "Olmadı."')
         result = Engine(desk, brain).run("Sayfayı düzenle")
         self.assertEqual((result.status, len(desk.sent)), ("done", 1))
         self.assertIn("REFUSED BY POLICY", brain.prompts[-1])

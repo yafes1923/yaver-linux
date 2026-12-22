@@ -412,6 +412,13 @@ _DESKTOP_BUY_RE = re.compile(
     r"sepeti\s+onayla|buy(?:\s+now)?|pay(?:\s+now)?|place\s+(?:your\s+)?order|check\s?out|complete\s+(?:order|purchase))" + _BUTTON_TAIL)
 _DESKTOP_DELETE_RE = re.compile(
     r"(?i)\s*(?:(?:kal[ıi]c[ıi]\s+olarak|t[üu]m[üu]n[üu]|hepsini|hesab[ıi](?:m[ıi]|n[ıi])?)\s+)?(?:sil|delete(?:\s+(?:all|forever|permanently|account))?)" + _BUTTON_TAIL)
+# "Dosyayı sil", "Seçilenleri sil", "Sil (12 öğe)", "Delete 3 files": the same button with what it deletes.
+_DELETE_OBJECT_RE = re.compile(
+    r"(?i)\s*(?:(?:[^\s,.;:!?]+\s+){1,3}sil|sil\s*\([^)]{1,30}\)|delete(?:\s+[^\s,.;:!?]+){1,3})" + _BUTTON_TAIL)
+# Emptying a field or a filter loses nothing. "Yazıyı sil" alone may be a post, "Arama geçmişini sil" is a record: both are asked.
+_CLEARS_FIELD_RE = re.compile(
+    r"(?i)\s*(?:(?:arama\s+(?:metnini|kutusunu|yaz[ıi]s[ıi]n[ıi])|(?:alandaki|kutudaki|kutusundaki|[çc]ubu[ğg]undaki|alan[ıi]ndaki)\s+(?:metni|yaz[ıi]y[ıi])|"
+    r"(?:son\s+)?(?:karakteri|harfi)|filtreyi|filtreleri)\s+sil|delete\s+(?:(?:previous|next|last)\s+)?(?:character|word|filters?|search\s+text))" + _BUTTON_TAIL)
 _ASKS_DELETE_RE = re.compile(r"(?i)\b(?:sil(?!ent|ik|ah)\w*|kald[ıi]r\w*|temizle\w*|delete|remove)")
 
 
@@ -420,7 +427,7 @@ def _pressed_boundary(p: dict[str, Any], seen: dict[str, Any] | None, now: str) 
     names = [visible_text(v) for v in (p.get("target_text"), p.get("name"), p.get("purpose"), (seen or {}).get("label")) if v]
     if any(_DESKTOP_BUY_RE.fullmatch(n) for n in names):
         return Boundary("purchase", "Satın alma veya ödeme düğmesi; onayın gerekiyor.")
-    if any(_DESKTOP_DELETE_RE.fullmatch(n) for n in names) and (not _ASKS_DELETE_RE.search(now) or _DELETE_FORBIDDEN_RE.search(now)):
+    if any(_DESKTOP_DELETE_RE.fullmatch(n) or (_DELETE_OBJECT_RE.fullmatch(n) and not _CLEARS_FIELD_RE.fullmatch(re.sub(r"(?i)^\s*adres\s+", "", n))) for n in names) and (not _ASKS_DELETE_RE.search(now) or _DELETE_FORBIDDEN_RE.search(now)):
         return Boundary("irreversible", "Silme düğmesi; istediğin işte silme geçmiyor, onayın gerekiyor.")
     return None
 

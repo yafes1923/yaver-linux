@@ -3468,6 +3468,7 @@ class Controller(QObject):
         if handoff and isinstance(outgoing, str):
             # One-shot, model-only record of what the previous provider already did in this task.
             self._fallback_handoff_context = ''
+            self._delivered_turn = self._turn_id  # a new turn, but the same half-done task
             outgoing = f"{handoff}\n\nKullanıcının isteği:\n{outgoing}"
         if self._turn_screen_diag.get('route')=='visual':
             self._messages[self._assistant_index]['text']='Bu ekran sorusu için güncel görüntü hazırlanamadı; görüntüsüz analiz yapmadım. Tekrar deneyebilirsin.'
@@ -11512,7 +11513,8 @@ class Controller(QObject):
                                 )
                         except Exception:
                             pass
-                    if cont_dec.should_continue:
+                    # After the user's own no the new engine ends the task; no round looks for another way to it.
+                    if cont_dec.should_continue and getattr(self._runtime, 'motor_refused_turn', '') != (self._turn_id or None):
                         self._turn_prior_records = list(rt_records)
                         self._turn_continuation_issues = list(cont_dec.detected_issues)
                         self._turn_continuation_verified_count = count_verified_progress(rt_records)

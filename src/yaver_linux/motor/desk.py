@@ -50,6 +50,7 @@ class GateDesk:
         self.cancel = cancel or threading.Event()
         self._words = backend._user_words
         self._front, self._cells = 0, None
+        self._share_refused = ""
         self.spent: dict[str, float] = {"read": 0.0, "act": 0.0, "wait": 0.0}
 
     def _timed(self, kind: str, started: float) -> None:
@@ -159,7 +160,12 @@ class GateDesk:
         portal = self.backend.portal_session
         if getattr(portal, "active", False) and getattr(portal, "control_active", False):
             return True, ""
-        return self._said(self._call("desktop.screen_share_start", {}))
+        if not self._share_refused:
+            shared, why = self._said(self._call("desktop.screen_share_start", {}))
+            if shared:
+                return True, ""
+            self._share_refused = why or "Ekran paylaşımı başlatılamadı."  # KDE is not asked again in this task
+        return False, self._share_refused
 
     @staticmethod
     def _said(result: dict[str, Any]) -> tuple[bool, str]:

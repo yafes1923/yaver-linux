@@ -164,10 +164,10 @@ class RunnerTest(unittest.TestCase):
         desk = FakeDesk(HOME, {(100, 200): HARDWARE})
         runner = Runner(desk)
         runner.look()
-        self.assertEqual(runner.run(parse("click @5,5")).status, "failed")
+        self.assertEqual(runner.run(parse('click @5,5 "boş alan"')).status, "failed")
         runner.look()
         runner.picture = True
-        self.assertEqual(runner.run(parse('type @5,5 "x"\nclick "Donanım"\nclick @5,5')).status, "failed")
+        self.assertEqual(runner.run(parse('click @5,5 "boş alan"\ntype "x"\nclick "Donanım"\nclick @5,5 "boş alan"')).status, "failed")
         self.assertEqual([c for c, _ in desk.sent], ["desktop.click", "desktop.type_text", "desktop.click"])
 
     def test_typing_into_the_field_just_clicked(self):
