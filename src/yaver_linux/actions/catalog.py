@@ -361,6 +361,7 @@ def recognize(text):
  # Shared with local_router: talk about an action ("yüklersem", "kurma, sadece göster") is the
  # model's to interpret, never a deterministic command.
  from ..request_shape import analyze_request
+ from ..local_system import classify_local_query, has_second_request
  _shape=analyze_request(text)
  if _shape.defer_to_model or _shape.follow_up:return None
  value=text.strip();lower=value.casefold().strip(' .?!')
@@ -468,7 +469,8 @@ def recognize(text):
  if ((re.search(_disk_subject,lower) and re.search(_personal_disk,lower) and re.search(_disk_fact,lower)) or
      re.search(r'\b(?:boş\s+(?:alan(?:ım)?|yer(?:im)?)|ne\s+kadar\s+yer(?:im)?)\b',lower) and not re.search(r'\b(?:ram|bellek|vram|ekran\s+kartı|gpu|oda|ev)\b',lower)) and \
     not re.search(_disk_blocked,lower) and \
-    not re.search(r'\b(?:tut(?:uyor|ar|an|tuğu)|kapl(?:ıyor|ar|ayan|adığı)|harc(?:ıyor|ar)|işgal)\w*',lower):
+    not re.search(r'\b(?:tut(?:uyor|ar|an|tuğu)|kapl(?:ıyor|ar|ayan|adığı)|harc(?:ıyor|ar)|işgal)\w*',lower) and \
+    not has_second_request(text):
   # "Ne kadar yer tutuyor/kaplıyor" asks for the size of something on the disk, not for the disk itself.
   return ('disk.usage',{})
  if lower in ('çalışan süreçleri listele','süreçleri listele'):return ('process.list',{})
@@ -505,7 +507,6 @@ def recognize(text):
  if matched:return ('snapshot.restore',{'snapshot':matched[1]})
  matched=re.fullmatch(r'(?:konumu aç|klasörü aç|dosya konumunu aç)\s+(.+)',value,re.I)
  if matched:return ('path.open',{'path':matched[1].strip('"')})
- from ..local_system import classify_local_query
  local_q=classify_local_query(text)
  if local_q:return local_q
  return None

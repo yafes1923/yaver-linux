@@ -20,7 +20,7 @@ import json
 import re
 from typing import Any
 
-from .local_system import classify_local_query, classify_local_time_date
+from .local_system import classify_local_query, classify_local_time_date, has_second_request
 from .request_shape import analyze_request
 from .memory_store import fold
 
@@ -229,7 +229,8 @@ def classify_local_capability(
         _has_stem(toks, ('kontrol', 'bak', 'incele', 'goster', 'listele', 'tara', 'durum', 'var', 'neler', 'ne', 'kac', 'kadar', 'hangi', 'aktif', 'nasil'))
         or '?' in raw
     )
-    if has_cleanup_domain and has_inspect_cue and not _MUTATING_CLEANUP_RE.search(q):
+    several = provider_connected and has_second_request(raw)
+    if has_cleanup_domain and has_inspect_cue and not several and not _MUTATING_CLEANUP_RE.search(q):
         filesystem_scope = _has_stem(toks, (
             'dosya', 'klasor', 'dizin', 'masaustu', 'indirilen', 'belgeler', 'test', 'deneme', 'gecici',
         ))
@@ -241,6 +242,8 @@ def classify_local_capability(
     sys_match = classify_local_query(raw)
     if sys_match is not None:
         return LocalRoute(capability=sys_match[0], params=dict(sys_match[1]), domain="system")
+    if several:
+        return None  # the routes below answer one question only
 
     # 4. SSD / NVMe SMART storage health (read-only)
     # Never hijack compound/conceptual interpretation questions ("normal mi?", "ne anlama gelir?", 2+ questions)

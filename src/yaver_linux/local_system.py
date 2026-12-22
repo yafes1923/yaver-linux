@@ -174,6 +174,25 @@ _TOPIC_RES = (
 _PART_SPLIT_RE = re.compile(r'\s*,\s*|\s+(?:ve|ile|hem)\s+')
 
 
+_REQUEST_SPLIT_RE = re.compile(
+    r'\s*[,;]\s*(?:(?:ve|ayrıca|bir\s+de|sonra|ardından)\s+)?|[.?!]\s+|\s+(?:ve|ayrıca|bir\s+de|sonra|ardından)\s+', re.IGNORECASE)
+_OWN_PREDICATE_RE = re.compile(
+    r'\b(?:nedir|neler|nasil|kac\w*|hangi\w*|kim|nerede|neden|niye|ne\s+kadar|mi|mu)\b|\bne$|'
+    r'\b(?:ac|kapat|bul|goster|soyle|listele|anlat|acikla|oku|yaz|bak|ara|yap|hesapla|ozetle|karsilastir|cevir|cal|oynat|'
+    r'durdur|baslat|calistir|gonder|tasi|kopyala|olc|incele|(?:kontrol|test|not)\s+et)$')
+# "kontrol et ve bana kısaca söyle": how to report the same thing, not a second request.
+_REPORT_ONLY_RE = re.compile(
+    r'^(?:(?:bana|bize|sonucu|sonuclari|durumu|bunu|onu|kisaca|kisa|hemen|lutfen|tek|cumleyle|cumlede|turkce)\s+)*'
+    r'(?:goster|soyle|anlat|acikla|yaz|ozetle|listele|bak)$')
+
+
+def has_second_request(text: str) -> bool:
+    """Two questions or orders in one message ("diskte ne kadar yer var ve hangi uygulama belleği dolduruyor"). A local
+    shortcut answers one of them and drops the other without a word, so the whole message belongs to the model."""
+    parts = [fold(p).replace("'", '').replace('’', '').strip(' ?!.,') for p in _REQUEST_SPLIT_RE.split(str(text or '').strip())]
+    return sum(1 for p in parts if _OWN_PREDICATE_RE.search(p) and not _REPORT_ONLY_RE.match(p)) >= 2
+
+
 def _compound_local_query(raw_q: str, q: str):
     """Several hardware topics in one question: answer each locally, or let the model answer all of it."""
     if sum(1 for rx in _TOPIC_RES if rx.search(q)) < 2:
@@ -193,6 +212,8 @@ def _compound_local_query(raw_q: str, q: str):
     for part in parts:
         pf = fold(part)
         if not any(rx.search(pf) for rx in _TOPIC_RES):
+            if _OWN_PREDICATE_RE.search(pf.strip()) and not _REPORT_ONLY_RE.match(pf.strip()):
+                return None  # something else is asked too
             continue
         tail = re.split(r'[.?!]', raw_q.split(part, 1)[-1])[0] if not re.search(
             r'\b(?:nasil|kac|ne\s+kadar|nedir|durum\w*|goster)\b', pf) else ''
@@ -313,6 +334,8 @@ def classify_local_query(text: str, _compound: bool = True):
         compound = _compound_local_query(raw_q, q)
         if compound is not False:
             return compound
+        if has_second_request(raw_q):
+            return None
 
     # 1. Network / Internet connectivity
     if re.search(r'\b(?:internet\w*|ag\s+baglanti\w*|wifi|wi-fi|ethernet|cevrimici)\b', q) and re.search(
