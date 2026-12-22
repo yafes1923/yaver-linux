@@ -1206,32 +1206,30 @@ class DesktopInteractionService:
         }
 
     def dismiss_unexpected_dialog(self, app_query: str, *, cancel_event=None) -> dict[str, Any]:
-        """Safely dismiss an unexpected non-auth dialog by clicking Cancel/Close/Discard (never Delete/OK)."""
+        """Safely dismiss an unexpected non-auth dialog by its Cancel or Close button. Never by one that gives up the
+        user's unsaved work ("Kaydetme", or "Hayır" where saving is asked), and by OK only when there is nothing else to press."""
         require_normal_user()
         app = self._wait_for_app(app_query, cancel_event=cancel_event)
         if app is None:
             return {"ok": False, "verified": False, "error": f"'{app_query}' AT-SPI üzerinde bulunamadı."}
         elems = self.atspi.discover_for_app(app, max_depth=10, max_nodes=200, use_cache=False, skip_menus=True, cancel_event=cancel_event)
-        safe_dismiss_labels = frozenset({
-            "iptal", "cancel", "kapat", "close", "vazgeç", "vazgec", "hayır", "hayir",
-            "kaydetme", "don't save", "discard", "yoksay", "tamam", "ok",
-        })
-        all_labels_text = " ".join(str(e.name or "") for e in elems).casefold()
-        destructive_dialog = any(w in all_labels_text for w in ("kalıcı sil", "permanently delete", "biçimlendir", "format disk", "wipe"))
-        buttons = [e for e in elems if e.actions and e.role.casefold() == "push button"]
-        target = None
+        buttons = [e for e in elems if e.actions and e.role.casefold() in ("push button", "button")]
+        by_name = {}
         for b in buttons:
-            norm_b = _tr_norm(b.name)
-            if norm_b in ("tamam", "ok") and destructive_dialog:
-                continue
-            if norm_b in safe_dismiss_labels:
-                target = b
-                break
+            by_name.setdefault(_tr_norm(b.name).replace("&", "").strip(" ."), b)
+        # "Save changes?" is asked: only leaving the question open keeps the work.
+        asks_to_save = any(re.search(r"kayde[dt]|kaybol|kaybed|\bsav(?:e|ing)|discard|\blos[et]|unsaved", _tr_norm(str(e.name or ""))) for e in elems)
+        order = ["iptal", "cancel", "vazgeç", "vazgec"]
+        if not asks_to_save:
+            order += ["hayır", "hayir", "no", "kapat", "close"]
+            if len(by_name) == 1:
+                order += ["tamam", "ok"]
+        target = next((by_name[name] for name in order if name in by_name), None)
         if target is None:
             return {
                 "ok": False,
                 "verified": False,
-                "error": f"'{app['name']}' içinde güvenle kapatılacak bir diyalog düğmesi (İptal/Kapat/Kaydetme) bulunamadı.",
+                "error": f"'{app['name']}' içinde güvenle kapatılacak bir diyalog düğmesi (İptal/Kapat) bulunamadı; kaydedilmemiş iş varsa ne yapılacağını kullanıcıya sor.",
                 "summary": f"'{app['name']}' üzerinde bekleyen güvenli diyalog düğmesi görülmedi.",
             }
         ok = self.atspi.do_action(target, 0, cancel_event=cancel_event)
