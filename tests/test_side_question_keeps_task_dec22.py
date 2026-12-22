@@ -106,6 +106,16 @@ class RunningTaskTests(base.InstructionWhileApprovalWaitsTests):
         self.assertEqual(self.c._continuation_shadow, "")
         self.assertEqual([m["text"] for m in self.c._messages].count("İlk yanıt"), 1)
 
+    def test_marker_goes_down_when_model_free_work_ends(self):
+        """2026-12-22: "Yaver kullanıyor" stayed for 12 s after the calculator had answered."""
+        from yaver_linux.agent.contracts import ExecutionState
+        self.c._agent._state = ExecutionState.COMPLETED
+        self.c._agent_chat_id = "kisa"
+        self.c._local_skill_pending["kisa"] = {"slug": "", "capability": "desktop.quick_task", "user_text": "x"}
+        with base.mock.patch.object(self.c._agent.control_presence, "end") as end:
+            self.c._agent_result("kisa", "540")
+        end.assert_called()
+
 
 class SentenceRuleTests(unittest.TestCase):
     """Review findings: work was taken for a question, and a new task for a correction of the running one."""

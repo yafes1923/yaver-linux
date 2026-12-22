@@ -3027,6 +3027,8 @@ class Controller(QObject):
                     self.messagesChanged.emit()
                     self._deliver_model(fallback_prompt, [])
                     return
+        if st in ('completed', 'partial', 'failed', 'timed_out', 'denied', 'cancelled'):
+            self._agent.control_presence.end()  # no model turn follows that would take the marker down
         step_plan, step_capability, local_data = getattr(self._agent, 'last_plan_step', ('', '', {}))
         if step_plan != plan_id:
             step_capability, local_data = '', {}
@@ -9779,6 +9781,7 @@ class Controller(QObject):
                 if fp_route is not None:
                     fp_out = execute_desktop_fast_path(fp_route, self._agent)
                     if fp_out is not None:
+                        self._agent.control_presence.end()
                         local_response, local_spoken_override, fp_meta = fp_out
                         local_response, local_spoken_override = conversational(local_response), conversational(local_spoken_override)
                         self._record(
