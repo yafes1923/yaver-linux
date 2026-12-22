@@ -59,7 +59,31 @@ class LockFileTests(unittest.TestCase):
             lock.select(["bilinmeyen"])
 
 
+class RollbackTests(unittest.TestCase):
+    A, B = ("--hash=sha256:" + c * 64 for c in "ab")
+
+    def test_only_versions_with_a_recorded_digest_come_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old, new = Path(tmp) / "eski", Path(tmp) / "yeni"
+            for folder, version, digest in ((old, "1.0", self.A), (new, "2.0", self.B)):
+                folder.mkdir()
+                (folder / "cekirdek.txt").write_text(f"bir=={version} \\\n    {digest}\nIki=={version} \\\n    {digest}\n")
+                (folder / "pocket.txt").write_text(f"torch=={version} \\\n    {digest}\n")
+            freeze = "bir==1.0\niki==2.0\nuc==1.0\ntorch==1.0\n-e git+https://example.org/x#egg=yaver\nayni==3\n"
+            lines, unknown = lock.rollback(freeze, [old, new], installed={"ayni": "3", "bir": "2.0"}.get)
+        self.assertEqual(lines, [f"bir==1.0 \\\n    {self.A}", f"Iki==2.0 \\\n    {self.B}"])
+        self.assertEqual(unknown, ["uc==1.0", "torch==1.0"])
+
+    def test_a_missing_old_lock_is_not_an_error(self):
+        self.assertEqual(lock.rollback("bir==1.0\n", [Path("/yok")], installed=lambda _n: ""), ([], ["bir==1.0"]))
+
+
 class InstallerScriptTests(unittest.TestCase):
+    def test_no_package_is_ever_installed_from_the_plain_freeze(self):
+        text = (ROOT / "kur.sh").read_text(encoding="utf-8")
+        self.assertNotRegex(text, r"pip install[^\n]*requirements\.txt")
+        self.assertRegex(text[text.index("ROLLBACK_MODE -eq 1"):text.index("begin_step 2")], r"--require-hashes --no-deps --only-binary")
+
     def test_index_installs_require_hashes(self):
         text = (ROOT / "kur.sh").read_text(encoding="utf-8")
         body = text[text.index('begin_step 3'):]

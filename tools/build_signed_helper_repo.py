@@ -109,9 +109,21 @@ def build_signed_package_and_repo(
         }
 
 
+def _signed_by(sig: Path, file: Path, env: dict, key: str) -> str:
+    """Why this signature does not count; "" when it is good and, if `key` is given, made by that key."""
+    r = subprocess.run(["gpg", "--batch", "--status-fd", "1", "--verify", str(sig), str(file)],
+                       env=env, capture_output=True, text=True, timeout=20, check=False)
+    if r.returncode != 0:
+        return r.stderr.strip() or "imza geçersiz"
+    made_by = {part for line in r.stdout.splitlines() if line.startswith("[GNUPG:] VALIDSIG ") for part in (line.split()[2], line.split()[-1])}
+    wanted = key.strip().upper().removeprefix("0X")
+    return "" if not wanted or any(k.endswith(wanted) for k in made_by) else "beklenen anahtarla imzalanmamış"
+
+
 def verify_signed_repo(
     *,
     repo_dir: Path,
+    gpg_key: str = "",
     repo_name: str = "yaver-local",
     gnupg_home: Path | None = None,
 ) -> dict:
@@ -125,9 +137,8 @@ def verify_signed_repo(
     db_sig = Path(str(db_path) + ".sig")
     if not db_path.is_file() or not db_sig.is_file():
         raise RuntimeError(f"İmzalı depo veritabanı veya .sig eksik: {db_path}")
-    ver_db = subprocess.run(["gpg", "--verify", str(db_sig), str(db_path)], env=env, capture_output=True, text=True, timeout=20, check=False)
-    if ver_db.returncode != 0:
-        raise RuntimeError(f"Depo DB imza doğrulaması başarısız: {ver_db.stderr.strip()}")
+    if problem := _signed_by(db_sig, db_path, env, gpg_key):
+        raise RuntimeError(f"Depo DB imza doğrulaması başarısız: {problem}")
     pkgs = sorted(p for p in repo_dir.glob("yaver-linux-helpers-*.pkg.tar.*") if not p.name.endswith(".sig"))
     if not pkgs:
         raise RuntimeError("Depoda yaver-linux-helpers paketi bulunamadı.")
@@ -136,9 +147,8 @@ def verify_signed_repo(
         sig = Path(str(pkg) + ".sig")
         if not sig.is_file():
             raise RuntimeError(f"Paket imzası eksik: {sig}")
-        vr = subprocess.run(["gpg", "--verify", str(sig), str(pkg)], env=env, capture_output=True, text=True, timeout=20, check=False)
-        if vr.returncode != 0:
-            raise RuntimeError(f"Paket imza doğrulaması başarısız ({pkg.name}): {vr.stderr.strip()}")
+        if problem := _signed_by(sig, pkg, env, gpg_key):
+            raise RuntimeError(f"Paket imza doğrulaması başarısız ({pkg.name}): {problem}")
         verified_pkgs.append({"name": pkg.name, "sha256": sha256_file(pkg)})
     return {
         "ok": True,
@@ -186,7 +196,7 @@ def main() -> int:
         print(format_bootstrap_instructions(gpg_key=args.gpg_key or "<GPG_PARMAK_IZI>"))
         return 0
     if args.verify_repo is not None:
-        res = verify_signed_repo(repo_dir=args.verify_repo, repo_name=args.repo_name)
+        res = verify_signed_repo(repo_dir=args.verify_repo, repo_name=args.repo_name, gpg_key=args.gpg_key or "")
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
     if not args.output_repo or not args.gpg_key:

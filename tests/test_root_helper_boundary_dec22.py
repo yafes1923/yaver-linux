@@ -121,12 +121,26 @@ class SetupHelperTests(unittest.TestCase):
         (stage / "apply-signed-helpers.sh").write_text("echo hayir")
         return stage, Path(tempfile.mkdtemp(dir=self.tmp.name))
 
+    OWNER, OTHER = "A" * 40, "B" * 40
+
+    def _gpg(self, keys, seen=None):
+        """pacman-key accepts everything; gpg names the key of each file ("" = no good signature)."""
+        def run(argv, **_):
+            if seen is not None:
+                seen.append(argv)
+            if argv[0] != "/usr/bin/gpg":
+                return _completed()
+            key = keys(Path(argv[-1]))
+            return _completed(0 if key else 1, f"[GNUPG:] GOODSIG X\n[GNUPG:] VALIDSIG {'C' * 40} 2026-12-22 0 0 4 0 22 8 00 {key}\n" if key else "")
+        return run
+
     def test_import_publishes_only_verified_repo_files(self):
         stage, repo = self._stage()
         checked = []
         with mock.patch.object(self.mod, "check_helper_repository"):
             self.mod.import_helpers(str(stage), os.getuid(), repo_dir=repo,
-                                    run=lambda argv, **_: checked.append(argv) or _completed())
+                                    run=self._gpg(lambda _f: self.OWNER, checked))
+        checked = [a for a in checked if a[0] != "/usr/bin/gpg"]
         self.assertEqual(len(checked), 3)
         self.assertTrue(all(a[:2] == ["/usr/bin/pacman-key", "--verify"] and str(stage) not in a[2] for a in checked))
         self.assertFalse((repo / "apply-signed-helpers.sh").exists())
@@ -135,9 +149,37 @@ class SetupHelperTests(unittest.TestCase):
 
     def test_import_with_a_bad_signature_changes_nothing(self):
         stage, repo = self._stage()
+        run = self._gpg(lambda _f: self.OWNER)
         with mock.patch.object(self.mod, "check_helper_repository"), self.assertRaisesRegex(Exception, "İmza"):
-            self.mod.import_helpers(str(stage), os.getuid(), repo_dir=repo, run=lambda *_a, **_k: _completed(1))
+            self.mod.import_helpers(str(stage), os.getuid(), repo_dir=repo,
+                                    run=lambda argv, **_k: run(argv) if argv[0] == "/usr/bin/gpg" else _completed(1))
         self.assertEqual(list(repo.iterdir()), [])
+
+    def test_a_trusted_key_that_is_not_the_owner_s_changes_nothing(self):
+        for keys in (lambda f: self.OTHER if ".pkg.tar." in f.name else self.OWNER,   # another packager pacman trusts
+                     lambda f: self.OWNER if f.parent == repo else self.OTHER,        # the whole stage by another key
+                     lambda f: "" if f.parent == repo else self.OWNER,               # nothing published to compare with
+                     lambda f: "" if f.name.startswith("yaver-local.files") else self.OWNER):
+            stage, repo = self._stage()
+            with mock.patch.object(self.mod, "check_helper_repository"), self.assertRaisesRegex(Exception, "imza"):
+                self.mod.import_helpers(str(stage), os.getuid(), repo_dir=repo, run=self._gpg(keys))
+            self.assertEqual(list(repo.iterdir()), [])
+
+    def test_two_signatures_in_one_file_name_no_owner(self):
+        two = "".join(f"[GNUPG:] VALIDSIG {k} d 0 0 4 0 22 8 00 {k}\n" for k in (self.OWNER, self.OTHER))
+        self.assertEqual(self.mod.signed_by(Path("a.sig"), Path("a"), run=lambda *_a, **_k: _completed(0, two)), "")
+
+    def test_each_operation_has_its_own_question(self):
+        import xml.etree.ElementTree as ET
+        actions = ET.parse(ROOT / "packaging/org.yaverlinux.kurulum.policy").getroot().findall("action")
+        asked = {}
+        for a in actions:
+            notes = {n.get("key").rsplit(".", 1)[-1]: n.text for n in a.findall("annotate")}
+            self.assertEqual(notes["path"], "/usr/lib/yaver-linux/setup-helper")
+            self.assertEqual([d.text for d in a.find("defaults")], ["no", "no", "auth_admin"])
+            asked[notes["argv1"]] = a.findall("message")[1].text
+        self.assertEqual(set(asked), set(self.mod.OPERATIONS))
+        self.assertEqual(len(set(asked.values())), 4)
 
     def test_import_refuses_links_and_foreign_directories(self):
         stage, repo = self._stage()

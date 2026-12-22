@@ -74,6 +74,31 @@ def select(extras: list[str], *, lock_dir: Path = LOCK_DIR, installed=None) -> l
     return lines
 
 
+def rollback(freeze: str, lock_dirs: list[Path], *, installed=None) -> tuple[list[str], list[str]]:
+    """Lines that put the frozen versions back, and the packages left alone because no recorded sha256 covers that version."""
+    prefix = Path(sys.prefix).resolve()
+    look = installed or (lambda name: _installed(name, prefix))
+    known: dict[tuple[str, str], list[str]] = {}
+    for folder in lock_dirs:
+        found: dict[tuple[str, str], dict[str, str]] = {}
+        for file in sorted(folder.glob("*.txt")) if folder.is_dir() else ():
+            if file.name != "pocket.txt":  # its own environment
+                for key, (version, block) in parse_lock(file.read_text(encoding="utf-8")).items():
+                    found.setdefault((key.partition("|")[0], version), {})[key] = block
+        for pin, blocks in found.items():
+            known.setdefault(pin, list(blocks.values()))
+    lines, unknown = [], []
+    for row in freeze.splitlines():
+        m = _PIN.match(row.strip())
+        if not m or look(norm(m.group(1))) == m.group(2):
+            continue
+        blocks = known.get((norm(m.group(1)), m.group(2)))
+        lines.extend(blocks or ())
+        if not blocks:
+            unknown.append(f"{m.group(1)}=={m.group(2)}")
+    return lines, unknown
+
+
 def compile_locks() -> None:
     base = ["uv", "pip", "compile", "--quiet", "--universal", "--python-version", "3.12", "--generate-hashes",
             "--only-binary", ":all:", "--no-annotate", "--no-header", "--no-config", "--default-index", "https://pypi.org/simple"]
@@ -100,12 +125,19 @@ def main() -> int:
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--extras", default="")
     ap.add_argument("--output", type=Path)
+    ap.add_argument("--rollback", type=Path, help="pip freeze of the version to return to")
+    ap.add_argument("--locks", type=Path, action="append", default=[], help="lock folders, the older one first")
     args = ap.parse_args()
     if args.compile:
         compile_locks()
         return 0
     if not args.output:
         ap.error("--output gerekli")
+    if args.rollback:
+        lines, unknown = rollback(args.rollback.read_text(encoding="utf-8"), [*args.locks, LOCK_DIR])
+        args.output.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+        print(len(lines), *unknown)
+        return 0
     lines = select([e.strip() for e in args.extras.split(",") if e.strip()])
     args.output.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
     print(len(lines))

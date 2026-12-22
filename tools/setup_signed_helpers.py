@@ -187,7 +187,7 @@ def prepare_signed_helper_stage(
         pkgrel=pkgrel,
         gnupg_home=gnupg_home,
     )
-    ver_res = verify_signed_repo(repo_dir=stage_dir, repo_name=REPO_NAME, gnupg_home=gnupg_home)
+    ver_res = verify_signed_repo(repo_dir=stage_dir, repo_name=REPO_NAME, gpg_key=gpg_key, gnupg_home=gnupg_home)
     env = dict(os.environ)
     if gnupg_home is not None:
         env["GNUPGHOME"] = str(gnupg_home.resolve())

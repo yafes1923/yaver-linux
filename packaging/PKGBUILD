@@ -3,7 +3,7 @@
 # pacman imza zorunluluğu (SigLevel = Required) asla zayıflatılmaz.
 
 pkgname=yaver-linux-helpers
-pkgver=0.1.0  # İlk kararlı sürümde pyproject.toml ile eşitlenecek (ör. 1.0.0)
+pkgver=0.5.0  # Yayımlanan son paketten (0.4.0) büyük olmalı; ilk kararlı sürümde pyproject.toml ile eşitlenir (ör. 1.0.0)
 pkgrel=1
 pkgdesc="Yaver Linux için kapsamlı Polkit yetkili yardımcıları (paket, sistem yönetimi ve Muhafız)"
 arch=('any')
