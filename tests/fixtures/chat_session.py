@@ -17,6 +17,7 @@ from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickItem
 from PySide6.QtQuickControls2 import QQuickStyle
 from shiboken6 import delete
+from yaver_linux.app import finish_item_creation
 from yaver_linux.controller import Controller
 from yaver_linux.preferences import Preferences
 
@@ -134,6 +135,7 @@ with tempfile.TemporaryDirectory(prefix='jarvis-repro-') as runtime:
         QTimer.singleShot(15000, lambda: app.exit(2))
         code = app.exec()
         timer.stop()
+        finish_item_creation(engine)
         window.close()
         app.processEvents()
         delete(window)

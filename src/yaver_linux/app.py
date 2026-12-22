@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import signal
 import sys
+import time
 from tempfile import TemporaryDirectory
 
 from .security import require_normal_user, PolicyError
@@ -80,6 +81,18 @@ def load_app_icon(project: Path):
             if not icon.isNull():
                 return icon
     return QIcon()
+
+
+def finish_item_creation(engine, limit_s: float = 0.5) -> int:
+    """Finish the items QML still builds in small steps, and return how many were left.
+
+    Long lists create their off-screen rows that way. Destroying the engine halfway through leaves them half-built
+    (Qt: "There are still 2 items in the process of being created at engine destruction")."""
+    controller = engine.incubationController()
+    until = time.monotonic() + limit_s
+    while controller is not None and controller.incubatingObjectCount() and time.monotonic() < until:
+        controller.incubateFor(20)
+    return controller.incubatingObjectCount() if controller is not None else 0
 
 
 def main() -> int:
@@ -323,6 +336,7 @@ def _run(args, project: Path, runtime: Path) -> int:
             status_orb_ref[0] = None
         # QML bindings must be destroyed while their Python context is alive.
         # deleteLater() after exec() cannot guarantee that ordering.
+        finish_item_creation(engine)
         delete(engine)
         controller.close()
 
