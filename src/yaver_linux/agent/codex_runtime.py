@@ -258,6 +258,9 @@ _UNTRUSTED_BOUNDARY_BY_PREFIX: tuple[tuple[str, TrustBoundary], ...] = (
     ("interaction.", TrustBoundary.SCREEN_CONTENT),
     ("desktop.get_tree_page", TrustBoundary.SCREEN_CONTENT),
     ("desktop.run_batch", TrustBoundary.SCREEN_CONTENT),
+    ("desktop.open_url", TrustBoundary.SCREEN_CONTENT),
+    ("desktop.click", TrustBoundary.SCREEN_CONTENT),
+    ("desktop.press_key", TrustBoundary.SCREEN_CONTENT),
     ("desktop.wait_for_change", TrustBoundary.SCREEN_CONTENT),
     ("desktop.ocr_image", TrustBoundary.SCREEN_CONTENT),
     ("desktop.get_app_state", TrustBoundary.SCREEN_CONTENT),
@@ -532,8 +535,9 @@ def build_base_instructions() -> str:
         "MASAÜSTÜ: Ekran gerekmiyorsa paylaşım açma. Sıra: yerel (`desktop_open_path` + `purpose`), AT-SPI (`desktop_list_windows`, "
         "`desktop_get_app_state`, `desktop_perform_action`, `desktop_set_value`), KDE D-Bus (`kde_inspect_desktop`), oturumsuz "
         "sayfada `browser_*`. Görselde `desktop_screen_share_start`, `desktop_capture_screen`; ayrıntıda `desktop_inspect_region`, "
-        "açılan kartta `desktop_hover` kullan, yalnız durum değişince kare al. Dinamik veya belirsiz arayüzde tekil eylem + taze "
-        "gözlem varsayılandır; `desktop_run_batch` yalnız hedefi doğrulanmış, deterministik ve güvenli adımlarda kullanılır. "
+        "açılan kartta `desktop_hover` kullan, yalnız durum değişince kare al. Yanıttaki `visible_text`/`new_text` ekrandaki yazıların "
+        "`x,y` yeridir; onlar yeterken kare veya kırpma isteme. Yazılı düğmeye `target_text` ile tıkla. Bildiğin ardışık adımları "
+        "(tıkla, yaz, tuş, `read_screen`) tek `desktop_run_batch` ile ver; belirsiz arayüzde tek adım at. "
         "Uzun kör `Tab`/`press_key` zinciri yerine AT-SPI veya doğrudan adres (`desktop_open_url`) kullan. "
         "Geri alınabilir küçük işte (taslakta 'son paragrafı kaldır' gibi) 'hangisi' diye sorma: en doğal yorumu hemen uygula, "
         "ne yaptığını söyle; yanlışsa kullanıcı düzeltir. Yalnız silinince geri gelmeyen veya dışarı giden işte sor. "

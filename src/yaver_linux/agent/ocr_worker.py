@@ -150,6 +150,8 @@ def main() -> int:
                         "Global.use_cls": False,
                         "EngineConfig.onnxruntime.intra_op_num_threads": target_threads,
                         "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+                        # Lines read together are padded to the longest: a third more time for the same text (2026-12-22).
+                        "Rec.rec_batch_num": 1,
                     })
                 except TypeError:
                     engine = RapidOCR()
