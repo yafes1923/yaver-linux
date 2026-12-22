@@ -19,6 +19,13 @@ class ProgramTest(unittest.TestCase):
         self.assertEqual(feed.feed("ter"), [])
         self.assertEqual(feed.close(), [Step("key", "Enter")])
 
+    def test_a_file_is_opened_by_its_path_and_in_a_named_program(self):
+        step = parse_line('open "~/resim/a b.png" "Gwenview"')
+        self.assertEqual((step.verb, step.target, step.text), ("open", "~/resim/a b.png", "Gwenview"))
+        self.assertEqual(parse_line('open "KCalc"').target, "KCalc")
+        with self.assertRaises(ProgramError):
+            parse_line('open "KCalc" "Gwenview"')
+
     def test_line_break_inside_a_text(self):
         feed = LineFeed()
         self.assertEqual(feed.feed('type "bir\n'), [])

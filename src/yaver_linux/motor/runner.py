@@ -6,6 +6,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import replace, dataclass, field
+from difflib import SequenceMatcher
+import os
 import re
 import time
 from typing import Any, Protocol
@@ -136,6 +138,11 @@ def name_at(elements: Iterable[Element], x: int, y: int) -> str:
     return next((n for e, n in zip(near, names) if off(e) <= 8 and abs(e.y - y) <= 16), "")
 
 
+PAGE_PX = 90  # more than a field: several lines were selected
+_REPLACES_RE = re.compile(r"(?i)\b(?:t[üu]m[üu]n?[üu]?|hepsi\w*|tamam[ıi]\w*|b[üu]t[üu]n|i[çc]eri[ğg]i\w*|yerine|sil\w*|temizle\w*|de[ğg]i[şs]tir\w*|yeniden\s+yaz\w*|"
+                          r"d[üu]zelt\w*|[çc]evir\w*|replace|rewrite|all)\b")
+
+
 class _Failed(Exception):
     pass
 
@@ -159,6 +166,9 @@ class Runner:
         self._idle = 0
         self.ways, self._pressed = ways, None  # (reading, words) of the last click, until the next page is seen
         self._typed_in = typed if typed is not None else set()  # windows that hold words of this chat that nobody sent yet
+        self.wrote: set[int] = set()  # windows this chat wrote into
+        self.request = ""  # the user's words
+        self._whole = 0  # the window whose whole text is selected
         self.exact = False  # a known way: words are pressed only where they stood, never looked for elsewhere
         self._entered: int | str = ""
         self._left = ""  # the page the last step was done on
@@ -287,12 +297,25 @@ class Runner:
         self.front = now
         return Element(0, seen[0][2], seen[0][0], seen[0][1], width=seen[0][3], note=at[4], own=at[5])
 
+    def _spare_the_document(self) -> None:
+        """All of a page is selected: the next letter would erase it. Free in what this chat wrote itself, and when the user asked for it."""
+        window, self._whole = self._whole, 0
+        if window and window not in self.wrote and not _REPLACES_RE.search(self.request):
+            raise _Failed("bu belgede senin yazmadığın bir metin var ve tamamı seçili; üstüne yazılmadı. Yeni belge için önce key ctrl+n, "
+                          "sona eklemek için key ctrl+End")
+
     def _other_text(self, text: str, mark: Any) -> str:
         """What a field holds when it is more than what was written: the rest of an old name, a completion nobody asked for."""
         words, front = fold(text), self.desk.front()
         if not 3 <= len(words) <= 80 or "\n" in text or not front.window or BROWSER_RE.search(front.app):
             return ""
-        lines = [line for line in self.desk.written(front, mark) if words in fold(line)]
+        seen = self.desk.written(front, mark)
+        if len(digits := re.sub(r"\D", "", text)) >= 3 and not re.search(r"[^\W\d_]", text):
+            # Numbers are compared digit by digit: a lost key gives another sum, and it looks just as right.
+            held = [(re.sub(r"\D", "", line), line) for line in seen]
+            near = [line for d, line in held if len(d) >= 2 and SequenceMatcher(None, d, digits, autojunk=False).ratio() > .5]
+            return near[0][:120] if near and not any(digits in d for d, _line in held) else ""
+        lines = [line for line in seen if words in fold(line)]
         if not lines or any(re.search(rf"(?<![\w.]){re.escape(words)}(?![\w.])", fold(line)) for line in lines):
             return ""
         return lines[0][:120]
@@ -449,9 +472,12 @@ class Runner:
         if verb == "type":
             if step.target != "" and step.target != self._entered:
                 self._click(step)
+                self._whole = 0
             else:
                 self._in_front()
+            self._spare_the_document()
             mark = self.desk.mark()
+            self.wrote.add((self.front or self.world.reading).window)
             self._typed_in.add((self.front or self.world.reading).window)  # before it is sent: also when it shows late or the answer is an error
             self._act("desktop.type_text", {"text": step.text, **self._place()})
             if not self.desk.changed(mark, .6) and not self.desk.stirred(mark):
@@ -461,11 +487,15 @@ class Runner:
             return "yazıldı"
         if verb == "key":
             self._in_front()
+            if re.fullmatch(r"delete|backspace|ctrl\+(?:x|v)", str(step.target), re.I):
+                self._spare_the_document()
             mark = self.desk.mark()
             if re.fullmatch(r"ctrl\+(?:shift\+)?v|shift\+insert", str(step.target), re.I):
                 self._typed_in.add((self.front or self.world.reading).window)
             self._act("desktop.press_key", {"key": step.target, **self._place()})
-            return "ekran değişti" if self.desk.changed(mark, .4) else "ekran değişmedi"
+            moved = self.desk.changed(mark, .4)
+            self._whole = (self.front or self.world.reading).window if str(step.target).casefold() == "ctrl+a" and self.desk.spread(mark) > PAGE_PX else 0
+            return "ekran değişti" if moved else "ekran değişmedi"
         if verb == "scroll":
             if step.target in ("top", "bottom"):
                 return self._step(Step("key", "ctrl+Home" if step.target == "top" else "ctrl+End"))
@@ -479,7 +509,13 @@ class Runner:
         if verb == "open":
             address = "://" in str(step.target)
             mark = self.desk.mark()
-            self._act("desktop.open_url" if address else "desktop.launch_app", {"url" if address else "app": step.target})
+            if str(step.target)[:1] in ("/", "~"):
+                path = os.path.realpath(os.path.expanduser(str(step.target)))
+                if not path.startswith(os.path.expanduser("~") + os.sep):
+                    raise _Missing("bu yol ev klasörünün dışında; programı aç ve yolu orada yaz")
+                self._act("desktop.open_path", {"path": path, **({"app": step.text} if step.text else {})})
+            else:
+                self._act("desktop.open_url" if address else "desktop.launch_app", {"url" if address else "app": step.target})
             self.desk.changed(mark, 2.0)
             return "açıldı"
         if verb == "window":

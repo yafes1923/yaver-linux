@@ -33,7 +33,7 @@ _KEY = re.compile(r"(?i)(?:(?:ctrl|control|alt|shift|super|meta)\s*\+\s*){0,3}(?
                   r"delete|insert|home|end|page_?up|page_?down|up|down|left|right|[-+=/.,])")
 #: The same language for providers that can hold a model to a grammar (Lark).
 GRAMMAR = r"""start: step (NL step)* NL?
-step: "click " (target | POINT " " STRING) | "type " (target " ")? STRING | "key " KEY | "scroll " DIRECTION (" " NUMBER)? | "open " (URL | STRING)
+step: "click " (target | POINT " " STRING) | "type " (target " ")? STRING | "key " KEY | "scroll " DIRECTION (" " NUMBER)? | "open " (URL | STRING (" " STRING)?)
     | "window " STRING | "wait " STRING (" " NUMBER)? | "need " STRING | "look" | "pass" | "note " STRING | "say " STRING | "ask " STRING | "done " STRING
     | "parts " STRING | "part " NUMBER | "show " (target | POINT) " " STRING
 target: NUMBER | STRING
@@ -170,13 +170,15 @@ def parse_line(line: str) -> Step | None:
             raise ProgramError("scroll up|down [sayfa]")
         return Step(verb, m.group(1), amount=_number(m.group(2) or "", 1, .2, 10))
     if verb == "open":
-        value = rest
+        value, program = rest, ""
         if rest.startswith('"'):
             value, after = _quoted(rest)
+            if after.strip().startswith('"') and value.strip()[:1] in "/~":
+                program, after = _quoted(after.strip())
             _nothing_after(after)
         if not value.strip() or "\n" in value or len(value) > 2000:
             raise ProgramError("açılacak adres veya uygulama yok")
-        return Step(verb, value.strip())
+        return Step(verb, value.strip(), program.strip()[:80])
     if verb in ("wait", "need", "window"):
         text, after = _quoted(rest)
         if not text.strip():

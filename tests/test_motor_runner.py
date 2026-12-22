@@ -1,6 +1,6 @@
 import unittest
 
-from yaver_linux.motor.program import LineFeed, parse
+from yaver_linux.motor.program import LineFeed, parse, parse_line
 from yaver_linux.motor.runner import Runner
 from yaver_linux.motor.world import Ambiguous, Reading, World
 
@@ -70,6 +70,9 @@ class FakeDesk:
 
     def stirred(self, mark):
         return self.version != mark or getattr(self, "small", False)
+
+    def spread(self, mark):
+        return getattr(self, "selected", 0)
 
     def written(self, front, mark):
         return getattr(self, "field", [])
@@ -249,6 +252,42 @@ class RunnerTest(unittest.TestCase):
 FOLDER = Reading(5, "org.kde.dolphin", "deneme — Dolphin", ((100, 200, "rapor.txt", 60), (100, 240, "nisan.txt", 60)))
 
 
+class SpareTheDocumentTest(unittest.TestCase):
+    def outcome(self, program, request="yeni bir belgeye yaz", selected=300, wrote=()):
+        desk = FakeDesk(FOLDER, links={"ctrl+a": FOLDER})
+        desk.selected = selected
+        runner = Runner(desk)
+        runner.request = request
+        runner.wrote.update(wrote)
+        out = runner.run(parse(program))
+        return out, [c for c, _p in desk.sent]
+
+    def test_a_whole_text_of_the_user_is_not_typed_over(self):
+        for last in ('type "x"', "key Delete", "key BackSpace", "key ctrl+v"):
+            out, sent = self.outcome(f"key ctrl+a\n{last}\n")
+            self.assertEqual((out.status, sent), ("failed", ["desktop.press_key"]), last)
+            self.assertIn("ctrl+n", out.text)
+
+    def test_a_field_ones_own_text_and_a_clear_order_are_free(self):
+        for more in ({"selected": 30}, {"wrote": (FOLDER.window,)}, {"request": "belgedeki metnin tamamını sil"}):
+            self.assertEqual(self.outcome('key ctrl+a\ntype "x"\n', **more)[0].status, "ran", more)
+
+
+class OpenPathTest(unittest.TestCase):
+    def sent(self, line):
+        desk = FakeDesk(page("Boş"))
+        out = Runner(desk).run([parse_line(line)])
+        return desk.sent, out
+
+    def test_a_path_goes_through_the_checked_file_opener(self):
+        import os
+        home = os.path.expanduser("~")
+        self.assertEqual(self.sent('open "~/a.png" "Gwenview"')[0], [("desktop.open_path", {"path": f"{home}/a.png", "app": "Gwenview"})])
+        for outside in ("/etc/passwd", "~/../../etc/passwd"):
+            sent, out = self.sent(f'open "{outside}"')
+            self.assertEqual((sent, out.status, out.missing), ([], "failed", True))
+
+
 class CheapLooksTest(unittest.TestCase):
     """The whole window is read when its words are needed, and not before every key."""
 
@@ -274,6 +313,13 @@ class CheapLooksTest(unittest.TestCase):
         out = Runner(desk).run(parse('type "ozet.txt"\nkey Return\n'))
         self.assertEqual((out.status, [c for c, _p in desk.sent]), ("failed", ["desktop.type_text"]))
         self.assertIn("ozet.txt.txt", out.text)
+
+    def test_a_number_that_lost_a_key_is_no_success(self):
+        for held, status in ((["1964,35+9,0", "1.973,35"], "failed"), (["1.964,35+499,90", "2.464,25"], "ran"), (["Gider"], "ran"), ([], "ran")):
+            desk = FakeDesk(FOLDER)
+            desk.field = held
+            out = Runner(desk).run(parse('type "1964.35+499.90"\nkey Return\n'))
+            self.assertEqual(out.status, status, held)
 
     def test_a_list_of_suggestions_below_the_field_is_no_mistake(self):
         desk = FakeDesk(FOLDER)

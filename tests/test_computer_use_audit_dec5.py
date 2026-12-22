@@ -162,6 +162,22 @@ class ClipboardPasteTests(unittest.TestCase):
         self.assertFalse(res["html_offered"])
         send.assert_not_called()
 
+    def test_the_same_key_of_a_sum_is_not_pressed_twice_at_once(self):
+        import time
+        from unittest.mock import patch
+        portal, times = self._portal(), {}
+        with (
+            patch("yaver_linux.agent.portal_input.detect_active_fullscreen_game", return_value=""),
+            patch.object(portal, "_try_clipboard_paste", return_value=""),
+            patch.object(portal, "send_keysym", side_effect=lambda sym, **_kw: times.setdefault(sym, []).append(time.monotonic())),
+        ):
+            self.assertTrue(portal.execute_action("type_text", {"text": "499,90+4"})["ok"])
+            gaps = [b - a for t in times.values() for a, b in zip(t, t[1:])]
+            self.assertGreaterEqual(min(gaps), .13)
+            times.clear()
+            portal.execute_action("type_text", {"text": "anne"})
+        self.assertLess(times[110][1] - times[110][0], .1)  # words go at full speed
+
     def test_png_paste_rechecks_window_and_reports_dispatch_only(self):
         from unittest.mock import patch
         portal = self._portal()

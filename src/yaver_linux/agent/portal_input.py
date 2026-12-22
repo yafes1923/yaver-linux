@@ -15,6 +15,7 @@ from collections import deque
 import ctypes
 import math
 import os
+import re
 from pathlib import Path
 import threading
 import time
@@ -69,6 +70,10 @@ def _dbus_uint32(value: int):
     arg = QDBusArgument()
     fn(shiboken6.getCppPointer(arg)[0], ctypes.c_uint32(val))
     return arg
+
+
+_SUM_RE = re.compile(r"[\d.,+\-*/×÷=()%^ ]*\d[\d.,+\-*/×÷=()%^ ]*")
+_SAME_KEY_S = 0.14
 
 
 def char_to_xkb_keysym(ch: str) -> int:
@@ -935,9 +940,14 @@ class WaylandPortalInputController(QObject):
             text, extra_stripped = _strip_decorative_symbols(text)
             symbols_stripped += extra_stripped
             delay_s = 0.012 if len(text) <= 240 else 0.005
+            # A calculator shows each key as pressed for a moment and drops the same key meanwhile: "499,90" became "49,0".
+            sums, pressed = len(text) <= 60 and bool(_SUM_RE.fullmatch(text)), {}
             for ch in text:
                 if cancel_event and cancel_event.is_set():
                     return {"ok": False, "verified": False, "error": "Yazma iptal edildi."}
+                if sums:
+                    time.sleep(max(0.0, pressed.get(ch, 0.0) + _SAME_KEY_S - time.monotonic()))
+                    pressed[ch] = time.monotonic()
                 self.send_keysym(char_to_xkb_keysym(ch), target_app=target_app)
                 time.sleep(delay_s)
             return {

@@ -44,13 +44,15 @@ class Engine:
                  earlier: tuple[tuple[str, str], ...] = (), ways: Ways | None = None, chains: Chains | None = None,
                  done: tuple[str, ...] = (), refused: tuple[str, ...] = (), tour: Tour | None = None,
                  tell: Callable[[str], None] = lambda text: None, typed: set[int] | None = None, work: Work | None = None,
-                 scene: Scene | None = None):
+                 scene: Scene | None = None, wrote: set[int] | None = None):
         self.scene, self._told = scene, scene.mark() if scene else 0  # the windows while the task runs; what the model has heard of them
         self.work = work  # a task the user broke into; its steps are in `done`
         self.desk, self.brain, self.earlier = desk, brain, earlier
         self.result = Result("failed", "")
         self.runner = Runner(desk, say=say, ways=ways, tour=tour, tell=tell, typed=typed)
         self.tour = tour
+        if wrote is not None:
+            self.runner.wrote = wrote
         if tour is not None:
             tour.bare = False  # what an earlier turn left open is not held against this one
         self.ways, self.chains = ways, chains
@@ -207,6 +209,7 @@ class Engine:
 
     def _run(self, task: str) -> Result:
         started = time.monotonic()
+        self.runner.request = task
         result = self.result = Result("failed", "")
         note, last, same, picture = "", "", 0, None
         behind, spent = started, {}

@@ -128,7 +128,7 @@ class Pilot:
                             ways=self._ways(), chains=self._chains(),
                             done=before or (self.left.steps if self.left else ()),
                             refused=(*work.refusals, *(self.left.refusals if self.left else ())), work=work if goes_on else None,
-                            tour=self.tour, tell=self._tell, typed=self._typed())
+                            tour=self.tour, tell=self._tell, typed=self._typed(), wrote=self._wrote())
             engine.runner.steps = work.steps
             try:
                 with scene:
@@ -191,6 +191,15 @@ class Pilot:
             windows = set()
             agent.motor_typed = self.request.conversation_id, windows
         windows |= getattr(agent.desktop_backend, "typed_windows", None) or set()  # by the first engine
+        return windows
+
+    def _wrote(self) -> set[int]:
+        """The windows whose text this chat wrote itself."""
+        agent = self.runtime._agent
+        chat, windows = getattr(agent, "motor_wrote", None) or ("", set())
+        if chat != self.request.conversation_id:
+            windows = set()
+            agent.motor_wrote = self.request.conversation_id, windows
         return windows
 
     def _ways(self) -> Ways | None:

@@ -417,6 +417,19 @@ class GateDesk:
         """The window is not as it was at the mark, now and without waiting: what was read then may stand elsewhere."""
         return self._moved(mark, _CELLS) or self._other_window()
 
+    def spread(self, mark) -> int:
+        """How many pixels from top to bottom changed since the mark: one line, or a whole page that is now selected."""
+        import numpy as np
+        stream = self._stream()
+        frame = stream.latest_change() if stream is not None and mark is not None else None
+        size = getattr(self.backend.portal_input, "_stream_size", None)
+        if frame is None or not size:
+            return 0
+        w, h = stream.change_size
+        old, new = (np.frombuffer(d, np.uint8).reshape(h, w).astype(np.int16) for d in (mark[1], frame[2]))
+        rows = np.flatnonzero((np.abs(new - old) > 12).sum(axis=1) >= 2)
+        return round((rows[-1] - rows[0] + 1) * size[1] / h) if len(rows) else 0
+
     def written(self, front: Reading, mark) -> list[str]:
         """The lines that stand now where something changed since the mark: what a field really holds after typing."""
         import numpy as np

@@ -184,6 +184,15 @@ class WireTest(unittest.TestCase):
         self.assertTrue(all(w.closed for w in FakeWire.made))
 
 
+class NumberRuleTest(unittest.TestCase):
+    def test_the_decimal_sign_is_that_of_this_computer(self):
+        from unittest import mock
+        from yaver_linux.motor import brain
+        for sign, name in ((",", "comma"), (".", "point")):
+            with mock.patch("PySide6.QtCore.QLocale.system", return_value=mock.Mock(decimalPoint=lambda sign=sign: sign)):
+                self.assertIn(f"decimal {name}: 12{sign}5", brain._number_rule())
+
+
 class FrameTest(unittest.TestCase):
     def test_messages_of_every_length_arrive_whole_and_masked(self):
         import io
