@@ -42,6 +42,14 @@ class CodexTest(unittest.TestCase):
         self.codex._quota(snapshot(100))
         self.assertFalse(self.spent())
 
+    def test_a_notice_without_the_verdict_asks_for_it(self):
+        asked = []
+        self.codex._request = lambda method, *_a, **_k: asked.append(method)
+        self.codex._dispatch({"method": "account/rateLimits/updated", "params": {"rateLimits": snapshot(100)["rateLimits"]}})
+        self.assertEqual((asked, self.spent()), (["account/rateLimits/read"], False))
+        self.codex._dispatch({"method": "account/rateLimits/updated", "params": {"rateLimits": snapshot(100, reached="rate_limit_reached")["rateLimits"]}})
+        self.assertTrue(self.spent())
+
     def test_what_the_server_forbids_is_a_wall(self):
         for data in (snapshot(100, allowed=False), snapshot(97, reached="rate_limit_reached"), snapshot(100, allowed=None)):
             self.codex._quota(snapshot(10))

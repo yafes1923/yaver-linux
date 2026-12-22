@@ -1116,7 +1116,12 @@ class CodexProvider(ChatProvider):
         elif method == "account/rateLimits/updated":
             rl = params.get("rateLimits") if isinstance(params, dict) else None
             if isinstance(rl, dict) and (isinstance(rl.get("primary"), dict) or isinstance(rl.get("secondary"), dict)):
-                self._quota(params)
+                full = any(isinstance(used := (rl.get(k) or {}).get("usedPercent"), (int, float)) and used >= 100 for k in ("primary", "secondary"))
+                if full and "ordinaryUsageAllowed" not in params and rl.get("rateLimitReachedType") != "rate_limit_reached":
+                    # A notice after each turn that says 100 % but not whether usage is still allowed: only the full answer does.
+                    self._request("account/rateLimits/read", {}, self._quota, optional=True)
+                else:
+                    self._quota(params)
         elif method == "item/agentMessage/delta" and self.busy:
             chunk = params.get("delta", "")
             if not isinstance(chunk,str):
