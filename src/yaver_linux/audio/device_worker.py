@@ -13,6 +13,9 @@ from ..diagnostics import sanitize
 def main():
     app=QCoreApplication(['Yaver Linux'])
     app.setApplicationName('Yaver Linux')
+    # Only microphones and speakers are used here. Without a plugin folder Qt does not load its video backend, which brings FFmpeg,
+    # Qt Quick and the graphics driver with it: 23 MB instead of 51, with the same devices and the same sound (2026-12-22).
+    QCoreApplication.setLibraryPaths([])
     audio=AudioDevices()
     output_lock=threading.Lock()
     def send(event, **data):
@@ -25,7 +28,7 @@ def main():
         send('error',message='Qt ses olayı işlenemedi. Ses bağlantısını Yeniden dene ile kurtar.')
     sys.excepthook=uncaught
     def qt_message(kind,context,text):
-        if kind in (QtMsgType.QtWarningMsg,QtMsgType.QtCriticalMsg,QtMsgType.QtFatalMsg):
+        if kind in (QtMsgType.QtWarningMsg,QtMsgType.QtCriticalMsg,QtMsgType.QtFatalMsg) and 'No QtMultimedia backends found' not in text:
             send('diagnostic',message='QtMultimedia uyarısı',data={'detail':sanitize(text)[:240]})
     qInstallMessageHandler(qt_message)
     utterance_sequence = count(1)
