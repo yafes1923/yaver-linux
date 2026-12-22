@@ -16,7 +16,7 @@ import re
 from typing import Any
 
 from ..plain_turkish import capitalize_tr, humanize_capability, humanize_error, humanize_error_category, strip_technical_jargon
-from .procedures import build_safe_procedure_template, shorter_way
+from .procedures import build_safe_procedure_template, only_screen_steps, shorter_way, teaches_nothing
 from .store import LearningStore
 from .turkish_nlp import normalize_turkish_text, strip_internal_prompt_context, turkish_light_stem
 
@@ -318,8 +318,8 @@ class LearningDistiller:
                 if t.get("ok", True) and not t.get("read_only")
             ) if h and h != "ilgili işlem"
         ))[:5]
-        if not steps:
-            return None
+        if not steps or not keys:
+            return None  # "open it, click, type" is how every app is used
         body = f"{app} görevinde doğrulanan yol: {' → '.join(steps)}. "
         if keys:
             body += (f"Bu uygulamada kullanılan klavye kısayolları sırasıyla: {', '.join(keys)}; uygunsa "
@@ -338,6 +338,17 @@ class LearningDistiller:
             status="active" if own else "candidate",
             alpha_delta=1.0,
             episode_id=episode_id,
+        )
+
+    def _learn_place(self, ep: EpisodeInput, episode_id: str) -> dict[str, Any] | None:
+        from .places import place_lesson, worked_page
+        page = worked_page(ep.tool_chain, strip_internal_prompt_context(ep.goal_signature))
+        if not page:
+            return None
+        return self.store.upsert_lesson(
+            kind="working_method", **place_lesson(page), alternative_tr="desktop.open_url",
+            source_origin="verified_episode", provider_origin="shared", trust_tier="verified_auto", status="active",
+            alpha_delta=1.0, half_life_days=120.0, episode_id=episode_id,
         )
 
     def ingest_turn(self, ep: EpisodeInput) -> dict[str, Any]:
@@ -438,6 +449,11 @@ class LearningDistiller:
                 created_ids.append(str(app_res["id"]))
             elif app_res.get("quarantined"):
                 quarantined_ids.append(str(app_res["id"]))
+
+        # 3c. The page this work was done on, so the next similar task starts there instead of searching for it.
+        place_res = self._learn_place(ep, episode_id)
+        if place_res is not None and place_res.get("ok"):
+            created_ids.append(str(place_res["id"]))
 
         # 4. Recovered success: learn exact failed method -> root cause -> verified working alternative
         if ep.outcome_class == "recovered_success" and ep.superseded_failures:
@@ -589,7 +605,7 @@ class LearningDistiller:
                 # Never promote a slow/bloated multi-round or patch-storm turn as an active "fast method";
                 # extract only a concise efficiency note as a candidate so the slow path is not imitated.
                 eff_tip = shorter_way(verified_tools).strip()
-                if eff_tip:
+                if eff_tip and not teaches_nothing({"kind": "working_method", "lesson_tr": eff_tip}):
                     eff_scope = _clean_scope(f"efficiency:{_extract_domain_scope(ep.goal_signature, ep.domain_tags, verified_tools)}")
                     eff_res = self.store.upsert_lesson(
                         kind="working_method",
@@ -742,6 +758,9 @@ class LearningDistiller:
                         "araçlarla uygula, canlı Plasma yapılandırmasından yeniden okuyarak doğrula ve geri alma yolunu koru."
                     ) + shorter_way(verified_tools)
                 else:
+                    if only_screen_steps(unique_caps):
+                        # Looking, clicking and typing happen in every task: the order of such steps teaches nothing.
+                        return {"ok": True, "episode_id": episode_id, "lessons_created": created_ids, "quarantined": quarantined_ids}
                     if tr_tags:
                         area_str = ", ".join(tr_tags)
                         area_str = area_str[0].upper() + area_str[1:]

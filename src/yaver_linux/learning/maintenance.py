@@ -242,6 +242,8 @@ class LearningMaintenanceEngine:
                     # Keep distinct per-app scopes separate (e.g. app:kcalc vs app:dolphin) and respect version locks
                     if k_scope.startswith("app:") and d_scope.startswith("app:"):
                         continue
+                    if k_scope.startswith("place:") or d_scope.startswith("place:"):
+                        continue  # the same sentence about two pages is two facts
                     k_compat = str(keeper.get("app_version_compat") or "").strip()
                     d_compat = str(dup.get("app_version_compat") or "").strip()
                     if k_compat and d_compat and k_compat != d_compat:

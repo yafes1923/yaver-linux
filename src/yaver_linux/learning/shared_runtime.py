@@ -199,6 +199,8 @@ class SharedLearningRuntimeBridge:
         from ..agent.preference_contract import (
             _check_current_turn_override, _preference_applies_to_query, shares_topic,
         )
+        from .places import SCOPE_PREFIX, place_fits
+        from .procedures import teaches_nothing
         from .store import GENERIC_WORKFLOW_STEMS
         from .turkish_nlp import _TR_STOPWORDS, turkish_light_stem
 
@@ -229,8 +231,10 @@ class SharedLearningRuntimeBridge:
         def _scope_excluded(les: dict[str, Any]) -> bool:
             kind = str(les.get("kind") or "").strip().lower()
             scope = str(les.get("scope_key") or "").strip().casefold()
-            if scope.startswith("efficiency:"):
+            if scope.startswith("efficiency:") or teaches_nothing(les):
                 return True
+            if scope.startswith(SCOPE_PREFIX):
+                return not place_fits(les, clean_query)
             if kind == "user_correction":
                 return False
 
@@ -342,6 +346,17 @@ class SharedLearningRuntimeBridge:
             ):
                 candidates_by_id[mid] = method
 
+        # The page where this kind of work was done before: at most one, and only when the same site is named again.
+        try:
+            places = self.store.list_place_lessons()
+        except Exception:
+            places = []
+        fitting = [row for row in places if not _scope_excluded(row)]
+        for row in places:
+            candidates_by_id.pop(str(row.get("id") or ""), None)
+        if fitting:
+            candidates_by_id[str(fitting[0]["id"])] = fitting[0]
+
         # Allow verified `alternative_strategy` lessons matching the query's active tool family.
         if active_families:
             try:
@@ -355,7 +370,7 @@ class SharedLearningRuntimeBridge:
                     if any(ascope.startswith(fam) for fam in active_families):
                         candidates_by_id[aid] = alt
 
-        def _lesson_rank(les: dict[str, Any]) -> tuple[int, int, int, int, float]:
+        def _lesson_rank(les: dict[str, Any]) -> tuple[int, int, int, int, int, float]:
             kind = str(les.get("kind") or "")
             scope = str(les.get("scope_key") or "").casefold()
             body = str(les.get("lesson_tr") or "")
@@ -382,7 +397,7 @@ class SharedLearningRuntimeBridge:
             conf = float(les.get("confidence") or 0.5)
             # Prefer user_correction, then scope-aligned working_methods with shorter_way, then topic overlap & confidence.
             kind_weight = 2 if kind == "working_method" else (1 if kind == "alternative_strategy" else 0)
-            return (is_uc, scope_match, has_shorter, kind_weight + topic_overlap, conf)
+            return (is_uc, int(scope.startswith(SCOPE_PREFIX)), scope_match, has_shorter, kind_weight + topic_overlap, conf)
 
         lessons = sorted(candidates_by_id.values(), key=_lesson_rank, reverse=True)
         if not settings["cross_provider_sync"]:
@@ -574,6 +589,8 @@ class SharedLearningRuntimeBridge:
         """Derive one learning result from the terminal turn and host tool evidence."""
         from ..agent.operational_memory import classify_failure
         from ..agent.turn_outcome import assess_turn_outcome, failed_observation
+        from .places import clean_address
+        from .procedures import user_stepped_in
 
         if not self.store.get_settings()["enabled"]:
             self._previous_turn = None
@@ -646,6 +663,8 @@ class SharedLearningRuntimeBridge:
             if r.ok or r.denied:
                 continue
             reason = str(r.data.get("error") or r.summary_tr)
+            if r.data.get("user_takeover") or r.data.get("cancelled") or user_stepped_in(reason):
+                continue
             diagnosis = classify_failure(capability=r.capability, error=reason)
             verdict = self.store.guard.inspect_text(reason, max_len=160)
             failures.append({
@@ -690,6 +709,10 @@ class SharedLearningRuntimeBridge:
                     "cap": r.capability, "ok": r.ok, "verified": r in verified, "read_only": read_only(r.capability),
                     **({"hover_changed": r.data.get("hover_changed") is True}
                        if r in verified and r.capability == "desktop.hover" else {}),
+                    **({"url": page} if r.ok and r.capability in ("desktop.open_url", "browser.navigate")
+                       and (page := clean_address(r.data.get("url"))) else {}),
+                    **({"typed": True} if r.ok and r.capability == "desktop.run_batch"
+                       and re.search(r"\b(?:type_text|set_value|paste_image)\(ok\)", str(r.summary_tr)) else {}),
                     **({"app_name": str(r.data.get("app_name") or "")[:60]}
                        if r.ok and r.capability == "desktop.launch_app" else {}),
                     **({"key": str(r.data.get("key") or "")[:40]}

@@ -424,6 +424,9 @@ def obsolete_method(text: str) -> bool:
 def _lesson_is_relevant(topic_stems: set[str], lesson_stems: set[str], item: dict[str, Any]) -> bool:
     if item.get("kind") in ("working_method", "app_limitation") and obsolete_method(str(item.get("lesson_tr") or "")):
         return False
+    from .procedures import teaches_nothing
+    if teaches_nothing(item):
+        return False
     shared: set[str] = set()
     for s in sorted(topic_stems & lesson_stems, key=len):  # "seviye"/"seviyesi" count once
         if not any(s.startswith(p) for p in shared):
@@ -2152,6 +2155,14 @@ class LearningStore:
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
             return [self._row_to_lesson(r, now_ts=now) for r in rows]
+
+    def list_place_lessons(self) -> list[dict[str, Any]]:
+        """Active "worked on this page" lessons, the most often confirmed first."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM learned_lessons WHERE status='active' AND scope_key LIKE 'place:%' "
+                "ORDER BY alpha - beta DESC, updated_at DESC LIMIT 60").fetchall()
+        return [self._row_to_lesson(r) for r in rows]
 
     def search_lessons(
         self,

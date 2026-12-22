@@ -7,6 +7,7 @@ on real history, so only task-specific steps count here.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Iterable
 
 MIN_SUPPORT = 3  # separate turns before a repeated path becomes a new skill
@@ -24,6 +25,42 @@ _GENERIC_STEPS = frozenset({
 
 def is_generic(capability: str) -> bool:
     return capability.startswith(_GENERIC_PREFIXES) or capability in _GENERIC_STEPS
+
+
+# Advice the base instructions already give for every task; alone it is no lesson.
+_ALWAYS_TOLD = ("birbirini beklemeyen okumaları", "planı yalnız başta ve bitişte")
+_USER_STEPPED_IN_RE = re.compile(
+    r"(?i)kullanıcı onaylamadan önce yeni bir şey yazdı|kullanıcı (?:devraldı|araya girdi|işlemi iptal etti)|farenin denetimi sende")
+
+
+def user_stepped_in(reason: str) -> bool:
+    """The owner took over or changed the request: nothing was wrong with the step itself."""
+    return bool(_USER_STEPPED_IN_RE.search(str(reason or "")))
+
+
+def teaches_nothing(lesson: dict[str, Any]) -> bool:
+    """True for a stored method that could not make the next task shorter: it only lists ordinary screen steps, repeats a
+    general rule, offers a tool as the alternative to itself, or mistakes the owner stepping in for a failure."""
+    if str(lesson.get("kind") or "") not in ("working_method", "alternative_strategy") or lesson.get("pinned") or lesson.get("protected"):
+        return False
+    scope, body = str(lesson.get("scope_key") or ""), str(lesson.get("lesson_tr") or "")
+    if user_stepped_in(body):
+        return True
+    if lesson.get("kind") == "alternative_strategy":
+        failed, _, other = scope.partition("->")
+        return bool(other) and failed == other and "aynı aracı bir kez daha kullan" not in body
+    if body.startswith("Daha kısa yol:"):
+        tips = [t.strip(" .") for t in body.removeprefix("Daha kısa yol:").split(";")]
+        return all(not t or t.startswith(_ALWAYS_TOLD) for t in tips)
+    if "görevinde doğrulanan adım sırası:" in body:
+        steps = [c for c in (scope.partition(":")[2], str(lesson.get("alternative_tr") or "")) if "." in c]
+        return bool(steps) and only_screen_steps(steps)
+    return scope.startswith("app:") and "görevinde doğrulanan yol:" in body and "kısayolları sırasıyla" not in body
+
+
+def only_screen_steps(caps: Iterable[str]) -> bool:
+    """Looking, pointing, typing and planning are part of every task."""
+    return all(c.startswith(("desktop.", "interaction.", "task.", "tasks.", "agent.", "yaver.", "memory.", "learning.")) for c in caps)
 
 
 def verified_caps(chain: Iterable[Any]) -> list[str]:

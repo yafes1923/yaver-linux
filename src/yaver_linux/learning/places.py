@@ -1,0 +1,96 @@
+"""Remember the page where a kind of work was really done, so the next similar task starts there.
+
+A finished forum post used to teach "open an app, click, type", which helps nobody, while finding the right section cost
+half a minute every time. The address is kept only when the user named the site in the request, Yaver itself opened the page
+and then worked in it, and the turn was verified. It is advice: the page is looked at again before anything is entered."""
+from __future__ import annotations
+
+import re
+from typing import Any
+from urllib.parse import unquote, urlsplit
+
+from .turkish_nlp import normalize_turkish_text
+
+SCOPE_PREFIX = "place:"
+_WORK = frozenset({"desktop.type_text", "desktop.set_value", "desktop.paste_image", "desktop.file_dialog_select",
+                   "browser.fill_input", "browser.upload_file", "interaction.enter_text"})
+_OPENS = frozenset({"desktop.open_url", "browser.navigate"})
+# Ids, tokens and one-off pages say something about one visit, not about where this kind of work is done.
+_ONE_OFF_RE = re.compile(r"(?i)[0-9a-f]{16,}|[A-Za-z0-9_-]{28,}|\d{7,}|token|session|auth|login|giris|reset|invite")
+_SKIP_WORDS = frozenset({"www", "com", "org", "net", "html", "php", "index", "http", "https"})
+
+# Every section of a site has these in its address, so they do not tell one section from another.
+_ANY_SECTION_RE = re.compile(r"(?:bolum|forum|kategori|konu|baslik|post|thread|topic|submit|yeni|new|create|olustur|sosyal|community|user)")
+
+
+def _words(text: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]{3,}", normalize_turkish_text(text)))
+
+
+def site_name(url: str) -> str:
+    """'https://old.reddit.com/r/x' -> 'reddit'."""
+    labels = [p for p in (urlsplit(url).hostname or "").casefold().split(".") if p not in ("www", "m", "old")]
+    return max(labels[:-1], key=len, default="") if len(labels) > 1 else ""
+
+
+def named_site(request: str, url: str) -> bool:
+    names = re.findall(r"[a-z0-9]+", normalize_turkish_text(site_name(url)))
+    asked = re.findall(r"[a-z0-9]+", normalize_turkish_text(request))
+    return len("".join(names)) >= 4 and any(
+        asked[i + len(names) - 1].startswith(names[-1]) and asked[i:i + len(names) - 1] == names[:-1]
+        for i in range(len(asked) - len(names) + 1))
+
+
+def clean_address(url: str) -> str:
+    """The page without query and fragment, or "" when it is not a page worth returning to."""
+    try:
+        parts = urlsplit(str(url or "").strip())
+        port = parts.port
+    except ValueError:
+        return ""
+    path = parts.path.rstrip("/")
+    if parts.scheme != "https" or not parts.hostname or parts.username or parts.password or port not in (None, 443):
+        return ""
+    if len(path) < 2 or len(path) > 120 or _ONE_OFF_RE.search(unquote(path)):
+        return ""
+    return f"https://{parts.hostname}{path}"
+
+
+def worked_page(chain: list[dict[str, Any]], request: str) -> str:
+    """The page opened by Yaver on the site the user named, in which it then entered something."""
+    page = found = ""
+    for step in chain or []:
+        if not isinstance(step, dict) or not step.get("ok", True):
+            continue
+        cap = str(step.get("cap") or step.get("capability") or "")
+        if cap in _OPENS:
+            page = clean_address(step.get("url") or "")
+        elif page and (cap in _WORK or (cap == "desktop.run_batch" and step.get("typed"))):
+            found = page
+    return found if found and named_site(request, found) else ""
+
+
+def place_lesson(url: str) -> dict[str, str]:
+    parts = urlsplit(url)
+    words = [w for w in re.findall(r"[^\W_]{3,}", unquote(parts.path)) if w.casefold() not in _SKIP_WORDS and not w.isdigit()]
+    site = site_name(url)
+    label = " › ".join([site, *words[-3:]])
+    return {
+        "scope_key": f"{SCOPE_PREFIX}{parts.hostname}{parts.path}"[:96],
+        "title_tr": f"Çalışılan sayfa: {label}"[:120],
+        "lesson_tr": (f"Doğrudan aç: {url} (benzer iş daha önce burada tamamlandı). Açılan sayfa istenen yer değilse "
+                      "adresi bırak, olağan yoldan bul."),
+    }
+
+
+def place_fits(lesson: dict[str, Any], request: str) -> bool:
+    """The site must be named again, and the request must share a word with the page's own path or name no other page."""
+    scope = str(lesson.get("scope_key") or "")
+    if not scope.startswith(SCOPE_PREFIX):
+        return False
+    url = "https://" + scope[len(SCOPE_PREFIX):]
+    if not named_site(request, url):
+        return False
+    path = {w for w in _words(unquote(urlsplit(url).path)) if w not in _SKIP_WORDS and not _ANY_SECTION_RE.match(w)}
+    asked = _words(request)
+    return any(a.startswith(p[:6]) or p.startswith(a[:6]) for p in path for a in asked if min(len(p), len(a)) >= 5)
