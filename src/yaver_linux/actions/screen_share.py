@@ -20,8 +20,9 @@ import os
 import re
 import subprocess
 import threading
+import time
 import uuid
-from PySide6.QtCore import QThread, Signal, Slot
+from PySide6.QtCore import QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QGuiApplication, QImage
 from PySide6.QtQuick import QQuickImageProvider
 
@@ -142,6 +143,9 @@ class FramePreviewProvider(QQuickImageProvider):
         return image
 
 
+BACKEND = 'org.freedesktop.impl.portal.desktop.kde'
+
+
 class ScreenCastTransport(QtPortalTransport):
     """ScreenCast and unified RemoteDesktop transport with separate restore records."""
 
@@ -158,6 +162,15 @@ class ScreenCastTransport(QtPortalTransport):
             self.SERVICE, self.bus, QDBusServiceWatcher.WatchForOwnerChange, self,
         )
         self._portal_watcher.serviceOwnerChanged.connect(self._portal_owner_changed)
+        self.lost_callback = None
+        self._backend_watcher = QDBusServiceWatcher(BACKEND, self.bus, QDBusServiceWatcher.WatchForOwnerChange, self)
+        self._backend_watcher.serviceOwnerChanged.connect(self._backend_owner_changed)
+
+    def _backend_owner_changed(self, _service, old_owner, new_owner):
+        """KDE's part of the portal ended or crashed. The session is dead with it, but nobody sends "Closed": without this every
+        look at the screen waited half a minute for frames that never came (2026-12-22)."""
+        if old_owner and old_owner != new_owner and old_owner == self._backend_owner and self.lost_callback:
+            self.lost_callback()
 
     def _portal_owner_changed(self, _service, old_owner, new_owner):
         if old_owner and old_owner != new_owner and self.lock_callback:
@@ -528,6 +541,7 @@ class ScreenShareSession(PortalSession):
         self.last_frame_ts = 0.0
         self.last_frame_error = ''
         self.last_recovery_detail = ''
+        self._restored_at = float('-inf')
         self._recover_lock = threading.Lock()
         self._warmReady.connect(self._on_warm_ready)
 
@@ -546,6 +560,7 @@ class ScreenShareSession(PortalSession):
                               'tek kullanımlık izin anahtarı tükenmesin diye ikinci paylaşım başlatılmadı.')
         if self.transport is None:
             self.transport = ScreenCastTransport(self, self.restore_store)
+            self.transport.lost_callback = self._backend_lost
         monitor = str(monitor_name or '')
         same_scope = mode == self._requested_mode and (not monitor or monitor == self._selected_monitor)
         if same_scope and not self.control_revoked:
@@ -596,6 +611,28 @@ class ScreenShareSession(PortalSession):
             self.timer.stop()
             self.status = 'Ekran paylaşımı izni bekleniyor'
             self.changed.emit()
+
+    def _backend_lost(self):
+        """End the dead session and, once, take it up again with the permission the owner saved. Without one nothing is asked here."""
+        if not (self.active or self.pending):
+            return
+        mode, monitor, now = self._requested_mode, self._selected_monitor, time.monotonic()
+        again = (self.active and not self.locked and not self.control_revoked and now - self._restored_at > 60
+                 and self.has_saved_restore_token(mode))
+        self.stop()
+        self.status = 'KDE ekran paylaşımı hizmeti yeniden başladı' + ('; kayıtlı izinle yeniden bağlanılıyor…' if again else '.')
+        self.changed.emit()
+        logger.warning('KDE portal arka ucu yeniden başladı; ekran oturumu kapatıldı (yeniden bağlanma: %s).', again)
+        if again:
+            self._restored_at, epoch = now, self.generation
+            QTimer.singleShot(800, lambda: self._take_up_again(epoch, mode, monitor))
+
+    def _take_up_again(self, epoch, mode, monitor):
+        if self.generation == epoch and not (self.active or self.pending or self.control_revoked):
+            try:
+                self.request(mode, True, monitor_name=monitor)
+            except PolicyError as exc:
+                logger.warning('Ekran oturumu yeniden açılamadı: %s', exc)
 
     def _opened(self, epoch, data):
         if epoch != self.generation or not self.pending:
