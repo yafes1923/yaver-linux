@@ -2364,6 +2364,13 @@ class SystemOpsService:
             }
 
         # smart_nvme
+        if not any(Path("/dev").glob("nvme[0-9]n[0-9]")) and not any(Path("/dev").glob("sd[a-z]")):
+            from ..ssd_health import evaluate_ssd_device
+            from ..system_info import read_emmc_health
+            if chips := read_emmc_health():
+                views = [evaluate_ssd_device(d) for d in chips]
+                return {"ok": True, "verified": any(d["smart_available"] for d in chips), "target": "smart_nvme", "drives": chips,
+                        "summary": "Bu bilgisayarda SMART destekleyen disk yok; yönetici izni gerekmedi. " + " ".join(v["spoken_tr"] for v in views)}
         if not Path("/usr/bin/smartctl").is_file():
             return {"ok": False, "verified": False, "error": "smartctl bu sistemde kurulu değil."}
         dev_candidates = sorted(Path("/dev").glob("nvme[0-9]n[0-9]")) or sorted(Path("/dev").glob("sd[a-z]"))
@@ -3580,9 +3587,11 @@ class SystemOpsService:
                 head += f", NVMe {d['nvme_revision']}"
             head += ")"
             lines.append(head)
-            lines.append(f"  SSD Sağlık Durumu: {ev['status_tr']}" + (f" ({'; '.join(ev['reasons_tr'])})" if ev["reasons_tr"] and ev["status_tr"] != "Sağlıklı" else ""))
+            lines.append(f"  {ev['noun_tr']} Sağlık Durumu: {ev['status_tr']}" + (f" ({'; '.join(ev['reasons_tr'])})" if ev["reasons_tr"] and ev["status_tr"] != "Sağlıklı" else ""))
             if d.get("smart_available"):
                 metrics: list[str] = []
+                if d.get("kind") == "emmc":
+                    metrics += [ev["wear_text_tr"], f"Yedek blok: {ev['metrics'].get('spare_tr') or 'bildirilmiyor'}"]
                 if d.get("wear_percentage_used") is not None:
                     metrics.append(f"Tahmini aşınma: %{d['wear_percentage_used']}")
                 if d.get("available_spare_pct") is not None:
@@ -3614,6 +3623,8 @@ class SystemOpsService:
                     fresh_s = "güncel" if ev["fresh"] else "eski"
                     metrics.append(f"Son SMART okuma: {ts_iso} ({fresh_s})")
                 lines.append("  Doğrulanmış SMART metrikleri: " + (" · ".join(metrics) or "temel SMART etkin"))
+            elif d.get("kind") in ("emmc", "sd"):
+                lines.append(f"  {d.get('uncertainty')}")
             else:
                 lines.append("  SMART durumu: Doğrulanamadı (ayrıcalıksız UDisks2 üzerinden SMART verisi alınamadı).")
             unavail = list(d.get("unavailable_privileged_fields") or [])

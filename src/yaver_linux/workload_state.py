@@ -168,12 +168,21 @@ def read_gpu_busy_percent(*, force: bool = False) -> int:
     return peak
 
 
+def low_memory_mib(total_mib: float | None) -> float:
+    """Less than this available counts as short of memory. A fixed 2560 MiB was more than a 3 GB computer ever has free, so its
+    learning upkeep and deep scans were put off for ever."""
+    return min(2560.0, 0.18 * total_mib) if total_mib else 2560.0
+
+
 def read_memory_pressure() -> dict[str, Any]:
     """Read Linux MemAvailable (MiB) and PSI memory.some.avg10 without spawning subprocesses."""
     mem_avail_mib: float | None = None
+    total_mib = 0.0
     psi_some_avg10: float | None = None
     try:
         for line in Path("/proc/meminfo").read_text(encoding="ascii", errors="ignore").splitlines()[:16]:
+            if line.startswith("MemTotal:"):
+                total_mib = int(line.split()[1]) / 1024.0
             if line.startswith("MemAvailable:"):
                 parts = line.split()
                 if len(parts) >= 2:
@@ -192,7 +201,7 @@ def read_memory_pressure() -> dict[str, Any]:
     except (OSError, ValueError):
         pass
     pressure = bool(
-        (mem_avail_mib is not None and mem_avail_mib < 2560.0)
+        (mem_avail_mib is not None and mem_avail_mib < low_memory_mib(total_mib))
         or (psi_some_avg10 is not None and psi_some_avg10 >= 8.0)
     )
     return {

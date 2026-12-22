@@ -147,7 +147,8 @@ class TelemetryReader:
             for item in temperatures:
                 if item.get("name") == driver and item.get("label") == label:
                     return item["value"]
-        return None
+        from .system_info import cpu_zone_temp
+        return cpu_zone_temp(self.sysroot / "class/thermal")
 
     @staticmethod
     def _valid_busy(value: float | None) -> bool:

@@ -162,6 +162,10 @@ def evaluate_ssd_device(
             metrics={},
         )
 
+    if device.get("kind") in ("emmc", "sd"):
+        return _evaluate_emmc(device, now_ts=now_ts, stale_after_s=stale_after_s)
+    noun = "Sabit disk" if device.get("kind") == "hdd" else "SSD"
+
     # Extract all available SMART indicators uniformly across UDisks2 & smartctl formats
     wear_pct = _to_int(
         device["percentage_used"]
@@ -255,9 +259,9 @@ def evaluate_ssd_device(
         critical_reasons.append(f"SMART kendi kendine test (self-test) başarısız ({selftest})")
     if temp_c is not None:
         if temp_c >= temp_crit_c:
-            critical_reasons.append(f"SSD sıcaklığı kritik düzeyde ({temp_c:.1f} °C)")
+            critical_reasons.append(f"{noun} sıcaklığı kritik düzeyde ({temp_c:.1f} °C)")
         elif temp_c >= temp_warn_c:
-            attention_reasons.append(f"SSD sıcaklığı yüksek ({temp_c:.1f} °C)")
+            attention_reasons.append(f"{noun} sıcaklığı yüksek ({temp_c:.1f} °C)")
     if crit_temp_time is not None and crit_temp_time > 0:
         critical_reasons.append(f"Kritik sıcaklık süresi kaydedilmiş ({crit_temp_time} dk)")
     if bad_sectors is not None and bad_sectors > 0:
@@ -294,6 +298,7 @@ def evaluate_ssd_device(
         status = STATUS_HEALTHY
 
     metrics = {
+        "kind": str(device.get("kind") or ""),
         "model": str(device.get("model") or device.get("model_name") or "").strip(),
         "device": str(device.get("device") or device.get("interface") or "").strip(),
         "passed": passed,
@@ -331,6 +336,36 @@ def evaluate_ssd_device(
     )
 
 
+def _evaluate_emmc(device: dict[str, Any], *, now_ts: float, stale_after_s: float) -> dict[str, Any]:
+    """eMMC reports its wear in steps of ten percent and whether its spare blocks run out; nothing else, and no SMART."""
+    step, eol = _to_int(device.get("wear_step")), _to_int(device.get("pre_eol"))
+    measured = _parse_measured_epoch(device)
+    age_s = (now_ts - measured) if measured is not None else None
+    stale = bool(age_s is not None and (age_s > stale_after_s or age_s < -300.0))
+    wear = "" if not step else "%100 üzeri (öngörülen ömür doldu)" if step >= 11 else f"%{(step - 1) * 10}–{step * 10}"
+    critical, attention, unverified = [], [], []
+    if step and step >= 11:
+        critical.append("eMMC öngörülen ömrünü doldurmuş")
+    elif step and step >= 9:
+        attention.append(f"{WEAR_LABEL_TR} yüksek düzeyde ({wear})")
+    if eol == 3:
+        critical.append("Yedek blokların %90'ı kullanılmış")
+    elif eol == 2:
+        attention.append("Yedek blokların %80'i kullanılmış")
+    if not step and eol is None:
+        unverified.append(str(device.get("uncertainty") or "eMMC aşınma kaydı okunamadı"))
+    elif stale:
+        unverified.append(f"Ölçüm güncel değil ({_format_age_tr(age_s)})")
+    status = (STATUS_CRITICAL if critical else STATUS_UNVERIFIED if unverified else STATUS_ATTENTION if attention else STATUS_HEALTHY)
+    return _build_result(
+        status=status, wear_pct=None, critical_reasons=critical, attention_reasons=attention, unverified_reasons=unverified,
+        fresh=measured is not None and not stale and not unverified, stale=stale, age_s=age_s, measured_epoch=measured,
+        metrics={"kind": device.get("kind"), "model": str(device.get("model") or ""), "device": str(device.get("device") or ""),
+                 "wear_range_tr": wear, "source": str(device.get("source") or ""), "health_gap": str(device.get("health_gap") or ""),
+                 "spare_tr": {1: "Normal", 2: "%80'i kullanılmış", 3: "%90'ı kullanılmış"}.get(eol, "")},
+    )
+
+
 def _build_result(
     *,
     status: str,
@@ -346,7 +381,9 @@ def _build_result(
 ) -> dict[str, Any]:
     status_tr = STATUS_LABELS_TR[status]
     card_status = STATUS_CARD_MAP[status]
-    wear_text_tr = f"{WEAR_LABEL_TR}: %{wear_pct}" if wear_pct is not None else f"{WEAR_LABEL_TR}: doğrulanamadı"
+    wear_range = str(metrics.get("wear_range_tr") or "")
+    wear_text_tr = f"{WEAR_LABEL_TR}: " + (f"%{wear_pct}" if wear_pct is not None else wear_range or "doğrulanamadı")
+    noun = {"emmc": "eMMC", "sd": "SD kart", "hdd": "Sabit disk"}.get(str(metrics.get("kind") or ""), "SSD")
     measured_at_tr = _format_epoch_tr(measured_epoch)
     age_tr = _format_age_tr(age_s)
 
@@ -358,7 +395,7 @@ def _build_result(
         reasons = critical_reasons + attention_reasons
         subtitle_tr = reasons[0] if reasons else "Kritik SMART sağlık bulgusu saptandı"
         spoken_tr = (
-            f"SSD sağlığı: {status_tr}. {subtitle_tr}. "
+            f"{noun} sağlığı: {status_tr}. {subtitle_tr}. "
             + (f"{WEAR_LABEL_TR} yüzde {wear_pct}. " if wear_pct is not None else "")
             + "Önemli verilerinizi harici bir ortama yedeklemeniz önerilir."
         )
@@ -366,7 +403,7 @@ def _build_result(
         reasons = attention_reasons
         subtitle_tr = f"{wear_text_tr} · {reasons[0]}" if reasons else wear_text_tr
         spoken_tr = (
-            f"SSD sağlığı: {status_tr}. "
+            f"{noun} sağlığı: {status_tr}. "
             + (f"{reasons[0]}. " if reasons else "")
             + (f"{WEAR_LABEL_TR} yüzde {wear_pct}." if wear_pct is not None else "")
         ).strip()
@@ -379,7 +416,7 @@ def _build_result(
         else:
             subtitle_tr = "SMART verisi doğrulanamadı"
         spoken_tr = (
-            f"SSD sağlığı: {status_tr}. "
+            f"{noun} sağlığı: {status_tr}. "
             + (f"{reasons[0]}." if reasons else "Güncel SMART verisi okunamadığı için sağlıklı olduğu iddia edilemiyor.")
         )
     else:
@@ -389,8 +426,8 @@ def _build_result(
             sub_parts.append(f"Medya hatası: {media_errs}")
         subtitle_tr = " · ".join(sub_parts)
         spoken_tr = (
-            f"SSD sağlığı: {status_tr}. "
-            + (f"{WEAR_LABEL_TR} yüzde {wear_pct}" if wear_pct is not None else "Tüm SMART göstergeleri normal")
+            f"{noun} sağlığı: {status_tr}. "
+            + (f"{WEAR_LABEL_TR} yüzde {wear_pct}" if wear_pct is not None else f"{WEAR_LABEL_TR} {wear_range}" if wear_range else "Tüm SMART göstergeleri normal")
             + (f", medya hatası {media_errs}" if media_errs is not None else "")
             + (f", yedek blok yüzde {spare}" if spare is not None else "")
             + "."
@@ -398,6 +435,7 @@ def _build_result(
 
     return {
         "status": status,
+        "noun_tr": noun,
         "status_tr": status_tr,
         "card_status": card_status,
         "headline_tr": status_tr,

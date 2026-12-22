@@ -500,7 +500,7 @@ Item {
     }
     function fallbackHealthCards() {
         return [
-            { id: "storage", title: "SSD ve Depolama Sağlığı", icon: "disk", status: "inactive", status_tr: "Bekliyor", headline: "—", subtitle: "Disk sağlığı kontrol ediliyor", summary_tr: "SSD sağlığı, tahmini aşınma, SMART hataları ve disk gecikmesi.", details: [], action_key: "smart_polkit", action_label: "Tam SMART Oku (Polkit)" },
+            { id: "storage", title: "Depolama Sağlığı", icon: "disk", status: "inactive", status_tr: "Bekliyor", headline: "—", subtitle: "Disk sağlığı kontrol ediliyor", summary_tr: "Disk sağlığı, tahmini aşınma, SMART hataları ve disk gecikmesi.", details: [], action_key: "smart_polkit", action_label: "Tam SMART Oku (Polkit)" },
             { id: "thermal", title: "Sıcaklık ve Soğutma", icon: "thermometer", status: "inactive", status_tr: "Bekliyor", headline: "—", subtitle: "Sensörler okunuyor", summary_tr: "Aşırı ısınma ve soğutma durumu.", details: [] },
             { id: "hardware_errors", title: "Donanım ve Sürücü Hataları", icon: "driver", status: "inactive", status_tr: "Bekliyor", headline: "—", subtitle: "Günlükler inceleniyor", summary_tr: "Grafik sürücüsü ve donanım arıza kayıtları.", details: [] },
             { id: "stability", title: "Sistem Kararlılığı", icon: "pulse", status: "inactive", status_tr: "Bekliyor", headline: "—", subtitle: "Çökme kayıtları inceleniyor", summary_tr: "Bellek taşması ve uygulama çökmeleri.", details: [] },
@@ -4035,7 +4035,7 @@ Item {
                                 Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: theme.borderSubtle }
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    Text { Layout.fillWidth: true; text: "SMART sağlık durumu"; color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
+                                    Text { Layout.fillWidth: true; text: cardDetailDialog.viewData.status_label_tr || "SMART sağlık durumu"; color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
                                     Text { text: cardDetailDialog.viewData.smart_status_tr || "—"; color: cardDetailDialog.ink; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText }
                                 }
                                 RowLayout {
@@ -4044,14 +4044,15 @@ Item {
                                     Text { text: cardDetailDialog.viewData.temp_tr || "Ölçülemedi"; color: theme.text; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText }
                                 }
                                 RowLayout {
+                                    visible: cardDetailDialog.viewData.wear_label_tr !== ""
                                     Layout.fillWidth: true
-                                    Text { Layout.fillWidth: true; text: "SSD aşınma sayacı"; color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
+                                    Text { Layout.fillWidth: true; text: cardDetailDialog.viewData.wear_label_tr || "Aşınma sayacı"; color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
                                     Text { Layout.maximumWidth: 380; horizontalAlignment: Text.AlignRight; wrapMode: Text.WordWrap; text: cardDetailDialog.viewData.wear_tr || "Ölçülemedi"; color: theme.text; font.pixelSize: 12; textFormat: Text.PlainText }
                                 }
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    Text { Layout.fillWidth: true; text: "Medya hatası / Yedek blok"; color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
-                                    Text { text: (cardDetailDialog.viewData.media_errors_tr || "—") + " · " + (cardDetailDialog.viewData.spare_tr || "—"); color: theme.text; font.pixelSize: 12; textFormat: Text.PlainText }
+                                    Text { Layout.fillWidth: true; text: cardDetailDialog.viewData.spare_label_tr || "Medya hatası / Yedek blok"; color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
+                                    Text { text: (cardDetailDialog.viewData.media_errors_tr ? cardDetailDialog.viewData.media_errors_tr + " · " : "") + (cardDetailDialog.viewData.spare_tr || "—"); color: theme.text; font.pixelSize: 12; textFormat: Text.PlainText }
                                 }
                             }
                         }

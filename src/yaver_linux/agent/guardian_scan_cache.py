@@ -69,7 +69,8 @@ def read_fast_hwmon_temps() -> dict[str, float | None]:
     out: dict[str, float | None] = {"cpu_c": None, "gpu_c": None, "nvme_c": None}
     hwmon_root = Path("/sys/class/hwmon")
     if not hwmon_root.is_dir():
-        return out
+        from ..system_info import cpu_zone_temp
+        return {**out, "cpu_c": cpu_zone_temp()}
     preferred_labels = {
         "cpu_c": ("tctl", "tdie", "package id 0", "cpu"),
         "gpu_c": ("edge",),

@@ -31,7 +31,7 @@ def disk_plan(operation,device,inventory,mountpoint=''):
  rows=[row for row in inventory if row.get('path')==device]
  if len(rows)!=1:raise PolicyError('Tek ve doğrulanmış disk hedefi gerekli; varsayılan disk seçilmez.')
  row=rows[0]
- if not re.fullmatch(r'/dev/(?:sd[a-z]+\d*|nvme\d+n\d+(?:p\d+)?)',device) or not re.fullmatch(r'\d+:\d+',row.get('identity','')):raise PolicyError('Disk kimliği geçersiz.')
+ if not re.fullmatch(r'/dev/(?:sd[a-z]+\d*|(?:nvme\d+n|mmcblk)\d+(?:p\d+)?)',device) or not re.fullmatch(r'\d+:\d+',row.get('identity','')):raise PolicyError('Disk kimliği geçersiz.')
  if operation=='mount' and (not mountpoint.startswith(('/mnt/','/media/')) or '..' in mountpoint.split('/')):raise PolicyError('Bağlama noktası güvenli plan alanında değil.')
  return {'operation':operation,'device':device,'identity':row['identity'],'mountpoint':mountpoint,'risk':3,
          'allowed_to_execute':False,'warning':'Veri kaybı/açılış riski. Kapsam, yedek, VM ve ayrı güçlü onay olmadan yürütülmez.'}

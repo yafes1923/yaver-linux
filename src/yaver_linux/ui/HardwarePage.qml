@@ -307,7 +307,7 @@ UiScrollView {
                         }
                         ColumnLayout {
                             Layout.fillWidth: true; spacing: 1
-                            Text { text: "Depolama (SSD)"; color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold }
+                            Text { text: "Depolama"; color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold }
                             Text {
                                 Layout.fillWidth: true
                                 text: page.disks.length > 0

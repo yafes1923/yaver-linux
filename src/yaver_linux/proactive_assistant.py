@@ -26,6 +26,8 @@ import sqlite3
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
+from .workload_state import low_memory_mib
+
 ISTANBUL_TZ = ZoneInfo("Europe/Istanbul")
 
 SEVERITY_ORDER: tuple[str, ...] = ("info", "attention", "high", "critical")
@@ -86,7 +88,6 @@ _NVME_ATTN_C = 65.0
 _NVME_CRIT_C = 75.0
 _DISK_HIGH_PCT = 85.0
 _DISK_CRIT_PCT = 92.0
-_RAM_LOW_ATTN_MIB = 2560.0
 _RAM_LOW_HIGH_MIB = 1024.0
 _PSI_ATTN_AVG10 = 8.0
 _PSI_HIGH_AVG10 = 25.0
@@ -392,7 +393,7 @@ def _read_local_memory_pressure() -> dict[str, Any]:
         "sreclaimable_mib": sreclaimable_mib,
         "psi_mem_some_avg10": psi_avg10,
         "memory_pressure": bool(
-            (isinstance(mem_avail_mib, (int, float)) and float(mem_avail_mib) < _RAM_LOW_ATTN_MIB)
+            (isinstance(mem_avail_mib, (int, float)) and float(mem_avail_mib) < low_memory_mib(mem_total_mib))
             or (isinstance(psi_avg10, (int, float)) and float(psi_avg10) >= _PSI_ATTN_AVG10)
         ),
     }
@@ -721,7 +722,7 @@ class ProactiveAssistantEngine:
 
         mem_avail = mem.get("mem_available_mib")
         psi_avg10 = mem.get("psi_mem_some_avg10")
-        if (isinstance(mem_avail, (int, float)) and float(mem_avail) < _RAM_LOW_HIGH_MIB) or (
+        if (isinstance(mem_avail, (int, float)) and float(mem_avail) < min(_RAM_LOW_HIGH_MIB, 0.6 * low_memory_mib(mem.get("mem_total_mib")))) or (
             isinstance(psi_avg10, (int, float)) and float(psi_avg10) >= _PSI_HIGH_AVG10
         ):
             if SEVERITY_RANK["high"] > SEVERITY_RANK[severity]:
@@ -733,7 +734,7 @@ class ProactiveAssistantEngine:
                 detail_parts.append(f"PSI %{float(psi_avg10):.1f}")
             notes.append(f"Bellek baskısı yüksek ({', '.join(detail_parts)})")
             triggers.append("ram_high")
-        elif (isinstance(mem_avail, (int, float)) and float(mem_avail) < _RAM_LOW_ATTN_MIB) or (
+        elif (isinstance(mem_avail, (int, float)) and float(mem_avail) < low_memory_mib(mem.get("mem_total_mib"))) or (
             isinstance(psi_avg10, (int, float)) and float(psi_avg10) >= _PSI_ATTN_AVG10
         ):
             if SEVERITY_RANK["attention"] > SEVERITY_RANK[severity]:
@@ -1395,7 +1396,7 @@ class ProactiveAssistantEngine:
             severity = "critical"
             trigger = "mem_crit"
         elif (
-            (has_avail and float(mem_avail) < _RAM_LOW_HIGH_MIB)
+            (has_avail and float(mem_avail) < min(_RAM_LOW_HIGH_MIB, 0.6 * low_memory_mib(mem.get("mem_total_mib"))))
             or (
                 isinstance(mem_avail_pct, (int, float))
                 and float(mem_avail_pct) < 8.0
@@ -1407,7 +1408,7 @@ class ProactiveAssistantEngine:
             severity = "high"
             trigger = "mem_high"
         elif (
-            (has_avail and float(mem_avail) < _RAM_LOW_ATTN_MIB)
+            (has_avail and float(mem_avail) < low_memory_mib(mem.get("mem_total_mib")))
             or (
                 isinstance(mem_avail_pct, (int, float))
                 and float(mem_avail_pct) < 15.0

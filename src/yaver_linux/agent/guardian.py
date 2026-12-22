@@ -437,7 +437,7 @@ def read_linux_psi() -> dict[str, dict[str, float]]:
 
 
 def read_sensors_temps() -> dict[str, Any]:
-    """Read hardware temperatures & hardware-specific crit/max limits via `sensors -j`."""
+    """Read hardware temperatures & hardware-specific crit/max limits from sysfs (no lm-sensors package needed)."""
     temps: dict[str, Any] = {
         "cpu_c": None,
         "gpu_edge_c": None,
@@ -451,16 +451,9 @@ def read_sensors_temps() -> dict[str, Any]:
         "hw_limits": {},
         "available": False,
     }
-    if not shutil.which("sensors"):
-        return temps
-    try:
-        r = subprocess.run(["sensors", "-j"], capture_output=True, text=True, timeout=3.0, check=False)
-        if r.returncode != 0 or not r.stdout.strip():
-            return temps
-        data = json.loads(r.stdout)
-        temps["available"] = True
-    except Exception:
-        return temps
+    from ..system_info import sensor_tree
+    data = sensor_tree()
+    temps["available"] = bool(data)
 
     for chip, features in (data.items() if isinstance(data, dict) else []):
         if not isinstance(features, dict):
@@ -637,7 +630,17 @@ def read_smart_status() -> dict[str, Any]:
     try:
         from ..system_info import collect_storage_health
         sh = collect_storage_health()
-        drives = [d for d in (sh.get("drives") or []) if isinstance(d, dict) and d.get("smart_available")]
+        listed = [d for d in (sh.get("drives") or []) if isinstance(d, dict)]
+        chips = [d for d in listed if d.get("kind") in ("emmc", "sd")]
+        drives = [d for d in listed if d.get("smart_available") and d not in chips]
+        if chips:
+            out["available"] = any(d.get("smart_available") for d in chips)
+            out["devices"] = [{**d, "measured_at_epoch": d.get("smart_updated_epoch") or now_ts} for d in chips if d.get("kind") == "emmc" or len(listed) == len(chips)]
+            if len(listed) == len(chips):  # no drive here knows SMART: nothing to ask smartctl or the owner's password for
+                out["smart_applies"] = False
+                out["note_tr"] = ("eMMC aşınma kaydı çekirdekten yetkisiz ve salt okunur alınır; bu disk türünde SMART yoktur."
+                                  if out["available"] else str(chips[0].get("uncertainty") or ""))
+                return out
         if drives:
             out["udisks_available"] = True
             out["udisks_drives"] = drives[:6]
@@ -645,6 +648,7 @@ def read_smart_status() -> dict[str, Any]:
                 if d.get("full_smart_available"):
                     out["available"] = True
                     out["devices"].append({
+                        "kind": d.get("kind") or "nvme",
                         "device": d.get("interface") or "NVMe",
                         "model": str(d.get("model") or ""),
                         "passed": bool(d.get("critical_warning_clean", True)) and str(d.get("selftest_status") or "").lower() != "failed",
@@ -667,7 +671,7 @@ def read_smart_status() -> dict[str, Any]:
                         "measured_at_epoch": d.get("smart_updated_epoch") or now_ts,
                         "source": "udisks2_nvme_smart",
                     })
-            if out["available"]:
+            if any(d.get("source") == "udisks2_nvme_smart" for d in out["devices"]):
                 out["note_tr"] = "UDisks2 üzerinden ayrıcalıksız tam NVMe SMART (tahmini aşınma, yedek blok, medya hatası, sıcaklık) okunuyor."
                 return out
     except Exception:
@@ -4883,8 +4887,10 @@ class GuardianService:
         meas_tr = ssd_eval.get("measured_at_tr") or ""
         age_tr = ssd_eval.get("age_tr") or ""
         fresh_tag = "güncel" if ssd_eval.get("fresh") else ("eski — yeniden doğrulanmalı" if ssd_eval.get("stale") else "doğrulanamadı")
+        kind, noun = str(m_ssd.get("kind") or ""), str(ssd_eval.get("noun_tr") or "SSD")
+        wear_range, no_smart = str(m_ssd.get("wear_range_tr") or ""), smart.get("smart_applies") is False
         sto_details = [
-            {"label": "SSD sağlık durumu", "value": sto_status_tr + (f" ({'; '.join(ssd_eval['reasons_tr'][:2])})" if ssd_eval.get("reasons_tr") and sto_status_tr != "Sağlıklı" else "")},
+            {"label": f"{noun} sağlık durumu", "value": sto_status_tr + (f" ({'; '.join(ssd_eval['reasons_tr'][:2])})" if ssd_eval.get("reasons_tr") and sto_status_tr != "Sağlıklı" else "")},
             {"label": "Disk modeli", "value": hw.get("nvme_model") or m_ssd.get("model") or "Bilinmiyor"},
             {"label": "Tahmini aşınma", "value": f"%{wear_val} (NVMe Percentage Used)" if wear_val is not None else "Doğrulanamadı"},
             {"label": "Medya hatası / Hata günlüğü", "value": (
@@ -4905,6 +4911,18 @@ class GuardianService:
             {"label": "NVMe sıcaklık", "value": f"{temps['nvme_c']:.1f} °C" if temps.get("nvme_c") is not None else (f"{m_ssd['temperature_c']:.1f} °C" if isinstance(m_ssd.get("temperature_c"), (int, float)) else "ölçülemedi")},
             {"label": "G/Ç gecikmesi", "value": f"{snap['ssd_latency_ms']:.2f} ms" if snap.get("ssd_latency_ms") is not None else ("aralıkta G/Ç yok" if snap.get("ssd_latency_state") == "no_io" else "sonraki ölçümde hesaplanır")},
         ]
+        if no_smart:
+            unknown = "Bu disk türü bildirmez"
+            sto_details = [d for d in sto_details if not d["label"].startswith(("Medya hatası", "NVMe sıcaklık"))]
+            for d in sto_details:
+                if d["label"] == "Tahmini aşınma":
+                    d["value"] = f"{wear_range} (diskin kendi kaydı)" if wear_range else unknown
+                elif d["label"].startswith("Yedek blok"):
+                    d.update(label="Yedek blok", value=m_ssd.get("spare_tr") or unknown)
+                elif d["label"] == "Son SMART ölçümü":
+                    d["label"] = "Son ölçüm"
+        elif kind == "hdd":
+            sto_details = [d for d in sto_details if d["label"] != "Tahmini aşınma"]  # a disk that turns has no such counter
         if m_ssd.get("power_on_hours") is not None or m_ssd.get("total_data_written_tb") is not None:
             poh_s = f"{m_ssd['power_on_hours']} saat" if m_ssd.get("power_on_hours") is not None else "—"
             wtb_s = f"{m_ssd['total_data_written_tb']:.2f} TB yazıldı" if isinstance(m_ssd.get("total_data_written_tb"), (int, float)) else ""
@@ -4915,19 +4933,20 @@ class GuardianService:
             else ("Tam SMART (Polkit)" if m_ssd.get("source") == "polkit_smartctl"
                   else (smart.get("note_tr") or "Ayrıntılı SMART için yönetici onayı gerekir"))
         )
-        sto_details.append({"label": "SMART kaynağı / Sıklık", "value": f"{src_note} · Ayrıntılı SMART günde bir güncellenir"})
+        sto_details.append({"label": "Kaynak", "value": smart.get("note_tr") or "sysfs"} if no_smart else
+                           {"label": "SMART kaynağı / Sıklık", "value": f"{src_note} · Ayrıntılı SMART günde bir güncellenir"})
         sto_card = {
-            "id": "storage", "title": "SSD ve Depolama Sağlığı", "icon": "disk",
+            "id": "storage", "title": f"{noun} ve Depolama Sağlığı" if m_ssd else "Depolama Sağlığı", "icon": "disk",
             "status": sto_st, "status_tr": sto_status_tr,
             "measured": full_smart,
             "headline": sto_headline,
             "subtitle": sto_subtitle,
-            "summary_tr": smart.get("note_tr") or "SSD sağlığı, tahmini aşınma, SMART göstergeleri, doluluk ve disk gecikmesi.",
+            "summary_tr": smart.get("note_tr") or "Disk sağlığı, tahmini aşınma, doluluk ve disk gecikmesi.",
             "spoken_tr": ssd_eval["spoken_tr"],
             "ssd_health": ssd_eval,
             "details": sto_details,
-            "action_key": "" if full_smart else "smart_polkit",
-            "action_label": "" if full_smart else "Tam SMART Oku (Polkit)",
+            "action_key": "" if full_smart or no_smart else "smart_polkit",
+            "action_label": "" if full_smart or no_smart else "Tam SMART Oku (Polkit)",
             "issue_count": len(sto_issues),
             "issue_keys": [str(i.get("key") or "") for i in sto_issues],
         }
@@ -4942,18 +4961,19 @@ class GuardianService:
         ]
         valid_pairs = [(lbl, float(val)) for lbl, val in sensor_pairs if isinstance(val, (int, float))]
         hot_lbl, max_temp = max(valid_pairs, key=lambda kv: kv[1]) if valid_pairs else ("", None)
+        from ..system_info import sensor_gap
         thm_card = {
             "id": "thermal", "title": "Sıcaklık ve Soğutma", "icon": "thermometer",
             "status": thm_st, "status_tr": "Sıcak" if thm_issues else ("Normal" if max_temp is not None else "Ölçülemedi"),
             "measured": bool(temps.get("available")),
             "headline": f"{max_temp:.0f} °C" if isinstance(max_temp, (int, float)) else "—",
-            "subtitle": f"En sıcak: {hot_lbl} · Aşırı ısınma yok" if (max_temp is not None and not thm_issues) else ("Aşırı sıcaklık algılandı" if thm_issues else "Sensör verisi bekleniyor"),
+            "subtitle": f"En sıcak: {hot_lbl} · Aşırı ısınma yok" if (max_temp is not None and not thm_issues) else ("Aşırı sıcaklık algılandı" if thm_issues else "İşlemci sensörü okunamadı: " + sensor_gap("cpu")),
             "summary_tr": "Aşırı ısınma, anormal sıcaklık artışı ve soğutma durumu (donanım eşikleriyle).",
             "details": [
-                {"label": "İşlemci", "value": f"{temps['cpu_c']:.1f} °C (uyarı {effective_thr['cpu_temp_warn_c']:.0f} / kritik {effective_thr['cpu_temp_crit_c']:.0f} °C)" if temps.get("cpu_c") is not None else "ölçülemedi"},
-                {"label": "GPU Edge", "value": f"{temps['gpu_edge_c']:.1f} °C (uyarı {effective_thr['gpu_edge_warn_c']:.0f} / kritik {effective_thr['gpu_edge_crit_c']:.0f} °C)" if temps.get("gpu_edge_c") is not None else "ölçülemedi"},
-                {"label": "GPU Junction", "value": f"{temps['gpu_junction_c']:.1f} °C (kritik {effective_thr['gpu_junction_crit_c']:.0f} °C)" if temps.get("gpu_junction_c") is not None else "ölçülemedi"},
-                {"label": "NVMe SSD", "value": f"{temps['nvme_c']:.1f} °C (uyarı {effective_thr['nvme_temp_warn_c']:.0f} / kritik {effective_thr['nvme_temp_crit_c']:.0f} °C)" if temps.get("nvme_c") is not None else "ölçülemedi"},
+                {"label": "İşlemci", "value": f"{temps['cpu_c']:.1f} °C (uyarı {effective_thr['cpu_temp_warn_c']:.0f} / kritik {effective_thr['cpu_temp_crit_c']:.0f} °C)" if temps.get("cpu_c") is not None else "ölçülemedi: " + sensor_gap("cpu")},
+                {"label": "GPU Edge", "value": f"{temps['gpu_edge_c']:.1f} °C (uyarı {effective_thr['gpu_edge_warn_c']:.0f} / kritik {effective_thr['gpu_edge_crit_c']:.0f} °C)" if temps.get("gpu_edge_c") is not None else "ölçülemedi: " + sensor_gap("gpu")},
+                {"label": "GPU Junction", "value": f"{temps['gpu_junction_c']:.1f} °C (kritik {effective_thr['gpu_junction_crit_c']:.0f} °C)" if temps.get("gpu_junction_c") is not None else "ölçülemedi: " + sensor_gap("gpu")},
+                {"label": "NVMe SSD", "value": f"{temps['nvme_c']:.1f} °C (uyarı {effective_thr['nvme_temp_warn_c']:.0f} / kritik {effective_thr['nvme_temp_crit_c']:.0f} °C)" if temps.get("nvme_c") is not None else "ölçülemedi: " + sensor_gap("nvme")},
                 {"label": "DDR5 RAM", "value": f"{temps['ddr_ram_c']:.1f} °C" if temps.get("ddr_ram_c") is not None else "sensör yok"},
                 {"label": "GPU Fan / Güç", "value": (f"{temps['gpu_fan_rpm']} RPM" if temps.get("gpu_fan_rpm") is not None else "—") + (f" · {temps['gpu_power_w']:.0f} W" if temps.get("gpu_power_w") is not None else "")},
             ],
@@ -5390,14 +5410,17 @@ class GuardianService:
                 if isinstance(disk_used, (int, float)) and isinstance(disk_free, (int, float))
                 else (f"{disk_free:.1f} GiB boş" if isinstance(disk_free, (int, float)) else "Ölçülemedi")
             ),
-            "temp_tr": f"{float(nvme_t):.1f} °C" if isinstance(nvme_t, (int, float)) else "Ölçülemedi",
+            "temp_tr": f"{float(nvme_t):.1f} °C" if isinstance(nvme_t, (int, float)) else "Bu disk türünde sensör yok" if no_smart else "Ölçülemedi",
+            "status_label_tr": f"{noun} sağlık durumu" if no_smart else "SMART sağlık durumu",
+            "wear_label_tr": "" if kind == "hdd" else f"{noun} aşınma sayacı",
+            "spare_label_tr": "Yedek blok" if no_smart else "Medya hatası / Yedek blok",
             "smart_status_tr": sto_status_tr,
             "wear_tr": (
                 f"%{wear_val} aşınma (üretici NVMe/SMART aşınma sayacı)"
-                if wear_val is not None else "Ölçülemedi"
+                if wear_val is not None else f"{wear_range} (diskin kendi kaydı)" if wear_range else "Ölçülemedi"
             ),
-            "spare_tr": f"%{spare_val}" if spare_val is not None else "Ölçülemedi",
-            "media_errors_tr": f"{media_val} medya hatası" if media_val is not None else "Ölçülemedi",
+            "spare_tr": f"%{spare_val}" if spare_val is not None else str(m_ssd.get("spare_tr") or "Ölçülemedi"),
+            "media_errors_tr": "" if no_smart else f"{media_val} medya hatası" if media_val is not None else "Ölçülemedi",
             "investigate_card_id": "storage" if sto_issues else "",
         }
 
