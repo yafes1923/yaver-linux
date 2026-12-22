@@ -101,6 +101,11 @@ class World:
         except Ambiguous:
             return True
 
+    def words(self, limit: int) -> str:
+        """The page without numbers, for later."""
+        text = "\n".join(e.text[:120] for e in sorted(self.elements.values(), key=lambda e: (e.y, e.x)) if len(e.text) > 3)
+        return text[:limit]
+
     def render(self, limit: int = 3000, *, only_new: bool = False) -> str:
         """Rows as on the screen: `12 Donanım | 13 Yazılım`, new elements with a star. Too long: the start and the end stay."""
         rows: list[list[Element]] = []

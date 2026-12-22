@@ -5,6 +5,7 @@ import threading
 import time
 from typing import Any
 
+from .fields import FIELD_TR, empty_boxes
 from .world import Reading
 
 _CELL, _CELL_DELTA, _CELLS = 8, 6.0, 3  # of the 480x270 change channel; a blinking caret touches at most two cells
@@ -69,10 +70,22 @@ class GateDesk:
             window, seen = self.backend.visible_lines(app_id=app, window_id=number, cancel_event=self.cancel)
             lines = [(x + w // 2 - left, y + h // 2 - top, text, w) for x, y, w, h, text in seen]
             title = str(window.get("title") or "") if lines else ""
+            if lines:
+                lines += self._fields(seen, left, top)
             self._check("\n".join([title, *(line[2] for line in lines)]))
             return Reading(number, app, title, tuple(lines))
         finally:
             self._timed("read", started)
+
+    def _fields(self, seen, left: int, top: int) -> list[tuple]:
+        look = self.backend._look
+        if look is None:
+            return []
+        (x0, y0, w, h), (sx, sy) = look.crop, look.scale
+        ox, oy = look.origin[0] + x0 / sx, look.origin[1] + y0 / sy
+        words = [(int((x - ox) * sx), int((y - oy) * sy), int(ww * sx), int(hh * sy)) for x, y, ww, hh, _text in seen]
+        return [(round(ox + (x + bw / 2) / sx) - left, round(oy + (y + bh / 2) / sy) - top, FIELD_TR, round(bw / sx))
+                for x, y, bw, bh in empty_boxes(look.frame[y0:y0 + h, x0:x0 + w], words)]
 
     def _watch(self, window: dict[str, Any], corner: tuple[int, int]) -> None:
         """From now on a change means: in this window."""
