@@ -318,6 +318,9 @@ def _run(args, project: Path, runtime: Path) -> int:
         parent=controller,
     )
     engine.rootContext().setContextProperty("setupWizard", setup_wizard)
+    # New speech files are found now, without a restart or a visit to the voice settings.
+    setup_wizard.installed.connect(
+        lambda added: controller._voice.checkModels() if {"voice", "piper_model", "whisper_model"} & set(added) else None)
     engine.setInitialProperties({"backgroundLaunch": background and controller.tray_indicator.native_available})
     app.applicationStateChanged.connect(lambda state: controller.reset_root() if state != Qt.ApplicationState.ApplicationActive else None)
     cleaned_up = False

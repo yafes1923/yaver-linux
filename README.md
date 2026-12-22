@@ -110,28 +110,46 @@ Hedef ortam Arch Linux veya CachyOS üzerinde **KDE Plasma 6 Wayland**. Görün�
 
 KDE Plasma Wayland oturumunda bir terminal açın. Git ve Python kurulu olmalı. Eksikse Arch veya CachyOS paket yöneticisini kullanın. Paket kurulumunu kendi sistem güncelleme düzeniniz içinde yapın.
 
+İki kurulum türü var. İkisi de kullanıcı yetkileriyle çalışır, `sudo` istemez ve yarıda kesilirse aynı komutla sürer.
+
+### Normal kurulum (önerilen)
+
 ```bash
 git clone https://github.com/yafes1923/yaver-linux.git
 cd yaver-linux
-./kur.sh --check
-./kur.sh --minimal --no-models
+./kur.sh --normal
 ./yaver
 ```
 
-`--check` eksik bağımlılıkları gösterir. `--minimal --no-models` çekirdeği yerel sanal ortama kurar. Ağır ses modelleri, Chromium ve arka plan servisleri bu kurulumda etkinleştirilmez. Kurulum betiği kullanıcı yetkileriyle çalışır. Kurulum kesilirse aynı komutu yeniden çalıştırın.
+Bütün standart özellikler hazır gelir: konuşma tanıma, Türkçe sesli yanıt, internet araştırması, ekrandaki yazıları okuma, belge desteği, masaüstü kontrolü, Öğrenme Merkezi, Muhafız ve Zamanlayıcı. Ses modelleri (yaklaşık 210 MB) ve masaüstü kontrol motoru (yaklaşık 15 MB) sabit SHA-256 özetleriyle doğrulanarak iner. Ses için ayrıca komut çalıştırmanız gerekmez. Diskte yaklaşık 2 GB yer kaplar.
 
-İlk açılışta Türkçe kurulum sihirbazı uyumluluğu ve eksik bileşenleri gösterir. Yerel ekranları sağlayıcı bağlamadan kullanabilirsiniz. Sohbet için sihirbazda veya **Ayarlar → Hesaplar ve Abonelikler** bölümünde kendi sağlayıcınızı seçip oturum açın. Ücretli API anahtarı zorunlu değildir. Kullanıcı hesabı, izinler ve kişisel veriler bu bilgisayarda yeniden yapılandırılır.
+### Minimal kurulum (düşük donanım)
 
-Ses gerekirse `./kur.sh --bilesen ses` komutuyla sonradan ekleyin. Ekran paylaşımı ve ayrıcalıklı sistem işlemleri için KDE Portal ve Polkit onaylarını cihazda verin.
+```bash
+git clone https://github.com/yafes1923/yaver-linux.git
+cd yaver-linux
+./kur.sh --minimal
+./yaver
+```
+
+Yalnız çekirdek ve masaüstü arayüzü kurulur; Öğrenme Merkezi de çekirdektedir. Ses, ekran okuma, web ve belge paketleri, ses modelleri, masaüstü kontrol motoru ve arka plan servisleri kurulmaz. Diskte yaklaşık 800 MB yer kaplar. Eksikleri sonra kurulum sihirbazındaki **Normal kurulum → Eksikleri kur** düğmesiyle veya `./kur.sh --normal` ile ekleyebilirsiniz.
+
+### İlk açılış
+
+Türkçe kurulum sihirbazı uyumluluğu ve eksik bileşenleri gösterir; aynı iki seçenek orada da vardır. Mikrofon, ekran paylaşımı ve arka plan tercihlerini sihirbazda siz açarsınız. Ekran paylaşımı ve ayrıcalıklı sistem işlemleri için KDE Portal ve Polkit onaylarını cihazda verirsiniz.
+
+Yerel ekranları sağlayıcı bağlamadan kullanabilirsiniz. Sohbet için sihirbazda veya **Ayarlar → Hesaplar ve Abonelikler** bölümünde kendi sağlayıcınızı seçip oturum açın. Ücretli API anahtarı zorunlu değildir.
+
+Kurmadan önce eksik sistem bağımlılıklarını görmek için `./kur.sh --check` kullanın. Bütün bayraklar [Kurulum Seçenekleri](docs/KURULUM_SECENEKLERI.md) belgesindedir.
 
 ## Güncelleme ve kaldırma
 
-Çekirdek kurulumunu koruyarak güncelleyin.
-
 ```bash
 git pull --ff-only
-./kur.sh --minimal --no-models --guncelle
+./kur.sh --guncelle
 ```
+
+Güncelleme kurulum türünü hatırlar: minimal kurulum minimal kalır, normal kurulumun özellikleri korunur.
 
 Son kurulum yedeğine dönmek için `./kur.sh --geri-al` kullanın. Masaüstü kayıtlarını ve Yaver servislerini kaldırmak için depo içinden `./kaldir.sh` çalıştırın. Normal kaldırma kişisel verileri, KWallet kayıtlarını ve ortak sistem paketlerini korur.
 
@@ -157,7 +175,7 @@ Son kurulum yedeğine dönmek için `./kur.sh --geri-al` kullanın. Masaüstü k
 
 ## Sesli İletişim, Ekran Paylaşımı ve Muhafız
 
-- **Sesli iletişim** isteğe bağlıdır; konuşma tanıma (yerel Whisper) ve Türkçe ses (Piper) cihaz içinde, ücretsiz çalışır. Mikrofon yalnız siz başlattığınızda açılır. Ses bileşenleri sonradan `./kur.sh --bilesen ses` ile eklenebilir.
+- **Sesli iletişim** normal kurulumda hazır gelir; konuşma tanıma (yerel Whisper) ve Türkçe ses (Piper) cihaz içinde, ücretsiz çalışır. Mikrofon yalnız siz başlattığınızda açılır. Minimal kuruluma sihirbazdan veya `./kur.sh --bilesen ses` ile eklenir.
 - **Ekran paylaşımı ve bilgisayar kontrolü** yalnız KDE'nin kendi izin penceresinde verdiğiniz onayla açılır; fiziksel fare/klavye denetimi yalnız *Tam Yetki* modunda kullanılabilir. Parola ve Polkit pencerelerinde girdi engellenir.
 - **Muhafız** sistem sağlığını ve güvenliği yerel olarak izler. Yaver kapalıyken de korumak için kullanıcı servisi (`yaver-muhafiz.service`, Polkit gerekmez) açılabilir; root gerektiren erişim izleyicisi ve SMART denetimi yalnız `yaver-linux-helpers` paketi ve sizin Polkit onayınızla çalışır.
 

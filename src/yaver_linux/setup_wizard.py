@@ -165,11 +165,6 @@ def connection_summary(
     return {"verified": False, "tone": "muted", "provider": label, "title": "Henüz bağlanmadı",
             "detail": f"{label} seçildi; anahtarı kaydedip 'Bağlan ve doğrula' deyin." + later}
 
-_PIPER_BASE = "https://huggingface.co/rhasspy/piper-voices/resolve/main/tr/tr_TR/dfki/medium/"
-_PIPER_FILES = {
-    "tr_TR-dfki-medium.onnx": "2844717f524ab965d3fe86e60562cbb601d3e456836efcc2196cc3a14112a8fb",
-    "tr_TR-dfki-medium.onnx.json": "13ebd7810f1b61b5027583cf3131a0a233b6ea81c38f2200ebc4ff41c3cca039",
-}
 
 
 def _now_iso() -> str:
@@ -553,12 +548,10 @@ def _effective_models_dir(project_root: Path, models_dir: Path | None) -> Path:
 def _guardian_feed_ready(profile_dir: Path) -> tuple[bool, str]:
     try:
         from .agent.guardian_feeds import GuardianFeedManager
-        summary = GuardianFeedManager(profile_dir).signature_summary()
-        rules = int(summary.get("yara_rule_count") or 0)
-        ioc_hashes = int(summary.get("ioc_hash_count") or 0)
-        last_upd = str(summary.get("last_update") or "").strip()
-        if rules > 0 or last_upd:
-            return True, f"Hazır · {rules} YARA kuralı, {ioc_hashes} IOC özeti"
+        feeds = GuardianFeedManager(profile_dir)
+        summary = feeds.signature_summary()
+        if summary["yara_forge_rules"] > 0 or feeds.get_state_raw().get("last_success_at"):
+            return True, f"Hazır · {summary['yara_rules']} YARA kuralı, {summary['ioc_records']} IOC kaydı, {summary['cve_records']} CVE kaydı"
         return False, "Yerel tehdit veritabanı henüz senkronize edilmedi (arayüzden güvenli kurulabilir)"
     except Exception:
         return False, "Guardian akış durumu okunamadı"
@@ -572,7 +565,7 @@ def _computer_use_ready(project_root: Path) -> tuple[bool, str]:
             return True, f"Aktif ikili hazır ({bin_path.parent.name})"
     except Exception:
         pass
-    return False, "İsteğe bağlı · Masaüstü gözlemi ve Portal kontrolü için Ayarlar → Bileşen Güncellemeleri'nden kurulur"
+    return False, "Masaüstü gözlemi ve Portal kontrolü için Ayarlar → Bileşen Güncellemeleri'nden kurulur"
 
 
 def _root_helpers_status() -> tuple[bool, str]:
@@ -606,9 +599,10 @@ def component_catalog(
     pdir = Path(profile_dir) if profile_dir is not None else (root / ".runtime")
     comp_state = (state or {}).get("components") or {}
 
-    piper_onnx = mdir / "tr_TR-dfki-medium.onnx"
-    piper_json = mdir / "tr_TR-dfki-medium.onnx.json"
-    piper_ok = piper_onnx.is_file() and piper_json.is_file()
+    from .audio.models import discover_models
+    from .model_assets import PIPER_TR, present
+    piper_ok = present(PIPER_TR, mdir)
+    stt_ok = "sttModel" in discover_models(mdir)
     pocket_ok = find_python(values) is not None
     wake_info = wakeword_model_status(mdir)
     wake_ok = bool(wake_info.get("installed"))
@@ -724,12 +718,9 @@ def component_catalog(
             "tier": "recommended",
             "tierLabel": "Önerilen",
             "label": "Sesli asistan motoru (Whisper + Piper)",
-            "ok": voice_pkg_ok and (piper_ok or pocket_ok),
-            "detail": (
-                "Yerel konuşma tanıma ve Türkçe ses hazır" + (" (Pocket)" if pocket_ok else " (Piper)")
-                if (voice_pkg_ok and (piper_ok or pocket_ok))
-                else ("Python ses motoru kurulu; Türkçe Piper ses modeli eksik" if voice_pkg_ok else "Ses paketi eksik — arayüzden güvenli kurulabilir (sudo gerekmez)")
-            ),
+            "ok": voice_pkg_ok,
+            "detail": ("Python ses motoru kurulu" if voice_pkg_ok
+                       else "Ses paketi eksik — arayüzden güvenli kurulabilir (sudo gerekmez)"),
             "costLabel": "Ücretsiz · Yerel",
             "license": "MIT / GPL-3.0",
             "sizeHint": "~120 MB",
@@ -752,6 +743,22 @@ def component_catalog(
             "installable": True,
             "requiresPolkit": False,
             "actionType": "piper_model",
+            "manualCommand": ".venv/bin/python tools/fetch_voice_model.py",
+        },
+        {
+            "id": "whisper_model",
+            "tier": "recommended",
+            "tierLabel": "Önerilen",
+            "label": "Konuşma tanıma modeli (Whisper base, SHA-256 doğrulamalı)",
+            "ok": stt_ok,
+            "detail": ("Çok dilli Whisper modeli yerel dizinde hazır" if stt_ok
+                       else "Mikrofonla konuşmak için gerekir — tek tıkla kurulabilir; ses cihazdan çıkmaz"),
+            "costLabel": "Ücretsiz · Çevrimdışı",
+            "license": "MIT",
+            "sizeHint": "~148 MB",
+            "installable": True,
+            "requiresPolkit": False,
+            "actionType": "whisper_model",
             "manualCommand": ".venv/bin/python tools/fetch_voice_model.py",
         },
         {
@@ -834,11 +841,11 @@ def component_catalog(
         },
         {
             "id": "ocr",
-            "tier": "optional",
-            "tierLabel": "İsteğe bağlı",
+            "tier": "recommended",
+            "tierLabel": "Önerilen",
             "label": "Görsel metin okuma (RapidOCR + Pillow)",
             "ok": ocr_ok,
-            "detail": "Yerel ekran/görsel OCR motoru hazır" if ocr_ok else "Ekran görüntülerinden yerel metin okumak için isteğe bağlı",
+            "detail": "Yerel ekran/görsel OCR motoru hazır" if ocr_ok else "Ekrandaki yazıları yerelde okumak için — tek tıkla kurulabilir",
             "costLabel": "Ücretsiz · Yerel",
             "license": "Apache-2.0",
             "sizeHint": "~40 MB",
@@ -847,6 +854,22 @@ def component_catalog(
             "actionType": "pip_extra",
             "extra": "ocr",
             "manualCommand": "./kur.sh --extras ocr",
+        },
+        {
+            "id": "documents",
+            "tier": "recommended",
+            "tierLabel": "Önerilen",
+            "label": "Belge desteği (PDF metni okuma)",
+            "ok": _module("pypdf"),
+            "detail": "PDF metin çıkarımı hazır" if _module("pypdf") else "PDF'ler sınırlı yerleşik ayrıştırıcıyla okunur — tek tıkla kurulabilir",
+            "costLabel": "Ücretsiz · Yerel",
+            "license": "BSD-3-Clause",
+            "sizeHint": "~2 MB",
+            "installable": True,
+            "requiresPolkit": False,
+            "actionType": "pip_extra",
+            "extra": "documents",
+            "manualCommand": "./kur.sh --bilesen belgeler",
         },
         {
             "id": "browser",
@@ -866,18 +889,18 @@ def component_catalog(
         },
         {
             "id": "computer_use",
-            "tier": "optional",
-            "tierLabel": "İsteğe bağlı",
+            "tier": "recommended",
+            "tierLabel": "Önerilen",
             "label": "Masaüstü kontrol motoru (Computer Use Linux)",
             "ok": cu_ok,
             "detail": cu_detail,
             "costLabel": "Ücretsiz · Yerel",
             "license": "MIT / Açık kaynak",
             "sizeHint": "~15 MB",
-            "installable": False,
+            "installable": platform.machine() == "x86_64",
             "requiresPolkit": False,
-            "actionType": "",
-            "manualCommand": "",
+            "actionType": "computer_use",
+            "manualCommand": ".venv/bin/python tools/install_computer_use.py",
         },
         {
             "id": "pocket_tts",
@@ -1254,6 +1277,7 @@ def run_operational_verification(
 class SetupWizardBridge(QObject):
     changed = Signal()
     _workerUpdate = Signal()
+    installed = Signal(list)  # ids of what was just added, on the interface thread
 
     def __init__(
         self,
@@ -1296,6 +1320,7 @@ class SetupWizardBridge(QObject):
         self._guides: list[dict[str, Any]] = provider_guides()
         self._install_handlers: dict[str, Any] = {}
 
+        self._new_components: list[str] = []
         self._workerUpdate.connect(self._on_worker_update, Qt.ConnectionType.QueuedConnection)
 
         # Crash recovery: if a previous install transaction was interrupted mid-flight, roll it back cleanly now.
@@ -1378,6 +1403,9 @@ class SetupWizardBridge(QObject):
     def _on_worker_update(self) -> None:
         self._checks = self._build_catalog()
         self.changed.emit()
+        if self._new_components and not self._install_busy:
+            added, self._new_components = self._new_components, []
+            self.installed.emit(added)
 
     def _build_catalog(self) -> list[dict[str, Any]]:
         return component_catalog(
@@ -1591,6 +1619,25 @@ class SetupWizardBridge(QObject):
             return
         self._start_install_thread([item])
 
+    @Property(str, notify=changed)
+    def installProfile(self) -> str:
+        return str(self._state.get("installProfile") or "")
+
+    @Slot(str)
+    def chooseProfile(self, kind: str) -> None:
+        """"normal" adds everything standard that is missing; "minimal" adds nothing now. Either can be chosen again later."""
+        if self._install_busy or kind not in ("normal", "minimal"):
+            return
+        self._state["installProfile"] = kind
+        if kind == "normal":
+            self._safe_save_state()
+            self.installRecommendedMissing()
+            return
+        self._state["lastNotice"] = "Minimal kurulum seçildi. Eksik bileşenleri istediğinizde bu adımdan ekleyebilirsiniz."
+        self._state["lastError"] = ""
+        self._safe_save_state()
+        self.changed.emit()
+
     @Slot()
     def installRecommendedMissing(self) -> None:
         if self._install_busy:
@@ -1667,6 +1714,7 @@ class SetupWizardBridge(QObject):
         def _worker() -> None:
             total = len(targets)
             installed_labels: list[str] = []
+            errors: list[str] = []
             try:
                 for idx, item in enumerate(targets):
                     if self._cancel_event.is_set():
@@ -1687,15 +1735,14 @@ class SetupWizardBridge(QObject):
                     )
                     if ok:
                         installed_labels.append(item["label"])
+                        self._new_components.append(item["id"])
                     else:
-                        self._state["lastError"] = msg
-                        self._safe_save_state()
-                        break
-                else:
+                        errors.append(msg)  # the others do not depend on it
+                if errors or (installed_labels and not self._cancel_event.is_set()):
                     if installed_labels:
                         self._state["lastNotice"] = "Kurulum tamamlandı: " + ", ".join(installed_labels) + "."
-                        self._state["lastError"] = ""
-                        self._safe_save_state()
+                    self._state["lastError"] = " · ".join(errors)
+                    self._safe_save_state()
             finally:
                 self._active_proc = None
                 self._install_busy = False
@@ -1781,6 +1828,10 @@ class SetupWizardBridge(QObject):
             return self._install_desktop_entry(comp_id, progress_cb)
         if action == "piper_model":
             return self._install_piper_model(comp_id, progress_cb)
+        if action == "whisper_model":
+            return self._install_whisper_model(comp_id, progress_cb)
+        if action == "computer_use":
+            return self._install_computer_use(comp_id, progress_cb)
         if action == "wakeword_models":
             return self._install_wakeword_models(comp_id, progress_cb)
         if action == "guardian_feeds":
@@ -1811,46 +1862,44 @@ class SetupWizardBridge(QObject):
             return False, self._abort_transaction(comp_id, tx, f"KDE başlatıcısı kurulamadı: {exc}")
 
     def _install_piper_model(self, comp_id: str, progress_cb) -> tuple[bool, str]:
-        self._models_dir.mkdir(parents=True, exist_ok=True)
-        targets = [self._models_dir / name for name in _PIPER_FILES]
-        tx = self._begin_file_transaction(comp_id, targets)
+        from .model_assets import PIPER_TR
+        return self._install_assets(comp_id, PIPER_TR, progress_cb)
+
+    def _install_whisper_model(self, comp_id: str, progress_cb) -> tuple[bool, str]:
+        from .model_assets import WHISPER_BASE
+        return self._install_assets(comp_id, WHISPER_BASE, progress_cb)
+
+    def _install_assets(self, comp_id: str, assets, progress_cb) -> tuple[bool, str]:
+        from . import model_assets
+
+        tx = self._begin_file_transaction(comp_id, model_assets.paths(assets, self._models_dir))
+
+        def temporary(path: Path) -> None:
+            tx["tempPaths"].append(str(path))
+            self._state["activeTransaction"] = tx
+            self._safe_save_state()
+
         try:
-            total_files = len(_PIPER_FILES)
-            for idx, (name, expected_sha) in enumerate(_PIPER_FILES.items()):
-                dest = self._models_dir / name
-                if dest.is_file() and _sha256_file(dest) == expected_sha:
-                    progress_cb((idx + 1) / total_files, f"Doğrulandı: {name}")
-                    continue
-                if self._cancel_event.is_set():
-                    return False, self._abort_transaction(comp_id, tx, "İndirme iptal edildi.")
-                tmp = dest.with_suffix(dest.suffix + ".part")
-                tx["tempPaths"].append(str(tmp))
-                self._state["activeTransaction"] = tx
-                self._safe_save_state()
-                progress_cb(idx / total_files + 0.1, f"İndiriliyor: {name}…")
-                req = urllib.request.Request(_PIPER_BASE + name, headers={"User-Agent": "YaverLinux-SetupWizard/1.0"})
-                with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, "wb") as out:
-                    total_bytes = int(resp.headers.get("Content-Length") or 0)
-                    done = 0
-                    while True:
-                        if self._cancel_event.is_set():
-                            return False, self._abort_transaction(comp_id, tx, "İndirme iptal edildi.")
-                        chunk = resp.read(256 * 1024)
-                        if not chunk:
-                            break
-                        out.write(chunk)
-                        done += len(chunk)
-                        if total_bytes > 0:
-                            frac = (idx + min(1.0, done / total_bytes)) / total_files
-                            progress_cb(frac, f"İndiriliyor: {name} (%{int((done / total_bytes) * 100)})")
-                if _sha256_file(tmp) != expected_sha:
-                    return False, self._abort_transaction(comp_id, tx, f"SHA-256 özet doğrulaması uyuşmadı: {name}.")
-                os.replace(tmp, dest)
-                os.chmod(dest, 0o644)
-            self._commit_transaction(comp_id, tx, "Türkçe Piper modeli SHA-256 ile doğrulandı ve kuruldu.")
-            return True, "Türkçe Piper ses modeli kuruldu."
+            model_assets.fetch(assets, self._models_dir, progress=progress_cb, cancelled=self._cancel_event.is_set,
+                               temporary=temporary, opener=urllib.request.urlopen)
+            self._commit_transaction(comp_id, tx, f"{assets.label} SHA-256 ile doğrulandı ve kuruldu.")
+            return True, f"{assets.label} kuruldu."
+        except model_assets.Cancelled:
+            return False, self._abort_transaction(comp_id, tx, "İndirme iptal edildi.")
         except Exception as exc:
-            return False, self._abort_transaction(comp_id, tx, f"Piper modeli kurulamadı: {exc}")
+            return False, self._abort_transaction(comp_id, tx, f"{assets.label} kurulamadı: {exc}")
+
+    def _install_computer_use(self, comp_id: str, progress_cb) -> tuple[bool, str]:
+        from .component_updates import ComponentUpdates
+
+        try:
+            progress_cb(0.2, "Doğrulanmış masaüstü kontrol motoru indiriliyor (~15 MB)…")
+            updates = ComponentUpdates(self._profile_dir, root=self._project_root / ".tools" / "computer-use")
+            version = updates.install_first() if updates.first_install_available() else ""
+            self._commit_transaction(comp_id, None, "Masaüstü kontrol motoru özeti ve kum havuzu denetimiyle kuruldu.")
+            return True, f"Masaüstü kontrol motoru kuruldu ({version})." if version else "Masaüstü kontrol motoru zaten kurulu."
+        except Exception as exc:
+            return False, self._abort_transaction(comp_id, None, f"Masaüstü kontrol motoru kurulamadı: {exc}")
 
     def _install_wakeword_models(self, comp_id: str, progress_cb) -> tuple[bool, str]:
         from .audio.wake_word import install_openwakeword_models, wakeword_model_dir
@@ -1891,15 +1940,20 @@ class SetupWizardBridge(QObject):
     def _install_pip_extra(self, comp_id: str, extra: str, progress_cb) -> tuple[bool, str]:
         if sys.prefix == sys.base_prefix:
             return False, "Sistem Python ortamına doğrudan paket kurulmaz; lütfen Yaver sanal ortamı (.venv) kullanın."
-        if extra not in ("voice", "web", "ocr", "browser", "guardian"):
+        if extra not in ("voice", "web", "ocr", "browser", "guardian", "documents"):
             return False, f"Desteklenmeyen eklenti grubu: {extra}"
 
         before_pkgs = {d.metadata["Name"].lower(): d.version for d in importlib_metadata.distributions() if d.metadata.get("Name")}
         progress_cb(0.2, f"Python eklentisi kuruluyor: [{extra}]…")
-        if (self._project_root / "pyproject.toml").is_file():
-            cmd = [sys.executable, "-m", "pip", "install", "--no-input", "--disable-pip-version-check", "-e", f"{self._project_root}[{extra}]"]
-        else:  # wheel/PyPI kurulumu: kökte kaynak yok, kurulu paketin eklentisi istenir
-            cmd = [sys.executable, "-m", "pip", "install", "--no-input", "--disable-pip-version-check", f"yaver-linux[{extra}]"]
+        # An environment made by uv has no pip of its own.
+        uv = "" if _module("pip") else (shutil.which("uv") or "")
+        if not uv and not _module("pip"):
+            return False, self._abort_transaction(comp_id, None, "Bu ortamda pip veya uv bulunamadı; `./kur.sh --normal` komutunu çalıştırın.")
+        tool = [uv, "pip"] if uv else [sys.executable, "-m", "pip"]
+        flags = ["--quiet", "--python", sys.executable] if uv else ["--no-input", "--disable-pip-version-check"]
+        # A wheel installation has no source at its root: the installed package's own extra is asked for.
+        source = (self._project_root / "pyproject.toml").is_file()
+        cmd = [*tool, "install", *flags, *(["-e", f"{self._project_root}[{extra}]"] if source else [f"yaver-linux[{extra}]"])]
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             self._active_proc = proc
@@ -1914,7 +1968,7 @@ class SetupWizardBridge(QObject):
                 after_pkgs = {d.metadata["Name"].lower(): d.version for d in importlib_metadata.distributions() if d.metadata.get("Name")}
                 added = sorted(set(after_pkgs) - set(before_pkgs))
                 if added:
-                    subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", *added], capture_output=True, text=True, timeout=60, check=False)
+                    subprocess.run([*tool, "uninstall", *(["--python", sys.executable] if uv else ["-y"]), *added], capture_output=True, text=True, timeout=60, check=False)
                 err_tail = (stderr or "").strip().splitlines()[-1:] or ["Kurulum iptal edildi veya hata verdi."]
                 return False, self._abort_transaction(comp_id, None, f"Eklenti kurulamadı ({extra}): {err_tail[0][:180]}")
             progress_cb(0.95, f"[{extra}] paketi doğrulandı.")

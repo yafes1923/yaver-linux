@@ -322,6 +322,110 @@ UiDialog {
                         width: Math.max(240, step0Scroll.availableWidth - 6)
                         spacing: 12
 
+                        Text {
+                            text: "Kurulum türü"
+                            color: theme.text; font.pixelSize: 16; font.weight: Font.DemiBold
+                        }
+
+                        // Normal or minimal: the same two choices as ./kur.sh --normal and --minimal
+                        GridLayout {
+                            objectName: "wizardInstallProfiles"
+                            Layout.fillWidth: true
+                            columns: width < 620 ? 1 : 2
+                            columnSpacing: 10; rowSpacing: 10
+                            Repeater {
+                                model: [
+                                    { key: "normal", title: "Normal kurulum (önerilen)",
+                                      text: "Ses tanıma, sesli yanıt ve modelleri, internet araştırması, ekran okuma, masaüstü kontrolü ve Muhafız hazırlanır. Eksik olanlar indirilir." },
+                                    { key: "minimal", title: "Minimal kurulum",
+                                      text: "Düşük donanım için yalnız çekirdek. Ağır bileşenler indirilmez; istediğinizde buradan eklersiniz." }
+                                ]
+                                delegate: Rectangle {
+                                    id: profileCard
+                                    required property var modelData
+                                    readonly property bool chosen: Boolean(wizard.wiz && wizard.wiz.installProfile === modelData.key)
+                                    readonly property bool complete: modelData.key === "normal" && wizard.missingRecommendedInstallableCount === 0
+                                    Layout.fillWidth: true
+                                    Layout.fillHeight: true
+                                    implicitHeight: profileCol.implicitHeight + 24
+                                    radius: 10
+                                    color: "transparent"
+                                    border.color: chosen ? theme.accentSoft : theme.borderSubtle
+                                    ColumnLayout {
+                                        id: profileCol
+                                        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
+                                        spacing: 6
+                                        Text {
+                                            Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                            text: profileCard.modelData.title
+                                            color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold
+                                        }
+                                        Text {
+                                            Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                            text: profileCard.modelData.text
+                                            color: theme.textSecondary; font.pixelSize: 12; lineHeight: 1.35
+                                        }
+                                        ActionButton {
+                                            objectName: "wizardProfile_" + profileCard.modelData.key
+                                            text: profileCard.complete ? "Tüm standart bileşenler hazır"
+                                                : profileCard.modelData.key === "normal"
+                                                    ? ("Eksikleri kur (" + wizard.missingRecommendedInstallableCount + ")")
+                                                    : profileCard.chosen ? "Seçildi" : "Böyle devam et"
+                                            compact: true
+                                            accentFill: profileCard.modelData.key === "normal" && !profileCard.complete
+                                            quiet: profileCard.modelData.key === "minimal"
+                                            enabled: !profileCard.complete && !(wizard.wiz && wizard.wiz.installBusy)
+                                            onClicked: if (wizard.wiz) wizard.wiz.chooseProfile(profileCard.modelData.key)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Live install progress bar + cancel button
+                        Rectangle {
+                            objectName: "wizardInstallProgressCard"
+                            visible: Boolean(wizard.wiz && wizard.wiz.installBusy)
+                            Layout.fillWidth: true
+                            implicitHeight: progCol.implicitHeight + 18
+                            radius: 12
+                            color: theme.selectedBg
+                            border.color: theme.accent
+                            ColumnLayout {
+                                id: progCol
+                                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 10 }
+                                spacing: 6
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: wizard.wiz ? wizard.wiz.installStage : ""
+                                        textFormat: Text.PlainText
+                                        color: theme.text; font.pixelSize: 12; font.weight: Font.Medium
+                                        wrapMode: Text.WordWrap
+                                    }
+                                    Text {
+                                        text: (wizard.wiz ? wizard.wiz.installProgress : 0) + "%"
+                                        color: theme.accent; font.pixelSize: 12; font.weight: Font.DemiBold
+                                    }
+                                    ActionButton {
+                                        objectName: "wizardCancelInstallBtn"
+                                        text: "İptal ve geri al"
+                                        compact: true
+                                        quiet: true
+                                        onClicked: if (wizard.wiz) wizard.wiz.cancelInstall()
+                                    }
+                                }
+                                UiProgress {
+                                    Layout.fillWidth: true
+                                    from: 0; to: 100
+                                    value: wizard.wiz ? wizard.wiz.installProgress : 0
+                                }
+                            }
+                        }
+
+                        Rectangle { Layout.fillWidth: true; height: 1; color: theme.borderSubtle }
+
                         RowLayout {
                             Layout.fillWidth: true
                             spacing: 10
@@ -462,16 +566,6 @@ UiDialog {
                                 }
                             }
                             ActionButton {
-                                objectName: "wizardInstallRecommendedBtn"
-                                text: wizard.missingRecommendedInstallableCount > 0
-                                    ? ("Eksik önerilenleri kur (" + wizard.missingRecommendedInstallableCount + ")")
-                                    : "Önerilenler hazır"
-                                accentFill: wizard.missingRecommendedInstallableCount > 0
-                                compact: true
-                                enabled: wizard.missingRecommendedInstallableCount > 0 && !(wizard.wiz && wizard.wiz.installBusy)
-                                onClicked: if (wizard.wiz) wizard.wiz.installRecommendedMissing()
-                            }
-                            ActionButton {
                                 objectName: "wizardRefreshComponents"
                                 text: "Yenile"
                                 glyph: "refresh"
@@ -505,54 +599,12 @@ UiDialog {
                             }
                         }
 
-                        // Live install progress bar + cancel button
-                        Rectangle {
-                            objectName: "wizardInstallProgressCard"
-                            visible: Boolean(wizard.wiz && wizard.wiz.installBusy)
-                            Layout.fillWidth: true
-                            implicitHeight: progCol.implicitHeight + 18
-                            radius: 12
-                            color: theme.selectedBg
-                            border.color: theme.accent
-                            ColumnLayout {
-                                id: progCol
-                                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 10 }
-                                spacing: 6
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    Text {
-                                        Layout.fillWidth: true
-                                        text: wizard.wiz ? wizard.wiz.installStage : ""
-                                        textFormat: Text.PlainText
-                                        color: theme.text; font.pixelSize: 12; font.weight: Font.Medium
-                                        wrapMode: Text.WordWrap
-                                    }
-                                    Text {
-                                        text: (wizard.wiz ? wizard.wiz.installProgress : 0) + "%"
-                                        color: theme.accent; font.pixelSize: 12; font.weight: Font.DemiBold
-                                    }
-                                    ActionButton {
-                                        objectName: "wizardCancelInstallBtn"
-                                        text: "İptal ve geri al"
-                                        compact: true
-                                        quiet: true
-                                        onClicked: if (wizard.wiz) wizard.wiz.cancelInstall()
-                                    }
-                                }
-                                UiProgress {
-                                    Layout.fillWidth: true
-                                    from: 0; to: 100
-                                    value: wizard.wiz ? wizard.wiz.installProgress : 0
-                                }
-                            }
-                        }
-
                         // Grouped component tiers
                         Repeater {
                             model: [
                                 { key: "required", title: "Zorunlu Bileşenler", subtitle: "Yaver'in güvenli ve eksiksiz çalışması için temel altyapı" },
-                                { key: "recommended", title: "Önerilen Bileşenler", subtitle: "Sesli asistan, internet araştırması, Muhafız taraması ve KDE menü kaydı" },
-                                { key: "optional", title: "İsteğe Bağlı Bileşenler", subtitle: "Uyandırma kelimesi, OCR, tarayıcı otomasyonu, Pocket TTS ve sistem paketleri" }
+                                { key: "recommended", title: "Önerilen Bileşenler", subtitle: "Normal kurulumun parçaları: ses, internet araştırması, ekran okuma, masaüstü kontrolü, Muhafız ve KDE menü kaydı" },
+                                { key: "optional", title: "İsteğe Bağlı Bileşenler", subtitle: "Uyandırma kelimesi, tarayıcı otomasyonu, Pocket TTS ve sistem paketleri" }
                             ]
                             delegate: ColumnLayout {
                                 required property var modelData

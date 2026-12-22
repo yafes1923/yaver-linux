@@ -6,6 +6,11 @@ Bu dosya [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) düzenini ve [
 
 > `v1.0.0` kararlı sürüm hazırlığı aşamasındadır; Ed25519 güven kökü açık anahtarı yerleştirilip sahip onayıyla etiketlendiğinde sürüm notları yayımlanacaktır.
 
+### Kurulum ve Gizlilik (22 Aralık 2026)
+- **Normal ve minimal kurulum (`kur.sh`, `setup_wizard.py`):** `./kur.sh --normal` ses modelleri ve masaüstü kontrol motoru dahil her standart özelliği hazırlıyor; `./kur.sh --minimal` yalnız çekirdeği kuruyor. Güncelleme seçilen türü koruyor. Sihirbazda aynı iki seçenek var; bir bileşen inmezse diğerleri yine kuruluyor.
+- **Ses modelleri (`model_assets.py`):** Konuşma tanıma modelini hiçbir kurulum adımı indirmiyordu. Türkçe Piper sesi de üst proje dosyayı 11 Aralık'ta değiştirdiği için temiz kurulumda inmiyordu. İki model artık sabit sürümden ve SHA-256 denetimiyle iniyor.
+- **Görev dışı sekmeler (`tab_ownership.py`, `desktop_backend.py`):** Yaver bir görev için sayfa açtıktan sonra kullanıcının diğer sekmeleri okunmuyor, görüntüsü alınmıyor, oraya girdi gitmiyor. Sekme şeridine tıklanmıyor. Yanda duran kullanıcı tarayıcısı ekran görüntüsünde boyanıyor. Yaver yalnız kendi açtığı sekmeyi kapatıyor.
+
 ### Bilgisayar Kontrolü ve Sağlayıcı Geçişi (22 Aralık 2026)
 - **Enter güvenliği (`boundaries.py`, `desktop_backend.py`):** Tarayıcıda Enter, imlecin bulunduğu alana göre gönderiliyor. Arama ve adres kutusunda serbest; konu başlığında ya da yayımlama düğmesi olan sayfada tanınmayan bir alanda basılmıyor. Sohbet uygulamalarında Enter mesaj göndermek sayılıyor.
 - **Yalnız arama isteyen işler (`preference_contract.py`, `authorization.py`):** "Şunu ara, adını yaz" gibi isteklere rehber biçimi kuralları eklenmiyor ve yeni konu başlığına metin yazılmıyor.

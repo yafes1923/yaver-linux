@@ -28,7 +28,7 @@ cd yaver-linux
    PYTHONPATH=src:tests QT_QPA_PLATFORM=offscreen .venv/bin/python tools/run_tests.py
    ```
 
-Çekirdek kurulumu için `./kur.sh --minimal --no-models` seçeneğini kullanabilirsiniz. Destek bilgileri için [SUPPORT.md](SUPPORT.md) dosyasına bakın.
+Çekirdek kurulumu için `./kur.sh --minimal` seçeneğini kullanabilirsiniz. Destek bilgileri için [SUPPORT.md](SUPPORT.md) dosyasına bakın.
 
 ## Katkı Akışı
 

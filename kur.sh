@@ -3,9 +3,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Kullanım:
-#   ./kur.sh                     # önerilen eksiksiz kullanıcı kurulumu (çekirdek + ses + uyandırma + web + OCR + belgeler + Muhafız + Zamanlayıcı + KDE menü + Computer Use köprüsü)
+#   ./kur.sh --normal            # önerilen: çekirdek + ses ve ses modelleri + web + OCR + belgeler + masaüstü kontrolü + Muhafız + Zamanlayıcı + KDE menü
 #   ./kur.sh --no-services       # arka plan systemd servislerini etkinleştirmeden kur
-#   ./kur.sh --minimal           # yalnız zorunlu çekirdek ve masaüstü arayüzü (arka plan servisleri kapalı)
+#   ./kur.sh --minimal           # düşük donanım: yalnız zorunlu çekirdek ve arayüz (model indirme ve arka plan servisi yok)
+#   ./kur.sh                     # ilk kurulumda --normal ile aynıdır
 #   ./kur.sh --bilesen tarayici  # mevcut kuruluma tek bileşen ekle (ses|tarayici|ocr|web|muhafiz|belgeler; virgülle çoklu)
 #   ./kur.sh --guncelle          # sürüm yedeği alarak güvenli güncelleme (seçili ekstralar ve kişisel veriler korunur)
 #   ./kur.sh --geri-al           # son güncelleme öncesindeki paket ve başlatıcı durumuna geri dön
@@ -15,7 +16,8 @@
 #   --venv DIR              Sanal ortam yeri (varsayılan: <proje>/.venv). Var olan sağlam ortam korunur.
 #   --extras LİSTE          voice,web,ocr,documents,browser,guardian (virgülle) veya "all"; önceki seçimlere eklenir
 #   --bilesen LİSTE         Yalnız bileşen ekle: ses, tarayici, ocr, web, muhafiz, belgeler (menü/servis ayarı değişmez)
-#   --minimal               Yalnız zorunlu çekirdek (ek özellik ve arka plan servisi kurma)
+#   --normal                Tüm standart özellikler, ses modelleri, masaüstü kontrol motoru ve servisler (önerilen)
+#   --minimal               Yalnız zorunlu çekirdek (ek özellik, model ve arka plan servisi kurma)
 #   --with-pocket           İsteğe bağlı Pocket TTS'yi (pocket-tts-turkish) ~/.local/share/yaver-linux/pocket-tts altına kur (~1 GB, Python 3.12)
 #   --servisler             Muhafız ve Zamanlayıcı servislerini etkinleştir (varsayılan olarak açıktır)
 #   --no-services           Muhafız ve Zamanlayıcı arka plan servislerini kurulumda etkinleştirme
@@ -23,7 +25,7 @@
 #   --guncelle | --update   Önce geri alma yedeği al, ardından paketleri, modelleri ve menü kaydını güncelle
 #   --geri-al | --rollback  Son güncelleme yedeğine geri dön (kullanıcı verilerine dokunmaz)
 #   --no-desktop            KDE menü ve simge kaydını oluşturma
-#   --no-models             Yerel ses modellerini ve Playwright Chromium'u indirme
+#   --no-models             Ses modellerini, masaüstü kontrol motorunu ve Playwright Chromium'u indirme
 #   --check                 Yalnız sistem ve bileşen denetimi
 #
 # Varsayılan özellikler: voice, web, ocr, documents (PDF metni, saf Python), guardian. Chromium (browser) isteğe bağlıdır.
@@ -46,6 +48,7 @@ EXTRAS_EXPLICIT=0
 COMPONENT_MODE=0
 WITH_POCKET=0; MUHAFIZ_SERVICE=1; SCHEDULER_SERVICE=1; DESKTOP=1; MODELS=1; CHECK_ONLY=0
 UPDATE_MODE=0; ROLLBACK_MODE=0
+PROFILE=""; SERVICES_EXPLICIT=0  # normal | minimal; güncellemede kurulumdaki seçim korunur
 
 component_to_extra() {
   case "$1" in
@@ -73,17 +76,18 @@ while [[ $# -gt 0 ]]; do
         ADD_EXTRAS="${ADD_EXTRAS:+$ADD_EXTRAS,}$_e"
       done
       shift 2 ;;
-    --minimal) EXTRAS=""; EXTRAS_EXPLICIT=1; MUHAFIZ_SERVICE=0; SCHEDULER_SERVICE=0; shift ;;
+    --normal) PROFILE=normal; EXTRAS="$DEFAULT_EXTRAS"; EXTRAS_EXPLICIT=1; shift ;;
+    --minimal) PROFILE=minimal; EXTRAS=""; EXTRAS_EXPLICIT=1; shift ;;
     --with-pocket) WITH_POCKET=1; shift ;;
-    --muhafiz-servisi|--guardian-service) MUHAFIZ_SERVICE=1; shift ;;
-    --servisler|--all-services) MUHAFIZ_SERVICE=1; SCHEDULER_SERVICE=1; shift ;;
-    --no-services|--servis-yok) MUHAFIZ_SERVICE=0; SCHEDULER_SERVICE=0; shift ;;
+    --muhafiz-servisi|--guardian-service) MUHAFIZ_SERVICE=1; SERVICES_EXPLICIT=2; shift ;;
+    --servisler|--all-services) MUHAFIZ_SERVICE=1; SCHEDULER_SERVICE=1; SERVICES_EXPLICIT=1; shift ;;
+    --no-services|--servis-yok) MUHAFIZ_SERVICE=0; SCHEDULER_SERVICE=0; SERVICES_EXPLICIT=1; shift ;;
     --guncelle|--update) UPDATE_MODE=1; shift ;;
     --geri-al|--rollback) ROLLBACK_MODE=1; shift ;;
     --no-desktop) DESKTOP=0; shift ;;
     --no-models) MODELS=0; shift ;;
     --check) CHECK_ONLY=1; shift ;;
-    -h|--help) sed -n '2,34p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
     *) echo "Bilinmeyen seçenek: $1 (--help)" >&2; exit 2 ;;
   esac
 done
@@ -115,6 +119,20 @@ elif [[ -f "$EXTRAS_FILE" ]]; then
   elif [[ $EXTRAS_EXPLICIT -eq 1 ]]; then
     EXTRAS="$(merge_extras "$PREV_EXTRAS" "$EXTRAS")"
   fi
+fi
+
+# Kurulum türü: açık seçim > güncellemede kayıtlı tür > (eski kayıt) hiç ekstrası olmayan kurulum minimaldir > normal
+PROFILE_FILE="$YAVER_STATE_DIR/install-profile"
+if [[ -z "$PROFILE" && $UPDATE_MODE -eq 1 ]]; then
+  if [[ -f "$PROFILE_FILE" ]]; then PROFILE="$(cat "$PROFILE_FILE")"
+  elif [[ -f "$EXTRAS_FILE" && -z "$PREV_EXTRAS" ]]; then PROFILE=minimal; fi
+fi
+[[ "$PROFILE" == "minimal" ]] || PROFILE=normal
+if [[ "$PROFILE" == "minimal" && $COMPONENT_MODE -eq 0 ]]; then
+  case $SERVICES_EXPLICIT in
+    0) MUHAFIZ_SERVICE=0; SCHEDULER_SERVICE=0 ;;
+    2) SCHEDULER_SERVICE=0 ;;  # yalnız Muhafız istendi
+  esac
 fi
 
 SUGGEST_REC=()
@@ -270,7 +288,7 @@ else
 fi
 command -v pactl >/dev/null 2>&1 && ok "PipeWire/PulseAudio ses denetimi (pactl)" || warn "pactl bulunamadı — ses akışı denetimi sınırlı olabilir"
 [[ -x "$ROOT/tools/yaver-bilgisayar-denetimi" ]] && ok "Computer Use köprüsü (tools/yaver-bilgisayar-denetimi)" || warn "Computer Use sarmalayıcısı eksik"
-[[ -f "$ROOT/.tools/computer-use/current" ]] && ok "Computer Use ikilisi ($(cat "$ROOT/.tools/computer-use/current"))" || info "Computer Use ikilisi Ayarlar → Bileşen Güncellemeleri'nden kurulur"
+[[ -f "$ROOT/.tools/computer-use/current" ]] && ok "Computer Use ikilisi ($(cat "$ROOT/.tools/computer-use/current"))" || info "Computer Use ikilisi yok: normal kurulum kurar; minimalde sihirbazdan eklenir"
 ok "Yerleşik MCP çekirdek sunucusu (YaverCoreMcpServer) dahil"
 
 info "[İsteğe Bağlı] Sağlayıcı CLI'ları, ClamAV, Polkit yardımcıları ve ek motorlar (ücretli API zorunlu değildir)"
@@ -361,14 +379,25 @@ else
 fi
 mkdir -p "$YAVER_STATE_DIR"
 printf '%s\n' "$EXTRAS" > "$EXTRAS_FILE"
+[[ $COMPONENT_MODE -eq 1 ]] || printf '%s\n' "$PROFILE" > "$PROFILE_FILE"
 end_step
 
-begin_step 4 "Yerel ses tanıma, seslendirme ve 'Yaver uyan' uyandırma altyapısı"
+begin_step 4 "Ses modelleri ve masaüstü kontrol motoru"
 if [[ $MODELS -eq 1 && ",$EXTRAS," == *",voice,"* && "${YAVER_SKIP_PIP:-0}" != "1" ]]; then
+  info "Ses modelleri hazırlanıyor (ilk kurulumda ~210 MB indirilir)"
   # fetch_voice_model.py SHA-256 eşleşen modeli yeniden indirmez.
-  "$VENV/bin/python" "$ROOT/tools/fetch_voice_model.py" && ok "Türkçe Piper ses modeli ve yerel 'Yaver uyan' (Silero VAD + faster-whisper) hazır" || warn "Ses modeli indirilemedi; ilk kullanımda yeniden denenebilir"
+  if "$VENV/bin/python" "$ROOT/tools/fetch_voice_model.py"; then
+    ok "Konuşma tanıma (Whisper), Türkçe ses (Piper) ve 'Yaver uyan' hazır"
+  else
+    warn "Ses modellerinden biri indirilemedi; './kur.sh --bilesen ses' ile veya kurulum sihirbazından yeniden deneyin"
+  fi
 else
   info "Ses modeli adımı atlandı"
+fi
+if [[ "$PROFILE" == "normal" && $COMPONENT_MODE -eq 0 && $MODELS -eq 1 && "${YAVER_SKIP_PIP:-0}" != "1" ]]; then
+  "$VENV/bin/python" "$ROOT/tools/install_computer_use.py" || warn "Masaüstü kontrol motoru sonra kurulum sihirbazından veya Ayarlar → Bileşen Güncellemeleri'nden eklenebilir"
+else
+  info "Masaüstü kontrol motoru adımı atlandı"
 fi
 if [[ $MODELS -eq 1 && ",$EXTRAS," == *",browser,"* && "${YAVER_SKIP_PIP:-0}" != "1" ]]; then
   PW_DIR="${PLAYWRIGHT_BROWSERS_PATH:-$ROOT/.playwright-browsers}"
@@ -476,6 +505,7 @@ yaver_progress_set durum tamamlandi
 
 echo
 echo "Kurulum tamamlandı!"
+[[ $COMPONENT_MODE -eq 1 ]] || echo "  Tür:       $([[ "$PROFILE" == minimal ]] && echo "Minimal — eksikler ilk açılış sihirbazından veya './kur.sh --normal' ile eklenir" || echo "Normal")"
 echo "  Başlat:    YAVER_VENV=\"$VENV\" \"$ROOT/yaver\"   (veya KDE menüsünden 'Yaver Linux')"
 echo "  Bileşen:   \"$ROOT/kur.sh\" --bilesen ses|tarayici|ocr|web|muhafiz|belgeler"
 echo "  Güncelle:  \"$ROOT/kur.sh\" --guncelle"

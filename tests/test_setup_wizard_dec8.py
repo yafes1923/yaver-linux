@@ -62,11 +62,11 @@ class SetupWizardUpgradedTests(unittest.TestCase):
                 self.assertEqual(by_id[req_id]["tier"], "required")
                 self.assertEqual(by_id[req_id]["tierLabel"], "Zorunlu")
             # Recommended tier checks
-            for rec_id in ("chat", "voice", "piper_model", "web", "guardian", "guardian_feeds", "desktop_entry"):
+            for rec_id in ("chat", "voice", "piper_model", "whisper_model", "web", "ocr", "documents", "computer_use", "guardian", "guardian_feeds", "desktop_entry"):
                 self.assertEqual(by_id[rec_id]["tier"], "recommended")
                 self.assertEqual(by_id[rec_id]["tierLabel"], "Önerilen")
             # Optional tier checks
-            for opt_id in ("wakeword_models", "ocr", "browser", "computer_use", "pocket_tts", "clamav", "root_helpers"):
+            for opt_id in ("wakeword_models", "browser", "pocket_tts", "clamav", "root_helpers"):
                 self.assertEqual(by_id[opt_id]["tier"], "optional")
                 self.assertEqual(by_id[opt_id]["tierLabel"], "İsteğe bağlı")
 
@@ -288,7 +288,7 @@ for w, h in ((1420, 940), (760, 700)):
             app.processEvents()
 
 for name in (
-    "wizardStepCounter", "wizardHardwareGrid", "wizardInstallRecommendedBtn",
+    "wizardStepCounter", "wizardHardwareGrid", "wizardInstallProfiles",
     "wizardConnectCodex", "wizardConnectAcp", "wizardOpenAiKeyInput",
     "wizardTtsEngine", "wizardSttEngineCombo", "wizardInputDeviceCombo",
     "wizardOutputDeviceCombo", "wizardWakeWordSwitch", "wizardDaemonSwitch",

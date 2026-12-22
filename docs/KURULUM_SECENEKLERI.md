@@ -6,12 +6,16 @@
 
 | Komut | Açıklama |
 |---|---|
-| `./kur.sh` | Varsayılan eksiksiz kullanıcı kurulumu (Yaver çekirdeği, masaüstü uygulaması, Muhafız, Zamanlayıcı, ses/uyandırma, web, OCR, Computer Use/KDE Wayland köprüsü, yerleşik MCP/ACP, KDE menü ve simgeler) |
-| `./kur.sh --no-services` | Önerilen kurulumu yapar; `yaver-muhafiz.service` ve `yaver-zamanlayici.timer` arka plan servislerini şimdilik etkinleştirmez |
-| `./kur.sh --minimal` | Yalnızca zorunlu çekirdek ve masaüstü arayüzü (ek özellik ve arka plan servisi olmadan) |
+| `./kur.sh --normal` | **Önerilen.** Çekirdek, masaüstü uygulaması, ses (Whisper base ve Piper modelleriyle), uyandırma, web, OCR, belgeler, masaüstü kontrol motoru (x86_64), Muhafız, Zamanlayıcı, yerleşik MCP/ACP, KDE menü ve simgeler |
+| `./kur.sh` | `--normal` ile aynı (tek başına `--no-models` gibi bayraklarla da kullanılabilir) |
+| `./kur.sh --no-services` | Normal kurulumu yapar; `yaver-muhafiz.service` ve `yaver-zamanlayici.timer` arka plan servislerini şimdilik etkinleştirmez |
+| `./kur.sh --minimal` | Düşük donanım: yalnız zorunlu çekirdek ve masaüstü arayüzü (ek paket, model, masaüstü kontrol motoru ve arka plan servisi olmadan). `--with-muhafiz` veya `--servisler` ile servisler ayrıca istenebilir |
+| `./kur.sh --no-models` | Ses modellerini, masaüstü kontrol motorunu ve Chromium'u indirme |
 | `./kur.sh --extras all` | İzole tarayıcı (`playwright`) dahil tüm Python bileşenleri |
 | `./kur.sh --check` | Hiçbir değişiklik yapmadan Zorunlu / Önerilen / İsteğe Bağlı bileşenleri denetle |
 | `./kur.sh --with-pocket` | İsteğe bağlı Pocket TTS motorunu ayrıca kur (Python 3.12 gerektirir) |
+
+İndirilen ses modelleri: Whisper base (MIT, ~148 MB) ve Piper `tr_TR-dfki-medium` (CC BY-NC-SA 4.0, ~63 MB). İkisi de belirli bir yayın sürümüne ve SHA-256 özetine sabittir; geçerli kopya yeniden indirilmez.
 
 ## Önerilen Arch / CachyOS Sistem Paketleri
 
@@ -23,7 +27,7 @@ sudo pacman -S --needed xdg-desktop-portal-kde at-spi2-core python-gobject ffmpe
 
 ## Güncelleme, Geri Alma ve Kaldırma
 
-- **Güncelleme:** `git pull --ff-only && ./kur.sh --guncelle` (kişisel hafıza, konuşmalar ve ayarlar korunur).
+- **Güncelleme:** `git pull --ff-only && ./kur.sh --guncelle` (kişisel hafıza, konuşmalar ve ayarlar korunur). Kurulum türü `~/.local/state/yaver-linux/install-profile` dosyasında hatırlanır; minimal kurulum güncellemede minimal kalır. Tür değiştirmek için `./kur.sh --normal` veya `./kur.sh --minimal` çalıştırın.
 - **Geri alma:** `./kur.sh --geri-al`.
 - **Kaldırma (kişisel veriler korunur):** `./kaldir.sh` (veya `./uninstall.sh`).
 - **Kaldırma (kişisel verileri KDE Çöp'e taşıyarak):** `./kaldir.sh --verileri-cope-tasi` (ayrıca "EVET" onayı ister; varsayılan `./kaldir.sh` verileri korur).
