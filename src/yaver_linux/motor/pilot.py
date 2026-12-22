@@ -9,6 +9,7 @@ import re
 import threading
 
 from .brain import ResponsesBrain
+from .chains import Chains
 from .desk import GateDesk
 from .engine import Engine, Result
 from .ways import Ways
@@ -36,6 +37,18 @@ def wants(request: str, goes_on: bool = False) -> bool:
     return 4 < len(text) < 3000 and bool((goes_on or _PLACE.search(text)) and _WORK.search(text))
 
 
+
+def quicker_model(chosen: str, available) -> str:
+    """The model for the plain steps: answers in a third of the time and costs less than the chosen one, else ""."""
+    from ..providers.openai_usage import MODEL_PRICING_PER_1M as prices, RECOMMENDED_RESEARCH_ORDER
+    price = prices.get(chosen)
+    for name in RECOMMENDED_RESEARCH_ORDER[:2]:
+        other = prices.get(name)
+        if name != chosen and name in available and price and other and other[0] < price[0]:
+            return name
+    return ""
+
+
 class Pilot:
     """One turn. Called on the provider's worker thread, before its first model request."""
 
@@ -47,13 +60,14 @@ class Pilot:
     def __call__(self, provider, model: str, cancel: threading.Event, recorded: Callable[[dict], None]) -> Result:
         backend = self.runtime._agent.desktop_backend
         brain = ResponsesBrain(provider, model, "low", cancel, recorded=recorded)
+        brain.fast = quicker_model(model, getattr(provider, "offered", ()))
         threading.Thread(target=self._warm, args=(brain,), daemon=True).start()
         desk = GateDesk(backend, self.runtime.mcp, self.token, cancel)
         # The tabs of this task, before the first look; the gate says the same again with every call.
         backend.task_request(str(self.request.raw_user_query or self.request.user_text).strip(), self.request.conversation_id, chat=True)
         try:
             engine = Engine(desk, brain, say=self.runtime.events._statusQueued.emit, earlier=self.request.earlier,
-                            ways=self._ways())
+                            ways=self._ways(), chains=self._chains())
             try:
                 self.result = engine.run(self.request.raw_user_query or self.request.user_text)
             except Exception as exc:  # what was done stays done: the first engine must hear of it
@@ -72,6 +86,10 @@ class Pilot:
             return self.result
         finally:
             brain.stop()
+
+    def _chains(self) -> Chains | None:
+        store, allowed = getattr(self.runtime._agent, "learning_store", None), getattr(self.runtime._agent, "learning_allowed", lambda: True)
+        return Chains(store) if store is not None and allowed() else None
 
     def _ways(self) -> Ways | None:
         if not getattr(self.runtime._agent, "learning_allowed", lambda: True)():

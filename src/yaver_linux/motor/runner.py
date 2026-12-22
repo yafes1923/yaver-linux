@@ -12,18 +12,22 @@ from typing import Any, Protocol
 
 from ..agent.boundaries import PUBLISH_TEXT_RE, _DESKTOP_BUY_RE, _DESKTOP_DELETE_RE, _pressed_boundary
 from ..safety_constitution import _DISPATCH_LABEL_RE
+from .chains import page_key
 from .fields import FIELD_TR
 from .program import MOVES, ProgramError, Step
 from .world import Ambiguous, Element, Reading, World, fold
 
 FIND_S = 4.0  # how long a target may take to appear after a step that changes the screen
 QUIET_S = 1.8  # a screen that has stood still for so long will not bring the target any more
+LOADED_S = .6  # the same for a page that is there: a new title, words on it, and nothing moves
 PAGES = 4  # pages behind the present one whose words the model still gets
 IDLE_LIMIT = 2  # clicks in a row that changed nothing
 
 
 class Desk(Protocol):
     def read(self) -> Reading: ...
+    def front(self) -> Reading: ...
+    def glance(self, front: Reading, x: int, y: int, width: int) -> list[tuple]: ...
     def windows(self) -> list[tuple[int, str, str]]: ...
     def act(self, capability: str, params: dict[str, Any]) -> tuple[bool, str]: ...
     def mark(self) -> Any: ...
@@ -40,7 +44,9 @@ class Outcome:
     status: str = "ran"  # ran | done | ask | failed | stopped
     text: str = ""
     look: bool = False
+    missing: bool = False  # it only named something that is not on the page: a wrong guess, not trouble
     acted: bool = False
+    pointed: bool = False  # it found the place in the picture
     said: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     log: list[str] = field(default_factory=list)
@@ -117,6 +123,10 @@ class _Failed(Exception):
     pass
 
 
+class _Missing(_Failed):
+    pass
+
+
 class _Refused(Exception):
     """The user said no, or did not answer. That ends the task: no other way to the same thing is tried."""
 
@@ -129,10 +139,13 @@ class Runner:
         self._idle = 0
         self.ways, self._pressed = ways, None  # (reading, words) of the last click, until the next page is seen
         self._entered: int | str = ""
+        self._left = ""  # the page the last step was done on
         self.last = Outcome()
         self.pages: dict[str, str] = {}  # the last pages of this task: title -> its words
         self.refusals: list[str] = []  # what the policy did not allow; never forgotten during the task
         self.picture = False  # the model has the picture of this very screen
+        self.front: Reading | None = None  # who is in front, when a step was done without reading the whole page
+        self.trail: list[dict[str, Any]] = []  # what this task did, for `chains`
 
     @property
     def stale(self) -> bool:
@@ -141,7 +154,7 @@ class Runner:
     def look(self) -> World:
         before, words = self.world.reading, self.world.words(1200)
         self.world.update(self.desk.read())
-        self._stale = False
+        self._stale, self.front = False, None
         if before.lines and before.title != self.world.reading.title:
             self.pages.pop(before.title, None)
             self.pages[before.title] = words
@@ -167,7 +180,8 @@ class Runner:
             self.look()
         while not (found := wanted()):
             now = self.clock()
-            left = min(end, moved + QUIET_S) - now
+            loaded = len(self.world.elements) >= 5 and self.world.reading.title != self._left
+            left = min(end, moved + (LOADED_S if loaded else QUIET_S)) - now
             if left <= 0:
                 return found
             self._stop_if_asked()
@@ -190,7 +204,7 @@ class Runner:
         except Ambiguous as exc:
             raise _Failed(f'"{target}" birden çok yerde var: {exc}') from None
         if element is None:
-            raise _Failed(f'"{target}" ekranda görünmüyor')
+            raise _Missing(f'"{target}" ekranda görünmüyor')
         return element
 
     def _act(self, capability: str, params: dict[str, Any]) -> str:
@@ -207,8 +221,31 @@ class Runner:
             raise _Failed(text[:300] or "işlem yapılamadı")
         return text
 
+    def _remembered(self, words: str) -> Element | None:
+        """The words where they were pressed before on this very page. Only that strip is read; None: read the whole page."""
+        front = self.desk.front
+        if self.ways is None:
+            return None
+        end = self.clock() + FIND_S
+        while True:
+            now, mark = front(), self.desk.mark()
+            spot = self.ways.spot(page_key(now.app, now.title), words) if now.window else None
+            if spot is None or now.lines[0][2:] != tuple(spot[2:4]):
+                return None
+            left, top = now.lines[0][:2]
+            lines = self.desk.glance(now, left + spot[0], top + spot[1], 12 * len(words))
+            at = [Element(0, text, x, y, width=w) for x, y, text, w in lines if fold(words) in fold(text)]
+            at = [e for e in at if abs(e.middle_of(words) - left - spot[0]) <= 24 and abs(e.y - top - spot[1]) <= 14]
+            if len(at) == 1:
+                self.front = now
+                return at[0]
+            self._stop_if_asked()
+            # The page may still be loading; one that has stood still will not show it any more.
+            if self.clock() >= end or not self.desk.changed(mark, .3):
+                return None
+
     def _place(self) -> dict[str, Any]:
-        now = self.world.reading
+        now = self.front or self.world.reading
         return {"app_id": now.app, "window_id": now.window} if now.window else {}
 
     def _click(self, step: Step) -> bool:
@@ -223,17 +260,42 @@ class Runner:
             if not (name and _limited(name)):
                 name = icon_name(step.text)  # what the model says it is, unless the words there say more
         else:
-            element = self._target(step.target)
+            known = self._remembered(step.target) if self._stale and isinstance(step.target, str) else None
+            element = known or self._target(step.target)
             place = {"x": element.x if isinstance(step.target, int) else element.middle_of(step.target), "y": element.y}
             name = pressed_name(element, place["x"], "" if isinstance(step.target, int) else str(step.target))
         if name:
             place["purpose"] = name
         mark = self.desk.mark()
         self._pressed = None
+        now = self.front or self.world.reading
+        self._left = now.title
+        words = place.get("purpose", "") if isinstance(step.target, int) or step.point else str(step.target)
         self._act("desktop.click", {**place, **self._place()})
         if self.ways and place.get("purpose"):
-            self._pressed = self.world.reading, place["purpose"] if isinstance(step.target, int) or step.point else str(step.target)
-        return self.desk.changed(mark, .7)
+            self._pressed = now, words
+        self._remember(now, words, None if step.point else (place["x"], place["y"]))
+        moved = self.desk.changed(mark, .7)
+        if not moved:
+            self.trail.pop()  # it led nowhere, so it is no part of the way
+        return moved
+
+    def _remember(self, now: Reading, words: str, at: tuple[int, int] | None) -> None:
+        page = page_key(now.app, now.title)
+        kept = {"verb": "click", "words": words, "app": now.app, "page": page, "safe": False}
+        frame = self.front or (self.desk.front() if self.ways is not None and at else None)
+        if frame is not None and frame.lines and frame.window == now.window and 2 <= len(words) <= 60 and words != FIELD_TR and not _limited(words):
+            left, top, width, height = frame.lines[0]
+            kept |= {"spot": (at[0] - left, at[1] - top, width, height), "safe": True}
+            self.ways.pressed(page, words, kept["spot"])
+        self.trail.append(kept)
+
+    def bring(self, number: int, title: str) -> str:
+        """A window the request itself names comes to the front without asking a model."""
+        self._act("desktop.activate_window", {"window_id": number})
+        self.desk.settled()
+        self._stale = True
+        return f'window "{title[:80]}" -> öne geldi'
 
     def _step(self, step: Step) -> str:
         """What came of it, in a few words. Raises when it did not hold."""
@@ -328,6 +390,11 @@ class Runner:
                 self._entered = step.target if step.verb == "click" else ""  # the field a `type` right after this means
                 if step.verb in MOVES:
                     self._stale = True
+                if step.verb != "click":
+                    now = self.front or self.world.reading
+                    self.trail.append({"verb": step.verb, "words": str(step.target), "app": now.app, "amount": step.amount,
+                                       "page": page_key(now.app, now.title), "safe": step.verb == "scroll" and step.target in ("down", "up")})
+                out.pointed = out.pointed or step.point is not None
                 out.log.append(f"{step} -> {result}")
         except InterruptedError as exc:
             out.status, out.text = "stopped", str(exc)
@@ -336,7 +403,7 @@ class Runner:
             out.log.append(f"{step} -> ONAYLANMADI")
         except (_Failed, ProgramError) as exc:
             # A program that does not parse fails before the bad line reaches the desktop.
-            out.status, out.text = "failed", str(exc)
+            out.status, out.text, out.missing = "failed", str(exc), isinstance(exc, _Missing)
             out.log.append(f"{step if isinstance(exc, _Failed) else 'satır'} -> OLMADI: {exc}")
             self._stale = True
         return out

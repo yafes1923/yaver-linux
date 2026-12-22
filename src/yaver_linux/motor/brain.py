@@ -14,7 +14,8 @@ from .program import GRAMMAR, PART_END
 
 SYSTEM = """You operate the user's Linux desktop by writing a short program. One step per line, nothing else: no comments, no Markdown.
 click 12            element number from the screen list; or click "exact words on it"
-click @640,410 "trash icon"   a point on the picture and what is there, only if a picture is attached; for icons and fields without words
+click @640,410 "trash icon"   a point on the picture and what is there, only if a picture is attached; for icons and fields without words.
+                    An icon has no words to quote: never write its sign or name as click "…"
 type 14 "text"      into that field; or type "text" where the cursor already is
 key Enter           also ctrl+l, Escape, Page_Down
 scroll down 2       pages; also up, top, bottom
@@ -61,6 +62,7 @@ class Call:
     input_tokens: int = 0
     cached: int = 0
     output_tokens: int = 0
+    model: str = ""
 
 
 class Brain(Protocol):
@@ -79,6 +81,7 @@ class ResponsesBrain:
         self.provider, self.model, self.effort = provider, model, effort
         self.cancel = cancel or threading.Event()
         self.last = Call()
+        self.fast, self.hard = "", False  # a quicker model for the plain steps; hard: this time the chosen one
         self.grammar = True  # the model can write nothing but steps
         self._conn: http.client.HTTPSConnection | None = None
         self._opening = threading.Lock()
@@ -120,22 +123,23 @@ class ResponsesBrain:
         provider = self.provider
         if provider.usage_summary()["budget_exceeded"]:
             raise BrainError("model_quota", "OpenAI API yerel bütçe sınırına ulaşıldı. Yeni istek gönderilmedi.")
+        model = self.model if self.hard or not self.fast else self.fast
         key = provider.store.get(provider._endpoint()[2])
         if not key:
             raise BrainError("model_auth", "OpenAI API anahtarı güvenli depoda bulunamadı.")
         content: list[dict[str, Any]] = [{"type": "input_text", "text": text}]
         if image:
             content.append({"type": "input_image", "image_url": f"data:{image[0]};base64,{image[1]}"})
-        payload: dict[str, Any] = {"model": self.model, "instructions": SYSTEM, "input": [{"role": "user", "content": content}],
+        payload: dict[str, Any] = {"model": model, "instructions": SYSTEM, "input": [{"role": "user", "content": content}],
                                    "stream": True, "store": False, "max_output_tokens": 3000}
         if self.grammar:
             payload["tools"] = [{"type": "custom", "name": "run", "description": "Runs the program on the user's desktop.",
                                  "format": {"type": "grammar", "syntax": "lark", "definition": GRAMMAR}}]
             payload["tool_choice"] = {"type": "custom", "name": "run"}
             payload["parallel_tool_calls"] = False
-        if effort := normalize_reasoning_effort(self.model, self.effort):
+        if effort := normalize_reasoning_effort(model, self.effort):
             payload["reasoning"] = {"effort": effort}
-        call, self._sent = Call(), False
+        call, self._sent = Call(model=model), False
         self.last = call
         started, usage, label, ended, events = time.monotonic(), {}, "", False, None
         try:
@@ -209,6 +213,6 @@ class ResponsesBrain:
         call.input_tokens, call.cached = usage["input_tokens"], usage["cached_input_tokens"]
         call.output_tokens = usage["output_tokens"]
         self.recorded(self.provider.usage_store.record(
-            model=self.model, response_model=label or self.model, input_tokens=call.input_tokens,
+            model=call.model or self.model, response_model=label or call.model or self.model, input_tokens=call.input_tokens,
             cached_input_tokens=call.cached, output_tokens=call.output_tokens,
             status="completed" if ended else "interrupted", stage="motor_v2"))

@@ -4458,7 +4458,7 @@ class DesktopBackendAdapter:
             self._entry_kind = "message"
             self._entry_where = (window.get("window_id"), str(window.get("title") or ""))
 
-    def _read_window(self, window: dict[str, Any], cancel_event=None):
+    def _read_window(self, window: dict[str, Any], cancel_event=None, only=None):
         """(recognised lines, function from image pixels to a rectangle on the desktop, the reading) of a window, read locally."""
         import numpy as np
         from PySide6.QtCore import QBuffer, QIODevice
@@ -4489,6 +4489,16 @@ class DesktopBackendAdapter:
                 return None
             return [{**i, "box": [[px + a, py + b] for px, py in i["box"]]} for i in got.get("items") or [] if i.get("box")]
 
+        def place(x, y, w, h):
+            return [int(left + (x0 + x) / sx), int(top + (y0 + y) / sy), max(4, int(w / sx)), max(4, int(h / sy))]
+
+        if only is not None:
+            a, b = int((only[0] - left) * sx) - x0, int((only[1] - top) * sy) - y0
+            part = (max(0, a), max(0, b), min(crop[2], a + int(only[2] * sx)), min(crop[3], b + int(only[3] * sy)))
+            if part[2] - part[0] < 8 or part[3] - part[1] < 8:
+                return [], None, None
+            return read(part) or [], place, look  # a part is never kept as the reading of the window
+
         # The last reading of this window holds for every pixel that is still the same: only the rest is read again.
         old = self._look
         if old is not None and old.window_id == look.window_id and old.crop == crop and old.frame.shape == look.frame.shape:
@@ -4504,10 +4514,6 @@ class DesktopBackendAdapter:
             self._look = None
             return [], None, None
         self._look = look
-
-        def place(x, y, w, h):
-            return [int(left + (x0 + x) / sx), int(top + (y0 + y) / sy), max(4, int(w / sx)), max(4, int(h / sy))]
-
         return look.items, place, look
 
     def expect_reading(self) -> None:
@@ -4617,9 +4623,9 @@ class DesktopBackendAdapter:
             self._text_given = time.monotonic()
         return out
 
-    def visible_lines(self, *, app_id: str = "", window_id: int | None = None, cancel_event=None):
+    def visible_lines(self, *, app_id: str = "", window_id: int | None = None, cancel_event=None, only=None):
         """(window, its text lines as (x, y, width, height, text) on the desktop, from the top). Empty for a window that must not
-        be read: a password or payment window, or a browser tab outside the task."""
+        be read: a password or payment window, or a browser tab outside the task. only: just this rectangle of it."""
         if not getattr(self.portal_session, "active", False):
             return {}, []
         try:
@@ -4627,7 +4633,7 @@ class DesktopBackendAdapter:
             window = self.focused_target(self._resolve_target_app(app_id), fresh=True, window_id=window_id) or {}
             if is_sensitive_or_financial_window(str(window.get("title") or ""), str(window.get("app_id") or window.get("wm_class") or ""))[0]:
                 return {}, []
-            items, place, look = self._read_window(window, cancel_event)
+            items, place, look = self._read_window(window, cancel_event, only=only)
             self._shown = look
             self.record_observed_window_title(window)  # the tab the model is shown is the tab it will type into
         except Exception:

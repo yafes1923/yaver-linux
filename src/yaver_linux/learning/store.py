@@ -584,6 +584,9 @@ class LearningStore:
                     tokenize='trigram'
                 );
 
+                CREATE TABLE IF NOT EXISTS motor_chains (
+                    key TEXT PRIMARY KEY, steps TEXT NOT NULL, updated_at REAL NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS deleted_tombstones (
                     content_hash TEXT PRIMARY KEY,
                     scope_key TEXT NOT NULL DEFAULT '',
@@ -2200,6 +2203,26 @@ class LearningStore:
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
             return [self._row_to_lesson(r, now_ts=now) for r in rows]
+
+    def motor_chain(self, key: str) -> str:
+        """The steps kept for a repeated request. They live and die with the lesson the user sees."""
+        if not self.get_settings()["enabled"]:
+            return ""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT c.steps FROM motor_chains c JOIN learned_lessons l ON l.scope_key = 'chain:' || c.key "
+                "WHERE c.key = ? AND l.status = 'active'", (key,)).fetchone()
+        return str(row[0]) if row else ""
+
+    def keep_motor_chain(self, key: str, steps: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("INSERT OR REPLACE INTO motor_chains (key, steps, updated_at) VALUES (?, ?, ?)", (key, steps, time.time()))
+            self._conn.execute("DELETE FROM motor_chains WHERE key NOT IN (SELECT key FROM motor_chains ORDER BY updated_at DESC LIMIT 200)")
+            self._conn.execute("DELETE FROM motor_chains WHERE 'chain:' || key NOT IN (SELECT scope_key FROM learned_lessons)")
+
+    def drop_motor_chain(self, key: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM motor_chains WHERE key = ?", (key,))
 
     def list_place_lessons(self) -> list[dict[str, Any]]:
         """Active "worked on this page" lessons, the most often confirmed first."""

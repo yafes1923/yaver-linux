@@ -232,6 +232,7 @@ class OpenAIProvider(ChatProvider):
             if not entries:
                 self._connectFailed.emit(gen, 'model_access', 'Hesapta kullanılabilir sohbet modeli bulunamadı.')
                 return
+            self.offered = tuple(ids)  # what this account may use
             self._connectReady.emit(gen, entries, recommended)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             cat, msg = model_failure(str(exc))

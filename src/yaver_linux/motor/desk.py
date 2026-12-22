@@ -80,6 +80,35 @@ class GateDesk:
         finally:
             self._timed("read", started)
 
+    def front(self) -> Reading:
+        """Who is in front, without reading its words; `lines` holds its frame (x, y, width, height) only."""
+        window = (self.backend.focused_window(fresh=True) or {}).get("window") or {}
+        app, box = str(window.get("app_id") or window.get("wm_class") or ""), window.get("bounds") or {}
+        if not window.get("window_id") or not box or _is_yaver(app):
+            return Reading()
+        left, top = getattr(self.backend.portal_input, "_stream_position", None) or (0, 0)
+        return Reading(int(window["window_id"]), app, str(window.get("title") or ""),
+                       ((int(box["x"]) - left, int(box["y"]) - top, int(box["width"]), int(box["height"])),))
+
+    def glance(self, front: Reading, x: int, y: int, width: int) -> list[tuple]:
+        """The words around one point of the front window, under the same rules as a whole reading."""
+        if not self.mcp.turn_open(self.token):
+            return []
+        started = time.monotonic()
+        try:
+            left, top = getattr(self.backend.portal_input, "_stream_position", None) or (0, 0)
+            self._watch({"window_id": front.window, "bounds": dict(zip(("x", "y", "width", "height"),
+                        (front.lines[0][0] + left, front.lines[0][1] + top, *front.lines[0][2:])))}, (left, top))
+            wide = max(120, width + 80)
+            window, seen = self.backend.visible_lines(app_id=front.app, window_id=front.window, cancel_event=self.cancel,
+                                                      only=(x + left - wide // 2, y + top - 24, wide, 48))
+            if str(window.get("title") or "") != front.title:
+                return []
+            self._check("\n".join(line[4] for line in seen))
+            return [(lx + w // 2 - left, ly + h // 2 - top, text, w) for lx, ly, w, h, text in seen]
+        finally:
+            self._timed("read", started)
+
     def _fields(self, seen, left: int, top: int) -> list[tuple]:
         look = self.backend._look
         if look is None:
@@ -114,6 +143,7 @@ class GateDesk:
             return []
         rows = self.backend.list_windows(limit=30, internal=True)
         rows = self.backend._veil_titles(rows).get("windows") or []
+        rows = sorted(rows, key=lambda w: -int(w.get("stacking") or 0))  # the topmost first
         rows = [(int(w.get("window_id") or 0), str(w.get("app_id") or w.get("wm_class") or ""), str(w.get("title") or "")) for w in rows]
         rows = [row for row in rows if row[0] and not _is_yaver(row[1])]
         self._check("\n".join(row[2] for row in rows))

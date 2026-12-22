@@ -27,6 +27,13 @@ class FakeDesk:
         self.reads += 1
         return self.now
 
+    def front(self):
+        return Reading(self.now.window, self.now.app, self.now.title, ((0, 0, 1000, 800),))
+
+    def glance(self, front, x, y, width):
+        self.glances = getattr(self, "glances", 0) + 1
+        return [(a, b, text, rest[0] if rest else 8 * len(text)) for a, b, text, *rest in self.now.lines if abs(a - x) < 80 and abs(b - y) < 24]
+
     def act(self, capability, params):
         self.sent.append((capability, params))
         if capability in self.refuse:

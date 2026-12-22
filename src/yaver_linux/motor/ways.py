@@ -16,13 +16,27 @@ _PAGES, _PER_PAGE, _TOLD = 200, 12, 8
 _COUNT_RE = re.compile(r"^\(\d+\+?\)\s*")  # "(3) Inbox": the number of unread things is not part of the name
 
 
-def _page(app: str, title: str) -> tuple[str, str]:
+def page_name(app: str, title: str) -> tuple[str, str]:
     return app, _COUNT_RE.sub("", fold(title))
+
+
+_page = page_name
 
 
 class Ways:
     def __init__(self):
         self._from: OrderedDict[tuple[str, str], OrderedDict[str, tuple[str, str]]] = OrderedDict()
+        self._spots: OrderedDict[tuple[str, str], tuple[int, int, int, int]] = OrderedDict()
+
+    def pressed(self, page: str, words: str, spot: tuple[int, int, int, int]) -> None:
+        """Where these words stood on this page: (x, y) in a window of (width, height)."""
+        self._spots[page, fold(words)] = spot
+        self._spots.move_to_end((page, fold(words)))
+        while len(self._spots) > _PAGES * 2:
+            self._spots.popitem(last=False)
+
+    def spot(self, page: str, words: str) -> tuple[int, int, int, int] | None:
+        return self._spots.get((page, fold(words)))
 
     def learned(self, app: str, title: str, words: str, after: str) -> None:
         here, there = _page(app, title), _page(app, after)
