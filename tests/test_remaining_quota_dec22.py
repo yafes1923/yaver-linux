@@ -70,15 +70,32 @@ class GeminiTest(unittest.TestCase):
             ledger = ProviderQuotaLedger(Path(folder) / "q.json")
             ledger.mark_exhausted("antigravity_acp", reset_ts=WEEK)
             left = {"gemini-5h": {"remaining_pct": 95}, "gemini-weekly": {"remaining_pct": 2}}
-            agy = SimpleNamespace(quota_ledger=ledger, _agy_quota_buckets=left, _model_quota_limits={
+            agy = SimpleNamespace(quota_ledger=ledger, quota_left=lambda: left, _model_quota_limits={
                 "gemini-4-hydrogen-medium": {"reset_ts": WEEK, "recorded_at": time.time()}})
             spent = lambda later: is_acp_gemini_quota_exhausted(agy, "gemini-4-hydrogen-medium", now=time.time() + later)[0]
             self.assertTrue(spent(600))
             self.assertFalse(spent(3700))
             left["gemini-weekly"]["remaining_pct"] = 0
             self.assertTrue(spent(3700))
-            agy._agy_quota_buckets = None  # nothing known: the refusal stands
+            agy.quota_left = lambda: None  # nothing known: the refusal stands
             self.assertTrue(spent(3700))
+
+    def test_the_real_provider_says_what_is_left(self):
+        from yaver_linux.providers.antigravity_acp import AntigravityAcpProvider
+        agy = AntigravityAcpProvider()
+        self.addCleanup(agy.deleteLater)
+        self.assertIsNone(agy.quota_left())
+        with tempfile.TemporaryDirectory() as folder:
+            agy.quota_ledger = ProviderQuotaLedger(Path(folder) / "q.json")
+            agy._quota_read_at = time.time()
+
+            def spent(week):
+                agy._quota_buckets = {"gemini-5h": {"remaining_fraction": .95, "reset_in_seconds": 1800},
+                                      "gemini-weekly": {"remaining_fraction": week, "reset_in_seconds": 400000}}
+                return is_acp_gemini_quota_exhausted(agy, "gemini-4-hydrogen-medium")[0]
+            self.assertFalse(spent(.02))
+            self.assertFalse(spent(.003))  # less than one percent is not nothing
+            self.assertTrue(spent(0))
 
 
 if __name__ == "__main__":

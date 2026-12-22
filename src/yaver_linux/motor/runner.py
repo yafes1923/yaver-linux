@@ -165,6 +165,7 @@ class Runner:
         self._form: bool | None = None  # since that reading: nothing done, only fields filled in (True), or anything else (False)
         self._read_at: Any = None  # the screen as it was when it was read
         self._idle = 0
+        self._dead: dict[tuple[int, str, str], int] = {}  # words of a page that were pressed and did nothing
         self.ways, self._pressed = ways, None  # (reading, words) of the last click, until the next page is seen
         self._typed_in = typed if typed is not None else set()  # windows that hold words of this chat that nobody sent yet
         self.wrote: set[int] = set()  # windows this chat wrote into
@@ -407,7 +408,10 @@ class Runner:
         now = self.front or self.world.reading
         self._left = now.title
         words = place.get("purpose", "") if isinstance(step.target, int) or step.point else str(step.target)
-        form = self._form
+        form, page = self._form, (now.window, now.title)
+        if self._dead.get((*page, fold(words)), 0) >= IDLE_LIMIT:
+            raise _Failed(f'"{words[:80]}" bu sayfada basılınca bir şey yapmıyor (bağlantı değil, büyük olasılıkla başlık); yeniden basılmadı. '
+                          "Altındaki bir bağlantıyı kullan veya ekranda görünenle yanıtla")
         self._act("desktop.click", {**place, **self._place()})
         if not step.point and element.text == FIELD_TR:
             self._form = form  # into an empty field: still the same page
@@ -417,7 +421,16 @@ class Runner:
         moved = self.desk.changed(mark, .7)
         if not moved:
             self.trail.pop()  # it led nowhere, so it is no part of the way
+            if words and not step.point:
+                self._dead[(*page, fold(words))] = self._dead.get((*page, fold(words)), 0) + 1
+        else:
+            self._alive(page)
         return moved
+
+    def _alive(self, page: tuple[int, str]) -> None:
+        """Something changed on this page, so what did nothing before may work now."""
+        if any(key[:2] == page for key in self._dead) and (now := self.desk.front()).window == page[0] and now.title == page[1]:
+            self._dead = {key: n for key, n in self._dead.items() if key[:2] != page}
 
     def _remember(self, now: Reading, words: str, at: tuple[int, int] | None) -> None:
         page = page_key(now.app, now.title)
@@ -486,7 +499,8 @@ class Runner:
             moved = self._click(step)
             self._idle = 0 if moved else self._idle + 1
             if self._idle >= IDLE_LIMIT:
-                raise _Failed("art arda tıklamalar ekranda hiçbir şeyi değiştirmedi")
+                raise _Failed("art arda tıklamalar ekranda hiçbir şeyi değiştirmedi; basılan yazı bağlantı olmayabilir, "
+                              "altındaki bir bağlantıyı kullan veya ekranda görünenle yanıtla")
             return "ekran değişti" if moved else "ekran değişmedi"
         if verb == "type":
             if step.target != "" and step.target != self._entered:
@@ -503,6 +517,7 @@ class Runner:
                 raise _Failed("yazılan metin ekranda görünmedi; imleç bir yazı alanında değil")
             if other := self._other_text(step.text, mark):
                 raise _Failed(f'yazıldı ama alanda şimdi "{other}" duruyor; içindekini değiştirmek için önce key ctrl+a, sonra yeniden type')
+            self._dead.clear()
             return "yazıldı"
         if verb == "key":
             self._in_front()
@@ -513,6 +528,8 @@ class Runner:
                 self._typed_in.add((self.front or self.world.reading).window)
             self._act("desktop.press_key", {"key": step.target, **self._place()})
             moved = self.desk.changed(mark, .4)
+            if moved:
+                self._dead.clear()
             self._whole = (self.front or self.world.reading).window if str(step.target).casefold() == "ctrl+a" and self.desk.spread(mark) > PAGE_PX else 0
             return "ekran değişti" if moved else "ekran değişmedi"
         if verb == "scroll":

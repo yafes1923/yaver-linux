@@ -27,7 +27,7 @@ def _ctx(**overrides):
         codex_available=True,
         codex_provider=SimpleNamespace(failure_category="", _rate_limits={}),
         acp_available=True,
-        acp_provider=SimpleNamespace(_agy_quota_buckets={}, _model_quota_limits={}),
+        acp_provider=SimpleNamespace(quota_left=lambda: {}, _model_quota_limits={}),
         acp_models=[{"id": "gemini-4-hydrogen-medium"}, {"id": "claude-opus-4-6-thinking"}],
         openai_api_configured=True,
         openai_api_provider=SimpleNamespace(usage_summary=lambda: {"budget_exceeded": False, "budget_usd": 4.84}),
@@ -98,7 +98,7 @@ class ProviderFallbackTests(unittest.TestCase):
     def test_respects_actual_quota_groups_gemini_vs_3p(self):
         # Claude (3p-5h) exhausted, Gemini (gemini-5h) still 80% -> Gemini 4 Hydrogen IS eligible!
         acp_3p_only_empty = SimpleNamespace(
-            _agy_quota_buckets={
+            quota_left=lambda: {
                 "3p-5h": {"remaining_pct": 0, "reset_ts": 5000.0},
                 "gemini-5h": {"remaining_pct": 80, "reset_ts": 5000.0},
             },
@@ -110,7 +110,7 @@ class ProviderFallbackTests(unittest.TestCase):
 
         # Gemini (gemini-5h) exhausted -> skips antigravity_acp!
         acp_gemini_empty = SimpleNamespace(
-            _agy_quota_buckets={
+            quota_left=lambda: {
                 "gemini-5h": {"remaining_pct": 0, "reset_ts": 5000.0},
                 "3p-5h": {"remaining_pct": 90, "reset_ts": 5000.0},
             },

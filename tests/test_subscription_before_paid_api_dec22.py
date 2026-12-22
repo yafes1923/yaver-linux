@@ -20,7 +20,7 @@ def _ctx(**over):
         enabled=True, order=["openai_api", "codex", "antigravity_acp"], allow_paid_api=True,
         current_provider="codex", tried_providers=set(), mutating_actions=[], manual_disconnect={},
         codex_available=True, codex_provider=SimpleNamespace(failure_category="", _rate_limits={}),
-        acp_available=True, acp_provider=SimpleNamespace(_agy_quota_buckets={}, _model_quota_limits={}),
+        acp_available=True, acp_provider=SimpleNamespace(quota_left=lambda: {}, _model_quota_limits={}),
         acp_models=[{"id": "gemini-4-hydrogen-medium"}], openai_api_configured=True,
         openai_api_provider=SimpleNamespace(usage_summary=lambda: {"budget_exceeded": False, "budget_usd": 5.0}),
         openai_api_model="gpt-5-mini", now=1000.0)
@@ -33,12 +33,12 @@ class PaidApiIsLastTests(unittest.TestCase):
         self.assertEqual(choose_fallback(_ctx()).target_provider, "antigravity_acp")
 
     def test_paid_api_is_used_once_every_subscription_is_exhausted(self):
-        acp = SimpleNamespace(_agy_quota_buckets={"gemini-5h": {"remaining_pct": 0, "reset_ts": 5000.0}},
+        acp = SimpleNamespace(quota_left=lambda: {"gemini-5h": {"remaining_pct": 0, "reset_ts": 5000.0}},
                               _model_quota_limits={})
         self.assertEqual(choose_fallback(_ctx(acp_provider=acp)).target_provider, "openai_api")
 
     def test_spending_limit_still_blocks_the_paid_api(self):
-        acp = SimpleNamespace(_agy_quota_buckets={"gemini-5h": {"remaining_pct": 0, "reset_ts": 5000.0}},
+        acp = SimpleNamespace(quota_left=lambda: {"gemini-5h": {"remaining_pct": 0, "reset_ts": 5000.0}},
                               _model_quota_limits={})
         api = SimpleNamespace(usage_summary=lambda: {"budget_exceeded": True, "budget_usd": 5.0})
         self.assertFalse(choose_fallback(_ctx(acp_provider=acp, openai_api_provider=api)).should_fallback)

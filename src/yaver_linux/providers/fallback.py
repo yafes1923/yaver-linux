@@ -109,9 +109,14 @@ def is_codex_quota_exhausted(provider: Any, now: float | None = None) -> tuple[b
 REFUSAL_HOLDS_S = 3600.0
 
 
+def _gemini_left(provider: Any) -> dict | None:
+    read = getattr(provider, "quota_left", None)
+    return read() if callable(read) else None
+
+
 def _worth_another_try(provider: Any, info: dict, now_ts: float) -> bool:
     """agy may refuse a request while Google still reports quota left. Such a refusal holds for an hour, not for days."""
-    buckets = getattr(provider, "_agy_quota_buckets", None)
+    buckets = _gemini_left(provider)
     if not isinstance(buckets, dict) or info.get("source") == "snapshot":
         return False
     left = [(buckets.get(name) or {}).get("remaining_pct") for name in ("gemini-5h", "gemini-weekly")]
@@ -135,7 +140,7 @@ def is_acp_gemini_quota_exhausted(
     if provider is None:
         return False, ""
     # 1. Check live official Gemini quota buckets (gemini-5h, gemini-weekly) — ignore 3p-* buckets!
-    buckets = getattr(provider, "_agy_quota_buckets", None)
+    buckets = _gemini_left(provider)
     if isinstance(buckets, dict):
         for bname in ("gemini-5h", "gemini-weekly"):
             info = buckets.get(bname)

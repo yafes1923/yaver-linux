@@ -283,6 +283,22 @@ class RunnerTest(unittest.TestCase):
         out = Runner(desk).run(parse('click "Donanım"\nclick "Donanım"\nclick "Donanım"'))
         self.assertEqual((out.status, len(desk.sent)), ("failed", 2))
 
+    def test_words_that_do_nothing_are_not_pressed_again(self):
+        desk = FakeDesk(HOME, {(400, 20): HARDWARE, "alt+Left": HOME})
+        runner = Runner(desk)
+        press = lambda text: runner.run(parse(text))
+        press('click "Donanım"\nclick "Donanım"')
+        desk.now, desk.version = HARDWARE, desk.version + 1  # elsewhere and back: the same page with the same heading
+        press('look')
+        desk.now, desk.version = HOME, desk.version + 1
+        sent = len(desk.sent)
+        out = press('click "Donanım"')
+        self.assertEqual((out.status, len(desk.sent)), ("failed", sent))
+        self.assertIn("başlık", out.text)
+        press('type "abc"')  # a form was filled in: the button may work now
+        desk.links = {(100, 200): HARDWARE}
+        self.assertEqual(press('click "Donanım"').status, "ran")
+
     def test_a_bad_line_never_reaches_the_desktop(self):
         desk = FakeDesk(HOME, {(100, 200): HARDWARE})
         feed = LineFeed()

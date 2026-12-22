@@ -267,6 +267,7 @@ class AntigravityAcpProvider(ChatProvider):
         self._login_verified_name = ""
         self._persisted_identity: dict[str, str] = {}
         self._quota_buckets: dict[str, dict[str, Any]] = {}
+        self._quota_read_at = 0.0
         self._metadata_probe_gen = 0
         self._metadata_probe_running = False
         self._connection_test_active = False
@@ -582,6 +583,17 @@ class AntigravityAcpProvider(ChatProvider):
         if purge_persisted:
             self._persisted_identity = {}
 
+    def quota_left(self) -> dict[str, dict[str, float]] | None:
+        """What Google last reported per limit: percent left (never rounded down to nothing) and when it is renewed. None: not known."""
+        left = {}
+        for name, b in self._quota_buckets.items():
+            frac = b.get("remaining_fraction") if isinstance(b, dict) else None
+            if isinstance(frac, (int, float)) and not isinstance(frac, bool):
+                again = float(b.get("reset_in_seconds") or 0)
+                left[name] = {"remaining_pct": 0 if frac <= 0.0001 else max(1, round(frac * 100)),
+                              "reset_ts": self._quota_read_at + again if again > 0 else 0.0}
+        return left or None
+
     def quota_summary_for_model(self, model_id: str = "") -> str:
         """Format official AGY remaining quota percentages and TSİ reset times without ever fabricating values."""
         mid = str(model_id or self.requested_model or self.configured_model or "").strip()
@@ -705,6 +717,7 @@ class AntigravityAcpProvider(ChatProvider):
                     self._persisted_identity["plan"] = tier
             if isinstance(buckets, dict) and buckets:
                 self._quota_buckets = buckets
+                self._quota_read_at = time.time()
         summary = self.quota_summary_for_model()
         if summary:
             self.quotaChanged.emit(summary)
