@@ -149,3 +149,4 @@ ilk eyleme kadar 58 sn, son yanıt 79 sn. 305 ekran çağrısının 164'ü yaln�
 - Düzeltmeden sonra tam koşu (`20261222-motor-v2b`): 4053 geçti, 0 kaldı, 4 atlandı, 119 sn.
 - `test_phase4_dec1_continuation` sekiz kollu yükte bir kez kaldı (2 saniyelik sabit bekleme); tek başına ve iki tam koşuda geçti.
 - GitHub CI bu dalda çalışmıyor; yalnız `main` ve ona açılan isteklerde başlıyor.
+- İkinci güvenlik incelemesinin düzeltmelerinden sonra tam koşu (`20261222-motor-v2c`): 495 modül, 4069 test, 4065 geçti, 0 kaldı, 4 atlandı, 119 sn.

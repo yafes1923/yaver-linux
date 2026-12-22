@@ -135,6 +135,10 @@ Yalnız kod okundu. Bulgular kodda doğrulandı; ilk ikisi `main` için engeldi.
 
 Açık kalanlar: erken biten yanıtın harcaması en çok birkaç saniye geç yazılır, bu arada yeni istek bütçe denetiminden geçebilir; başlığında "KWallet" geçen sıradan bir bağlantı reddedilir ve o görevde nokta tıklaması kapanır. Bu düzeltmeler üçüncü kez bağımsız incelenmedi.
 
+Düzeltmelerden sonra görünür sohbette, yerel forumda denendi (`gpt-6.1-terra`, birer deneme): karttaki "Reddet" 0,5 saniyede işi bitirdi, süresi dolan kart da işi bitirdi, ikisinde de konu yayımlanmadı ve başka yol aranmadı. Yazısız bağlantı simgesine adıyla basıldı (sayfaya gitmek dahil 11,5 sn). İş sürerken gönderilen "dur" 0,37 saniyede turu bitirdi; fiziksel fare veya klavyeyle devralma ölçülmedi.
+
+Bu denemede bulunan hata: Yaver ekran görüntüsünü kendisi eklediğinde (istekte "ekran", "simge" gibi sözler geçince) V2 bunu kullanıcı eki sanıp hiç çalışmıyordu. Artık istekte ekranda yapılacak iş varsa V2 çalışır; yalnız yorumlama istenirse eski yol sürer.
+
 Eski motorda da olan ve açık kalan: model koordinatla tıklarken düğmeyi adlandırmazsa web dışı uygulamada silme düğmesi okunmaz.
 
 ## 7. `main` için kabul koşulları
