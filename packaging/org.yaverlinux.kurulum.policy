@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Yaver Linux</vendor>
+  <action id="org.yaverlinux.kurulum">
+    <description>Update the signed Yaver helpers or set up the Muhafız access monitor</description>
+    <description xml:lang="tr">İmzalı Yaver yardımcılarını güncelle veya Muhafız erişim izleyicisini kur</description>
+    <message>Authentication is required to update the signed Yaver helpers or change the Muhafız access monitor.</message>
+    <message xml:lang="tr">İmzalı Yaver yardımcılarını güncellemek veya Muhafız erişim izleyicisini değiştirmek için yönetici onayı gerekiyor.</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/yaver-linux/setup-helper</annotate>
+  </action>
+</policyconfig>

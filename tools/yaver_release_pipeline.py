@@ -31,6 +31,8 @@ HELPER_SOURCE_PATHS = (
     "packaging/PKGBUILD",
     "src/yaver_linux/actions/management_helper.py",
     "src/yaver_linux/actions/admin_helper.py",
+    "src/yaver_linux/actions/privileged_setup.py",
+    "tools/build_setup_helper.py",
 )
 MONITOR_SOURCE_PATHS = (
     "src/yaver_linux/actions/guardian_access_monitor.py",

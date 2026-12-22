@@ -125,6 +125,23 @@ def run_privileged_integrity_stat() -> dict[str, Any]:
     }
 
 
+def claim_nonce(nonce: str, uid: int, *, ledger: Path = Path("/run/yaver-linux")) -> None:
+    """Record the approval id in a root-only folder; a second request with the same id is refused."""
+    if not re.fullmatch(r"[a-f0-9]{32}", nonce):
+        raise GuardianHelperError("Tek kullanımlık onay kimliği (nonce) geçersiz.")
+    ledger.mkdir(exist_ok=True, mode=0o711)
+    folder = ledger / f"guardian-{int(uid)}"
+    folder.mkdir(exist_ok=True, mode=0o700)
+    for path in (ledger, folder):
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise GuardianHelperError("Onay kayıt dizini güvenilir değil.")
+    try:
+        os.close(os.open(folder / nonce, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
+    except FileExistsError:
+        raise GuardianHelperError("Bu onay kimliği daha önce kullanıldı; yeniden onay gerekli.") from None
+
+
 def handle_request(raw_request: dict[str, Any], *, clock=time.time) -> dict[str, Any]:
     if not isinstance(raw_request, dict) or not {"op", "issued", "nonce"}.issubset(raw_request):
         raise GuardianHelperError("Guardian yardımcı protokolü geçersiz.")
@@ -155,6 +172,7 @@ def main() -> int:
         _verify_trusted_root_chain(Path(sys.argv[0]).resolve())
     except (OSError, GuardianHelperError):
         return 1
+    uid = int(os.environ["PKEXEC_UID"])
     os.environ.clear()
     os.environ.update(PATH="/usr/bin:/bin", LC_ALL="C.UTF-8", HOME="/root")
     raw = sys.stdin.buffer.readline(65537)
@@ -162,6 +180,7 @@ def main() -> int:
         return 1
     try:
         req = json.loads(raw)
+        claim_nonce(str(req.get("nonce") or "") if isinstance(req, dict) else "", uid)
         res = handle_request(req)
         print(json.dumps(res, ensure_ascii=False), flush=True)
         return 0 if res.get("ok") else 1

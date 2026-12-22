@@ -214,6 +214,16 @@ def is_stable_semver(version: str) -> bool:
     return bool(parsed is not None and not parsed[3])
 
 
+def manifest_expired(manifest: Mapping[str, Any]) -> bool:
+    """Signed end date passed or unreadable: an old release must not be served as the newest one forever."""
+    if "expires_at" not in manifest:
+        return False
+    try:
+        return datetime.fromisoformat(manifest["expires_at"]) <= datetime.now(timezone.utc)
+    except (TypeError, ValueError):
+        return True
+
+
 def is_newer_stable(candidate: str, current: str) -> bool:
     cand = parse_semver(candidate)
     curr = parse_semver(current)
@@ -760,6 +770,8 @@ class AppUpdateManager:
         )
         if not ok:
             raise ValueError(f"Kurulum öncesi Ed25519 imza doğrulaması başarısız: {detail}")
+        if manifest_expired(manifest):
+            raise ValueError("İmzalı sürüm manifestosunun geçerlilik süresi dolmuş; kurulum reddedildi.")
         archive = manifest.get("archive") if isinstance(manifest.get("archive"), dict) else {}
         m_ver = str(manifest.get("version") or "").strip().lstrip("vV")
         m_name = str(archive.get("filename") or "").strip()
@@ -944,6 +956,8 @@ class AppUpdateManager:
             key_id=key_id,
             trusted_keys=self.trusted_public_keys,
         )
+        if sig_ok and manifest_expired(manifest):
+            sig_ok, sig_detail = False, "İmzalı sürüm manifestosunun geçerlilik süresi dolmuş; güncelleme reddedildi."
         if not sig_ok:
             info = AppReleaseInfo(
                 current_version=self.current_version,
@@ -1413,7 +1427,7 @@ class AppUpdateManager:
                 error=f"{exc}{rb_note}",
             )
 
-    def _run_kur_sh(self, env: dict[str, str], lock_fd: int, timeout: float = 180) -> None:
+    def _run_kur_sh(self, env: dict[str, str], lock_fd: int, timeout: float = 900) -> None:
         # Kilit kur.sh'ye de geçer: Yaver ölse bile kur.sh bitmeden kurtarma başlamaz.
         proc = subprocess.Popen(
             ["bash", str(self.app_root / "kur.sh"), "--guncelle", "--no-models", "--no-desktop", "--no-services"],

@@ -19,7 +19,6 @@ import shutil
 import socket
 import stat
 import subprocess
-import sys
 import tempfile
 from typing import Any
 
@@ -502,6 +501,7 @@ def inspect_guardian_feeds_component(runtime_dir: Path, *, allow_network: bool =
 def update_yaver_helpers_signed() -> str:
     """Update `yaver-linux-helpers` from the signed `yaver-local` repo via Polkit (public key verification ONLY)."""
     from .actions.native_alpm import helper_repository_status
+    from .actions.setup_helper_client import run_setup_helper
 
     st = helper_repository_status()
     if not st.get("ready"):
@@ -511,70 +511,22 @@ def update_yaver_helpers_signed() -> str:
         raise ValueError(gpg_health.get("warning_tr") or "GPG imza anahtarı geçersiz.")
 
     old_ver = str(st.get("package_version") or "yok")
-    script = "\n".join([
-        "#!/usr/bin/env bash",
-        "set -euo pipefail",
-        'PRE_SNAP=""',
-        'if command -v snapper >/dev/null 2>&1 && [[ -f /etc/snapper/configs/root ]]; then',
-        '  PRE_SNAP="$(snapper -c root create -t pre -d "yaver-linux-helpers guncelleme" --print-number || true)"',
-        '  echo "SNAPPER_PRE_ID=${PRE_SNAP}"',
-        "fi",
-        "pacman -Sy --needed --noconfirm yaver-linux-helpers",
-        'if [[ -n "${PRE_SNAP}" ]]; then',
-        '  POST_SNAP="$(snapper -c root create -t post --pre-number "${PRE_SNAP}" -d "yaver-linux-helpers guncellendi" --print-number || true)"',
-        '  echo "SNAPPER_POST_ID=${POST_SNAP}"',
-        "fi",
-        "/usr/lib/yaver-linux/management-helper --check",
-        "/usr/lib/yaver-linux/admin-helper --check",
-    ]) + "\n"
-    with tempfile.TemporaryDirectory(prefix="yaver-helper-upd-") as td:
-        sp = Path(td) / "update-helpers.sh"
-        os.chmod(td, 0o700)
-        sp.write_text(script, encoding="utf-8")
-        os.chmod(sp, 0o700)
-        r = subprocess.run(["/usr/bin/pkexec", "/usr/bin/bash", str(sp)], capture_output=True, text=True, timeout=300, check=False)
-        if r.returncode in (126, 127):
-            raise ValueError("Polkit yetkilendirmesi iptal edildi; değişiklik yapılmadı.")
-        if r.returncode != 0:
-            tail = (r.stderr.strip() or r.stdout.strip()).splitlines()[-1:] or ["bilinmeyen hata"]
-            raise ValueError(f"Yetkili yardımcı güncellenemedi: {tail[0][:140]}")
+    run_setup_helper("helpers-update")
     new_st = helper_repository_status()
     new_ver = str(new_st.get("package_version") or old_ver)
     return f"Yetkili Yardımcılar doğrulandı ve güncellendi ({old_ver} → {new_ver})."
 
 
 def update_muhafiz_erisim_service(repo_root: Path, runtime_dir: Path) -> str:
-    """Build SHA-256 verified zipapp, install via Polkit, restart ONLY access & guardian services, verify socket."""
-    from .agent.guardian_access_client import SOCKET_PATH, build_access_config, monitor_status
+    """Enable the packaged monitor via the root-owned helper, restart ONLY access & guardian services, verify socket."""
+    from .actions.setup_helper_client import run_setup_helper
+    from .agent.guardian_access_client import MONITOR_PATH, SOCKET_PATH, build_access_config, installed_monitor_outdated, monitor_status
 
-    tools_dir = repo_root / "tools"
-    if str(tools_dir) not in sys.path:
-        sys.path.insert(0, str(tools_dir))
-    from build_guardian_access_monitor import build
-
-    stage = Path(tempfile.mkdtemp(prefix="yaver-access-upd-", dir=str(runtime_dir)))
-    os.chmod(stage, 0o700)
-    try:
-        installer = stage / "installer.py"
-        shutil.copyfile(tools_dir / "install_guardian_access_monitor.py", installer)
-        artifact = build(stage / "guardian-access-monitor")
-        cfg = build_access_config(os.getuid(), Path.home())
-        (stage / "config.json").write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
-        sha = hashlib.sha256(artifact.read_bytes()).hexdigest()
-        r = subprocess.run(
-            [
-                "/usr/bin/pkexec", "/usr/bin/python3", "-I", str(installer),
-                "--artifact", str(artifact), "--sha256", sha, "--config", str(stage / "config.json"),
-            ],
-            capture_output=True, text=True, timeout=300, check=False,
-        )
-        if r.returncode in (126, 127):
-            raise ValueError("Polkit yetkilendirmesi iptal edildi; servis değiştirilmedi.")
-        if r.returncode != 0:
-            tail = (r.stderr.strip() or r.stdout.strip()).splitlines()[-1:] or ["bilinmeyen hata"]
-            raise ValueError(f"Muhafız Erişim Servisi güncellenemedi: {tail[0][:140]}")
-    finally:
-        shutil.rmtree(stage, ignore_errors=True)
+    _ = repo_root, runtime_dir
+    if MONITOR_PATH.is_file() and installed_monitor_outdated():
+        raise ValueError("Erişim izleyicisinin yeni sürümü imzalı yardımcı paketiyle gelir; önce Yetkili Yardımcılar'ı güncelleyin.")
+    run_setup_helper("access-install", build_access_config(os.getuid(), Path.home()))
+    sha = _file_sha256_short(MONITOR_PATH)
 
     # Restart ONLY the user guardian daemon so it reconnects to the updated socket immediately
     subprocess.run(["systemctl", "--user", "restart", "yaver-muhafiz.service"], capture_output=True, timeout=15, check=False)
@@ -589,7 +541,7 @@ def update_muhafiz_erisim_service(repo_root: Path, runtime_dir: Path) -> str:
         hello = json.loads(line)
         if hello.get("kind") != "hello":
             raise ValueError("Muhafız Erişim Servisi protokol el sıkışması doğrulanamadı.")
-    return f"Muhafız Erişim Servisi güncellendi ve doğrulandı ({sha[:10]} · {len(hello.get('targets') or [])} hedef)."
+    return f"Muhafız Erişim Servisi güncellendi ve doğrulandı ({sha} · {len(hello.get('targets') or [])} hedef)."
 
 
 def update_guardian_feeds_atomic(runtime_dir: Path) -> str:
