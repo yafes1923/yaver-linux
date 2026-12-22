@@ -420,9 +420,49 @@ def _read_cpu_totals(proc_root: Path) -> tuple[int, int] | None:
         return None
 
 
+PROFILES = ("auto", "low", "balanced", "high")
+
+
+def suggested_profile(proc_root: Path = Path("/proc"), sys_root: Path = Path("/sys"), cores: int | None = None) -> tuple[str, str]:
+    """(profile, why) for this computer, from its memory, processor, graphics and system disk."""
+    ram = _read_ram_info(proc_root)["total_mib"] or 8192
+    cores = cores or os.cpu_count() or 4
+    gpu = has_graphics_driver(sys_root)
+    slow_disk = not any((sys_root / "block").glob("nvme*")) and any(
+        d.name.startswith("mmcblk") or _read_file(d / "queue/rotational") == "1" for d in (sys_root / "block").glob("[hsm]*"))
+    said = f"{ram / 1024:.0f} GB bellek, {cores} iş parçacığı, {'grafik sürücüsü var' if gpu else 'grafik sürücüsü yok'}{', yavaş disk' if slow_disk else ''}"
+    if ram < 4200 or cores <= 2 or (ram < 8400 and (slow_disk or not gpu)):
+        return "low", said
+    return ("high" if ram > 15000 and cores >= 8 and gpu and not slow_disk else "balanced"), said
+
+
+def _read_file(path: Path) -> str:
+    try:
+        return path.read_text(encoding="ascii", errors="ignore").strip()
+    except OSError:
+        return ""
+
+
+def has_graphics_driver(sys_root: Path = Path("/sys")) -> bool:
+    """A graphics card that programs may draw with; without one the pictures are computed by the processor."""
+    return any((sys_root / "class/drm").glob("renderD*"))
+
+
+def apply_profile(choice: str) -> str:
+    """Make this choice hold for Yaver and for the helpers it starts from now on. Returns the profile in use."""
+    if os.environ.get("YAVER_LIGHT_BY_HAND") is None:
+        os.environ["YAVER_LIGHT_BY_HAND"] = os.environ.get("YAVER_LIGHT", "")
+    by_hand = os.environ["YAVER_LIGHT_BY_HAND"]
+    profile = choice if choice in PROFILES[1:] else suggested_profile()[0]
+    if by_hand in ("0", "1"):
+        return "low" if by_hand == "1" else profile if profile != "low" else "balanced"
+    os.environ["YAVER_LIGHT"] = "1" if profile == "low" else "0"
+    return profile
+
+
 def light_profile(proc_root: Path = Path("/proc")) -> bool:
-    """A computer with little memory (about 3 GB): Yaver draws without the graphics driver, speaks with the small voice and lets go of
-    its helpers sooner. Nothing that protects the user is left out. YAVER_LIGHT=1 or 0 decides it by hand."""
+    """The low profile: Yaver speaks with the small voice and lets go of its helpers sooner. Its looks, its skills, its learning and
+    everything that protects the user stay. YAVER_LIGHT=1 or 0 decides it by hand."""
     if (said := os.environ.get("YAVER_LIGHT", "").strip()) in ("0", "1"):
         return said == "1"
     total = _read_ram_info(proc_root)["total_mib"]

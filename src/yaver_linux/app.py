@@ -123,9 +123,6 @@ def main() -> int:
                         help="Yaver açıldığında doğrulanmış bildirim ayrıntısına odaklan")
     args = parser.parse_args()
     os.umask(0o077)
-    from .workload_state import light_profile
-    if light_profile():
-        os.environ.setdefault("QT_QUICK_BACKEND", "software")  # about 50 MB less than with the graphics driver
     project = _yaver_root()
     from .paths import ensure_installed_layout, is_source_checkout
     if not is_source_checkout():
@@ -198,6 +195,10 @@ def _run(args, project: Path, runtime: Path) -> int:
     from .preferences import Preferences
     # Automated UI drivers simulate an already-installed user; they opt out of the first-run wizard explicitly.
     fresh_profile = not (runtime / "preferences.json").exists() and os.environ.get("YAVER_SKIP_SETUP_WIZARD") != "1"
+    from .workload_state import apply_profile, has_graphics_driver
+    apply_profile(Preferences(runtime).values["performanceProfile"])
+    if not has_graphics_driver():
+        os.environ.setdefault("QT_QUICK_BACKEND", "software")  # nothing to draw with: Qt's own painter beats an emulated graphics card
     automatic = getattr(args, "autostart", False) and not args.smoke_test
     if automatic and not Preferences(runtime).values["startAtLogin"]:
         return 0

@@ -6320,6 +6320,24 @@ class Controller(QObject):
     @Property(int, notify=preferencesChanged)
     def animationQuality(self): return self.preferences.values['animationQuality']
 
+    @Property(str, notify=preferencesChanged)
+    def performanceProfile(self): return self.preferences.values['performanceProfile']
+
+    @Property(str, constant=True)
+    def performanceSuggestion(self):
+        from .workload_state import suggested_profile
+        name, why = suggested_profile()
+        return f"Bu bilgisayar için: {dict(low='Düşük', balanced='Dengeli', high='Yüksek')[name]} ({why})"
+
+    @Slot(str)
+    def setPerformanceProfile(self, choice):
+        """Helpers started from now on follow it; nothing the user relies on is switched off."""
+        from .workload_state import PROFILES, apply_profile
+        if choice in PROFILES:
+            used = apply_profile(choice)
+            self.preferences.set(performanceProfile=choice, animationQuality={'low': 0, 'balanced': 1, 'high': 2}[used])
+            self.preferencesChanged.emit()
+
     @Slot(int)
     def setAnimationQuality(self, value):
         self.preferences.set(animationQuality=max(0, min(2, value)))

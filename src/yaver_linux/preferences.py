@@ -8,6 +8,7 @@ from .network.research_cache import CATEGORIES, INTERVALS
 from .network.search_order import PROVIDER_LABELS, valid_order
 from .providers.free_api import normalize_service
 from .providers.fallback import DEFAULT_FALLBACK_ORDER, normalize_fallback_order
+from .workload_state import PROFILES, suggested_profile
 
 DEFAULTS = {'selectedMode':'Sadece Öneri','selectedModel':'','chatProvider':'codex','acpModel':'','acpAutoConnect':True,'codexEffort':'','acpEffort':'','openaiApiEffort':'','manualDisconnect':{},'accountLabels':{},'accountProfiles':{},'autoFallbackEnabled':False,'autoFallbackOrder':list(DEFAULT_FALLBACK_ORDER),'autoFallbackAllowPaidApi':False,'controlEngine':'v1','freeQuotaSaverEnabled':False,'openaiApiConfigured':False,'openaiApiService':'openai','openrouterFreeConfigured':False,'openrouterFreeModel':'','openaiApiAutoConnect':True,'openaiApiModel':'','openaiApiBudgetUsd':4.84,'theme':'obsidian','rememberSession': False, 'autoConnect': False, 'sttModel': '', 'ttsModel': '',
             'ttsEngine': 'pocket', 'pocketPython': '', 'setupCompleted': False,
@@ -25,7 +26,7 @@ DEFAULTS = {'selectedMode':'Sadece Öneri','selectedModel':'','chatProvider':'co
             'wakeWordEnabled': False, 'wakeWordSensitivity': 0.50, 'wakeWordChime': True, 'wakeWordShowWindow': True,
             'startAtLogin': False, 'startInBackground': False, 'closeToTray': False,
             'startupVoiceGreeting': False,
-            'animationQuality': 1, 'addressName': '', 'weatherPlace': {}, 'savedLocation':'', 'locationUseAllowed':True,
+            'animationQuality': 1, 'performanceProfile': 'auto', 'addressName': '', 'weatherPlace': {}, 'savedLocation':'', 'locationUseAllowed':True,
             'navigationOpen':True,'backgroundResearchEnabled':True,'backgroundResearchInterval':60,
             'backgroundResearchDisabledCategories':[],
             'reducedMotion':False,'orbPaused':False,'orbPanelOpen':False,'yaverViewMode':'orb','shareMetrics':False,'screenSharingAllowed':True,'desktopNotifications':True,'voiceEnabled':True,'defaultLanguage':'tr',
@@ -71,6 +72,8 @@ class Preferences:
                     self.values[key] = float(data[key]) if isinstance(default, float) else data[key]
         except (OSError, ValueError, TypeError):
             pass
+        if not isinstance(loaded_data, dict) or 'animationQuality' not in loaded_data:
+            self.values['animationQuality'] = 0 if suggested_profile()[0] == 'low' else 1  # a new installation starts with what suits it
         if not self.values['searchEndpoint']:
             self.values['searchEndpoint']=DEFAULT_SEARCH_ENDPOINT
         # Retired Basic mode must never inherit Root or launch permissions.
@@ -86,6 +89,8 @@ class Preferences:
             self.values['chatProvider']='codex'
         if self.values['theme'] not in ('obsidian', 'classic_blue', 'sandstone'):
             self.values['theme']='obsidian'
+        if self.values.get('performanceProfile') not in PROFILES:
+            self.values['performanceProfile'] = 'auto'
         if self.values.get('yaverViewMode') not in ('orb', 'face'):
             self.values['yaverViewMode'] = 'orb'
         for ek in ('codexEffort', 'acpEffort', 'openaiApiEffort'):
