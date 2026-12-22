@@ -11642,8 +11642,8 @@ class Controller(QObject):
                                 )
                         except Exception:
                             pass
-                    # After the user's own no the new engine ends the task; no round looks for another way to it.
-                    if cont_dec.should_continue and getattr(self._runtime, 'motor_refused_turn', '') != (self._turn_id or None):
+                    # After the user's own no, or when the user took the mouse, the task is over; no round looks for another way to it.
+                    if cont_dec.should_continue and getattr(self._runtime, 'motor_closed_turn', '') != (self._turn_id or None):
                         self._turn_prior_records = list(rt_records)
                         self._turn_continuation_issues = list(cont_dec.detected_issues)
                         self._turn_continuation_verified_count = count_verified_progress(rt_records)

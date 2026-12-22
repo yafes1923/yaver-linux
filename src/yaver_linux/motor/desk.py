@@ -78,6 +78,7 @@ class GateDesk:
         self._front, self._cells = 0, None
         self._share_denied = False
         self._share_refused = ""
+        self._shared = False  # the screen was shared for this task: a read may open a lost session again
         self.spent: dict[str, float] = {"read": 0.0, "act": 0.0, "wait": 0.0}
 
     def _timed(self, kind: str, started: float) -> None:
@@ -89,6 +90,8 @@ class GateDesk:
             return Reading()
         started = time.monotonic()
         try:
+            if self._shared:
+                self._share()  # KDE's portal service can restart under a task; without a picture no step would ever ask again
             window = (self.backend.focused_window(fresh=True) or {}).get("window") or {}
             app, number = str(window.get("app_id") or window.get("wm_class") or ""), int(window.get("window_id") or 0)
             if not number:
@@ -321,11 +324,13 @@ class GateDesk:
         """Screen sharing starts with the first step that needs it, through the gate; a task without the screen never starts it."""
         portal = self.backend.portal_session
         if getattr(portal, "active", False) and getattr(portal, "control_active", False):
+            self._shared = True
             return True, ""
         if not self._share_refused:
             answer = self._call("desktop.screen_share_start", {})
             shared, why = self._said(answer)
             if shared:
+                self._shared = True
                 return True, ""
             self._share_denied = self.refused() == "user" or _closed_by_user(answer)
             self._share_refused = why or "Ekran paylaşımı başlatılamadı."  # KDE is not asked again in this task

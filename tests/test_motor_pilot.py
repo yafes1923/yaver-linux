@@ -93,7 +93,7 @@ class ShareTest(unittest.TestCase):
                     portal.active = portal.control_active = allowed
                     return {"isError": not allowed, "content": [{"type": "text", "text": "" if allowed else "KDE izni yok"}]}
                 return {"content": []}
-        backend = types.SimpleNamespace(portal_session=portal, _user_words=0, without_after_image=contextlib.nullcontext)
+        backend = types.SimpleNamespace(portal_session=portal, _user_words=0, without_after_image=contextlib.nullcontext, focused_window=lambda fresh: {})
         return GateDesk(backend, Gate(), 1), calls
 
     def test_sharing_starts_once_and_with_the_first_step(self):
@@ -108,6 +108,16 @@ class ShareTest(unittest.TestCase):
         desk.token = 0  # an old one
         self.assertEqual((desk.read().lines, desk.windows()), ((), []))  # the backend here has nothing to read with
         self.assertIn("sona erdi", desk.stopped())
+
+    def test_a_look_opens_a_session_that_was_lost_under_the_task(self):
+        desk, calls = self.desk(True)
+        desk.read()
+        self.assertEqual(calls, [])  # only looking never starts sharing
+        desk.act("desktop.press_key", {"key": "Return"})
+        desk.backend.portal_session.active = desk.backend.portal_session.control_active = False  # KDE's service restarted
+        desk.read()
+        desk.read()
+        self.assertEqual(calls, ["desktop.press_key", "desktop.screen_share_start"])
 
     def test_who_refused_is_read_from_the_record_of_the_gate(self):
         desk, _calls = self.desk(True)
@@ -161,6 +171,22 @@ class TurnTest(unittest.TestCase):
         self.assertTrue(ended)
         me._chunkReceived.emit.assert_not_called()
         me._turnFinished.emit.assert_called_once_with(7, "interrupted")
+
+
+class LastWordTest(unittest.TestCase):
+    def closed(self, status):
+        """Which turn takes no further round after the engine ended with this status."""
+        from yaver_linux.motor import pilot
+        names = ("GateDesk", "Scene", "SideBrain", "Engine", "quicker_model")
+        with mock.patch.multiple(pilot, **{name: mock.MagicMock() for name in names}):
+            pilot.Engine.return_value.run.return_value = Result(status, "Burada durdum.")
+            there = mock.MagicMock(motor_closed_turn="", motor_ways=None)
+            there._agent.motor_typed = there._agent.motor_wrote = None
+            pilot.Pilot(there, turn(turn_id="t2"), 1)(mock.MagicMock(), "m", threading.Event(), lambda record: None)
+        return there.motor_closed_turn
+
+    def test_a_no_or_the_users_hand_on_the_mouse_is_the_end(self):
+        self.assertEqual([self.closed(s) for s in ("refused", "stopped", "done", "failed")], ["t2", "t2", "", ""])
 
 
 class OpenedWindowTest(unittest.TestCase):
@@ -233,7 +259,7 @@ class SameTaskTest(unittest.TestCase):
         from yaver_linux.agent.continuation import ContinuationDecision
         c = self.ctrl
         c._messages[1]["text"], c._native_turn_id = "Reddettiğin için durdum.", "t2"
-        c._runtime.motor_refused_turn = refused_turn
+        c._runtime.motor_closed_turn = refused_turn
         records = [types.SimpleNamespace(
             capability="desktop.click", tool_name="desktop.click", ok=False, verified=False, denied=True, summary_tr="Reddedildi",
             data={}, elapsed_ms=5, error="", params={})]

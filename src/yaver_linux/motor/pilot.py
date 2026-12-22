@@ -155,8 +155,8 @@ class Pilot:
                 self.result.text = "\n\n" + self.result.text
             if self.tour is not None:
                 self.runtime._agent.motor_tour = None if self.result.status == "pass" else self.tour
-            if self.result.status == "refused":
-                self.runtime.motor_refused_turn = self.request.turn_id
+            if self.result.status in ("refused", "stopped"):
+                self.runtime.motor_closed_turn = self.request.turn_id
             agent = self.runtime._agent
             agent.motor_left = Left(self.request.turn_id, handover(self.result, self.refusals), tuple(self.result.steps), tuple(self.refusals),
                                     bool(self.result.category), getattr(agent, "gate_calls", 0)) if self.result.status == "failed" else None
