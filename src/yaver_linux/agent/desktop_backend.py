@@ -468,6 +468,39 @@ class DesktopBackendAdapter:
         title = str(win.get("title") or "").strip()
         if isinstance(wid, int) and title:
             self._last_observed_window_title[wid] = title
+            if self._own_tab is not None:
+                self._own_tab.seen(wid, title)
+
+    _own_tab = None  # OwnTab, from the first page Yaver opens
+    close_tab_asked = False  # the user's current request asks for closing; set where the call is authorized
+
+    def page_opened(self, window_id, title: str) -> None:
+        from .tab_ownership import OwnTab
+        if self._own_tab is None:
+            self._own_tab = OwnTab()
+        self._own_tab.opened(window_id, title)
+
+    def _closes_someone_elses_tab(self, key: str, app: str, window_id: int | None) -> str:
+        from .tab_ownership import NOT_OURS_TR, closes, is_browser
+        what = closes(key)
+        if not what or self.close_tab_asked:
+            return ""
+        window = self.focused_target(app, fresh=True, window_id=window_id) or {}
+        if window and not is_browser(window):
+            return ""
+        return "" if what == "tab" and self._own_tab is not None and self._own_tab.owns(window) else NOT_OURS_TR
+
+    def _tell_closed_tab(self, result: dict[str, Any], app: str, cancel_event) -> None:
+        """The proof belongs in this answer: a model that has to look for it reads the user's page behind the tab."""
+        from .tab_ownership import CLOSED_TR
+        before = result.get("target_window") or {}
+        for _ in range(6):
+            if not self._sleep_cancelable(0.08, cancel_event):
+                return
+            after = self.focused_target(app, fresh=True) or {}
+            if after.get("window_id") == before.get("window_id") and str(after.get("title") or "")[:120] != before.get("title"):
+                result.update(verified=True, state_changed=True, summary=CLOSED_TR)
+                return
 
     def record_observed_window(self, epoch: int, window_fingerprint: str) -> None:
         self._last_observed_epoch = int(epoch)
@@ -4992,6 +5025,9 @@ class DesktopBackendAdapter:
             click, app_id=eff_app, window_id=window_id, cancel_event=cancel_event, coordinates=True,
             expected_epoch=expected_observation_epoch, expected_fingerprint=expected_window_fingerprint, precheck=moved_on,
         )
+        if self._own_tab is not None and isinstance(res, dict) and res.get("ok"):
+            top = getattr(self.portal_session, "_stream_position", None) or (0, 0)
+            self._own_tab.acted(res.get("target_window") or {}, click_y=y + top[1])
         return self._with_after_image(res, capture_after, settle_s=0.25, cancel_event=cancel_event)
 
     def portal_hover(
@@ -5952,6 +5988,7 @@ class DesktopBackendAdapter:
                     "error": f"Tehlikeli sistem kısayolu ({key}) fiziksel klavye ile gönderilemez."}
         from .boundaries import enter_press
         from .clipboard import is_copy_key, is_paste_key
+        from .tab_ownership import closes
         if is_paste_key(key) and self._copy_mark and time.monotonic() - self._copy_mark["at"] < 180.0 and not self.own_copy_ready():
             return {
                 "ok": False,
@@ -5987,8 +6024,15 @@ class DesktopBackendAdapter:
             send, app_id=eff_app, window_id=window_id, cancel_event=cancel_event,
             expected_title_contains=expected_title_contains, guard_tab_drift=guard_drift,
             file_dialog=key.strip().casefold() in ("escape", "esc"),
-            precheck=(lambda: self._enter_would_submit(eff_app, window_id, cancel_event)) if enter_press(key) in ("plain", "shift") else None,
+            precheck=(lambda: self._enter_would_submit(eff_app, window_id, cancel_event)) if enter_press(key) in ("plain", "shift")
+            else (lambda: self._closes_someone_elses_tab(key, eff_app, window_id)) if closes(key) else None,
         )
+        if isinstance(result, dict) and result.get("ok"):
+            ours = bool(closes(key) and self._own_tab is not None and self._own_tab.owns(result.get("target_window") or {}))
+            if self._own_tab is not None:
+                self._own_tab.acted(result.get("target_window") or {}, key=key)
+            if ours:
+                self._tell_closed_tab(result, eff_app, cancel_event)
         if not guard_drift and isinstance(result, dict) and result.get("ok"):
             # Navigation shortcuts (e.g. Ctrl+Tab, Ctrl+L) intentionally change the active tab title.
             try:

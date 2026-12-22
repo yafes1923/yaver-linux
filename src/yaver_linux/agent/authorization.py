@@ -833,6 +833,9 @@ class AuthorizationEngine:
         if acted in ("desktop.type_text", "desktop.run_batch") and hasattr(backend, "lookup_turn"):
             from .preference_contract import looks_up_only
             backend.lookup_turn = looks_up_only(effective_query)
+        if hasattr(backend, "close_tab_asked"):
+            from .tab_ownership import asks_to_close
+            backend.close_tab_asked = asks_to_close(effective_query)
         if cap == "desktop.open_url" and hasattr(req.desktop_service, "named_loopback"):
             from .local_devices import loopback_pages_named
             req.desktop_service.named_loopback = loopback_pages_named(effective_query)
