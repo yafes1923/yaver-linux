@@ -107,6 +107,9 @@ def _load(threads: int):
             "Global.use_cls": False,
             "EngineConfig.onnxruntime.intra_op_num_threads": threads,
             "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+            # The pool never gives back what one large screen needed: 566 MB held after a 1080p read instead of 190, at the same
+            # speed and with the same text (2026-12-22).
+            "EngineConfig.onnxruntime.enable_cpu_mem_arena": False,
             # Lines read together are padded to the longest: a third more time for the same text (2026-12-22).
             "Rec.rec_batch_num": 1,
         })

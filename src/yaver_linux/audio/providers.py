@@ -1,4 +1,5 @@
 """Local-only engines. Explicit model paths prevent implicit downloads."""
+import json
 import re
 import os
 import time
@@ -489,11 +490,24 @@ class PiperTTS:
     def synthesize(self, text, model_path, speed=0.95):
         path = tts_files(model_path)
         try:
-            from piper import PiperVoice, SynthesisConfig
+            try:
+                from piper_tts import PiperConfig, PiperVoice, SynthesisConfig  # its name since 1.9
+            except ImportError:
+                from piper import PiperConfig, PiperVoice, SynthesisConfig
         except ImportError:
             raise ValueError('piper-tts bağımlılığı proje ortamında kurulu değil.') from None
         if self.voice is None or self.path != str(path):
-            self.voice = PiperVoice.load(str(path), use_cuda=False)
+            from ..workload_state import light_profile
+            if light_profile():
+                # Without its memory pool the voice holds 167 MB instead of 378; a sentence takes some 50 ms longer (2026-12-22).
+                import onnxruntime
+                options = onnxruntime.SessionOptions()
+                options.enable_cpu_mem_arena = False
+                self.voice = PiperVoice(
+                    config=PiperConfig.from_dict(json.loads(path.with_name(path.name + '.json').read_text(encoding='utf-8'))),
+                    session=onnxruntime.InferenceSession(str(path), sess_options=options, providers=['CPUExecutionProvider']))
+            else:
+                self.voice = PiperVoice.load(str(path), use_cuda=False)
             self.path = str(path)
         config = SynthesisConfig(length_scale=1 / max(0.7, min(1.4, speed)), noise_scale=0.5, noise_w_scale=0.65)
         chunks, length, sample_rate = [], 0, 22050
