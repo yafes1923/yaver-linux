@@ -7,7 +7,7 @@ import re
 import time
 
 from .brain import Brain, BrainError
-from .chains import Chains, page_key, step_of
+from .chains import Chains, key_of, page_key, step_of
 from .program import LineFeed, Step
 from .scene import Scene
 from .tour import HOW, Tour
@@ -56,6 +56,7 @@ class Engine:
         if tour is not None:
             tour.bare = False  # what an earlier turn left open is not held against this one
         self.ways, self.chains = ways, chains
+        self.way, self.lost = "", False  # the known way this task went; it was one that did not lead there
         self.done = tuple(done)  # steps of this same task that ran before another provider took over
         self.runner.refusals += refused
         self.notes: list[str] = []
@@ -135,22 +136,25 @@ class Engine:
         return hits[0] if len(hits) == 1 else None
 
     def _arrived(self, page: str) -> bool:
-        end = time.monotonic() + FIND_S
+        """Whether this page comes up. A screen that rests on another page is no reason to wait on: the model takes over from there."""
+        end, still, last = time.monotonic() + FIND_S, 0, None
         while True:
             now, mark = self.desk.front(), self.desk.mark()
             if now.window and page_key(now.app, now.title) == page:
                 return True
-            if self.desk.stopped() or time.monotonic() >= end:
+            if self.desk.stopped() or time.monotonic() >= end or still >= 3:
                 return False
-            self.desk.changed(mark, .3)
+            moved = self.desk.changed(mark, .3)
+            still = 0 if moved or (now.window, now.title) != last else still + 1
+            last = now.window, now.title
 
     def _known_way(self, task: str) -> Outcome | None:
         """The way of the same request before, step by step on the present screen. None: there is none, or it does not start here."""
         kept, shape = self.chains.known(task) if self.chains and self.ways and self.tour is None else [], ""
         if not kept and self.chains and self.ways and self.tour is None:
             shape, kept = self.chains.alike(task)
-        if not kept:
-            return None
+        if not kept or not self.chains.pays(shape or key_of(task)):
+            return None  # it never led there, or it was slower than the model and saved no turn
         first, now = kept[0]["page"], self.desk.front()
         if not now.window or page_key(now.app, now.title) != first:
             there = [row for row in self.desk.windows() if page_key(row[1], row[2]) == first]
@@ -160,6 +164,7 @@ class Engine:
             self.result.steps.append(self.runner.bring(there[0], there[2]))
             if not self._arrived(first):
                 return None
+        self.way = shape or key_of(task)
         if shape:
             return self._like_before(shape, kept)
         for step in kept:
@@ -170,7 +175,7 @@ class Engine:
             for step in kept:
                 yield step_of(step)
                 if not self._arrived(step["after"]):
-                    self.chains.failed(task)
+                    self._lost(task)
                     return
         self.runner.exact = True
         try:
@@ -178,8 +183,15 @@ class Engine:
         finally:
             self.runner.exact = False
         if out.status == "failed":
-            self.chains.failed(task)
+            self._lost(task)
         return out
+
+    def _lost(self, task: str, shape: str = "") -> None:
+        """The way does not fit the present screen: forget its steps, keep the count."""
+        if self.way and not self.desk.stopped():
+            self.chains.note([self.way], used=True, worked=False)
+            self.way, self.lost = "", True
+        self.chains.failed_alike(shape) if shape else self.chains.failed(task)
 
     def _like_before(self, shape: str, kept: list[dict]) -> Outcome:
         """The way of a request of the same shape: other names, so every page is read and each name must stand there exactly once."""
@@ -200,7 +212,7 @@ class Engine:
         finally:
             self.runner.exact = False
         if not whole and out.status not in ("stopped", "refused"):
-            self.chains.failed_alike(shape)
+            self._lost("", shape)
         return out
 
     def _before_the_model(self, task: str) -> Outcome | None:
@@ -230,7 +242,9 @@ class Engine:
                 self.runner.look()
             now = self.runner.world.reading
             if now.window:
-                self.chains.learned(task, self.runner.trail, page_key(now.app, now.title))
+                way, keys = self.way, self.chains.learned(task, self.runner.trail, page_key(now.app, now.title))
+                if way or not self.lost:
+                    self.chains.note([way] if way else keys, used=bool(way), worked=True, seconds=result.seconds, rounds=result.rounds)
         return result
 
     def _run(self, task: str) -> Result:

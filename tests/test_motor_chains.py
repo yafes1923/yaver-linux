@@ -49,6 +49,58 @@ class ChainTest(unittest.TestCase):
         self.assertIn("ekran değişti", brain.prompts[0])
         self.assertEqual(desk.reads, 1)  # the pages on the way were not read as a whole
 
+    def worth(self):
+        return self.store.motor_chain_worth(key_of(TASK))
+
+    def test_what_a_way_is_good_for_is_measured(self):
+        self.run_once()
+        self.assertEqual((self.worth()["used"], self.worth()["normal_rounds"]), (0, 2))
+        self.run_once(TASK, 'done "Başlık alanı var."')
+        self.assertEqual((self.worth()["used"], self.worth()["worked"], self.worth()["used_rounds"]), (1, 1, 1))
+        self.assertEqual(self.worth()["normal_rounds"], 2)  # a run on the known way says nothing about the runs without it
+
+    def test_a_way_that_brings_nothing_is_left_alone_for_a_while(self):
+        self.run_once()
+        for seconds, rounds, pays in ((9.0, 2, False), (9.0, 1, False), (2.5, 1, True), (2.0, 1, True), (1.0, 2, True)):
+            with self.store._lock, self.store._conn:
+                self.store._conn.execute("UPDATE motor_chain_worth SET normal_s = 2.0, normal_rounds = 2, used = 3, worked = 3, used_s = ?, used_rounds = ?",
+                                         (seconds, rounds))
+            self.assertEqual(self.chains.pays(key_of(TASK)), pays, (seconds, rounds))
+        with self.store._lock, self.store._conn:
+            self.store._conn.execute("UPDATE motor_chain_worth SET used_s = 9.0, used_rounds = 2")
+        result, brain, _desk = self.run_once()
+        self.assertEqual((result.status, len(brain.prompts)), ("done", 2))  # the model does it as if nothing were known
+        with self.store._lock, self.store._conn:
+            self.store._conn.execute("UPDATE motor_chain_worth SET updated_at = updated_at - 8 * 86400")
+        self.assertTrue(self.chains.pays(key_of(TASK)))
+
+    def test_a_way_that_keeps_failing_is_not_tried_a_fourth_time(self):
+        moved = page("Donanım | Forum", (100, 200, "Duyurular"), (100, 500, "Konu sayfası"))
+        self.run_once()
+        self.run_once(TASK, 'done "Bitti."', desk=self.desk(section=moved))
+        self.assertEqual((self.worth()["used"], self.worth()["worked"]), (1, 0))  # its steps are forgotten, the count is not
+        self.chains.note([key_of(TASK)], used=True, worked=False)
+        self.assertTrue(self.chains.pays(key_of(TASK)))
+        self.chains.note([key_of(TASK)], used=True, worked=False)
+        self.run_once()
+        self.assertFalse(self.chains.pays(key_of(TASK)))
+
+    def test_a_screen_that_rests_on_another_page_is_not_waited_for(self):
+        import time
+        desk, waits = self.desk(), []
+        desk.changed = lambda _mark, _s: waits.append(1)  # nothing moves
+        engine, started = Engine(desk, FakeBrain(), ways=Ways(), chains=self.chains), time.monotonic()
+        self.assertFalse(engine._arrived("başka sayfa"))
+        self.assertLessEqual(len(waits), 5)
+        self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_its_numbers_go_with_the_lesson(self):
+        self.run_once()
+        lesson = self.store.list_lessons()[0]
+        self.store.delete_lesson(lesson["id"])
+        self.assertEqual(self.worth(), {})
+        self.assertEqual(self.store._conn.execute("SELECT COUNT(*) FROM motor_chain_worth").fetchone()[0], 0)
+
     def test_another_page_than_last_time_goes_to_the_model(self):
         self.run_once()
         moved = page("Donanım | Forum", (100, 200, "Duyurular"), (100, 500, "Konu sayfası"))

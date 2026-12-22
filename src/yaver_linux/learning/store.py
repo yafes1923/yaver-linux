@@ -589,6 +589,10 @@ class LearningStore:
                 CREATE TABLE IF NOT EXISTS motor_chains (
                     key TEXT PRIMARY KEY, steps TEXT NOT NULL, updated_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS motor_chain_worth (
+                    key TEXT PRIMARY KEY, normal_s REAL, normal_rounds REAL, used_s REAL, used_rounds REAL,
+                    used INTEGER NOT NULL DEFAULT 0, worked INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS deleted_tombstones (
                     content_hash TEXT PRIMARY KEY,
                     scope_key TEXT NOT NULL DEFAULT '',
@@ -2238,9 +2242,36 @@ class LearningStore:
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM motor_chains WHERE substr(key, 33) = ?", ("/" + pattern,))
 
+    def motor_chain_worth(self, key: str) -> dict[str, Any]:
+        """What a kept way was good for so far: seconds and model turns with and without it, and how often it led there."""
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM motor_chain_worth WHERE key = ?", (key,)).fetchone()
+        return dict(row) if row else {}
+
+    def note_motor_chain(self, key: str, *, used: bool, worked: bool, seconds: float | None = None, rounds: float | None = None) -> None:
+        """One more run of this request. Recent runs count more: half the weight is the new one. Of the last eight uses the success is kept."""
+        old, now = self.motor_chain_worth(key), time.time()
+        row = {k: old.get(k) for k in ("normal_s", "normal_rounds", "used_s", "used_rounds")} | {k: int(old.get(k) or 0) for k in ("used", "worked")}
+        if used:
+            if row["used"] >= 8:
+                row["used"], row["worked"] = 7, max(0, round(row["worked"] * 7 / row["used"]))
+            row["used"], row["worked"] = row["used"] + 1, row["worked"] + bool(worked)
+        if worked:
+            kind = "used" if used else "normal"
+            for name, value in ((f"{kind}_s", seconds), (f"{kind}_rounds", rounds)):
+                if value is not None:
+                    row[name] = value if row[name] is None else (row[name] + value) / 2
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO motor_chain_worth (key, normal_s, normal_rounds, used_s, used_rounds, used, worked, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (key, row["normal_s"], row["normal_rounds"], row["used_s"], row["used_rounds"], row["used"], row["worked"], now))
+            self._conn.execute("DELETE FROM motor_chain_worth WHERE key NOT IN (SELECT key FROM motor_chain_worth ORDER BY updated_at DESC LIMIT 400)")
+
     def _forget_chain(self, scope: str) -> None:
         """Inside the caller's transaction: with its lesson the kept way goes too."""
         if str(scope or "").startswith("chain:"):
+            self._conn.execute("DELETE FROM motor_chain_worth WHERE key = ? OR key IN (SELECT substr(key, 34) FROM motor_chains WHERE key LIKE ? || '/%')",
+                               (str(scope)[6:], str(scope)[6:]))
             self._conn.execute("DELETE FROM motor_chains WHERE substr(key, 1, 32) = ?", (str(scope)[6:],))
 
     def drop_motor_chain(self, key: str) -> None:

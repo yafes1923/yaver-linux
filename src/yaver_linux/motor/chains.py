@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 from typing import Any
 
 from ..agent.boundaries import _EDITOR_SUBMIT_RE, PUBLISH_TEXT_RE, _pressed_boundary
@@ -41,9 +42,28 @@ def page_key(app: str, title: str) -> str:
     return hashlib.sha256("\n".join(page_name(app, title)).encode()).hexdigest()[:24]
 
 
+_TURN_S = 1.0  # a saved model turn is worth this much: it spares quota even where it spares no time
+_REST_S = 7 * 86400  # a way that brought nothing is tried again after this
+
+
 class Chains:
     def __init__(self, store):
         self.store = store
+
+    def pays(self, key: str) -> bool:
+        """Whether going this way without a model was reliable and saved time or quota. A new way gets three tries to show it."""
+        w = self.store.motor_chain_worth(key)
+        if (w.get("used") or 0) < 3 or time.time() - w["updated_at"] > _REST_S:
+            return True
+        if w["worked"] < .6 * w["used"]:
+            return False
+        if None in (w["normal_s"], w["used_s"], w["normal_rounds"], w["used_rounds"]):
+            return True
+        return w["normal_s"] - w["used_s"] + _TURN_S * (w["normal_rounds"] - w["used_rounds"]) > 0
+
+    def note(self, keys: list[str], *, used: bool, worked: bool, seconds: float | None = None, rounds: int | None = None) -> None:
+        for key in keys:
+            self.store.note_motor_chain(key, used=used, worked=worked, seconds=seconds, rounds=rounds)
 
     def known(self, task: str) -> list[dict[str, Any]]:
         if _POINTS_BACK_RE.search(task):
@@ -86,13 +106,13 @@ class Chains:
     def failed_alike(self, key: str) -> None:
         self.store.drop_motor_pattern(key)
 
-    def _learned_shape(self, task: str, key: str, steps: list[dict[str, Any]], asked: str) -> None:
+    def _learned_shape(self, task: str, key: str, steps: list[dict[str, Any]], asked: str) -> str:
         """The same steps for other names. Pages behind an open name have other titles, so only the first page is kept."""
         words = [asked[slice(*s["at"])] if "at" in s else str(s.get("words") or "") for s in steps]
         pressed = [w for s, w in zip(steps, words) if s["verb"] == "click"]
         names = [w for w in dict.fromkeys(pressed) if w not in _EVERYWHERE][:2]
         if not names or any(_TODAY_RE.search(n) for n in names) or (found := alike.pattern_of(task, names)) is None:
-            return
+            return ""
         pattern, spans = found
         order = sorted(range(len(names)), key=lambda i: spans[i])  # the names are read from left to right
         kept: list[dict[str, Any]] = []
@@ -109,17 +129,20 @@ class Chains:
         if kept:
             kept[0]["page"] = steps[0]["page"]
             self.store.keep_motor_chain(f"{key}/{alike.key(pattern)}", json.dumps(kept, ensure_ascii=False))
+            return alike.key(pattern)
+        return ""
 
     def failed(self, task: str) -> None:
         self.store.drop_motor_chain(key_of(task))
 
-    def learned(self, task: str, trail: list[dict[str, Any]], end: str) -> None:
-        """trail: the steps of a task that ended well, each with the page it was done on; end: the page behind the last one."""
+    def learned(self, task: str, trail: list[dict[str, Any]], end: str) -> list[str]:
+        """trail: the steps of a task that ended well, each with the page it was done on; end: the page behind the last one.
+        Returns the keys of the ways that were kept."""
         steps: list[dict[str, Any]] = []
         while trail and trail[0]["verb"] == "window":
             trail = trail[1:]  # the page of the first press says which window it is
         if _POINTS_BACK_RE.search(task):
-            return
+            return []
         asked, varies = fold(task), bool(_TODAY_RE.search(task))
         for i, step in enumerate(trail[:MAX_STEPS]):
             words = str(step.get("words") or "")
@@ -131,7 +154,7 @@ class Chains:
             kept = {k: step[k] for k in ("verb", "app", "page", "spot", "amount") if k in step} | {"after": after}
             steps.append(kept | ({"at": [at, at + len(fold(words))]} if at >= 0 else {"words": words}))
         if sum(s["verb"] == "click" for s in steps) == 0:
-            return
+            return []
         count, app, key = len(steps), str(steps[0].get("app") or "uygulama")[:60], key_of(task)
         kept = self.store.upsert_lesson(
             kind="working_method", scope_key=f"chain:{key}", title_tr=f"Tekrarlanan bir isteğin yolu ({app}, {count} adım)",
@@ -139,7 +162,8 @@ class Chains:
             source_origin="verified_episode", provider_origin="shared", trust_tier="verified_auto", status="active", half_life_days=60.0)
         if kept.get("ok", True):
             self.store.keep_motor_chain(key, json.dumps(steps, ensure_ascii=False))
-            self._learned_shape(task, key, steps, asked)
+            return [k for k in (key, self._learned_shape(task, key, steps, asked)) if k]
+        return []
 
 
 def _names_a_way(words: str) -> bool:
