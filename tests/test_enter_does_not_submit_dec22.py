@@ -36,6 +36,7 @@ class Enter(unittest.TestCase):
         cls = next(c for c in vars(backend_module).values() if isinstance(c, type) and hasattr(c, "_enter_would_submit"))
         self.b = b = cls.__new__(cls)
         b._entry_kind, b._entry_click, b._entry_where, b.lookup_turn = "", None, (None, ""), False
+        b.portal_session = None
         self.window = {"window_id": 7, "title": PAGE, "app_id": "brave-browser"}
         b.focused_target = lambda *a, **k: dict(self.window)
         b._resolve_target_app = lambda app="": app or self.window["app_id"]
@@ -46,6 +47,13 @@ class Enter(unittest.TestCase):
         self.click_items = list(items)
         self.b._entry_kind = ""
         self.b._entry_click = {"frame": b"then", "x": 600, "y": 400, "scale": 1.0, "window_id": 7, "title": PAGE}
+
+    def dispatch(self, action, *, precheck=None, **_):
+        """The real dispatcher asks precheck last, after its own window and tab guards."""
+        if precheck is not None and (why := precheck()):
+            return {"ok": False, "error": why}
+        self.sent.append(action)
+        return {"ok": True}
 
     def refused(self):
         def read(png, *, crop_box=None, return_details=False):
@@ -88,18 +96,20 @@ class Enter(unittest.TestCase):
     def test_nothing_is_sent_when_refused(self):
         self.click(item("Title", 300, 18))
         self.b._copy_mark = None
-        self.b._run_portal_input = mock.Mock(side_effect=AssertionError("tuş gönderildi"))
+        self.sent = []
+        self.b._run_portal_input = self.dispatch
         with mock.patch("yaver_linux.agent.ocr.extract_text_from_png", lambda *a, **k: {"items": self.click_items}):
             result = self.b.portal_press_key(key="Return", app_id="brave-browser")
         self.assertFalse(result["ok"])
-        self.assertFalse(result["input_sent"])
+        self.assertEqual(self.sent, [])
 
     def type_into(self, *items, lookup):
         self.click(*items)
         self.b.lookup_turn = lookup
-        self.b._run_portal_input = mock.Mock(return_value={"ok": True})
+        self.sent = []
+        self.b._run_portal_input = self.dispatch
         with mock.patch("yaver_linux.agent.ocr.extract_text_from_png", lambda *a, **k: {"items": self.click_items}):
-            return self.b.portal_type_text(text="Linux", app_id="brave-browser"), self.b._run_portal_input.called
+            return self.b.portal_type_text(text="Linux", app_id="brave-browser"), bool(self.sent)
 
     def test_a_search_request_types_nothing_into_a_new_post(self):
         result, sent = self.type_into(item("Konu başlığı", 300, 18), lookup=True)

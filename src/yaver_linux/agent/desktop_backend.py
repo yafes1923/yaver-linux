@@ -3063,7 +3063,7 @@ class DesktopBackendAdapter:
     def _run_portal_input(
         self, action, *, app_id: str, window_id: int | None = None, cancel_event=None, text: str = "", coordinates=False,
         expected_epoch=None, expected_fingerprint="", expected_title_contains: str = "", guard_tab_drift: bool = False,
-        file_dialog: bool = False,
+        file_dialog: bool = False, precheck=None,
     ) -> dict[str, Any]:
         if (held := self._let_owner_finish(cancel_event)) is not None:
             return held
@@ -3073,7 +3073,7 @@ class DesktopBackendAdapter:
                     action, app_id=app_id, window_id=window_id, cancel_event=cancel_event, text=text, coordinates=coordinates,
                     expected_epoch=expected_epoch, expected_fingerprint=expected_fingerprint,
                     expected_title_contains=expected_title_contains, guard_tab_drift=guard_tab_drift,
-                    file_dialog=file_dialog,
+                    file_dialog=file_dialog, precheck=precheck,
                 )
         except OSError:
             return {"ok": False, "verified": False, "error": "Masaüstü girdisi başka bir istemciye ait veya güvenli kilit açılamadı."}
@@ -3081,7 +3081,7 @@ class DesktopBackendAdapter:
     def _dispatch_portal_input(
         self, action, *, app_id: str, window_id: int | None = None, cancel_event=None, text: str = "", coordinates=False,
         expected_epoch=None, expected_fingerprint="", expected_title_contains: str = "", guard_tab_drift: bool = False,
-        file_dialog: bool = False,
+        file_dialog: bool = False, precheck=None,
     ) -> dict[str, Any]:
         """After Yaver approval, use the exact KDE session handle held by this process."""
         def failed(message):
@@ -3263,6 +3263,9 @@ class DesktopBackendAdapter:
         try:
             if not portal.active or (self._input_allowed is not None and not self._input_allowed()):
                 return failed("KDE girdi izni sona erdi.")
+            if precheck is not None and (why := precheck()):  # last: the right window and tab are proven by now
+                return {**failed(why), "input_sent": False, "blocked_by_policy": True,
+                        "safe_alternatives": ["desktop.click", "desktop.capture_screen"]}
             if self.native_windows:
                 self._mark_pre_input_frame()
             result = action(portal)
@@ -5302,9 +5305,6 @@ class DesktopBackendAdapter:
         if len(text) > 8000:
             return {"ok": False, "verified": False, "error": "Tek bir KDE girdi isteği en fazla 8.000 karakter içerebilir."}
         eff_app = self._resolve_target_app(app_id)
-        if why := self._title_in_a_lookup(eff_app, window_id):
-            return {"ok": False, "verified": False, "input_sent": False, "blocked_by_policy": True, "error": why, "summary": why,
-                    "safe_alternatives": ["desktop.click", "desktop.capture_screen"]}
         payload = {"text": text, "target_app": eff_app, "sanitize_symbols": bool(sanitize_symbols)}
         if html:
             payload["html"] = str(html)
@@ -5312,6 +5312,7 @@ class DesktopBackendAdapter:
             lambda p: p.execute_action("type_text", payload, cancel_event=cancel_event),
             app_id=eff_app, window_id=window_id, cancel_event=cancel_event, text=f"{text}\n{html}" if html else text,
             expected_title_contains=expected_title_contains, guard_tab_drift=True,
+            precheck=lambda: self._title_in_a_lookup(eff_app, window_id),
         )
         if isinstance(res, dict):
             if res.get("ok") and "\n" in text and self._entry_kind == "":
@@ -5662,9 +5663,6 @@ class DesktopBackendAdapter:
                 "error": "Kopyalama gerçekleşmemiş; panoda hâlâ kullanıcının kendi içeriği var, yapıştırılmadı. Metni doğrudan yaz.",
             }
         eff_app = self._resolve_target_app(app_id)
-        if is_plain_enter(key) and (why := self._enter_would_submit(eff_app, window_id, cancel_event)):
-            return {"ok": False, "verified": False, "input_sent": False, "blocked_by_policy": True, "error": why, "summary": why,
-                    "safe_alternatives": ["desktop.click", "desktop.type_text"]}
         before = {}
         post = {}
         v2 = getattr(self, "input_engine", "v1") in ("v2", "v3")
@@ -5689,6 +5687,7 @@ class DesktopBackendAdapter:
             send, app_id=eff_app, window_id=window_id, cancel_event=cancel_event,
             expected_title_contains=expected_title_contains, guard_tab_drift=guard_drift,
             file_dialog=key.strip().casefold() in ("escape", "esc"),
+            precheck=(lambda: self._enter_would_submit(eff_app, window_id, cancel_event)) if is_plain_enter(key) else None,
         )
         if not guard_drift and isinstance(result, dict) and result.get("ok"):
             # Navigation shortcuts (e.g. Ctrl+Tab, Ctrl+L) intentionally change the active tab title.
