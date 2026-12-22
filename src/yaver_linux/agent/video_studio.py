@@ -228,6 +228,10 @@ def _write_srt_and_ass(
     ass_path.write_text("\n".join(ass_lines) + "\n", encoding="utf-8")
 
 
+class OutsideWorkspace(PolicyError):
+    """The path is a plain one, only not under a folder the video tools may write to."""
+
+
 class VideoStudioService:
     """Workspace-bounded, zero-idle-cost multimedia production tools."""
 
@@ -314,7 +318,7 @@ class VideoStudioService:
         lexical = Path(os.path.normpath(str(cand)))
         root = next((r for r in roots if lexical == r or r in lexical.parents), None)
         if root is None:
-            raise PolicyError("Video araçları yalnızca aktif çalışma alanında veya Videolar klasöründe dosya okuyup yazabilir. "
+            raise OutsideWorkspace("Video araçları yalnızca aktif çalışma alanında veya Videolar klasöründe dosya okuyup yazabilir. "
                               f"Çıktıyı göreli adla üret (ör. {(Path(raw).name or 'gorsel.png')[:60]}), sonra files_copy ile istenen klasöre koy.")
         # Reject symlinks along existing components
         probe = lexical
@@ -994,7 +998,14 @@ class VideoStudioService:
     ) -> dict[str, Any]:
         ws = self._workspace(ctx)
         proj = self._project_root(project_dir, ws)
-        out_path = self._resolve_ws_path(output_path, ws, must_exist=False)
+        wanted = ""
+        try:
+            out_path = self._resolve_ws_path(output_path, ws, must_exist=False)
+        except OutsideWorkspace:
+            # Render it here all the same: a refusal made the model write the whole page again (9 seconds). Putting it
+            # into the asked folder stays a separate, checked file operation.
+            wanted = str(output_path).strip()
+            out_path = self._resolve_ws_path(Path(wanted).name, ws, must_exist=False)
         ext = out_path.suffix.lower()
         if ext not in (".png", ".mp4"):
             raise PolicyError("Hareketli grafik/kapak çıktısı .png veya .mp4 olmalıdır.")
@@ -1112,6 +1123,12 @@ class VideoStudioService:
             })
             self._record_artifact(out_path, capability="video.render_motion_graphic", ctx=ctx, ws=ws)
             self._record_artifact(html_source_path, capability="video.render_motion_graphic", ctx=ctx, ws=ws)
+        if ok and wanted:
+            # Not done until the copy exists: the turn's outcome check then waits for the file the user named.
+            note = (f"Görsel hazır ve doğrulandı, yalnız istenen klasöre yazılamadı. Yeniden üretme; files_copy ile {out_path} "
+                    f"dosyasını {wanted} yoluna kopyala.")
+            return {"ok": False, "verified": False, "path": str(out_path), "relative_path": rel_out, "editable_source": rel_html,
+                    "elapsed_s": elapsed_s, "meta": meta, "error": note, "summary": note}
         return {
             "ok": ok,
             "verified": ok,

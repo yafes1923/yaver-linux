@@ -38,6 +38,12 @@ Bu dosya [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) düzenini ve [
 - **Muhafız açıklamaları (`app_context.py`, `local_skill_router.py`):** Kimliği belirlenemeyen bir erişimde, aynı saniyede başlayan sistem servisi olası kaynak olarak gösteriliyor. Uyarı ve önem düzeyi değişmiyor. "Neden" sorusu hazır özetle geçiştirilmiyor.
 - **Öğrenme istatistiği (`learning/store.py`, `distiller.py`):** Farklı büyüklükteki işler artık eşdeğer sayılıp karşılaştırılmıyor. Yeterli veri yoksa hız yüzdesi yazılmıyor.
 - **Küçük ekran bölgesi okuma (`ocr_worker.py`):** 430 ms yerine 12 ms sürüyor.
+- **Yazılı "dur" (`continuation.py`, `controller.py`):** Süren görev modele sorulmadan hemen duruyor. Onay kartı açıkken "iptal" yalnız kartı reddediyor.
+- **Bir iletide iki istek (`local_system.py`, `local_router.py`, `catalog.py`):** "Diskte ne kadar yer kaldı ve belleği en çok hangi uygulama kullanıyor" sorusunda ikinci soru sessizce düşüyordu. İki bağımsız istek varsa ileti modele gidiyor.
+- **Tek dosyaya konan yasak (`boundaries.py`):** "Test dosyasını değiştirme" yalnız o dosyayı koruyor, istenen düzenlemeyi durdurmuyor. Birden çok şey sayıldığında veya iş bütün klasörü kapsadığında yasak genel sayılıyor.
+- **Başka yolla üretilen dosya (`turn_outcome.py`, `video_studio.py`):** İstenen dosya ikinci bir yöntemle üretildiyse görev "Kısmen tamamlandı" görünmüyor.
+- **PDF düzeni (`documents.py`):** Kenar boşluğu 2 cm. Tablo hücrelerinde iç boşluk var. Görsel sayfa sınırında bölünmüyor.
+- **Öğrenme Merkezi (`presenter.py`, `store.py`):** Toplam token önbelleği de içeriyor. Farklı büyüklükteki işler için hız karşılaştırması gösterilmiyor.
 - **Araçlar:** `tools/tam_regresyon.sh`, `docs/REGRESYON.md` ve gerçek forumlara dokunmadan deneme için `tools/yerel_forum/`.
 
 ### Gerçek Kullanım Hataları ve Sesli İletişim Düzeltmeleri (21 Aralık 2026)
