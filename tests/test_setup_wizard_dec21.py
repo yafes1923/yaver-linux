@@ -259,7 +259,7 @@ for w, h in ((1420, 940), (760, 700)):
         counter = win.findChild(QObject, "wizardStepCounter").property("text")
         assert counter.startswith("Adım " + str(i + 1) + " / 8"), counter
 for name in ("wizardWelcomeTitle",
-             "wizardConnectCodex", "wizardConnectAcp", "wizardTestConnectionBtn", "wizardConnectApiBtn",
+             "wizardAdvancedProviders", "wizardAdvancedKeys", "wizardConnectApiBtn",
              "wizardConnectionSummary", "wizardLaterInstallHint", "wizardVoiceLaterHint", "wizardScreenSharingSwitch",
              "wizardRequestPortalBtn", "wizardDaemonSwitch", "wizardFinalSummary", "wizardRunVerifyBtn"):
     assert win.findChild(QObject, name) is not None, name

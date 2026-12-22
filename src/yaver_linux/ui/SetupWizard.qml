@@ -717,6 +717,14 @@ UiDialog {
                                                     onClicked: if (wizard.wiz) wizard.wiz.rollbackComponent(modelData.id)
                                                 }
                                                 ActionButton {
+                                                    objectName: "wizardSystemInstall_" + modelData.id
+                                                    visible: Boolean(modelData.systemInstall)
+                                                    text: "Kur"; hint: "Sistem parolanız KDE penceresinde sorulur"
+                                                    compact: true; primary: true; consent: true
+                                                    enabled: !(wizard.wiz && wizard.wiz.installBusy)
+                                                    onClicked: wizard.wiz.installSystemPackage(modelData.id)
+                                                }
+                                                ActionButton {
                                                     objectName: "wizardCopyCmd_" + modelData.id
                                                     visible: !modelData.ok && !modelData.installable && Boolean(modelData.manualCommand && modelData.manualCommand.length > 0)
                                                     text: "Komutu kopyala"
@@ -800,7 +808,20 @@ UiDialog {
                         }
 
                         Repeater {
-                            model: wizard.wiz ? wizard.wiz.providerGuides : []
+                            model: ["codex", "antigravity_acp"]
+                            delegate: ProviderCliCard {
+                                required property string modelData
+                                provider: modelData; app: wizard.appBackend; setup: wizard.wiz; prefix: "wizard"
+                            }
+                        }
+
+                        DetailsSection {
+                            objectName: "wizardAdvancedProviders"
+                            title: "Gelişmiş seçenekler · API anahtarları"
+                            Layout.fillWidth: true
+                            expanded: Boolean(wizard.appBackend && wizard.appBackend.chatProvider === "openai_api")
+                        Repeater {
+                            model: wizard.wiz ? wizard.wiz.providerGuides.filter(g => g.id !== "codex" && g.id !== "antigravity_acp") : []
                             delegate: Rectangle {
                                 required property var modelData
                                 readonly property bool chosen: wizard.providerSelected(modelData)
@@ -886,6 +907,7 @@ UiDialog {
                                 }
                             }
                         }
+                        }
 
                         Text {
                             Layout.fillWidth: true; wrapMode: Text.WordWrap
@@ -944,65 +966,27 @@ UiDialog {
                             }
                         }
 
-                        // Subscription sign-in (only triggered when explicitly clicked by user)
-                        Rectangle {
-                            Layout.fillWidth: true
-                            implicitHeight: acctCol.implicitHeight + 18
-                            radius: 12
-                            color: theme.surface
-                            border.color: theme.border
-                            ColumnLayout {
-                                id: acctCol
-                                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 11 }
-                                spacing: 8
-                                Text { text: "Abonelik hesabıyla giriş (tarayıcıda resmî sayfa)"; color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold }
-                                Flow {
-                                    Layout.fillWidth: true
-                                    spacing: 10
-                                    ActionButton {
-                                        objectName: "wizardConnectCodex"
-                                        text: "ChatGPT (Codex) ile bağlan"
-                                        accentFill: Boolean(wizard.appBackend && wizard.appBackend.chatProvider === "codex")
-                                        glyph: "key"
-                                        enabled: Boolean(wizard.appBackend && !wizard.appBackend.busy)
-                                        onClicked: if (wizard.appBackend) { wizard.appBackend.setChatProvider("codex"); wizard.appBackend.connectCodex() }
-                                    }
-                                    ActionButton {
-                                        objectName: "wizardConnectAcp"
-                                        text: "Google ile bağlan (agy)"
-                                        accentFill: Boolean(wizard.appBackend && wizard.appBackend.chatProvider === "antigravity_acp")
-                                        glyph: "key"
-                                        enabled: Boolean(wizard.appBackend && !wizard.appBackend.busy)
-                                        onClicked: if (wizard.appBackend) { wizard.appBackend.setChatProvider("antigravity_acp"); wizard.appBackend.connectAntigravityAcp() }
-                                    }
-                                    ActionButton {
-                                        objectName: "wizardTestConnectionBtn"
-                                        text: (wizard.appBackend && wizard.appBackend.accountTesting) ? "Test ediliyor…" : "Bağlantıyı test et"
-                                        glyph: "refresh"
-                                        enabled: Boolean(wizard.appBackend && !wizard.appBackend.busy && !wizard.appBackend.accountTesting
-                                            && (wizard.appBackend.chatProvider === "codex" || wizard.appBackend.chatProvider === "antigravity_acp"))
-                                        onClicked: if (wizard.appBackend) wizard.appBackend.testAccountConnection()
-                                    }
-                                }
-                                Text {
-                                    objectName: "wizardAccountTestText"
-                                    visible: text.length > 0
-                                    Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
-                                    color: (wizard.appBackend && wizard.appBackend.accountTestState === "ok") ? theme.success
-                                        : ((wizard.appBackend && (wizard.appBackend.accountTestState === "quota_limited" || wizard.appBackend.accountTestState === "testing")) ? theme.warning : theme.danger)
-                                    font.pixelSize: 11
-                                    text: (wizard.appBackend && (wizard.appBackend.chatProvider === "codex" || wizard.appBackend.chatProvider === "antigravity_acp"))
-                                        ? (wizard.appBackend.accountTestMessage || "") : ""
-                                }
-                                Text {
-                                    Layout.fillWidth: true; wrapMode: Text.WordWrap
-                                    color: theme.muted; font.pixelSize: 11
-                                    text: "Giriş sağlayıcının kendi sayfasında yapılır; Yaver parolanızı görmez. Bilgisayar başında değilseniz bu adımı atlayıp daha sonra Ayarlar → Hesaplar ve Abonelikler bölümünden bağlanabilirsiniz."
-                                }
+                        // Subscription sign-in: starts only when the user presses the card's button
+                        Repeater {
+                            model: ["codex", "antigravity_acp"]
+                            delegate: ProviderCliCard {
+                                required property string modelData
+                                visible: current || Boolean(wizard.appBackend && wizard.appBackend.chatProvider === "openai_api")
+                                provider: modelData; app: wizard.appBackend; setup: wizard.wiz; prefix: "wizardLink"
                             }
                         }
+                        Text {
+                            Layout.fillWidth: true; wrapMode: Text.WordWrap
+                            color: theme.muted; font.pixelSize: 11
+                            text: "Giriş sağlayıcının kendi sayfasında yapılır; Yaver parolanızı görmez. Bu adımı atlayıp daha sonra Ayarlar → Hesaplar ve Abonelikler bölümünden de bağlanabilirsiniz."
+                        }
 
-                        // API key (OpenAI API or OpenRouter free) + optional search keys, stored only in KWallet
+                        // API keys (OpenAI API or OpenRouter free) and optional search keys, stored only in KWallet
+                        DetailsSection {
+                            objectName: "wizardAdvancedKeys"
+                            title: "Gelişmiş seçenekler · API anahtarları"
+                            Layout.fillWidth: true
+                            expanded: Boolean(wizard.appBackend && wizard.appBackend.chatProvider === "openai_api")
                         Rectangle {
                             Layout.fillWidth: true
                             implicitHeight: keyCol.implicitHeight + 18
@@ -1096,6 +1080,7 @@ UiDialog {
                                     text: (wizard.appBackend && wizard.appBackend.integrations) ? wizard.appBackend.integrations.status : ""
                                 }
                             }
+                        }
                         }
                     }
                 }

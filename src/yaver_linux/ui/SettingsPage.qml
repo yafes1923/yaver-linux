@@ -525,6 +525,13 @@ Rectangle {
                                     font.pixelSize: 11
                                 }
                             }
+                            Repeater {
+                                model: typeof setupWizard !== "undefined" ? ["codex", "antigravity_acp"] : []
+                                delegate: ProviderCliCard {
+                                    required property string modelData
+                                    provider: modelData; app: backend; setup: setupWizard; prefix: "settings"
+                                }
+                            }
                             RowLayout {
                                 Layout.fillWidth: true; spacing: 10
                                 Text { text: "Sağlayıcı"; color: theme.muted; font.pixelSize: 12 }
@@ -546,12 +553,6 @@ Rectangle {
                                         function onStateChanged() { chatProviderSelector.syncChatProvider() }
                                     }
                                 }
-                            }
-                            Text {
-                                visible: backend.chatProvider === "antigravity_acp" && !backend.acpAvailable
-                                Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
-                                text: "Yerel `agy` CLI bulunamadı. Google AI Pro (Antigravity ACP) için resmî `agy` CLI kurulu olmalıdır."
-                                color: theme.warning; font.pixelSize: 12; lineHeight: 1.35
                             }
                             Rectangle {
                                 id: activeAccountCard

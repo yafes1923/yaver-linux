@@ -201,7 +201,7 @@ def find_agy_binary() -> Path:
                 return binary
         except OSError:
             continue
-    raise RuntimeError("Resmî Antigravity CLI (`agy`) bulunamadı. Kurulum otomatik yapılmaz.")
+    raise RuntimeError("Resmî Antigravity CLI (`agy`) bulunamadı. Ayarlar → Hesaplar ve Abonelikler'den kurabilirsin.")
 
 
 def check_agy_availability() -> tuple[bool, str]:

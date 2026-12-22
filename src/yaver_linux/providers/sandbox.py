@@ -76,17 +76,18 @@ def config_overrides(
 
 
 def find_binary() -> Path:
-    command = shutil.which("codex")
-    if not command:
-        raise RuntimeError("Resmî Codex CLI bulunamadı. Kurulum otomatik yapılmaz.")
-    binary = Path(command).resolve()
-    if not binary.is_file():
-        raise RuntimeError("Codex program dosyası bulunamadı.")
-    # Dynamic/node wrappers require a different reviewed mount profile.
-    with binary.open("rb") as stream:
-        if stream.read(4) != b"\x7fELF":
-            raise RuntimeError("Bu sürüm, resmî bağımsız Linux Codex ELF programını gerektiriyor.")
-    return binary
+    wrapper = False
+    for command in (shutil.which("codex"), Path.home() / ".local" / "bin" / "codex"):  # npm's wrapper may stand before the real one
+        if not command or not (binary := Path(command).resolve()).is_file():
+            continue
+        # Dynamic/node wrappers require a different reviewed mount profile.
+        with binary.open("rb") as stream:
+            if stream.read(4) == b"\x7fELF":
+                return binary
+        wrapper = True
+    if wrapper:
+        raise RuntimeError("Kurulu Codex bir npm sarmalayıcısı; resmî bağımsız program gerekiyor. Ayarlar → Hesaplar ve Abonelikler'den kurabilirsin.")
+    raise RuntimeError("Resmî Codex CLI bulunamadı. Ayarlar → Hesaplar ve Abonelikler'den kurabilirsin.")
 
 
 def codex_state_home() -> str:

@@ -37,6 +37,8 @@ import urllib.request
 import psutil
 from PySide6.QtCore import Property, QObject, Qt, Signal, Slot
 
+from . import system_packages
+from .providers import cli_setup
 from .time_format import TURKEY_TZ
 
 _PROJECT = _yaver_root()
@@ -67,7 +69,7 @@ def install_command(source_command: str) -> str:
     ``yaver`` komutuyla yapılır; yalnız depoda bulunan araçlar için komut gösterilmez (arayüzden kurulur).
     """
     cmd = str(source_command or "")
-    if not cmd or is_source_checkout() or cmd.startswith("sudo ") or cmd.startswith("npm "):
+    if not cmd or is_source_checkout() or cmd.startswith(("sudo ", "curl ", "wget ")):
         return cmd
     if cmd.startswith("./kur.sh --extras "):
         extra = cmd.split("--extras ", 1)[1].strip()
@@ -425,7 +427,7 @@ def detect_system_hardware() -> dict[str, Any]:
     wayland_ok = str(sw.get("session") or "").casefold() == "wayland"
     kde_ok = "kde" in str(sw.get("desktop") or "").casefold()
     bwrap_ok = bool(shutil.which("bwrap"))
-    portal_ok = Path("/usr/lib/xdg-desktop-portal-kde").exists()
+    portal_ok = system_packages.present("portal")
     secret_ok = bool(shutil.which("secret-tool"))
     p_ver = plasma_version()
     cores_txt = f"{cpu.get('physical_cores') or '?'} çekirdek / {cpu.get('logical_threads') or '?'} iş parçacığı"
@@ -611,8 +613,8 @@ def component_catalog(
     cu_ok, cu_detail = _computer_use_ready(root)
     helpers_ok, helpers_detail = _root_helpers_status()
 
-    has_codex = bool(shutil.which("codex"))
-    has_agy = bool(shutil.which("agy"))
+    has_codex = cli_setup.state("codex")["usable"]
+    has_agy = cli_setup.state("antigravity_acp")["usable"]
     has_openai_key = bool(values.get("openaiApiConfigured"))
     chat_ok = has_codex or has_agy or has_openai_key
     chat_parts = []
@@ -629,10 +631,11 @@ def component_catalog(
     guardian_ok = _module("yara_x")
     ocr_ok = _module("rapidocr") and _module("PIL")
     browser_ok = _module("playwright")
-    clamav_ok = bool(shutil.which("clamscan"))
-    keys_ok = bool(shutil.which("secret-tool"))
-    bwrap_ok = bool(shutil.which("bwrap"))
-    portal_ok = Path("/usr/lib/xdg-desktop-portal-kde").exists()
+    clamav_ok = system_packages.present("clamav")
+    keys_ok = system_packages.present("keys")
+    bwrap_ok = system_packages.present("sandbox")
+    portal_ok = system_packages.present("portal")
+    screen_ok = system_packages.present("screen")
     py_ok = sys.version_info >= (3, 12) and _module("PySide6")
 
     raw_items: list[dict[str, Any]] = [
@@ -665,7 +668,7 @@ def component_catalog(
             "installable": False,
             "requiresPolkit": True,
             "actionType": "",
-            "manualCommand": "sudo pacman -S --needed libsecret",
+            "manualCommand": system_packages.shown_command("keys"),
         },
         {
             "id": "sandbox",
@@ -673,14 +676,14 @@ def component_catalog(
             "tierLabel": "Zorunlu",
             "label": "Bubblewrap yalıtım ortamı (bwrap)",
             "ok": bwrap_ok,
-            "detail": "Arka plan araçları ve sağlayıcılar yalıtılmış çalıştırılabilir" if bwrap_ok else "`bwrap` bulunamadı — güvenli yalıtım için zorunlu sistem paketi (Polkit gerekir)",
+            "detail": "Arka plan araçları ve sağlayıcılar yalıtılmış çalıştırılabilir" if bwrap_ok else "`bwrap` veya `xdg-dbus-proxy` bulunamadı — sağlayıcıları güvenle yalıtmak için zorunlu sistem paketi (Polkit gerekir)",
             "costLabel": "Ücretsiz · Sistem paketi",
             "license": "LGPL-2.0",
             "sizeHint": "~1 MB",
             "installable": False,
             "requiresPolkit": True,
             "actionType": "",
-            "manualCommand": "sudo pacman -S --needed bubblewrap",
+            "manualCommand": system_packages.shown_command("sandbox"),
         },
         {
             "id": "portal",
@@ -695,7 +698,22 @@ def component_catalog(
             "installable": False,
             "requiresPolkit": True,
             "actionType": "",
-            "manualCommand": "sudo pacman -S --needed xdg-desktop-portal-kde",
+            "manualCommand": system_packages.shown_command("portal"),
+        },
+        {
+            "id": "screen",
+            "tier": "required",
+            "tierLabel": "Zorunlu",
+            "label": "Ekran görüntüsü aktarımı (GStreamer · PipeWire)",
+            "ok": screen_ok,
+            "detail": "Yaver paylaştığınız ekranı okuyabilir" if screen_ok else "GStreamer araçları veya PipeWire eklentisi eksik — Yaver ekranı göremez, bilgisayar kontrolü çalışmaz",
+            "costLabel": "Ücretsiz · Sistem paketi",
+            "license": "LGPL-2.1",
+            "sizeHint": "~5 MB",
+            "installable": False,
+            "requiresPolkit": True,
+            "actionType": "",
+            "manualCommand": system_packages.shown_command("screen"),
         },
         # ---- ÖNERİLEN (Recommended) ----
         {
@@ -711,7 +729,7 @@ def component_catalog(
             "installable": False,
             "requiresPolkit": False,
             "actionType": "",
-            "manualCommand": "npm i -g @openai/codex",
+            "manualCommand": cli_setup.shown_command("codex"),
         },
         {
             "id": "voice",
@@ -923,14 +941,14 @@ def component_catalog(
             "tierLabel": "İsteğe bağlı",
             "label": "ClamAV antivirüs imza motoru",
             "ok": clamav_ok,
-            "detail": "Kurulu (YARA-X ile birlikte ikinci katman tarama)" if clamav_ok else "İsteğe bağlı sistem paketi — Polkit/sudo gerektirir, sihirbaz otomatik kurmaz",
+            "detail": "Kurulu (YARA-X ile birlikte ikinci katman tarama)" if clamav_ok else "İsteğe bağlı sistem paketi — kurulumda sistem parolanız sorulur",
             "costLabel": "Ücretsiz · Sistem paketi",
             "license": "GPL-2.0",
             "sizeHint": "~200 MB",
             "installable": False,
             "requiresPolkit": True,
             "actionType": "",
-            "manualCommand": "sudo pacman -S --needed clamav",
+            "manualCommand": system_packages.shown_command("clamav"),
         },
         {
             "id": "root_helpers",
@@ -951,6 +969,7 @@ def component_catalog(
 
     for item in raw_items:
         item["manualCommand"] = install_command(item.get("manualCommand") or "")
+        item["systemInstall"] = bool(not item["ok"] and item["id"] in system_packages.NEEDS and system_packages.can_install(item["id"]))
         saved = comp_state.get(item["id"]) or {}
         rb = saved.get("rollback")
         item["rollbackAvailable"] = bool(isinstance(rb, dict) and (rb.get("createdPaths") or rb.get("backups")))
@@ -970,15 +989,14 @@ def provider_guides() -> list[dict[str, Any]]:
     ``available`` yalnız ilgili CLI'nin kurulu olup olmadığını söyler; bağlantı başarısı değildir.
     Yerel model sağlayıcısı henüz yoktur; bu yüzden listede yer almaz.
     """
-    has_codex = bool(shutil.which("codex"))
-    has_agy = bool(shutil.which("agy"))
+    codex, agy = cli_setup.state("codex"), cli_setup.state("antigravity_acp")
     return [
         {
             "id": "codex",
             "providerId": "codex",
             "apiService": "",
-            "available": has_codex,
-            "availability": "Codex CLI kurulu" if has_codex else "Codex CLI kurulu değil (`npm i -g @openai/codex`)",
+            "available": codex["usable"],
+            "availability": codex["text"],
             "title": "ChatGPT aboneliği (Codex CLI)",
             "costBadge": "Abonelik · ek API ücreti yok",
             "costTone": "accent",
@@ -986,17 +1004,17 @@ def provider_guides() -> list[dict[str, Any]]:
             "url": "https://chatgpt.com",
             "keyService": "",
             "steps": [
-                "Codex CLI kurulu olmalıdır (gerekirse: `npm i -g @openai/codex`).",
-                "Bağlantı adımında 'ChatGPT (Codex) ile bağlan' düğmesine basın (veya terminalde `codex login`).",
-                "Açılan OpenAI sayfasında ChatGPT hesabınızla giriş yapın, ardından 'Bağlantıyı test et' ile doğrulayın.",
+                "Codex CLI yoksa “Kur” düğmesine basın; terminal gerekmez.",
+                "“Hesabı bağla” deyin; OpenAI'nin giriş sayfası tarayıcıda açılır.",
+                "ChatGPT hesabınızla giriş yapın; Yaver bağlantıyı kendisi doğrular.",
             ],
         },
         {
             "id": "antigravity_acp",
             "providerId": "antigravity_acp",
             "apiService": "",
-            "available": has_agy,
-            "availability": "agy CLI kurulu" if has_agy else "Antigravity CLI (`agy`) kurulu değil",
+            "available": agy["usable"],
+            "availability": agy["text"],
             "title": "Google hesabı / Google AI Pro (Antigravity · agy)",
             "costBadge": "Abonelik · ek API ücreti yok",
             "costTone": "accent",
@@ -1004,9 +1022,9 @@ def provider_guides() -> list[dict[str, Any]]:
             "url": "https://antigravity.google",
             "keyService": "",
             "steps": [
-                "Resmî Antigravity CLI (`agy`) kurulu olmalıdır.",
-                "Bağlantı adımında 'Google ile bağlan' düğmesine basın.",
-                "Google sayfasında giriş yapın; istenirse doğrulama kodunu Ayarlar → Hesaplar alanına yapıştırın, sonra 'Bağlantıyı test et' deyin.",
+                "Antigravity CLI (`agy`) yoksa “Kur” düğmesine basın; terminal gerekmez.",
+                "“Hesabı bağla” deyin; Google'ın giriş sayfası tarayıcıda açılır.",
+                "Giriş yapın, istenirse doğrulama kodunu karttaki alana yapıştırın; Yaver bağlantıyı kendisi doğrular.",
             ],
         },
         {
@@ -1221,8 +1239,8 @@ def run_operational_verification(
 
     # 6. Real AI provider & keychain status (read-only; NO OAuth login triggered)
     t0 = time.monotonic()
-    codex_ok = bool(shutil.which("codex"))
-    agy_ok = bool(shutil.which("agy"))
+    codex_ok = cli_setup.state("codex")["usable"]
+    agy_ok = cli_setup.state("antigravity_acp")["usable"]
     secret_ok = bool(shutil.which("secret-tool"))
     openai_cfg = bool(values.get("openaiApiConfigured"))
     prov_parts = [
@@ -1277,6 +1295,7 @@ def run_operational_verification(
 class SetupWizardBridge(QObject):
     changed = Signal()
     _workerUpdate = Signal()
+    _versionsRead = Signal()
     installed = Signal(list)  # ids of what was just added, on the interface thread
 
     def __init__(
@@ -1317,11 +1336,11 @@ class SetupWizardBridge(QObject):
         self._checks: list[dict[str, Any]] = []
         self._hardware: dict[str, Any] = {}
         self._verification: dict[str, Any] = self._state.get("lastVerification") or {}
-        self._guides: list[dict[str, Any]] = provider_guides()
         self._install_handlers: dict[str, Any] = {}
 
         self._new_components: list[str] = []
         self._workerUpdate.connect(self._on_worker_update, Qt.ConnectionType.QueuedConnection)
+        self._versionsRead.connect(self.changed, Qt.ConnectionType.QueuedConnection)
 
         # Crash recovery: if a previous install transaction was interrupted mid-flight, roll it back cleanly now.
         if isinstance(self._state.get("activeTransaction"), dict):
@@ -1466,7 +1485,37 @@ class SetupWizardBridge(QObject):
 
     @Property("QVariantList", notify=changed)
     def providerGuides(self) -> list[dict[str, Any]]:
-        return list(self._guides)
+        return provider_guides()
+
+    @Property("QVariantMap", notify=changed)
+    def providerClis(self) -> dict[str, Any]:
+        """The two subscription programs: what is installed, what is running for them now and how the last attempt ended."""
+        done = self._state.get("components") or {}
+        return {pid: {**cli_setup.state(pid), "installing": self._install_component == pid,
+                      "error": str((done.get(pid) or {}).get("error") or "")} for pid in cli_setup.CLIS}
+
+    @Slot()
+    def readProviderVersions(self) -> None:
+        def read() -> None:
+            for pid in cli_setup.CLIS:
+                cli_setup.read_version(pid)
+            try:
+                self._versionsRead.emit()
+            except RuntimeError:
+                pass  # the window closed meanwhile
+
+        threading.Thread(target=read, name="yaver-cli-versions", daemon=True).start()
+
+    @Slot(str)
+    def installProvider(self, provider: str) -> None:
+        if not self._install_busy and provider in cli_setup.CLIS:
+            self._start_install_thread([{"id": provider, "label": cli_setup.CLIS[provider]["label"], "actionType": "provider_cli"}])
+
+    @Slot(str)
+    def installSystemPackage(self, need: str) -> None:
+        """Reached only by a physical press on a consent button; the system then asks for the password itself."""
+        if not self._install_busy and need in system_packages.NEEDS and system_packages.can_install(need):
+            self._start_install_thread([{"id": need, "label": system_packages.NEEDS[need][0], "actionType": "system_package"}])
 
     @Property(bool, notify=changed)
     def installBusy(self) -> bool:
@@ -1836,6 +1885,13 @@ class SetupWizardBridge(QObject):
             return self._install_wakeword_models(comp_id, progress_cb)
         if action == "guardian_feeds":
             return self._install_guardian_feeds(comp_id, progress_cb)
+        if action in ("provider_cli", "system_package"):
+            ok, said = (cli_setup.install(comp_id, progress_cb, self._cancel_event.is_set) if action == "provider_cli"
+                        else system_packages.install(comp_id, progress_cb))
+            if ok:
+                self._commit_transaction(comp_id, None, said)
+                return True, said
+            return False, self._abort_transaction(comp_id, None, said)
         if action == "pip_extra":
             return self._install_pip_extra(comp_id, str(item.get("extra") or ""), progress_cb)
         return False, f"'{item['label']}' için desteklenen otomatik kurulum yöntemi yok."

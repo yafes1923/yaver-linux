@@ -289,7 +289,7 @@ for w, h in ((1420, 940), (760, 700)):
 
 for name in (
     "wizardStepCounter", "wizardHardwareGrid", "wizardInstallProfiles",
-    "wizardConnectCodex", "wizardConnectAcp", "wizardOpenAiKeyInput",
+    "wizardAdvancedProviders", "wizardAdvancedKeys", "wizardOpenAiKeyInput",
     "wizardTtsEngine", "wizardSttEngineCombo", "wizardInputDeviceCombo",
     "wizardOutputDeviceCombo", "wizardWakeWordSwitch", "wizardDaemonSwitch",
     "wizardScreenSharingSwitch", "wizardRunVerifyBtn",

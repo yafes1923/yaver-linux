@@ -450,6 +450,8 @@ class Controller(QObject):
         if hasattr(self, '_provider_idle_timer'):
             self._provider_idle_timer.stop()
         self._codex_pending_login = False
+        self._verify_after_sign_in = False
+        self.stateChanged.connect(self._follow_sign_in)
         self.codex_provider = CodexProvider(self)
         self.acp_provider = AntigravityAcpProvider(self)
         _saved_profiles = self.preferences.values.get('accountProfiles') or {}
@@ -7357,7 +7359,7 @@ class Controller(QObject):
     def reset_root(self):
         if not self._closed:self._actions.invalidate_presence()
 
-    @Property(bool, constant=True)
+    @Property(bool, notify=stateChanged)
     def acpAvailable(self):
         return bool(check_agy_availability()[0])
 
@@ -8714,8 +8716,37 @@ class Controller(QObject):
         self._record('hesap', f'Bağlantı testi tamamlandı ({self._account_test_state}): {self._account_test_message}')
         self.stateChanged.emit()
 
+    @Slot(str)
+    def connectProviderAccount(self, provider_id):
+        """One button from "installed" to "verified": uses the account that is already signed in, otherwise opens the maker's own
+        sign-in page, and checks the connection by itself once that is done."""
+        if self._busy or provider_id not in ('codex', 'antigravity_acp'):
+            return
+        if provider_id != self._chat_provider:
+            self.setChatProvider(provider_id)
+        self._account_test_state = self._account_test_message = ''
+        self._verify_after_sign_in = True
+        if self._authenticated:
+            self._follow_sign_in()
+        elif provider_id == 'codex':
+            self.signInActiveAccount()  # asks for the sign-in only when the account says it is signed out
+        else:
+            self.connectAntigravityAcp()
+
+    def _follow_sign_in(self):
+        if not self._verify_after_sign_in or self._closed or self.loginPending:
+            return
+        if self._authenticated:
+            self._verify_after_sign_in = False
+            QTimer.singleShot(0, self.testAccountConnection)
+        elif (self._chat_provider == 'antigravity_acp' and self.acp_provider.failure_category in ('auth', 'model_auth')
+              and self._verify_after_sign_in != 'asked'):
+            self._verify_after_sign_in = 'asked'
+            QTimer.singleShot(0, self.loginAntigravityAcp)
+
     @Slot()
     def signInActiveAccount(self):
+        self._verify_after_sign_in = self._verify_after_sign_in or True
         self._account_test_state = ''
         self._account_test_message = ''
         self._hibernated_provider = ''
@@ -8851,6 +8882,7 @@ class Controller(QObject):
 
     @Slot()
     def cancelLogin(self):
+        self._verify_after_sign_in = False
         self._auto_open_login_browser = False
         self._login_browser_opened = False
         self.provider.cancel_login()
