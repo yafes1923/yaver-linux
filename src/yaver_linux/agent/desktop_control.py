@@ -31,6 +31,10 @@ BLOCKED_OPEN_SUFFIXES = frozenset({
 })
 
 
+# Title of a browser window whose new tab has not received its page yet.
+_BLANK_TAB_RE = re.compile(r"(?i)^(?:adsız|untitled|about:blank|yeni sekme|new tab|yükleniyor\S*|loading\S*)(?:\s+[-—–]\s+.*)?$")
+
+
 class DesktopControlService:
     """Unified semantic desktop & application control service."""
 
@@ -1924,6 +1928,8 @@ class DesktopControlService:
         matching_title = ""
         matching_window: dict[str, Any] = {}
         window_verified = False
+        loading: set[Any] = set()
+        steady_title, steady_since = "", 0.0
         if self._has_window_backend():
             deadline = time.monotonic() + 7.5
             while time.monotonic() < deadline and not (cancel_event and cancel_event.is_set()):
@@ -1964,7 +1970,13 @@ class DesktopControlService:
                         }
                         window_verified = True
                         break
-                    if title and w_key not in before_wins and (target is not None):
+                    # A window that showed the empty new tab and now has a title shows our page, even when another
+                    # tab had that same title before.
+                    blank = bool(_BLANK_TAB_RE.match(title))
+                    w_id = window.get("window_id") or w_key[:2]
+                    if blank and w_key not in before_wins:
+                        loading.add(w_id)
+                    if title and (w_key not in before_wins or (w_id in loading and not blank)) and (target is not None):
                         matching_title = title
                         matching_window = {
                             "app_id": str(window.get("app_id") or window.get("wm_class") or ""),
@@ -1974,6 +1986,11 @@ class DesktopControlService:
                         }
                         window_verified = True
                 if matching_title and any(h in matching_title.casefold() for h in title_hints):
+                    break
+                # Many pages never name their site in the title: a real title that stays put is the opened page.
+                if matching_title != steady_title:
+                    steady_title, steady_since = matching_title, time.monotonic()
+                elif steady_title and not _BLANK_TAB_RE.match(steady_title) and time.monotonic() - steady_since >= 0.6:
                     break
                 time.sleep(0.2)
 

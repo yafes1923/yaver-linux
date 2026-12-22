@@ -3022,8 +3022,10 @@ class Controller(QObject):
                         f"{orig_q}\n[Not: Modelsiz kısa yol bunu güvenle yapamadı ({conversational(str(text or ''))[:180]}). "
                         "İsteği kendi araçlarınla tamamla; kısa yoldan söz etme.]"
                     )
-                    self._messages[self._assistant_index]['text'] = (
-                        'Yerel hızlı kontrol tamamlanamadı; yapay zekâ sağlayıcısı ile inceleniyor…' if local_skill_meta.get('slug') else 'Yanıt bekleniyor…')
+                    # The answer is appended to `text`, so a waiting note there would stay in front of it.
+                    self._messages[self._assistant_index].update(
+                        text='', status='Yanıt bekleniyor',
+                        progressText='Yerel hızlı kontrol yetmedi; yapay zekâ sağlayıcısı inceliyor…' if local_skill_meta.get('slug') else '')
                     self.messagesChanged.emit()
                     self._deliver_model(fallback_prompt, [])
                     return

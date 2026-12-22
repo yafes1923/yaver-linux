@@ -115,6 +115,48 @@ class OpenedPageTests(unittest.TestCase):
             opened = service._launch_validated_url("https://www.youtube.com/watch?v=YE7VzlLtp-4", browser="brave")
         self.assertTrue(opened["page_verified"])
 
+    def opened(self, titles, before):
+        """Launch with a window whose title follows `titles`, one per look; returns the result and the seconds waited."""
+        service = desktop_control.DesktopControlService.__new__(desktop_control.DesktopControlService)
+        service.desktop_backend = mock.Mock()
+        target = {"id": "brave-browser.desktop", "program": "/usr/bin/brave", "name": "Brave"}
+        clock, looks = [100.0], iter(titles)
+        last = [titles[0]]
+
+        def windows(*_a, **_k):
+            last[0] = next(looks, last[0])
+            return [{"app_id": "brave-browser", "pid": 5, "title": last[0], "window_id": 9}]
+
+        with mock.patch.multiple(
+            service, create=True, _has_window_backend=lambda: True,
+            _snapshot_all_window_keys=lambda: {("brave-browser", 5, t) for t in before},
+            _file_handler_command=lambda *a, **k: (target, ["/usr/bin/brave", "x"]),
+            _kwin_matching_windows=windows, _ensure_opened_window_foreground=lambda *a, **k: {"focus_verified": True},
+        ), mock.patch.object(desktop_control.subprocess, "Popen") as popen, \
+                mock.patch.object(desktop_control.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(desktop_control.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)):
+            popen.return_value.wait.return_value = 0
+            result = service._launch_validated_url("https://www.reddit.com/r/LinuxTurkey/submit", browser="brave")
+        return result, clock[0] - 100.0
+
+    def test_a_title_without_the_site_name_does_not_cost_the_full_wait(self):
+        """Reddit's editor is titled "Şuraya gönder: r/LinuxTurkey": every open took 8 seconds."""
+        page = "Şuraya gönder: r/LinuxTurkey - Brave"
+        result, waited = self.opened(["Adsız - Brave"] * 6 + [page], ["Eski sayfa - Brave"])
+        self.assertEqual(result["window_title"], page)
+        self.assertFalse(result["page_verified"])
+        self.assertLess(waited, 2.6)
+        # The same page is already open in another tab.
+        result, waited = self.opened(["Adsız - Brave"] * 2 + [page], [page])
+        self.assertEqual(result["window_title"], page)
+        self.assertLess(waited, 2.0)
+
+    def test_an_empty_tab_or_the_old_page_is_not_taken_for_the_opened_page(self):
+        self.assertGreater(self.opened(["Adsız - Brave"], ["Eski sayfa - Brave"])[1], 7)
+        result, waited = self.opened(["Eski sayfa - Brave"], ["Eski sayfa - Brave"])
+        self.assertFalse(result["window_verified"])
+        self.assertGreater(waited, 7)
+
 
 if __name__ == "__main__":
     unittest.main()

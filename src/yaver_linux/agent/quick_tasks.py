@@ -7,6 +7,7 @@ thread under the normal policy gate; a click that would publish, buy, delete or 
 from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 import re
 import time
 from typing import Any
@@ -63,6 +64,16 @@ _MEDIA_RULES = (
     ("seek+", re.compile(_HEAD + rf"(?:{_MEDIA}\s+)?(?:{_SPAN})?(?:biraz\s+)?ileri\s+(?:sar|al|atla)" + _TAIL)),
     ("seek-", re.compile(_HEAD + rf"(?:{_MEDIA}\s+)?(?:{_SPAN})?(?:biraz\s+)?geri\s+(?:sar|atla)" + _TAIL)),
 )
+
+# "rapor.pdf dosyasını bul ve klasörünü aç": the name carries its extension, so nothing has to be guessed.
+_FIND_RE = re.compile(
+    _HEAD + r"(?:(?:bilgisayar(?:im)?da(?:ki)?|bende(?:ki)?)\s+)?[\"“']?(?P<name>[^\"”“'/,:;*?<>|]{1,80}?\.[a-z0-9]{1,5})[\"”']?"
+    r"(?:\s+(?:adli|isimli))?(?:\s+(?:dosya|belge|resim|gorsel|video)(?:si|yi|sini|ini|i|u|yu)?(?:n[iu])?|'?[yn]?[iu])?\s+"
+    r"(?:bul(?:up|ur\s+musun)?|nerede(?:\s+bul)?|ara)"
+    r"(?:" + _JOIN + r"(?P<then>(?:bulundugu\s+|oldugu\s+)?klasor(?:u|unu)\s+(?:ac|goster)|konumunu\s+(?:ac|goster)|ac|goster)(?:ar\s+misin|sana)?)?[?]?" + _TAIL)
+# Opened without the model only when opening shows content; scripts, launchers, archives and packages are left to the model.
+_SHOWN_FILES = {".pdf", ".txt", ".md", ".odt", ".ods", ".odp", ".docx", ".xlsx", ".pptx", ".csv", ".png", ".jpg", ".jpeg", ".webp",
+                ".gif", ".mp4", ".mkv", ".webm", ".mp3", ".ogg", ".flac", ".wav"}
 
 # Words in a control's name that mean something leaves this computer, money moves, an account opens or data goes away.
 _CAREFUL_RE = re.compile(
@@ -131,6 +142,14 @@ def parse_quick_task(text: str) -> dict[str, Any] | None:
             return {"kind": "calculate", "keys": keys, "result": result} if keys else None
     if m := _OPEN_TYPE_RE.match(q):
         return {"kind": "type_in_new", "app": raw[m.start("app"):m.end("app")].strip(), "text": raw[m.start("text"):m.end("text")]}
+    if m := _FIND_RE.match(q):
+        name, then = raw[m.start("name"):m.end("name")].strip(), m["then"] or ""
+        if len(name.split()) > 6 or re.search(r"\b(?:ve|veya|ile|hangi|tum|butun|her|icinde|klasorunde\w*|\w+(?:daki|deki|taki|teki))\b", _flat(name)):
+            return None
+        action = "location" if "klasor" in then or "konum" in then else "open" if then else "find"
+        if action == "open" and "." + name.rsplit(".", 1)[-1].lower() not in _SHOWN_FILES:
+            return None
+        return {"kind": "find_file", "name": name, "action": action}
     if m := _CLICK_RE.match(q):
         name, flat = raw[m.start("name"):m.end("name")].strip(" '\"“”"), m["name"]
         if (len(name.split()) > 5 or re.search(r"\b(?:ve|veya|sonra|ilk|son|ikinci|ucuncu|ustteki|alttaki|soldaki|sagdaki|sonraki|onceki|yeni|diger|ilgili|uygun|hangi|her)\b", flat)
@@ -156,8 +175,10 @@ class QuickTasks:
     def backend(self):
         return self.desktop.desktop_backend
 
-    def run(self, task: dict[str, Any], *, instruction: str = "", cancel_event=None) -> dict[str, Any]:
+    def run(self, task: dict[str, Any], *, instruction: str = "", cancel_event=None, root=None) -> dict[str, Any]:
         started = time.monotonic()
+        if task["kind"] == "find_file":
+            task = {**task, "root": root}
         result = getattr(self, "_" + task["kind"])(task, instruction, cancel_event)
         result["elapsed_ms"] = round((time.monotonic() - started) * 1000)
         return result
@@ -183,6 +204,41 @@ class QuickTasks:
             raise PolicyError(str(done.get("summary") or "Pencere durumu doğrulanamadı."))
         said = {"minimize": "küçülttüm", "maximize": "büyüttüm", "fullscreen": "tam ekran yaptım", "restore": "eski boyutuna getirdim"}
         return {"ok": True, "verified": True, "summary": f"{window.get('title') or 'Pencereyi'} penceresini {said[task['action']]}."}
+
+    # ---- files
+    def _find_file(self, task, _instruction, cancel):
+        files, name = self.desktop.file_service, task["name"]
+        found = files.find_files(name, root_override=task.get("root"), cancel_event=cancel)
+        if not found.get("ok"):
+            raise PolicyError(str(found.get("error") or "Dosya aranamadı."))
+        wanted = _flat(name)
+        same = [m for m in found.get("matches") or [] if m["kind"] == "dosya" and _flat(m["name"]) == wanted]
+        # A near name or an unfinished search needs a decision, so the model takes over. Copies of one name do not:
+        # showing a file changes nothing, and the answer names the others.
+        if not 1 <= len(same) <= 4 or not found.get("complete"):
+            raise PolicyError(f"“{name}” için kesin bir eşleşme bulunamadı.")
+
+        def changed_at(match):
+            try:
+                return Path(match["path"]).stat().st_mtime
+            except OSError:
+                return 0.0
+
+        same.sort(key=changed_at, reverse=True)
+        hit = same[0]
+        others = "" if len(same) == 1 else (
+            "\n\nAynı adda başka dosya da var; en son değişeni seçtim. Ötekiler: " + ", ".join(f"`{m['display']}`" for m in same[1:]))
+        if task["action"] == "find":
+            return {"ok": True, "verified": True, "target_path": hit["path"], "summary": f"**{hit['name']}** burada: `{hit['display']}`{others}"}
+        where = task["action"] == "location"
+        opened = self.desktop.open_path(hit["path"], root_override=task.get("root"), purpose="location" if where else "", cancel_event=cancel)
+        if not opened.get("ok"):
+            raise PolicyError(str(opened.get("summary") or "Açılamadı."))
+        self.desktop.keep_opened_windows("desktop.open_path")
+        seen = bool(opened.get("window_verified") or opened.get("opened_window"))
+        said = "bulunduğu klasörü açtım" if where else "dosyayı açtım"
+        return {"ok": True, "verified": seen, "target_path": hit["path"], "summary": f"**{hit['name']}** burada: `{hit['display']}`; " + (
+            f"{said}." if seen else "açma isteğini gönderdim ama penceresini göremedim.") + others}
 
     # ---- applications
     def _open(self, app: str, cancel) -> dict[str, Any]:
@@ -282,11 +338,12 @@ class QuickTasks:
             category="desktop", risk=RiskLevel.LOW, read_only=False, reversible=True, idempotent=False,
             requires_approval_in_root=False, source="desktop", timeout_s=20.0, internal=True,
             input_schema={"type": "object", "required": ["kind"], "properties": {
-                "kind": {"type": "string", "enum": ["media", "window", "calculate", "type_in_new", "click"]},
+                "kind": {"type": "string", "enum": ["media", "window", "calculate", "type_in_new", "click", "find_file"]},
                 "action": {"type": "string", "maxLength": 20}, "seconds": {"type": "integer"},
                 "keys": {"type": "string", "maxLength": 120}, "result": {"type": "string", "maxLength": 60},
                 "app": {"type": "string", "maxLength": 60}, "text": {"type": "string", "maxLength": 400},
-                "name": {"type": "string", "maxLength": 60}, "control": {"type": "string", "maxLength": 20},
+                "name": {"type": "string", "maxLength": 90}, "control": {"type": "string", "maxLength": 20},
                 "instruction": {"type": "string", "maxLength": 460}}, "additionalProperties": False},
-            handler=lambda p, ctx, h: self.run(p, instruction=str(p.get("instruction") or ""), cancel_event=getattr(h, "cancel_event", None)),
+            handler=lambda p, ctx, h: self.run(p, instruction=str(p.get("instruction") or ""),
+                                              root=self.desktop.file_service._effective_root(ctx), cancel_event=getattr(h, "cancel_event", None)),
         ), replace=True)
