@@ -150,3 +150,6 @@ ilk eyleme kadar 58 sn, son yanıt 79 sn. 305 ekran çağrısının 164'ü yaln�
 - `test_phase4_dec1_continuation` sekiz kollu yükte bir kez kaldı (2 saniyelik sabit bekleme); tek başına ve iki tam koşuda geçti.
 - GitHub CI bu dalda çalışmıyor; yalnız `main` ve ona açılan isteklerde başlıyor.
 - İkinci güvenlik incelemesinin düzeltmelerinden sonra tam koşu (`20261222-motor-v2c`): 495 modül, 4069 test, 4065 geçti, 0 kaldı, 4 atlandı, 119 sn.
+- Hız, canlı tanıtım, sağlayıcı ve dördüncü inceleme düzeltmelerinden sonra tam koşu (`20261222-motor-v2d`): 499 modül, 4128 test, 4121 geçti, 3 kaldı, 4 atlandı. İki test eski taklit kullanıyordu (yeni bağımsız değişken ve sayaç); taklitler güncellendi.
+- Üçüncüsü gerçek hataydı: `test_motor_side` yük altında yaklaşık %30 çöküyordu. Yan oturum ile sağlayıcı birbirini tuttuğu için çöp toplayıcı Qt nesnelerini işçi iş parçacığında siliyordu. Döngü kırıldı; 96 tekrarda çökme yok.
+- Son tam koşu (`20261222-motor-v2e`): 499 modül, 4140 test, 4136 geçti, 0 kaldı, 4 atlandı, 121 sn.
