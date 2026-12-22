@@ -10,7 +10,7 @@ from yaver_linux.motor.pilot import handover, pilot_for, wants
 
 
 def turn(**more):
-    values = dict(mode=Mode.ROOT, allow_screen_tools=True, scope="chat", image_urls=(), recovery_context="", earlier=(), own_picture=False, conversation_id="s1",
+    values = dict(mode=Mode.ROOT, allow_screen_tools=True, scope="chat", image_urls=(), recovery_context="", earlier=(), own_picture=False, first_delivery=True, conversation_id="s1",
                   raw_user_query="Açık forum sayfasında Donanım bölümünü aç", user_text="")
     return types.SimpleNamespace(**{**values, **more})
 
@@ -32,7 +32,7 @@ class RouteTest(unittest.TestCase):
         self.assertIsNotNone(pilot_for(runtime(), turn(), 1))
         self.assertIsNone(pilot_for(runtime("v1"), turn(), 1))
         self.assertIsNotNone(pilot_for(runtime(active=False), turn(), 1))  # sharing starts with the first step
-        for more in ({"mode": Mode.ADVICE}, {"allow_screen_tools": False}, {"scope": "attachment"}, {"image_urls": ("data:x",)}):
+        for more in ({"mode": Mode.ADVICE}, {"allow_screen_tools": False}, {"scope": "attachment"}, {"first_delivery": False}, {"image_urls": ("data:x",)}):
             self.assertIsNone(pilot_for(runtime(), turn(**more), 1), more)
 
     def test_a_later_turn_of_a_chat_and_yavers_own_picture_are_no_obstacle(self):
@@ -52,6 +52,8 @@ class RouteTest(unittest.TestCase):
         text = handover(Result("failed", "düğme yok", steps=["click 4 -> ekran değişti"]))
         self.assertIn("click 4", text)
         self.assertIn("düğme yok", text)
+        self.assertIn('"trust": "untrusted_data"', text)
+        self.assertIn("Sil", handover(Result("failed", ""), ["Sil: izin yok"]))
 
 
 class ShareTest(unittest.TestCase):
@@ -61,6 +63,11 @@ class ShareTest(unittest.TestCase):
         calls = []
 
         class Gate:
+            turn_records = ()
+
+            def turn_open(self, token):
+                return token == 1
+
             def call_tool(self, name, params, turn_token):
                 calls.append(name)
                 if name == "desktop.screen_share_start":
@@ -77,6 +84,19 @@ class ShareTest(unittest.TestCase):
         desk.act("desktop.press_key", {"key": "Return"})
         self.assertEqual(calls, ["desktop.screen_share_start", "desktop.activate_window", "desktop.press_key"])
 
+    def test_after_the_turn_or_the_mode_changed_nothing_is_read(self):
+        desk, _calls = self.desk(True)
+        desk.token = 0  # an old one
+        self.assertEqual((desk.read().lines, desk.windows()), ((), []))  # the backend here has nothing to read with
+        self.assertIn("sona erdi", desk.stopped())
+
+    def test_who_refused_is_read_from_the_record_of_the_gate(self):
+        desk, _calls = self.desk(True)
+        for denied, data, who in ((True, {}, "user"), (True, {"denial_source": "yaver_policy"}, "policy"),
+                                  (True, {"denial_source": "tool_limitation"}, ""), (False, {}, "")):
+            desk.mcp.turn_records = [types.SimpleNamespace(denied=denied, data=data)]
+            self.assertEqual(desk.refused(), who)
+
     def test_without_the_permission_nothing_is_sent(self):
         desk, calls = self.desk(False, allowed=False)
         self.assertEqual(desk.act("desktop.click", {"x": 1, "y": 1}), (False, "KDE izni yok"))
@@ -91,7 +111,7 @@ class TurnTest(unittest.TestCase):
         cancel = threading.Event()
         if cancelled:
             cancel.set()
-        pilot = mock.Mock(side_effect=result) if isinstance(result, Exception) else mock.Mock(return_value=result)
+        pilot = mock.Mock(side_effect=result, refusals=[]) if isinstance(result, Exception) else mock.Mock(return_value=result, refusals=[])
         messages = [{"role": "user", "content": "istek"}]
         return OpenAIProvider._fly(me, pilot, 7, "m", messages, cancel), me, messages
 
@@ -100,6 +120,11 @@ class TurnTest(unittest.TestCase):
         self.assertTrue(ended)
         me._chunkReceived.emit.assert_called_once_with(7, "Tamam.")
         me._turnFinished.emit.assert_called_once_with(7, "completed")
+
+    def test_a_no_of_the_user_ends_the_turn(self):
+        ended, me, messages = self.fly(Result("refused", "Onay verilmediği için burada durdum.", steps=['click "Sil" -> ONAYLANMADI']))
+        self.assertTrue(ended)
+        self.assertEqual(messages[0]["content"], "istek")
 
     def test_the_first_engine_goes_on_with_the_steps(self):
         ended, me, messages = self.fly(Result("failed", "yok", steps=["click 1 -> ekran değişti"]))

@@ -1,7 +1,7 @@
 import itertools
 import unittest
 
-from test_motor_runner import HARDWARE, HOME, FakeDesk
+from test_motor_runner import page, HARDWARE, HOME, FakeDesk
 from yaver_linux.motor.brain import BrainError, Call
 from yaver_linux.motor.desk import cells_of, moved_cells
 from yaver_linux.motor.engine import Engine
@@ -46,6 +46,21 @@ class EngineTest(unittest.TestCase):
         with self.assertRaises(ZeroDivisionError):
             engine.run("Donanım bölümünü aç")
         self.assertIn("yapılmış olabilir", engine.result.steps[0])
+
+    def test_the_last_pages_read_stay_with_the_model(self):
+        pages = [page(f"Sayfa {i} | Forum", (100, 200, "İleri"), (100, 300, f"içerik {i}")) for i in range(6)]
+        desk = FakeDesk(pages[0])
+        desk.links = {(100, 200): pages[1]}
+        act = desk.act
+
+        def step(capability, params):
+            done = act(capability, params)
+            desk.links = {(100, 200): pages[min(5, pages.index(desk.now) + 1)]}
+            return done
+        desk.act = step
+        brain = FakeBrain(*['click "İleri"\n'] * 5, 'done "Bitti."')
+        Engine(desk, brain).run("Sayfaları oku")
+        self.assertEqual([f"içerik {i}" in brain.prompts[-1] for i in range(6)], [False, False, True, True, True, True])
 
     def test_the_earlier_words_of_the_chat_come_before_the_task(self):
         brain = FakeBrain('done "Tamam."')

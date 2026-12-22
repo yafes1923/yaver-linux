@@ -477,6 +477,10 @@ class YaverCoreMcpServer:
             _, self._turn_lookup = self._build_mcp_tools(include_schemas=False)
             return self._turn_token
 
+    def turn_open(self, token: int) -> bool:
+        with self._lock:
+            return self._turn_active and token == self._turn_token
+
     def on_mode_changed(self, mode: Mode) -> None:
         with self._lock:
             prev = self._mode

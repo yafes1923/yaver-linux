@@ -569,11 +569,11 @@ class OpenAIProvider(ChatProvider):
         if cancel_event.is_set():
             self._turnFinished.emit(gen, 'interrupted')
             return True
-        if result.status in ('done', 'ask', 'stopped'):
+        if result.status in ('done', 'ask', 'stopped', 'refused'):
             self._chunkReceived.emit(gen, result.text)
             self._turnFinished.emit(gen, 'completed')
             return True
-        if note := handover(result):
+        if note := handover(result, pilot.refusals):
             last = messages[-1]
             if isinstance(last.get('content'), str):
                 last['content'] += '\n\n' + note
@@ -1122,6 +1122,11 @@ class OpenAIProvider(ChatProvider):
             self.authenticatedChanged.emit(False)
             self.modelsChanged.emit([])
         self._fail(message, category)
+
+    def watch_connection(self, conn) -> None:
+        """The connection that `cancel` breaks off."""
+        with self._active_lock:
+            self._active_conn = conn
 
     def cancel(self) -> None:
         self._cancel_event.set()

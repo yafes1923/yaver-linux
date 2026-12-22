@@ -417,6 +417,7 @@ class Controller(QObject):
         self._conversation_had_sensitive_context = False
         self._memory_requests = {}
         self._turn_id=''
+        self._delivered_turn=''  # the turn a model was last asked for
         self._turn_query=''
         self._voice_detail=False
         self._pending_model = None
@@ -3047,6 +3048,7 @@ class Controller(QObject):
                         text='', status='Yanıt bekleniyor',
                         progressText='Yerel hızlı kontrol yetmedi; yapay zekâ sağlayıcısı inceliyor…' if local_skill_meta.get('slug') else '')
                     self.messagesChanged.emit()
+                    self._delivered_turn = self._turn_id  # the short cut may have done a part of it
                     self._deliver_model(fallback_prompt, [])
                     return
         if st in ('completed', 'partial', 'failed', 'timed_out', 'denied', 'cancelled'):
@@ -3865,10 +3867,12 @@ class Controller(QObject):
                                 _effective_effort = "low"
                 except Exception:
                     pass
+            first_delivery, self._delivered_turn = self._delivered_turn != self._turn_id, self._turn_id
             req = RuntimeTurnRequest(
                 conversation_id=self._conversation_id,
                 turn_id=self._turn_id,
                 user_text=mask_tokens(outgoing),
+                first_delivery=first_delivery,
                 mode=self._mode,
                 workspace_root=ws_root_val,
                 model=self._model,

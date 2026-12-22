@@ -1,9 +1,11 @@
 """A press by the new engine meets the same limits as one by the first engine."""
 import unittest
 
+from test_motor_engine import FakeBrain
 from test_motor_runner import FakeDesk, page
 from yaver_linux.agent.boundaries import _pressed_boundary, find_boundary
-from yaver_linux.motor.runner import Runner, pressed_name
+from yaver_linux.motor.engine import Engine
+from yaver_linux.motor.runner import Runner, name_at, pressed_name
 from yaver_linux.motor.program import Step
 from yaver_linux.motor.world import Element
 from yaver_linux.safety_constitution import assess_step_constitution
@@ -27,6 +29,18 @@ class NameTest(unittest.TestCase):
         line = Element(4, "Önizle Kaydet Sil", 200, 100, width=170)
         self.assertEqual(limit({"purpose": pressed_name(line, line.middle_of("Sil"))}), "irreversible")
         self.assertEqual(limit({"purpose": pressed_name(line, line.middle_of("Önizle"))}), "")
+
+    def test_a_long_tool_bar_hides_nothing(self):
+        bar = Element(4, "Yeni klasör Kes Kopyala Yapıştır Sil Siparişi tamamla", 400, 100, width=530)
+        for words, kind in (("Sil", "irreversible"), ("tamamla", "purchase"), ("Siparişi tamamla", "purchase"), ("Kopyala", "")):
+            self.assertEqual(limit({"purpose": pressed_name(bar, bar.middle_of(words), words)}), kind, words)
+            self.assertEqual(limit({"purpose": pressed_name(bar, bar.middle_of(words))}), kind, words)
+
+    def test_the_edge_of_a_wide_button_is_still_the_button(self):
+        rows = [Element(1, "Sil", 200, 100, width=24), Element(2, "Vazgeç", 420, 100, width=50), Element(3, "Yeniden adlandır", 200, 160, width=110)]
+        for x, y, kind in ((140, 100, "irreversible"), (262, 112, "irreversible"), (420, 100, ""), (200, 160, "")):
+            self.assertEqual(limit({"purpose": name_at(rows, x, y)}), kind, (x, y))
+        self.assertEqual(name_at(rows, 700, 500), "")
 
     def test_half_of_a_name_does_not_hide_it(self):
         button = Element(4, "Satın al", 200, 100, width=80)
@@ -60,6 +74,22 @@ class ClickTest(unittest.TestCase):
         runner.picture = True
         runner.run([Step("click", "@104,203")])
         self.assertEqual(desk.sent[0][1]["purpose"], "Sil")
+
+    def test_a_no_of_the_user_is_the_end(self):
+        desk = FakeDesk(page("Sayfa", (100, 200, "Sil"), (100, 260, "Kapat")), refuse=("desktop.click",))
+        desk.refusal = "user"
+        brain = FakeBrain('click "Sil"\nclick "Kapat"\n')
+        result = Engine(desk, brain).run("Sayfayı düzenle")
+        self.assertEqual((result.status, len(desk.sent), len(brain.prompts)), ("refused", 1, 1))
+
+    def test_what_the_policy_refused_is_not_tried_as_a_point(self):
+        desk = FakeDesk(page("Sayfa", (100, 200, "Sil", 24)), refuse=("desktop.click",))
+        desk.refusal = "policy"
+        desk.picture = lambda: self.fail("no picture after a refusal")
+        brain = FakeBrain('click "Sil"\n', "click @130,200\n", 'done "Olmadı."')
+        result = Engine(desk, brain).run("Sayfayı düzenle")
+        self.assertEqual((result.status, len(desk.sent)), ("done", 1))
+        self.assertIn("REFUSED BY POLICY", brain.prompts[-1])
 
     def test_an_empty_field_has_no_name(self):
         self.assertEqual(self.names(Step("click", 1), (100, 200, "▭ boş alan", 300)), [None])

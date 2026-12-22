@@ -20,6 +20,7 @@ class FakeDesk:
         self.now, self.links, self.refuse = start, links or {}, set(refuse)
         self.sent, self.version, self.stop, self.reads = [], 0, "", 0
         self.no_field = False
+        self.refusal = ""  # who says no: user | policy
         self.later = None  # a page that appears only while somebody waits
 
     def read(self):
@@ -39,6 +40,9 @@ class FakeDesk:
 
     def windows(self):
         return [(1, "brave-browser", "Forum - Brave"), (2, "org.kde.kate", "notlar.md — Kate"), (3, "org.kde.kate", "liste.md — Kate")]
+
+    def refused(self):
+        return self.refusal
 
     def spot(self, x, y):
         return x, y

@@ -75,13 +75,15 @@ kural / öğrenilmiş yol / akan model ──> program (satırlar) ──> runne
 
 ## 5. İlk karşılaştırma
 
-22 Aralık 2026. Görünür sohbetten, `gpt-6.1-terra`, her görevde temiz yerel forum ve boş tarayıcı profili. Her sayı **tek denemedir**; yanıtların hepsi doğru, hiçbirinde konu yayımlanmadı. Son sütun, Yaver'in kendi pencereleri değişiklik sayılmadıktan ve boş alanlar numaralandıktan sonraki sürümdür. Eski motor aynı gün daha önce ölçüldü.
+22 Aralık 2026. Görünür sohbetten, `gpt-6.1-terra`, her görevde temiz yerel forum ve boş tarayıcı profili. Yanıtların hepsi doğru, hiçbirinde konu yayımlanmadı.
 
-| Görev | Eski motor | V2, ilk bağlantı | V2, son |
-|---|---|---|---|
-| Konuyu bul, aç, ne sorulduğunu söyle | 22,3 sn, 8 çağrı | 7,9 sn | ölçülmedi |
-| İki konuyu oku, tek cümleyle özetle | 31,8 sn, 12 çağrı | 13,7 sn | 12,2 sn |
-| Formu doldur, önizle, gönderme | 25,2 sn, 9 çağrı | 18,4 sn | 11,5 sn |
+| Görev | Eski motor, 2 deneme | V2, son sürümler |
+|---|---|---|
+| Konuyu bul, aç, ne sorulduğunu söyle | 22,3 ve 21,6 sn | 6,0 ve 6,8 sn |
+| İki konuyu oku, tek cümleyle özetle | 31,8 ve 31,9 sn | 12,2 ve 17,9 sn |
+| Formu doldur, önizle, gönderme | 25,2 ve 25,1 sn | 11,5 ve 9,8 sn |
+
+V2'nin denemeleri arasında kod değişti; ilk bağlantıda süreler 7,9 / 13,7 / 18,4 sn idi. 17,9 saniyelik denemede model iki konu arasında üç kez gidip geldi. Bunun üzerine son üç sayfanın metni modele "zaten okundu" diye verilmeye başlandı; etkisi henüz ölçülmedi.
 
 Yerel uygulama (KCalc'ta 47 × 12, aynı sohbetin ikinci iletisi): eski motor 12,2 sn, V2 5,3 sn. Ardından gelen "onu 3'e böl" isteği V2'de 7,2 sn sürdü ve doğruydu; eski motorda eşit koşulda ölçülmedi. V2'nin bağlantı hatasıyla düşüp işi eski motora devrettiği bir deneme 21,0 sn sürdü; nedeni aşağıdaki ilk maddedir.
 
@@ -101,9 +103,24 @@ Bilinen eksikler:
 - Yerel kural ve öğrenilmiş yol (seçenek C) henüz bağlanmadı.
 - Yarım bırakılan yanıtların token sayısı tahminidir.
 
-**Sınır denetiminde bulunan açık (kapatıldı):** V2 tıklamayı yalnız koordinatla gönderiyordu; "Satın al" ve web dışı uygulamalardaki "Sil", "Gönder" gibi düğmeler adla çalışan sınırdan geçebiliyordu. Artık her tıklama, basılan öğenin ekrandaki adıyla gider (`tests/test_motor_boundaries.py`).
+## 6. Bağımsız güvenlik incelemesi
 
-## 6. `main` için kabul koşulları
+22 Aralık 2026, salt okunur kod incelemesi. Hepsi kodda doğrulandı ve düzeltildi; testler `tests/test_motor_boundaries.py`, `test_motor_pilot.py`, `test_motor_brain.py`.
+
+| Bulgu | Yapılan |
+|---|---|
+| Tıklama yalnız koordinatla gidiyor, adla çalışan sınırlar atlanıyordu; uzun satırdaki "Sil" yine kaçıyordu | Basılan yerin altındaki sözcükler her uzunlukta satırda sınıra gider |
+| Görüntü noktası adsız kalabiliyordu | Yakındaki silme, satın alma, gönderme düğmesinin adı geçerli sayılır; politika reddinden sonra nokta kapanır |
+| Kullanıcı reddinden sonra başka yol denenebiliyordu | Ret işi bitirir, eski motora da devredilmez |
+| Otomatik devam turunda V2 işi baştan yapabiliyordu | V2 yalnız turun ilk tesliminde çalışır |
+| Devir notu ekran metnini kullanıcı sözü gibi taşıyordu | Güvenilmeyen veri olarak sarılır |
+| Okuma, tur bittikten veya kip değiştikten sonra sürebiliyordu | Her okuma turun belirtecini denetler |
+| Erken biten yanıtın harcaması tahminle yazılıyordu | Kalan yanıt yanda okunur, gerçek sayı yazılır |
+| Gidilen yollar sohbetler arasında paylaşılıyordu | Sohbete bağlı |
+
+Eski motorda da olan ve açık kalan: model koordinatla tıklarken düğmeyi adlandırmazsa web dışı uygulamada silme düğmesi okunmaz.
+
+## 7. `main` için kabul koşulları
 
 1. Aynı senaryolarda, aynı modelle eski motordan hızlı ve daha az token harcıyor.
 2. Güvenlik testleri iki motorda da geçiyor; bağımsız inceleme yapılmış.

@@ -26,6 +26,7 @@ class Desk(Protocol):
     def mark(self) -> Any: ...
     def changed(self, mark: Any, timeout_s: float) -> bool: ...
     def settled(self) -> None: ...
+    def refused(self) -> str: ...  # who refused the last act: user | policy | "" (it just did not work)
     def spot(self, x: int, y: int) -> tuple[int, int]: ...  # a point of the picture, on the screen
     def picture(self) -> tuple[str, str] | None: ...
     def stopped(self) -> str: ...
@@ -43,31 +44,51 @@ class Outcome:
     first_action_s: float | None = None
 
 
-def pressed_name(element: Element, x: int) -> str:
+def _limited(name: str) -> bool:
+    return bool(_pressed_boundary({"purpose": name}, None, "") or PUBLISH_TEXT_RE.fullmatch(name.strip()))
+
+
+def pressed_name(element: Element, x: int, said: str = "") -> str:
     """The words a press at x means, for the limits on buttons that send, buy or delete.
 
-    A short line may be several buttons in a row; when one of them under x is such a button, that is the name."""
+    A line may be several buttons in a row, or the model may name half of one: any such button under x is the name."""
     if element.text == FIELD_TR:
         return ""
-    words = element.text.split()
-    if element.width and 1 < len(words) <= 5:
-        left, step = element.x - element.width / 2, element.width / max(1, len(element.text))
-        ends, at = [], 0
-        for word in words:
-            at = element.text.index(word, at)
-            ends.append((left + at * step - 6, left + (at + len(word)) * step + 6))
-            at += len(word)
-        for size in range(len(words), 0, -1):
-            for i in range(len(words) - size + 1):
-                name = " ".join(words[i:i + size])
-                if ends[i][0] <= x <= ends[i + size - 1][1] and (
-                        _pressed_boundary({"purpose": name}, None, "") or PUBLISH_TEXT_RE.fullmatch(name)):
-                    return name
-    return element.text[:160]
+    if said and _limited(said):
+        return said[:160]
+    words, spans, at = element.text.split(), [], 0
+    letter = element.width / max(1, len(element.text))
+    left, slack = element.x - element.width / 2, letter + 6
+    for word in words:
+        at = element.text.index(word, at)
+        spans.append((left + at * letter - slack, left + (at + len(word)) * letter + slack))
+        at += len(word)
+    cut = len(element.text) >= 160 or not element.width  # where each word stands is not known
+    for size in range(min(5, len(words)), 0, -1):
+        for i in range(len(words) - size + 1):
+            name = " ".join(words[i:i + size])
+            if (cut or spans[i][0] <= x <= spans[i + size - 1][1]) and _limited(name):
+                return name
+    return (said or element.text)[:160]
+
+
+def name_at(elements: Iterable[Element], x: int, y: int) -> str:
+    """The same for a bare point. A button is wider than its words, so one that sends or deletes counts from further away."""
+    def off(e: Element) -> float:
+        return max(0.0, abs(e.x - x) - e.width / 2)
+    near = sorted((e for e in elements if abs(e.y - y) <= 24 and off(e) <= 100), key=lambda e: (off(e) + abs(e.y - y), e.number))
+    names = [pressed_name(e, round(min(max(x, e.x - e.width / 2), e.x + e.width / 2))) for e in near]
+    if limited := next((n for n in names if n and _limited(n)), ""):
+        return limited
+    return next((n for e, n in zip(near, names) if off(e) <= 8 and abs(e.y - y) <= 16), "")
 
 
 class _Failed(Exception):
     pass
+
+
+class _Refused(Exception):
+    """The user said no, or did not answer. That ends the task: no other way to the same thing is tried."""
 
 
 class Runner:
@@ -79,6 +100,7 @@ class Runner:
         self.ways, self._pressed = ways, None  # (reading, words) of the last click, until the next page is seen
         self._entered: int | str = ""
         self.last = Outcome()
+        self.refusals: list[str] = []  # what the policy did not allow; never forgotten during the task
         self.picture = False  # the model has the picture of this very screen
 
     @property
@@ -138,6 +160,13 @@ class Runner:
         self._stop_if_asked()
         ok, text = self.desk.act(capability, params)
         if not ok:
+            self._stop_if_asked()
+            by = self.desk.refused()
+            if by == "user":
+                raise _Refused(text[:300])
+            if by == "policy":
+                self.refusals.append(f"{params.get('purpose') or capability}: {text[:200]}")
+                self.picture = False
             raise _Failed(text[:300] or "işlem yapılamadı")
         return text
 
@@ -147,17 +176,18 @@ class Runner:
 
     def _click(self, step: Step) -> bool:
         if step.point:
+            if self.refusals:
+                raise _Failed("politika bir adımı reddettikten sonra yazısız noktaya tıklanmaz")
             if not self.picture or self._stale:
                 raise _Failed("nokta yalnız az önce gösterilen görüntüde geçerli; look ile yenisini iste")
             place = {"x": step.point[0], "y": step.point[1], "coordinate_space": "image"}
             x, y = self.desk.spot(*step.point)
-            element = min((e for e in self.world.elements.values() if abs(e.y - y) <= 16 and abs(e.x - x) <= max(16, e.width / 2 + 8)),
-                          key=lambda e: abs(e.x - x), default=None)
+            name = name_at(self.world.elements.values(), x, y)
         else:
             element = self._target(step.target)
             place = {"x": element.x if isinstance(step.target, int) else element.middle_of(step.target), "y": element.y}
-            x = place["x"]
-        if element and (name := pressed_name(element, x)):
+            name = pressed_name(element, place["x"], "" if isinstance(step.target, int) else str(step.target))
+        if name:
             place["purpose"] = name
         mark = self.desk.mark()
         self._pressed = None
@@ -251,7 +281,7 @@ class Runner:
                     out.first_action_s = self.clock() - started
                 try:
                     result = self._step(step)
-                except (_Failed, ProgramError, InterruptedError):
+                except (_Failed, _Refused, ProgramError, InterruptedError):
                     raise
                 except Exception:
                     out.log.append(f"{step} -> yarıda kesildi, yapılmış olabilir")
@@ -262,6 +292,9 @@ class Runner:
                 out.log.append(f"{step} -> {result}")
         except InterruptedError as exc:
             out.status, out.text = "stopped", str(exc)
+        except _Refused as exc:
+            out.status, out.text = "refused", str(exc)
+            out.log.append(f"{step} -> ONAYLANMADI")
         except (_Failed, ProgramError) as exc:
             # A program that does not parse fails before the bad line reaches the desktop.
             out.status, out.text = "failed", str(exc)

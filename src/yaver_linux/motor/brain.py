@@ -91,11 +91,13 @@ class ResponsesBrain:
                 conn = self.provider.connection_factory("api.openai.com", timeout=60, context=ssl.create_default_context())
                 conn.connect()
                 self._conn = conn
+                self.provider.watch_connection(conn)
 
     def stop(self) -> None:
         with self._opening:
             conn, self._conn = self._conn, None
         if conn is not None:
+            self.provider.watch_connection(None)
             conn.close()
 
     def _request(self, body: bytes, headers: dict[str, str]):
@@ -133,14 +135,15 @@ class ResponsesBrain:
             payload["reasoning"] = {"effort": effort}
         call, self._sent = Call(), False
         self.last = call
-        started, usage, label, ended = time.monotonic(), {}, "", False
+        started, usage, label, ended, events = time.monotonic(), {}, "", False, None
         try:
             response = self._request(json.dumps(payload, ensure_ascii=False).encode(), {
                 "Authorization": "Bearer " + key, "Content-Type": "application/json", "Accept": "text/event-stream",
                 "User-Agent": "YaverLinux/0.2"})
             if response.status != 200:
                 raise BrainError(*provider._classify_http_error(response.status, response.read(200_000)))
-            for event in provider._sse_events(response, self.cancel):
+            events = provider._sse_events(response, self.cancel)
+            for event in events:
                 kind = str((event or {}).get("type") or "")
                 if kind in ("response.output_text.delta", "response.custom_tool_call_input.delta") and isinstance(event.get("delta"), str):
                     if call.first_text_s is None:
@@ -158,6 +161,15 @@ class ResponsesBrain:
                 response.read()  # leaves the connection ready for the next request
             elif not self.cancel.is_set():
                 raise BrainError("network", "Model yanıtı tamamlanmadan kesildi.")
+        except GeneratorExit:
+            # The program ended before the answer did. The rest is read aside, only for what it really cost.
+            if events is not None and not self.cancel.is_set():
+                with self._opening:
+                    conn, self._conn = self._conn, None
+                provider.watch_connection(None)
+                self._sent = False  # accounted for there
+                threading.Thread(target=self._rest, args=(events, conn, call, len(text), bool(image)), daemon=True).start()
+            raise
         except (OSError, http.client.HTTPException, ValueError) as exc:
             if not self.cancel.is_set():
                 raise BrainError("network", "Modele ulaşılamadı.") from exc
@@ -167,6 +179,24 @@ class ResponsesBrain:
                 self.stop()
             if usage or self._sent:  # else nothing left this computer
                 self._account(call, usage, label, ended, len(text), bool(image))
+
+    def _rest(self, events, conn, call: Call, length: int, image: bool) -> None:
+        usage, label, ended, until = {}, "", False, time.monotonic() + 8
+        try:
+            for event in events:
+                if str((event or {}).get("type") or "") in ("response.completed", "response.incomplete", "response.failed"):
+                    answer = event.get("response") or {}
+                    label = self.provider._model_label(answer.get("model"))
+                    usage, ended = self.provider._extract_usage(answer.get("usage"), label), True
+                    break
+                if time.monotonic() > until:
+                    break
+        except (OSError, http.client.HTTPException, ValueError):
+            pass  # then the cautious estimate stands
+        finally:
+            if conn is not None:
+                conn.close()
+            self._account(call, usage, label, ended, length, image)
 
     def _account(self, call: Call, usage: dict, label: str, ended: bool, length: int, image: bool) -> None:
         # Given up early: what was sent is billed all the same, so it is recorded with a cautious estimate.

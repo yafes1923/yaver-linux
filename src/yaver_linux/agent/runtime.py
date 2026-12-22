@@ -41,6 +41,7 @@ class RuntimeTurnRequest:
     allow_browser_tools: bool = True
     raw_user_query: str = ""
     earlier: tuple[tuple[str, str], ...] = ()  # the last (role, text) of this chat, oldest first
+    first_delivery: bool = True  # False: this turn was already sent once (continuation, other provider, failed short cut)
     own_picture: bool = False  # image_urls is the screen Yaver added itself, not something the user attached
 
 

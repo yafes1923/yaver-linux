@@ -57,6 +57,8 @@ class GateDesk:
 
     def read(self) -> Reading:
         """Empty lines when this window may not be read: a password window, or a tab that does not belong to the task."""
+        if not self.mcp.turn_open(self.token):
+            return Reading()
         started = time.monotonic()
         try:
             window = (self.backend.focused_window(fresh=True) or {}).get("window") or {}
@@ -107,6 +109,8 @@ class GateDesk:
 
     def windows(self) -> list[tuple[int, str, str]]:
         """The titles as every tool gives them: a tab outside the task is not named."""
+        if not self.mcp.turn_open(self.token):
+            return []
         rows = self.backend.list_windows(limit=30, internal=True)
         rows = self.backend._veil_titles(rows).get("windows") or []
         rows = [(int(w.get("window_id") or 0), str(w.get("app_id") or w.get("wm_class") or ""), str(w.get("title") or "")) for w in rows]
@@ -141,6 +145,14 @@ class GateDesk:
                 return self.mcp.call_tool(capability, params, turn_token=self.token)
         finally:
             self._timed("act", started)
+
+    def refused(self) -> str:
+        records = self.mcp.turn_records
+        last = records[-1] if records else None
+        if last is None or not last.denied:
+            return ""
+        source = str((last.data or {}).get("denial_source") or "")
+        return "user" if source in ("", "user_rejected") else "policy" if source in ("yaver_policy", "os_security") else ""
 
     def _share(self) -> tuple[bool, str]:
         """Screen sharing starts with the first step that needs it, through the gate; a task without the screen never starts it."""
@@ -214,6 +226,8 @@ class GateDesk:
     def stopped(self) -> str:
         if self.cancel.is_set():
             return "Görev durduruldu."
+        if not self.mcp.turn_open(self.token):
+            return "Tur sona erdi veya çalışma modu değişti; ekrana dokunulmuyor."
         marker = getattr(self.backend.portal_input, "presence_marker", None)
         if getattr(marker, "taken_over", False) is True:
             return "Kullanıcı fareyi veya klavyeyi devraldı."
