@@ -15,10 +15,19 @@ from .ways import Ways
 
 # Work on something that is open on the screen. A wrong yes costs one short model call (`pass`), a wrong no costs nothing new.
 _PLACE = re.compile(r"\b(?:ekran|pencere|sekme|sayfa|site|forum|taray[ıi]c[ıi]|brave|firefox|chrome|uygulama|program|men[üu]|d[üu][ğg]me|"
-                    r"buton|form|kutu|liste|video|youtube|hesap makine|kate|dolphin|konsole|ayarlar)\w*", re.I)
+                    r"buton|simge|ikon|(?:ara[çc]|adres|g[öo]rev) [çc]ubu[ğg]|form|kutu|liste|video|youtube|hesap makine|kate|dolphin|konsole|ayarlar)\w*", re.I)
 _WORK = re.compile(r"\b(?:a[çc]|t[ıi]kla|bas|yaz|gir|git|ge[çc]|kayd[ıi]r|ara|bul|doldur|se[çc]|haz[ıi]rla|[öo]nizle|kapat|oku|bak|izle|"
                    r"oynat|i[şs]aretle|kald[ıi]r|de[ğg]i[şs]tir|hesapla|topla|[çc][ıi]kar|[çc]arp|b[öo]l|yap|ekle|sil|d[üu]zelt|"
                    r"g[öo]nder|payla[şs]|durdur|ba[şs]lat|d[öo]n|ilerle|g[öo]ster)\w*", re.I)
+
+
+_ACT = re.compile(r"\b(?:a[çc]|t[ıi]kla|bas|yaz|gir|gi[td]|ge[çc]|kayd[ıi]r|doldur|se[çc]|[öo]nizle|kapat|oynat|i[şs]aretle|kald[ıi]r|de[ğg]i[şs]tir|hesapla|"
+                  r"ekle|sil|d[üu]zelt|g[öo]nder|payla[şs]|durdur|ba[şs]lat|d[öo]n)(?:y?[ıiuü]p|y?[ıiuü]n|s[ae]n[ae]|[ıiuüae]?r m[ıiuü]s[ıiuü]n)?\b", re.I)
+
+
+def acts(request: str) -> bool:
+    """Something is to be done on the screen; "explain the error on it" only needs the picture that is already there."""
+    return bool(_ACT.search(str(request or "")))
 
 
 def wants(request: str, goes_on: bool = False) -> bool:

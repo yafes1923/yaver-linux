@@ -3674,7 +3674,8 @@ class Controller(QObject):
                     "önemli adım, seçim veya Polkit yönlendirmesini anlaşılır biçimde söyle, parola isteme)."
                 )
             recovery_context = ''
-            own_picture = False
+            from .motor.pilot import acts
+            own_picture = bool(_screen_frame_meta) and acts(self._turn_query)  # else the picture itself is the question
             if not attachment_turn and not screen_context and hasattr(self, '_agent') and self._agent is not None:
                 # 1. Inject persistent, conversation-isolated structured task context (full on cold/rotated/reconnected
                 # sessions; compact verified-actions + corrections + constraints grounding on warm sessions).

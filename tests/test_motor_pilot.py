@@ -6,7 +6,7 @@ from unittest import mock
 
 from yaver_linux.security import Mode
 from yaver_linux.motor.engine import Result
-from yaver_linux.motor.pilot import handover, pilot_for, wants
+from yaver_linux.motor.pilot import acts, handover, pilot_for, wants
 
 
 def turn(**more):
@@ -38,6 +38,13 @@ class RouteTest(unittest.TestCase):
     def test_a_later_turn_of_a_chat_and_yavers_own_picture_are_no_obstacle(self):
         for more in ({"recovery_context": "[önceki turlar]"}, {"image_urls": ("data:x",), "own_picture": True}):
             self.assertIsNotNone(pilot_for(runtime(), turn(**more), 1), more)
+
+    def test_work_or_only_a_look(self):
+        for text in ("Araç çubuğundaki zincir simgesine bas ve ne olduğunu söyle", "Ekrandaki kırmızı düğmeye bas", "Pencerede İptal'e basıp ilk konuyu aç",
+                     "Ekrandaki formu doldurur musun?"):
+            self.assertTrue(acts(text) and wants(text), text)
+        for text in ("Ekrandaki hatayı açıkla", "Ekranda ne görüyorsun?", "Ekrana bakıp tasarımı yorumla", "Ekrandaki yazıyı oku"):
+            self.assertFalse(acts(text), text)
 
     def test_a_request_that_goes_on_needs_no_word_for_the_place(self):
         there = runtime()
@@ -179,6 +186,17 @@ class SameTaskTest(unittest.TestCase):
 
     def test_a_new_task_is_new(self):
         self.assertTrue(self.sent(""))
+
+    def test_the_screen_yaver_took_for_the_work_is_its_own(self):
+        from unittest.mock import patch
+        for query, own in (("Ekrandaki kırmızı düğmeye bas", True), ("Ekrandaki hatayı açıkla", False)):
+            asked = []
+            self.ctrl._turn_query, self.ctrl._delivered_turn, self.ctrl._busy = query, "", True
+            with patch.object(type(self.ctrl), "_use_native_runtime", lambda _self: True), \
+                    patch.object(type(self.ctrl._runtime), "start_turn", lambda _self, request: asked.append(request) or True):
+                self.ctrl._deliver_model(query, [], image_urls=["data:image/png;base64,AA=="], _skip_auto_capture=True,
+                                         _screen_frame_meta={"image_width": 1, "image_height": 1})
+            self.assertEqual([r.own_picture for r in asked], [own], query)
 
     def rounds_after(self, refused_turn):
         from unittest.mock import patch
