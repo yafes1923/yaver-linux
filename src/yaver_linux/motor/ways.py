@@ -8,6 +8,7 @@ from collections import OrderedDict
 import re
 
 from ..agent.boundaries import PUBLISH_TEXT_RE, _pressed_boundary
+from ..agent.contracts import detect_runtime_prompt_injection
 from .fields import FIELD_TR
 from .world import fold
 
@@ -28,6 +29,8 @@ class Ways:
         words = " ".join(words.split())
         if not (here[1] and there[1]) or here == there or not 2 <= len(words) <= 60 or words == FIELD_TR:
             return
+        if detect_runtime_prompt_injection(f"{words}\n{after}"):
+            return  # orders written on a page are not carried into a later task
         if PUBLISH_TEXT_RE.search(words) or _pressed_boundary({"purpose": words}, None, ""):
             return  # what sends, buys or deletes is never suggested
         ways = self._from.setdefault(here, OrderedDict())

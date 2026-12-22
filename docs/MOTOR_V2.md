@@ -83,11 +83,20 @@ kural / öğrenilmiş yol / akan model ──> program (satırlar) ──> runne
 | İki konuyu oku, tek cümleyle özetle | 31,8 sn, 12 çağrı | 13,7 sn | 12,2 sn |
 | Formu doldur, önizle, gönderme | 25,2 sn, 9 çağrı | 18,4 sn | 11,5 sn |
 
-Üç görevde giriş tokenı: eski motor 126.597 / 192.586 / 130.078 (yüzde 73–82'si önbellekten). V2 aynı görevlerin sohbetten önceki denemelerinde yaklaşık 3.400 / 5.700 / 14.100.
+Yerel uygulama (KCalc'ta 47 × 12, aynı sohbetin ikinci iletisi): eski motor 12,2 sn, V2 5,3 sn. Ardından gelen "onu 3'e böl" isteği V2'de 7,2 sn sürdü ve doğruydu; eski motorda eşit koşulda ölçülmedi. V2'nin bağlantı hatasıyla düşüp işi eski motora devrettiği bir deneme 21,0 sn sürdü; nedeni aşağıdaki ilk maddedir.
+
+Görünür sohbet denemelerinin ortaya çıkardığı ve düzeltilen hatalar:
+- Isınma iş parçacığı ile ilk istek aynı yarım bağlantıyı kullanıyordu; V2 "Modele ulaşılamadı" deyip düşüyordu.
+- V2 yalnız sohbetin ilk iletisinde ve ekran paylaşımı zaten açıkken devreye giriyordu.
+- Yanıt yarıda koparsa yapılmış adımlar kayboluyor, eski motor onları yineleyebiliyordu.
+
+**Gidilen yollar:** V2 bir sayfadan ötekine hangi sözcükle geçildiğini yalnız süreç belleğinde tutar ve modele o sayfadayken bildirir. Gönderen, satın alan, silen düğmeler ve yönerge gibi görünen yazılar kaydedilmez. Kazancı henüz ölçülmedi.
+
+Üç forum görevinde giriş tokenı: eski motor 126.597 / 192.586 / 130.078 (yüzde 73–82'si önbellekten). V2 aynı görevlerin sohbetten önceki denemelerinde yaklaşık 3.400 / 5.700 / 14.100.
 
 Bilinen eksikler:
 - Simgeler ve çerçevesiz boş alanlar numara almıyor; model ancak görüntü isteyince bulabiliyor. Çerçeveli boş alanlar numaralanıyor.
-- Üç görev de aynı yerel forumda; yerel uygulama ve başka site senaryosu henüz ölçülmedi.
+- Forum görevlerinin üçü de aynı yerel forumda; başka bir site henüz ölçülmedi.
 - V2 şimdilik yalnız OpenAI API ile çalışıyor; Codex ve Antigravity yolu yok.
 - Yerel kural ve öğrenilmiş yol (seçenek C) henüz bağlanmadı.
 - Yarım bırakılan yanıtların token sayısı tahminidir.
