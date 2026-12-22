@@ -52,6 +52,9 @@ _IMAGE_UPLOADS = frozenset({"browser.upload_file", "desktop.file_dialog_select"}
 
 
 _SCRIPT_CHECK = "system.verify_python_script"
+_FILE_WRITERS = frozenset({
+    "office.create_document", "office.export_pdf", "office.create_spreadsheet", "office.create_presentation", "convert.files",
+    "documents.combine_pdf", "video.tts_export", "video.render_motion_graphic", "video.render_timeline"})
 
 
 _OUTPUT_KEYS = ("destination", "target_path", "output_path", "output_pdf", "pdf_path", "archive_path")
@@ -345,7 +348,10 @@ def assess_turn_outcome(
             path for other in later_verified if not is_read_only(other.capability)
             for path in other.produced_targets
         }
-        expects_file_output = (fam == "file" or r.capability == "web.download_file") and r.capability not in _FILE_REMOVALS
+        # Every tool that writes a file counts (2026-12-22: a chart refused outside the workspace, then rendered there and
+        # copied to the very path the user named, was still reported as not done).
+        expects_file_output = (fam == "file" or r.capability == "web.download_file" or r.capability in _FILE_WRITERS
+                               ) and r.capability not in _FILE_REMOVALS
         relocated = bool(r.intent_digest) and any(
             other.capability == r.capability and other.intent_digest == r.intent_digest
             for other in later_verified)
