@@ -66,6 +66,9 @@ class _IsolatedRapidOcrClient:
 
     def _idle_after(self) -> float:
         """How long the loaded models may stay: shorter when the computer is short of memory."""
+        from ..workload_state import light_profile
+        if light_profile():
+            return min(self.idle_timeout_s, 15.0)
         try:
             with open("/proc/meminfo", encoding="ascii") as fh:
                 free = next(int(line.split()[1]) for line in fh if line.startswith("MemAvailable:"))

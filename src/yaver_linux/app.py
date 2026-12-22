@@ -123,6 +123,9 @@ def main() -> int:
                         help="Yaver açıldığında doğrulanmış bildirim ayrıntısına odaklan")
     args = parser.parse_args()
     os.umask(0o077)
+    from .workload_state import light_profile
+    if light_profile():
+        os.environ.setdefault("QT_QUICK_BACKEND", "software")  # about 50 MB less than with the graphics driver
     project = _yaver_root()
     from .paths import ensure_installed_layout, is_source_checkout
     if not is_source_checkout():
