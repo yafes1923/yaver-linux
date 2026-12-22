@@ -556,8 +556,9 @@ class CodexProvider(ChatProvider):
         hit, info = led.is_exhausted("codex") if led is not None else (False, {})
         return self.failure_category == "model_quota" or (hit and info.get("source") != "snapshot")
 
-    def _sync_persisted_quota(self, reached: bool) -> None:
-        """A fresh server snapshot is the authority: record the wall with its reset time, or lift it."""
+    def _sync_persisted_quota(self, reached: bool, keep: bool = False) -> None:
+        """A fresh server snapshot is the authority: record the wall with its reset time, or lift it. `keep`: the limit of one model is used up
+        while the account's own is not, so a refusal that was recorded stays true."""
         from .quota_state import provider_ledger
         led = provider_ledger(self)
         if led is None:
@@ -570,7 +571,7 @@ class CodexProvider(ChatProvider):
                     "codex", reset_ts=float(self._quota_reset_at or 0.0), source="snapshot",
                     message_tr=(f"Codex {window.lower() + ' ' if window else ''}kotası tükendi"
                                 + (f"; {hint} yenilenecek." if hint else ".")).replace("  ", " "))
-            else:
+            elif not (keep and self._refused_in_chat()):
                 led.clear("codex")
         except Exception:
             pass
@@ -627,7 +628,7 @@ class CodexProvider(ChatProvider):
             self._quota_reset_at = float(reset_ts) if reached and reset_ts else 0.0
         except (TypeError, ValueError):
             self._quota_reset_at = 0.0
-        self._sync_persisted_quota(bool(reached))
+        self._sync_persisted_quota(bool(reached), keep=self._any_limit_bucket_reached(result))
 
         # Build concise remaining-percentage + reset-time summary for the compact account card
         rem_parts = []

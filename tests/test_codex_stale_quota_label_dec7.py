@@ -75,6 +75,16 @@ class StaleCodexQuotaTests(unittest.TestCase):
         self.p._quota(snap)
         self.assertEqual(self.p.failure_category, "model_quota")
 
+    def test_a_refusal_stays_recorded_while_the_limit_of_its_model_is_used_up(self):
+        from unittest import mock
+        for source, reached, kept in (("chat", 100, True), ("chat", 20, False), ("snapshot", 100, False)):
+            ledger = mock.Mock(is_exhausted=lambda _p, source=source: (True, {"source": source}))
+            snap = _snapshot(0, 88)
+            snap["rateLimitsByLimitId"]["codex_other"] = {"primary": {"usedPercent": reached}}
+            with mock.patch("yaver_linux.providers.quota_state.provider_ledger", lambda _p: ledger):
+                self.p._quota(snap)
+            self.assertEqual(ledger.clear.called, not kept, (source, reached))
+
     def test_other_failure_categories_are_untouched(self):
         self.p.failure_category = "network"
         self.p._quota(_snapshot(0, 88))
