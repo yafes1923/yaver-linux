@@ -12026,7 +12026,7 @@ class Controller(QObject):
                     self._notify_chat_task_result(status, len(rt_records))
                 if hasattr(self, '_learning') and self._learning is not None:
                     try:
-                        self._learning.refresh()
+                        self._learning.turn_finished()
                     except Exception:
                         pass
                 self._agent.finish_runtime_tools()

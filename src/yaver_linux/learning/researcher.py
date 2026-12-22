@@ -183,10 +183,26 @@ def _fetch_official_json(url: str, *, timeout_s: float = 8.0) -> dict[str, Any]:
     return json.loads(raw_txt)
 
 
+_cpu_before: tuple[float, float, float] | None = None  # (when, busy seconds, all seconds) of the last reading
+
+
 def _read_system_load() -> tuple[float, float]:
+    """(cpu %, memory %). The load since the last reading; only without a recent one does it wait to measure."""
+    global _cpu_before
     try:
         import psutil
-        cpu = float(psutil.cpu_percent(interval=0.15))
+
+        def spent() -> tuple[float, float, float]:
+            t = psutil.cpu_times()
+            whole = t.user + t.system + t.idle + sum(getattr(t, k, 0.0) for k in ("nice", "iowait", "irq", "softirq", "steal"))
+            return time.monotonic(), whole - t.idle - getattr(t, "iowait", 0.0), whole
+        before, now = _cpu_before, spent()
+        if before is None or not .15 <= now[0] - before[0] <= 120:
+            before = now
+            time.sleep(0.15)
+            now = spent()
+        _cpu_before = now
+        cpu = max(0.0, min(100.0, 100.0 * (now[1] - before[1]) / max(1e-6, now[2] - before[2])))
         ram = float(psutil.virtual_memory().percent)
         return round(cpu, 1), round(ram, 1)
     except Exception:

@@ -454,8 +454,11 @@ Item {
     }
 
     onVisibleChanged: {
+        if (lrn) lrn.setShown(visible)
         if (visible && lrn) lrn.refresh()
     }
+    Component.onCompleted: if (lrn) lrn.setShown(visible)
+    Component.onDestruction: if (lrn) lrn.setShown(false)
 
     ColumnLayout {
         anchors.fill: parent
