@@ -116,6 +116,46 @@ class PrivateBusTests(unittest.TestCase):
         self.assertTrue(second.registerService(self.NAME))
         self.assertFalse(screen_restore.closed_by_owner(self.client, started), "backend restarted")
 
+    def test_a_restarted_backend_ends_the_session_and_takes_it_up_once(self):
+        from PySide6.QtTest import QTest
+        from yaver_linux.actions.screen_share import ScreenShareSession
+        from yaver_linux.security import Mode
+        first = self._connect(self.address, "arka-uc-1")
+        self.assertTrue(first.registerService(self.NAME))
+        session = ScreenShareSession()
+        self.addCleanup(session.close)
+        transport = ScreenCastTransport(session)
+        transport._backend_watcher.setConnection(self.client)
+        transport._backend_owner, transport.lost_callback = screen_restore.portal_backend_owner(self.client), session._backend_lost
+        asked = []
+        session.has_saved_restore_token = lambda _mode: True
+        session.request = lambda mode, gesture, monitor_name="": asked.append((mode, monitor_name))
+        session._requested_mode, session._selected_monitor = Mode.ROOT, "HDMI-A-1"
+        for expected in (1, 1):  # a backend that keeps crashing is not asked again and again
+            session.active, session.locked = True, False
+            transport._backend_owner = screen_restore.portal_backend_owner(self.client)
+            first.unregisterService(self.NAME)
+            QTest.qWait(1000)
+            self.assertFalse(session.active)
+            self.assertEqual(asked, [(Mode.ROOT, "HDMI-A-1")] * expected)
+            first.registerService(self.NAME)
+            QTest.qWait(50)
+
+    def test_without_a_saved_permission_nothing_is_asked(self):
+        from PySide6.QtTest import QTest
+        from yaver_linux.actions.screen_share import ScreenShareSession
+        for change in ({"control_revoked": True}, {"has_saved_restore_token": lambda _mode: False}, {"locked": True}):
+            session, asked = ScreenShareSession(), []
+            self.addCleanup(session.close)
+            session.has_saved_restore_token = lambda _mode: True
+            session.request = lambda *_a, **_k: asked.append(1)
+            session.active, session.locked = True, False
+            for name, value in change.items():
+                setattr(session, name, value)
+            session._backend_lost()
+            QTest.qWait(900)
+            self.assertEqual((session.active, asked), (False, []), change)
+
     def test_unusable_bus_is_not_mistaken_for_a_crash(self):
         backend = self._connect(self.address, "arka-uc")
         backend.registerService(self.NAME)
