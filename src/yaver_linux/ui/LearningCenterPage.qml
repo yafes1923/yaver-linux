@@ -870,7 +870,7 @@ Item {
                                         }
                                         Text {
                                             Layout.fillWidth: true
-                                            text: "Yalnız token ölçümü olan eşdeğer gruplar · Toplam: "
+                                            text: "Yalnız token ölçümü olan, aynı alandaki görevler · Toplam: "
                                                 + String(root.measurable.total_tokens_tr || "Token ölçümü yok")
                                             color: theme.textSecondary
                                             font.pixelSize: 11

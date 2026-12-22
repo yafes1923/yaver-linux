@@ -2510,17 +2510,17 @@ class LearningStore:
                     speed_display_value = f"%{round(avg_pct)} daha hızlı"
                     speed_display_detail = (
                         f"Medyan {avg_saved_ms / 1000.0:.2f} sn kazanç "
-                        f"({comparison_sample_count} eşdeğer örneklem)"
+                        f"(aynı alandan {comparison_sample_count} görev)"
                     )
                 elif avg_pct < -0.05:
                     speed_display_value = f"%{abs(round(avg_pct))} daha yavaş"
                     speed_display_detail = (
                         f"Medyan {abs(avg_saved_ms) / 1000.0:.2f} sn artış "
-                        f"({comparison_sample_count} eşdeğer örneklem)"
+                        f"(aynı alandan {comparison_sample_count} görev)"
                     )
                 else:
                     speed_display_value = "%0 (fark yok)"
-                    speed_display_detail = f"Eşdeğer görevlerde süre farkı yok ({comparison_sample_count} örneklem)"
+                    speed_display_detail = f"Aynı alandaki görevlerde süre farkı yok ({comparison_sample_count} örneklem)"
             else:
                 speed_measured = False
                 avg_pct = None
@@ -3148,14 +3148,14 @@ class LearningStore:
             "min_samples_per_group": min_n,
             "min_reliable_samples": MIN_RELIABLE_AB_SAMPLES,
             "message_tr": (
-                f"{sum(1 for c in comparisons if c['sufficient_sample'])} eşdeğer görev/sağlayıcı/model grubunda "
+                f"{sum(1 for c in comparisons if c['sufficient_sample'])} görev alanı/sağlayıcı/model grubunda "
                 f"gerçek önce/sonra ölçümü karşılaştırıldı ({comparison_sample_count} örneklem)."
                 if sufficient_sample
                 else "Dersli ve derssiz görevlerin büyüklüğü çok farklı; hız sonucu çıkarılmadı" if incomparable_groups
                 else "Yeterli karşılaştırma verisi henüz oluşmadı"
             ),
             "sufficient_sample_message_tr": (
-                f"{comparison_sample_count} eşdeğer örneklemle doğrulandı."
+                f"Aynı alandan {comparison_sample_count} görev karşılaştırıldı; görevler birebir aynı değildir."
                 if sufficient_sample
                 else "Yeterli eşdeğer karşılaştırma verisi henüz yok"
             ),

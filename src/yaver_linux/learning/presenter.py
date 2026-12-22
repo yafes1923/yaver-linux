@@ -1119,12 +1119,12 @@ def present_measurable_stats(
         a_tools = c.get("after_avg_tool_calls")
         sd = c.get("success_rate_delta_pp")
         # Same domain/provider/model does not mean equal task size: when the median
-        # tool-call count differs >=2x the duration delta mostly reflects task
+        # tool-call count differs >=1.5x the duration delta mostly reflects task
         # complexity, not learning. Flag it; never hide the measured value.
         mismatch = False
         if b_tools is not None and a_tools is not None:
             lo, hi = sorted((float(b_tools), float(a_tools)))
-            mismatch = hi >= 3.0 and (lo <= 0.0 or hi / lo >= 2.0)
+            mismatch = hi >= 3.0 and (lo <= 0.0 or hi / lo >= 1.5)
         comparability_tr = (
             f"Gruplar eşdeğer değil: araç çağrısı {float(b_tools):.1f} → {float(a_tools):.1f}; "
             "süre farkı büyük ölçüde görev karmaşıklığından kaynaklanabilir."
@@ -1168,8 +1168,11 @@ def present_measurable_stats(
         })
 
     avg_dur = measurable.get("avg_episode_duration_ms")
-    tot_tokens = int(measurable.get("total_input_tokens") or 0) + int(measurable.get("total_output_tokens") or 0)
     cached_tokens = int(measurable.get("total_cached_tokens") or 0)
+    # Antigravity reports input without the cached part, Codex with it: the sum of the parts means the same for both.
+    tot_in = measurable.get("total_uncached_input_tokens")
+    tot_in = int(measurable.get("total_input_tokens") or 0) if tot_in is None else int(tot_in) + cached_tokens
+    tot_tokens = tot_in + int(measurable.get("total_output_tokens") or 0)
 
     return {
         "sufficient_data": sufficient,
