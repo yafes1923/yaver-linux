@@ -1213,7 +1213,11 @@ class VoiceConversation(QObject):
         # Measured warm PSS is ~1.83 GiB combined (Pocket TTS 931 MiB + Whisper Turbo 942 MiB);
         # 60 s active-session warm hold preserves low multi-turn latency without pinning ~1.8 GiB
         # for 3 minutes, and immediately drops to 25 s (or stops idle workers) under gaming/RAM pressure.
-        target_ms = 60_000 if effective_warm else 25_000
+        # With little memory they stay 8 s: enough for a quick exchange, and a long task then runs without some 270 MB of
+        # small models that load again in 0.35 s (measured on two cores, 2026-12-22).
+        from ..workload_state import light_profile
+        light = light_profile()
+        target_ms = 8_000 if light else 60_000 if effective_warm else 25_000
         if isinstance(self.stt, JsonWorker) and not self.stt._closed:
             self.stt.idle_timer.setInterval(target_ms)
             try:
@@ -1226,7 +1230,7 @@ class VoiceConversation(QObject):
                 self.stt.idle_timer.start(target_ms)
         set_warm = getattr(self.tts, 'set_keep_warm', None)
         if callable(set_warm):
-            set_warm(effective_warm, warm_idle_ms=60_000, default_idle_ms=25_000)
+            set_warm(effective_warm or light, warm_idle_ms=8_000 if light else 60_000, default_idle_ms=25_000)
 
     def release_warm_workers_for_resource_pressure(self) -> None:
         """Called when gaming starts or real memory pressure rises: stop idle voice worker processes so ~1.8 GiB PSS returns to the OS."""

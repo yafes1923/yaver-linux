@@ -7,6 +7,7 @@ from unittest import mock
 
 from yaver_linux import system_info as si, workload_state
 from yaver_linux.agent import guardian
+from yaver_linux.jobs import JsonWorker
 from yaver_linux.security import PolicyError
 from yaver_linux.ssd_health import evaluate_smart_payload, evaluate_ssd_device
 
@@ -116,6 +117,18 @@ class SensorTest(TmpTest):
 
 
 class MemoryTest(unittest.TestCase):
+    def test_voice_models_do_not_wait_long_beside_a_task(self):
+        from yaver_linux.audio.conversation import VoiceConversation
+        for light, hold in ((True, 8_000), (False, 60_000)):
+            stt, tts = JsonWorker("x"), mock.Mock()
+            voice = SimpleNamespace(stt=stt, tts=tts)
+            with (mock.patch.object(workload_state, "light_profile", return_value=light),
+                  mock.patch.object(workload_state, "is_gaming_active", return_value=False),
+                  mock.patch.object(workload_state, "read_memory_pressure", return_value={"level": "normal"})):
+                VoiceConversation._set_workers_keep_warm(voice, True)
+            self.assertEqual(stt.idle_timer.interval(), hold)
+            tts.set_keep_warm.assert_called_once_with(True, warm_idle_ms=hold, default_idle_ms=25_000)
+
     def test_a_small_computer_is_not_always_short_of_memory(self):
         real = Path.read_text
         def meminfo(total, free):
