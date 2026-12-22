@@ -22,7 +22,7 @@
 Aşağıdaki sistem paketleri isteğe bağlı olarak kullanıcı tarafından kurulabilir (`kur.sh` `sudo` çalıştırmaz):
 
 ```bash
-sudo pacman -S --needed xdg-desktop-portal-kde at-spi2-core python-gobject ffmpeg bubblewrap libsecret libnotify openssl
+sudo pacman -S --needed xdg-desktop-portal-kde at-spi2-core python-gobject ffmpeg bubblewrap xdg-dbus-proxy libsecret libnotify openssl
 ```
 
 ## Güncelleme, Geri Alma ve Kaldırma

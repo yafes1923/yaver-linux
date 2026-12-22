@@ -272,6 +272,7 @@ if command -v pacman >/dev/null 2>&1; then
     "python-gobject:AT-SPI2 Python köprüsü (gi)" \
     "ffmpeg:Ses dönüştürme ve medya işleme" \
     "bubblewrap:Güvenli kum havuzu yalıtımı" \
+    "xdg-dbus-proxy:Antigravity hesabının ve kalıcı girişin yalıtılmış anahtarlık erişimi" \
     "libsecret:KWallet / Secret Service anahtar saklama"; do
     pkg="${pair%%:*}"; why="${pair#*:}"
     if [[ "$pkg" == "libsecret" ]]; then
@@ -284,7 +285,7 @@ if command -v pacman >/dev/null 2>&1; then
     fi
   done
 else
-  warn "Arch/CachyOS (pacman) algılanmadı — diğer dağıtımlar henüz kapsamlı doğrulanmamıştır. Sisteminizde eşdeğer paketleri (xdg-desktop-portal-kde, at-spi2-core, python3-gi, ffmpeg, bubblewrap, libsecret-tools, libnotify-bin, openssl) kurmanız önerilir."
+  warn "Arch/CachyOS (pacman) algılanmadı — diğer dağıtımlar henüz kapsamlı doğrulanmamıştır. Sisteminizde eşdeğer paketleri (xdg-desktop-portal-kde, at-spi2-core, python3-gi, ffmpeg, bubblewrap, xdg-dbus-proxy, libsecret-tools, libnotify-bin, openssl) kurmanız önerilir."
 fi
 command -v pactl >/dev/null 2>&1 && ok "PipeWire/PulseAudio ses denetimi (pactl)" || warn "pactl bulunamadı — ses akışı denetimi sınırlı olabilir"
 [[ -x "$ROOT/tools/yaver-bilgisayar-denetimi" ]] && ok "Computer Use köprüsü (tools/yaver-bilgisayar-denetimi)" || warn "Computer Use sarmalayıcısı eksik"
