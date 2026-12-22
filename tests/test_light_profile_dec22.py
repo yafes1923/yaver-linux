@@ -42,5 +42,43 @@ class LightProfileTest(unittest.TestCase):
             self.assertEqual(client._idle_after(), 15.0)
 
 
+class PiperMemoryTests(unittest.TestCase):
+    """The voice keeps no memory pool in the light profile (synthetic voice, no model is loaded)."""
+
+    def opened(self, light):
+        import json, os, sys, tempfile, types
+        from pathlib import Path
+        from unittest import mock
+        from yaver_linux.audio import providers
+        seen = []
+        chunk = types.SimpleNamespace(sample_rate=22050, audio_int16_bytes=b"ab")
+
+        class Voice:
+            def __init__(self, config=None, session=None):
+                self.config, self.session = config, session
+
+            def synthesize(self, _text, syn_config=None):
+                return [chunk]
+
+            @staticmethod
+            def load(path, use_cuda=False):
+                seen.append("load")
+                return Voice()
+        piper = types.SimpleNamespace(PiperVoice=Voice, PiperConfig=types.SimpleNamespace(from_dict=dict), SynthesisConfig=lambda **_k: None)
+        ort = types.SimpleNamespace(SessionOptions=types.SimpleNamespace,
+                                    InferenceSession=lambda path, sess_options, providers: seen.append(sess_options.enable_cpu_mem_arena))
+        with tempfile.TemporaryDirectory() as folder:
+            model = Path(folder) / "ses.onnx"
+            Path(f"{model}.json").write_text(json.dumps({"a": 1}))
+            with mock.patch.dict(sys.modules, {"piper_tts": piper, "onnxruntime": ort}), \
+                    mock.patch.dict(os.environ, {"YAVER_LIGHT": light}), mock.patch.object(providers, "tts_files", Path):
+                self.assertEqual(providers.PiperTTS().synthesize("merhaba", str(model)), (b"ab", 22050))
+        return seen
+
+    def test_only_the_light_profile_gives_the_pool_up(self):
+        self.assertEqual(self.opened("1"), [False])
+        self.assertEqual(self.opened("0"), ["load"])
+
+
 if __name__ == "__main__":
     unittest.main()
