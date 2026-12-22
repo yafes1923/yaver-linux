@@ -1427,6 +1427,18 @@ class CodexProvider(ChatProvider):
         if retryable:
             self.transportLost.emit()
 
+    def quota_wall(self, raw_error):
+        """The side conversation met the full quota: the turn ends as it would have in the chat."""
+        from .quota_state import provider_ledger
+        self.failure_category = 'model_quota'
+        message = self._enrich_quota_message('Codex kotası doldu.')
+        ledger = provider_ledger(self)
+        if ledger is not None:
+            ledger.mark_exhausted('codex', reset_ts=float(self._quota_reset_at or 0.0), message_tr=message, technical=str(raw_error)[:200], source='turn')
+        self._fail(message)
+        if self.ready and self.authenticated:
+            self._request("account/rateLimits/read", {}, self._quota, optional=True)
+
     def _fail(self, message):
         self.last_failure=message
         if self.busy:

@@ -17,7 +17,7 @@ OPEN_S, SILENT_S = 20.0, 60.0
 def _failure(message: str) -> BrainError:
     from ..providers.quota_state import classify_quota_text
     if classify_quota_text(message).kind == "quota":
-        return BrainError("model_quota", "Abonelik kotası doldu.")
+        return BrainError("model_quota", "Abonelik kotası doldu.", message.strip())
     return BrainError("model_error", "Model yanıt veremedi.")
 
 

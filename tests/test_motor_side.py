@@ -172,6 +172,24 @@ class HostTest(unittest.TestCase):
         heard, went, host = self.fly(Result("failed", "x"))
         self.assertEqual((heard, went, host.missed("c")), ([], [1], ""))
 
+    def test_a_full_subscription_is_not_asked_again_for_the_same_turn(self):
+        walls = []
+        Cli.quota_wall = lambda cli, raw: (walls.append(raw), setattr(cli, "busy", False), cli.completed.emit("failed"))
+        self.addCleanup(delattr, Cli, "quota_wall")
+        heard, went, _host = self.fly(Result("failed", "x", category="model_quota", raw="Resets in 5h"))
+        self.assertEqual((heard, went, walls), (["failed"], [], ["Resets in 5h"]))
+
+    def test_the_wall_ends_the_turn_the_way_the_chat_does(self):
+        from yaver_linux.providers.antigravity_acp import AntigravityAcpProvider
+        from yaver_linux.providers.codex import CodexProvider
+        for kind in (AntigravityAcpProvider, CodexProvider):
+            provider, ends = kind(), []
+            provider.completed.connect(ends.append)
+            provider.busy = True
+            provider.quota_wall("Individual quota reached. Resets in 5h0m0s.")
+            self.assertEqual((ends, provider.busy, provider.failure_category), (["failed"], False, "model_quota"))
+            provider.close()
+
     def test_stop_ends_the_turn_without_an_answer(self):
         heard, went, _host = self.fly(Result("done", "geç kaldı"), cancelled=True)
         self.assertEqual((heard, went), (["interrupted"], []))

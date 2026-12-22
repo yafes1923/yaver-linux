@@ -34,6 +34,7 @@ class Result:
     first_action_s: float | None = None
     calls: list[dict] = field(default_factory=list)
     category: str = ""  # why no model could be reached; another provider may go on from here
+    raw: str = ""  # what the service said about it
 
 
 class Engine:
@@ -211,7 +212,7 @@ class Engine:
             try:
                 out = self.runner.run(self._steps(self._prompt(task, result.steps, note), picture))
             except BrainError as exc:
-                result.text, result.category = str(exc), exc.category
+                result.text, result.category, result.raw = str(exc), exc.category, exc.raw
                 break
             finally:
                 result.calls.append(dict(vars(self.brain.last)))

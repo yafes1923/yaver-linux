@@ -111,7 +111,7 @@ class LeavePaidApiTests(unittest.TestCase):
         self.assertFalse(c._maybe_return_to_preferred_provider())
         self.assertEqual(c._chat_provider, "openai_api")
 
-    def _probed(self, c, answer, age=4 * 3600):
+    def _probed(self, c, answer, age=7 * 3600):
         """The wall was recorded `age` seconds ago; the subscription answers the tiny question with `answer`."""
         import yaver_linux.controller as controller
         from yaver_linux.providers import quota_probe
@@ -125,8 +125,8 @@ class LeavePaidApiTests(unittest.TestCase):
 
             def write(self, text):
                 asked.append((self.model, text))
-                if isinstance(answer, Exception):
-                    raise answer
+                if isinstance(answer, Exception) or (answer == "leaks" and len(asked) == 3):
+                    raise RuntimeError("quota")
                 yield answer
         c.acp_provider.connect_service = lambda: (setattr(c.acp_provider, "ready", True), setattr(c.acp_provider, "authenticated", True))
         old = controller.check_agy_availability
@@ -144,7 +144,7 @@ class LeavePaidApiTests(unittest.TestCase):
     def test_a_wall_that_fell_early_is_noticed_between_tasks(self):
         c = self._controller()
         asked = self._probed(c, 'done "ok"')
-        self.assertEqual(len(asked), 1)
+        self.assertEqual(len(asked), 5)
         self.assertFalse(c.acp_provider.ready, "opened only for the question")
         self.assertTrue(c._maybe_return_to_preferred_provider())
         self.assertEqual(c._chat_provider, "antigravity_acp")
@@ -165,6 +165,11 @@ class LeavePaidApiTests(unittest.TestCase):
         self.assertFalse(c._maybe_return_to_preferred_provider())
         c._probe_subscription()
         self.assertFalse(c._quota_probe.running, "not asked again for hours")
+
+    def test_a_full_quota_that_lets_single_questions_through_is_still_full(self):
+        c = self._controller()
+        self.assertEqual(len(self._probed(c, "leaks")), 3)
+        self.assertFalse(c._maybe_return_to_preferred_provider())
 
     def test_a_fresh_wall_is_believed(self):
         self.assertEqual(self._probed(self._controller(), 'done "ok"', age=60), [])

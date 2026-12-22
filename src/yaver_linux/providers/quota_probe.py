@@ -1,5 +1,6 @@
-"""Is a subscription's quota back earlier than the service had said? Its walls come and go: a date five days ahead was seen to be over in
-minutes. While Yaver works on the paid API, one tiny question settles it, first after ten minutes and then ever more rarely. The question is fixed: nothing of the user's work is in it."""
+"""Is a subscription's quota back earlier than the service had said? While Yaver works on the paid API, a few
+tiny questions every few hours settle it. A full Antigravity quota was seen to let single questions through (8 of 18): that is no renewal and
+not used, so every one of them must be answered. The question is fixed: nothing of the user's work is in it."""
 from __future__ import annotations
 
 import threading
@@ -7,11 +8,11 @@ import time
 
 from PySide6.QtCore import QObject, Qt, Signal
 
-FIRST_S, LONGEST_S = 600.0, 3 * 3600.0
+AGAIN_S, TIMES = 6 * 3600.0, 5
 CONNECT_S = 25.0
 
 
-def due(ledger, provider: str, model: str, last: float, wait: float = FIRST_S, now: float | None = None) -> bool:
+def due(ledger, provider: str, model: str, last: float, wait: float = AGAIN_S, now: float | None = None) -> bool:
     """A wall is asked about only when neither the service nor this question confirmed it in the last `wait` seconds."""
     now = time.time() if now is None else now
     hit, info = ledger.is_exhausted(provider, model=model, now=now)
@@ -52,7 +53,7 @@ class QuotaProbe(QObject):
             while not talk.alive and time.monotonic() < until and not self._cancel.is_set():
                 time.sleep(.1)
             if talk.alive and not self._cancel.is_set():
-                answered = bool("".join(brain.write('TASK\nSay only: done "ok"')).strip()) and not self._cancel.is_set()
+                answered = all("".join(brain.write('TASK\nSay only: done "ok"')).strip() for _ in range(TIMES)) and not self._cancel.is_set()
         except Exception:  # a full quota, no network: the wall simply stays
             pass
         try:

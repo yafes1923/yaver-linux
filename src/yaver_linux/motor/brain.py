@@ -53,9 +53,9 @@ NEAR_LIMIT_USD = .10
 
 
 class BrainError(RuntimeError):
-    def __init__(self, category: str, message: str):
+    def __init__(self, category: str, message: str, raw: str = ""):
         super().__init__(message)
-        self.category = category
+        self.category, self.raw = category, raw  # raw: what the service itself said
 
 
 @dataclass

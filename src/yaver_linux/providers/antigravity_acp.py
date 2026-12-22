@@ -1828,6 +1828,10 @@ class AntigravityAcpProvider(ChatProvider):
         except Exception:
             pass
 
+    def quota_wall(self, raw_error: str) -> None:
+        """The side conversation met the full quota: the turn ends as it would have in the chat."""
+        self._handle_quota_failure(raw_error)
+
     def _handle_quota_failure(self, raw_error: str, *, is_model_scoped: bool = True) -> None:
         from .failure import format_turkish_quota_message
 
