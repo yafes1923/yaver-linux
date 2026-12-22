@@ -4,6 +4,7 @@ Read from its accessibility tree in one go, only the branches that show. It adds
 where a control stands is checked against the words on the screen, and a tree that does not fit them is not used at all."""
 from __future__ import annotations
 
+import re
 from collections import Counter
 from dataclasses import dataclass
 import time
@@ -121,6 +122,18 @@ def named(frame, size, controls: list[Control], words: str) -> tuple | None:
     return left + c.x + c.width // 2, top + c.y + c.height // 2, c.name, c.width, _note(c), c.name
 
 
+_FRAME_RE = re.compile(r"(?:[^\w]|[vVxXoO0_]){1,6}")
+FRAME_TR = "pencere düğmeleri"
+
+
+def frame_named(lines: list[tuple], frame: tuple[int, int, int, int]) -> list[tuple]:
+    """The signs in the corner of the window minimise, maximise and close it: a "×" there is no key of the program."""
+    def framed(line) -> bool:
+        return frame[1] - 2 <= line[1] <= frame[1] + 40 and min(line[0] - frame[0], frame[0] + frame[2] - line[0]) <= 150 and bool(
+            _FRAME_RE.fullmatch(line[2].replace(" ", "")))
+    return [(*line[:2], FRAME_TR, line[3] if len(line) > 3 else 0, "küçült, büyüt, kapat; programın içi değil") if framed(line) else line for line in lines]
+
+
 def _note(c: Control) -> str:
     marks = []
     if c.role in _SWITCH:
@@ -158,8 +171,9 @@ def merged(lines: list[tuple], frame: tuple[int, int, int, int], size: tuple[int
         n = min(at)[1]
         c, b = boxes[n]
         if line[2] == FIELD_TR and c.role != "field":
-            out.append(line)
-            continue
+            if not c.name or b[2] * b[3] > 400 * 160:
+                out.append(line)
+            continue  # the empty face of a button is no field: the button itself follows below
         taken.add(n)
         fits = lambda words: fold(c.name) in fold(words) or fold(words) in fold(c.name)  # noqa: E731
         if line[2] != FIELD_TR and c.role != "field" and not fits(line[2]) and any(_inside(o, b, 0) and fits(o[2]) for o in lines if o is not line):

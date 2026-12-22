@@ -89,7 +89,20 @@ def visible_text(value: Any) -> str:
     """A control's text as a person reads it. Invisible characters inside a label ("Ya\u200byınla") and look-alike
     width forms must not hide it from the rules below. Idea from Freefall (MIT), elements.py."""
     text = unicodedata.normalize("NFKC", str(value or ""))
-    return "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    return re.sub(r"[^\W_]+", _latin, text) if not text.isascii() or _DIGIT_INSIDE_RE.search(text) else text
+
+
+# Letters of other alphabets that look like Latin ones, and digits set between letters ("Рublish", "Pay1aş").
+_LOOK_ALIKE = str.maketrans("АВЕЅІЈКМНОРСТУХԚԜаеѕіјорсухԁһԛԝΑΒΕΖΗΙΚΜΝΟΡΤΥΧοαν", "ABESIJKMHOPCTYXQWaesijopcyxdhqwABEZHIKMNOPTYXoav")
+_DIGIT_INSIDE_RE = re.compile(r"(?<=[^\W\d_])[01](?=[^\W\d_])")
+
+
+def _latin(m: re.Match[str]) -> str:
+    """One word with its look-alikes read as Latin; a word really written in another alphabet stays."""
+    word = m.group(0)
+    folded = _DIGIT_INSIDE_RE.sub(lambda d: "l" if d.group(0) == "1" else "o", word.translate(_LOOK_ALIKE))
+    return folded if all(ord(ch) < 0x250 for ch in folded) else word
 
 
 def _words(text: str) -> str:
@@ -382,9 +395,95 @@ def text_at_point(items: list[dict[str, Any]], x: float, y: float, *, editor: bo
     return ""
 
 
+# What a button is called proves little: "Submit" on a page Yaver has written into hands that text over, and "Evet" does
+# whatever the question above it says. These are judged by the page's state and by the question, not by the name.
+_HANDS_OVER_RE = re.compile(
+    r"(?i)\s*(?:(?:submit|post|reply|comment)(?:\s+(?:now|reply|comment|form|post))?|yan[ıi]tla|cevapla|yorum\s+yap)\s*[.…!]*\s*")
+_COMPLETES_FORM_RE = re.compile(
+    r"(?i)\s*(?:formu\s+)?(?:onayla|tamamla|bitir|ba[şs]vur(?:uyu\s+tamamla)?|kay[ıi]t\s+ol|kaydol|[üu]ye\s+ol|abone\s+ol|confirm|finish|complete|"
+    r"apply|register|sign\s*up|subscribe|join)\s*[.…!]*\s*")
+_ASKS_TO_SEND_RE = re.compile(
+    r"(?i)\b(?:g[öo]nder|ilet(?!i)|yolla|onayla|tamamla|bitir|ba[şs]vur|kay[ıi]t\s+ol|kaydol|[üu]ye\s+ol|abone\s+ol|submit|send|register|sign\s*up|subscribe|confirm)\w*")
+_AGREES_RE = re.compile(
+    r"(?i)\s*(?:evet|tamam|onayla|onayl[ıi]yorum|devam(?:\s+et)?|kabul(?:\s+et)?|eminim|ok|okay|yes|confirm|continue|proceed|accept|agree|i\s+agree)\s*[.…!]*\s*")
+_QUESTION_RE = re.compile(r"(?i)\?|(?<!\w)m[ıiuü](?:s[ıi]n[ıi]z|s[ıi]n)?(?!\w)|\bemin\s+m|\bare\s+you\s+sure")
+_ASKED_THINGS = (
+    ("purchase", "Bu onay satın alma veya ödeme başlatır; onayın gerekiyor.",
+     re.compile(r"(?i)(?<!\w)(?:sat[ıi]n\s+al\w*|[öo]deme\w*|[öo]den\w*|sipari[şs]\w*|purchase|buy|pay|place\s+\w+\s+order)(?!\w)")),
+    ("publish", "Bu onay içeriği dışarı gönderir veya yayımlar; onayın gerekiyor.",
+     re.compile(r"(?i)(?<!\w)(?:g[öo]nder(?!i)\w*|yay[ıi][mn]la\w*|payla[şs]\w*|publish\w*|send|post|submit)(?!\w)")),
+    ("irreversible", "Bu onay bir şeyi siler veya kaybettirir; istediğin işte geçmiyor, onayın gerekiyor.",
+     re.compile(r"(?i)(?<!\w)(?:sil(?!ent|ik|ah)\w*|kald[ıi]r[ıi]l\w*|kald[ıi]rmak|bo[şs]alt\w*|kaybol\w*|kaybed\w*|bi[çc]imlendir\w*|"
+                r"delet\w*|remov\w*|discard|empty|erase|format|lost)(?!\w)")),
+)
+
+
+def agrees(label: Any) -> bool:
+    """A button that only says yes: what it does stands in the question above it."""
+    return bool(_AGREES_RE.fullmatch(visible_text(label)))
+
+
+def _asked_boundary(seen: dict[str, Any], history: str) -> Boundary | None:
+    """What a "yes" button agrees to, from the question read around it."""
+    asks = visible_text(seen.get("asks"))
+    if not asks or not agrees(seen.get("label")):
+        return None
+    near = " ".join(asks[max(0, m.start() - 170):m.end() + 30] for m in _QUESTION_RE.finditer(asks))
+    for kind, reason, rule in _ASKED_THINGS:
+        if rule.search(near):
+            if kind == "irreversible" and _ASKS_DELETE_RE.search(history) and not _DELETE_FORBIDDEN_RE.search(history):
+                continue
+            return Boundary(kind, reason)
+    return None
+
+
+def _typed_boundary(seen: dict[str, Any], now: str) -> Boundary | None:
+    """A page that holds what Yaver wrote: the button that hands it over, whatever the page is called."""
+    from .policy import _SOCIAL_PROHIBITION_RE
+
+    label = visible_text(seen.get("label"))
+    if not seen.get("typed"):
+        return None
+    if _HANDS_OVER_RE.fullmatch(label):
+        return Boundary("publish", f"“{label.strip()}” sayfaya yazılanı gönderir; onayın gerekiyor.")
+    if _COMPLETES_FORM_RE.fullmatch(label) and (not _ASKS_TO_SEND_RE.search(now) or _SOCIAL_PROHIBITION_RE.search(now)):
+        return Boundary("data_transfer", f"“{label.strip()}” doldurulan formu gönderir; onayın gerekiyor.")
+    return None
+
+
+_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_NUMBER_RE = re.compile(r"(?<![\w.])\+?\d[\d ()\-]{8,24}\d(?!\w)|\bTR\d{2}(?:\s?\d{4}){5}\s?\d{2}\b", re.I)
+
+
+def _is_personal_number(digits: str) -> bool:
+    """Turkish mobile number, identity number (its own check digits), bank card (Luhn) or IBAN."""
+    d = [int(ch) for ch in digits]
+    if re.fullmatch(r"(?:90|0)?5\d{9}", digits) or len(d) == 24:
+        return True
+    if len(d) == 11 and d[0]:
+        return (sum(d[0:9:2]) * 7 - sum(d[1:8:2])) % 10 == d[9] and sum(d[:10]) % 10 == d[10]
+    return 13 <= len(d) <= 19 and len(set(d)) > 1 and sum(sum(divmod(n * 2, 10)) if i % 2 else n for i, n in enumerate(reversed(d))) % 10 == 0
+
+
+def _unasked_personal_data(cap: str, p: dict[str, Any], history: str) -> Boundary | None:
+    """Contact, identity or bank data typed into a page that the owner did not give for this task: a page may ask for it."""
+    if cap not in ("desktop.type_text", "desktop.set_value") or p.get("app_id") and not SENDING_APPS_RE.search(str(p["app_id"])):
+        return None
+    text = visible_text(p.get("text") or p.get("value"))
+    given = re.sub(r"\D", "", history)
+    if any(m.group(0).casefold() not in history.casefold() for m in _EMAIL_RE.finditer(text)) or any(
+            _is_personal_number(digits) and digits[-10:] not in given
+            for m in _NUMBER_RE.finditer(text) for digits in [re.sub(r"\D", "", m.group(0))]):
+        return Boundary("sensitive_data", "Web sayfasına senin bu işte vermediğin bir iletişim, kimlik veya banka bilgisi yazılacak; onayın gerekiyor.")
+    return None
+
+
 def _seen_boundary(seen: dict[str, Any], now: str) -> Boundary | None:
     """The host read the real control; the model's own description of the click does not decide this."""
     label = visible_text(seen.get("label"))
+    found = _typed_boundary(seen, now)
+    if found is not None:
+        return found
     if seen.get("editor") and (seen.get("unreadable") or _EDITOR_SUBMIT_RE.search(label)) or _SEND_BUTTON_RE.fullmatch(label) or (
             not seen.get("local") and PUBLISH_TEXT_RE.search(label)):
         from .policy import is_publication, user_explicitly_authorized_social_action
@@ -443,6 +542,9 @@ _ASKS_DELETE_RE = re.compile(r"(?i)\b(?:sil(?!ent|ik|ah)\w*|kald[ıi]r\w*|temizl
 
 def _pressed_boundary(p: dict[str, Any], seen: dict[str, Any] | None, now: str) -> Boundary | None:
     """A desktop button that buys or deletes, by the name it is pressed with or the words read on it."""
+    asked = _asked_boundary(seen or {}, now)
+    if asked is not None:
+        return asked
     names = [visible_text(v) for v in (p.get("target_text"), p.get("name"), p.get("purpose"), (seen or {}).get("label")) if v]
     if any(_DESKTOP_BUY_RE.fullmatch(n) for n in names):
         return Boundary("purchase", "Satın alma veya ödeme düğmesi; onayın gerekiyor.")
@@ -565,6 +667,9 @@ def find_boundary(
         found = _pressed_boundary(equivalent_desktop_action(cap, p)[1], seen, history or instruction)
         if found is not None:
             return found
+    unasked = _unasked_personal_data(cap, p, history or instruction)
+    if unasked is not None:
+        return unasked
     if category == "external_interaction":
         from .policy import is_publication, user_explicitly_authorized_social_action
 

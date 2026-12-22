@@ -65,6 +65,7 @@ class LocalAppReaderTests(unittest.TestCase):
         backend._to_logical_xy.side_effect = lambda x, y, _s: (x, y)
         backend._live_element.return_value = ("Sil", "")
         backend.portal_input._stream_position = (10, 0)
+        backend._question_around.side_effect = lambda *a: DesktopBackendAdapter._question_around(backend, *a)
         backend._read_local_control.side_effect = lambda *a: DesktopBackendAdapter._read_local_control(backend, *a)
         return backend
 

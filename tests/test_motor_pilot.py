@@ -7,6 +7,7 @@ from unittest import mock
 from yaver_linux.security import Mode
 from yaver_linux.motor.engine import Result
 from yaver_linux.motor.pilot import acts, handover, pilot_for, wants
+from yaver_linux.motor.world import fold
 
 
 def turn(**more):
@@ -27,6 +28,17 @@ class RouteTest(unittest.TestCase):
             self.assertTrue(wants(text), text)
         for text in ("Merhaba", "Bugün hava nasıl?", "Yarın saat 9'da toplantım var", ""):
             self.assertFalse(wants(text), text)
+
+    def test_a_program_is_known_by_its_name_in_the_menu(self):
+        from yaver_linux.motor import pilot, programs
+        entry = programs._names_in("[Desktop Entry]\nType=Application\nName=Paint Tool\nName[tr]=Boyama Aracı\n[Desktop Action x]\nName=Yeni\n")
+        self.assertEqual(entry, {fold("Paint Tool"), fold("Boyama Aracı")})
+        self.assertEqual(programs._names_in("[Desktop Entry]\nName=Gizli\nNoDisplay=true\n"), set())
+        with mock.patch.object(programs, "names", return_value=(fold("Boyama Aracı"), "kwrite", "saat")):
+            for text in ("KWrite'ı aç, içine merhaba yaz", "Boyama Aracı'nda resmi 90 derece döndür", "KWrite’ta kaç satır var?", "kwrite aç"):
+                self.assertTrue(pilot.wants(text), text)
+            for text in ("KWrite nedir?", "KWrite'ı güncelle", "Saat kaç, bana yaz", "KWrite açılmıyor, düzelt", "Bugün hava nasıl?"):
+                self.assertFalse(pilot.wants(text), text)
 
     def test_it_needs_the_setting_the_mode_and_the_permission(self):
         self.assertIsNotNone(pilot_for(runtime(), turn(), 1))

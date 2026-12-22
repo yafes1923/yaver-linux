@@ -30,6 +30,7 @@ class Work:
     steps: list[str] = field(default_factory=list)  # filled while it runs
     refusals: list[str] = field(default_factory=list)
     window: int = 0
+    desktop: tuple[dict, int] | None = None  # the windows and the one in front when it was last worked on
     state: str = "runs"  # runs | cut (words of the user came) | stopped | done
     at: float = field(default_factory=time.monotonic)
 

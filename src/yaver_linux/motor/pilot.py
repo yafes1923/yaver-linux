@@ -14,6 +14,8 @@ from .brain import ResponsesBrain
 from .chains import Chains
 from .desk import GateDesk
 from .engine import Engine, Result
+from .programs import named_in
+from .scene import Scene
 from .side_brain import SideBrain
 from .tour import Tour, asks_for_tour
 from .ways import Ways
@@ -32,6 +34,10 @@ _ACT = re.compile(r"\b(?:a[çc]|t[ıi]kla|bas|yaz|gir|gi[td]|ge[çc]|kayd[ıi]r|
                   r"ekle|sil|d[üu]zelt|g[öo]nder|payla[şs]|durdur|ba[şs]lat|d[öo]n)(?:y?[ıiuü]p|y?[ıiuü]n|s[ae]n[ae]|[ıiuüae]?r m[ıiuü]s[ıiuü]n)?\b", re.I)
 
 
+# About a program, not in it.
+_ABOUT = re.compile(r"\b(?:nedir|ne\s+demek|ne\s+i[şs]e\s+yarar|(?:kur|y[üu]kle|g[üu]ncelle|kald[ıi]r)(?!u)\w*|kurulu\s+m[uü]|alternatif\w*|install|uninstall|update)\b", re.I)
+
+
 def acts(request: str) -> bool:
     """Something is to be done on the screen; "explain the error on it" only needs the picture that is already there."""
     return bool(_ACT.search(str(request or "")))
@@ -40,7 +46,11 @@ def acts(request: str) -> bool:
 def wants(request: str, goes_on: bool = False) -> bool:
     """goes_on: the turn before this one worked on the screen, so "open the second one" needs no word for the place."""
     text = str(request or "")
-    return 4 < len(text) < 3000 and bool((goes_on or _PLACE.search(text)) and _WORK.search(text))
+    if not 4 < len(text) < 3000:
+        return False
+    if _WORK.search(text) and (goes_on or _PLACE.search(text)):
+        return True
+    return bool(named_in(text)) and not _ABOUT.search(text)
 
 
 
@@ -111,15 +121,18 @@ class Pilot:
         work = self.work.goes_on(words) if self.work else Work(self.request.conversation_id, words)
         if self.tour is None:
             self.runtime._agent.motor_work = work
+        scene = Scene(desk)
+        scene.goes_on_from(work.desktop)
         try:
-            engine = Engine(desk, brain, say=(lambda text: self._answer(work, text)) if goes_on else self.runtime.events._statusQueued.emit, earlier=self.request.earlier,
+            engine = Engine(desk, brain, scene=scene, say=(lambda text: self._answer(work, text)) if goes_on else self.runtime.events._statusQueued.emit, earlier=self.request.earlier,
                             ways=self._ways(), chains=self._chains(),
                             done=before or (self.left.steps if self.left else ()),
                             refused=(*work.refusals, *(self.left.refusals if self.left else ())), work=work if goes_on else None,
                             tour=self.tour, tell=self._tell, typed=self._typed())
             engine.runner.steps = work.steps
             try:
-                self.result = engine.run(self.request.raw_user_query or self.request.user_text)
+                with scene:
+                    self.result = engine.run(self.request.raw_user_query or self.request.user_text)
             except Exception as exc:  # what was done stays done: the first engine must hear of it
                 logging.getLogger(__name__).warning("motor v2: %s: %s", type(exc).__name__, exc)
                 self.result = engine.result
@@ -127,6 +140,7 @@ class Pilot:
             self.refusals = engine.runner.refusals
             work.window = engine.runner.world.reading.window or work.window
             work.refusals[:] = self.refusals
+            work.desktop = scene.windows, scene.front
             taken = getattr(getattr(getattr(backend, "portal_input", None), "presence_marker", None), "taken_over", False) is True
             work.ended(self.result.status, taken)
             if taken and self.result.status == "stopped" and self.tour is None:

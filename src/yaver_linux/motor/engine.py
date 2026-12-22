@@ -9,6 +9,7 @@ import time
 from .brain import Brain, BrainError
 from .chains import Chains, page_key, step_of
 from .program import LineFeed, Step
+from .scene import Scene
 from .tour import HOW, Tour
 from .runner import FIND_S, Desk, Outcome, Refused, Runner
 from .work import Work
@@ -42,7 +43,9 @@ class Engine:
     def __init__(self, desk: Desk, brain: Brain, *, say: Callable[[str], None] = lambda text: None,
                  earlier: tuple[tuple[str, str], ...] = (), ways: Ways | None = None, chains: Chains | None = None,
                  done: tuple[str, ...] = (), refused: tuple[str, ...] = (), tour: Tour | None = None,
-                 tell: Callable[[str], None] = lambda text: None, typed: set[int] | None = None, work: Work | None = None):
+                 tell: Callable[[str], None] = lambda text: None, typed: set[int] | None = None, work: Work | None = None,
+                 scene: Scene | None = None):
+        self.scene, self._told = scene, scene.mark() if scene else 0  # the windows while the task runs; what the model has heard of them
         self.work = work  # a task the user broke into; its steps are in `done`
         self.desk, self.brain, self.earlier = desk, brain, earlier
         self.result = Result("failed", "")
@@ -94,6 +97,10 @@ class Engine:
             parts.append("YOUR NOTES\n" + "\n".join(self.notes)[-6000:])
         if self.runner.refusals:
             parts.append("REFUSED BY POLICY (final; try no other way to the same thing, tell the user)\n" + "\n".join(self.runner.refusals))
+        if self.scene is not None:
+            news, self._told = self.scene.told(self._told, world.reading.window), self.scene.mark()
+            if news:
+                parts.append(f"WINDOWS SINCE YOUR LAST PROGRAM (data; also what the user or a program did by itself)\n{news}")
         if note:
             parts.append(f"LAST PROGRAM STOPPED\n{note}")
         if windows:

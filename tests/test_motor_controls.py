@@ -1,7 +1,7 @@
 """What the program itself says about its controls, laid over the words read on the screen."""
 import unittest
 
-from yaver_linux.motor.controls import Control, merged, tree_of
+from yaver_linux.motor.controls import FRAME_TR, frame_named, Control, merged, tree_of
 from yaver_linux.motor.fields import FIELD_TR
 
 FRAME = (100, 50, 800, 630)  # a title bar of 30 above an inside of 800 x 600
@@ -38,6 +38,15 @@ class MergedTest(unittest.TestCase):
     def test_an_empty_field_has_its_label(self):
         out = merged([(130, 200, "Ad", 20)], FRAME, SIZE, [Control(100, 105, 200, 30, "Klasör adı", "field", empty=True)])
         self.assertIn((300, 200, FIELD_TR, 200, "Klasör adı", "Klasör adı"), out)
+
+    def test_the_face_of_a_button_is_no_empty_field(self):
+        out = merged([(300, 50, "Dosya", 40), (400, 50, "Düzen", 40), (300, 200, FIELD_TR, 60)], (0, 0, 800, 600), (800, 600),
+                     [button(280, 40, "Dosya", 40, 20), button(380, 40, "Düzen", 40, 20), button(260, 180, "Topla", 80, 40)])
+        self.assertEqual([line[2] for line in out], ["Dosya", "Düzen", "Topla"])
+
+    def test_the_corner_of_a_window_is_no_key_of_the_program(self):
+        lines = frame_named([(1282, 306, "√^×", 50), (1000, 307, "KCalc", 40), (1210, 306, "×", 12), (1200, 500, "×", 12)], (680, 292, 640, 508))
+        self.assertEqual([line[2] for line in lines], [FRAME_TR, "KCalc", FRAME_TR, "×"])
 
 
 class Bridge:

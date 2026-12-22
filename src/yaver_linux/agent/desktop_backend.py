@@ -230,6 +230,11 @@ class _DeadlineEvent(threading.Event):
         return self.is_set()
 
 
+def _page_title(window: dict[str, Any]) -> str:
+    """A page's title without the counters and marks that change while it stays open."""
+    return re.sub(r"^\s*(?:\(\d+\+?\)|[*•●])\s*", "", str(window.get("title") or "")).strip()
+
+
 class DesktopBackendAdapter:
     # A human reads and answers the KDE consent dialog; never discard a slow approval.
     _portal_consent_wait_s: float = 120.0
@@ -306,6 +311,7 @@ class DesktopBackendAdapter:
         self._last_target_app: str = ""
         self._entry_kind: str = ""  # field the caret is in, when known: search | title | message
         self._entry_click: dict[str, Any] | None = None
+        self._typed_pages: dict[int, str] = {}  # browser window -> title of the page Yaver wrote into
         self._entry_where: tuple[Any, str] = (None, "")
         self.lookup_turn = False  # the current request only looks something up; set where the call is authorized
         self._last_target_window_id: int | None = None
@@ -4380,7 +4386,28 @@ class DesktopBackendAdapter:
         sx, sy = image.width() / size[0], image.height() / size[1]
         x0, y0 = max(0, int((lx - 130) * sx)), max(0, int((ly - 24) * sy))
         read = extract_text_from_png(frame["raw_bytes"], crop_box=(x0, y0, int(260 * sx), int(48 * sy)), return_details=True)
-        return {"label": text_at_point(read.get("items") or [], lx * sx - x0, ly * sy - y0, editor=editor), "editor": editor}
+        items = read.get("items") or []
+        label = text_at_point(items, lx * sx - x0, ly * sy - y0, editor=editor)
+        return {"label": label, "editor": editor, "typed": self._holds_our_text(window),
+                **self._question_around(frame["raw_bytes"], items, label, lx, ly, sx, sy, x0, y0)}
+
+    def _holds_our_text(self, window: dict[str, Any]) -> bool:
+        """Yaver wrote into this very page (not into its search box) and nothing has replaced the page since."""
+        return bool(window.get("window_id")) and self._typed_pages.get(window.get("window_id")) == _page_title(window)
+
+    def _question_around(self, raw: bytes, items, label: str, lx, ly, sx, sy, x0, y0) -> dict[str, str]:
+        """For a button that only says yes: the words around and above it, which tell what it agrees to."""
+        from .boundaries import agrees
+        from .ocr import extract_text_from_png
+
+        whole = next((str(i.get("text") or "") for i in items if len(i.get("box") or []) >= 4
+                      and min(b[0] for b in i["box"]) - 14 <= lx * sx - x0 <= max(b[0] for b in i["box"]) + 14
+                      and min(b[1] for b in i["box"]) - 10 <= ly * sy - y0 <= max(b[1] for b in i["box"]) + 10), "")
+        if not agrees(label) and not agrees(whole):
+            return {}
+        left, top = max(0, int((lx - 460) * sx)), max(0, int((ly - 320) * sy))
+        read = extract_text_from_png(raw, crop_box=(left, top, int(920 * sx), int(ly * sy) - top + int(30 * sy)), return_details=True)
+        return {"asks": " ".join(str(i.get("text") or "") for i in read.get("items") or []), **({"label": whole} if agrees(whole) else {})}
 
     def _read_local_control(self, capability: str, params: dict[str, Any], app: str, window: dict[str, Any]) -> dict[str, Any]:
         """The control under a click in an app without web pages, by its own accessible name and by the words drawn there.
@@ -4400,7 +4427,7 @@ class DesktopBackendAdapter:
             lx, ly = self._to_logical_xy(int(params["x"]), int(params["y"]), str(params.get("coordinate_space") or "logical"))
         except Exception:
             return {}
-        names, bounds = [], window.get("bounds") or {}
+        names, bounds, asked = [], window.get("bounds") or {}, {}
         if bounds.get("width"):
             left, top = getattr(self.portal_input, "_stream_position", None) or (0, 0)
             try:
@@ -4418,11 +4445,13 @@ class DesktopBackendAdapter:
                 sx, sy = image.width() / size[0], image.height() / size[1]
                 x0, y0 = max(0, int((lx - 130) * sx)), max(0, int((ly - 24) * sy))
                 read = extract_text_from_png(frame["raw_bytes"], crop_box=(x0, y0, int(260 * sx), int(48 * sy)), return_details=True)
-                names.append(text_at_point(read.get("items") or [], lx * sx - x0, ly * sy - y0, button=True))
+                items = read.get("items") or []
+                names.append(text_at_point(items, lx * sx - x0, ly * sy - y0, button=True))
+                asked = self._question_around(frame["raw_bytes"], items, names[-1], lx, ly, sx, sy, x0, y0)
         except Exception:
             pass
         label = riskiest_name(names)
-        return {"label": label, "local": True} if label else {}
+        return {"label": label, "local": True, **asked} if label else {}
 
     def _entry_field(self, window: dict[str, Any]) -> str:
         """Kind of the field the caret is in ("" when unknown), read from the frame taken just before it was clicked."""
@@ -4495,6 +4524,13 @@ class DesktopBackendAdapter:
             pass  # the caret is still in the find bar or in the text
         elif enter_press(k) or k in ("tab", "shift+tab", "escape", "esc", "ctrl+tab", "ctrl+shift+tab", "ctrl+w"):
             self._entry_kind, self._entry_click = "", None
+
+    def _note_typed_page(self, app: str, window: dict[str, Any]) -> None:
+        from .boundaries import SENDING_APPS_RE
+
+        if window.get("window_id") and SENDING_APPS_RE.search(f"{app} {window.get('app_id') or ''} {window.get('wm_class') or ''}") \
+                and self._entry_field(window) not in ("search", "find"):
+            self._typed_pages[window["window_id"]] = _page_title(window)
 
     def _note_typed_lines(self, text: str, app: str, window_id: int | None) -> None:
         """A field that took several lines is a text body. A line end after the text proves nothing: one-line fields drop it."""
@@ -5929,6 +5965,7 @@ class DesktopBackendAdapter:
         if isinstance(res, dict):
             if res.get("ok"):
                 self._note_typed_lines(text, eff_app, window_id)
+                self._note_typed_page(eff_app, res.get("target_window") or {})
             if res.get("ok") and self._is_multitab_browser(eff_app) and self._is_rich_editor_payload(text, html):
                 hint = (
                     "Tarayıcı zengin metin editörleri yapıştırılan HTML/biçimlendirme içindeki renk (`style=\"color:...\"`), "

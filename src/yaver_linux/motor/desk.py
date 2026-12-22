@@ -9,7 +9,7 @@ import time
 from typing import Any
 
 from ..agent.tab_ownership import BROWSER_RE
-from .controls import merged, named, tree_of
+from .controls import frame_named, merged, named, tree_of
 from .fields import FIELD_TR, empty_boxes
 from .world import Reading, fold
 
@@ -157,6 +157,8 @@ class GateDesk:
 
     def _controls(self, window: dict[str, Any], lines: list[tuple], left: int, top: int) -> list[tuple]:
         box = window.get("bounds") or {}
+        if box:
+            lines = frame_named(lines, (box["x"] - left, box["y"] - top, box["width"], box["height"]))
         try:
             size, found = tree_of(self.backend.atspi_bridge, window, self.cancel)
             return merged(lines, (box["x"] - left, box["y"] - top, box["width"], box["height"]), size, found) if found else lines
@@ -350,6 +352,18 @@ class GateDesk:
 
     def _stream(self):
         return self.backend._change_stream()
+
+    def drawn(self, last: tuple[int, bytes] | None, timeout_s: float) -> tuple[tuple[int, bytes] | None, bool]:
+        """(the next frame or the same one, whether much of the screen differs: a window came or went)."""
+        after = last[0] if last else None
+        stream, end = self._stream(), time.monotonic() + timeout_s
+        while not self.stopped() and time.monotonic() < end:
+            frame = stream.latest_change(wait_after_seq=after, wait_timeout_s=.25, cancel=self.cancel) if stream is not None else None
+            if frame is not None:
+                return (frame[0], frame[2]), last is None or moved_cells(last[1], frame[2], stream.change_size) >= 3 * _CELLS
+            if stream is None:
+                self.cancel.wait(.25)
+        return last, stream is None
 
     def mark(self) -> tuple[int, bytes] | None:
         stream = self._stream()
