@@ -151,9 +151,25 @@ for name in (
     "systemUpdateCard", "systemUpdatePreview", "softwareBootCard",
     "hardwarePage", "cpuCard", "gpuCard", "ramCard", "storageCard", "thermalSummaryCard",
     "logsPage", "operationSummaryRow", "copyAllOperationsButton",
-    "settingsPage", "setupWizard",
+    "settingsPage",
 ):
     assert win.findChild(QObject, name) is not None, f"Missing control: {{name}}"
+# The wizard takes memory only while it is needed.
+import time
+def wait_for(wanted):
+    end = time.monotonic() + 5
+    while time.monotonic() < end and not wanted():
+        app.processEvents()
+        time.sleep(0.01)
+    return wanted()
+def wizard():
+    return win.findChild(QObject, "setupWizard")
+assert wizard() is None, "a finished setup must not build the wizard"
+for button in ("wizardPause", "wizardSkip"):
+    wiz.reopen()
+    assert wait_for(lambda: wizard() is not None and wizard().property("opened")), "Settings must open the wizard"
+    wizard().findChild(QObject, button).clicked.emit()
+    assert wait_for(lambda: wizard() is None), f"{{button}} must close the wizard and give its memory back"
 
 # Narrow settings use the category selector. Turkish and ASCII searches lead to the same page.
 settings_index = win.pageIndex("settings")

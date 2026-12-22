@@ -780,12 +780,20 @@ ApplicationWindow {
         onRejected: backend.voice.confirmApiTranscription(false)
         contentItem: Text { text: "Bu ses kaydı (en fazla 20 saniye) OpenAI API’ye gönderilecek ve API bakiyenden ücret düşebilir. ChatGPT aboneliği bunu karşılamaz. Onay yalnızca bu kayıt içindir; sonraki kayıtlar için yeniden sorulur. İptal edersen kayıt gönderilmez."; wrapMode: Text.WordWrap; color: theme.text }
     }
-    SetupWizard {
-        id: setupWizardDialog
-        Component.onCompleted: if (typeof setupWizard !== "undefined" && setupWizard.needed && !window.backgroundLaunch) Qt.callLater(open)
+    // Built when it is needed and given back when it closes: most starts never show it.
+    Loader {
+        id: setupWizardLoader
+        readonly property bool needed: typeof setupWizard !== "undefined" && setupWizard.needed
+        active: false
+        function show() { active = true; if (!item.opened) item.open() }
+        sourceComponent: SetupWizard {
+            parent: Overlay.overlay
+            onClosed: Qt.callLater(function() { if (!visible) setupWizardLoader.active = false })
+        }
+        Component.onCompleted: if (needed && !window.backgroundLaunch) Qt.callLater(show)
         Connections {
             target: typeof setupWizard !== "undefined" ? setupWizard : null
-            function onChanged() { if (setupWizard.needed && !setupWizardDialog.opened) setupWizardDialog.open() }
+            function onChanged() { if (setupWizardLoader.needed) setupWizardLoader.show() }
         }
     }
 

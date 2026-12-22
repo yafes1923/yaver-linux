@@ -242,14 +242,14 @@ engine.rootContext().setContextProperty("setupWizard", wiz)
 engine.load(QUrl.fromLocalFile({str(REPO / "src/yaver_linux/ui/Main.qml")!r}))
 assert engine.rootObjects(), warnings
 win = engine.rootObjects()[0]
-dialog = win.findChild(QObject, "setupWizard")
 import time
 for _ in range(100):
     app.processEvents()
-    if dialog.property("opened"):
+    dialog = win.findChild(QObject, "setupWizard")
+    if dialog is not None and dialog.property("opened"):
         break
     time.sleep(0.02)
-assert dialog.property("opened"), "fresh profile must open the wizard"
+assert dialog is not None and dialog.property("opened"), "fresh profile must open the wizard"
 for w, h in ((1420, 940), (760, 700)):
     win.setWidth(w); win.setHeight(h)
     for i in range(8):
