@@ -196,29 +196,79 @@ def _prepare_html_for_qt_pdf(html_body: str) -> tuple[str, int]:
     return processed, svg_count
 
 
+def _tidy_layout(doc) -> None:
+    """What Qt's HTML import gets wrong in print: tables without inner space, and line spacing applied to pictures."""
+    from PySide6.QtGui import QTextBlockFormat, QTextCursor, QTextFormat, QTextTable
+
+    block = doc.begin()
+    while block.isValid():
+        # "line-height: 1.45" also makes a picture's line 1.45 times its height: a gap below it, and a picture that
+        # fits the page is cut in two and printed on both.
+        if any(f.format.isImageFormat() for f in block.textFormats()):
+            cursor = QTextCursor(block)
+            fmt = QTextBlockFormat()
+            fmt.setLineHeight(100, QTextBlockFormat.LineHeightTypes.SingleHeight.value)
+            cursor.mergeBlockFormat(fmt)
+        block = block.next()
+    pending = [doc.rootFrame()]
+    while pending:
+        frame = pending.pop()
+        pending.extend(frame.childFrames())
+        if not isinstance(frame, QTextTable) or frame.columns() < 2:
+            continue
+        fmt = frame.format()
+        if fmt.topMargin() <= 0:
+            fmt.setTopMargin(8)
+        if fmt.bottomMargin() <= 0:
+            fmt.setBottomMargin(10)
+        frame.setFormat(fmt)
+        room = fmt.cellPadding() if fmt.cellPadding() > 0 else 5
+        for row in range(min(frame.rows(), 2000)):
+            for column in range(frame.columns()):
+                cell = frame.cellAt(row, column)
+                if cell.row() != row or cell.column() != column:
+                    continue  # part of a merged cell
+                own = cell.format().toTableCellFormat()
+                # "padding: 6pt" arrives as an explicit zero, which also switches the table's own padding off.
+                if own.leftPadding() <= 0 and own.topPadding() <= 0 and (
+                        fmt.cellPadding() <= 0 or own.hasProperty(QTextFormat.Property.TableCellLeftPadding)):
+                    own.setPadding(room)
+                    cell.setFormat(own)
+
+
+def _print_html(html_body: str, output_pdf: Path) -> None:
+    from PySide6.QtCore import QMarginsF
+    from PySide6.QtGui import QPageLayout, QPageSize, QPdfWriter, QTextDocument
+
+    prepared_html, _ = _prepare_html_for_qt_pdf(html_body)
+    writer = QPdfWriter(str(output_pdf))
+    writer.setPageSize(QPageSize(QPageSize.PageSizeId.A4))
+    # QTextDocument.print_ adds its own 2 cm around the text and the page number; a margin here would come on top of it.
+    writer.setPageMargins(QMarginsF(0, 0, 0, 0), QPageLayout.Unit.Millimeter)
+    writer.setResolution(150)
+    doc = QTextDocument()
+    doc.setHtml(prepared_html)
+    _tidy_layout(doc)
+    doc.print_(writer)
+
+
 def _render_html_to_pdf(html_body: str, output_pdf: Path) -> None:
     """Render HTML into a valid PDF file using PySide6 QTextDocument + QPdfWriter.
 
     Automatically rasterizes inline <svg> diagrams/charts to crisp 2x PNG images and normalizes
     CSS linear-gradient backgrounds so QTextDocument renders rich visual reports accurately.
     """
-    from PySide6.QtCore import QCoreApplication, QMarginsF
-    from PySide6.QtGui import QGuiApplication, QPageLayout, QPageSize, QPdfWriter, QTextDocument
+    from PySide6.QtCore import QCoreApplication
+    from PySide6.QtGui import QGuiApplication
 
     if not isinstance(QCoreApplication.instance(), QGuiApplication):
         import sys
         code = (
             "import sys; from pathlib import Path; "
-            "from PySide6.QtCore import QMarginsF; "
-            "from PySide6.QtGui import QGuiApplication, QPageLayout, QPageSize, QPdfWriter, QTextDocument; "
-            "from yaver_linux.agent.documents import _prepare_html_for_qt_pdf; "
+            "from PySide6.QtGui import QGuiApplication; "
+            "from yaver_linux.agent.documents import _print_html; "
             "app = QGuiApplication([]); "
-            "html_in, _ = _prepare_html_for_qt_pdf(sys.stdin.read()); "
-            "w = QPdfWriter(sys.argv[1]); "
-            "w.setPageSize(QPageSize(QPageSize.PageSizeId.A4)); "
-            "w.setPageMargins(QMarginsF(16,16,16,16), QPageLayout.Unit.Millimeter); "
-            "w.setResolution(150); "
-            "d = QTextDocument(); d.setHtml(html_in); d.print_(w)"
+            "_print_html(sys.stdin.read(), Path(sys.argv[1]))"
         )
         env = dict(os.environ, QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software")
         proc = subprocess.run(
@@ -234,15 +284,7 @@ def _render_html_to_pdf(html_body: str, output_pdf: Path) -> None:
             raise PolicyError(f"PDF oluşturulamadı (alt süreç kod {proc.returncode}).")
         return
 
-    prepared_html, _ = _prepare_html_for_qt_pdf(html_body)
-    writer = QPdfWriter(str(output_pdf))
-    writer.setPageSize(QPageSize(QPageSize.PageSizeId.A4))
-    writer.setPageMargins(QMarginsF(16, 16, 16, 16), QPageLayout.Unit.Millimeter)
-    writer.setResolution(150)
-
-    doc = QTextDocument()
-    doc.setHtml(prepared_html)
-    doc.print_(writer)
+    _print_html(html_body, output_pdf)
 
 
 def _render_inline_markdown(text: str) -> str:
