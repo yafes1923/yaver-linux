@@ -32,6 +32,10 @@ class PlacedPictures(unittest.TestCase):
         records = [paste("a"), seen("a"), paste("b", verified=True), paste("b", verified=True), paste("c")]
         self.assertEqual(_placed_pictures(records), {"/r/a.png", "/r/b.png"})  # c was never seen
 
+    def test_files_chosen_in_the_dialog_count(self):
+        chosen = rec("desktop.file_dialog_select", targets=("/r/a.png", "/r/b.png", "/r/c.pdf"))
+        self.assertEqual(_placed_pictures([chosen]), {"/r/a.png", "/r/b.png"})
+
     def test_failed_paste_is_not_a_placed_picture(self):
         bad = paste("a")
         bad.ok = False

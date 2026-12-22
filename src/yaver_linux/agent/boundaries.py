@@ -54,6 +54,10 @@ _SHARE_INTENT_RE = re.compile(
 _SHARED_WORK_RE = re.compile(
     r"(?i)\b(?:forum\w*|blog\w*|web\w*|internet\w*|site(?:ye|si\w*|de|nin|m\w*)?|wiki\w*|sosyal\s+medya\w*|payla[şs]\w*|"
     r"yay[ıi][nm]la\w*|y[üu]kle\w*|upload\w*|e-?posta\w*)\b")
+# Wider words for the same idea. They only explain why a picture may travel; whether a file leaves is told by the app it goes to.
+_POSTING_RE = re.compile(
+    _SHARED_WORK_RE.pattern + r"|\b(?:g[öo]nderi\w*|konu(?:su|yu|ya|nun|lar\w*)?|ba[şs]l[ıi]k\s+a[çc]\w*|ileti\w*|mesaj\w*|tweet\w*|topluluk\w*|"
+    r"reddit\w*|discord\w*|mastodon\w*|github\w*|gitlab\w*)\b", re.I)
 _UPLOAD_REQUEST_RE = re.compile(r"(?i)\b(?:y[üu]kle|payla[şs]|g[öo]nder|aktar|upload|share|send)(?!m[ae])\w*")
 
 _EDITS = frozenset({
@@ -175,15 +179,25 @@ def _file_boundary(cap: str, p: dict[str, Any], now: str, whole: str, files: Any
     return None
 
 
-def _outgoing_file(cap: str, p: dict[str, Any], whole: str) -> str:
-    """The local file this call hands to a web site or another service, or ""."""
+def _outgoing_files(cap: str, p: dict[str, Any], whole: str, sends: bool = False) -> list[str]:
+    """Every local file this call hands to a web site or another service. `sends`: the app behind an open file dialog
+    is a browser or messenger. In a local app (an editor, an office program) the file stays on this computer."""
     if cap == "browser.upload_file":
-        return str(p.get("file_path") or "")
-    if cap == "media.transfer_image":
-        return str(p.get("path") or "") if str(p.get("mode") or "external_host") == "external_host" else ""
-    if cap == "desktop.paste_image" or (cap == "desktop.file_dialog_select" and str(p.get("mode") or "open") == "open"):
-        return str(p.get("path") or "") if _SHARED_WORK_RE.search(whole) else ""  # otherwise it stays in a local app
-    return ""
+        found = [p.get("file_path")]
+    elif cap == "media.transfer_image":
+        found = [p.get("path")] if str(p.get("mode") or "external_host") == "external_host" else []
+    elif cap == "desktop.paste_image":
+        found = [p.get("path")] if _SHARED_WORK_RE.search(whole) or SENDING_APPS_RE.search(str(p.get("app_id") or "")) else []
+    elif cap == "desktop.file_dialog_select" and str(p.get("mode") or "open") == "open":
+        more = p.get("paths")
+        found = [p.get("path"), *(more if isinstance(more, (list, tuple)) else ())] if sends or _SHARED_WORK_RE.search(whole) else []
+    else:
+        found = []
+    return list(dict.fromkeys(str(f) for f in found if f))
+
+
+def _outgoing_file(cap: str, p: dict[str, Any], whole: str) -> str:
+    return next(iter(_outgoing_files(cap, p, whole)), "")
 
 
 _ADD_PICTURES_RE = re.compile(
@@ -218,14 +232,14 @@ def _transfer_boundary(path: str, now: str, whole: str, files: Any, root: str, c
     """What Yaver made for a task that ends in a shared place belongs to that task; the owner's own files do not."""
     if _forbidden(whole, _SHARE_FORBIDDEN_RE, _SHARE_INTENT_RE):
         return Boundary("user_prohibited", "Bu görevde dışarı bir şey gönderilmesini istemediğini söylemiştin; yine de yüklensin mi?")
-    if _SHARED_WORK_RE.search(whole) and files is not None and hasattr(files, "is_generated_for_task") and \
+    if _POSTING_RE.search(whole) and files is not None and hasattr(files, "is_generated_for_task") and \
             files.is_generated_for_task(path, conversation, root_override=Path(root).expanduser() if root else None):
         return None
     name = Path(path).name.casefold()
     if name and name in now.casefold() and _UPLOAD_REQUEST_RE.search(now):
         return None
     # The folder may also have been named while the task was running; a "do not use them" anywhere in the task wins.
-    if _SHARED_WORK_RE.search(whole) and not _NO_PICTURES_RE.search(whole) and any(
+    if _POSTING_RE.search(whole) and not _NO_PICTURES_RE.search(whole) and any(
             _picture_from_named_folder(path, said, root) for said in (now, *whole.split(FOLLOW_UP_MARK)[1:])):
         return None
     return Boundary("data_transfer", f"{Path(path).name or 'Dosya'} senin dosyan olabilir ve internete yüklenecek; onayın gerekiyor.")
@@ -392,9 +406,10 @@ def find_boundary(
         return Boundary("publish", getattr(verdict, "reason_tr", "") or "Dışarıya içerik gönderilecek; onayın gerekiyor.")
     if getattr(verdict, "decision", "") == "require_approval":
         return Boundary("weaker_protection", str(getattr(verdict, "reason_tr", "")))
-    outgoing = _outgoing_file(cap, p, history or instruction)
+    outgoing = _outgoing_files(cap, p, history or instruction, sends=bool((seen or {}).get("sends")))
     if outgoing:
-        return _transfer_boundary(outgoing, instruction, history or instruction, file_service, workspace_root, conversation_id)
+        return next((found for path in outgoing if (found := _transfer_boundary(
+            path, instruction, history or instruction, file_service, workspace_root, conversation_id)) is not None), None)
     if cap in _TRASH or cap in _EDITS:
         return _file_boundary(cap, p, instruction, history or instruction, file_service, workspace_root)
     if cap.startswith("browser."):

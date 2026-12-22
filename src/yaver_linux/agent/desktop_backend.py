@@ -3059,6 +3059,7 @@ class DesktopBackendAdapter:
     def _run_portal_input(
         self, action, *, app_id: str, window_id: int | None = None, cancel_event=None, text: str = "", coordinates=False,
         expected_epoch=None, expected_fingerprint="", expected_title_contains: str = "", guard_tab_drift: bool = False,
+        file_dialog: bool = False,
     ) -> dict[str, Any]:
         if (held := self._let_owner_finish(cancel_event)) is not None:
             return held
@@ -3068,6 +3069,7 @@ class DesktopBackendAdapter:
                     action, app_id=app_id, window_id=window_id, cancel_event=cancel_event, text=text, coordinates=coordinates,
                     expected_epoch=expected_epoch, expected_fingerprint=expected_fingerprint,
                     expected_title_contains=expected_title_contains, guard_tab_drift=guard_tab_drift,
+                    file_dialog=file_dialog,
                 )
         except OSError:
             return {"ok": False, "verified": False, "error": "Masaüstü girdisi başka bir istemciye ait veya güvenli kilit açılamadı."}
@@ -3075,6 +3077,7 @@ class DesktopBackendAdapter:
     def _dispatch_portal_input(
         self, action, *, app_id: str, window_id: int | None = None, cancel_event=None, text: str = "", coordinates=False,
         expected_epoch=None, expected_fingerprint="", expected_title_contains: str = "", guard_tab_drift: bool = False,
+        file_dialog: bool = False,
     ) -> dict[str, Any]:
         """After Yaver approval, use the exact KDE session handle held by this process."""
         def failed(message):
@@ -3205,6 +3208,16 @@ class DesktopBackendAdapter:
             self._last_target_window_id = int(verified_win["window_id"])
         focused_win = verified_win
         cur_title = str(focused_win.get("title") or "").strip()
+        if not file_dialog:
+            # Typing a path here hands over a file without anyone having looked at which file it is.
+            from .portal_dialogs import classify_portal_window
+            if classify_portal_window(str(focused_win.get("app_id") or focused_win.get("wm_class") or ""), cur_title) == "file_dialog":
+                return {
+                    **failed("Açık dosya penceresine serbest yazı, tuş veya tıklama gönderilmez. Dosyayı `desktop.file_dialog_select` "
+                             "ile seç (birden çok dosya için paths); vazgeçmek için Escape gönder."),
+                    "input_sent": False,
+                    "safe_alternatives": ["desktop.file_dialog_select"],
+                }
         exp_sub = str(expected_title_contains or "").strip()
         if exp_sub and exp_sub.casefold() not in cur_title.casefold():
             fb_drift = self._build_fallback_guidance(failed_method="editor_input", app_id=app_id, window=focused_win)
@@ -4076,6 +4089,8 @@ class DesktopBackendAdapter:
         from .boundaries import EDITOR_PAGE_RE, SENDING_APPS_RE, text_at_point
         from .ocr import extract_text_from_png
 
+        if capability == "desktop.file_dialog_select":
+            return {"sends": self._dialog_sends()}
         app = self._resolve_target_app(str(params.get("app_id") or ""))
         wid = params.get("window_id") if type(params.get("window_id")) is int else None
         window = self.focused_target(app, fresh=True, window_id=wid) or {}
@@ -5574,6 +5589,7 @@ class DesktopBackendAdapter:
         result = self._run_portal_input(
             send, app_id=eff_app, window_id=window_id, cancel_event=cancel_event,
             expected_title_contains=expected_title_contains, guard_tab_drift=guard_drift,
+            file_dialog=key.strip().casefold() in ("escape", "esc"),
         )
         if not guard_drift and isinstance(result, dict) and result.get("ok"):
             # Navigation shortcuts (e.g. Ctrl+Tab, Ctrl+L) intentionally change the active tab title.
@@ -5602,6 +5618,18 @@ class DesktopBackendAdapter:
         result.update(title_before=title[:120], title_changed=False)
         return result
 
+    def _dialog_sends(self) -> bool:
+        """Whether the app that opened the file dialog can send the file away. Unknown owner: any such app that is open counts."""
+        from .boundaries import SENDING_APPS_RE
+        from .portal_dialogs import is_portal_app
+        owner = str(self._last_target_app or "")
+        if owner and not is_portal_app(owner):
+            return bool(SENDING_APPS_RE.search(owner))
+        listed = self.list_windows(limit=40)
+        return not listed.get("ok") or any(
+            SENDING_APPS_RE.search(f"{w.get('app_id') or ''} {w.get('wm_class') or ''}")
+            for w in listed.get("windows", []) if isinstance(w, dict))
+
     def open_file_dialogs(self, *, cancel_event=None) -> list[dict[str, Any]]:
         """KDE Portal file choosers (caller-titled), never consent dialogs. Invisible to screen casts."""
         from .portal_dialogs import classify_portal_window
@@ -5609,8 +5637,9 @@ class DesktopBackendAdapter:
         return [w for w in (lw.get("windows") or [])
                 if classify_portal_window(str(w.get("app_id") or w.get("wm_class") or ""), str(w.get("title") or "")) == "file_dialog"]
 
-    def file_dialog_select(self, *, path: str, mode: str = "open", file_service=None, cancel_event=None) -> dict[str, Any]:
-        """Answer an open KDE file dialog (open/upload, save/download, folder) with an authorized local path.
+    def file_dialog_select(self, *, path: str = "", paths: list[str] | None = None, mode: str = "open", file_service=None,
+                           cancel_event=None) -> dict[str, Any]:
+        """Answer an open KDE file dialog (open/upload, save/download, folder) with authorized local paths.
 
         The dialog is drawn by xdg-desktop-portal-kde: KWin keeps it out of screen casts and it has no
         AT-SPI tree, so it is driven by the keyboard (its file-name field has focus: full path + Return)
@@ -5620,27 +5649,37 @@ class DesktopBackendAdapter:
         mode = str(mode or "open").strip().casefold()
         if mode not in ("open", "save", "folder"):
             return {"ok": False, "verified": False, "error": "Geçersiz kip; open, save veya folder olmalı."}
-        raw = str(path or "").strip()
+        wanted = list(dict.fromkeys(str(p or "").strip() for p in (*([path] if path else []), *(paths or ()))))
+        if not wanted or (len(wanted) > 1 and mode != "open"):
+            return {"ok": False, "verified": False, "error": "path ver; birden çok dosya (paths) yalnız open kipinde seçilir."}
+        targets: list[Path] = []
         try:
-            if file_service is not None:
-                target = file_service.resolve_safe_path(
-                    raw, must_exist=mode != "save", must_not_exist=mode == "save",
-                    allow_dir=mode == "folder", allow_file=mode != "folder")
-            else:
-                target = Path(raw).expanduser()
-                if not target.is_absolute() or ".." in target.parts:
-                    raise PolicyError("Dosya yolu mutlak ve üst dizin geçişsiz olmalı.")
-                if mode == "save" and target.exists():
-                    raise PolicyError("Hedef dosya zaten var; üzerine yazma bu araçla yapılmaz.")
-                if mode != "save" and not target.exists():
-                    raise PolicyError("Seçilecek dosya bulunamadı.")
+            for raw in wanted:
+                if file_service is not None:
+                    target = file_service.resolve_safe_path(
+                        raw, must_exist=mode != "save", must_not_exist=mode == "save",
+                        allow_dir=mode == "folder", allow_file=mode != "folder")
+                else:
+                    target = Path(raw).expanduser()
+                    if not target.is_absolute() or ".." in target.parts:
+                        raise PolicyError("Dosya yolu mutlak ve üst dizin geçişsiz olmalı.")
+                    if mode == "save" and target.exists():
+                        raise PolicyError("Hedef dosya zaten var; üzerine yazma bu araçla yapılmaz.")
+                    if mode != "save" and not target.exists():
+                        raise PolicyError("Seçilecek dosya bulunamadı.")
+                if len(wanted) > 1 and '"' in str(target):
+                    raise PolicyError("Adında tırnak olan dosya çoklu seçilemez; tek başına seç.")
+                why = sensitive_upload_reason(str(target))
+                if why:
+                    raise PolicyError(why)
+                targets.append(target)
         except PolicyError as exc:
             return {"ok": False, "verified": False, "blocked_by_policy": True, "error": str(exc)}
+        target = targets[0]
         if mode == "save" and not target.parent.is_dir():
             return {"ok": False, "verified": False, "error": f"Kayıt klasörü yok: {target.parent}"}
-        why = sensitive_upload_reason(str(target))
-        if why:
-            return {"ok": False, "verified": False, "blocked_by_policy": True, "error": why}
+        # The KDE dialog takes several quoted absolute paths in its file-name field.
+        answer_text = str(target) if len(targets) == 1 else " ".join(f'"{t}"' for t in targets)
 
         dialogs = self.open_file_dialogs(cancel_event=cancel_event)
         if not dialogs:
@@ -5656,12 +5695,12 @@ class DesktopBackendAdapter:
 
         def answer(portal):
             portal.send_shortcut("ctrl+a", target_app=app)
-            typed = portal.execute_action("type_text", {"text": str(target), "target_app": app}, cancel_event=cancel_event)
+            typed = portal.execute_action("type_text", {"text": answer_text, "target_app": app}, cancel_event=cancel_event)
             if isinstance(typed, dict) and not typed.get("ok", True):
                 raise PolicyError(str(typed.get("error") or "Dosya yolu yazılamadı; Enter gönderilmedi."))
             portal.send_shortcut("Return", target_app=app)
 
-        sent = self._run_portal_input(answer, app_id=app, cancel_event=cancel_event, text=str(target))
+        sent = self._run_portal_input(answer, app_id=app, cancel_event=cancel_event, text=answer_text, file_dialog=True)
         if not sent.get("ok"):
             return sent
         closed = False
@@ -5676,6 +5715,8 @@ class DesktopBackendAdapter:
                     "error": "Dosya penceresi kapanmadı (yol kabul edilmedi veya ek soru açıldı). Pencere listesini "
                              "kontrol et; aynı yolu körlemesine tekrar gönderme."}
         result = {"ok": True, "dialog_title": str(dlg.get("title") or "")[:120], "path": str(target), "mode": mode}
+        if len(targets) > 1:
+            result["selected_count"] = len(targets)
         if mode == "save":
             for _ in range(40):
                 if target.exists():
@@ -5689,7 +5730,7 @@ class DesktopBackendAdapter:
                                                       "indirme sürüyor olabilir, uygulamada durumu kontrol et.")
         else:
             result.update(verified=True, dialog_closed=True,
-                          summary=f"Dosya penceresi {target.name} seçilerek kapandı. Seçimin uygulamaya geçtiğini "
+                          summary=f"Dosya penceresi {', '.join(t.name for t in targets)} seçilerek kapandı. Seçimin uygulamaya geçtiğini "
                                   "(ör. sayfada dosya adı/önizleme) ekran görüntüsüyle doğrula.")
         return result
 
@@ -6968,7 +7009,7 @@ class DesktopBackendAdapter:
                 title_tr="Açık KDE dosya penceresine dosya yolu ver (yükle/aç/kaydet)",
                 description_tr=(
                     "Açık KDE dosya penceresine (yükle/aç/kaydet; ekran görüntüsünde görünmez) yetkili yerel yolu yazıp onaylar. "
-                    "Önce sayfadaki yükle/gözat düğmesine bas. mode: open, save (yeni dosya), folder."),
+                    "Önce sayfadaki yükle/gözat düğmesine bas. mode: open, save (yeni dosya), folder. Çoklu seçim: paths."),
                 category="desktop",
                 risk=RiskLevel.LOW,
                 read_only=False,
@@ -6976,15 +7017,15 @@ class DesktopBackendAdapter:
                 requires_approval_in_root=False,
                 input_schema={
                     "type": "object",
-                    "required": ["path"],
                     "properties": {
                         "path": {"type": "string", "minLength": 1, "maxLength": 500},
+                        "paths": {"type": "array", "maxItems": 10, "items": {"type": "string", "minLength": 1, "maxLength": 500}},
                         "mode": {"type": "string", "enum": ["open", "save", "folder"]},
                     },
                     "additionalProperties": False,
                 },
                 handler=lambda p, ctx, h: self.file_dialog_select(
-                    path=str(p["path"]), mode=str(p.get("mode") or "open"), file_service=file_service,
+                    path=str(p.get("path") or ""), paths=p.get("paths"), mode=str(p.get("mode") or "open"), file_service=file_service,
                     cancel_event=h.cancel_event,
                 ),
                 source="desktop_backend",

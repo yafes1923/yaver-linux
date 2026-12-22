@@ -167,9 +167,10 @@ def _placed_pictures(records: list[Any]) -> set[str]:
         seen.update(str(p) for p in data.get("pictures_seen") or ())
         if getattr(r, "ok", False) and getattr(r, "capability", "") in (
                 "desktop.paste_image", "browser.upload_file", "desktop.file_dialog_select"):
-            path = str(data.get("source_path") or next(iter(getattr(r, "targets", ()) or ()), ""))
-            if path.lower().endswith(_PICTURE_SUFFIXES):
-                (placed if getattr(r, "verified", None) is True else offered).add(path)
+            targets = [data["source_path"]] if data.get("source_path") else getattr(r, "targets", ()) or ()
+            for path in map(str, targets):
+                if path.lower().endswith(_PICTURE_SUFFIXES):
+                    (placed if getattr(r, "verified", None) is True else offered).add(path)
     return placed | (offered & seen)
 
 

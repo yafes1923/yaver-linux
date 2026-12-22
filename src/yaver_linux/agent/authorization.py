@@ -844,7 +844,8 @@ class AuthorizationEngine:
         # Aşama 6: Tek sınır denetimi. Sınır yoksa talimat yeterli yetkidir.
         seen = None
         if callable(req.target_reader) and cap in (
-                "browser.click_element", "desktop.click", "desktop.press_key", "desktop.perform_action"):
+                "browser.click_element", "desktop.click", "desktop.press_key", "desktop.perform_action",
+                "desktop.file_dialog_select"):
             seen = req.target_reader(cap, params)
         effective_root = req.workspace_root or str(getattr(req.file_service, "root", "") or "")
         boundary = find_boundary(

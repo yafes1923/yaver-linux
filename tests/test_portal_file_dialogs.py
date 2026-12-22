@@ -155,6 +155,108 @@ class FileDialogSelectValidationTests(unittest.TestCase):
             self.assertTrue(r["ok"]); self.assertTrue(r["verified"])
             b.activate_window.assert_called_once()
 
+    def test_several_files_are_checked_one_by_one_and_quoted(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import MagicMock
+        with tempfile.TemporaryDirectory() as d:
+            names = [Path(d) / "bir.png", Path(d) / "iki uç.png"]
+            for f in names:
+                f.write_bytes(b"\x89PNG")
+            secret = Path(d) / "kasa.kdbx"; secret.write_text("x")
+            dlg = {"window_id": 7, "app_id": PORTAL, "title": "Dosya yükle", "focused": True}
+            b = self._backend([dlg])
+            r = b.file_dialog_select(paths=[str(names[0]), str(secret)])
+            self.assertTrue(r.get("blocked_by_policy")); b._run_portal_input.assert_not_called()
+            self.assertFalse(b.file_dialog_select(paths=[str(f) for f in names], mode="folder")["ok"])
+            self.assertFalse(b.file_dialog_select()["ok"])
+            b.open_file_dialogs = MagicMock(side_effect=[[dlg], []])
+            b._sleep_cancelable = lambda s, c: True
+            r = b.file_dialog_select(paths=[str(f) for f in names])
+            self.assertTrue(r["verified"]); self.assertEqual(r["selected_count"], 2)
+            self.assertEqual(b._run_portal_input.call_args.kwargs["text"], f'"{names[0]}" "{names[1]}"')
+            self.assertTrue(b._run_portal_input.call_args.kwargs["file_dialog"])
+
+
+class FreeInputIntoFileDialogTests(unittest.TestCase):
+    """22 Aralık: a path typed with type_text chose files for upload without the outgoing-file check."""
+
+    def _backend(self, title="Dosya Aç", app=PORTAL):
+        from unittest.mock import MagicMock
+        from yaver_linux.agent.desktop_backend import DesktopBackendAdapter
+        window = {"window_id": 7, "app_id": app, "title": title, "focused": True, "pid": 4}
+        b = DesktopBackendAdapter()
+        b.portal_input = MagicMock(active=True, presence_marker=None)
+        b.portal_session = None
+        b._let_owner_finish = lambda c: None
+        b._guard_input_target = lambda **k: ""
+        b._ensure_target_focused = lambda *a, **k: window
+        b.focused_target = lambda *a, **k: window
+        b._input_allowed = lambda: True
+        return b
+
+    def test_text_return_and_click_are_refused(self):
+        b, sent = self._backend(), []
+        for r in (b._run_portal_input(lambda p: sent.append(1), app_id=PORTAL, text="/home/x/a.png"),
+                  b.portal_press_key(key="Return", app_id=PORTAL, window_id=7)):
+            self.assertFalse(r["ok"]); self.assertIs(r["input_sent"], False)
+            self.assertIn("file_dialog_select", r["error"])
+        self.assertEqual(sent, [])
+
+    def test_escape_the_checked_tool_and_other_windows_still_work(self):
+        sent = []
+        b = self._backend()
+        b._run_portal_input(lambda p: sent.append("select"), app_id=PORTAL, file_dialog=True)
+        b.portal_press_key(key="Escape", app_id=PORTAL, window_id=7)
+        self.assertTrue(b.portal_input.send_shortcut.called)
+        b = self._backend("Belge - KWrite", "org.kde.kwrite")
+        b._run_portal_input(lambda p: sent.append("kwrite"), app_id="org.kde.kwrite")
+        self.assertEqual(sent, ["select", "kwrite"])
+
+
+class OutgoingSelectionTests(unittest.TestCase):
+    def test_the_receiving_app_decides_whether_a_file_leaves(self):
+        from yaver_linux.agent.boundaries import _outgoing_files
+        task = "Bunları açar mısın"  # says nothing about sharing
+        p = {"path": "/a/1.png", "paths": ["/a/1.png", "/b/2.png"]}
+        self.assertEqual(_outgoing_files("desktop.file_dialog_select", p, task, sends=True), ["/a/1.png", "/b/2.png"])
+        self.assertEqual(_outgoing_files("desktop.file_dialog_select", p, task), [])
+        self.assertEqual(_outgoing_files("desktop.file_dialog_select", {**p, "mode": "save"}, task, sends=True), [])
+        paste = {"path": "/a/1.png", "app_id": "brave-browser"}
+        self.assertEqual(_outgoing_files("desktop.paste_image", paste, task), ["/a/1.png"])
+        self.assertEqual(_outgoing_files("desktop.paste_image", {**paste, "app_id": "org.kde.kwrite"}, task), [])
+
+    def test_the_backend_names_the_app_behind_the_dialog(self):
+        from yaver_linux.agent.desktop_backend import DesktopBackendAdapter
+        b = DesktopBackendAdapter()
+        read = lambda: b.read_click_target("desktop.file_dialog_select", {})["sends"]
+        for app, sends in (("brave-browser", True), ("org.kde.kwrite", False)):
+            b._last_target_app = app
+            self.assertIs(read(), sends)
+        b._last_target_app = PORTAL
+        b.list_windows = lambda **k: {"ok": True, "windows": [{"app_id": "org.kde.kate"}, {"app_id": "firefox"}]}
+        self.assertTrue(read())
+        b.list_windows = lambda **k: {"ok": True, "windows": [{"app_id": "org.kde.kate"}]}
+        self.assertFalse(read())
+
+    def test_one_foreign_file_in_the_selection_asks(self):
+        from types import SimpleNamespace
+        from yaver_linux.agent.boundaries import find_boundary
+        import os, tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            shots = Path(os.path.realpath(d)) / "docs" / "screenshots"; shots.mkdir(parents=True)
+            other = Path(os.path.realpath(d)) / "ozel.png"; other.write_bytes(b"x")
+            good = [shots / "a.png", shots / "b.png"]
+            for f in good:
+                f.write_bytes(b"x")
+            task = "Reddit gönderisi hazırla; docs/screenshots klasöründen 2 ekran görüntüsü olsun"
+            ask = lambda files: find_boundary("desktop.file_dialog_select", {"paths": [str(f) for f in files]},
+                                              spec=None, verdict=SimpleNamespace(decision="allow"), instruction=task,
+                                              seen={"sends": True})
+            self.assertIsNone(ask(good))
+            self.assertEqual(ask([good[0], other]).kind, "data_transfer")
+
 
 if __name__ == "__main__":
     unittest.main()
