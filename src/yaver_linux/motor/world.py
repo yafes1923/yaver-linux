@@ -6,6 +6,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import re
+import unicodedata
+
+from .fields import FIELD_TR
 
 _FOLD = str.maketrans({"İ": "i", "I": "i", "ı": "i"})
 _NEAR = 14  # pixels: the reader places the same words a little differently each time
@@ -14,6 +17,16 @@ _NEAR = 14  # pixels: the reader places the same words a little differently each
 def fold(text: str) -> str:
     """For comparison only: one spelling for the Turkish i letters, no case, single spaces."""
     return " ".join(str(text or "").translate(_FOLD).casefold().split())
+
+
+def bare(text: str) -> str:
+    """fold() without the marks on letters: the reader sees "Kişi" as "Kiși" once and "Dūşünüyor" as "Duşünüyor" the next time."""
+    return "".join(c for c in unicodedata.normalize("NFKD", fold(text)) if not unicodedata.combining(c))
+
+
+def _key(text: str, own: str) -> str:
+    """What an element is known by. Empty fields all look the same, so their label tells them apart."""
+    return bare(f"{text} {own}" if text == FIELD_TR else text)
 
 
 @dataclass(frozen=True)
@@ -55,19 +68,21 @@ class World:
     elements: dict[int, Element] = field(default_factory=dict)
     _next: int = 1
 
-    def update(self, reading: Reading) -> None:
+    def update(self, reading: Reading, *, filled: bool = False) -> None:
+        """filled: since the last reading only words were written into its fields, so it is the same page unless little of it is left."""
         old = list(self.elements.values()) if reading.window == self.reading.window else []
-        same_page = reading.title == self.reading.title
+        same_page = reading.title == self.reading.title or self._mostly_there(reading, old, .4 if filled else .7)
         by_text: dict[str, list[Element]] = {}
         for element in old:
-            by_text.setdefault(fold(element.text), []).append(element)
+            by_text.setdefault(_key(element.text, element.own), []).append(element)
         count: dict[str, int] = {}
-        for _x, _y, text, *_ in reading.lines:
-            count[fold(text)] = count.get(fold(text), 0) + 1
+        for _x, _y, text, *more in reading.lines:
+            key = _key(text, more[2] if len(more) > 2 else "")
+            count[key] = count.get(key, 0) + 1
         now: dict[int, Element] = {}
         for x, y, text, *more in sorted(reading.lines, key=lambda line: (line[1], line[0])):
             width, note, own = (*more, *(0, "", "")[len(more):])
-            key = fold(text)
+            key = _key(text, own)
             same = by_text.get(key, [])
             known = next((e for e in same if abs(e.x - x) <= _NEAR and abs(e.y - y) <= _NEAR), None)
             if known is None and same_page and len(same) == 1 and count[key] == 1:
@@ -81,6 +96,12 @@ class World:
             now[known.number] = known
         self.reading, self.elements = reading, now
 
+    @staticmethod
+    def _mostly_there(reading: Reading, old: list[Element], share: float) -> bool:
+        """A page may only rename itself (a counter, "saved", a greeting) while its words stay."""
+        before, now = {bare(e.text) for e in old}, {bare(line[2]) for line in reading.lines}
+        return len(before) >= 5 and len(before & now) >= max(len(before), len(now)) * share
+
     def get(self, number: int) -> Element | None:
         return self.elements.get(number)
 
@@ -90,8 +111,10 @@ class World:
         if not wanted:
             return None
         whole = re.compile(rf"(?<!\w){re.escape(wanted)}(?!\w)")
+        plain = bare(text)
         for matches in ([e for e in self.elements.values() if fold(e.text) == wanted],
-                        [e for e in self.elements.values() if whole.search(fold(e.text))]):
+                        [e for e in self.elements.values() if whole.search(fold(e.text))],
+                        [e for e in self.elements.values() if plain and bare(e.text) == plain]):
             if len(matches) == 1:
                 return matches[0]
             if matches:

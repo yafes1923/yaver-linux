@@ -333,6 +333,10 @@ _SEND_BUTTON_RE = re.compile(
 _PRESS_PHRASE_RE = re.compile(
     r"(?i)(?<!\w)(?:(?:kal[ıi]c[ıi]\s+olarak\s+|(?!ta[şs][ıi]\s)\w*[ıiuü]\s+)?sil(?!\w)|delete(?:\s+(?:all|forever|permanently|account|\d+\s+\w+))?(?!\w)|"
     r"[çc][öo]p[üu]?\w*\s+bo[şs]alt(?!\w)|empty\s+(?:trash|bin)(?!\w)|sat[ıi]n\s+al(?!\w)|[öo]deme\s+yap(?!\w)|sipari[şs]i?\s+(?:ver|onayla|tamamla)(?!\w)|(?:buy|pay)\s+now(?!\w))")
+# Of these one word alone says nothing ("Kayıt" of "Kayıt ol").
+_FORM_PHRASE_RE = re.compile(
+    r"(?i)(?<!\w)(?:(?:kay[ıi]t|[üu]ye|abone)\s+ol|sign\s+up|ba[şs]vuruyu\s+tamamla|formu\s+(?:onayla|tamamla|bitir)|yorum\s+yap|"
+    r"(?:submit|post|reply|comment)\s+(?:now|reply|comment|form|post))(?!\w)")
 _EDITOR_SUBMIT_RE = re.compile(r"(?i)\bkonu\w*\s+(?:a[çc]|olu[şs]tur)(?!\w)|\bcevap\s+yaz\b")
 
 
@@ -386,7 +390,7 @@ def text_at_point(items: list[dict[str, Any]], x: float, y: float, *, editor: bo
         if button and len(line.split()) > 6:
             return ""
         step = (max(xs) - min(xs)) / len(line)
-        for rule in (PUBLISH_TEXT_RE, _EDITOR_SUBMIT_RE, _PRESS_PHRASE_RE) if editor else (PUBLISH_TEXT_RE, _PRESS_PHRASE_RE):
+        for rule in (PUBLISH_TEXT_RE, *((_EDITOR_SUBMIT_RE,) if editor else ()), _PRESS_PHRASE_RE, _FORM_PHRASE_RE):
             for m in rule.finditer(line):
                 if min(xs) + m.start() * step - 14 <= x <= min(xs) + m.end() * step + 14:
                     return line.strip() if rule is _PRESS_PHRASE_RE and _CLEARS_FIELD_RE.fullmatch(line) else m.group(0)
@@ -404,8 +408,10 @@ _OPENS_ANSWER_RE = re.compile(r"(?i)\s*(?:reply|comment|yan[ıi]tla|cevapla|yoru
 _COMPLETES_FORM_RE = re.compile(
     r"(?i)\s*(?:formu\s+)?(?:onayla|tamamla|bitir|ba[şs]vur(?:uyu\s+tamamla)?|kay[ıi]t\s+ol|kaydol|[üu]ye\s+ol|abone\s+ol|confirm|finish|complete|"
     r"apply|register|sign\s*up|subscribe|join)\s*[.…!]*\s*")
+# "Tamamla" and "bitir" end any task ("yazıyı tamamla"); they ask for this only when said of the form, the sign-up or its button.
 _ASKS_TO_SEND_RE = re.compile(
-    r"(?i)\b(?:g[öo]nder|ilet(?!i)|yolla|onayla|tamamla|bitir|ba[şs]vur|kay[ıi]t\s+ol|kaydol|[üu]ye\s+ol|abone\s+ol|submit|send|register|sign\s*up|subscribe|confirm)\w*")
+    r"(?i)\b(?:(?:g[öo]nder|ilet(?!i)|yolla|ba[şs]vur(?!u)|kay[ıi]t\s+ol|kaydol|[üu]ye\s+ol|abone\s+ol|submit|send|register|sign\s*up|subscribe|confirm)\w*|"
+    r"(?:form|kay[ıi]t|kayd|ba[şs]vuru|[üu]yeli|aboneli|d[üu][ğg]me|buton)\w*,?(?:\s+[^\s.;!?]+){0,3}\s+(?:onayla|tamamla|bitir)\w*)")
 _AGREES_RE = re.compile(
     r"(?i)\s*(?:evet|tamam|onayla|onayl[ıi]yorum|devam(?:\s+et)?|kabul(?:\s+et)?|eminim|ok|okay|yes|confirm|continue|proceed|accept|agree|i\s+agree)\s*[.…!]*\s*")
 _QUESTION_RE = re.compile(r"(?i)\?|(?<!\w)m[ıiuü](?:s[ıi]n[ıi]z|s[ıi]n)?(?!\w)|\bemin\s+m|\bare\s+you\s+sure")
@@ -455,13 +461,14 @@ def _typed_boundary(seen: dict[str, Any], now: str) -> Boundary | None:
     """A page that holds what Yaver wrote: the button that hands it over, whatever the page is called."""
     from .policy import _SOCIAL_PROHIBITION_RE
 
-    label = visible_text(seen.get("label"))
-    if not seen.get("typed") and not (seen.get("typed_before") and not _OPENS_ANSWER_RE.fullmatch(label)):
-        return None
-    if _HANDS_OVER_RE.fullmatch(label):
-        return Boundary("publish", f"“{label.strip()}” sayfaya yazılanı gönderir; onayın gerekiyor.")
-    if _COMPLETES_FORM_RE.fullmatch(label) and (not _ASKS_TO_SEND_RE.search(now) or _SOCIAL_PROHIBITION_RE.search(now)):
-        return Boundary("data_transfer", f"“{label.strip()}” doldurulan formu gönderir; onayın gerekiyor.")
+    # named: what the caller presses it as. The reader may miss a letter or a word; either name is enough to ask.
+    for label in (visible_text(seen.get("label")), visible_text(seen.get("named"))):
+        if not seen.get("typed") and not (seen.get("typed_before") and not _OPENS_ANSWER_RE.fullmatch(label)):
+            continue
+        if _HANDS_OVER_RE.fullmatch(label):
+            return Boundary("publish", f"“{label.strip()}” sayfaya yazılanı gönderir; onayın gerekiyor.")
+        if _COMPLETES_FORM_RE.fullmatch(label) and (not _ASKS_TO_SEND_RE.search(now) or _SOCIAL_PROHIBITION_RE.search(now)):
+            return Boundary("data_transfer", f"“{label.strip()}” doldurulan formu gönderir; onayın gerekiyor.")
     return None
 
 
@@ -685,7 +692,7 @@ def find_boundary(
     if seen:
         if cap.startswith("browser."):
             p = {**p, "label": f"{p.get('label') or ''} {seen.get('label') or ''} {'submit' if seen.get('submits') else ''}".strip()}
-        found = _seen_boundary(seen, instruction)
+        found = _seen_boundary({**seen, "named": p.get("target_text") or p.get("name") or p.get("purpose") or ""}, instruction)
         if found is not None:
             return found
     if cap in ("desktop.click", "desktop.perform_action", "interaction.click_control", "interaction.click_ref"):

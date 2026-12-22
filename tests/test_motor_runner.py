@@ -127,6 +127,50 @@ class WorldTest(unittest.TestCase):
         self.assertIsNone(world.get(section))
         self.assertEqual(world.get(search).text, "Ara")
 
+    def test_a_page_that_only_renames_itself_keeps_its_numbers(self):
+        form = [(100, 40, "Etkinlik kaydı"), (100, 80, "Ad"), (100, 120, "Şehir"), (100, 160, "Kayıt ol"), (300, 20, "Yardım"), (400, 20, "Ana sayfa")]
+        world = World()
+        world.update(page("Etkinlik kaydı", *form))
+        button = world.find("Kayıt ol").number
+        world.update(page("Hoş geldin", *[(x, y + 60, text) for x, y, text in form]))
+        self.assertEqual(world.get(button).y, 220)
+        # Another page that shares only its menu is another page.
+        world.update(page("Hesap", (300, 20, "Yardım"), (400, 20, "Ana sayfa"), (100, 500, "Kayıt ol"), (100, 90, "Parola"), (100, 130, "Silinecekler")))
+        self.assertIsNone(world.get(button))
+
+    def test_filling_in_a_form_leaves_it_the_same_page(self):
+        world, before = World(), page("Kayıt", (100, 40, "Etkinlik"), (300, 20, "Çerez uyarısı"), (100, 80, "Ad"), (100, 100, "▭ boş alan"),
+                                      (100, 120, "Şehir"), (100, 160, "Kayıt ol"))
+        after = page("Hoş geldin", (100, 10, "Etkinlik"), (100, 50, "Ad"), (100, 70, "Deneme"), (100, 90, "Şehir"), (100, 130, "Kayıt ol"))
+        for filled in (True, False):
+            world.update(before)
+            button = world.find("Kayıt ol").number
+            world.update(after, filled=filled)
+            self.assertEqual(world.get(button) is not None, filled)
+            world = World()
+
+    def test_empty_fields_are_told_apart_by_their_label(self):
+        def form(down):
+            return page("Kayıt", (100, 80 + down, "Ad"), (200, 100 + down, "▭ boş alan", 180, "", "Ad"),
+                        (100, 140 + down, "Şehir"), (200, 160 + down, "▭ boş alan", 180, "", "Şehir"))
+        world = World()
+        world.update(form(50))
+        city = next(n for n, e in world.elements.items() if e.own == "Şehir" and e.text != "Şehir")
+        world.update(form(0))  # a bar above closed
+        self.assertEqual((world.get(city).y, world.get(city).own), (160, "Şehir"))
+
+    def test_marks_the_reader_misses_do_not_hide_a_name(self):
+        world = World()
+        world.update(page("L", (10, 10, "Kiși ekle"), (10, 50, "Dūşünüyor"), (10, 90, "Kayit ol")))
+        number = world.find("Kişi ekle").number
+        self.assertEqual(world.find("Kayıt ol").text, "Kayit ol")
+        world.update(page("L", (10, 200, "Kişi ekle"), (10, 50, "Duşünüyor"), (10, 90, "Kayıt ol")))
+        self.assertEqual(world.get(number).y, 200)
+        world.update(page("L", (10, 10, "Açı"), (10, 50, "Acı")))
+        self.assertEqual(world.find("Acı").y, 50)  # the exact spelling comes first
+        with self.assertRaises(Ambiguous):
+            world.find("Āci")  # fits neither exactly, both without marks
+
     def test_a_number_is_never_reused(self):
         world = World()
         world.update(HOME)

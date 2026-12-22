@@ -87,6 +87,20 @@ class ReadingTests(unittest.TestCase):
             self.assertLess(max(w * h for w, h in b.read_sizes[1:]), W * H * 0.2)
             self.assertEqual(got, Fake(b.image).lines())
 
+    def test_a_line_overlooked_in_a_small_part_is_kept_while_its_pixels_are_the_same(self):
+        class Overlooks(Fake):
+            def recognise(self, data, **k):
+                got = super().recognise(data, **k)
+                if len(self.read_sizes) > 1:
+                    got["items"] = [i for i in got["items"] if i["text"] != "w93"]  # the button below the field
+                return got
+        b = Overlooks(screen((50, 50, 60), (50, 330, 96)))
+        self.assertIn("w93", [text for text, *_ in b.lines()])
+        b.image = screen((50, 50, 60), (50, 300, 120), (50, 330, 96))  # words came right above it
+        self.assertEqual([text for text, *_ in b.lines()].count("w93"), 1)
+        b.image = screen((50, 50, 60), (50, 300, 120))  # and one that really went is gone
+        self.assertNotIn("w93", [text for text, *_ in b.lines()])
+
     def test_a_scrolled_page_is_moved_not_read_again(self):
         page = [(260 + 7 * i % 90, 20 + 34 * i, 60 + 24 * (i % 7)) for i in range(40)]
         side = [(20, 100 + 30 * i, 36) for i in range(5)]  # a menu that stays

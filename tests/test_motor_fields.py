@@ -31,6 +31,12 @@ class FieldsTest(unittest.TestCase):
         frame(picture, 40, 100, 600, 34, 190, 255)
         self.assertEqual(empty_boxes(picture, [(50, 108, 90, 18)]), [])
 
+    def test_a_label_that_touches_the_border_does_not_hide_the_field(self):
+        picture = sheet()
+        frame(picture, 40, 100, 185, 21, 110, 240)
+        self.assertEqual(len(empty_boxes(picture, [(40, 78, 55, 25)])), 1)  # "Şehir" right above it
+        self.assertEqual(empty_boxes(picture, [(46, 98, 90, 20)]), [])  # written in it, a little high
+
     def test_a_picture_and_loose_lines_are_not_fields(self):
         picture = sheet()
         picture[100, 40:640] = 100

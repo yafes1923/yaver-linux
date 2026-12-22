@@ -4566,7 +4566,7 @@ class DesktopBackendAdapter:
         from PySide6.QtCore import QBuffer, QIODevice
         from PySide6.QtGui import QImage
         from .ocr import extract_text_from_png
-        from .screen_diff import gray, reusable
+        from .screen_diff import gray, reusable, still_there
         frame = self._acquire_authorized_raw_frame(fresh=True, cancel_event=cancel_event)
         image = QImage.fromData(frame["raw_bytes"]) if frame.get("ok") else QImage()
         bounds, size = window.get("bounds") or {}, frame.get("logical_size")
@@ -4610,6 +4610,7 @@ class DesktopBackendAdapter:
                 fresh = [read(part) for part in kept[1]]
                 if None not in fresh:
                     look.items = kept[0] + [item for lines in fresh for item in lines]
+                    look.items += still_there(old.frame[cut], look.frame[cut], old.items, look.items)
         if look.items is None:
             look.items = read((0, 0, crop[2], crop[3]))
         if look.items is None:

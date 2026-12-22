@@ -89,6 +89,24 @@ def reusable(old: np.ndarray, new: np.ndarray, items: list[dict]) -> tuple[list[
     return [item for item in known if not any(_meets(box_of(item), part) for part in parts)], parts
 
 
+def still_there(old: np.ndarray, new: np.ndarray, items: list[dict], found: list[dict]) -> list[dict]:
+    """Lines of the old frame that a second reading of their part missed. The reader overlooks a word in a small picture now and
+    then; where no pixel changed, the words did not either."""
+    taken = [box for item in found if (box := box_of(item))]
+    kept = []
+    for item in items:
+        left, top, right, bottom = box_of(item) or (0, 0, 0, 0)
+        # Without its rim: the box of a line reaches a little into the frame of a field next to it.
+        inner = np.s_[top + 3:bottom - 3, left + 3:right - 3]
+        if right - left < 10 or bottom - top < 10 or old.shape != new.shape or old[inner].size == 0:
+            continue
+        if any(_meets((left, top, right, bottom), box, -4) for box in taken):
+            continue
+        if (np.abs(old[inner].astype(np.int16) - new[inner]) <= 12).all():
+            kept.append(item)
+    return kept
+
+
 def changed_regions(old: np.ndarray, new: np.ndarray, lines: list[tuple[int, int, int, int]], *, max_share: float = 0.45,
                     max_regions: int = 6, differs: np.ndarray | None = None) -> list[tuple[int, int, int, int]] | None:
     """Parts to read again, each holding every known line it touches. [] = same picture; None = read all of it."""

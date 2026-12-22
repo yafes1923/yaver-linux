@@ -4,7 +4,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 import unittest
 
-from yaver_linux.agent.boundaries import _pressed_boundary, _seen_boundary, _unasked_personal_data, find_boundary, visible_text
+from yaver_linux.agent.boundaries import _pressed_boundary, _seen_boundary, _unasked_personal_data, find_boundary, text_at_point, visible_text
 from yaver_linux.agent.contracts import RiskLevel
 
 
@@ -31,6 +31,10 @@ class PageHoldsOurTextTest(unittest.TestCase):
     def test_the_users_own_order_is_enough_for_a_form(self):
         self.assertIsNone(_seen_boundary({"label": "Onayla", "typed": True}, "formu doldur ve onayla"))
         self.assertIsNotNone(_seen_boundary({"label": "Onayla", "typed": True}, "formu doldur, onayla ama gönderme"))
+        for asked in ("adı yaz, sayfanın sonundaki düğmeyle işi tamamla", "kaydı tamamla", "başvur", "formu doldur, sonra onayla"):
+            self.assertIsNone(_seen_boundary({"label": "Kayıt ol", "typed": True}, asked), asked)
+        for asked in ("adı ve şehri yaz, görevi bitir", "yazıyı tamamla", "başvuru sayfasına adımı yaz"):
+            self.assertIsNotNone(_seen_boundary({"label": "Kayıt ol", "typed": True}, asked), asked)
 
 
 class QuestionTest(unittest.TestCase):
@@ -95,6 +99,21 @@ class PersonalDataTest(unittest.TestCase):
         self.assertTrue(judge("https://ornek.com/k?e=deneme%40ornek.com"))
         self.assertFalse(judge("https://ornek.com/k?e=deneme%40ornek.com", "deneme@ornek.com ile aç"))
         self.assertFalse(judge("https://ornek.com/urun/5321112233?id=5321112233&t=10000000146"))
+
+    def test_a_form_button_of_two_words_is_read_whole(self):
+        """What the gate gets is what text_at_point makes of the reader's line, not the name a test hands it."""
+        def judge(line, x, asked="adımı yaz ve en alttaki düğmeye bas", **p):
+            box = [[0, 0], [10 * len(line), 0], [10 * len(line), 20], [0, 20]]
+            seen = {"label": text_at_point([{"text": line, "box": box}], x, 10), "typed": True}
+            return find_boundary("desktop.click", {"x": x, "y": 10, **p}, spec=SimpleNamespace(risk=RiskLevel.LOW),
+                                 verdict=SimpleNamespace(decision="allow", category=""), instruction=asked, seen=seen)
+        for line in ("Kayit ol", "Kayıt ol", "Üye ol", "Sign up", "Başvuruyu tamamla", "Post reply"):
+            for x in (5, 10 * len(line) - 5):
+                self.assertIsNotNone(judge(line, x), (line, x))
+        self.assertIsNotNone(judge("Giris yap Kayit ol", 150))
+        self.assertIsNotNone(judge("Kay", 15, purpose="Kayıt ol"))  # half read: the name it is pressed as counts too
+        self.assertIsNone(judge("Kayit ol", 40, "adımı yaz ve kayıt ol"))
+        self.assertIsNone(judge("Kayıt bilgileri", 20))
 
     def test_the_gate_uses_it(self):
         spec = SimpleNamespace(risk=RiskLevel.LOW, name="desktop.type_text")

@@ -162,6 +162,7 @@ class Runner:
         self.desk, self.world, self.say, self.clock = desk, world or World(), say, clock
         self.tour, self.tell = tour, tell  # tell: into the chat and the voice, at once
         self._stale = True  # the screen may differ from the last reading
+        self._form: bool | None = None  # since that reading: nothing done, only fields filled in (True), or anything else (False)
         self._read_at: Any = None  # the screen as it was when it was read
         self._idle = 0
         self.ways, self._pressed = ways, None  # (reading, words) of the last click, until the next page is seen
@@ -187,8 +188,8 @@ class Runner:
     def look(self) -> World:
         before, words = self.world.reading, self.world.words(1200)
         self._read_at = self.desk.mark()
-        self.world.update(self.desk.read())
-        self._stale, self.front = False, None
+        self.world.update(self.desk.read(), filled=self._form is True)
+        self._stale, self.front, self._form = False, None, None
         if before.lines and before.title != self.world.reading.title:
             self.pages.pop(before.title, None)
             self.pages[before.title] = words
@@ -255,6 +256,7 @@ class Runner:
                 self.refusals.append(f"{params.get('purpose') or capability}: {text[:200]}")
                 self.picture = False
             raise _Failed(text[:300] or "işlem yapılamadı")
+        self._form = self._form is not False and capability == "desktop.type_text" and "\n" not in params["text"]
         return text
 
     @staticmethod
@@ -405,7 +407,10 @@ class Runner:
         now = self.front or self.world.reading
         self._left = now.title
         words = place.get("purpose", "") if isinstance(step.target, int) or step.point else str(step.target)
+        form = self._form
         self._act("desktop.click", {**place, **self._place()})
+        if not step.point and element.text == FIELD_TR:
+            self._form = form  # into an empty field: still the same page
         if self.ways and place.get("purpose"):
             self._pressed = now, words
         self._remember(now, words, None if step.point or icon else (place["x"], place["y"]))

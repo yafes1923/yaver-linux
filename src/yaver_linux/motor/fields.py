@@ -48,7 +48,8 @@ def empty_boxes(picture, words: list[tuple[int, int, int, int]], limit: int = 12
             break  # the next border below with these ends closes this box, whatever is in it
     out: list[tuple[int, int, int, int]] = []
     for x, y, w, h in boxes:
-        if any(x < wx + ww and wx < x + w and y < wy + wh and wy < y + h for wx, wy, ww, wh in words):
+        # In it, not only at its border: the tail of the "Ş" above a field reaches a pixel or two into it.
+        if any(x < wx + ww and wx < x + w and min(y + h, wy + wh) - max(y, wy) > min(wh, h) / 3 for wx, wy, ww, wh in words):
             continue
         if all(abs(x - o[0]) > _NEAR or abs(y - o[1]) > _NEAR for o in out):
             out.append((x, y, w, h))
