@@ -64,8 +64,7 @@ def pilot_for(runtime, request, token: int) -> Pilot | None:
         return None
     if not request.allow_screen_tools or request.scope != "chat" or (request.image_urls and not request.own_picture):
         return None
-    portal = getattr(getattr(agent, "desktop_backend", None), "portal_session", None)
-    if not (getattr(portal, "active", False) and getattr(portal, "control_active", False)):
+    if getattr(getattr(agent, "desktop_backend", None), "portal_session", None) is None:
         return None
     return Pilot(runtime, request, token) if wants(request.raw_user_query or request.user_text) else None
 

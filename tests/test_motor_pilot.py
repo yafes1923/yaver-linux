@@ -1,3 +1,4 @@
+import contextlib
 import threading
 import types
 import unittest
@@ -30,7 +31,7 @@ class RouteTest(unittest.TestCase):
     def test_it_needs_the_setting_the_mode_and_the_permission(self):
         self.assertIsNotNone(pilot_for(runtime(), turn(), 1))
         self.assertIsNone(pilot_for(runtime("v1"), turn(), 1))
-        self.assertIsNone(pilot_for(runtime(active=False), turn(), 1))
+        self.assertIsNotNone(pilot_for(runtime(active=False), turn(), 1))  # sharing starts with the first step
         for more in ({"mode": Mode.ADVICE}, {"allow_screen_tools": False}, {"scope": "attachment"}, {"image_urls": ("data:x",)}):
             self.assertIsNone(pilot_for(runtime(), turn(**more), 1), more)
 
@@ -43,6 +44,36 @@ class RouteTest(unittest.TestCase):
         text = handover(Result("failed", "düğme yok", steps=["click 4 -> ekran değişti"]))
         self.assertIn("click 4", text)
         self.assertIn("düğme yok", text)
+
+
+class ShareTest(unittest.TestCase):
+    def desk(self, active, allowed=True):
+        from yaver_linux.motor.desk import GateDesk
+        portal = types.SimpleNamespace(active=active, control_active=active)
+        calls = []
+
+        class Gate:
+            def call_tool(self, name, params, turn_token):
+                calls.append(name)
+                if name == "desktop.screen_share_start":
+                    portal.active = portal.control_active = allowed
+                    return {"isError": not allowed, "content": [{"type": "text", "text": "" if allowed else "KDE izni yok"}]}
+                return {"content": []}
+        backend = types.SimpleNamespace(portal_session=portal, _user_words=0, without_after_image=contextlib.nullcontext)
+        return GateDesk(backend, Gate(), 1), calls
+
+    def test_sharing_starts_once_and_with_the_first_step(self):
+        desk, calls = self.desk(False)
+        self.assertEqual(calls, [])
+        desk.act("desktop.activate_window", {"window_id": 3})
+        desk.act("desktop.press_key", {"key": "Return"})
+        self.assertEqual(calls, ["desktop.screen_share_start", "desktop.activate_window", "desktop.press_key"])
+
+    def test_without_the_permission_nothing_is_sent(self):
+        desk, calls = self.desk(False, allowed=False)
+        self.assertEqual(desk.act("desktop.click", {"x": 1, "y": 1}), (False, "KDE izni yok"))
+        self.assertIsNone(desk.picture())
+        self.assertNotIn("desktop.click", calls)
 
 
 class TurnTest(unittest.TestCase):

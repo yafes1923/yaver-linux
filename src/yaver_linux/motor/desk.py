@@ -142,12 +142,25 @@ class GateDesk:
         finally:
             self._timed("act", started)
 
-    def act(self, capability: str, params: dict[str, Any]) -> tuple[bool, str]:
-        result = self._call(capability, params)
+    def _share(self) -> tuple[bool, str]:
+        """Screen sharing starts with the first step that needs it, through the gate; a task without the screen never starts it."""
+        portal = self.backend.portal_session
+        if getattr(portal, "active", False) and getattr(portal, "control_active", False):
+            return True, ""
+        return self._said(self._call("desktop.screen_share_start", {}))
+
+    @staticmethod
+    def _said(result: dict[str, Any]) -> tuple[bool, str]:
         text = "\n".join(str(c.get("text") or "") for c in result.get("content") or [] if c.get("type") == "text")
         return not (result.get("isError") or result.get("ok") is False), text or str(result.get("error") or "")
 
+    def act(self, capability: str, params: dict[str, Any]) -> tuple[bool, str]:
+        shared, why = self._share()
+        return self._said(self._call(capability, params)) if shared else (False, why)
+
     def picture(self) -> tuple[str, str] | None:
+        if not self._share()[0]:
+            return None
         result = self._call("desktop.capture_screen", {})
         return next(((c["mimeType"], c["data"]) for c in result.get("content") or [] if c.get("type") == "image"), None)
 
