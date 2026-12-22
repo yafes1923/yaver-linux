@@ -121,9 +121,12 @@ Dizüstündeki süreleri ana bilgisayarın ölçümleriyle karşılaştırma. Ya
 | Fiziksel ses, konuşurken sözünü kesme ve hoparlör yankısı denenmedi | sahibin denemesi gerekiyor | `src/yaver_linux/audio` |
 | Öğrenmenin işi hızlandırdığı kanıtlanamadı. Eski "%132,9 daha yavaş" değeri farklı büyüklükteki işlerin karşılaştırılmasından geliyordu; artık gösterilmiyor | ölçüm bekliyor | `learning/store.py::compute_measurable_impact` |
 | Uyandırma sözü testi ara sıra düşüyor (9 koşuda 1); üretilen ses her koşuda biraz farklı | açık, test değiştirilmedi | `tests/test_strategic_improvements.py` |
+| `test_chat_repair` yük altında ara sıra düşüyor (22 Aralık öncesi kodda da 40 koşuda 11); Qt'nin kapanış uyarısı | açık, sohbeti etkilemiyor | `tests/test_chat_repair.py` |
 | `desktop.run_batch` 6'dan fazla ardışık tuşta kesilebiliyor | açık | `agent/desktop_backend.py` |
 | Ekran paylaşımı başlarken KDE portalı çökerse izin yeniden sorulabilir; gerçek çökme denenmedi | açık | `actions/screen_restore.py` |
 | ChatGPT isteği kabul edip hiç yanıt vermezse 25 sn sonra bir kez yeniden gönderilir; gerçek bir sessizlikte yeniden görülmedi | birim testli | `providers/codex.py::_retry_silent_turn` |
+| Pano sahipliği kurulamayan masaüstlerinde (yedek `wl-copy` yolu) geç okuyan bir pencere, yapıştırma yerine eski pano içeriğini alabilir | açık; KDE Plasma'daki asıl yol etkilenmiyor | `agent/portal_input.py` |
+| Araç sayısını yarıya indiren gerçek bir öğrenme kazanımı da "farklı büyüklükte iş" sayılıp istatistiğe girmeyebilir | bilinçli olarak temkinli | `learning/store.py` |
 | Muhafız, gece 00:00'daki sistem denetimini (`shadow.service`) uyarı olarak gösteriyor; Yaver artık olası kaynağı açıklıyor, uyarı kapanmıyor | sahibin kararı | `app_context.py`, `agent/guardian.py` |
 
 ### Sıra önerisi
