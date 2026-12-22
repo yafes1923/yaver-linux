@@ -4342,12 +4342,12 @@ class DesktopBackendAdapter:
         return result
 
     @staticmethod
-    def _in_tab_strip(bounds: Any, y: float, screen: Any, monitor_pos: Any = None) -> bool:
+    def _in_tab_strip(bounds: Any, y: float, screen: Any, monitor_pos: Any = None, deep: int = 40) -> bool:
         """Title bar and tabs of a normal window. A full screen page starts at the top edge, so it has no such strip."""
         if not isinstance(bounds, dict) or not bounds.get("height"):
             return False
         top = float(bounds.get("y") or 0) - float((monitor_pos or (0, 0))[1])
-        return float(bounds["height"]) < float(screen[1]) and top <= y <= top + 40
+        return float(bounds["height"]) < float(screen[1]) and top <= y <= top + deep
 
     def read_click_target(self, capability: str, params: dict[str, Any]) -> dict[str, Any]:
         """The words under a click; in an app without web pages only the control itself is named (`_read_local_control`)."""
@@ -4410,26 +4410,64 @@ class DesktopBackendAdapter:
         items = read.get("items") or []
         label = text_at_point(items, lx * sx - x0, ly * sy - y0, editor=editor)
         ours = self._written_there(window)
+        if not ours["typed_before"] and self._typed_text.get(window.get("window_id") or 0):
+            ours["typed_before"] = self._our_text_in_view(window)
         if ours["typed"] or ours["typed_before"]:
-            ours["button"] = self._on_a_button(frame["raw_bytes"], items, lx * sx, ly * sy, x0, y0)
+            bare = ours["typed"] and not self._in_tab_strip(window.get("bounds"), ly, size, frame.get("monitor_pos"), deep=76)
+            ours["button"] = self._on_a_button(frame["raw_bytes"], items, lx * sx, ly * sy, x0, y0, bare=bare, written=self._typed_text.get(
+                window.get("window_id") or 0, ""), named=lambda: self._told_name(window, lx, ly))
         return {"label": label, "editor": editor, **ours,
                 **self._question_around(frame["raw_bytes"], items, label, lx, ly, sx, sy, x0, y0)}
 
+    _hint_read: tuple = (0, 0, 0, "", 0.0)
+
+    def note_hint(self, window_id: int, x: int, y: int, name: str) -> None:
+        """The words that appeared when the host rested the pointer on a sign."""
+        self._hint_read = (window_id, x, y, name, time.monotonic())
+
+    def _told_name(self, window: dict[str, Any], x: float, y: float) -> str:
+        """What a sign without words is called, by the program itself or by its hint. Never by the model."""
+        wid, hx, hy, name, when = self._hint_read
+        if name and wid == window.get("window_id") and abs(hx - x) <= 6 and abs(hy - y) <= 6 and time.monotonic() - when < 20:
+            return name
+        bounds, (left, top) = window.get("bounds") or {}, getattr(self.portal_input, "_stream_position", None) or (0, 0)
+        try:
+            return str(self.atspi_bridge.label_at(
+                str(window.get("app_id") or window.get("wm_class") or ""), str(window.get("title") or ""), int(x + left - bounds["x"]),
+                int(y + top - bounds["y"]), frame=(int(bounds["width"]), int(bounds["height"]))) or "")
+        except Exception:
+            return ""
+
+    def _our_text_in_view(self, window: dict[str, Any]) -> bool:
+        """What Yaver wrote still stands in this window, however the page calls itself by now and however long ago it was."""
+        written = {t for line in self._typed_text.get(window.get("window_id") or 0, "").splitlines() if len(t := line.strip().casefold()) >= 3}
+        try:
+            shown = [" ".join(str(i.get("text") or "").casefold().split()) for i in self._read_window(window)[0]]
+        except Exception:
+            return False
+        return any(line == t or len(line) >= 10 and line in t or len(t) >= 10 and t in line for line in shown for t in written)
+
     @staticmethod
-    def _on_a_button(raw: bytes, items, x: float, y: float, x0: int, y0: int) -> str:
-        """The whole name of the button at this point, "" when the words there are not drawn as one. Not told by any name, so it holds in every language."""
+    def _on_a_button(raw: bytes, items, x: float, y: float, x0: int, y0: int, *, bare: bool = False, written: str = "", named=lambda: "") -> str:
+        """The whole name of the button at this point, "" when nothing there is one. Not told by any name, so it holds in every language.
+        `bare`: words without a surface and signs count too, unless they belong to a field."""
         from PySide6.QtGui import QImage
+        from ..motor.fields import belongs_to_form, sign_at
         from .screen_diff import box_of, gray, looks_pressable
 
         image = QImage.fromData(raw)
-        left, top = 0, max(0, y0 - 60)  # the whole width: a button can be as wide as its page
-        part = gray(image.copy(left, top, image.width(), min(image.height() - top, 220)))
+        left, top = 0, 0 if bare else max(0, y0 - 60)  # the whole width: a button can be as wide as its page
+        part = gray(image.copy(left, top, image.width(), min(image.height() - top, image.height() if bare else 220)))
         for item in items:
             box = box_of(item)
             if box and box[0] - 14 <= x - x0 <= box[2] + 14 and box[1] - 10 <= y - y0 <= box[3] + 10:
-                return str(item.get("text") or "") if looks_pressable(
-                    part, (box[0] + x0 - left, box[1] + y0 - top, box[2] + x0 - left, box[3] + y0 - top)) else ""
-        return ""
+                text, place = str(item.get("text") or "").strip(), (box[0] + x0 - left, box[1] + y0 - top, box[2] + x0 - left, box[3] + y0 - top)
+                if looks_pressable(part, place):
+                    return text
+                running = len(text.split()) > 4 or len(text) > 40 or text[-1:] in (":", "?")
+                own = " ".join(text.casefold().split()) in " ".join(written.casefold().split())
+                return "" if not bare or running or own or belongs_to_form(part, place) else text
+        return (named() or "Yazısız simge") if bare and sign_at(part, int(x) - left, int(y) - top) else ""
 
     def _written_there(self, window: dict[str, Any]) -> dict[str, bool]:
         """What a button in this window could hand over. Every way of pressing has to bring this to the gate."""
@@ -4573,7 +4611,22 @@ class DesktopBackendAdapter:
             read = extract_text_from_png(click["frame"], crop_box=(x0, y0, 2 * wide, 2 * high), return_details=True)
             self._entry_where = where
             self._entry_kind = field_kind(read.get("items") or [], click["x"] - x0, click["y"] - y0)
+            if self._entry_kind == "message" and self._one_line_field(click):
+                self._entry_kind = ""  # "Açıklama" beside a field one line high: Enter sends the form there
         return self._entry_kind
+
+    @staticmethod
+    def _one_line_field(click: dict[str, Any]) -> bool:
+        from PySide6.QtGui import QImage
+        from ..motor.fields import field_at
+        from .screen_diff import gray
+
+        image = QImage.fromData(click["frame"])
+        if image.isNull():
+            return False
+        top = max(0, int(click["y"] - 80 * click["scale"]))
+        box = field_at(gray(image.copy(0, top, image.width(), int(160 * click["scale"]))), int(click["x"]), int(click["y"]) - top)
+        return box is not None and box[3] <= 56 * click["scale"]
 
     def _title_in_a_lookup(self, app: str, window_id: int | None) -> str:
         """Why this text must not be typed, or "". A request that only looks something up starts no new post."""

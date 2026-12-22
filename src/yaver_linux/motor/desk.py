@@ -234,7 +234,10 @@ class GateDesk:
             return ""
         after = [(line[1], line[2]) for line in self.glance(front, x, y, 420, 150)]
         self.backend._shown = seen  # the press is still compared with what was there before the pointer came
-        return hint_in(before, after, y)
+        hint = hint_in(before, after, y)
+        if hint:
+            self.backend.note_hint(now.window, x, y, hint)  # the gate asks for the name of a sign, and only the host may tell it
+        return hint
 
     def _spoken(self) -> bool:
         """The voice is still busy with it."""
