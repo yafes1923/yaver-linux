@@ -34,6 +34,12 @@ class ProgramTest(unittest.TestCase):
     def test_quotation_marks_inside_a_text(self):
         self.assertEqual(parse_line('done "O "tamam" dedi"').text, 'O "tamam" dedi')
 
+    def test_a_full_stop_behind_the_quotes(self):
+        self.assertEqual([parse_line(line).text for line in ('done "Bitti".', 'say "Konu: "Sanal ortam"".')], ["Bitti", 'Konu: "Sanal ortam"'])
+        for line in ('click "Gönder".', 'type "abc".', 'done "Bitti" 3'):
+            with self.subTest(line), self.assertRaises(ProgramError):
+                parse_line(line)
+
     def test_refusals(self):
         for line in ('rm -rf /', 'click', 'click 1 2', 'type 3 Linux', 'key ctrl+alt+rm', 'open', 'type 3 "yarım',
                      'wait "x" çok', 'scroll sideways', 'look 3'):

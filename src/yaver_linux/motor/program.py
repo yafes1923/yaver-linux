@@ -208,7 +208,7 @@ def parse_line(line: str) -> Step | None:
         return Step(verb)
     if verb in ("say", "note", "ask", "done"):
         text, after = _quoted(rest) if rest.startswith('"') else (rest, "")
-        _nothing_after(after)
+        _nothing_after("" if after == "." else after)  # a full stop behind the quotes: words for the user, nothing that is done
         if not text.strip():
             raise ProgramError("metin boş")
         return Step(verb, text=text.strip()[:MAX_TEXT])
