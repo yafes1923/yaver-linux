@@ -4352,6 +4352,8 @@ class DesktopBackendAdapter:
                 window = self.focused_target(app, fresh=True, window_id=window_id) or {}
             places = self._find_text_rects(window, name, cancel_event) if window.get("window_id") else []
             if len(places) == 1:
+                # Found in this tab, so this is the tab the next step means: a click of our own may have loaded another page.
+                self.record_observed_window_title(window)
                 pixels = self._seen_pixels(places[0]) if self._seen_pixels else None
                 self._located = {"key": (name, app_id, window_id), "t": time.monotonic(), "rect": places[0], "window": window, "pixels": pixels}
                 return {"ok": True, "rect": places[0], "window": window}
@@ -6144,7 +6146,10 @@ class DesktopBackendAdapter:
                     continue
                 verdict = assess_step_constitution(cap_name, args, mode=Mode.ROOT)
                 if verdict.decision == "allow" and action == "click" and args.get("target_text"):
-                    # The step before may have opened what this one clicks: it starts when the text is there.
+                    # The step before may have opened what this one clicks: it starts when the text is there, and never on
+                    # the picture from before that step, where the same words can stand at another place.
+                    if idx and str(steps[idx - 1].get("action") or "") in ("click", "press_key", "perform_action"):
+                        self._settle_after_input(cancel_event)
                     args = self.click_target(args, wait_ms=int(args.get("timeout_ms") or 4000), cancel_event=cancel_event)
                     if "error" in args:
                         results.append({"index": idx, "action": action, "ok": False, "error": args["error"]})

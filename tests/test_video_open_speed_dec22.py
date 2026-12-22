@@ -151,6 +151,24 @@ class OpenedPageTests(unittest.TestCase):
         self.assertEqual(result["window_title"], page)
         self.assertLess(waited, 2.0)
 
+    def test_the_default_browser_does_not_wait_for_a_name_the_title_never_has(self):
+        service = desktop_control.DesktopControlService.__new__(desktop_control.DesktopControlService)
+        clock = [100.0]
+        rows = [{"app_id": "org.kde.kate", "pid": 3, "title": "yeni.md — Kate", "window_id": 2},
+                {"app_id": "brave-browser", "pid": 5, "title": "Donanım | Test - Brave", "window_id": 9}]
+        service.desktop_backend = mock.Mock(list_windows=lambda **k: {"windows": rows})
+        with mock.patch.multiple(
+            service, create=True, _has_window_backend=lambda: True,
+            _snapshot_all_window_keys=lambda: {("brave-browser", 5, "Eski - Brave")},
+            _ensure_opened_window_foreground=lambda *a, **k: {"focus_verified": True},
+        ), mock.patch.object(desktop_control.subprocess, "Popen") as popen, \
+                mock.patch.object(desktop_control.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(desktop_control.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)):
+            popen.return_value.wait.return_value = 0
+            result = service._launch_validated_url("https://ornek.org/forums/donanim/")
+        self.assertEqual(result["window_title"], "Donanım | Test - Brave")
+        self.assertLess(clock[0] - 100.0, 1.5)
+
     def test_another_tab_of_the_same_site_is_not_the_opened_page(self):
         old, new = "r/LinuxTurkey : reddit - Brave", "Gönderi oluştur : reddit - Brave"
         result, _ = self.opened([old] * 3 + ["Adsız - Brave"] * 2 + [new], [old])

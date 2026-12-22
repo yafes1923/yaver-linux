@@ -32,6 +32,7 @@ BLOCKED_OPEN_SUFFIXES = frozenset({
 
 
 # Title of a browser window whose new tab has not received its page yet.
+_BROWSER_APP_RE = re.compile(r"(?i)brave|chrom|firefox|vivaldi|opera|edge|librewolf|zen|falkon|epiphany|konqueror|waterfox|floorp")
 _BLANK_TAB_RE = re.compile(r"(?i)^(?:adsız|untitled|about:blank|yeni sekme|new tab|yükleniyor\S*|loading\S*)(?:\s+[-—–]\s+.*)?$")
 
 
@@ -1996,7 +1997,10 @@ class DesktopControlService:
                     blank = bool(_BLANK_TAB_RE.match(title))
                     if blank and w_key not in before_wins:
                         loading.add(w_id)
-                    if title and (w_key not in before_wins or (w_id in loading and not blank)) and (target is not None):
+                    # Opened with the default browser there is no target entry; then only a browser window can be the page.
+                    # Without this every page that does not name its site in the title waited out the full deadline.
+                    ours = target is not None or _BROWSER_APP_RE.search(w_key[0])
+                    if title and ours and (w_key not in before_wins or (w_id in loading and not blank)):
                         matching_title = title
                         matching_window = {
                             "app_id": str(window.get("app_id") or window.get("wm_class") or ""),
