@@ -1947,7 +1947,8 @@ class DesktopControlService:
         loading: set[Any] = set()
         steady_title, steady_since = "", 0.0
         if self._has_window_backend():
-            deadline = time.monotonic() + 7.5
+            started = time.monotonic()
+            deadline = started + 7.5
             while time.monotonic() < deadline and not (cancel_event and cancel_event.is_set()):
                 if target and isolated and self.desktop_backend:
                     windows = self.desktop_backend.list_windows(limit=40, cancel_event=cancel_event).get("windows", [])
@@ -1976,7 +1977,11 @@ class DesktopControlService:
                         int(window.get("pid") or 0),
                         title,
                     )
-                    if any(h in t_low for h in title_hints):
+                    w_id = window.get("window_id") or w_key[:2]
+                    # Another tab of the same site may have been in front: its title is there before the new page is
+                    # (2026-12-22: "opened" after 0.2 s with the old tab's title, and typing was refused afterwards).
+                    already = w_key in before_wins and w_id not in loading and time.monotonic() - started < 1.5
+                    if any(h in t_low for h in title_hints) and not already:
                         matching_title = title
                         matching_window = {
                             "app_id": str(window.get("app_id") or window.get("wm_class") or ""),
@@ -1989,7 +1994,6 @@ class DesktopControlService:
                     # A window that showed the empty new tab and now has a title shows our page, even when another
                     # tab had that same title before.
                     blank = bool(_BLANK_TAB_RE.match(title))
-                    w_id = window.get("window_id") or w_key[:2]
                     if blank and w_key not in before_wins:
                         loading.add(w_id)
                     if title and (w_key not in before_wins or (w_id in loading and not blank)) and (target is not None):

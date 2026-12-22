@@ -151,6 +151,15 @@ class OpenedPageTests(unittest.TestCase):
         self.assertEqual(result["window_title"], page)
         self.assertLess(waited, 2.0)
 
+    def test_another_tab_of_the_same_site_is_not_the_opened_page(self):
+        old, new = "r/LinuxTurkey : reddit - Brave", "Gönderi oluştur : reddit - Brave"
+        result, _ = self.opened([old] * 3 + ["Adsız - Brave"] * 2 + [new], [old])
+        self.assertEqual(result["window_title"], new)
+        # The page was already in front and only came to the front again: its title is right after a short look.
+        result, waited = self.opened([old], [old])
+        self.assertEqual(result["window_title"], old)
+        self.assertLess(waited, 2.2)
+
     def test_an_empty_tab_or_the_old_page_is_not_taken_for_the_opened_page(self):
         self.assertGreater(self.opened(["Adsız - Brave"], ["Eski sayfa - Brave"])[1], 7)
         result, waited = self.opened(["Eski sayfa - Brave"], ["Eski sayfa - Brave"])

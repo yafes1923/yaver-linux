@@ -341,12 +341,16 @@ class LearningDistiller:
         )
 
     def _learn_place(self, ep: EpisodeInput, episode_id: str) -> dict[str, Any] | None:
-        from .places import place_lesson, worked_page
+        from .places import place_lesson, worked_page, worked_route
         page = worked_page(ep.tool_chain, strip_internal_prompt_context(ep.goal_signature))
         if not page:
             return None
+        lesson = place_lesson(page, worked_route(ep.tool_chain, page))
+        known = next((les for les in self.store.list_place_lessons() if les.get("scope_key") == lesson["scope_key"]), None)
+        if known and str(known.get("lesson_tr") or "").startswith(lesson["lesson_tr"]):
+            lesson["lesson_tr"] = str(known["lesson_tr"])  # this time without named steps: what is known about them stays
         return self.store.upsert_lesson(
-            kind="working_method", **place_lesson(page), alternative_tr="desktop.open_url",
+            kind="working_method", **lesson, alternative_tr="desktop.open_url",
             source_origin="verified_episode", provider_origin="shared", trust_tier="verified_auto", status="active",
             alpha_delta=1.0, half_life_days=120.0, episode_id=episode_id,
         )

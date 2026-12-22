@@ -76,19 +76,64 @@ def worked_page(chain: list[dict[str, Any]], request: str) -> str:
     return found if found and _section_words(found) and named_site(request, found) else ""
 
 
+# A control's own short name. Longer or numbered text is content of that day ("3 yeni mesaj", a topic title).
+_CONTROL_RE = re.compile(r"[^\W\d_]+(?:[ -][^\W\d_]+){0,3}")
+
+
+def route_of(capability: str, data: dict[str, Any]) -> list[str]:
+    """The named steps of one call: ["“Ara” tıkla", "yaz", "Enter"]. "?" is a step that cannot be repeated by name."""
+    if capability == "desktop.run_batch":
+        out = []
+        for step in data.get("steps") or []:
+            if isinstance(step, dict) and step.get("ok"):
+                out += route_of("desktop." + str(step.get("action") or ""), step)
+        return out
+    if capability == "desktop.click":
+        name = " ".join(str(data.get("clicked_text") or "").split())
+        return [f"“{name}” tıkla"] if len(name) <= 32 and _CONTROL_RE.fullmatch(name) else ["?"]
+    if capability in _WORK:
+        return ["yaz"]
+    if capability == "desktop.press_key":
+        key = str(data.get("key") or "").casefold()
+        return ["Enter"] if key in ("enter", "return") else ["?"]
+    return []
+
+
+def worked_route(chain: list[dict[str, Any]], page: str) -> list[str]:
+    """How it got from the opened page to the first entry, when every step there has a name that can be found again."""
+    from ..agent.boundaries import PUBLISH_TEXT_RE
+    route: list[str] | None = None
+    for step in chain or []:
+        if not isinstance(step, dict) or not step.get("ok", True):
+            continue
+        cap = str(step.get("cap") or step.get("capability") or "")
+        if cap in _OPENS:
+            route = [] if clean_address(step.get("url") or "") == page else None
+        elif route is not None:
+            route += step.get("route") or []
+    if not route or "yaz" not in route:
+        return []
+    end = route.index("yaz") + 1
+    end += route[end:end + 1] == ["Enter"]
+    route = route[:end]
+    return route if 2 <= len(route) <= 6 and "?" not in route and not any(PUBLISH_TEXT_RE.search(r) for r in route) else []
+
+
 def _section_words(url: str) -> set[str]:
     path = unquote(urlsplit(url).path)
     return {w for w in _words(path) if w not in _SKIP_WORDS and not _ANY_SECTION_RE.match(w)}
 
 
-def place_lesson(url: str) -> dict[str, str]:
+def place_lesson(url: str, route: list[str] | None = None) -> dict[str, str]:
     parts = urlsplit(url)
     words = [w for w in re.findall(r"[^\W_]{3,}", unquote(parts.path)) if w.casefold() not in _SKIP_WORDS and not w.isdigit()]
     label = " › ".join([site_name(url), *words[-3:]])
     return {
         "scope_key": f"{SCOPE_PREFIX}{parts.hostname}{parts.path}"[:96],
         "title_tr": f"Çalışılan sayfa: {label}"[:120],
-        "lesson_tr": f"Doğrudan aç: {url} (benzer iş daha önce burada tamamlandı). Açılan sayfa istenen yer değilse adresi bırak, olağan yoldan bul.",
+        "lesson_tr": f"Doğrudan aç: {url} (benzer iş daha önce burada tamamlandı). Açılan sayfa istenen yer değilse adresi bırak, olağan yoldan bul."
+                     + (f" Orada işe yarayan sıra: {' → '.join(route)}. Tek desktop_run_batch içinde target_text ile dene; yazı ekranda yoksa "
+                        "güncel ekrana göre ilerle." if route else ""),
     }
 
 

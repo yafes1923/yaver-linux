@@ -4277,6 +4277,13 @@ class DesktopBackendAdapter:
             self._seen_lines[tuple(rect)] = " ".join(line.split())[:60]
         return found
 
+    _user_words = 0
+
+    def user_spoke(self) -> None:
+        """The user wrote something while a task runs: a prepared chain stops after the step it is in, so the model reads
+        the new words before anything else happens."""
+        self._user_words += 1
+
     def visible_text(self, *, app_id: str = "", window_id: int | None = None, only_new: bool = False, limit: int = 2200,
                      cancel_event=None) -> list[str]:
         """What the front window says, as "x,y text" with the point to click. Local reading; nothing is asked or saved.
@@ -4290,6 +4297,7 @@ class DesktopBackendAdapter:
             if is_sensitive_or_financial_window(str(window.get("title") or ""), str(window.get("app_id") or window.get("wm_class") or ""))[0]:
                 return []
             items, place, _pixels = self._read_window(window, cancel_event)
+            self.record_observed_window_title(window)  # the tab the model is shown is the tab it will type into
         except Exception:
             return []
         lines = []
@@ -4335,7 +4343,7 @@ class DesktopBackendAdapter:
                         return {"ok": True, "rect": r, "window": window}
                 except Exception:
                     pass
-        until = time.monotonic() + max(0, min(8000, wait_ms)) / 1000
+        until, words = time.monotonic() + max(0, min(8000, wait_ms)) / 1000, self._user_words
         while True:
             app = self._resolve_target_app(app_id)
             window = self.focused_target(app, fresh=True, window_id=window_id) or {}
@@ -4351,12 +4359,12 @@ class DesktopBackendAdapter:
                 left, top = getattr(self.portal_input, "_stream_position", None) or (0, 0)
                 shown = "; ".join(f"{r[0] + r[2] // 2 - left},{r[1] + r[3] // 2 - top} “{self._seen_lines.get(tuple(r), '')}”" for r in places[:8])
                 return {"ok": False, "error": f"“{name}” ekranda {len(places)} yerde var: {shown}. Hiçbirine tıklanmadı; doğru olanın x,y değerini ver."}
-            if time.monotonic() >= until or (cancel_event is not None and cancel_event.is_set()):
+            if time.monotonic() >= until or self._user_words != words or (cancel_event is not None and cancel_event.is_set()):
                 return {"ok": False, "error": f"“{name}” şu an öndeki pencerede görünmüyor; tıklanmadı."}
             stream = self._change_stream() if self.native_windows else None
             got = None if stream is None else self._wait_change_fast(
                 stream=stream, region=None, logical_size=None, min_delta=0.6, settle_s=0.6, quiet_s=self._VISUAL_QUIET_S,
-                deadline=until, settle_past_deadline=False, still_authorized=lambda: self.portal_session.active, cancel_event=cancel_event)
+                deadline=min(until, time.monotonic() + 0.5), settle_past_deadline=False, still_authorized=lambda: self.portal_session.active, cancel_event=cancel_event)
             if got is None and not self._sleep_cancelable(0.3, cancel_event):
                 return {"ok": False, "error": "İptal edildi."}
 
@@ -4380,11 +4388,12 @@ class DesktopBackendAdapter:
         if "error" in p:
             return {"ok": False, "verified": False, "error": p["error"], "summary": p["error"],
                     "visible_text": self.visible_text(limit=1200, cancel_event=cancel)}
-        return self.portal_click(
+        res = self.portal_click(
             x=int(p["x"]), y=int(p["y"]), button=str(p.get("button", "left")), click_count=int(p.get("click_count", 1)),
             app_id=str(p.get("app_id", "")), window_id=int(p["window_id"]) if p.get("window_id") is not None else None,
             coordinate_space=str(p.get("coordinate_space", "logical")),
             expected_window_closed=bool(p.get("expected_window_closed", False)), capture_after=None, cancel_event=cancel)
+        return dict(res, clicked_text=str(p["target_text"])) if p.get("target_text") and res.get("ok") else res
 
     def _describe_places(self, places: list[list[int]]) -> str:
         """The same word at several places: the text around each one tells them apart."""
@@ -6058,7 +6067,7 @@ class DesktopBackendAdapter:
             time.sleep(seconds)
             return False
 
-        t_batch_start = time.monotonic()
+        t_batch_start, words = time.monotonic(), self._user_words
         gap_s = max(0.0, min(2.0, int(delay_ms or 0) / 1000.0))
         results: list[dict[str, Any]] = []
         last_screenshot: dict[str, Any] | None = None
@@ -6088,6 +6097,12 @@ class DesktopBackendAdapter:
         try:
             for idx, step in enumerate(steps):
                 prior_tree, last_tree = last_tree, {}
+                clicked_text = ""
+                if self._user_words != words:
+                    results.append({"index": idx, "action": "paused", "ok": False, "error": (
+                        f"Kullanıcı yeni bir şey yazdı; kalan {len(steps) - idx} adım yapılmadı. Önce onu uygula, sonra güncel ekrana göre sürdür.")})
+                    all_ok = False
+                    break
                 if cancel_event and cancel_event.is_set():
                     return cancelled()
                 if not isinstance(step, dict):
@@ -6135,7 +6150,7 @@ class DesktopBackendAdapter:
                         results.append({"index": idx, "action": action, "ok": False, "error": args["error"]})
                         all_ok = False
                         break
-                    args.pop("target_text")
+                    clicked_text = str(args.pop("target_text"))
                 if verdict.decision == "allow" and cap_name in ("desktop.click", "desktop.press_key", "desktop.perform_action"):
                     from .boundaries import _seen_boundary
                     try:
@@ -6297,7 +6312,7 @@ class DesktopBackendAdapter:
                     )
                     req_detail = str(args.get("detail") or "compact")
                     r = self.wait_for_screen_change(
-                        timeout_ms=int(args.get("timeout_ms", 2000) or 2000),
+                        timeout_ms=min(8000, int(args.get("timeout_ms", 2000) or 2000)),
                         min_delta=float(args.get("min_delta", 1.6) or 1.6),
                         settle_ms=int(args.get("settle_ms", 100)),
                         region=args.get("region"),
@@ -6335,6 +6350,10 @@ class DesktopBackendAdapter:
                     entry["unexpected_focus_change"] = True
                 if r.get("visible_text"):
                     entry["visible_text"] = r["visible_text"]
+                if ok_step and clicked_text:
+                    entry["clicked_text"] = clicked_text
+                if ok_step and action == "press_key":
+                    entry["key"] = str(args.get("key") or "")[:40]
                 if action in ("get_app_state", "get_tree_page") and ok_step:
                     observation = r.get("untrusted")
                     if isinstance(observation, UntrustedContent):
@@ -6673,7 +6692,7 @@ class DesktopBackendAdapter:
                                             "pages": {"type": "integer", "minimum": 1, "maximum": 10},
                                             "steps": {"type": "integer", "minimum": 1, "maximum": 120},
                                             "wait_ms": {"type": "integer", "minimum": 0, "maximum": 2500},
-                                            "timeout_ms": {"type": "integer", "minimum": 120, "maximum": 8000},
+                                            "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 60000},
                                             "min_delta": {"type": "number", "minimum": 0.4, "maximum": 40.0},
                                             "settle_ms": {"type": "integer", "minimum": 0, "maximum": 600},
                                             "region": {"type": "array", "minItems": 4, "maxItems": 4,

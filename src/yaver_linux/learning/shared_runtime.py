@@ -597,7 +597,7 @@ class SharedLearningRuntimeBridge:
         """Derive one learning result from the terminal turn and host tool evidence."""
         from ..agent.operational_memory import classify_failure
         from ..agent.turn_outcome import assess_turn_outcome, failed_observation
-        from .places import clean_address
+        from .places import clean_address, route_of
         from .procedures import user_stepped_in
 
         if not self.store.get_settings()["enabled"]:
@@ -721,6 +721,7 @@ class SharedLearningRuntimeBridge:
                        and (page := clean_address(r.data.get("url"))) else {}),
                     **({"typed": True} if r.ok and r.capability == "desktop.run_batch"
                        and re.search(r"\b(?:type_text|set_value|paste_image)\(ok\)", str(r.summary_tr)) else {}),
+                    **({"route": route} if r.ok and (route := route_of(r.capability, r.data)) else {}),
                     **({"app_name": str(r.data.get("app_name") or "")[:60]}
                        if r.ok and r.capability == "desktop.launch_app" else {}),
                     **({"key": str(r.data.get("key") or "")[:40]}

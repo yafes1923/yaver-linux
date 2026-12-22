@@ -17,6 +17,7 @@ class Fake(DesktopBackendAdapter):
     def __init__(self, screens):
         self.screens, self.reads = list(screens), 0
         self.portal_session = SimpleNamespace(active=True, generation=1)
+        self._last_observed_window_title = {}
         self.portal_input = SimpleNamespace(_stream_position=(0, 0))
 
     native_windows = False
@@ -86,6 +87,15 @@ class ByText(unittest.TestCase):
         self.assertFalse(got["ok"])
         b.portal_click.assert_not_called()
         b.portal_type_text.assert_not_called()
+
+    def test_new_words_from_the_user_stop_the_chain_after_the_current_step(self):
+        b = Fake([[line("Ara", 0, 0)]])
+        b.portal_press_key = mock.Mock(side_effect=lambda **k: (b.user_spoke(), {"ok": True, "verified": True})[1])
+        b.read_click_target = lambda *a: {}
+        with mock.patch("yaver_linux.agent.desktop_backend.DesktopInputLease", mock.MagicMock()):
+            got = b.portal_run_batch(steps=[{"action": "press_key", "args": {"key": "tab"}}] * 3)
+        self.assertEqual(b.portal_press_key.call_count, 1)
+        self.assertIn("kalan 2 adım", got["steps"][-1]["error"])
 
     def test_a_named_publish_button_is_judged_by_its_name_even_when_unread(self):
         b = Fake([[line("Ana sayfa", 0, 0)]])

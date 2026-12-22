@@ -9158,6 +9158,9 @@ class Controller(QObject):
                     if result is None and any(row is steer_msg for row in self._messages):
                         steer_msg["status"] = "Sağlayıcı yönlendirmeyi doğrulamadı"
                         self.messagesChanged.emit()
+                backend = getattr(self._agent, 'desktop_backend', None)
+                if hasattr(backend, 'user_spoke'):
+                    backend.user_spoke()
                 if self.provider.steer_turn(steer_note, scope='chat', on_result=steering_result):
                     if self._runtime.pending_approvals:
                         # The waiting action was prepared before this instruction: never run it as is.
