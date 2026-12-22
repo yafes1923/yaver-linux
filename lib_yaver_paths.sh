@@ -78,7 +78,7 @@ yaver_detect_platform() {
 yaver_pkg_hint() {
   case "${YAVER_OS_FAMILY:-other}" in
     arch) printf 'sudo pacman -S --needed %s' "$*" ;;
-    debian) printf 'sudo apt install %s' "$*" ;;
+    debian) printf 'sudo apt install %s' "$(sed -E 's/(^| )python( |$)/\1python3 python3-venv\2/' <<<"$*")" ;;
     fedora) printf 'sudo dnf install %s' "$*" ;;
     suse) printf 'sudo zypper install %s' "$*" ;;
     *) printf 'dağıtımınızın paket yöneticisiyle kurun: %s' "$*" ;;
