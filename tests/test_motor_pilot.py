@@ -151,6 +151,24 @@ class TurnTest(unittest.TestCase):
         me._turnFinished.emit.assert_called_once_with(7, "interrupted")
 
 
+class OpenedWindowTest(unittest.TestCase):
+    def after(self, *steps):
+        from yaver_linux.motor import pilot as module
+        there = runtime()
+        there._agent.desktop, there._agent.desktop_backend.task_request = mock.Mock(), mock.Mock()
+        there.mcp, there.events = mock.Mock(), mock.Mock()
+        engine = mock.Mock(result=Result("done", "Tamam.", steps=list(steps)))
+        engine.run.return_value, engine.runner.refusals = engine.result, []
+        with mock.patch.object(module, "Engine", return_value=engine), mock.patch.object(module, "GateDesk"), \
+             mock.patch.object(module, "ResponsesBrain"):
+            pilot_for(there, turn(), 1)(types.SimpleNamespace(), "m", threading.Event(), lambda _row: None)
+        return there._agent.desktop.keep_opened_windows
+
+    def test_an_app_opened_for_the_user_stays_open(self):
+        self.after("open Sistem Monitörü -> açıldı").assert_called_once_with()
+        self.after("click 1 -> ekran değişti").assert_not_called()
+
+
 class SameTaskTest(unittest.TestCase):
     """The real controller: a half-done task and a refused one do not start again in the new engine."""
 

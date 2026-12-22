@@ -94,15 +94,50 @@ Görünür sohbet denemelerinin ortaya çıkardığı ve düzeltilen hatalar:
 - V2 yalnız sohbetin ilk iletisinde ve ekran paylaşımı zaten açıkken devreye giriyordu.
 - Yanıt yarıda koparsa yapılmış adımlar kayboluyor, eski motor onları yineleyebiliyordu.
 
-**Gidilen yollar:** V2 bir sayfadan ötekine hangi sözcükle geçildiğini yalnız süreç belleğinde tutar ve modele o sayfadayken bildirir. Gönderen, satın alan, silen düğmeler ve yönerge gibi görünen yazılar kaydedilmez. Kazancı henüz ölçülmedi.
+### Süre nereye gidiyordu
+
+Yazısız bağlantı simgesine basma görevi (yerel forum, `gpt-6.1-terra`) 11,3–12,7 sn sürüyordu. Ölçülen kayıplar: modelin simge için uydurduğu sözcüğü ekranda arama ve her yanlış tahminde görüntüyle büyük modele geçme, duran sayfada 1,2 sn fazla bekleme, pencereyi modele seçtirme.
+
+| Aşama | Süre (motor / tur) |
+|---|---|
+| Önce | 11,3–12,7 sn |
+| Beklemeler ve yanlış tahmin düzeltilince | 7,4 / 8,4 ve 5,8 / 6,8 sn |
+| Pencere yerelde seçilince | 6,3 / 7,3 sn |
+| Aynı istek ikinci kez: iki adım modelsiz | 4,7 / 5,6 sn |
+| Konu okuma, aynı düzeltmelerle | 3,4 / 4,5 ve 2,7 / 3,6 sn |
+
+Son güvenlik düzeltmelerinden sonra konu okuma bir kez daha ölçüldü: 3,5 / 8,6 sn (motor / tur; dolu abonelikten ücretli hizmete geçiş dahil).
+
+**Bilinen yol:** aynı istek bir kez iyi bittiyse baştaki adımları modelsiz yinelenir. Her adımda sayfa, yazı ve yeri denetlenir; ilk farkta iş modele kalır. Gönderen, silen, onaylayan, değiştiren düğmeler ve isteğin kendisinde geçmeyen adlar yola girmez. Diske ekran yazısı yazılmaz; adım, isteğin hangi sözcüklerine basıldığını sayı olarak tutar.
+
+**Hızlı model:** düz adımları ucuz ve hızlı model yazar (`gpt-6-luna`, Gemini'de aynı ailenin `-low` modeli). Adım tutmazsa veya iş uzarsa seçili modele geçilir.
+
+**Denenip bırakılanlar:** okumayı parçalara bölmek ve paralel yapmak, düşünmeyi tümüyle kapatmak ölçülür kazanç vermedi. Responses API'nin WebSocket kipi ertelendi.
+
+### Canlı uygulama tanıtımı
+
+"Hesap makinesini aç ve göstererek tanıt" gibi istekte V2 bölümleri kendisi çıkarır, yerlerini çerçeveyle gösterip anlatır. Kaldığı yer turlar arasında tutulur; soru, "diğer bölüm", "önceki bölüme dön", "uygulamalı göster" ve "yeter" anlaşılır. Uygulamaya özel kural yoktur. Anlatılmamış bölüm geçilemez, ses bitmeden sonraki adıma geçilmez, kullanıcı Yaver'in penceresine geçerse beklenir.
+
+### Sağlayıcılar
+
+| Sağlayıcı | Durum |
+|---|---|
+| OpenAI API | Canlı doğrulandı |
+| Antigravity (Gemini) | Canlı doğrulandı: üç turdan oluşan konu okuma 15,7 sn, sonraki 11,4 sn. Haftalık kota resmen dolu; servis istekleri ara ara geçiriyor. Bu yüzden ölçümler örnektir |
+| Codex | Yalnız otomatik testte. Haftalık kota 27 Aralık'ta yenilenecek |
+| OpenRouter ve yerel uçlar | OpenAI yolunu kullanır; canlı denenmedi |
+
+Abonelikte V2, açık bağlantıda ayrı ve araçsız bir oturum kullanır; o oturumdan gelen her araç ve izin isteği reddedilir. Görev ortasında kota biterse sıradaki sağlayıcı yapılan adımları ve retleri devralır. Bu geçiş gerçek masaüstünde, taklit kota hatasıyla denendi: üç adım yinelenmeden iş tek soruyla bitti.
+
+**Gidilen yollar:** V2 bir sayfadan ötekine hangi sözcükle geçildiğini yalnız süreç belleğinde tutar ve modele o sayfadayken bildirir. Gönderen, satın alan, silen düğmeler ve yönerge gibi görünen yazılar kaydedilmez. 
 
 Üç forum görevinde giriş tokenı: eski motor 126.597 / 192.586 / 130.078 (yüzde 73–82'si önbellekten). V2 aynı görevlerin sohbetten önceki denemelerinde yaklaşık 3.400 / 5.700 / 14.100.
 
 Bilinen eksikler:
 - Simgeler ve çerçevesiz boş alanlar numara almıyor; model ancak görüntü isteyince bulabiliyor. Çerçeveli boş alanlar numaralanıyor.
 - Forum görevlerinin üçü de aynı yerel forumda; başka bir site henüz ölçülmedi.
-- V2 şimdilik yalnız OpenAI API ile çalışıyor; Codex ve Antigravity yolu yok.
-- Yerel kural ve öğrenilmiş yol (seçenek C) henüz bağlanmadı.
+- Codex yolu canlı denenmedi.
+- Antigravity her soruya yaklaşık 13.000 tokenlık kendi yönergesini ekliyor ve tur başına 2–3 sn bekletiyor.
 - Yarım bırakılan yanıtların token sayısı tahminidir.
 
 ## 6. Bağımsız güvenlik incelemesi
@@ -133,13 +168,33 @@ Yalnız kod okundu. Bulgular kodda doğrulandı; ilk ikisi `main` için engeldi.
 | Kullanıcı reddinden sonra otomatik devam turu başka yol arayabiliyordu | Orta | V2'de biten ret turunda devam turu açılmaz |
 | Bağlantı kurulurken gelen "dur" ücretli isteği durdurmuyordu | Düşük | Gönderimden önce iptale bakılır |
 
-Açık kalanlar: erken biten yanıtın harcaması en çok birkaç saniye geç yazılır, bu arada yeni istek bütçe denetiminden geçebilir; başlığında "KWallet" geçen sıradan bir bağlantı reddedilir ve o görevde nokta tıklaması kapanır. Bu düzeltmeler üçüncü kez bağımsız incelenmedi.
+Bu incelemeden açık kalan iki bulgu (geç yazılan harcama, "KWallet" başlıklı bağlantının reddi) sonradan kapatıldı.
 
 Düzeltmelerden sonra görünür sohbette, yerel forumda denendi (`gpt-6.1-terra`, birer deneme): karttaki "Reddet" 0,5 saniyede işi bitirdi, süresi dolan kart da işi bitirdi, ikisinde de konu yayımlanmadı ve başka yol aranmadı. Yazısız bağlantı simgesine adıyla basıldı (sayfaya gitmek dahil 11,5 sn). İş sürerken gönderilen "dur" 0,37 saniyede turu bitirdi; fiziksel fare veya klavyeyle devralma ölçülmedi.
 
 Bu denemede bulunan hata: Yaver ekran görüntüsünü kendisi eklediğinde (istekte "ekran", "simge" gibi sözler geçince) V2 bunu kullanıcı eki sanıp hiç çalışmıyordu. Artık istekte ekranda yapılacak iş varsa V2 çalışır; yalnız yorumlama istenirse eski yol sürer.
 
 Eski motorda da olan ve açık kalan: model koordinatla tıklarken düğmeyi adlandırmazsa web dışı uygulamada silme düğmesi okunmaz.
+
+### Üçüncü inceleme
+
+Bilinen yol, abonelik oturumu, canlı tanıtım ve simge kanıtı incelendi: 1 yüksek, 7 orta, 6 düşük bulgu. Yetki kapısını tümüyle atlayan yol bulunmadı.
+
+| Bulgu | Önem | Yapılan |
+|---|---|---|
+| Simgenin çevresindeki belge veya panelin adı, simgenin adı sayılabiliyordu | Yüksek | Ad yalnız basılabilir öğeden alınır |
+| "Bu pencereye yazıldı" bilgisi geç görünen yazıda, sağlayıcı değişince ve sonraki turda kayboluyordu | Orta | Yazı gönderilir gönderilmez, sohbet boyunca tutulur; mesajlaşma uygulamaları hep riskli sayılır |
+| Pencere öne getirme reddedilince iş eski motorla sürüyordu | Orta | Ret işi bitirir |
+| Bilinen yol, aynı yazıya sayfanın başka yerinde de basabiliyordu | Orta | Yalnız aynı yerdeki yazıya basılır; aynı başlıklı ikinci pencere varsa yol başlamaz |
+| "Evet", "Sıfırla", "Takip et" gibi düğmeler yola girebiliyordu | Orta | Yolu bitiren adım sayılırlar |
+| Düğme yazıları diske açık yazılıyordu | Orta | Yazılmaz |
+| Açık tanıtım, ilgisiz mesajlara da ekran izni veriyordu | Orta | Yalnız tanıtımla ilgili sözlerde ve Root kipinde |
+| İpucu sanılan yazı saat veya "yazıyor…" olabiliyordu | Orta | İmlece yakın tek yeni satır aranır |
+| Altı düşük bulgu (etiket istisnası, kısmi okuma, silinen dersin adımları, araçsız oturum denetimi, kimliksiz istek, kip düşürme) | Düşük | Kapatıldı |
+
+Ayrıca bulundu: sağlayıcı değişince tur numarası da değiştiği için V2'nin adım ve ret kaydı kayboluyordu; artık taşınıyor. İzin penceresi açıkken V2 modele sormaz, işi kullanıcıya bırakır. Bu düzeltmeler yeniden bağımsız incelenmedi.
+
+Kalan sınır: kötü niyetli bir sayfa kendi düğmesine yanlış ad veya ipucu yazabilir; bu adlar kanıt sayılır.
 
 ## 7. `main` için kabul koşulları
 

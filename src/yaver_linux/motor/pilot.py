@@ -114,6 +114,8 @@ class Pilot:
                 self.result = engine.result
                 self.result.status, self.result.text = "failed", "Yeni kontrol motoru durdu."
             self.refusals = engine.runner.refusals
+            if (desktop := getattr(self.runtime._agent, "desktop", None)) is not None and any(s.startswith("open ") for s in self.result.steps):
+                desktop.keep_opened_windows()  # opened before the user's eyes and for them: not a helper to close when the turn ends
             if self.tour is not None and self.result.status == "stopped":
                 self.result.text = "Burada duruyorum; sürdürmemi istersen söyle."
             if self.told and self.result.text:
