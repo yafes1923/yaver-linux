@@ -549,6 +549,13 @@ class CodexProvider(ChatProvider):
                     return True
         return False
 
+    def _refused_in_chat(self) -> bool:
+        """A request of this quota period was turned down, whatever the percentage says."""
+        from .quota_state import provider_ledger
+        led = provider_ledger(self)
+        hit, info = led.is_exhausted("codex") if led is not None else (False, {})
+        return self.failure_category == "model_quota" or (hit and info.get("source") != "snapshot")
+
     def _sync_persisted_quota(self, reached: bool) -> None:
         """A fresh server snapshot is the authority: record the wall with its reset time, or lift it."""
         from .quota_state import provider_ledger
@@ -586,11 +593,14 @@ class CodexProvider(ChatProvider):
             self.quotaChanged.emit("Abonelik kotası bilgisi sunulmadı")
             return
 
+        full = (p_ok and p_used >= 100) or (s_ok and s_used >= 100)
+        # The percentage is rounded: 99.6 reads as 100 while the server still says that usage is allowed. Its word counts,
+        # unless a real request was refused since; that refusal stands until its reset.
+        allowed = result.get("ordinaryUsageAllowed") is True and not (full and self._refused_in_chat())
         reached = (
             result.get("ordinaryUsageAllowed") is False
             or limits.get("rateLimitReachedType") == "rate_limit_reached"
-            or (p_ok and p_used >= 100)
-            or (s_ok and s_used >= 100)
+            or (full and not allowed)
         )
         upsell = result.get("rateLimitUpsell") if isinstance(result.get("rateLimitUpsell"), dict) else {}
         exhausted_label = ""

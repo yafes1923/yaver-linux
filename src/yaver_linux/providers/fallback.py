@@ -106,6 +106,19 @@ def is_codex_quota_exhausted(provider: Any, now: float | None = None) -> tuple[b
     return False, ""
 
 
+REFUSAL_HOLDS_S = 3600.0
+
+
+def _worth_another_try(provider: Any, info: dict, now_ts: float) -> bool:
+    """agy may refuse a request while Google still reports quota left. Such a refusal holds for an hour, not for days."""
+    buckets = getattr(provider, "_agy_quota_buckets", None)
+    if not isinstance(buckets, dict) or info.get("source") == "snapshot":
+        return False
+    left = [(buckets.get(name) or {}).get("remaining_pct") for name in ("gemini-5h", "gemini-weekly")]
+    return (all(isinstance(pct, (int, float)) and not isinstance(pct, bool) and pct > 0 for pct in left)
+            and now_ts - float(info.get("recorded_at") or now_ts) > REFUSAL_HOLDS_S)
+
+
 def is_acp_gemini_quota_exhausted(
     provider: Any,
     model_id: str = DEFAULT_ACP_FALLBACK_MODEL,
@@ -117,7 +130,7 @@ def is_acp_gemini_quota_exhausted(
     led = provider_ledger(provider)
     if led is not None:
         hit, info = led.is_exhausted("antigravity_acp", model=str(model_id or ""), now=now_ts)
-        if hit:
+        if hit and not _worth_another_try(provider, info, now_ts):
             return True, str(info.get("message_tr") or "Google AI Pro Gemini kotası tükendi.")
     if provider is None:
         return False, ""
@@ -146,7 +159,7 @@ def is_acp_gemini_quota_exhausted(
             if not isinstance(entry, dict):
                 continue
             until = float(entry.get("until") or entry.get("reset_ts") or 0.0)
-            if until <= 0.0 or until > now_ts:
+            if (until <= 0.0 or until > now_ts) and not _worth_another_try(provider, entry, now_ts):
                 return True, f"{mid} modeli geçici kota sınırında."
     return False, ""
 
