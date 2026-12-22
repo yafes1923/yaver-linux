@@ -56,12 +56,25 @@ def hint_in(before: list[str], after: list[tuple[int, str]], y: int) -> str:
     return new[0] if len(new) == 1 else ""
 
 
+def _closed_by_user(answer: dict[str, Any]) -> bool:
+    """KDE asked for the screen and got a no: the window is gone and nothing is shared."""
+    for part in answer.get("content") or []:
+        try:
+            told = json.loads(part.get("text") or "")
+        except ValueError:
+            continue
+        if isinstance(told, dict) and told.get("requires_portal_consent") and not told.get("pending"):
+            return True
+    return False
+
+
 class GateDesk:
     def __init__(self, backend, mcp, turn_token: int, cancel: threading.Event | None = None):
         self.backend, self.mcp, self.token = backend, mcp, turn_token
         self.cancel = cancel or threading.Event()
         self._words = backend._user_words
         self._front, self._cells = 0, None
+        self._share_denied = False
         self._share_refused = ""
         self.spent: dict[str, float] = {"read": 0.0, "act": 0.0, "wait": 0.0}
 
@@ -104,11 +117,10 @@ class GateDesk:
 
     def only_the_user(self) -> str:
         """A permission or password window is in front: it is neither read nor asked about, only the user answers it."""
-        from ..agent.portal_dialogs import classify_portal_window
+        from ..agent.portal_dialogs import asks_the_user
         window = (self.backend.focused_window(fresh=True) or {}).get("window") or {}
-        app = str(window.get("app_id") or window.get("wm_class") or "")
-        if classify_portal_window(app, str(window.get("title") or "")) == "protected":
-            return "Ekranda KDE'nin izin penceresi açık. Onu yalnız sen yanıtlayabilirsin; yanıtladıktan sonra devam etmemi söyle."
+        if asks_the_user(str(window.get("app_id") or window.get("wm_class") or ""), str(window.get("title") or "")):
+            return "Ekranda bir izin veya parola penceresi açık. Onu yalnız sen yanıtlayabilirsin; yanıtladıktan sonra devam etmemi söyle."
         return ""
 
     def glance(self, front: Reading, x: int, y: int, width: int, height: int = 48) -> list[tuple]:
@@ -254,12 +266,22 @@ class GateDesk:
             self._timed("act", started)
 
     def refused(self) -> str:
+        if self._share_denied:
+            return "user"
         records = self.mcp.turn_records
         last = records[-1] if records else None
-        if last is None or not last.denied:
+        if last is None:
             return ""
+        if not last.denied:
+            return "policy" if not getattr(last, "ok", True) and self._forbidden() else ""
         source = str((last.data or {}).get("denial_source") or "")
         return "user" if source in ("", "user_rejected") else "policy" if source in ("yaver_policy", "os_security") else ""
+
+    def _forbidden(self) -> bool:
+        """The gate let the step pass and the tool itself stopped, because no input may go to the window in front."""
+        from ..agent.portal_dialogs import input_block_reason
+        window = (self.backend.focused_window(fresh=True) or {}).get("window") or {}
+        return input_block_reason(str(window.get("app_id") or window.get("wm_class") or ""), str(window.get("title") or "")) is not None
 
     def _share(self) -> tuple[bool, str]:
         """Screen sharing starts with the first step that needs it, through the gate; a task without the screen never starts it."""
@@ -267,9 +289,11 @@ class GateDesk:
         if getattr(portal, "active", False) and getattr(portal, "control_active", False):
             return True, ""
         if not self._share_refused:
-            shared, why = self._said(self._call("desktop.screen_share_start", {}))
+            answer = self._call("desktop.screen_share_start", {})
+            shared, why = self._said(answer)
             if shared:
                 return True, ""
+            self._share_denied = self.refused() == "user" or _closed_by_user(answer)
             self._share_refused = why or "Ekran paylaşımı başlatılamadı."  # KDE is not asked again in this task
         return False, self._share_refused
 

@@ -80,7 +80,7 @@ def classify_error_denial_source(raw_error: str, error_category: str = "") -> st
     """Classify a tool/runtime error into the real rejection origin."""
     low = str(raw_error or "").casefold()
     cat = str(error_category or "").strip().casefold()
-    if "kurulu uygulama bulamad" in low:
+    if low.removeprefix("policyerror: ").startswith("bu adla kurulu uygulama bulamad"):
         return DenialSource.TOOL_LIMITATION  # a name that is not installed; nothing was forbidden
     if any(k in low for k in ("polkit", "pkexec", "portal", "permissionerror", "eacces", "eperm", "yetkilendirme iptal")):
         return DenialSource.OS_SECURITY

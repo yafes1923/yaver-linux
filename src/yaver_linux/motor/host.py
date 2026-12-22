@@ -80,7 +80,7 @@ class Host(QObject):
             provider.completed.emit("completed")
         elif result is not None and result.category == "model_quota" and hasattr(provider, "quota_wall"):
             provider.busy = True
-            provider.quota_wall(result.raw)  # the same subscription is not asked again: the next provider goes on
+            provider.quota_wall(result.raw, flight.model)  # the same subscription is not asked again: the next provider goes on
         else:
             flight.go_on()
 

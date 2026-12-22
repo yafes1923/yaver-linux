@@ -332,8 +332,11 @@ class AtSpiBridge:
                 break
             at = str(val[0]), str(val[1])
         # Only what can be pressed says what a press does: the name of the page or panel around it is no answer.
-        for at in reversed([*seen, at][-4:]):
+        for step, at in enumerate(reversed([*seen, at][-4:])):
             if at[1] and self._get_role(*at).casefold() in _PRESSABLE_ROLES:
+                box = self.get_extents(*at) if step else None
+                if box and (box["height"] > 80 or box["width"] > 400):
+                    return ""  # a whole card or menu around the icon: its name is not the icon's
                 names = (self._get_prop(*at, "org.a11y.atspi.Accessible", k) for k in ("Name", "Description"))
                 return next((" ".join(str(v).split())[:160] for v in names if v), "")
         return ""

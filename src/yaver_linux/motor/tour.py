@@ -17,6 +17,8 @@ _ABOUT_RE = re.compile(r"\b(?:b[öo]l[üu]m|[öo]nceki|sonraki|di[ğg]er|s[ıi]r
                        r"d[üu][ğg]me|buton|men[üu]|simge|ikon|sekme|ekran|pencere|bura|[şs]ura|nedir|ne\s+i[şs]e|nas[ıi]l\s+(?:kullan|[çc]al[ıi][şs]|yap))\w*|"
                        r"\b(?:bu|bunu?n?|[şs]u|[şs]unu?n?|ileri|atla|ge[çc]|tamam|evet)\b", re.I)
 
+_BACK_RE = re.compile(r"\b(?:b[öo]l[üu]m|tan[ıi]t[ıi]m|uygulamal[ıi]|ba[şs]tan\s+anlat|(?:yeniden|tekrar)\s+(?:anlat|g[öo]ster|tan[ıi]t))\w*", re.I)
+
 HOW = """THIS IS A LIVE TOUR. You show the user an application on the screen and talk; they may break in at any moment. More steps for it:
 parts "A | B | C"     its 3 to 7 sections in the order you will show them, from what is really on the screen; once, when you first see the window
 part 2                from here on you are in section 2
@@ -50,6 +52,7 @@ class Tour:
     cut: str = ""  # the sentence the user broke into
     bare: bool = False  # the present section was entered in this turn and nothing of it was shown yet
     at: float = field(default_factory=time.monotonic)
+    over: bool = False  # ended by the user
 
     @property
     def finished(self) -> bool:
@@ -57,8 +60,11 @@ class Tour:
 
     def open_for(self, chat: str, words: str) -> bool:
         """Do these words belong to it? Only then may the screen be read for them. A wrong yes costs one short question, answered `pass`."""
-        if chat != self.chat or time.monotonic() - self.at > KEEP_S or len(words) > 400:
+        idle = time.monotonic() - self.at
+        if self.over or chat != self.chat or idle > KEEP_S or len(words) > 400:
             return False
+        if self.finished and idle > 180:  # everything was told a while ago: "evet" or "bu" speaks of something else by now
+            return bool(_BACK_RE.search(words))
         if _ENOUGH_RE.match(words) or _ABOUT_RE.search(words):
             return True
         named = {w[:6] for part in self.parts for w in re.findall(r"\w{4,}", part.casefold())}

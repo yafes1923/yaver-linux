@@ -152,6 +152,7 @@ class Pilot:
         if chat != self.request.conversation_id:
             windows = set()
             agent.motor_typed = self.request.conversation_id, windows
+        windows |= getattr(agent.desktop_backend, "typed_windows", None) or set()  # by the first engine
         return windows
 
     def _ways(self) -> Ways | None:

@@ -1828,14 +1828,14 @@ class AntigravityAcpProvider(ChatProvider):
         except Exception:
             pass
 
-    def quota_wall(self, raw_error: str) -> None:
+    def quota_wall(self, raw_error: str, model: str = "") -> None:
         """The side conversation met the full quota: the turn ends as it would have in the chat."""
-        self._handle_quota_failure(raw_error)
+        self._handle_quota_failure(raw_error, model=model)
 
-    def _handle_quota_failure(self, raw_error: str, *, is_model_scoped: bool = True) -> None:
+    def _handle_quota_failure(self, raw_error: str, *, is_model_scoped: bool = True, model: str = "") -> None:
         from .failure import format_turkish_quota_message
 
-        mid = str(self.requested_model or self.configured_model or "").strip()
+        mid = str(model or self.requested_model or self.configured_model or "").strip()
         mlabel = self._display_model_name(mid)
         formatted = format_turkish_quota_message(
             provider_label=self.tier_name or "Google AI Pro (Gemini ACP)",

@@ -98,6 +98,7 @@ class OpenAIProvider(ChatProvider):
         self.store = store or SecretStore()
         self.connection_factory = connection_factory or PinnedHTTPS
         self.output_token_limit = None
+        self.late_costs = []  # threads still reading what a cut answer cost; the next turn counts them too
         self.usage_store = OpenAIUsageStore(runtime / 'openai-api-usage.sqlite3')
         self.ready = False
         self.authenticated = False

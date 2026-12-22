@@ -274,12 +274,14 @@ class Runner:
         if _limited(name):
             return name  # the strictest reading stands
         now = self.world.reading
-        if own := self.desk.label_at(now, x, y):
+        if (own := self.desk.label_at(now, x, y)) and not _VAGUE_RE.fullmatch(own.strip()):  # "button", or a sign of an icon font, says nothing
             return icon_name(own)
         if not self._risky(said, y):
             return name
-        if hint := self.desk.hint_at(now, x, y):
+        if (hint := self.desk.hint_at(now, x, y)) and not _VAGUE_RE.fullmatch(hint.strip()):
             return icon_name(hint)
+        if not hint and self.desk.refused() == "user":
+            raise Refused("Simgenin ipucuna bakılmadı.")
         raise _Failed(f'"{said}" simgesinin ne yaptığı doğrulanamadı (adı ve ipucu yok) ve bu sayfada gönderme veya silme olabilir; basılmadı. '
                       "Aynı işi yazılı bir düğmeyle yap veya kullanıcıya sor")
 
@@ -402,8 +404,8 @@ class Runner:
             elif self._stale:
                 self.look()
             mark = self.desk.mark()
+            self._typed_in.add((self.front or self.world.reading).window)  # before it is sent: also when it shows late or the answer is an error
             self._act("desktop.type_text", {"text": step.text, **self._place()})
-            self._typed_in.add((self.front or self.world.reading).window)  # also when it shows late, or in another place than expected
             if not self.desk.changed(mark, .6):
                 raise _Failed("yazılan metin ekranda görünmedi; imleç bir yazı alanında değil")
             return "yazıldı"
@@ -411,6 +413,8 @@ class Runner:
             if self._stale:
                 self.look()
             mark = self.desk.mark()
+            if re.fullmatch(r"ctrl\+(?:shift\+)?v|shift\+insert", str(step.target), re.I):
+                self._typed_in.add((self.front or self.world.reading).window)
             self._act("desktop.press_key", {"key": step.target, **self._place()})
             return "ekran değişti" if self.desk.changed(mark, .4) else "ekran değişmedi"
         if verb == "scroll":

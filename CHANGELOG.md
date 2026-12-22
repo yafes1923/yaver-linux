@@ -7,7 +7,10 @@ Bu dosya [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) düzenini ve [
 > `v1.0.0` kararlı sürüm hazırlığı aşamasındadır; Ed25519 güven kökü açık anahtarı yerleştirilip sahip onayıyla etiketlendiğinde sürüm notları yayımlanacaktır.
 
 ### Yeni Kontrol Motoru, deneysel (22 Aralık 2026)
-- **V2 motoru (`motor/`):** Model ekran işini satır satır bir program olarak yazıyor, Yaver her adımı yazılırken güncel ekranda denetleyip yürütüyor. Varsayılan kapalı; Ayarlar'da "Yeni kontrol motorunu dene" ile açılıyor. Şimdilik yalnız OpenAI API ile çalışıyor, takılırsa aynı turda önceki motor devam ediyor. Ölçümler ve sınırları: `docs/MOTOR_V2.md`.
+- **V2 motoru (`motor/`):** Model ekran işini satır satır bir program olarak yazıyor, Yaver her adımı yazılırken güncel ekranda denetleyip yürütüyor. Varsayılan kapalı; Ayarlar'da "Yeni kontrol motorunu dene" ile açılıyor. OpenAI API ve Antigravity ile çalışıyor; Codex yolu hazır, canlı denenmedi. Takılırsa aynı turda önceki motor devam ediyor. Ölçümler ve sınırları: `docs/MOTOR_V2.md`.
+- **Canlı uygulama tanıtımı (`tour.py`):** Yaver bir uygulamayı açıp bölümlerini ekranda göstererek anlatıyor. Araya girip soru sorulabiliyor, bölüm değiştirilebiliyor, "uygulamalı göster" denebiliyor. Yalnız V2'de.
+- **Sağlayıcı geçişi:** Görev ortasında kota dolarsa sıradaki sağlayıcı yapılan adımları ve retleri devralıyor. Ücretli hizmetteyken abonelik yenilenirse geri dönülüyor.
+- **Bulunamayan uygulama (`actions/desktop.py`):** Uygulama o adla kurulu değilse yakın adlar söyleniyor.
 - **Silme sınırı (`boundaries.py`):** "Hesabımı sil" ve "Hesabını sil" düğmeleri de iki motorda onay istiyor.
 
 ### Kurulum ve Gizlilik (22 Aralık 2026)

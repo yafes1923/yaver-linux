@@ -100,6 +100,13 @@ def _quoted(rest: str) -> tuple[str, str]:
     return m.group(1).replace("\\n", "\n").replace('\\"', '"'), m.group(2).strip()
 
 
+def _words(text: str) -> str:
+    """Words on the screen. A point in quotation marks would pass as words and miss what is asked of a point."""
+    if re.fullmatch(r"\s*@\s*\d+\s*,\s*\d+\s*", text):
+        raise ProgramError('nokta tırnaksız ve adıyla yazılır: click @x,y "gönder simgesi"')
+    return text.strip()[:200]
+
+
 def _number(raw: str, default: float, low: float, high: float) -> float:
     if not raw:
         return default
@@ -136,7 +143,7 @@ def parse_line(line: str) -> Step | None:
         _nothing_after(after)
         if not text.strip():
             raise ProgramError("tıklanacak yazı boş")
-        return Step(verb, text.strip()[:200])
+        return Step(verb, _words(text))
     if verb == "type":
         target: int | str = ""
         if m := re.match(r"\[?(\d{1,4})\]?\s+(?=\")", rest):
@@ -145,7 +152,7 @@ def parse_line(line: str) -> Step | None:
             raise ProgramError("noktaya önce click @x,y \"alanın adı\" ile tıkla, sonra type yaz")
         text, after = _quoted(rest)
         if target == "" and after.startswith('"'):  # type "Ara" "Linux": into the field with this name
-            target, (text, after) = text.strip()[:200], _quoted(after)
+            target, (text, after) = _words(text), _quoted(after)
         _nothing_after(after)
         if not text or len(text) > MAX_TEXT:
             raise ProgramError("yazılacak metin boş veya çok uzun")
@@ -181,7 +188,7 @@ def parse_line(line: str) -> Step | None:
             target, rest = int(m.group(1)) if m.group(1) else m.group(2), rest[m.end():]
         text, after = _quoted(rest)
         if target == "":
-            target, (text, after) = text.strip()[:200], _quoted(after)
+            target, (text, after) = _words(text), _quoted(after)
         _nothing_after(after)
         if not target or not text.strip():
             raise ProgramError('show 14 "ne işe yaradığı"')

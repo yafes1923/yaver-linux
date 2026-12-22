@@ -21,7 +21,8 @@ from .world import fold
 MAX_STEPS = 10
 _DECIDES_RE = re.compile(r"\b(?:evet|hay[ıi]r|tamam|onay\w*|kabul|iptal|vazge[çc]\w*|kald[ıi]r\w*|temizle\w*|s[ıi]f[ıi]rla\w*|takip\w*|abone\w*|kat[ıi]l\w*|"
                          r"kaydet\w*|uygula|be[ğg]en\w*|engelle\w*|izin\w*|reddet\w*|devam|bitir|kapat\w*|yes|no|ok|confirm|accept|agree|cancel|"
-                         r"remove|clear|reset|follow|subscribe|join|save|apply|like|block|allow|deny|continue|finish|close|install|y[üu]kle|kur)\b", re.I)
+                         r"remove|clear|reset|follow|subscribe|join|save|apply|like|block|allow|deny|continue|finish|close|install|y[üu]kle|kur|[çc][ıi]k[ıi][şs]\w*|etkinle[şs]\w*|ba[şs]lat\w*|durdur\w*|"
+                         r"start|stop|enable|disable|log\s?out|sign\s?out)\b", re.I)
 _EVERYWHERE = frozenset(map(fold, ("Dosya", "Düzen", "Görünüm", "Araçlar", "Ayarlar", "Yardım", "Menü", "Ana sayfa", "Geçmiş", "İndirilenler", "Ara",
                                    "File", "Edit", "View", "Tools", "Settings", "Help", "Menu", "Home", "History", "Downloads", "Search")))
 # "the last topic" is another one tomorrow, and "it" means something else in another chat.

@@ -89,7 +89,8 @@ class ResponsesBrain:
         self._conn: http.client.HTTPSConnection | None = None
         self._opening = threading.Lock()
         self._sent = False  # something the service may bill has left
-        self._late: list[threading.Thread] = []
+        late = getattr(provider, "late_costs", None)
+        self._late: list[threading.Thread] = late if isinstance(late, list) else []
 
     def warm(self) -> None:
         """May run ahead on another thread; a request that comes meanwhile waits for this connection."""
@@ -184,7 +185,7 @@ class ResponsesBrain:
                     conn, self._conn = self._conn, None
                 provider.watch_connection(None)
                 self._sent = False  # accounted for there
-                self._late = [t for t in self._late if t.is_alive()]
+                self._late[:] = [t for t in self._late if t.is_alive()]
                 self._late.append(threading.Thread(target=self._rest, args=(events, conn, call, len(text), bool(image)), daemon=True))
                 self._late[-1].start()
             raise

@@ -3331,6 +3331,8 @@ class DesktopBackendAdapter:
         blocked = self._guard_input_target(app_id=app_id, text=text, cancel_event=cancel_event)
         if blocked:
             return failed(blocked)
+        if text and window_id:
+            self.typed_windows = {*getattr(self, "typed_windows", ()), int(window_id)}  # may hold something nobody sent yet
         if self._app_id_aliases(app_id) & {"yaver", "yaverlinux", "yaver-linux"}:
             return {
                 **failed(_SELF_INPUT_REFUSAL),

@@ -98,6 +98,15 @@ def classify_portal_window(app_id: str, title: str) -> str | None:
     return "file_dialog"
 
 
+def asks_the_user(app_id: str, title: str = "") -> bool:
+    """A window that waits for a permission or a password. A password manager that is merely open does not count."""
+    if classify_portal_window(app_id, title) == "protected":
+        return True
+    low = str(app_id or "").casefold()
+    return any(p in low for p in ("polkit-kde-authentication-agent", "polkit-gnome-authentication-agent", "kwalletd", "ksecretd", "pinentry",
+                                  "kscreenlocker_greet", "pkexec"))
+
+
 def input_block_reason(app_id: str, title: str = "") -> str | None:
     """Why physical/semantic input to this window is refused, or None when it is allowed."""
     from ..safety_constitution import is_sensitive_or_financial_window

@@ -1427,7 +1427,7 @@ class CodexProvider(ChatProvider):
         if retryable:
             self.transportLost.emit()
 
-    def quota_wall(self, raw_error):
+    def quota_wall(self, raw_error, model=""):
         """The side conversation met the full quota: the turn ends as it would have in the chat."""
         from .quota_state import provider_ledger
         self.failure_category = 'model_quota'

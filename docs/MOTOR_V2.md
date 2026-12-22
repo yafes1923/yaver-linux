@@ -104,7 +104,10 @@ Yazısız bağlantı simgesine basma görevi (yerel forum, `gpt-6.1-terra`) 11,3
 | Beklemeler ve yanlış tahmin düzeltilince | 7,4 / 8,4 ve 5,8 / 6,8 sn |
 | Pencere yerelde seçilince | 6,3 / 7,3 sn |
 | Aynı istek ikinci kez: iki adım modelsiz | 4,7 / 5,6 sn |
+| Son güvenlik düzeltmelerinden sonra, iki deneme | 8,0 / 9,0 ve 5,9 / 6,9 sn |
 | Konu okuma, aynı düzeltmelerle | 3,4 / 4,5 ve 2,7 / 3,6 sn |
+
+Son satırda süre arttı: "Konu aç" gibi iş başlatan düğmeler artık modelsiz yola girmiyor, bu görevde yalnız ilk adım modelsiz. Güvenlik için kabul edildi.
 
 Son güvenlik düzeltmelerinden sonra konu okuma bir kez daha ölçüldü: 3,5 / 8,6 sn (motor / tur; dolu abonelikten ücretli hizmete geçiş dahil).
 
@@ -116,7 +119,7 @@ Son güvenlik düzeltmelerinden sonra konu okuma bir kez daha ölçüldü: 3,5 /
 
 ### Canlı uygulama tanıtımı
 
-"Hesap makinesini aç ve göstererek tanıt" gibi istekte V2 bölümleri kendisi çıkarır, yerlerini çerçeveyle gösterip anlatır. Kaldığı yer turlar arasında tutulur; soru, "diğer bölüm", "önceki bölüme dön", "uygulamalı göster" ve "yeter" anlaşılır. Uygulamaya özel kural yoktur. Anlatılmamış bölüm geçilemez, ses bitmeden sonraki adıma geçilmez, kullanıcı Yaver'in penceresine geçerse beklenir.
+"Hesap makinesini aç ve göstererek tanıt" gibi istekte V2 bölümleri kendisi çıkarır, yerlerini çerçeveyle gösterip anlatır. Kaldığı yer turlar arasında tutulur; soru, "diğer bölüm", "önceki bölüme dön", "uygulamalı göster" ve "yeter" anlaşılır. Uygulamaya özel kural yoktur. Sistem Monitörü'nde sentetik sesle ve yazıyla denendi; fiziksel mikrofonla denenmedi. Anlatılmamış bölüm geçilemez, ses bitmeden sonraki adıma geçilmez, kullanıcı Yaver'in penceresine geçerse beklenir.
 
 ### Sağlayıcılar
 
@@ -192,7 +195,23 @@ Bilinen yol, abonelik oturumu, canlı tanıtım ve simge kanıtı incelendi: 1 y
 | İpucu sanılan yazı saat veya "yazıyor…" olabiliyordu | Orta | İmlece yakın tek yeni satır aranır |
 | Altı düşük bulgu (etiket istisnası, kısmi okuma, silinen dersin adımları, araçsız oturum denetimi, kimliksiz istek, kip düşürme) | Düşük | Kapatıldı |
 
-Ayrıca bulundu: sağlayıcı değişince tur numarası da değiştiği için V2'nin adım ve ret kaydı kayboluyordu; artık taşınıyor. İzin penceresi açıkken V2 modele sormaz, işi kullanıcıya bırakır. Bu düzeltmeler yeniden bağımsız incelenmedi.
+Ayrıca bulundu: sağlayıcı değişince tur numarası da değiştiği için V2'nin adım ve ret kaydı kayboluyordu; artık taşınıyor. İzin penceresi açıkken V2 modele sormaz, işi kullanıcıya bırakır. 
+
+### Dördüncü inceleme
+
+Üçüncü incelemenin düzeltmeleri ve sonraki kod incelendi: 6 orta, 6 düşük bulgu. Yetki kapısını tümüyle atlayan yol yine bulunmadı. Testler: `tests/test_motor_review4_dec22.py`.
+
+| Bulgu | Önem | Yapılan |
+|---|---|---|
+| Sağlayıcının bağlanmasını bekleyen yeni ileti, önceki görevin adımlarını devralabiliyordu | Orta | Adımlar yalnız sağlayıcı değiştiren aynı görevle taşınır |
+| Tırnak içine yazılan nokta, "noktanın adı yazılmalı" kuralını atlatıyordu | Orta | Reddedilir |
+| "button" gibi anlamsız ad veya simge yazı tipi karakteri kanıt sayılıyordu; adsız simge, içinde durduğu kartın adıyla geçebiliyordu | Orta | Kanıt sayılmaz |
+| Aracın kendi içindeki yasak ret sayılmıyordu | Orta | Öndeki pencereye girdi yasaksa kesin ret. Her `PolicyError` ret sayılmaz, çünkü sıradan hatalar da bu adla bildiriliyor |
+| İpucuna bakmayı veya ekran paylaşımını reddetmek işi bitirmiyordu | Orta | Bitirir; KDE'nin paylaşım penceresini kapatmak da rettir |
+| Dolan kota, sorulan model yerine son sohbet modeline yazılabiliyordu | Orta | Seçili modele yazılır |
+| Altı düşük bulgu ("yeter" ve biten tanıtım, yazılan pencere kaydı, parola pencereleri, ret sınıflaması, bütçe beklemesi, yolu bitiren düğmeler) | Düşük | Kapatıldı |
+
+Bu son düzeltmeler bağımsız incelenmedi.
 
 Kalan sınır: kötü niyetli bir sayfa kendi düğmesine yanlış ad veya ipucu yazabilir; bu adlar kanıt sayılır.
 

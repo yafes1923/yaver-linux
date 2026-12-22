@@ -8428,6 +8428,7 @@ class Controller(QObject):
             self._record('sağlayıcı_yedekleme', 'Görev, tamamlanan işlemler tekrarlanmadan yeni sağlayıcıda sürdürülüyor: '
                          + ', '.join(self._turn_mutating_actions)[:300])
         self._turn_fallback_active = True
+        self._task_moving = self._turn_id, query  # only this very task takes its steps along, not a new one that waits for a provider
         if self._authenticated and self._models:
             QTimer.singleShot(0, lambda q=query: self._resume_fallback_turn(q))
         else:
@@ -10077,7 +10078,8 @@ class Controller(QObject):
         self._error = ""
         source = 'voice' if self._from_voice else 'typed'
         before, self._turn_id = self._turn_id, uuid.uuid4().hex
-        if self._turn_fallback_active:
+        moving, self._task_moving = getattr(self, '_task_moving', None), None
+        if self._turn_fallback_active and moving == (before, text):
             from .motor.pilot import same_task
             same_task(self._agent, before, self._turn_id)
         self._lift_revocation_for_new_user_turn()
@@ -12627,6 +12629,9 @@ class Controller(QObject):
                 return
             self._cancel_active_turn(reason='voice_end_session')
             return
+        if ends_tour := cleaned_stop == 'yeter' and self._live_tour(text):
+            if self._busy:
+                self._agent.motor_tour.over = True  # the running work stops below like any other, and the tour with it
         # Immediate zero-LLM-latency stop command during voice barge-in, batch execution, or scrolling
         if cleaned_stop in (
             'dur', 'durdur', 'dur dur', 'tamam dur', 'dur artık', 'dur artik', 'dur bi',
@@ -12634,7 +12639,7 @@ class Controller(QObject):
             'bekle', 'yeter', 'kes', 'sus',
             'görevi durdur', 'gorevi durdur', 'işlemi durdur', 'islemi durdur',
             'kaydırmayı durdur', 'kaydirmayi durdur',
-        ) and not (cleaned_stop == 'yeter' and self._live_tour(text)):  # that ends the tour itself, not only this sentence
+        ) and not (ends_tour and not self._busy):  # an idle tour says goodbye itself
             self._voice.clearTranscript()
             if stt_conf.get('veryLowConfidence') or float(stt_conf.get('noSpeechProb', 0.0) or 0.0) >= 0.48:
                 self._record('ses', 'Düşük güvenilirlikli kısa durdurma algısı yoksayıldı.')

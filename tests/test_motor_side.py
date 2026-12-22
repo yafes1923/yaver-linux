@@ -174,7 +174,7 @@ class HostTest(unittest.TestCase):
 
     def test_a_full_subscription_is_not_asked_again_for_the_same_turn(self):
         walls = []
-        Cli.quota_wall = lambda cli, raw: (walls.append(raw), setattr(cli, "busy", False), cli.completed.emit("failed"))
+        Cli.quota_wall = lambda cli, raw, model="": (walls.append(raw), setattr(cli, "busy", False), cli.completed.emit("failed"))
         self.addCleanup(delattr, Cli, "quota_wall")
         heard, went, _host = self.fly(Result("failed", "x", category="model_quota", raw="Resets in 5h"))
         self.assertEqual((heard, went, walls), (["failed"], [], ["Resets in 5h"]))

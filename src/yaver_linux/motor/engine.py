@@ -64,6 +64,12 @@ class Engine:
             yield from feed.feed(part)
         yield from feed.close()
 
+    def _picture(self):
+        picture = self.desk.picture()
+        if picture is None and self.desk.refused() == "user":
+            raise Refused("Ekran görüntüsü alınmadı.")
+        return picture
+
     def _prompt(self, task: str, log: list[str], note: str) -> str:
         world = self.runner.world
         windows = "" if world.elements else "\n".join(f"{title[:90]} ({app})" for _id, app, title in self.desk.windows())
@@ -202,7 +208,7 @@ class Engine:
                 return result
         sees = bool(_SEES_RE.search(task))
         if (out is not None and sees) or (self.tour is not None and self.desk.front().window == self.tour.window != 0):
-            picture = self.desk.picture()
+            picture = self._picture()
         for result.rounds in range(1, (TOUR_ROUNDS if self.tour else MAX_ROUNDS) + 1):
             if reason := self.desk.stopped():
                 result.status, result.text = "stopped", reason
@@ -242,7 +248,7 @@ class Engine:
                 result.text = f"Aynı engel tekrarlandı: {note}"
                 break
             # Words first, the picture only when they were not enough.
-            picture = self.desk.picture() if (self.tour is not None or out.look or trouble or (sees and (out.acted or note) and not out.pointed)) and not self.runner.refusals else None
+            picture = self._picture() if (self.tour is not None or out.look or trouble or (sees and (out.acted or note) and not out.pointed)) and not self.runner.refusals else None
         else:
             result.text = "Görev bu kadar turda bitmedi."
         result.seconds = time.monotonic() - started
