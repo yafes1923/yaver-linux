@@ -294,6 +294,7 @@ class DesktopBackendAdapter:
         self._entry_kind: str = ""  # field the caret is in, when known: search | title | message
         self._entry_click: dict[str, Any] | None = None
         self._entry_where: tuple[Any, str] = (None, "")
+        self.lookup_turn = False  # the current request only looks something up; set where the call is authorized
         self._last_target_window_id: int | None = None
         self._last_observed_window_title: dict[int, str] = {}
         self._last_focus_error: str = ""
@@ -4129,30 +4130,52 @@ class DesktopBackendAdapter:
         read = extract_text_from_png(frame["raw_bytes"], crop_box=(x0, y0, int(260 * sx), int(48 * sy)), return_details=True)
         return {"label": text_at_point(read.get("items") or [], lx * sx - x0, ly * sy - y0, editor=editor), "editor": editor}
 
+    def _entry_field(self, window: dict[str, Any]) -> str:
+        """Kind of the field the caret is in ("" when unknown), read from the frame taken just before it was clicked."""
+        from .boundaries import field_kind
+        from .ocr import extract_text_from_png
+
+        where = (window.get("window_id"), str(window.get("title") or ""))
+        if self._entry_kind in ("message", "title") and self._entry_where != where:
+            self._entry_kind = ""  # another page since then
+        click = self._entry_click
+        if not self._entry_kind and click and (click["window_id"], click["title"]) == where:
+            wide, high = int(480 * click["scale"]), int(26 * click["scale"])
+            x0, y0 = max(0, int(click["x"]) - wide), max(0, int(click["y"]) - high)
+            read = extract_text_from_png(click["frame"], crop_box=(x0, y0, 2 * wide, 2 * high), return_details=True)
+            self._entry_where = where
+            self._entry_kind = field_kind(read.get("items") or [], click["x"] - x0, click["y"] - y0)
+        return self._entry_kind
+
+    def _title_in_a_lookup(self, app: str, window_id: int | None) -> str:
+        """Why this text must not be typed, or "". A request that only looks something up starts no new post."""
+        from .boundaries import SENDING_APPS_RE
+
+        if not self.lookup_turn or not self._entry_click:
+            return ""
+        window = self.focused_target(app, fresh=True, window_id=window_id) or {}
+        if not SENDING_APPS_RE.search(f"{app} {window.get('app_id') or ''} {window.get('wm_class') or ''}"):
+            return ""
+        if self._entry_field(window) != "title":
+            return ""
+        return ("Metin yazılmadı: tıklanan yer arama kutusu değil, yeni içerik formunun başlık alanı; istek ise yalnız arama/okuma. "
+                "Sayfanın 'Ara' düğmesini veya büyüteç simgesini aç ve oradaki kutuya yaz; gerekirse aramayı bu bölümle sınırla.")
+
     def _enter_would_submit(self, app: str, window_id: int | None, cancel_event=None) -> str:
         """Why a bare Enter must not be sent now, or "".
 
         2026-12-22: a forum's "new topic" title was taken for its search box; Enter submitted that form, and only the
         site's own "message is empty" check kept it from being published. Enter is free in a search or address field and
         in a text body; in a one-line form field, or in an unknown field beside a publish button, it is refused."""
-        from .boundaries import _EDITOR_SUBMIT_RE, PUBLISH_TEXT_RE, SENDING_APPS_RE, field_kind, visible_text
+        from .boundaries import _EDITOR_SUBMIT_RE, PUBLISH_TEXT_RE, SENDING_APPS_RE, visible_text
         from .ocr import extract_text_from_png
 
         window = self.focused_target(app, fresh=True, window_id=window_id) or {}
         if not SENDING_APPS_RE.search(f"{app} {window.get('app_id') or ''} {window.get('wm_class') or ''}"):
             return ""
-        where = (window.get("window_id"), str(window.get("title") or ""))
-        if self._entry_kind == "message" and self._entry_where != where:
-            self._entry_kind = ""  # another page since then
-        if self._entry_kind in ("search", "find", "message"):
+        kind = self._entry_field(window)
+        if kind == "find":
             return ""
-        click, kind = self._entry_click, self._entry_kind
-        if not kind and click and click["window_id"] == window.get("window_id") and click["title"] == str(window.get("title") or ""):
-            wide, high = int(480 * click["scale"]), int(26 * click["scale"])
-            x0, y0 = max(0, int(click["x"]) - wide), max(0, int(click["y"]) - high)
-            read = extract_text_from_png(click["frame"], crop_box=(x0, y0, 2 * wide, 2 * high), return_details=True)
-            self._entry_where = where
-            kind = self._entry_kind = field_kind(read.get("items") or [], click["x"] - x0, click["y"] - y0)
         if kind in ("search", "message"):
             return ""
         if kind != "title":
@@ -5272,6 +5295,9 @@ class DesktopBackendAdapter:
         if len(text) > 8000:
             return {"ok": False, "verified": False, "error": "Tek bir KDE girdi isteği en fazla 8.000 karakter içerebilir."}
         eff_app = self._resolve_target_app(app_id)
+        if why := self._title_in_a_lookup(eff_app, window_id):
+            return {"ok": False, "verified": False, "input_sent": False, "blocked_by_policy": True, "error": why, "summary": why,
+                    "safe_alternatives": ["desktop.click", "desktop.capture_screen"]}
         payload = {"text": text, "target_app": eff_app, "sanitize_symbols": bool(sanitize_symbols)}
         if html:
             payload["html"] = str(html)

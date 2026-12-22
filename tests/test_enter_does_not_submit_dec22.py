@@ -35,7 +35,7 @@ class Enter(unittest.TestCase):
     def setUp(self):
         cls = next(c for c in vars(backend_module).values() if isinstance(c, type) and hasattr(c, "_enter_would_submit"))
         self.b = b = cls.__new__(cls)
-        b._entry_kind, b._entry_click, b._entry_where = "", None, (None, "")
+        b._entry_kind, b._entry_click, b._entry_where, b.lookup_turn = "", None, (None, ""), False
         self.window = {"window_id": 7, "title": PAGE, "app_id": "brave-browser"}
         b.focused_target = lambda *a, **k: dict(self.window)
         b._resolve_target_app = lambda app="": app or self.window["app_id"]
@@ -93,6 +93,34 @@ class Enter(unittest.TestCase):
             result = self.b.portal_press_key(key="Return", app_id="brave-browser")
         self.assertFalse(result["ok"])
         self.assertFalse(result["input_sent"])
+
+    def type_into(self, *items, lookup):
+        self.click(*items)
+        self.b.lookup_turn = lookup
+        self.b._run_portal_input = mock.Mock(return_value={"ok": True})
+        with mock.patch("yaver_linux.agent.ocr.extract_text_from_png", lambda *a, **k: {"items": self.click_items}):
+            return self.b.portal_type_text(text="Linux", app_id="brave-browser"), self.b._run_portal_input.called
+
+    def test_a_search_request_types_nothing_into_a_new_post(self):
+        result, sent = self.type_into(item("Konu başlığı", 300, 18), lookup=True)
+        self.assertFalse(sent)
+        self.assertIn("arama kutusu değil", result["error"])
+        self.assertTrue(self.type_into(item("Ara...", 420, 18), lookup=True)[1])
+        self.assertTrue(self.type_into(item("Konu başlığı", 300, 18), lookup=False)[1])
+
+    def test_the_request_decides_whether_it_is_a_lookup(self):
+        from types import SimpleNamespace
+        from yaver_linux.agent.authorization import AuthorizationEngine, AuthorizationRequest
+        from yaver_linux.agent.authorization import Mode, RiskLevel
+        for query, expected in (("Forumda Linux diye arat, ilk üç konunun adını yaz", True),
+                                ("Konu başlığı kutusuna Btrfs yaz", False)):
+            for cap in ("desktop.type_text", "desktop.run_batch"):
+                backend = SimpleNamespace(lookup_turn=not expected, own_copy_ready=lambda: False)
+                given = {"capability": cap, "params": {"text": "Linux"}, "user_query": query, "mode": Mode.ROOT,
+                         "spec": SimpleNamespace(read_only=False, risk=RiskLevel.MEDIUM, reversible=True),
+                         "desktop_service": SimpleNamespace(desktop_backend=backend)}
+                AuthorizationEngine().authorize(AuthorizationRequest(**given))
+                self.assertEqual(backend.lookup_turn, expected, (query, cap))
 
     def test_enter_in_a_chat_counts_as_sending(self):
         for window in ({"app_id": "discord", "title": "#genel"}, {"app_id": "brave-browser", "title": "(3) WhatsApp - Brave"}):
