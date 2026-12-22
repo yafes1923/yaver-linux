@@ -159,6 +159,8 @@ _CREDENTIAL_PATH_STRICT_RE = re.compile(
     r"(?:/|^|~/?)\.(?:aws/credentials|netrc|git-credentials|docker/config\.json|kube/config|pgpass|npmrc|pypirc)\b|[\w-]+\.hmac_key\b|"
     r"\bid_(?:rsa|ed25519|ecdsa)\b)"
 )
+_LABELLED_CAPABILITIES = frozenset({"desktop.click", "desktop.hover", "desktop.show_step"})
+_LABEL_FIELDS = ("purpose", "target_text", "target_name", "message_tr", "progress_tr")
 _PACKAGE_MANAGEMENT_CAPABILITIES = frozenset({
     "packages.software_inventory",
     "packages.discover_sources",
@@ -497,8 +499,10 @@ def assess_step_constitution(
     # integration plugins) rather than credential file paths; path-based credential access is still
     # hard-denied here, while package criticality/secret-service/reverse-dep checks run in package_policy.
     cred_re = _CREDENTIAL_PATH_STRICT_RE if cap in _PACKAGE_MANAGEMENT_CAPABILITIES else _CREDENTIAL_PATH_RE
+    # What stands on a pressed control is a label, not a path: a page about "KWallet" may be opened. The wallet's own window stays shut.
+    labels = {str(p[k]) for k in _LABEL_FIELDS if isinstance(p.get(k), str)} if cap in _LABELLED_CAPABILITIES else set()
     for val in flat_strings:
-        if val and cred_re.search(val):
+        if val and (_CREDENTIAL_PATH_STRICT_RE if val in labels else cred_re).search(val):
             return ConstitutionVerdict(
                 "deny",
                 "privacy_credentials",

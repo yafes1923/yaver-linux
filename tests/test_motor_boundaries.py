@@ -162,5 +162,18 @@ class IconEvidenceTest(unittest.TestCase):
         out, name, hovered = self.press("zincir simgesi", (300, 300, "Yeni konu"))
         self.assertEqual((name, hovered), ("zincir simgesi", False))
 
+class LabelTest(unittest.TestCase):
+    def test_a_page_about_the_wallet_may_be_opened_but_no_secret_file(self):
+        from yaver_linux.safety_constitution import assess_step_constitution
+        from yaver_linux.security import Mode
+
+        def verdict(cap, **params):
+            return assess_step_constitution(cap, params, mode=Mode.ROOT).decision
+        self.assertNotEqual(verdict("desktop.click", x=1, y=1, purpose="KWallet nasıl kapatılır?"), "deny")
+        self.assertEqual(verdict("desktop.click", x=1, y=1, purpose="~/.ssh/id_rsa"), "deny")
+        self.assertEqual(verdict("desktop.click", x=1, y=1, app_id="org.kde.kwalletmanager5"), "deny")
+        self.assertEqual(verdict("desktop.launch_app", app="kwalletmanager"), "deny")
+        self.assertEqual(verdict("files.read_text", path="/home/x/.local/share/kwalletd/kdewallet.kwl"), "deny")
+
 if __name__ == "__main__":
     unittest.main()

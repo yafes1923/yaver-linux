@@ -84,5 +84,24 @@ class BrainTest(unittest.TestCase):
         self.assertEqual(records, [])
 
 
+class LimitTest(unittest.TestCase):
+    def test_near_the_limit_the_real_cost_of_the_last_answer_counts_first(self):
+        spent = []
+
+        def summary():
+            return {"budget_exceeded": bool(spent), "remaining_usd": .01}
+        p = provider(Line, [])
+        p.usage_summary = summary
+        brain = ResponsesBrain(p, "m")
+
+        def late():
+            time.sleep(.1)
+            spent.append(1)
+        brain._late = [threading.Thread(target=late)]
+        brain._late[0].start()
+        with self.assertRaises(BrainError) as caught:
+            list(brain.write("x"))
+        self.assertEqual(caught.exception.category, "model_quota")
+
 if __name__ == "__main__":
     unittest.main()
