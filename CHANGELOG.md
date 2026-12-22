@@ -14,6 +14,7 @@ Bu dosya [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) düzenini ve [
 - **Holografik yüz:** Ekran kartı olsun olmasın aynı yüz çiziliyor.
 - **Performans profili (Ayarlar → Görünüm):** Otomatik, düşük, dengeli, yüksek. Düşük profilde ses modelleri 8 sn sonra bellekten çıkıyor, kuruluysa küçük tanıma modeli kullanılıyor.
 - **Kaynak:** Kurulum sihirbazı yalnız gerektiğinde bellekte (~30 MB). Arka plan haber hazırlığı aynı sonuçla %62 daha az işlemci kullanıyor.
+- **"Paylaşımı durdur":** Süren görev paylaşımı artık kendisi yeniden açamıyor; yeni istek açabiliyor. KDE izin penceresinde "hayır" da böyle.
 - **Portal ve devralma:** KDE portal hizmeti görev sırasında yeniden başlarsa görev sürüyor. Kullanıcı fareyi devralınca tur hemen bitiyor.
 
 ### Yeni Kontrol Motoru, deneysel (22 Aralık 2026)

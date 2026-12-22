@@ -93,7 +93,7 @@ class ShareTest(unittest.TestCase):
                     portal.active = portal.control_active = allowed
                     return {"isError": not allowed, "content": [{"type": "text", "text": "" if allowed else "KDE izni yok"}]}
                 return {"content": []}
-        backend = types.SimpleNamespace(portal_session=portal, _user_words=0, without_after_image=contextlib.nullcontext, focused_window=lambda fresh: {})
+        backend = types.SimpleNamespace(portal_session=portal, portal_input=None, _user_words=0, without_after_image=contextlib.nullcontext, focused_window=lambda fresh: {})
         return GateDesk(backend, Gate(), 1), calls
 
     def test_sharing_starts_once_and_with_the_first_step(self):
@@ -118,6 +118,18 @@ class ShareTest(unittest.TestCase):
         desk.read()
         desk.read()
         self.assertEqual(calls, ["desktop.press_key", "desktop.screen_share_start"])
+
+    def test_a_look_never_opens_what_the_user_stopped(self):
+        desk, calls = self.desk(True)
+        desk.act("desktop.press_key", {"key": "Return"})
+        portal = desk.backend.portal_session
+        portal.active = portal.control_active = False
+        portal.control_revoked = True  # "Paylaşımı durdur"
+        desk.read()
+        self.assertFalse(desk._share()[0])
+        self.assertEqual(calls, ["desktop.press_key"])
+        self.assertEqual(desk.refused(), "user")
+        self.assertIn("sen durdurdun", desk.stopped())
 
     def test_who_refused_is_read_from_the_record_of_the_gate(self):
         desk, _calls = self.desk(True)

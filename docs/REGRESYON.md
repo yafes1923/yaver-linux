@@ -158,3 +158,6 @@ ilk eyleme kadar 58 sn, son yanıt 79 sn. 305 ekran çağrısının 164'ü yaln�
   - `test_conversation_history_limit` gerçek hataydı: hafıza sorgusunun iki saniyelik sınırı duvar saatiyle ölçülüyor, yükte listeleme yarıda kesiliyordu (yük altında 24 denemede 3 ile 6 arası düşme). İşlem süresi sayılınca 32 denemede düşme yok.
   - `test_portal_scroll_uses_realistic_ticks_and_visual_change_check`: ilk düşmenin iletisi kaydedilmemişti. Girdi kilidi başka süreçteyken aynı düşme üretildi; ama tam koşuda kilidi kimin tuttuğu bulunamadı (aynı sıra 14 kez yinelendi, düşmedi). Test artık nedeni yazıyor.
 - Bu iki düzeltmeden sonra tam koşu (`20261222-motor-v2h`): 519 modül, 4366 test, 4362 geçti, 0 kaldı, 4 atlandı, 147 sn.
+- Girdi kilidi yarışının kaynağı bulundu: `test_playwright_coupled_updates` makine çapındaki gerçek kilidi alıyor, aynı anda koşan kaydırma testi reddediliyordu. `tools/tam_regresyon.sh` artık her modüle ayrı kilit veriyor.
+- Debian 13 düzeltmelerinden sonra tam koşu (`20261222-debian13`): 525 modül, 4423 test, 4418 geçti, 1 kaldı, 4 atlandı, 155 sn. Kalan test `kur.sh` içine eklenen indirme aracı denetimini yakaladı; betik düzeltildi, test değişmedi.
+- Sekizinci incelemenin düzeltmelerinden sonra tam koşu (`20261222-debian13b`): 526 modül, 4431 test, 4427 geçti, 0 kaldı, 4 atlandı, 156 sn.

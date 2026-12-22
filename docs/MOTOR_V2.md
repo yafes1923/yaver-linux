@@ -263,6 +263,23 @@ Açık kalanlar:
 - Fazla soran iki durum: onaylı gönderimden sonra yazılmış sayfa kaydı silinmez; yazılmış sayfada düz menü bağlantısına koordinatla basmak kart çıkarır.
 - İncelenmeyenler: `motor/engine.py`, `install_guardian_access_monitor.py`, `packaging/PKGBUILD`, `knowledge_hub.index_folder`, `conversation_search.py`nin son bölümü.
 
+### Sekizinci inceleme (22 Aralık)
+
+Portal yenilemesi, devralma ve kurulum kodu bağımsız incelendi (yalnız kod okuma): 1 yüksek, 2 orta, 7 düşük bulgu. Sekizi düzeltildi. Bu düzeltmeler yeniden incelenmedi.
+
+| Bulgu | Yapılan |
+|---|---|
+| **Yüksek:** "Paylaşımı durdur"dan sonra süren görev ekranı kendisi yeniden açabiliyordu | Durdurma o görev boyunca bağlar, iki motorda da. Yeni istek kaldırır |
+| KDE penceresindeki "hayır" kullanıcının kararı sayılmıyordu | Sayılır; teknik arıza sayılmaz. KDE'nin kendi tepsisinden kapatmak da aynı |
+| Kurulum betiği hata verse de "kuruldu" denebiliyordu | Çıkış kodu da aranır |
+| Ayrı profilden kurulum ortak klasöre yazıyordu; indirme iptal edilemiyordu; iptalde alt süreç kalabiliyordu; yarım kalan hesap bağlama sonradan giriş sayfası açabiliyordu; betik çıktısı süzülmüyordu | Kapatıldı |
+
+Gerçek KDE'de Yaver'in durdurma işleviyle denendi: görev 0,03 sn'de bitti, paylaşım 14 sn sonraki yeni isteğe kadar kapalı kaldı, sonra izin penceresi çıkmadan 0,25 sn'de açıldı. KDE penceresinde ret ve KDE tepsisinden kapatma yalnız otomatik testte denendi.
+
+Açık bırakılan iki düşük bulgu: Codex'in sürümü yalıtımsız okunuyor; `bwrap`, `secret-tool` ve `xdg-dbus-proxy` sistemde yoksa `~/.local/bin` altındaki aynı adlı dosya kullanılır. İkisi de saldırganın önceden kullanıcının ev dizinine yazabilmesini gerektirir.
+
+Aynı denemede çıkan ayrı bir hata: paylaşım kapalıyken verilen ekran işi V2'ye hiç ulaşmıyordu; düzeltildi.
+
 ## 6b. Genel amaçlı motor (22 Aralık, gece)
 
 **Ortak durum belleği:** görev boyunca pencere, odak, menü, iletişim kutusu ve sayfa değişiklikleri tek yerde tutulur; modele yalnız adım gerekince gidilir. Görev dışında izleme yok.

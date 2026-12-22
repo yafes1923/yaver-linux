@@ -58,6 +58,9 @@ def hint_in(before: list[str], after: list[tuple[int, str]], y: int) -> str:
     return new[0] if len(new) == 1 else ""
 
 
+SHARE_STOPPED = "Ekran paylaşımını veya kontrolü sen durdurdun, burada bıraktım. Sürdürmemi istersen yaz."
+
+
 def _closed_by_user(answer: dict[str, Any]) -> bool:
     """KDE asked for the screen and got a no: the window is gone and nothing is shared."""
     for part in answer.get("content") or []:
@@ -90,7 +93,7 @@ class GateDesk:
             return Reading()
         started = time.monotonic()
         try:
-            if self._shared:
+            if self._shared and not self.stopped():
                 self._share()  # KDE's portal service can restart under a task; without a picture no step would ever ask again
             window = (self.backend.focused_window(fresh=True) or {}).get("window") or {}
             app, number = str(window.get("app_id") or window.get("wm_class") or ""), int(window.get("window_id") or 0)
@@ -320,19 +323,24 @@ class GateDesk:
         window = (self.backend.focused_window(fresh=True) or {}).get("window") or {}
         return input_block_reason(str(window.get("app_id") or window.get("wm_class") or ""), str(window.get("title") or "")) is not None
 
+    def _stopped_sharing(self) -> bool:
+        return getattr(self.backend.portal_session, "control_revoked", False) is True
+
     def _share(self) -> tuple[bool, str]:
         """Screen sharing starts with the first step that needs it, through the gate; a task without the screen never starts it."""
         portal = self.backend.portal_session
         if getattr(portal, "active", False) and getattr(portal, "control_active", False):
             self._shared = True
             return True, ""
+        if self._stopped_sharing():
+            self._share_denied, self._share_refused = True, SHARE_STOPPED
         if not self._share_refused:
             answer = self._call("desktop.screen_share_start", {})
             shared, why = self._said(answer)
             if shared:
                 self._shared = True
                 return True, ""
-            self._share_denied = self.refused() == "user" or _closed_by_user(answer)
+            self._share_denied = self.refused() == "user" or _closed_by_user(answer) or self._stopped_sharing()
             self._share_refused = why or "Ekran paylaşımı başlatılamadı."  # KDE is not asked again in this task
         return False, self._share_refused
 
@@ -472,6 +480,8 @@ class GateDesk:
         marker = getattr(self.backend.portal_input, "presence_marker", None)
         if getattr(marker, "taken_over", False) is True:
             return "Kullanıcı fareyi veya klavyeyi devraldı."
+        if self._shared and self._stopped_sharing():
+            return SHARE_STOPPED
         if self.backend._user_words != self._words:
             return "Kullanıcı yeni bir şey yazdı."
         return ""

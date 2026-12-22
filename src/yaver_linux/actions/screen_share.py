@@ -163,6 +163,7 @@ class ScreenCastTransport(QtPortalTransport):
         )
         self._portal_watcher.serviceOwnerChanged.connect(self._portal_owner_changed)
         self.lost_callback = None
+        self.owner_closed_callback = None
         self._backend_watcher = QDBusServiceWatcher(BACKEND, self.bus, QDBusServiceWatcher.WatchForOwnerChange, self)
         self._backend_watcher.serviceOwnerChanged.connect(self._backend_owner_changed)
 
@@ -182,6 +183,8 @@ class ScreenCastTransport(QtPortalTransport):
         from .screen_restore import closed_by_owner
         if self._active_restore_record is not None and closed_by_owner(self.bus, self._backend_owner):
             self._active_restore_record.forget()
+            if self.owner_closed_callback:
+                self.owner_closed_callback()
         super().closed()
 
     def close(self):
@@ -562,6 +565,7 @@ class ScreenShareSession(PortalSession):
         if self.transport is None:
             self.transport = ScreenCastTransport(self, self.restore_store)
             self.transport.lost_callback = self._backend_lost
+            self.transport.owner_closed_callback = self._stopped_by_owner
         monitor = str(monitor_name or '')
         same_scope = mode == self._requested_mode and (not monitor or monitor == self._selected_monitor)
         if same_scope and not self.control_revoked:
@@ -637,11 +641,17 @@ class ScreenShareSession(PortalSession):
             except PolicyError as exc:
                 logger.warning('Ekran oturumu yeniden açılamadı: %s', exc)
 
+    def _stopped_by_owner(self):
+        """Ended or refused in KDE's own window: as binding for this task as Yaver's stop button."""
+        self.control_revoked = True
+
     def _opened(self, epoch, data):
         if epoch != self.generation or not self.pending:
             return
         if not isinstance(data, dict) or data.get('error'):
             self.stop()
+            if isinstance(data, dict) and data.get('cancelled'):
+                self._stopped_by_owner()
             self.status = 'Ekran paylaşımı izni reddedildi veya portal bağlantısı kurulamadı.'
             self.changed.emit()
             return
