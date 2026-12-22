@@ -728,6 +728,19 @@ _CANCEL_UTTERANCE_RE = re.compile(
     r"(?:\s+(?:bunu|onu|[şs]unu|i[şs]lemi|g[öo]revi|l[üu]tfen|art[ıi]k|tamam|yaver)){0,2}\s*[.!?…]*\s*$",
     re.IGNORECASE,
 )
+_STOP_COMMAND_RE = re.compile(
+    r"^\s*(?:(?:hey|yaver|tamam|hay[ıi]r|l[üu]tfen|art[ıi]k|hadi)\s*[, ]*\s*){0,2}(?:(?:g[öo]revi|i[şs]lemi|bunu|onu|[şs]unu|her\s*[şs]eyi)\s+)?"
+    r"(?:(?P<stop>dur(?:\s+dur)?|durdur(?:un|sana|abilir\s+misin)?|stop)|iptal(?:\s+et)?|vazge[çc](?:tim|iyorum)?|cancel|abort)"
+    r"(?:\s+(?:bunu|onu|i[şs]lemi|g[öo]revi|l[üu]tfen|art[ıi]k|bi|yaver))?\s*[.!…]*\s*$", re.IGNORECASE)
+
+
+def is_stop_command(text: str, *, card_open: bool = False) -> bool:
+    """Nothing but "stop": the running work ends now, without asking the model. While an approval card is open,
+    "iptal" and "vazgeçtim" answer the card; only "dur" stops everything."""
+    m = _STOP_COMMAND_RE.match(str(text or ""))
+    return bool(m and (m.group("stop") or not card_open))
+
+
 _APPROVAL_OR_CHOICE_REPLY_RE = re.compile(
     r"^\s*(?:(?:yaver|tamam|peki|olur)\s*[, ]*\s*)?"
     r"(?:"

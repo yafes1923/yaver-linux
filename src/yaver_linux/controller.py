@@ -1967,6 +1967,19 @@ class Controller(QObject):
         if self._continuation_shadow is not None:
             self._continuation_shadow = ''
 
+    def _stop_from_text(self, text: str) -> None:
+        """"dur" in the chat box works like the stop button. As a steering note the model took 4 seconds to obey it."""
+        stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        line = {"role": "user", "text": text, "time": stamp, "status": "", "source": 'voice' if self._from_voice else 'typed'}
+        if str(self._messages[self._assistant_index].get('text') or '').strip():
+            self._messages.append(line)
+        else:
+            self._messages.insert(self._assistant_index, line)
+            self._assistant_index += 1
+        self.messagesChanged.emit()
+        if self._cancel_active_turn(keep_voice_session=True, reason='text_cancel') == 'non_cancellable_package':
+            self._provider_error('Paket işlemi yürütülürken güvenli biçimde yarıda kesilemiyor.')
+
     def _answer_progress_question(self, question: str) -> None:
         """Say what the running task does right now, from what Yaver already knows; the task is not touched."""
         from .plain_turkish import capitalize_tr, humanize_capability
@@ -9093,7 +9106,10 @@ class Controller(QObject):
                 if checkpoint:
                     return bool(self.resumeTaskCheckpoint(checkpoint.get('checkpoint_id') or ''))
         if self.canRedirectTurn:
-            from .agent.continuation import is_progress_question, is_side_question
+            from .agent.continuation import is_progress_question, is_side_question, is_stop_command
+            if is_stop_command(text, card_open=bool(self._runtime.pending_approvals)):
+                self._stop_from_text(text)
+                return True
             if is_progress_question(text):
                 self._answer_progress_question(text)
                 self._give_control_back(new_instruction=False)
