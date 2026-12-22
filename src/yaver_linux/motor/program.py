@@ -44,6 +44,9 @@ STRING: /"([^"\\\n]|\\["\\\/nt])*"/
 PART_END = "\f"  # the model closed one message and may open another in the same reply
 ENDS = frozenset({"done", "ask", "pass"})
 #: These may load another page or view; the runner waits for the screen before it looks for the next target.
+# Names a model gives to keys that only write a character.
+_SIGNS = {"slash": "/", "divide": "/", "asterisk": "*", "multiply": "*", "plus": "+", "minus": "-", "equal": "=", "equals": "=",
+          "period": ".", "comma": ","}
 MOVES = frozenset({"click", "key", "open", "scroll", "window"})
 
 
@@ -139,6 +142,8 @@ def parse_line(line: str) -> Step | None:
         return Step(verb, target, text)
     if verb == "key":
         key = rest.strip('"').replace(" ", "")
+        if sign := _SIGNS.get(key.casefold()):
+            return Step("type", "", sign)
         if not _KEY.fullmatch(key):
             raise ProgramError(f"tuş tanınmadı: {rest[:30]}")
         return Step(verb, key)

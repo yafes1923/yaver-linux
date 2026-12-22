@@ -55,6 +55,12 @@ class ProgramTest(unittest.TestCase):
         for step in parse('click 12\nclick "A b"\ntype 14 "Li\\"nux"\nkey Enter\nscroll down 2\nwait "S" 3\ndone "ok"'):
             self.assertEqual(parse_line(str(step)), step)
 
+    def test_a_key_that_writes_a_character_is_typed(self):
+        for name, sign in (("slash", "/"), ("Asterisk", "*"), ("equal", "=")):
+            step = parse(f"key {name}")[0]
+            self.assertEqual((step.verb, step.text), ("type", sign))
+        self.assertEqual(parse("key ctrl+l")[0].verb, "key")
+
 
 if __name__ == "__main__":
     unittest.main()
