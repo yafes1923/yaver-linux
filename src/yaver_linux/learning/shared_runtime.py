@@ -463,6 +463,14 @@ class SharedLearningRuntimeBridge:
             ]
             if contract.personal_preferences or contract.criteria:
                 contract_block = contract.to_prompt_block(max_chars=max(600, budget))
+                # Both blocks used to carry the same methods; the advisory has them with their context.
+                shown = {f"les:{lid}" for lid in kept_lids}
+                methods = [m for m in contract.working_methods if m.id not in shown]
+                if block and len(methods) < len(contract.working_methods):
+                    contract.working_methods = methods
+                    shorter = contract.to_prompt_block(max_chars=max(600, budget))
+                    if len(shorter) + len(block) + 2 <= budget + 600:
+                        contract_block = shorter
         except Exception:
             contract_block = ""
 

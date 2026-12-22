@@ -67,30 +67,34 @@ def worked_page(chain: list[dict[str, Any]], request: str) -> str:
             page = clean_address(step.get("url") or "")
         elif page and (cap in _WORK or (cap == "desktop.run_batch" and step.get("typed"))):
             found = page
-    return found if found and named_site(request, found) else ""
+    # A site's entry page is no lesson: the model opens it anyway, and measured with it the task got no shorter.
+    return found if found and _section_words(found) and named_site(request, found) else ""
+
+
+def _section_words(url: str) -> set[str]:
+    path = unquote(urlsplit(url).path)
+    return {w for w in _words(path) if w not in _SKIP_WORDS and not _ANY_SECTION_RE.match(w)}
 
 
 def place_lesson(url: str) -> dict[str, str]:
     parts = urlsplit(url)
     words = [w for w in re.findall(r"[^\W_]{3,}", unquote(parts.path)) if w.casefold() not in _SKIP_WORDS and not w.isdigit()]
-    site = site_name(url)
-    label = " › ".join([site, *words[-3:]])
+    label = " › ".join([site_name(url), *words[-3:]])
     return {
         "scope_key": f"{SCOPE_PREFIX}{parts.hostname}{parts.path}"[:96],
         "title_tr": f"Çalışılan sayfa: {label}"[:120],
-        "lesson_tr": (f"Doğrudan aç: {url} (benzer iş daha önce burada tamamlandı). Açılan sayfa istenen yer değilse "
-                      "adresi bırak, olağan yoldan bul."),
+        "lesson_tr": f"Doğrudan aç: {url} (benzer iş daha önce burada tamamlandı). Açılan sayfa istenen yer değilse adresi bırak, olağan yoldan bul.",
     }
 
 
 def place_fits(lesson: dict[str, Any], request: str) -> bool:
-    """The site must be named again, and the request must share a word with the page's own path or name no other page."""
+    """The site must be named again, and so must the section when the address has one."""
     scope = str(lesson.get("scope_key") or "")
     if not scope.startswith(SCOPE_PREFIX):
         return False
     url = "https://" + scope[len(SCOPE_PREFIX):]
     if not named_site(request, url):
         return False
-    path = {w for w in _words(unquote(urlsplit(url).path)) if w not in _SKIP_WORDS and not _ANY_SECTION_RE.match(w)}
-    asked = _words(request)
-    return any(a.startswith(p[:6]) or p.startswith(a[:6]) for p in path for a in asked if min(len(p), len(a)) >= 5)
+    path, asked = _section_words(url), _words(request)
+    return any(
+        a == p or (min(len(p), len(a)) >= 5 and (a.startswith(p[:6]) or p.startswith(a[:6]))) for p in path for a in asked)

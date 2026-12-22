@@ -72,5 +72,5 @@ Son tam koşu: 465 modül, 3782 test, 3777 başarılı, 4 atlanan, 1 başarısı
 - TürkHackTeam'de ilk deneme, bölümde kayıtlı bir taslak olduğu için 29 saniyede dokunmadan durdu. Sahibi izin verince Yaver yalnız o taslağı sildi (71 sn) ve deneme yinelendi. Görsellerden birinin panodan yapıştırıldığı kayıtta var; öteki ikisinin ekleniş yolu kayıttan okunamıyor, önizlemede üçü de görünüyor.
 - Reddit'te renkli başlık yok; editör desteklemiyor.
 - Bulunan ve düzeltilen: Reddit'te biten iş "Kısmen tamamlandı" görünüyor ve gereksiz ikinci tur açılıyordu. Dosya penceresine serbest metinle yol yazmak dosya gönderme denetiminden kaçabiliyordu.
-- Açık: dosya penceresinde çoklu seçim yalnız birim testle doğrulandı. Techolay ve TürkHackTeam'de Yaver'in hazırladığı taslaklar duruyor.
+- Açık: dosya penceresinde çoklu seçim yalnız birim testle doğrulandı. Techolay ve Reddit gönderilerini ölçümden sonra sahibi kendisi yayınladı; TürkHackTeam taslağı duruyor olabilir.
 - En uzun kalem modelin düşünme süresi; Techolay'da yaklaşık 40 saniye doğru bölümü aramaya gitti.

@@ -122,6 +122,31 @@ _VISUAL_OR_CONTENT_QUERY_RE = re.compile(
     r"g[öo]rsel\w*|resim\w*|infografik\w*|[sş]ema\w*|diyagram\w*|poster\w*|kapak\w*|yaz[ıi]\w*|"
     r"taslak\w*|d[üu]zenle\w*|olu[sş]tur\w*|haz[ıi]rla\w*|yay[ıi]nla\w*|payla[sş]\w*|tht|turkhackteam)\b"
 )
+_LOOKS_UP_RE = re.compile(
+    r"(?i)\b(?:ara|arat|arat[ıi]p|aray[ıi]p|bul|bulup|s[öo]yle\w*|listele\w*|g[öo]ster\w*|oku|okuyup|say|bak\w*|a[çc]|a[çc][ıi]p|"
+    r"kontrol\s+et|incele\w*|hangi\w*|ka[çc]|nedir|neler|var\s+m[ıi])\b")
+# "başlığını yaz" asks to be told something.
+_TELLS_RE = re.compile(
+    r"(?i)\b(?:ad[ıi]n[ıi]|adlar[ıi]n[ıi]|ismini|isimlerini|ba[sş]l[ıi][ğg][ıi]n[ıi]|ba[sş]l[ıi]klar[ıi]n[ıi]|say[ıi]s[ıi]n[ıi]|linkini|adresini|tarihini)\s+yaz\b")
+# Anything that produces or changes content keeps the content preferences; a wish not to publish is not production.
+_MAKES_CONTENT_RE = re.compile(
+    r"(?i)\b(?:haz[ıi]rla\w*|olu[sş]tur\w*|[üu]ret\w*|tasarla\w*|d[üu]zenle\w*|d[üu]zelt\w*|ekle\w*|yerle[sş]tir\w*|[çc]iz\w*|"
+    r"geni[sş]let\w*|g[üu]ncelle\w*|geli[sş]tir\w*|d[öo]n[üu][sş]t[üu]r\w*|[çc]evir\w*|yenile\w*|tamamla\w*|de[ğg]i[sş]tir\w*|"
+    r"[öo]zetle\w*|payla[sş]|yay[ıi]nla|devam|yaz|yaz[ıi]p|yazar|yazal[ıi]m|yapal[ıi]m|yap|yap[ıi]p|"
+    r"(?:konu|ba[sş]l[ıi]k|g[öo]nderi|rehber)(?:su|yu|[ıiuü]|y[ıi])?\s+a[çc]\w*|(?:rehber|rapor|sunum|pdf|makale|taslak)\s+(?:istiyorum|laz[ıi]m))\b")
+_NAMES_PREFERENCES_RE = re.compile(r"(?i)\b(?:tercih\w*|hat[ıi]rl[ıi]yor\w*|haf[ıi]za\w*)\b")
+
+
+def looks_up_only(query: str) -> bool:
+    """The user wants something found, opened or read out, not written: how a guide should look does not matter here.
+
+    2026-12-22: "konunun adını yaz" brought the whole guide layout into a forum search, which then went wrong."""
+    q = str(query or "")
+    if _NAMES_PREFERENCES_RE.search(q) or not (_LOOKS_UP_RE.search(q) or _TELLS_RE.search(q)):
+        return False
+    return not _MAKES_CONTENT_RE.search(_TELLS_RE.sub(" ", q))
+
+
 _SHELL_OR_CMD_QUERY_RE = re.compile(
     r"(?i)\b(?:komut\w*|terminal\w*|kabuk|shell|bash|fish|zsh|paket\w*|pacman|systemd|script|betik)\b"
 )
@@ -217,7 +242,7 @@ def _preference_applies_to_query(pref_text: str, user_query: str) -> bool:
         or _PREF_VISUAL_LAYOUT_RE.search(p)
         or re.search(r"(?i)\b(?:forum\w*|rehber\w*|g[öo]rsel\w*|resim\w*|[sş]ema\w*|sunum\w*|pdf\w*|belge\w*)\b", p)
     ):
-        return bool(_VISUAL_OR_CONTENT_QUERY_RE.search(q)) or shares_topic(p, q)
+        return not looks_up_only(q) and (bool(_VISUAL_OR_CONTENT_QUERY_RE.search(q)) or shares_topic(p, q))
     # Factual personal facts (OS, DE, car) are not workflow formatting contracts
     if re.search(r"(?i)^(?:arabam|i[sş]letim\s+sistemi|masa[üu]st[üu]\s+ortam[ıi])\b", p):
         return False
@@ -508,7 +533,7 @@ def resolve_active_preferences(
             existing_kinds.add(qc.kind)
     # Also promote verifiable visual/heading requirements from active working methods (e.g. les-5ddd493a5b)
     # only if the user's query explicitly requests a content/visual creation task and no override exists.
-    if _VISUAL_OR_CONTENT_QUERY_RE.search(user_query):
+    if _VISUAL_OR_CONTENT_QUERY_RE.search(user_query) and not looks_up_only(user_query):
         method_criteria = _build_criteria_from_preferences(methods_raw)
         for mc in method_criteria:
             if mc.kind not in existing_kinds and not _check_current_turn_override(mc.description_tr, user_query):

@@ -257,6 +257,37 @@ PUBLISH_TEXT_RE = re.compile(
 _EDITOR_SUBMIT_RE = re.compile(r"(?i)\bkonu\w*\s+(?:a[çc]|olu[şs]tur)(?!\w)|\bcevap\s+yaz\b")
 
 
+# What Enter does in a browser depends on the field: it searches, starts a new line, or submits the whole form.
+CHAT_APPS_RE = re.compile(r"(?i)discord|telegram|signal|slack|whatsapp|element|teams|tokodon")
+CHAT_PAGE_RE = re.compile(r"(?i)^\s*(?:\(\d+\+?\)\s*)?(?:[•*]\s*)?(?:discord|whatsapp|telegram|slack|messenger|google chat)(?:\s+web)?\s*(?:$|[-–—|:•(#])")
+_FIELD_KINDS = (
+    ("search", re.compile(r"(?i)(?<!\w)(?:ara|arama\w*|arat\w*|search\w*|find|filtre\w*|filter\w*|sorgu\w*|https?://\S*)(?!\w)|/\S*(?:ara|search)\b")),
+    ("title", re.compile(r"(?i)(?<!\w)(?:ba[sş]l[ıi][kğg]\w*|title|subject|topic|konu\s+ad[ıi]|etiket\w*|tags?)(?!\w)")),
+    ("message", re.compile(r"(?i)(?<!\w)(?:mesaj\w*|ileti\w*|message|yan[ıi]t\w*|cevap\w*|cevab\w*|reply|yorum\w*|comment\w*|g[öo]vde\w*|body|a[çc][ıi]klama\w*|description)(?!\w)")),
+)
+
+
+def is_plain_enter(key: Any) -> bool:
+    return re.sub(r"\s+", "", str(key or "")).casefold() in ("enter", "return", "kp_enter", "num_enter")
+
+
+def field_kind(items: list[dict[str, Any]], x: float, y: float) -> str:
+    """Kind of the entry field at this point, from the words written in or right beside it on the same row; "" when unknown."""
+    row = []
+    for item in items:
+        box, line = item.get("box") or [], visible_text(item.get("text"))
+        if len(box) < 4 or not line.strip():
+            continue
+        xs, ys = [b[0] for b in box], [b[1] for b in box]
+        if min(ys) - 10 <= y <= max(ys) + 10:
+            row.append((max(min(xs) - x, x - max(xs), 0), line))
+    for _distance, line in sorted(row, key=lambda r: r[0])[:2]:
+        for kind, rule in _FIELD_KINDS:
+            if rule.search(line):
+                return kind
+    return ""
+
+
 def text_at_point(items: list[dict[str, Any]], x: float, y: float, *, editor: bool = False) -> str:
     """What the screen says at this point. One recognised line may hold several buttons, so only the words under the point count."""
     for item in items:

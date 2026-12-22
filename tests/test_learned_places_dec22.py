@@ -80,6 +80,10 @@ class Places(Base):
         for query in ("Reddit'te Projeler hakkında gönderi hazırla", "Ornek-site'de Donanım bölümüne konu aç", "Projeler klasörümü listele"):
             self.assertNotIn(PAGE, self.advice(query), query)
 
+    def test_a_sites_entry_page_is_not_a_lesson(self):
+        self.work("https://forum.ornek-site.org/sosyal")
+        self.assertEqual(self.store.list_place_lessons(), [])
+
     def test_two_pages_stay_two_facts(self):
         self.work()
         other = PAGE.replace("projeler.313", "donanim.12")
