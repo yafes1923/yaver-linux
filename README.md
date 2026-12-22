@@ -96,7 +96,7 @@
 
 ## Sistem gereksinimleri
 
-Hedef ortam Arch Linux veya CachyOS üzerinde **KDE Plasma 6 Wayland**. Görünür kabul CachyOS üzerinde yapıldı. Diğer dağıtımlar, masaüstleri ve X11 için destek doğrulanmadı.
+Hedef ortam Arch Linux veya CachyOS üzerinde **KDE Plasma 6 Wayland**. Görünür kabul CachyOS üzerinde yapıldı. Debian 13 yalıtılmış bir ortamda denendi: kurulum, Codex ve agy kurulumu, ilk açılış ve donanım ekranları çalıştı; gerçek bir Debian bilgisayarda bu sürüm henüz doğrulanmadı. Diğer dağıtımlar, masaüstleri ve X11 için destek doğrulanmadı.
 
 | | Başlangıç | Önerilen |
 |---|---|---|
@@ -108,7 +108,7 @@ Hedef ortam Arch Linux veya CachyOS üzerinde **KDE Plasma 6 Wayland**. Görün�
 
 ## GitHub’dan kurulum
 
-KDE Plasma Wayland oturumunda bir terminal açın. Git ve Python kurulu olmalı. Eksikse Arch veya CachyOS paket yöneticisini kullanın. Paket kurulumunu kendi sistem güncelleme düzeniniz içinde yapın.
+KDE Plasma Wayland oturumunda bir terminal açın. Git ve Python kurulu olmalı. Eksikse dağıtımınızın paket yöneticisini kullanın (Debian 13’te ayrıca `python3-venv` gerekir). Paket kurulumunu kendi sistem güncelleme düzeniniz içinde yapın.
 
 İki kurulum türü var. İkisi de kullanıcı yetkileriyle çalışır, `sudo` istemez ve yarıda kesilirse aynı komutla sürer.
 
@@ -183,7 +183,7 @@ Son kurulum yedeğine dönmek için `./kur.sh --geri-al` kullanın. Masaüstü k
 
 ## Bilinen Sınırlamalar
 
-- Yalnız **CachyOS/Arch + KDE Plasma 6 Wayland** üzerinde doğrulanmıştır; gerçek temiz sanal makine kurulumu henüz yapılmamıştır.
+- Gerçek kullanımda yalnız **CachyOS/Arch + KDE Plasma 6 Wayland** üzerinde doğrulanmıştır. Debian 13 yalnız yalıtılmış ortamda denendi.
 - İlk kararlı sürüm (`v1.0.0`) yayımlanmamıştır; uygulama içi güncelleme için üretim imza anahtarı henüz tanımlı değildir.
 - Sağlayıcı hesabı bağlantısı (ChatGPT/Codex, Google/Antigravity) tarayıcıda sizin yapmanız gereken bir giriştir; bağlantı olmadan sohbet istekleri gönderilmez, yerel araçlar ve Muhafız çalışmaya devam eder.
 - Fiziksel mikrofon/hoparlör, KDE Portal ve Polkit onay adımları otomatik testlerle doğrulanamaz; bunları sahibin kendisi denemelidir.

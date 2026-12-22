@@ -976,7 +976,7 @@ def collect_storage_health() -> dict:
     return {
         'available': bool(drives),
         'drives': drives,
-        'smartctl_installed': Path('/usr/bin/smartctl').is_file(),
+        'smartctl_installed': bool(shutil.which('smartctl', path='/usr/bin:/usr/sbin')),
         'nvme_cli_installed': Path('/usr/bin/nvme').is_file(),
         'udisksctl_available': ok_ud,
         'collected_at': collected_at,
