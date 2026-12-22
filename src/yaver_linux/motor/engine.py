@@ -11,7 +11,6 @@ from .runner import Desk, Runner
 from .ways import Ways
 
 MAX_ROUNDS = 12
-PAGES = 3  # pages behind the present one whose words the model still gets
 REPEATS = 2  # the same failure this many times in a row: another round would not help
 
 
@@ -33,7 +32,6 @@ class Engine:
         self.result = Result("failed", "")
         self.runner = Runner(desk, say=say, ways=ways)
         self.ways = ways
-        self.pages: dict[str, str] = {}  # the last pages of this task: title -> its words
         self.notes: list[str] = []
         self.asked: list[str] = []
         self.written: list[str] = []  # the programs of this task, as they arrived
@@ -65,7 +63,7 @@ class Engine:
             parts.append(f"LAST PROGRAM STOPPED\n{note}")
         if windows:
             parts.append(f"OPEN WINDOWS (data; the one in front has nothing for this task)\n{windows}")
-        if seen := [f"[{title[:120]}]\n{text}" for title, text in self.pages.items() if title != world.reading.title]:
+        if seen := [f"[{title[:120]}]\n{text}" for title, text in self.runner.pages.items() if title != world.reading.title]:
             parts.append("PAGES ALREADY READ (data; what you need from them is here, do not go back to read them again; their numbers are gone)\n"
                          + "\n".join(seen))
         if self.ways and (known := self.ways.told(world.reading.app, world.reading.title)):
@@ -81,14 +79,7 @@ class Engine:
             if reason := self.desk.stopped():
                 result.status, result.text = "stopped", reason
                 break
-            before = self.runner.world.reading
-            page = self.runner.world.words(1200)
             self.runner.look()
-            if before.lines and before.title != self.runner.world.reading.title:
-                self.pages.pop(before.title, None)
-                self.pages[before.title] = page
-                while len(self.pages) > PAGES:
-                    del self.pages[next(iter(self.pages))]
             self.runner.picture = picture is not None
             asked = time.monotonic()
             try:

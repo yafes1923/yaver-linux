@@ -16,6 +16,7 @@ from .world import Ambiguous, Element, Reading, World, fold
 
 FIND_S = 4.0  # how long a target may take to appear after a step that changes the screen
 QUIET_S = 1.8  # a screen that has stood still for so long will not bring the target any more
+PAGES = 4  # pages behind the present one whose words the model still gets
 IDLE_LIMIT = 2  # clicks in a row that changed nothing
 
 
@@ -100,6 +101,7 @@ class Runner:
         self.ways, self._pressed = ways, None  # (reading, words) of the last click, until the next page is seen
         self._entered: int | str = ""
         self.last = Outcome()
+        self.pages: dict[str, str] = {}  # the last pages of this task: title -> its words
         self.refusals: list[str] = []  # what the policy did not allow; never forgotten during the task
         self.picture = False  # the model has the picture of this very screen
 
@@ -108,8 +110,14 @@ class Runner:
         return self._stale
 
     def look(self) -> World:
+        before, words = self.world.reading, self.world.words(1200)
         self.world.update(self.desk.read())
         self._stale = False
+        if before.lines and before.title != self.world.reading.title:
+            self.pages.pop(before.title, None)
+            self.pages[before.title] = words
+            while len(self.pages) > PAGES:
+                del self.pages[next(iter(self.pages))]
         if self._pressed and self.world.reading.title:
             (before, words), now = self._pressed, self.world.reading
             if now.window == before.window and now.title != before.title:

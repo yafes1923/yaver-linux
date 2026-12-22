@@ -60,7 +60,17 @@ class EngineTest(unittest.TestCase):
         desk.act = step
         brain = FakeBrain(*['click "İleri"\n'] * 5, 'done "Bitti."')
         Engine(desk, brain).run("Sayfaları oku")
-        self.assertEqual([f"içerik {i}" in brain.prompts[-1] for i in range(6)], [False, False, True, True, True, True])
+        self.assertEqual([f"içerik {i}" in brain.prompts[-1] for i in range(6)], [False, True, True, True, True, True])
+
+    def test_a_page_passed_on_the_way_does_not_push_out_the_one_read(self):
+        listing = page("Bölüm | Forum", (100, 200, "Birinci konu"), (100, 240, "İkinci konu"))
+        first = page("Birinci konu | Forum", (100, 300, "ses gelmiyor"))
+        second = page("İkinci konu | Forum", (100, 300, "hangi dağıtım"))
+        desk = FakeDesk(listing, {(100, 200): first, (100, 240): second, "alt+Left": listing})
+        brain = FakeBrain('click "Birinci konu"\n', 'key alt+Left\nclick "İkinci konu"\n', 'done "Bitti."')
+        Engine(desk, brain).run("İki konuyu özetle")
+        self.assertIn("ses gelmiyor", brain.prompts[-1])
+        self.assertIn("hangi dağıtım", brain.prompts[-1])
 
     def test_the_earlier_words_of_the_chat_come_before_the_task(self):
         brain = FakeBrain('done "Tamam."')
