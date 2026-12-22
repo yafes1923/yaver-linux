@@ -1850,6 +1850,16 @@ class DesktopControlService:
                                       "Modem/yönlendirici gibi yerel bir cihaz için desktop_open_local_device kullan.")
         return self._launch_validated_url(validated, browser=browser, isolated=isolated, cancel_event=cancel_event)
 
+    def _show_opened(self, res: dict[str, Any], params: dict[str, Any], cancel_event) -> dict[str, Any]:
+        """The model asked to work on the page it opens: give it the page now instead of three more calls."""
+        if not params.get("capture_after") or params.get("isolated") or not (res.get("ok") and res.get("verified")):
+            return res
+        show = getattr(self.desktop_backend, "with_opened_page", None)
+        try:
+            return show(res, cancel_event=cancel_event) if callable(show) else res
+        except Exception:
+            return res  # the page is open; only its picture is missing
+
     def open_local_device(self, target: str = "gateway", *, browser: str = "", cancel_event=None) -> dict[str, Any]:
         """Open a user-approved local network device (router/modem admin page) in the user's normal browser.
 
@@ -2241,12 +2251,13 @@ class DesktopControlService:
                         "url": {"type": "string", "minLength": 8, "maxLength": 500},
                         "browser": {"type": "string", "maxLength": 120},
                         "isolated": {"type": "boolean"},
+                        "capture_after": {"type": "boolean", "description": "Sayfada iş yapacak veya onu okuyacaksan true: ekran yanıtta gelir."},
                     },
                     "additionalProperties": False,
                 },
-                handler=lambda p, ctx, h: self.open_url(
+                handler=lambda p, ctx, h: self._show_opened(self.open_url(
                     p["url"], browser=p.get("browser", ""), isolated=bool(p.get("isolated", False)), cancel_event=h.cancel_event,
-                ),
+                ), p, h.cancel_event),
                 source="desktop",
             ),
             CapabilitySpec(

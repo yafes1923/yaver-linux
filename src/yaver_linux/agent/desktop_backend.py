@@ -4524,7 +4524,14 @@ class DesktopBackendAdapter:
             return None
         return bool(got["changed"])
 
-    def _with_after_image(self, res, capture_after, *, settle_s, cancel_event=None):
+    def with_opened_page(self, res, *, cancel_event=None):
+        """Attach the page that was just opened, when the screen is already shared; never asks for that permission."""
+        if not getattr(self.portal_session, "active", False):
+            return res
+        return self._with_after_image(res, True, settle_s=0.4, cancel_event=cancel_event, still=(
+            "Açılan sayfa bu yanıtta; ayrıca pencere durumu, paylaşım durumu veya ekran karesi isteme."))
+
+    def _with_after_image(self, res, capture_after, *, settle_s, cancel_event=None, still=""):
         """Attach the resulting screen to an input's answer so the model needs no extra turn to look at it.
 
         capture_after None = only while the model is working from screenshots (it looked at one just now). The frame
@@ -4547,7 +4554,7 @@ class DesktopBackendAdapter:
         out = dict(res, **{k: shot[k] for k in self._AFTER_IMAGE_KEYS if k in shot})
         # First, because runtimes cut a summary at 200 characters.
         done = str(res.get("summary") or "").replace("Uygulama sonucunu yeniden oku/doğrula.", "Sonucu bu kareden doğrula.")
-        lead = ("Ekranda henüz görünür tepki yok; kare şu anki ekran. Tepki bekliyorsan wait_for_change kullan."
+        lead = still or ("Ekranda henüz görünür tepki yok; kare şu anki ekran. Tepki bekliyorsan wait_for_change kullan."
                 if reacted is False else
                 "Sonraki ekran bu yanıtta, yeniden yakalama gerekmez (son adımsa sonucu ayrıca oku).")
         out["summary"] = f"{lead} {done}".strip()
