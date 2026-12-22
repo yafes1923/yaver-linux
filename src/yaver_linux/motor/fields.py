@@ -18,6 +18,14 @@ def _edges(picture):
     return found
 
 
+def label_of(box: tuple[int, int, int, int], lines: list[tuple[int, int, int, int, str]]) -> str:
+    """The words of a form that belong to this empty box: right above its left edge, else before it on the same row."""
+    x, y, w, h = box
+    above = [(y - (ly + lh), text) for lx, ly, lw, lh, text in lines if abs(lx - x) <= 24 and -4 <= y - (ly + lh) <= 34 and len(text) <= 60]
+    before = [(x - (lx + lw), text) for lx, ly, lw, lh, text in lines if -4 <= x - (lx + lw) <= 180 and y - 4 <= ly + lh / 2 <= y + min(h, 60) + 4 and len(text) <= 60]
+    return min(above or before, default=(0, ""))[1].strip(" :*")
+
+
 def empty_boxes(picture, words: list[tuple[int, int, int, int]], limit: int = 12) -> list[tuple[int, int, int, int]]:
     """(x, y, width, height) of framed, even areas with no words in them. picture: grey, rows x columns."""
     import numpy as np

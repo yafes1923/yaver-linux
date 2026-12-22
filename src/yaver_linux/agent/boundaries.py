@@ -411,7 +411,7 @@ _ASKED_THINGS = (
     ("purchase", "Bu onay satın alma veya ödeme başlatır; onayın gerekiyor.",
      re.compile(r"(?i)(?<!\w)(?:sat[ıi]n\s+al\w*|[öo]deme\w*|[öo]den\w*|sipari[şs]\w*|purchase|buy|pay|place\s+\w+\s+order)(?!\w)")),
     ("publish", "Bu onay içeriği dışarı gönderir veya yayımlar; onayın gerekiyor.",
-     re.compile(r"(?i)(?<!\w)(?:g[öo]nder(?!i)\w*|yay[ıi][mn]la\w*|payla[şs]\w*|publish\w*|send|post|submit)(?!\w)")),
+     re.compile(r"(?i)(?<!\w)(?:g[öo]nder(?!i(?!l(?!er)|yor))\w*|yay[ıi][mn]la\w*|payla[şs]\w*|publish\w*|send|post|submit)(?!\w)")),
     ("irreversible", "Bu onay bir şeyi siler veya kaybettirir; istediğin işte geçmiyor, onayın gerekiyor.",
      re.compile(r"(?i)(?<!\w)(?:sil(?!ent|ik|ah)\w*|kald[ıi]r[ıi]l\w*|kald[ıi]rmak|bo[şs]alt\w*|kaybol\w*|kaybed\w*|bi[çc]imlendir\w*|"
                 r"delet\w*|remov\w*|discard|empty|erase|format|lost)(?!\w)")),

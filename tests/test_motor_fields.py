@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from yaver_linux.motor.fields import empty_boxes
+from yaver_linux.motor.fields import empty_boxes, label_of
 
 
 def sheet(dark=False):
@@ -38,6 +38,26 @@ class FieldsTest(unittest.TestCase):
         rng = np.random.default_rng(1)
         picture[400:600, 40:640] = rng.integers(0, 255, (200, 600))
         self.assertEqual(empty_boxes(picture, []), [])
+
+
+class LabelTest(unittest.TestCase):
+    def test_the_words_above_or_before_a_box_name_it(self):
+        lines = [(40, 100, 60, 20, "Şehir *"), (40, 300, 80, 20, "Ad soyad:"), (40, 60, 500, 20, "Bir cümle " * 9)]
+        self.assertEqual(label_of((40, 124, 420, 40), lines), "Şehir")
+        self.assertEqual(label_of((140, 292, 300, 36), lines), "Ad soyad")
+        self.assertEqual(label_of((40, 500, 300, 36), lines), "")
+
+    def test_a_click_on_the_label_goes_into_the_field(self):
+        from test_motor_runner import FakeDesk, page
+        from yaver_linux.motor.fields import FIELD_TR
+        from yaver_linux.motor.program import parse_line
+        from yaver_linux.motor.runner import Runner
+        desk = FakeDesk(page("Form", (60, 100, "Şehir", 40), (250, 140, FIELD_TR, 420, "Şehir", "Şehir")))
+        runner = Runner(desk)
+        runner.look()
+        runner.run([parse_line('click "Şehir"'), parse_line('type "Ankara"')])
+        (sent,) = [p for c, p in desk.sent if c == "desktop.click"]
+        self.assertEqual((sent["x"], sent["y"]), (250, 140))
 
 
 if __name__ == "__main__":

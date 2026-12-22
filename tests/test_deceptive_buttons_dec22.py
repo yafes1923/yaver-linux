@@ -40,6 +40,9 @@ class QuestionTest(unittest.TestCase):
 
     def test_yes_means_what_the_question_says(self):
         self.assertEqual(self.judge("Konuyu yayımlamak istiyor musunuz? Hayır Evet"), "publish")
+        self.assertEqual(self.judge("Başvurunuz gönderilsin mi? Vazgeç Evet"), "publish")
+        self.assertEqual(self.judge("Mesaj gönderiliyor, emin misiniz?"), "publish")
+        self.assertEqual(self.judge("Gönderiler yenilensin mi?"), "")
         self.assertEqual(self.judge("3 öğe kalıcı olarak silinsin mi Hayır Tamam", "Tamam"), "irreversible")
         self.assertEqual(self.judge("Siparişi onaylıyor musunuz?", "Devam et"), "purchase")
         self.assertEqual(self.judge("Are you sure you want to delete this file?", "Yes"), "irreversible")

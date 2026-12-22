@@ -5,7 +5,7 @@ The runner sends nothing to the desktop itself. `Desk.act` is Yaver's own tool g
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import replace, dataclass, field
 import re
 import time
 from typing import Any, Protocol
@@ -353,6 +353,9 @@ class Runner:
             if self.exact and known is None:
                 raise _Missing(f'"{step.target}" bilinen yerinde değil')
             element = known or self._target(step.target)
+            fields = [e for e in self.world.elements.values() if e.text == FIELD_TR and e.own and fold(e.own) == fold(element.text).strip(" :*")]
+            if known is None and element.text != FIELD_TR and len(fields) == 1:
+                element, step = fields[0], replace(step, target=fields[0].number)  # the label of an empty field stands for the field
             place = {"x": element.x if isinstance(step.target, int) else element.middle_of(step.target), "y": element.y}
             name = pressed_name(element, place["x"], "" if isinstance(step.target, int) else self._as_shown(element, step.target) if self.exact else str(step.target))
             if element.own and not _limited(name) and _limited(element.own):

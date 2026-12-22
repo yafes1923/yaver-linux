@@ -10,7 +10,7 @@ from typing import Any
 
 from ..agent.tab_ownership import BROWSER_RE
 from .controls import frame_named, merged, named, tree_of
-from .fields import FIELD_TR, empty_boxes
+from .fields import FIELD_TR, empty_boxes, label_of
 from .world import Reading, fold
 
 _CELL, _CELL_DELTA, _CELLS = 8, 6.0, 3  # of the 480x270 change channel; a blinking caret touches at most two cells
@@ -152,8 +152,10 @@ class GateDesk:
         (x0, y0, w, h), (sx, sy) = look.crop, look.scale
         ox, oy = look.origin[0] + x0 / sx, look.origin[1] + y0 / sy
         words = [(int((x - ox) * sx), int((y - oy) * sy), int(ww * sx), int(hh * sy)) for x, y, ww, hh, _text in seen]
-        return [(round(ox + (x + bw / 2) / sx) - left, round(oy + (y + bh / 2) / sy) - top, FIELD_TR, round(bw / sx))
-                for x, y, bw, bh in empty_boxes(look.frame[y0:y0 + h, x0:x0 + w], words)]
+        boxes = [(round(ox + x / sx), round(oy + y / sy), round(bw / sx), round(bh / sy))
+                 for x, y, bw, bh in empty_boxes(look.frame[y0:y0 + h, x0:x0 + w], words)]
+        labels = [label_of(box, seen) for box in boxes]
+        return [(x + w // 2 - left, y + h // 2 - top, FIELD_TR, w, label, label) for (x, y, w, h), label in zip(boxes, labels)]
 
     def _controls(self, window: dict[str, Any], lines: list[tuple], left: int, top: int) -> list[tuple]:
         box = window.get("bounds") or {}
