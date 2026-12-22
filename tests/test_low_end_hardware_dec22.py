@@ -117,6 +117,15 @@ class SensorTest(TmpTest):
 
 
 class MemoryTest(unittest.TestCase):
+    def test_the_small_speech_model_is_used_when_it_is_there(self):
+        from yaver_linux.audio import conversation
+        voice = SimpleNamespace(sttModel="/m/faster-whisper-large-v3-turbo")
+        small = "/m/faster-whisper-base"
+        for light, there, model in ((True, True, small), (True, False, voice.sttModel), (False, True, voice.sttModel)):
+            with (mock.patch.object(workload_state, "light_profile", return_value=light),
+                  mock.patch.object(conversation, "stt_files", side_effect=None if there else ValueError, return_value=small)):
+                self.assertEqual(conversation.VoiceConversation._fitting_stt_model(voice), model)
+
     def test_voice_models_do_not_wait_long_beside_a_task(self):
         from yaver_linux.audio.conversation import VoiceConversation
         for light, hold in ((True, 8_000), (False, 60_000)):
