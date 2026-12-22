@@ -5,6 +5,7 @@ from __future__ import annotations
 import queue
 import threading
 from typing import Any
+import weakref
 
 from PySide6.QtCore import QObject, Qt, Signal
 
@@ -14,7 +15,7 @@ class SideTalk(QObject):
 
     def __init__(self, provider):
         super().__init__(provider)
-        self.provider = provider
+        self._provider = weakref.ref(provider)  # two Qt objects that hold each other are freed by whichever thread collects garbage
         self.acp = not hasattr(provider, "_threads")
         self._jobs: dict[int, queue.Queue] = {}
         self._talks: dict[str, queue.Queue] = {}  # session or thread id -> who listens
@@ -23,10 +24,15 @@ class SideTalk(QObject):
         self.spare: tuple[str, queue.Queue] | None = None  # (model, its answer): opened ahead, so the next question does not wait
         self._wanted.connect(self._send, Qt.ConnectionType.QueuedConnection)
 
+    @property
+    def provider(self):
+        return self._provider()
+
     # ---- from the worker thread
     @property
     def alive(self) -> bool:
-        return bool(self.provider.ready and self.provider.authenticated)
+        provider = self.provider
+        return bool(provider is not None and provider.ready and provider.authenticated)
 
     def ask(self, method: str, params: dict[str, Any]) -> queue.Queue:
         """The raw answer ({"result": …} or {"error": …}) arrives in this queue."""

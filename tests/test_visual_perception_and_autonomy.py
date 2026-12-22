@@ -312,7 +312,7 @@ class VisualPerceptionPipelineTests(unittest.TestCase):
         reg = CapabilityRegistry()
         adapter = DesktopBackendAdapter(enable_mcp=False)
         adapter.register_capabilities(reg)
-        agent_stub = Mock()
+        agent_stub = Mock(gate_calls=0)
         agent_stub.registry = reg
         agent_stub.workspace_root = "/tmp"
         gate_dec = Mock(allowed=True, requires_approval=False, reason_tr="", suggestion_preview_tr="")

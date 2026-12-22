@@ -28,7 +28,7 @@ class Fake(DesktopBackendAdapter):
     def focused_target(self, *a, **k):
         return dict(WINDOW)
 
-    def _read_window(self, window, cancel_event=None):
+    def _read_window(self, window, cancel_event=None, only=None):
         self.reads += 1
         items = self.screens.pop(0) if len(self.screens) > 1 else self.screens[0]
         return items, lambda x, y, w, h: [int(x), int(y), int(w), int(h)], None

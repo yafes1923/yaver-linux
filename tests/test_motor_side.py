@@ -135,8 +135,20 @@ class SideBrainTest(unittest.TestCase):
         threading.Timer(.2, setattr, (cli, "ready", False)).start()
         self.assertEqual(ask(SideBrain(side_talk(cli), "m")), ([], ["network"]))
 
+    def test_a_dropped_connection_is_freed_at_once_and_not_by_the_collector(self):
+        import gc
+        import weakref
+        gc.disable()
+        self.addCleanup(gc.enable)
+        cli = Cli([], False)
+        gone, side = weakref.ref(cli), side_talk(cli)
+        del cli
+        self.assertIsNone(gone())
+        self.assertFalse(side.alive)
+
     def test_the_chat_keeps_its_own_messages(self):
-        side = side_talk(Cli([], False))
+        cli = Cli([], False)
+        side = side_talk(cli)
         self.assertFalse(side.takes({"id": 5, "result": {}}))
         self.assertFalse(side.takes({"method": "item/agentMessage/delta", "params": {"threadId": "chat", "delta": "x"}}))
         self.assertFalse(side.takes({"method": "account/updated", "params": {}}))
