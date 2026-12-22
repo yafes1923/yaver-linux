@@ -142,3 +142,10 @@ ilk eyleme kadar 58 sn, son yanıt 79 sn. 305 ekran çağrısının 164'ü yaln�
 - Tam regresyon (`.dev/regresyon/20261222-kurulum`, `23b1d69`): 487 modül, 3978 test, 3973 geçti, 1 kaldı, 4 atlandı, 115 sn. Kalan test eski elle kurulumun üç komutunu bekliyordu; tek komuta göre güncellendi ve modülü 4/4 geçti. Tam paket bu test değişikliğinden sonra yeniden koşulmadı; ürün kodu aynı.
 - Bağımsız inceleme `9bfdfb1` için 5 yüksek, 7 orta bulgu verdi; `5b977f2` ile işlendi. Boş profilli gerçek tarayıcıda adres doğrulama, sekme şeridi, kapatma ve yabancı sekme reddi görüldü. Yan yana pencerenin boyanması yalnız otomatik testte sınandı.
 - Temiz kopyada gerçek kurulum: minimal 752 MB, normal 1,4 GB (modeller hariç). Piper sesi üst projede 11 Aralık'ta değiştiği için inmiyordu; sabit sürüme bağlandı. Minimal kurulumun gerçek penceresinde "Eksikleri kur" bütün standart parçaları kurdu.
+
+## 2026-12-22 — Yeni kontrol motoru (V2), `motor-v2` dalı
+
+- İlk tam koşu (`.dev/regresyon/20261222-motor-v2`): 495 modül, 4057 test, 4052 geçti, 1 kaldı, 4 atlandı, 123 sn. Kalan test sağlayıcı çağrısına eklenen fazladan bağımsız değişkeni yakaladı; ürün kodu düzeltildi, test değişmedi.
+- Düzeltmeden sonra tam koşu (`20261222-motor-v2b`): 4053 geçti, 0 kaldı, 4 atlandı, 119 sn.
+- `test_phase4_dec1_continuation` sekiz kollu yükte bir kez kaldı (2 saniyelik sabit bekleme); tek başına ve iki tam koşuda geçti.
+- GitHub CI bu dalda çalışmıyor; yalnız `main` ve ona açılan isteklerde başlıyor.
