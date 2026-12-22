@@ -14,7 +14,8 @@ _ENOUGH_RE = re.compile(r"^\s*(?:(?:tamam|peki|yaver|art[ıi]k|te[şs]ekk[üu]r(
                         r"(?:yeter(?:li|\s+bu\s+kadar)?|bu\s+kadar(?:\s+yeter)?|bitir(?:elim)?|kapat(?:al[ıi]m)?|dur(?:dur)?|b[ıi]rak|gerek\s+(?:yok|kalmad[ıi]))"
                         r"[\s,.!]*(?:(?:te[şs]ekk[üu]r(?:ler|\s+ederim)|sa[ğg]\s*ol|art[ıi]k|yaver|tan[ıi]t[ıi]m[ıi]?)[\s,.!]*)*$", re.I)
 _ABOUT_RE = re.compile(r"\b(?:b[öo]l[üu]m|[öo]nceki|sonraki|di[ğg]er|s[ıi]radaki|devam|geri|ba[şs]tan|tekrar|yeniden|uygulamal[ıi]|g[öo]ster|anlat|"
-                       r"bu(?:ras[ıi]|nun)?|[şs]u|nedir|ne\s+i[şs]e|nas[ıi]l)\w*", re.I)
+                       r"d[üu][ğg]me|buton|men[üu]|simge|ikon|sekme|ekran|pencere|bura|[şs]ura|nedir|ne\s+i[şs]e|nas[ıi]l\s+(?:kullan|[çc]al[ıi][şs]|yap))\w*|"
+                       r"\b(?:bu|bunu?n?|[şs]u|[şs]unu?n?|ileri|atla|ge[çc]|tamam|evet)\b", re.I)
 
 HOW = """THIS IS A LIVE TOUR. You show the user an application on the screen and talk; they may break in at any moment. More steps for it:
 parts "A | B | C"     its 3 to 7 sections in the order you will show them, from what is really on the screen; once, when you first see the window
@@ -53,10 +54,13 @@ class Tour:
         return bool(self.parts) and len(self.parts) in self.told and not self.cut
 
     def open_for(self, chat: str, words: str) -> bool:
-        """Do these words belong to it? A wrong yes costs one short question to the model, which answers `pass`."""
+        """Do these words belong to it? Only then may the screen be read for them. A wrong yes costs one short question, answered `pass`."""
         if chat != self.chat or time.monotonic() - self.at > KEEP_S or len(words) > 400:
             return False
-        return bool(_ENOUGH_RE.match(words) or _ABOUT_RE.search(words)) or not self.finished
+        if _ENOUGH_RE.match(words) or _ABOUT_RE.search(words):
+            return True
+        named = {w[:6] for part in self.parts for w in re.findall(r"\w{4,}", part.casefold())}
+        return any(w[:6] in named for w in re.findall(r"\w{4,}", words.casefold()))
 
     @staticmethod
     def enough(words: str) -> bool:

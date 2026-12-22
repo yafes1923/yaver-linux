@@ -64,6 +64,13 @@ class Left:
     calls: int = 0  # tool calls until then
 
 
+def same_task(agent, before: str, now: str) -> None:
+    """Another provider goes on with the turn: what was done and refused in it still counts."""
+    left = getattr(agent, "motor_left", None)
+    if left is not None and before and left.turn == before:
+        left.turn = now
+
+
 def left_note(agent, request) -> str:
     left = getattr(agent, "motor_left", None)
     return left.note if left is not None and left.turn and left.turn == request.turn_id else ""
@@ -96,7 +103,7 @@ class Pilot:
             engine = Engine(desk, brain, say=self.runtime.events._statusQueued.emit, earlier=self.request.earlier,
                             ways=self._ways(), chains=self._chains(),
                             done=self.left.steps if self.left else (), refused=self.left.refusals if self.left else (),
-                            tour=self.tour, tell=self._tell)
+                            tour=self.tour, tell=self._tell, typed=self._typed())
             try:
                 self.result = engine.run(self.request.raw_user_query or self.request.user_text)
             except Exception as exc:  # what was done stays done: the first engine must hear of it
@@ -132,6 +139,15 @@ class Pilot:
     def _chains(self) -> Chains | None:
         store, allowed = getattr(self.runtime._agent, "learning_store", None), getattr(self.runtime._agent, "learning_allowed", lambda: True)
         return Chains(store) if store is not None and allowed() else None
+
+    def _typed(self) -> set[int]:
+        """The windows this chat typed into, whichever provider or turn it was."""
+        agent = self.runtime._agent
+        chat, windows = getattr(agent, "motor_typed", None) or ("", set())
+        if chat != self.request.conversation_id:
+            windows = set()
+            agent.motor_typed = self.request.conversation_id, windows
+        return windows
 
     def _ways(self) -> Ways | None:
         if not getattr(self.runtime._agent, "learning_allowed", lambda: True)():

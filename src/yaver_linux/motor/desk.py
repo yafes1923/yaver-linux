@@ -1,15 +1,18 @@
 """The real desktop behind the engine: reading is local, everything that acts goes through Yaver's tool gate."""
 from __future__ import annotations
 
+from difflib import SequenceMatcher
+import re
 import threading
 import time
 from typing import Any
 
 from .fields import FIELD_TR, empty_boxes
-from .world import Reading
+from .world import Reading, fold
 
 _CELL, _CELL_DELTA, _CELLS = 8, 6.0, 3  # of the 480x270 change channel; a blinking caret touches at most two cells
 _QUIET_S, _SETTLE_S = .06, .45
+_PASSING_RE = re.compile(r"(?i)yaz[ıi]yor|typing|[çc]evrim\s*i[çc]i|online|\d{1,2}[:.]\d{2}")
 
 
 def cells_of(window: dict | None, own: list[dict], screen: tuple[int, int, int, int], size: tuple[int, int]):
@@ -42,6 +45,14 @@ def moved_cells(a: bytes, b: bytes, size: tuple[int, int], cells=None) -> int:
 
 def _is_yaver(app: str) -> bool:
     return app.casefold().replace("-", "").replace("_", "") in ("yaver", "yaverlinux")
+
+
+def hint_in(before: list[str], after: list[tuple[int, str]], y: int) -> str:
+    """The one short new line close to the pointer. A clock, "yazıyor…" or a line read a little differently is no hint, and two new
+    lines do not say which of them it is."""
+    new = [text for at, text in after if abs(at - y) <= 75 and len(text) <= 60 and not _PASSING_RE.search(text)
+           and not any(SequenceMatcher(None, fold(text), fold(old)).ratio() > .7 for old in before)]
+    return new[0] if len(new) == 1 else ""
 
 
 class GateDesk:
@@ -165,10 +176,12 @@ class GateDesk:
         front = self.front()
         if front.window != now.window:
             return ""
-        before = {text for _x, _y, text, *_w in self.glance(front, x, y, 420, 150)}
+        before, seen = [line[2] for line in self.glance(front, x, y, 420, 150)], getattr(self.backend, "_shown", None)
         if not self.act("desktop.hover", {"x": x, "y": y, "wait_ms": 750, "capture_change": False, "app_id": now.app, "window_id": now.window})[0]:
             return ""
-        return " ".join(text for _x, _y, text, *_w in self.glance(front, x, y, 420, 150) if text not in before)[:160]
+        after = [(line[1], line[2]) for line in self.glance(front, x, y, 420, 150)]
+        self.backend._shown = seen  # the press is still compared with what was there before the pointer came
+        return hint_in(before, after, y)
 
     def _spoken(self) -> bool:
         """The voice is still busy with it."""

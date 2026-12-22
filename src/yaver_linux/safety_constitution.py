@@ -500,9 +500,10 @@ def assess_step_constitution(
     # hard-denied here, while package criticality/secret-service/reverse-dep checks run in package_policy.
     cred_re = _CREDENTIAL_PATH_STRICT_RE if cap in _PACKAGE_MANAGEMENT_CAPABILITIES else _CREDENTIAL_PATH_RE
     # What stands on a pressed control is a label, not a path: a page about "KWallet" may be opened. The wallet's own window stays shut.
-    labels = {str(p[k]) for k in _LABEL_FIELDS if isinstance(p.get(k), str)} if cap in _LABELLED_CAPABILITIES else set()
-    for val in flat_strings:
-        if val and (_CREDENTIAL_PATH_STRICT_RE if val in labels else cred_re).search(val):
+    labelled = {k: v for k, v in control.items() if k in _LABEL_FIELDS and isinstance(v, str)} if cap in _LABELLED_CAPABILITIES else {}
+    others = _flatten_strings({k: v for k, v in control.items() if k not in labelled}) if labelled else flat_strings
+    for val, secret_re in [*((v, cred_re) for v in others), *((v, _CREDENTIAL_PATH_STRICT_RE) for v in labelled.values())]:
+        if val and secret_re.search(val):
             return ConstitutionVerdict(
                 "deny",
                 "privacy_credentials",

@@ -1194,6 +1194,8 @@ class CodexAppServerRuntime(AgentRuntime):
             prev = self._active_mode
             self._active_mode = mode
             if prev != mode:
+                if self.motor is not None:
+                    self.motor.cancel()
                 self._cancel_running_handles_locked()
                 if mode is Mode.ADVICE:
                     self._revoke_all_pending_locked(

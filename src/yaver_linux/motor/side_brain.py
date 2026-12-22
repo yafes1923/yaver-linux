@@ -152,6 +152,8 @@ class SideBrain:
         method, params = str(event.get("method") or ""), event.get("params") or {}
         if method == "session/update":
             update = params.get("update") or {}
+            if update.get("sessionUpdate") == "tool_call":
+                raise BrainError("model_error", "Model bu oturumda izin verilmeyen bir araç kullanmaya çalıştı.")
             content = update.get("content") if update.get("sessionUpdate") == "agent_message_chunk" else None
             return (str(content.get("text") or "") if isinstance(content, dict) and content.get("type") == "text" else ""), False
         if method == "item/agentMessage/delta":

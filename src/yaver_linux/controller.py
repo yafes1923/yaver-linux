@@ -10071,7 +10071,10 @@ class Controller(QObject):
         self._clear_vision(True,'Yeni istek geldiği için önceki ekran görüntüsü onayı iptal edildi ve bellekten silindi.')
         self._error = ""
         source = 'voice' if self._from_voice else 'typed'
-        self._turn_id=uuid.uuid4().hex
+        before, self._turn_id = self._turn_id, uuid.uuid4().hex
+        if self._turn_fallback_active:
+            from .motor.pilot import same_task
+            same_task(self._agent, before, self._turn_id)
         self._lift_revocation_for_new_user_turn()
         self._turn_screen_diag=dict(incoming,route='local' if local_response is not None else 'attachment' if is_attachment_turn else 'visual' if vision_request and not share_compound else 'native_visual' if native_visual or share_compound else 'desktop' if desktop_request else 'action' if action_intent else 'memory' if note or forget else 'network' if intent else 'text')
         self._turn_has_visual_context=False
@@ -10685,7 +10688,7 @@ class Controller(QObject):
 
     def _live_tour(self, text) -> bool:
         from .motor.pilot import tour_for
-        return tour_for(self._agent, self._conversation_id, str(text or '')) is not None
+        return self._mode is Mode.ROOT and tour_for(self._agent, self._conversation_id, str(text or '')) is not None
 
     def _owner_is_talking(self) -> bool:
         """Called from tool threads: is the user in Yaver's window, writing or about to write?"""

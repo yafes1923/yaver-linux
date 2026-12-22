@@ -18,6 +18,7 @@ class SideTalk(QObject):
         self.acp = not hasattr(provider, "_threads")
         self._jobs: dict[int, queue.Queue] = {}
         self._talks: dict[str, queue.Queue] = {}  # session or thread id -> who listens
+        self._open: set[str] = set()  # asked something and not answered yet
         self._lock = threading.Lock()
         self.spare: tuple[str, queue.Queue] | None = None  # (model, its answer): opened ahead, so the next question does not wait
         self._wanted.connect(self._send, Qt.ConnectionType.QueuedConnection)
@@ -38,12 +39,14 @@ class SideTalk(QObject):
 
     def listen(self, talk: str) -> queue.Queue:
         with self._lock:
+            self._open.add(talk)
             return self._talks.setdefault(talk, queue.Queue())
 
     def leave(self, talk: str) -> None:
         """What still arrives for it is dropped."""
         with self._lock:
             self._talks[talk] = queue.Queue(maxsize=1)
+            self._open.discard(talk)
 
     # ---- on the provider's thread
     def _send(self, method: str, params: dict[str, Any], answer: queue.Queue | None) -> None:
@@ -63,11 +66,15 @@ class SideTalk(QObject):
                 return False
             result = data.get("result") if isinstance(data.get("result"), dict) else {}
             if talk := str(result.get("sessionId") or (result.get("thread") or {}).get("id") or ""):
-                self.listen(talk)  # its first event may be the very next line
+                with self._lock:
+                    self._talks.setdefault(talk, queue.Queue())  # its first event may be the very next line
             answer.put(data)
             return True
+        talk = str(params.get("sessionId") or params.get("threadId") or params.get("conversationId") or "")
         with self._lock:
-            listener = self._talks.get(str(params.get("sessionId") or params.get("threadId") or ""))
+            listener = self._talks.get(talk)
+            if listener is None and not talk and "id" in data and self._open:
+                listener = queue.Queue()  # it does not say whose it is, and the chat asks nothing meanwhile: refused below
         if listener is None:
             return False
         if "id" in data:
@@ -87,6 +94,7 @@ class SideTalk(QObject):
         self.spare = None
         with self._lock:
             self._talks.clear()
+            self._open.clear()
 
 
 def side_talk(provider) -> SideTalk:

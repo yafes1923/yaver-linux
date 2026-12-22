@@ -10,7 +10,7 @@ from .brain import Brain, BrainError
 from .chains import Chains, page_key, step_of
 from .program import LineFeed, Step
 from .tour import HOW, Tour
-from .runner import FIND_S, Desk, Outcome, Runner
+from .runner import FIND_S, Desk, Outcome, Refused, Runner
 from .ways import Ways
 from .world import fold
 
@@ -40,10 +40,10 @@ class Engine:
     def __init__(self, desk: Desk, brain: Brain, *, say: Callable[[str], None] = lambda text: None,
                  earlier: tuple[tuple[str, str], ...] = (), ways: Ways | None = None, chains: Chains | None = None,
                  done: tuple[str, ...] = (), refused: tuple[str, ...] = (), tour: Tour | None = None,
-                 tell: Callable[[str], None] = lambda text: None):
+                 tell: Callable[[str], None] = lambda text: None, typed: set[int] | None = None):
         self.desk, self.brain, self.earlier = desk, brain, earlier
         self.result = Result("failed", "")
-        self.runner = Runner(desk, say=say, ways=ways, tour=tour, tell=tell)
+        self.runner = Runner(desk, say=say, ways=ways, tour=tour, tell=tell, typed=typed)
         self.tour = tour
         self.ways, self.chains = ways, chains
         self.done = tuple(done)  # steps of this same task that ran before another provider took over
@@ -123,9 +123,10 @@ class Engine:
             return None
         first, now = kept[0]["page"], self.desk.front()
         if not now.window or page_key(now.app, now.title) != first:
-            there = next((row for row in self.desk.windows() if page_key(row[1], row[2]) == first), None)
-            if there is None:
-                return None
+            there = [row for row in self.desk.windows() if page_key(row[1], row[2]) == first]
+            if len(there) != 1:
+                return None  # a second window with the same title may be anybody's
+            there = there[0]
             self.result.steps.append(self.runner.bring(there[0], there[2]))
             if not self._arrived(first):
                 return None
@@ -139,7 +140,11 @@ class Engine:
                 if not self._arrived(step["after"]):
                     self.chains.failed(task)
                     return
-        out = self.runner.run(program())
+        self.runner.exact = True
+        try:
+            out = self.runner.run(program())
+        finally:
+            self.runner.exact = False
         if out.status == "failed":
             self.chains.failed(task)
         return out
@@ -163,6 +168,9 @@ class Engine:
         except InterruptedError as exc:
             result = self.result
             result.status, result.text = "stopped", str(exc)
+        except Refused as exc:  # a window was to come to the front and the user said no
+            result = self.result
+            result.status, result.text = "refused", f"Onay verilmediği için burada durdum. {exc}".strip()
         if self.chains and result.status == "done" and not self.runner.refusals and self.tour is None:
             if self.runner.stale:
                 self.runner.look()
@@ -190,7 +198,7 @@ class Engine:
                 result.seconds = time.monotonic() - started
                 return result
         sees = bool(_SEES_RE.search(task))
-        if (out is not None and sees) or self.tour is not None:
+        if (out is not None and sees) or (self.tour is not None and self.desk.front().window == self.tour.window != 0):
             picture = self.desk.picture()
         for result.rounds in range(1, (TOUR_ROUNDS if self.tour else MAX_ROUNDS) + 1):
             if reason := self.desk.stopped():

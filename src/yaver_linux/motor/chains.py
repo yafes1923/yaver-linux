@@ -1,7 +1,8 @@
 """The way a finished task went, for the next time the user asks for exactly the same: it is gone again without a model.
 
-Only the way is kept: bringing a window up, pressing a named control, scrolling. What enters text, sends, buys or deletes ends
-the chain, and so does a place without words; from there on the model works as always. Every step is checked against the
+Only the way is kept: bringing a window up, pressing a named control, scrolling. What enters text, sends, buys, deletes, confirms or
+changes something ends the chain, and so does a place without words; from there on the model works as always. What stood on the screen
+is not written down: a step points at the words of the request itself, or is one of a few names every program has. Every step is checked against the
 screen (the same page, the same words in the same place) and passes the tool gate. The first difference hands over to the model.
 
 Kept in the learning store beside a lesson the user sees; without that lesson, or with learning off, there is no chain."""
@@ -12,12 +13,17 @@ import json
 import re
 from typing import Any
 
+from ..agent.boundaries import _EDITOR_SUBMIT_RE
 from ..agent.contracts import detect_runtime_prompt_injection
-from ..learning.places import _CONTROL_RE
 from .program import Step
 from .world import fold
 
 MAX_STEPS = 10
+_DECIDES_RE = re.compile(r"\b(?:evet|hay[ıi]r|tamam|onay\w*|kabul|iptal|vazge[çc]\w*|kald[ıi]r\w*|temizle\w*|s[ıi]f[ıi]rla\w*|takip\w*|abone\w*|kat[ıi]l\w*|"
+                         r"kaydet\w*|uygula|be[ğg]en\w*|engelle\w*|izin\w*|reddet\w*|devam|bitir|kapat\w*|yes|no|ok|confirm|accept|agree|cancel|"
+                         r"remove|clear|reset|follow|subscribe|join|save|apply|like|block|allow|deny|continue|finish|close|install|y[üu]kle|kur)\b", re.I)
+_EVERYWHERE = frozenset(map(fold, ("Dosya", "Düzen", "Görünüm", "Araçlar", "Ayarlar", "Yardım", "Menü", "Ana sayfa", "Geçmiş", "İndirilenler", "Ara",
+                                   "File", "Edit", "View", "Tools", "Settings", "Help", "Menu", "Home", "History", "Downloads", "Search")))
 # "the last topic" is another one tomorrow, and "it" means something else in another chat.
 _TODAY_RE = re.compile(r"\b(?:son|ilk|en|yeni(?!\s+(?:bir\s+)?(?:konu|mesaj|sayfa|sekme|pencere|dosya|klas[öo]r|belge|not|proje|liste)\s+(?:sayfa|a[çc]|olu[şs]tur|ekle|ba[şs]lat))|g[üu]ncel|bug[üu]n\w*|d[üu]n\w*|s[ıi]radaki|sonraki|[öo]nceki|rastgele|herhangi|hangi|\w+(?:[ıiuü]nc[ıiuü])|\d+)\b", re.I)
 _POINTS_BACK_RE = re.compile(r"\b(?:onu|bunu|[şs]unu|onlar\w*|bunlar\w*|ona|buna|onun|bunun|oradaki|di[ğg]er\w*|[öo]b[üu]r\w*|devam|tekrar|yine)\b", re.I)
@@ -41,9 +47,15 @@ class Chains:
         if _POINTS_BACK_RE.search(task):
             return []
         try:
-            return [s for s in json.loads(self.store.motor_chain(key_of(task)) or "[]")
-                    if isinstance(s, dict) and s.get("verb") in ("click", "scroll")]
-        except (ValueError, TypeError):
+            kept = json.loads(self.store.motor_chain(key_of(task)) or "[]")
+            asked, steps = fold(task), []
+            for step in kept:
+                words = asked[slice(*step["at"])] if "at" in step else str(step.get("words") or "")
+                if step["verb"] not in ("click", "scroll") or (step["verb"] == "click" and not _names_a_way(words)):
+                    break
+                steps.append(step | {"words": words})
+            return steps
+        except (ValueError, TypeError, KeyError, AttributeError):
             return []
 
     def failed(self, task: str) -> None:
@@ -59,21 +71,26 @@ class Chains:
         asked, varies = fold(task), bool(_TODAY_RE.search(task))
         for i, step in enumerate(trail[:MAX_STEPS]):
             words = str(step.get("words") or "")
-            named = fold(words) in asked or (not varies and bool(_CONTROL_RE.fullmatch(words)))
-            if not step.get("safe") or (step["verb"] == "click" and not named) or detect_runtime_prompt_injection(words):
+            at = asked.find(fold(words)) if words else -1
+            named = at >= 0 or (not varies and fold(words) in _EVERYWHERE)
+            if not step.get("safe") or (step["verb"] == "click" and not (named and _names_a_way(words))) or detect_runtime_prompt_injection(words):
                 break
             after = trail[i + 1]["page"] if i + 1 < len(trail) else end
-            steps.append({k: step[k] for k in ("verb", "words", "app", "page", "spot", "amount") if k in step} | {"after": after})
+            kept = {k: step[k] for k in ("verb", "app", "page", "spot", "amount") if k in step} | {"after": after}
+            steps.append(kept | ({"at": [at, at + len(fold(words))]} if at >= 0 else {"words": words}))
         if sum(s["verb"] == "click" for s in steps) == 0:
             return
-        way = " → ".join(f"“{s['words']}”" for s in steps if s["verb"] == "click")
-        key = key_of(task)
+        count, app, key = len(steps), str(steps[0].get("app") or "uygulama")[:60], key_of(task)
         kept = self.store.upsert_lesson(
-            kind="working_method", scope_key=f"chain:{key}", title_tr=f"Tekrarlanan isteğin yolu: {way}"[:120],
-            lesson_tr=f"Bu istek daha önce {way} adımlarıyla tamamlandı; aynısı istenince bu adımlar ekranda denetlenerek modelsiz yapılır.",
+            kind="working_method", scope_key=f"chain:{key}", title_tr=f"Tekrarlanan bir isteğin yolu ({app}, {count} adım)",
+            lesson_tr=f"Bir isteğin {app} içindeki ilk {count} adımı biliniyor; aynısı istenince bu adımlar ekranda denetlenerek modelsiz yapılır.",
             source_origin="verified_episode", provider_origin="shared", trust_tier="verified_auto", status="active", half_life_days=60.0)
         if kept.get("ok", True):
             self.store.keep_motor_chain(key, json.dumps(steps, ensure_ascii=False))
+
+
+def _names_a_way(words: str) -> bool:
+    return bool(words) and not _DECIDES_RE.search(words) and not _EDITOR_SUBMIT_RE.search(words)
 
 
 def step_of(kept: dict[str, Any]) -> Step:

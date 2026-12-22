@@ -10,7 +10,7 @@ import re
 import time
 from typing import Any, Protocol
 
-from ..agent.boundaries import PUBLISH_TEXT_RE, _DESKTOP_BUY_RE, _DESKTOP_DELETE_RE, _pressed_boundary
+from ..agent.boundaries import CHAT_APPS_RE, CHAT_PAGE_RE, PUBLISH_TEXT_RE, _DESKTOP_BUY_RE, _DESKTOP_DELETE_RE, _pressed_boundary
 from ..safety_constitution import _DISPATCH_LABEL_RE
 from .chains import page_key
 from .fields import FIELD_TR
@@ -67,7 +67,7 @@ _ICONS = tuple((re.compile(rf"(?i)(?<!\w)(?:{words})(?!\w)"), button) for words,
 
 
 # A name that says nothing about what the thing does.
-_VAGUE_RE = re.compile(r"(?i)(?:(?:bu|[şs]u|o|bir|sa[ğg]daki|soldaki|k[üu][çc][üu]k|mavi|ye[şs]il|k[ıi]rm[ıi]z[ıi]|the|a|an|unknown|bilinmeyen|"
+_VAGUE_RE = re.compile(r"(?i)(?:(?:bu|[şs]u|o|bir|sa[ğg](?:daki|a)?|sol(?:daki|a)?|yukar[ıi]|a[şs]a[ğg][ıi]|up|down|left|right|k[üu][çc][üu]k|mavi|ye[şs]il|k[ıi]rm[ıi]z[ıi]|the|a|an|unknown|bilinmeyen|"
                        r"i[şs]aretsiz)\s+)*(?:simge(?:si)?|ikon(?:u)?|d[üu][ğg]me(?:si)?|buton(?:u)?|icon|button|\W+|ok|arrow|i[şs]aret(?:i)?)")
 
 
@@ -138,20 +138,21 @@ class _Missing(_Failed):
     pass
 
 
-class _Refused(Exception):
+class Refused(Exception):
     """The user said no, or did not answer. That ends the task: no other way to the same thing is tried."""
 
 
 class Runner:
     def __init__(self, desk: Desk, world: World | None = None, *, say: Callable[[str], None] = lambda text: None,
                  clock: Callable[[], float] = time.monotonic, ways=None, tour: Tour | None = None,
-                 tell: Callable[[str], None] = lambda text: None):
+                 tell: Callable[[str], None] = lambda text: None, typed: set[int] | None = None):
         self.desk, self.world, self.say, self.clock = desk, world or World(), say, clock
         self.tour, self.tell = tour, tell  # tell: into the chat and the voice, at once
         self._stale = True  # the screen may differ from the last reading
         self._idle = 0
         self.ways, self._pressed = ways, None  # (reading, words) of the last click, until the next page is seen
-        self._typed_in: set[int] = set()  # windows that hold words of this task that nobody sent yet
+        self._typed_in = typed if typed is not None else set()  # windows that hold words of this chat that nobody sent yet
+        self.exact = False  # a known way: words are pressed only where they stood, never looked for elsewhere
         self._entered: int | str = ""
         self._left = ""  # the page the last step was done on
         self.last = Outcome()
@@ -228,12 +229,19 @@ class Runner:
             self._stop_if_asked()
             by = self.desk.refused()
             if by == "user":
-                raise _Refused(text[:300])
+                raise Refused(text[:300])
             if by == "policy":
                 self.refusals.append(f"{params.get('purpose') or capability}: {text[:200]}")
                 self.picture = False
             raise _Failed(text[:300] or "işlem yapılamadı")
         return text
+
+    @staticmethod
+    def _as_shown(element: Element, words: str) -> str:
+        """The kept words are folded; the gate and the user get them as they stand on the screen."""
+        flat = fold(element.text)
+        at = flat.find(fold(words)) if len(flat) == len(element.text) else -1
+        return element.text[at:at + len(fold(words))] if at >= 0 else element.text
 
     def _remembered(self, words: str) -> Element | None:
         """The words where they were pressed before on this very page. Only that strip is read; None: read the whole page."""
@@ -275,9 +283,10 @@ class Runner:
                       "Aynı işi yazılı bir düğmeyle yap veya kullanıcıya sor")
 
     def _risky(self, said: str, y: int) -> bool:
-        """Something was typed in this window, a sending or deleting button stands in the same row, or the model itself is not sure."""
-        window = self.world.reading.window
-        return (window in self._typed_in or bool(_VAGUE_RE.fullmatch(said.strip()))
+        """Something was typed in this window, it is a messenger, a sending or deleting button stands in the same row, or the model itself
+        is not sure."""
+        now = self.world.reading
+        return (now.window in self._typed_in or bool(CHAT_APPS_RE.search(now.app) or CHAT_PAGE_RE.search(now.title)) or bool(_VAGUE_RE.fullmatch(said.strip()))
                 or any(abs(e.y - y) <= 40 and _limited(pressed_name(e, e.x)) for e in self.world.elements.values()))
 
     def _place(self) -> dict[str, Any]:
@@ -296,10 +305,12 @@ class Runner:
             if not (name and _limited(name)):
                 name = self._proved(step.text, x, y)
         else:
-            known = self._remembered(step.target) if self._stale and isinstance(step.target, str) else None
+            known = self._remembered(step.target) if (self._stale or self.exact) and isinstance(step.target, str) else None
+            if self.exact and known is None:
+                raise _Missing(f'"{step.target}" bilinen yerinde değil')
             element = known or self._target(step.target)
             place = {"x": element.x if isinstance(step.target, int) else element.middle_of(step.target), "y": element.y}
-            name = pressed_name(element, place["x"], "" if isinstance(step.target, int) else str(step.target))
+            name = pressed_name(element, place["x"], "" if isinstance(step.target, int) else self._as_shown(element, step.target) if self.exact else str(step.target))
         if name:
             place["purpose"] = name
         mark = self.desk.mark()
@@ -328,9 +339,12 @@ class Runner:
 
     def bring(self, number: int, title: str) -> str:
         """A window the request itself names comes to the front without asking a model."""
-        self._act("desktop.activate_window", {"window_id": number})
-        self.desk.settled()
         self._stale = True
+        try:
+            self._act("desktop.activate_window", {"window_id": number})
+        except _Failed as exc:
+            return f'window "{title[:80]}" -> OLMADI: {exc}'
+        self.desk.settled()
         return f'window "{title[:80]}" -> öne geldi'
 
     def _tour_step(self, step: Step) -> str:
@@ -388,9 +402,9 @@ class Runner:
                 self.look()
             mark = self.desk.mark()
             self._act("desktop.type_text", {"text": step.text, **self._place()})
+            self._typed_in.add((self.front or self.world.reading).window)  # also when it shows late, or in another place than expected
             if not self.desk.changed(mark, .6):
                 raise _Failed("yazılan metin ekranda görünmedi; imleç bir yazı alanında değil")
-            self._typed_in.add(self.world.reading.window)
             return "yazıldı"
         if verb == "key":
             if self._stale:
@@ -464,7 +478,7 @@ class Runner:
                     out.first_action_s = self.clock() - started
                 try:
                     result = self._step(step)
-                except (_Failed, _Refused, ProgramError, InterruptedError):
+                except (_Failed, Refused, ProgramError, InterruptedError):
                     raise
                 except Exception:
                     out.log.append(f"{step} -> yarıda kesildi, yapılmış olabilir")
@@ -480,7 +494,7 @@ class Runner:
                 out.log.append(f"{step} -> {result}")
         except InterruptedError as exc:
             out.status, out.text = "stopped", str(exc)
-        except _Refused as exc:
+        except Refused as exc:
             out.status, out.text = "refused", str(exc)
             out.log.append(f"{step} -> ONAYLANMADI")
         except (_Failed, ProgramError) as exc:

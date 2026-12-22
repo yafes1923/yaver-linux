@@ -291,8 +291,10 @@ class YaverToolRuntime(AgentRuntime):
 
     def on_mode_changed(self, mode: Mode) -> None:
         with self._lock:
-            self._active_mode = mode
+            changed, self._active_mode = self._active_mode is not mode, mode
         self.mcp.on_mode_changed(mode)
+        if changed and self.motor is not None:
+            self.motor.cancel()
 
     def on_conversation_changed(self, conversation_id: str) -> None:
         with self._lock:

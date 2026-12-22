@@ -162,6 +162,87 @@ class IconEvidenceTest(unittest.TestCase):
         out, name, hovered = self.press("zincir simgesi", (300, 300, "Yeni konu"))
         self.assertEqual((name, hovered), ("zincir simgesi", False))
 
+class ReviewDec22Test(unittest.TestCase):
+    """What the third review found."""
+
+    def runner(self, desk):
+        from yaver_linux.motor.runner import Runner
+        runner = Runner(desk)
+        runner.look()
+        runner.picture = True
+        return runner
+
+    def test_the_page_around_an_icon_is_not_its_name(self):
+        from yaver_linux.agent.interaction import AtSpiBridge
+        roles = {"/top": "frame", "/doc": "document web", "/btn": "push button", "/img": "image"}
+        names = {"/top": "Brave", "/doc": "Sohbet - Brave", "/btn": "Gönder", "/img": "ok"}
+
+        def label(*way):
+            bridge = AtSpiBridge.__new__(AtSpiBridge)
+            bridge.find_application = lambda *_a, **_k: {"bus_name": "b", "path": "/app", "name": "brave"}
+            bridge.find_toplevel = lambda *_a, **_k: {"bus_name": "b", "path": "/top"}
+            steps = dict(zip(("/top", *way), (*way, "/org/a11y/atspi/null")))
+            bridge._call_qt = lambda _bus, path, *_a, **_k: (True, ("b", steps[path]))
+            bridge._get_role = lambda _bus, path: roles[path]
+            bridge._get_prop = lambda _bus, path, _i, key: names[path] if key == "Name" else ""
+            return bridge.label_at("brave-browser", "Sohbet", 5, 5)
+        self.assertEqual(label("/doc"), "")
+        self.assertEqual(label("/doc", "/btn", "/img"), "Gönder")
+
+    def test_a_hint_is_one_new_line_close_to_the_pointer(self):
+        from yaver_linux.motor.desk import hint_in
+        self.assertEqual(hint_in(["Yazı alanı"], [(100, "Yazı alani"), (130, "Bağlantı ekle")], 100), "Bağlantı ekle")
+        self.assertEqual(hint_in([], [(110, "Ayşe yazıyor…")], 100), "")
+        self.assertEqual(hint_in([], [(110, "12:41")], 100), "")
+        self.assertEqual(hint_in([], [(110, "Kalın"), (120, "Gönder")], 100), "")
+        self.assertEqual(hint_in([], [(300, "Kalın")], 100), "")
+
+    def test_words_that_show_late_still_count_as_typed_and_every_provider_knows(self):
+        from test_motor_runner import FakeDesk, page
+        from yaver_linux.motor.program import parse_line
+        from yaver_linux.motor.runner import Runner
+        desk, typed = FakeDesk(page("Konu", (100, 100, "Mesaj"))), set()
+        first = Runner(desk, typed=typed)
+        first.look()
+        desk.changed = lambda *_a: False
+        self.assertEqual(first.run([parse_line('type "Mesaj" "merhaba"')]).status, "failed")
+        self.assertEqual(typed, {first.world.reading.window})
+        second = Runner(desk, typed=typed)
+        second.look()
+        second.picture = True
+        self.assertIn("doğrulanamadı", second.run([parse_line('click @5,5 "zincir simgesi"')]).text)
+
+    def test_in_a_messenger_no_picture_is_pressed_on_the_models_word(self):
+        from test_motor_runner import FakeDesk
+        from yaver_linux.motor.program import parse_line
+        from yaver_linux.motor.world import Reading
+        desk = FakeDesk(Reading(7, "org.telegram.desktop", "Ayşe", ((100, 100, "Merhaba", 60),)))
+        self.assertIn("doğrulanamadı", self.runner(desk).run([parse_line('click @5,5 "zincir simgesi"')]).text)
+
+    def test_no_to_a_window_ends_the_task(self):
+        from test_motor_engine import FakeBrain
+        from test_motor_runner import FakeDesk, page
+        from yaver_linux.motor.engine import Engine
+        desk = FakeDesk(page("", ))
+        desk.windows = lambda: [(3, "org.kde.kcalc", "KCalc")]
+        desk.act = lambda *_a: (False, "Kullanıcı reddetti.")
+        desk.refused = lambda: "user"
+        from yaver_linux.motor.world import Reading
+        desk.front = lambda: Reading()
+        brain = FakeBrain('done "x"')
+        self.assertEqual(Engine(desk, brain).run("KCalc'ta 3 ile 5'i topla").status, "refused")
+        self.assertEqual(brain.prompts, [])
+
+    def test_another_provider_hears_what_was_done_and_refused(self):
+        import types
+        from yaver_linux.motor.pilot import Left, left_note, same_task
+        agent = types.SimpleNamespace(motor_left=Left("eski", "yapılanlar", ("a",), ("b",), True))
+        same_task(agent, "eski", "yeni")
+        self.assertEqual(left_note(agent, types.SimpleNamespace(turn_id="yeni")), "yapılanlar")
+        same_task(agent, "başka", "daha yeni")
+        self.assertEqual(agent.motor_left.turn, "yeni")
+
+
 class LabelTest(unittest.TestCase):
     def test_a_page_about_the_wallet_may_be_opened_but_no_secret_file(self):
         from yaver_linux.safety_constitution import assess_step_constitution
@@ -172,6 +253,7 @@ class LabelTest(unittest.TestCase):
         self.assertNotEqual(verdict("desktop.click", x=1, y=1, purpose="KWallet nasıl kapatılır?"), "deny")
         self.assertEqual(verdict("desktop.click", x=1, y=1, purpose="~/.ssh/id_rsa"), "deny")
         self.assertEqual(verdict("desktop.click", x=1, y=1, app_id="org.kde.kwalletmanager5"), "deny")
+        self.assertEqual(verdict("desktop.click", x=1, y=1, app_id="org.kde.kwalletmanager5", purpose="org.kde.kwalletmanager5"), "deny")
         self.assertEqual(verdict("desktop.launch_app", app="kwalletmanager"), "deny")
         self.assertEqual(verdict("files.read_text", path="/home/x/.local/share/kwalletd/kdewallet.kwl"), "deny")
 

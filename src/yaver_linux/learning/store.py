@@ -2032,6 +2032,7 @@ class LearningStore:
                     )
                 self._delete_fts_row(row["id"])
                 self._conn.execute("DELETE FROM learned_lessons WHERE id = ?", (row["id"],))
+                self._forget_chain(row["scope_key"])
             return True
 
     def permanently_delete_lesson(self, lesson_id: str) -> dict[str, Any]:
@@ -2086,6 +2087,7 @@ class LearningStore:
                     )
                 self._delete_fts_row(lid)
                 self._conn.execute("DELETE FROM learned_lessons WHERE id = ?", (lid,))
+                self._forget_chain(scope)
 
         backups = self.list_backups(limit=20)
         b_cnt = len(backups)
@@ -2219,6 +2221,11 @@ class LearningStore:
             self._conn.execute("INSERT OR REPLACE INTO motor_chains (key, steps, updated_at) VALUES (?, ?, ?)", (key, steps, time.time()))
             self._conn.execute("DELETE FROM motor_chains WHERE key NOT IN (SELECT key FROM motor_chains ORDER BY updated_at DESC LIMIT 200)")
             self._conn.execute("DELETE FROM motor_chains WHERE 'chain:' || key NOT IN (SELECT scope_key FROM learned_lessons)")
+
+    def _forget_chain(self, scope: str) -> None:
+        """Inside the caller's transaction: with its lesson the kept way goes too."""
+        if str(scope or "").startswith("chain:"):
+            self._conn.execute("DELETE FROM motor_chains WHERE key = ?", (str(scope)[6:],))
 
     def drop_motor_chain(self, key: str) -> None:
         with self._lock, self._conn:
