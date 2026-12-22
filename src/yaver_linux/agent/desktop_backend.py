@@ -4334,7 +4334,7 @@ class DesktopBackendAdapter:
         return float(bounds["height"]) < float(screen[1]) and top <= y <= top + 40
 
     def read_click_target(self, capability: str, params: dict[str, Any]) -> dict[str, Any]:
-        """The words under a click in an app that can send things. Other apps are not read, so their clicks stay fast."""
+        """The words under a click; in an app without web pages only the control itself is named (`_read_local_control`)."""
         from PySide6.QtGui import QImage
         from .boundaries import CHAT_APPS_RE, CHAT_PAGE_RE, EDITOR_PAGE_RE, SENDING_APPS_RE, enter_press, text_at_point
         from .ocr import extract_text_from_png
@@ -4345,7 +4345,7 @@ class DesktopBackendAdapter:
         wid = params.get("window_id") if type(params.get("window_id")) is int else None
         window = self.focused_target(app, fresh=True, window_id=wid) or {}
         if not SENDING_APPS_RE.search(f"{app} {window.get('app_id') or ''} {window.get('wm_class') or ''}"):
-            return {}
+            return self._read_local_control(capability, params, app, window)
         editor = bool(EDITOR_PAGE_RE.search(str(window.get("title") or "")))
         if capability == "desktop.press_key":
             press = enter_press(params.get("key") or params.get("keys"))
@@ -4381,6 +4381,48 @@ class DesktopBackendAdapter:
         x0, y0 = max(0, int((lx - 130) * sx)), max(0, int((ly - 24) * sy))
         read = extract_text_from_png(frame["raw_bytes"], crop_box=(x0, y0, int(260 * sx), int(48 * sy)), return_details=True)
         return {"label": text_at_point(read.get("items") or [], lx * sx - x0, ly * sy - y0, editor=editor), "editor": editor}
+
+    def _read_local_control(self, capability: str, params: dict[str, Any], app: str, window: dict[str, Any]) -> dict[str, Any]:
+        """The control under a click in an app without web pages, by its own accessible name and by the words drawn there.
+        A place that cannot be read stays free: these clicks need no permission of their own."""
+        from .boundaries import riskiest_name, text_at_point
+        from .ocr import extract_text_from_png
+
+        if capability == "desktop.perform_action":
+            names = self._live_element(str(params.get("snapshot_id") or ""), params.get("element_index"))
+            label = (names[1] or names[0]) if names else str(params.get("name") or params.get("target_id") or "")
+            return {"label": label, "local": True} if label else {}
+        if capability != "desktop.click" or str(params.get("button") or "left") != "left":
+            return {}
+        if params.get("target_text"):
+            return {"label": str(params["target_text"]), "local": True}  # _click_once reads the place itself before pressing
+        try:
+            lx, ly = self._to_logical_xy(int(params["x"]), int(params["y"]), str(params.get("coordinate_space") or "logical"))
+        except Exception:
+            return {}
+        names, bounds = [], window.get("bounds") or {}
+        if bounds.get("width"):
+            left, top = getattr(self.portal_input, "_stream_position", None) or (0, 0)
+            try:
+                names.append(self.atspi_bridge.label_at(
+                    str(window.get("app_id") or window.get("wm_class") or app), str(window.get("title") or ""),
+                    int(lx + left - bounds["x"]), int(ly + top - bounds["y"]), frame=(int(bounds["width"]), int(bounds["height"]))))
+            except Exception:
+                pass
+        try:
+            from PySide6.QtGui import QImage
+
+            frame = self._acquire_authorized_raw_frame(fresh=True)
+            image, size = QImage.fromData(frame["raw_bytes"]) if frame.get("ok") else QImage(), frame.get("logical_size")
+            if not image.isNull() and size:
+                sx, sy = image.width() / size[0], image.height() / size[1]
+                x0, y0 = max(0, int((lx - 130) * sx)), max(0, int((ly - 24) * sy))
+                read = extract_text_from_png(frame["raw_bytes"], crop_box=(x0, y0, int(260 * sx), int(48 * sy)), return_details=True)
+                names.append(text_at_point(read.get("items") or [], lx * sx - x0, ly * sy - y0, button=True))
+        except Exception:
+            pass
+        label = riskiest_name(names)
+        return {"label": label, "local": True} if label else {}
 
     def _entry_field(self, window: dict[str, Any]) -> str:
         """Kind of the field the caret is in ("" when unknown), read from the frame taken just before it was clicked."""
@@ -4768,13 +4810,14 @@ class DesktopBackendAdapter:
             if app_ref is None or not bounds:
                 return []
             top = self.atspi_bridge.find_toplevel(app_ref, str(window.get("title") or ""), cancel_event=cancel_event)
+            dx, dy = self.atspi_bridge.title_bar(top, (bounds["width"], bounds["height"])) if top else (0, 0)
             found = []
             for el in self.atspi_bridge.discover_for_app(top or app_ref, max_nodes=400, use_cache=False, cancel_event=cancel_event):
                 label = " ".join(str(el.name or el.text or "").casefold().split())
                 if label and (label == wanted or wanted in label):
                     ext = self.atspi_bridge.get_extents(el.bus_name, el.path, coord_type=1)
                     if ext and ext["width"] >= 4 and ext["height"] >= 4:
-                        found.append((label != wanted, [int(bounds["x"] + ext["x"]), int(bounds["y"] + ext["y"]),
+                        found.append((label != wanted, [int(bounds["x"] + dx + ext["x"]), int(bounds["y"] + dy + ext["y"]),
                                                         int(ext["width"]), int(ext["height"])]))
         except Exception:
             return []

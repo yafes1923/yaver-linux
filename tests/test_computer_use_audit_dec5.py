@@ -88,8 +88,10 @@ class ClipboardPasteTests(unittest.TestCase):
         portal._klipper = lambda method, *args: (store.__setitem__("clip", args[0]) if method == "setClipboardContents"
                                                  else store["clip"])
         with patch("shutil.which", return_value=None), patch("time.sleep"), \
+                patch("yaver_linux.agent.portal_input.PASTE_LATE_READ_S", 0.05), \
                 patch.dict("os.environ", {"WAYLAND_DISPLAY": "wayland-0"}):
             method = portal._try_clipboard_paste("Laptop fanı çok gürültülü", target_app="brave-browser")
+            portal._late_paste["thread"].join(3)
         self.assertEqual(method, "klipper_paste")
         portal.send_shortcut.assert_called_once_with("ctrl+v", target_app="brave-browser")
         self.assertEqual(store["clip"], "önceki pano")  # previous text restored

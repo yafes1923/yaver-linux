@@ -1,0 +1,156 @@
+"""Root-owned setup helper, invoked ONLY through pkexec as /usr/lib/yaver-linux/setup-helper.
+
+Closed operation set, no shell, no caller-supplied code:
+- `helpers-update`   installs `yaver-linux-helpers` from the signed `yaver-local` repo (SigLevel = Required).
+- `helpers-import`   copies signed repo files from the caller's stage dir after `pacman-key --verify`, then updates.
+- `access-install`   writes the caller's own watch list and enables the packaged access monitor.
+- `access-uninstall` stops the monitor and removes its configuration.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+from . import install_guardian_access_monitor as access
+from .native_alpm import YAVER_HELPER_PACKAGE, YAVER_HELPER_REPO, YAVER_HELPER_REPO_DIR, check_helper_repository, trusted_system_path
+
+HELPER_DIR = Path("/usr/lib/yaver-linux")
+OPERATIONS = ("helpers-update", "helpers-import", "access-install", "access-uninstall")
+_REPO_FILE_RE = re.compile(
+    rf"(?:{YAVER_HELPER_PACKAGE}-[A-Za-z0-9][A-Za-z0-9._+:-]*\.pkg\.tar\.(?:zst|xz|gz)|{YAVER_HELPER_REPO}\.(?:db|files)\.tar\.gz)(?:\.sig)?")
+_MAX_FILE = 64 * 1024 * 1024
+
+
+class SetupError(RuntimeError):
+    pass
+
+
+def _run(argv: list[str], *, timeout: int = 280) -> subprocess.CompletedProcess:
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def _snapshot(*args: str) -> str:
+    if not Path("/usr/bin/snapper").is_file() or not Path("/etc/snapper/configs/root").is_file():
+        return ""
+    r = _run(["/usr/bin/snapper", "-c", "root", "create", *args, "--print-number"], timeout=60)
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip().isdigit() else ""
+
+
+def update_helpers(*, run=_run) -> str:
+    check_helper_repository()
+    pre = _snapshot("-t", "pre", "-d", "yaver-linux-helpers guncelleme")
+    # Older installs hold an unowned copy of the monitor; only that one path may be taken over by the package.
+    r = run(["/usr/bin/pacman", "-Sy", "--needed", "--noconfirm",
+             "--overwrite", "usr/lib/yaver-linux/guardian-access-monitor", YAVER_HELPER_PACKAGE])
+    if pre:
+        _snapshot("-t", "post", "--pre-number", pre, "-d", "yaver-linux-helpers guncellendi")
+    if r.returncode != 0:
+        raise SetupError(((r.stderr.strip() or r.stdout.strip()).splitlines() or ["pacman başarısız"])[-1][:200])
+    for name in ("management-helper", "admin-helper"):
+        if run([str(HELPER_DIR / name), "--check"], timeout=20).returncode != 0:
+            raise SetupError(f"Kurulan {name} doğrulanamadı.")
+    run(["/usr/bin/systemctl", "daemon-reload"], timeout=30)
+    run(["/usr/bin/systemctl", "try-restart", access.UNIT.name], timeout=30)
+    return "Yetkili yardımcılar imzalı depodan güncellendi."
+
+
+def collect_stage(stage: str, uid: int, target: Path) -> list[str]:
+    """Copy only expected repo files owned by the caller; links and special files are refused."""
+    names: list[str] = []
+    dir_fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if os.fstat(dir_fd).st_uid != uid:
+            raise SetupError("Hazırlık dizini onayı veren kullanıcıya ait değil.")
+        for name in sorted(n for n in os.listdir(dir_fd) if _REPO_FILE_RE.fullmatch(n)):
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+            with os.fdopen(fd, "rb") as src:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_nlink != 1 or info.st_size > _MAX_FILE:
+                    raise SetupError(f"Beklenmeyen dosya reddedildi: {name}")
+                data = src.read(_MAX_FILE + 1)
+            if len(data) > _MAX_FILE:
+                raise SetupError(f"Beklenmeyen dosya reddedildi: {name}")
+            (target / name).write_bytes(data)
+            names.append(name)
+    finally:
+        os.close(dir_fd)
+    return names
+
+
+def import_helpers(stage: str, uid: int, *, run=_run, repo_dir: Path = YAVER_HELPER_REPO_DIR) -> None:
+    """Signatures are checked on root's private copies against pacman's own keyring before anything is published."""
+    check_helper_repository()
+    with tempfile.TemporaryDirectory(prefix=".import-", dir=repo_dir) as tmp:
+        staged = Path(tmp)
+        names = collect_stage(stage, uid, staged)
+        payload = [n for n in names if not n.endswith(".sig")]
+        if f"{YAVER_HELPER_REPO}.db.tar.gz" not in payload or not any(".pkg.tar." in n for n in payload):
+            raise SetupError("Hazırlık dizininde imzalı paket veya depo veritabanı yok.")
+        for name in payload:
+            if f"{name}.sig" not in names or run(
+                    ["/usr/bin/pacman-key", "--verify", str(staged / f"{name}.sig"), str(staged / name)], timeout=60).returncode != 0:
+                raise SetupError(f"İmza doğrulanamadı: {name}")
+        for name in names:
+            if name.endswith(".sig") and name[:-4] not in payload:
+                continue
+            os.chmod(staged / name, 0o644)
+            os.replace(staged / name, repo_dir / name)
+        for kind in ("db", "files"):
+            for suffix in ("", ".sig"):
+                source = f"{YAVER_HELPER_REPO}.{kind}.tar.gz{suffix}"
+                if (repo_dir / source).is_file():
+                    link = staged / f"{kind}{suffix}"
+                    link.symlink_to(source)
+                    os.replace(link, repo_dir / f"{YAVER_HELPER_REPO}.{kind}{suffix}")
+
+
+def read_request(stream, *, limit: int = 1_000_000) -> dict:
+    raw = stream.read(limit + 1)
+    if not raw or len(raw) > limit:
+        raise SetupError("İstek okunamadı.")
+    doc = json.loads(raw)
+    if not isinstance(doc, dict):
+        raise SetupError("İstek biçimi geçersiz.")
+    return doc
+
+
+def main() -> int:
+    os.umask(0o022)
+    if sys.argv[1:] == ["--check"]:
+        print("Yaver setup helper protocol 1")
+        return 0
+    if len(sys.argv) != 2 or sys.argv[1] not in OPERATIONS or os.geteuid() != 0:
+        return 1
+    caller = os.environ.get("PKEXEC_UID", "")
+    if not caller.isdigit() or int(caller) < 1000:
+        return 1
+    uid, operation = int(caller), sys.argv[1]
+    os.environ.clear()
+    os.environ.update(PATH="/usr/bin:/bin", LC_ALL="C.UTF-8", HOME="/root")
+    os.chdir("/")
+    try:
+        trusted_system_path(str(Path(sys.argv[0]).resolve()))
+        if operation == "helpers-import":
+            import_helpers(str(read_request(sys.stdin.buffer).get("stage") or ""), uid)
+            print(update_helpers())
+        elif operation == "helpers-update":
+            print(update_helpers())
+        elif operation == "access-install":
+            trusted_system_path(str(access.MONITOR))
+            print(access.install(read_request(sys.stdin.buffer), uid))
+        else:
+            print(access.uninstall())
+    except (Exception, SystemExit) as exc:
+        print(str(exc)[:300] or type(exc).__name__, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

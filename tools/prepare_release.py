@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import importlib.metadata as metadata
 import json
 import os
@@ -214,6 +214,7 @@ def prepare_release_bundle(
     key_id: str = "yaver-release-2026-primary",
     base_download_url: str = "",
     allow_empty_trust_root: bool = False,
+    valid_days: int = 0,
 ) -> dict:
     version = str(version or "").strip().lstrip("vV")
     if not is_stable_semver(version):
@@ -268,6 +269,8 @@ def prepare_release_bundle(
         "update_level": level,
         "update_level_label_tr": UPDATE_LEVEL_LABELS_TR[level],
         "published_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        **({"expires_at": (datetime.now(timezone.utc) + timedelta(days=valid_days)).isoformat(timespec="seconds")}
+           if valid_days else {}),
         "min_python": "3.12",
         "key_id": key_id,
         "notes_tr": str(notes_tr or f"Yaver Linux v{version} kararlı sürümü.").strip(),
@@ -349,7 +352,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--key-id", default="yaver-release-2026-primary", help="Güven kökü anahtar kimliği")
     parser.add_argument("--output-dir", type=Path, help="Çıktı dizini (varsayılan: .dev/release-staging/v<sürüm>)")
     parser.add_argument("--allow-empty-trust-root", action="store_true", help="Yalnız test için boş güven köküyle paketlemeye izin ver")
+    parser.add_argument("--valid-days", type=int, default=0,
+                        help="Manifestin imzalı geçerlilik süresi (gün); 0: süre yazılmaz. Süre dolunca bu sürüm kurulamaz")
     args = parser.parse_args(argv)
+    if args.valid_days < 0:
+        parser.error("--valid-days negatif olamaz.")
 
     if args.generate_keypair:
         key_dir = args.key_dir.expanduser().resolve()
@@ -387,6 +394,7 @@ def main(argv: list[str] | None = None) -> int:
         output_dir=out_dir,
         key_id=args.key_id,
         allow_empty_trust_root=bool(args.allow_empty_trust_root),
+        valid_days=args.valid_days,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     print("\nNot: Gerçek git tag veya GitHub Release otomatik oluşturulmadı.")

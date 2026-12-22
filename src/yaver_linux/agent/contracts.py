@@ -469,6 +469,10 @@ class ActionPlanStep:
             "depends_on": list(self.depends_on),
             "continue_on_error": self.continue_on_error,
             "preview_command": self.preview_command,
+            "timeout_s": self.timeout_s,
+            "max_retries": self.max_retries,
+            "fallback_capability": self.fallback_capability,
+            "fallback_params": self.fallback_params,
         }
 
 
@@ -502,6 +506,10 @@ class ExecutionPlan:
             "mode": self.mode,
             "max_risk": int(self.max_risk),
             "workspace_root": self.workspace_root,
+            "objective": self.objective,
+            "ttl_seconds": self.ttl_seconds,
+            "affected_paths": list(self.affected_paths),
+            "affected_services": list(self.affected_services),
             "steps": [s.canonical_dict() for s in self.steps],
         }
         return hashlib.sha256(

@@ -256,7 +256,7 @@ class TheRealButtonDecides(Base):
             d = self.decide("rehberi editöre yaz, önizlemeyi aç", "desktop.click", point, target_reader=lambda c, p, s=seen: s)
             self.assertEqual(d.requires_approval, card, seen)
 
-    def test_an_unreadable_post_editor_asks_and_other_apps_are_not_read(self):
+    def test_an_unreadable_post_editor_asks_and_an_unreadable_local_app_does_not(self):
         from unittest.mock import Mock
         from yaver_linux.agent.desktop_backend import DesktopBackendAdapter
         backend = DesktopBackendAdapter()
@@ -269,7 +269,7 @@ class TheRealButtonDecides(Base):
         backend._acquire_authorized_raw_frame.reset_mock()
         backend.focused_target = Mock(return_value={"app_id": "org.kde.systemsettings", "title": "Ayarlar"})
         self.assertEqual(backend.read_click_target("desktop.click", {"x": 12, "y": 16, "app_id": "org.kde.systemsettings"}), {})
-        backend._acquire_authorized_raw_frame.assert_not_called()
+        backend._acquire_authorized_raw_frame.assert_called_once()  # 2026-12-22: an unnamed "Sil" there went unasked
 
     def test_a_requested_private_message_is_still_direct(self):
         d = self.decide("Steam'de Ali'ye merhaba mesajı gönder", "desktop.click", {"x": 1, "y": 1, "purpose": "Mesaj gönder"},

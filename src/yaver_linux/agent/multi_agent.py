@@ -1099,8 +1099,10 @@ class MultiAgentOrchestrator:
         with tempfile.TemporaryDirectory(prefix="yaver-sub-acp-") as td:
             os.chmod(td, 0o700)
             prog, args = AntigravityAcpProvider._build_launch_command(agy_bin, td)
+            qenv = AntigravityAcpProvider._scrubbed_env(agy_bin)
             proc = subprocess.Popen(
                 [prog] + args,
+                env={k: qenv.value(k) for k in qenv.keys()},
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,

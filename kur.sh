@@ -353,10 +353,9 @@ fi
 end_step
 
 begin_step 3 "Yaver Linux çekirdeği ve seçili özellikler"
-SPEC="$ROOT"; [[ -n "$EXTRAS" ]] && SPEC="${ROOT}[$EXTRAS]"
 echo "  Özellikler: ${EXTRAS:-yalnız zorunlu çekirdek}"
 FP_FILE="$YAVER_STATE_DIR/install-fingerprint"
-FINGERPRINT="$( { cat "$ROOT/pyproject.toml"; printf '%s\n%s\n' "$EXTRAS" "$VENV"; "$VENV/bin/python" -c 'import sys; print(sys.version)'; } | sha256sum | cut -d' ' -f1)"
+FINGERPRINT="$( { cat "$ROOT/pyproject.toml" "$ROOT"/packaging/kilit/*.txt; printf '%s\n%s\n' "$EXTRAS" "$VENV"; "$VENV/bin/python" -c 'import sys; print(sys.version)'; } | sha256sum | cut -d' ' -f1)"
 yaver_importable() { (cd / && "$VENV/bin/python" -c 'import yaver_linux' >/dev/null 2>&1); }
 if [[ "${YAVER_SKIP_PIP:-0}" == "1" ]]; then
   info "Paket kurulumu (YAVER_SKIP_PIP=1) test modu nedeniyle atlandı"
@@ -366,14 +365,17 @@ else
   if [[ -x "$VENV/bin/python" ]] && ! yaver_importable; then
     info "yaver_linux sanal ortamdan içe aktarılamıyor; paketler kurulup onarılıyor"
   fi
-  if command -v uv >/dev/null 2>&1; then
-    uv pip install --quiet --python "$VENV/bin/python" -e "$SPEC"
-    ok "Paketler uv ile kuruldu ve doğrulandı"
-  else
-    [[ $UPDATE_MODE -eq 1 ]] && "$VENV/bin/python" -m pip install --quiet --upgrade pip
-    "$VENV/bin/python" -m pip install --quiet -e "$SPEC"
-    ok "Paketler pip ile kuruldu ve doğrulandı"
+  # Yalnız packaging/kilit içindeki sürüm ve SHA-256 özetleri kurulur; özet tutmazsa kurulum durur.
+  LOCKED="$(mktemp "${TMPDIR:-/tmp}/yaver-kilit-XXXXXX.txt")"
+  LOCKED_COUNT="$("$VENV/bin/python" "$ROOT/tools/locked_requirements.py" --extras "$EXTRAS" --output "$LOCKED")"
+  if command -v uv >/dev/null 2>&1; then PIP=(uv pip install --quiet --python "$VENV/bin/python")
+  else PIP=("$VENV/bin/python" -m pip install --quiet); fi
+  if [[ "$LOCKED_COUNT" != "0" ]]; then
+    "${PIP[@]}" --require-hashes --no-deps --only-binary :all: -r "$LOCKED"
   fi
+  rm -f "$LOCKED"
+  "${PIP[@]}" --no-deps --no-build-isolation -e "$ROOT"
+  ok "Paketler SHA-256 özetleri doğrulanarak kuruldu"
   yaver_importable || fail "Paketler kuruldu ancak yaver_linux içe aktarılamadı." "'./kur.sh --guncelle' ile yeniden deneyin."
   printf '%s\n' "$FINGERPRINT" > "$FP_FILE"
 fi
@@ -434,7 +436,7 @@ if [[ $WITH_POCKET -eq 1 ]]; then
       info "Pocket TTS paket kurulumu (YAVER_SKIP_PIP=1) test modu nedeniyle atlandı"
     elif "$POCKET_DIR/.venv/bin/python" -c "import pocket_tts, pocket_tts_turkish" >/dev/null 2>&1; then
       ok "Pocket TTS zaten kurulu; yeniden indirilmedi: $POCKET_DIR"
-    elif "$POCKET_DIR/.venv/bin/python" -m pip install --quiet pocket-tts-turkish \
+    elif "$POCKET_DIR/.venv/bin/python" -m pip install --quiet --require-hashes --no-deps --only-binary :all: -r "$ROOT/packaging/kilit/pocket.txt" \
       && "$POCKET_DIR/.venv/bin/python" -c "import pocket_tts, pocket_tts_turkish" >/dev/null 2>&1; then
       ok "Pocket TTS (pocket-tts-turkish + pocket-tts) kuruldu ve doğrulandı: $POCKET_DIR"
     else

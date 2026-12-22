@@ -313,6 +313,13 @@ EDITOR_PAGE_RE = re.compile(
 PUBLISH_TEXT_RE = re.compile(
     r"(?i)\b(?:(?:konu|cevab|yan[ıi]t|yorum|ileti|mesaj|g[öo]nderi)\w*\s+)?(?:g[öo]nder|yay[ıi][mn]la|payla[şs]|publish)(?!\w)|"
     r"\b(?:post|submit|create)\s+(?:a\s+)?(?:new\s+)?(?:thread|reply|topic|comment|discussion|issue)\b")
+# In an app without a web page "Paylaş" opens a menu; only a button that is wholly a send button hands something out.
+_SEND_BUTTON_RE = re.compile(
+    r"(?i)\s*(?:(?:hemen|[şs]imdi)\s+)?(?:g[öo]nder|yay[ıi][mn]la|publish|send(?:\s+(?:now|message|e-?mail|reply|all))?)\s*[.…]*\s*")
+# A button whose name has several words, read whole wherever on it the click lands.
+_PRESS_PHRASE_RE = re.compile(
+    r"(?i)(?<!\w)(?:(?:kal[ıi]c[ıi]\s+olarak\s+|(?!ta[şs][ıi]\s)\w*[ıiuü]\s+)?sil(?!\w)|delete(?:\s+(?:all|forever|permanently|account|\d+\s+\w+))?(?!\w)|"
+    r"[çc][öo]p[üu]?\w*\s+bo[şs]alt(?!\w)|empty\s+(?:trash|bin)(?!\w)|sat[ıi]n\s+al(?!\w)|[öo]deme\s+yap(?!\w)|sipari[şs]i?\s+(?:ver|onayla|tamamla)(?!\w)|(?:buy|pay)\s+now(?!\w))")
 _EDITOR_SUBMIT_RE = re.compile(r"(?i)\bkonu\w*\s+(?:a[çc]|olu[şs]tur)(?!\w)|\bcevap\s+yaz\b")
 
 
@@ -353,8 +360,9 @@ def field_kind(items: list[dict[str, Any]], x: float, y: float) -> str:
     return ""
 
 
-def text_at_point(items: list[dict[str, Any]], x: float, y: float, *, editor: bool = False) -> str:
-    """What the screen says at this point. One recognised line may hold several buttons, so only the words under the point count."""
+def text_at_point(items: list[dict[str, Any]], x: float, y: float, *, editor: bool = False, button: bool = False) -> str:
+    """What the screen says at this point. One recognised line may hold several buttons, so only the words under the point count.
+    `button`: a local app, where a long line is a document's text and no button."""
     for item in items:
         box, line = item.get("box") or [], visible_text(item.get("text"))
         if len(box) < 4 or not line.strip():
@@ -362,11 +370,13 @@ def text_at_point(items: list[dict[str, Any]], x: float, y: float, *, editor: bo
         xs, ys = [b[0] for b in box], [b[1] for b in box]
         if not (min(xs) - 14 <= x <= max(xs) + 14 and min(ys) - 10 <= y <= max(ys) + 10):
             continue
+        if button and len(line.split()) > 6:
+            return ""
         step = (max(xs) - min(xs)) / len(line)
-        for rule in (PUBLISH_TEXT_RE, _EDITOR_SUBMIT_RE) if editor else (PUBLISH_TEXT_RE,):
+        for rule in (PUBLISH_TEXT_RE, _EDITOR_SUBMIT_RE, _PRESS_PHRASE_RE) if editor else (PUBLISH_TEXT_RE, _PRESS_PHRASE_RE):
             for m in rule.finditer(line):
                 if min(xs) + m.start() * step - 14 <= x <= min(xs) + m.end() * step + 14:
-                    return m.group(0)
+                    return line.strip() if rule is _PRESS_PHRASE_RE and _CLEARS_FIELD_RE.fullmatch(line) else m.group(0)
         word = next((m.group(0) for m in re.finditer(r"\S+", line) if min(xs) + m.end() * step >= x), "")
         return word
     return ""
@@ -375,7 +385,8 @@ def text_at_point(items: list[dict[str, Any]], x: float, y: float, *, editor: bo
 def _seen_boundary(seen: dict[str, Any], now: str) -> Boundary | None:
     """The host read the real control; the model's own description of the click does not decide this."""
     label = visible_text(seen.get("label"))
-    if seen.get("editor") and (seen.get("unreadable") or _EDITOR_SUBMIT_RE.search(label)) or PUBLISH_TEXT_RE.search(label):
+    if seen.get("editor") and (seen.get("unreadable") or _EDITOR_SUBMIT_RE.search(label)) or _SEND_BUTTON_RE.fullmatch(label) or (
+            not seen.get("local") and PUBLISH_TEXT_RE.search(label)):
         from .policy import is_publication, user_explicitly_authorized_social_action
 
         step = {"purpose": label}
@@ -383,6 +394,13 @@ def _seen_boundary(seen: dict[str, Any], now: str) -> Boundary | None:
             return None
         return Boundary("publish", f"“{label or 'Bu düğme'}” içeriği dışarı gönderir veya yayımlar; onayın gerekiyor.")
     return None
+
+
+def riskiest_name(names: list[str]) -> str:
+    """Of the names read for one control, the one the owner may have to confirm; else the first."""
+    names = [n for n in names if n]
+    return next((n for n in names if _seen_boundary({"label": n, "local": True}, "") or _pressed_boundary({}, {"label": n}, "")),
+                names[0] if names else "")
 
 
 def _browser_boundary(cap: str, p: dict[str, Any], now: str) -> Boundary | None:
@@ -411,7 +429,8 @@ _DESKTOP_BUY_RE = re.compile(
     r"(?i)\s*(?:(?:hemen|[şs]imdi)\s+)?(?:sat[ıi]n\s+al|[öo]de(?:me\s+yap|meyi\s+(?:tamamla|onayla))?|sipari[şs]i?\s+(?:ver|onayla|tamamla)|"
     r"sepeti\s+onayla|buy(?:\s+now)?|pay(?:\s+now)?|place\s+(?:your\s+)?order|check\s?out|complete\s+(?:order|purchase))" + _BUTTON_TAIL)
 _DESKTOP_DELETE_RE = re.compile(
-    r"(?i)\s*(?:(?:kal[ıi]c[ıi]\s+olarak|t[üu]m[üu]n[üu]|hepsini|hesab[ıi](?:m[ıi]|n[ıi])?)\s+)?(?:sil|delete(?:\s+(?:all|forever|permanently|account))?)" + _BUTTON_TAIL)
+    r"(?i)\s*(?:(?:kal[ıi]c[ıi]\s+olarak|t[üu]m[üu]n[üu]|hepsini|hesab[ıi](?:m[ıi]|n[ıi])?)\s+)?(?:sil|delete(?:\s+(?:all|forever|permanently|account))?|"
+    r"[çc][öo]p[üu]?\w*\s+bo[şs]alt|empty\s+(?:trash|bin))" + _BUTTON_TAIL)
 # "Dosyayı sil", "Seçilenleri sil", "Sil (12 öğe)", "Delete 3 files": the same button with what it deletes.
 _DELETE_OBJECT_RE = re.compile(
     r"(?i)\s*(?:(?:[^\s,.;:!?]+\s+){1,3}sil|sil\s*\([^)]{1,30}\)|delete(?:\s+[^\s,.;:!?]+){1,3})" + _BUTTON_TAIL)
@@ -419,7 +438,7 @@ _DELETE_OBJECT_RE = re.compile(
 _CLEARS_FIELD_RE = re.compile(
     r"(?i)\s*(?:(?:arama\s+(?:metnini|kutusunu|yaz[ıi]s[ıi]n[ıi])|(?:alandaki|kutudaki|kutusundaki|[çc]ubu[ğg]undaki|alan[ıi]ndaki)\s+(?:metni|yaz[ıi]y[ıi])|"
     r"(?:son\s+)?(?:karakteri|harfi)|filtreyi|filtreleri)\s+sil|delete\s+(?:(?:previous|next|last)\s+)?(?:character|word|filters?|search\s+text))" + _BUTTON_TAIL)
-_ASKS_DELETE_RE = re.compile(r"(?i)\b(?:sil(?!ent|ik|ah)\w*|kald[ıi]r\w*|temizle\w*|delete|remove)")
+_ASKS_DELETE_RE = re.compile(r"(?i)\b(?:sil(?!ent|ik|ah)\w*|kald[ıi]r\w*|temizle\w*|bo[şs]alt\w*|delete|remove|empty)")
 
 
 def _pressed_boundary(p: dict[str, Any], seen: dict[str, Any] | None, now: str) -> Boundary | None:

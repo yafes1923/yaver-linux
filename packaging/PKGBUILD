@@ -44,6 +44,8 @@ build() {
     --output "${srcdir}/built/guardian-helper"
   python3 "${root}/tools/build_guardian_access_monitor.py" \
     --output "${srcdir}/built/guardian-access-monitor"
+  python3 "${root}/tools/build_setup_helper.py" \
+    --output "${srcdir}/built/setup-helper"
   PYTHONPATH="${root}/tools" python3 -c \
     'import install_guardian_access_monitor as m; print(m.UNIT_TEXT, end="")' \
     > "${srcdir}/built/yaver-muhafiz-erisim.service"
@@ -54,6 +56,7 @@ check() {
   "${srcdir}/built/admin-helper" --check | grep -qx "Yaver admin helper protocol 1"
   "${srcdir}/built/guardian-helper" --check | grep -qx "Yaver guardian helper protocol 1"
   "${srcdir}/built/guardian-access-monitor" --check | grep -q "Yaver guardian access monitor protocol 1"
+  "${srcdir}/built/setup-helper" --check | grep -qx "Yaver setup helper protocol 1"
 }
 
 package() {
@@ -70,6 +73,8 @@ package() {
     "${pkgdir}/usr/lib/yaver-linux/guardian-helper"
   install -m755 "${srcdir}/built/guardian-access-monitor" \
     "${pkgdir}/usr/lib/yaver-linux/guardian-access-monitor"
+  install -m755 "${srcdir}/built/setup-helper" \
+    "${pkgdir}/usr/lib/yaver-linux/setup-helper"
   install -Dm644 "${srcdir}/built/yaver-muhafiz-erisim.service" \
     "${pkgdir}/usr/lib/systemd/system/yaver-muhafiz-erisim.service"
 
@@ -79,5 +84,7 @@ package() {
     "${pkgdir}/usr/share/polkit-1/actions/org.yaverlinux.yonetim.policy"
   install -m644 "${root}/packaging/org.yaverlinux.muhafiz.policy" \
     "${pkgdir}/usr/share/polkit-1/actions/org.yaverlinux.muhafiz.policy"
+  install -m644 "${root}/packaging/org.yaverlinux.kurulum.policy" \
+    "${pkgdir}/usr/share/polkit-1/actions/org.yaverlinux.kurulum.policy"
   install -Dm644 "${root}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }

@@ -124,13 +124,15 @@ class AppUpdateSafetyTests(unittest.TestCase):
 
     # -- yardımcılar -------------------------------------------------------
     def _release(self, srv_base: str, *, src_tree: Path | None = None, version: str = "0.2.0",
-                 notes: str = "• Daha hızlı açılış\n• Türkçe ses iyileştirmeleri", priv: Path | None = None) -> dict:
+                 notes: str = "• Daha hızlı açılış\n• Türkçe ses iyileştirmeleri", priv: Path | None = None,
+                 valid_days: int = 0) -> dict:
         if src_tree is None:
             src_tree = _make_app_tree(self.base / f"rel-{version}", version)
         bundle = prepare_release_bundle(
             repo_root=src_tree, version=version, level="normal", notes_tr=notes,
             private_key_path=priv or self.priv, public_key_path=None, output_dir=self.serve,
             key_id="test-key", base_download_url=srv_base, allow_empty_trust_root=True,
+            valid_days=valid_days,
         )
         names = [Path(bundle["archive"]).name, MANIFEST_ASSET_NAME, MANIFEST_SIG_ASSET_NAME, Path(bundle["sbom"]).name]
         (self.serve / "latest.json").write_text(json.dumps({
@@ -210,6 +212,26 @@ class AppUpdateSafetyTests(unittest.TestCase):
         self.assertFalse((backup / "files" / ".runtime").exists())
         self.assertIn('"0.1.0"', (backup / "files/src/yaver_linux/__init__.py").read_text(encoding="utf-8"))
         self.assertFalse(any(p.name.endswith(".part") for p in self.app.rglob("*")))
+
+    def test_expired_manifest_is_refused_on_check_and_before_install(self) -> None:
+        for days, accepted in ((30, True), (-1, False)):
+            with _Server(self.serve) as srv:
+                self._release(srv.base, valid_days=days)
+                info = self._mgr(srv.base).check_for_updates()
+            self.assertEqual(info.update_available, accepted, info.error)
+        self.assertIn("süresi", info.error)
+        with _Server(self.serve) as srv:
+            self._release(srv.base, valid_days=30)
+            mgr = self._mgr(srv.base)
+            info = mgr.check_for_updates()
+            with mock.patch.object(au, "manifest_expired", return_value=True):
+                res = mgr.install_update(info)
+        self.assertFalse(res.ok)
+        self.assertIn("süresi", res.error)
+        self.assertIn('"0.1.0"', (self.app / "src/yaver_linux/__init__.py").read_text(encoding="utf-8"))
+        for bad in ("yarın", 5, None, "", "2030-01-01T00:00:00"):
+            self.assertTrue(au.manifest_expired({"expires_at": bad}), bad)
+        self.assertFalse(au.manifest_expired({}))  # releases signed before the field existed
 
     def test_sha256_mismatch_never_installs(self) -> None:
         with _Server(self.serve) as srv:

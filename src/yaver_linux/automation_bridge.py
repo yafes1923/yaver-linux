@@ -406,7 +406,7 @@ class AutomationBridge(QObject):
         return bool(getattr(self, "_access_busy", False))
 
     def _run_access_installer(self, uninstall: bool) -> None:
-        """Owner-initiated only (button). Builds the helper into a private staging dir and asks Polkit."""
+        """Owner-initiated only (button). Asks Polkit to run the fixed root-owned setup helper."""
         if getattr(self, "_access_busy", False):
             return
         self._access_busy = True
@@ -415,43 +415,22 @@ class AutomationBridge(QObject):
         self.guardianChanged.emit()
 
         def _worker():
-            import hashlib, json, os, shutil, subprocess, sys, tempfile
+            import os
             from pathlib import Path
+            from .actions.setup_helper_client import run_setup_helper
+            from .agent.guardian_access_client import build_access_config
             ok, msg = False, ""
             try:
-                root = _yaver_root()
-                stage = Path(tempfile.mkdtemp(prefix="jarvis-access-", dir=str(self._guardian.runtime_dir)))
-                os.chmod(stage, 0o700)
-                installer = stage / "installer.py"
-                shutil.copyfile(root / "tools" / "install_guardian_access_monitor.py", installer)
-                argv = ["/usr/bin/pkexec", "/usr/bin/python3", "-I", str(installer)]
                 if uninstall:
-                    argv.append("--uninstall")
+                    detail = run_setup_helper("access-uninstall")
                 else:
-                    sys.path.insert(0, str(root / "tools"))
-                    from build_guardian_access_monitor import build
-                    artifact = build(stage / "guardian-access-monitor")
-                    from .agent.guardian_access_client import build_access_config
-                    cfg = build_access_config(os.getuid(), Path.home())
-                    (stage / "config.json").write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
-                    argv += ["--artifact", str(artifact), "--sha256", hashlib.sha256(artifact.read_bytes()).hexdigest(),
-                             "--config", str(stage / "config.json")]
-                r = subprocess.run(argv, capture_output=True, text=True, timeout=600, check=False)
-                ok = r.returncode == 0
-                raw_out = (r.stdout.strip().splitlines() or [""])[-1] if ok else (r.stderr.strip().splitlines() or [""])[-1]
-                self._access_technical_detail = raw_out[:320]
-                if ok:
-                    msg = (
-                        "Guardian çekirdek koruması kaldırıldı."
-                        if uninstall else "Guardian çekirdek koruması kuruldu ve etkinleştirildi."
-                    )
-                else:
-                    msg = (
-                        "Sistem yetkilendirmesi verilmedi veya iptal edildi; hiçbir değişiklik yapılmadı."
-                        if r.returncode in (126, 127)
-                        else "Kurulum tamamlanamadı; teknik ayrıntıları Koruma Ayarları sekmesinden inceleyebilirsiniz."
-                    )
-                shutil.rmtree(stage, ignore_errors=True)
+                    detail = run_setup_helper("access-install", build_access_config(os.getuid(), Path.home()))
+                ok = True
+                self._access_technical_detail = detail[:320]
+                msg = ("Guardian çekirdek koruması kaldırıldı." if uninstall
+                       else "Guardian çekirdek koruması kuruldu ve etkinleştirildi.")
+            except ValueError as exc:
+                msg = self._access_technical_detail = str(exc)[:320]
             except Exception as exc:
                 msg = f"Kurulum hazırlanamadı: {type(exc).__name__}"
             self._access_busy = False

@@ -384,38 +384,32 @@ class AntigravityAcpProvider(ChatProvider):
                 "--unshare-pid",
                 "--new-session",
                 "--die-with-parent",
-                "--ro-bind", "/", "/",
-                "--dev", "/dev",
-                "--proc", "/proc",
-                "--tmpfs", "/tmp",
-                "--bind", cwd, cwd,
             ]
+            # Allow-list: only the system runtime is visible; user data, other mounts and services are not.
+            cmd.extend(["--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc"])
+            for system in ("/opt", "/sys", "/run/systemd/resolve", "/run/NetworkManager"):
+                cmd.extend(["--ro-bind-try", system, system])
+            for name in ("/bin", "/sbin", "/lib", "/lib64"):
+                link = Path(name)
+                if link.is_symlink():
+                    cmd.extend(["--symlink", os.readlink(link), name])
+                elif link.is_dir():
+                    cmd.extend(["--ro-bind", name, name])
             home = Path.home()
+            cmd.extend(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/var/tmp", "--tmpfs", str(home)])
+            if not any(binary.resolve().is_relative_to(d) for d in ("/usr", "/opt")):
+                cmd.extend(["--ro-bind", str(binary), str(binary)])
+            cmd.extend(["--bind", cwd, cwd])
             from ..credentials import isolated_provider_home
             isolated = isolated_provider_home()
-            if isolated:
-                # HOME alone does not isolate Secret Service or the desktop session bus.
-                for private in (home / ".gemini", Path(f"/run/user/{os.getuid()}")):
-                    if private.is_dir():
-                        cmd.extend(["--tmpfs", str(private)])
+            if not isolated:
+                # The CLI may keep its own login in the Secret Service, so the bus stays; no other user socket does.
+                bus = f"/run/user/{os.getuid()}/bus"
+                cmd.extend(["--ro-bind-try", bus, bus])
             gemini_dir = (isolated or home) / ".gemini"
             if gemini_dir.is_dir():
                 cmd.extend(["--bind", str(gemini_dir), str(gemini_dir)])
-            # Obscure unrelated credential & personal data directories inside the sandbox so native tools can never read them
-            for sens in (
-                home / ".ssh",
-                home / ".gnupg",
-                home / ".aws",
-                home / ".kube",
-                home / ".codex",
-                home / ".pki",
-                home / ".password-store",
-                home / ".local" / "share" / "keyrings",
-                home / ".local" / "share" / "kwalletd",
-                home / ".local" / "share" / "yaver-linux",
-            ):
-                if sens.is_dir():
-                    cmd.extend(["--tmpfs", str(sens)])
+            cmd.extend(["--remount-ro", str(home)])
             cmd.extend(["--chdir", cwd])
             cmd.extend(agy_args)
             return bwrap, cmd

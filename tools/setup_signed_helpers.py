@@ -4,12 +4,14 @@ Security invariants:
 - NEVER weakens pacman `SigLevel = Required` (PackageRequired + DatabaseRequired).
 - NEVER creates, stores, logs, or exports private GPG keys inside the repo or `.runtime/`.
 - NEVER bypasses Polkit / root authorization: builds & verifies locally as unprivileged user,
-  then prepares ONE single auditable privileged step (`pkexec` / `sudo`) for owner approval.
+  then publishes through the root-owned `/usr/lib/yaver-linux/setup-helper` after owner approval. Without that
+  helper it refuses and prints the command for the owner's own terminal.
 - Integrates Snapper pre/post snapshots and clean legacy Jarvis helper migration.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -144,7 +146,7 @@ def build_privileged_apply_script(
         "fi",
         "",
         "# 5. Sync signed local repo and install/upgrade yaver-linux-helpers",
-        f"pacman -Sy --needed --noconfirm {q_pkg}",
+        f"pacman -Sy --needed --noconfirm --overwrite usr/lib/yaver-linux/guardian-access-monitor {q_pkg}",
         "",
         "# 6. Create Snapper post-snapshot linked to pre-snapshot",
         'if [[ -n "${PRE_SNAP}" ]]; then',
@@ -220,13 +222,35 @@ def prepare_signed_helper_stage(
     }
 
 
+def apply_stage(stage: Path) -> int:
+    """Publish the stage through the fixed root-owned helper; the user-writable script is never run with privileges."""
+    from yaver_linux.actions.setup_helper_client import run_setup_helper
+
+    try:
+        print(run_setup_helper("helpers-import", {"stage": str(stage.resolve())}))
+        return 0
+    except ValueError as exc:
+        print(f"{exc}\n\nİlk kurulumda betiği kendiniz inceleyip root kopyasından çalıştırabilirsiniz:\n"
+              f"{manual_apply_command(stage / 'apply-signed-helpers.sh')}", file=sys.stderr)
+        return 1
+
+
+def manual_apply_command(script: Path) -> str:
+    """One line for the owner's own terminal: copy to a root-only path, check the digest, then run that copy."""
+    digest = hashlib.sha256(script.read_bytes()).hexdigest()
+    copy = "/root/yaver-apply-signed-helpers.sh"
+    inner = (f"install -m700 -o root -g root {shlex.quote(str(script.resolve()))} {copy} && "
+             f"echo '{digest}  {copy}' | sha256sum -c - && {copy}; rm -f {copy}")
+    return f"  sudo sh -c {shlex.quote(inner)}"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Automated signed yaver-linux-helpers preparation, verification, and single-step Polkit/sudo install."
     )
     parser.add_argument("--gpg-key", default="", help="GPG fingerprint/ID (auto-detected if omitted)")
     parser.add_argument("--stage-dir", type=Path, default=None, help="Output stage directory")
-    parser.add_argument("--apply", action="store_true", help="Run the single privileged install step via pkexec/sudo")
+    parser.add_argument("--apply", action="store_true", help="Publish and install via the root-owned setup helper (Polkit)")
     parser.add_argument("--verify-only", action="store_true", help="Only inspect host helper repository status")
     args = parser.parse_args()
 
@@ -262,12 +286,7 @@ def main() -> int:
     }, indent=2, ensure_ascii=False))
 
     if args.apply:
-        elevator = shutil.which("pkexec") or shutil.which("sudo")
-        if not elevator:
-            print("pkexec veya sudo bulunamadı; yetkili kurulum adımı çalıştırılamadı.", file=sys.stderr)
-            return 1
-        r = subprocess.run([elevator, "bash", res["apply_script"]], check=False)
-        return r.returncode
+        return apply_stage(Path(res["stage_dir"]))
     return 0
 
 

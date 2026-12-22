@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from collections import deque
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 import hashlib
+import io
 import json
 import mimetypes
 import os
@@ -434,14 +435,15 @@ class FileOperationService:
         else:
             raise PolicyError("Dosya yerinde duruyor; çöpte ögesi veya Yaver'in sakladığı önceki bir sürümü yok.")
         wanted, mode = _file_sha256(copy), stat.S_IMODE(target.lstat().st_mode)
-        staged = target.with_name(f".jarvis-restore-{uuid.uuid4().hex[:8]}.tmp")
-        try:
-            shutil.copy2(copy, staged)
-            os.chmod(staged, mode)
-            self.backup_existing_user_file(target)
-            os.replace(staged, target)
-        finally:
-            staged.unlink(missing_ok=True)
+        with self._pinned(target) as pinned:
+            staged = pinned.with_name(f".jarvis-restore-{uuid.uuid4().hex[:8]}.tmp")
+            try:
+                shutil.copy2(copy, staged)
+                os.chmod(staged, mode)
+                self.backup_existing_user_file(target)
+                os.replace(staged, pinned)
+            finally:
+                staged.unlink(missing_ok=True)
         if _file_sha256(target) != wanted:
             raise PolicyError("Önceki sürümün geri geldiği doğrulanamadı.")
 
@@ -888,7 +890,8 @@ class FileOperationService:
         target = self.resolve_safe_path(path, must_exist=True, allow_dir=False, root_override=boundary)
         if target.suffix.lower() not in SUPPORTED_TEXT_EXTENSIONS:
             raise PolicyError(f"Desteklenmeyen metin dosyası uzantısı: {target.suffix or 'yok'}")
-        raw = target.read_text(encoding="utf-8", errors="strict")
+        with self._pinned(target) as pinned, self._open_regular(pinned) as fp:
+            raw = io.TextIOWrapper(fp, encoding="utf-8", errors="strict").read()
         count = raw.count(old_text)
         if count == 0:
             raise PolicyError(f"Belirtilen metin '{target.name}' dosyasında bulunamadı; değişiklik yapılmadı.")
@@ -905,22 +908,22 @@ class FileOperationService:
         was_jarvis_owned = self.is_jarvis_owned_artifact(target, root_override=boundary, require_unmodified=True)
         backup_path = self.backup_existing_user_file(target)
         # Atomic temp-file + fsync + replace prevents truncation/corruption on crash or ENOSPC
-        tmp_patch = target.with_name(f".jarvis-patch-{os.getpid()}-{uuid.uuid4().hex[:8]}-{target.name}.tmp")
-        try:
-            fd = os.open(tmp_patch, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(updated_bytes)
-                fh.flush()
-                os.fsync(fh.fileno())
+        with self._pinned(target) as pinned:
+            tmp_patch = pinned.with_name(f".jarvis-patch-{os.getpid()}-{uuid.uuid4().hex[:8]}-{target.name}.tmp")
             try:
-                orig_mode = stat.S_IMODE(target.lstat().st_mode)
-                os.chmod(tmp_patch, orig_mode)
-            except OSError:
-                pass
-            os.replace(tmp_patch, target)
-        except Exception:
-            tmp_patch.unlink(missing_ok=True)
-            raise
+                fd = os.open(tmp_patch, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(updated_bytes)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                    try:
+                        os.fchmod(fh.fileno(), stat.S_IMODE(pinned.lstat().st_mode))
+                    except OSError:
+                        pass
+                os.replace(tmp_patch, pinned)
+            except Exception:
+                tmp_patch.unlink(missing_ok=True)
+                raise
         # Independent read-back verification
         verify_raw = target.read_text(encoding="utf-8", errors="strict")
         verified = (verify_raw == updated) and (new_text in verify_raw)
@@ -969,7 +972,11 @@ class FileOperationService:
                 )
         if not parents and not target.parent.is_dir():
             raise PolicyError(f"Üst klasör mevcut değil: {self.display_path(target.parent, boundary)}")
-        target.mkdir(parents=bool(parents), exist_ok=False)
+        if target.parent.is_dir():
+            with self._pinned(target) as pinned:
+                pinned.mkdir()
+        else:
+            target.mkdir(parents=True, exist_ok=False)
         real_target = target.resolve(strict=False)
         verified = real_target.is_dir() and not target.is_symlink()
         if expected_parent and verified:
@@ -1032,7 +1039,8 @@ class FileOperationService:
         was_jarvis_owned = existed_before and self.is_jarvis_owned_artifact(target, root_override=boundary, require_unmodified=True)
         backup_path = self.backup_existing_user_file(target) if (overwrite and existed_before) else ""
         flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | (os.O_TRUNC if overwrite else os.O_EXCL)
-        fd = os.open(target, flags, 0o600)
+        with self._pinned(target) as pinned:
+            fd = os.open(pinned, flags, 0o600)
         try:
             with os.fdopen(fd, "wb") as fp:
                 fp.write(raw)
@@ -1087,27 +1095,28 @@ class FileOperationService:
             record = self._created_text.get(key)
             if not record or record[2] != expected_sha256:
                 raise PolicyError('Bu dosya bu konuşmada yeni oluşturulmadı veya verilen içerik özeti güncel değil.')
-            with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as file:
-                identity = os.fstat(file.fileno())
-                if (not stat.S_ISREG(identity.st_mode) or identity.st_nlink != 1
-                        or (identity.st_dev, identity.st_ino) != record[:2]
-                        or hashlib.sha256(file.read(MAX_TEXT_WRITE_BYTES + 1)).hexdigest() != expected_sha256):
-                    raise PolicyError('Dosya Yaver dışında değişmiş. İçerik korunuyor.')
-            with tempfile.NamedTemporaryFile(dir=target.parent, prefix='.jarvis-revision-', delete=False) as staged:
-                prepared = Path(staged.name)
-                try:
-                    staged.write(data)
-                    staged.flush()
-                    os.fsync(staged.fileno())
-                    current = target.lstat()
-                    if (current.st_dev, current.st_ino, current.st_mtime_ns, current.st_ctime_ns) != (
-                        identity.st_dev, identity.st_ino, identity.st_mtime_ns, identity.st_ctime_ns
-                    ):
-                        raise PolicyError('Dosya düzenleme sırasında değişti. İçerik korunuyor.')
-                    updated = os.fstat(staged.fileno())
-                    os.replace(prepared, target)
-                finally:
-                    prepared.unlink(missing_ok=True)
+            with self._pinned(target) as pinned:
+                with os.fdopen(os.open(pinned, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as file:
+                    identity = os.fstat(file.fileno())
+                    if (not stat.S_ISREG(identity.st_mode) or identity.st_nlink != 1
+                            or (identity.st_dev, identity.st_ino) != record[:2]
+                            or hashlib.sha256(file.read(MAX_TEXT_WRITE_BYTES + 1)).hexdigest() != expected_sha256):
+                        raise PolicyError('Dosya Yaver dışında değişmiş. İçerik korunuyor.')
+                with tempfile.NamedTemporaryFile(dir=pinned.parent, prefix='.jarvis-revision-', delete=False) as staged:
+                    prepared = Path(staged.name)
+                    try:
+                        staged.write(data)
+                        staged.flush()
+                        os.fsync(staged.fileno())
+                        current = pinned.lstat()
+                        if (current.st_dev, current.st_ino, current.st_mtime_ns, current.st_ctime_ns) != (
+                            identity.st_dev, identity.st_ino, identity.st_mtime_ns, identity.st_ctime_ns
+                        ):
+                            raise PolicyError('Dosya düzenleme sırasında değişti. İçerik korunuyor.')
+                        updated = os.fstat(staged.fileno())
+                        os.replace(prepared, pinned)
+                    finally:
+                        prepared.unlink(missing_ok=True)
             if target.read_bytes() != data:
                 raise PolicyError('Yeni içerik tekrar okunarak doğrulanamadı.')
             digest = hashlib.sha256(data).hexdigest()
@@ -1131,9 +1140,9 @@ class FileOperationService:
         )
         if target.suffix.lower() not in SUPPORTED_TEXT_EXTENSIONS:
             raise PolicyError(f"Bu dosya türü güvenli metin okuma için desteklenmiyor: {target.suffix}")
-        st = target.stat()
         cap = max(1, min(MAX_TEXT_READ_BYTES, int(max_bytes)))
-        with target.open("rb") as fp:
+        with self._pinned(target) as pinned, self._open_regular(pinned) as fp:
+            st = os.fstat(fp.fileno())
             raw = fp.read(cap + 1)
         truncated = len(raw) > cap
         if truncated:
@@ -1180,8 +1189,16 @@ class FileOperationService:
         existed_before = dst.exists()
         was_jarvis_owned = existed_before and self.is_jarvis_owned_artifact(dst, root_override=boundary, require_unmodified=True)
         backup_path = self.backup_existing_user_file(dst) if (overwrite and existed_before) else ""
-        src_hash = _file_sha256(src)
-        shutil.copy2(src, dst)
+        with self._pinned(src, dst) as (src_at, dst_at), self._open_regular(src_at) as source:
+            fd = os.open(dst_at, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | (os.O_TRUNC if overwrite else os.O_EXCL), 0o600)
+            with os.fdopen(fd, "wb") as copy:
+                hashed = hashlib.sha256()
+                while chunk := source.read(1024 * 1024):
+                    hashed.update(chunk)
+                    copy.write(chunk)
+                copy.flush()
+                shutil.copystat(f"/proc/self/fd/{source.fileno()}", f"/proc/self/fd/{copy.fileno()}")
+        src_hash = hashed.hexdigest()
         verified = dst.is_file() and _file_sha256(dst) == src_hash
         if verified and (not existed_before or was_jarvis_owned):
             self.record_jarvis_artifact(dst, capability="files.copy", digest=src_hash, root_override=boundary)
@@ -1219,12 +1236,15 @@ class FileOperationService:
             raise PolicyError(f"Hedef üst klasör bulunamadı: {self.display_path(dst.parent, boundary)}")
         if src == dst:
             raise PolicyError("Kaynak ve hedef aynı; taşıma yapılmadı.")
+        if dst.is_relative_to(src):
+            raise PolicyError("Klasör kendi içine taşınamaz.")
         src_jarvis_owned = self.is_jarvis_owned_artifact(src, root_override=boundary, require_unmodified=True)
         existed_before = dst.exists()
         dst_jarvis_owned = existed_before and self.is_jarvis_owned_artifact(dst, root_override=boundary, require_unmodified=True)
         backup_path = self.backup_existing_user_file(dst) if (overwrite and existed_before) else ""
         src_hash = _file_sha256(src) if src.is_file() else ""
-        shutil.move(str(src), str(dst))
+        with self._pinned(src, dst) as (src_at, dst_at):
+            shutil.move(str(src_at), str(dst_at))
         verified = dst.exists() and not src.exists() and (not src_hash or _file_sha256(dst) == src_hash)
         if verified:
             self.forget_jarvis_artifact(src)
@@ -1265,7 +1285,8 @@ class FileOperationService:
         src_jarvis_owned = self.is_jarvis_owned_artifact(src, root_override=boundary, require_unmodified=True)
         with self._artifact_lock:
             digest = str(self._created_artifacts.get(str(src), {}).get("sha256") or "") if src_jarvis_owned else ""
-        src.rename(dst)
+        with self._pinned(src, dst) as (src_at, dst_at):
+            src_at.rename(dst_at)
         try:
             dst_stat = dst.lstat()
             verified = (src_stat.st_dev, src_stat.st_ino) == (dst_stat.st_dev, dst_stat.st_ino) and not src.exists()
@@ -1335,10 +1356,11 @@ class FileOperationService:
         moved: list[dict[str, str]] = []
         for src, dst in planned:
             dst.parent.mkdir(exist_ok=True)
-            if dst.exists():
+            if dst.exists() or dst.parent.is_symlink():  # a category folder that is a link leads out of the workspace
                 skipped.append(src.name)
                 continue
-            shutil.move(str(src), str(dst))
+            with self._pinned(src, dst) as (src_at, dst_at):
+                shutil.move(str(src_at), str(dst_at))
             if dst.is_file() and not src.exists():
                 moved.append({"from": src.name, "to": f"{dst.parent.name}/{dst.name}"})
         return {
@@ -1749,7 +1771,8 @@ class FileOperationService:
                     raise PolicyError("Çöpte bu özgün konuma ait bir öge bulunamadı.")
                 _when, item, info = max(found, key=lambda f: f[0])
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(item), str(dst))
+                with self._pinned(item, dst) as (item_at, dst_at):
+                    shutil.move(str(item_at), str(dst_at))
                 if not dst.exists() or item.exists():
                     raise PolicyError("Geri getirme doğrulanamadı.")
                 info.unlink(missing_ok=True)
@@ -1845,7 +1868,8 @@ class FileOperationService:
             encoding="utf-8",
         )
         try:
-            shutil.move(str(target), str(dest))
+            with self._pinned(target, dest) as (target_at, dest_at):
+                shutil.move(str(target_at), str(dest_at))
         except BaseException:
             if not dest.exists():
                 info.unlink(missing_ok=True)
@@ -1955,9 +1979,36 @@ class FileOperationService:
             )
         return res
 
+    @contextmanager
+    def _pinned(self, *paths: Path):
+        """The checked paths, reached through their already opened folders: a folder replaced by a link after the check
+        no longer leads anywhere else. The last name may still be a link; open it with O_NOFOLLOW."""
+        with ExitStack() as stack:
+            pinned = []
+            for path in paths:
+                try:
+                    fd = self._directory_fd(path.parent)
+                except OSError as exc:
+                    raise PolicyError("Denetlenen klasör bu sırada değişti; işlem yapılmadı.") from exc
+                stack.callback(os.close, fd)
+                pinned.append(Path(f"/proc/self/fd/{fd}") / path.name)
+            yield pinned[0] if len(pinned) == 1 else pinned
+
+    @staticmethod
+    def _open_regular(pinned: Path):
+        """The file itself for reading; a link or special file put in its place is refused."""
+        try:
+            fp = os.fdopen(os.open(pinned, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+        except OSError as exc:
+            raise PolicyError("Denetlenen dosya bu sırada değişti veya okunamıyor; işlem yapılmadı.") from exc
+        if not stat.S_ISREG(os.fstat(fp.fileno()).st_mode):
+            fp.close()
+            raise PolicyError("Yalnız normal dosyalar okunur.")
+        return fp
+
     @staticmethod
     def _directory_fd(path: Path) -> int:
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
         fd = os.open(path.anchor, flags)
         try:
             for part in path.parts[1:]:
@@ -3123,8 +3174,9 @@ class FileOperationService:
                         if b"\x00" not in fh.read(4096):
                             not_searched.append(self.display_path(fp, boundary))
                     return
-                raw = fp.read_bytes()
-            except OSError:
+                with self._pinned(fp) as pinned, self._open_regular(pinned) as fh:
+                    raw = fh.read()
+            except (OSError, PolicyError):
                 return
             if b"\x00" in raw[:4096]:
                 return  # skip binary files
@@ -3165,7 +3217,7 @@ class FileOperationService:
         else:
             for cur_root, dirs, files in os.walk(base, followlinks=False):
                 dirs[:] = sorted(d for d in dirs if d not in skip_dirs and not d.startswith("."))
-                for fname in sorted(files):
+                for fname in sorted(f for f in files if not f.startswith(".")):
                     if len(matches) >= max_hits or files_scanned >= max_files or time.monotonic() > deadline:
                         stopped_early = True
                         break

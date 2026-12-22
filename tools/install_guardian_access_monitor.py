@@ -1,19 +1,16 @@
 """Root installer/uninstaller for the Yaver Guardian access monitor (fanotify, detection only).
 
-Run ONLY through pkexec after the owner's explicit approval; Yaver never runs it on its own.
-Installs: /usr/lib/yaver-linux/guardian-access-monitor (0755 root), /etc/yaver-linux/guardian-access.json
-(0644 root, paths only) and a hardened system unit. `--uninstall` removes all three and stops the unit.
+Not runnable on its own: it is bundled into the root-owned /usr/lib/yaver-linux/setup-helper, which pkexec starts
+only after the owner's explicit approval. Writes /etc/yaver-linux/guardian-access.json (0644 root, paths only) and a
+hardened system unit for the packaged /usr/lib/yaver-linux/guardian-access-monitor.
 """
 from __future__ import annotations
 
-import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
 import pwd
 import subprocess
-import sys
 import tempfile
 
 MONITOR = Path("/usr/lib/yaver-linux/guardian-access-monitor")
@@ -94,41 +91,29 @@ def _systemctl(*args: str) -> None:
     subprocess.run(["systemctl", *args], check=False, timeout=30)
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--artifact", type=Path)
-    ap.add_argument("--sha256", default="")
-    ap.add_argument("--config", type=Path)
-    ap.add_argument("--uninstall", action="store_true")
-    args = ap.parse_args()
-    if os.geteuid() != 0:
-        raise SystemExit("Yalnız sahibin Polkit onayıyla (pkexec) root olarak çalışır.")
-    uid = int(os.environ.get("PKEXEC_UID", "-1"))
-    if uid < 1000:
-        raise SystemExit("PKEXEC_UID bulunamadı; kurulum yalnız pkexec ile yapılır.")
-    if args.uninstall:
-        _systemctl("disable", "--now", UNIT.name)
-        for p in (UNIT, CONFIG, MONITOR):
-            p.unlink(missing_ok=True)
-        _systemctl("daemon-reload")
-        print("Kaldırıldı: erişim izleyicisi, yapılandırması ve sistem birimi.")
-        return 0
-    data = args.artifact.read_bytes()
-    if hashlib.sha256(data).hexdigest() != args.sha256.lower():
-        raise SystemExit("SHA-256 uyuşmazlığı: kurulmadı.")
-    doc = check_config(json.loads(args.config.read_text(encoding="utf-8")), uid)
-    _atomic_write(MONITOR, data, 0o755)
-    _atomic_write(CONFIG, (json.dumps(doc, ensure_ascii=False, indent=1) + "\n").encode(), 0o644)
+def install(doc: dict, uid: int) -> str:
+    """Enable the packaged monitor for the approving user; the binary itself only ever comes from the signed package."""
+    doc = check_config(doc, uid)
+    if not MONITOR.is_file():
+        raise SystemExit("Erişim izleyicisi kurulu değil; imzalı yardımcı paketiyle gelir.")
     chk = subprocess.run([str(MONITOR), "--check"], capture_output=True, text=True, timeout=10, check=False)
     if "Yaver guardian access monitor protocol 1" not in chk.stdout:
         raise SystemExit(f"Kurulum doğrulaması başarısız: {chk.stdout} {chk.stderr}")
+    _atomic_write(CONFIG, (json.dumps(doc, ensure_ascii=False, indent=1) + "\n").encode(), 0o644)
     _atomic_write(UNIT, UNIT_TEXT.encode(), 0o644)
     _systemctl("daemon-reload")
     _systemctl("enable", "--now", UNIT.name)
     _systemctl("restart", UNIT.name)
-    print(f"Kuruldu: {MONITOR} ({hashlib.sha256(data).hexdigest()[:16]}), {CONFIG}, {UNIT}")
-    return 0
+    return f"Kuruldu: {CONFIG}, {UNIT}"
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+def uninstall() -> str:
+    _systemctl("disable", "--now", UNIT.name)
+    for p in (UNIT, CONFIG):
+        p.unlink(missing_ok=True)
+    # A copy left by the old installer belongs to no package; the packaged one is pacman's to remove.
+    owned = subprocess.run(["/usr/bin/pacman", "-Qqo", str(MONITOR)], capture_output=True, timeout=10, check=False)
+    if owned.returncode != 0:
+        MONITOR.unlink(missing_ok=True)
+    _systemctl("daemon-reload")
+    return "Kaldırıldı: erişim izleyicisi yapılandırması ve sistem birimi."

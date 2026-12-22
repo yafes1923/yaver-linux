@@ -1,0 +1,171 @@
+"""Nothing the user can write is ever executed with root rights (synthetic files only; pkexec is never started)."""
+from __future__ import annotations
+
+import importlib
+import io
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+
+from build_setup_helper import build  # noqa: E402
+from yaver_linux import central_update_providers as cup  # noqa: E402
+from yaver_linux.actions import setup_helper_client as client  # noqa: E402
+from yaver_linux.agent import guardian_access_client as gac  # noqa: E402
+
+FIXED = re.compile(r"/usr/(?:bin|lib/yaver-linux)/[A-Za-z0-9-]+")
+
+
+def _completed(rc=0, out="tamam", err=""):
+    return subprocess.CompletedProcess([], rc, out, err)
+
+
+class NoUserWritableCodeAsRootTests(unittest.TestCase):
+    def test_source_never_hands_an_interpreter_or_variable_path_to_pkexec(self):
+        for f in [*(ROOT / "src/yaver_linux").rglob("*.py"), *(ROOT / "tools").glob("*.py")]:
+            for m in re.finditer(r"""["']/usr/bin/pkexec["']\s*,\s*([^,\]]+)""", f.read_text(encoding="utf-8")):
+                self.assertNotRegex(m.group(1), r"bash|/sh\b|python|installer|script", f"{f.name}: {m.group(0)}")
+            self.assertNotIn('which("pkexec")', f.read_text(encoding="utf-8"), f.name)
+
+    def _capture(self, call):
+        seen = []
+
+        def run(argv, **kw):
+            seen.append((list(argv), kw.get("input")))
+            return _completed()
+        with mock.patch.object(client, "setup_helper_problem_tr", return_value=""), \
+                mock.patch.object(client.subprocess, "run", side_effect=run):
+            call()
+        return [s for s in seen if s[0][0].endswith("pkexec")]
+
+    def test_helper_update_uses_the_fixed_helper(self):
+        ready = {"ready": True, "package_version": "0.4.0-1"}
+        with mock.patch("yaver_linux.actions.native_alpm.helper_repository_status", return_value=ready), \
+                mock.patch.object(cup, "check_gpg_key_health", return_value={"status": "valid"}):
+            calls = self._capture(cup.update_yaver_helpers_signed)
+        self.assertEqual([c[0] for c in calls], [["/usr/bin/pkexec", "/usr/lib/yaver-linux/setup-helper", "helpers-update"]])
+
+    def test_access_monitor_install_sends_only_a_path_list(self):
+        def call():
+            with mock.patch.object(gac, "installed_monitor_outdated", return_value=False), \
+                    mock.patch.object(gac, "build_access_config", return_value={"owner_uid": 1000, "targets": []}), \
+                    mock.patch.object(gac, "monitor_status", return_value={}):
+                with self.assertRaises(ValueError):  # the socket check after the privileged step
+                    cup.update_muhafiz_erisim_service(ROOT, Path("/nonexistent"))
+        argv, sent = self._capture(call)[0]
+        self.assertEqual(argv, ["/usr/bin/pkexec", "/usr/lib/yaver-linux/setup-helper", "access-install"])
+        self.assertEqual(sent, '{"owner_uid": 1000, "targets": []}')
+
+    def test_missing_or_user_writable_helper_is_refused_in_turkish_without_pkexec(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            planted = Path(tmp) / "setup-helper"
+            with mock.patch.object(client, "SETUP_HELPER", planted), mock.patch.object(client.subprocess, "run") as run:
+                with self.assertRaisesRegex(ValueError, "kurulu değil"):
+                    client.run_setup_helper("helpers-update")
+                planted.write_text("#!/bin/sh\n")
+                planted.chmod(0o755)
+                with self.assertRaisesRegex(ValueError, "yalnız root'un"):
+                    client.run_setup_helper("helpers-update")
+                run.assert_not_called()
+
+    def test_declined_polkit_is_reported_as_no_change(self):
+        with mock.patch.object(client, "setup_helper_problem_tr", return_value=""), \
+                mock.patch.object(client.subprocess, "run", return_value=_completed(126)):
+            with self.assertRaisesRegex(client.AuthorizationDeclined, "değişiklik yapılmadı"):
+                client.run_setup_helper("access-uninstall")
+
+    def test_setup_tool_refuses_to_run_the_user_writable_script(self):
+        import setup_signed_helpers as tool
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "apply-signed-helpers.sh"
+            script.write_text("echo sentetik\n")
+            err = io.StringIO()
+            with mock.patch.object(client, "SETUP_HELPER", Path(tmp) / "yok"), mock.patch.object(client.subprocess, "run") as run, \
+                    mock.patch("sys.stderr", err):
+                self.assertEqual(tool.apply_stage(Path(tmp)), 1)
+            run.assert_not_called()
+        self.assertIn("sha256sum -c", err.getvalue())
+        self.assertIn("kurulu değil", err.getvalue())
+
+
+class SetupHelperTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
+        cls.artifact = build(Path(cls.tmp.name) / "setup-helper")
+        sys.path.insert(0, str(cls.artifact))
+        cls.addClassCleanup(sys.path.remove, str(cls.artifact))
+        cls.mod = importlib.import_module("yaver_setup_helper.privileged_setup")
+
+    def test_zipapp_protocol_and_refusal_without_root(self):
+        def go(*args):
+            return subprocess.run([sys.executable, "-I", str(self.artifact), *args], capture_output=True, text=True,
+                                  stdin=subprocess.DEVNULL, timeout=30)
+        self.assertEqual(go("--check").stdout.strip(), "Yaver setup helper protocol 1")
+        for args in ((), ("helpers-update",), ("sh",), ("helpers-update", "x")):
+            self.assertEqual(go(*args).returncode, 1, args)
+
+    def _stage(self):
+        stage = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        for name in ("yaver-linux-helpers-0.5.0-1-any.pkg.tar.zst", "yaver-local.db.tar.gz", "yaver-local.files.tar.gz"):
+            (stage / name).write_text("sentetik")
+            (stage / f"{name}.sig").write_text("imza")
+        (stage / "apply-signed-helpers.sh").write_text("echo hayir")
+        return stage, Path(tempfile.mkdtemp(dir=self.tmp.name))
+
+    def test_import_publishes_only_verified_repo_files(self):
+        stage, repo = self._stage()
+        checked = []
+        with mock.patch.object(self.mod, "check_helper_repository"):
+            self.mod.import_helpers(str(stage), os.getuid(), repo_dir=repo,
+                                    run=lambda argv, **_: checked.append(argv) or _completed())
+        self.assertEqual(len(checked), 3)
+        self.assertTrue(all(a[:2] == ["/usr/bin/pacman-key", "--verify"] and str(stage) not in a[2] for a in checked))
+        self.assertFalse((repo / "apply-signed-helpers.sh").exists())
+        self.assertEqual(os.readlink(repo / "yaver-local.db"), "yaver-local.db.tar.gz")
+        self.assertFalse([p for p in repo.iterdir() if p.name.startswith(".import-")])
+
+    def test_import_with_a_bad_signature_changes_nothing(self):
+        stage, repo = self._stage()
+        with mock.patch.object(self.mod, "check_helper_repository"), self.assertRaisesRegex(Exception, "İmza"):
+            self.mod.import_helpers(str(stage), os.getuid(), repo_dir=repo, run=lambda *_a, **_k: _completed(1))
+        self.assertEqual(list(repo.iterdir()), [])
+
+    def test_import_refuses_links_and_foreign_directories(self):
+        stage, repo = self._stage()
+        secret = Path(self.tmp.name) / "gizli-sentetik"
+        secret.write_text("x")
+        (stage / "yaver-local.files.tar.gz").unlink()
+        (stage / "yaver-local.files.tar.gz").symlink_to(secret)
+        with self.assertRaises(OSError):
+            self.mod.collect_stage(str(stage), os.getuid(), repo)
+        with self.assertRaises(self.mod.SetupError):
+            self.mod.collect_stage(str(stage), os.getuid() + 1, repo)
+
+    def test_update_argv_is_constant_and_signature_level_is_enforced(self):
+        calls = []
+        with mock.patch.object(self.mod, "check_helper_repository") as chk, mock.patch.object(self.mod, "_snapshot", return_value=""):
+            self.mod.update_helpers(run=lambda argv, **_: calls.append(argv) or _completed())
+        chk.assert_called_once()
+        self.assertTrue(all(FIXED.fullmatch(a[0]) for a in calls), calls)
+        self.assertEqual(calls[0][-1], "yaver-linux-helpers")
+
+    def test_package_ships_helper_and_policy(self):
+        pkgbuild = (ROOT / "packaging/PKGBUILD").read_text(encoding="utf-8")
+        self.assertIn("build_setup_helper.py", pkgbuild)
+        self.assertIn("org.yaverlinux.kurulum.policy", pkgbuild)
+        policy = (ROOT / "packaging/org.yaverlinux.kurulum.policy").read_text(encoding="utf-8")
+        self.assertIn("/usr/lib/yaver-linux/setup-helper", policy)
+        self.assertIn("<allow_active>auth_admin</allow_active>", policy)
+
+
+if __name__ == "__main__":
+    unittest.main()
