@@ -48,7 +48,7 @@ class Address(unittest.TestCase):
         self.assertEqual(worked_page([opened, typed], "Bir konu hazırla"), "")
 
 
-class Places(unittest.TestCase):
+class Base(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -67,6 +67,8 @@ class Places(unittest.TestCase):
     def work(self, page=PAGE, query=TASK):
         return self.turn(query, [rec("desktop.open_url", url=page + "?gizli=1"), rec("desktop.type_text"), rec("desktop.capture_screen")])
 
+
+class Places(Base):
     def test_the_next_similar_task_gets_the_address_for_every_provider(self):
         self.work()
         advice = self.advice("Ornek-site'de Projeler kategorisine yeni bir yazı taslağı koy")
@@ -105,6 +107,20 @@ class Places(unittest.TestCase):
         LearningAutoCurator(self.store).prune_and_deduplicate()
         row = next(r for r in self.store.lesson_rows() if r["id"] == lid)
         self.assertEqual((row["status"], row["archived_reason"]), ("archived", "ogretici_degil"))
+
+
+class RunsStayApart(Base):
+    def test_set_aside_and_put_back(self):
+        self.work()
+        self.work(PAGE.replace("projeler.313", "donanim.12"), TASK.replace("Projeler", "Donanım"))
+        first, second = [r["id"] for r in reversed(self.store.list_episodes())]
+        self.assertEqual(self.store.set_aside_episodes([first, "ep-yok"], reason="deneme"), {"episodes": 1, "lessons_archived": 1})
+        self.assertEqual([r["id"] for r in self.store.list_episodes()], [second])
+        self.assertEqual(len(self.store.list_place_lessons()), 1)
+        self.assertEqual(self.store.put_back_episodes(), 1)
+        self.assertEqual({r["id"] for r in self.store.list_episodes()}, {first, second})
+        self.assertEqual(len(self.store.list_place_lessons()), 2)
+        self.assertEqual(self.store.put_back_episodes(), 0)
 
 
 class TeachesNothing(unittest.TestCase):

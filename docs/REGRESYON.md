@@ -50,4 +50,27 @@ Görünür sohbetten, ChatGPT aboneliğiyle, her iş 1–3 kez ölçüldü. Mode
 | Taslağa bölüm ve görsel ekleme, iki araya girmeyle | onay kartında kaldı | 100 sn |
 | Araştırmalı, görselli 2 sayfalık PDF | – | 64 sn |
 
-Son tam koşu: 465 modül, 3782 test, 3777 başarılı, 4 atlanan, 1 başarısız (`test_chat_repair`; tek başına geçti, 22 Aralık öncesi kodda da ara sıra düşüyor).
+Son tam koşu: 465 modül, 3782 test, 3777 başarılı, 4 atlanan, 1 başarısız (`test_chat_repair`). Kök neden sonradan bulundu: pencere kapanırken yarım kalan liste öğeleri; `c86b5a6` ile düzeltildi.
+
+## Gerçek platformlarda tanıtım taslağı (22 Aralık 2026)
+
+İstek Yaver'in görünür sohbetinden yazıldı: Yaver Linux'u platformun kendi editöründe tanıt, 3–4 gerçek ekran görüntüsü koy, önizlemede dur. Hiçbiri yayınlanmadı. Hedef en fazla 180–240 saniyeydi. Her satır tek ölçümdür.
+
+| | Techolay (Projeleriniz) | Reddit 1 (r/LinuxTurkey) | Reddit 2 | TürkHackTeam (Linux) |
+|---|---|---|---|---|
+| Toplam | 179 sn | 133 sn | 115 sn | 176 sn |
+| Model düşünme | 124 sn | 90 sn | 97 sn | 136 sn |
+| Araçlar | 55 sn | 43 sn | 18 sn | 41 sn |
+| Metni hazırlama (modelin yazma süresi) | 18 sn | 19 sn | 10 sn | 23 sn |
+| Görsel ekleme (yalnız araç) | 12 sn | 11 sn | ayrıca ölçülemedi | 3 sn (1 yapıştırma) |
+| Ekran okuma | 28 sn | 17 sn | 1 sn | 11 sn |
+| Araç çağrısı / hatalı | 65 / 1 | 49 / 0 | 43 / 0 | 78 / 0 |
+| Onay kartı / kullanıcı müdahalesi | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| Son görünüm | önizleme | editör | editör | önizleme |
+| Ekranda görülen | renkli başlık, 3 görsel, bağlantılar | numaralı kurulum, 3 görsel, bağlantılar | görseller ve bağlantılar yerinde | renkli başlık, 3 görsel, kod bloğu, bağlantılar |
+
+- TürkHackTeam'de ilk deneme, bölümde kayıtlı bir taslak olduğu için 29 saniyede dokunmadan durdu. Sahibi izin verince Yaver yalnız o taslağı sildi (71 sn) ve deneme yinelendi. Görsellerden birinin panodan yapıştırıldığı kayıtta var; öteki ikisinin ekleniş yolu kayıttan okunamıyor, önizlemede üçü de görünüyor.
+- Reddit'te renkli başlık yok; editör desteklemiyor.
+- Bulunan ve düzeltilen: Reddit'te biten iş "Kısmen tamamlandı" görünüyor ve gereksiz ikinci tur açılıyordu. Dosya penceresine serbest metinle yol yazmak dosya gönderme denetiminden kaçabiliyordu.
+- Açık: dosya penceresinde çoklu seçim yalnız birim testle doğrulandı. Techolay ve TürkHackTeam'de Yaver'in hazırladığı taslaklar duruyor.
+- En uzun kalem modelin düşünme süresi; Techolay'da yaklaşık 40 saniye doğru bölümü aramaya gitti.

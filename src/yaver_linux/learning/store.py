@@ -1302,6 +1302,51 @@ class LearningStore:
 
     # ---- Lessons (with Tombstone, Contradiction Resolution, Quarantine, Dual FTS5) ----
 
+    def set_aside_episodes(self, episode_ids: list[str], *, reason: str) -> dict[str, int]:
+        """Take episodes that are not the owner's own use (test runs) out of learning and statistics without deleting them.
+
+        Rows are kept whole in a side table and can be put back. A lesson that rests only on such episodes is archived;
+        one with other evidence stays as it is."""
+        ids = {str(i) for i in episode_ids if str(i).strip()}
+        moved = archived = 0
+        with self._lock, self._conn:
+            self._conn.execute("CREATE TABLE IF NOT EXISTS learning_episodes_set_aside("
+                               "id TEXT PRIMARY KEY, reason TEXT NOT NULL, moved_at REAL NOT NULL, row_json TEXT NOT NULL)")
+            for eid in sorted(ids):
+                row = self._conn.execute("SELECT * FROM learning_episodes WHERE id=?", (eid,)).fetchone()
+                if row is None:
+                    continue
+                self._conn.execute("INSERT OR REPLACE INTO learning_episodes_set_aside VALUES (?,?,?,?)",
+                                   (eid, str(reason)[:120], time.time(), json.dumps(dict(row), ensure_ascii=False)))
+                self._conn.execute("DELETE FROM learning_episodes WHERE id=?", (eid,))
+                moved += 1
+            aside = {r[0] for r in self._conn.execute("SELECT id FROM learning_episodes_set_aside")}
+            for row in self._conn.execute("SELECT * FROM learned_lessons WHERE status IN ('active','candidate')").fetchall():
+                evidence = set(json.loads(row["evidence_episode_ids"] or "[]"))
+                if evidence and evidence <= aside and evidence & ids and not is_lesson_explicitly_protected(dict(row)):
+                    self._conn.execute("UPDATE learned_lessons SET status='archived', archived_reason='deneme_kaydi', updated_at=? "
+                                       "WHERE id=?", (time.time(), row["id"]))
+                    self._delete_fts_row(row["id"])
+                    archived += 1
+        return {"episodes": moved, "lessons_archived": archived}
+
+    def put_back_episodes(self) -> int:
+        """Undo set_aside_episodes, the lessons archived with it included."""
+        with self._lock, self._conn:
+            if not self._conn.execute("SELECT 1 FROM sqlite_master WHERE name='learning_episodes_set_aside'").fetchone():
+                return 0
+            columns = {r[1] for r in self._conn.execute("PRAGMA table_info(learning_episodes)")}
+            rows = self._conn.execute("SELECT id, row_json FROM learning_episodes_set_aside").fetchall()
+            for row in rows:
+                data = {k: v for k, v in json.loads(row["row_json"]).items() if k in columns}
+                self._conn.execute(f"INSERT OR IGNORE INTO learning_episodes({','.join(data)}) VALUES ({','.join('?' * len(data))})",
+                                   tuple(data.values()))
+            self._conn.execute("DELETE FROM learning_episodes_set_aside")
+            for les in self._conn.execute("SELECT * FROM learned_lessons WHERE archived_reason='deneme_kaydi'").fetchall():
+                self._conn.execute("UPDATE learned_lessons SET status='active', archived_reason='' WHERE id=?", (les["id"],))
+                self._sync_fts_row(les["id"], les["title_tr"], les["lesson_tr"], les["alternative_tr"], les["search_text"])
+        return len(rows)
+
     def _sync_fts_row(self, lid: str, title_tr: str, lesson_tr: str, alternative_tr: str, search_text: str) -> None:
         self._conn.execute("DELETE FROM learned_lessons_fts_word WHERE id = ?", (lid,))
         self._conn.execute("DELETE FROM learned_lessons_fts_tri WHERE id = ?", (lid,))

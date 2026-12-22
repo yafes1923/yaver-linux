@@ -7,6 +7,9 @@ Bu dosya [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) düzenini ve [
 > `v1.0.0` kararlı sürüm hazırlığı aşamasındadır; Ed25519 güven kökü açık anahtarı yerleştirilip sahip onayıyla etiketlendiğinde sürüm notları yayımlanacaktır.
 
 ### Bilgisayar Kontrolü ve Sağlayıcı Geçişi (22 Aralık 2026)
+- **Dosya penceresi (`desktop_backend.py`, `boundaries.py`):** Dosya seçme penceresine serbest metin, tuş veya tıklama gönderilmiyor; yalnız denetimli dosya seçimi kullanılıyor. Birden fazla dosya seçilebiliyor ve her biri ayrı denetleniyor.
+- **Yanlış "Kısmen tamamlandı" (`continuation.py`):** Editöre yerleştiği doğrulanan yerel görseller sayılıyor.
+- **Öğrenme (`places.py`, `procedures.py`, `store.py`):** Aynı sitede benzer iş istendiğinde daha önce çalışılan sayfanın adresi modele öneriliyor. Yalnız olağan ekran adımlarını sayan dersler üretilmiyor; eskileri silinmeden arşivleniyor. Kullanıcının araya girmesi yöntem hatası sayılmıyor. Deneme kayıtları silinmeden ayrılıp geri alınabiliyor.
 - **Tıklama ve bekleme sonrası kare (`desktop_backend.py`, `screen_share.py`):** Yanıta eklenmesi gereken güncel ekran, bir imza uyuşmazlığı yüzünden hiç gelmiyordu. Artık geliyor. Ekran tepki vermediyse yanıt bunu söylüyor; süren hareket "duruldu" sayılmıyor.
 - **KWin betik numarası çakışması (`kwin_native.py`, `status_orb.py`):** Başka bir programın betiği aynı numarayı aldığında pencere okuması ve küre betiği sonraki numaraya geçiyor. Geçici hata, yavaş yedek yolu oturum sonuna kadar değil 15 saniye kullandırıyor.
 - **Yinelenen izin ekranı (`screen_restore.py`, `screen_share.py`, `portal_input.py`):** KDE portal hizmeti çöktüğünde veya yeniden başladığında kayıtlı izin silinmiyor. İzni sahibi geri alırsa siliniyor.
