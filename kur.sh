@@ -196,10 +196,19 @@ if [[ $ROLLBACK_MODE -eq 1 ]]; then
   if [[ -f "$SNAP_TARGET/requirements.txt" && -x "$VENV/bin/python" ]]; then
     if [[ "${YAVER_OFFLINE_ROLLBACK:-0}" == "1" ]]; then
       ok "Sanal ortam yedek listesi doğrulandı (çevrimdışı mod; kullanıcı verileri korundu)"
-    elif command -v uv >/dev/null 2>&1; then
-      uv pip install --quiet --python "$VENV/bin/python" -r "$SNAP_TARGET/requirements.txt" && ok "Python paketleri yedek sürüme döndürüldü"
     else
-      "$VENV/bin/python" -m pip install --quiet -r "$SNAP_TARGET/requirements.txt" && ok "Python paketleri yedek sürüme döndürüldü"
+      # Kurulumla aynı kural: yalnız SHA-256 özeti kayıtlı arşiv kurulur. Özeti bilinmeyen eski sürüm için paket olduğu gibi kalır.
+      LOCKED="$(mktemp "${TMPDIR:-/tmp}/yaver-geri-XXXXXX.txt")"
+      read -r LOCKED_COUNT UNKNOWN < <("$VENV/bin/python" "$ROOT/tools/locked_requirements.py" --rollback "$SNAP_TARGET/requirements.txt" \
+        --locks "$SNAP_TARGET/kilit" --output "$LOCKED") || { rm -f "$LOCKED"; fail "Yedekteki paket listesi okunamadı; hiçbir paket değiştirilmedi."; }
+      if command -v uv >/dev/null 2>&1; then PIP=(uv pip install --quiet --python "$VENV/bin/python")
+      else PIP=("$VENV/bin/python" -m pip install --quiet); fi
+      if [[ "$LOCKED_COUNT" != "0" ]] && ! "${PIP[@]}" --require-hashes --no-deps --only-binary :all: -r "$LOCKED"; then
+        rm -f "$LOCKED"; fail "Paketler doğrulanarak geri alınamadı."
+      fi
+      rm -f "$LOCKED"
+      ok "Özeti doğrulanan $LOCKED_COUNT Python paketi yedek sürüme döndürüldü"
+      [[ -z "$UNKNOWN" ]] || warn "Özeti kayıtlı olmadığı için şimdiki sürümünde bırakılanlar: $UNKNOWN"
     fi
   fi
   if [[ -f "$SNAP_TARGET/yaver-linux.desktop" ]]; then
@@ -325,6 +334,8 @@ if [[ $UPDATE_MODE -eq 1 && -x "$VENV/bin/python" ]]; then
   else
     "$VENV/bin/python" -m pip freeze > "$CUR_SNAP/requirements.txt" 2>/dev/null || true
   fi
+  # Kurulu sürümlerin özetleri: geri alma yalnız bunlarla kurar.
+  [[ -d "$YAVER_STATE_DIR/kilit" ]] && cp -r "$YAVER_STATE_DIR/kilit" "$CUR_SNAP/kilit"
   git -C "$ROOT" rev-parse HEAD > "$CUR_SNAP/git_head.txt" 2>/dev/null || true
   [[ -f "$YAVER_DATA_HOME/applications/yaver-linux.desktop" ]] && cp -f "$YAVER_DATA_HOME/applications/yaver-linux.desktop" "$CUR_SNAP/yaver-linux.desktop"
   [[ -f "$EXTRAS_FILE" ]] && cp -f "$EXTRAS_FILE" "$CUR_SNAP/installed-extras"
@@ -378,6 +389,7 @@ else
   "${PIP[@]}" --no-deps --no-build-isolation -e "$ROOT"
   ok "Paketler SHA-256 özetleri doğrulanarak kuruldu"
   yaver_importable || fail "Paketler kuruldu ancak yaver_linux içe aktarılamadı." "'./kur.sh --guncelle' ile yeniden deneyin."
+  mkdir -p "$YAVER_STATE_DIR/kilit" && cp -f "$ROOT"/packaging/kilit/*.txt "$YAVER_STATE_DIR/kilit/"
   printf '%s\n' "$FINGERPRINT" > "$FP_FILE"
 fi
 mkdir -p "$YAVER_STATE_DIR"
@@ -419,9 +431,17 @@ PY
   then
     ok "Playwright Chromium zaten kurulu ($PW_DIR); yeniden indirilmedi"
   else
-    PLAYWRIGHT_BROWSERS_PATH="$PW_DIR" "$VENV/bin/python" -m playwright install chromium chromium-headless-shell ffmpeg \
-      && ok "Playwright Chromium kuruldu ($PW_DIR)" \
-      || warn "Chromium indirilemedi; './kur.sh --bilesen tarayici' ile yeniden deneyin"
+    # Playwright indirdiğinin özetini denetlemez: boş klasöre indirilir, yalnız packaging/kilit/chromium.json ile eşleşen yerine taşınır.
+    mkdir -p "$PW_DIR"; PW_NEW="$(mktemp -d "$PW_DIR/.indirilen-XXXXXX")"; PW_RC=1
+    if PLAYWRIGHT_BROWSERS_PATH="$PW_NEW" "$VENV/bin/python" -m playwright install chromium chromium-headless-shell ffmpeg; then
+      PW_RC=0; "$VENV/bin/python" "$ROOT/tools/locked_browsers.py" --place "$PW_NEW" "$PW_DIR" || PW_RC=$?
+    fi
+    rm -rf "$PW_NEW"
+    case $PW_RC in
+      0) ok "Playwright Chromium SHA-256 özeti doğrulanarak kuruldu ($PW_DIR)" ;;
+      3) warn "Playwright Chromium kuruldu ($PW_DIR); bu sürümün özeti kayıtlı olmadığı için karşılaştırılamadı" ;;
+      *) warn "Chromium indirilemedi veya doğrulanamadı; './kur.sh --bilesen tarayici' ile yeniden deneyin" ;;
+    esac
   fi
 elif [[ ",$EXTRAS," == *",browser,"* ]]; then
   info "Chromium indirme adımı atlandı"

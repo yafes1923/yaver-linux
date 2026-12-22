@@ -1,7 +1,7 @@
 """Build the self-contained root-owned setup helper zipapp (does not install or run it).
 
 Installed by the Arch/CachyOS helper package as /usr/lib/yaver-linux/setup-helper and
-authorized only through the `org.yaverlinux.kurulum` Polkit action (packaging/org.yaverlinux.kurulum.policy).
+authorized only through the `org.yaverlinux.kurulum.*` Polkit actions, one per operation (packaging/org.yaverlinux.kurulum.policy).
 """
 import argparse
 from pathlib import Path

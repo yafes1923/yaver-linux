@@ -2,12 +2,40 @@
 <!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
 <policyconfig>
   <vendor>Yaver Linux</vendor>
-  <action id="org.yaverlinux.kurulum">
-    <description>Update the signed Yaver helpers or set up the Muhafız access monitor</description>
-    <description xml:lang="tr">İmzalı Yaver yardımcılarını güncelle veya Muhafız erişim izleyicisini kur</description>
-    <message>Authentication is required to update the signed Yaver helpers or change the Muhafız access monitor.</message>
-    <message xml:lang="tr">İmzalı Yaver yardımcılarını güncellemek veya Muhafız erişim izleyicisini değiştirmek için yönetici onayı gerekiyor.</message>
+  <action id="org.yaverlinux.kurulum.yardimcilar">
+    <description>Update the signed Yaver helpers</description>
+    <description xml:lang="tr">İmzalı Yaver yardımcılarını güncelle</description>
+    <message>Authentication is required to update the signed Yaver helper package.</message>
+    <message xml:lang="tr">İmzalı Yaver yardımcı paketini güncellemek için yönetici onayı gerekiyor.</message>
     <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/yaver-linux/setup-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">helpers-update</annotate>
+  </action>
+  <action id="org.yaverlinux.kurulum.yayimla">
+    <description>Publish newly signed Yaver helpers and update them</description>
+    <description xml:lang="tr">Yeni imzalanan Yaver yardımcılarını yayımla ve güncelle</description>
+    <message>Authentication is required to put your newly signed helper package into the local repository and install it.</message>
+    <message xml:lang="tr">Yeni imzaladığınız yardımcı paketini yerel depoya koyup kurmak için yönetici onayı gerekiyor.</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/yaver-linux/setup-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">helpers-import</annotate>
+  </action>
+  <action id="org.yaverlinux.kurulum.izleyici-kur">
+    <description>Set up the Muhafız access monitor</description>
+    <description xml:lang="tr">Muhafız erişim izleyicisini kur</description>
+    <message>Authentication is required to start the Muhafız access monitor or change what it watches.</message>
+    <message xml:lang="tr">Muhafız erişim izleyicisini başlatmak veya izlediği yerleri değiştirmek için yönetici onayı gerekiyor.</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/yaver-linux/setup-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">access-install</annotate>
+  </action>
+  <action id="org.yaverlinux.kurulum.izleyici-kaldir">
+    <description>Remove the Muhafız access monitor</description>
+    <description xml:lang="tr">Muhafız erişim izleyicisini kaldır</description>
+    <message>Authentication is required to stop and remove the Muhafız access monitor.</message>
+    <message xml:lang="tr">Muhafız erişim izleyicisini durdurup kaldırmak için yönetici onayı gerekiyor.</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/yaver-linux/setup-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">access-uninstall</annotate>
   </action>
 </policyconfig>

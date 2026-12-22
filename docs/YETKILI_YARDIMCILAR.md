@@ -6,7 +6,9 @@ Yaver Linux'un ana uygulaması tamamen kullanıcı alanında çalışır ve `kur
 
 - `pacman` imza zorunluluğu (`SigLevel = Required` — hem `PackageRequired` hem `DatabaseRequired`) **asla zayıflatılmaz**.
 - Güvenilmeyen anahtarlar kabul edilmez; özel GPG anahtarı depo içine veya `.runtime/` altına yazılmaz.
-- Zorunlu Polkit yetkilendirmesi atlanmaz.
+- Zorunlu Polkit yetkilendirmesi atlanmaz. Güncelleme, yayımlama, izleyici kurma ve izleyici kaldırma ayrı eylemlerdir; parola penceresi hangisinin istendiğini söyler.
+- `helpers-import` yalnız **yayındaki depoyu imzalayan anahtarla** imzalanmış dosyaları kabul eder. pacman anahtarlığı dağıtım paketçilerine de güvendiği için geçerli imza tek başına yetmez. Anahtarı bilerek değiştirdiğinizde depoyu bir kez kendi uçbiriminizden, `tools/setup_signed_helpers.py` çıktısındaki `sudo` komutuyla yenileyin.
+- `packaging/PKGBUILD` içindeki sürüm kurulu olandan büyük olmalıdır; eski sürüm geçerli imzayla da geri kurulmaz.
 - Ön-denetim aşamasında durdurulan işlemlerde sistem değişikliği yapılmadığı için Snapper anlık görüntüsü oluşturulmaz; gerçek Polkit onaylı kurulum/güncellemede Snapper ön-anlık görüntüsü (`/etc/snapper/configs/root`) zincire dahildir.
 
 ## İmzalı `yaver-local` Deposunu Hazırlama ve Doğrulama

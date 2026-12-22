@@ -2,7 +2,8 @@
 
 Closed operation set, no shell, no caller-supplied code:
 - `helpers-update`   installs `yaver-linux-helpers` from the signed `yaver-local` repo (SigLevel = Required).
-- `helpers-import`   copies signed repo files from the caller's stage dir after `pacman-key --verify`, then updates.
+- `helpers-import`   copies signed repo files from the caller's stage dir after `pacman-key --verify`, only when the owner of
+                     the key that signed the published repo signed them too, then updates.
 - `access-install`   writes the caller's own watch list and enables the packaged access monitor.
 - `access-uninstall` stops the monitor and removes its configuration.
 """
@@ -100,9 +101,22 @@ def collect_stage(stage: str, uid: int, target: Path) -> list[str]:
     return names
 
 
+def signed_by(signature: Path, file: Path, *, run=_run) -> str:
+    """Primary key fingerprint of the one good signature in pacman's keyring; "" when there is none, or more than one."""
+    r = run(["/usr/bin/gpg", "--homedir", "/etc/pacman.d/gnupg", "--no-permission-warning", "--batch", "--no-tty",
+             "--status-fd", "1", "--verify", str(signature), str(file)], timeout=60)
+    keys = [line.split()[-1] for line in r.stdout.splitlines() if line.startswith("[GNUPG:] VALIDSIG ")]
+    return keys[0] if r.returncode == 0 and len(keys) == 1 and re.fullmatch(r"[0-9A-F]{40}", keys[0]) else ""
+
+
 def import_helpers(stage: str, uid: int, *, run=_run, repo_dir: Path = YAVER_HELPER_REPO_DIR) -> None:
     """Signatures are checked on root's private copies against pacman's own keyring before anything is published."""
     check_helper_repository()
+    # pacman's keyring also trusts every distribution packager. Only the key already in use here may replace these files.
+    published = repo_dir / f"{YAVER_HELPER_REPO}.db.tar.gz"
+    owner = signed_by(repo_dir / f"{published.name}.sig", published, run=run)
+    if not owner:
+        raise SetupError("Yayındaki yardımcı deposunun imza sahibi okunamadı; hiçbir dosya değiştirilmedi.")
     with tempfile.TemporaryDirectory(prefix=".import-", dir=repo_dir) as tmp:
         staged = Path(tmp)
         names = collect_stage(stage, uid, staged)
@@ -113,6 +127,9 @@ def import_helpers(stage: str, uid: int, *, run=_run, repo_dir: Path = YAVER_HEL
             if f"{name}.sig" not in names or run(
                     ["/usr/bin/pacman-key", "--verify", str(staged / f"{name}.sig"), str(staged / name)], timeout=60).returncode != 0:
                 raise SetupError(f"İmza doğrulanamadı: {name}")
+            if signed_by(staged / f"{name}.sig", staged / name, run=run) != owner:
+                raise SetupError(f"{name} yayındaki depoyu imzalayan anahtarla imzalanmamış; hiçbir dosya değiştirilmedi. "
+                                 "Anahtarı bilerek değiştirdiyseniz: docs/YETKILI_YARDIMCILAR.md")
         for name in names:
             if name.endswith(".sig") and name[:-4] not in payload:
                 continue

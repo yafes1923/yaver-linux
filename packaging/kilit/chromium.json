@@ -1,0 +1,8 @@
+{
+  "playwright": "1.66.1",
+  "x86_64": {
+    "chromium-1260": "5f71599a3ad0d89dbc758fe4898cdb4ead52b2575c6cb172804a6f855e6ec4fd",
+    "chromium_headless_shell-1260": "335caf676b94804822ab45efcc6068201023845ad17071c102205788c1dab520",
+    "ffmpeg-1013": "e1b280fc940bf230760590c4cd3d8e236a90f43db6e95d6c74578a7ab505e7f5"
+  }
+}
