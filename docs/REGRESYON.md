@@ -153,3 +153,4 @@ ilk eyleme kadar 58 sn, son yanıt 79 sn. 305 ekran çağrısının 164'ü yaln�
 - Hız, canlı tanıtım, sağlayıcı ve dördüncü inceleme düzeltmelerinden sonra tam koşu (`20261222-motor-v2d`): 499 modül, 4128 test, 4121 geçti, 3 kaldı, 4 atlandı. İki test eski taklit kullanıyordu (yeni bağımsız değişken ve sayaç); taklitler güncellendi.
 - Üçüncüsü gerçek hataydı: `test_motor_side` yük altında yaklaşık %30 çöküyordu. Yan oturum ile sağlayıcı birbirini tuttuğu için çöp toplayıcı Qt nesnelerini işçi iş parçacığında siliyordu. Döngü kırıldı; 96 tekrarda çökme yok.
 - Son tam koşu (`20261222-motor-v2e`): 499 modül, 4140 test, 4136 geçti, 0 kaldı, 4 atlandı, 121 sn.
+- Genel amaçlı motor ve beşinci inceleme düzeltmelerinden sonra tam koşu: `20261222-motor-v2f`: 509 modül, 4289 test, 4285 geçti, 0 kaldı, 4 atlandı, 155 sn.

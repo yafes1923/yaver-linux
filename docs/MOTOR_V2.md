@@ -115,7 +115,7 @@ Son güvenlik düzeltmelerinden sonra konu okuma bir kez daha ölçüldü: 3,5 /
 
 **Hızlı model:** düz adımları ucuz ve hızlı model yazar (`gpt-6-luna`, Gemini'de aynı ailenin `-low` modeli). Adım tutmazsa veya iş uzarsa seçili modele geçilir.
 
-**Denenip bırakılanlar:** okumayı parçalara bölmek ve paralel yapmak, düşünmeyi tümüyle kapatmak ölçülür kazanç vermedi. Responses API'nin WebSocket kipi ertelendi.
+**Denenip bırakılanlar:** okumayı parçalara bölmek ve paralel yapmak, düşünmeyi tümüyle kapatmak ölçülür kazanç vermedi. Responses API'nin WebSocket kipi o gün ertelendi, gece eklendi (bölüm 6b).
 
 ### Canlı uygulama tanıtımı
 
@@ -211,9 +211,83 @@ Ayrıca bulundu: sağlayıcı değişince tur numarası da değiştiği için V2
 | Dolan kota, sorulan model yerine son sohbet modeline yazılabiliyordu | Orta | Seçili modele yazılır |
 | Altı düşük bulgu ("yeter" ve biten tanıtım, yazılan pencere kaydı, parola pencereleri, ret sınıflaması, bütçe beklemesi, yolu bitiren düğmeler) | Düşük | Kapatıldı |
 
-Bu son düzeltmeler bağımsız incelenmedi.
+Bu düzeltmeler beşinci incelemede yeniden okundu.
 
 Kalan sınır: kötü niyetli bir sayfa kendi düğmesine yanlış ad veya ipucu yazabilir; bu adlar kanıt sayılır.
+
+### Beşinci inceleme (22 Aralık, gece)
+
+İki salt okunur inceleme yapıldı: biri motor ve sınır kuralları, öbürü sistem tarafı. Kritik bulgu yok. Kapatılanlardan öne çıkanlar:
+
+| Bulgu | Yapılan |
+|---|---|
+| "Yazdığımız sayfa" kuralı gerçek uygulamada hiç çalışmıyordu; test değeri elle veriyordu | Yazma sonucu hedef pencereyi taşıyor, test gerçek yoldan geçiyor |
+| Düğmenin adı tek kanıttı ("Gönder" yerine "Tamam", "Devam") | Onay düğmesinde üstündeki soru okunur; Yaver'in yazdığı sayfada formu tamamlayan düğme sorulur; benzer harfler ve görünmez karakterler çözülür |
+| Tab ile seçilen, okunmamış düğmeye Enter veya boşluk | Tarayıcıda kart |
+| Sayfanın isteyebileceği kişisel veri | Sahibin bu işte vermediği telefon, kimlik, kart, IBAN ve e-posta için kart |
+| Sabit bağla aynı olan iki dosyayı kopyalamak ikisini de boşaltıyordu | Aynı dosya reddedilir |
+| Antigravity kum havuzu oturum veri yolunun tamamına erişiyordu | Yalnız anahtarlık hizmetine süzgeçli yol; model listesi ve görsel üretimi de kum havuzunda |
+| Eski sürüme düşürme, KWin iletilerinde gönderen kimliği, yabancı `threadId` | Reddedilir |
+
+İncelemeden sonra canlı denemede bir açık daha bulundu: kapı "Kayıt ol" düğmesini yalnız "Kayıt" diye okuyor ve form onaysız gidiyordu (yerel deneme sayfası). Kapı artık tam adı ve basılan adı birlikte yargılıyor; aynı denemede kart çıktı, sunucuya bir şey gitmedi. Bu son düzeltme bağımsız incelenmedi.
+
+Açık kalanlar:
+- İmza sahibin parmak izine sabit değil. Manifest süresi varsayılan olarak sınırsız (sahibin kararı).
+- `kur.sh --geri-al` ve Playwright Chromium özetle denetlenmiyor. Polkit'te dört işlem tek eylem.
+- Süzgeçli yol anahtarlıktaki bütün sırlara erişebilir. `agy` hesap yoklaması ve girişi yalıtılmıyor.
+- İki parçada yazılan kişisel numara görülmez. Yerel programlarda Tab ardından Enter denetlenmez.
+- Evdeki bir `.py` dosyası program adı verilmeden açılırsa yalıtılmış ortamda kartsız çalışır.
+- Koordinatla basışta motorun okuduğu ad ile kapının okuduğu ad karşılaştırılmıyor.
+- `tour.py`, `side_brain.py`, `host.py`, bilgi merkezi ve konuşma araması sorguları bu turda incelenmedi.
+
+## 6b. Genel amaçlı motor (22 Aralık, gece)
+
+**Ortak durum belleği:** görev boyunca pencere, odak, menü, iletişim kutusu ve sayfa değişiklikleri tek yerde tutulur; modele yalnız adım gerekince gidilir. Görev dışında izleme yok.
+
+| Yerel algılama | Ölçüm |
+|---|---|
+| Pencere açılışı / kapanışı | 86–214 ms / 4–100 ms |
+| Programın denetim listesi | 37–41 ms |
+| Tam okuma / değişmemiş ekran | ~450 ms / 18 ms |
+| Ekran karesi | 120–220 ms |
+| Durgun ekranda 4 saniyelik izleme | 77 ms işlemci süresi |
+
+Hedeflenen 50–100 ms değişiklik algılamaya pencere açılışında her zaman ulaşılmıyor.
+
+**Model beklemesi:** hazırlık, bağlantı, kabul, ilk yazı ve toplam ayrı kaydedilir. WebSocket hattı `gpt-6-luna` ilk yanıtında p50 0,45 → 0,31 sn, p90 0,87 → 0,39 sn sağladı; `gpt-6.1-terra`da 0,86 → 0,80 sn. Hat 1,36 sn'de bir kez kurulur. Yönerge 1024 tokenın altında kaldığı için önbellek devreye girmiyor.
+
+**Uygulamalar** (görünür sohbetten, çoğu tek deneme; örnek sayı, ortalama değil):
+
+| Görev | Süre |
+|---|---|
+| Dolphin klasör işi | 15,42 → 9,03 sn |
+| KWrite'ta yaz, kaydet, Dolphin'de göster | 12,77 sn |
+| Kate → KCalc → KWrite | 24,62 → 10,6 sn |
+| KCalc hesabı | 7,37 → 3,53 sn |
+| Sistem Ayarları | 5,53 sn |
+| Gwenview | 11,29 sn |
+| ONLYOFFICE belgesi | 12,58 sn |
+| Vikipedi'den bilgi (salt okunur; yanıt ayrıca doğrulanmadı) | 8,6 sn |
+| Başlığını değiştiren yerel formu doldurma | 9,86 sn ve başarısız → 3,89 sn |
+
+LibreOffice, GIMP ve Krita kurulu olmadığı için denenmedi.
+
+**Doğal etkileşim:** Dolphin'de araya soru 2,79 sn, geri alma 2,33 sn. KCalc tanıtımında araya giren soru 3,19 sn'de yanıtlandı; "kaldığın yerden devam et" ve "önceki bölüme dön" doğru bölümden sürdü. Müdahaleden sonra eski koordinat kullanılmaz: öğe yeni okumada aranır.
+
+**Öğrenme açık / kapalı** (yerel forum, `gpt-6-luna`): bilinen biçimdeki istekte, hiç sorulmamış bölümde de, model çağrısı 2 → 1 ve ilk çağrının ~1.700 giriş tokenı yok. Başarı iki durumda 4/4. Süre kazancı ölçülmedi: ortalama 2,42 / 2,40 sn, son kodla tek denemede 2,93 / 2,25 sn. Bellek farkı ölçülebilir değil (264 / 266 MB). İstek metni saklanmaz, yalnız özeti tutulur; öğrenilen adım aynı yetki kapısından geçer.
+
+**Kaynak** (tek çekirdek = %100):
+
+| Durum | İşlemci | Bellek (PSS) |
+|---|---|---|
+| Boşta, Yaver ve Muhafız | %1,2–1,7 | 366–433 MB |
+| Ekran görevi sürerken | %29 | ~575 MB (202 MB'ı metin okuma işçisi; boşta kapanır) |
+
+Boşta model çağrısı yok. 3 GB RAM'li makinede ekran işi bu ölçülere göre sığar; doğal ses işçisi (662 MB) ve tarayıcıyla birlikte sıkışır, bu yüzden orada minimal kurulum veya hafif ses önerilir. Gerçek bir 3 GB makinede denenmedi. Muhafız hizmetinin 19 saatlik koşuda sistemin bildirdiği tepe belleği 1,2 GB; bu sayı dosya önbelleğini de içerebilir, nedeni ayrıştırılmadı.
+
+**Kararlılık:** çökmeyi giderdikten sonra yeni döküm oluşmadı; `test_motor_side` altı kolda 48/48 geçti. 1200 yan soru turunda bellek 70 → 63 MB, kalan nesne ve iş parçacığı yok: sızıntı görülmedi.
+
+**Araştırma:** HybridSpec-CUA (arxiv.org/html/2612.00870), AOI (arxiv.org/abs/2606.29472, MIT), OpenAI WebSocket kipi, UFO² (MIT), kwin-mcp, computer-use-linux, CUA-Skill (MIT), SkillHarness (arxiv.org/html/2606.20636). İz madenciliğinin genellemede zayıf kaldığını bildiren çalışma (arxiv.org/html/2606.20363) nedeniyle yalnız biçimi birebir aynı istekler genellendi. Yanıltıcı arayüz saldırıları için arxiv.org/html/2603.04364, 2603.14707v1, 2604.18860v1, 2603.00476v1.
 
 ## 7. `main` için kabul koşulları
 
