@@ -1,0 +1,69 @@
+"""A press by the new engine meets the same limits as one by the first engine."""
+import unittest
+
+from test_motor_runner import FakeDesk, page
+from yaver_linux.agent.boundaries import _pressed_boundary, find_boundary
+from yaver_linux.motor.runner import Runner, pressed_name
+from yaver_linux.motor.program import Step
+from yaver_linux.motor.world import Element
+from yaver_linux.safety_constitution import assess_step_constitution
+from yaver_linux.security import Mode
+
+
+def limit(params, request="Forumdaki konuyu aç ve özetle"):
+    verdict = assess_step_constitution("desktop.click", params, mode=Mode.ROOT, workspace_root="/tmp")
+    found = find_boundary("desktop.click", params, spec=None, verdict=verdict, instruction=request, history=request, file_service=None,
+                          desktop_service=None, admin_service=None, workspace_root="/tmp", conversation_id="t", seen=None)
+    return found.kind if found else ""
+
+
+class NameTest(unittest.TestCase):
+    def test_a_number_is_pressed_under_the_words_on_it(self):
+        for text, kind in (("Sil", "irreversible"), ("Satın al", "purchase"), ("Gönder", "publish"), ("Linux Dağıtımları", "")):
+            name = pressed_name(Element(4, text, 200, 100, width=80), 200)
+            self.assertEqual(limit({"x": 200, "y": 100, "purpose": name}), kind, text)
+
+    def test_a_button_in_a_line_with_others(self):
+        line = Element(4, "Önizle Kaydet Sil", 200, 100, width=170)
+        self.assertEqual(limit({"purpose": pressed_name(line, line.middle_of("Sil"))}), "irreversible")
+        self.assertEqual(limit({"purpose": pressed_name(line, line.middle_of("Önizle"))}), "")
+
+    def test_half_of_a_name_does_not_hide_it(self):
+        button = Element(4, "Satın al", 200, 100, width=80)
+        self.assertEqual(limit({"purpose": pressed_name(button, button.middle_of("al"))}), "purchase")
+
+    def test_a_title_that_speaks_of_it_is_no_button(self):
+        for text in ("Yanlışlıkla sil dedim, dosyayı nasıl geri alırım", "Reddit'te nasıl gönderi paylaşılır"):
+            self.assertEqual(limit({"purpose": pressed_name(Element(4, text, 300, 100, width=400), 300)}), "", text)
+
+    def test_an_account_is_deleted_under_every_form_of_the_word(self):
+        for text in ("Hesabı sil", "Hesabımı sil", "Hesabını sil"):
+            self.assertIsNotNone(_pressed_boundary({"purpose": text}, None, "sayfayı aç"), text)
+
+
+class ClickTest(unittest.TestCase):
+    def names(self, step, *lines):
+        desk = FakeDesk(page("Sayfa", *lines))
+        runner = Runner(desk)
+        runner.look()
+        runner.run([step])
+        return [params.get("purpose") for name, params in desk.sent if name == "desktop.click"]
+
+    def test_the_name_goes_with_the_click(self):
+        self.assertEqual(self.names(Step("click", 1), (100, 200, "Sil")), ["Sil"])
+        self.assertEqual(self.names(Step("click", "Sil"), (100, 200, "Sil")), ["Sil"])
+
+    def test_a_point_in_the_picture_is_named_after_what_is_there(self):
+        desk = FakeDesk(page("Sayfa", (100, 200, "Sil", 40)))
+        runner = Runner(desk)
+        runner.look()
+        runner.picture = True
+        runner.run([Step("click", "@104,203")])
+        self.assertEqual(desk.sent[0][1]["purpose"], "Sil")
+
+    def test_an_empty_field_has_no_name(self):
+        self.assertEqual(self.names(Step("click", 1), (100, 200, "▭ boş alan", 300)), [None])
+
+
+if __name__ == "__main__":
+    unittest.main()

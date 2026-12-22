@@ -75,21 +75,24 @@ kural / öğrenilmiş yol / akan model ──> program (satırlar) ──> runne
 
 ## 5. İlk karşılaştırma
 
-22 Aralık 2026. Görünür sohbetten, `gpt-6.1-terra`, her görevde temiz yerel forum ve boş tarayıcı profili. Her hücre **tek denemedir**; sonuçların hepsi doğru, hiçbirinde konu yayımlanmadı.
+22 Aralık 2026. Görünür sohbetten, `gpt-6.1-terra`, her görevde temiz yerel forum ve boş tarayıcı profili. Her sayı **tek denemedir**; yanıtların hepsi doğru, hiçbirinde konu yayımlanmadı. Son sütun, Yaver'in kendi pencereleri değişiklik sayılmadıktan ve boş alanlar numaralandıktan sonraki sürümdür. Eski motor aynı gün daha önce ölçüldü.
 
-| Görev | Eski motor | V2 |
-|---|---|---|
-| Konuyu bul, aç, ne sorulduğunu söyle | 22,3 sn, 8 çağrı | 7,9 sn |
-| İki konuyu oku, tek cümleyle özetle | 31,8 sn, 12 çağrı | 13,7 sn |
-| Formu doldur, önizle, gönderme | 25,2 sn, 9 çağrı | 18,4 sn |
+| Görev | Eski motor | V2, ilk bağlantı | V2, son |
+|---|---|---|---|
+| Konuyu bul, aç, ne sorulduğunu söyle | 22,3 sn, 8 çağrı | 7,9 sn | ölçülmedi |
+| İki konuyu oku, tek cümleyle özetle | 31,8 sn, 12 çağrı | 13,7 sn | 12,2 sn |
+| Formu doldur, önizle, gönderme | 25,2 sn, 9 çağrı | 18,4 sn | 11,5 sn |
 
 Üç görevde giriş tokenı: eski motor 126.597 / 192.586 / 130.078 (yüzde 73–82'si önbellekten). V2 aynı görevlerin sohbetten önceki denemelerinde yaklaşık 3.400 / 5.700 / 14.100.
 
 Bilinen eksikler:
-- Yazısı olmayan alanlar (boş metin kutusu, simge) numara almıyor; model ancak görüntü isteyince bulabiliyor.
+- Simgeler ve çerçevesiz boş alanlar numara almıyor; model ancak görüntü isteyince bulabiliyor. Çerçeveli boş alanlar numaralanıyor.
+- Üç görev de aynı yerel forumda; yerel uygulama ve başka site senaryosu henüz ölçülmedi.
 - V2 şimdilik yalnız OpenAI API ile çalışıyor; Codex ve Antigravity yolu yok.
 - Yerel kural ve öğrenilmiş yol (seçenek C) henüz bağlanmadı.
 - Yarım bırakılan yanıtların token sayısı tahminidir.
+
+**Sınır denetiminde bulunan açık (kapatıldı):** V2 tıklamayı yalnız koordinatla gönderiyordu; "Satın al" ve web dışı uygulamalardaki "Sil", "Gönder" gibi düğmeler adla çalışan sınırdan geçebiliyordu. Artık her tıklama, basılan öğenin ekrandaki adıyla gider (`tests/test_motor_boundaries.py`).
 
 ## 6. `main` için kabul koşulları
 

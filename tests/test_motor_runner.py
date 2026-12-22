@@ -40,6 +40,9 @@ class FakeDesk:
     def windows(self):
         return [(1, "brave-browser", "Forum - Brave"), (2, "org.kde.kate", "notlar.md — Kate"), (3, "org.kde.kate", "liste.md — Kate")]
 
+    def spot(self, x, y):
+        return x, y
+
     def settled(self):
         pass
 

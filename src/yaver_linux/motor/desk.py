@@ -191,6 +191,9 @@ class GateDesk:
         finally:
             self._timed("wait", started)
 
+    def spot(self, x: int, y: int) -> tuple[int, int]:
+        return self.backend._to_logical_xy(x, y, "image")
+
     def settled(self) -> None:
         """After a window came to the front: nothing may have moved, or it still fades in."""
         self.changed(self.mark(), .25)

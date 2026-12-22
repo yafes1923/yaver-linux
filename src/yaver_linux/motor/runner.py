@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 import time
 from typing import Any, Protocol
 
+from ..agent.boundaries import PUBLISH_TEXT_RE, _pressed_boundary
+from .fields import FIELD_TR
 from .program import MOVES, ProgramError, Step
 from .world import Ambiguous, Element, Reading, World, fold
 
@@ -24,6 +26,7 @@ class Desk(Protocol):
     def mark(self) -> Any: ...
     def changed(self, mark: Any, timeout_s: float) -> bool: ...
     def settled(self) -> None: ...
+    def spot(self, x: int, y: int) -> tuple[int, int]: ...  # a point of the picture, on the screen
     def picture(self) -> tuple[str, str] | None: ...
     def stopped(self) -> str: ...
 
@@ -38,6 +41,29 @@ class Outcome:
     notes: list[str] = field(default_factory=list)
     log: list[str] = field(default_factory=list)
     first_action_s: float | None = None
+
+
+def pressed_name(element: Element, x: int) -> str:
+    """The words a press at x means, for the limits on buttons that send, buy or delete.
+
+    A short line may be several buttons in a row; when one of them under x is such a button, that is the name."""
+    if element.text == FIELD_TR:
+        return ""
+    words = element.text.split()
+    if element.width and 1 < len(words) <= 5:
+        left, step = element.x - element.width / 2, element.width / max(1, len(element.text))
+        ends, at = [], 0
+        for word in words:
+            at = element.text.index(word, at)
+            ends.append((left + at * step - 6, left + (at + len(word)) * step + 6))
+            at += len(word)
+        for size in range(len(words), 0, -1):
+            for i in range(len(words) - size + 1):
+                name = " ".join(words[i:i + size])
+                if ends[i][0] <= x <= ends[i + size - 1][1] and (
+                        _pressed_boundary({"purpose": name}, None, "") or PUBLISH_TEXT_RE.fullmatch(name)):
+                    return name
+    return element.text[:160]
 
 
 class _Failed(Exception):
@@ -117,9 +143,15 @@ class Runner:
             if not self.picture or self._stale:
                 raise _Failed("nokta yalnız az önce gösterilen görüntüde geçerli; look ile yenisini iste")
             place = {"x": step.point[0], "y": step.point[1], "coordinate_space": "image"}
+            x, y = self.desk.spot(*step.point)
+            element = min((e for e in self.world.elements.values() if abs(e.y - y) <= 16 and abs(e.x - x) <= max(16, e.width / 2 + 8)),
+                          key=lambda e: abs(e.x - x), default=None)
         else:
             element = self._target(step.target)
             place = {"x": element.x if isinstance(step.target, int) else element.middle_of(step.target), "y": element.y}
+            x = place["x"]
+        if element and (name := pressed_name(element, x)):
+            place["purpose"] = name
         mark = self.desk.mark()
         self._act("desktop.click", {**place, **self._place()})
         return self.desk.changed(mark, .7)

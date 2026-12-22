@@ -411,7 +411,7 @@ _DESKTOP_BUY_RE = re.compile(
     r"(?i)\s*(?:(?:hemen|[şs]imdi)\s+)?(?:sat[ıi]n\s+al|[öo]de(?:me\s+yap|meyi\s+(?:tamamla|onayla))?|sipari[şs]i?\s+(?:ver|onayla|tamamla)|"
     r"sepeti\s+onayla|buy(?:\s+now)?|pay(?:\s+now)?|place\s+(?:your\s+)?order|check\s?out|complete\s+(?:order|purchase))" + _BUTTON_TAIL)
 _DESKTOP_DELETE_RE = re.compile(
-    r"(?i)\s*(?:(?:kal[ıi]c[ıi]\s+olarak|t[üu]m[üu]n[üu]|hepsini|hesab[ıi])\s+)?(?:sil|delete(?:\s+(?:all|forever|permanently|account))?)" + _BUTTON_TAIL)
+    r"(?i)\s*(?:(?:kal[ıi]c[ıi]\s+olarak|t[üu]m[üu]n[üu]|hepsini|hesab[ıi](?:m[ıi]|n[ıi])?)\s+)?(?:sil|delete(?:\s+(?:all|forever|permanently|account))?)" + _BUTTON_TAIL)
 _ASKS_DELETE_RE = re.compile(r"(?i)\b(?:sil(?!ent|ik|ah)\w*|kald[ıi]r\w*|temizle\w*|delete|remove)")
 
 
