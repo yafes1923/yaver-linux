@@ -142,7 +142,7 @@ class ProviderIntegrationTests(_LedgerCase):
     def test_fallback_sees_exhaustion_after_restart(self):
         from yaver_linux.providers.fallback import can_return_to_preferred, is_acp_gemini_quota_exhausted
         self.ledger.mark_exhausted("antigravity_acp", scope="account", reset_ts=time.time() + 3600, message_tr="m")
-        fresh_provider = SimpleNamespace(_agy_quota_buckets=None, _model_quota_limits={})  # new process, no memory
+        fresh_provider = SimpleNamespace(quota_left=lambda: None, _model_quota_limits={})  # new process, no memory
         self.assertTrue(is_acp_gemini_quota_exhausted(fresh_provider)[0])
         ok, _ = can_return_to_preferred("antigravity_acp", manual_disconnect={}, codex_available=True,
                                         codex_provider=None, acp_available=True, acp_provider=fresh_provider)
