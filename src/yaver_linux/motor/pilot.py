@@ -10,17 +10,20 @@ import threading
 from .brain import ResponsesBrain
 from .desk import GateDesk
 from .engine import Engine, Result
+from .ways import Ways
 
 # Work on something that is open on the screen. A wrong yes costs one short model call (`pass`), a wrong no costs nothing new.
 _PLACE = re.compile(r"\b(?:ekran|pencere|sekme|sayfa|site|forum|taray[ıi]c[ıi]|brave|firefox|chrome|uygulama|program|men[üu]|d[üu][ğg]me|"
                     r"buton|form|kutu|liste|video|youtube|hesap makine|kate|dolphin|konsole|ayarlar)\w*", re.I)
 _WORK = re.compile(r"\b(?:a[çc]|t[ıi]kla|bas|yaz|gir|git|ge[çc]|kayd[ıi]r|ara|bul|doldur|se[çc]|haz[ıi]rla|[öo]nizle|kapat|oku|bak|izle|"
-                   r"oynat|i[şs]aretle|kald[ıi]r|de[ğg]i[şs]tir|hesapla)\w*", re.I)
+                   r"oynat|i[şs]aretle|kald[ıi]r|de[ğg]i[şs]tir|hesapla|topla|[çc][ıi]kar|[çc]arp|b[öo]l|yap|ekle|sil|d[üu]zelt|"
+                   r"g[öo]nder|payla[şs]|durdur|ba[şs]lat|d[öo]n|ilerle|g[öo]ster)\w*", re.I)
 
 
-def wants(request: str) -> bool:
+def wants(request: str, goes_on: bool = False) -> bool:
+    """goes_on: the turn before this one worked on the screen, so "open the second one" needs no word for the place."""
     text = str(request or "")
-    return 4 < len(text) < 3000 and bool(_PLACE.search(text) and _WORK.search(text))
+    return 4 < len(text) < 3000 and bool((goes_on or _PLACE.search(text)) and _WORK.search(text))
 
 
 class Pilot:
@@ -36,18 +39,27 @@ class Pilot:
         threading.Thread(target=self._warm, args=(brain,), daemon=True).start()
         desk = GateDesk(backend, self.runtime.mcp, self.token, cancel)
         try:
-            engine = Engine(desk, brain, say=self.runtime.events._statusQueued.emit, earlier=self.request.earlier)
+            engine = Engine(desk, brain, say=self.runtime.events._statusQueued.emit, earlier=self.request.earlier,
+                            ways=self._ways())
             try:
                 self.result = engine.run(self.request.raw_user_query or self.request.user_text)
             except Exception as exc:  # what was done stays done: the first engine must hear of it
                 logging.getLogger(__name__).warning("motor v2: %s: %s", type(exc).__name__, exc)
                 self.result = engine.result
                 self.result.status, self.result.text = "failed", "Yeni kontrol motoru durdu."
+            self.runtime.motor_chat = self.request.conversation_id if self.result.steps else ""
             if self.result.status in ("done", "ask") and self.result.steps:
                 desk.observed(engine.runner.look() if engine.runner.stale else engine.runner.world)
             return self.result
         finally:
             brain.stop()
+
+    def _ways(self) -> Ways | None:
+        if not getattr(self.runtime._agent, "learning_allowed", lambda: True)():
+            return None
+        if getattr(self.runtime, "motor_ways", None) is None:
+            self.runtime.motor_ways = Ways()
+        return self.runtime.motor_ways
 
     @staticmethod
     def _warm(brain: ResponsesBrain) -> None:
@@ -66,7 +78,8 @@ def pilot_for(runtime, request, token: int) -> Pilot | None:
         return None
     if getattr(getattr(agent, "desktop_backend", None), "portal_session", None) is None:
         return None
-    return Pilot(runtime, request, token) if wants(request.raw_user_query or request.user_text) else None
+    goes_on = bool(request.conversation_id) and getattr(runtime, "motor_chat", "") == request.conversation_id
+    return Pilot(runtime, request, token) if wants(request.raw_user_query or request.user_text, goes_on) else None
 
 
 def handover(result: Result) -> str:

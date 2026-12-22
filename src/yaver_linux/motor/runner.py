@@ -72,10 +72,11 @@ class _Failed(Exception):
 
 class Runner:
     def __init__(self, desk: Desk, world: World | None = None, *, say: Callable[[str], None] = lambda text: None,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic, ways=None):
         self.desk, self.world, self.say, self.clock = desk, world or World(), say, clock
         self._stale = True  # the screen may differ from the last reading
         self._idle = 0
+        self.ways, self._pressed = ways, None  # (reading, words) of the last click, until the next page is seen
         self._entered: int | str = ""
         self.last = Outcome()
         self.picture = False  # the model has the picture of this very screen
@@ -87,6 +88,11 @@ class Runner:
     def look(self) -> World:
         self.world.update(self.desk.read())
         self._stale = False
+        if self._pressed and self.world.reading.title:
+            (before, words), now = self._pressed, self.world.reading
+            if now.window == before.window and now.title != before.title:
+                self.ways.learned(now.app, before.title, words, now.title)
+                self._pressed = None
         return self.world
 
     def _stop_if_asked(self) -> None:
@@ -154,12 +160,17 @@ class Runner:
         if element and (name := pressed_name(element, x)):
             place["purpose"] = name
         mark = self.desk.mark()
+        self._pressed = None
         self._act("desktop.click", {**place, **self._place()})
+        if self.ways and place.get("purpose"):
+            self._pressed = self.world.reading, place["purpose"] if isinstance(step.target, int) or step.point else str(step.target)
         return self.desk.changed(mark, .7)
 
     def _step(self, step: Step) -> str:
         """What came of it, in a few words. Raises when it did not hold."""
         verb = step.verb
+        if verb in MOVES:
+            self._pressed = None  # what comes next may be the work of this step
         if verb == "click":
             moved = self._click(step)
             self._idle = 0 if moved else self._idle + 1

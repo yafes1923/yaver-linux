@@ -81,14 +81,20 @@ class ResponsesBrain:
         self.last = Call()
         self.grammar = True  # the model can write nothing but steps
         self._conn: http.client.HTTPSConnection | None = None
+        self._opening = threading.Lock()
+        self._sent = False  # something the service may bill has left
 
     def warm(self) -> None:
-        if self._conn is None:
-            self._conn = self.provider.connection_factory("api.openai.com", timeout=60, context=ssl.create_default_context())
-            self._conn.connect()
+        """May run ahead on another thread; a request that comes meanwhile waits for this connection."""
+        with self._opening:
+            if self._conn is None:
+                conn = self.provider.connection_factory("api.openai.com", timeout=60, context=ssl.create_default_context())
+                conn.connect()
+                self._conn = conn
 
     def stop(self) -> None:
-        conn, self._conn = self._conn, None
+        with self._opening:
+            conn, self._conn = self._conn, None
         if conn is not None:
             conn.close()
 
@@ -97,6 +103,7 @@ class ResponsesBrain:
             try:
                 self.warm()
                 self._conn.request("POST", "/v1/responses", body=body, headers=headers)
+                self._sent = True
                 return self._conn.getresponse()
             except (http.client.RemoteDisconnected, ConnectionError, BrokenPipeError):
                 self.stop()  # the server closed an idle connection before it took the request
@@ -124,7 +131,8 @@ class ResponsesBrain:
             payload["parallel_tool_calls"] = False
         if effort := normalize_reasoning_effort(self.model, self.effort):
             payload["reasoning"] = {"effort": effort}
-        call = self.last = Call()
+        call, self._sent = Call(), False
+        self.last = call
         started, usage, label, ended = time.monotonic(), {}, "", False
         try:
             response = self._request(json.dumps(payload, ensure_ascii=False).encode(), {
@@ -157,13 +165,16 @@ class ResponsesBrain:
             call.seconds = time.monotonic() - started
             if not ended:
                 self.stop()
-            if not usage:
-                # Given up early: what was sent is billed all the same, so it is recorded with a cautious estimate.
-                usage = {"input_tokens": (len(SYSTEM) + len(text)) // 3 + (1500 if image else 0), "cached_input_tokens": 0,
-                         "output_tokens": 300}
-            call.input_tokens, call.cached = usage["input_tokens"], usage["cached_input_tokens"]
-            call.output_tokens = usage["output_tokens"]
-            self.recorded(provider.usage_store.record(
-                model=self.model, response_model=label or self.model, input_tokens=call.input_tokens,
-                cached_input_tokens=call.cached, output_tokens=call.output_tokens,
-                status="completed" if ended else "interrupted", stage="motor_v2"))
+            if usage or self._sent:  # else nothing left this computer
+                self._account(call, usage, label, ended, len(text), bool(image))
+
+    def _account(self, call: Call, usage: dict, label: str, ended: bool, length: int, image: bool) -> None:
+        # Given up early: what was sent is billed all the same, so it is recorded with a cautious estimate.
+        usage = usage or {"input_tokens": (len(SYSTEM) + length) // 3 + (1500 if image else 0), "cached_input_tokens": 0,
+                          "output_tokens": 300}
+        call.input_tokens, call.cached = usage["input_tokens"], usage["cached_input_tokens"]
+        call.output_tokens = usage["output_tokens"]
+        self.recorded(self.provider.usage_store.record(
+            model=self.model, response_model=label or self.model, input_tokens=call.input_tokens,
+            cached_input_tokens=call.cached, output_tokens=call.output_tokens,
+            status="completed" if ended else "interrupted", stage="motor_v2"))

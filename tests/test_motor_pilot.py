@@ -10,7 +10,7 @@ from yaver_linux.motor.pilot import handover, pilot_for, wants
 
 
 def turn(**more):
-    values = dict(mode=Mode.ROOT, allow_screen_tools=True, scope="chat", image_urls=(), recovery_context="", earlier=(), own_picture=False,
+    values = dict(mode=Mode.ROOT, allow_screen_tools=True, scope="chat", image_urls=(), recovery_context="", earlier=(), own_picture=False, conversation_id="s1",
                   raw_user_query="Açık forum sayfasında Donanım bölümünü aç", user_text="")
     return types.SimpleNamespace(**{**values, **more})
 
@@ -38,6 +38,14 @@ class RouteTest(unittest.TestCase):
     def test_a_later_turn_of_a_chat_and_yavers_own_picture_are_no_obstacle(self):
         for more in ({"recovery_context": "[önceki turlar]"}, {"image_urls": ("data:x",), "own_picture": True}):
             self.assertIsNotNone(pilot_for(runtime(), turn(**more), 1), more)
+
+    def test_a_request_that_goes_on_needs_no_word_for_the_place(self):
+        there = runtime()
+        self.assertIsNone(pilot_for(there, turn(raw_user_query="Şimdi onu 3'e böl"), 1))
+        there.motor_chat = "s1"
+        self.assertIsNotNone(pilot_for(there, turn(raw_user_query="Şimdi onu 3'e böl"), 1))
+        self.assertIsNone(pilot_for(there, turn(raw_user_query="Şimdi onu 3'e böl", conversation_id="s2"), 1))
+        self.assertIsNone(pilot_for(there, turn(raw_user_query="Teşekkürler, harikasın"), 1))
 
     def test_what_was_done_is_handed_over(self):
         self.assertEqual(handover(Result("pass", "")), "")

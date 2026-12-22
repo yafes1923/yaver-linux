@@ -805,6 +805,8 @@ class Controller(QObject):
             on_operation_log=self._record,
         )
         self._agent.control_engine = lambda: self.preferences.values.get('controlEngine', 'v1')
+        self._agent.learning_allowed = lambda: bool(self.preferences.values.get('learningAutoEnabled', True)
+                                                    and not self.preferences.values.get('learningManualPaused', False))
         self._openai_runtime = OpenAIApiRuntime(self.openai_provider, self._agent, on_operation_log=self._record)
         self._provider_runtimes = {'codex': self._codex_runtime, 'antigravity_acp': self._acp_runtime,
                                    'openai_api': self._openai_runtime}
