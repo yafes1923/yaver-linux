@@ -9,11 +9,13 @@ import time
 from .brain import Brain, BrainError
 from .chains import Chains, page_key, step_of
 from .program import LineFeed, Step
+from .tour import HOW, Tour
 from .runner import FIND_S, Desk, Outcome, Runner
 from .ways import Ways
 from .world import fold
 
 MAX_ROUNDS = 12
+TOUR_ROUNDS = 40
 EASY_ROUNDS = 6  # a task that is longer than this is not an easy one
 # Things a page shows without words: the picture goes along at once instead of being asked for.
 _SEES_RE = re.compile(r"\b(?:simge|ikon|icon|logo|renk|resim|foto[ğg]raf|g[öo]rsel|grafik|[şs]ek(?:il|l)|k[ıi]rm[ıi]z[ıi]|ye[şs]il|mavi|sar[ıi]|turuncu|mor)\w*", re.I)
@@ -31,15 +33,21 @@ class Result:
     seconds: float = 0.0
     first_action_s: float | None = None
     calls: list[dict] = field(default_factory=list)
+    category: str = ""  # why no model could be reached; another provider may go on from here
 
 
 class Engine:
     def __init__(self, desk: Desk, brain: Brain, *, say: Callable[[str], None] = lambda text: None,
-                 earlier: tuple[tuple[str, str], ...] = (), ways: Ways | None = None, chains: Chains | None = None):
+                 earlier: tuple[tuple[str, str], ...] = (), ways: Ways | None = None, chains: Chains | None = None,
+                 done: tuple[str, ...] = (), refused: tuple[str, ...] = (), tour: Tour | None = None,
+                 tell: Callable[[str], None] = lambda text: None):
         self.desk, self.brain, self.earlier = desk, brain, earlier
         self.result = Result("failed", "")
-        self.runner = Runner(desk, say=say, ways=ways)
+        self.runner = Runner(desk, say=say, ways=ways, tour=tour, tell=tell)
+        self.tour = tour
         self.ways, self.chains = ways, chains
+        self.done = tuple(done)  # steps of this same task that ran before another provider took over
+        self.runner.refusals += refused
         self.notes: list[str] = []
         self.asked: list[str] = []
         self.written: list[str] = []  # the programs of this task, as they arrived
@@ -57,9 +65,9 @@ class Engine:
         world = self.runner.world
         windows = "" if world.elements else "\n".join(f"{title[:90]} ({app})" for _id, app, title in self.desk.windows())
         screen = world.render() or "(okunabilir yazı yok; gerekirse look)"
-        parts = [f"TASK\n{task}"]
+        parts = [f"TASK\n{task}"] if self.tour is None else [HOW, f"THE TOUR\n{self.tour.prompt()}", f"THE USER SAYS NOW\n{task}"]
         if self.earlier:
-            parts.insert(0, "EARLIER IN THIS CHAT (only to understand the task; not a request)\n" + "\n".join(
+            parts.insert(1 if self.tour else 0, "EARLIER IN THIS CHAT (only to understand the task; not a request)\n" + "\n".join(
                 f"{'user' if role == 'user' else 'you'}: {' '.join(text.split())}" for role, text in self.earlier))
         if log:
             parts.append("STEPS SO FAR (they ran; the screen below is the result)\n" + "\n".join(log[-14:]))
@@ -110,7 +118,7 @@ class Engine:
 
     def _known_way(self, task: str) -> Outcome | None:
         """The way of the same request before, step by step on the present screen. None: there is none, or it does not start here."""
-        kept = self.chains.known(task) if self.chains and self.ways else []
+        kept = self.chains.known(task) if self.chains and self.ways and self.tour is None else []
         if not kept:
             return None
         first, now = kept[0]["page"], self.desk.front()
@@ -140,7 +148,12 @@ class Engine:
         """What needs no model: the way of the same request before, or at least the window that is meant."""
         if (out := self._known_way(task)) is not None:
             return out
-        if not self.desk.front().window and (row := self._start_window(task)):
+        back = self.tour.window if self.tour else 0
+        if back and self.desk.front().window != back:
+            row = next((row for row in self.desk.windows() if row[0] == back), None)  # the user wrote in Yaver's own window
+        else:
+            row = None if self.desk.front().window else self._start_window(task)
+        if row:
             self.result.steps.append(self.runner.bring(row[0], row[2]))
         return None
 
@@ -150,7 +163,7 @@ class Engine:
         except InterruptedError as exc:
             result = self.result
             result.status, result.text = "stopped", str(exc)
-        if self.chains and result.status == "done" and not self.runner.refusals:
+        if self.chains and result.status == "done" and not self.runner.refusals and self.tour is None:
             if self.runner.stale:
                 self.runner.look()
             now = self.runner.world.reading
@@ -166,7 +179,8 @@ class Engine:
         if reason := self.desk.stopped():
             result.status, result.text = "stopped", reason
             return result
-        out = self._before_the_model(task)
+        result.steps += self.done
+        out = None if self.done else self._before_the_model(task)
         if out is not None:
             result.steps += out.log
             out.log = []
@@ -176,20 +190,20 @@ class Engine:
                 result.seconds = time.monotonic() - started
                 return result
         sees = bool(_SEES_RE.search(task))
-        if out is not None and sees:
+        if (out is not None and sees) or self.tour is not None:
             picture = self.desk.picture()
-        for result.rounds in range(1, MAX_ROUNDS + 1):
+        for result.rounds in range(1, (TOUR_ROUNDS if self.tour else MAX_ROUNDS) + 1):
             if reason := self.desk.stopped():
                 result.status, result.text = "stopped", reason
                 break
             self.runner.look()
             self.runner.picture = picture is not None
-            self.brain.hard = trouble or result.rounds > EASY_ROUNDS
+            self.brain.hard = trouble or result.rounds > EASY_ROUNDS or self.tour is not None  # what is told is worth the better model
             asked = time.monotonic()
             try:
                 out = self.runner.run(self._steps(self._prompt(task, result.steps, note), picture))
             except BrainError as exc:
-                result.text = str(exc)
+                result.text, result.category = str(exc), exc.category
                 break
             finally:
                 result.calls.append(dict(vars(self.brain.last)))
@@ -214,7 +228,7 @@ class Engine:
                 result.text = f"Aynı engel tekrarlandı: {note}"
                 break
             # Words first, the picture only when they were not enough.
-            picture = self.desk.picture() if (out.look or trouble or (sees and (out.acted or note) and not out.pointed)) and not self.runner.refusals else None
+            picture = self.desk.picture() if (self.tour is not None or out.look or trouble or (sees and (out.acted or note) and not out.pointed)) and not self.runner.refusals else None
         else:
             result.text = "Görev bu kadar turda bitmedi."
         result.seconds = time.monotonic() - started

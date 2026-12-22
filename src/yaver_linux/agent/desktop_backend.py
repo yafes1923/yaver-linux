@@ -3795,7 +3795,8 @@ class DesktopBackendAdapter:
         The wait ends as soon as the user acts. Its length is not the model's choice: it used to ask for 2 seconds."""
         from . import screen_guide
         text = " ".join(str(message_tr or "").split())[:240]
-        target_name = visible_name(target_name)
+        tour = getattr(_HERE, "tour", None) if region else None
+        target_name = "" if tour else visible_name(target_name)
         rows = self.list_windows(limit=40, cancel_event=cancel_event, internal=True).get("windows") or []
         window = next((w for w in rows if w.get("focused")), {})
         if app_id:
@@ -3854,11 +3855,13 @@ class DesktopBackendAdapter:
                 bounds["x"] <= rect[0] + rect[2] / 2 <= bounds["x"] + bounds["width"]
                 and bounds["y"] <= rect[1] + rect[3] / 2 <= bounds["y"] + bounds["height"]):
             return {**failed, "error": "target_outside_window", "summary": "Gösterilecek alan bu pencerenin dışında kalıyor."}
-        if callable(self.on_guide):
+        if callable(self.on_guide) and not tour:
             self.on_guide(text)
+        words = self._user_words
         try:
-            out = screen_guide.show_step(rect, text, wait_s=max(2.0, min(screen_guide.MAX_WAIT_S, float(wait_s))),
-                                         cancel_event=cancel_event)
+            out = screen_guide.show_step(
+                rect, text, wait_s=tour[0] if tour else max(2.0, min(screen_guide.MAX_WAIT_S, float(wait_s))), cancel_event=cancel_event,
+                **({"spoken": tour[1], "broken": lambda: self._user_words != words} if tour else {}))
         except Exception as exc:
             return {**failed, "error": str(exc)[:200], "summary": "Adım ekranda gösterilemedi; yazıyla anlat."}
         done = {"acted_on_target": "Kullanıcı bir tuşa bastı veya tıkladı, doğru olup olmadığı bilinmiyor; ekranı şimdi oku: beklenen sonuç oluştuysa sıradakini göster ya da bittiğini söyle; oluşmadıysa ne olduğunu söyleyip düzeltmesini göster.",
@@ -4593,6 +4596,17 @@ class DesktopBackendAdapter:
             yield
         finally:
             _HERE.own_eyes = before
+
+    speech_busy: Any = staticmethod(lambda: False)  # set by the controller: is Yaver still speaking?
+
+    @contextmanager
+    def guiding(self, seconds: float, spoken):
+        """A live tour: the frame stays while its sentence is read or heard; the caller has just read the place and tells it itself."""
+        before, _HERE.tour = getattr(_HERE, "tour", None), (seconds, spoken)
+        try:
+            yield
+        finally:
+            _HERE.tour = before
 
     def user_spoke(self) -> None:
         """The user wrote something while a task runs: a prepared chain stops after the step it is in, so the model reads

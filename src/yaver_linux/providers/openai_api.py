@@ -562,6 +562,7 @@ class OpenAIProvider(ChatProvider):
     def _fly(self, pilot, gen, model, messages, cancel_event) -> bool:
         """The new control engine takes the turn first (motor/). False: the usual tool rounds go on from where it stopped."""
         from ..motor.pilot import handover
+        pilot.tell = lambda text: self._chunkReceived.emit(gen, text)
         try:
             result = pilot(self, model, cancel_event, lambda record: self._usageRecorded.emit(gen, record))
         except Exception as exc:

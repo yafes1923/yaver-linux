@@ -146,7 +146,8 @@ class StepWatch:
 
 
 def show_step(rect: list[int], text: str, *, wait_s: float, cancel_event=None, link_factory: Callable = _Link,
-              activity_factory: Callable = InputActivity) -> dict[str, Any]:
+              activity_factory: Callable = InputActivity, spoken: Callable | None = None, broken: Callable = lambda: False) -> dict[str, Any]:
+    """spoken: a live tour. The frame stays for its sentence and longer while the voice needs it; clicks of the user do not end it."""
     from PySide6.QtCore import QEventLoop, QTimer
     watch, loop, state = StepWatch(rect), QEventLoop(), {"action": "", "bounds": None}
 
@@ -155,12 +156,12 @@ def show_step(rect: list[int], text: str, *, wait_s: float, cancel_event=None, l
             found = watch.sample(float(item[0]), float(item[1]), str(item[2]), bool(item[3]), time.monotonic())
             if item[3]:
                 state["bounds"] = item[4:8]
-            state["action"] = state["action"] or found
+            state["action"] = state["action"] or (found if spoken is None or found == "window_changed" else "")
         return "bye" if state["action"] else ""
 
     activity = None
     try:
-        activity = activity_factory()
+        activity = activity_factory() if spoken is None else None
     except (OSError, ValueError):
         pass  # the window title still shows progress
     link = link_factory(on_samples, qml=_QML, caption=CAPTION,
@@ -176,7 +177,9 @@ def show_step(rect: list[int], text: str, *, wait_s: float, cancel_event=None, l
                 except (OSError, ValueError):
                     activity.close()
                     activity = None
-            if state["action"] or time.monotonic() - began > wait_s or (cancel_event and cancel_event.is_set()):
+            waited = time.monotonic() - began
+            if (state["action"] or (waited > wait_s and not (spoken and spoken() and waited < wait_s + 25)) or broken()
+                    or (cancel_event and cancel_event.is_set())):
                 loop.quit()
         timer = QTimer()
         timer.timeout.connect(check)

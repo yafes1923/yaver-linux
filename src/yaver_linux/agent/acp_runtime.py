@@ -88,6 +88,7 @@ class YaverToolRuntime(AgentRuntime):
             on_operation_log=on_operation_log,
         )
         self.bind_provider(provider)
+        self.motor = None  # the control engine in front of a provider that lives on this thread (motor/host.py)
 
     def _on_mcp_tool_executed(self, rec: RuntimeToolRecord) -> None:
         # Harvest verified sources/images/files synchronously BEFORE tool call returns to ACP/OpenAI
@@ -277,6 +278,8 @@ class YaverToolRuntime(AgentRuntime):
             except Exception:
                 pass
         self.mcp.cancel_active(msg)
+        if self.motor is not None and self.motor.cancel():
+            return
         if self._provider is not None and getattr(self._provider, "busy", False):
             self._provider.cancel()
 
@@ -300,6 +303,8 @@ class YaverToolRuntime(AgentRuntime):
             self._seen_urls.clear()
         self.mcp.on_conversation_changed(conversation_id)
         self.mcp.clear_turn_records()
+        if self.motor is not None:
+            self.motor.cancel()
 
     def close(self) -> None:
         self.cancel_turn()
@@ -394,16 +399,28 @@ class AntigravityAcpRuntime(YaverToolRuntime):
                     self._active_applied_skill_slugs = list(adv.get("skill_slugs") or [])
             except Exception:
                 pass
-        self._provider.send(
-            request.user_text,
-            request.model,
-            image_urls=list(request.image_urls),
-            developer_instructions=dev_instr,
-            mcp_turn_token=token,
-            base_instructions=base_instr,
-            turn_context="\n".join(p for p in turn_ctx_parts if p),
-            **({"recovery_context": request.recovery_context} if request.recovery_context else {}),
-        )
+
+        def send() -> None:
+            told = [left_note(self._agent, request), self.motor.missed(request.conversation_id) if self.motor else ""]
+            self._provider.send(
+                request.user_text,
+                request.model,
+                image_urls=list(request.image_urls),
+                developer_instructions=dev_instr,
+                mcp_turn_token=token,
+                base_instructions=base_instr,
+                turn_context="\n".join(p for p in (*turn_ctx_parts, *told) if p),
+                **({"recovery_context": request.recovery_context} if request.recovery_context else {}),
+            )
+
+        from ..motor.pilot import left_note, pilot_for
+        if (pilot := pilot_for(self, request, token)) is None:
+            send()
+            return
+        if self.motor is None:
+            from ..motor.host import Host
+            self.motor = Host()
+        self.motor.take(self._provider, pilot, request.model, send)
 
 
 
@@ -415,8 +432,9 @@ class OpenAIApiRuntime(YaverToolRuntime):
         return bool(getattr(self._provider, "supports_function_tools", False))
 
     def _send_turn(self, request: RuntimeTurnRequest, token: int) -> None:
-        from ..motor.pilot import pilot_for
+        from ..motor.pilot import left_note, pilot_for
         self._active_provider_name = "openai_api"
+        pilot = pilot_for(self, request, token)
         tools = self.mcp.function_tools()
         instructions = build_base_instructions() + "\n" + _DEFERRED_GUIDANCE
         stable_request = replace(request, developer_context="", allow_hosted_web_search=False)
@@ -443,6 +461,8 @@ class OpenAIApiRuntime(YaverToolRuntime):
                 pass
         if request.recovery_context:
             turn_ctx_parts.append(request.recovery_context)
+        if pilot is None:
+            turn_ctx_parts.append(left_note(self._agent, request))
         self._provider.send(
             request.user_text,
             request.model,
@@ -453,5 +473,5 @@ class OpenAIApiRuntime(YaverToolRuntime):
             tools=tools,
             tool_handler=lambda name, args: self.mcp.call_tool(name, args, turn_token=token),
             tool_is_readonly_fn=self.is_read_only_tool,
-            pilot=pilot_for(self, request, token),
+            pilot=pilot,
         )

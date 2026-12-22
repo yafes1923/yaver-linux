@@ -8,10 +8,14 @@ import logging
 import re
 import threading
 
+from dataclasses import dataclass
+
 from .brain import ResponsesBrain
 from .chains import Chains
 from .desk import GateDesk
 from .engine import Engine, Result
+from .side_brain import SideBrain
+from .tour import Tour, asks_for_tour
 from .ways import Ways
 
 # Work on something that is open on the screen. A wrong yes costs one short model call (`pass`), a wrong no costs nothing new.
@@ -49,17 +53,40 @@ def quicker_model(chosen: str, available) -> str:
     return ""
 
 
+@dataclass
+class Left:
+    """A task the engine could not finish. Every provider that gets the same turn afterwards is told."""
+    turn: str
+    note: str
+    steps: tuple[str, ...] = ()
+    refusals: tuple[str, ...] = ()
+    no_model: bool = False  # only the model was missing: the engine itself can go on with another one
+    calls: int = 0  # tool calls until then
+
+
+def left_note(agent, request) -> str:
+    left = getattr(agent, "motor_left", None)
+    return left.note if left is not None and left.turn and left.turn == request.turn_id else ""
+
+
 class Pilot:
     """One turn. Called on the provider's worker thread, before its first model request."""
 
-    def __init__(self, runtime, request, token: int):
-        self.runtime, self.request, self.token = runtime, request, token
+    def __init__(self, runtime, request, token: int, left: Left | None = None, tour: Tour | None = None):
+        self.runtime, self.request, self.token, self.left, self.tour = runtime, request, token, left, tour
+        self.tell: Callable[[str], None] = lambda text: None  # into the chat while the work goes on
+        self.told = False
         self.result: Result | None = None
         self.refusals: list[str] = []
 
     def __call__(self, provider, model: str, cancel: threading.Event, recorded: Callable[[dict], None]) -> Result:
+        if self.tour is not None and self.tour.enough(self.request.raw_user_query or self.request.user_text):
+            self.runtime._agent.motor_tour = None
+            self.result = Result("done", "Tamam, tanıtımı bitirdim.")
+            return self.result
         backend = self.runtime._agent.desktop_backend
-        brain = ResponsesBrain(provider, model, "low", cancel, recorded=recorded)
+        side = getattr(provider, "side", None)
+        brain = SideBrain(side, model, cancel) if side is not None else ResponsesBrain(provider, model, "low", cancel, recorded=recorded)
         brain.fast = quicker_model(model, getattr(provider, "offered", ()))
         threading.Thread(target=self._warm, args=(brain,), daemon=True).start()
         desk = GateDesk(backend, self.runtime.mcp, self.token, cancel)
@@ -67,7 +94,9 @@ class Pilot:
         backend.task_request(str(self.request.raw_user_query or self.request.user_text).strip(), self.request.conversation_id, chat=True)
         try:
             engine = Engine(desk, brain, say=self.runtime.events._statusQueued.emit, earlier=self.request.earlier,
-                            ways=self._ways(), chains=self._chains())
+                            ways=self._ways(), chains=self._chains(),
+                            done=self.left.steps if self.left else (), refused=self.left.refusals if self.left else (),
+                            tour=self.tour, tell=self._tell)
             try:
                 self.result = engine.run(self.request.raw_user_query or self.request.user_text)
             except Exception as exc:  # what was done stays done: the first engine must hear of it
@@ -75,8 +104,15 @@ class Pilot:
                 self.result = engine.result
                 self.result.status, self.result.text = "failed", "Yeni kontrol motoru durdu."
             self.refusals = engine.runner.refusals
+            if self.told and self.result.text:
+                self.result.text = "\n\n" + self.result.text
+            if self.tour is not None:
+                self.runtime._agent.motor_tour = None if self.result.status == "pass" else self.tour
             if self.result.status == "refused":
                 self.runtime.motor_refused_turn = self.request.turn_id
+            agent = self.runtime._agent
+            agent.motor_left = Left(self.request.turn_id, handover(self.result, self.refusals), tuple(self.result.steps), tuple(self.refusals),
+                                    bool(self.result.category), getattr(agent, "gate_calls", 0)) if self.result.status == "failed" else None
             self.runtime.motor_chat = self.request.conversation_id if self.result.steps else ""
             if self.result.status in ("done", "ask") and self.result.steps:
                 try:
@@ -86,6 +122,10 @@ class Pilot:
             return self.result
         finally:
             brain.stop()
+
+    def _tell(self, text: str) -> None:
+        self.tell(text if self.told else text.lstrip())
+        self.told = True
 
     def _chains(self) -> Chains | None:
         store, allowed = getattr(self.runtime._agent, "learning_store", None), getattr(self.runtime._agent, "learning_allowed", lambda: True)
@@ -101,7 +141,7 @@ class Pilot:
         return ways
 
     @staticmethod
-    def _warm(brain: ResponsesBrain) -> None:
+    def _warm(brain) -> None:
         try:
             brain.warm()
         except OSError:
@@ -113,14 +153,29 @@ def pilot_for(runtime, request, token: int) -> Pilot | None:
     agent = runtime._agent
     if getattr(agent, "control_engine", lambda: "v1")() != "v2" or request.mode is not Mode.ROOT:
         return None
-    if not request.first_delivery:
+    left = getattr(agent, "motor_left", None)
+    if left is not None and not (left.turn == request.turn_id and left.no_model and left.calls == getattr(agent, "gate_calls", 0)):
+        left = None
+    if not request.first_delivery and left is None:
         return None  # something may already be done in this turn: only the first engine is told what
     if not request.allow_screen_tools or request.scope != "chat" or (request.image_urls and not request.own_picture):
         return None
     if getattr(getattr(agent, "desktop_backend", None), "portal_session", None) is None:
         return None
     goes_on = bool(request.conversation_id) and getattr(runtime, "motor_chat", "") == request.conversation_id
-    return Pilot(runtime, request, token) if wants(request.raw_user_query or request.user_text, goes_on) else None
+    words = str(request.raw_user_query or request.user_text)
+    tour = tour_for(agent, request.conversation_id, words)
+    return Pilot(runtime, request, token, left, tour) if tour is not None or wants(words, goes_on) else None
+
+
+def tour_for(agent, chat: str, words: str) -> Tour | None:
+    """The live tour these words begin or belong to."""
+    if getattr(agent, "control_engine", lambda: "v1")() != "v2":
+        return None
+    if asks_for_tour(words) and wants(words, True):
+        return Tour(chat, words)
+    tour = getattr(agent, "motor_tour", None)
+    return tour if tour is not None and tour.open_for(chat, words) else None
 
 
 def handover(result: Result, refusals: list[str] = ()) -> str:

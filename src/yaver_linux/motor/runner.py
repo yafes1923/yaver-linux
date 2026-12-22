@@ -15,6 +15,7 @@ from ..safety_constitution import _DISPATCH_LABEL_RE
 from .chains import page_key
 from .fields import FIELD_TR
 from .program import MOVES, ProgramError, Step
+from .tour import Tour, reading_s
 from .world import Ambiguous, Element, Reading, World, fold
 
 FIND_S = 4.0  # how long a target may take to appear after a step that changes the screen
@@ -34,9 +35,14 @@ class Desk(Protocol):
     def changed(self, mark: Any, timeout_s: float) -> bool: ...
     def settled(self) -> None: ...
     def refused(self) -> str: ...  # who refused the last act: user | policy | "" (it just did not work)
+    def label_at(self, now: Reading, x: int, y: int) -> str: ...  # the program's own name for the thing there
+    def hint_at(self, now: Reading, x: int, y: int) -> str: ...  # what appears when the pointer rests there
     def spot(self, x: int, y: int) -> tuple[int, int]: ...  # a point of the picture, on the screen
     def picture(self) -> tuple[str, str] | None: ...
     def stopped(self) -> str: ...
+    def show(self, at: tuple[int, int, int], text: str, seconds: float, app: str) -> tuple[bool, str]: ...  # x, y, width
+    def while_writing(self) -> None: ...  # the user is in Yaver's own window: nothing is done until they are back or have spoken
+    def rest(self, seconds: float) -> None: ...  # until it was read, or heard to the end
 
 
 @dataclass
@@ -58,6 +64,11 @@ _ICONS = tuple((re.compile(rf"(?i)(?<!\w)(?:{words})(?!\w)"), button) for words,
     (r"g[öo]nder|send|post|submit|publish|share|payla[şs]|yay[ıi][mn]la|(?:ka[ğg][ıi]t|paper)\s*(?:u[çc]ak|plane)", "Gönder"),
     (r"sil|delete|remove|trash|bin|[çc][öo]p(?:\s+kutusu)?", "Sil"),
     (r"sat[ıi]n\s+al|[öo]de(?:me\s+yap)?|buy|pay|checkout|order", "Satın al")))
+
+
+# A name that says nothing about what the thing does.
+_VAGUE_RE = re.compile(r"(?i)(?:(?:bu|[şs]u|o|bir|sa[ğg]daki|soldaki|k[üu][çc][üu]k|mavi|ye[şs]il|k[ıi]rm[ıi]z[ıi]|the|a|an|unknown|bilinmeyen|"
+                       r"i[şs]aretsiz)\s+)*(?:simge(?:si)?|ikon(?:u)?|d[üu][ğg]me(?:si)?|buton(?:u)?|icon|button|\W+|ok|arrow|i[şs]aret(?:i)?)")
 
 
 def _limited(name: str) -> bool:
@@ -133,11 +144,14 @@ class _Refused(Exception):
 
 class Runner:
     def __init__(self, desk: Desk, world: World | None = None, *, say: Callable[[str], None] = lambda text: None,
-                 clock: Callable[[], float] = time.monotonic, ways=None):
+                 clock: Callable[[], float] = time.monotonic, ways=None, tour: Tour | None = None,
+                 tell: Callable[[str], None] = lambda text: None):
         self.desk, self.world, self.say, self.clock = desk, world or World(), say, clock
+        self.tour, self.tell = tour, tell  # tell: into the chat and the voice, at once
         self._stale = True  # the screen may differ from the last reading
         self._idle = 0
         self.ways, self._pressed = ways, None  # (reading, words) of the last click, until the next page is seen
+        self._typed_in: set[int] = set()  # windows that hold words of this task that nobody sent yet
         self._entered: int | str = ""
         self._left = ""  # the page the last step was done on
         self.last = Outcome()
@@ -244,6 +258,28 @@ class Runner:
             if self.clock() >= end or not self.desk.changed(mark, .3):
                 return None
 
+    def _proved(self, said: str, x: int, y: int) -> str:
+        """What the thing without words is, for the limits. The model's word for it is one sign of several: the program's own name comes
+        first, and where a wrong guess could send or delete something, a sign that does not come from the model is required."""
+        name = icon_name(said)
+        if _limited(name):
+            return name  # the strictest reading stands
+        now = self.world.reading
+        if own := self.desk.label_at(now, x, y):
+            return icon_name(own)
+        if not self._risky(said, y):
+            return name
+        if hint := self.desk.hint_at(now, x, y):
+            return icon_name(hint)
+        raise _Failed(f'"{said}" simgesinin ne yaptığı doğrulanamadı (adı ve ipucu yok) ve bu sayfada gönderme veya silme olabilir; basılmadı. '
+                      "Aynı işi yazılı bir düğmeyle yap veya kullanıcıya sor")
+
+    def _risky(self, said: str, y: int) -> bool:
+        """Something was typed in this window, a sending or deleting button stands in the same row, or the model itself is not sure."""
+        window = self.world.reading.window
+        return (window in self._typed_in or bool(_VAGUE_RE.fullmatch(said.strip()))
+                or any(abs(e.y - y) <= 40 and _limited(pressed_name(e, e.x)) for e in self.world.elements.values()))
+
     def _place(self) -> dict[str, Any]:
         now = self.front or self.world.reading
         return {"app_id": now.app, "window_id": now.window} if now.window else {}
@@ -258,7 +294,7 @@ class Runner:
             x, y = self.desk.spot(*step.point)
             name = name_at(self.world.elements.values(), x, y)
             if not (name and _limited(name)):
-                name = icon_name(step.text)  # what the model says it is, unless the words there say more
+                name = self._proved(step.text, x, y)
         else:
             known = self._remembered(step.target) if self._stale and isinstance(step.target, str) else None
             element = known or self._target(step.target)
@@ -297,9 +333,46 @@ class Runner:
         self._stale = True
         return f'window "{title[:80]}" -> öne geldi'
 
+    def _tour_step(self, step: Step) -> str:
+        if self.tour is None:
+            raise _Failed("bu görev canlı tanıtım değil")
+        if step.verb == "parts":
+            self.tour.plan(step.text)
+            return f"{len(self.tour.parts)} bölüm"
+        if step.verb == "part":
+            try:
+                title = self.tour.enter(int(step.target))
+            except ValueError as exc:
+                raise _Failed(str(exc)) from None
+            if title:
+                self.tell(f"\n\n**{self.tour.now}. {title}**\n\n")
+            return "başladı"
+        if step.point:
+            if not self.picture or self._stale:
+                raise _Failed("nokta yalnız az önce gösterilen görüntüde geçerli; look ile yenisini iste")
+            at = (*self.desk.spot(*step.point), 40)
+        else:
+            element = self._target(step.target)
+            words = "" if isinstance(step.target, int) else str(step.target)
+            letters = element.width / max(1, len(element.text))
+            at = (element.middle_of(words) if words else element.x, element.y, round(letters * len(words)) if words else element.width)
+        mark = self.desk.mark()
+        self.tour.window = self.world.reading.window
+        self.tour.say(step.text)
+        self.tell(step.text + "\n\n")
+        shown, why = self.desk.show(at, step.text, reading_s(step.text), self.world.reading.app)
+        self.desk.while_writing()
+        self._stop_if_asked()
+        self.tour.heard()
+        if self.desk.changed(mark, 0):
+            self._stale = True  # the user did something meanwhile; the next place is looked for on the new screen
+        return "anlatıldı" if shown else f"anlatıldı, çerçeve gösterilemedi: {why[:80]}"
+
     def _step(self, step: Step) -> str:
         """What came of it, in a few words. Raises when it did not hold."""
         verb = step.verb
+        if verb in ("parts", "part", "show"):
+            return self._tour_step(step)
         if verb in MOVES:
             self._pressed = None  # what comes next may be the work of this step
         if verb == "click":
@@ -317,6 +390,7 @@ class Runner:
             self._act("desktop.type_text", {"text": step.text, **self._place()})
             if not self.desk.changed(mark, .6):
                 raise _Failed("yazılan metin ekranda görünmedi; imleç bir yazı alanında değil")
+            self._typed_in.add(self.world.reading.window)
             return "yazıldı"
         if verb == "key":
             if self._stale:
@@ -365,8 +439,16 @@ class Runner:
                 number += 1
                 self._stop_if_asked()
                 if step.verb == "say":
-                    self.say(step.text)
                     out.said.append(step.text)
+                    if self.tour is not None:
+                        self.tour.say(step.text)
+                        self.tell(step.text + "\n\n")
+                        self.desk.rest(reading_s(step.text))
+                        self.desk.while_writing()
+                        self._stop_if_asked()
+                        self.tour.heard()
+                    else:
+                        self.say(step.text)
                     continue
                 if step.verb == "note":
                     out.notes.append(step.text)
@@ -390,7 +472,7 @@ class Runner:
                 self._entered = step.target if step.verb == "click" else ""  # the field a `type` right after this means
                 if step.verb in MOVES:
                     self._stale = True
-                if step.verb != "click":
+                if step.verb not in ("click", "show", "part", "parts"):
                     now = self.front or self.world.reading
                     self.trail.append({"verb": step.verb, "words": str(step.target), "app": now.app, "amount": step.amount,
                                        "page": page_key(now.app, now.title), "safe": step.verb == "scroll" and step.target in ("down", "up")})

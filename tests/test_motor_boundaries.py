@@ -123,5 +123,44 @@ class ClickTest(unittest.TestCase):
         self.assertEqual(self.names(Step("click", 1), (100, 200, "▭ boş alan", 300)), [None])
 
 
+class IconEvidenceTest(unittest.TestCase):
+    """What a picture without words does is not decided by the model's word for it alone."""
+
+    def press(self, said, *lines, typed=False, label="", hint=""):
+        from test_motor_runner import FakeDesk, page
+        from yaver_linux.motor.program import parse_line
+        from yaver_linux.motor.runner import Runner
+        desk = FakeDesk(page("Konu", *lines))
+        desk.labels, desk.hints = {(5, 5): label}, {(5, 5): hint}
+        runner = Runner(desk)
+        runner.look()
+        runner.picture = True
+        if typed:
+            runner._typed_in.add(runner.world.reading.window)
+        out = runner.run([parse_line(f'click @5,5 "{said}"')])
+        clicks = [p for c, p in (s for s in desk.sent if len(s) == 2) if c == "desktop.click"]
+        return out, clicks[0].get("purpose") if clicks else None, any(s[0] == "hover" for s in desk.sent)
+
+    def test_the_programs_own_name_beats_the_models(self):
+        self.assertEqual(self.press("zincir simgesi", label="Mesajı gönder")[1], "Gönder")
+        self.assertEqual(self.press("zincir simgesi", label="Bağlantı ekle")[1], "Bağlantı ekle")
+
+    def test_the_strictest_reading_stands(self):
+        self.assertEqual(self.press("gönder simgesi", label="Kalın")[1], "Gönder")
+
+    def test_where_a_wrong_guess_could_send_the_hint_is_read(self):
+        for case in ({"typed": True}, {"lines": ((300, 30, "Gönder"),)}):
+            lines = case.pop("lines", ())
+            out, name, hovered = self.press("zincir simgesi", *lines, hint="Sil", **case)
+            self.assertEqual((name, hovered), ("Sil", True))
+            out, name, _ = self.press("zincir simgesi", *lines, **case)
+            self.assertEqual((out.status, name), ("failed", None))
+            self.assertIn("doğrulanamadı", out.text)
+        self.assertEqual(self.press("mavi simge")[1], None)
+
+    def test_a_plain_page_needs_no_extra_look(self):
+        out, name, hovered = self.press("zincir simgesi", (300, 300, "Yeni konu"))
+        self.assertEqual((name, hovered), ("zincir simgesi", False))
+
 if __name__ == "__main__":
     unittest.main()

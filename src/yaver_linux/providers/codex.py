@@ -54,6 +54,7 @@ class CodexProvider(ChatProvider):
         self.stage = "closed"
         self.ready = False
         self.authenticated = False
+        self.side = None
         self.busy = False
         self._threads = {}
         self._thread_models = {}
@@ -1015,6 +1016,8 @@ class CodexProvider(ChatProvider):
                 break
 
     def _dispatch(self, data):
+        if self.side is not None and self.side.takes(data):
+            return  # the control engine's own conversation on this connection
         if "method" in data and "id" in data:
             method_req = data.get("method", "")
             req_id = data["id"]
@@ -1400,6 +1403,8 @@ class CodexProvider(ChatProvider):
         self.failure_category = ""
         self._last_models_count = 0
         self.buffer = b""
+        if self.side is not None:
+            self.side.forget()
         self._cancel_requested = False
         self.stage = "closed"
         if self.busy:

@@ -1908,6 +1908,12 @@ class VoiceConversation(QObject):
             self._stream_first_seg_ms = round((time.monotonic() - self._stream_started_mono) * 1000.0, 1)
         return True
 
+    @property
+    def speech_waiting(self) -> bool:
+        """Something that was already given to the voice is not said yet. An open answer without new words is not waited for."""
+        return bool(self._stream_text_queue or self._stream_pcm_queue or self._stream_tts_in_flight or self._stream_playing
+                    or (not self._stream_speech_active and self._state in ('synthesizing', 'speaking')))
+
     def feed_stream_text(self, chunk: str) -> int:
         """Feed incremental provider text deltas; synthesizes & plays sentences as they arrive."""
         if not self._stream_speech_active or self._closed or self._mute_reply or not chunk:

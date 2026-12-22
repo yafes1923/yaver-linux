@@ -1649,6 +1649,7 @@ class YaverCoreMcpServer:
                 pass
 
     def _record_tool(self, rec: RuntimeToolRecord, *, conversation_id: str = "", turn_id: str = "") -> None:
+        self._agent.gate_calls = getattr(self._agent, "gate_calls", 0) + 1
         with self._lock:
             cid = conversation_id or self._conversation_id
             tid = turn_id or self._turn_id

@@ -71,6 +71,25 @@ class FakeDesk:
     def stopped(self):
         return self.stop
 
+    def label_at(self, now, x, y):
+        return getattr(self, "labels", {}).get((x, y), "")
+
+    def hint_at(self, now, x, y):
+        self.sent.append(("hover", (x, y)))
+        return getattr(self, "hints", {}).get((x, y), "")
+
+    def show(self, at, text, seconds, app):
+        self.sent.append(("show", at, text))
+        if text in getattr(self, "breaks_in", ()):
+            self.stop = "Kullanıcı yeni bir şey yazdı."
+        return True, ""
+
+    def while_writing(self):
+        pass
+
+    def rest(self, seconds):
+        self.sent.append(("rest", seconds))
+
 
 class WorldTest(unittest.TestCase):
     def test_numbers_stay_with_their_element(self):

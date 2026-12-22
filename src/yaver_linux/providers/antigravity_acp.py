@@ -255,6 +255,7 @@ class AntigravityAcpProvider(ChatProvider):
         self.stage = "closed"
         self.ready = False
         self.authenticated = False
+        self.side = None
         self.busy = False
         self.acp_version = ""
         self.tier_name = ""
@@ -1926,6 +1927,8 @@ class AntigravityAcpProvider(ChatProvider):
                 break
 
     def _dispatch(self, data: dict[str, Any]) -> None:
+        if self.side is not None and self.side.takes(data):
+            return  # the control engine's own conversation on this connection
         # Server-initiated JSON-RPC request (e.g. session/request_permission)
         if "method" in data and "id" in data:
             req_id = data["id"]
@@ -2195,6 +2198,8 @@ class AntigravityAcpProvider(ChatProvider):
         self.error.emit(message)
 
     def _reset_state(self) -> None:
+        if self.side is not None:
+            self.side.forget()
         self.startup_timer.stop()
         self.watchdog.stop()
         was_auth = self.authenticated

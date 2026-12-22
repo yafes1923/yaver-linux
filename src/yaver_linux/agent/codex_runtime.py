@@ -782,6 +782,10 @@ class _RuntimeQtBridge(QObject):
     approvalResolved = Signal(str, bool, str)  # (approval_id, approved, summary)
     toolExecuted = Signal(object)  # RuntimeToolRecord
     sourcesUpdated = Signal(list)
+    _gateAsks = Signal(object)
+    _gateAnswered = Signal(str, bool, str)
+    _gateRan = Signal(object)
+    _statusQueued = Signal(str)
     _replyReady = Signal(object, bool, list, int, object)  # (req_id, ok, content_items, token, record_or_none)
 
 
@@ -836,6 +840,16 @@ class CodexAppServerRuntime(AgentRuntime):
 
         # Connect GUI-thread marshaling signal
         self.events._replyReady.connect(self._deliver_tool_reply, Qt.ConnectionType.QueuedConnection)
+        # The control engine works through Yaver's own gate, the same one as with every other provider.
+        from .yaver_core_mcp import YaverCoreMcpServer
+        self.motor = None
+        self.events._gateAsks.connect(self.events.approvalRequired.emit, Qt.ConnectionType.QueuedConnection)
+        self.events._gateAnswered.connect(self.events.approvalResolved.emit, Qt.ConnectionType.QueuedConnection)
+        self.events._gateRan.connect(self.events.toolExecuted.emit, Qt.ConnectionType.QueuedConnection)
+        self.events._statusQueued.connect(self.events.statusChanged.emit, Qt.ConnectionType.QueuedConnection)
+        self.mcp = YaverCoreMcpServer(
+            agent_service, on_approval_required=self.events._gateAsks.emit, on_approval_resolved=self.events._gateAnswered.emit,
+            on_tool_executed=self._on_gate_tool, on_status_changed=self.events._statusQueued.emit, on_operation_log=on_operation_log)
         self.bind_provider(provider)
 
     def bind_provider(self, provider) -> None:
@@ -857,6 +871,35 @@ class CodexAppServerRuntime(AgentRuntime):
                 provider.set_dynamic_tool_handler(self._on_tool_call_request)
             if hasattr(provider, "toolActivity"):
                 provider.toolActivity.connect(self._on_provider_tool_activity)
+
+    def _on_gate_tool(self, rec: RuntimeToolRecord) -> None:
+        with self._lock:
+            if not self._active:
+                return
+            self._turn_records.append(rec)
+        self.events._gateRan.emit(rec)
+
+    def _motor_first(self, request: RuntimeTurnRequest, send: Callable[[], None]) -> None:
+        """The control engine gets work on the screen first; the provider gets the turn if something is left to do."""
+        from ..motor.pilot import pilot_for
+        token = self.mcp.configure_turn(
+            mode=request.mode, conversation_id=request.conversation_id, turn_id=request.turn_id,
+            workspace_root=request.workspace_root or getattr(self._agent, "workspace_root", ""), allow_web_tools=request.allow_web_search,
+            allow_browser_tools=request.allow_browser_tools, allow_dynamic_tools=request.allow_dynamic_tools,
+            allow_screen_tools=request.allow_screen_tools, allow_approved_low_medium=request.allow_approved_low_medium,
+            scope=request.scope, user_query=self._active_turn_query, provider_name="codex")
+        if (pilot := pilot_for(self, request, token)) is None:
+            self.mcp.cancel_active("")
+            send()
+            return
+        if self.motor is None:
+            from ..motor.host import Host
+            self.motor = Host()
+
+        def go_on() -> None:
+            self.mcp.cancel_active("")  # from here on Codex has its own gate
+            send()
+        self.motor.take(self._provider, pilot, request.model, go_on)
 
     @property
     def active(self) -> bool:
@@ -890,7 +933,7 @@ class CodexAppServerRuntime(AgentRuntime):
     @property
     def turn_verified_actions(self) -> list[dict[str, Any]]:
         with self._lock:
-            return list(self._turn_verified_actions)
+            return [*self.mcp.turn_verified_actions, *self._turn_verified_actions]
 
     def completion_audit(self) -> dict[str, Any]:
         with self._lock:
@@ -899,7 +942,7 @@ class CodexAppServerRuntime(AgentRuntime):
     @property
     def turn_active_target(self) -> dict[str, Any]:
         with self._lock:
-            return dict(self._turn_active_target)
+            return dict(self._turn_active_target) or dict(self.mcp.turn_active_target)
 
     def clear_turn_telemetry(self) -> None:
         with self._lock:
@@ -918,7 +961,7 @@ class CodexAppServerRuntime(AgentRuntime):
     @property
     def pending_approvals(self) -> list[PendingToolApproval]:
         with self._lock:
-            return [a for a in self._pending_approvals.values() if not a.resolved]
+            return [a for a in self._pending_approvals.values() if not a.resolved] + self.mcp.pending_approvals
 
     def start_turn(self, request: RuntimeTurnRequest) -> bool:
         """Send one user turn through native Codex app-server with dynamicTools."""
@@ -1052,13 +1095,21 @@ class CodexAppServerRuntime(AgentRuntime):
         }
         if not has_varkw:
             kwargs = {k: v for k, v in kwargs.items() if k in accepted}
-        send_fn(request.user_text, request.model, **kwargs)
+        from ..motor.pilot import left_note
+
+        def send() -> None:
+            told = [left_note(self._agent, request), self.motor.missed(request.conversation_id) if self.motor else ""]
+            if "turn_context" in kwargs:
+                kwargs["turn_context"] = "\n".join(filter(None, [turn_ctx, *told]))
+            send_fn(request.user_text, request.model, **kwargs)
+        self._motor_first(request, send)
         return True
 
     def notify_turn_finished(
         self, status: str, *, records=None, query=None, duration_ms=None, usage_metrics=None
     ) -> dict | None:
         """Called by Controller when CodexProvider emits `completed`."""
+        self.mcp.cancel_active("Tur sonlandı.")
         with self._lock:
             cid = self._active_conversation_id
             self._active = False
@@ -1130,11 +1181,15 @@ class CodexAppServerRuntime(AgentRuntime):
             self._active = False
             self._cancel_running_handles_locked()
             self._revoke_all_pending_locked(msg, reply_provider=True)
+        self.mcp.cancel_active(msg)
+        if self.motor is not None and self.motor.cancel():
+            return
         if self._provider is not None and getattr(self._provider, "busy", False):
             self._provider.cancel()
 
     def on_mode_changed(self, mode: Mode) -> None:
         """Revoke pending approvals immediately on mode change (especially Root -> Advice downgrade)."""
+        self.mcp.on_mode_changed(mode)
         with self._lock:
             prev = self._active_mode
             self._active_mode = mode
@@ -1154,6 +1209,9 @@ class CodexAppServerRuntime(AgentRuntime):
     def on_conversation_changed(self, conversation_id: str) -> None:
         """Isolate threads and immediately revoke any pending approvals from the previous conversation."""
         cid = str(conversation_id or "").strip()
+        self.mcp.on_conversation_changed(cid)
+        if self.motor is not None:
+            self.motor.cancel()
         with self._lock:
             if cid != self._active_conversation_id:
                 self._active_conversation_id = cid
@@ -1170,6 +1228,8 @@ class CodexAppServerRuntime(AgentRuntime):
 
     def approve_pending(self, approval_id: str = "") -> bool:
         """Authorize a single digest-bound pending tool call and execute it on the worker pool."""
+        if any(a.approval_id == approval_id or not approval_id for a in self.mcp.pending_approvals):
+            return self.mcp.approve_pending(approval_id)
         with self._lock:
             approval = self._select_pending_locked(approval_id)
             if approval is None or approval.resolved:
@@ -1226,6 +1286,8 @@ class CodexAppServerRuntime(AgentRuntime):
 
     def reject_pending(self, approval_id: str = "", reason: str = "") -> bool:
         """Deny a pending tool approval and inform Codex so it can continue gracefully."""
+        if any(a.approval_id == approval_id or not approval_id for a in self.mcp.pending_approvals):
+            return self.mcp.reject_pending(approval_id, reason=reason)
         with self._lock:
             approval = self._select_pending_locked(approval_id)
             if approval is None or approval.resolved:
@@ -1242,7 +1304,7 @@ class CodexAppServerRuntime(AgentRuntime):
             stale = [a for a in self._pending_approvals.values() if not a.resolved]
             for approval in stale:
                 self._resolve_denial_locked(approval, reason, withdrawn=True)
-        return len(stale)
+        return len(stale) + sum(bool(self.mcp.reject_pending(a.approval_id, reason=reason)) for a in self.mcp.pending_approvals)
 
     def close(self) -> None:
         self.cancel_turn()
@@ -1787,6 +1849,7 @@ class CodexAppServerRuntime(AgentRuntime):
     def _deliver_tool_reply(self, req_id: Any, ok: bool, content_items: list[dict[str, Any]], token: int, rec: Any) -> None:
         """GUI-thread delivery of DynamicToolCallResponse back to CodexProvider."""
         with self._lock:
+            self._agent.gate_calls = getattr(self._agent, "gate_calls", 0) + 1
             late = not self._active or self._turn_token != token
             if not late and isinstance(rec, RuntimeToolRecord):
                 self._turn_records.append(rec)

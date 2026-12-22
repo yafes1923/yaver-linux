@@ -90,7 +90,7 @@ class GateDesk:
         return Reading(int(window["window_id"]), app, str(window.get("title") or ""),
                        ((int(box["x"]) - left, int(box["y"]) - top, int(box["width"]), int(box["height"])),))
 
-    def glance(self, front: Reading, x: int, y: int, width: int) -> list[tuple]:
+    def glance(self, front: Reading, x: int, y: int, width: int, height: int = 48) -> list[tuple]:
         """The words around one point of the front window, under the same rules as a whole reading."""
         if not self.mcp.turn_open(self.token):
             return []
@@ -101,7 +101,7 @@ class GateDesk:
                         (front.lines[0][0] + left, front.lines[0][1] + top, *front.lines[0][2:])))}, (left, top))
             wide = max(120, width + 80)
             window, seen = self.backend.visible_lines(app_id=front.app, window_id=front.window, cancel_event=self.cancel,
-                                                      only=(x + left - wide // 2, y + top - 24, wide, 48))
+                                                      only=(x + left - wide // 2, y + top - height // 2, wide, height))
             if str(window.get("title") or "") != front.title:
                 return []
             self._check("\n".join(line[4] for line in seen))
@@ -136,6 +136,59 @@ class GateDesk:
     def _other_window(self) -> bool:
         now = (self.backend.focused_window(fresh=True) or {}).get("window") or {}
         return bool(self._front and now.get("window_id") and now.get("window_id") != self._front)
+
+    def show(self, at: tuple[int, int, int], text: str, seconds: float, app: str) -> tuple[bool, str]:
+        """A frame around that place with the sentence, until it was read or heard. Presses nothing and needs no shared screen."""
+        left, top = getattr(self.backend.portal_input, "_stream_position", None) or (0, 0)
+        x, y, width = at
+        width = max(28, width)
+        with self.backend.guiding(seconds, self._spoken):
+            return self._said(self._call("desktop.show_step", {
+                "message_tr": text[:240], "target_name": text[:60], "app_id": app,
+                "region": [max(0, x + left - width // 2 - 4), max(0, y + top - 15), width + 8, 30]}))
+
+    def label_at(self, now: Reading, x: int, y: int) -> str:
+        """The program's own name for what is at this point, from its accessibility tree."""
+        window = (self.backend.focused_window(fresh=True) or {}).get("window") or {}
+        box = window.get("bounds") or {}
+        if window.get("window_id") != now.window or not box:
+            return ""
+        left, top = getattr(self.backend.portal_input, "_stream_position", None) or (0, 0)
+        try:
+            return self.backend.atspi_bridge.label_at(now.app, str(window.get("title") or ""), x + left - box["x"], y + top - box["y"],
+                                                      cancel_event=self.cancel)
+        except Exception:
+            return ""  # no answer is no proof; the caller goes on with the other signs
+
+    def hint_at(self, now: Reading, x: int, y: int) -> str:
+        """The words that appear when the pointer rests there. Presses nothing."""
+        front = self.front()
+        if front.window != now.window:
+            return ""
+        before = {text for _x, _y, text, *_w in self.glance(front, x, y, 420, 150)}
+        if not self.act("desktop.hover", {"x": x, "y": y, "wait_ms": 750, "capture_change": False, "app_id": now.app, "window_id": now.window})[0]:
+            return ""
+        return " ".join(text for _x, _y, text, *_w in self.glance(front, x, y, 420, 150) if text not in before)[:160]
+
+    def _spoken(self) -> bool:
+        """The voice is still busy with it."""
+        return bool(getattr(self.backend, "speech_busy", lambda: False)())
+
+    def while_writing(self) -> None:
+        """The user went to Yaver's window in the middle of a tour, probably to say something: it waits and does not take the focus back."""
+        end = time.monotonic() + 45
+        while time.monotonic() < end and not self.stopped():
+            window = (self.backend.focused_window(fresh=True) or {}).get("window") or {}
+            if not _is_yaver(str(window.get("app_id") or window.get("wm_class") or "")):
+                return
+            self.cancel.wait(.15)
+
+    def rest(self, seconds: float) -> None:
+        started = time.monotonic()
+        while (spent := time.monotonic() - started) < seconds or (self._spoken() and spent < seconds + 25):
+            if self.stopped():
+                return
+            self.cancel.wait(.05)
 
     def windows(self) -> list[tuple[int, str, str]]:
         """The titles as every tool gives them: a tab outside the task is not named."""

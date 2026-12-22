@@ -561,6 +561,7 @@ class Controller(QObject):
         )
         self._controlReleased.connect(self._on_control_released)  # emitted by the KWin watcher thread
         self._agent.desktop_backend.on_guide = self._guideStep.emit
+        self._agent.desktop_backend.speech_busy = self._speech_busy
         self._guideStep.connect(self._show_guide_step)
         self._agent.control_presence.on_takeover = self._controlReleased.emit
         self._agent.control_presence.owner_is_talking = self._owner_is_talking
@@ -3534,7 +3535,7 @@ class Controller(QObject):
             and self.screenSharingAllowed
             and 'image' in model_info.get('inputModalities', [])
             and (self.screenActive or self._turn_expects_fresh_screen
-                 or screen_share_requested(self._turn_query) or bool(image_urls))
+                 or screen_share_requested(self._turn_query) or bool(image_urls) or self._live_tour(self._turn_query))
         )
         web_ok = not attachment_turn and not no_web_search(self._turn_query, explicit_only=use_native)
         browser_ok = True
@@ -9128,7 +9129,7 @@ class Controller(QObject):
                     and self._parked_checkpoint_id):
                 # "Önceki işine devam et" after another task was put in between.
                 self._active_checkpoint_id, self._parked_checkpoint_id = self._parked_checkpoint_id, ''
-            if is_continue_command(text) and getattr(self, "_active_checkpoint_id", ""):
+            if is_continue_command(text) and getattr(self, "_active_checkpoint_id", "") and not self._live_tour(text):
                 checkpoint = self._agent.task_context.get_checkpoint(self._active_checkpoint_id)
                 if checkpoint:
                     return bool(self.resumeTaskCheckpoint(checkpoint.get('checkpoint_id') or ''))
@@ -10638,6 +10639,14 @@ class Controller(QObject):
     def noteComposing(self, text: str) -> None:
         """The text in the chat box changed. Only the time is kept, never the text."""
         self._composing_at = time.monotonic() if text.strip() else float('-inf')
+
+    def _speech_busy(self) -> bool:
+        """Called from the control engine's thread: is an answer still being spoken?"""
+        return self._voice.speech_waiting
+
+    def _live_tour(self, text) -> bool:
+        from .motor.pilot import tour_for
+        return tour_for(self._agent, self._conversation_id, str(text or '')) is not None
 
     def _owner_is_talking(self) -> bool:
         """Called from tool threads: is the user in Yaver's window, writing or about to write?"""

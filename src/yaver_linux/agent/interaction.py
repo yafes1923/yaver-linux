@@ -314,6 +314,23 @@ class AtSpiBridge:
                 return {"x": x, "y": y, "width": w, "height": h}
         return None
 
+    def label_at(self, app_id: str, title: str, x: int, y: int, *, cancel_event=None) -> str:
+        """What the program itself calls the control at this point of its window: name, else description. "" when it does not say."""
+        from .portal_input import _dbus_uint32
+        app = self.find_application(app_id, cancel_event=cancel_event)
+        here = self.find_toplevel(app, title, cancel_event=cancel_event) if app else None
+        at, seen = (here["bus_name"], here["path"]) if here else ("", ""), set()
+        while at[1] and at not in seen and len(seen) < 12:
+            seen.add(at)
+            ok, val = self._call_qt(*at, "org.a11y.atspi.Component", "GetAccessibleAtPoint", [int(x), int(y), _dbus_uint32(1)], timeout_ms=300)
+            val = val[0] if ok and isinstance(val, (list, tuple)) and len(val) == 1 else val
+            if not ok or not isinstance(val, (list, tuple)) or len(val) != 2 or str(val[1]).endswith("/null"):
+                break
+            at = str(val[0]), str(val[1])
+        if not here or at == (here["bus_name"], here["path"]):
+            return ""
+        return next((" ".join(str(v).split())[:160] for v in (self._get_prop(*at, "org.a11y.atspi.Accessible", k) for k in ("Name", "Description")) if v), "")
+
     def list_applications(self, *, cancel_event=None) -> list[dict[str, str]]:
         refs = self._get_children("org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root")
         apps: list[dict[str, str]] = []

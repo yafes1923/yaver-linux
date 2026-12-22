@@ -13,6 +13,9 @@
     note "Konu 1: ..."       a fact to keep; the next screen replaces this one
     ask "Hangi bölüm?"       a question to the user
     say "Buldum, okuyorum."  a word in between; the work goes on
+    parts "A | B | C"        the sections of a live tour (tour.py), in order
+    part 2                   from here on the second one
+    show 14 "Burada ..."     frame that place, say the sentence, wait until it was heard; presses nothing
     done "Bitti."            the answer; ends the task
     pass                     not a task for the screen; ends the program
 
@@ -32,6 +35,7 @@ _KEY = re.compile(r"(?i)(?:(?:ctrl|control|alt|shift|super|meta)\s*\+\s*){0,3}(?
 GRAMMAR = r"""start: step (NL step)* NL?
 step: "click " (target | POINT " " STRING) | "type " (target " ")? STRING | "key " KEY | "scroll " DIRECTION (" " NUMBER)? | "open " (URL | STRING)
     | "window " STRING | "wait " STRING (" " NUMBER)? | "need " STRING | "look" | "pass" | "note " STRING | "say " STRING | "ask " STRING | "done " STRING
+    | "parts " STRING | "part " NUMBER | "show " (target | POINT) " " STRING
 target: NUMBER | STRING
 NL: "\n"
 NUMBER: /[0-9]{1,4}/
@@ -171,6 +175,25 @@ def parse_line(line: str) -> Step | None:
         if not text.strip():
             raise ProgramError("beklenecek yazı boş")
         return Step(verb, text.strip()[:200], amount=_number(after, 5, .2, 20) if verb == "wait" else 0)
+    if verb == "show":
+        target: int | str = ""
+        if m := re.match(r"\[?(\d{1,4})\]?\s+(?=\")|(@\d{1,4},\d{1,4})\s+(?=\")", rest):
+            target, rest = int(m.group(1)) if m.group(1) else m.group(2), rest[m.end():]
+        text, after = _quoted(rest)
+        if target == "":
+            target, (text, after) = text.strip()[:200], _quoted(after)
+        _nothing_after(after)
+        if not target or not text.strip():
+            raise ProgramError('show 14 "ne işe yaradığı"')
+        return Step(verb, target, " ".join(text.split())[:600])
+    if verb == "part":
+        if not re.fullmatch(r"\d{1,2}", rest):
+            raise ProgramError("part ve bölüm numarası")
+        return Step(verb, int(rest))
+    if verb == "parts":
+        text, after = _quoted(rest)
+        _nothing_after(after)
+        return Step(verb, text=text[:MAX_TEXT])
     if verb in ("look", "pass"):
         _nothing_after(rest)
         return Step(verb)
