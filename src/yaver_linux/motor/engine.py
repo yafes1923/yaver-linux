@@ -21,6 +21,7 @@ TOUR_ROUNDS = 40
 EASY_ROUNDS = 6  # a task that is longer than this is not an easy one
 # Things a page shows without words: the picture goes along at once instead of being asked for.
 _SEES_RE = re.compile(r"\b(?:simge|ikon|icon|logo|renk|resim|foto[ğg]raf|g[öo]rsel|grafik|[şs]ek(?:il|l)|k[ıi]rm[ıi]z[ıi]|ye[şs]il|mavi|sar[ıi]|turuncu|mor)\w*", re.I)
+_LOOKS_RE = re.compile(r"\b(?:g[öo]r[üu]nt[üu]|g[öo]r[üu]n[üu]m|tasar[ıi]m|harita|[çc]izim|video|d[üu]zen)\w*", re.I)  # words may not be enough
 _TOP_RE = re.compile(r"\b(?:[öo]nde(?:ki)?|a[çc][ıi]k\s+olan|bu\s+(?:sayfa|pencere|site|uygulama|program)|ekranda(?:ki)?)\b", re.I)
 _NOT_A_NAME = frozenset({"browser", "desktop", "linux", "application", "yerel", "yeni", "sayfa", "pencere"})
 REPEATS = 2  # the same failure this many times in a row: another round would not help
@@ -256,7 +257,7 @@ class Engine:
         result = self.result = Result("failed", "")
         note, last, same, picture = "", "", 0, None
         behind, spent = started, {}
-        trouble = False
+        trouble = unseen = False
         if reason := self.desk.stopped():
             result.status, result.text = "stopped", reason
             return result
@@ -281,10 +282,13 @@ class Engine:
                 result.status, result.text = "ask", why
                 break
             self.runner.look()
+            if unseen and len(self.runner.world.elements) < 8:
+                picture = self._picture()
+            unseen = False
             self.runner.picture = picture is not None
             self.brain.hard = trouble or result.rounds > EASY_ROUNDS or self.tour is not None  # what is told is worth the better model
             prompt = self._prompt(task, result.steps, note)
-            asked = time.monotonic()
+            asked, blind = time.monotonic(), not self.runner.world.elements
             try:
                 out = self.runner.run(self._steps(prompt, picture))
             except BrainError as exc:
@@ -316,7 +320,10 @@ class Engine:
             if same >= REPEATS:
                 result.text = f"Aynı engel tekrarlandı: {note}"
                 break
-            # Words first, the picture only when they were not enough.
+            # Words first, the picture only when they were not enough. A look asked for before any screen was shown is answered with
+            # the words of the window that came up; the model may still ask again.
+            if blind and out.look and not (trouble or sees or self.tour or _LOOKS_RE.search(task)):
+                unseen, out.look = True, False
             picture = self._picture() if (self.tour is not None or out.look or trouble or (sees and (out.acted or note) and not out.pointed)) and not self.runner.refusals else None
         else:
             result.text = "Görev bu kadar turda bitmedi."

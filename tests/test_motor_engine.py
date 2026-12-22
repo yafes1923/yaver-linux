@@ -56,6 +56,16 @@ class EngineTest(unittest.TestCase):
             engine.run("Donanım bölümünü aç")
         self.assertIn("yapılmış olabilir", engine.result.steps[0])
 
+    def test_a_look_asked_before_any_screen_was_shown_gets_the_words_first(self):
+        full = page("Forum", *((100, 100 + 40 * i, f"Bölüm {i}") for i in range(9)))
+        for start, came_up, task, wanted in ((page(""), full, "Kaç bölüm var", 0), (page(""), HOME, "Kaç bölüm var", 1),
+                                             (page(""), full, "Ekran görüntüsünde ne görüyorsun", 1), (full, full, "Kaç bölüm var", 1)):
+            desk, taken = FakeDesk(start, {"alt+Tab": came_up}), []
+            desk.picture = lambda: taken.append(1)
+            brain = FakeBrain("key alt+Tab\nlook\n", 'done "Dokuz."')
+            Engine(desk, brain).run(task)
+            self.assertEqual(len(taken), wanted, (start.title, len(came_up.lines), task))
+
     def test_the_last_pages_read_stay_with_the_model(self):
         pages = [page(f"Sayfa {i} | Forum", (100, 200, "İleri"), (100, 300, f"içerik {i}")) for i in range(6)]
         desk = FakeDesk(pages[0])
