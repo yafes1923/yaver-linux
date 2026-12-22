@@ -471,14 +471,54 @@ class DesktopBackendAdapter:
             if self._own_tab is not None:
                 self._own_tab.seen(wid, title)
 
-    _own_tab = None  # OwnTab, from the first page Yaver opens
+    _own_tab = None  # TaskTabs, from the first request that is authorized
+    _switching_tab = _reading_address = False
     close_tab_asked = False  # the user's current request asks for closing; set where the call is authorized
 
-    def page_opened(self, window_id, title: str) -> None:
-        from .tab_ownership import OwnTab
+    def task_request(self, request: str) -> None:
+        """The user's words the coming calls serve; a new request starts with no tabs of its own."""
+        from .tab_ownership import TaskTabs, asks_to_close
         if self._own_tab is None:
-            self._own_tab = OwnTab()
-        self._own_tab.opened(window_id, title)
+            self._own_tab = TaskTabs()
+        self._own_tab.begin(request)
+        self.close_tab_asked = asks_to_close(request)
+
+    def page_opened(self, window_id, title: str, host: str = "") -> None:
+        from .tab_ownership import TaskTabs
+        if self._own_tab is None:
+            self._own_tab = TaskTabs()
+        self._own_tab.page_opened(window_id, title, host)
+
+    def _outside_task(self, window: dict[str, Any] | None) -> bool:
+        """The front window shows a browser tab that is not part of the running request (see tab_ownership)."""
+        tabs = self._own_tab
+        if tabs is None or self._reading_address or not isinstance(window, dict):
+            return False
+        marker = getattr(self.portal_input, "presence_marker", None)
+        if not (isinstance(marker, ControlPresence) and marker.taken_over):
+            tabs.seen(window.get("window_id"), window.get("title"))  # a change while the user is at the keyboard is the user's
+        return tabs.outside(window, lambda: self._address_words(window))
+
+    def _address_words(self, window: dict[str, Any]) -> list[str]:
+        from .ocr import extract_text_from_png
+        bounds, top = window.get("bounds") or window.get("geometry") or {}, (getattr(self.portal_session, "_stream_position", None) or (0, 0))
+        self._reading_address = True
+        try:
+            frame = self._acquire_authorized_raw_frame(fresh=True)
+            if not frame.get("ok"):
+                return []
+            from PySide6.QtGui import QImage
+            image, size = QImage.fromData(frame["raw_bytes"]), frame.get("logical_size")
+            k = image.width() / size[0] if size else 1.0
+            box = [int((bounds["x"] - top[0]) * k), int((bounds["y"] - top[1]) * k),
+                   int((bounds["x"] - top[0] + bounds["width"]) * k), int((bounds["y"] - top[1] + 110) * k)]
+            box = [max(0, box[0]), max(0, box[1]), min(image.width(), box[2]), min(image.height(), box[3])]
+            found = extract_text_from_png(frame["raw_bytes"], crop_box=box, return_details=True)
+            return [str(i.get("text") or "") for i in (found.get("items") or [])]
+        except Exception:
+            return []  # not proven to belong to the task
+        finally:
+            self._reading_address = False
 
     def _closes_someone_elses_tab(self, key: str, app: str, window_id: int | None) -> str:
         from .tab_ownership import NOT_OURS_TR, closes, is_browser
@@ -1262,6 +1302,9 @@ class DesktopBackendAdapter:
                 if protected:
                     return {"ok": False, "verified": False, "blocked_by_policy": True,
                             "summary": "Hassas pencerenin içeriği okunmadı."}
+                if self._outside_task(win_info):
+                    from .tab_ownership import OUTSIDE_TR
+                    return {"ok": False, "verified": True, "outside_task": True, "error": OUTSIDE_TR, "summary": OUTSIDE_TR}
             if ok and has_accessibility:
                 data = _without_protected_accessibility_nodes(data)
                 self._remember_elements(str(data.get("snapshot_id") or ""), data.get("accessibility_tree"))
@@ -1720,6 +1763,9 @@ class DesktopBackendAdapter:
                         if sens_fw_cat == "financial_safety"
                         else "Kalıcı Güvenlik Anayasası: Odaktaki pencere parola/kimlik doğrulama penceresi olduğu için girdi engellendi."
                     )
+                if not self._switching_tab and self._outside_task(w):
+                    from .tab_ownership import OUTSIDE_TR
+                    return OUTSIDE_TR
                 focused_app = w_app or low_app
             else:
                 focused_app = ""
@@ -1973,6 +2019,13 @@ class DesktopBackendAdapter:
                         "öndeyken geçerli; dosya, önizleme ve diğer bağımsız adımlara devam edilebilir."
                     ),
                 }
+
+            if self._outside_task(w):
+                from .tab_ownership import OUTSIDE_TR
+                self.clear_raw_frame_cache()
+                return {"ok": False, "verified": True, "screen_verified": False, "is_stale": False, "captured_at": None,
+                        "frame_age_s": None, "outside_task": True, "safe_alternatives": ["desktop.open_url"],
+                        "error": OUTSIDE_TR, "summary": OUTSIDE_TR}
 
         if wait_ms and int(wait_ms) > 0:
             if not self._sleep_cancelable(min(3000, int(wait_ms)) / 1000.0, cancel_event):
@@ -4584,6 +4637,10 @@ class DesktopBackendAdapter:
                 "error": "Etkin kullanıcı onaylı KDE ekran paylaşımı oturumu yok; ekran değişimi izlenemedi.",
                 "summary": "Ekran değişimi beklenemedi: etkin KDE ekran paylaşımı yok.",
             }
+        if return_crop and self._own_tab is not None and self._outside_task(
+                (self.focused_window(cancel_event=cancel_event, fresh=True) or {}).get("window")):
+            from .tab_ownership import OUTSIDE_TR
+            return {"ok": False, "verified": True, "changed": False, "outside_task": True, "error": OUTSIDE_TR, "summary": OUTSIDE_TR}
         generation = getattr(portal, "generation", 0)
 
         def still_authorized():
@@ -5988,7 +6045,7 @@ class DesktopBackendAdapter:
                     "error": f"Tehlikeli sistem kısayolu ({key}) fiziksel klavye ile gönderilemez."}
         from .boundaries import enter_press
         from .clipboard import is_copy_key, is_paste_key
-        from .tab_ownership import closes
+        from .tab_ownership import closes, switches
         if is_paste_key(key) and self._copy_mark and time.monotonic() - self._copy_mark["at"] < 180.0 and not self.own_copy_ready():
             return {
                 "ok": False,
@@ -6020,13 +6077,17 @@ class DesktopBackendAdapter:
             else:
                 portal.send_shortcut(key, target_app=eff_app)
 
-        result = self._run_portal_input(
-            send, app_id=eff_app, window_id=window_id, cancel_event=cancel_event,
-            expected_title_contains=expected_title_contains, guard_tab_drift=guard_drift,
-            file_dialog=key.strip().casefold() in ("escape", "esc"),
-            precheck=(lambda: self._enter_would_submit(eff_app, window_id, cancel_event)) if enter_press(key) in ("plain", "shift")
-            else (lambda: self._closes_someone_elses_tab(key, eff_app, window_id)) if closes(key) else None,
-        )
+        self._switching_tab = switches(key)  # going back to the task's own tab must stay possible
+        try:
+            result = self._run_portal_input(
+                send, app_id=eff_app, window_id=window_id, cancel_event=cancel_event,
+                expected_title_contains=expected_title_contains, guard_tab_drift=guard_drift,
+                file_dialog=key.strip().casefold() in ("escape", "esc"),
+                precheck=(lambda: self._enter_would_submit(eff_app, window_id, cancel_event)) if enter_press(key) in ("plain", "shift")
+                else (lambda: self._closes_someone_elses_tab(key, eff_app, window_id)) if closes(key) else None,
+            )
+        finally:
+            self._switching_tab = False
         if isinstance(result, dict) and result.get("ok"):
             ours = bool(closes(key) and self._own_tab is not None and self._own_tab.owns(result.get("target_window") or {}))
             if self._own_tab is not None:

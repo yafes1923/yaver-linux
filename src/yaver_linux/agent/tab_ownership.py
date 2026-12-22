@@ -15,10 +15,18 @@ _SWITCHES_RE = re.compile(r"(?:ctrl\+(?:shift\+)?(?:tab|pageup|pagedown|prior|ne
 _ASKS_RE = re.compile(
     r"(?i)\b(?:sekme|tab|pencere|sayfa|taray[ıi]c[ıi]|browser|brave|firefox|chrom|site|video|forum|hepsini|bunu|onu|a[çc]t[ıi][ğg])\w*"
     r"[^.!?\n]{0,80}\bkapat(?!ma(?:\b|y[ıi]n|dan)|m[ıi]yor)\w*")
+# The user points at what is already open: then every tab may be the one that is meant.
+_NAMES_OPEN_RE = re.compile(
+    r"(?i)\bsekme|\btab(?:lar|da|daki|[ıi])?\b|\ba[çc][ıi]k\s+(?:olan\s+|duran\s+)?(?:sayfa|site|pencere|video|forum)|\b[öo]ndeki|\bekran(?!\s+kart)"
+    r"|\bbu\s+(?:sayfa|site|video|yaz[ıi])|\b(?:sayfa|site|video|forum)\w*\s+a[çc][ıi]k\b|\bbakt[ıi][ğg][ıi]m")
+_COUNT_RE = re.compile(r"^\(\d+\+?\)\s*")
+_HOST_RE = re.compile(r"(?i)^(?:https?://)?((?:[a-z0-9-]+\.)+[a-z]{2,}|localhost|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:[/?#]|$)")
 TAB_STRIP_PX = 46  # a click this close to the top edge of a browser window may switch or close a tab
 
 NOT_OURS_TR = ("Öndeki sekmeyi Yaver açmadı veya kimin açtığı belli değil; kapatılmadı. Kullanıcı kapatmanı istemediyse açık bırak "
                "ve görevi bitir.")
+OUTSIDE_TR = ("Önde bu göreve ait olmayan bir tarayıcı sekmesi var; içeriği okunmadı, görüntüsü alınmadı, girdi gönderilmedi. "
+              "Göreve devam edeceksen sayfasını `desktop_open_url` ile aç; iş bittiyse yanıtı ver.")
 CLOSED_TR = ("Yaver'in açtığı sekme kapandı (başlık değişti, doğrulandı). Şimdi önde kullanıcının kendi sayfası olabilir: istekte "
              "yoksa okuma, görüntüsünü alma; görev bittiyse yanıtı ver.")
 
@@ -77,3 +85,69 @@ class OwnTab:
 
     def owns(self, window: dict) -> bool:
         return self._at is not None and self._at == (window.get("window_id"), str(window.get("title") or "").strip())
+
+
+def names_open_tabs(request: str) -> bool:
+    return bool(_NAMES_OPEN_RE.search(str(request or "")))
+
+
+def host_in(lines: list[str]) -> str:
+    """The site in a browser's address bar, from the words read there."""
+    for line in lines:
+        if m := _HOST_RE.match(re.sub(r"\s+", "", line)):
+            return _site(m.group(1))
+    return ""
+
+
+def _site(host: str) -> str:
+    return str(host or "").casefold().removeprefix("www.").removeprefix("m.")
+
+
+def switches(key: str) -> bool:
+    return bool(_SWITCHES_RE.fullmatch(canonical(key)))
+
+
+class TaskTabs(OwnTab):
+    """The tabs that belong to the running request. Once Yaver works on a page it opened, only those are looked at or typed into.
+
+    A tab belongs to it when its title was seen while it was provably Yaver's, or when its address bar shows a site Yaver
+    opened for this request. What cannot be shown to belong stays unread; the model is told how to go on."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._request: str | None = None
+        self._active = self._any = False
+        self._titles: set[tuple[int, str]] = set()
+        self._sites: set[str] = set()
+
+    def begin(self, request: str) -> None:
+        if request != self._request:
+            self._request, self._active, self._any = request, False, names_open_tabs(request)
+            self._titles.clear()
+            self._sites.clear()
+
+    def page_opened(self, window_id, title: str, host: str) -> None:
+        self.opened(window_id, title)
+        self._active = True
+        self._sites.add(_site(host))
+        self._note()
+
+    def _note(self) -> None:
+        if self._at is not None:
+            self._titles.add((self._at[0], _COUNT_RE.sub("", self._at[1])))
+
+    def seen(self, window_id, title: str) -> None:
+        super().seen(window_id, title)
+        self._note()
+
+    def outside(self, window: dict, read_address) -> bool:
+        """read_address: gives the words of the window's address bar, read on this computer only."""
+        if not self._active or self._any or not is_browser(window):
+            return False
+        at = (window.get("window_id"), _COUNT_RE.sub("", str(window.get("title") or "").strip()))
+        if at in self._titles:
+            return False
+        if host_in(read_address()) in self._sites:
+            self._titles.add(at)
+            return False
+        return True

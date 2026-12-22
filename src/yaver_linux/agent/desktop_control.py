@@ -2049,7 +2049,8 @@ class DesktopControlService:
         fg_info = self._ensure_opened_window_foreground(matching_window, handler_hints=url_hints, cancel_event=cancel_event)
         if hasattr(self.desktop_backend, "page_opened"):  # not proven to be in front: no tab counts as Yaver's
             self.desktop_backend.page_opened(
-                matching_window.get("window_id") if window_verified and fg_info.get("focus_verified") else None, matching_title)
+                matching_window.get("window_id") if window_verified and fg_info.get("focus_verified") else None,
+                matching_title, parsed.netloc.rpartition("@")[2].partition(":")[0])
         return {
             "ok": True,
             "verified": bool(window_verified),

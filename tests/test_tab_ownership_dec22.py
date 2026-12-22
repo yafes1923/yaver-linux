@@ -84,5 +84,78 @@ class Own(unittest.TestCase):
             self.assertFalse(t.asks_to_close(q), q)
 
 
+class Scope(unittest.TestCase):
+    """What is not shown to belong to the request is neither read nor typed into."""
+
+    def setUp(self):
+        self.now, self.address = 100.0, []
+        p = mock.patch.object(t.time, "monotonic", side_effect=lambda: self.now)
+        p.start(); self.addCleanup(p.stop)
+        self.tabs = t.TaskTabs()
+        self.tabs.begin("Techolay'da Linux diye arat")
+
+    def outside(self, title, *address, wid=7, app="brave-browser"):
+        self.tabs.seen(wid, title)
+        self.read = mock.Mock(return_value=list(address))
+        return self.tabs.outside({"window_id": wid, "title": title, "app_id": app}, self.read)
+
+    def test_nothing_is_withheld_before_yaver_opened_a_page_or_outside_browsers(self):
+        self.assertFalse(self.outside(CHAT))
+        self.tabs.page_opened(7, PAGE, "techolay.net")
+        self.assertFalse(self.outside("not.txt - Kate", app="org.kde.kate"))
+
+    def test_the_tab_behind_is_withheld_and_the_own_one_costs_no_reading(self):
+        self.tabs.page_opened(7, PAGE, "www.techolay.net")
+        self.assertFalse(self.outside(PAGE))
+        self.read.assert_not_called()
+        self.tabs.acted({"window_id": 7, "bounds": {"y": 0}}, key="ctrl+w")
+        self.assertTrue(self.outside(CHAT, "chatgpt.com/c/123"))
+        self.assertTrue(self.outside(CHAT))  # an address that cannot be read proves nothing
+        self.assertFalse(self.outside("(3) " + PAGE))
+
+    def test_a_late_title_of_the_same_site_belongs_and_another_site_does_not(self):
+        self.tabs.page_opened(7, PAGE, "techolay.net")
+        self.now += 60
+        self.assertFalse(self.outside("Konu 5 - Brave", "techolay.net/sosyal/konu/5"))
+        self.assertTrue(self.outside("Konu 6 - Brave", "techolay.net.kotu.org/sosyal"))
+
+    def test_the_users_words_about_open_tabs_and_a_new_request_lift_it(self):
+        self.tabs.begin("Açık olan sekmelerimi özetle")
+        self.tabs.page_opened(7, PAGE, "techolay.net")
+        self.assertFalse(self.outside(CHAT))
+        self.tabs.begin("Linux ara")
+        self.tabs.page_opened(7, PAGE, "techolay.net")
+        self.now += 60
+        self.assertTrue(self.outside(CHAT))
+        self.tabs.begin("Ne görüyorsun?")
+        self.assertFalse(self.outside(CHAT))
+
+
+class Withheld(unittest.TestCase):
+    """The same answer from every way of looking and typing."""
+
+    def test_capture_state_and_input(self):
+        cls = next(c for c in vars(backend_module).values() if isinstance(c, type) and hasattr(c, "_outside_task"))
+        b = cls.__new__(cls)
+        window = {"window_id": 7, "title": CHAT, "app_id": "brave-browser", "bounds": {}}
+        b._last_observed_window_title = {}
+        b._screen_allowed = b._input_allowed = None
+        b.portal_session, b.portal_input = mock.Mock(active=True), None
+        b.clear_raw_frame_cache = mock.Mock()
+        b.focused_window = lambda **k: {"ok": True, "window": dict(window)}
+        b._address_words = lambda w: ["chatgpt.com/c/1"]
+        b._call_mcp_json = lambda *a, **k: (True, {"window_context": dict(window), "accessibility_tree": [{"name": "gizli"}]})
+        b.task_request("Linux ara")
+        b.page_opened(None, "", "techolay.net")
+        for got in (b._acquire_authorized_raw_frame(fresh=True), b.get_app_state(app_name="brave-browser", window_id=7),
+                    b.wait_for_screen_change()):
+            self.assertEqual((got["ok"], got.get("error")), (False, t.OUTSIDE_TR))
+            self.assertNotIn("gizli", str(got))
+        with mock.patch("yaver_linux.agent.portal_input.detect_active_fullscreen_game", return_value=""):
+            self.assertEqual(b._guard_input_target(app_id="brave-browser"), t.OUTSIDE_TR)
+            b._switching_tab = True
+            self.assertIsNone(b._guard_input_target(app_id="brave-browser"))
+
+
 if __name__ == "__main__":
     unittest.main()
