@@ -132,7 +132,7 @@ class PrivateBusTests(unittest.TestCase):
         session.request = lambda mode, gesture, monitor_name="": asked.append((mode, monitor_name))
         session._requested_mode, session._selected_monitor = Mode.ROOT, "HDMI-A-1"
         for expected in (1, 1):  # a backend that keeps crashing is not asked again and again
-            session.active, session.locked = True, False
+            session.active, session.locked, session.control_active = True, False, True
             transport._backend_owner = screen_restore.portal_backend_owner(self.client)
             first.unregisterService(self.NAME)
             QTest.qWait(1000)

@@ -4370,7 +4370,12 @@ class DesktopBackendAdapter:
         editor = bool(EDITOR_PAGE_RE.search(str(window.get("title") or "")))
         if capability == "desktop.press_key":
             press = enter_press(params.get("key") or params.get("keys"))
-            space = re.sub(r"\s+", "", str(params.get("key") or params.get("keys") or " ").casefold()).split("+")[-1] in ("space", "boşluk", "")
+            keys = re.sub(r"\s+", "", str(params.get("key") or params.get("keys") or " ").casefold()).split("+")
+            space = keys[-1] in ("space", "boşluk", "")
+            # "Gönder (Alt+S)": a page gives its buttons keys of their own. Alt+D, E and F belong to the browser.
+            if set(keys[:-1]) in ({"alt"}, {"alt", "shift"}) and re.fullmatch(r"[^\W_]", keys[-1]) and (len(keys) > 2 or keys[-1] not in "def"):
+                there = self._written_there(window)
+                return {"label": "", "editor": False, **there, "button": f"Sayfanın {'+'.join(keys).title()} kısayolu"} if there["typed"] else {}
             if self._tabbed and self._tabbed == window.get("window_id") and (
                     space or press in ("plain", "shift") and self._wrote_in != window.get("window_id")):  # after typing `_enter_would_submit` decides
                 return {"label": "Klavyeyle seçilen düğme", "editor": True, "unreadable": True}  # Tab chose it, and nobody read what it is
@@ -4391,7 +4396,9 @@ class DesktopBackendAdapter:
             found = self.click_target(params)
             if "error" in found:  # the text may still appear before the click: judge it by the name that will be pressed
                 return {"label": str(params["target_text"]), "editor": editor, **self._written_there(window), "button": str(params["target_text"])}
-            params = found
+            seen = self.read_click_target(capability, {k: v for k, v in found.items() if k != "target_text"})
+            self._judged = str(params["target_text"]), str(seen.get("button") or seen.get("label") or "")
+            return seen
         frame = self._acquire_authorized_raw_frame(fresh=True)
         image = QImage.fromData(frame["raw_bytes"]) if frame.get("ok") else QImage()
         size = frame.get("logical_size")
@@ -4420,6 +4427,7 @@ class DesktopBackendAdapter:
                 **self._question_around(frame["raw_bytes"], items, label, lx, ly, sx, sy, x0, y0)}
 
     _hint_read: tuple = (0, 0, 0, "", 0.0)
+    _judged: tuple[str, str] = ("", "")  # the text a click asks for -> the whole name of the button the gate has judged for it
 
     def note_hint(self, window_id: int, x: int, y: int, name: str) -> None:
         """The words that appeared when the host rested the pointer on a sign."""
@@ -4465,7 +4473,9 @@ class DesktopBackendAdapter:
                 if looks_pressable(part, place):
                     return text
                 running = len(text.split()) > 4 or len(text) > 40 or text[-1:] in (":", "?")
-                own = " ".join(text.casefold().split()) in " ".join(written.casefold().split())
+                part_of = " ".join(text.casefold().split())  # "Ekle" inside "Eklenti" is a button; a wrapped line of ours is long
+                own = part_of in {" ".join(t.casefold().split()) for t in written.splitlines()} or len(part_of) >= 10 and part_of in " ".join(
+                    written.casefold().split())
                 return "" if not bare or running or own or belongs_to_form(part, place) else text
         return (named() or "Yazısız simge") if bare and sign_at(part, int(x) - left, int(y) - top) else ""
 
@@ -5003,14 +5013,15 @@ class DesktopBackendAdapter:
         if p.get("target_text") and "error" not in p:
             # The permission was given for this name. If the text appeared only now, or is part of another button's name
             # ("Gönderi" on "Gönder"), what is there must not be a button that sends, buys or deletes under another name.
-            from .effect import press_boundary
+            from .effect import other_button, press_boundary
             name = str(p["target_text"])
+            asked, judged = getattr(self, "_judged", ("", ""))
             try:
                 seen = self.read_click_target("desktop.click", {k: v for k, v in p.items() if k != "target_text"})
             except Exception:
                 seen = {"label": "", "editor": True, "unreadable": True}
-            if press_boundary({}, seen) is not None and press_boundary({}, {**seen, "label": name, "unreadable": False}) is None:
-                p = {"error": f"“{name}” yerinde başka iş yapan bir düğme var (“{seen.get('label') or 'okunamadı'}”); tıklanmadı. "
+            if press_boundary({}, seen) is not None and other_button(seen, judged if judged and asked == name else name):
+                p = {"error": f"“{name}” yerinde başka iş yapan bir düğme var (“{seen.get('button') or seen.get('label') or 'okunamadı'}”); tıklanmadı. "
                               "O düğmeye basmak istiyorsan ekrandaki tam adını target_text olarak ver."}
         if "error" in p:
             return {"ok": False, "verified": False, "error": p["error"], "summary": p["error"],

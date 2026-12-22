@@ -122,12 +122,26 @@ class SetupHelperTests(unittest.TestCase):
         return stage, Path(tempfile.mkdtemp(dir=self.tmp.name))
 
     OWNER, OTHER = "A" * 40, "B" * 40
+    offered = "0.5.0-1"
+
+    def test_an_older_package_is_not_even_published(self):
+        stage, repo = self._stage()
+        self.offered = "0.3.0-1"
+        with mock.patch.object(self.mod, "check_helper_repository"), self.assertRaisesRegex(Exception, "yeni değil"):
+            self.mod.import_helpers(str(stage), os.getuid(), repo_dir=repo, run=self._gpg(lambda _f: self.OWNER))
+        self.assertEqual(list(repo.iterdir()), [])
 
     def _gpg(self, keys, seen=None):
         """pacman-key accepts everything; gpg names the key of each file ("" = no good signature)."""
         def run(argv, **_):
             if seen is not None:
                 seen.append(argv)
+            if argv[:2] == ["/usr/bin/pacman", "-Q"]:
+                return _completed(0, "yaver-linux-helpers 0.4.0-1")
+            if argv[:2] == ["/usr/bin/pacman", "-Qp"]:
+                return _completed(0, f"yaver-linux-helpers {self.offered}")
+            if argv[0] == "/usr/bin/vercmp":
+                return _completed(0, "1" if argv[1] > argv[2] else "-1")
             if argv[0] != "/usr/bin/gpg":
                 return _completed()
             key = keys(Path(argv[-1]))
@@ -140,7 +154,7 @@ class SetupHelperTests(unittest.TestCase):
         with mock.patch.object(self.mod, "check_helper_repository"):
             self.mod.import_helpers(str(stage), os.getuid(), repo_dir=repo,
                                     run=self._gpg(lambda _f: self.OWNER, checked))
-        checked = [a for a in checked if a[0] != "/usr/bin/gpg"]
+        checked = [a for a in checked if a[0] == "/usr/bin/pacman-key"]
         self.assertEqual(len(checked), 3)
         self.assertTrue(all(a[:2] == ["/usr/bin/pacman-key", "--verify"] and str(stage) not in a[2] for a in checked))
         self.assertFalse((repo / "apply-signed-helpers.sh").exists())

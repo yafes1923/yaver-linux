@@ -48,8 +48,8 @@ def refuse_older(package: str, *, run=_run) -> None:
     installed = run(["/usr/bin/pacman", "-Q", YAVER_HELPER_PACKAGE], timeout=20)
     if installed.returncode != 0:
         return  # the first one
-    offered = run(["/usr/bin/pacman", "-Sp", "--print-format", "%v", package], timeout=60)
-    new, old = offered.stdout.strip(), (installed.stdout.split() or [""])[-1]
+    offered = run(["/usr/bin/pacman", "-Qp", package] if package.startswith("/") else ["/usr/bin/pacman", "-Sp", "--print-format", "%v", package], timeout=60)
+    new, old = (offered.stdout.split() or [""])[-1], (installed.stdout.split() or [""])[-1]
     order = run(["/usr/bin/vercmp", new, old], timeout=20).stdout.strip() if offered.returncode == 0 and new and old else ""
     if order not in ("0", "1"):
         raise SetupError(f"Depodaki yardımcı sürümü ({new or 'okunamadı'}) kurulu olandan ({old or 'okunamadı'}) yeni değil; kurulmadı.")
@@ -130,6 +130,9 @@ def import_helpers(stage: str, uid: int, *, run=_run, repo_dir: Path = YAVER_HEL
             if signed_by(staged / f"{name}.sig", staged / name, run=run) != owner:
                 raise SetupError(f"{name} yayındaki depoyu imzalayan anahtarla imzalanmamış; hiçbir dosya değiştirilmedi. "
                                  "Anahtarı bilerek değiştirdiyseniz: docs/YETKILI_YARDIMCILAR.md")
+        for name in payload:
+            if ".pkg.tar." in name:
+                refuse_older(str(staged / name), run=run)  # before it is published: a later "pacman -S" would take it
         for name in names:
             if name.endswith(".sig") and name[:-4] not in payload:
                 continue

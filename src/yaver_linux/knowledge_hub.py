@@ -1729,6 +1729,12 @@ def _extract_snippet(text: str, query: str, max_len: int = 260) -> str:
     return mask_secrets(excerpt)
 
 
+def forget_exclusions(conn, folder: str) -> None:
+    """What the owner took out of this folder. Not by LIKE: "_" in a name would also mean the folder beside it."""
+    inside = folder.rstrip("/") + "/"
+    conn.execute("DELETE FROM excluded_documents WHERE file_path = ? OR substr(file_path, 1, ?) = ?", (folder, len(inside), inside))
+
+
 @dataclass
 class IndexSyncReport:
     root_path: str
@@ -2404,10 +2410,7 @@ class KnowledgeHub:
                     for d in docs:
                         self._delete_document_locked(int(d["id"]), str(d["file_path"]))
                         removed_docs += 1
-                    self._conn.execute(
-                        "DELETE FROM excluded_documents WHERE file_path = ? OR file_path LIKE ?",
-                        (root_prefix, root_prefix.rstrip("/") + "/%"),
-                    )
+                    forget_exclusions(self._conn, root_prefix)
                     self._conn.execute("DELETE FROM indexed_roots WHERE id = ?", (root["id"],))
             self._tighten_sidecar_permissions()
         return removed_docs

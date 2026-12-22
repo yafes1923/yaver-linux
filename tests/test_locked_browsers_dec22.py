@@ -1,4 +1,5 @@
 """kur.sh puts a downloaded browser in place only when it matches the recorded digest (synthetic folders, no network)."""
+import shutil
 import json
 from pathlib import Path
 import sys
@@ -33,10 +34,13 @@ class LockedBrowserTests(unittest.TestCase):
 
     def test_matching_folders_are_placed_and_existing_ones_kept(self):
         (self.new / "chromium-1/INSTALLATION_COMPLETE").touch()
-        (self.to / "ffmpeg-1").mkdir(parents=True)
+        (self.to / "ffmpeg-1").mkdir(parents=True)  # half a download
+        shutil.copytree(self.new / "chromium-1", self.to / "chromium-1")
+        kept = (self.to / "chromium-1").stat().st_ino
         self.assertEqual(self.place(), 0)
+        self.assertEqual((self.to / "chromium-1").stat().st_ino, kept)
         self.assertEqual((self.to / "chromium-1/bin/program").read_text(), "chromium-1")
-        self.assertEqual(list((self.to / "ffmpeg-1").iterdir()), [])
+        self.assertEqual((self.to / "ffmpeg-1/bin/program").read_text(), "ffmpeg-1")
         self.assertTrue((self.to / ".links/abc").is_file())
 
     def test_any_difference_places_nothing(self):

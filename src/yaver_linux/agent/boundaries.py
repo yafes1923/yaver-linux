@@ -544,11 +544,13 @@ def _seen_boundary(seen: dict[str, Any], now: str) -> Boundary | None:
     found = _typed_boundary(seen, now)
     if found is not None:
         return found
-    if seen.get("editor") and (seen.get("unreadable") or _EDITOR_SUBMIT_RE.search(label)) or _SEND_BUTTON_RE.fullmatch(label) or (
+    button = seen.get("button") if isinstance(seen.get("button"), str) else ""
+    if seen.get("editor") and (seen.get("unreadable") or _EDITOR_SUBMIT_RE.search(label)) or (
+            seen.get("typed") and _EDITOR_SUBMIT_RE.search(visible_text(button))) or _SEND_BUTTON_RE.fullmatch(label) or (
             not seen.get("local") and PUBLISH_TEXT_RE.search(label)):
         from .policy import is_publication, user_explicitly_authorized_social_action
 
-        step = {"purpose": label}
+        step = {"purpose": visible_text(button) or label}
         if not seen.get("editor") and not is_publication(step, now) and user_explicitly_authorized_social_action(now, "desktop.click", step):
             return None
         return Boundary("publish", f"“{label or 'Bu düğme'}” içeriği dışarı gönderir veya yayımlar; onayın gerekiyor.")

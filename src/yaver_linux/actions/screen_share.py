@@ -533,6 +533,7 @@ class ScreenShareSession(PortalSession):
         self.observation_only = True
         self.unified_session = False
         self.control_revoked = False
+        self._mode_again = Mode.ADVICE
         self._requested_mode = Mode.ADVICE
         self._selected_monitor = ''
         self._live_stream = None
@@ -616,7 +617,9 @@ class ScreenShareSession(PortalSession):
         """End the dead session and, once, take it up again with the permission the owner saved. Without one nothing is asked here."""
         if not (self.active or self.pending):
             return
-        mode, monitor, now = self._requested_mode, self._selected_monitor, time.monotonic()
+        # The owner may have gone over to "Sadece Öneri" since: then only watching is taken up again.
+        mode = self._requested_mode if self.control_active else Mode.ADVICE
+        monitor, now = self._selected_monitor, time.monotonic()
         again = (self.active and not self.locked and not self.control_revoked and now - self._restored_at > 60
                  and self.has_saved_restore_token(mode))
         self.stop()
@@ -624,13 +627,13 @@ class ScreenShareSession(PortalSession):
         self.changed.emit()
         logger.warning('KDE portal arka ucu yeniden başladı; ekran oturumu kapatıldı (yeniden bağlanma: %s).', again)
         if again:
-            self._restored_at, epoch = now, self.generation
-            QTimer.singleShot(800, lambda: self._take_up_again(epoch, mode, monitor))
+            self._restored_at, self._mode_again, epoch = now, mode, self.generation
+            QTimer.singleShot(800, lambda: self._take_up_again(epoch, monitor))
 
-    def _take_up_again(self, epoch, mode, monitor):
+    def _take_up_again(self, epoch, monitor):
         if self.generation == epoch and not (self.active or self.pending or self.control_revoked):
             try:
-                self.request(mode, True, monitor_name=monitor)
+                self.request(self._mode_again, True, monitor_name=monitor)
             except PolicyError as exc:
                 logger.warning('Ekran oturumu yeniden açılamadı: %s', exc)
 
@@ -1005,6 +1008,7 @@ class ScreenShareSession(PortalSession):
         self.control_active = False
         self.control_devices = 0
         self.observation_only = True
+        self._mode_again = Mode.ADVICE
         if user_initiated:
             self.control_revoked = True
         if self.active:

@@ -70,12 +70,32 @@ _VERB_ENDING = (r"(?:y?[iu](?:p|n(?:[iu]z)?|ver\w*|r|yor\w*)|[ae]?r|s[ae]n\w*|y?
 _FILLER_RE = re.compile(r"degisiklik\w*|form\w*|hepsi\w*|tumu\w*|changes?|all|and|the|now|simdi|ve")
 
 
+_THEN_LEAVE_RE = re.compile(r"(?<=\w)\s+(?:ve|and)\s+(?:kapat|cik|close|exit|devam(?:\s+et)?|continue)$")
+_SAME_WORD = {"save": "kaydet", "apply": "uygula", "kaydet": "save", "uygula": "apply"}
+_DRAFT_RE = re.compile(r"(?<!\w)(?:taslak|taslag|draft)")
+# Somebody who asks to write a comment has not yet asked to post it: these verbs name the writing itself.
+_COMPOSING_RE = re.compile(r"(?:ekle|yaz|olustur|ac|hazirla|add|create|write|compose|comment|reply|cevapla|yanitla)$")
+_POST_RE = re.compile(r"(?<!\w)(?:konu|yorum|gonderi|ileti|mesaj|cevab|cevap|yanit|post|comment|repl(?:y|ies)|topic|thread|message|tweet)")
+
+
 def asked_for(name: str, instruction: str) -> bool:
     """The owner named this very button or its work ("kaydet" for “Değişiklikleri kaydet”), and did not forbid it."""
-    said = _plain(visible_text(instruction))
-    words = re.findall(r"[^\W\d_]{3,}", _plain(name))
+    said, called = _plain(visible_text(instruction)), _THEN_LEAVE_RE.sub("", _plain(name).strip())
+    if _DRAFT_RE.search(said) and not _DRAFT_RE.search(called) and not re.search(r"(?:kaydet|save)$", called):
+        return False
+    if _COMPOSING_RE.search(called) and _POST_RE.search(f"{called} {said}"):
+        from .policy import user_explicitly_authorized_social_action
+        return user_explicitly_authorized_social_action(instruction, "desktop.click", {"purpose": name})
+    return _named_in(called, said, instruction) or any(
+        _named_in(re.sub(rf"\b{a}\b", b, called), said, instruction) for a, b in _SAME_WORD.items() if re.search(rf"\b{a}\b", called))
+
+
+def _named_in(called: str, said: str, instruction: str) -> bool:
+    words = re.findall(r"[^\W\d_]{3,}", called)
     if not words or social_ban(instruction):
         return False
+    if words and words[0] in ("save", "apply", "kaydet", "uygula"):
+        words = [*words[1:], words[0]]
     *others, last = words  # in Turkish and on most buttons of two words the verb stands last
     root = re.sub(r"(?<=\w{4})[iu]n(?:[iu]z)?$", "", last)  # "Gönderin"
     root = re.escape(root[:-1]) + {"t": "[td]", "k": "[kg]"}.get(root[-1], re.escape(root[-1]))
@@ -102,3 +122,11 @@ def press_boundary(params: dict[str, Any], seen: dict[str, Any] | None, instruct
         return None
     what = "yazdığım kişisel bilgiyi" if effect.carries == "personal" else "sayfaya yazdığımı"
     return Boundary("hand_over", f"“{effect.name[:60] or 'Bu düğme'}” düğmesinin ne yaptığı belli değil; {what} gönderebilir. Basayım mı?")
+
+
+def other_button(seen: dict[str, Any], judged: str) -> bool:
+    """What stands there now is not the button that was judged under this name."""
+    real = visible_text(seen.get("button") if isinstance(seen.get("button"), str) and seen.get("button") else seen.get("label")).strip()
+    then = press_boundary({}, {**seen, "label": judged, "unreadable": False, **({"button": judged} if seen.get("button") else {})})
+    now = press_boundary({}, seen)
+    return then is None or now is not None and then.kind != now.kind or bool(real) and len(real.split()) != len(judged.split())

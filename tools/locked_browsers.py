@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import platform
 import shutil
+import time
 import sys
 
 RECORD = Path(__file__).resolve().parents[1] / "packaging" / "kilit" / "chromium.json"
@@ -47,6 +48,8 @@ def place(source: Path, target: Path, *, record: Path = RECORD, machine: str = p
     target.mkdir(parents=True, exist_ok=True)
     for folder in [*found, *(source / ".links").glob("*")]:
         to = target / folder.relative_to(source)
+        if folder.name in known and to.is_dir() and digest(to) != known[folder.name]:  # half a download, or changed since
+            to.rename(to.with_name(f".{to.name}.eski-{time.time_ns()}"))
         if not to.exists():
             to.parent.mkdir(exist_ok=True)
             shutil.move(folder, to)

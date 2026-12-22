@@ -105,4 +105,9 @@ def sign_at(picture, x: int, y: int) -> bool:
     if np.count_nonzero(ink.any(axis=0)) < 6 or np.count_nonzero(ink.any(axis=1)) < 6 or _tick_box(picture, x, y):
         return False
     around = field_at(picture, x, y)
-    return around is None or around[3] > 60 and around[2] > 480
+    if around is None or around[3] > 60 and around[2] > 480:
+        return True
+    # Inside a field the arrow of a list is flat; a paper plane or a tick stands as high as it is wide, and message boxes hold them.
+    fx, fy, fw, fh = around
+    ink = _ink(picture[max(fy + 4, y - 16):min(fy + fh - 4, y + 17), max(fx + 4, x - 16):min(fx + fw - 4, x + 17)])
+    return np.count_nonzero(ink.any(axis=0)) >= 12 and np.count_nonzero(ink.any(axis=1)) >= 12
