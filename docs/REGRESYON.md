@@ -136,3 +136,9 @@ ilk eyleme kadar 58 sn, son yanıt 79 sn. 305 ekran çağrısının 164'ü yaln�
 - İki model koşusu var; 30,4 sn'lik koşuda dört çağrı hata verdi (eski sekme başlığı, aşılan bekleme sınırı). İkisi düzeltildi,
   fakat Codex haftalık kotası bittiği için modelle yeniden ölçülemedi.
 - Son iki satır modelsiz ölçüldü: aynı araçlar açık Yaver'in içinden, gerçek tarayıcı ve yerel test forumunda çağrıldı.
+
+## 2026-12-22 — Sekme sınırı incelemesi, normal/minimal kurulum
+
+- Tam regresyon (`.dev/regresyon/20261222-kurulum`, `23b1d69`): 487 modül, 3978 test, 3973 geçti, 1 kaldı, 4 atlandı, 115 sn. Kalan test eski elle kurulumun üç komutunu bekliyordu; tek komuta göre güncellendi ve modülü 4/4 geçti. Tam paket bu test değişikliğinden sonra yeniden koşulmadı; ürün kodu aynı.
+- Bağımsız inceleme `9bfdfb1` için 5 yüksek, 7 orta bulgu verdi; `5b977f2` ile işlendi. Boş profilli gerçek tarayıcıda adres doğrulama, sekme şeridi, kapatma ve yabancı sekme reddi görüldü. Yan yana pencerenin boyanması yalnız otomatik testte sınandı.
+- Temiz kopyada gerçek kurulum: minimal 752 MB, normal 1,4 GB (modeller hariç). Piper sesi üst projede 11 Aralık'ta değiştiği için inmiyordu; sabit sürüme bağlandı. Minimal kurulumun gerçek penceresinde "Eksikleri kur" bütün standart parçaları kurdu.

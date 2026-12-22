@@ -34,11 +34,11 @@ class CommandPreviewTests(unittest.TestCase):
         self.assertEqual([b['text'] for b in visible if b['code']], ['uname -r'])
         self.assertEqual(len([b for b in message_display_blocks(message, True) if b['code']]), 2)
 
-    def test_setup_steps_expose_separate_copy_controls(self):
+    def test_setup_steps_expose_a_copy_control(self):
         from yaver_linux.audio.setup import SETUP_INSTRUCTIONS
 
         code = [block['text'] for block in message_display_blocks(SETUP_INSTRUCTIONS, False)
                 if block['code']]
-        self.assertEqual(len(code), 3)
+        # 2026-12-22: the installation prepares speech itself; one command is left instead of three.
+        self.assertEqual([command.strip() for command in code], ["./kur.sh --bilesen ses"])
         self.assertTrue(all(command_preview_allowed(command) for command in code))
-        self.assertTrue(all(command.startswith(".venv/bin/python ") for command in code))
