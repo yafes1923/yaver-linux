@@ -591,6 +591,14 @@ def _extract_entity_bigrams(raw_title):
     return bigrams
 
 
+# Closely related angles of the same day's marquee event (e.g. same-day decree / observance / incident) belong together.
+_THEMATIC_ANCHORS = (
+    re.compile(r'\b(?:valiler\s+kararnamesi|il\w*\s+valisi|yeni\s+valisi|vali\s+oldu|vali\s+atam\w*)\b'),
+    re.compile(r'\b(?:25\s+kasim|kadina\s+yonelik\s+siddet\w*)\b'),
+    re.compile(r'\b(?:helikopter\w*.*(?:sehit|kaza\w*|dus\w*)|(?:sehit|kaza\w*).*helikopter\w*|cougar.*helikopter|askeri\s+helikopter)\b'),
+)
+
+
 def _event_signature(obj):
     """Build normalized signature dict for either a raw feed row or a built ready-agenda item."""
     url = obj.get('url') or obj.get('id') or ''
@@ -602,13 +610,16 @@ def _event_signature(obj):
     # Also scan first sentence of body for entity bigrams (catches "Anthropic ... Claude Ship'i tanıttı")
     first_sent = body.split('.', 1)[0]
     bigrams |= _extract_entity_bigrams(first_sent)
+    full_fold = fold(title + ' ' + body)
     return {
         'ident': article_identity(url) if url else '',
         'title_fold': fold(title),
-        'full_fold': fold(title + ' ' + body),
         'title_terms': t_terms,
         'full_terms': full_terms,
         'bigrams': bigrams,
+        # Once for each article: every pair of them is compared.
+        'own_terms': full_terms - _GENERIC_ENTITY_WORDS,
+        'anchors': {i for i, anchor in enumerate(_THEMATIC_ANCHORS) if anchor.search(full_fold)},
     }
 
 
@@ -642,24 +653,12 @@ def events_overlap(obj_a, obj_b):
         if common_t >= 3 and (common_t / max(1, union_t) >= 0.34 or common_t / max(1, min_t) >= 0.55):
             return True
     # Full lead overlap for cross-outlet rewrites of the exact same story
-    fa, fb = sa['full_terms'] - _GENERIC_ENTITY_WORDS, sb['full_terms'] - _GENERIC_ENTITY_WORDS
+    fa, fb = sa['own_terms'], sb['own_terms']
     if fa and fb:
         common_f = len(fa & fb)
-        union_f = len(fa | fb)
-        if common_f >= 6 and common_f / max(1, union_f) >= 0.38:
+        if common_f >= 6 and common_f / max(1, len(fa | fb)) >= 0.38:
             return True
-    # Group closely related angles of the same day's marquee event (e.g. same-day decree / observance / incident)
-    _THEMATIC_ANCHORS = (
-        re.compile(r'\b(?:valiler\s+kararnamesi|il\w*\s+valisi|yeni\s+valisi|vali\s+oldu|vali\s+atam\w*)\b'),
-        re.compile(r'\b(?:25\s+kasim|kadina\s+yonelik\s+siddet\w*)\b'),
-        re.compile(r'\b(?:helikopter\w*.*(?:sehit|kaza\w*|dus\w*)|(?:sehit|kaza\w*).*helikopter\w*|cougar.*helikopter|askeri\s+helikopter)\b'),
-    )
-    a_blob = sa.get('full_fold') or sa['title_fold']
-    b_blob = sb.get('full_fold') or sb['title_fold']
-    for anchor in _THEMATIC_ANCHORS:
-        if anchor.search(a_blob) and anchor.search(b_blob):
-            return True
-    return False
+    return bool(sa['anchors'] & sb['anchors'])
 
 
 def _merge_overlapping_clusters(groups):

@@ -1,4 +1,5 @@
 """Named-subject checks for research; provider results are untrusted evidence."""
+from functools import lru_cache
 import re,unicodedata
 from urllib.parse import unquote,urlsplit
 
@@ -11,7 +12,10 @@ _HW_SKIP={
     'ekran','karti','kartinin','gpu','uzerinde','sistemi','hakkinda',
 }
 
+@lru_cache(maxsize=1024)  # the same headline is compared with many others
 def fold(value):
+    if value.isascii():
+        return value.casefold()
     return ''.join(c for c in unicodedata.normalize('NFKD',value.casefold().replace('ı','i')) if not unicodedata.combining(c))
 
 
