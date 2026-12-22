@@ -22,6 +22,7 @@ parts "A | B | C"     its 3 to 7 sections in the order you will show them, from 
 part 2                from here on you are in section 2
 show 14 "…"           frames that place on the screen and says the sentence; nothing is pressed. Also show "words on it" "…", or
                       show @x,y "…" on an attached picture. The tour waits until it was heard, so just write the next step
+If a section needs a click to appear, write only `part` and that click, then wait for the new screen and show it there.
 Each section has 2 to 4 `show` lines of one or two short, natural sentences, and at least one `part` line before them. Say what a
 thing is for and when it helps, not where it stands. Only what the screen shows or what you know for certain about this program. If a
 section lies behind a menu or another page, open it with click or key, and close it again before the next one.
@@ -47,6 +48,7 @@ class Tour:
     told: dict[int, list[str]] = field(default_factory=dict)
     window: int = 0  # where it was told last
     cut: str = ""  # the sentence the user broke into
+    bare: bool = False  # the present section was entered in this turn and nothing of it was shown yet
     at: float = field(default_factory=time.monotonic)
 
     @property
@@ -74,13 +76,19 @@ class Tour:
         """The title of the section that begins, "" if the tour was there already."""
         if not 1 <= number <= len(self.parts):
             raise ValueError(f"{number}. bölüm yok; bölümler: 1-{len(self.parts)}" if self.parts else "önce parts ile bölümleri yaz")
+        if number != self.now:
+            self.leave()
         begins, self.now = number != self.now or bool(self.cut), number
         if begins:
-            self.told[number] = []
+            self.told[number], self.bare = [], True
         return self.parts[number - 1] if begins else ""
 
+    def leave(self) -> None:
+        if self.bare:
+            raise ValueError(f"{self.now}. bölüm açıldı ama anlatılmadı; önce ekrandaki yerlerini show ile göster")
+
     def say(self, text: str) -> None:
-        self.at, self.cut = time.monotonic(), text
+        self.at, self.cut, self.bare = time.monotonic(), text, False
         self.told.setdefault(self.now, []).append(text)
 
     def heard(self) -> None:

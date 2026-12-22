@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from difflib import SequenceMatcher
+import json
 import re
 import threading
 import time
@@ -275,7 +276,14 @@ class GateDesk:
     @staticmethod
     def _said(result: dict[str, Any]) -> tuple[bool, str]:
         text = "\n".join(str(c.get("text") or "") for c in result.get("content") or [] if c.get("type") == "text")
-        return not (result.get("isError") or result.get("ok") is False), text or str(result.get("error") or "")
+        ok = not (result.get("isError") or result.get("ok") is False)
+        if not ok and text.startswith("{"):
+            try:  # one sentence for the model, not the whole record
+                told = json.loads(text)
+                text = re.sub(r"^\w+(?:Error|Exception): ", "", str(told.get("message") or told.get("summary") or "")) or text
+            except (ValueError, AttributeError):
+                pass
+        return ok, text or str(result.get("error") or "")
 
     def act(self, capability: str, params: dict[str, Any]) -> tuple[bool, str]:
         shared, why = self._share()

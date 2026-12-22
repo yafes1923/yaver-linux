@@ -9617,7 +9617,7 @@ class Controller(QObject):
         from .local_answers import continues_last_answer
         previous = self._messages[-1] if self._messages else {}
         follow_up = bool((use_native_unified or hibernated_ready) and not text.startswith('/') and previous.get('role') == 'assistant'
-                         and continues_last_answer(text, previous.get('text') or ''))
+                         and continues_last_answer(text, previous.get('text') or '')) or self._live_tour(text)  # what is asked in a tour is about its screen
         if local_response is None and not note and not recall and not follow_up:
             from .local_router import classify_local_capability
             local_route = classify_local_capability(
@@ -12634,7 +12634,7 @@ class Controller(QObject):
             'bekle', 'yeter', 'kes', 'sus',
             'görevi durdur', 'gorevi durdur', 'işlemi durdur', 'islemi durdur',
             'kaydırmayı durdur', 'kaydirmayi durdur',
-        ):
+        ) and not (cleaned_stop == 'yeter' and self._live_tour(text)):  # that ends the tour itself, not only this sentence
             self._voice.clearTranscript()
             if stt_conf.get('veryLowConfidence') or float(stt_conf.get('noSpeechProb', 0.0) or 0.0) >= 0.48:
                 self._record('ses', 'Düşük güvenilirlikli kısa durdurma algısı yoksayıldı.')
@@ -12694,7 +12694,7 @@ class Controller(QObject):
                 self._voice.reply('Ekran görüntüsünün gönderim onayını bekliyorum.',True,voice_turn=True)
                 return
         # Natural voice continuation command ("devam et" / "sürdür")
-        if cleaned_stop in ('devam', 'devam et', 'sürdür', 'surdur', 'kaldığın yerden devam et'):
+        if cleaned_stop in ('devam', 'devam et', 'sürdür', 'surdur', 'kaldığın yerden devam et') and not self._live_tour(text):
             if self._busy or self._agent.busy:
                 self._voice.clearTranscript()
                 self._voice.reply('Görev zaten devam ediyor.', True, voice_turn=True)

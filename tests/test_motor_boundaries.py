@@ -234,6 +234,16 @@ class ReviewDec22Test(unittest.TestCase):
             real.backend = types.SimpleNamespace(focused_window=lambda fresh: {"window": {"app_id": app, "title": title}})
             self.assertEqual(bool(real.only_the_user()), waits)
 
+    def test_a_name_that_is_not_installed_is_no_prohibition(self):
+        import json
+        from yaver_linux.agent.policy import classify_error_denial_source
+        from yaver_linux.motor.desk import GateDesk
+        error = "PolicyError: Bu adla kurulu uygulama bulamadım. Yakın adlar: Sistem Monitörü."
+        self.assertEqual(classify_error_denial_source(error), "tool_limitation")
+        self.assertEqual(classify_error_denial_source("PolicyError: Bu işlem yasak."), "yaver_policy")
+        said = GateDesk._said({"isError": True, "content": [{"type": "text", "text": json.dumps({"ok": False, "message": error})}]})
+        self.assertEqual(said, (False, "Bu adla kurulu uygulama bulamadım. Yakın adlar: Sistem Monitörü."))
+
     def test_no_to_a_window_ends_the_task(self):
         from test_motor_engine import FakeBrain
         from test_motor_runner import FakeDesk, page

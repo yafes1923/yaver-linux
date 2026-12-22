@@ -85,6 +85,13 @@ class TourTest(unittest.TestCase):
         self.assertEqual((tour.now, tour.told[1]), (1, ["Yeniden: dosyalar."]))
         self.assertFalse([s for s in desk.sent if s[0] == "desktop.click"])  # showing never presses anything
 
+    def test_no_section_is_passed_over(self):
+        desk, tour = FakeDesk(APP), Tour("c", "Defter'i tanıt")
+        brain = Brain('parts "Menüler | Notlar"\npart 1\npart 2\n', 'done "Bitti."\n', 'show "Dosya" "Dosyalar."\npart 2\nshow "Düzen" "Notlar."\ndone "Bitti."\n')
+        result, _told = self.go(desk, brain, tour, "Defter'i tanıt")
+        self.assertEqual((result.status, len(brain.asked), tour.finished), ("done", 3, True))
+        self.assertIn("anlatılmadı", brain.asked[1])
+
     def test_a_changed_screen_is_read_again(self):
         other = page("Defter — Ayarlar", (300, 300, "Yazı tipi", 100))
         desk, tour = FakeDesk(APP), Tour("c", "tanıt")

@@ -46,6 +46,8 @@ class Engine:
         self.result = Result("failed", "")
         self.runner = Runner(desk, say=say, ways=ways, tour=tour, tell=tell, typed=typed)
         self.tour = tour
+        if tour is not None:
+            tour.bare = False  # what an earlier turn left open is not held against this one
         self.ways, self.chains = ways, chains
         self.done = tuple(done)  # steps of this same task that ran before another provider took over
         self.runner.refusals += refused

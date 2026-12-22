@@ -472,6 +472,11 @@ class Runner:
                     out.look = True
                     continue
                 if step.verb in ("done", "ask", "pass"):
+                    if step.verb == "done" and self.tour is not None:
+                        try:
+                            self.tour.leave()
+                        except ValueError as exc:
+                            raise _Failed(str(exc)) from None
                     out.status, out.text = step.verb, step.text
                     break
                 out.acted = True

@@ -337,7 +337,13 @@ class DesktopRegistry:
    return {'target':json.dumps(value,sort_keys=True),'name':value['name']}
   if matches:return {'choices':[{'id':r['id'],'label':r['name']+' · '+r['id'],'reason':r['reason']} for r in matches[:20]],'suggested':suggested}
   if normalize_name(query) in ('whatsapp','whatsapp web'):raise PolicyError('Kurulu WhatsApp web uygulaması bulunamadı. İstersen https://web.whatsapp.com adresini tarayıcıda açmayı isteyebilirsin.')
-  raise PolicyError('Bu adla kurulu uygulama bulamadım. Uygulamanın tam adını veya kimliğini belirt.')
+  near=self._near_names(query)
+  raise PolicyError('Bu adla kurulu uygulama bulamadım. '+(f'Yakın adlar: {", ".join(near)}.' if near else 'Uygulamanın tam adını veya kimliğini belirt.'))
+ def _near_names(self,query):
+  """Installed names that share a whole word with the asked one ("Sistem İzleyicisi" -> "Sistem Monitörü")."""
+  words={w for w in normalize_name(query).split() if len(w)>=4}
+  names={r['name'] for r in self.discover() if r['launchable'] and not r['noDisplay'] and words & set(normalize_name(r['name']).split())}
+  return sorted(names,key=len)[:5]
  def resolve(self,app):
   value=self.resolution(app)
   if 'target' not in value:raise PolicyError('Birden fazla veya benzer uygulama var; sohbetteki işlem kartından seçim gerekli.')

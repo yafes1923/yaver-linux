@@ -30,6 +30,10 @@ class DiscoveryTests(unittest.TestCase):
    kind,params=recognize(text);self.assertEqual(kind,'desktop.open');self.assertIn('target',self.registry.resolution(params['app']))
   r=self.registry.resolution('stemi');self.assertIn('choices',r);self.assertNotIn('target',r)
   self.assertIn('target',self.registry.resolution('com.example.steam.desktop'))
+ def test_a_name_that_is_not_installed_is_answered_with_the_near_ones(self):
+  self.entry('org.example.Monitor.desktop','Sistem Monitörü','monitor');self.entry('org.example.Paint.desktop','Renk','paint')
+  with self.assertRaisesRegex(Exception,'Yakın adlar: Sistem Monitörü'):self.registry.resolution('Sistem İzleyicisi')
+  with self.assertRaisesRegex(Exception,'tam adını'):self.registry.resolution('Bambaşka')
  def test_multiple_matches_need_selection_even_when_both_launchable(self):
   self.entry('paint.desktop','Renk','paint');self.entry('paint2.desktop','Renk','paint2')
   self.assertEqual(len(self.registry.resolution('Renk')['choices']),2)
