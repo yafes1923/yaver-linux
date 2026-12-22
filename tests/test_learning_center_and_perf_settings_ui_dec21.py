@@ -354,6 +354,9 @@ class FakeLearningContract(QObject):
     @Slot()
     def refresh(self): self.calls.append(("refresh",))
 
+    @Slot(bool)
+    def setShown(self, shown): self.calls.append(("setShown", shown))
+
     @Slot()
     def refreshFromUser(self): self.calls.append(("refreshFromUser",))
 

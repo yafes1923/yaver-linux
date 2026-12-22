@@ -208,6 +208,8 @@ class LearningCenterBridge(QObject):
         self._research_busy = False
         self._closed = False
         self._last_refreshed_tr = ""
+        self._shown = False  # the page is open
+        self._behind = False  # something was learned since the page was last worked out
         self._research_guard_events: list[dict[str, Any]] = []
         self._research_progress: dict[str, Any] = _empty_progress()
         self._observation = LearningObservationTracker(store)
@@ -363,7 +365,28 @@ class LearningCenterBridge(QObject):
         return self._resource_guard.evaluate(prefs)
 
     def _cache_refresh(self) -> None:
+        """Everything the Learning Centre shows. Half a second of work, so it runs for a page that is open, not after every answer."""
         self._hydrated = True
+        self._behind = False
+        self._refresh_content()
+        self._refresh_status()
+
+    def turn_finished(self) -> None:
+        """After an answer: only the counts that stand outside the page. The rest waits until somebody looks at it."""
+        if self._shown:
+            self.refresh()
+            return
+        self._behind = True
+        self._counts.update(self.store.summary_counts())
+        self.changed.emit()
+
+    @Slot(bool)
+    def setShown(self, shown: bool) -> None:
+        self._shown = bool(shown)
+        if self._shown and self._behind:
+            self.refresh()
+
+    def _refresh_content(self) -> None:
         self._settings = self.store.get_settings()
         self._counts = self.store.summary_counts()
         self._impact_metrics = self.store.compute_impact_metrics()
@@ -659,6 +682,13 @@ class LearningCenterBridge(QObject):
             for pr in self.proposals.list_proposals()
         ]
 
+        measurable_raw = self.store.compute_measurable_impact()
+        self._measurable_stats = present_measurable_stats(measurable_raw, stale_raw, self._counts)
+        self._stale_lessons = list(self._measurable_stats.get("stale_lessons") or [])
+
+    def _refresh_status(self) -> None:
+        """Whether learning and research may run now, and why not."""
+        self._settings = self.store.get_settings()
         raw_runs = self.researcher.list_runs(limit=120)
         real_runs, guard_events = partition_and_coalesce_research_runs(raw_runs)
         self._research_runs = real_runs
@@ -693,9 +723,6 @@ class LearningCenterBridge(QObject):
             last_refreshed_tr=self._last_refreshed_tr,
         )
         self._observation_summary = self._observation.summarize()
-        measurable_raw = self.store.compute_measurable_impact()
-        self._measurable_stats = present_measurable_stats(measurable_raw, stale_raw, self._counts)
-        self._stale_lessons = list(self._measurable_stats.get("stale_lessons") or [])
 
     def _read_current_quota_pct(self) -> float | None:
         if callable(self._quota_pct_getter):
@@ -1032,7 +1059,10 @@ class LearningCenterBridge(QObject):
         # Always refresh live workload status cleanly (zero DB writes)
         prev_state = str(self._research_status.get("current_state_tr") or "")
         prev_blocker = str(self._research_status.get("blocker_tr") or "")
-        self._cache_refresh()
+        if self._shown:
+            self._cache_refresh()
+        else:
+            self._refresh_status()
         self._clear_stale_progress_blocker()
         if (
             str(self._research_status.get("current_state_tr") or "") != prev_state
