@@ -184,6 +184,49 @@ class AimTests(unittest.TestCase):
         self.assertEqual(tried, [0, 1])
 
 
+class AnswerTests(unittest.TestCase):
+    """The answer to an input carries the words that changed; a picture only where words do not do."""
+
+    def answer(self, lines, *, reacted=True, looked=0.0, given=None, **more):
+        import time
+        b = Fake(screen())
+        b._settle_after_input = mock.Mock(return_value=reacted)
+        b.visible_text = mock.Mock(return_value=lines)
+        b.capture_authorized_screen = mock.Mock(return_value={"ok": True, "image_data_url": "data:", "fresh_image": True})
+        b._text_given = time.monotonic() if given is None else given
+        b._last_capture_mono = looked and time.monotonic() - looked
+        return b._with_after_image({"ok": True, "summary": "Tıklandı."}, None, settle_s=0, **more), b
+
+    def test_words_are_enough(self):
+        got, b = self.answer(["1,2 Sonuçlar"])
+        self.assertEqual((got["new_text"], "image_data_url" in got), (["1,2 Sonuçlar"], False))
+        b.capture_authorized_screen.assert_not_called()
+
+    def test_a_change_without_words_comes_as_a_picture(self):
+        self.assertIn("image_data_url", self.answer([])[0])
+        got, b = self.answer([], reacted=False)
+        self.assertIn("tepki yok", got["summary"])
+        b.capture_authorized_screen.assert_not_called()
+
+    def test_who_works_from_pictures_gets_pictures(self):
+        self.assertIn("image_data_url", self.answer(["1,2 Sonuçlar"], looked=10)[0])
+
+    def test_nothing_is_added_when_the_model_is_not_working_on_the_screen(self):
+        self.assertEqual(self.answer(["1,2 a"], given=0.0)[0], {"ok": True, "summary": "Tıklandı."})
+
+    def test_an_opened_page_with_few_words_also_comes_as_a_picture(self):
+        self.assertNotIn("image_data_url", self.answer([f"1,{i} satır" for i in range(9)], still="Açıldı.")[0])
+        got, _b = self.answer(["1,2 a"], still="Açıldı.")
+        self.assertTrue(got["image_data_url"] and got["visible_text"])
+
+    def test_a_scroll_that_already_waited_does_not_wait_again(self):
+        _got, b = self.answer(["1,2 a"], reacted=True)
+        b._settle_after_input.assert_called_once()
+        b._settle_after_input.reset_mock()
+        b._with_after_image({"ok": True}, None, settle_s=0, **{"reacted": True})
+        b._settle_after_input.assert_not_called()
+
+
 class WarmTests(unittest.TestCase):
     def test_warming_returns_at_once_and_an_unused_reader_is_closed(self):
         from yaver_linux.agent.ocr import _IsolatedRapidOcrClient

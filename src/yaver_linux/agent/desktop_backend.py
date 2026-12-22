@@ -4309,6 +4309,7 @@ class DesktopBackendAdapter:
             pass
 
     _look = _shown = None
+    _text_given = _last_capture_mono = 0.0
     _refused_point = (0, 0, 0.0)
 
     def _stale_target(self, aimed, x: int, y: int) -> str:
@@ -4404,6 +4405,8 @@ class DesktopBackendAdapter:
                 out.append("…")
                 break
             out.append(f"{x - left},{y - top} {text}")
+        if out:
+            self._text_given = time.monotonic()
         return out
 
     def locate_text(self, name: str, *, app_id: str = "", window_id: int | None = None, wait_ms: int = 0, cancel_event=None) -> dict[str, Any]:
@@ -4798,36 +4801,53 @@ class DesktopBackendAdapter:
         """Attach the page that was just opened, when the screen is already shared; never asks for that permission."""
         if not getattr(self.portal_session, "active", False):
             return res
-        return self._with_after_image(res, True, settle_s=0.4, cancel_event=cancel_event, still=(
+        return self._with_after_image(res, None, settle_s=0.4, cancel_event=cancel_event, still=(
             "Açılan sayfa bu yanıtta; ayrıca pencere durumu, paylaşım durumu veya ekran karesi isteme."))
 
-    def _with_after_image(self, res, capture_after, *, settle_s, cancel_event=None, still=""):
+    def _with_after_image(self, res, capture_after, *, settle_s, cancel_event=None, still="", reacted: Any = "ask"):
         """Attach the resulting screen to an input's answer so the model needs no extra turn to look at it.
 
-        capture_after None = only while the model is working from screenshots (it looked at one just now). The frame
-        goes through the normal capture, so image coordinates of the next click map to exactly this picture."""
+        capture_after None = in the form the model works with. The words with their places are enough where there are
+        words: a picture of the same screen costs more than all of them and slows every later turn. It is added while
+        the model works from pictures (it asked for one just now), and where the screen changed without new words.
+        A picture goes through the normal capture, so image coordinates of the next click map to exactly this one.
+        still: a page was opened. reacted: what a caller that already waited for the screen saw."""
         if not isinstance(res, dict) or not res.get("ok") or res.get("cancelled") or res.get("image_data_url"):
             return res
+        now = time.monotonic()
+        picture = capture_after
         if capture_after is None:
-            last = self._last_capture_mono
-            capture_after = bool(last) and time.monotonic() - last < self._VISUAL_WORK_WINDOW_S
-        if not capture_after:
+            picture = bool(self._last_capture_mono) and now - self._last_capture_mono < self._VISUAL_WORK_WINDOW_S
+            if not picture and not still and not (self._text_given and now - self._text_given < self._VISUAL_WORK_WINDOW_S):
+                return res
+        elif not capture_after:
             return res
-        reacted = self._settle_after_input(cancel_event)
+        if reacted == "ask":
+            reacted = self._settle_after_input(cancel_event)
         if reacted is None and not self._sleep_cancelable(settle_s, cancel_event):
             return res
-        shot = self.capture_authorized_screen(
-            auto_recover=False, cancel_event=cancel_event,
-            **({"fresh": True, "wait_for_stable": True} if reacted is None else {"screen_settled": True}))
-        if not (shot.get("ok") and shot.get("image_data_url") and shot.get("fresh_image")):
+        shot, lines = {}, []
+        if not picture:
+            lines = self.visible_text(only_new=not still, limit=2200 if still else 1400, cancel_event=cancel_event)
+            picture = len(lines) < 6 if still else (not lines and reacted is not False)
+        if picture:
+            looked = self._last_capture_mono
+            shot = self.capture_authorized_screen(
+                auto_recover=False, cancel_event=cancel_event,
+                **({"fresh": True, "wait_for_stable": True} if reacted is None else {"screen_settled": True}))
+            if capture_after is None and lines:
+                self._last_capture_mono = looked  # an extra, not the way the model works
+            if not (shot.get("ok") and shot.get("image_data_url") and shot.get("fresh_image")):
+                shot = {}
+        if not shot and not lines and reacted is not False:
             return res
         out = dict(res, **{k: shot[k] for k in self._AFTER_IMAGE_KEYS if k in shot})
         # First, because runtimes cut a summary at 200 characters.
-        done = str(res.get("summary") or "").replace("Uygulama sonucunu yeniden oku/doğrula.", "Sonucu bu kareden doğrula.")
-        lead = still or ("Ekranda henüz görünür tepki yok; kare şu anki ekran. Tepki bekliyorsan wait_for_change kullan."
+        done = str(res.get("summary") or "").replace("Uygulama sonucunu yeniden oku/doğrula.", "Sonucu bu yanıttan doğrula.")
+        lead = still or ("Ekranda henüz görünür tepki yok. Tepki bekliyorsan wait_for_change kullan."
                 if reacted is False else
                 "Sonraki ekran bu yanıtta, yeniden yakalama gerekmez (son adımsa sonucu ayrıca oku).")
-        lines = self.visible_text(only_new=not still, limit=2200 if still else 1400, cancel_event=cancel_event)
+        lines = lines or self.visible_text(only_new=not still, limit=2200 if still else 1400, cancel_event=cancel_event)
         if lines:
             out["visible_text" if still else "new_text"] = lines
         out["summary"] = f"{lead} {done}".strip()
@@ -5578,7 +5598,9 @@ class DesktopBackendAdapter:
             scroll, app_id=eff_app, window_id=window_id, cancel_event=cancel_event,
             coordinates=bool(x is not None and y is not None),
         )
-        return self._with_after_image(res, capture_after, settle_s=0.05, cancel_event=cancel_event)
+        moved = res.get("screen_changed") if isinstance(res, dict) else None  # the scroll itself waited for the page to rest
+        return self._with_after_image(res, capture_after, settle_s=0.05, cancel_event=cancel_event,
+                                      **({"reacted": bool(moved)} if moved is not None else {}))
 
     def portal_type_text(self, *, text: str, html: str = "", sanitize_symbols: bool = False, app_id="", window_id: int | None = None,
                          expected_title_contains: str = "", cancel_event=None):
@@ -6876,8 +6898,8 @@ class DesktopBackendAdapter:
                 input_schema={
                     "type": "object",
                     "properties": {
-                        "timeout_ms": {"type": "integer", "minimum": 120, "maximum": 8000},
-                        "min_delta": {"type": "number", "minimum": 0.4, "maximum": 40.0},
+                        "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 60000},
+                        "min_delta": {"type": "number", "minimum": 0, "maximum": 100},
                         "settle_ms": {"type": "integer", "minimum": 0, "maximum": 600},
                         "region": {"type": "array", "minItems": 4, "maxItems": 4,
                                    "items": {"type": "integer", "minimum": 0},
@@ -6888,8 +6910,8 @@ class DesktopBackendAdapter:
                     "additionalProperties": False,
                 },
                 handler=lambda p, ctx, h: self.wait_for_screen_change(
-                    timeout_ms=int(p.get("timeout_ms", 2500) or 2500),
-                    min_delta=float(p.get("min_delta", 1.6) or 1.6),
+                    timeout_ms=max(120, min(8000, int(p.get("timeout_ms", 2500) or 2500))),
+                    min_delta=max(0.4, min(40.0, float(p.get("min_delta", 1.6) or 1.6))),
                     settle_ms=int(p.get("settle_ms", 100)),
                     region=p.get("region"),
                     return_crop=bool(p.get("return_crop", True)),
