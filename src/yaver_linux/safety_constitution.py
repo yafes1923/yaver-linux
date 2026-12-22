@@ -284,14 +284,17 @@ def is_dangerous_shortcut(key: str) -> bool:
     return bool(DANGEROUS_SHORTCUT_RE.fullmatch(norm) or DANGEROUS_SHORTCUT_RE.fullmatch(canonical))
 
 
-MAX_SCANNED_VALUES = 6000  # a full 40-step batch needs about 600
+MAX_SCANNED_VALUES = 24000  # refused from half of it: the largest allowed table has 500 x 21 cells
+_TOO_DEEP = "\x00too-deep"
 
 
 def _flatten_strings(obj: Any, *, depth: int = 0, _budget: list[int] | None = None) -> list[str]:
     if _budget is None:
         _budget = [MAX_SCANNED_VALUES]
-    if depth > 8 or obj is None or _budget[0] <= 0:
+    if obj is None or _budget[0] <= 0:
         return []
+    if depth > 8:
+        return [_TOO_DEEP]  # not read, so the caller must refuse it
     if isinstance(obj, str):
         _budget[0] -= 1
         return [obj]
@@ -389,8 +392,25 @@ _PIPE_TO_INTERPRETER_RE = re.compile(
 _TERMINAL_DESTRUCTIVE_RE = re.compile(
     r"(?i)(?:\brm\b(?=[^\n;|&]*\s-(?:-recursive\b|[a-z]*r))(?=[^\n;|&]*\s-(?:-force\b|[a-z]*f))|"
     r"\bfind\b[^\n;|]*\s-(?:delete\b|exec(?:dir)?\s+(?:sudo\s+)?rm\b)|\bxargs\b[^\n;|]*\brm\b|\bshred\b|>\s*/dev/(?:sd|nvme|vd|mmcblk)|"
-    r"\b(?:curl|wget)\b[^\n]*(?:;|&&|\n)[^\n]*(?:\b(?:ba|z|fi|da|k)?sh\s+\S|\bchmod\s+\S*(?:x|7)\S*\s|\bpython[0-9.]*\s+\S|(?:^|[\s;&])\./)|"
     r"\b(?:chmod|chown)\s+-[a-z]*R[a-z]*\s+\S+\s+/(?:\s|$))")
+
+
+_DOWNLOAD_RE = re.compile(r"(?i)\b(?:curl|wget)\b")
+_RUNS_FILE_RE = re.compile(
+    r"(?i)(?:\b(?:ba|z|fi|da|k)?sh\s+\S|\bchmod\s+\S*(?:x|7)\S*\s|\bpython[0-9.]*\s+\S|(?:^|[;&|])\s*(?:sudo\s+)?\./)")
+
+
+def _downloads_then_runs(blob: str) -> bool:
+    """ "curl -O x; sh x", also with the second command on the next line. Reads each line once."""
+    lines = blob.split("\n")
+    for n, line in enumerate(lines):
+        got = _DOWNLOAD_RE.search(line)
+        if got is None:
+            continue
+        cut = re.search(r";|&&", line[got.end():])
+        if cut and _RUNS_FILE_RE.search(line, got.end() + cut.start()) or n + 1 < len(lines) and _RUNS_FILE_RE.search(lines[n + 1]):
+            return True
+    return False
 
 
 def typed_text_execution_risk(text: str, focused_app: str) -> bool:
@@ -400,7 +420,7 @@ def typed_text_execution_risk(text: str, focused_app: str) -> bool:
     """
     blob = str(text or "")
     if not (_CREDENTIAL_PATH_RE.search(blob) or _DESTRUCTIVE_CMD_RE.search(blob) or _PIPE_TO_INTERPRETER_RE.search(blob)
-            or _TERMINAL_DESTRUCTIVE_RE.search(blob)):
+            or _TERMINAL_DESTRUCTIVE_RE.search(blob) or _downloads_then_runs(blob)):
         return False
     app = str(focused_app or "").casefold()
     if not app.strip():
@@ -411,7 +431,7 @@ def typed_text_execution_risk(text: str, focused_app: str) -> bool:
 def names_dispatch(params: dict[str, Any]) -> bool:
     """The call itself says it sends or publishes something outside this computer."""
     return bool(_EXTERNAL_SOCIAL_MUTATION_RE.search(" ".join(_flatten_strings(params)))) or any(
-        _DISPATCH_LABEL_RE.fullmatch(str(params.get(k) or "")) for k in ("purpose", "name"))
+        _DISPATCH_LABEL_RE.fullmatch(str(params.get(k) or "")) for k in ("purpose", "name", "target_text"))
 
 
 def equivalent_desktop_action(capability: str, params: dict[str, Any] | None) -> tuple[str, dict[str, Any]]:
@@ -450,7 +470,7 @@ def assess_step_constitution(
     content_fields = _LITERAL_CONTENT_FIELDS.get(cap, frozenset())
     control = {k: v for k, v in p.items() if k not in content_fields} if content_fields else p
     flat_strings = _flatten_strings(control)
-    if len(flat_strings) >= MAX_SCANNED_VALUES // 2:
+    if len(flat_strings) >= MAX_SCANNED_VALUES // 2 or _TOO_DEEP in flat_strings:
         return ConstitutionVerdict("deny", "system_integrity", "Bu çağrı denetlenemeyecek kadar çok öğe içeriyor; daha küçük parçalara böl.")
     flat_blob = " ".join(flat_strings)
     if content_fields:

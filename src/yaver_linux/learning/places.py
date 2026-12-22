@@ -102,6 +102,7 @@ def route_of(capability: str, data: dict[str, Any]) -> list[str]:
 def worked_route(chain: list[dict[str, Any]], page: str) -> list[str]:
     """How it got from the opened page to the first entry, when every step there has a name that can be found again."""
     from ..agent.boundaries import PUBLISH_TEXT_RE
+    from ..memory_trust import scan_prompt_injection
     route: list[str] | None = None
     for step in chain or []:
         if not isinstance(step, dict) or not step.get("ok", True):
@@ -116,7 +117,8 @@ def worked_route(chain: list[dict[str, Any]], page: str) -> list[str]:
     end = route.index("yaz") + 1
     end += route[end:end + 1] == ["Enter"]
     route = route[:end]
-    return route if 2 <= len(route) <= 6 and "?" not in route and not any(PUBLISH_TEXT_RE.search(r) for r in route) else []
+    return route if 2 <= len(route) <= 6 and "?" not in route and not any(
+        PUBLISH_TEXT_RE.search(r) or not scan_prompt_injection(r).is_clean for r in route) else []
 
 
 def _section_words(url: str) -> set[str]:

@@ -41,6 +41,7 @@ from ..safety_constitution import (
 )
 from ..security import Mode, PolicyError
 from .contracts import (
+    sanitize_external_output,
     output_gives_orders,
     ActionPlanStep,
     CapabilitySpec,
@@ -267,6 +268,7 @@ _UNTRUSTED_BOUNDARY_BY_PREFIX: tuple[tuple[str, TrustBoundary], ...] = (
     ("desktop.capture_screen", TrustBoundary.SCREEN_CONTENT),
     ("desktop.inspect_region", TrustBoundary.SCREEN_CONTENT),
     ("desktop.hover", TrustBoundary.SCREEN_CONTENT),
+    ("desktop.scroll", TrustBoundary.SCREEN_CONTENT),
     ("documents.", TrustBoundary.EXTERNAL_DOCUMENT),
     ("archive.", TrustBoundary.EXTERNAL_DOCUMENT),
     ("system.diagnose_performance", TrustBoundary.TERMINAL_OUTPUT),
@@ -2026,7 +2028,7 @@ class CodexAppServerRuntime(AgentRuntime):
                     wrapped.contains_runtime_injection or output_gives_orders("", summary)):
                 self._note_injection(capability)
             text_out = json.dumps(
-                {"ok": ok, "capability": capability, "summary": summary[:200],
+                {"ok": ok, "capability": capability, "summary": sanitize_external_output(summary, max_chars=2000)[:200],
                  **({"strategy_note": guidance} if guidance else {}), "untrusted_content": wrapped.to_safe_dict()},
                 ensure_ascii=False,
             )

@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
@@ -223,9 +223,19 @@ class UnifiedPortalAndKdeTests(QtTests):
                     Mode.ROOT,
                     origin=TrustBoundary.USER,
                 )
-                decision = b._agent.gate.evaluate(plan, Mode.ROOT)
+                # The window in front is given here: the test used to read the owner's real desktop and depended on it.
+                backend = b._agent.desktop.desktop_backend
+                front = {"app_id": "org.kde.kcalc", "title": "KCalc", "window_id": 1}
+                with patch.object(backend, "focused_target", return_value=front), \
+                        patch.object(backend, "_resolve_target_app", return_value="org.kde.kcalc"):
+                    decision = b._agent.gate.evaluate(plan, Mode.ROOT)
                 self.assertTrue(decision.allowed)
                 self.assertFalse(decision.requires_approval)
+                # On a page that publishes, a click whose target cannot be read is the owner's decision.
+                front = {"app_id": "brave-browser", "title": "Konu aç | Forum - Brave", "window_id": 2}
+                with patch.object(backend, "focused_target", return_value=front), \
+                        patch.object(backend, "_acquire_authorized_raw_frame", side_effect=RuntimeError("kare yok")):
+                    self.assertTrue(b._agent.gate.evaluate(plan, Mode.ROOT).requires_approval)
 
                 # Permanent Safety Constitution STILL enforces approval/denial on sensitive/destructive ops!
                 fin_plan = b._agent.executor.build_plan(

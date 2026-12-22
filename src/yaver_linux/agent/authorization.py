@@ -409,7 +409,7 @@ def carries_data_out(params: dict[str, Any], instruction: str) -> str:
         if url.casefold() in instruction.casefold():
             continue
         longest = max((len(x) for x in re.split(r"[/.]", unquote(host + parts.path))), default=0)
-        if len(parts.query) + len(parts.fragment) > 24 or longest > 80 or len(parts.path) > 200:
+        if len(parts.query) + len(parts.fragment) > 24 or longest > 80 or len(parts.path) > 120 or len(host) > 60:
             return host or "bilinmeyen"
     return ""
 
@@ -423,6 +423,9 @@ def describe_call(spec: Any, params: dict[str, Any]) -> str:
             found.append(value.strip()[:120])
     if isinstance(params.get("steps"), list):
         found.append(f"{len(params['steps'])} adım")
+    paths = [str(x) for x in params["paths"]] if isinstance(params.get("paths"), list) else []
+    if paths:
+        found.insert(0, (f"{len(paths)} dosya: " if len(paths) > 1 else "") + ", ".join(x.rsplit("/", 1)[-1][:80] for x in paths))
     title = str(getattr(spec, "title_tr", "") or "")
     return title + (": " + " → ".join(found[:3]) if found else "")
 
@@ -444,6 +447,8 @@ class AuthorizationEngine:
         self._audit_callback = audit_callback
         self._lock = threading.RLock()
         self._scopes_by_conversation: dict[str, TaskAuthorizationScope] = {}
+        # Also without a scope (advice mode) or across a mode change: the bad page stays in the conversation.
+        self._tainted_conversations: dict[str, str] = {}
         self._last_user_instruction_by_conversation: dict[str, str] = {}
         self._approved_transfers: dict[str, set[tuple[str, str]]] = {}
         self.mandatory_update_active_fn: Callable[[], bool] | None = None
@@ -513,6 +518,8 @@ class AuthorizationEngine:
             if cid and q and (not is_followup or not is_continuation_instruction(q)):
                 self._last_user_instruction_by_conversation[cid] = q[:MAX_INSTRUCTION]
 
+            if q and not is_followup:
+                self._tainted_conversations.pop(cid, None)
             existing = self.active_scope(cid, mode=mode)
             # Devam / tekrar deneme turları ("devam et", "tekrar dene", "geçtim aç", "izin verdim")
             # aktif, iptal edilmemiş görev kapsamını korur (ve lekeli ise lekeli kalır!).
@@ -566,9 +573,10 @@ class AuthorizationEngine:
             # The page that tried to give orders is still in the conversation the follow-up builds on.
             still_tainted = existing if (is_followup and existing is not None and existing.tainted
                                          and existing.conversation_id == (cid or "default")) else None
+            taint = still_tainted.taint_reason if still_tainted is not None else self._tainted_conversations.get(cid, "") if is_followup else ""
             scope = TaskAuthorizationScope(
-                tainted=still_tainted is not None,
-                taint_reason=still_tainted.taint_reason if still_tainted is not None else "",
+                tainted=still_tainted is not None or bool(taint),
+                taint_reason=taint,
                 scope_id=f"scope-{uuid.uuid4().hex[:10]}",
                 conversation_id=cid or "default",
                 mode=mode.value,
@@ -626,6 +634,8 @@ class AuthorizationEngine:
         """Dış içerikte prompt-injection saptandığında görev kapsamını kalıcı lekeler (tüm sağlayıcılarda geçerlidir)."""
         cid = str(conversation_id or "").strip()
         with self._lock:
+            if cid:
+                self._tainted_conversations[cid] = str(reason or "Dış içerikte enjeksiyon kalıbı saptandı.")[:240]
             scope = self._scopes_by_conversation.get(cid) or self.store.load_latest_scope(cid)
             if scope is not None and not scope.tainted:
                 scope.tainted = True

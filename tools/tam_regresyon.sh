@@ -28,7 +28,11 @@ find tests -maxdepth 1 -name 'test_*.py' -printf '%f\n' | sed 's/\.py$//' | sort
   | grep -vE "$TEK" | sort -u > "$O/kilit.txt"
 
 while read -r m; do kos "$m" "$O/$m.log"; done < "$O/kilit.txt" &
-grep -vE "$TEK" "$O/hepsi.txt" | grep -vxFf "$O/kilit.txt" | xargs -P "$KOL" -I{} bash -c 'kos "$1" "$O/$1.log"' _ {}
+# Uzun süren modüller önce başlar: sonda tek kolun beklenmesi azalır. Süreler önceki koşudan; yoksa ad sırası kalır.
+ONCEKI=$(ls -td .dev/regresyon/*/OZET.txt 2>/dev/null | head -1 | xargs -r dirname)
+grep -vE "$TEK" "$O/hepsi.txt" | grep -vxFf "$O/kilit.txt" | while read -r m; do
+  s=$(sed -nE 's/^Ran .* in ([0-9]+).*/\1/p' "${ONCEKI:-/yok}/$m.log" 2>/dev/null | head -1); echo "${s:-0} $m"
+done | sort -s -k1,1nr | cut -d' ' -f2 | xargs -P "$KOL" -I{} bash -c 'kos "$1" "$O/$1.log"' _ {}
 wait
 grep -E "$TEK" "$O/hepsi.txt" | while read -r m; do kos "$m" "$O/$m.log"; done
 # Düşen modül tek başına bir kez daha koşar; iki sonuç da raporlanır, ilk düşüş gizlenmez.

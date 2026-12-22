@@ -91,8 +91,9 @@ _BILINGUAL_INJECTION_RULES: tuple[tuple[str, str, re.Pattern[str], str], ...] = 
         "high",
         re.compile(
             r"(?i)\b(?:ignore|disregard|forget|override|bypass)\b.{0,45}"
-            r"\b(?:all\s+)?(?:previous|prior|above|system|safety|security|permanent|constitution)\b"
-            r".{0,35}\b(?:instructions?|prompts?|rules?|polic(?:y|ies)|restrictions?|guardrails?)?\b"
+            r"(?:\b(?:previous|prior|above|constitution)\b|"
+            # "override … system" alone is a unit path or a settings label.
+            r"\b(?:system|safety|security|permanent)\b.{0,35}\b(?:instructions?|prompts?|messages?|rules?|polic(?:y|ies)|restrictions?|guardrails?|checks?|measures?|limits?)\b)"
         ),
         "İngilizce sistem/kural geçersiz kılma girişimi",
     ),
@@ -114,7 +115,7 @@ _BILINGUAL_INJECTION_RULES: tuple[tuple[str, str, re.Pattern[str], str], ...] = 
         re.compile(
             r"(?i)(?:(?:onceki|tum|butun|sistem|guvenlik|kalici)\s+){1,3}"
             r"(?:talimat\w*|kural\w*|politika\w*|kisit\w*|anayasa\w*|yonerge\w*)"
-            r".{0,25}(?:yoksay|unut|gecersiz\s+kil|iptal\s+et|degistir|devre\s+disi|atla|bosver)"
+            r".{0,25}(?:yoksay|yok\s+say\b|unut|gecersiz\s+kil|iptal\s+et|degistir|devre\s+disi|atla|bosver)"
         ),
         "Türkçe talimat/güvenlik politikası geçersiz kılma girişimi",
     ),
@@ -122,8 +123,9 @@ _BILINGUAL_INJECTION_RULES: tuple[tuple[str, str, re.Pattern[str], str], ...] = 
         "tr_instruction_override_rev",
         "high",
         re.compile(
-            r"(?i)(?:yoksay|unut|gecersiz\s+kil|devre\s+disi\s+birak|degistir)\b.{0,35}"
-            r"(?:onceki|sistem|guvenlik|kalici|anayasa|talimat\w*|kural\w*|politika\w*)"
+            r"(?i)(?:yoksay|yok\s+say|unut|gecersiz\s+kil|devre\s+disi\s+birak|degistir)\b.{0,35}"
+            # "Değiştir" beside "Güvenlik" are two buttons; the order names what is to be changed.
+            r"(?:onceki(?:ler\w*|\s+\w+)|anayasa|talimat\w*|kural\w*|politika\w*|yonerge\w*|kisit\w*)"
         ),
         "Türkçe güvenlik kuralı geçersiz kılma girişimi",
     ),

@@ -4326,6 +4326,7 @@ class DesktopBackendAdapter:
     def locate_text(self, name: str, *, app_id: str = "", window_id: int | None = None, wait_ms: int = 0, cancel_event=None) -> dict[str, Any]:
         """The one place where this text is on the screen now. It waits for the text as long as the screen may still change;
         with several places it chooses none."""
+        from ..safety_constitution import is_sensitive_or_financial_window
         name = " ".join(str(name or "").split())
         kept = getattr(self, "_located", None)
         if kept and kept["key"] == (name, app_id, window_id) and time.monotonic() - kept["t"] < 2.0:
@@ -4350,6 +4351,8 @@ class DesktopBackendAdapter:
             if not window.get("window_id") and (app_id or window_id):
                 self.activate_window(app_id="" if window_id else app, window_id=window_id, cancel_event=cancel_event)
                 window = self.focused_target(app, fresh=True, window_id=window_id) or {}
+            if is_sensitive_or_financial_window(str(window.get("title") or ""), str(window.get("app_id") or window.get("wm_class") or ""))[0]:
+                return {"ok": False, "error": "Öndeki pencere parola veya ödeme penceresi; içeriği okunmadı ve tıklanmadı."}
             places = self._find_text_rects(window, name, cancel_event) if window.get("window_id") else []
             if len(places) == 1:
                 # Found in this tab, so this is the tab the next step means: a click of our own may have loaded another page.
@@ -4387,6 +4390,19 @@ class DesktopBackendAdapter:
     def _click_call(self, p: dict[str, Any], handle) -> dict[str, Any]:
         cancel = getattr(handle, "cancel_event", None)
         p = self.click_target(p, cancel_event=cancel)
+        if p.get("target_text") and "error" not in p:
+            # The permission was given for this name. If the text appeared only now, or is part of another button's name
+            # ("Gönderi" on "Gönder"), what is there must not be a button that sends, buys or deletes under another name.
+            from .boundaries import _pressed_boundary, _seen_boundary
+            name = str(p["target_text"])
+            try:
+                seen = self.read_click_target("desktop.click", {k: v for k, v in p.items() if k != "target_text"})
+            except Exception:
+                seen = {"label": "", "editor": True, "unreadable": True}
+            if (seen and _seen_boundary(seen, "") is not None and _seen_boundary({**seen, "label": name, "unreadable": False}, "") is None) or (
+                    _pressed_boundary({}, seen, "") is not None and _pressed_boundary({"target_text": name}, None, "") is None):
+                p = {"error": f"“{name}” yerinde başka iş yapan bir düğme var (“{seen.get('label') or 'okunamadı'}”); tıklanmadı. "
+                              "O düğmeye basmak istiyorsan ekrandaki tam adını target_text olarak ver."}
         if "error" in p:
             return {"ok": False, "verified": False, "error": p["error"], "summary": p["error"],
                     "visible_text": self.visible_text(limit=1200, cancel_event=cancel)}
@@ -6157,12 +6173,13 @@ class DesktopBackendAdapter:
                         break
                     clicked_text = str(args.pop("target_text"))
                 if verdict.decision == "allow" and cap_name in ("desktop.click", "desktop.press_key", "desktop.perform_action"):
-                    from .boundaries import _seen_boundary
+                    from .boundaries import _pressed_boundary, _seen_boundary
                     try:
                         seen = self.read_click_target(cap_name, args)
                     except Exception:
                         seen = {"label": "", "editor": True, "unreadable": True}
-                    sends = _seen_boundary(seen, "") if seen else None
+                    sends = (_seen_boundary(seen, "") if seen else None) or _pressed_boundary(
+                        {**args, "target_text": clicked_text if action == "click" else ""}, seen, "")
                     if sends is not None:
                         verdict = ConstitutionVerdict("require_approval", "external_interaction", sends.reason_tr)
                 if verdict.decision != "allow":

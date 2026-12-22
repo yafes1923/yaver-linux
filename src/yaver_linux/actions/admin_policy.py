@@ -298,6 +298,9 @@ def validate_dropin_content(kind: str, content: str) -> str:
             raise AdminError("sysctl drop-in dosyası en az bir geçerli anahtar=değer satırı içermelidir.")
     elif kind == "udev":
         rules = 0
+        # Joined first, a comment ending in "\\" would hide the next line, which udev itself may still read as a rule.
+        if any(ln.strip().startswith("#") and ln.rstrip().endswith("\\") for ln in lines):
+            raise AdminError("udev drop-in dosyasında yorum satırı '\\' ile bitemez.")
         for ln in re.sub(r"\\[ \t]*\n[ \t]*", "", "\n".join(lines)).split("\n"):
             s = ln.strip()
             if not s or s.startswith("#"):
@@ -312,6 +315,10 @@ def validate_dropin_content(kind: str, content: str) -> str:
                 key, attr = t.group("key"), t.group("attr") or ""
                 if key not in _UDEV_KEYS or (key == "ENV" and t.group("op") not in ("==", "!=") and attr.startswith("SYSTEMD")):
                     raise AdminError(f"udev kuralında izin verilmeyen anahtar: {key}{'{' + attr + '}' if attr else ''}")
+                if key == "MODE" and t.group("op") not in ("==", "!="):
+                    mode = re.fullmatch(r'[ei]?"([0-7]{3,4})"', t.group(0).split("=", 1)[1].strip())
+                    if mode is None or int(mode.group(1), 8) & 0o2:
+                        raise AdminError("udev kuralı bir aygıtı bütün kullanıcıların yazmasına açamaz; uaccess etiketi veya grup kullan.")
             rules += 1
         if rules == 0:
             raise AdminError("udev drop-in dosyası en az bir geçerli kural satırı içermelidir.")

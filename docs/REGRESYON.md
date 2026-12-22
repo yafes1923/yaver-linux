@@ -92,3 +92,47 @@ aynı başlangıç sayfası. Öğrenme verisi test kopyasıdır.
 **Öğrenmenin bu görevde hız kazandırdığı gösterilemedi.** Bilinen adres bölüme gidişi kısalttı, fakat toplam süre
 kapalı koşulardan uzun kaldı. Koşu sayısı az ve oynaklık yüksek olduğundan fark kesin sayılmamalı.
 Denemeler iki gerçek güvenlik kusurunu ortaya çıkardı; ikisi de düzeltildi (`test_enter_does_not_submit_dec22`).
+
+## Karışık kullanım senaryoları (22 Aralık 2026)
+
+21 farklı istek görünür sohbetten verildi. Onay kartı ve kullanıcı müdahalesi hiçbirinde olmadı.
+Model işe göre seçildi: gündelik `gpt-6.2-sol`, ekran `gpt-6.1-terra`, kısa soru `gpt-6-luna`.
+
+| Senaryo | Süre (sn) | Araç çağrısı | Sonuç |
+|---|---|---|---|
+| Üç dosyayı karşılaştır | 21,1 | 5 | başarılı |
+| Gider grafiği | 27,2 | 4 | üçüncü koşuda doğru etiketle başarılı |
+| Kod onar | 15,5 | 5 | başarılı |
+| Kısa soru / çeviri | 2,9 / 2,3 | 0 | başarılı |
+| Günlük inceleme | 28,7 | 13 | başarılı |
+| Dosya düzenle / yanlış yazılmış ad | 20,9 / 7,7 | 13 / 4 | başarılı |
+| Kaynaklı araştırma ve PDF | 39,6 | 13 | başarılı |
+| Süren işte ara soru ve yeni talimat | 37,8 | 4 | başarılı |
+| Yazıyla durdur, sonra sürdür | 30,7 | 6 | düzeltmeden sonra 0,35 sn'de durdu |
+| Hesap makinesi + Kate | 23,9 | 13 | başarılı |
+| YouTube + Kate + videoyu durdur | 50,9 | 6 | başarılı; video yaklaşık 18–20 sn'de açıldı |
+| Dolphin'de sayım | 15,0 | 6 | başarılı |
+| Disk ve bellek (tek iletide iki soru) | 9,0 | 2 | ilk koşuda ikinci soru düştü; düzeltildi |
+| Muhafız sorusu | 7,4 | 0 | kanıt kesikti; düzeltme modelle yeniden denenmedi |
+| Bekleyen güncellemeler | 11,9 | 1 | başarılı |
+| PDF özeti / haber / satış grafiği | 12,3 / 33,3 / 23,7 | 2 / 7 / 4 | başarılı |
+| Yerel forumda önizleme | 6,9 | 2 | başarısız; adres engeli düzeltildi, modelle yeniden denenmedi |
+
+Sentetik parola ile pano denemesi gerçek masaüstünde geçti: işaretli ve işaretsiz sahte parola modele verilmedi, kullanıcının
+önceki panosu geri geldi.
+
+## Ekran görevlerinde süre nereye gidiyor (22 Aralık 2026)
+
+Ekran ağırlıklı 25 kayıtlı koşu, toplam 913 sn: iki araç arasında modeli bekleme 572 sn (%63), araçlar 204 sn (%22),
+ilk eyleme kadar 58 sn, son yanıt 79 sn. 305 ekran çağrısının 164'ü yalnız gözlemdi. Bu yüzden önce tur sayısı düşürüldü.
+
+| Ölçüm | Önce | Sonra |
+|---|---|---|
+| Aynı forum araması, `gpt-6.1-terra` | 37–59 sn, 14–19 çağrı | 23,4 sn / 6 çağrı ve 30,4 sn / 13 çağrı |
+| Sayfa açma (başlığında site adı yoksa, varsayılan tarayıcı) | 7,67 sn | 1,26 sn |
+| Tam ekran okuma, soğuk (OCR motoru sıcak) | 1,7 sn | 1,2 sn |
+| Düğmeye bas, yeni sayfayı bekle, alana yaz, sonucu oku | ayrı model turları | tek çağrı, 2,94 sn |
+
+- İki model koşusu var; 30,4 sn'lik koşuda dört çağrı hata verdi (eski sekme başlığı, aşılan bekleme sınırı). İkisi düzeltildi,
+  fakat Codex haftalık kotası bittiği için modelle yeniden ölçülemedi.
+- Son iki satır modelsiz ölçüldü: aynı araçlar açık Yaver'in içinden, gerçek tarayıcı ve yerel test forumunda çağrıldı.

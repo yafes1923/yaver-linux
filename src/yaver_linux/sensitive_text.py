@@ -29,7 +29,7 @@ _LABEL = (r"(?:parola|şifre|sifre)(?:m|n|si|sı|niz|nız|miz|mız)?|password|pa
           r"|erişim[ _-]?belirteci|client[ _-]?secret|secret[ _-]?key|private[ _-]?key|session[ _-]?id")
 # "parola: en az 8 karakter" is advice; a value has a digit or symbol, is quoted, or stands alone on its line.
 _LABELLED_RE = re.compile(
-    rf"(?i)(?<![\w-])([\"']?(?:\w*_)?(?:{_LABEL})[\"']?\s*(?:[:=]|\s(?:şu|şudur)\s*:?)\s*)(?!\[)"
+    rf"(?i)(?<![\w-])([\"']?(?:\w*_)?(?:{_LABEL})[\"']?\s{{0,20}}(?:[:=]|\s(?:şu|şudur)\s{{0,20}}:?)\s{{0,20}})(?!\[)"
     r"(\"[^\"\r\n]{3,400}\"|'[^'\r\n]{3,400}'|(?=[^\s,;]{0,200}[\d!@#$%^&*+_?])[^\s,;\"']{3,}|[^\s,;\"']{3,200}(?=[ \t]{0,20}(?:$|[\r\n])))")
 # DB_PASS=…, DISCORD_TOKEN=…, AWS_SECRET_ACCESS_KEY=… A key or token needs a digit, so SORT_KEY="created_at" stays readable.
 _ENV_RE = re.compile(

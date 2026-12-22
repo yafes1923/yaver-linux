@@ -47,6 +47,7 @@ from .codex_runtime import (
     classify_tool_error,
 )
 from .contracts import (
+    sanitize_external_output,
     output_gives_orders,
     ActionPlanStep,
     CapabilitySpec,
@@ -1174,7 +1175,7 @@ class YaverCoreMcpServer:
 
         # Step 6: Asynchronous one-use human approval (supports 5s, 30s, 90s+ waits without blocking UI)
         if auth_decision.requires_approval:
-            target_hint = ", ".join(affected_paths[:2]) or str(validated.get("app") or validated.get("target") or validated.get("unit") or "").strip()
+            target_hint = (f"{len(affected_paths)} dosya: " if len(affected_paths) > 1 else "") + ", ".join(affected_paths) or str(validated.get("app") or validated.get("target") or validated.get("unit") or "").strip()
             target_hint = target_hint or describe_call(spec, validated).partition(": ")[2]
             gate_reason = auth_decision.user_reason_tr
             approval_rule_id = auth_decision.rule_id
@@ -1443,7 +1444,7 @@ class YaverCoreMcpServer:
             structured = {
                 "ok": ok,
                 "capability": capability,
-                "summary": summary[:200],
+                "summary": sanitize_external_output(summary, max_chars=2000)[:200],
                 **({"strategy_note": guidance} if guidance else {}),
                 "untrusted_content": wrapped.to_safe_dict(),
             }

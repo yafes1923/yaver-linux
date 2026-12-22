@@ -406,9 +406,48 @@ def _browser_boundary(cap: str, p: dict[str, Any], now: str) -> Boundary | None:
     return None
 
 
+_BUTTON_TAIL = r"(?:\s+(?:d[üu][gğ]mesi(?:ne)?|butonu(?:na)?|button))?(?:\s+(?:t[ıi]kla|bas))?\s*[.…]*\s*"
+_DESKTOP_BUY_RE = re.compile(
+    r"(?i)\s*(?:(?:hemen|[şs]imdi)\s+)?(?:sat[ıi]n\s+al|[öo]de(?:me\s+yap|meyi\s+(?:tamamla|onayla))?|sipari[şs]i?\s+(?:ver|onayla|tamamla)|"
+    r"sepeti\s+onayla|buy(?:\s+now)?|pay(?:\s+now)?|place\s+(?:your\s+)?order|check\s?out|complete\s+(?:order|purchase))" + _BUTTON_TAIL)
+_DESKTOP_DELETE_RE = re.compile(
+    r"(?i)\s*(?:(?:kal[ıi]c[ıi]\s+olarak|t[üu]m[üu]n[üu]|hepsini|hesab[ıi])\s+)?(?:sil|delete(?:\s+(?:all|forever|permanently|account))?)" + _BUTTON_TAIL)
+_ASKS_DELETE_RE = re.compile(r"(?i)\b(?:sil(?!ent|ik|ah)\w*|kald[ıi]r\w*|temizle\w*|delete|remove)")
+
+
+def _pressed_boundary(p: dict[str, Any], seen: dict[str, Any] | None, now: str) -> Boundary | None:
+    """A desktop button that buys or deletes, by the name it is pressed with or the words read on it."""
+    names = [visible_text(v) for v in (p.get("target_text"), p.get("name"), p.get("purpose"), (seen or {}).get("label")) if v]
+    if any(_DESKTOP_BUY_RE.fullmatch(n) for n in names):
+        return Boundary("purchase", "Satın alma veya ödeme düğmesi; onayın gerekiyor.")
+    if any(_DESKTOP_DELETE_RE.fullmatch(n) for n in names) and (not _ASKS_DELETE_RE.search(now) or _DELETE_FORBIDDEN_RE.search(now)):
+        return Boundary("irreversible", "Silme düğmesi; istediğin işte silme geçmiyor, onayın gerekiyor.")
+    return None
+
+
+# A drop-in that only tunes goes straight to the system's own password window; one that opens a protection is asked first.
+_SYSCTL_PROTECTION_RE = re.compile(
+    r"(?:kernel[./](?:yama|kptr_restrict|dmesg_restrict|unprivileged_|perf_event_paranoid|randomize_va_space|sysrq)|fs[./](?:protected_|suid_dumpable)|"
+    r"user[./]max_\w+_namespaces|net[./]core[./]bpf_jit_harden|net[./]ipv[46][./](?:tcp_syncookies|ip_forward|conf[./].*(?:redirects|source_route|rp_filter|forwarding)))")
+_UNIT_PROTECTION_OFF_RE = re.compile(
+    r"(?im)^\s*(?:NoNewPrivileges|LockPersonality|Protect\w+|Private\w+|Restrict\w+)\s*=\s*(?:no|false|off|0|)\s*$")
+_UDEV_ACCESS_RE = re.compile(r"\b(?:MODE|OWNER|GROUP)\s*[+:]?=(?!=)")
+
+
+def _opens_protection(kind: str, content: str) -> bool:
+    if kind == "sysctl":
+        return any(_SYSCTL_PROTECTION_RE.match(line.strip().lstrip("-").strip()) for line in content.splitlines())
+    if kind == "udev":
+        return bool(_UDEV_ACCESS_RE.search(content))
+    return kind == "systemd" and bool(_UNIT_PROTECTION_OFF_RE.search(content))
+
+
 def _system_boundary(cap: str, p: dict[str, Any], admin: Any) -> Boundary | None:
     from ..actions.admin_policy import is_critical_unit, validate_unit_name
 
+    if (cap == "admin.apply_dropin" and _opens_protection(str(p.get("kind") or ""), str(p.get("content") or ""))) or (
+            cap == "admin.set_sysctl" and _opens_protection("sysctl", str(p.get("key") or ""))):
+        return Boundary("weaker_protection", "Bu ayar bir sistem korumasını veya aygıt iznini değiştiriyor; onayın gerekiyor.")
     if cap in ("admin.manage_service", "system.service_lifecycle", "admin.apply_dropin"):
         unit = str(p.get("unit") or "").strip()
         if not unit and cap == "admin.apply_dropin":
@@ -494,6 +533,12 @@ def find_boundary(
         found = _seen_boundary(seen, instruction)
         if found is not None:
             return found
+    if cap in ("desktop.click", "desktop.perform_action", "interaction.click_control", "interaction.click_ref"):
+        from ..safety_constitution import equivalent_desktop_action
+
+        found = _pressed_boundary(equivalent_desktop_action(cap, p)[1], seen, history or instruction)
+        if found is not None:
+            return found
     if category == "external_interaction":
         from .policy import is_publication, user_explicitly_authorized_social_action
 
@@ -504,6 +549,7 @@ def find_boundary(
         return Boundary("weaker_protection", str(getattr(verdict, "reason_tr", "")))
     outgoing = _outgoing_files(cap, p, history or instruction, sends=bool((seen or {}).get("sends")))
     if outgoing:
+        # The card names every file (describe_call); the reason below is that of the first one that needs an answer.
         return next((found for path in outgoing if (found := _transfer_boundary(
             path, instruction, history or instruction, file_service, workspace_root, conversation_id)) is not None), None)
     if cap in _TRASH or cap in _EDITS:
