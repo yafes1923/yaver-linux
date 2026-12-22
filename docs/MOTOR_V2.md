@@ -69,7 +69,29 @@ kural / öğrenilmiş yol / akan model ──> program (satırlar) ──> runne
 
 **Geri dönüş:** yeni motor ayarla seçilir, varsayılan kapalıdır.
 
-## 5. `main` için kabul koşulları
+**Dilbilgisi:** Responses API'de model tek bir özel araca, Lark dilbilgisiyle sınırlı metin yazar. Serbest metinde ekonomik model bozuk satırlar ve yinelenen iletiler üretiyordu; dilbilgisiyle bunlar görülmedi.
+
+**Tur içi devir:** iş ekran işi değilse (`pass`) veya V2 takılırsa aynı turda eski motor, yapılmış adımların listesiyle devam eder.
+
+## 5. İlk karşılaştırma
+
+22 Aralık 2026. Görünür sohbetten, `gpt-6.1-terra`, her görevde temiz yerel forum ve boş tarayıcı profili. Her hücre **tek denemedir**; sonuçların hepsi doğru, hiçbirinde konu yayımlanmadı.
+
+| Görev | Eski motor | V2 |
+|---|---|---|
+| Konuyu bul, aç, ne sorulduğunu söyle | 22,3 sn, 8 çağrı | 7,9 sn |
+| İki konuyu oku, tek cümleyle özetle | 31,8 sn, 12 çağrı | 13,7 sn |
+| Formu doldur, önizle, gönderme | 25,2 sn, 9 çağrı | 18,4 sn |
+
+Üç görevde giriş tokenı: eski motor 126.597 / 192.586 / 130.078 (yüzde 73–82'si önbellekten). V2 aynı görevlerin sohbetten önceki denemelerinde yaklaşık 3.400 / 5.700 / 14.100.
+
+Bilinen eksikler:
+- Yazısı olmayan alanlar (boş metin kutusu, simge) numara almıyor; model ancak görüntü isteyince bulabiliyor.
+- V2 şimdilik yalnız OpenAI API ile çalışıyor; Codex ve Antigravity yolu yok.
+- Yerel kural ve öğrenilmiş yol (seçenek C) henüz bağlanmadı.
+- Yarım bırakılan yanıtların token sayısı tahminidir.
+
+## 6. `main` için kabul koşulları
 
 1. Aynı senaryolarda, aynı modelle eski motordan hızlı ve daha az token harcıyor.
 2. Güvenlik testleri iki motorda da geçiyor; bağımsız inceleme yapılmış.
