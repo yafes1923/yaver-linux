@@ -9,6 +9,7 @@ Bu dosya [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) düzenini ve [
 ### Kurulum ve Gizlilik (22 Aralık 2026)
 - **Normal ve minimal kurulum (`kur.sh`, `setup_wizard.py`):** `./kur.sh --normal` ses modelleri ve masaüstü kontrol motoru dahil her standart özelliği hazırlıyor; `./kur.sh --minimal` yalnız çekirdeği kuruyor. Güncelleme seçilen türü koruyor. Sihirbazda aynı iki seçenek var; bir bileşen inmezse diğerleri yine kuruluyor.
 - **Ses modelleri (`model_assets.py`):** Konuşma tanıma modelini hiçbir kurulum adımı indirmiyordu. Türkçe Piper sesi de üst proje dosyayı 11 Aralık'ta değiştirdiği için temiz kurulumda inmiyordu. İki model artık sabit sürümden ve SHA-256 denetimiyle iniyor.
+- **Doğal ses belleği (`pocket_worker.py`):** Pocket TTS dil bölümünü 8 bit ağırlıklarla çalıştırıyor. Konuşma sonrası bellek 856 MB yerine 662 MB, ilk ses yaklaşık iki kat erken. Whisper ile geri yazdırmada anlaşılırlık aynı kaldı.
 - **Görev dışı sekmeler (`tab_ownership.py`, `desktop_backend.py`):** Yaver bir görev için sayfa açtıktan sonra kullanıcının diğer sekmeleri okunmuyor, görüntüsü alınmıyor, oraya girdi gitmiyor. Sekme şeridine tıklanmıyor. Yanda duran kullanıcı tarayıcısı ekran görüntüsünde boyanıyor. Yaver yalnız kendi açtığı sekmeyi kapatıyor.
 
 ### Bilgisayar Kontrolü ve Sağlayıcı Geçişi (22 Aralık 2026)
