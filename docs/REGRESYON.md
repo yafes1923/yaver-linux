@@ -31,3 +31,23 @@ Koşu sırasında canlı hız ölçümü veya masaüstü kabulü yapma; ikisi de
 ## Ölçüm
 
 Hız karşılaştırmasında aynı pencereyi, aynı bekleme süresini ve aynı görüntü boyutunu kullan. Öncesi ve sonrası farklı koşullardaysa bunu sonucun yanına yaz.
+
+## Referans değerler (22 Aralık 2026, ana bilgisayar)
+
+Görünür sohbetten, ChatGPT aboneliğiyle, her iş 1–3 kez ölçüldü. Model süresi değişken olduğu için bunlar sınır değil karşılaştırma noktasıdır.
+
+| İş | Önce | Sonra |
+|---|---|---|
+| Hesap makinesinde 45 × 12 | 17 sn | 2,5–2,8 sn |
+| Sekmeye geçme | 15 sn | 1,8–4,0 sn |
+| Video oynat, durdur, sar | – | 0,1–0,2 sn |
+| Türkçe YouTube videosu bul ve oynat | 34 sn | 25 sn |
+| Dosya bul ve klasörünü aç | 18 sn | 9 sn |
+| "Bilgisayar yoğun mu" | 19 sn | 7 sn |
+| Süren görevde "ne yapıyorsun" | 4–26 sn | 0,4 sn |
+| Süren görevde kısa bilgi sorusu | görev kapanıyordu | 2–10 sn, görev sürüyor |
+| 3 görselli, renkli, kod bloklu rehber taslağı (yerel forum) | 4 denemenin ilk üçü eksik ya da yanlış durumla bitti | 137 sn |
+| Taslağa bölüm ve görsel ekleme, iki araya girmeyle | onay kartında kaldı | 100 sn |
+| Araştırmalı, görselli 2 sayfalık PDF | – | 64 sn |
+
+Son tam koşu: 465 modül, 3782 test, 3777 başarılı, 4 atlanan, 1 başarısız (`test_chat_repair`; tek başına geçti, 22 Aralık öncesi kodda da ara sıra düşüyor).
