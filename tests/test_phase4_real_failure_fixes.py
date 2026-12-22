@@ -263,7 +263,7 @@ class FailureCBrowserScrollingTests(unittest.TestCase):
              patch.object(adapter, "_quick_screen_sig", side_effect=sigs), \
              patch("yaver_linux.agent.desktop_backend.time.sleep", return_value=None):
             res = adapter.portal_scroll(direction="down", pages=2, app_id="brave", capture_after=True)
-        self.assertTrue(res["ok"])
+        self.assertTrue(res["ok"], res)
         self.assertTrue(res["verified"])
         self.assertTrue(res["screen_changed"])
         self.assertGreaterEqual(res["ticks_sent"], 20)

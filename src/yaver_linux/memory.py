@@ -4,6 +4,16 @@ from PySide6.QtCore import QObject, QThread, Signal, Slot, Property
 from .memory_store import MemoryStore, MemoryError
 
 
+WORK_S = 2.0
+
+
+def _limit(db) -> None:
+    """Ends a query that computes for too long. Its own computing time counts, not the clock: on a busy computer the clock ended the
+    listing after a turn was already written, and the chat reported a broken database (2026-12-22)."""
+    end = time.thread_time() + WORK_S
+    db.set_progress_handler(lambda: int(time.thread_time() > end), 10000)
+
+
 class MemoryWorker(QObject):
     done = Signal(int, dict)
 
@@ -16,8 +26,7 @@ class MemoryWorker(QObject):
         try:
             if self.store is None: self.store = MemoryStore(self.directory)
             s, op = self.store, request['op']
-            deadline = time.monotonic() + 2
-            s.db.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
+            _limit(s.db)
             result = {}
             if op == 'configure': s.configure(request['enabled'],request['history'],request['voice'])
             elif op == 'save_memory': result['id'] = s.save_memory(request['text'],request.get('id',''))
@@ -98,6 +107,7 @@ class MemoryWorker(QObject):
                     front = request.get('front_app')  # asked here, off the interface thread
                     result['context'] = s.context(request['query'],request['conversation'],app=front() if callable(front) else '')
             elif op != 'refresh': raise MemoryError('Bilinmeyen hafıza işlemi.')
+            _limit(s.db)  # the lists have a time of their own: what was asked for is done
             result.update(scope=s.memory_scope(),history_scope=s.history_scope(),settings=s.settings(), memories=s.memories(request.get('memoryQuery',''),request.get('memoryOffset',0)),
                           conversations=s.conversations(request.get('historyQuery',''),request.get('historyOffset',0)))
         except MemoryError as exc:
