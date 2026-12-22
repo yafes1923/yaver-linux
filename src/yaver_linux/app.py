@@ -139,6 +139,8 @@ def main() -> int:
         from .wipe import running
         if running(args.profile.resolve() if args.profile else project / ".runtime"):
             return 0  # the owner is deleting everything at this moment
+    from .providers.cli_setup import user_programs_on_path
+    user_programs_on_path()
     if args.guardian_daemon:
         from .agent.guardian_daemon import run_guardian_daemon
         runtime_dir = args.profile.resolve() if args.profile else project / ".runtime"
@@ -340,6 +342,7 @@ def _run(args, project: Path, runtime: Path) -> int:
     # New speech files are found now, without a restart or a visit to the voice settings.
     setup_wizard.installed.connect(
         lambda added: controller._voice.checkModels() if {"voice", "piper_model", "whisper_model"} & set(added) else None)
+    setup_wizard.installed.connect(lambda _added: controller.stateChanged.emit())  # a provider's program may have arrived
     engine.setInitialProperties({"backgroundLaunch": background and controller.tray_indicator.native_available})
     app.applicationStateChanged.connect(lambda state: controller.reset_root() if state != Qt.ApplicationState.ApplicationActive else None)
     cleaned_up = False

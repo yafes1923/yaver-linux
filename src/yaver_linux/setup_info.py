@@ -6,7 +6,7 @@ from pathlib import Path
 # secret-tool, bwrap, KDE izin penceresi ve ClamAV'ın dağıtımlardaki paket adları
 PACKAGES = {
     "keys": {"arch": "libsecret", "debian": "libsecret-tools", "fedora": "libsecret"},
-    "sandbox": {"arch": "bubblewrap", "debian": "bubblewrap", "fedora": "bubblewrap"},
+    "sandbox": {f: "bubblewrap xdg-dbus-proxy" for f in ("arch", "debian", "fedora")},
     "portal": {"arch": "xdg-desktop-portal-kde", "debian": "xdg-desktop-portal-kde", "fedora": "xdg-desktop-portal-kde"},
     "clamav": {"arch": "clamav", "debian": "clamav", "fedora": "clamav"},
 }
