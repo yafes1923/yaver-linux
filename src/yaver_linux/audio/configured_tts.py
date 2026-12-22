@@ -9,6 +9,7 @@ for:
 Always shuts down temporary worker processes cleanly on exit so zero idle RAM remains.
 """
 from __future__ import annotations
+from ..workload_state import light_profile
 from ..paths import project_root as _yaver_root
 
 import base64
@@ -286,7 +287,13 @@ class ConfiguredTTSSynthesizer:
                 if cancel_event is not None and cancel_event.is_set():
                     raise
                 self._chirp3_failed = True
-        if self.preferred_engine in ("pocket", "chirp3") and not self._pocket_failed:
+        small = False
+        if light_profile():
+            try:
+                small = bool(_resolve_piper_model_path(self.values))
+            except ValueError:
+                pass  # the small voice is not installed
+        if self.preferred_engine in ("pocket", "chirp3") and not self._pocket_failed and not small:
             try:
                 pcm, sr = self._synthesize_pocket(spoken, cancel_event=cancel_event)
                 return pcm, sr, spoken

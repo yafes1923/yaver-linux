@@ -166,7 +166,7 @@ class Runner:
         self._form: bool | None = None  # since that reading: nothing done, only fields filled in (True), or anything else (False)
         self._read_at: Any = None  # the screen as it was when it was read
         self._idle = 0
-        self._dead: dict[tuple[int, str, str], int] = {}  # words of a page that were pressed and did nothing
+        self._dead: dict[tuple[int, str, str], tuple[int, str]] = {}  # words of a page that were pressed and did nothing: how often, as shown
         self.ways, self._pressed = ways, None  # (reading, words) of the last click, until the next page is seen
         self._typed_in = typed if typed is not None else set()  # windows that hold words of this chat that nobody sent yet
         self.wrote: set[int] = set()  # windows this chat wrote into
@@ -410,7 +410,7 @@ class Runner:
         self._left = now.title
         words = place.get("purpose", "") if isinstance(step.target, int) or step.point else str(step.target)
         form, page = self._form, (now.window, now.title)
-        if self._dead.get((*page, fold(words)), 0) >= IDLE_LIMIT:
+        if self._dead.get((*page, fold(words)), (0, ""))[0] >= IDLE_LIMIT:
             raise _Failed(f'"{words[:80]}" bu sayfada basılınca bir şey yapmıyor (bağlantı değil, büyük olasılıkla başlık); yeniden basılmadı. '
                           "Altındaki bir bağlantıyı kullan veya ekranda görünenle yanıtla")
         try:
@@ -432,10 +432,15 @@ class Runner:
         if not moved:
             self.trail.pop()  # it led nowhere, so it is no part of the way
             if words and not step.point:
-                self._dead[(*page, fold(words))] = self._dead.get((*page, fold(words)), 0) + 1
+                self._dead[(*page, fold(words))] = self._dead.get((*page, fold(words)), (0, ""))[0] + 1, words
         else:
             self._alive(page)
         return moved
+
+    def without_effect(self) -> list[str]:
+        """What was pressed on the page in front and did nothing, also before it was left and opened again."""
+        now = self.world.reading
+        return [shown for (window, title, _), (_n, shown) in self._dead.items() if (window, title) == (now.window, now.title)]
 
     def _alive(self, page: tuple[int, str]) -> None:
         """Something changed on this page, so what did nothing before may work now."""

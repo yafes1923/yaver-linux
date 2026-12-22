@@ -29,6 +29,15 @@ class EngineTest(unittest.TestCase):
         result = Engine(FakeDesk(HOME, {(100, 200): HARDWARE}), brain).run("Donanım bölümünü aç")
         self.assertEqual((result.status, result.text, result.rounds), ("done", "Bölüm açık.", 1))
 
+    def test_a_heading_that_was_pressed_is_named_when_its_page_comes_back(self):
+        home = page("Forumlar", (100, 100, "Yazılım ve Programlama"), (100, 200, "Python"))
+        python = page("Python | Forum", (100, 50, "Forumlar"), (100, 300, "Sanal ortam"))
+        desk = FakeDesk(home, {(100, 200): python, (100, 50): home})
+        brain = FakeBrain('click "Yazılım ve Programlama"\n', 'click "Python"\n', 'click "Forumlar"\n', 'done "Sanal ortam"')
+        self.assertEqual(Engine(desk, brain).run("Yazılım bölümündeki ilk konu ne").status, "done")
+        told = ["NO LINKS HERE" in p and "Yazılım ve Programlama" in p.split("NO LINKS HERE")[1].split("SCREEN")[0] for p in brain.prompts]
+        self.assertEqual(told, [False, True, False, True])
+
     def test_steps_done_before_an_answer_broke_off_are_kept(self):
         class Broken(FakeBrain):
             def write(self, text, image=None):

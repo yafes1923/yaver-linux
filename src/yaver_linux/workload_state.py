@@ -411,6 +411,15 @@ def _read_cpu_totals(proc_root: Path) -> tuple[int, int] | None:
         return None
 
 
+def light_profile(proc_root: Path = Path("/proc")) -> bool:
+    """A computer with little memory (about 3 GB): Yaver draws without the graphics driver, speaks with the small voice and lets go of
+    its helpers sooner. Nothing that protects the user is left out. YAVER_LIGHT=1 or 0 decides it by hand."""
+    if (said := os.environ.get("YAVER_LIGHT", "").strip()) in ("0", "1"):
+        return said == "1"
+    total = _read_ram_info(proc_root)["total_mib"]
+    return total is not None and total < 4200
+
+
 def _read_ram_info(proc_root: Path) -> dict[str, Any]:
     total_kb: int | None = None
     avail_kb: int | None = None

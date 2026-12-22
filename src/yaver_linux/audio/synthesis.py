@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 from PySide6.QtCore import QObject, Signal, QProcess
 from ..jobs import JsonWorker
+from ..workload_state import light_profile
 from .chirp3 import CHIRP3_DEFAULT_MONTHLY_LIMIT_CHARS, CHIRP3_DEFAULT_VOICE, sanitize_chirp3_voice_id
 from .pocket import assets
 from .providers import spoken_text
@@ -139,7 +140,9 @@ class SpeechSynthesis(QObject):
         if selected=='pocket' and self._pocket_unavailable and self._restart_attempts<2 and self.clock()>=self._retry_after:
             self._restart_attempts+=1;self._pocket_unavailable=False
             self.diagnostic.emit('Pocket TTS kontrollü yeniden başlatılıyor',{'attempt':self._restart_attempts})
-        if selected=='pocket' and not self._pocket_unavailable:
+        # The natural voice needs about 800 MB. With 3 GB in all, the small voice speaks if it is installed.
+        small=selected=='pocket' and light_profile() and Path(str(request.get('model') or '')).is_file()
+        if selected=='pocket' and not self._pocket_unavailable and not small:
             self._submit_pocket()
         else:
             self.engine='piper';self._submit_piper()
