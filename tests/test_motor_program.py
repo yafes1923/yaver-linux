@@ -1,0 +1,49 @@
+import unittest
+
+from yaver_linux.motor.program import MAX_STEPS, LineFeed, ProgramError, Step, parse, parse_line
+
+
+class ProgramTest(unittest.TestCase):
+    def test_every_verb(self):
+        steps = parse('click 12\nclick "Donanım"\ntype 14 "Linux"\ntype "Ara" "KDE"\nkey ctrl+L\nscroll down 2\n'
+                      'open https://ornek.org\nwait "Sonuç" 3\nneed "Arama"\nlook\nsay "Buldum."\ndone "Bitti."')
+        self.assertEqual(steps[:4], [Step("click", 12), Step("click", "Donanım"), Step("type", 14, "Linux"),
+                                     Step("type", "Ara", "KDE")])
+        self.assertEqual([s.verb for s in steps[4:]], ["key", "scroll", "open", "wait", "need", "look", "say", "done"])
+        self.assertEqual(steps[7].amount, 3)
+
+    def test_a_step_runs_only_when_its_line_is_complete(self):
+        feed = LineFeed()
+        self.assertEqual(feed.feed("click 1"), [])
+        self.assertEqual(feed.feed("2\nkey En"), [Step("click", 12)])
+        self.assertEqual(feed.feed("ter"), [])
+        self.assertEqual(feed.close(), [Step("key", "Enter")])
+
+    def test_line_break_inside_a_text(self):
+        feed = LineFeed()
+        self.assertEqual(feed.feed('type "bir\n'), [])
+        self.assertEqual(feed.feed('iki"\n'), [Step("type", "", "bir\niki")])
+
+    def test_quotation_marks_inside_a_text(self):
+        self.assertEqual(parse_line('done "O "tamam" dedi"').text, 'O "tamam" dedi')
+
+    def test_refusals(self):
+        for line in ('rm -rf /', 'click', 'click 1 2', 'type 3 Linux', 'key ctrl+alt+rm', 'open', 'type 3 "yarım',
+                     'wait "x" çok', 'scroll sideways', 'look 3'):
+            with self.subTest(line), self.assertRaises(ProgramError):
+                parse_line(line)
+
+    def test_nothing_runs_after_the_end(self):
+        self.assertEqual([s.verb for s in parse('ask "Hangisi?"\nclick 3')], ["ask"])
+
+    def test_step_limit(self):
+        with self.assertRaises(ProgramError):
+            parse("key Tab\n" * (MAX_STEPS + 1))
+
+    def test_written_form_reads_back(self):
+        for step in parse('click 12\nclick "A b"\ntype 14 "Li\\"nux"\nkey Enter\nscroll down 2\nwait "S" 3\ndone "ok"'):
+            self.assertEqual(parse_line(str(step)), step)
+
+
+if __name__ == "__main__":
+    unittest.main()

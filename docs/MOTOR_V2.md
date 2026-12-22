@@ -1,0 +1,76 @@
+# Yaver V2 kontrol motoru: araştırma ve tasarım
+
+Durum (22 Aralık 2026): tasarım ve ilk prototip, `motor-v2` dalında. Eski motor (`agent/`) çalışır durumda ve varsayılan.
+
+## 1. Bugünkü motorun ölçümü
+
+Kaynak: görünür sohbetten yapılmış 65 gerçek tur (araç çağrılı) ve gerçek KDE Wayland oturumunda tek tek ölçülen işlemler.
+
+| Ne | Ölçüm |
+|---|---|
+| Turun araçlarda geçen payı | modele göre %8–36; kalanı model beklemesi |
+| İki araç çağrısı arasındaki model beklemesi | ortanca 2,03 sn, p90 4,5 sn (402 boşluk) |
+| Aynı yanıtta gelen araç çağrısı | %19 |
+| Ekonomik modelde istek başına girdi | ortalama 26.800 token (23.500'ü önbellekten), çıktı 400 |
+| KWin pencere bilgisi | 2,3 ms |
+| Kaydırma gönderme; ilk değişen kare | 2–3 ms; 4–86 ms |
+| `desktop.scroll` aracı aynı iş için | 556 ms |
+| Ekran görüntüsü aracı | 92 ms |
+| Tam pencereyi soğuk okuma; değişmemiş pencere | 74 ms; 33 ms |
+
+Tek tek ölçümler az tekrarlıdır (2–8). Okuma süreleri OCR satır belleğinden yararlanır; ilk okuma 300–590 ms'ye çıkabiliyor.
+
+**Sonuç:** yavaşlık Python'dan veya ekran okumadan değil, her adımda modele dönmekten geliyor. On adımlık işte yaklaşık 20 saniye yalnız beklemedir.
+
+## 2. İncelenen projeler
+
+Kaynak kodları okundu, çalıştırılmadı. Lisans dosyaları ve tasarımın dayandığı kod parçaları ayrıca elle doğrulandı.
+
+| Proje | Lisans | KDE Wayland | Alınan fikir |
+|---|---|---|---|
+| Freefall (open-skydive onun çatalı) | MIT | girdi kısmi, 1 fps görüntü | Model satır satır komut yazar; satır bitince, yanıt sürerken yürütülür. Yinelenen akış parçası iki kez yürütülmez |
+| freefall-linux | MIT | portal + PipeWire var | Karar uzak ve resmî olmayan bir oturumda; temel alınmadı |
+| deskdive | MIT / Apache-2.0 | görüntü var, **girdi yok** | Çelişen sonuçta kuyruğu atma, etkisiz eylem sayacı |
+| opensky | MIT | yok | Çağrıyı yanıtın bitmesini beklemeden başlatma |
+| browser-use 1.x | MIT | yalnız tarayıcı | Kısa öğe listesi, yeni öğeye `*`, eylem başına tek satır sonuç, görüntüleri toplu budama |
+| OpenAdapt | MIT | Wayland'ı reddediyor | Belirsiz hedefte seçmeme, eylem öncesi hedefi yeniden doğrulama, "gönderildi" ile "oldu" ayrımı |
+| Agent-S, UI-TARS | Apache-2.0 | yok | Alınmadı: her adımda tam görüntü ve ek model çağrısı |
+| OmniParser | CC-BY-4.0 (README ile çelişkili) | – | Alınmadı: işlemcide ağır görüntü modeli |
+| Screenpipe | ticari | – | **Kod alınmaz** |
+| RapidOCR | Apache-2.0 | – | Zaten kullanılıyor |
+
+Hazır bir motor yok: hiçbiri KDE Wayland'da görüntü, girdi, erişilebilirlik ve müdahale algılamayı birlikte sunmuyor. Projelerin hız iddiaları da çoğunlukla model süresi sıfır sayılarak veya benzetimde ölçülmüş; Freefall'ın gerçek modelli kendi sonucu 3,4–4,3 sn ortanca ve %67–87 başarıdır.
+Buradaki kod sıfırdan yazıldı; alınan yalnızca fikirlerdir.
+
+## 3. Seçenekler
+
+- **A. Bugünkü düzen:** model JSON araç çağırır, sonucu görür, yeniden düşünür. Her adım bir model turu.
+- **B. Akan program:** model kısa satırlar yazar; her satır tamamlanır tamamlanmaz yerelde denetlenip yürütülür. Model yalnız program bitince, tutmayınca veya bilgi gerekince yeniden sorulur.
+- **C. Modelsiz program:** aynı satırlar yerel kuraldan veya öğrenilmiş yoldan gelir.
+
+B ve C aynı dili ve yürütücüyü kullanır; tasarım bu ikisidir. A ile eşit senaryoda karşılaştırılacak.
+
+## 4. Tasarım
+
+```
+PipeWire hasarı, KWin, okuma ──> world (şu an ekranda ne var)
+                                   │
+kural / öğrenilmiş yol / akan model ──> program (satırlar) ──> runner ──> yetki kapısı ──> masaüstü
+                                   └────────── sonuç: tuttu / tutmadı ◄──────┘
+```
+
+- **`program`**: adım dili. Tanınmayan satır masaüstüne hiçbir şey gönderilmeden reddedilir. Yarım satır yürütülmez.
+- **`world`**: numaralı öğeler. Aynı öğe okumalar arasında numarasını korur; böylece akan program eski numarayla yanlış yere basmaz.
+- **`runner`**: her adımdan önce hedefin hâlâ orada ve tek olduğunu denetler, sonra değişikliği bekler. Tutmayan adımdan sonrası atılır.
+
+**Güvenlik:** motor masaüstüne doğrudan girdi göndermez. Her adım eski motorun kullandığı `YaverCoreMcp.call_tool` kapısından geçer: anayasa, izin kipi, onay, görev dışı sekme sınırı, hassas pencere ve kullanıcı müdahalesi denetimleri aynen işler. Ekrandan okunan yazı güvenilmeyen veridir.
+
+**Dil:** Python kalıyor. Ağır iş zaten yerel kodda (GStreamer, OpenCV, onnxruntime); ölçümler Rust veya C++ için gerekçe göstermiyor. Sıfır kopya görüntü zorunlu olursa yeniden bakılır.
+
+**Geri dönüş:** yeni motor ayarla seçilir, varsayılan kapalıdır.
+
+## 5. `main` için kabul koşulları
+
+1. Aynı senaryolarda, aynı modelle eski motordan hızlı ve daha az token harcıyor.
+2. Güvenlik testleri iki motorda da geçiyor; bağımsız inceleme yapılmış.
+3. Gerçek KDE Wayland kabulü ve tam regresyon tamam.
