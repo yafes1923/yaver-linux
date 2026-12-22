@@ -782,6 +782,9 @@ class AuthorizationEngine:
         if cap in ("desktop.type_text", "desktop.run_batch") and hasattr(backend, "lookup_turn"):
             from .preference_contract import looks_up_only
             backend.lookup_turn = looks_up_only(effective_query)
+        if cap == "desktop.open_url" and hasattr(req.desktop_service, "named_loopback"):
+            from .local_devices import loopback_pages_named
+            req.desktop_service.named_loopback = loopback_pages_named(effective_query)
         refusal = clipboard_refusal(cap, params, effective_query, getattr(backend, "own_copy_ready", None) or (lambda: False))
         if refusal:
             return _finish("deny", "clipboard_not_requested", f"owner clipboard not part of the request capability={cap}", refusal)

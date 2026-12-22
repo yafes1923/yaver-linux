@@ -38,6 +38,8 @@ _BLANK_TAB_RE = re.compile(r"(?i)^(?:adsız|untitled|about:blank|yeni sekme|new 
 class DesktopControlService:
     """Unified semantic desktop & application control service."""
 
+    named_loopback: frozenset = frozenset()  # local servers the current request names; set where the call is authorized
+
     def __init__(
         self,
         *,
@@ -1821,6 +1823,10 @@ class DesktopControlService:
         import socket
         from ..network.ssrf import is_blocked_metadata_host, is_blocked_non_global_ip, parse_ip_any_form
 
+        from .local_devices import named_loopback_url
+        if local := named_loopback_url(url, self.named_loopback):
+            # The user's own server on this computer, in the user's own browser. Yaver's fetchers still never go there.
+            return self._launch_validated_url(local, browser=browser, isolated=isolated, cancel_event=cancel_event)
         try:
             validated = safe_url(url.strip())
         except ValueError as exc:

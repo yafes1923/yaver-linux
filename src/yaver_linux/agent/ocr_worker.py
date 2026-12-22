@@ -48,6 +48,48 @@ def _detection_side(png_bytes: bytes) -> int:
     return max(64, min(736, 2 * min(width, height)))
 
 
+class LineMemory:
+    """Reads every text line of the screen once. Recognition is 70-85% of the time of a full-screen read, and between two
+    looks at a page nearly all lines are pixel for pixel the same (2026-12-22: 3.1 s for a screen that had not changed).
+    Only a line whose pixels are known is taken from here, so the text is what the recognizer said for these pixels."""
+
+    def __init__(self, recognizer, limit: int = 3000) -> None:
+        self._read, self._limit = recognizer, limit
+        self._known: OrderedDict[tuple, tuple[str, float]] = OrderedDict()
+
+    def __getattr__(self, name):
+        return getattr(self._read, name)
+
+    def __call__(self, args):
+        images = args.img if isinstance(args.img, list) else None
+        if not images or args.return_word_box:
+            return self._read(args)
+        keys = [(im.shape, hashlib.blake2b(im.tobytes(), digest_size=16).digest()) for im in images]
+        missing = [i for i, key in enumerate(keys) if key not in self._known]
+        found = {keys[i]: self._known[keys[i]] for i in range(len(keys)) if keys[i] in self._known}
+        out = None
+        if missing:
+            args.img = [images[i] for i in missing]
+            out = self._read(args)
+            if out.txts is None or len(out.txts) != len(missing):
+                args.img = images
+                return self._read(args)
+            found.update((keys[i], (out.txts[n], out.scores[n])) for n, i in enumerate(missing))
+        else:
+            from rapidocr.ch_ppocr_rec.typings import TextRecOutput
+            out = TextRecOutput(elapse=0.0)
+        for key in keys:
+            self._known[key] = found[key]
+            self._known.move_to_end(key)
+        while len(self._known) > self._limit:
+            self._known.popitem(last=False)
+        out.imgs = images
+        out.txts = tuple(found[key][0] for key in keys)
+        out.scores = tuple(found[key][1] for key in keys)
+        out.word_results = tuple(None for _ in keys)
+        return out
+
+
 def main() -> int:
     _configure_bounded_cpu_env()
     try:
@@ -112,6 +154,12 @@ def main() -> int:
                 except TypeError:
                     engine = RapidOCR()
                 engine_threads = target_threads
+                # Loaded here, not inside the first read: the detector size below was not applied to that one.
+                for load in ("_load_det_model", "_load_rec_model"):
+                    if callable(getattr(engine, load, None)):
+                        getattr(engine, load)()
+                if getattr(engine, "text_rec", None) is not None:
+                    engine.text_rec = LineMemory(engine.text_rec)
             detector = getattr(engine, "text_det", None)
             if hasattr(detector, "limit_side_len"):
                 detector.limit_side_len = _detection_side(png_bytes)

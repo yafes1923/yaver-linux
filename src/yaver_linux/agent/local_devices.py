@@ -107,3 +107,31 @@ def resolve_local_device_url(target: str, *, run: Runner = _run) -> str:
         raise PolicyError("Bu adres ne varsayılan ağ geçidi ne de doğrudan bağlı ağda görülen bir cihaz; açılmadı.")
     host_txt = f"[{ip}]" if ip.version == 6 else str(ip)
     return f"{scheme}://{host_txt}{f':{port}' if port else ''}{path}"
+
+
+_LOOPBACK_URL_RE = re.compile(r"(?i)(?<![\w.@/-])(?:https?://)?(localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::(\d{1,5}))?(?![\w.@-]|:\d)")
+
+
+def _loopback_origin(host: str, port: int | None, scheme: str) -> tuple[str, int]:
+    return host.strip("[]").casefold(), port or (443 if scheme == "https" else 80)
+
+
+def loopback_pages_named(text: str) -> frozenset[tuple[str, int]]:
+    """Servers on this very computer whose address the user wrote ("http://localhost:3000 sayfasını aç")."""
+    out = set()
+    for m in _LOOPBACK_URL_RE.finditer(str(text or "")):
+        scheme = "https" if m.group(0).casefold().startswith("https") else "http"
+        out.add(_loopback_origin(m.group(1), int(m.group(2)) if m.group(2) else None, scheme))
+    return frozenset(out)
+
+
+def named_loopback_url(url: str, named: frozenset[tuple[str, int]]) -> str:
+    """The url when it leads to a server in `named`, else "". No page, file or model can add one: only the user's words do."""
+    try:
+        parts = urlsplit(str(url or "").strip())
+        port = parts.port
+    except ValueError:
+        return ""
+    if parts.scheme not in ("http", "https") or parts.username or parts.password or any(ord(c) < 33 for c in url.strip()):
+        return ""
+    return parts.geturl() if _loopback_origin(parts.hostname or "", port, parts.scheme) in named else ""
