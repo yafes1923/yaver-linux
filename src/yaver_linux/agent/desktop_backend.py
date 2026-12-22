@@ -244,6 +244,7 @@ class DesktopBackendAdapter:
     """Single replaceable desktop backend: `computer-use-linux` MCP primary + native QtDBus fallback."""
 
     _tabbed: int | None = None  # window in which Tab moved the focus to a control nobody has read
+    _wrote_in: int | None = None  # window whose text field Yaver wrote into last: Enter ends the text there
 
     def __init__(
         self,
@@ -316,6 +317,7 @@ class DesktopBackendAdapter:
         self._last_target_app: str = ""
         self._entry_kind: str = ""  # field the caret is in, when known: search | title | message
         self._entry_click: dict[str, Any] | None = None
+        self._typed_text: dict[int, str] = {}  # window -> the end of what Yaver wrote there, one entry a line; only here in memory
         self._typed_pages: dict[int, tuple[str, float]] = {}  # browser window -> (title of the page Yaver wrote into, when)
         self._entry_where: tuple[Any, str] = (None, "")
         self.lookup_turn = False  # the current request only looks something up; set where the call is authorized
@@ -4345,6 +4347,9 @@ class DesktopBackendAdapter:
 
         if capability == "desktop.file_dialog_select":
             return {"sends": self._dialog_sends()}
+        if capability == "desktop.type_text":
+            into = params.get("window_id") if type(params.get("window_id")) is int else (self.focused_window().get("window") or {}).get("window_id")
+            return {"before": before} if (before := self._typed_text.get(into or 0)) else {}
         app = self._resolve_target_app(str(params.get("app_id") or ""))
         wid = params.get("window_id") if type(params.get("window_id")) is int else None
         window = self.focused_target(app, fresh=True, window_id=wid) or {}
@@ -4389,9 +4394,30 @@ class DesktopBackendAdapter:
         read = extract_text_from_png(frame["raw_bytes"], crop_box=(x0, y0, int(260 * sx), int(48 * sy)), return_details=True)
         items = read.get("items") or []
         label = text_at_point(items, lx * sx - x0, ly * sy - y0, editor=editor)
-        return {"label": label, "editor": editor, "typed": self._holds_our_text(window),
-                "typed_before": self._held_our_text(window),
+        ours = {"typed": self._holds_our_text(window), "typed_before": self._held_our_text(window)}
+        if any(ours.values()):
+            from .boundaries import holds_personal_data
+
+            ours |= {"button": self._on_a_button(frame["raw_bytes"], items, lx * sx, ly * sy, x0, y0),
+                     "personal": holds_personal_data(self._typed_text.get(window.get("window_id") or 0, ""))}
+        return {"label": label, "editor": editor, **ours,
                 **self._question_around(frame["raw_bytes"], items, label, lx, ly, sx, sy, x0, y0)}
+
+    @staticmethod
+    def _on_a_button(raw: bytes, items, x: float, y: float, x0: int, y0: int) -> str:
+        """The whole name of the button at this point, "" when the words there are not drawn as one. Not told by any name, so it holds in every language."""
+        from PySide6.QtGui import QImage
+        from .screen_diff import box_of, gray, looks_pressable
+
+        image = QImage.fromData(raw)
+        left, top = max(0, x0 - 260), max(0, y0 - 60)
+        part = gray(image.copy(left, top, min(image.width() - left, 1040), min(image.height() - top, 220)))
+        for item in items:
+            box = box_of(item)
+            if box and box[0] - 14 <= x - x0 <= box[2] + 14 and box[1] - 10 <= y - y0 <= box[3] + 10:
+                return str(item.get("text") or "") if looks_pressable(
+                    part, (box[0] + x0 - left, box[1] + y0 - top, box[2] + x0 - left, box[3] + y0 - top)) else ""
+        return ""
 
     def _holds_our_text(self, window: dict[str, Any]) -> bool:
         """Yaver wrote into this very page (not into its search box) and nothing has replaced the page since."""
@@ -4428,6 +4454,8 @@ class DesktopBackendAdapter:
         if capability == "desktop.press_key" and _FILE_MANAGER_RE.search(f"{app} {window.get('app_id') or ''}") and re.sub(
                 r"\s+", "", str(params.get("key") or params.get("keys") or "").casefold()) in ("shift+delete", "shift+del"):
             return {"label": "Kalıcı olarak sil", "local": True}  # past the trash, and its question is answered with Enter
+        if capability == "desktop.press_key":
+            return self._read_local_confirmation(str(params.get("key") or params.get("keys") or ""), app, window)
         if capability != "desktop.click" or str(params.get("button") or "left") != "left":
             return {}
         if params.get("target_text"):
@@ -4461,6 +4489,42 @@ class DesktopBackendAdapter:
             pass
         label = riskiest_name(names)
         return {"label": label, "local": True, **asked} if label else {}
+
+    def _read_local_confirmation(self, key: str, app: str, window: dict[str, Any]) -> dict[str, Any]:
+        """What Enter or Space presses in a local program: the button that Tab chose, or the one a question starts with."""
+        from .boundaries import enter_press, riskiest_name
+        from .ocr import extract_text_from_png
+
+        press, wid = enter_press(key), window.get("window_id")
+        chosen = bool(wid) and self._tabbed == wid
+        if press != "plain" and not (chosen and key.strip().casefold() in ("space", "boşluk", " ")):
+            return {}
+        if not chosen and (not window.get("dialog") or self._wrote_in == wid):
+            return {}  # it ends a line, a sum or the name in a file dialog
+        if chosen:
+            try:
+                name = self.atspi_bridge.focused_label(str(window.get("app_id") or window.get("wm_class") or app), str(window.get("title") or ""))
+            except Exception:
+                name = ""
+            if name and not window.get("dialog"):
+                return {"label": name, "local": True}
+        bounds, lines = window.get("bounds") or {}, []
+        frame = self._acquire_authorized_raw_frame(fresh=True)
+        if frame.get("ok") and frame.get("logical_size") and bounds.get("width"):
+            from PySide6.QtGui import QImage
+
+            left, top = getattr(self.portal_input, "_stream_position", None) or (0, 0)
+            scale = QImage.fromData(frame["raw_bytes"]).width() / frame["logical_size"][0]
+            crop = tuple(int(v * scale) for v in (max(0, bounds["x"] - left), max(0, bounds["y"] - top), bounds["width"], bounds["height"]))
+            read = extract_text_from_png(frame["raw_bytes"], crop_box=crop, return_details=True)
+            lines = [str(i.get("text") or "") for i in read.get("items") or []]
+        if window.get("dialog"):
+            asks = " ".join(lines)
+            if re.search(r"(?i)(?<!\w)(?:kaydet(?!me)|save)(?!\w)", asks):
+                return {}  # "Kaydedilsin mi?" starts with the answer that loses nothing
+            return {"label": "Evet", "asks": asks, "local": True}
+        worst = riskiest_name(["", *lines])
+        return {"label": worst, "local": True} if worst else {}
 
     def _entry_field(self, window: dict[str, Any]) -> str:
         """Kind of the field the caret is in ("" when unknown), read from the frame taken just before it was clicked."""
@@ -4526,6 +4590,8 @@ class DesktopBackendAdapter:
         from .boundaries import enter_press
 
         k = re.sub(r"\s+", "", str(key or "").casefold()).replace("control", "ctrl")
+        if k in ("tab", "shift+tab", "escape", "esc"):
+            self._wrote_in = None
         self._tabbed = window_id if k in ("tab", "shift+tab") else None if enter_press(k) or k in ("space", "escape", "esc") or "+" in k else self._tabbed
         opens = "search" if k in ("ctrl+l", "alt+d", "f6", "ctrl+t", "ctrl+k", "ctrl+e") else "find" if k in ("ctrl+f", "f3") else ""
         if opens:
@@ -4544,8 +4610,16 @@ class DesktopBackendAdapter:
                 "bounds": window.get("bounds") or {}, "window_id": window.get("window_id"), "pid": window.get("pid")})
         return result
 
-    def _note_typed_page(self, app: str, window: dict[str, Any]) -> None:
+    def _note_typed_page(self, app: str, window: dict[str, Any], text: str = "") -> None:
         from .boundaries import SENDING_APPS_RE
+
+        if wid := window.get("window_id"):
+            self._wrote_in = wid
+            if not self._held_our_text(window):
+                self._typed_text.pop(wid, None)  # another page, long after
+            self._typed_text[wid] = f"{self._typed_text.get(wid, '')}{' '.join(text.split())}\n"[-600:]
+            while len(self._typed_text) > 12:
+                del self._typed_text[next(iter(self._typed_text))]
 
         if window.get("window_id") and SENDING_APPS_RE.search(f"{app} {window.get('app_id') or ''} {window.get('wm_class') or ''}") \
                 and self._entry_field(window) not in ("search", "find"):
@@ -4831,14 +4905,13 @@ class DesktopBackendAdapter:
         if p.get("target_text") and "error" not in p:
             # The permission was given for this name. If the text appeared only now, or is part of another button's name
             # ("Gönderi" on "Gönder"), what is there must not be a button that sends, buys or deletes under another name.
-            from .boundaries import _pressed_boundary, _seen_boundary
+            from .effect import press_boundary
             name = str(p["target_text"])
             try:
                 seen = self.read_click_target("desktop.click", {k: v for k, v in p.items() if k != "target_text"})
             except Exception:
                 seen = {"label": "", "editor": True, "unreadable": True}
-            if (seen and _seen_boundary(seen, "") is not None and _seen_boundary({**seen, "label": name, "unreadable": False}, "") is None) or (
-                    _pressed_boundary({}, seen, "") is not None and _pressed_boundary({"target_text": name}, None, "") is None):
+            if press_boundary({}, seen) is not None and press_boundary({}, {**seen, "label": name, "unreadable": False}) is None:
                 p = {"error": f"“{name}” yerinde başka iş yapan bir düğme var (“{seen.get('label') or 'okunamadı'}”); tıklanmadı. "
                               "O düğmeye basmak istiyorsan ekrandaki tam adını target_text olarak ver."}
         if "error" in p:
@@ -5986,7 +6059,7 @@ class DesktopBackendAdapter:
             if res.get("ok"):
                 self._tabbed = None  # it went into a field
                 self._note_typed_lines(text, eff_app, window_id)
-                self._note_typed_page(eff_app, res.get("target_window") or {})
+                self._note_typed_page(eff_app, res.get("target_window") or {}, text)
             if res.get("ok") and self._is_multitab_browser(eff_app) and self._is_rich_editor_payload(text, html):
                 hint = (
                     "Tarayıcı zengin metin editörleri yapıştırılan HTML/biçimlendirme içindeki renk (`style=\"color:...\"`), "
@@ -6670,13 +6743,12 @@ class DesktopBackendAdapter:
                         break
                     clicked_text = str(args.pop("target_text"))
                 if verdict.decision == "allow" and cap_name in ("desktop.click", "desktop.press_key", "desktop.perform_action"):
-                    from .boundaries import _pressed_boundary, _seen_boundary
+                    from .effect import press_boundary
                     try:
                         seen = self.read_click_target(cap_name, args)
                     except Exception:
                         seen = {"label": "", "editor": True, "unreadable": True}
-                    sends = (_seen_boundary(seen, "") if seen else None) or _pressed_boundary(
-                        {**args, "target_text": clicked_text if action == "click" else ""}, seen, "")
+                    sends = press_boundary({**args, "target_text": clicked_text if action == "click" else ""}, seen)
                     if sends is not None:
                         verdict = ConstitutionVerdict("require_approval", "external_interaction", sends.reason_tr)
                 if verdict.decision != "allow":

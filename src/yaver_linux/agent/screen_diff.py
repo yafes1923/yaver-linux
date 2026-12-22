@@ -30,6 +30,36 @@ def box_of(item: dict) -> tuple[int, int, int, int] | None:
     return int(min(xs)), int(min(ys)), int(max(xs)) + 1, int(max(ys)) + 1
 
 
+def looks_pressable(image: np.ndarray, box: tuple[int, int, int, int]) -> bool:
+    """Whether the words in `box` stand in the middle of a small surface of their own, as on a button. Fields and lists begin at the left,
+    links and running text have no surface. It says nothing about buttons drawn as bare words."""
+    left, top, right, bottom = box
+    high, wide = image.shape
+    size, middle = bottom - top, ((left + right) // 2, (top + bottom) // 2)
+    if size < 6 or right - left < 4 or left < 3 or right > wide - 3 or top < 2 or bottom > high - 2:
+        return False
+    data = image.astype(np.int16)
+    ring = np.concatenate([data[top:bottom, max(0, left - 4):left - 1].ravel(), data[top:bottom, right + 1:right + 4].ravel()])
+    fill = int(np.median(ring))
+    if np.mean(np.abs(ring - fill) <= 6) < .7:
+        return False
+
+    def reach(line: np.ndarray, most: int) -> int:
+        """Steps until the surface ends, -1 when it does not end in reach."""
+        off = np.flatnonzero(np.abs(line[:most] - fill) > 6)
+        return int(off[0]) if len(off) else -1
+    row = [reach(data[middle[1], left - 2::-1], 9 * size), reach(data[middle[1], right + 1:], 9 * size)]
+    along = [left + (right - left) * k // 4 for k in (1, 3)]  # above and below the words, away from round ends
+    column = [reach(data[top - 1::-1, x], 2 * size) for x in along] + [reach(data[bottom:, x], 2 * size) for x in along]
+    if min(*row, *column) < 0 or abs(row[0] - row[1]) > max(6, .2 * sum(row)) or max(column[:2]) - min(column[:2]) > 3 or max(column[2:]) - min(column[2:]) > 3:
+        return False
+    # The edge has to run along the whole side: the line of words above a paragraph is broken by gaps.
+    x0, x1, y0, y1 = left - 2 - row[0], right + 1 + row[1], top - 1 - column[0], bottom + column[2]
+    inner = np.s_[x0 + (x1 - x0) // 6:x1 - (x1 - x0) // 6]
+    return all(np.mean(np.abs(data[y, inner] - fill) > 6) > .9 for y in (y0, y1) if 0 <= y < high) and all(
+        np.mean(np.abs(data[middle[1] - 2:middle[1] + 3, x] - fill) > 6) > .9 for x in (x0, x1) if 0 <= x < wide)
+
+
 def _meets(a, b, gap: int = 0) -> bool:
     return a[0] < b[2] + gap and b[0] < a[2] + gap and a[1] < b[3] + gap and b[1] < a[3] + gap
 

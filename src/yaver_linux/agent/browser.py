@@ -795,7 +795,8 @@ class BrowserAutomationService:
         if not selector or self._proc is None:
             return {}
         res = self._call("describe_element", {"selector": selector}, timeout_s=4.0)
-        return {"label": str(res.get("label") or ""), "submits": bool(res.get("submits"))} if res.get("ok") else {}
+        return {"label": str(res.get("label") or ""), "submits": bool(res.get("submits")), "typed": bool(res.get("typed")),
+                "button": bool(res.get("button"))} if res.get("ok") else {}
 
     def click_element(
         self,

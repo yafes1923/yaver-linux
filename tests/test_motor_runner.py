@@ -299,6 +299,25 @@ class RunnerTest(unittest.TestCase):
         desk.links = {(100, 200): HARDWARE}
         self.assertEqual(press('click "Donanım"').status, "ran")
 
+    def test_a_list_that_was_still_opening(self):
+        from yaver_linux.agent import desktop_backend
+        from pathlib import Path
+        said = "Tıklanacak yer, okunduğundan beri değişti; tıklanmadı. Önce ekrana yeniden bak."
+        self.assertIn(said, Path(desktop_backend.__file__).read_text())
+        for times, moves_to, status in ((1, 230, "ran"), (2, 230, "failed"), (1, None, "failed")):
+            desk = FakeDesk(HOME, {(100, 230): HARDWARE})
+            real, left = desk.act, [times]
+
+            def act(capability, params):
+                if left[0]:
+                    left[0] -= 1
+                    desk.now = page("Forum", *([(100, moves_to, "Donanım")] if moves_to else []), (100, 300, "Yazılım"))
+                    return False, said
+                return real(capability, params)
+            desk.act = act
+            self.assertEqual(Runner(desk).run(parse('click "Donanım"')).status, status, (times, moves_to))
+            self.assertEqual([p["y"] for _c, p in desk.sent], [230] if status == "ran" else [])
+
     def test_a_bad_line_never_reaches_the_desktop(self):
         desk = FakeDesk(HOME, {(100, 200): HARDWARE})
         feed = LineFeed()

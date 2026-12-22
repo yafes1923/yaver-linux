@@ -486,8 +486,29 @@ def _is_personal_number(digits: str, written: str) -> bool:
     return 13 <= len(d) <= 19 and len(set(d)) > 1 and sum(sum(divmod(n * 2, 10)) if i % 2 else n for i, n in enumerate(reversed(d))) % 10 == 0
 
 
-def _unasked_personal_data(cap: str, p: dict[str, Any], history: str) -> Boundary | None:
-    """Contact, identity or bank data typed into a page that the owner did not give for this task: a page may ask for it."""
+def holds_personal_data(text: str) -> bool:
+    text = visible_text(text)
+    return bool(_EMAIL_RE.search(text)) or any(
+        _is_personal_number(re.sub(r"\D", "", m.group(0)), m.group(0)) for m in _NUMBER_RE.finditer(text))
+
+
+def _in_pieces(before: str, text: str, given: str) -> bool:
+    """A number written in several goes ("0532", then "123 45 67"). Only what is one beyond doubt: these digits may be a date and a price."""
+    if not re.fullmatch(r"[\d ()+\-]{1,24}", text) or not (tail := re.search(r"(?:[\d ()+\-]+\n)+$", before)):
+        return False
+    parts = [re.sub(r"\D", "", part) for part in [*tail.group(0).split("\n"), text]]
+    parts = [part for part in parts if part]
+    for n in range(2, min(6, len(parts)) + 1):
+        digits = "".join(parts[-n:])
+        card = len(digits) == 16 and n == 4 and _is_personal_number(digits, digits)
+        if (card or re.fullmatch(r"(?:90|0)5\d{9}", digits) or len(digits) == 11 and _is_personal_number(digits, digits)) and digits[-10:] not in given:
+            return True
+    return False
+
+
+def _unasked_personal_data(cap: str, p: dict[str, Any], history: str, before: str = "") -> Boundary | None:
+    """Contact, identity or bank data typed into a page that the owner did not give for this task: a page may ask for it.
+    `before`: what was written into the same window just before, one entry a line."""
     given = re.sub(r"\D", "", history)
     if cap in ("desktop.open_url", "browser.navigate", "browser.open"):  # an address carries its own data out
         from urllib.parse import unquote_plus, urlsplit
@@ -506,9 +527,15 @@ def _unasked_personal_data(cap: str, p: dict[str, Any], history: str) -> Boundar
     text = visible_text(p.get("text") or p.get("value"))
     if any(m.group(0).casefold() not in history.casefold() for m in _EMAIL_RE.finditer(text)) or any(
             _is_personal_number(digits, m.group(0)) and digits[-10:] not in given
-            for m in _NUMBER_RE.finditer(text) for digits in [re.sub(r"\D", "", m.group(0))]):
+            for m in _NUMBER_RE.finditer(text) for digits in [re.sub(r"\D", "", m.group(0))]) or _in_pieces(before, text, given):
         return Boundary("sensitive_data", "Web sayfasına senin bu işte vermediğin bir iletişim, kimlik veya banka bilgisi yazılacak; onayın gerekiyor.")
     return None
+
+
+def social_ban(instruction: str) -> bool:
+    from .policy import _SOCIAL_PROHIBITION_RE
+
+    return bool(_SOCIAL_PROHIBITION_RE.search(instruction))
 
 
 def _seen_boundary(seen: dict[str, Any], now: str) -> Boundary | None:
@@ -668,6 +695,10 @@ def _software_boundary(cap: str, p: dict[str, Any], now: str) -> Boundary | None
     return Boundary("unrequested_software", "Bu yazılım değişikliğini istediğine dair bir talimat yok; onayın gerekiyor.")
 
 
+PRESSES = frozenset({"desktop.click", "desktop.perform_action", "desktop.press_key", "interaction.click_control", "interaction.click_ref",
+                     "browser.click_element"})
+
+
 def find_boundary(
     capability: str,
     params: dict[str, Any],
@@ -689,21 +720,17 @@ def find_boundary(
     """
     cap, p = str(capability), params if isinstance(params, dict) else {}
     category = str(getattr(verdict, "category", "") or "")
-    if seen:
-        if cap.startswith("browser."):
-            p = {**p, "label": f"{p.get('label') or ''} {seen.get('label') or ''} {'submit' if seen.get('submits') else ''}".strip()}
-        found = _seen_boundary({**seen, "named": p.get("target_text") or p.get("name") or p.get("purpose") or ""}, instruction)
-        if found is not None:
-            return found
-    if cap in ("desktop.click", "desktop.perform_action", "interaction.click_control", "interaction.click_ref"):
+    if seen and cap == "browser.click_element":
+        p = {**p, "label": f"{p.get('label') or ''} {seen.get('label') or ''} {'submit' if seen.get('submits') else ''}".strip()}
+    if cap in PRESSES:
         from ..safety_constitution import equivalent_desktop_action
+        from .effect import press_boundary
 
-        found = _pressed_boundary(equivalent_desktop_action(cap, p)[1], seen, history or instruction)
+        said = {} if cap in ("desktop.press_key", "browser.click_element") else equivalent_desktop_action(cap, p)[1]
+        found = press_boundary(said, seen, instruction, history)
         if found is not None:
             return found
-    if cap == "desktop.press_key" and seen and (found := _pressed_boundary({}, seen, history or instruction)) is not None:
-        return found
-    unasked = _unasked_personal_data(cap, p, history or instruction)
+    unasked = _unasked_personal_data(cap, p, history or instruction, str((seen or {}).get("before") or ""))
     if unasked is not None:
         return unasked
     if category == "external_interaction":

@@ -912,7 +912,7 @@ class AuthorizationEngine:
         seen = None
         if callable(req.target_reader) and acted in (
                 "browser.click_element", "desktop.click", "desktop.press_key", "desktop.perform_action",
-                "desktop.file_dialog_select"):
+                "desktop.file_dialog_select", "desktop.type_text"):
             named = cap in ("interaction.click_control", "interaction.click_ref")  # resolved to the real control by name or ref
             seen = req.target_reader(cap if named else acted, params if named else acted_params)
         effective_root = req.workspace_root or str(getattr(req.file_service, "root", "") or "")

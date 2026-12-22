@@ -301,7 +301,7 @@ class QuickTasks:
 
     # ---- named controls
     def _click(self, task, instruction, cancel):
-        from .boundaries import _seen_boundary
+        from .effect import press_boundary
         from .local_fast_path import _changed, _screen, app_in_front
 
         backend, name = self.backend, task["name"]
@@ -317,8 +317,8 @@ class QuickTasks:
         x, y, w, h = found["rect"]
         left, top = getattr(backend.portal_input, "_stream_position", None) or (0, 0)
         point = {"x": int(x + w / 2 - left), "y": int(y + h / 2 - top), "app_id": app, "window_id": wid}
-        if _seen_boundary(backend.read_click_target("desktop.click", point), instruction) is not None:
-            raise PolicyError("Bu düğme dışarı içerik gönderebilir; onay kartı gerekiyor.")
+        if press_boundary({"target_text": name}, backend.read_click_target("desktop.click", point), instruction) is not None:
+            raise PolicyError("Bu düğme dışarı içerik gönderebilir veya geri alınamaz bir iş yapabilir; onay kartı gerekiyor.")
         before = _screen(backend, 0.6)
         done = backend.portal_click(**point, cancel_event=cancel, aimed=(found["rect"], found["look"]) if found.get("look") is not None else None)
         if not done.get("ok"):

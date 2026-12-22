@@ -126,7 +126,7 @@ class TypedPageStateTest(unittest.TestCase):
     def backend(self, kind=""):
         from yaver_linux.agent.desktop_backend import DesktopBackendAdapter
         b = DesktopBackendAdapter.__new__(DesktopBackendAdapter)
-        b._typed_pages, b._entry_field = {}, lambda _w: kind
+        b._typed_pages, b._typed_text, b._entry_field = {}, {}, lambda _w: kind
         return b
 
     def test_a_page_is_marked_until_it_is_replaced(self):

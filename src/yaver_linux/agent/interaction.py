@@ -352,6 +352,21 @@ class AtSpiBridge:
                 return next((" ".join(str(v).split())[:160] for v in names if v), "")
         return ""
 
+    def focused_label(self, app_id: str, title: str, *, budget_s: float = .3) -> str:
+        """The name of the control that has the keyboard in this window, "" when the program does not say."""
+        app = self.find_application(app_id)
+        here = self.find_toplevel(app, title) if app else None
+        queue, end = [(here["bus_name"], here["path"])] if here else [], time.monotonic() + budget_s
+        while queue and time.monotonic() < end:
+            at = queue.pop(0)
+            ok, state = self._call_qt(*at, "org.a11y.atspi.Accessible", "GetState", timeout_ms=200)
+            low = int(state[0]) if ok and state else 0
+            if low >> 12 & 1 and self._get_role(*at).casefold() in _PRESSABLE_ROLES:  # focused
+                return " ".join(str(self._get_prop(*at, "org.a11y.atspi.Accessible", "Name") or "").split())[:160]
+            if ok and low >> 25 & 1 or at == (here["bus_name"], here["path"]):  # showing
+                queue += self._get_children(*at)[:200]
+        return ""
+
     def list_applications(self, *, cancel_event=None) -> list[dict[str, str]]:
         refs = self._get_children("org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root")
         apps: list[dict[str, str]] = []

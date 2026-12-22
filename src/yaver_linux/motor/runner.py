@@ -25,6 +25,7 @@ FIND_S = 4.0  # how long a target may take to appear after a step that changes t
 QUIET_S = 1.8  # a screen that has stood still for so long will not bring the target any more
 LOADED_S = .6  # the same for a page that is there: a new title, words on it, and nothing moves
 PAGES = 4  # pages behind the present one whose words the model still gets
+_MOVED_TR = "okunduğundan beri değişti; tıklanmadı"  # said by the desktop, before anything was pressed
 IDLE_LIMIT = 2  # clicks in a row that changed nothing
 
 
@@ -374,7 +375,7 @@ class Runner:
         now = self.front or self.world.reading
         return {"app_id": now.app, "window_id": now.window} if now.window else {}
 
-    def _click(self, step: Step) -> bool:
+    def _click(self, step: Step, again: bool = True) -> bool:
         icon = False
         if step.point:
             if self.refusals:
@@ -412,7 +413,16 @@ class Runner:
         if self._dead.get((*page, fold(words)), 0) >= IDLE_LIMIT:
             raise _Failed(f'"{words[:80]}" bu sayfada basılınca bir şey yapmıyor (bağlantı değil, büyük olasılıkla başlık); yeniden basılmadı. '
                           "Altındaki bir bağlantıyı kullan veya ekranda görünenle yanıtla")
-        self._act("desktop.click", {**place, **self._place()})
+        try:
+            self._act("desktop.click", {**place, **self._place()})
+        except _Failed as exc:
+            if not again or step.point or self.exact or _MOVED_TR not in str(exc):
+                raise
+            # A list was still opening. Nothing was pressed: the same thing is looked for on the picture that has come to rest.
+            self.desk.settled()
+            self._stale = True
+            self.look()
+            return self._click(step, again=False)
         if not step.point and element.text == FIELD_TR:
             self._form = form  # into an empty field: still the same page
         if self.ways and place.get("purpose"):

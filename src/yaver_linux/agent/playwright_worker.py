@@ -1589,7 +1589,13 @@ def main() -> int:
                 const send = !!f && (b.type === 'submit' || b.type === 'image');
                 const typed = !!f && [...f.elements].some(e => e.value && (e.tagName === 'TEXTAREA' ||
                     ['text', 'email', 'tel', 'password', 'number', 'date'].includes(e.type)));
-                return {ok: true, submits: send && typed && f.method === 'post',
+                const written = [...document.querySelectorAll('input, textarea, [contenteditable=""], [contenteditable=true]')].filter(e =>
+                    e.isContentEditable ? e.innerText.trim() : e.value && e.value !== e.defaultValue && (e.tagName === 'TEXTAREA' ||
+                    ['text', 'email', 'tel', 'password', 'number', 'date', 'url'].includes(e.type)) && !/^(q|s|query|search)$/i.test(e.name) &&
+                    !e.closest('[role=search]'));
+                const button = b.tagName === 'BUTTON' || b.getAttribute('role') === 'button' ||
+                    (b.tagName === 'INPUT' && ['submit', 'image', 'button'].includes(b.type));
+                return {ok: true, button, typed: written.length > 0, submits: send && typed && f.method === 'post',
                         label: [b.innerText, b.tagName === 'INPUT' ? b.value : '', b.getAttribute('aria-label'), b.title]
                             .filter(Boolean).join(' ').trim().slice(0, 160)};
             }""", timeout=2000)
