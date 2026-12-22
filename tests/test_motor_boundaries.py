@@ -219,6 +219,21 @@ class ReviewDec22Test(unittest.TestCase):
         desk = FakeDesk(Reading(7, "org.telegram.desktop", "Ayşe", ((100, 100, "Merhaba", 60),)))
         self.assertIn("doğrulanamadı", self.runner(desk).run([parse_line('click @5,5 "zincir simgesi"')]).text)
 
+    def test_a_permission_window_is_left_to_the_user_without_asking_a_model(self):
+        import types
+        from test_motor_engine import FakeBrain
+        from test_motor_runner import FakeDesk, page
+        from yaver_linux.motor.desk import GateDesk
+        from yaver_linux.motor.engine import Engine
+        desk, brain = FakeDesk(page("Uzaktan Denetim İstendi", (5, 5, "Reddet"))), FakeBrain('click "Reddet"')
+        desk.waits = "yalnız sen"
+        self.assertEqual(Engine(desk, brain).run("Sayfayı aç").status, "ask")
+        self.assertEqual((brain.prompts, desk.sent), ([], []))
+        real = GateDesk.__new__(GateDesk)
+        for app, title, waits in (("xdg-desktop-portal-kde", "Uzaktan Denetim İstendi", True), ("org.kde.kate", "Uzaktan", False)):
+            real.backend = types.SimpleNamespace(focused_window=lambda fresh: {"window": {"app_id": app, "title": title}})
+            self.assertEqual(bool(real.only_the_user()), waits)
+
     def test_no_to_a_window_ends_the_task(self):
         from test_motor_engine import FakeBrain
         from test_motor_runner import FakeDesk, page

@@ -41,6 +41,7 @@ class Desk(Protocol):
     def picture(self) -> tuple[str, str] | None: ...
     def stopped(self) -> str: ...
     def show(self, at: tuple[int, int, int], text: str, seconds: float, app: str) -> tuple[bool, str]: ...  # x, y, width
+    def only_the_user(self) -> str: ...  # why nothing can be done here before the user has answered a permission window
     def while_writing(self) -> None: ...  # the user is in Yaver's own window: nothing is done until they are back or have spoken
     def rest(self, seconds: float) -> None: ...  # until it was read, or heard to the end
 

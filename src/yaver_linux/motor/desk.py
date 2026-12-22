@@ -101,6 +101,15 @@ class GateDesk:
         return Reading(int(window["window_id"]), app, str(window.get("title") or ""),
                        ((int(box["x"]) - left, int(box["y"]) - top, int(box["width"]), int(box["height"])),))
 
+    def only_the_user(self) -> str:
+        """A permission or password window is in front: it is neither read nor asked about, only the user answers it."""
+        from ..agent.portal_dialogs import classify_portal_window
+        window = (self.backend.focused_window(fresh=True) or {}).get("window") or {}
+        app = str(window.get("app_id") or window.get("wm_class") or "")
+        if classify_portal_window(app, str(window.get("title") or "")) == "protected":
+            return "Ekranda KDE'nin izin penceresi açık. Onu yalnız sen yanıtlayabilirsin; yanıtladıktan sonra devam etmemi söyle."
+        return ""
+
     def glance(self, front: Reading, x: int, y: int, width: int, height: int = 48) -> list[tuple]:
         """The words around one point of the front window, under the same rules as a whole reading."""
         if not self.mcp.turn_open(self.token):

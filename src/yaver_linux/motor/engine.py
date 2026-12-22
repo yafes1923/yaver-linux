@@ -205,6 +205,9 @@ class Engine:
             if reason := self.desk.stopped():
                 result.status, result.text = "stopped", reason
                 break
+            if why := self.desk.only_the_user():
+                result.status, result.text = "ask", why
+                break
             self.runner.look()
             self.runner.picture = picture is not None
             self.brain.hard = trouble or result.rounds > EASY_ROUNDS or self.tour is not None  # what is told is worth the better model

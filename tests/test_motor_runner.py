@@ -84,6 +84,9 @@ class FakeDesk:
             self.stop = "Kullanıcı yeni bir şey yazdı."
         return True, ""
 
+    def only_the_user(self):
+        return getattr(self, "waits", "")
+
     def while_writing(self):
         pass
 
