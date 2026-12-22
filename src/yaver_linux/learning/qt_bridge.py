@@ -730,6 +730,13 @@ class LearningCenterBridge(QObject):
     def lessons(self) -> list[dict[str, Any]]:
         return list(self._lessons)
 
+    @Property("QVariantList", constant=True)
+    def builtinMethods(self) -> list[dict[str, Any]]:
+        """What Yaver came with, step by step. It is read from the package every time and never written among what was learned here."""
+        return [{"slug": m["slug"], "title": m["title_tr"], "what": m["description_tr"], "group": m["category_tr"], "steps": list(m.get("steps") or []),
+                 "check": " · ".join(m.get("verification") or []), "tested": m["verification_badge_tr"]}
+                for m in self.skills.bundled.list_adapted()]
+
     @Property("QVariantList", notify=changed)
     def skillsList(self) -> list[dict[str, Any]]:
         return list(self._skills)

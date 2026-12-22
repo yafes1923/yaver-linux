@@ -14,6 +14,11 @@ Item {
 
     // Ana 3 sekme: 0 = Genel Bakış, 1 = Öğrendiklerim, 2 = Beceriler
     property int activeTab: 0
+    // What Yaver came with and what was learned on this computer are two lists. A new installation has only the first.
+    readonly property var builtinModel: lrn && lrn.builtinMethods ? lrn.builtinMethods : []
+    readonly property int personalCount: (cnt.lessons_active || 0) + (cnt.lessons_candidate || 0)
+    property string knowledgeChoice: ""
+    readonly property bool builtinShown: builtinModel.length > 0 && (knowledgeChoice === "builtin" || (knowledgeChoice === "" && personalCount === 0))
     // Gelişmiş ayrıntılar (Deneyimler, Profiller, Geliştirme Önerileri & Araştırma) silinmeden erişilebilir
     property bool advancedDetailsOpen: false
     // 0 = Deneyimler, 1 = Teknik ve Donanım Profilleri, 2 = Geliştirme Önerileri ve Araştırma
@@ -483,7 +488,7 @@ Item {
                 }
                 TabAction {
                     objectName: "tabLearningLessons"
-                    text: root.countLabel("Öğrendiklerim", (root.cnt.lessons_active || 0) + (root.cnt.lessons_candidate || 0))
+                    text: root.countLabel("Bilgi ve Yöntemler", root.builtinModel.length + root.personalCount)
                     selected: !root.advancedDetailsOpen && root.activeTab === 1
                     onClicked: root.selectMainTab(1)
                 }
@@ -1030,7 +1035,7 @@ Item {
                                             objectName: "inspectStaleLessonsBtn"
                                             compact: true
                                             quiet: true
-                                            text: "Öğrendiklerim'de göster"
+                                            text: "Listede göster"
                                             onClicked: {
                                                 if (lrn) lrn.setLessonFilter("stale")
                                                 root.selectMainTab(1)
@@ -1221,7 +1226,7 @@ Item {
                             Text {
                                 Layout.fillWidth: true
                                 visible: root.recentHighlightsModel.length === 0
-                                text: "Henüz öne çıkan yeni bir öğrenme kaydı yok. Yaver doğrulanan yöntemleri burada sade Türkçe özetle paylaşır."
+                                text: "Bu bilgisayarda henüz öğrenilmiş bir şey yok; Yaver çalıştıkça burada görünür." + (root.builtinModel.length > 0 ? " Yaver ile gelen " + root.builtinModel.length + " yöntem “Bilgi ve Yöntemler” sekmesinde hazır." : "")
                                 color: theme.textSecondary
                                 font.pixelSize: 13
                                 wrapMode: Text.WordWrap
@@ -1339,6 +1344,81 @@ Item {
                 spacing: 12
 
                 Flow {
+                    visible: root.builtinModel.length > 0
+                    Layout.fillWidth: true
+                    spacing: 8
+                    TabAction {
+                        objectName: "knowledgeBuiltinBtn"
+                        text: "Yaver ile gelenler (" + root.builtinModel.length + ")"
+                        selected: root.builtinShown
+                        onClicked: root.knowledgeChoice = "builtin"
+                    }
+                    TabAction {
+                        objectName: "knowledgePersonalBtn"
+                        text: "Bu bilgisayarda öğrenilenler (" + root.personalCount + ")"
+                        selected: !root.builtinShown
+                        onClicked: root.knowledgeChoice = "personal"
+                    }
+                }
+
+                ColumnLayout {
+                    visible: root.builtinShown
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    spacing: 10
+                    UiSearchField {
+                        id: builtinSearch
+                        objectName: "builtinSearchField"
+                        Layout.preferredWidth: Math.max(220, Math.min(360, root.width - 40))
+                        placeholderText: "Yöntemlerde ara..."
+                    }
+                    Text {
+                        Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                        text: "Bu yöntemler Yaver'in kendi paketinden gelir ve her kurulumda aynıdır. Sizin kullanımınızdan öğrenilenler ayrı listede tutulur."
+                        color: theme.textSecondary; font.pixelSize: 12
+                    }
+                    ListView {
+                        objectName: "builtinMethodList"
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        clip: true
+                        spacing: 10
+                        boundsBehavior: Flickable.StopAtBounds
+                        // Only what is on the screen is built: an old computer opens the page at once.
+                        model: {
+                            var q = builtinSearch.text.trim().toLocaleLowerCase(Qt.locale("tr_TR"))
+                            return q.length === 0 ? root.builtinModel : root.builtinModel.filter(m => (m.title + " " + m.what + " " + m.group).toLocaleLowerCase(Qt.locale("tr_TR")).indexOf(q) >= 0)
+                        }
+                        delegate: SurfaceCard {
+                            id: method
+                            required property var modelData
+                            width: ListView.view.width - 10
+                            implicitHeight: methodCol.implicitHeight + 28
+                            ColumnLayout {
+                                id: methodCol
+                                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 14 }
+                                spacing: 6
+                                Text { Layout.fillWidth: true; text: method.modelData.title; color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                                Text { Layout.fillWidth: true; text: method.modelData.what; color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                                Repeater {
+                                    model: method.modelData.steps
+                                    delegate: Text {
+                                        required property int index
+                                        required property string modelData
+                                        Layout.fillWidth: true
+                                        text: (index + 1) + ". " + modelData.replace(/`/g, "")
+                                        color: theme.text; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                    }
+                                }
+                                Text { Layout.fillWidth: true; text: "Nasıl denetler: " + method.modelData.check; color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                                Text { Layout.fillWidth: true; text: method.modelData.group + " · " + method.modelData.tested; color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                            }
+                        }
+                    }
+                }
+
+                Flow {
+                    visible: !root.builtinShown
                     Layout.fillWidth: true
                     spacing: 8
 
@@ -1361,6 +1441,7 @@ Item {
                 // Seçici temizlik ve arşivleme şeridi
                 SurfaceCard {
                     id: cleanupCard
+                    visible: !root.builtinShown
                     objectName: "lessonCleanupCard"
                     Layout.fillWidth: true
                     implicitHeight: cleanupCol.implicitHeight + 20
@@ -1434,6 +1515,7 @@ Item {
 
                 UiScrollView {
                     id: lessonsScroll
+                    visible: !root.builtinShown
                     objectName: "lessonsScrollView"
                     Layout.fillWidth: true
                     Layout.fillHeight: true
@@ -1448,7 +1530,7 @@ Item {
                             Layout.fillWidth: true
                             Layout.topMargin: 36
                             glyph: "bulb"
-                            text: "Bu filtrede gösterilecek öğrenme kaydı bulunamadı."
+                            text: root.personalCount === 0 ? "Bu bilgisayarda henüz öğrenilmiş bir şey yok; Yaver çalıştıkça burada görünür." : "Bu filtrede gösterilecek öğrenme kaydı bulunamadı."
                         }
 
                         Repeater {
