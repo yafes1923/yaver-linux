@@ -25,10 +25,18 @@ Item {
     readonly property bool referenceReady: activeSource !== "" && refImage.status === Image.Ready
                                            && faceShader.status !== ShaderEffect.Error
 
+    // Without a graphics driver there are no shaders. The face stays the same picture; only its movement is left out.
+    readonly property bool still: GraphicsInfo.api === GraphicsInfo.Software
+
     Image {
         id: refImage
         source: face.activeSource
-        visible: false
+        visible: face.still && status === Image.Ready
+        readonly property real side: Math.min(face.width, face.height) * 0.98
+        width: side; height: side
+        x: (face.width - side) * 0.5; y: (face.height - side) * 0.42
+        opacity: face.muted ? 0.55 : 0.86 + 0.14 * Math.min(1, face.energy)
+        sourceSize: face.still ? Qt.size(768, 768) : undefined
         asynchronous: true
         smooth: true
         mipmap: true
@@ -38,7 +46,7 @@ Item {
         id: faceShader
         objectName: "yaverHolographicFaceShader"
         anchors.fill: parent
-        visible: face.referenceReady
+        visible: face.referenceReady && !face.still
         property real time: face.time
         property real energy: face.energy
         property real speaking: face.speaking
