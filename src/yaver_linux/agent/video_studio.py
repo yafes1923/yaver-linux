@@ -314,7 +314,8 @@ class VideoStudioService:
         lexical = Path(os.path.normpath(str(cand)))
         root = next((r for r in roots if lexical == r or r in lexical.parents), None)
         if root is None:
-            raise PolicyError("Video araçları yalnızca aktif çalışma alanında veya Videolar klasöründe dosya okuyup yazabilir.")
+            raise PolicyError("Video araçları yalnızca aktif çalışma alanında veya Videolar klasöründe dosya okuyup yazabilir. "
+                              f"Çıktıyı göreli adla üret (ör. {(Path(raw).name or 'gorsel.png')[:60]}), sonra files_copy ile istenen klasöre koy.")
         # Reject symlinks along existing components
         probe = lexical
         while probe != root and probe.parent != probe:

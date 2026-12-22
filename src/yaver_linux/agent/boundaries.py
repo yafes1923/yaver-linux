@@ -111,6 +111,55 @@ def _forbidden(instruction: str, forbid: re.Pattern[str], intent: re.Pattern[str
     return held
 
 
+# "test dosyasını değiştirme" / "liste.csv'yi değiştirme": a ban on one thing, not on the work asked for beside it.
+_ONE_THING_RE = re.compile(
+    r"(?i)(?P<name>[\w.\-]+)(?:['’]\w+)?\s+(?P<noun>(?:dosya|klas[öo]r|betik|belge)\w*\s+)?(?:sak[ıi]n\s+|asla\s+|hi[çc]\s+)?"
+    r"(?:d[üu]zenle|g[üu]ncelle|de[gğ]i[şs]tir|dokun|boz|elle)m[ae](?:y[ıi]n(?:[ıi]z)?)?(?=\s*(?:$|[.,;:!?)]))")
+_ANY_THING_RE = re.compile(
+    r"(?i)^(?:hi[çc]\w*|bir|bu|[şs]u|o|mevcut|var|olan|eski|as[ıi]l|orijinal|[öo]zg[üu]n|kaynak|t[üu]m|b[üu]t[üu]n|her|kendi|"
+    r"di[gğ]er\w*|ba[şs]ka|[öo]teki|ayn[ıi]|the|any)$")
+
+
+def _one_protected_thing(m: re.Match[str], touched: list[Path]) -> str:
+    """The name this ban is limited to, or "" when it cannot be told apart from what the call touches.
+
+    A bare word counts only if a file beside the touched one really carries it: "ayar dosyasını değiştirme" says
+    nothing about config.yaml by name, so that ban stays a general one and the owner is asked."""
+    name = m.group("name").casefold().strip(".-_")
+    if re.search(r"\w\.\w{1,8}$", name):
+        return name
+    if not m.group("noun") or len(name) < 3 or _ANY_THING_RE.match(name):
+        return ""
+    for t in touched:
+        try:
+            near = [n.name for n, _ in zip(t.parent.iterdir(), range(500))]
+        except OSError:
+            return ""
+        if not any(w.startswith(name) for n in near for w in re.split(r"[\W_]+", n.casefold())):
+            return ""
+    return name
+
+
+def _edit_forbidden(instruction: str, touched: list[Path]) -> bool:
+    """Whether the owner's own words forbid changing one of these files."""
+    held, protected = False, set()
+    for part in instruction.split(FOLLOW_UP_MARK):
+        named, rest = set(), _OTHERS_RE.sub(" ", part)
+        for m in list(_ONE_THING_RE.finditer(rest)):
+            if thing := _one_protected_thing(m, touched):
+                named.add(thing)
+                rest = rest.replace(m.group(0), " ")
+        rest = _words(rest)
+        asked = bool(_EDIT_INTENT_RE.search(rest))
+        if _EDIT_FORBIDDEN_RE.search(rest) or (named and not asked):
+            held = True
+        elif asked:
+            held = False
+            protected = {t for t in protected if t not in part.casefold()}
+        protected |= named
+    return held or any(thing in str(Path(*t.parts[-3:])).casefold() for thing in protected for t in touched)
+
+
 def _outside_named_targets(instruction: str, paths: list[Path]) -> bool:
     """The owner said to leave the other files alone and named the ones that count; this call touches another one."""
     from .authorization import _extract_file_target_hints
@@ -174,7 +223,7 @@ def _file_boundary(cap: str, p: dict[str, Any], now: str, whole: str, files: Any
         return None  # only new files appear; nothing of the owner's changes
     own = files is not None and hasattr(files, "is_jarvis_owned_artifact") and all(
         files.is_jarvis_owned_artifact(t, root_override=base.resolve(), require_unmodified=True) for t in touched if t.exists())
-    if not own and (_forbidden(whole, _EDIT_FORBIDDEN_RE, _EDIT_INTENT_RE) or _outside_named_targets(whole, touched)):
+    if not own and (_edit_forbidden(whole, touched) or _outside_named_targets(whole, touched)):
         return Boundary("user_prohibited", "Bu görevde mevcut dosyaların değiştirilmesini istemediğini söylemiştin; yine de yapılsın mı?")
     return None
 
