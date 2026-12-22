@@ -110,29 +110,38 @@ def _check_address(url: str, hosts) -> None:
         raise ValueError("Kurulum adresi üreticinin kendi adresinden başka yere yönlendirildi.")
 
 
-def fetch_installer(provider: str) -> bytes:
+def fetch_installer(provider: str, cancelled: Callable[[], bool] = lambda: False, limit_s: float = 60) -> bytes:
     cli = CLIS[provider]
     _check_address(cli["url"], cli["hosts"])
     opener = urllib.request.build_opener(_MakersOnly(cli["hosts"]))
     with opener.open(urllib.request.Request(cli["url"], headers={"User-Agent": "curl/8"}), timeout=20) as answer:
-        script = answer.read(512 * 1024 + 1)
+        script, end = b"", time.monotonic() + limit_s
+        while len(script) <= 512 * 1024 and (part := answer.read1(65536)):
+            script += part
+            if cancelled() or time.monotonic() > end:
+                raise ValueError("indirme iptal edildi." if cancelled() else "indirme çok uzun sürdü.")
     if len(script) > 512 * 1024 or not script.startswith(b"#!") or b"\0" in script:
         raise ValueError("Üreticinin adresinden beklenen kurulum betiği gelmedi.")
     return script
 
 
 def install(provider: str, progress: Callable[[float, str], None], cancelled: Callable[[], bool], *,
-            fetch: Callable[[str], bytes] = fetch_installer, limit_s: float = 1200) -> tuple[bool, str]:
+            fetch: Callable[[str, Callable[[], bool]], bytes] = fetch_installer, limit_s: float = 1200) -> tuple[bool, str]:
+    from ..diagnostics import sanitize
     from ..system_packages import present, shown_command as system_command
     cli = CLIS[provider]
     label = cli["label"]
+    if os.environ.get("YAVER_ISOLATED_PROFILE"):
+        return False, f"{label} ayrı deneme profilinden kurulmaz: program bütün profillerin ortak klasörüne yazılırdı."
     if not present("download"):
         return False, f"{label} için önce indirme aracı gerekiyor: {system_command('download') or 'curl paketini kurun'}"
     progress(0.05, f"{label}: resmî kurulum betiği alınıyor…")
     try:
-        script = fetch(provider)
+        script = fetch(provider, cancelled)
     except (OSError, ValueError) as exc:
-        return False, f"{label} kurulamadı: {exc}"
+        return False, f"{label} kurulamadı: {sanitize(str(exc))}"
+    if cancelled():
+        return False, f"{label} kurulumu iptal edildi."
     with tempfile.TemporaryDirectory(prefix="yaver-kurulum-") as folder:
         path = Path(folder) / "install.sh"
         path.write_bytes(script)
@@ -142,7 +151,7 @@ def install(provider: str, progress: Callable[[float, str], None], cancelled: Ca
 
         def listen() -> None:
             for line in proc.stdout:
-                if line := " ".join(_ANSI.sub("", line).split())[:160]:
+                if line := sanitize(" ".join(_ANSI.sub("", line).split()))[:160]:
                     said.append(line)
                     progress(min(0.9, 0.1 + 0.1 * len(said)), f"{label}: {line}")
 
@@ -159,7 +168,7 @@ def install(provider: str, progress: Callable[[float, str], None], cancelled: Ca
     if stopped:
         return False, f"{label} kurulumu {stopped}."
     user_programs_on_path()
-    if not state(provider)["usable"]:
+    if proc.returncode or not state(provider)["usable"]:
         return False, f"{label} kurulamadı: {said[-1] if said else f'çıkış kodu {proc.returncode}'}"
     version = read_version(provider)
     return True, f"{label} kuruldu" + (f" (sürüm {version})." if version else ".")
@@ -168,9 +177,8 @@ def install(provider: str, progress: Callable[[float, str], None], cancelled: Ca
 def _stop(proc: subprocess.Popen) -> None:
     for sign in (signal.SIGTERM, signal.SIGKILL):
         try:
-            os.killpg(proc.pid, sign)
+            os.killpg(proc.pid, sign)  # the second one also ends a child that ignored the first
             proc.wait(5)
-            return
         except ProcessLookupError:
             return
         except subprocess.TimeoutExpired:

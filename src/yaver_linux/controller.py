@@ -448,7 +448,7 @@ class Controller(QObject):
         if hasattr(self, '_provider_idle_timer'):
             self._provider_idle_timer.stop()
         self._codex_pending_login = False
-        self._verify_after_sign_in = False
+        self._verify_after_sign_in = ''  # the provider whose sign-in is to be checked
         self.stateChanged.connect(self._follow_sign_in)
         self.codex_provider = CodexProvider(self)
         self.acp_provider = AntigravityAcpProvider(self)
@@ -573,7 +573,7 @@ class Controller(QObject):
                 enable_automatic=automatic,
                 upgrade_to_control=upgrade_to_control,
             ),
-            screen_stop=self.stopScreenShare,
+            screen_stop=self._end_screen_share,
             screen_allowed=lambda: self.screenSharingAllowed,
             memory_service=self._memory,
 
@@ -1947,6 +1947,12 @@ class Controller(QObject):
 
     @Slot()
     def stopScreenShare(self):
+        """The user's own stop: nothing opens the screen again for the task that runs now. A new request may (see
+        _lift_revocation_for_new_user_turn)."""
+        self._desktop_tasks.portal.control_revoked = True
+        self._end_screen_share()
+
+    def _end_screen_share(self):
         self._pending_monitor_choice = []
         self._pending_vision_offer = None
         self._pending_vision_resume = None
@@ -2199,7 +2205,7 @@ class Controller(QObject):
                 return
             self._screen_watch.failure('Ekran karesi alınamadı.')
             self._diagnose_screen('capture_failed','frame_read_error')
-            self._messages[self._assistant_index]['text']=prepared['error'];self._completed('failed');self.stopScreenShare();return
+            self._messages[self._assistant_index]['text']=prepared['error'];self._completed('failed');self._end_screen_share();return
         import time
         try:self._user_visual_frame=(self._visual_scope(),self._screen_watch.user_frame(prepared))
         except (ValueError,KeyError,TypeError):
@@ -7652,7 +7658,7 @@ class Controller(QObject):
             prev_mode is Mode.ROOT and mode is Mode.ADVICE and getattr(self, "_agent_opened_root_share", False)
         ):
             self._agent_opened_root_share = False
-            self.stopScreenShare()
+            self._end_screen_share()
         self._mode = mode
         self.preferences.set(selectedMode=mode.value)
         if mode == Mode.ADVICE:
@@ -9005,7 +9011,7 @@ class Controller(QObject):
         if provider_id != self._chat_provider:
             self.setChatProvider(provider_id)
         self._account_test_state = self._account_test_message = ''
-        self._verify_after_sign_in = True
+        self._verify_after_sign_in = provider_id
         if self._authenticated:
             self._follow_sign_in()
         elif provider_id == 'codex':
@@ -9014,19 +9020,19 @@ class Controller(QObject):
             self.connectAntigravityAcp()
 
     def _follow_sign_in(self):
-        if not self._verify_after_sign_in or self._closed or self.loginPending:
+        if self._verify_after_sign_in not in (self._chat_provider, self._chat_provider + ':asked') or self._closed or self.loginPending:
             return
         if self._authenticated:
-            self._verify_after_sign_in = False
+            self._verify_after_sign_in = ''
             QTimer.singleShot(0, self.testAccountConnection)
         elif (self._chat_provider == 'antigravity_acp' and self.acp_provider.failure_category in ('auth', 'model_auth')
-              and self._verify_after_sign_in != 'asked'):
-            self._verify_after_sign_in = 'asked'
+              and self._verify_after_sign_in == self._chat_provider):
+            self._verify_after_sign_in += ':asked'
             QTimer.singleShot(0, self.loginAntigravityAcp)
 
     @Slot()
     def signInActiveAccount(self):
-        self._verify_after_sign_in = self._verify_after_sign_in or True
+        self._verify_after_sign_in = self._verify_after_sign_in or self._chat_provider
         self._account_test_state = ''
         self._account_test_message = ''
         self._hibernated_provider = ''
@@ -9064,6 +9070,7 @@ class Controller(QObject):
 
     @Slot()
     def logoutActiveAccount(self):
+        self._verify_after_sign_in = ''
         self._account_test_state = ''
         self._account_test_message = ''
         self._hibernated_provider = ''
@@ -9162,7 +9169,7 @@ class Controller(QObject):
 
     @Slot()
     def cancelLogin(self):
-        self._verify_after_sign_in = False
+        self._verify_after_sign_in = ''
         self._auto_open_login_browser = False
         self._login_browser_opened = False
         self.provider.cancel_login()
@@ -11235,7 +11242,7 @@ class Controller(QObject):
         """
         self._deferred_voice_command = None
         if self._screen_turn_wait is not None:
-            self.stopScreenShare()
+            self._end_screen_share()
             if not keep_voice_session:
                 self._voice.stop(reason=reason, initiator='controller_cancel')
             return 'confirmed'
@@ -11501,7 +11508,7 @@ class Controller(QObject):
                 self._stop_screen_watch()
                 self._screen_auto_epoch = None
             else:
-                self.stopScreenShare()
+                self._end_screen_share()
         if value:
             self._hibernated_provider = ''
             self._hibernated_models = []
@@ -12244,7 +12251,7 @@ class Controller(QObject):
                 if _agent_opened_share_to_close(rt_records, self._turn_query or '', status, persist_in_root=persist_share_in_root):
                     self._agent_opened_root_share = False
                     self._record('güvenlik', 'Görev için açılan ekran paylaşımı ve fiziksel kontrol görev bitince kapatıldı.')
-                    QTimer.singleShot(0, self.stopScreenShare)
+                    QTimer.singleShot(0, self._end_screen_share)
                 elif persist_share_in_root and _agent_opened_share_to_close(rt_records, self._turn_query or '', status, persist_in_root=False):
                     self._agent_opened_root_share = True
                 # Clean up ONLY temporary diagnostic helper windows Yaver opened (e.g. Filelight, Dolphin,

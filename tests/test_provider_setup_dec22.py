@@ -41,7 +41,7 @@ class Home(unittest.TestCase):
 
     def install(self, script, cancelled=lambda: False, **more):
         self.said = []
-        return cli_setup.install("codex", lambda part, text: self.said.append(text), cancelled, fetch=lambda _: script, **more)
+        return cli_setup.install("codex", lambda part, text: self.said.append(text), cancelled, fetch=lambda *_: script, **more)
 
 
 class ProviderProgram(Home):
@@ -76,6 +76,28 @@ class ProviderProgram(Home):
         self.assertIn("iptal", text)
         self.assertLess(time.monotonic() - begun, 8)
         self.assertEqual(subprocess.run(["pgrep", "-f", "sleep 47[.]31"], capture_output=True).returncode, 1)
+
+    def test_a_script_that_fails_after_placing_the_program_is_not_a_success(self):
+        ok, text = self.install(GOOD + b"\necho 'ozet uyusmadi'\nexit 3\n")
+        self.assertFalse(ok)
+        self.assertIn("ozet uyusmadi", text)
+
+    def test_cancelled_while_downloading_never_runs_the_script(self):
+        ok, text = self.install(b"#!/bin/sh\ntouch \"$HOME/calisti\"\n", cancelled=lambda: True)
+        self.assertFalse(ok)
+        self.assertIn("iptal", text)
+        self.assertFalse((self.home / "calisti").exists())
+
+    def test_a_child_that_ignores_the_first_signal_is_ended_too(self):
+        begun = time.monotonic()
+        self.install(b"#!/bin/sh\n(trap '' TERM; exec sleep 48.32) &\nsleep 48.32\n", cancelled=lambda: time.monotonic() - begun > 0.5)
+        time.sleep(0.2)
+        self.assertEqual(subprocess.run(["pgrep", "-f", "sleep 48[.]32"], capture_output=True).returncode, 1)
+
+    def test_a_separate_profile_does_not_write_into_the_shared_folder(self):
+        with mock.patch.dict(os.environ, {"YAVER_ISOLATED_PROFILE": str(self.home / "profil")}):
+            self.assertFalse(self.install(GOOD)[0])
+        self.assertFalse((self.home / ".local/bin/codex").exists())
 
     def test_only_the_makers_own_https_address(self):
         for url in ("http://chatgpt.com/x", "https://chatgpt.com.evil.example/x", "https://evil.example/x", "https://chatgpt.com:8443/x"):
@@ -119,7 +141,7 @@ class SignInFollowsThrough(unittest.TestCase):
     def follow(self, **state):
         from yaver_linux.controller import Controller
         asked = []
-        this = SimpleNamespace(_verify_after_sign_in=True, _closed=False, loginPending=False, _authenticated=False, _chat_provider="antigravity_acp",
+        this = SimpleNamespace(_verify_after_sign_in="antigravity_acp", _closed=False, loginPending=False, _authenticated=False, _chat_provider="antigravity_acp",
                                acp_provider=SimpleNamespace(failure_category=""), testAccountConnection=lambda: None, loginAntigravityAcp=lambda: None)
         vars(this).update(state)
         with mock.patch("yaver_linux.controller.QTimer.singleShot", side_effect=lambda _, what: asked.append(what)):
@@ -137,7 +159,7 @@ class SignInFollowsThrough(unittest.TestCase):
 
     def test_nothing_while_signing_in_or_unasked(self):
         self.assertEqual(self.follow(loginPending=True, _authenticated=True)[1], [])
-        self.assertEqual(self.follow(_verify_after_sign_in=False, _authenticated=True)[1], [])
+        self.assertEqual(self.follow(_verify_after_sign_in="codex", _authenticated=True)[1], [])
 
 
 if __name__ == "__main__":

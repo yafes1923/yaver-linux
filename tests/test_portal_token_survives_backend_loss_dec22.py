@@ -23,8 +23,8 @@ class _Record:
 
 
 def _transport(started_with, record):
-    stopped = []
-    return SimpleNamespace(bus=object(), _backend_owner=started_with, _active_restore_record=record,
+    stopped, told = [], []
+    return SimpleNamespace(owner_closed_callback=lambda: told.append(1), told=told, bus=object(), _backend_owner=started_with, _active_restore_record=record,
                            lock_callback=lambda: stopped.append(1), stopped=stopped)
 
 
@@ -38,6 +38,7 @@ class TokenSurvivesBackendLossTests(unittest.TestCase):
                     closed=fake.lock_callback), create=True):
             ScreenCastTransport.closed(fake)
         self.assertEqual(fake.stopped, [1])  # oturum her durumda biter
+        self.assertEqual(len(fake.told), record.forgotten)  # sahibin kapatması görev boyunca da bağlar
         return record.forgotten
 
     def test_owner_revocation_forgets(self):
