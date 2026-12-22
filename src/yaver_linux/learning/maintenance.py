@@ -28,6 +28,7 @@ from .store import (
     BACKUP_MAX_FILES,
     BACKUP_MAX_TOTAL_BYTES,
     DEFAULT_SETTINGS,
+    ONE_THING,
     LearningStore,
     classify_lesson_protection,
     fademem_confidence,
@@ -242,8 +243,8 @@ class LearningMaintenanceEngine:
                     # Keep distinct per-app scopes separate (e.g. app:kcalc vs app:dolphin) and respect version locks
                     if k_scope.startswith("app:") and d_scope.startswith("app:"):
                         continue
-                    if k_scope.startswith("place:") or d_scope.startswith("place:"):
-                        continue  # the same sentence about two pages is two facts
+                    if k_scope.startswith(ONE_THING) or d_scope.startswith(ONE_THING):
+                        continue  # the same sentence about two pages, or about the ways of two requests, is two facts
                     k_compat = str(keeper.get("app_version_compat") or "").strip()
                     d_compat = str(dup.get("app_version_compat") or "").strip()
                     if k_compat and d_compat and k_compat != d_compat:

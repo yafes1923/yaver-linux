@@ -99,20 +99,112 @@ class ChainTest(unittest.TestCase):
 
     def test_the_same_words_elsewhere_or_a_second_window_with_the_title_are_left_to_the_model(self):
         self.run_once()
-        elsewhere = page("Donanım | Forum", (100, 420, "Konu sayfası"))
-        _result, brain, desk = self.run_once(TASK, 'done "Bitti."', desk=self.desk(section=elsewhere))
-        self.assertEqual([p["purpose"] for _c, p in desk.sent], ["Donanım"])
+        for elsewhere in (page("Donanım | Forum", (100, 420, "Konu sayfası hakkında")),
+                          page("Donanım | Forum", (100, 420, "Konu sayfası"), (100, 520, "Konu sayfası"))):
+            _result, brain, desk = self.run_once(TASK, 'done "Bitti."', desk=self.desk(section=elsewhere))
+            self.assertEqual([p["purpose"] for _c, p in desk.sent], ["Donanım"])
+            self.run_once()
         self.run_once()
         desk = self.desk(start=page("Başka", (100, 200, "Donanım")))
         desk.windows = lambda: [(8, START.app, START.title), (9, START.app, START.title)]
         self.run_once(TASK, 'done "Bitti."', desk=desk)
         self.assertEqual([s for s in desk.sent if s[0] == "desktop.activate_window" and s[1]["window_id"] in (8, 9)], [])
 
+    def test_a_page_that_moved_down_a_little_is_still_the_same_way(self):
+        self.run_once()
+        moved = page("Donanım | Forum", (100, 200, "Bakım bu gece"), (100, 238, "Konu sayfası"), (100, 338, "Kasa fanı"))
+        desk = self.desk(section=moved)
+        act = desk.act
+
+        def step(capability, params):
+            if desk.now is moved:
+                desk.links = {(100, 238): EDITOR}
+            return FakeDesk.act(desk, capability, params) if desk.now is moved else act(capability, params)
+        desk.act = step
+        result, brain, desk = self.run_once(TASK, 'done "Bitti."', desk=desk)
+        self.assertEqual([(p["purpose"], p["y"]) for _c, p in desk.sent], [("Donanım", 200), ("Konu sayfası", 238)])
+        self.assertEqual((result.status, len(brain.prompts)), ("done", 1))
+
     def test_a_deleted_lesson_takes_its_steps_along(self):
         self.run_once()
         lesson = next(row for row in self.store.lesson_rows() if row["scope_key"].startswith("chain:"))
         self.store.delete_lesson(lesson["id"])
         self.assertEqual(self.store._conn.execute("SELECT count(*) FROM motor_chains").fetchone()[0], 0)
+
+
+class AlikeTest(unittest.TestCase):
+    """The same request with other names."""
+    setUp, run_once = ChainTest.setUp, ChainTest.run_once
+    ASKED = "Forumda Donanım bölümünü aç ve ne gördüğünü söyle"
+    OTHER = "Forumda Yazılım bölümünü aç ve ne gördüğünü söyle"
+    SOFTWARE = page("Yazılım | Forum", (100, 200, "Derleyici"))
+
+    def desk(self, start=START, **links):
+        return FakeDesk(start, {(100, 200): SECTION, (100, 240): self.SOFTWARE} | links)
+
+    def learn(self, task=ASKED):
+        self.run_once(task, 'click "Donanım"\n', 'done "Oldu."')
+
+    def pressed(self, task, desk=None):
+        result, brain, desk = self.run_once(task, 'done "Bitti."', desk=desk)
+        return [p["purpose"] for c, p in desk.sent if c == "desktop.click"], len(brain.prompts)
+
+    def test_another_name_needs_the_model_only_for_the_answer(self):
+        self.learn()
+        self.assertEqual(self.pressed(self.OTHER), (["Yazılım"], 1))
+        self.assertTrue(self.chains.known(self.OTHER))  # and now it is known itself
+
+    def test_quoted_text_may_differ(self):
+        self.learn("Forumda Donanım bölümünü aç ve 'bir' yaz")
+        self.assertEqual(self.pressed("Forumda Donanım bölümünü aç ve 'başka bir şey' yaz")[0], ["Donanım"])
+
+    def test_other_words_around_the_name_are_another_request(self):
+        self.learn()
+        for task in ("Forumda Yazılım bölümünü sil ve ne gördüğünü söyle", "Yazılım bölümünü aç", "Forumda bunu aç ve ne gördüğünü söyle"):
+            self.assertEqual(self.chains.alike(task), ("", []), task)
+
+    def test_a_name_that_decides_or_means_another_thing_each_day_is_never_filled_in(self):
+        self.learn()
+        for name in ("Sil", "Kaydet", "Gönder", "son", "ilk", "Evet", "Satın al", "Konu aç"):
+            self.assertEqual(self.chains.alike(self.OTHER.replace("Yazılım", name))[1], [], name)
+
+    def test_a_name_that_is_not_there_or_twice_is_left_to_the_model_and_the_shape_is_forgotten(self):
+        for start in (page("Forum", (100, 200, "Donanım")), page("Forum", (100, 200, "Donanım"), (100, 240, "Yazılım ve başka işler")), page("Forum", (100, 200, "Yazılım"), (100, 240, "Yazılım"))):
+            self.learn()
+            self.assertEqual(self.pressed(self.OTHER, self.desk(start))[0], [])
+            self.assertEqual(self.chains.alike(self.OTHER), ("", []))
+
+    def test_only_from_the_same_page(self):
+        self.learn()
+        elsewhere = self.desk(page("Alışveriş", (100, 240, "Yazılım")))
+        elsewhere.windows = lambda: []
+        self.assertEqual(self.pressed(self.OTHER, elsewhere)[0], [])
+
+    def test_it_goes_with_the_lesson_and_holds_no_words(self):
+        self.learn()
+        kept = str(self.store.motor_patterns()).casefold()
+        for word in ("donanim", "donanım", "forum", "bölüm"):
+            self.assertNotIn(word, kept)
+        self.store.update_settings(enabled=False)
+        self.assertEqual(self.chains.alike(self.OTHER), ("", []))
+        self.store.update_settings(enabled=True)
+        self.store.delete_lesson(next(r["id"] for r in self.store.lesson_rows() if r["scope_key"].startswith("chain:")))
+        self.assertEqual(self.store.motor_patterns(), {})
+
+    def test_the_upkeep_of_the_store_leaves_the_ways_of_two_requests_alone(self):
+        from yaver_linux.learning.auto_curator import LearningAutoCurator
+        from yaver_linux.learning.maintenance import LearningMaintenanceEngine
+        self.learn()
+        self.learn("Donanım bölümünü forumda bul ve özetle")
+        self.assertEqual(LearningMaintenanceEngine(self.store).merge_similar_lessons(), 0)
+        LearningAutoCurator(self.store).prune_and_deduplicate()
+        self.assertTrue(self.chains.known(self.ASKED) and self.chains.known("Donanım bölümünü forumda bul ve özetle"))
+
+    def test_two_names_side_by_side_are_no_shape(self):
+        from yaver_linux.motor import alike
+        self.assertIsNone(alike.pattern_of("Donanım Kasa bölümünü aç", ["Donanım", "Kasa"]))
+        pattern, _ = alike.pattern_of("Forumda Donanım içinde Kasa fanı konusunu aç", ["Kasa fanı", "Donanım"])
+        self.assertIn((pattern, ("yazilim", "derleyici")), list(alike.readings("Forumda Yazılım içinde Derleyici konusunu aç")))
 
 
 class StartTest(unittest.TestCase):

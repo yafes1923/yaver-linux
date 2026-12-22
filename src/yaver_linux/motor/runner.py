@@ -169,7 +169,7 @@ class Runner:
         self.wrote: set[int] = set()  # windows this chat wrote into
         self.request = ""  # the user's words
         self._whole = 0  # the window whose whole text is selected
-        self.exact = False  # a known way: words are pressed only where they stood, never looked for elsewhere
+        self.exact = False  # a known way: words are pressed where they stood, or where they are all of one single line of the page
         self._entered: int | str = ""
         self._left = ""  # the page the last step was done on
         self.last = Outcome()
@@ -281,9 +281,21 @@ class Runner:
                 self.front = now
                 return at[0]
             self._stop_if_asked()
+            if self.exact and lines:
+                return None  # something else stands there: the page moved, and reading all of it says where to
             # The page may still be loading; one that has stood still will not show it any more.
             if self.clock() >= end or not self.desk.changed(mark, .3):
                 return None
+
+    def _alone(self, words: str) -> Element | None:
+        """A notice on top moves a whole page down. The words count elsewhere only as a line of their own that is there once."""
+        wanted = fold(words)
+
+        def only() -> Element | None:
+            same = [e for e in self.world.elements.values() if fold(e.text) == wanted]
+            return same[0] if len(same) == 1 else None
+        self._stale = True
+        return self._until(only, .6)
 
     def _named(self, now: Reading, words: str) -> Element | None:
         """The same through the program's own list of controls: it says where, and the words must stand there on the screen too."""
@@ -301,7 +313,7 @@ class Runner:
         """All of a page is selected: the next letter would erase it. Free in what this chat wrote itself, and when the user asked for it."""
         window, self._whole = self._whole, 0
         if window and window not in self.wrote and not _REPLACES_RE.search(self.request):
-            raise _Failed("bu belgede senin yazmadığın bir metin var ve tamamı seçili; üstüne yazılmadı. Yeni belge için önce key ctrl+n, "
+            raise _Missing("bu belgede senin yazmadığın bir metin var ve tamamı seçili; üstüne yazılmadı. Yeni belge için önce key ctrl+n, "
                           "sona eklemek için key ctrl+End")
 
     def _other_text(self, text: str, mark: Any) -> str:
@@ -373,6 +385,8 @@ class Runner:
                 name = self._proved(step.text, x, y)
         else:
             known = self._remembered(step.target) if (self._stale or self.exact) and isinstance(step.target, str) else None
+            if self.exact and known is None:
+                known = self._alone(step.target) if isinstance(step.target, str) else None
             if self.exact and known is None:
                 raise _Missing(f'"{step.target}" bilinen yerinde değil')
             element = known or self._target(step.target)

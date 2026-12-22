@@ -13,8 +13,9 @@ import json
 import re
 from typing import Any
 
-from ..agent.boundaries import _EDITOR_SUBMIT_RE
+from ..agent.boundaries import _EDITOR_SUBMIT_RE, PUBLISH_TEXT_RE, _pressed_boundary
 from ..agent.contracts import detect_runtime_prompt_injection
+from . import alike
 from .program import Step
 from .world import fold
 
@@ -59,6 +60,56 @@ class Chains:
         except (ValueError, TypeError, KeyError, AttributeError):
             return []
 
+    def alike(self, task: str) -> tuple[str, list[dict[str, Any]]]:
+        """(pattern, steps) of a request of the same shape that went well, filled with the names of this one; ("", []) without one."""
+        if _POINTS_BACK_RE.search(task):
+            return "", []
+        try:
+            patterns = self.store.motor_patterns()
+            found = {}
+            for pattern, names in alike.readings(task) if patterns else ():
+                if (key := alike.key(pattern)) in patterns and all(_names_a_way(n) and not _TODAY_RE.search(n) and n not in _EVERYWHERE for n in names):
+                    found[key] = names
+            if len(found) != 1:
+                return "", []  # none, or it can be read in two ways
+            (key, names), = found.items()
+            steps = []
+            for step in json.loads(patterns[key]):
+                words = names[step["name"]] if "name" in step else str(step.get("words") or "")
+                if step["verb"] not in ("click", "scroll") or (step["verb"] == "click" and not _names_a_way(words)):
+                    break
+                steps.append(step | {"words": words})
+            return key, steps
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+            return "", []
+
+    def failed_alike(self, key: str) -> None:
+        self.store.drop_motor_pattern(key)
+
+    def _learned_shape(self, task: str, key: str, steps: list[dict[str, Any]], asked: str) -> None:
+        """The same steps for other names. Pages behind an open name have other titles, so only the first page is kept."""
+        words = [asked[slice(*s["at"])] if "at" in s else str(s.get("words") or "") for s in steps]
+        pressed = [w for s, w in zip(steps, words) if s["verb"] == "click"]
+        names = [w for w in dict.fromkeys(pressed) if w not in _EVERYWHERE][:2]
+        if not names or any(_TODAY_RE.search(n) for n in names) or (found := alike.pattern_of(task, names)) is None:
+            return
+        pattern, spans = found
+        order = sorted(range(len(names)), key=lambda i: spans[i])  # the names are read from left to right
+        kept: list[dict[str, Any]] = []
+        for step, said in zip(steps, words):
+            new = {k: step[k] for k in ("verb", "app", "amount") if k in step}
+            if step["verb"] == "click":
+                if said in names:
+                    new["name"] = order.index(names.index(said))
+                elif said in _EVERYWHERE:
+                    new["words"] = said
+                else:
+                    break
+            kept.append(new)
+        if kept:
+            kept[0]["page"] = steps[0]["page"]
+            self.store.keep_motor_chain(f"{key}/{alike.key(pattern)}", json.dumps(kept, ensure_ascii=False))
+
     def failed(self, task: str) -> None:
         self.store.drop_motor_chain(key_of(task))
 
@@ -88,10 +139,12 @@ class Chains:
             source_origin="verified_episode", provider_origin="shared", trust_tier="verified_auto", status="active", half_life_days=60.0)
         if kept.get("ok", True):
             self.store.keep_motor_chain(key, json.dumps(steps, ensure_ascii=False))
+            self._learned_shape(task, key, steps, asked)
 
 
 def _names_a_way(words: str) -> bool:
-    return bool(words) and not _DECIDES_RE.search(words) and not _EDITOR_SUBMIT_RE.search(words)
+    return bool(words) and not (_DECIDES_RE.search(words) or _EDITOR_SUBMIT_RE.search(words) or PUBLISH_TEXT_RE.search(words)
+                                or _pressed_boundary({"purpose": words}, None, ""))
 
 
 def step_of(kept: dict[str, Any]) -> Step:

@@ -146,7 +146,9 @@ class Engine:
 
     def _known_way(self, task: str) -> Outcome | None:
         """The way of the same request before, step by step on the present screen. None: there is none, or it does not start here."""
-        kept = self.chains.known(task) if self.chains and self.ways and self.tour is None else []
+        kept, shape = self.chains.known(task) if self.chains and self.ways and self.tour is None else [], ""
+        if not kept and self.chains and self.ways and self.tour is None:
+            shape, kept = self.chains.alike(task)
         if not kept:
             return None
         first, now = kept[0]["page"], self.desk.front()
@@ -158,6 +160,8 @@ class Engine:
             self.result.steps.append(self.runner.bring(there[0], there[2]))
             if not self._arrived(first):
                 return None
+        if shape:
+            return self._like_before(shape, kept)
         for step in kept:
             if step.get("spot"):
                 self.ways.pressed(step["page"], step["words"], tuple(step["spot"]))
@@ -175,6 +179,28 @@ class Engine:
             self.runner.exact = False
         if out.status == "failed":
             self.chains.failed(task)
+        return out
+
+    def _like_before(self, shape: str, kept: list[dict]) -> Outcome:
+        """The way of a request of the same shape: other names, so every page is read and each name must stand there exactly once."""
+        whole = False
+
+        def program() -> Iterator[Step]:
+            nonlocal whole
+            for step in kept:
+                before = self.desk.front()
+                yield step_of(step)
+                now = self.desk.front()
+                if now.app != before.app or (step["verb"] == "click" and (now.window, now.title) == (before.window, before.title)):
+                    return  # it led somewhere else, or nowhere that can be told
+            whole = True
+        self.runner.exact = True
+        try:
+            out = self.runner.run(program())
+        finally:
+            self.runner.exact = False
+        if not whole and out.status not in ("stopped", "refused"):
+            self.chains.failed_alike(shape)
         return out
 
     def _before_the_model(self, task: str) -> Outcome | None:

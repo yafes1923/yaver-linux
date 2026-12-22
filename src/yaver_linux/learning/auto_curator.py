@@ -23,7 +23,7 @@ from typing import Any, Callable
 
 from .procedures import teaches_nothing
 from .skills import SkillCompiler
-from .store import LOW_SUCCESS_DISABLE_MAX_RATE, LOW_SUCCESS_DISABLE_MIN_ATTEMPTS, LearningStore
+from .store import LOW_SUCCESS_DISABLE_MAX_RATE, LOW_SUCCESS_DISABLE_MIN_ATTEMPTS, ONE_THING, LearningStore
 from .turkish_nlp import _TR_STOPWORDS, build_fts_search_text, normalize_turkish_text, turkish_light_stem
 
 
@@ -370,8 +370,8 @@ class LearningAutoCurator:
                     if str(keeper.get("kind") or "") != les_kind:
                         continue
                     k_scope = str(keeper.get("scope_key") or "").strip().casefold()
-                    if k_scope != les_scope and (k_scope.startswith("place:") or les_scope.startswith("place:")):
-                        continue  # the same sentence about two pages is two facts
+                    if k_scope != les_scope and (k_scope.startswith(ONE_THING) or les_scope.startswith(ONE_THING)):
+                        continue  # the same sentence about two pages, or the ways of two requests, is two facts
                     if k_scope.startswith("app:") and les_scope.startswith("app:") and k_scope != les_scope:
                         continue
                     sim = max(_curator_jaccard(k_body_toks, body_toks), _curator_jaccard(k_full_toks, full_toks))

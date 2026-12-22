@@ -299,6 +299,8 @@ NON_TERMINAL_OUTCOME_CLASSES: frozenset[str] = frozenset({
 })
 
 LOW_SUCCESS_DISABLE_MIN_ATTEMPTS: int = 5
+# Lessons about one page or one request: the wording is the same for all of them, so likeness of words says nothing.
+ONE_THING = ("place:", "chain:")
 LOW_SUCCESS_DISABLE_MAX_RATE: float = 0.40
 MIN_RELIABLE_AB_SAMPLES: int = 5
 
@@ -2219,13 +2221,27 @@ class LearningStore:
     def keep_motor_chain(self, key: str, steps: str) -> None:
         with self._lock, self._conn:
             self._conn.execute("INSERT OR REPLACE INTO motor_chains (key, steps, updated_at) VALUES (?, ?, ?)", (key, steps, time.time()))
-            self._conn.execute("DELETE FROM motor_chains WHERE key NOT IN (SELECT key FROM motor_chains ORDER BY updated_at DESC LIMIT 200)")
-            self._conn.execute("DELETE FROM motor_chains WHERE 'chain:' || key NOT IN (SELECT scope_key FROM learned_lessons)")
+            self._conn.execute("DELETE FROM motor_chains WHERE key NOT IN (SELECT key FROM motor_chains ORDER BY updated_at DESC LIMIT 400)")
+            self._conn.execute("DELETE FROM motor_chains WHERE 'chain:' || substr(key, 1, 32) NOT IN (SELECT scope_key FROM learned_lessons)")
+
+    def motor_patterns(self) -> dict[str, str]:
+        """hash of a request with its names left open -> steps. Kept as "<chain>/<hash>" beside the chain they came from."""
+        if not self.get_settings()["enabled"]:
+            return {}
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT substr(c.key, 34), c.steps FROM motor_chains c JOIN learned_lessons l ON l.scope_key = 'chain:' || substr(c.key, 1, 32) "
+                "WHERE c.key LIKE '%/%' AND l.status = 'active' ORDER BY c.updated_at").fetchall()
+        return {str(k): str(v) for k, v in rows}
+
+    def drop_motor_pattern(self, pattern: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM motor_chains WHERE substr(key, 33) = ?", ("/" + pattern,))
 
     def _forget_chain(self, scope: str) -> None:
         """Inside the caller's transaction: with its lesson the kept way goes too."""
         if str(scope or "").startswith("chain:"):
-            self._conn.execute("DELETE FROM motor_chains WHERE key = ?", (str(scope)[6:],))
+            self._conn.execute("DELETE FROM motor_chains WHERE substr(key, 1, 32) = ?", (str(scope)[6:],))
 
     def drop_motor_chain(self, key: str) -> None:
         with self._lock, self._conn:
