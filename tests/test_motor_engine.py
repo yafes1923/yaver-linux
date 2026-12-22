@@ -1,0 +1,69 @@
+import itertools
+import unittest
+
+from test_motor_runner import HARDWARE, HOME, FakeDesk
+from yaver_linux.motor.brain import BrainError, Call
+from yaver_linux.motor.desk import moved_cells
+from yaver_linux.motor.engine import Engine
+
+
+class FakeBrain:
+    def __init__(self, *programs):
+        self.programs, self.prompts, self.last = list(programs), [], Call()
+
+    def write(self, text, image=None):
+        self.prompts.append(text)
+        program = self.programs.pop(0)
+        if isinstance(program, Exception):
+            raise program
+        for i in range(0, len(program), 5):
+            yield program[i:i + 5]
+
+    def stop(self):
+        pass
+
+
+class EngineTest(unittest.TestCase):
+    def test_a_known_way_takes_one_round(self):
+        brain = FakeBrain('click "Donanım"\nwait "NVMe sıcaklığı"\ndone "Bölüm açık."')
+        result = Engine(FakeDesk(HOME, {(100, 200): HARDWARE}), brain).run("Donanım bölümünü aç")
+        self.assertEqual((result.status, result.text, result.rounds), ("done", "Bölüm açık.", 1))
+
+    def test_after_a_failure_the_model_sees_the_new_screen_and_what_was_done(self):
+        brain = FakeBrain('click "Donanım"\nclick "Yok böyle"\ndone "Bitti."', 'done "Bir konu var."')
+        desk = FakeDesk(HOME, {(100, 200): HARDWARE})
+        result = Engine(desk, brain).run("Donanım")
+        self.assertEqual((result.status, result.rounds, len(desk.sent)), ("done", 2, 1))
+        self.assertIn("NVMe sıcaklığı", brain.prompts[1])
+        self.assertIn('click "Donanım" -> ekran değişti', brain.prompts[1])
+        self.assertIn("Yok böyle", brain.prompts[1])
+
+    def test_the_same_failure_ends_the_task(self):
+        brain = FakeBrain(*['need "Yok"\ndone "x"'] * 9)
+        engine, ticks = Engine(FakeDesk(HOME), brain), itertools.count()
+        engine.runner.clock = lambda: next(ticks) * .1
+        result = engine.run("x")
+        self.assertEqual((result.status, result.rounds), ("failed", 3))
+
+    def test_a_plain_sentence_is_the_answer(self):
+        result = Engine(FakeDesk(HOME), FakeBrain("Bu bölümde konu yok.")).run("x")
+        self.assertEqual((result.status, result.text, result.rounds), ("done", "Bu bölümde konu yok.", 1))
+
+    def test_a_model_error_is_reported(self):
+        result = Engine(FakeDesk(HOME), FakeBrain(BrainError("model_quota", "Kota doldu."))).run("x")
+        self.assertEqual((result.status, result.text), ("failed", "Kota doldu."))
+
+    def test_change_ignores_a_caret(self):
+        size = (480, 270)
+        blank = bytes(480 * 270)
+        caret, menu = bytearray(blank), bytearray(blank)
+        for y in range(100, 112):
+            caret[y * 480 + 40] = 255
+        for y in range(50, 90):
+            menu[y * 480 + 100:y * 480 + 160] = b"\xc8" * 60
+        self.assertLess(moved_cells(blank, bytes(caret), size), 3)
+        self.assertGreater(moved_cells(blank, bytes(menu), size), 20)
+
+
+if __name__ == "__main__":
+    unittest.main()

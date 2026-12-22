@@ -1,0 +1,153 @@
+import unittest
+
+from yaver_linux.motor.program import LineFeed, parse
+from yaver_linux.motor.runner import Runner
+from yaver_linux.motor.world import Ambiguous, Reading, World
+
+
+def page(title, *lines, window=1):
+    return Reading(window, "brave-browser", title, tuple(lines))
+
+
+HOME = page("Forum", (100, 200, "Donanım"), (100, 240, "Yazılım"), (400, 20, "Ara"))
+HARDWARE = page("Donanım | Forum", (100, 200, "Ekran kartı önerisi"), (100, 240, "NVMe sıcaklığı"), (400, 20, "Ara"))
+
+
+class FakeDesk:
+    """A screen that goes to the next page when the right place is clicked."""
+
+    def __init__(self, start, links=None, refuse=()):
+        self.now, self.links, self.refuse = start, links or {}, set(refuse)
+        self.sent, self.version, self.stop, self.reads = [], 0, "", 0
+        self.later = None  # a page that appears only while somebody waits
+
+    def read(self):
+        self.reads += 1
+        return self.now
+
+    def act(self, capability, params):
+        self.sent.append((capability, params))
+        if capability in self.refuse:
+            return False, "Yaver politikası: izin yok"
+        goal = self.links.get((params.get("x"), params.get("y"))) or self.links.get(params.get("key")) or self.links.get(params.get("url"))
+        if goal:
+            self.now, self.version = goal, self.version + 1
+        return True, ""
+
+    def mark(self):
+        return self.version
+
+    def changed(self, mark, timeout_s):
+        if self.version == mark and self.later:
+            self.now, self.later, self.version = self.later, None, self.version + 1
+        return self.version != mark
+
+    def stopped(self):
+        return self.stop
+
+
+class WorldTest(unittest.TestCase):
+    def test_numbers_stay_with_their_element(self):
+        world = World()
+        world.update(HOME)
+        number = world.find("Yazılım").number
+        world.update(page("Forum", (103, 98, "Yazılım"), (100, 60, "Donanım"), (100, 300, "Yeni")))
+        self.assertEqual(world.get(number).text, "Yazılım")
+        self.assertEqual(world.get(number).y, 98)
+        self.assertTrue(world.find("Yeni").new)
+
+    def test_the_same_word_elsewhere_on_a_new_page_is_another_element(self):
+        world = World()
+        world.update(HOME)
+        section, search = world.find("Donanım").number, world.find("Ara").number
+        world.update(page("Donanım | Forum", (300, 90, "Donanım"), (400, 20, "Ara")))
+        self.assertIsNone(world.get(section))
+        self.assertEqual(world.get(search).text, "Ara")
+
+    def test_a_number_is_never_reused(self):
+        world = World()
+        world.update(HOME)
+        old = set(world.elements)
+        world.update(page("Başka", (100, 200, "Sil"), window=2))
+        self.assertFalse(old & set(world.elements))
+
+    def test_repeated_words_do_not_take_each_others_number(self):
+        world = World()
+        world.update(page("L", (10, 10, "Sil"), (10, 50, "Sil")))
+        first = {e.number: e.y for e in world.elements.values()}
+        world.update(page("L", (10, 90, "Sil"), (10, 130, "Sil")))
+        self.assertFalse(set(first) & set(world.elements))
+
+    def test_find_prefers_the_exact_name_and_refuses_a_choice(self):
+        world = World()
+        world.update(page("L", (1, 1, "Ara"), (1, 40, "Konularda ara"), (1, 80, "Yeni konu"), (1, 120, "Son konu")))
+        self.assertEqual(world.find("ARA").text, "Ara")
+        self.assertIsNone(world.find("Aralık"))
+        with self.assertRaises(Ambiguous):
+            world.find("konu")
+
+    def test_a_long_screen_keeps_its_end(self):
+        world = World()
+        world.update(page("L", *[(10, 20 * i, f"satır numarası {i}") for i in range(200)], (10, 9000, "Kaydet")))
+        text = world.render(1000)
+        self.assertLessEqual(len(text), 1060)
+        self.assertIn("Kaydet", text)
+        self.assertIn("gösterilmedi", text)
+
+
+class RunnerTest(unittest.TestCase):
+    def test_a_chain_follows_the_screen(self):
+        desk = FakeDesk(HOME, {(100, 200): HARDWARE})
+        out = Runner(desk).run(parse('click "Donanım"\nclick "NVMe sıcaklığı"\ndone "Açtım."'))
+        self.assertEqual((out.status, out.text), ("done", "Açtım."))
+        self.assertEqual([(p["x"], p["y"]) for _c, p in desk.sent], [(100, 200), (100, 240)])
+
+    def test_an_old_number_does_not_hit_the_new_page(self):
+        desk = FakeDesk(HOME, {(100, 200): HARDWARE})
+        runner = Runner(desk)
+        world = runner.look()
+        a, b = world.find("Donanım").number, world.find("Yazılım").number
+        out = runner.run(parse(f'click {a}\nclick {b}\ndone "Bitti."'))
+        self.assertEqual(out.status, "failed")
+        self.assertEqual(len(desk.sent), 1)
+
+    def test_the_rest_is_dropped_after_a_refusal(self):
+        desk = FakeDesk(HOME, refuse={"desktop.type_text"})
+        out = Runner(desk).run(parse('type "Ara" "x"\nkey Enter\ndone "Aradım."'))
+        self.assertEqual(out.status, "failed")
+        self.assertIn("izin yok", out.text)
+        self.assertNotIn("desktop.press_key", [c for c, _ in desk.sent])
+
+    def test_it_waits_for_a_late_page(self):
+        desk = FakeDesk(HOME)
+        desk.later = HARDWARE
+        out = Runner(desk).run(parse('wait "NVMe sıcaklığı" 2'))
+        self.assertEqual(out.status, "ran")
+
+    def test_the_user_stops_it_between_steps(self):
+        desk = FakeDesk(HOME, {(100, 200): HARDWARE})
+
+        def steps():
+            yield from parse('click "Donanım"')
+            desk.stop = "Kullanıcı devraldı"
+            yield from parse('click "NVMe sıcaklığı"')
+        out = Runner(desk).run(steps())
+        self.assertEqual((out.status, len(desk.sent)), ("stopped", 1))
+
+    def test_clicks_without_effect_end_it(self):
+        desk = FakeDesk(HOME)
+        out = Runner(desk).run(parse('click "Donanım"\nclick "Donanım"\nclick "Donanım"'))
+        self.assertEqual((out.status, len(desk.sent)), ("failed", 2))
+
+    def test_a_bad_line_never_reaches_the_desktop(self):
+        desk = FakeDesk(HOME, {(100, 200): HARDWARE})
+        feed = LineFeed()
+
+        def steps():
+            yield from feed.feed('click "Donanım"\nsil hepsini\nclick "Ara"\n')
+        self.assertEqual(Runner(desk).run(steps()).status, "failed")
+        self.assertEqual(desk.sent, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

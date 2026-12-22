@@ -142,6 +142,8 @@ def parse_line(line: str) -> Step | None:
         if not text.strip():
             raise ProgramError("metin boş")
         return Step(verb, text=text.strip()[:MAX_TEXT])
+    if re.match(r"[^\W\d_a-zçğıöşü]", line) and line[-1] in ".!?…:":
+        return Step("say", text=line[:MAX_TEXT])  # a sentence in between; steps always start with a small letter
     raise ProgramError(f"bilinmeyen adım: {line[:60]}")
 
 

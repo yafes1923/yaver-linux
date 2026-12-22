@@ -4579,6 +4579,15 @@ class DesktopBackendAdapter:
 
     _user_words = 0
 
+    @contextmanager
+    def without_after_image(self):
+        """Inputs sent here answer without a new look at the screen. Every check before and after the input stays."""
+        before, _HERE.own_eyes = getattr(_HERE, "own_eyes", False), True
+        try:
+            yield
+        finally:
+            _HERE.own_eyes = before
+
     def user_spoke(self) -> None:
         """The user wrote something while a task runs: a prepared chain stops after the step it is in, so the model reads
         the new words before anything else happens."""
@@ -5040,6 +5049,8 @@ class DesktopBackendAdapter:
         still: a page was opened. reacted: what a caller that already waited for the screen saw."""
         if not isinstance(res, dict) or not res.get("ok") or res.get("cancelled") or res.get("image_data_url"):
             return res
+        if getattr(_HERE, "own_eyes", False):
+            return res  # the caller watches the screen itself (motor/)
         now = time.monotonic()
         picture = capture_after
         if capture_after is None:

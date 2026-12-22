@@ -1,0 +1,122 @@
+"""What is on the screen now, as numbered elements.
+
+An element keeps its number from one reading to the next, and a number is never given to another element. A step that a
+model wrote for an earlier screen therefore finds the same thing or nothing, but never something else."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import re
+
+_FOLD = str.maketrans({"İ": "i", "I": "i", "ı": "i"})
+_NEAR = 14  # pixels: the reader places the same words a little differently each time
+
+
+def fold(text: str) -> str:
+    """For comparison only: one spelling for the Turkish i letters, no case, single spaces."""
+    return " ".join(str(text or "").translate(_FOLD).casefold().split())
+
+
+@dataclass(frozen=True)
+class Reading:
+    """One look at the front window: who it is, and its words with the point to click."""
+    window: int = 0
+    app: str = ""
+    title: str = ""
+    lines: tuple[tuple[int, int, str], ...] = ()
+
+
+@dataclass
+class Element:
+    number: int
+    text: str
+    x: int
+    y: int
+    new: bool = True
+
+
+class Ambiguous(LookupError):
+    pass
+
+
+@dataclass
+class World:
+    reading: Reading = field(default_factory=Reading)
+    elements: dict[int, Element] = field(default_factory=dict)
+    _next: int = 1
+
+    def update(self, reading: Reading) -> None:
+        old = list(self.elements.values()) if reading.window == self.reading.window else []
+        same_page = reading.title == self.reading.title
+        by_text: dict[str, list[Element]] = {}
+        for element in old:
+            by_text.setdefault(fold(element.text), []).append(element)
+        count: dict[str, int] = {}
+        for _x, _y, text in reading.lines:
+            count[fold(text)] = count.get(fold(text), 0) + 1
+        now: dict[int, Element] = {}
+        for x, y, text in sorted(reading.lines, key=lambda line: (line[1], line[0])):
+            key = fold(text)
+            same = by_text.get(key, [])
+            known = next((e for e in same if abs(e.x - x) <= _NEAR and abs(e.y - y) <= _NEAR), None)
+            if known is None and same_page and len(same) == 1 and count[key] == 1:
+                known = same[0]  # the page was scrolled or the layout moved: still the only one with these words
+            if known is None:
+                known = Element(self._next, text, x, y)
+                self._next += 1
+            else:
+                same.remove(known)
+                known = Element(known.number, text, x, y, new=False)
+            now[known.number] = known
+        self.reading, self.elements = reading, now
+
+    def get(self, number: int) -> Element | None:
+        return self.elements.get(number)
+
+    def find(self, text: str) -> Element | None:
+        """The one element that says this. Several equally good ones are an error; none is guessed."""
+        wanted = fold(text)
+        if not wanted:
+            return None
+        whole = re.compile(rf"(?<!\w){re.escape(wanted)}(?!\w)")
+        for matches in ([e for e in self.elements.values() if fold(e.text) == wanted],
+                        [e for e in self.elements.values() if whole.search(fold(e.text))]):
+            if len(matches) == 1:
+                return matches[0]
+            if matches:
+                raise Ambiguous(", ".join(f'{e.number} "{e.text[:50]}"' for e in matches[:8]))
+        return None
+
+    def has(self, text: str) -> bool:
+        try:
+            return fold(text) in fold(self.reading.title) or self.find(text) is not None
+        except Ambiguous:
+            return True
+
+    def render(self, limit: int = 3000, *, only_new: bool = False) -> str:
+        """Rows as on the screen: `12 Donanım | 13 Yazılım`, new elements with a star. Too long: the start and the end stay."""
+        rows: list[list[Element]] = []
+        for element in sorted(self.elements.values(), key=lambda e: (e.y, e.x)):
+            if only_new and not element.new:
+                continue
+            if rows and abs(rows[-1][0].y - element.y) <= 8:
+                rows[-1].append(element)
+            else:
+                rows.append([element])
+        lines = [" | ".join(f"{'*' if e.new and not only_new else ''}{e.number} {e.text[:120]}" for e in sorted(row, key=lambda e: e.x))
+                 for row in rows]
+        if sum(len(line) + 1 for line in lines) <= limit:
+            return "\n".join(lines)
+        head: list[str] = []
+        tail: list[str] = []
+        used = 0
+        for line in lines:
+            if used + len(line) + 1 > limit * .8:
+                break
+            head.append(line)
+            used += len(line) + 1
+        for line in reversed(lines[len(head):]):
+            if used + len(line) + 1 > limit:
+                break
+            tail.insert(0, line)
+            used += len(line) + 1
+        return "\n".join([*head, f"… ({len(lines) - len(head) - len(tail)} satır gösterilmedi)", *tail])

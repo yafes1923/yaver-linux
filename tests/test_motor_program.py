@@ -33,6 +33,12 @@ class ProgramTest(unittest.TestCase):
             with self.subTest(line), self.assertRaises(ProgramError):
                 parse_line(line)
 
+    def test_a_remark_is_told_and_not_run(self):
+        self.assertEqual(parse_line("Donanım bölümünü açıyorum."), Step("say", text="Donanım bölümünü açıyorum."))
+        for line in ("Click 12", "donanım bölümünü açıyorum.", "Donanım bölümü"):
+            with self.subTest(line), self.assertRaises(ProgramError):
+                parse_line(line)
+
     def test_nothing_runs_after_the_end(self):
         self.assertEqual([s.verb for s in parse('ask "Hangisi?"\nclick 3')], ["ask"])
 
