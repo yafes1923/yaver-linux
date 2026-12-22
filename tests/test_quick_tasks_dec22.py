@@ -46,7 +46,6 @@ class ClickTests(unittest.TestCase):
     def setUp(self):
         self.b = mock.MagicMock()
         self.b.portal_input._stream_position = (0, 0)
-        self.b._find_control_rect.return_value = []
         self.b._quick_screen_sig.return_value = (None, None)
         self.b.read_click_target.return_value = {"label": "Kod", "editor": False}
         self.b.portal_click.return_value = {"ok": True, "state_changed": True}
@@ -60,19 +59,19 @@ class ClickTests(unittest.TestCase):
         return self.q.run({"kind": "click", "name": "Kod"}, instruction="Kod sekmesine tıkla")
 
     def test_clicks_the_one_visible_match(self):
-        self.b._find_text_rects.return_value = [[100, 200, 40, 20]]
+        self.b.locate_text.return_value = {"ok": True, "rect": [100, 200, 40, 20]}
         self.assertTrue(self.click()["verified"])
         self.assertEqual((self.b.portal_click.call_args.kwargs["x"], self.b.portal_click.call_args.kwargs["y"]), (120, 210))
 
     def test_ambiguous_or_missing_name_is_not_clicked(self):
-        for places in ([], [[1, 1, 9, 9], [50, 50, 9, 9]]):
-            self.b._find_text_rects.return_value = places
+        for why in ("“Kod” ekranda görünmüyor.", "“Kod” ekranda 2 yerde var."):
+            self.b.locate_text.return_value = {"ok": False, "error": why}
             with self.assertRaises(PolicyError):
                 self.click()
         self.b.portal_click.assert_not_called()
 
     def test_a_publishing_control_under_the_point_is_not_clicked(self):
-        self.b._find_text_rects.return_value = [[100, 200, 40, 20]]
+        self.b.locate_text.return_value = {"ok": True, "rect": [100, 200, 40, 20]}
         self.b.read_click_target.return_value = {"label": "Yayınla", "editor": True}
         with self.assertRaises(PolicyError):
             self.click()

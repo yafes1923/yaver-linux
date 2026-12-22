@@ -67,6 +67,7 @@ class NamedButtonTests(unittest.TestCase):
             click_target=lambda p, **k: dict(p, x=5, y=5, coordinate_space="global"), read_click_target=lambda cap, p: there,
             visible_text=lambda **k: [], portal_click=lambda **k: clicked.append(k) or {"ok": True})
         cls = next(c for c in vars(desktop_backend).values() if isinstance(c, type) and "_click_call" in c.__dict__)
+        backend._click_once = lambda p, cancel: cls._click_once(backend, p, cancel)
         cls._click_call(backend, {"target_text": name}, None)
         return bool(clicked)
 

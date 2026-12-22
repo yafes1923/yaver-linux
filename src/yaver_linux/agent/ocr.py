@@ -36,6 +36,7 @@ class _IsolatedRapidOcrClient:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
         self._last_used = 0.0
+        self._warming = False
         self._idle_timer: threading.Timer | None = None
 
     @property
@@ -63,27 +64,53 @@ class _IsolatedRapidOcrClient:
         )
         self._last_used = time.monotonic()
 
-    def _schedule_idle_locked(self) -> None:
+    def _idle_after(self) -> float:
+        """How long the loaded models may stay: shorter when the computer is short of memory."""
+        try:
+            with open("/proc/meminfo", encoding="ascii") as fh:
+                free = next(int(line.split()[1]) for line in fh if line.startswith("MemAvailable:"))
+        except (OSError, StopIteration, ValueError):
+            return self.idle_timeout_s
+        return self.idle_timeout_s if free > 2_000_000 else min(self.idle_timeout_s, 15.0)
+
+    def _schedule_idle_locked(self, after: float | None = None) -> None:
         if self._idle_timer is not None:
             self._idle_timer.cancel()
             self._idle_timer = None
         if self.idle_timeout_s > 0:
-            t = threading.Timer(self.idle_timeout_s, self._idle_check)
+            wait = self._idle_after() if after is None else after
+            t = threading.Timer(wait, self._idle_check, (wait,))
             t.daemon = True
             t.start()
             self._idle_timer = t
 
-    def _idle_check(self) -> None:
+    def _idle_check(self, wait: float) -> None:
         with self._lock:
-            if self.active and (time.monotonic() - self._last_used) >= self.idle_timeout_s:
+            if self.active and (time.monotonic() - self._last_used) >= wait - 0.05:
                 self._close_locked()
 
+    def warm(self) -> None:
+        """Load the models in the background: a step that leads to a screen reading has begun. Without one they are dropped soon."""
+        if self.active or self._warming:
+            return
+        self._warming = True
+
+        def load():
+            try:
+                self._ask({"op": "warm"}, timeout_s=12.0, idle_s=20.0)
+            finally:
+                self._warming = False
+        threading.Thread(target=load, name="yaver-ocr-warm", daemon=True).start()
+
     def run_ocr(self, png_bytes: bytes, *, timeout_s: float = 12.0) -> dict[str, Any]:
+        return self._ask({"op": "ocr", "png_b64": base64.b64encode(png_bytes).decode("ascii")}, timeout_s=timeout_s)
+
+    def _ask(self, request: dict[str, Any], *, timeout_s: float, idle_s: float | None = None) -> dict[str, Any]:
         with self._lock:
             self._ensure_locked()
             assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
             req_id = uuid.uuid4().hex
-            payload = {"id": req_id, "op": "ocr", "png_b64": base64.b64encode(png_bytes).decode("ascii")}
+            payload = {"id": req_id, **request}
             try:
                 self._proc.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
                 self._proc.stdin.flush()
@@ -124,7 +151,7 @@ class _IsolatedRapidOcrClient:
                             continue
                         if isinstance(msg, dict) and msg.get("id") == req_id:
                             self._last_used = time.monotonic()
-                            self._schedule_idle_locked()
+                            self._schedule_idle_locked(idle_s)
                             return msg
 
     def close(self) -> None:
@@ -178,6 +205,12 @@ _OCR_WORKER = _IsolatedRapidOcrClient(idle_timeout_s=45.0)
 def close_ocr_worker() -> None:
     """Deterministically terminate the isolated RapidOCR worker so zero child processes remain."""
     _OCR_WORKER.close()
+
+
+def warm_ocr_worker() -> None:
+    """Start loading the reader now; returns at once."""
+    if importlib.util.find_spec("rapidocr") is not None:
+        _OCR_WORKER.warm()
 
 
 def ocr_worker_pid() -> int:

@@ -90,6 +90,27 @@ class LineMemory:
         return out
 
 
+def _load(threads: int):
+    from rapidocr import RapidOCR
+    try:
+        engine = RapidOCR(params={
+            "Global.use_cls": False,
+            "EngineConfig.onnxruntime.intra_op_num_threads": threads,
+            "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+            # Lines read together are padded to the longest: a third more time for the same text (2026-12-22).
+            "Rec.rec_batch_num": 1,
+        })
+    except TypeError:
+        engine = RapidOCR()
+    # Loaded here, not inside the first read: the detector size of a read was not applied to that one.
+    for load in ("_load_det_model", "_load_rec_model"):
+        if callable(getattr(engine, load, None)):
+            getattr(engine, load)()
+    if getattr(engine, "text_rec", None) is not None:
+        engine.text_rec = LineMemory(engine.text_rec)
+    return engine
+
+
 def main() -> int:
     _configure_bounded_cpu_env()
     try:
@@ -115,6 +136,12 @@ def main() -> int:
             if op == "close":
                 print(json.dumps({"id": req_id, "ok": True}, ensure_ascii=False), flush=True)
                 break
+            if op == "warm":
+                if engine is None:
+                    engine_threads = _threads()
+                    engine = _load(engine_threads)
+                print(json.dumps({"id": req_id, "ok": True}), flush=True)
+                continue
             if op != "ocr":
                 print(json.dumps({"id": req_id, "ok": False, "error": f"Bilinmeyen OCR işlemi: {op}"}, ensure_ascii=False), flush=True)
                 continue
@@ -144,24 +171,7 @@ def main() -> int:
             t0 = time.monotonic()
             target_threads = _threads()
             if engine is None or (engine_threads and target_threads < engine_threads):
-                from rapidocr import RapidOCR
-                try:
-                    engine = RapidOCR(params={
-                        "Global.use_cls": False,
-                        "EngineConfig.onnxruntime.intra_op_num_threads": target_threads,
-                        "EngineConfig.onnxruntime.inter_op_num_threads": 1,
-                        # Lines read together are padded to the longest: a third more time for the same text (2026-12-22).
-                        "Rec.rec_batch_num": 1,
-                    })
-                except TypeError:
-                    engine = RapidOCR()
-                engine_threads = target_threads
-                # Loaded here, not inside the first read: the detector size below was not applied to that one.
-                for load in ("_load_det_model", "_load_rec_model"):
-                    if callable(getattr(engine, load, None)):
-                        getattr(engine, load)()
-                if getattr(engine, "text_rec", None) is not None:
-                    engine.text_rec = LineMemory(engine.text_rec)
+                engine, engine_threads = _load(target_threads), target_threads
             detector = getattr(engine, "text_det", None)
             if hasattr(detector, "limit_side_len"):
                 detector.limit_side_len = _detection_side(png_bytes)

@@ -22,6 +22,7 @@ from pathlib import Path
 import threading
 import time
 import unicodedata
+from types import SimpleNamespace
 from typing import Any
 
 from ..security import PolicyError
@@ -678,6 +679,7 @@ class DesktopBackendAdapter:
         """Immediately wipe any cached raw frame, region OCR cache, awareness snapshot, and crop transform from RAM."""
         with self._lock:
             self._last_raw_frame = None
+            self._look = self._shown = None
             self._last_prepared_capture = None
             self._last_ocr_cache = None
             self._region_ocr_cache.clear()
@@ -1464,6 +1466,7 @@ class DesktopBackendAdapter:
             args["title"] = title
         if not args:
             return {"ok": False, "verified": False, "error": "Hedef pencere belirtilmedi."}
+        self.expect_reading()
         if (held := self._let_owner_finish(cancel_event)) is not None:
             return held
         def _focus_matches(obs: dict[str, Any]) -> bool:
@@ -1748,6 +1751,7 @@ class DesktopBackendAdapter:
         portal = self.portal_session
         if portal is None:
             raise PolicyError("KDE ekran paylaşımı kullanılamıyor.")
+        self.expect_reading()
         if action == "status":
             return {"ok": True, "verified": True, "active": portal.active, "pending": portal.pending,
                     "input_active": bool(getattr(self.portal_input, "active", False)),
@@ -3282,6 +3286,8 @@ class DesktopBackendAdapter:
             if not portal.active or (self._input_allowed is not None and not self._input_allowed()):
                 return failed("KDE girdi izni sona erdi.")
             if precheck is not None and (why := precheck()):  # last: the right window and tab are proven by now
+                if isinstance(why, dict):
+                    return {**failed(why["error"]), "input_sent": False, **why}
                 return {**failed(why), "input_sent": False, "blocked_by_policy": True,
                         "safe_alternatives": ["desktop.click", "desktop.capture_screen"]}
             if self.native_windows:
@@ -4239,9 +4245,12 @@ class DesktopBackendAdapter:
             self._entry_where = (window.get("window_id"), str(window.get("title") or ""))
 
     def _read_window(self, window: dict[str, Any], cancel_event=None):
-        """(recognised lines, function from image pixels to a rectangle on the desktop, frame image) of a window, read locally."""
+        """(recognised lines, function from image pixels to a rectangle on the desktop, the reading) of a window, read locally."""
+        import numpy as np
+        from PySide6.QtCore import QBuffer, QIODevice
         from PySide6.QtGui import QImage
         from .ocr import extract_text_from_png
+        from .screen_diff import gray, reusable
         frame = self._acquire_authorized_raw_frame(fresh=True, cancel_event=cancel_event)
         image = QImage.fromData(frame["raw_bytes"]) if frame.get("ok") else QImage()
         bounds, size = window.get("bounds") or {}, frame.get("logical_size")
@@ -4250,22 +4259,95 @@ class DesktopBackendAdapter:
         left, top = frame.get("monitor_pos") or (0, 0)
         sx, sy = image.width() / size[0], image.height() / size[1]
         x0, y0 = max(0, int((bounds["x"] - left) * sx)), max(0, int((bounds["y"] - top) * sy))
-        crop = (x0, y0, int(bounds["width"] * sx), int(bounds["height"] * sy))
-        read = extract_text_from_png(frame["raw_bytes"], crop_box=crop, return_details=True)
+        crop = (x0, y0, min(image.width() - x0, int(bounds["width"] * sx)), min(image.height() - y0, int(bounds["height"] * sy)))
+        if crop[2] < 8 or crop[3] < 8:
+            return [], None, None
+        look = SimpleNamespace(window_id=window.get("window_id"), crop=crop, frame=gray(image), origin=(left, top), scale=(sx, sy),
+                               t=time.monotonic(), items=None)
+
+        def read(part) -> list[dict] | None:
+            a, b, c, d = part
+            data = QBuffer()
+            data.open(QIODevice.OpenModeFlag.WriteOnly)
+            image.copy(x0 + a, y0 + b, c - a, d - b).save(data, "PNG")
+            got = extract_text_from_png(bytes(data.data()), return_details=True)
+            if not got.get("ok", True):
+                return None
+            return [{**i, "box": [[px + a, py + b] for px, py in i["box"]]} for i in got.get("items") or [] if i.get("box")]
+
+        # The last reading of this window holds for every pixel that is still the same: only the rest is read again.
+        old = self._look
+        if old is not None and old.window_id == look.window_id and old.crop == crop and old.frame.shape == look.frame.shape:
+            cut = np.s_[y0:y0 + crop[3], x0:x0 + crop[2]]
+            kept = reusable(old.frame[cut], look.frame[cut], old.items)
+            if kept is not None:
+                fresh = [read(part) for part in kept[1]]
+                if None not in fresh:
+                    look.items = kept[0] + [item for lines in fresh for item in lines]
+        if look.items is None:
+            look.items = read((0, 0, crop[2], crop[3]))
+        if look.items is None:
+            self._look = None
+            return [], None, None
+        self._look = look
 
         def place(x, y, w, h):
             return [int(left + (x0 + x) / sx), int(top + (y0 + y) / sy), max(4, int(w / sx)), max(4, int(h / sy))]
 
-        def pixels(rect):
-            return image.copy(int((rect[0] - left) * sx), int((rect[1] - top) * sy), int(rect[2] * sx), int(rect[3] * sy))
+        return look.items, place, look
 
-        return read.get("items") or [], place, pixels
+    def expect_reading(self) -> None:
+        """A page is being opened or a window brought up: its text is wanted next, so the reader loads meanwhile."""
+        if not getattr(self.portal_session, "active", False):
+            return
+        try:
+            from ..workload_state import is_gaming_active
+            from .ocr import warm_ocr_worker
+            if not is_gaming_active():
+                warm_ocr_worker()
+        except Exception:
+            pass
+
+    _look = _shown = None
+    _refused_point = (0, 0, 0.0)
+
+    def _stale_target(self, aimed, x: int, y: int) -> str:
+        """Why a click at this place would hit something else than what was read there, or "". Asked right before the press.
+
+        aimed: (rectangle, reading) of a target found by its text. Without it the place is one the model read off the last
+        picture or text it was given; when that part looks different now, it is told once and can look again."""
+        from PySide6.QtGui import QImage
+        from .screen_diff import gray, same_place
+        rect, look = aimed or ([x - 48, y - 14, 96, 28], self._shown)
+        with self._lock:
+            raw = dict(self._last_raw_frame or {}) if aimed is None else {}
+        if raw.get("raw_bytes") and raw.get("logical_size") and (look is None or raw["ts_mono"] > look.t):
+            shown = QImage.fromData(raw["raw_bytes"])
+            size = raw["logical_size"]
+            look = SimpleNamespace(frame=gray(shown), origin=raw.get("monitor_pos") or (0, 0), t=raw["ts_mono"],
+                                   scale=(shown.width() / size[0], shown.height() / size[1])) if not shown.isNull() else None
+        if look is None:
+            return ""
+        frame = self._acquire_authorized_raw_frame(fresh=True)
+        image = QImage.fromData(frame["raw_bytes"]) if frame.get("ok") else QImage()
+        if image.isNull():
+            return "Tıklamadan önce ekran okunamadı; tıklanmadı." if aimed else ""
+        (left, top), (sx, sy) = look.origin, look.scale
+        a, b = (rect[0] - left) * sx, (rect[1] - top) * sy
+        if same_place(look.frame, gray(image), int(a), int(b), int(a + rect[2] * sx), int(b + rect[3] * sy)):
+            return ""
+        if aimed is None:
+            old_x, old_y, when = self._refused_point
+            self._refused_point = (x, y, time.monotonic())
+            if abs(old_x - x) < 12 and abs(old_y - y) < 12 and time.monotonic() - when < 20:
+                return ""  # told already; a video or an animation is never still
+        return "Tıklanacak yer, okunduğundan beri değişti; tıklanmadı."
 
     def _find_text_rects(self, window: dict[str, Any], name: str, cancel_event) -> list[list[int]]:
         """Where this text is visible in the window, read locally from the screen the user shares."""
-        self._seen_lines, self._seen_pixels = {}, None
+        self._seen_lines = {}
         try:
-            items, place, self._seen_pixels = self._read_window(window, cancel_event)
+            items, place, _look = self._read_window(window, cancel_event)
         except Exception:
             return []
         found = []
@@ -4296,7 +4378,8 @@ class DesktopBackendAdapter:
             window = self.focused_target(self._resolve_target_app(app_id), fresh=True, window_id=window_id) or {}
             if is_sensitive_or_financial_window(str(window.get("title") or ""), str(window.get("app_id") or window.get("wm_class") or ""))[0]:
                 return []
-            items, place, _pixels = self._read_window(window, cancel_event)
+            items, place, look = self._read_window(window, cancel_event)
+            self._shown = look
             self.record_observed_window_title(window)  # the tab the model is shown is the tab it will type into
         except Exception:
             return []
@@ -4328,22 +4411,6 @@ class DesktopBackendAdapter:
         with several places it chooses none."""
         from ..safety_constitution import is_sensitive_or_financial_window
         name = " ".join(str(name or "").split())
-        kept = getattr(self, "_located", None)
-        if kept and kept["key"] == (name, app_id, window_id) and time.monotonic() - kept["t"] < 2.0:
-            # Read a moment ago for the permission check. Same pixels there now: no second reading.
-            self._located = None
-            window = self.focused_target(self._resolve_target_app(app_id), fresh=True, window_id=window_id) or {}
-            if window.get("window_id") == kept["window"].get("window_id") and window.get("bounds") == kept["window"].get("bounds"):
-                try:
-                    from PySide6.QtGui import QImage
-                    frame = self._acquire_authorized_raw_frame(fresh=True, cancel_event=cancel_event)
-                    now, size = QImage.fromData(frame["raw_bytes"]), frame["logical_size"]
-                    left, top = frame.get("monitor_pos") or (0, 0)
-                    sx, sy, r = now.width() / size[0], now.height() / size[1], kept["rect"]
-                    if now.copy(int((r[0] - left) * sx), int((r[1] - top) * sy), int(r[2] * sx), int(r[3] * sy)) == kept["pixels"]:
-                        return {"ok": True, "rect": r, "window": window}
-                except Exception:
-                    pass
         until, words = time.monotonic() + max(0, min(8000, wait_ms)) / 1000, self._user_words
         while True:
             app = self._resolve_target_app(app_id)
@@ -4357,14 +4424,19 @@ class DesktopBackendAdapter:
             if len(places) == 1:
                 # Found in this tab, so this is the tab the next step means: a click of our own may have loaded another page.
                 self.record_observed_window_title(window)
-                pixels = self._seen_pixels(places[0]) if self._seen_pixels else None
-                self._located = {"key": (name, app_id, window_id), "t": time.monotonic(), "rect": places[0], "window": window, "pixels": pixels}
-                return {"ok": True, "rect": places[0], "window": window}
+                return {"ok": True, "rect": places[0], "window": window, "look": self._look}
+            over = time.monotonic() >= until or self._user_words != words or (cancel_event is not None and cancel_event.is_set())
+            if len(places) > 1 or (over and window.get("window_id")):
+                # An icon without words, or the same word twice: the application may name exactly one control so.
+                control = self._find_control_rect(window, name, _DeadlineEvent(0.8, cancel_event), exact=True)
+                if control:
+                    self.record_observed_window_title(window)
+                    return {"ok": True, "rect": control, "window": window, "look": self._look}
             if len(places) > 1:
                 left, top = getattr(self.portal_input, "_stream_position", None) or (0, 0)
                 shown = "; ".join(f"{r[0] + r[2] // 2 - left},{r[1] + r[3] // 2 - top} “{self._seen_lines.get(tuple(r), '')}”" for r in places[:8])
                 return {"ok": False, "error": f"“{name}” ekranda {len(places)} yerde var: {shown}. Hiçbirine tıklanmadı; doğru olanın x,y değerini ver."}
-            if time.monotonic() >= until or self._user_words != words or (cancel_event is not None and cancel_event.is_set()):
+            if over:
                 return {"ok": False, "error": f"“{name}” şu an öndeki pencerede görünmüyor; tıklanmadı."}
             stream = self._change_stream() if self.native_windows else None
             got = None if stream is None else self._wait_change_fast(
@@ -4375,6 +4447,7 @@ class DesktopBackendAdapter:
 
     def click_target(self, params: dict[str, Any], *, wait_ms: int = 2500, cancel_event=None) -> dict[str, Any]:
         """x, y of a click: as given, or where `target_text` is now. {"error"} when there is no single place."""
+        params = {k: v for k, v in params.items() if k != "aimed"}  # host-made only
         text = str(params.get("target_text") or "").strip()
         if not text:
             if type(params.get("x")) is int and type(params.get("y")) is int:
@@ -4385,10 +4458,19 @@ class DesktopBackendAdapter:
         if not found["ok"]:
             return {"error": found["error"]}
         x, y, w, h = found["rect"]
-        return dict(params, x=x + w // 2, y=y + h // 2, coordinate_space="global")
+        aimed = {"aimed": (found["rect"], found["look"])} if found.get("look") is not None else {}
+        return dict(params, x=x + w // 2, y=y + h // 2, coordinate_space="global", **aimed)
 
-    def _click_call(self, p: dict[str, Any], handle) -> dict[str, Any]:
+    def _click_call(self, asked: dict[str, Any], handle) -> dict[str, Any]:
         cancel = getattr(handle, "cancel_event", None)
+        res = self._click_once(asked, cancel)
+        if res.get("stale_target") and asked.get("target_text"):
+            res = self._click_once(asked, cancel)  # the page moved while it was aimed at: find the text once more
+        if res.get("stale_target"):
+            res["visible_text"] = self.visible_text(app_id=str(asked.get("app_id") or ""), cancel_event=cancel)
+        return res
+
+    def _click_once(self, p: dict[str, Any], cancel) -> dict[str, Any]:
         p = self.click_target(p, cancel_event=cancel)
         if p.get("target_text") and "error" not in p:
             # The permission was given for this name. If the text appeared only now, or is part of another button's name
@@ -4410,7 +4492,8 @@ class DesktopBackendAdapter:
             x=int(p["x"]), y=int(p["y"]), button=str(p.get("button", "left")), click_count=int(p.get("click_count", 1)),
             app_id=str(p.get("app_id", "")), window_id=int(p["window_id"]) if p.get("window_id") is not None else None,
             coordinate_space=str(p.get("coordinate_space", "logical")),
-            expected_window_closed=bool(p.get("expected_window_closed", False)), capture_after=None, cancel_event=cancel)
+            expected_window_closed=bool(p.get("expected_window_closed", False)), capture_after=None, cancel_event=cancel,
+            aimed=p.get("aimed"))
         return dict(res, clicked_text=str(p["target_text"])) if p.get("target_text") and res.get("ok") else res
 
     def _describe_places(self, places: list[list[int]]) -> str:
@@ -4418,7 +4501,7 @@ class DesktopBackendAdapter:
         lines = getattr(self, "_seen_lines", {})
         return "; ".join(f"{p} “{lines.get(tuple(p), '')}”" for p in places[:8])
 
-    def _find_control_rect(self, window: dict[str, Any], name: str, cancel_event) -> list[int]:
+    def _find_control_rect(self, window: dict[str, Any], name: str, cancel_event, exact: bool = False) -> list[int]:
         """Screen rectangle of the one visible control with this accessible name, or []."""
         wanted, bounds = " ".join(name.casefold().split()), window.get("bounds") or {}
         try:
@@ -4437,8 +4520,8 @@ class DesktopBackendAdapter:
                                                         int(ext["width"]), int(ext["height"])]))
         except Exception:
             return []
-        exact = [rect for inexact, rect in found if not inexact] or [rect for _i, rect in found]
-        return exact[0] if len({tuple(x) for x in exact}) == 1 else []
+        named = [rect for inexact, rect in found if not inexact] or ([] if exact else [rect for _i, rect in found])
+        return named[0] if len({tuple(x) for x in named}) == 1 else []
 
     def wait_for_screen_change(
         self,
@@ -4755,8 +4838,18 @@ class DesktopBackendAdapter:
                      coordinate_space: str = "logical",
                      expected_observation_epoch=None, expected_window_fingerprint="",
                      expected_window_closed=False, verify_post_focus: bool = True,
-                     capture_after: bool | None = False, cancel_event=None):
+                     capture_after: bool | None = False, cancel_event=None, aimed=None):
+        """aimed: (rectangle, reading) of a target found on the screen; False: the caller changed the screen itself."""
         eff_app = self._resolve_target_app(app_id)
+
+        def moved_on():
+            if aimed is False:
+                return ""
+            lx, ly = self._to_logical_xy(x, y, coordinate_space)
+            left, top = getattr(self.portal_input, "_stream_position", None) or (0, 0)
+            why = self._stale_target(aimed, lx + int(left), ly + int(top))
+            return {"error": why, "stale_target": True, "safe_alternatives": ["desktop.click", "desktop.get_app_state"]} if why else ""
+
         def _checked_focus(expected_wid=None):
             if expected_wid is not None:
                 return self.focused_target(eff_app, fresh=True, window_id=expected_wid) or {}
@@ -4877,7 +4970,7 @@ class DesktopBackendAdapter:
             return result
         res = self._run_portal_input(
             click, app_id=eff_app, window_id=window_id, cancel_event=cancel_event, coordinates=True,
-            expected_epoch=expected_observation_epoch, expected_fingerprint=expected_window_fingerprint,
+            expected_epoch=expected_observation_epoch, expected_fingerprint=expected_window_fingerprint, precheck=moved_on,
         )
         return self._with_after_image(res, capture_after, settle_s=0.25, cancel_event=cancel_event)
 
@@ -6259,6 +6352,7 @@ class DesktopBackendAdapter:
                         expected_window_closed=bool(args.get("expected_window_closed", False)),
                         verify_post_focus=is_last_step or bool(args.get("expected_window_closed", False)),
                         cancel_event=cancel_event,
+                        aimed=args.get("aimed") or (None if idx == 0 else False),
                     )
                 elif action == "hover":
                     r = self.portal_hover(

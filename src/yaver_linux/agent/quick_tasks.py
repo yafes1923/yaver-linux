@@ -302,7 +302,6 @@ class QuickTasks:
     # ---- named controls
     def _click(self, task, instruction, cancel):
         from .boundaries import _seen_boundary
-        from .desktop_backend import _DeadlineEvent
         from .local_fast_path import _changed, _screen, app_in_front
 
         backend, name = self.backend, task["name"]
@@ -312,19 +311,16 @@ class QuickTasks:
         wid, app = window["window_id"], str(window.get("app_id") or window.get("wm_class") or "")
         if not window.get("focused"):
             backend.activate_window(window_id=int(wid), cancel_event=cancel)
-        places = backend._find_text_rects(window, name, cancel)
-        if len(places) != 1:
-            one = backend._find_control_rect(window, name, _DeadlineEvent(0.8, cancel))
-            places = [one] if one else places
-        if len(places) != 1:
-            raise PolicyError(f"“{name}” ekranda {'görünmüyor' if not places else str(len(places)) + ' yerde var'}.")
-        x, y, w, h = places[0]
+        found = backend.locate_text(name, app_id=app, window_id=wid, cancel_event=cancel)
+        if not found.get("ok"):
+            raise PolicyError(str(found.get("error") or "Hedef bulunamadı."))
+        x, y, w, h = found["rect"]
         left, top = getattr(backend.portal_input, "_stream_position", None) or (0, 0)
         point = {"x": int(x + w / 2 - left), "y": int(y + h / 2 - top), "app_id": app, "window_id": wid}
         if _seen_boundary(backend.read_click_target("desktop.click", point), instruction) is not None:
             raise PolicyError("Bu düğme dışarı içerik gönderebilir; onay kartı gerekiyor.")
         before = _screen(backend, 0.6)
-        done = backend.portal_click(**point, cancel_event=cancel)
+        done = backend.portal_click(**point, cancel_event=cancel, aimed=(found["rect"], found["look"]) if found.get("look") is not None else None)
         if not done.get("ok"):
             raise PolicyError(str(done.get("summary") or "Tıklanamadı."))
         changed = bool(done.get("state_changed") or done.get("window_closed")) or _changed(backend, before, 1.5)

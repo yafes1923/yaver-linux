@@ -1890,6 +1890,8 @@ class DesktopControlService:
         from urllib.parse import urlsplit, parse_qsl
         parsed = urlsplit(validated)
         host = (parsed.hostname or "").strip().lower()
+        if hasattr(self.desktop_backend, "expect_reading"):
+            self.desktop_backend.expect_reading()
         before_wins = self._snapshot_all_window_keys() if self._has_window_backend() else set()
         profile = None
         if not browser:
