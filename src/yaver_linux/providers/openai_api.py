@@ -384,7 +384,8 @@ class OpenAIProvider(ChatProvider):
         thread = threading.Thread(
             target=self._send_worker,
             args=(gen, model, messages, self._cancel_event, str(reasoning_effort or '').strip().lower(),
-                  tuple(tools or ()) if tool_handler else (), tool_handler, pilot),
+                  tuple(tools or ()) if tool_handler else (), tool_handler),
+            kwargs={"pilot": pilot} if pilot is not None else {},
             daemon=True,
         )
         thread.start()

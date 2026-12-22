@@ -6,6 +6,10 @@ Bu dosya [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) düzenini ve [
 
 > `v1.0.0` kararlı sürüm hazırlığı aşamasındadır; Ed25519 güven kökü açık anahtarı yerleştirilip sahip onayıyla etiketlendiğinde sürüm notları yayımlanacaktır.
 
+### Yeni Kontrol Motoru, deneysel (22 Aralık 2026)
+- **V2 motoru (`motor/`):** Model ekran işini satır satır bir program olarak yazıyor, Yaver her adımı yazılırken güncel ekranda denetleyip yürütüyor. Varsayılan kapalı; Ayarlar'da "Yeni kontrol motorunu dene" ile açılıyor. Şimdilik yalnız OpenAI API ile çalışıyor, takılırsa aynı turda önceki motor devam ediyor. Ölçümler ve sınırları: `docs/MOTOR_V2.md`.
+- **Silme sınırı (`boundaries.py`):** "Hesabımı sil" ve "Hesabını sil" düğmeleri de iki motorda onay istiyor.
+
 ### Kurulum ve Gizlilik (22 Aralık 2026)
 - **Normal ve minimal kurulum (`kur.sh`, `setup_wizard.py`):** `./kur.sh --normal` ses modelleri ve masaüstü kontrol motoru dahil her standart özelliği hazırlıyor; `./kur.sh --minimal` yalnız çekirdeği kuruyor. Güncelleme seçilen türü koruyor. Sihirbazda aynı iki seçenek var; bir bileşen inmezse diğerleri yine kuruluyor.
 - **Ses modelleri (`model_assets.py`):** Konuşma tanıma modelini hiçbir kurulum adımı indirmiyordu. Türkçe Piper sesi de üst proje dosyayı 11 Aralık'ta değiştirdiği için temiz kurulumda inmiyordu. İki model artık sabit sürümden ve SHA-256 denetimiyle iniyor.

@@ -80,10 +80,12 @@ kural / öğrenilmiş yol / akan model ──> program (satırlar) ──> runne
 | Görev | Eski motor, 2 deneme | V2, son sürümler |
 |---|---|---|
 | Konuyu bul, aç, ne sorulduğunu söyle | 22,3 ve 21,6 sn | 6,0 ve 6,8 sn |
-| İki konuyu oku, tek cümleyle özetle | 31,8 ve 31,9 sn | 12,2 ve 17,9 sn |
+| İki konuyu oku, tek cümleyle özetle | 31,8 ve 31,9 sn | 14,7 ve 9,3 sn |
 | Formu doldur, önizle, gönderme | 25,2 ve 25,1 sn | 11,5 ve 9,8 sn |
 
-V2'nin denemeleri arasında kod değişti; ilk bağlantıda süreler 7,9 / 13,7 / 18,4 sn idi. 17,9 saniyelik denemede model iki konu arasında üç kez gidip geldi. Bunun üzerine son üç sayfanın metni modele "zaten okundu" diye verilmeye başlandı; etkisi henüz ölçülmedi.
+V2'nin denemeleri arasında kod değişti; ilk bağlantıda süreler 7,9 / 13,7 / 18,4 sn idi. Özet görevi arada 12,2, 17,9 ve 19,2 sn de sürdü: yolda geçilen sayfa, okunan konunun metnini siliyor, model konular arasında gidip geliyordu. Tablodaki son iki deneme bu düzeltmeden sonradır; ilkinde model bir kez yanlış bağlantıya bastı. Az sayıda deneme olduğu için süreler ortalama değil, örnektir.
+
+Onay sınırı görünür sohbette denendi: V2 "Konu oluştur" adımında kart açtı; "dur" ve "hayır, onaylamıyorum" yanıtlarında tur bitti, konu yayımlanmadı. Karttaki ret düğmesi yalnız otomatik testte denendi.
 
 Yerel uygulama (KCalc'ta 47 × 12, aynı sohbetin ikinci iletisi): eski motor 12,2 sn, V2 5,3 sn. Ardından gelen "onu 3'e böl" isteği V2'de 7,2 sn sürdü ve doğruydu; eski motorda eşit koşulda ölçülmedi. V2'nin bağlantı hatasıyla düşüp işi eski motora devrettiği bir deneme 21,0 sn sürdü; nedeni aşağıdaki ilk maddedir.
 
