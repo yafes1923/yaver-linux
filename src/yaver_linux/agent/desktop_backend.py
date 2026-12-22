@@ -230,6 +230,9 @@ class _DeadlineEvent(threading.Event):
         return self.is_set()
 
 
+# Chosen or opened on the page itself; everything else in the accessibility tree is taken for a button.
+_NOT_BUTTON_ROLES = frozenset({"link", "page tab", "check box", "radio button", "combo box", "list item", "tree item", "option", "entry", "text",
+                               "heading", "slider", "spin button"})
 _FILE_MANAGER_RE = re.compile(r"(?i)dolphin|nautilus|nemo|thunar|pcmanfm|krusader|caja|plasmashell")
 
 
@@ -318,7 +321,9 @@ class DesktopBackendAdapter:
         self._entry_kind: str = ""  # field the caret is in, when known: search | title | message
         self._entry_click: dict[str, Any] | None = None
         self._typed_text: dict[int, str] = {}  # window -> the end of what Yaver wrote there, one entry a line; only here in memory
-        self._typed_pages: dict[int, tuple[str, float]] = {}  # browser window -> (title of the page Yaver wrote into, when)
+        self._typed_pages: dict[int, tuple[str, float]] = {}  # browser window -> (title of the page Yaver wrote into last, when)
+        self._typed_titles: dict[int, dict[str, bool]] = {}  # browser window -> titles of all pages Yaver wrote into
+        self._typed_personal: set[int] = set()  # windows where contact, identity or bank data was written
         self._entry_where: tuple[Any, str] = (None, "")
         self.lookup_turn = False  # the current request only looks something up; set where the call is authorized
         self._last_target_window_id: int | None = None
@@ -1584,8 +1589,8 @@ class DesktopBackendAdapter:
         while len(self._seen_elements) > 8:
             self._seen_elements.pop(next(iter(self._seen_elements)))
 
-    def _live_element(self, snapshot_id: str, element_index: int | None) -> tuple[str, str] | None:
-        """(name when the tree was read, name now) of an element, or None when it cannot be compared."""
+    def _live_element(self, snapshot_id: str, element_index: int | None) -> tuple[str, str, str] | None:
+        """(name when the tree was read, name now, role) of an element, or None when it cannot be compared."""
         known = self._seen_elements.get(snapshot_id or "", {}).get(element_index)
         if not known or self.atspi_bridge is None or "/" not in known[0]:
             return None
@@ -1594,7 +1599,11 @@ class DesktopBackendAdapter:
             now = self.atspi_bridge._get_prop(bus, "/" + path, "org.a11y.atspi.Accessible", "Name")
         except Exception:
             return None
-        return " ".join(known[1].split()), " ".join(str(now or "").split())
+        try:
+            role = self.atspi_bridge._get_role(bus, "/" + path).casefold()
+        except Exception:
+            role = ""
+        return " ".join(known[1].split()), " ".join(str(now or "").split()), role
 
     def _stale_element(self, snapshot_id: str, element_index: int | None) -> str:
         """Why an element number from an earlier reading must not be used any more, or "".
@@ -1604,7 +1613,7 @@ class DesktopBackendAdapter:
         names = self._live_element(snapshot_id, element_index)
         if not names or not names[0] or names[0] == names[1]:
             return ""
-        read, now = names
+        read, now, _role = names
         if len(read) >= 60 and now.startswith(read.rstrip("….")):
             return ""  # the tree shortens long names
         return (f"Öğe ekran okunduğundan beri değişti (“{read[:60]}” → “{now[:60] or 'artık yok'}”); basılmadı. "
@@ -3269,6 +3278,7 @@ class DesktopBackendAdapter:
             ok = ok and bool(data.get("ok", True))
             if ok:
                 self._notify_desktop_mutation("set_semantic_value")
+                self.note_written(app_id, str(value))
             out = {
                 "ok": ok,
                 "verified": ok and bool(data.get("verified", True)),
@@ -4350,6 +4360,8 @@ class DesktopBackendAdapter:
         if capability == "desktop.type_text":
             into = params.get("window_id") if type(params.get("window_id")) is int else (self.focused_window().get("window") or {}).get("window_id")
             return {"before": before} if (before := self._typed_text.get(into or 0)) else {}
+        if capability == "desktop.drag":
+            return self._read_drag(params)
         app = self._resolve_target_app(str(params.get("app_id") or ""))
         wid = params.get("window_id") if type(params.get("window_id")) is int else None
         window = self.focused_target(app, fresh=True, window_id=wid) or {}
@@ -4358,8 +4370,9 @@ class DesktopBackendAdapter:
         editor = bool(EDITOR_PAGE_RE.search(str(window.get("title") or "")))
         if capability == "desktop.press_key":
             press = enter_press(params.get("key") or params.get("keys"))
+            space = re.sub(r"\s+", "", str(params.get("key") or params.get("keys") or " ").casefold()).split("+")[-1] in ("space", "boşluk", "")
             if self._tabbed and self._tabbed == window.get("window_id") and (
-                    press == "plain" or str(params.get("key") or params.get("keys") or "").strip().casefold() in ("space", "boşluk", " ")):
+                    space or press in ("plain", "shift") and self._wrote_in != window.get("window_id")):  # after typing `_enter_would_submit` decides
                 return {"label": "Klavyeyle seçilen düğme", "editor": True, "unreadable": True}  # Tab chose it, and nobody read what it is
             if press == "plain" and (CHAT_APPS_RE.search(f"{app} {window.get('app_id') or ''}") or CHAT_PAGE_RE.search(
                     str(window.get("title") or ""))) and self._entry_field(window) not in ("search", "find"):
@@ -4369,13 +4382,15 @@ class DesktopBackendAdapter:
             names = self._live_element(str(params.get("snapshot_id") or ""), params.get("element_index"))
             label = (names[1] or names[0]) if names else str(params.get("name") or params.get("target_id") or "")
             self._entry_kind, self._entry_click, self._tabbed = "", None, None  # the caret may be in another field now
-            return {"label": label, "editor": editor, "unreadable": not label}
+            plain = names is not None and names[2] in _NOT_BUTTON_ROLES
+            return {"label": label, "editor": editor, "unreadable": not label, **self._written_there(window),
+                    "button": "" if plain else label or "Adı okunamayan öğe"}
         if str(params.get("button") or "left") != "left":
             return {}
         if params.get("target_text"):
             found = self.click_target(params)
             if "error" in found:  # the text may still appear before the click: judge it by the name that will be pressed
-                return {"label": str(params["target_text"]), "editor": editor}
+                return {"label": str(params["target_text"]), "editor": editor, **self._written_there(window), "button": str(params["target_text"])}
             params = found
         frame = self._acquire_authorized_raw_frame(fresh=True)
         image = QImage.fromData(frame["raw_bytes"]) if frame.get("ok") else QImage()
@@ -4394,12 +4409,9 @@ class DesktopBackendAdapter:
         read = extract_text_from_png(frame["raw_bytes"], crop_box=(x0, y0, int(260 * sx), int(48 * sy)), return_details=True)
         items = read.get("items") or []
         label = text_at_point(items, lx * sx - x0, ly * sy - y0, editor=editor)
-        ours = {"typed": self._holds_our_text(window), "typed_before": self._held_our_text(window)}
-        if any(ours.values()):
-            from .boundaries import holds_personal_data
-
-            ours |= {"button": self._on_a_button(frame["raw_bytes"], items, lx * sx, ly * sy, x0, y0),
-                     "personal": holds_personal_data(self._typed_text.get(window.get("window_id") or 0, ""))}
+        ours = self._written_there(window)
+        if ours["typed"] or ours["typed_before"]:
+            ours["button"] = self._on_a_button(frame["raw_bytes"], items, lx * sx, ly * sy, x0, y0)
         return {"label": label, "editor": editor, **ours,
                 **self._question_around(frame["raw_bytes"], items, label, lx, ly, sx, sy, x0, y0)}
 
@@ -4410,8 +4422,8 @@ class DesktopBackendAdapter:
         from .screen_diff import box_of, gray, looks_pressable
 
         image = QImage.fromData(raw)
-        left, top = max(0, x0 - 260), max(0, y0 - 60)
-        part = gray(image.copy(left, top, min(image.width() - left, 1040), min(image.height() - top, 220)))
+        left, top = 0, max(0, y0 - 60)  # the whole width: a button can be as wide as its page
+        part = gray(image.copy(left, top, image.width(), min(image.height() - top, 220)))
         for item in items:
             box = box_of(item)
             if box and box[0] - 14 <= x - x0 <= box[2] + 14 and box[1] - 10 <= y - y0 <= box[3] + 10:
@@ -4419,9 +4431,23 @@ class DesktopBackendAdapter:
                     part, (box[0] + x0 - left, box[1] + y0 - top, box[2] + x0 - left, box[3] + y0 - top)) else ""
         return ""
 
+    def _written_there(self, window: dict[str, Any]) -> dict[str, bool]:
+        """What a button in this window could hand over. Every way of pressing has to bring this to the gate."""
+        return {"typed": self._holds_our_text(window), "typed_before": self._held_our_text(window),
+                "personal": window.get("window_id") in self._typed_personal}
+
+    def _read_drag(self, params: dict[str, Any]) -> dict[str, Any]:
+        """A drag that ends on the control it began on is a click there."""
+        start, end = ({"app_id": params.get("app_id") or "", "x": int(params[f"{at}_x"]), "y": int(params[f"{at}_y"])} for at in ("start", "end"))
+        first, last = self.read_click_target("desktop.click", start), self.read_click_target("desktop.click", end)
+        names = [str(s.get("button") or s.get("label") or "") for s in (first, last)]
+        near = abs(start["x"] - end["x"]) < 24 and abs(start["y"] - end["y"]) < 24
+        return last if near or names[0] and names[0] == names[1] else {}
+
     def _holds_our_text(self, window: dict[str, Any]) -> bool:
         """Yaver wrote into this very page (not into its search box) and nothing has replaced the page since."""
-        return bool(window.get("window_id")) and self._typed_pages.get(window.get("window_id"), ("", 0))[0] == _page_title(window)
+        wid = window.get("window_id")
+        return bool(wid) and _page_title(window) in self._typed_titles.get(wid, ())  # each tab has a title of its own
 
     def _held_our_text(self, window: dict[str, Any]) -> bool:
         """The same window shortly after, under another title: a page can change its own name to look like a new one."""
@@ -4501,6 +4527,7 @@ class DesktopBackendAdapter:
             return {}
         if not chosen and (not window.get("dialog") or self._wrote_in == wid):
             return {}  # it ends a line, a sum or the name in a file dialog
+        wrote = self._wrote_in == wid
         if chosen:
             try:
                 name = self.atspi_bridge.focused_label(str(window.get("app_id") or window.get("wm_class") or app), str(window.get("title") or ""))
@@ -4508,6 +4535,8 @@ class DesktopBackendAdapter:
                 name = ""
             if name and not window.get("dialog"):
                 return {"label": name, "local": True}
+            if wrote and not name:
+                return {}  # Tab led to a field, and the text went into it
         bounds, lines = window.get("bounds") or {}, []
         frame = self._acquire_authorized_raw_frame(fresh=True)
         if frame.get("ok") and frame.get("logical_size") and bounds.get("width"):
@@ -4520,7 +4549,8 @@ class DesktopBackendAdapter:
             lines = [str(i.get("text") or "") for i in read.get("items") or []]
         if window.get("dialog"):
             asks = " ".join(lines)
-            if re.search(r"(?i)(?<!\w)(?:kaydet(?!me)|save)(?!\w)", asks):
+            if any(re.fullmatch(r"(?i)\W*(?:t[üu]m[üu]n[üu]\s+)?(?:kaydet|save(?:\s+(?:all|as))?)\W*", line) for line in lines) and not re.search(
+                    r"(?i)kal[ıi]c[ıi]|permanent|geri\s+al[ıi]namaz|sil(?:insin|inecek|mek)|delet", asks):
                 return {}  # "Kaydedilsin mi?" starts with the answer that loses nothing
             return {"label": "Evet", "asks": asks, "local": True}
         worst = riskiest_name(["", *lines])
@@ -4572,17 +4602,19 @@ class DesktopBackendAdapter:
         window = self.focused_target(app, fresh=True, window_id=window_id) or {}
         if not SENDING_APPS_RE.search(f"{app} {window.get('app_id') or ''} {window.get('wm_class') or ''}"):
             return ""
-        kind = self._entry_field(window)
-        if kind in ("search", "find", "message"):
+        kind, ours = self._entry_field(window), self._holds_our_text(window)
+        # The word "search" beside a clicked field is the page's own claim: it does not count where other fields were filled in.
+        if kind in ("find", "message") or kind == "search" and not (ours and self._entry_click):
             return ""
-        if kind not in ("title", "comment"):
+        if kind not in ("title", "comment") and not ours:
             frame = self._acquire_authorized_raw_frame(fresh=True, cancel_event=cancel_event)
             seen = extract_text_from_png(frame["raw_bytes"], return_details=True).get("items") or [] if frame.get("ok") else []
             lines = [visible_text(i.get("text")) for i in seen]
             if frame.get("ok") and not any(PUBLISH_TEXT_RE.search(line) or _EDITOR_SUBMIT_RE.search(line) for line in lines):
                 return ""
         return ("Enter gönderilmedi: " + ("imleç bir başlık/form alanında" if kind == "title" else "imleç bir yorum/mesaj alanında" if kind == "comment" else
-                "imlecin hangi alanda olduğu bilinmiyor ve sayfada yayımlama düğmesi var") + "; Enter bu formu gönderebilir. Arama için önce "
+                "sayfada yazdığın metin duruyor" if ours else
+                "imlecin hangi alanda olduğu bilinmiyor ve sayfada yayımlama düğmesi var") + "; Enter bu formu gönderebilir. Gereken düğmeye adıyla tıkla. Arama için önce "
                 "sitenin arama kutusuna tıkla. Sonraki alana geçmek için tıkla; çok satırlı metni `desktop_type_text` ile tek seferde yaz.")
 
     def _note_entry_key(self, key: str, window_id: int | None = None) -> None:
@@ -4592,8 +4624,9 @@ class DesktopBackendAdapter:
         k = re.sub(r"\s+", "", str(key or "").casefold()).replace("control", "ctrl")
         if k in ("tab", "shift+tab", "escape", "esc"):
             self._wrote_in = None
-        self._tabbed = window_id if k in ("tab", "shift+tab") else None if enter_press(k) or k in ("space", "escape", "esc") or "+" in k else self._tabbed
         opens = "search" if k in ("ctrl+l", "alt+d", "f6", "ctrl+t", "ctrl+k", "ctrl+e") else "find" if k in ("ctrl+f", "f3") else ""
+        # A copy, a Space or an Escape leaves the keyboard on the button that Tab chose.
+        self._tabbed = window_id if k in ("tab", "shift+tab") else None if opens else self._tabbed
         if opens:
             self._entry_kind, self._entry_click, self._entry_where = opens, None, (window_id, "")
         elif enter_press(k) and self._entry_kind in ("find", "message"):
@@ -4610,20 +4643,32 @@ class DesktopBackendAdapter:
                 "bounds": window.get("bounds") or {}, "window_id": window.get("window_id"), "pid": window.get("pid")})
         return result
 
-    def _note_typed_page(self, app: str, window: dict[str, Any], text: str = "") -> None:
-        from .boundaries import SENDING_APPS_RE
+    def note_written(self, app: str, text: str) -> None:
+        """Text that went into a field through the accessibility tree instead of the keyboard."""
+        self._note_typed_page(app, self.focused_target(self._resolve_target_app(app), fresh=True) or {}, text, field_known=False)
+
+    def _note_typed_page(self, app: str, window: dict[str, Any], text: str = "", *, field_known: bool = True) -> None:
+        from .boundaries import SENDING_APPS_RE, holds_personal_data
 
         if wid := window.get("window_id"):
             self._wrote_in = wid
             if not self._held_our_text(window):
                 self._typed_text.pop(wid, None)  # another page, long after
-            self._typed_text[wid] = f"{self._typed_text.get(wid, '')}{' '.join(text.split())}\n"[-600:]
+                self._typed_personal.discard(wid)
+            whole = f"{self._typed_text.get(wid, '')}{' '.join(text.split())}\n"
+            if holds_personal_data(whole):
+                self._typed_personal.add(wid)  # it stays true when a long text follows
+            self._typed_text[wid] = whole[-600:]
             while len(self._typed_text) > 12:
                 del self._typed_text[next(iter(self._typed_text))]
 
         if window.get("window_id") and SENDING_APPS_RE.search(f"{app} {window.get('app_id') or ''} {window.get('wm_class') or ''}") \
-                and self._entry_field(window) not in ("search", "find"):
+                and (not field_known or holds_personal_data(text) or self._entry_field(window) not in ("search", "find")):
             self._typed_pages[window["window_id"]] = _page_title(window), time.monotonic()
+            titles = self._typed_titles.setdefault(window["window_id"], {})
+            titles[_page_title(window)] = True
+            while len(titles) > 12:
+                del titles[next(iter(titles))]
 
     def _note_typed_lines(self, text: str, app: str, window_id: int | None) -> None:
         """A field that took several lines is a text body. A line end after the text proves nothing: one-line fields drop it."""
@@ -6049,6 +6094,11 @@ class DesktopBackendAdapter:
         payload = {"text": text, "target_app": eff_app, "sanitize_symbols": bool(sanitize_symbols)}
         if html:
             payload["html"] = str(html)
+        if self._tabbed is not None and window_id in (None, self._tabbed) and " " in text:
+            if not text.strip():
+                message = "Yalnız boşluk yazılmadı: Tab ile seçilen yer bir düğme olabilir ve boşluk ona basar. Gerekiyorsa `desktop_press_key` ile space gönder."
+                return {"ok": False, "verified": False, "input_sent": False, "error": message, "summary": message}
+            payload["paste_only"] = True  # pasted text cannot press a button, a typed space can
         res = self._run_portal_input(
             lambda p: p.execute_action("type_text", payload, cancel_event=cancel_event),
             app_id=eff_app, window_id=window_id, cancel_event=cancel_event, text=f"{text}\n{html}" if html else text,
@@ -6057,7 +6107,6 @@ class DesktopBackendAdapter:
         )
         if isinstance(res, dict):
             if res.get("ok"):
-                self._tabbed = None  # it went into a field
                 self._note_typed_lines(text, eff_app, window_id)
                 self._note_typed_page(eff_app, res.get("target_window") or {}, text)
             if res.get("ok") and self._is_multitab_browser(eff_app) and self._is_rich_editor_payload(text, html):
@@ -6619,6 +6668,19 @@ class DesktopBackendAdapter:
         )
 
     @staticmethod
+    def _batch_element(prior_tree: dict[str, Any], args: dict[str, Any]) -> dict[str, Any] | None:
+        """The one element a batch step names. Only the preceding observation counts: an old index, a partial tree or a fuzzy match
+        is no selector."""
+        state = prior_tree.get("state") or {}
+        target, role = str(args.get("target_id") or "").strip(), str(args.get("role") or "").strip()
+        matches = [node for node in state.get("accessibility_tree") or [] if isinstance(node, dict) and target
+                   and target in (node.get("name"), node.get("object_ref")) and (not role or role == node.get("role"))]
+        if state.get("accessibility_tree_partial") or state.get("accessibility_tree_truncated") or len(matches) != 1 \
+                or type(matches[0].get("index")) is not int:
+            return None
+        return matches[0]
+
+    @staticmethod
     def _observed_after_input(results: list[dict[str, Any]]) -> bool:
         observations = ("get_app_state", "get_tree_page", "capture_screen", "wait_for_change")
         for step in reversed(results):
@@ -6742,8 +6804,21 @@ class DesktopBackendAdapter:
                         all_ok = False
                         break
                     clicked_text = str(args.pop("target_text"))
-                if verdict.decision == "allow" and cap_name in ("desktop.click", "desktop.press_key", "desktop.perform_action"):
+                element: dict[str, Any] | None = None
+                if action in ("perform_action", "set_value"):
+                    element = self._batch_element(prior_tree, args)
+                if verdict.decision == "allow" and cap_name in ("desktop.type_text", "desktop.set_value"):
+                    from .boundaries import _unasked_personal_data
+                    into = (self.focused_window().get("window") or {}).get("window_id")
+                    private = _unasked_personal_data(cap_name, args, "", self._typed_text.get(into or 0, ""))
+                    if private is not None:  # what the owner gave is known only where the call is made on its own
+                        verdict = ConstitutionVerdict("require_approval", "sensitive_data", private.reason_tr)
+                if verdict.decision == "allow" and cap_name in ("desktop.click", "desktop.press_key", "desktop.perform_action") and not (
+                        action == "perform_action" and element is None):  # without an element nothing is pressed below
                     from .effect import press_boundary
+                    if element is not None:  # by the name it has now, never by the reference the caller gave
+                        args = {**{k: v for k, v in args.items() if k != "target_id"}, "name": str(element.get("name") or ""),
+                                "snapshot_id": prior_tree["snapshot_id"], "element_index": element["index"]}
                     try:
                         seen = self.read_click_target(cap_name, args)
                     except Exception:
@@ -6795,22 +6870,10 @@ class DesktopBackendAdapter:
                     else:
                         r = {"ok": False, "error": "Sayfa araması için aynı çağrıda taze get_app_state ve query veya role gerekli."}
                 elif action in ("perform_action", "set_value"):
-                    # Consume only the preceding observation. Never interpret
-                    # an old index, partial tree or fuzzy match as a selector.
-                    state = prior_tree.get("state") or {}
-                    target = str(args.get("target_id") or "").strip()
-                    role = str(args.get("role") or "").strip()
-                    nodes = state.get("accessibility_tree") or []
-                    matches = [
-                        node for node in nodes if isinstance(node, dict) and target
-                        and target in (node.get("name"), node.get("object_ref"))
-                        and (not role or role == node.get("role"))
-                    ]
-                    if (state.get("accessibility_tree_partial") or state.get("accessibility_tree_truncated")
-                            or len(matches) != 1 or type(matches[0].get("index")) is not int):
+                    if element is None:
                         r = {"ok": False, "error": "Önceki get_app_state içinde tek ve kesin bir hedef bulunamadı."}
                     else:
-                        selector = dict(snapshot_id=prior_tree["snapshot_id"], element_index=matches[0]["index"],
+                        selector = dict(snapshot_id=prior_tree["snapshot_id"], element_index=element["index"],
                                         app_id=str(args.get("app_id") or ""), cancel_event=cancel_event)
                         if action == "perform_action":
                             r = self.perform_semantic_action(action=str(args.get("action_name") or "click"), **selector)

@@ -8,7 +8,6 @@ otherwise the owner is asked. A gap in the harmless names costs one question, ne
 from __future__ import annotations
 
 from dataclasses import dataclass
-from difflib import SequenceMatcher
 import re
 import unicodedata
 from typing import Any
@@ -30,12 +29,13 @@ class Effect:
 
 # Looks, edits or opens something on the page itself. Whole names only: "Önizle ve gönder" is not among them.
 _ON_THE_PAGE_RE = re.compile(
-    r"(?i)\s*(?:[BIUSx]|[\d\s.,:/%+\-×✕…]+|"
+    r"(?i)\s*(?:[×✕✖←‹«+]\s*)?(?:[BIUSx]|[\d\s.,:/%+\-×✕…]+|"
     r"(?:[öo]n\s?izle(?:me)?|pre-?view|g[öo]ster|gizle|show|hide|(?:daha\s+)?(?:fazla|more)(?:\s+\w+)?|details?|ayr[ıi]nt[ıi]\w*|men[üu]|men[üu]y[üu]\s+a[çc])(?:\s+(?:g[öo]ster|et|yap))?|"
     r"(?:iptal(?:\s+et)?|vazge[çc]|cancel|kapat|close|dismiss|geri(?:\s+(?:al|d[öo]n))?|back|undo|redo|yinele|hay[ıi]r|no|[öo]nceki|previous)|"
     r"(?:kal[ıi]n|italik|alt[ıi]\s+[çc]izili|bold|italic|underline|code|kod|quote|al[ıi]nt[ıi]\w*|liste|list|table|tablo|heading|emoji|gif|spoiler|link|ba[ğg]lant[ıi]\w*|format\w*|bi[çc]im\w*)(?:\s+ekle)?|"
     r"(?:(?:dosya|g[öo]rsel|resim|foto[ğg]raf|medya|etiket|sat[ıi]r|alan|file|image|photo|media|tag|row|field)\w*\s+(?:ekle|se[çc]|add|y[üu]kle)|"
-    r"(?:add|choose|select|attach|insert)\s+(?:an?\s+)?\w+|attach|browse|g[öo]z\s?at|dosya\s+se[çc]\w*|se[çc]|select|choose)|"
+    r"(?:add|choose|select|attach|insert)\s+(?:an?\s+)?(?:files?|images?|photos?|media|tags?|rows?|fields?|links?|tables?|emojis?|lists?|quotes?|columns?)|attach|browse|g[öo]z\s?at|dosya\s+se[çc]\w*|se[çc]|select|choose)|"
+    r"(?:(?:t[üu]m[üu]n[üu]|hepsini)\s+(?:kabul\s+et|reddet|se[çc])|(?:accept|reject|select)\s+all|anlad[ıi]m|got\s+it)|"  # cookies, a selection
     r"(?:ara|search|filtre\w*|filter\w*|s[ıi]rala\w*|sort\w*|listele|hesapla|calculate|[çc]evir|translate|yenile|refresh|kopyala|copy|kes|cut|"
     r"yap[ıi][şs]t[ıi]r|paste|d[üu]zenle|edit|geni[şs]let|expand|daralt|collapse|yard[ıi]m|help)(?:\s+(?:et|yap))?)\s*[.…▾▼⌄›»×✕]*\s*")
 # The next page of a form. The text goes to the site but nothing is finished; personal data is another matter.
@@ -46,29 +46,44 @@ def _plain(text: str) -> str:
     return "".join(ch for ch in unicodedata.normalize("NFKD", text.casefold()) if not unicodedata.combining(ch)).replace("ı", "i")
 
 
+def _one_letter_off(a: str, b: str) -> bool:
+    """The reader dropped or added one letter; "Edit" is not a misread "Credit"."""
+    long, short = sorted((_plain(a), _plain(b)), key=len, reverse=True)
+    return long == short or len(long) == len(short) + 1 and any(long[:i] + long[i + 1:] == short for i in range(len(long)))
+
+
 def effect_of(seen: dict[str, Any], *names: Any) -> Effect:
     """`seen`: what the host itself read of the control and the page. `names`: what the caller says it presses."""
     button = seen.get("button")
     label = visible_text(button if isinstance(button, str) and button else seen.get("label")).strip()
     # The caller's own word for it proves nothing, except where the reader dropped a letter of that very name.
-    alike = next((n for n in (visible_text(n).strip() for n in names) if n and SequenceMatcher(None, _plain(n), _plain(label)).ratio() > .75), "")
+    alike = next((n for n in (visible_text(n).strip() for n in names) if n and _one_letter_off(n, label)), "")
     holds = bool(seen.get("typed") or seen.get("typed_before"))
     carries = "personal" if holds and seen.get("personal") else "text" if holds else ""
     known = any(n and (_ON_THE_PAGE_RE.fullmatch(n) or (carries != "personal" and _NEXT_STEP_RE.fullmatch(n))) for n in (label, alike))
     return Effect(label, bool(carries and button and not seen.get("local")), known, carries)
 
 
+# What a Turkish verb takes when somebody asks for it: "gönder|ip", "tamamla|r mısın", "ilet|ir misin". Never "ilet|işim".
+_VERB_ENDING = (r"(?:y?[iu](?:p|n(?:[iu]z)?|ver\w*|r|yor\w*)|[ae]?r|s[ae]n\w*|y?[ae](?:bil\w*|lim|rak)|y?[ae]ca[kg]\w*|y?ece[kg]\w*|"
+                r"m[ae](?:k|n(?:i|iz\w*)?|si\w*|yi|li\w*)|[td]?[iu]r\w*|s)?")
+_FILLER_RE = re.compile(r"degisiklik\w*|form\w*|hepsi\w*|tumu\w*|changes?|all|and|the|now|simdi|ve")
+
+
 def asked_for(name: str, instruction: str) -> bool:
     """The owner named this very button or its work ("kaydet" for “Değişiklikleri kaydet”), and did not forbid it."""
-    said = visible_text(instruction).casefold()
-    stems = [w[:max(4, len(w) - 2)] for w in re.findall(r"[^\W\d_]{4,}", name.casefold())]
-    if not stems or social_ban(instruction):
+    said = _plain(visible_text(instruction))
+    words = re.findall(r"[^\W\d_]{3,}", _plain(name))
+    if not words or social_ban(instruction):
         return False
-    last = stems[-1]  # in Turkish and on most buttons of two words the verb stands last; every word has to be the owner's
-    if re.search(rf"(?<!\w){re.escape(last)}\w{{0,3}}?m[ae](?:d[ae]n|y[ıi]n\w*|s[ıi]n)?(?!\w)", said) or re.search(
-            rf"(?:don'?t|do\s+not|never|without)\s+(?:\w+\s+){{0,2}}?{re.escape(last)}", said):
+    *others, last = words  # in Turkish and on most buttons of two words the verb stands last
+    root = re.sub(r"(?<=\w{4})[iu]n(?:[iu]z)?$", "", last)  # "Gönderin"
+    root = re.escape(root[:-1]) + {"t": "[td]", "k": "[kg]"}.get(root[-1], re.escape(root[-1]))
+    if re.search(rf"(?<!\w){root}\w{{0,3}}?m[ae](?:d[ae]n|yin\w*|sin)?(?!\w)", said) or re.search(
+            rf"(?:don'?t|do\s+not|never|without)\s+(?:\w+\s+){{0,2}}?{root}", said):
         return False
-    return all(re.search(rf"(?<!\w){re.escape(stem)}", said) for stem in stems)
+    return bool(re.search(rf"(?<!\w)(?:{root}{_VERB_ENDING}|{re.escape(last)})(?!\w)", said)) and all(
+        re.search(rf"(?<!\w){re.escape(w[:max(3, len(w) - 2)])}", said) for w in others if not _FILLER_RE.fullmatch(w))
 
 
 def press_boundary(params: dict[str, Any], seen: dict[str, Any] | None, instruction: str = "", history: str = "") -> Boundary | None:

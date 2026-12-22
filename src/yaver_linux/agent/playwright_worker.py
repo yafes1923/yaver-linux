@@ -1584,7 +1584,7 @@ def main() -> int:
             return {"ok": False}
         return loc.first.evaluate(
             """(el) => {
-                const b = el.closest('button, a, input, [role=button]') || el;
+                const b = el.closest('button, a, input, [role=button], [onclick]') || el;
                 const f = b.form || null;
                 const send = !!f && (b.type === 'submit' || b.type === 'image');
                 const typed = !!f && [...f.elements].some(e => e.value && (e.tagName === 'TEXTAREA' ||
@@ -1593,11 +1593,18 @@ def main() -> int:
                     e.isContentEditable ? e.innerText.trim() : e.value && e.value !== e.defaultValue && (e.tagName === 'TEXTAREA' ||
                     ['text', 'email', 'tel', 'password', 'number', 'date', 'url'].includes(e.type)) && !/^(q|s|query|search)$/i.test(e.name) &&
                     !e.closest('[role=search]'));
+                const chooses = b.closest('label, summary, select, textarea, [role=tab], [role=option], [role=checkbox], [role=radio], [role=menuitem]');
+                const goes = b.tagName === 'A' && !/^(#|javascript:|$)/i.test((b.getAttribute('href') || '').trim());
                 const button = b.tagName === 'BUTTON' || b.getAttribute('role') === 'button' ||
-                    (b.tagName === 'INPUT' && ['submit', 'image', 'button'].includes(b.type));
+                    (b.tagName === 'INPUT' ? ['submit', 'image', 'button'].includes(b.type) :
+                     !chooses && !b.isContentEditable && (b.hasAttribute('onclick') || !goes && getComputedStyle(b).cursor === 'pointer'));
+                const said = [b.innerText, b.tagName === 'INPUT' ? b.value : '', b.getAttribute('aria-label'), b.title]
+                    .map(t => (t || '').replace(/\\s+/g, ' ').trim()).filter(Boolean);
+                const names = said.filter((t, i) => !said.some((o, j) => j !== i && o.includes(t) && (o !== t || j < i)));
                 return {ok: true, button, typed: written.length > 0, submits: send && typed && f.method === 'post',
-                        label: [b.innerText, b.tagName === 'INPUT' ? b.value : '', b.getAttribute('aria-label'), b.title]
-                            .filter(Boolean).join(' ').trim().slice(0, 160)};
+                        secret: written.some(e => e.type === 'password'),
+                        written: written.filter(e => e.type !== 'password').map(e => e.isContentEditable ? e.innerText : e.value).join('\\n').slice(0, 4000),
+                        label: names.join(' ').slice(0, 160)};
             }""", timeout=2000)
 
     def click_element(selector: str, expected_nav_generation: int | None = None) -> dict:

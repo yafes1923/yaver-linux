@@ -906,7 +906,8 @@ class WaylandPortalInputController(QObject):
             # rich-text formatting brackets, HTML, or >80 chars — prevents XKB keysym symbol
             # corruption in Chromium/Electron/Froala/TinyMCE rich-text editors.
             has_non_ascii = any(ord(ch) > 127 for ch in text)
-            use_paste = bool(html_payload) or has_non_ascii or ("\n" in text) or ("\t" in text) or ("[" in text) or len(text) > 80
+            paste_only = bool(payload.get("paste_only"))
+            use_paste = paste_only or bool(html_payload) or has_non_ascii or ("\n" in text) or ("\t" in text) or ("[" in text) or len(text) > 80
             if use_paste:
                 pasted = self._try_clipboard_paste(text, target_app=target_app, html=html_payload)
                 if pasted:
@@ -931,6 +932,9 @@ class WaylandPortalInputController(QObject):
                                 "Biçimi editörün araç çubuğu veya kısayollarıyla uygula ve ekrandan doğrula."
                             )
                     return result
+            if paste_only:
+                message = "Metin panodan yapıştırılamadı; Tab ile seçilen yer bir düğme olabileceği için tuş tuş yazılmadı. Önce alana tıkla."
+                return {"ok": False, "verified": False, "error": message, "summary": message}
             from .boundaries import SENDING_APPS_RE
             if ("\n" in text or "\t" in text) and SENDING_APPS_RE.search(target_app or ""):
                 return {  # as keys these are Enter and Tab: they press buttons instead of writing

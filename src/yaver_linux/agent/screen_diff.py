@@ -48,11 +48,29 @@ def looks_pressable(image: np.ndarray, box: tuple[int, int, int, int]) -> bool:
         """Steps until the surface ends, -1 when it does not end in reach."""
         off = np.flatnonzero(np.abs(line[:most] - fill) > 6)
         return int(off[0]) if len(off) else -1
-    row = [reach(data[middle[1], left - 2::-1], 9 * size), reach(data[middle[1], right + 1:], 9 * size)]
     along = [left + (right - left) * k // 4 for k in (1, 3)]  # above and below the words, away from round ends
     column = [reach(data[top - 1::-1, x], 2 * size) for x in along] + [reach(data[bottom:, x], 2 * size) for x in along]
-    if min(*row, *column) < 0 or abs(row[0] - row[1]) > max(6, .2 * sum(row)) or max(column[:2]) - min(column[:2]) > 3 or max(column[2:]) - min(column[2:]) > 3:
+    if min(column) < 0 or max(column[:2]) - min(column[:2]) > 3 or max(column[2:]) - min(column[2:]) > 3:
         return False
+    row = [reach(data[middle[1], left - 2::-1], wide), reach(data[middle[1], right + 1:], wide)]
+    if min(row) < 0:
+        return False
+    if abs(row[0] - row[1]) > max(6, .2 * sum(row)):
+        # A picture beside the words ends the row early. The strip under the upper edge has none: it gives the surface, and words and
+        # picture together have to stand in its middle.
+        under = max(0, top - 1 - min(column[:2]) + 2)
+        x0 = along[0] - reach(data[under, along[0]::-1], wide)
+        x1 = along[1] + reach(data[under, along[1]:], wide)
+        if x0 > along[0] or x1 < along[1] or x0 > left or x1 < right:
+            return False
+        held = np.flatnonzero((np.abs(data[top:bottom, x0 + 3:x1 - 2] - fill) > 6).any(axis=0))
+        if not len(held) or abs(int(held[0]) - (x1 - x0 - 6 - int(held[-1]))) > max(6, .2 * (x1 - x0 - int(held[-1]) + int(held[0]))):
+            return False
+        first, last = x0 + 3 + int(held[0]), x0 + 3 + int(held[-1])  # the ends of picture and words; from there to the real sides
+        sides = reach(data[middle[1], first - 2::-1], wide), reach(data[middle[1], last + 2:], wide)
+        if min(sides) < 0:
+            return False
+        row = [left - first + sides[0], last - right + 1 + sides[1]]
     # The edge has to run along the whole side: the line of words above a paragraph is broken by gaps.
     x0, x1, y0, y1 = left - 2 - row[0], right + 1 + row[1], top - 1 - column[0], bottom + column[2]
     inner = np.s_[x0 + (x1 - x0) // 6:x1 - (x1 - x0) // 6]

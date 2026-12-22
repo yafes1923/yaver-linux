@@ -35,6 +35,7 @@ class Enter(unittest.TestCase):
     def setUp(self):
         cls = next(c for c in vars(backend_module).values() if isinstance(c, type) and hasattr(c, "_enter_would_submit"))
         self.b = b = cls.__new__(cls)
+        b._typed_pages, b._typed_text, b._typed_titles, b._typed_personal = {}, {}, {}, set()
         b._entry_kind, b._entry_click, b._entry_where, b.lookup_turn = "", None, (None, ""), False
         b.portal_session = None
         self.window = {"window_id": 7, "title": PAGE, "app_id": "brave-browser"}

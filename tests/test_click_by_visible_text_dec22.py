@@ -19,6 +19,7 @@ class Fake(DesktopBackendAdapter):
         self.portal_session = SimpleNamespace(active=True, generation=1)
         self._last_observed_window_title = {}
         self.portal_input = SimpleNamespace(_stream_position=(0, 0))
+        self._typed_pages, self._typed_text, self._typed_titles, self._typed_personal = {}, {}, {}, set()
 
     native_windows = False
 

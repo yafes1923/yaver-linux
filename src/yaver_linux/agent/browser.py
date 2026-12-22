@@ -91,6 +91,7 @@ class BrowserAutomationService:
         workspace_root: str | Path | None = None,
     ) -> None:
         self.allow_local_test = allow_local_test
+        self._wrote = False  # a field of the open page was filled in
         self.idle_timeout_s = idle_timeout_s
         self.preferred_backend = backend  # "auto" | "playwright" | "qtwebengine"
         self.workspace_root: Path | None = Path(workspace_root).resolve() if workspace_root else None
@@ -244,6 +245,7 @@ class BrowserAutomationService:
     def navigate(self, url: str, *, allow_local_test: bool | None = None, timeout_s: float = 12.0, cancel_event=None) -> dict[str, Any]:
         use_local = self.allow_local_test if allow_local_test is None else bool(allow_local_test)
         t0 = time.monotonic()
+        self._wrote = False
         res = self._call(
             "navigate",
             {"url": url, "allow_local_test": use_local, "timeout_ms": int(timeout_s * 1000)},
@@ -538,6 +540,7 @@ class BrowserAutomationService:
         params: dict[str, Any] = {"selector": selector, "value": value}
         if expected_nav_generation is not None:
             params["expected_nav_generation"] = int(expected_nav_generation)
+        self._wrote = True
         res = self._call("fill_input", params, timeout_s=8.0, cancel_event=cancel_event)
         if not res.get("ok"):
             return {
@@ -794,9 +797,13 @@ class BrowserAutomationService:
         """What this element says and whether pressing it sends a filled-in form; {} without an open page."""
         if not selector or self._proc is None:
             return {}
+        from .boundaries import holds_personal_data
+
         res = self._call("describe_element", {"selector": selector}, timeout_s=4.0)
+        if not res.get("ok"):  # it may appear, or answer, just before the click: not read is not the same as harmless
+            return {"label": "", "button": "Okunamayan öğe", "typed": True} if self._wrote else {}
         return {"label": str(res.get("label") or ""), "submits": bool(res.get("submits")), "typed": bool(res.get("typed")),
-                "button": bool(res.get("button"))} if res.get("ok") else {}
+                "button": bool(res.get("button")), "personal": bool(res.get("secret")) or holds_personal_data(str(res.get("written") or ""))}
 
     def click_element(
         self,

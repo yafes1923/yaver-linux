@@ -126,7 +126,7 @@ class TypedPageStateTest(unittest.TestCase):
     def backend(self, kind=""):
         from yaver_linux.agent.desktop_backend import DesktopBackendAdapter
         b = DesktopBackendAdapter.__new__(DesktopBackendAdapter)
-        b._typed_pages, b._typed_text, b._entry_field = {}, {}, lambda _w: kind
+        b._typed_pages, b._typed_text, b._typed_titles, b._typed_personal, b._entry_field = {}, {}, {}, set(), lambda _w: kind
         return b
 
     def test_a_page_is_marked_until_it_is_replaced(self):
@@ -170,7 +170,8 @@ class TypedPageStateTest(unittest.TestCase):
         for key in ("space", "Enter"):
             self.assertIsNotNone(_seen_boundary(press(key), "formu doldur"), key)
         self.assertTrue(b.portal_type_text(text="Ankara", app_id="brave-browser")["ok"])
-        self.assertEqual(press("space"), {})  # Tab led into a field
+        self.assertIsNotNone(_seen_boundary(press("space"), "formu doldur"))  # letters on a button do nothing: typing proves no field
+        self.assertEqual(press("Enter"), {})  # `_enter_would_submit` decides about a page that holds text
 
     def test_past_the_trash_is_asked_in_a_file_manager_only(self):
         spec, verdict = SimpleNamespace(risk=RiskLevel.LOW, name="desktop.press_key"), SimpleNamespace(decision="allow", category="")

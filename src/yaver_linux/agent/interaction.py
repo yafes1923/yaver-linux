@@ -727,6 +727,8 @@ def _same_calculator_value(display: str, expected: str) -> bool:
 class DesktopInteractionService:
     """Reusable KDE Wayland desktop interaction service combining fast QtDBus AT-SPI & Portal consent."""
 
+    on_text = None  # (app, text) -> None, set by the host
+
     def __init__(self, *, atspi: AtSpiBridge | None = None, portal_session=None, portal_input=None) -> None:
         self.atspi = atspi or AtSpiBridge()
         self.portal_session = portal_session
@@ -924,6 +926,8 @@ class DesktopInteractionService:
                 break
 
         ok, observed = self.atspi.set_editable_text(target, text, replace_all=replace_all, cancel_event=cancel_event)
+        if ok and self.on_text is not None:
+            self.on_text(app_query, text)  # the gate has to know that this page holds what Yaver wrote
         verified = bool(ok and text.strip()[:40] in (observed or ""))
         if verified:
             return {

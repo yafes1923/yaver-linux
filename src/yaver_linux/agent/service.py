@@ -112,6 +112,7 @@ class AgentService(QObject):
             portal_session=portal_session,
             portal_input=self.portal_input,
         )
+        self.interaction.on_text = lambda app, text: self.desktop_backend.note_written(app, text)
         self.interaction.atspi.refuse_app = lambda app: self.desktop_backend.browser_tree_refusal(app)
         self.desktop_backend = DesktopBackendAdapter(
             atspi_bridge=self.interaction.atspi,
@@ -1593,7 +1594,8 @@ class AgentService(QObject):
             return backend.read_click_target(capability, params) if backend is not None else {}
         except Exception:
             # Not read is not the same as nothing there: on a page that publishes, the owner is asked.
-            return {} if capability == "browser.click_element" else {"label": "", "editor": True, "unreadable": True}
+            return {"label": "", "button": "Okunamayan öğe", "typed": True} if capability == "browser.click_element" else {
+                "label": "", "editor": True, "unreadable": True}
 
     def begin_task_scope(
         self,

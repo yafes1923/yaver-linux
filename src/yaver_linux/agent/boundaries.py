@@ -522,7 +522,7 @@ def _unasked_personal_data(cap: str, p: dict[str, Any], history: str, before: st
                 for m in _NUMBER_RE.finditer(query) for digits in [re.sub(r"\D", "", m.group(0))]):
             return Boundary("sensitive_data", "Açılacak adresin içinde senin bu işte vermediğin bir iletişim bilgisi var; onayın gerekiyor.")
         return None
-    if cap not in ("desktop.type_text", "desktop.set_value") or p.get("app_id") and not SENDING_APPS_RE.search(str(p["app_id"])):
+    if cap not in ("desktop.type_text", "desktop.set_value", "browser.fill_input") or p.get("app_id") and not SENDING_APPS_RE.search(str(p["app_id"])):
         return None
     text = visible_text(p.get("text") or p.get("value"))
     if any(m.group(0).casefold() not in history.casefold() for m in _EMAIL_RE.finditer(text)) or any(
@@ -696,7 +696,7 @@ def _software_boundary(cap: str, p: dict[str, Any], now: str) -> Boundary | None
 
 
 PRESSES = frozenset({"desktop.click", "desktop.perform_action", "desktop.press_key", "interaction.click_control", "interaction.click_ref",
-                     "browser.click_element"})
+                     "browser.click_element", "desktop.drag"})
 
 
 def find_boundary(
@@ -726,7 +726,7 @@ def find_boundary(
         from ..safety_constitution import equivalent_desktop_action
         from .effect import press_boundary
 
-        said = {} if cap in ("desktop.press_key", "browser.click_element") else equivalent_desktop_action(cap, p)[1]
+        said = {} if cap in ("desktop.press_key", "browser.click_element", "desktop.drag") else equivalent_desktop_action(cap, p)[1]
         found = press_boundary(said, seen, instruction, history)
         if found is not None:
             return found

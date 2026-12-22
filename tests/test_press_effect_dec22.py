@@ -106,6 +106,25 @@ class ButtonLookTest(unittest.TestCase):
                 for radius in (0, 6, 14, 18):
                     self.assertTrue(self.look(name, rect, fill, ink, page, border, radius=radius), (name, page, fill, radius))
 
+    def test_a_button_as_wide_as_the_page_or_with_a_picture(self):
+        self.assertTrue(self.look("Bitir", QRect(20, 80, 560, 40), "#2563eb", "#ffffff"))
+
+        def picture(name, rect, start=0):
+            def paint(p, metrics, start=start):
+                start = start or rect.center().x() - (24 + metrics.tightBoundingRect(name).width()) // 2
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor("#2563eb"))
+                p.drawRoundedRect(rect, 6, 6)
+                p.setBrush(QColor("#ffffff"))
+                p.drawEllipse(start, rect.center().y() - 8, 16, 16)
+                words = metrics.tightBoundingRect(name)
+                p.setPen(QColor("#ffffff"))
+                p.drawText(start + 24, rect.center().y() + words.height() // 2, name)
+                return QRect(start + 24, rect.center().y() - words.height() // 2, words.width(), words.height()).adjusted(-1, -2, 1, 2)
+            return looks_pressable(*drawn(paint))
+        self.assertTrue(picture("Bitir", QRect(200, 60, 100, 40)))
+        self.assertFalse(picture("Ara", QRect(100, 60, 400, 40), 112))  # a search field with its glass
+
     def test_no_buttons(self):
         field = QRect(100, 80, 420, 38)
         self.assertFalse(self.look("Kategori seçin", field, "#ffffff", "#111111", border="#c0c4cc", align="left"))
