@@ -299,12 +299,18 @@ def probe_agy_protocol(*, agy_bin: str | None = None, timeout_s: float = 15.0) -
 
     with tempfile.TemporaryDirectory(prefix="yaver-probe-agy-") as td:
         os.chmod(td, 0o700)
+        from .antigravity_acp import AntigravityAcpProvider
+        try:
+            command, env = AntigravityAcpProvider.sandboxed(Path(exe), td)
+        except RuntimeError as exc:
+            return ProviderDiscoveryState(provider="antigravity_acp", verified=False, probe_method="agy_acp_stdio", probed_at=now, error=str(exc))
         proc = subprocess.Popen(
-            [exe, "acp", "--stdio", "--disable-telemetry"],
+            command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             cwd=td,
+            env=env,
         )
         try:
             def send(obj: dict[str, Any]) -> None:

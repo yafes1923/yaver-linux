@@ -1190,8 +1190,11 @@ class FileOperationService:
         was_jarvis_owned = existed_before and self.is_jarvis_owned_artifact(dst, root_override=boundary, require_unmodified=True)
         backup_path = self.backup_existing_user_file(dst) if (overwrite and existed_before) else ""
         with self._pinned(src, dst) as (src_at, dst_at), self._open_regular(src_at) as source:
-            fd = os.open(dst_at, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | (os.O_TRUNC if overwrite else os.O_EXCL), 0o600)
+            fd = os.open(dst_at, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | (0 if overwrite else os.O_EXCL), 0o600)
             with os.fdopen(fd, "wb") as copy:
+                if os.path.sameopenfile(source.fileno(), fd):  # two names of one file: emptying one empties both
+                    raise PolicyError("Kaynak ve hedef aynı dosyanın iki adı; kopyalama yapılmadı.")
+                os.ftruncate(fd, 0)
                 hashed = hashlib.sha256()
                 while chunk := source.read(1024 * 1024):
                     hashed.update(chunk)

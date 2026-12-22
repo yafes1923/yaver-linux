@@ -10,6 +10,9 @@ import weakref
 from PySide6.QtCore import QObject, Qt, Signal
 
 
+LEFT_KEPT = 32
+
+
 class SideTalk(QObject):
     _wanted = Signal(str, object, object)
 
@@ -37,11 +40,18 @@ class SideTalk(QObject):
     def ask(self, method: str, params: dict[str, Any]) -> queue.Queue:
         """The raw answer ({"result": …} or {"error": …}) arrives in this queue."""
         answer: queue.Queue = queue.Queue()
-        self._wanted.emit(method, params, answer)
+        self._hand_over(method, params, answer)
         return answer
 
     def tell(self, method: str, params: dict[str, Any]) -> None:
-        self._wanted.emit(method, params, None)
+        self._hand_over(method, params, None)
+
+    def _hand_over(self, method: str, params: dict[str, Any], answer: queue.Queue | None) -> None:
+        try:
+            self._wanted.emit(method, params, answer)
+        except RuntimeError:  # Yaver is closing or changed the provider: Qt has already let go of this object
+            if answer is not None:
+                answer.put({"error": {"message": "connection closed"}})
 
     def listen(self, talk: str) -> queue.Queue:
         with self._lock:
@@ -51,7 +61,10 @@ class SideTalk(QObject):
     def leave(self, talk: str) -> None:
         """What still arrives for it is dropped."""
         with self._lock:
+            self._talks.pop(talk, None)
             self._talks[talk] = queue.Queue(maxsize=1)
+            for old in [t for t in self._talks if t not in self._open][:-LEFT_KEPT]:
+                del self._talks[old]  # nothing arrives any more for one left so long ago
             self._open.discard(talk)
 
     # ---- on the provider's thread

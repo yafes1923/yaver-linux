@@ -788,12 +788,23 @@ def _generate_via_agy_subscription(
     quota_texts: list[str] = []
     meta: dict[str, Any] = {}
 
+    from ..providers.antigravity_acp import AntigravityAcpProvider
+    # The image subagent is one of the CLI's own customizations, so those stay on here.
+    command, env = AntigravityAcpProvider.sandboxed(Path(agy_bin), str(work_dir), customizations=True)
+    shown: Path | None = None
+    if input_image is not None and input_image.is_file():
+        shown = input_image
+        if not input_image.resolve().is_relative_to(Path(work_dir).resolve()):
+            fd, name = tempfile.mkstemp(prefix=".yaver-girdi-", suffix=input_image.suffix, dir=work_dir)
+            os.close(fd)
+            shown = Path(shutil.copyfile(input_image, name))  # the sandbox sees only the working folder
     proc = subprocess.Popen(
-        [agy_bin, "acp", "--stdio", "--disable-telemetry"],
+        command,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         cwd=str(work_dir),
+        env=env,
     )
     try:
         assert proc.stdout is not None
@@ -866,10 +877,10 @@ def _generate_via_agy_subscription(
         instr = prompt
         if transparent_background:
             instr += " (Transparent background PNG preferred.)"
-        if input_image is not None and input_image.is_file():
+        if shown is not None:
             instr = (
                 f"Use the built-in `image-generator` subagent (Nano Banana) to edit the image at "
-                f"`{input_image}` with this instruction: {instr}. Reply with the exact saved image file path."
+                f"`{shown}` with this instruction: {instr}. Reply with the exact saved image file path."
             )
         else:
             instr = (
@@ -900,6 +911,8 @@ def _generate_via_agy_subscription(
             return p, prompt, meta
         raise RuntimeError("Antigravity Nano Banana görsel üreticisi geçerli ve yeni bir görsel dosyası döndürmedi.")
     finally:
+        if shown is not None and shown != input_image:
+            shown.unlink(missing_ok=True)
         proc.terminate()
         try:
             proc.wait(timeout=3)

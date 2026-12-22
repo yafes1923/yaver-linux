@@ -1032,7 +1032,7 @@ class CodexProvider(ChatProvider):
                 and not self._cancel_requested
                 and self._active_turn_has_dynamic_tools
                 and callable(self._dynamic_tool_handler)
-                and (not req_params.get("threadId") or req_params.get("threadId") == active_tid)
+                and req_params.get("threadId") == active_tid  # one that does not say whose it is gets no answer either
                 and (not self.turn_id or not req_params.get("turnId") or req_params.get("turnId") == self.turn_id)
             ):
                 self._in_flight_tool_req_ids.add(req_id)

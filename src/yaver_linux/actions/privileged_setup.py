@@ -42,12 +42,29 @@ def _snapshot(*args: str) -> str:
     return r.stdout.strip() if r.returncode == 0 and r.stdout.strip().isdigit() else ""
 
 
+def refuse_older(package: str, *, run=_run) -> None:
+    """An old package keeps its good signature: a version with a known hole must not come back with it."""
+    installed = run(["/usr/bin/pacman", "-Q", YAVER_HELPER_PACKAGE], timeout=20)
+    if installed.returncode != 0:
+        return  # the first one
+    offered = run(["/usr/bin/pacman", "-Sp", "--print-format", "%v", package], timeout=60)
+    new, old = offered.stdout.strip(), (installed.stdout.split() or [""])[-1]
+    order = run(["/usr/bin/vercmp", new, old], timeout=20).stdout.strip() if offered.returncode == 0 and new and old else ""
+    if order not in ("0", "1"):
+        raise SetupError(f"Depodaki yardımcı sürümü ({new or 'okunamadı'}) kurulu olandan ({old or 'okunamadı'}) yeni değil; kurulmadı.")
+
+
 def update_helpers(*, run=_run) -> str:
     check_helper_repository()
+    package = f"{YAVER_HELPER_REPO}/{YAVER_HELPER_PACKAGE}"
+    r = run(["/usr/bin/pacman", "-Sy", "--noconfirm"])
+    if r.returncode != 0:
+        raise SetupError(((r.stderr.strip() or r.stdout.strip()).splitlines() or ["pacman başarısız"])[-1][:200])
+    refuse_older(package, run=run)
     pre = _snapshot("-t", "pre", "-d", "yaver-linux-helpers guncelleme")
     # Older installs hold an unowned copy of the monitor; only that one path may be taken over by the package.
-    r = run(["/usr/bin/pacman", "-Sy", "--needed", "--noconfirm",
-             "--overwrite", "usr/lib/yaver-linux/guardian-access-monitor", YAVER_HELPER_PACKAGE])
+    r = run(["/usr/bin/pacman", "-S", "--needed", "--noconfirm",
+             "--overwrite", "usr/lib/yaver-linux/guardian-access-monitor", package])
     if pre:
         _snapshot("-t", "post", "--pre-number", pre, "-d", "yaver-linux-helpers guncellendi")
     if r.returncode != 0:

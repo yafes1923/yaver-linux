@@ -146,6 +146,26 @@ class SideBrainTest(unittest.TestCase):
         self.assertIsNone(gone())
         self.assertFalse(side.alive)
 
+    def test_a_question_to_a_provider_that_is_gone_gets_an_answer(self):
+        for acp in (False, True):
+            cli = Cli([], acp)
+            talk = cli.side = side_talk(cli)
+            talk.tell("x", {})
+            del cli
+            self.assertIn("error", talk.ask("session/new", {}).get(timeout=1))
+            talk.tell("x", {})
+
+    def test_conversations_that_ended_are_not_kept_for_ever(self):
+        cli = Cli([], False)
+        talk = side_talk(cli)
+        talk.listen("open")
+        for number in range(500):
+            talk.listen(f"t{number}")
+            talk.leave(f"t{number}")
+        self.assertLess(len(talk._talks), 40)
+        self.assertIn("open", talk._talks)
+        self.assertTrue(talk.takes({"method": "item/agentMessage/delta", "params": {"threadId": "t499"}}))
+
     def test_the_chat_keeps_its_own_messages(self):
         cli = Cli([], False)
         side = side_talk(cli)

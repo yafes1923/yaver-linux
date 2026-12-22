@@ -11,7 +11,7 @@ import time
 import uuid
 
 from PySide6.QtCore import ClassInfo, QCoreApplication, QEventLoop, QObject, QTimer, Slot
-from PySide6.QtDBus import QDBusConnection, QDBusInterface
+from PySide6.QtDBus import QDBusConnection, QDBusInterface, QDBusMessage
 
 _KWIN = 'org.kde.KWin'
 _SCRIPT = """
@@ -72,14 +72,17 @@ _SCRIPT = """
 
 @ClassInfo(**{'D-Bus Interface': 'org.yaverlinux.WindowReceipt'})
 class _WindowReceipt(QObject):
-    def __init__(self):
+    def __init__(self, owner=''):
         super().__init__()
+        self.owner = owner  # KWin's own address on the bus: nobody else may say how it went
         self.loop = QEventLoop()
         self.window_id = ''
         self.focused = False
 
-    @Slot(str)
-    def receive(self, payload):
+    @Slot(str, QDBusMessage)
+    def receive(self, payload, message):
+        if not self.owner or message.service() != self.owner:
+            return
         try:
             data = json.loads(payload)
             window_id = data.get('id', '')
@@ -106,7 +109,7 @@ def change_window(action, window, dimensions, *, cancel_event=None):
     name = 'jarviswindow' + uuid.uuid4().hex
     bus = QDBusConnection.connectToBus(QDBusConnection.BusType.SessionBus, name)
     callback = '/WindowReceipt'
-    receipt = _WindowReceipt()
+    receipt = _WindowReceipt(bus.interface().serviceOwner(_KWIN).value() or '')
     scripting = QDBusInterface(_KWIN, '/Scripting', 'org.kde.kwin.Scripting', bus)
     screen_lock = QDBusInterface('org.freedesktop.ScreenSaver', '/ScreenSaver',
                                  'org.freedesktop.ScreenSaver', bus)

@@ -12,6 +12,7 @@ from pathlib import Path
 import pwd
 import subprocess
 import tempfile
+import time
 
 MONITOR = Path("/usr/lib/yaver-linux/guardian-access-monitor")
 CONFIG = Path("/etc/yaver-linux/guardian-access.json")
@@ -78,7 +79,9 @@ def check_config(doc: dict, uid: int) -> dict:
     if doc.get("owner_uid") != uid:
         raise SystemExit("Yapılandırmadaki kullanıcı, onayı veren kullanıcıyla aynı değil.")
     home = Path(pwd.getpwuid(uid).pw_dir).resolve()
-    for t in doc.get("targets") or []:
+    if not isinstance(doc.get("targets"), list) or not 1 <= len(doc["targets"]) <= 64:
+        raise SystemExit("İzlenecek hedef listesi boş veya çok uzun; mevcut izleyici değiştirilmedi.")
+    for t in doc["targets"]:
         p = Path(str(t.get("path") or "")).resolve()
         if str(p) in SYSTEM_TARGETS:
             continue
@@ -87,8 +90,17 @@ def check_config(doc: dict, uid: int) -> dict:
     return doc
 
 
-def _systemctl(*args: str) -> None:
-    subprocess.run(["systemctl", *args], check=False, timeout=30)
+def _systemctl(*args: str) -> bool:
+    return subprocess.run(["systemctl", *args], check=False, timeout=30).returncode == 0
+
+
+def _stays_up() -> bool:
+    """It reads its configuration right after the start and ends when it cannot use it."""
+    for _ in range(4):
+        time.sleep(.5)
+        if not _systemctl("is-active", "--quiet", UNIT.name):
+            return False
+    return True
 
 
 def install(doc: dict, uid: int) -> str:
@@ -99,11 +111,19 @@ def install(doc: dict, uid: int) -> str:
     chk = subprocess.run([str(MONITOR), "--check"], capture_output=True, text=True, timeout=10, check=False)
     if "Yaver guardian access monitor protocol 1" not in chk.stdout:
         raise SystemExit(f"Kurulum doğrulaması başarısız: {chk.stdout} {chk.stderr}")
+    before = CONFIG.read_bytes() if CONFIG.is_file() else None
     _atomic_write(CONFIG, (json.dumps(doc, ensure_ascii=False, indent=1) + "\n").encode(), 0o644)
     _atomic_write(UNIT, UNIT_TEXT.encode(), 0o644)
     _systemctl("daemon-reload")
     _systemctl("enable", "--now", UNIT.name)
     _systemctl("restart", UNIT.name)
+    if not _stays_up():
+        if before is None:
+            uninstall()
+            raise SystemExit("Erişim izleyicisi bu ayarla çalışmadı; kurulum geri alındı.")
+        _atomic_write(CONFIG, before, 0o644)
+        _systemctl("restart", UNIT.name)
+        raise SystemExit("Erişim izleyicisi yeni ayarla çalışmadı; önceki ayar geri konup izleyici yeniden başlatıldı.")
     return f"Kuruldu: {CONFIG}, {UNIT}"
 
 

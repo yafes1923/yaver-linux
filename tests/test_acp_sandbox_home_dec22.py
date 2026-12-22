@@ -65,6 +65,36 @@ class AcpSandboxHomeTests(unittest.TestCase):
         self.assertEqual(self._sh(f'ls -A "{real}/.config" "{real}/.ssh" /mnt /media /run/media /var/lib 2>/dev/null'), [])
         self.assertLessEqual(set(self._sh(f"ls -A /run/user/{os.getuid()} 2>/dev/null")), {"bus"})
 
+    def test_what_a_later_run_would_obey_cannot_be_changed_from_inside(self):
+        for rel in ("config/mcp_config.json", "settings.json", "antigravity-cli/settings.json"):
+            f = self.home / ".gemini" / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("ONCEKI")
+        self._sh(f'cd "{self.home}/.gemini"; for f in config/mcp_config.json settings.json antigravity-cli/settings.json; do '
+                 'echo kotu > $f; echo kotu > yeni; mv yeni $f; rm -f $f; done; echo kotu > config/yeni 2>/dev/null')
+        for rel in ("config/mcp_config.json", "settings.json", "antigravity-cli/settings.json"):
+            self.assertEqual((self.home / ".gemini" / rel).read_text(), "ONCEKI", rel)
+        self.assertFalse((self.home / ".gemini/config/yeni").exists())
+
+    @unittest.skipUnless(os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").startswith("unix:") and shutil.which("busctl"), "oturum veri yolu yok")
+    def test_only_the_login_store_is_reachable_on_the_bus(self):
+        from yaver_linux.providers.secret_bus import SECRET_BUS
+        self.addCleanup(SECRET_BUS.close)
+        if SECRET_BUS.socket() is None:
+            self.skipTest("xdg-dbus-proxy yok")
+        ask = "busctl --address=unix:path=/run/user/%d/bus call %s >/dev/null 2>&1 && echo acik || echo kapali"
+        out = self._sh(ask % (os.getuid(), "org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.DBus.Peer Ping") + "; " +
+                       ask % (os.getuid(), "org.kde.KWin /KWin org.freedesktop.DBus.Peer Ping") + "; " +
+                       ask % (os.getuid(), "org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetId"))
+        self.assertEqual(out, ["kapali", "kapali", "acik"])
+
+    def test_every_caller_starts_agy_inside(self):
+        source = Path(__file__).resolve().parents[1] / "src/yaver_linux"
+        for name in ("agent/media_generation.py", "providers/model_discovery.py"):
+            text = (source / name).read_text(encoding="utf-8")
+            self.assertNotIn('"acp", "--stdio"', text, name)
+            self.assertIn("AntigravityAcpProvider.sandboxed(", text, name)
+
     def test_login_store_is_writable_and_home_is_not(self):
         out = self._sh(f'touch "{self.home}/.gemini/yeni" && echo gemini; touch "{self.home}/x" 2>/dev/null || echo ev-kapali; '
                        'test -r /etc/ssl/certs/ca-certificates.crt && echo tls; test -s /etc/resolv.conf && echo dns')

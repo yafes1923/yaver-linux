@@ -701,7 +701,7 @@ def read_smart_status() -> dict[str, Any]:
                 out["devices"].append({
                     "device": dev,
                     "model": str(j.get("model_name") or ""),
-                    "passed": bool((j.get("smart_status") or {}).get("passed", True)),
+                    "passed": (j.get("smart_status") or {}).get("passed"),  # None: the drive did not say
                     "critical_warning": nvme.get("critical_warning", 0),
                     "percentage_used": nvme.get("percentage_used"),
                     "available_spare": nvme.get("available_spare"),
