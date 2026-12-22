@@ -36,6 +36,12 @@ _BROWSER_APP_RE = re.compile(r"(?i)brave|chrom|firefox|vivaldi|opera|edge|librew
 _BLANK_TAB_RE = re.compile(r"(?i)^(?:adsız|untitled|about:blank|yeni sekme|new tab|yükleniyor\S*|loading\S*)(?:\s+[-—–]\s+.*)?$")
 
 
+_ANY_BROWSER = frozenset((
+    "default", "default browser", "system", "system default", "browser", "web browser", "varsayılan",
+    "varsayılan tarayıcı", "tarayıcı", "tarayıcım", "mevcut", "mevcut tarayıcı", "current", "user",
+))
+
+
 class DesktopControlService:
     """Unified semantic desktop & application control service."""
 
@@ -1894,6 +1900,8 @@ class DesktopControlService:
             self.desktop_backend.expect_reading()
         before_wins = self._snapshot_all_window_keys() if self._has_window_backend() else set()
         profile = None
+        if not isolated and " ".join(browser.casefold().replace("-", " ").replace("_", " ").split()) in _ANY_BROWSER:
+            browser = ""  # a word for "the browser", not the name of one
         if not browser:
             opener = Path("/usr/bin/gio") if Path("/usr/bin/gio").is_file() else Path("/usr/bin/xdg-open")
             if not opener.is_file():
@@ -1901,7 +1909,12 @@ class DesktopControlService:
             cmd = [str(opener), "open", validated] if opener.name == "gio" else [str(opener), validated]
             target = None
         else:
-            target, cmd = self._file_handler_command(browser, validated, url=True)
+            try:
+                target, cmd = self._file_handler_command(browser, validated, url=True)
+            except PolicyError as exc:
+                # Never opened elsewhere silently: the user may have asked for this one for a reason (e.g. Tor).
+                raise PolicyError(f"“{browser}” ile açılamadı: {exc} Kullanıcı belirli bir tarayıcı istemediyse "
+                                  "`browser` alanını boş bırak; varsayılan tarayıcı açılır.") from exc
             if isolated:
                 name = Path(target["program"]).name.casefold()
                 if self._browser_profile_root is None or not name.startswith(

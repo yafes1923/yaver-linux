@@ -169,6 +169,26 @@ class OpenedPageTests(unittest.TestCase):
         self.assertEqual(result["window_title"], "Donanım | Test - Brave")
         self.assertLess(clock[0] - 100.0, 1.5)
 
+    def test_a_general_word_means_the_default_browser_and_an_unknown_name_is_refused(self):
+        from yaver_linux.security import PolicyError
+        service = desktop_control.DesktopControlService.__new__(desktop_control.DesktopControlService)
+        service.desktop_backend = mock.Mock(list_windows=lambda **k: {"windows": []})
+        handler = mock.Mock(side_effect=PolicyError("Bu adla kurulu uygulama bulamadım."))
+        with mock.patch.multiple(service, create=True, _has_window_backend=lambda: False, _file_handler_command=handler,
+                                 _browser_profile_root=None), \
+                mock.patch.object(desktop_control.subprocess, "Popen") as popen, \
+                mock.patch.object(desktop_control.time, "sleep"):
+            popen.return_value.wait.return_value = 0
+            opened = lambda: [c.args[0] for c in popen.call_args_list if "https://ornek.org/" in c.args[0]]
+            service._launch_validated_url("https://ornek.org/", browser="Default_Browser")
+            handler.assert_not_called()
+            self.assertEqual(len(opened()), 1)
+            # A browser asked for by name is never replaced silently.
+            for name, isolated in (("tor browser", False), ("default", True)):
+                with self.assertRaisesRegex(PolicyError, "boş bırak"):
+                    service._launch_validated_url("https://ornek.org/", browser=name, isolated=isolated)
+            self.assertEqual(len(opened()), 1)
+
     def test_another_tab_of_the_same_site_is_not_the_opened_page(self):
         old, new = "r/LinuxTurkey : reddit - Brave", "Gönderi oluştur : reddit - Brave"
         result, _ = self.opened([old] * 3 + ["Adsız - Brave"] * 2 + [new], [old])
