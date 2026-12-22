@@ -172,7 +172,7 @@ def parameters(action,params):
   if kind=='snapshot' and not re.fullmatch(r'[0-9]{1,10}',value):raise PolicyError('Snapshot kimliği yalnız sayı olmalı.')
   if kind=='minutes' and (not value.isascii() or not value.isdigit() or not 1<=int(value)<=1440):raise PolicyError('Süre 1–1440 dakika olmalı.')
   if kind=='config' and value not in ('root','home'):raise PolicyError('Snapshot yapılandırması root/home olarak doğrulanmalı.')
-  if kind=='device' and not re.fullmatch(r'/dev/(?:sd[a-z]+\d*|nvme\d+n\d+(?:p\d+)?)',value):raise PolicyError('Disk hedefi geçersiz; kimlik ayrıca doğrulanmalı.')
+  if kind=='device' and not re.fullmatch(r'/dev/(?:sd[a-z]+\d*|(?:nvme\d+n|mmcblk)\d+(?:p\d+)?)',value):raise PolicyError('Disk hedefi geçersiz; kimlik ayrıca doğrulanmalı.')
   if kind=='mountpoint' and (not value.startswith(('/mnt/','/media/')) or '..' in value.split('/') or len(value)>200):raise PolicyError('Bağlama noktası geçersiz.')
   if kind=='site':
    norm_site=value.strip().casefold().replace('’',"'")
@@ -273,6 +273,7 @@ def command(action,p,manager='pacman'):
  if action=='power.schedule':return ['/usr/bin/systemd-run','--user','--on-active='+p['minutes']+'m','/usr/bin/systemctl','poweroff']
  if action=='power.cancel':return ['Önce Yaver görev kimliğine ait kullanıcı zamanlayıcısını doğrula; gerçek iptal kapalı']
  if action=='disks.list':return ['/usr/bin/lsblk','--json','-o','NAME,PATH,TYPE,FSTYPE,MOUNTPOINTS,MAJ:MIN']
+ if action=='disk.health' and p['device'].startswith('/dev/mmcblk'):raise PolicyError('eMMC ve SD kart SMART desteklemez; aşınma bilgisi Sistem Sağlığı ekranındadır.')
  if action=='disk.health':return ['/usr/bin/smartctl','-H','--',p['device']]
  if action=='snapshots.list':return ['/usr/bin/snapper','--no-dbus','-c',p['config'],'list']
  if action=='snapshot.diff':return ['/usr/bin/snapper','--no-dbus','-c',p['config'],'status',p['first']+'..'+p['second']]

@@ -2,6 +2,7 @@
 from datetime import datetime
 import json
 import os
+import re
 import platform
 from pathlib import Path
 import shutil
@@ -251,6 +252,65 @@ def read_hwmon_thermal_sensors(hwmon_root: Path = Path('/sys/class/hwmon')) -> l
                 'uncertainty': uncertainty,
             })
     return sensors
+
+
+def cpu_zone_temp(root: Path = Path('/sys/class/thermal')) -> float | None:
+    """Processor temperature from the kernel's thermal zones, for computers whose processor driver offers no hwmon sensor."""
+    found = {}
+    for zone in root.glob('thermal_zone*'):
+        kind, value = read_text(zone / 'type', '').lower().replace('-', '_'), _parse_hwmon_temp_c(zone / 'temp')
+        if value is not None and value > 0:
+            found.setdefault(kind, value)
+    return next((v for want in ('x86_pkg_temp', 'cpu_thermal', 'cpu', 'soc_thermal', 'tcpu', 'b0d4', 'acpitz')
+                 for kind, v in found.items() if kind.startswith(want)), None)
+
+
+def sensor_tree(sysclass: Path = Path('/sys/class')) -> dict[str, dict]:
+    """What `sensors -j` prints, read directly from sysfs: chip -> label -> {temp1_input: 41.0}. That command belongs to a package
+    (lm-sensors) many distributions do not install, and without it every temperature was missing (Debian 13)."""
+    tree: dict[str, dict] = {}
+    for hw in sorted((sysclass / 'hwmon').glob('hwmon*')):
+        chip = tree.setdefault(f"{read_text(hw / 'name', hw.name)}-{hw.name}", {})
+        for path in sorted(hw.glob('*_*')):
+            m = re.fullmatch(r'((temp|fan|power)\d+)_(input|average|cap|max|crit)', path.name)
+            if not m:
+                continue
+            raw = read_text(path, '')
+            try:
+                value = int(raw) / {'temp': 1000, 'fan': 1, 'power': 1_000_000}[m[2]]
+            except ValueError:
+                continue
+            chip.setdefault(read_text(hw / f'{m[1]}_label', m[1]), {})[path.name] = value
+    zone = cpu_zone_temp(sysclass / 'thermal')
+    if zone is not None and not any(k.startswith(('coretemp', 'k10temp', 'zenpower')) and v for k, v in tree.items()):
+        tree['coretemp-thermal_zone'] = {'Package id 0': {'temp1_input': zone}}
+    return {k: v for k, v in tree.items() if v}
+
+
+def sensor_gap(part: str, *, sysclass: Path = Path('/sys/class'), cpuinfo: Path = Path('/proc/cpuinfo')) -> str:
+    """Why this temperature is missing: a driver that is not loaded, a permission, or hardware that has no such sensor."""
+    if part == 'cpu':
+        names = {read_text(hw / 'name', ''): hw for hw in (sysclass / 'hwmon').glob('hwmon*')}
+        for name in ('coretemp', 'k10temp', 'zenpower', 'cpu_thermal'):
+            if name in names:
+                first = next(names[name].glob('temp*_input'), None)
+                if first is not None and not os.access(first, os.R_OK):
+                    return 'okuma izni yok'
+                return 'sensör var ama değer vermiyor (sürücü veya donanım arızası)'
+        text = read_text(cpuinfo, '')
+        flags = next((line.split(':', 1)[1].split() for line in text.splitlines() if line.startswith('flags')), [])
+        if 'hypervisor' in flags:
+            return 'sanal makinede sensör yok'
+        if 'dtherm' in flags:
+            return 'coretemp çekirdek modülü yüklü değil'
+        return 'k10temp çekirdek modülü yüklü değil' if 'AuthenticAMD' in text else 'donanım desteği yok'
+    if part == 'gpu':
+        drivers = {read_text(p / 'uevent', '').split('DRIVER=')[-1].split()[0] for p in (sysclass / 'drm').glob('card[0-9]/device')
+                   if 'DRIVER=' in read_text(p / 'uevent', '')}
+        return 'tümleşik grafik; ayrı sensörü yok' if drivers and drivers <= {'i915', 'xe'} else 'donanım desteği yok'
+    if part == 'nvme' and not any((sysclass / 'nvme').glob('nvme*')):
+        return 'bu bilgisayarda NVMe disk yok'
+    return 'donanım desteği yok'
 
 
 _GPU_RENDERER_CACHE: tuple[float, list[dict]] = (0.0, [])
@@ -721,6 +781,42 @@ def _read_udisks_nvme_smart_attrs(obj_path: str) -> dict:
     return out
 
 
+def read_emmc_health(sysblock: Path = Path('/sys/block')) -> list[dict]:
+    """Wear of eMMC storage as the drive itself reports it (EXT_CSD life time and pre-end-of-life bytes, which the kernel decodes into
+    sysfs). Readable without any privilege and without touching the drive; eMMC has no SMART, so smartctl is never sent to it."""
+    drives = []
+    for disk in sorted(sysblock.glob('mmcblk*')):
+        if not re.fullmatch(r'mmcblk\d+', disk.name):
+            continue  # boot and RPMB areas of the same chip
+        card, size = disk / 'device', read_text(disk / 'size', '')
+        entry: dict = {
+            'model': read_text(card / 'name', '') or 'Bilinmiyor', 'device': f'/dev/{disk.name}',
+            'size_gib': round(int(size) * 512 / 1024 ** 3, 1) if size.isdigit() else None,
+            'collected_at': datetime.now(TURKEY_TZ).isoformat(timespec='seconds'), 'smart_available': False,
+        }
+        if read_text(card / 'type', '').upper() != 'MMC':
+            drives.append({**entry, 'interface': 'SD kart', 'kind': 'sd', 'source': 'sysfs', 'health_gap': 'unsupported',
+                           'uncertainty': 'SD kartlar aşınma veya sağlık sayacı sunmaz.'})
+            continue
+        entry.update(interface='eMMC', kind='emmc', source='sysfs_emmc')
+        try:
+            life = [int(v, 16) for v in (card / 'life_time').read_text(encoding='ascii').split()]
+            eol = int((card / 'pre_eol_info').read_text(encoding='ascii').strip(), 16)
+        except PermissionError:
+            entry.update(health_gap='permission', uncertainty='eMMC aşınma kaydını okuma izni yok.')
+        except (OSError, ValueError):
+            entry.update(health_gap='unsupported', uncertainty='Bu eMMC aşınma kaydı sunmuyor (eMMC 5.0 öncesi) veya çekirdek paylaşmıyor.')
+        else:
+            worst = max((v for v in life if 1 <= v <= 11), default=0)  # two kinds of cells (SLC and MLC); 0 means "not defined"
+            entry.update(life_time=life, wear_step=worst or None, pre_eol=eol if eol in (1, 2, 3) else None)
+            if worst or eol in (1, 2, 3):
+                entry.update(smart_available=True, full_smart_available=True, smart_updated_epoch=int(time.time()), uncertainty='')
+            else:
+                entry.update(health_gap='unsupported', uncertainty='eMMC aşınma alanları üretici tarafından doldurulmamış.')
+        drives.append(entry)
+    return drives
+
+
 def collect_storage_health() -> dict:
     """Collect safe, unprivileged storage SMART/NVMe health via UDisks2 D-Bus and sysfs hwmon.
 
@@ -775,9 +871,13 @@ def collect_storage_health() -> dict:
             model = drv.get('Model', '')
             if not model and not nvme and not ata:
                 continue
+            if drv.get('ConnectionBus') == 'sdio':
+                continue  # eMMC and SD cards are read from sysfs below; UDisks2 knows no health for them
+            turns = drv.get('RotationRate', '')
             size_bytes = int(drv['Size']) if str(drv.get('Size', '')).isdigit() else None
             entry: dict = {
                 'model': model or 'Bilinmiyor',
+                'kind': 'nvme' if nvme else 'hdd' if turns.isdigit() and int(turns) > 0 else 'ssd' if turns == '0' else 'disk',
                 'firmware_revision': drv.get('Revision', ''),
                 'size_gib': round(size_bytes / (1024 ** 3), 1) if size_bytes else None,
                 'source': 'UDisks2 (ayrıcalıksız D-Bus)',
@@ -857,6 +957,8 @@ def collect_storage_health() -> dict:
                     'uncertainty': 'Bu sürücü için UDisks2 SMART verisi mevcut değil.',
                 })
             drives.append(entry)
+
+    drives += read_emmc_health()
 
     # Enrich with sysfs NVMe hwmon temperature if missing
     nvme_temps: list[float] = []
@@ -1043,6 +1145,8 @@ def disk_type(device,sysclass=Path('/sys/class/block'),_seen=None):
     if slaves:
         kinds=set(disk_type('/dev/'+s.name,sysclass,seen) for s in slaves)
         return ' / '.join(sorted(kinds))
+    if name.startswith('mmcblk'):
+        return {'MMC':'eMMC','SD':'SD kart'}.get(read_text(node/'device/type','').upper(),'eMMC / SD kart')
     rotational=read_text(node/'queue/rotational','')
     if rotational=='1':return 'HDD'
     if rotational!='0':return 'Türü ölçülemiyor'
@@ -1062,7 +1166,7 @@ def disk_model(device,sysclass=Path('/sys/class/block'),_seen=None):
     if slaves:
         models=[m for m in sorted({disk_model('/dev/'+s.name,sysclass,seen) for s in slaves}) if m and m!='Ölçülemiyor']
         return ' / '.join(models) or 'Ölçülemiyor'
-    model=read_text(node/'device/model','')
+    model=read_text(node/'device/model','') or (read_text(node/'device/name','') if name.startswith('mmcblk') else '')
     return model or 'Ölçülemiyor'
 
 def disk_inventory(sysblock=Path('/sys/block')):
@@ -1070,7 +1174,7 @@ def disk_inventory(sysblock=Path('/sys/block')):
     result=[]
     mounts=sorted(psutil.disk_partitions(all=False),key=lambda m:(m.mountpoint!='/' ,len(m.mountpoint),m.mountpoint))
     for disk in sorted(sysblock.glob('*')):
-        if disk.name.startswith(('loop','ram','zram','dm-')): continue
+        if disk.name.startswith(('loop','ram','zram','dm-')) or re.fullmatch(r'mmcblk\d+(?:boot\d+|rpmb)',disk.name): continue
         size=read_text(disk/'size')
         usage=[]
         partitions=[]
