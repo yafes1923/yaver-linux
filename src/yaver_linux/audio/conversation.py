@@ -1569,6 +1569,16 @@ class VoiceConversation(QObject):
         else:
             self._submit_final()
 
+    def _fitting_stt_model(self) -> str:
+        """The chosen model; with little memory the small one, if it is installed beside it (1604 against 157 MB, 2026-12-22)."""
+        from ..workload_state import light_profile
+        if self.sttModel and light_profile():
+            try:
+                return str(stt_files(str(Path(self.sttModel).with_name('faster-whisper-base'))))
+            except (ValueError, OSError):
+                pass
+        return self.sttModel
+
     def _stt_request(self, pcm):
         extra_hints = ''
         if self.preferences is not None:
@@ -1576,7 +1586,7 @@ class VoiceConversation(QObject):
             loc_hint = str((wp.get('name') if isinstance(wp, dict) else '') or self.preferences.values.get('savedLocation') or '').strip()
             if loc_hint:
                 extra_hints = ', '.join(p.strip() for p in loc_hint.split(',')[:2] if p.strip())[:64]
-        req = {'op': 'stt', 'model': self.sttModel, 'language':self.sttLanguage,'pcm': base64.b64encode(pcm).decode()}
+        req = {'op': 'stt', 'model': self._fitting_stt_model(), 'language':self.sttLanguage,'pcm': base64.b64encode(pcm).decode()}
         if extra_hints:
             req['extraHints'] = extra_hints
         return req
