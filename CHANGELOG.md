@@ -6,6 +6,16 @@ Bu dosya [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) düzenini ve [
 
 > `v1.0.0` kararlı sürüm hazırlığı aşamasındadır; Ed25519 güven kökü açık anahtarı yerleştirilip sahip onayıyla etiketlendiğinde sürüm notları yayımlanacaktır.
 
+### Debian 13 ve düşük donanım (22 Aralık 2026)
+- **Kurulum sihirbazı (`cli_setup.py`, `setup_wizard.py`):** Codex ve Antigravity CLI ayrı kartlarda; kurulum, sürüm ve hesap durumu kendiliğinden okunuyor. Eksik olan onayla uygulama içinden kuruluyor, giriş bitince bağlantı doğrulanıyor. API anahtarları Gelişmiş seçenekler'e taşındı. Aynı kartlar Hesaplar ve Abonelikler'de de var.
+- **Sistem paketleri (`system_packages.py`, `kur.sh`):** Eksikler paket adına değil dosyaya bakılarak bulunuyor, adlar dağıtıma göre yazılıyor (pacman, apt, dnf) ve yönetici onayıyla kurulabiliyor.
+- **Donanım sağlığı (`system_info.py`, `ssd_health.py`):** SATA, NVMe, HDD ve eMMC ayrılıyor. eMMC aşınması çekirdeğin salt okunur alanlarından okunuyor, eMMC'ye SMART sorgusu gitmiyor. Sıcaklıklar `lm-sensors` olmadan da okunuyor.
+- **Öğrenme Merkezi:** Yaver ile gelen yöntemler ve bu bilgisayarda öğrenilenler ayrı listelerde. Bakım, az bellekli bilgisayarda sürekli ertelenmiyor.
+- **Holografik yüz:** Ekran kartı olsun olmasın aynı yüz çiziliyor.
+- **Performans profili (Ayarlar → Görünüm):** Otomatik, düşük, dengeli, yüksek. Düşük profilde ses modelleri 8 sn sonra bellekten çıkıyor, kuruluysa küçük tanıma modeli kullanılıyor.
+- **Kaynak:** Kurulum sihirbazı yalnız gerektiğinde bellekte (~30 MB). Arka plan haber hazırlığı aynı sonuçla %62 daha az işlemci kullanıyor.
+- **Portal ve devralma:** KDE portal hizmeti görev sırasında yeniden başlarsa görev sürüyor. Kullanıcı fareyi devralınca tur hemen bitiyor.
+
 ### Yeni Kontrol Motoru, deneysel (22 Aralık 2026)
 - **Etkiye dayalı güvenlik (`agent/effect.py`):** Basışlar düğmenin adına göre değil sonucuna göre tek kapıda değerlendiriliyor. Doldurulmuş formda Enter basılmıyor; tanınmayan gönderme düğmesinde onay isteniyor.
 - **Hız (`wire.py`, `ocr_worker.py`, `engine.py`):** Model bağlantısı sonraki göreve kalıyor, büyük ekran daha kısa sürede okunuyor, gereksiz resim gönderilmiyor.

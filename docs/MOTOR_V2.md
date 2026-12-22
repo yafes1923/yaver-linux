@@ -250,15 +250,18 @@ Bağımsız inceleme (yalnız kod okuma) 12 bulgu verdi, hepsi kodda doğruland�
 - `kur.sh --geri-al` yalnız SHA-256 özeti kayıtlı sürümleri kurar. Chromium boş klasöre iner, özeti tutarsa yerine taşınır.
 - Gerçek root ile denenmedi.
 
+### Yedinci inceleme (22 Aralık)
+
+Son güvenlik değişiklikleri bağımsız incelendi: 3 yüksek, 4 orta, 3 düşük bulgu. Onu da önce testte yeniden üretildi, sonra kapatıldı. Kısmen kapatılmış iki bulgu (düğme adının iki okuması, tek satırlık alanda Enter) da böylece kapandı.
+
 Açık kalanlar:
 - Manifest süresi varsayılan olarak sınırsız (sahibin kararı).
-- Renk geçişli, çerçevesiz veya yazısız simge düğmesi her zaman düğme olarak tanınmaz.
-- Gönderme düğmesine "Önizle" veya "Kapat" yazan sayfa, ya da başlığını değiştirip üç dakika bekleyen sayfa kapıyı yanıltabilir. "Açıklama" adlı tek satırlık alanda Enter gönderebilir.
-- Koordinatla basışta motorun okuduğu ad ile kapının okuduğu ad karşılaştırılmıyor.
-- İki düşük önemli yarış: tur kaydı (`codex_runtime.py`, `acp_runtime.py`) ve modele özel Codex sınırı doluyken genel kaydın silinmesi (`providers/codex.py`).
+- Renk geçişli, çerçevesiz düğme her zaman düğme olarak tanınmaz.
+- Düğmesine bilerek yanlış ad yazan sayfa kapıyı yanıltabilir. Başlığı değişen sayfada, yüzeyi seçilemeyen ve adı tanınmayan düğme sorulmadan basılabilir.
 - Süzgeçli yol anahtarlıktaki bütün sırlara erişebilir. `agy` hesap yoklaması ve girişi yalıtılmıyor.
 - Evdeki bir `.py` dosyası program adı verilmeden açılırsa yalıtılmış ortamda kartsız çalışır.
-- `tour.py`, `side_brain.py`, `host.py`, bilgi merkezi ve konuşma araması sorguları incelenmedi.
+- Fazla soran iki durum: onaylı gönderimden sonra yazılmış sayfa kaydı silinmez; yazılmış sayfada düz menü bağlantısına koordinatla basmak kart çıkarır.
+- İncelenmeyenler: `motor/engine.py`, `install_guardian_access_monitor.py`, `packaging/PKGBUILD`, `knowledge_hub.index_folder`, `conversation_search.py`nin son bölümü.
 
 ## 6b. Genel amaçlı motor (22 Aralık, gece)
 
@@ -319,7 +322,7 @@ Sayılar bu bilgisayardan, çoğu tek deneme; ortalama değil. Canlı denemeler 
 | Büyük ekranda yazının yeri küçük görüntüde aranır, yazı tam boyda okunur | tam okuma ~120 ms kısa; 540 yapay satırda aynı doğruluk |
 | Ekran görülmeden istenen resim yerine pencerenin yazıları verilir | ~4.000 → ~1.550 giriş tokenı |
 | Basınca bir şey olmayan başlıklar modele söylenir | aynı istek 15,3 → 9,3 sn |
-| KDE portal hizmeti yeniden başlarsa ölü oturum hemen kapanır, kayıtlı izinle bir kez yeniden açılır | 28 sn boş bekleme → otomatik testte 1 sn; gerçek portal çökmesiyle yeniden denenmedi |
+| KDE portal hizmeti yeniden başlarsa ölü oturum hemen kapanır, kayıtlı izinle bir kez yeniden açılır | 28 sn boş bekleme → gerçek hizmet görev sırasında yeniden başlatıldı: 1,5 sn, izin penceresi çıkmadan |
 
 Art arda üç forum isteği 4,3, 2,9 ve 4,3 sn sürdü. İki bölüm gezdiren istek hâlâ 10,5 sn; küçük model yanıtı bulduktan sonra aynı yolu bir daha yürüdü.
 
@@ -336,7 +339,23 @@ Satırları aynı anda okumak denendi ve bırakıldı: %2–4 kazanç, 220 MB fa
 | Ekran görevi, sessiz | ~630 MB | 450 |
 | Ekran görevi, yanıt seslendirilirken | 827–919 MB (Pocket ile 1531) | 450 |
 
-Görev hedefine ulaşılmadı. Yazı okuyucu (~185 MB), ekran yakalama (~110 MB) ve Yaver'in kendisi (~285 MB) gerekiyor. Yazı okuyucunun tam ekran okuduktan sonra tuttuğu bellek her profilde 566 → 190 MB. Gerçek bir 3 GB makinede denenmedi.
+Bu tablo eski ölçümdür: takasa giden belleği saymıyor ve sağlayıcı sürecini ayırmıyordu.
+
+**Yeniden ölçüm (22 Aralık, akşam).** Takas dahil, saniyede dört örnek, `YAVER_LIGHT=1`, ekran kartıyla çizim. Sağlayıcı süreci (`agy`, ~285 MB) ve Muhafız (~52 MB) toplamların dışındadır.
+
+| Durum | Eş zamanlı tepe | Hedef |
+|---|---|---|
+| Ekran paylaşımı açık, görev yok | 458 MB | – |
+| Sessiz ekran görevi | 715 MB | 450 |
+| Sesli görev, büyük tanıma modeli seçiliyken | 2068 MB | 450 |
+| Sesli görev, hafif profilin küçük modeliyle | 933 MB | 450 |
+
+450 MB'a ulaşılmadı ve bu bileşenlerle ulaşılamaz: Yaver ~270–300, ekran yakalama ~100, yazı okuyucu 125–250, ses aygıtı 60–80 MB. Küçük tanıma modeli 157 MB tutuyor ama daha çok hata yapıyor ("Öndeki forumda" yerine "Andeki formda"). Ekran kartı yerine yazılımla çizim Yaver'den ~50 MB daha alır; arayüz akıcı kalsın diye yalnız grafik sürücüsü yoksa kullanılıyor. Ses modelleri hafif profilde 8 sn sonra bellekten çıkıyor. Gerçek bir 3 GB makinede denenmedi.
+
+**Gerçek masaüstünde denenenler (22 Aralık, akşam):**
+- Kaydedilmemiş iş: KWrite'ta kaydedilmemiş metin varken "KWrite uygulamasını kapat" dendi (Gemini aboneliği). Yaver kapatmadı, sordu; "Kaydet ve kapat" yanıtından sonra dosya diskte doğruydu.
+- Fareyle devralma: Yaver'in göndermediği imleç hareketi görülünce 0,09 sn'de kontrol bırakıldı. Denetleyicinin ardından açtığı düzeltme turları kaldırıldı; tur 20 sn yerine ~1 sn'de bitiyor. Hareket Portal üzerinden üretildi; gerçek fareyle denenmedi.
+- Sesli kontrol: sentetik konuşma → tanıma → ekranda doğru bölüm → seslendirme → yeniden dinleme. Mikrofon açılmadı, hoparlör kısıktı; model yerine sabit program vardı.
 
 ## 7. `main` için kabul koşulları
 

@@ -17,12 +17,20 @@
 
 İndirilen ses modelleri: Whisper base (MIT, ~148 MB) ve Piper `tr_TR-dfki-medium` (CC BY-NC-SA 4.0, ~63 MB). İkisi de belirli bir yayın sürümüne ve SHA-256 özetine sabittir; geçerli kopya yeniden indirilmez.
 
-## Önerilen Arch / CachyOS Sistem Paketleri
+## Önerilen Sistem Paketleri
 
-Aşağıdaki sistem paketleri isteğe bağlı olarak kullanıcı tarafından kurulabilir (`kur.sh` `sudo` çalıştırmaz):
+Aşağıdaki sistem paketleri isteğe bağlıdır; `kur.sh` `sudo` çalıştırmaz. Eksik olanları ve bu dağıtımdaki adlarını `./kur.sh --check` yazar, kurulum sihirbazı da onayınızla kurabilir.
+
+Arch / CachyOS:
 
 ```bash
 sudo pacman -S --needed xdg-desktop-portal-kde at-spi2-core python-gobject ffmpeg bubblewrap xdg-dbus-proxy libsecret libnotify openssl
+```
+
+Debian 13:
+
+```bash
+sudo apt install python3-venv xdg-desktop-portal-kde at-spi2-core python3-gi ffmpeg bubblewrap xdg-dbus-proxy libsecret-tools libnotify-bin openssl
 ```
 
 ## Güncelleme, Geri Alma ve Kaldırma

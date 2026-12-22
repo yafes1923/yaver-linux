@@ -677,14 +677,15 @@ def read_smart_status() -> dict[str, Any]:
     except Exception:
         pass
 
-    if not shutil.which("smartctl"):
+    smartctl = shutil.which("smartctl", path="/usr/bin:/usr/sbin")  # Debian keeps it in /usr/sbin, outside a user's PATH
+    if not smartctl:
         out["note_tr"] = (
             "UDisks2 NVMe sağlığı izleniyor; tam tahmini aşınma ve medya sayaçları için smartctl kurulu değil."
             if out["udisks_available"] else "smartctl kurulu değil."
         )
         return out
     try:
-        scan = subprocess.run(["smartctl", "--scan"], capture_output=True, text=True, timeout=3.0, check=False)
+        scan = subprocess.run([smartctl, "--scan"], capture_output=True, text=True, timeout=3.0, check=False)
         devs = [ln.split()[0] for ln in scan.stdout.splitlines() if ln.strip().startswith("/dev/")]
     except Exception:
         devs = []
@@ -693,7 +694,7 @@ def read_smart_status() -> dict[str, Any]:
         return out
     for dev in devs[:4]:
         try:
-            r = subprocess.run(["smartctl", "-j", "-H", "-A", dev], capture_output=True, text=True, timeout=4.0, check=False)
+            r = subprocess.run([smartctl, "-j", "-H", "-A", dev], capture_output=True, text=True, timeout=4.0, check=False)
             if r.stdout.strip():
                 j = json.loads(r.stdout)
                 msgs = [str(m.get("string") or "") for m in (j.get("smartctl", {}).get("messages") or [])]

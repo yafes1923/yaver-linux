@@ -1,6 +1,6 @@
 """Closed schemas and deterministic plans. Commands are display-only until authorized."""
 from dataclasses import dataclass,asdict
-import hashlib,json,re,shlex,time,uuid
+import hashlib,json,re,shlex,shutil,time,uuid
 from pathlib import Path
 from ..security import Mode,PolicyError
 from ..memory_store import credential
@@ -274,7 +274,7 @@ def command(action,p,manager='pacman'):
  if action=='power.cancel':return ['Önce Yaver görev kimliğine ait kullanıcı zamanlayıcısını doğrula; gerçek iptal kapalı']
  if action=='disks.list':return ['/usr/bin/lsblk','--json','-o','NAME,PATH,TYPE,FSTYPE,MOUNTPOINTS,MAJ:MIN']
  if action=='disk.health' and p['device'].startswith('/dev/mmcblk'):raise PolicyError('eMMC ve SD kart SMART desteklemez; aşınma bilgisi Sistem Sağlığı ekranındadır.')
- if action=='disk.health':return ['/usr/bin/smartctl','-H','--',p['device']]
+ if action=='disk.health':return [shutil.which('smartctl',path='/usr/bin:/usr/sbin') or '/usr/bin/smartctl','-H','--',p['device']]
  if action=='snapshots.list':return ['/usr/bin/snapper','--no-dbus','-c',p['config'],'list']
  if action=='snapshot.diff':return ['/usr/bin/snapper','--no-dbus','-c',p['config'],'status',p['first']+'..'+p['second']]
  if action=='snapshot.create':return ['/usr/bin/snapper','-c',p['config'],'create']

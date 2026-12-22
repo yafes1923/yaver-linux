@@ -43,9 +43,9 @@ def _verify_trusted_root_chain(path: Path) -> None:
 
 
 def run_smart_nvme_full(*, runner=subprocess.run) -> dict[str, Any]:
-    """Read-only full SMART/NVMe inspection via `/usr/bin/smartctl -j -H -A` (serial numbers redacted)."""
-    smartctl = "/usr/bin/smartctl"
-    if not Path(smartctl).is_file():
+    """Read-only full SMART/NVMe inspection via `smartctl -j -H -A` (serial numbers redacted)."""
+    smartctl = shutil.which("smartctl", path="/usr/bin:/usr/sbin")  # fixed system folders only
+    if not smartctl:
         return {"ok": False, "error": "smartctl kurulu değil.", "devices": []}
     scan = runner([smartctl, "--scan"], capture_output=True, text=True, timeout=4.0, check=False)
     devs = [

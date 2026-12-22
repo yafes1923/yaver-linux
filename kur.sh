@@ -275,6 +275,7 @@ yaver_path_has_local_bin && ok "$YAVER_LOCAL_BIN PATH içinde" || warn "$YAVER_L
 
 info "[Önerilen] KDE Wayland, Computer Use, Ses, Uyandırma, Muhafız ve MCP/ACP"
 # Paketin adına değil getirdiği dosyaya bakılır; ad dağıtıma göre yazılır (src/yaver_linux/system_packages.py ile aynı adlar).
+indirici() { [[ -n "$(type -P "curl" "wget")" ]]; }  # yalnız varlığına bakılır, bu betik bir şey indirmez
 gst_var() { compgen -G "/usr/lib*/gstreamer-1.0/libgst$1*.so" >/dev/null || compgen -G "/usr/lib/*-linux-gnu/gstreamer-1.0/libgst$1*.so" >/dev/null; }
 ihtiyac() {  # neden, arch paketleri, debian paketleri, fedora paketleri, denetim...
   local neden="$1" arch="$2" deb="$3" fed="$4" ad; shift 4
@@ -289,7 +290,7 @@ ihtiyac "Ses dönüştürme ve medya işleme" ffmpeg ffmpeg ffmpeg-free command 
 ihtiyac "Güvenli kum havuzu yalıtımı" bubblewrap bubblewrap bubblewrap command -v bwrap
 ihtiyac "Kalıcı oturum için yalıtılmış anahtarlık erişimi" xdg-dbus-proxy xdg-dbus-proxy xdg-dbus-proxy eval 'command -v xdg-dbus-proxy || [[ -x "$ROOT/.tools/bin/xdg-dbus-proxy" ]]'
 ihtiyac "API anahtarlarını KWallet'ta saklama (secret-tool)" libsecret libsecret-tools libsecret command -v secret-tool
-ihtiyac "Sağlayıcı kurulumu için indirme aracı" curl curl curl eval 'command -v curl || command -v wget'
+ihtiyac "Sağlayıcı kurulumu için indirme aracı" 'curl' 'curl' 'curl' indirici
 command -v pactl >/dev/null 2>&1 && ok "PipeWire/PulseAudio ses denetimi (pactl)" || warn "pactl bulunamadı — ses akışı denetimi sınırlı olabilir"
 [[ -x "$ROOT/tools/yaver-bilgisayar-denetimi" ]] && ok "Computer Use köprüsü (tools/yaver-bilgisayar-denetimi)" || warn "Computer Use sarmalayıcısı eksik"
 [[ -f "$ROOT/.tools/computer-use/current" ]] && ok "Computer Use ikilisi ($(cat "$ROOT/.tools/computer-use/current"))" || info "Computer Use ikilisi yok: normal kurulum kurar; minimalde sihirbazdan eklenir"

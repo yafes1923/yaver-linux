@@ -13,6 +13,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import selectors
 import shlex
 import socket
@@ -2199,9 +2200,10 @@ class SystemOpsService:
                 return 1, "", str(exc), False
 
         if clean_target == "ram_dmi":
-            if not Path("/usr/bin/dmidecode").is_file():
+            dmidecode = shutil.which("dmidecode", path="/usr/bin:/usr/sbin")
+            if not dmidecode:
                 return {"ok": False, "verified": False, "error": "dmidecode bu sistemde kurulu değil."}
-            rc, out, err, cancelled = _run_pkexec(["/usr/bin/pkexec", "/usr/bin/dmidecode", "-t", "16", "-t", "17"])
+            rc, out, err, cancelled = _run_pkexec(["/usr/bin/pkexec", dmidecode, "-t", "16", "-t", "17"])
             if cancelled:
                 return {
                     "ok": False,
@@ -2371,13 +2373,14 @@ class SystemOpsService:
                 views = [evaluate_ssd_device(d) for d in chips]
                 return {"ok": True, "verified": any(d["smart_available"] for d in chips), "target": "smart_nvme", "drives": chips,
                         "summary": "Bu bilgisayarda SMART destekleyen disk yok; yönetici izni gerekmedi. " + " ".join(v["spoken_tr"] for v in views)}
-        if not Path("/usr/bin/smartctl").is_file():
+        smartctl = shutil.which("smartctl", path="/usr/bin:/usr/sbin")
+        if not smartctl:
             return {"ok": False, "verified": False, "error": "smartctl bu sistemde kurulu değil."}
         dev_candidates = sorted(Path("/dev").glob("nvme[0-9]n[0-9]")) or sorted(Path("/dev").glob("sd[a-z]"))
         if not dev_candidates:
             return {"ok": False, "verified": False, "error": "SMART okunacak blok disk aygıtı bulunamadı."}
         dev_path = str(dev_candidates[0])
-        rc, out, err, cancelled = _run_pkexec(["/usr/bin/pkexec", "/usr/bin/smartctl", "-H", "-A", "-j", dev_path])
+        rc, out, err, cancelled = _run_pkexec(["/usr/bin/pkexec", smartctl, "-H", "-A", "-j", dev_path])
         if cancelled:
             return {
                 "ok": False,

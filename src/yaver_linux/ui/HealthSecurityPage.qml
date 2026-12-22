@@ -1749,7 +1749,7 @@ Item {
                                         objectName: "healthOverviewMonitorSubtitle"
                                         Layout.fillWidth: true
                                         text: backend.automation.guardianEnabled
-                                            ? "Açık · Donanım sıcaklığı, SSD sağlığı ve sistem servisleri 5 dakikada bir denetleniyor."
+                                            ? "Açık · Donanım sıcaklığı, disk sağlığı ve sistem servisleri 5 dakikada bir denetleniyor."
                                             : "Kapalı · Yalnız elle başlattığınız sağlık taramaları çalışır."
                                         color: theme.muted; font.pixelSize: 12
                                         wrapMode: Text.WordWrap; textFormat: Text.PlainText

@@ -41,6 +41,7 @@ OP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{5,64}$")
 
 SERVICE_ACTIONS = frozenset({"start", "stop", "restart", "reload", "enable", "disable"})
 POWER_PROFILES = frozenset({"power-saver", "balanced", "performance"})
+SYSCTL = shutil.which("sysctl", path="/usr/bin:/usr/sbin") or "/usr/bin/sysctl"  # fixed system folders only
 DROPIN_KINDS = frozenset({"sysctl", "udev", "systemd", "modprobe"})
 
 # Critical core/session units always require R3 CRITICAL confirmation.
@@ -571,7 +572,7 @@ def apply_admin_operation(
         is_live_root = root_prefix is None or str(root_prefix) == "/"
         if is_live_root and operation.get("reload", True):
             if norm_kind == "sysctl":
-                p = runner(["/usr/bin/sysctl", "--load", str(target)], capture_output=True, text=True, timeout=10, check=False)
+                p = runner([SYSCTL, "--load", str(target)], capture_output=True, text=True, timeout=10, check=False)
                 if p.returncode != 0:
                     if existed:
                         _atomic_write_text(target, old_bytes.decode("utf-8", errors="replace"), mode=old_mode)
@@ -639,7 +640,7 @@ def apply_admin_operation(
         (op_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
         if is_live_root:
-            p = runner(["/usr/bin/sysctl", "-w", f"{key}={value}"], capture_output=True, text=True, timeout=10, check=False)
+            p = runner([SYSCTL, "-w", f"{key}={value}"], capture_output=True, text=True, timeout=10, check=False)
             if p.returncode != 0:
                 raise AdminError(f"sysctl uygulanamadı: {(p.stderr or p.stdout).strip()[:240]}")
         else:
@@ -831,7 +832,7 @@ def apply_admin_operation(
             proc_node = _resolve_under_root("/proc/sys/" + key.replace(".", "/"), root_prefix)
             is_live_root = root_prefix is None or str(root_prefix) == "/"
             if is_live_root:
-                p = runner(["/usr/bin/sysctl", "-w", f"{key}={old_val}"], capture_output=True, text=True, timeout=10, check=False)
+                p = runner([SYSCTL, "-w", f"{key}={old_val}"], capture_output=True, text=True, timeout=10, check=False)
                 if p.returncode != 0:
                     raise AdminError(f"sysctl geri alınamadı: {(p.stderr or p.stdout).strip()[:200]}")
             else:
