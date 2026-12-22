@@ -48,7 +48,8 @@ _SNAPSHOT_BODY = """
      out.push([String(w.internalId), w.pid, String(w.resourceClass || ""), String(w.resourceName || ""),
                String(w.desktopFileName || ""), String(w.caption || ""), g.x, g.y, g.width, g.height,
                w === active, !!w.minimized, !!w.hidden, !!w.waylandClient, !!w.dialog,
-               !!w.skipTaskbar, !!w.fullScreen, !!w.keepAbove, order.indexOf(w)]);
+               !!w.skipTaskbar, !!w.fullScreen, !!w.keepAbove, order.indexOf(w),
+               !w.desktops || !w.desktops.length || w.desktops.indexOf(workspace.currentDesktop) >= 0]);
    } catch (e) {}
  }
  callDBus(req.bus, req.path, req.iface, "receive", JSON.stringify([req.token, {windows: out, cursor: cur}]));
@@ -370,6 +371,7 @@ def _to_window(row: list) -> dict[str, Any] | None:
         "dialog": bool(dialog),
         "fullscreen": bool(fullscreen),
         "stacking": rest[0] if rest and type(rest[0]) is int else -1,  # higher is nearer to the user
+        "on_this_desktop": rest[1] if len(rest) > 1 else True,
         "backend": "kwin_native",
     }
 

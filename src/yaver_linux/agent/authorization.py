@@ -834,7 +834,8 @@ class AuthorizationEngine:
             from .preference_contract import looks_up_only
             backend.lookup_turn = looks_up_only(effective_query)
         if hasattr(backend, "task_request"):
-            backend.task_request(str(effective_query or ""))
+            if req.provider != "plan":  # a plan runs inside the request that made it
+                backend.task_request(mask_tokens(str(effective_query or "").strip()), cid, chat=req.provider != "automation")
         if cap == "desktop.open_url" and hasattr(req.desktop_service, "named_loopback"):
             from .local_devices import loopback_pages_named
             req.desktop_service.named_loopback = loopback_pages_named(effective_query)

@@ -54,9 +54,10 @@ class Own(unittest.TestCase):
         self.assertEqual(self.sent, [])
 
     def test_the_users_own_words_allow_it_and_other_programs_are_not_concerned(self):
-        self.b.close_tab_asked = True
+        self.b.task_request("Bu sekmeyi kapat")
         self.assertTrue(self.press()["ok"])
-        self.b.close_tab_asked = False
+        self.b.task_request("Linux ara")
+        self.assertFalse(self.press()["ok"])
         self.window["app_id"] = "org.kde.kate"
         self.assertTrue(self.press()["ok"])
 
@@ -155,6 +156,166 @@ class Withheld(unittest.TestCase):
             self.assertEqual(b._guard_input_target(app_id="brave-browser"), t.OUTSIDE_TR)
             b._switching_tab = True
             self.assertIsNone(b._guard_input_target(app_id="brave-browser"))
+
+
+class Review(unittest.TestCase):
+    """Bağımsız incelemenin bulguları. Tıklama ve adres okuma taklit edilmez: eski testler tam orada kör kalmıştı."""
+
+    def setUp(self):
+        from PySide6.QtCore import QBuffer, QIODevice
+        from PySide6.QtGui import QColor, QImage
+        self.b = b = backend_module.DesktopBackendAdapter.__new__(backend_module.DesktopBackendAdapter)
+        self.front = {"window_id": 7, "title": PAGE, "app_id": "brave-browser", "focused": True, "stacking": 2,
+                      "bounds": {"x": 1920, "y": 500, "width": 800, "height": 500}}
+        self.windows = [self.front]
+        b._last_observed_window_title, b._copy_mark, b._last_raw_frame, b._entry_kind, b._entry_click = {}, None, None, "", None
+        b._screen_allowed = b._input_allowed = b._task_context_store = None
+        b._last_mutation_mono = 0.0
+        b._lock = backend_module.threading.RLock()
+        image = QImage(1920, 1080, QImage.Format.Format_RGB32)
+        image.fill(QColor("white"))
+        out = QBuffer(); out.open(QIODevice.OpenModeFlag.WriteOnly); image.save(out, "PNG")
+        self.png = bytes(out.data())
+        b.portal_session = mock.Mock(active=True, generation=1, streams=(), locked=False)
+        b.portal_session.live_frame_seq.return_value = 0
+        b.portal_session.settled_frame.side_effect = lambda **k: (1, backend_module.time.monotonic(), self.png)
+        b.portal_session.latest_frame.side_effect = lambda **k: (1, backend_module.time.monotonic(), self.png)
+        b.portal_input = mock.Mock(active=True, _stream_size=(1920, 1080), _stream_position=(1920, 0))
+        b.portal_input.presence_marker = None
+        b.clear_raw_frame_cache = mock.Mock()
+        b.focused_window = lambda **k: {"ok": True, "window": dict(self.front)}
+        b._list_windows_raw = lambda **k: (True, [dict(w) for w in self.windows])
+        self.boxes, self.words = [], ["techolay.net/ara"]
+
+        def read(data, crop_box=None, **_):
+            self.boxes.append(crop_box)
+            return {"items": [{"text": w} for w in self.words]}
+        p = mock.patch("yaver_linux.agent.ocr.extract_text_from_png", side_effect=read)
+        p.start(); self.addCleanup(p.stop)
+        b.task_request("Techolay'da Linux ara", "s1")
+
+    def capture(self):
+        return self.b._acquire_authorized_raw_frame(fresh=True)
+
+    def pixel(self, got, x, y):
+        from PySide6.QtGui import QImage
+        return QImage.fromData(got["raw_bytes"]).pixelColor(x, y).lightness()
+
+    def click(self, x, y):
+        b, portal = self.b, self.b.portal_input
+        b.focused_target = lambda *a, **k: dict(self.front)
+        b._resolve_target_app = lambda app="": app or "brave-browser"
+        b._to_logical_xy = lambda x, y, space: (x, y)
+        b._with_after_image = lambda res, *a, **k: res
+        b._stale_target = lambda *a: ""
+
+        def dispatch(action, **_):
+            try:
+                return action(portal)
+            except backend_module.PolicyError as exc:
+                return {"ok": False, "error": str(exc)}
+        b._run_portal_input = dispatch
+        return b.portal_click(x=x, y=y, app_id="brave-browser")
+
+    def test_a_click_in_the_tab_strip_is_not_sent_and_one_in_the_page_is_known(self):
+        self.b.page_opened(7, PAGE, "techolay.net")
+        self.assertEqual(self.click(300, 520)["error"], t.STRIP_TR)
+        self.b.portal_input.click_pointer.assert_not_called()
+        self.assertTrue(self.click(300, 700)["ok"])
+        self.front["title"] = "Konu 5 - Brave"
+        self.assertTrue(self.capture()["ok"])  # followed by Yaver's own click
+        self.assertEqual(self.boxes, [])
+        self.b.task_request("Açık sekmelerimden ikincisine geç", "s1")
+        self.assertTrue(self.click(300, 520)["ok"])
+
+    def test_the_address_is_read_from_the_address_bar_alone(self):
+        self.b.page_opened(7, PAGE, "techolay.net")
+        self.front["title"] = "Sonradan gelen başlık - Brave"
+        self.assertTrue(self.capture()["ok"])
+        self.assertEqual(self.boxes, [(0, 540, 800, 72)])  # x, y, width, height on the second monitor
+        self.assertTrue(self.b._own_tab.owns(self.front))
+        self.front.update(title=CHAT, bounds={"x": 0, "y": 500, "width": 800, "height": 500})  # on the other monitor
+        self.assertEqual(self.capture()["error"], t.OUTSIDE_TR)
+        self.assertEqual(len(self.boxes), 1)  # nothing was read instead of it
+        self.front.update(bounds={"x": 1920, "y": 0, "width": 800, "height": 500})
+        self.words = ["chatgpt.com/c/1", "techolay.net/konu"]
+        self.assertEqual(self.capture()["error"], t.OUTSIDE_TR)
+
+    def test_a_window_behind_is_not_vouched_for_by_the_address_in_front(self):
+        self.b.page_opened(7, PAGE, "techolay.net")
+        behind = {**self.front, "window_id": 9, "title": CHAT, "focused": False}
+        self.b._call_mcp_json = lambda *a, **k: (True, {"window_context": dict(behind), "accessibility_tree": [{"name": "gizli"}]})
+        got = self.b.get_app_state(app_name="brave-browser", window_id=9)
+        self.assertEqual((got["error"], self.boxes), (t.OUTSIDE_TR, []))
+
+    def test_the_users_window_beside_the_task_is_painted_over(self):
+        self.b.page_opened(7, PAGE, "techolay.net")
+        self.windows.append({"window_id": 9, "title": CHAT, "app_id": "firefox", "stacking": 1,
+                             "bounds": {"x": 2500, "y": 500, "width": 800, "height": 500}})
+        got = self.capture()
+        self.assertEqual([self.pixel(got, x, 700) > 200 for x in (400, 700, 1000, 1500)], [True, True, False, True])
+        self.windows[1]["minimized"] = True
+        self.assertGreater(self.pixel(self.capture(), 1000, 700), 200)
+        self.assertNotIn(CHAT, str(self.b._veil_titles({"windows": self.windows, "summary": "• " + CHAT})))
+        self.assertIn(PAGE, str(self.b._veil_titles({"windows": self.windows, "summary": "• " + PAGE})))
+
+    def test_a_tab_that_comes_up_while_the_picture_is_taken_is_not_delivered(self):
+        self.b.page_opened(7, PAGE, "techolay.net")
+
+        def late(**k):
+            self.front["title"], self.words = CHAT, ["chatgpt.com"]
+            return 1, backend_module.time.monotonic(), self.png
+        self.b.portal_session.settled_frame.side_effect = late
+        self.assertEqual(self.capture()["error"], t.OUTSIDE_TR)
+
+    def test_the_limit_survives_other_tasks_and_a_go_on(self):
+        import threading
+        self.b.page_opened(7, PAGE, "techolay.net")
+        self.front["title"], self.words = CHAT, ["chatgpt.com"]
+        other = threading.Thread(target=lambda: self.b.task_request("Ekranda ne var, her saat bak", chat=False))
+        other.start(); other.join()
+        self.assertFalse(self.capture()["ok"])
+        self.b.task_request("Techolay'da  Linux ara\n[Takip]: Ekranda görünen konuya devam edeyim mi?", "s1")
+        self.assertFalse(self.capture()["ok"])
+        self.b.task_request("Ekranda ne var?", "s1")
+        self.assertTrue(self.capture()["ok"])
+
+    def test_reading_an_address_on_one_thread_opens_nothing_on_another(self):
+        import threading
+        self.b.page_opened(7, PAGE, "techolay.net")
+        self.b._reading_address = self.b._switching_tab = True
+        self.addCleanup(setattr, self.b, "_reading_address", False)
+        self.addCleanup(setattr, self.b, "_switching_tab", False)
+        seen = []
+        other = threading.Thread(target=lambda: seen.extend((self.b._reading_address, self.b._switching_tab, self.b._tabs_limited())))
+        other.start(); other.join()
+        self.assertEqual(seen, [False, False, True])
+
+    def test_the_accessibility_tree_of_a_browser_is_closed_and_others_are_not(self):
+        from yaver_linux.agent.interaction import AtSpiBridge
+        from yaver_linux.security import PolicyError
+        bridge = AtSpiBridge()
+        bridge.refuse_app, bridge.list_applications = self.b.browser_tree_refusal, lambda **k: [{"name": "Brave", "bus_name": ":1", "path": "/"}]
+        self.assertEqual(bridge.find_application("brave")["name"], "Brave")
+        self.b.page_opened(7, PAGE, "techolay.net")
+        with self.assertRaisesRegex(PolicyError, "Erişilebilirlik ağacı"):
+            bridge.find_application("brave")
+        self.assertIsNone(bridge.find_application("kate"))
+
+    def test_a_title_that_was_not_proven_to_be_the_page_waits_for_its_address(self):
+        self.front["title"], self.words = CHAT, ["chatgpt.com"]
+        self.b.page_opened(7, CHAT, "techolay.net", proven=False)
+        self.assertFalse(self.capture()["ok"])
+        self.assertFalse(self.b._own_tab.owns(self.front))
+
+    def test_only_looking_at_what_is_open_lifts_the_limit(self):
+        for q in ("Yeni sekmede YouTube aç", "Videoyu tam ekran yap", "Ekran parlaklığını kıs", "Techolay'ı aç, ekran görüntüsünü al"):
+            self.assertFalse(t.names_open_tabs(q), q)
+        for q in ("Ekranda ne var?", "Sekmelerimi özetle", "Öndeki sayfayı oku", "Bu sayfa ne anlatıyor", "Ekranı oku"):
+            self.assertTrue(t.names_open_tabs(q), q)
+
+    def test_sites_with_turkish_letters(self):
+        self.assertEqual(t.host_in(["örnek.com.tr/konu"]), t._site("xn--rnek-4qa.com.tr"))
 
 
 if __name__ == "__main__":

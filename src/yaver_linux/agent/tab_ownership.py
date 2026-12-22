@@ -8,25 +8,34 @@ from __future__ import annotations
 import re
 import time
 
+from .boundaries import FOLLOW_UP_MARK
+
 BROWSER_RE = re.compile(r"(?i)brave|chrom|firefox|vivaldi|opera|microsoft-edge|librewolf|zen|falkon|epiphany|konqueror|waterfox|floorp")
 _CLOSES_TAB = frozenset({"ctrl+w", "ctrl+f4"})
 _CLOSES_ALL = frozenset({"ctrl+shift+w", "alt+f4", "ctrl+q", "ctrl+shift+q"})
 _SWITCHES_RE = re.compile(r"(?:ctrl\+(?:shift\+)?(?:tab|pageup|pagedown|prior|next|pgup|pgdn|t|n)|(?:ctrl|alt)\+[0-9]|ctrl\+shift\+[ap])")
 _ASKS_RE = re.compile(
     r"(?i)\b(?:sekme|tab|pencere|sayfa|taray[ıi]c[ıi]|browser|brave|firefox|chrom|site|video|forum|hepsini|bunu|onu|a[çc]t[ıi][ğg])\w*"
-    r"[^.!?\n]{0,80}\bkapat(?!ma(?:\b|y[ıi]n|dan)|m[ıi]yor)\w*")
+    r"[^.!?\n]{0,80}\b(?:kapat(?!ma(?:\b|y[ıi]n|dan)|m[ıi]yor)|sonland[ıi]r(?!ma))\w*")
 # The user points at what is already open: then every tab may be the one that is meant.
 _NAMES_OPEN_RE = re.compile(
-    r"(?i)\bsekme|\btab(?:lar|da|daki|[ıi])?\b|\ba[çc][ıi]k\s+(?:olan\s+|duran\s+)?(?:sayfa|site|pencere|video|forum)|\b[öo]ndeki|\bekran(?!\s+kart)"
+    r"(?i)(?<!yeni )(?<!yeni bir )(?<!ayrı )(?<!ayrı bir )\bsekme|\btab(?:lar|da|daki|[ıi])?\b|\ba[çc][ıi]k\s+(?:olan\s+|duran\s+)?(?:sayfa|site|pencere|video|forum)|\b[öo]ndeki"
+    r"|(?<!tam )\bekran(?![ıi]?\s+(?:kart|parla|koru|g[öo]r[üu]nt|payla|[çc][öo]z[üu]n|boyut|kapla|kilid))"
     r"|\bbu\s+(?:sayfa|site|video|yaz[ıi])|\b(?:sayfa|site|video|forum)\w*\s+a[çc][ıi]k\b|\bbakt[ıi][ğg][ıi]m")
 _COUNT_RE = re.compile(r"^\(\d+\+?\)\s*")
-_HOST_RE = re.compile(r"(?i)^(?:https?://)?((?:[a-z0-9-]+\.)+[a-z]{2,}|localhost|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:[/?#]|$)")
+_HOST_RE = re.compile(r"(?i)^(?:https?://)?((?:[^\W_][\w-]*\.)+[^\W\d_][\w-]+|localhost|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:[/?#]|$)")
 TAB_STRIP_PX = 46  # a click this close to the top edge of a browser window may switch or close a tab
+ADDRESS_BAND = (40, 112)  # where the address stands below that edge, with or without a title bar; page text comes after it
 
 NOT_OURS_TR = ("Öndeki sekmeyi Yaver açmadı veya kimin açtığı belli değil; kapatılmadı. Kullanıcı kapatmanı istemediyse açık bırak "
                "ve görevi bitir.")
 OUTSIDE_TR = ("Önde bu göreve ait olmayan bir tarayıcı sekmesi var; içeriği okunmadı, görüntüsü alınmadı, girdi gönderilmedi. "
               "Göreve devam edeceksen sayfasını `desktop_open_url` ile aç; iş bittiyse yanıtı ver.")
+STRIP_TR = ("Orada tarayıcının sekme şeridi var; tıklama kullanıcının bir sekmesini açabilir veya kapatabilir, gönderilmedi. Yeni sayfa "
+            "için `desktop_open_url`, Yaver'in açtığı sekmeler arasında geçiş için ctrl+tab kullan.")
+TREE_TR = ("Erişilebilirlik ağacı tarayıcının bütün pencerelerini gösterir; kullanıcının sekmeleri de okunacağı için kullanılmadı. Görevin "
+           "sayfasını `desktop_capture_screen` veya `desktop_read_screen` ile oku.")
+VEILED_TR = "(göreve ait olmayan tarayıcı sekmesi)"
 CLOSED_TR = ("Yaver'in açtığı sekme kapandı (başlık değişti, doğrulandı). Şimdi önde kullanıcının kendi sayfası olabilir: istekte "
              "yoksa okuma, görüntüsünü alma; görev bittiyse yanıtı ver.")
 
@@ -56,10 +65,11 @@ class OwnTab:
     def __init__(self) -> None:
         self._at: tuple[int, str] | None = None
         self._moved = 0.0
+        self._by_input = False
 
     def opened(self, window_id, title: str) -> None:
         self._at = (window_id, str(title or "").strip()) if isinstance(window_id, int) and title else None
-        self._moved = time.monotonic()
+        self._moved, self._by_input = time.monotonic(), False
 
     def forget(self) -> None:
         self._at = None
@@ -74,14 +84,24 @@ class OwnTab:
         elif click_y is not None and (not isinstance(top, (int, float)) or click_y < top + TAB_STRIP_PX):
             self.forget()
         else:
-            self._moved = time.monotonic()
+            self._moved, self._by_input = time.monotonic(), True
 
     def seen(self, window_id, title: str) -> None:
-        """A title that changes long after Yaver's last step was changed by someone else: maybe the user went to another tab."""
+        """A title that changes long after Yaver's last step was changed by someone else: maybe the user went to another tab.
+
+        Right after opening, nothing notices the user at the keyboard yet: then the new title waits for its address."""
         title = str(title or "").strip()
         if self._at is None or window_id != self._at[0] or not title or title == self._at[1]:
             return
-        self._at = (window_id, title) if time.monotonic() - self._moved < self.SETTLE_S else None
+        if time.monotonic() - self._moved >= self.SETTLE_S:
+            self._at = None
+        elif self._by_input:
+            self._at = (window_id, title)
+
+    def confirmed(self, window_id, title: str) -> None:
+        """The address bar shows the site that was just opened, so this is the page's final title."""
+        if self._at is not None and self._at[0] == window_id and time.monotonic() - self._moved < self.SETTLE_S:
+            self._at = (window_id, str(title or "").strip())
 
     def owns(self, window: dict) -> bool:
         return self._at is not None and self._at == (window.get("window_id"), str(window.get("title") or "").strip())
@@ -92,15 +112,23 @@ def names_open_tabs(request: str) -> bool:
 
 
 def host_in(lines: list[str]) -> str:
-    """The site in a browser's address bar, from the words read there."""
-    for line in lines:
-        if m := _HOST_RE.match(re.sub(r"\s+", "", line)):
-            return _site(m.group(1))
-    return ""
+    """The site in a browser's address bar, from the words read there; "" when they name more than one."""
+    found = {_site(m.group(1)) for line in lines if (m := _HOST_RE.match(re.sub(r"\s+", "", line)))}
+    return found.pop() if len(found) == 1 else ""
 
 
 def _site(host: str) -> str:
-    return str(host or "").casefold().removeprefix("www.").removeprefix("m.")
+    host = str(host or "").casefold().removeprefix("www.").removeprefix("m.")
+    try:
+        return host.encode("idna").decode() if not host.isascii() else host
+    except UnicodeError:
+        return host
+
+
+def in_tab_strip(window: dict, y: float) -> bool:
+    """y in the same global coordinates as the window's bounds."""
+    top = (window.get("bounds") or window.get("geometry") or {}).get("y")
+    return is_browser(window) and (not isinstance(top, (int, float)) or y < top + TAB_STRIP_PX)
 
 
 def switches(key: str) -> bool:
@@ -116,24 +144,42 @@ class TaskTabs(OwnTab):
     def __init__(self) -> None:
         super().__init__()
         self._request: str | None = None
-        self._active = self._any = False
+        self._active = self._any = self.close_asked = False
         self._titles: set[tuple[int, str]] = set()
         self._sites: set[str] = set()
 
     def begin(self, request: str) -> None:
+        # What is said while the task runs, or a "go on", is added to its text: still the same task, with the same limits.
+        request = " ".join(str(request or "").split(FOLLOW_UP_MARK.strip())[0].split())[:1500]
         if request != self._request:
-            self._request, self._active, self._any = request, False, names_open_tabs(request)
+            self._request, self._active = request, False
+            self._any, self.close_asked = names_open_tabs(request), asks_to_close(request)
             self._titles.clear()
             self._sites.clear()
 
-    def page_opened(self, window_id, title: str, host: str) -> None:
+    @property
+    def names_open(self) -> bool:
+        return self._any
+
+    @property
+    def limits(self) -> bool:
+        return self._active and not self._any
+
+    def page_opened(self, window_id, title: str, host: str, *, proven: bool = True) -> None:
+        """proven: this very title came with the page. Otherwise it may be the user's tab, and its address decides."""
         self.opened(window_id, title)
         self._active = True
         self._sites.add(_site(host))
-        self._note()
+        if proven:
+            self._note()
+        elif self._at is not None:
+            self._at = (window_id, "")
+
+    def knows(self, window: dict) -> bool:
+        return (window.get("window_id"), _COUNT_RE.sub("", str(window.get("title") or "").strip())) in self._titles
 
     def _note(self) -> None:
-        if self._at is not None:
+        if self._at is not None and self._at[1]:
             self._titles.add((self._at[0], _COUNT_RE.sub("", self._at[1])))
 
     def seen(self, window_id, title: str) -> None:
@@ -142,12 +188,10 @@ class TaskTabs(OwnTab):
 
     def outside(self, window: dict, read_address) -> bool:
         """read_address: gives the words of the window's address bar, read on this computer only."""
-        if not self._active or self._any or not is_browser(window):
+        if not self.limits or not is_browser(window) or self.knows(window):
             return False
-        at = (window.get("window_id"), _COUNT_RE.sub("", str(window.get("title") or "").strip()))
-        if at in self._titles:
-            return False
-        if host_in(read_address()) in self._sites:
-            self._titles.add(at)
-            return False
-        return True
+        if host_in(read_address()) not in self._sites:
+            return True
+        self.confirmed(window.get("window_id"), window.get("title"))
+        self._titles.add((window.get("window_id"), _COUNT_RE.sub("", str(window.get("title") or "").strip())))
+        return False

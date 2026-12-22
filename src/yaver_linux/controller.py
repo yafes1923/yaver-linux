@@ -2206,6 +2206,10 @@ class Controller(QObject):
                     )
                     self._deliver_model(outgoing + note, context, include_live=include_live, workspace_root=workspace_root, _skip_auto_capture=True)
                     return
+                from .agent.authorization import is_continuation_instruction
+                if is_continuation_instruction(self._turn_query) and self._agent.desktop_backend.withheld_until_read(focused_win):
+                    self._deliver_model(outgoing, context, include_live=include_live, workspace_root=workspace_root, _skip_auto_capture=True)
+                    return
         except Exception:
             focused_win = {}
         # Fast path: grab the immediately available timestamped frame from the continuous local PipeWire stream (~10-20ms!)

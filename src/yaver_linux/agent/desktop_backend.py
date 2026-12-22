@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import hashlib
 import json
+import math
 import os
 import re
 from contextlib import contextmanager, nullcontext
@@ -128,6 +129,7 @@ def _without_protected_accessibility_nodes(value):
     return value
 
 
+_HERE = threading.local()  # what this thread is doing: the task it serves, reading an address, switching tabs
 _PRESS_ACTIONS = ("click", "press", "activate", "invoke", "jump", "toggle")
 
 _ROLE_WORD_RE = re.compile(
@@ -471,23 +473,108 @@ class DesktopBackendAdapter:
             if self._own_tab is not None:
                 self._own_tab.seen(wid, title)
 
-    _own_tab = None  # TaskTabs, from the first request that is authorized
-    _switching_tab = _reading_address = False
-    close_tab_asked = False  # the user's current request asks for closing; set where the call is authorized
+    # Each conversation, and the automations together, has its own TaskTabs. Tools run on several threads at once, so which
+    # task a thread serves and what it is in the middle of are kept per thread (see _HERE).
+    _tasks: dict | None = None
+    _chat_task = ""
+    _switching_tab = property(lambda self: getattr(_HERE, "switching", False), lambda self, on: setattr(_HERE, "switching", on))
+    _reading_address = property(lambda self: getattr(_HERE, "reading", False), lambda self, on: setattr(_HERE, "reading", on))
 
-    def task_request(self, request: str) -> None:
+    @property
+    def _own_tab(self):
+        tasks = self._tasks or {}
+        return tasks.get(getattr(_HERE, "task", None)) or tasks.get(self._chat_task)
+
+    @property
+    def close_tab_asked(self) -> bool:
+        return self._own_tab is not None and self._own_tab.close_asked
+
+    def task_request(self, request: str, conversation: str = "", *, chat: bool = True) -> None:
         """The user's words the coming calls serve; a new request starts with no tabs of its own."""
-        from .tab_ownership import TaskTabs, asks_to_close
-        if self._own_tab is None:
-            self._own_tab = TaskTabs()
-        self._own_tab.begin(request)
-        self.close_tab_asked = asks_to_close(request)
-
-    def page_opened(self, window_id, title: str, host: str = "") -> None:
         from .tab_ownership import TaskTabs
+        tasks = self._tasks = dict(self._tasks or {})
+        _HERE.task = conversation if chat else "\0otomasyon"
+        if chat:
+            self._chat_task = conversation
+        tasks[_HERE.task] = own = tasks.pop(_HERE.task, None) or TaskTabs()
+        while len(tasks) > 8:
+            tasks.pop(next(iter(tasks)))
+        own.begin(request)
+
+    def page_opened(self, window_id, title: str, host: str = "", *, proven: bool = True) -> None:
         if self._own_tab is None:
-            self._own_tab = TaskTabs()
-        self._own_tab.page_opened(window_id, title, host)
+            self.task_request("", self._chat_task)
+        self._own_tab.page_opened(window_id, title, host, proven=proven)
+
+    def _tabs_limited(self) -> bool:
+        return self._own_tab is not None and self._own_tab.limits and not self._reading_address
+
+    def withheld_until_read(self, window: dict[str, Any]) -> bool:
+        """"Go on" with a tab in front that is not known to be the task's: no picture goes along; the tools check its address."""
+        from .tab_ownership import is_browser
+        return self._tabs_limited() and is_browser(window) and not self._own_tab.knows(window)
+
+    def browser_tree_refusal(self, app: str) -> str:
+        """A browser's accessibility tree holds every window of it, so it is not read while a task is limited to its own tabs."""
+        from .tab_ownership import BROWSER_RE, TREE_TR
+        return TREE_TR if self._tabs_limited() and BROWSER_RE.search(str(app or "")) else ""
+
+    def _veil_titles(self, result: dict[str, Any]) -> dict[str, Any]:
+        """The answer the model gets, without the titles of tabs that are not the task's."""
+        from .tab_ownership import VEILED_TR, is_browser
+        if not self._tabs_limited():
+            return result
+        text, own = json.dumps(result, ensure_ascii=False), self._own_tab
+        for w in [*(result.get("windows") or []), result.get("window"), result.get("window_under_cursor")]:
+            title = str(w.get("title") or "") if isinstance(w, dict) else ""
+            if title and is_browser(w) and not own.knows(w):
+                text = text.replace(json.dumps(title, ensure_ascii=False)[1:-1], VEILED_TR)
+        return json.loads(text)
+
+    def _without_outside_windows(self, raw: bytes, logical_size, monitor_pos, front: dict[str, Any]) -> bytes | None:
+        """The picture with the user's browser windows beside the task painted over; None when they cannot be told apart."""
+        from .tab_ownership import is_browser
+        listed, windows = self._list_windows_raw()
+        if not listed:
+            return None
+        seen = sorted((w for w in windows if not (w.get("minimized") or w.get("hidden") or w.get("kwin_hidden"))
+                       and w.get("on_this_desktop", True) and isinstance(w.get("bounds"), dict)), key=lambda w: w.get("stacking", -1))
+        from PySide6.QtCore import QBuffer, QIODevice, QRect
+        from PySide6.QtGui import QImage, QPainter, QRegion
+        cover = QRegion()
+        for w in seen:  # from the back to the front: what stands over a hidden window stays visible
+            b = QRect(*(int(w["bounds"].get(k) or 0) for k in ("x", "y", "width", "height")))
+            foreign = is_browser(w) and w.get("window_id") != front.get("window_id") and not self._own_tab.knows(w)
+            cover = cover.united(QRegion(b)) if foreign else cover.subtracted(QRegion(b))
+        if front.get("window_id") and isinstance(front.get("bounds"), dict):
+            cover = cover.subtracted(QRegion(QRect(*(int(front["bounds"].get(k) or 0) for k in ("x", "y", "width", "height")))))
+        size = logical_size or (0, 0)
+        cover = cover.intersected(QRegion(QRect(*monitor_pos, *size))) if logical_size else cover
+        if cover.isEmpty():
+            return raw
+        image = QImage.fromData(raw)
+        if image.isNull() or not logical_size:
+            return None
+        kx, ky = image.width() / size[0], image.height() / size[1]
+        painter = QPainter(image)
+        for r in cover:
+            painter.fillRect(int((r.x() - monitor_pos[0]) * kx), int((r.y() - monitor_pos[1]) * ky),
+                             math.ceil(r.width() * kx) + 1, math.ceil(r.height() * ky) + 1, 0xFF606060)
+        painter.end()
+        out = QBuffer()
+        out.open(QIODevice.OpenModeFlag.WriteOnly)
+        image.save(out, "PNG" if raw.startswith(b"\x89PNG") else "JPG", -1 if raw.startswith(b"\x89PNG") else 90)
+        return bytes(out.data())
+
+    def _outside_now(self, raw: bytes, logical_size, monitor_pos, *, cancel_event=None) -> bytes | None:
+        """Asked after a picture was taken: the tab in front may have changed while waiting for it. None: do not use it."""
+        if not self._tabs_limited():
+            return raw
+        now = self.focused_window(cancel_event=cancel_event, fresh=True) or {}
+        front = now.get("window") if now.get("ok") else None
+        if not isinstance(front, dict) or self._outside_task(front):
+            return None
+        return self._without_outside_windows(raw, logical_size, monitor_pos or (0, 0), front)
 
     def _outside_task(self, window: dict[str, Any] | None) -> bool:
         """The front window shows a browser tab that is not part of the running request (see tab_ownership)."""
@@ -500,25 +587,46 @@ class DesktopBackendAdapter:
         return tabs.outside(window, lambda: self._address_words(window))
 
     def _address_words(self, window: dict[str, Any]) -> list[str]:
+        """Only for the window in front: behind it the same place of the screen shows another window's address."""
         from .ocr import extract_text_from_png
-        bounds, top = window.get("bounds") or window.get("geometry") or {}, (getattr(self.portal_session, "_stream_position", None) or (0, 0))
+        from .tab_ownership import ADDRESS_BAND
+
+        def front():
+            now = self.focused_window(fresh=True) or {}
+            w = now.get("window") if now.get("ok") else None
+            same = isinstance(w, dict) and (w.get("window_id"), w.get("title")) == (window.get("window_id"), window.get("title"))
+            return w if same and not w.get("fullscreen") else None
         self._reading_address = True
         try:
-            frame = self._acquire_authorized_raw_frame(fresh=True)
-            if not frame.get("ok"):
+            live = front()
+            frame = self._acquire_authorized_raw_frame(fresh=True) if live else {}
+            if not frame.get("ok") or front() is None:
                 return []
+            bounds, top = live.get("bounds") or live.get("geometry"), frame["monitor_pos"]
             from PySide6.QtGui import QImage
             image, size = QImage.fromData(frame["raw_bytes"]), frame.get("logical_size")
             k = image.width() / size[0] if size else 1.0
-            box = [int((bounds["x"] - top[0]) * k), int((bounds["y"] - top[1]) * k),
-                   int((bounds["x"] - top[0] + bounds["width"]) * k), int((bounds["y"] - top[1] + 110) * k)]
-            box = [max(0, box[0]), max(0, box[1]), min(image.width(), box[2]), min(image.height(), box[3])]
-            found = extract_text_from_png(frame["raw_bytes"], crop_box=box, return_details=True)
+            left, right = (bounds["x"] - top[0]) * k, (bounds["x"] - top[0] + bounds["width"]) * k
+            upper, lower = ((bounds["y"] - top[1] + n) * k for n in ADDRESS_BAND)
+            left, upper, right, lower = max(0, int(left)), max(0, int(upper)), min(image.width(), int(right)), min(image.height(), int(lower))
+            if right - left < 40 or lower - upper < 10:
+                return []  # the reader takes the whole picture when it is given an empty box
+            found = extract_text_from_png(frame["raw_bytes"], crop_box=(left, upper, right - left, lower - upper), return_details=True)
             return [str(i.get("text") or "") for i in (found.get("items") or [])]
         except Exception:
             return []  # not proven to belong to the task
         finally:
             self._reading_address = False
+
+    def _note_click(self, window: dict[str, Any], y: float) -> None:
+        """Right before a press at this height (global): it may not reach the user's tabs, and the tab's owner is kept up to date."""
+        from .tab_ownership import STRIP_TR, in_tab_strip
+        own = self._own_tab
+        if own is None:
+            return
+        if in_tab_strip(window, y) and not own.close_asked and not own.names_open:
+            raise PolicyError(STRIP_TR)
+        own.acted(window, click_y=y)
 
     def _closes_someone_elses_tab(self, key: str, app: str, window_id: int | None) -> str:
         from .tab_ownership import NOT_OURS_TR, closes, is_browser
@@ -1294,6 +1402,8 @@ class DesktopBackendAdapter:
                     win_info = data.get("window_context") or data.get("window")
                     has_tree = bool(data.get("accessibility_tree") or data.get("accessibility_tree_raw_count"))
             has_accessibility = not data.get("accessibility_error") and has_tree
+            if not isinstance(win_info, dict) and (refusal := self.browser_tree_refusal(app_name)):
+                return {"ok": False, "verified": True, "outside_task": True, "error": refusal, "summary": refusal}
             if isinstance(win_info, dict):
                 from ..safety_constitution import is_sensitive_or_financial_window
                 protected, _ = is_sensitive_or_financial_window(
@@ -1308,6 +1418,8 @@ class DesktopBackendAdapter:
             if ok and has_accessibility:
                 data = _without_protected_accessibility_nodes(data)
                 self._remember_elements(str(data.get("snapshot_id") or ""), data.get("accessibility_tree"))
+                if isinstance(win_info, dict):
+                    self._tree_of = {**dict(list(self._tree_of.items())[-8:]), str(data.get("snapshot_id") or ""): dict(win_info)}
                 txt = json.dumps({k: v for k, v in data.items() if k != "_image_data_url"}, ensure_ascii=False)[:6000]
                 wrapped = UntrustedContent.wrap(TrustBoundary.SCREEN_CONTENT, txt, origin_label="desktop:get_app_state", max_chars=6000)
                 return {
@@ -1356,7 +1468,7 @@ class DesktopBackendAdapter:
         if window_only:
             window = window_only["state"]["window"]
             native_app_name = str(window.get("app_id") or window.get("wm_class") or app_name)
-        if self.atspi_bridge is not None and native_app_name:
+        if self.atspi_bridge is not None and native_app_name and not self.browser_tree_refusal(native_app_name):
             try:
                 app_ref = self.atspi_bridge.find_application(native_app_name, cancel_event=cancel_event)
                 if app_ref is not None:
@@ -1500,6 +1612,9 @@ class DesktopBackendAdapter:
         sid = str(snapshot_id or "").strip()
         if not sid:
             return {"ok": False, "verified": False, "error": "snapshot_id gerekli."}
+        if self._tabs_limited() and sid in self._tree_of and self._outside_task(self._tree_of[sid]):
+            from .tab_ownership import OUTSIDE_TR
+            return {"ok": False, "verified": True, "outside_task": True, "error": OUTSIDE_TR, "summary": OUTSIDE_TR}
         args: dict[str, Any] = {
             "snapshot_id": sid,
             "interactive_only": bool(interactive_only),
@@ -1766,6 +1881,10 @@ class DesktopBackendAdapter:
                 if not self._switching_tab and self._outside_task(w):
                     from .tab_ownership import OUTSIDE_TR
                     return OUTSIDE_TR
+                if semantic and self._tabs_limited():
+                    from .tab_ownership import BROWSER_RE, OUTSIDE_TR, is_browser
+                    if BROWSER_RE.search(low_app) and not is_browser(w):
+                        return OUTSIDE_TR  # the element is in a browser window behind; whose tab it shows is not known
                 focused_app = w_app or low_app
             else:
                 focused_app = ""
@@ -1994,6 +2113,10 @@ class DesktopBackendAdapter:
         # Refuse capture when a password manager, auth dialog, or payment window is focused
         from ..safety_constitution import is_sensitive_or_financial_window
         fw = self.focused_window(cancel_event=cancel_event, fresh=True)
+        if self._tabs_limited() and not (fw.get("ok") and isinstance(fw.get("window"), dict)):
+            from .tab_ownership import OUTSIDE_TR
+            return {"ok": False, "verified": False, "screen_verified": False, "is_stale": False, "captured_at": None, "frame_age_s": None,
+                    "error": "Öndeki pencere okunamadı.", "summary": "Öndeki pencere okunamadı; ekran görüntüsü alınmadı."}
         if fw.get("ok") and isinstance(fw.get("window"), dict):
             w = fw["window"]
             is_sens, sens_cat = is_sensitive_or_financial_window(
@@ -2255,6 +2378,11 @@ class DesktopBackendAdapter:
             if mon_pos is None and isinstance(props.get("position"), (list, tuple)) and len(props["position"]) == 2:
                 mon_pos = (int(props["position"][0]), int(props["position"][1]))
         focused_info = fw.get("window") if (fw.get("ok") and isinstance(fw.get("window"), dict)) else {}
+        if raw_img is not None and (raw_img := self._outside_now(raw_img, log_size, mon_pos, cancel_event=cancel_event)) is None:
+            from .tab_ownership import OUTSIDE_TR
+            self.clear_raw_frame_cache()
+            return {"ok": False, "verified": True, "screen_verified": False, "is_stale": False, "captured_at": None, "frame_age_s": None,
+                    "outside_task": True, "safe_alternatives": ["desktop.open_url"], "error": OUTSIDE_TR, "summary": OUTSIDE_TR}
         return {
             "ok": True,
             "raw_bytes": raw_img,
@@ -4394,6 +4522,7 @@ class DesktopBackendAdapter:
         except Exception:
             pass
 
+    _tree_of: dict = {}  # window each reading of controls came from
     _look = _shown = None
     _text_given = _last_capture_mono = 0.0
     _refused_point = (0, 0, 0.0)
@@ -4416,6 +4545,8 @@ class DesktopBackendAdapter:
         if look is None:
             return ""
         frame = self._acquire_authorized_raw_frame(fresh=True)
+        if frame.get("outside_task"):
+            return str(frame["error"])
         image = QImage.fromData(frame["raw_bytes"]) if frame.get("ok") else QImage()
         if image.isNull():
             return "Tıklamadan önce ekran okunamadı; tıklanmadı." if aimed else ""
@@ -4781,6 +4912,11 @@ class DesktopBackendAdapter:
 
         if not still_authorized():
             return {"ok": False, "verified": False, "summary": "Paylaşım değişti veya izleme durduruldu."}
+        if latest_raw is not None:
+            latest_raw = self._outside_now(latest_raw, log_size, mon_pos, cancel_event=cancel_event)
+            if latest_raw is None:
+                from .tab_ownership import OUTSIDE_TR
+                return {"ok": False, "verified": True, "changed": changed, "outside_task": True, "error": OUTSIDE_TR, "summary": OUTSIDE_TR}
         elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
         changed_region: dict[str, Any] = {"changed": changed}
         out_img_url = ""
@@ -5002,6 +5138,7 @@ class DesktopBackendAdapter:
                     raise PolicyError(
                         "Tıklama öncesi pencere odağı veya konumu değişti; yanlış pencereye tıklanması engellendi."
                     )
+                self._note_click(live_win, ly + (getattr(portal, "_stream_position", None) or (0, 0))[1])
                 portal.click_pointer(
                     button, target_app=eff_app, window_id=target_wid, point=(lx, ly), verified_window=live_win,
                     **({"settle": False} if fast_single else {}),
@@ -5082,9 +5219,6 @@ class DesktopBackendAdapter:
             click, app_id=eff_app, window_id=window_id, cancel_event=cancel_event, coordinates=True,
             expected_epoch=expected_observation_epoch, expected_fingerprint=expected_window_fingerprint, precheck=moved_on,
         )
-        if self._own_tab is not None and isinstance(res, dict) and res.get("ok"):
-            top = getattr(self.portal_session, "_stream_position", None) or (0, 0)
-            self._own_tab.acted(res.get("target_window") or {}, click_y=y + top[1])
         return self._with_after_image(res, capture_after, settle_s=0.25, cancel_event=cancel_event)
 
     def portal_hover(
@@ -6246,6 +6380,8 @@ class DesktopBackendAdapter:
             # Toolkits (Qt, GTK, Chromium HTML5 drag-and-drop) start a drag only after motion past a
             # threshold while pressed, and accept the drop only after the pointer hovers the target.
             # A press -> single jump -> release never starts the drag, so move in small timed steps.
+            if self._own_tab is not None:
+                self._note_click(self.focused_target(eff_app, fresh=True) or {}, start_y + (getattr(portal, "_stream_position", None) or (0, 0))[1])
             portal.move_pointer_absolute(start_x, start_y, target_app=eff_app)
             portal.set_pointer_button("left", True, target_app=eff_app)
             try:
@@ -6804,7 +6940,7 @@ class DesktopBackendAdapter:
                 read_only=True,
                 idempotent=True,
                 input_schema={"type": "object", "properties": {}, "additionalProperties": False},
-                handler=lambda p, ctx, h: self.focused_window(cancel_event=h.cancel_event),
+                handler=lambda p, ctx, h: self._veil_titles(self.focused_window(cancel_event=h.cancel_event)),
                 source="desktop_backend",
             ),
             CapabilitySpec(
@@ -6820,7 +6956,7 @@ class DesktopBackendAdapter:
                     "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 40}},
                     "additionalProperties": False,
                 },
-                handler=lambda p, ctx, h: self.list_windows(limit=int(p.get("limit", 25)), cancel_event=h.cancel_event),
+                handler=lambda p, ctx, h: self._veil_titles(self.list_windows(limit=int(p.get("limit", 25)), cancel_event=h.cancel_event)),
                 source="desktop_backend",
             ),
             CapabilitySpec(

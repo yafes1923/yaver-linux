@@ -168,6 +168,8 @@ class SemanticRef:
 class AtSpiBridge:
     """High-speed thread-local QtDBus AT-SPI accessibility bridge (~0.2 ms per D-Bus call)."""
 
+    refuse_app = None  # app name -> why its tree must not be read or pressed now, or ""
+
     def __init__(self) -> None:
         self._local = threading.local()
         self._addr_cache: str = ""
@@ -340,6 +342,8 @@ class AtSpiBridge:
 
     def find_application(self, app_query: str, *, cancel_event=None) -> dict[str, str] | None:
         self._check_not_auth_app(app_query)
+        if self.refuse_app is not None and (why := self.refuse_app(app_query)):
+            raise PolicyError(why)
         q = _tr_norm(app_query)
         # Strip reverse-DNS desktop IDs (e.g. "org.kde.kcalc.desktop" -> "kcalc", "org.kde.kwrite" -> "kwrite")
         q_clean = re.sub(r"\.desktop$", "", q)
@@ -539,6 +543,9 @@ class AtSpiBridge:
             ref = self._ref_store.get(ref_id)
         if ref is None:
             return False, None, f"Referans bulunamadı ({ref_id}); önce güncel arayüz taraması (snapshot) alınmalı."
+        if self.refuse_app is not None and (why := self.refuse_app(next(
+                (a["name"] for a in self.list_applications() if a.get("bus_name") == ref.element.bus_name), "brave"))):
+            return False, ref, why
         live_role = self._get_role(ref.element.bus_name, ref.element.path)
         live_name = str(self._get_prop(ref.element.bus_name, ref.element.path, "org.a11y.atspi.Accessible", "Name") or "")
         if not live_role:

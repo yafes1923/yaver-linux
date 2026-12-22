@@ -112,6 +112,7 @@ class AgentService(QObject):
             portal_session=portal_session,
             portal_input=self.portal_input,
         )
+        self.interaction.atspi.refuse_app = lambda app: self.desktop_backend.browser_tree_refusal(app)
         self.desktop_backend = DesktopBackendAdapter(
             atspi_bridge=self.interaction.atspi,
             window_bridge=window_bridge,

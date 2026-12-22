@@ -1252,6 +1252,10 @@ class DesktopControlService:
         target = json.loads(resolved_res["target"])
         name = target.get("name") or target["id"]
         prog_name = Path(target["program"]).name.casefold()
+        from .tab_ownership import BROWSER_RE, NOT_OURS_TR
+        if (BROWSER_RE.search(prog_name) and getattr(self.desktop_backend, "_own_tab", None) is not None
+                and not self.desktop_backend.close_tab_asked):  # it takes all of the user's tabs along
+            return {"ok": False, "verified": True, "blocked_by_policy": True, "error": NOT_OURS_TR, "summary": NOT_OURS_TR}
         protected = frozenset({
             "kwin_wayland", "plasmashell", "sddm", "systemd", "dbus-daemon", "dbus-broker",
             "jarvis", "python", "python3",
@@ -1958,6 +1962,7 @@ class DesktopControlService:
                     title_hints.append(tok.casefold())
                     break
         matching_title = ""
+        matching_key = ()
         matching_window: dict[str, Any] = {}
         window_verified = False
         loading: set[Any] = set()
@@ -1998,7 +2003,7 @@ class DesktopControlService:
                     # (2026-12-22: "opened" after 0.2 s with the old tab's title, and typing was refused afterwards).
                     already = w_key in before_wins and w_id not in loading and time.monotonic() - started < 1.5
                     if any(h in t_low for h in title_hints) and not already:
-                        matching_title = title
+                        matching_title, matching_key = title, w_key
                         matching_window = {
                             "app_id": str(window.get("app_id") or window.get("wm_class") or ""),
                             "pid": int(window.get("pid") or 0),
@@ -2016,7 +2021,7 @@ class DesktopControlService:
                     # Without this every page that does not name its site in the title waited out the full deadline.
                     ours = target is not None or _BROWSER_APP_RE.search(w_key[0])
                     if title and ours and (w_key not in before_wins or (w_id in loading and not blank)):
-                        matching_title = title
+                        matching_title, matching_key = title, w_key
                         matching_window = {
                             "app_id": str(window.get("app_id") or window.get("wm_class") or ""),
                             "pid": int(window.get("pid") or 0),
@@ -2050,7 +2055,10 @@ class DesktopControlService:
         if hasattr(self.desktop_backend, "page_opened"):  # not proven to be in front: no tab counts as Yaver's
             self.desktop_backend.page_opened(
                 matching_window.get("window_id") if window_verified and fg_info.get("focus_verified") else None,
-                matching_title, parsed.netloc.rpartition("@")[2].partition(":")[0])
+                matching_title, parsed.netloc.rpartition("@")[2].partition(":")[0],
+                # A title that was already there, or that changed in some window meanwhile, may be the user's own tab.
+                proven=matching_window.get("window_id") in loading or (
+                    matching_key not in before_wins and any(h in matching_title.casefold() for h in title_hints)))
         return {
             "ok": True,
             "verified": bool(window_verified),
@@ -2316,10 +2324,10 @@ class DesktopControlService:
                     "additionalProperties": False,
                 },
                 handler=lambda p, ctx, h: (
-                    self.desktop_backend.get_cursor_context(
+                    self.desktop_backend._veil_titles(self.desktop_backend.get_cursor_context(
                         include_crop=bool(p.get("include_crop", True)),
                         cancel_event=h.cancel_event,
-                    )
+                    ))
                     if self.desktop_backend is not None
                     else {
                         "ok": False,
