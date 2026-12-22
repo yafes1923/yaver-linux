@@ -555,6 +555,20 @@ class AuthorizationEngine:
             )
             return scope
 
+    def add_instruction(self, conversation_id: str, text: str, *, mode: Mode) -> bool:
+        """What the user typed while the task runs belongs to that task: its limits count from the next step on.
+
+        It adds prohibitions and history, never a permission domain."""
+        q = mask_tokens(str(text or "").strip())
+        with self._lock:
+            scope = self.active_scope(conversation_id, mode=mode)
+            if scope is None or not q:
+                return False
+            scope.instruction_text = f"{scope.instruction_text[:MAX_INSTRUCTION - 700]}{FOLLOW_UP_MARK}{q[:600]}"
+            scope.prohibitions = tuple(dict.fromkeys((*scope.prohibitions, *self._derive_domains_and_prohibitions(q)[1])))
+            self.store.save_scope(scope)
+            return True
+
     def active_scope(self, conversation_id: str, *, mode: Mode) -> TaskAuthorizationScope | None:
         """Aktif, süresi dolmamış ve iptal edilmemiş görev yetkisini bellekte veya SQLite'tan döndürür."""
         cid = str(conversation_id or "").strip()

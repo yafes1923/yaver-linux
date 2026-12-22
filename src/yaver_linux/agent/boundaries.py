@@ -111,8 +111,10 @@ def _outside_named_targets(instruction: str, paths: list[Path]) -> bool:
     """The owner said to leave the other files alone and named the ones that count; this call touches another one."""
     from .authorization import _extract_file_target_hints
 
-    last = instruction.split(FOLLOW_UP_MARK)[-1]
-    hints = _extract_file_target_hints(last) if _OTHERS_RE.search(last) else ()
+    parts = instruction.split(FOLLOW_UP_MARK)
+    limits = [i for i, part in enumerate(parts) if _OTHERS_RE.search(part)]
+    # A later sentence about something else keeps the limit; a file it names is one that counts too.
+    hints = [h for part in parts[limits[-1]:] for h in _extract_file_target_hints(part)] if limits else []
     return bool(hints) and any(not any(h in p.name.casefold() for h in hints) for p in paths)
 
 
@@ -222,7 +224,9 @@ def _transfer_boundary(path: str, now: str, whole: str, files: Any, root: str, c
     name = Path(path).name.casefold()
     if name and name in now.casefold() and _UPLOAD_REQUEST_RE.search(now):
         return None
-    if _SHARED_WORK_RE.search(whole) and _picture_from_named_folder(path, now, root):
+    # The folder may also have been named while the task was running; a "do not use them" anywhere in the task wins.
+    if _SHARED_WORK_RE.search(whole) and not _NO_PICTURES_RE.search(whole) and any(
+            _picture_from_named_folder(path, said, root) for said in (now, *whole.split(FOLLOW_UP_MARK)[1:])):
         return None
     return Boundary("data_transfer", f"{Path(path).name or 'Dosya'} senin dosyan olabilir ve internete yüklenecek; onayın gerekiyor.")
 

@@ -36,6 +36,42 @@ class NamedFolderTests(unittest.TestCase):
                 self.assertIn(self.boundary(now, path).kind, ("data_transfer", "user_prohibited"))
 
 
+class InstructionDuringTheTaskTests(unittest.TestCase):
+    """2026-12-22: "docs/screenshots klasöründen bir görsel de ekle", typed while the task ran, still brought a card."""
+
+    def setUp(self):
+        from yaver_linux.agent.authorization import AuthorizationEngine
+        from yaver_linux.security import Mode
+
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root, self.mode = Path(folder.name).resolve(), Mode.ROOT
+        self.engine = AuthorizationEngine(db_path=self.root / "a.sqlite3")
+        self.first = "Forum taslağına Kurulum bölümü ekle"
+        self.engine.begin_task_scope(conversation_id="c", user_query=self.first, mode=self.mode, is_followup=False)
+
+    def say(self, text):
+        self.assertTrue(self.engine.add_instruction("c", text, mode=self.mode))
+        return self.engine.active_scope("c", mode=self.mode).instruction_text
+
+    def paste(self, whole):
+        return _transfer_boundary(str(self.root / "x/docs/screenshots/a.png"), self.first, whole, None, "", "c")
+
+    def test_folder_named_during_the_task_counts_and_a_later_no_wins(self):
+        self.assertIsNotNone(self.paste(self.first))
+        self.assertIsNone(self.paste(self.say("docs/screenshots klasöründen bir görsel de ekle")))
+        self.assertIsNotNone(self.paste(self.say("vazgeçtim, o görselleri kullanma")))
+
+    def test_a_limit_given_during_the_task_holds_and_an_old_one_is_not_forgotten(self):
+        from yaver_linux.agent.boundaries import _EDIT_FORBIDDEN_RE, _EDIT_INTENT_RE, _forbidden, _outside_named_targets
+
+        whole = self.say("mevcut dosyaları değiştirme")
+        self.assertTrue(_forbidden(whole, _EDIT_FORBIDDEN_RE, _EDIT_INTENT_RE))
+        only = "a.txt dosyasını düzenle, diğer dosyalara dokunma\n[Takip]: başlığı kısalt"
+        self.assertTrue(_outside_named_targets(only, [Path("b.txt")]))
+        self.assertFalse(_outside_named_targets(only + "\n[Takip]: b.txt dosyasını da düzenle", [Path("b.txt")]))
+
+
 class PictureOnScreenTests(unittest.TestCase):
     def page(self, name="", width=320):
         page = Image.open(SHOTS / "overview-light.png").convert("RGB").resize((900, 1000))
