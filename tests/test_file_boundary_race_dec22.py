@@ -48,6 +48,19 @@ class SwapAfterCheckTests(unittest.TestCase):
     def _outside_untouched(self):
         self.assertEqual({p.name: p.read_text() for p in self.outside.iterdir()}, {"a.txt": "GIZLI-SENTETIK"})
 
+    def test_copying_a_file_onto_its_other_name_does_not_empty_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            (home / "a.txt").write_text("sentetik")
+            os.link(home / "a.txt", home / "b.txt")
+            service = FileOperationService(home, allow_gio_trash=False, state_dir=home / ".durum")
+            with self.assertRaises(PolicyError):
+                service.copy_file("a.txt", "b.txt", overwrite=True)
+            self.assertEqual((home / "a.txt").read_text(), "sentetik")
+            (home / "c.txt").write_text("eski ve daha uzun bir metin")
+            self.assertTrue(service.copy_file("a.txt", "c.txt", overwrite=True)["verified"])
+            self.assertEqual((home / "c.txt").read_text(), "sentetik")
+
     def test_read(self):
         for swap in (self._folder_becomes_link, self._file_becomes_link):
             self.setUp()

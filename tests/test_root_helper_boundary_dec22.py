@@ -151,12 +151,50 @@ class SetupHelperTests(unittest.TestCase):
             self.mod.collect_stage(str(stage), os.getuid() + 1, repo)
 
     def test_update_argv_is_constant_and_signature_level_is_enforced(self):
-        calls = []
-        with mock.patch.object(self.mod, "check_helper_repository") as chk, mock.patch.object(self.mod, "_snapshot", return_value=""):
-            self.mod.update_helpers(run=lambda argv, **_: calls.append(argv) or _completed())
-        chk.assert_called_once()
+        calls = self.update("0.4.0-1", "0.5.0-1", "1")
         self.assertTrue(all(FIXED.fullmatch(a[0]) for a in calls), calls)
-        self.assertEqual(calls[0][-1], "yaver-linux-helpers")
+        self.assertEqual([a[-1] for a in calls if a[1] == "-S"], ["yaver-local/yaver-linux-helpers"])
+
+    def update(self, installed, offered, order):
+        import types
+        calls = []
+        said = {"-Q": f"yaver-linux-helpers {installed}\n", "-Sp": offered + "\n", offered: order + "\n"}
+
+        def run(argv, **_):
+            calls.append(argv)
+            return types.SimpleNamespace(returncode=0, stdout=said.get(argv[1], ""), stderr="")
+        with mock.patch.object(self.mod, "check_helper_repository") as chk, mock.patch.object(self.mod, "_snapshot", return_value=""):
+            try:
+                self.mod.update_helpers(run=run)
+            finally:
+                chk.assert_called_once()
+                self.calls = calls
+        return calls
+
+    def test_an_older_signed_package_is_not_put_back(self):
+        for offered, order in (("0.3.0-1", "-1"), ("", ""), ("0.3.0-1", "")):
+            with self.assertRaises(self.mod.SetupError):
+                self.update("0.4.0-1", offered, order)
+            self.assertFalse([a for a in self.calls if a[1] == "-S"])
+
+    def test_a_watch_list_that_does_not_work_leaves_the_monitor_as_it_was(self):
+        access, uid = self.mod.access, os.getuid()
+        with tempfile.TemporaryDirectory() as folder:
+            config = Path(folder) / "ayar.json"
+            config.write_text("onceki")
+            with mock.patch.multiple(access, CONFIG=config, UNIT=Path(folder) / "birim", MONITOR=Path("/bin/true")), \
+                    mock.patch.object(access.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="Yaver guardian access monitor protocol 1")), \
+                    mock.patch.object(access.os, "chown"), mock.patch.object(access, "_systemctl", return_value=True):
+                with self.assertRaises(SystemExit):
+                    access.install({"owner_uid": uid, "targets": []}, uid)
+                self.assertEqual(config.read_text(), "onceki")
+                good = {"owner_uid": uid, "targets": [{"path": str(Path.home() / ".ssh"), "category": "ssh_keys"}]}
+                with mock.patch.object(access, "_stays_up", return_value=False), self.assertRaises(SystemExit):
+                    access.install(good, uid)
+                self.assertEqual(config.read_text(), "onceki")
+                with mock.patch.object(access, "_stays_up", return_value=True):
+                    self.assertIn("Kuruldu", access.install(good, uid))
+                self.assertIn(".ssh", config.read_text())
 
     def test_package_ships_helper_and_policy(self):
         pkgbuild = (ROOT / "packaging/PKGBUILD").read_text(encoding="utf-8")

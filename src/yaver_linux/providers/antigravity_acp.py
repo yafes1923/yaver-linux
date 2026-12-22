@@ -364,7 +364,7 @@ class AntigravityAcpProvider(ChatProvider):
         return list(self._mcp_servers_config)
 
     @staticmethod
-    def _build_launch_command(binary: Path, cwd: str) -> tuple[str, list[str]]:
+    def _build_launch_command(binary: Path, cwd: str, *, customizations: bool = False) -> tuple[str, list[str]]:
         """Wrap `agy acp` inside Bubblewrap so host files and workspaces are OS-enforced read-only/isolated.
 
         This guarantees ACP built-in tools cannot bypass Yaver's `yaver-cekirdek-mcp` -> PermissionGate
@@ -376,7 +376,7 @@ class AntigravityAcpProvider(ChatProvider):
             "--stdio",
             "--disable-telemetry",
             "--sandbox",
-            "--include-default-customizations=false",
+            *(() if customizations else ("--include-default-customizations=false",)),
         ]
         bwrap = shutil.which("bwrap")
         if bwrap and Path(bwrap).is_file():
@@ -403,12 +403,18 @@ class AntigravityAcpProvider(ChatProvider):
             from ..credentials import isolated_provider_home
             isolated = isolated_provider_home()
             if not isolated:
-                # The CLI may keep its own login in the Secret Service, so the bus stays; no other user socket does.
-                bus = f"/run/user/{os.getuid()}/bus"
-                cmd.extend(["--ro-bind-try", bus, bus])
+                # The CLI keeps its login in the Secret Service. Only that is reachable: over the whole bus, code in here
+                # could ask systemd to run something outside.
+                from .secret_bus import SECRET_BUS
+                if door := SECRET_BUS.socket():
+                    cmd.extend(["--ro-bind", str(door), f"/run/user/{os.getuid()}/bus"])
             gemini_dir = (isolated or home) / ".gemini"
             if gemini_dir.is_dir():
                 cmd.extend(["--bind", str(gemini_dir), str(gemini_dir)])
+                for kept in ("config", "settings.json", "trustedFolders.json", "antigravity-cli/settings.json", "antigravity-cli/bin",
+                             "antigravity-cli/mcp", "antigravity-cli/plugin_cli_shims"):
+                    # What a later run outside the sandbox would read as orders or start as a program.
+                    cmd.extend(["--ro-bind-try", str(gemini_dir / kept), str(gemini_dir / kept)])
             cmd.extend(["--remount-ro", str(home)])
             cmd.extend(["--chdir", cwd])
             cmd.extend(agy_args)
@@ -439,7 +445,7 @@ class AntigravityAcpProvider(ChatProvider):
         for key in list(env.keys()):
             up = str(key).upper()
             if any(up.startswith(pref) for pref in sensitive_prefixes) or any(
-                tok in up for tok in ("_API_KEY", "_SECRET", "_PASSWORD", "_PASS", "_TOKEN", "_KEY")
+                tok in up for tok in ("_API_KEY", "_SECRET", "PASSWORD", "_PASS", "_PWD", "PASSPHRASE", "_TOKEN", "_KEY", "CREDENTIAL")
             ):
                 env.remove(key)
         if binary is not None:
@@ -449,6 +455,13 @@ class AntigravityAcpProvider(ChatProvider):
             if bin_dir and bin_dir not in parts:
                 env.insert("PATH", os.pathsep.join([bin_dir, *parts]) if parts else bin_dir)
         return env
+
+    @classmethod
+    def sandboxed(cls, binary: Path, cwd: str, *, customizations: bool = False) -> tuple[list[str], dict[str, str]]:
+        """(command, environment) for the callers that start `agy acp` without Qt."""
+        program, args = cls._build_launch_command(binary, cwd, customizations=customizations)
+        env = cls._scrubbed_env(binary)
+        return [program, *args], {key: env.value(key) for key in env.keys()}
 
     _BROWSER_LAUNCHERS = ("xdg-open", "kde-open", "kde-open5", "kioclient", "kioclient5", "gio", "sensible-browser",
                           "x-www-browser", "www-browser")

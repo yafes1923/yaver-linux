@@ -70,7 +70,7 @@ def run_smart_nvme_full(*, runner=subprocess.run) -> dict[str, Any]:
             "device": dev,
             "model": str(j.get("model_name") or "").strip(),
             "protocol": str((j.get("device") or {}).get("protocol") or ""),
-            "passed": bool((j.get("smart_status") or {}).get("passed", True)),
+            "passed": (j.get("smart_status") or {}).get("passed"),  # None: the drive did not say
             "temperature_c": (j.get("temperature") or {}).get("current"),
             "power_on_hours": (j.get("power_on_time") or {}).get("hours"),
             "percentage_used": nvme.get("percentage_used"),
