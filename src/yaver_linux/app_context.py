@@ -323,6 +323,14 @@ def _services_started_at(epoch: float) -> list[str]:
     return _services_at[key]
 
 
+def _short_evidence(value: Any, limit: int = 220) -> str:
+    """The reason stands at the end of the evidence line. A plain cut dropped it behind a long path, and Yaver then told
+    the owner that the alert had no details."""
+    text = re.sub(r"/[^\s·,;()]{40,}", lambda m: "/".join(m.group(0).split("/")[:2]) + "/…/" + "/".join(m.group(0).split("/")[-2:])[-60:],
+                  str(value or ""))
+    return text if len(text) <= limit else text[:limit // 2].rstrip() + " … " + text[-(limit // 2 - 3):].lstrip()
+
+
 def _same_moment_services(issue: dict[str, Any]) -> dict[str, Any]:
     """An access whose program was gone before it could be named: tell what the system itself started just then.
 
@@ -742,7 +750,7 @@ class AppContextHub:
                 "severity": str(i.get("severity") or ""),
                 "title_tr": str(i.get("title_tr") or "")[:100],
                 # Without these the model can only repeat the title and alarm the owner.
-                **({"evidence": str(i.get("measurements_tr") or "")[:190],
+                **({"evidence": _short_evidence(i.get("measurements_tr")),
                     "cause": str(i.get("possible_cause_tr") or "")[:150],
                     "last_seen": _local_time(i.get("last_seen")),
                     **_same_moment_services(i)} if n < 3 else {}),
