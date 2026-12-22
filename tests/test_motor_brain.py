@@ -5,6 +5,7 @@ import types
 import unittest
 
 from yaver_linux.motor.brain import BrainError, ResponsesBrain
+from yaver_linux.motor.wire import Wire, WireClosed
 
 
 class Line:
@@ -102,6 +103,106 @@ class LimitTest(unittest.TestCase):
         with self.assertRaises(BrainError) as caught:
             list(brain.write("x"))
         self.assertEqual(caught.exception.category, "model_quota")
+
+
+class FakeWire(Wire):
+    """The open line without a network: every question is answered from `script`."""
+    made: list = []
+    status_code, script = 101, []
+
+    def __init__(self, host, path, headers, factory=None):
+        self.status, self.sent, self.closed, self.left = self.status_code, [], False, []
+        self.sock = types.SimpleNamespace(settimeout=lambda _s: None)
+        FakeWire.made.append(self)
+
+    def send(self, message):
+        self.sent.append(message)
+        self.left = list(FakeWire.script.pop(0))
+
+    def receive(self):
+        if not self.left:
+            raise WireClosed("kapandı")
+        return self.left.pop(0)
+
+    def close(self):
+        self.closed = True
+
+
+TEXT = {"type": "response.output_text.delta", "delta": "pass"}
+DONE = {"type": "response.completed", "response": {"model": "m", "usage": {"x": 1}}}
+
+
+class WireTest(unittest.TestCase):
+    def setUp(self):
+        Line.made, FakeWire.made, FakeWire.status_code, FakeWire.script = [], [], 101, []
+        self.records = []
+        service = provider(Line, self.records)
+        service._classify_http_error = lambda status, raw: ("model_quota" if status == 429 else "invalid_request", raw.decode())
+        self.brain = ResponsesBrain(service, "gpt-6-luna", line=FakeWire)
+
+    def test_one_line_serves_the_whole_task(self):
+        FakeWire.script = [[TEXT, DONE], [TEXT, DONE]]
+        for _ in range(2):
+            self.assertIn("pass", "".join(self.brain.write("x")))
+        self.assertEqual(([len(w.sent) for w in FakeWire.made], Line.made, len(self.records)), ([2], [], 2))
+        self.assertNotIn("stream", FakeWire.made[0].sent[0])
+
+    def test_after_an_answer_given_up_early_the_same_line_goes_on(self):
+        FakeWire.script = [[TEXT, TEXT, DONE], [TEXT, DONE]]
+        program = self.brain.write("x")
+        next(program)
+        program.close()
+        self.assertIn("pass", "".join(self.brain.write("y")))
+        self.assertEqual([len(w.sent) for w in FakeWire.made], [2])
+        self.assertEqual([r["status"] for r in self.records], ["completed", "completed"])
+
+    def test_a_service_without_it_is_asked_over_http(self):
+        FakeWire.status_code = 404
+        self.assertIn("pass", "".join(self.brain.write("x")))
+        self.assertEqual((len(FakeWire.made), FakeWire.made[0].closed, len(Line.made)), (1, True, 1))
+
+    def test_a_line_that_was_closed_while_idle_is_opened_again_once(self):
+        FakeWire.script = [[TEXT, DONE], [], [TEXT, DONE]]
+        list(self.brain.write("x"))
+        self.assertIn("pass", "".join(self.brain.write("y")))
+        self.assertEqual(len(FakeWire.made), 2)
+
+    def test_an_error_keeps_its_kind(self):
+        FakeWire.script = [[{"type": "error", "status": 429, "error": {"code": "insufficient_quota"}}]]
+        with self.assertRaises(BrainError) as caught:
+            list(self.brain.write("x"))
+        self.assertEqual(caught.exception.category, "model_quota")
+
+    def test_nothing_stays_open_after_the_task(self):
+        FakeWire.script = [[TEXT, TEXT, DONE]]
+        program = self.brain.write("x")
+        next(program)
+        self.brain.stop()
+        program.close()
+        for thread in self.brain._late:
+            thread.join(2)
+        self.assertTrue(all(w.closed for w in FakeWire.made))
+
+
+class FrameTest(unittest.TestCase):
+    def test_messages_of_every_length_arrive_whole_and_masked(self):
+        import io
+        for size in (3, 300, 70_000):
+            wire, sent = Wire.__new__(Wire), []
+            wire.sock = types.SimpleNamespace(sendall=sent.append)
+            wire.send({"a": "ş" * size})
+            data = bytearray(sent[0])
+            at = {126: 4, 127: 10}.get(data[1] & 127, 2)
+            self.assertTrue(data[1] & 0x80)
+            mask, body = data[at:at + 4], data[at + 4:]
+            plain = bytes(b ^ mask[i % 4] for i, b in enumerate(body))
+            # The answer comes back in two parts, with a ping between them.
+            half = len(plain) // 2
+            head = lambda kind, n: bytes([kind]) + (bytes([n]) if n < 126 else bytes([126]) + n.to_bytes(2, "big") if n < 65536 else bytes([127]) + n.to_bytes(8, "big"))  # noqa: E731
+            wire._in = io.BytesIO(head(1, half) + plain[:half] + head(0x89, 2) + b"hi" + head(0x80, len(plain) - half) + plain[half:])
+            self.assertEqual(wire.receive(), {"a": "ş" * size})
+            self.assertEqual(sent[1][0], 0x8A)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,8 @@ import threading
 import time
 from typing import Any
 
+from ..agent.tab_ownership import BROWSER_RE
+from .controls import merged, named, tree_of
 from .fields import FIELD_TR, empty_boxes
 from .world import Reading, fold
 
@@ -100,7 +102,8 @@ class GateDesk:
             title = str(window.get("title") or "") if lines else ""
             if lines:
                 lines += self._fields(seen, left, top)
-            self._check("\n".join([title, *(line[2] for line in lines)]))
+                lines = self._controls(window, lines, left, top)
+            self._check("\n".join([title, *(" ".join((line[2], *line[4:5])) for line in lines)]))
             return Reading(number, app, title, tuple(lines))
         finally:
             self._timed("read", started)
@@ -152,6 +155,30 @@ class GateDesk:
         return [(round(ox + (x + bw / 2) / sx) - left, round(oy + (y + bh / 2) / sy) - top, FIELD_TR, round(bw / sx))
                 for x, y, bw, bh in empty_boxes(look.frame[y0:y0 + h, x0:x0 + w], words)]
 
+    def _controls(self, window: dict[str, Any], lines: list[tuple], left: int, top: int) -> list[tuple]:
+        box = window.get("bounds") or {}
+        try:
+            size, found = tree_of(self.backend.atspi_bridge, window, self.cancel)
+            return merged(lines, (box["x"] - left, box["y"] - top, box["width"], box["height"]), size, found) if found else lines
+        except Exception:
+            return lines  # the words on the screen are enough to go on
+
+    def named(self, front: Reading, words: str) -> tuple | None:
+        """Where the program says its one control with this name is, without reading the page. A page in a browser is not asked."""
+        if BROWSER_RE.search(front.app) or not self.mcp.turn_open(self.token):
+            return None
+        started = time.monotonic()
+        try:
+            window = (self.backend.focused_window(fresh=True) or {}).get("window") or {}
+            if int(window.get("window_id") or 0) != front.window:
+                return None
+            size, found = tree_of(self.backend.atspi_bridge, window, self.cancel)
+            return named(front.lines[0], size, found, words) if found else None
+        except Exception:
+            return None
+        finally:
+            self._timed("read", started)
+
     def _watch(self, window: dict[str, Any], corner: tuple[int, int]) -> None:
         """From now on a change means: in this window."""
         stream = self._stream()
@@ -189,7 +216,7 @@ class GateDesk:
         left, top = getattr(self.backend.portal_input, "_stream_position", None) or (0, 0)
         try:
             return self.backend.atspi_bridge.label_at(now.app, str(window.get("title") or ""), x + left - box["x"], y + top - box["y"],
-                                                      cancel_event=self.cancel)
+                                                      frame=(box["width"], box["height"]), cancel_event=self.cancel)
         except Exception:
             return ""  # no answer is no proof; the caller goes on with the other signs
 
@@ -358,6 +385,38 @@ class GateDesk:
             return self._other_window()  # a dialog or another program came to the front
         finally:
             self._timed("wait", started)
+
+    def _moved(self, mark, least: int) -> bool:
+        stream = self._stream()
+        frame = stream.latest_change() if stream is not None and mark is not None else None
+        return frame is not None and moved_cells(mark[1], frame[2], stream.change_size, self._cells) >= least
+
+    def stirred(self, mark) -> bool:
+        """Even the smallest change since the mark: a short word moves less than `changed` asks for."""
+        return self._moved(mark, 1)
+
+    def differs(self, mark) -> bool:
+        """The window is not as it was at the mark, now and without waiting: what was read then may stand elsewhere."""
+        return self._moved(mark, _CELLS) or self._other_window()
+
+    def written(self, front: Reading, mark) -> list[str]:
+        """The lines that stand now where something changed since the mark: what a field really holds after typing."""
+        import numpy as np
+        stream = self._stream()
+        frame = stream.latest_change() if stream is not None and mark is not None and front.lines else None
+        size = getattr(self.backend.portal_input, "_stream_size", None)
+        if frame is None or not size:
+            return []
+        w, h = stream.change_size
+        old, new = (np.frombuffer(d, np.uint8).reshape(h, w).astype(np.int16) for d in (mark[1], frame[2]))
+        rows, cols = np.nonzero(np.abs(new - old) > 12)
+        if not len(rows):
+            return []
+        kx, ky = size[0] / w, size[1] / h
+        x0, x1, y0, y1 = cols.min() * kx, (cols.max() + 1) * kx, rows.min() * ky, (rows.max() + 1) * ky
+        if y1 - y0 > 400:
+            return []  # more than a field changed
+        return [line[2] for line in self.glance(front, int((x0 + x1) / 2), int((y0 + y1) / 2), int(x1 - x0) + 160, int(y1 - y0) + 24)]
 
     def spot(self, x: int, y: int) -> tuple[int, int]:
         return self.backend._to_logical_xy(x, y, "image")

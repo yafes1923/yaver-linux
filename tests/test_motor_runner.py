@@ -65,6 +65,18 @@ class FakeDesk:
             self.now, self.later, self.version = self.later, None, self.version + 1
         return self.version != mark
 
+    def differs(self, mark):
+        return self.version != mark
+
+    def stirred(self, mark):
+        return self.version != mark or getattr(self, "small", False)
+
+    def written(self, front, mark):
+        return getattr(self, "field", [])
+
+    def named(self, front, words):
+        return getattr(self, "controls", {}).get(words)
+
     def picture(self):
         return None
 
@@ -232,6 +244,67 @@ class RunnerTest(unittest.TestCase):
             yield from feed.feed('click "Donanım"\nsil hepsini\nclick "Ara"\n')
         self.assertEqual(Runner(desk).run(steps()).status, "failed")
         self.assertEqual(desk.sent, [])
+
+
+FOLDER = Reading(5, "org.kde.dolphin", "deneme — Dolphin", ((100, 200, "rapor.txt", 60), (100, 240, "nisan.txt", 60)))
+
+
+class CheapLooksTest(unittest.TestCase):
+    """The whole window is read when its words are needed, and not before every key."""
+
+    def test_keys_and_text_need_only_the_window(self):
+        desk = FakeDesk(FOLDER, {"Return": FOLDER})
+        out = Runner(desk).run(parse('key ctrl+shift+n\ntype "Raporlar"\nkey Return\nwait "deneme"\n'))
+        self.assertEqual((out.status, desk.reads), ("ran", 0))
+        self.assertEqual(desk.sent[0][1]["window_id"], 5)
+
+    def test_in_a_browser_the_page_is_still_read_first(self):
+        desk = FakeDesk(HOME)
+        Runner(desk).run(parse("key Tab\n"))
+        self.assertEqual(desk.reads, 1)
+
+    def test_a_short_word_that_moves_little_was_written(self):
+        desk = FakeDesk(FOLDER)
+        desk.no_field, desk.small = True, True
+        self.assertEqual(Runner(desk).run(parse('type "a.txt"\n')).status, "ran")
+
+    def test_what_the_field_really_holds_is_checked_before_enter(self):
+        desk = FakeDesk(FOLDER)
+        desk.field = ["ozet.txt.txt"]  # the old ending was not selected
+        out = Runner(desk).run(parse('type "ozet.txt"\nkey Return\n'))
+        self.assertEqual((out.status, [c for c, _p in desk.sent]), ("failed", ["desktop.type_text"]))
+        self.assertIn("ozet.txt.txt", out.text)
+
+    def test_a_list_of_suggestions_below_the_field_is_no_mistake(self):
+        desk = FakeDesk(FOLDER)
+        desk.field = ["Ara: ozet", "ozet.txt", "ozetler"]
+        self.assertEqual(Runner(desk).run(parse('type "ozet"\n')).status, "ran")
+
+    def test_a_control_is_found_by_the_program_and_seen_on_the_screen(self):
+        desk = FakeDesk(FOLDER)
+        desk.controls = {"rapor.txt": (102, 196, "rapor.txt", 70, "", "rapor.txt")}
+        out = Runner(desk).run(parse('click "rapor.txt"\n'))
+        self.assertEqual((out.status, desk.reads, desk.sent[0][1]["x"]), ("ran", 0, 100))
+
+    def test_a_name_that_is_not_seen_there_is_looked_for_on_the_page(self):
+        desk = FakeDesk(FOLDER)
+        desk.controls = {"rapor.txt": (500, 600, "rapor.txt", 70, "", "rapor.txt")}  # says another place than the screen
+        Runner(desk).run(parse('click "rapor.txt"\n'))
+        self.assertEqual((desk.reads, desk.sent[0][1]["x"], desk.sent[0][1]["y"]), (1, 100, 200))
+
+    def test_what_moved_while_the_model_wrote_is_pressed_where_it_is_now(self):
+        desk = FakeDesk(FOLDER)
+        runner = Runner(desk)
+        number = runner.look().find("nisan.txt").number
+        desk.now, desk.version = Reading(5, FOLDER.app, FOLDER.title, ((100, 200, "yeni.txt", 60), (100, 240, "rapor.txt", 60), (100, 280, "nisan.txt", 60))), 9
+        runner.run(parse(f"click {number}\n"))
+        self.assertEqual(desk.sent[0][1]["y"], 280)
+
+    def test_the_stricter_of_two_names_counts(self):
+        desk = FakeDesk(Reading(5, "app", "Pencere", ((100, 200, "Tamam", 40, "", "Dosyayı sil"),)))
+        runner = Runner(desk)
+        runner.run(parse('click "Tamam"\n'))
+        self.assertEqual(desk.sent[0][1]["purpose"], "Dosyayı sil")
 
 
 if __name__ == "__main__":

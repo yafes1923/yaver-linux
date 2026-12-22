@@ -318,12 +318,23 @@ class AtSpiBridge:
                 return {"x": x, "y": y, "width": w, "height": h}
         return None
 
-    def label_at(self, app_id: str, title: str, x: int, y: int, *, cancel_event=None) -> str:
+    def title_bar(self, top: dict[str, str], frame: tuple[int, int]) -> tuple[int, int]:
+        """How far the inside of a window begins from the corner of its frame; positions in the tree count from the inside."""
+        inside = self.get_extents(top["bus_name"], top["path"])
+        if not inside or not 0 <= frame[0] - inside["width"] <= 40 or not 0 <= frame[1] - inside["height"] <= 90:
+            return 0, 0
+        side = (frame[0] - inside["width"]) // 2
+        return side - inside["x"], frame[1] - inside["height"] - side - inside["y"]
+
+    def label_at(self, app_id: str, title: str, x: int, y: int, *, frame: tuple[int, int] = (0, 0), cancel_event=None) -> str:
         """What the program itself calls the control at this point of its window: name, else description. "" when it does not say."""
         from .portal_input import _dbus_uint32
         app = self.find_application(app_id, cancel_event=cancel_event)
         here = self.find_toplevel(app, title, cancel_event=cancel_event) if app else None
         at, seen = (here["bus_name"], here["path"]) if here else ("", ""), []
+        if here and frame[0]:
+            dx, dy = self.title_bar(here, frame)
+            x, y = x - dx, y - dy
         while at[1] and at not in seen and len(seen) < 24:
             seen.append(at)
             ok, val = self._call_qt(*at, "org.a11y.atspi.Component", "GetAccessibleAtPoint", [int(x), int(y), _dbus_uint32(1)], timeout_ms=300)

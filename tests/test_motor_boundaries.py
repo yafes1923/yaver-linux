@@ -204,7 +204,7 @@ class ReviewDec22Test(unittest.TestCase):
         desk, typed = FakeDesk(page("Konu", (100, 100, "Mesaj"))), set()
         first = Runner(desk, typed=typed)
         first.look()
-        desk.changed = lambda *_a: False
+        desk.changed = desk.stirred = lambda *_a: False
         self.assertEqual(first.run([parse_line('type "Mesaj" "merhaba"')]).status, "failed")
         self.assertEqual(typed, {first.world.reading.window})
         second = Runner(desk, typed=typed)

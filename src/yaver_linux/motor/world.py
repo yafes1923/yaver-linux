@@ -22,7 +22,7 @@ class Reading:
     window: int = 0
     app: str = ""
     title: str = ""
-    lines: tuple[tuple, ...] = ()  # (x, y, words) or (x, y, words, width); x and y are the middle
+    lines: tuple[tuple, ...] = ()  # (x, y, words[, width[, note, own name]]); x and y are the middle
 
 
 @dataclass
@@ -33,6 +33,8 @@ class Element:
     y: int
     new: bool = True
     width: int = 0
+    note: str = ""  # what the program says about it: an icon, a switch that is on
+    own: str = ""  # the program's own name for it, which may differ from the words
 
     def middle_of(self, words: str) -> int:
         """x of these words inside a longer line; a line may hold several links."""
@@ -63,18 +65,19 @@ class World:
         for _x, _y, text, *_ in reading.lines:
             count[fold(text)] = count.get(fold(text), 0) + 1
         now: dict[int, Element] = {}
-        for x, y, text, *width in sorted(reading.lines, key=lambda line: (line[1], line[0])):
+        for x, y, text, *more in sorted(reading.lines, key=lambda line: (line[1], line[0])):
+            width, note, own = (*more, *(0, "", "")[len(more):])
             key = fold(text)
             same = by_text.get(key, [])
             known = next((e for e in same if abs(e.x - x) <= _NEAR and abs(e.y - y) <= _NEAR), None)
             if known is None and same_page and len(same) == 1 and count[key] == 1:
                 known = same[0]  # the page was scrolled or the layout moved: still the only one with these words
             if known is None:
-                known = Element(self._next, text, x, y, width=width[0] if width else 0)
+                known = Element(self._next, text, x, y, width=width, note=note, own=own)
                 self._next += 1
             else:
                 same.remove(known)
-                known = Element(known.number, text, x, y, new=False, width=width[0] if width else 0)
+                known = Element(known.number, text, x, y, new=note != known.note, width=width, note=note, own=own)
             now[known.number] = known
         self.reading, self.elements = reading, now
 
@@ -116,7 +119,7 @@ class World:
                 rows[-1].append(element)
             else:
                 rows.append([element])
-        lines = [" | ".join(f"{'*' if e.new and not only_new else ''}{e.number} {e.text[:120]}" for e in sorted(row, key=lambda e: e.x))
+        lines = [" | ".join(f"{'*' if e.new and not only_new else ''}{e.number} {e.text[:120]}{f' ({e.note})' if e.note else ''}" for e in sorted(row, key=lambda e: e.x))
                  for row in rows]
         if sum(len(line) + 1 for line in lines) <= limit:
             return "\n".join(lines)

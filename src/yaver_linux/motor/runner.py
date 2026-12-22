@@ -11,6 +11,7 @@ import time
 from typing import Any, Protocol
 
 from ..agent.boundaries import CHAT_APPS_RE, CHAT_PAGE_RE, PUBLISH_TEXT_RE, _DESKTOP_BUY_RE, _DESKTOP_DELETE_RE, _pressed_boundary
+from ..agent.tab_ownership import BROWSER_RE
 from ..safety_constitution import _DISPATCH_LABEL_RE
 from .chains import page_key
 from .fields import FIELD_TR
@@ -34,6 +35,10 @@ class Desk(Protocol):
     def mark(self) -> Any: ...
     def changed(self, mark: Any, timeout_s: float) -> bool: ...
     def settled(self) -> None: ...
+    def differs(self, mark: Any) -> bool: ...  # the window is not as it was, now
+    def stirred(self, mark: Any) -> bool: ...  # anything at all is different
+    def written(self, front: Reading, mark: Any) -> list[str]: ...  # the lines where something changed since the mark
+    def named(self, front: Reading, words: str) -> tuple | None: ...  # where the program itself says this control is
     def refused(self) -> str: ...  # who refused the last act: user | policy | "" (it just did not work)
     def label_at(self, now: Reading, x: int, y: int) -> str: ...  # the program's own name for the thing there
     def hint_at(self, now: Reading, x: int, y: int) -> str: ...  # what appears when the pointer rests there
@@ -150,6 +155,7 @@ class Runner:
         self.desk, self.world, self.say, self.clock = desk, world or World(), say, clock
         self.tour, self.tell = tour, tell  # tell: into the chat and the voice, at once
         self._stale = True  # the screen may differ from the last reading
+        self._read_at: Any = None  # the screen as it was when it was read
         self._idle = 0
         self.ways, self._pressed = ways, None  # (reading, words) of the last click, until the next page is seen
         self._typed_in = typed if typed is not None else set()  # windows that hold words of this chat that nobody sent yet
@@ -169,6 +175,7 @@ class Runner:
 
     def look(self) -> World:
         before, words = self.world.reading, self.world.words(1200)
+        self._read_at = self.desk.mark()
         self.world.update(self.desk.read())
         self._stale, self.front = False, None
         if before.lines and before.title != self.world.reading.title:
@@ -208,6 +215,8 @@ class Runner:
         return found
 
     def _target(self, target: int | str) -> Element:
+        if not self._stale and self.desk.differs(self._read_at):
+            self._stale = True  # something moved while the model was writing: no place of the old screen is used
         moved = self._stale
         if isinstance(target, int):
             # A number belongs to a screen the model has seen: it is there now or it is gone.
@@ -247,14 +256,12 @@ class Runner:
     def _remembered(self, words: str) -> Element | None:
         """The words where they were pressed before on this very page. Only that strip is read; None: read the whole page."""
         front = self.desk.front
-        if self.ways is None:
-            return None
         end = self.clock() + FIND_S
         while True:
             now, mark = front(), self.desk.mark()
-            spot = self.ways.spot(page_key(now.app, now.title), words) if now.window else None
+            spot = self.ways.spot(page_key(now.app, now.title), words) if now.window and self.ways is not None else None
             if spot is None or now.lines[0][2:] != tuple(spot[2:4]):
-                return None
+                return self._named(now, words) if now.window and not self.exact else None
             left, top = now.lines[0][:2]
             lines = self.desk.glance(now, left + spot[0], top + spot[1], 12 * len(words))
             at = [Element(0, text, x, y, width=w) for x, y, text, w in lines if fold(words) in fold(text)]
@@ -266,6 +273,38 @@ class Runner:
             # The page may still be loading; one that has stood still will not show it any more.
             if self.clock() >= end or not self.desk.changed(mark, .3):
                 return None
+
+    def _named(self, now: Reading, words: str) -> Element | None:
+        """The same through the program's own list of controls: it says where, and the words must stand there on the screen too."""
+        at = self.desk.named(now, words)
+        if at is None:
+            return None
+        lines = self.desk.glance(now, at[0], at[1], max(at[3], 12 * len(words)))
+        seen = [line for line in lines if fold(words) in fold(line[2]) and abs(line[0] - at[0]) <= at[3] / 2 + 8 and abs(line[1] - at[1]) <= 40]
+        if len(seen) != 1:
+            return None
+        self.front = now
+        return Element(0, seen[0][2], seen[0][0], seen[0][1], width=seen[0][3], note=at[4], own=at[5])
+
+    def _other_text(self, text: str, mark: Any) -> str:
+        """What a field holds when it is more than what was written: the rest of an old name, a completion nobody asked for."""
+        words, front = fold(text), self.desk.front()
+        if not 3 <= len(words) <= 80 or "\n" in text or not front.window or BROWSER_RE.search(front.app):
+            return ""
+        lines = [line for line in self.desk.written(front, mark) if words in fold(line)]
+        if not lines or any(re.search(rf"(?<![\w.]){re.escape(words)}(?![\w.])", fold(line)) for line in lines):
+            return ""
+        return lines[0][:120]
+
+    def _in_front(self) -> None:
+        """Before input that names no place: which window gets it. Its words are read only in a browser, where the tab counts."""
+        if not self._stale:
+            return
+        now = self.desk.front()
+        if now.window and not BROWSER_RE.search(now.app):
+            self.front = now
+        else:
+            self.look()
 
     def _proved(self, said: str, x: int, y: int) -> str:
         """What the thing without words is, for the limits. The model's word for it is one sign of several: the program's own name comes
@@ -297,6 +336,7 @@ class Runner:
         return {"app_id": now.app, "window_id": now.window} if now.window else {}
 
     def _click(self, step: Step) -> bool:
+        icon = False
         if step.point:
             if self.refusals:
                 raise _Failed("politika bir adımı reddettikten sonra yazısız noktaya tıklanmaz")
@@ -314,6 +354,9 @@ class Runner:
             element = known or self._target(step.target)
             place = {"x": element.x if isinstance(step.target, int) else element.middle_of(step.target), "y": element.y}
             name = pressed_name(element, place["x"], "" if isinstance(step.target, int) else self._as_shown(element, step.target) if self.exact else str(step.target))
+            if element.own and not _limited(name) and _limited(element.own):
+                name = element.own  # the words say one thing and the program another: the stricter one counts
+            icon = element.note.startswith("simge")
         if name:
             place["purpose"] = name
         mark = self.desk.mark()
@@ -324,7 +367,7 @@ class Runner:
         self._act("desktop.click", {**place, **self._place()})
         if self.ways and place.get("purpose"):
             self._pressed = now, words
-        self._remember(now, words, None if step.point else (place["x"], place["y"]))
+        self._remember(now, words, None if step.point or icon else (place["x"], place["y"]))
         moved = self.desk.changed(mark, .7)
         if not moved:
             self.trail.pop()  # it led nowhere, so it is no part of the way
@@ -337,7 +380,8 @@ class Runner:
         if frame is not None and frame.lines and frame.window == now.window and 2 <= len(words) <= 60 and words != FIELD_TR and not _limited(words):
             left, top, width, height = frame.lines[0]
             kept |= {"spot": (at[0] - left, at[1] - top, width, height), "safe": True}
-            self.ways.pressed(page, words, kept["spot"])
+            if self.ways is not None:
+                self.ways.pressed(page, words, kept["spot"])
         self.trail.append(kept)
 
     def bring(self, number: int, title: str) -> str:
@@ -381,7 +425,7 @@ class Runner:
         self.desk.while_writing()
         self._stop_if_asked()
         self.tour.heard()
-        if self.desk.changed(mark, 0):
+        if self.desk.differs(mark):
             self._stale = True  # the user did something meanwhile; the next place is looked for on the new screen
         return "anlatıldı" if shown else f"anlatıldı, çerçeve gösterilemedi: {why[:80]}"
 
@@ -401,17 +445,18 @@ class Runner:
         if verb == "type":
             if step.target != "" and step.target != self._entered:
                 self._click(step)
-            elif self._stale:
-                self.look()
+            else:
+                self._in_front()
             mark = self.desk.mark()
             self._typed_in.add((self.front or self.world.reading).window)  # before it is sent: also when it shows late or the answer is an error
             self._act("desktop.type_text", {"text": step.text, **self._place()})
-            if not self.desk.changed(mark, .6):
+            if not self.desk.changed(mark, .6) and not self.desk.stirred(mark):
                 raise _Failed("yazılan metin ekranda görünmedi; imleç bir yazı alanında değil")
+            if other := self._other_text(step.text, mark):
+                raise _Failed(f'yazıldı ama alanda şimdi "{other}" duruyor; içindekini değiştirmek için önce key ctrl+a, sonra yeniden type')
             return "yazıldı"
         if verb == "key":
-            if self._stale:
-                self.look()
+            self._in_front()
             mark = self.desk.mark()
             if re.fullmatch(r"ctrl\+(?:shift\+)?v|shift\+insert", str(step.target), re.I):
                 self._typed_in.add((self.front or self.world.reading).window)
@@ -420,8 +465,7 @@ class Runner:
         if verb == "scroll":
             if step.target in ("top", "bottom"):
                 return self._step(Step("key", "ctrl+Home" if step.target == "top" else "ctrl+End"))
-            if self._stale:
-                self.look()
+            self._in_front()
             mark = self.desk.mark()
             self._act("desktop.scroll", {"direction": step.target, "steps": max(1, round(step.amount * 7)), "capture_after": False,
                                          **self._place()})
@@ -443,6 +487,10 @@ class Runner:
             self.desk.settled()
             return "öne geldi"
         if verb in ("wait", "need"):
+            now = self.desk.front() if self._stale else None
+            if now is not None and now.window and not BROWSER_RE.search(now.app) and fold(str(step.target)) in fold(now.title):
+                self.front = now
+                return "göründü"
             if not self._until(lambda: self.world.has(str(step.target)), step.amount or (FIND_S if self._stale else 0)):
                 raise _Failed(f'"{step.target}" görünmedi')
             return "göründü"

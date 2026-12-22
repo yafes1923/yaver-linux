@@ -17,6 +17,7 @@ from .engine import Engine, Result
 from .side_brain import SideBrain
 from .tour import Tour, asks_for_tour
 from .ways import Ways
+from .wire import Wire
 
 # Work on something that is open on the screen. A wrong yes costs one short model call (`pass`), a wrong no costs nothing new.
 _PLACE = re.compile(r"\b(?:ekran|pencere|sekme|sayfa|site|forum|taray[ıi]c[ıi]|brave|firefox|chrome|uygulama|program|men[üu]|d[üu][ğg]me|"
@@ -96,7 +97,7 @@ class Pilot:
             return self.result
         backend = self.runtime._agent.desktop_backend
         side = getattr(provider, "side", None)
-        brain = SideBrain(side, model, cancel) if side is not None else ResponsesBrain(provider, model, "low", cancel, recorded=recorded)
+        brain = SideBrain(side, model, cancel) if side is not None else ResponsesBrain(provider, model, "low", cancel, recorded=recorded, line=Wire)
         brain.fast = quicker_model(model, getattr(provider, "offered", None) or [str(m.get("id") or "") for m in getattr(provider, "_available_models", None) or []])
         threading.Thread(target=self._warm, args=(brain,), daemon=True).start()
         desk = GateDesk(backend, self.runtime.mcp, self.token, cancel)

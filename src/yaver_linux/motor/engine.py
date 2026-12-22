@@ -192,6 +192,7 @@ class Engine:
         started = time.monotonic()
         result = self.result = Result("failed", "")
         note, last, same, picture = "", "", 0, None
+        behind, spent = started, {}
         trouble = False
         if reason := self.desk.stopped():
             result.status, result.text = "stopped", reason
@@ -219,14 +220,19 @@ class Engine:
             self.runner.look()
             self.runner.picture = picture is not None
             self.brain.hard = trouble or result.rounds > EASY_ROUNDS or self.tour is not None  # what is told is worth the better model
+            prompt = self._prompt(task, result.steps, note)
             asked = time.monotonic()
             try:
-                out = self.runner.run(self._steps(self._prompt(task, result.steps, note), picture))
+                out = self.runner.run(self._steps(prompt, picture))
             except BrainError as exc:
                 result.text, result.category, result.raw = str(exc), exc.category, exc.raw
                 break
             finally:
-                result.calls.append(dict(vars(self.brain.last)))
+                now = dict(getattr(self.desk, "spent", {}))
+                # prep_s: from the end of the last program to this question (reading the screen, a picture, writing the prompt).
+                result.calls.append(dict(vars(self.brain.last)) | {"prep_s": asked - behind, "round_s": time.monotonic() - asked, "chars": len(prompt)}
+                                    | {f"{k}_s": v - spent.get(k, 0.0) for k, v in now.items()})
+                behind, spent = time.monotonic(), now
                 result.steps += self.runner.last.log
                 self.runner.last.log = []
             if result.first_action_s is None and out.first_action_s is not None:
