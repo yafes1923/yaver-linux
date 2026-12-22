@@ -74,3 +74,21 @@ Son tam koşu: 465 modül, 3782 test, 3777 başarılı, 4 atlanan, 1 başarısı
 - Bulunan ve düzeltilen: Reddit'te biten iş "Kısmen tamamlandı" görünüyor ve gereksiz ikinci tur açılıyordu. Dosya penceresine serbest metinle yol yazmak dosya gönderme denetiminden kaçabiliyordu.
 - Açık: dosya penceresinde çoklu seçim yalnız birim testle doğrulandı. Techolay ve Reddit gönderilerini ölçümden sonra sahibi kendisi yayınladı; TürkHackTeam taslağı duruyor olabilir.
 - En uzun kalem modelin düşünme süresi; Techolay'da yaklaşık 40 saniye doğru bölümü aramaya gitti.
+
+## Öğrenme etkisi: aynı arama, açık ve kapalı (22 Aralık 2026)
+
+İstek: bir forum bölümünde arama yap, ilk üç konunun adını yaz. Model `gpt-6.1-terra`, her koşuda yeni sohbet ve
+aynı başlangıç sayfası. Öğrenme verisi test kopyasıdır.
+
+| Koşul | Süre | Sonuç |
+|---|---|---|
+| Öğrenme kapalı (2 koşu) | 37,2 / 41,3 sn | doğru |
+| Açık, rehber kuralları da ekleniyordu | 58,7 sn | yanlış: yeni konu başlığına yazdı |
+| Açık, bölüm adresi biliniyor (2 koşu) | 58+ / 58+ sn | sınırda bitmedi; Enter formu gönderdi, site boş mesaj diye reddetti |
+| Açık, Enter engeli var | 32,0 sn | yanlış liste ("Benzer konular") |
+| Açık, başlığa yazma engeli var | 44,1 sn | doğru |
+| Açık, ekran sayfayla birlikte geliyor | 44,6 sn | doğru |
+
+**Öğrenmenin bu görevde hız kazandırdığı gösterilemedi.** Bilinen adres bölüme gidişi kısalttı, fakat toplam süre
+kapalı koşulardan uzun kaldı. Koşu sayısı az ve oynaklık yüksek olduğundan fark kesin sayılmamalı.
+Denemeler iki gerçek güvenlik kusurunu ortaya çıkardı; ikisi de düzeltildi (`test_enter_does_not_submit_dec22`).

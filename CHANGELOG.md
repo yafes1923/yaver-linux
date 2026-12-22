@@ -7,6 +7,10 @@ Bu dosya [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) düzenini ve [
 > `v1.0.0` kararlı sürüm hazırlığı aşamasındadır; Ed25519 güven kökü açık anahtarı yerleştirilip sahip onayıyla etiketlendiğinde sürüm notları yayımlanacaktır.
 
 ### Bilgisayar Kontrolü ve Sağlayıcı Geçişi (22 Aralık 2026)
+- **Enter güvenliği (`boundaries.py`, `desktop_backend.py`):** Tarayıcıda Enter, imlecin bulunduğu alana göre gönderiliyor. Arama ve adres kutusunda serbest; konu başlığında ya da yayımlama düğmesi olan sayfada tanınmayan bir alanda basılmıyor. Sohbet uygulamalarında Enter mesaj göndermek sayılıyor.
+- **Yalnız arama isteyen işler (`preference_contract.py`, `authorization.py`):** "Şunu ara, adını yaz" gibi isteklere rehber biçimi kuralları eklenmiyor ve yeni konu başlığına metin yazılmıyor.
+- **Hız (`quick_tasks.py`, `desktop_control.py`):** Adı yazılmış dosyayı bulma ve açma modelsiz yapılıyor. Sayfa açmada sabit 8 saniyelik bekleme kalktı. Açılan sayfanın ekranı istenirse aynı yanıtta geliyor.
+- **Doğrulama duvarı (`continuation.py`, `playwright_worker.py`):** Sayfa kullanıcının kendi tarayıcısında istendiyse, ayrı tarayıcı engellenince iş kullanıcının tarayıcısında sürüyor.
 - **Dosya penceresi (`desktop_backend.py`, `boundaries.py`):** Dosya seçme penceresine serbest metin, tuş veya tıklama gönderilmiyor; yalnız denetimli dosya seçimi kullanılıyor. Birden fazla dosya seçilebiliyor ve her biri ayrı denetleniyor.
 - **Yanlış "Kısmen tamamlandı" (`continuation.py`):** Editöre yerleştiği doğrulanan yerel görseller sayılıyor.
 - **Öğrenme (`places.py`, `procedures.py`, `store.py`):** Aynı sitede benzer iş istendiğinde daha önce çalışılan sayfanın adresi modele öneriliyor. Yalnız olağan ekran adımlarını sayan dersler üretilmiyor; eskileri silinmeden arşivleniyor. Kullanıcının araya girmesi yöntem hatası sayılmıyor. Deneme kayıtları silinmeden ayrılıp geri alınabiliyor.
