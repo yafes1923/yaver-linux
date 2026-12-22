@@ -1,5 +1,5 @@
-"""Is a subscription's quota back earlier than the service had said? While Yaver works on the paid API, one tiny question every few hours
-settles it. The question is fixed: nothing of the user's work is in it."""
+"""Is a subscription's quota back earlier than the service had said? Its walls come and go: a date five days ahead was seen to be over in
+minutes. While Yaver works on the paid API, one tiny question settles it, first after ten minutes and then ever more rarely. The question is fixed: nothing of the user's work is in it."""
 from __future__ import annotations
 
 import threading
@@ -7,15 +7,15 @@ import time
 
 from PySide6.QtCore import QObject, Qt, Signal
 
-AGAIN_S = 3 * 3600.0
+FIRST_S, LONGEST_S = 600.0, 3 * 3600.0
 CONNECT_S = 25.0
 
 
-def due(ledger, provider: str, model: str, last: float, now: float | None = None) -> bool:
-    """A wall is asked about only when neither the service nor this question confirmed it in the last hours."""
+def due(ledger, provider: str, model: str, last: float, wait: float = FIRST_S, now: float | None = None) -> bool:
+    """A wall is asked about only when neither the service nor this question confirmed it in the last `wait` seconds."""
     now = time.time() if now is None else now
     hit, info = ledger.is_exhausted(provider, model=model, now=now)
-    return hit and now - max(float(info.get("recorded_at") or 0), last) >= AGAIN_S
+    return hit and now - max(float(info.get("recorded_at") or 0), last) >= wait
 
 
 class QuotaProbe(QObject):

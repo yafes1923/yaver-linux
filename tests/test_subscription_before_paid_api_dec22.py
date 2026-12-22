@@ -149,6 +149,16 @@ class LeavePaidApiTests(unittest.TestCase):
         self.assertTrue(c._maybe_return_to_preferred_provider())
         self.assertEqual(c._chat_provider, "antigravity_acp")
 
+    def test_a_connection_left_from_the_question_is_opened_anew_for_the_chat(self):
+        c = self._controller()
+        self._on_paid_api(c, codex_reset=5 * 86400, acp_reset=5 * 86400)
+        closed = []
+        c.acp_provider.stage, c.acp_provider.ready = "server", True
+        close = c.acp_provider.close
+        c.acp_provider.close = lambda: (closed.append(1), close())
+        c.setChatProvider("antigravity_acp", preserve_conversation=True, automatic=True)
+        self.assertTrue(closed, "a ready provider sends no news, so the waiting question would hang")
+
     def test_a_wall_that_stands_costs_one_question_and_changes_nothing(self):
         c = self._controller()
         self.assertEqual(len(self._probed(c, RuntimeError("quota"))), 1)

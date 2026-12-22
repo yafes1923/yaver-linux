@@ -142,6 +142,12 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(quicker_model("gpt-6-luna", both), "")
         self.assertEqual(quicker_model("gpt-6.1-terra", ()), "")
 
+    def test_a_subscription_model_has_a_quicker_sibling(self):
+        offered = ("gemini-4-hydrogen-medium", "gemini-4-hydrogen-low", "claude-opus-5-5-low")
+        self.assertEqual(quicker_model("gemini-4-hydrogen-medium", offered), "gemini-4-hydrogen-low")
+        self.assertEqual(quicker_model("gemini-4-hydrogen-low", offered), "")
+        self.assertEqual(quicker_model("claude-opus-5-5-high", offered), "")
+
     def test_a_wrong_guess_stays_cheap_and_the_same_again_goes_to_the_chosen_model(self):
         hard = []
 

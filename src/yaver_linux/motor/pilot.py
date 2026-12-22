@@ -46,6 +46,9 @@ def quicker_model(chosen: str, available) -> str:
     """The model for the plain steps: answers in a third of the time and costs less than the chosen one, else ""."""
     from ..providers.openai_usage import MODEL_PRICING_PER_1M as prices, RECOMMENDED_RESEARCH_ORDER
     price = prices.get(chosen)
+    family = re.fullmatch(r"(gemini-.+)-(?:medium|high|xhigh)", chosen)
+    if family and f"{family[1]}-low" in available:
+        return f"{family[1]}-low"  # the same model thinking less
     for name in RECOMMENDED_RESEARCH_ORDER[:2]:
         other = prices.get(name)
         if name != chosen and name in available and price and other and other[0] < price[0]:
@@ -94,7 +97,7 @@ class Pilot:
         backend = self.runtime._agent.desktop_backend
         side = getattr(provider, "side", None)
         brain = SideBrain(side, model, cancel) if side is not None else ResponsesBrain(provider, model, "low", cancel, recorded=recorded)
-        brain.fast = quicker_model(model, getattr(provider, "offered", ()))
+        brain.fast = quicker_model(model, getattr(provider, "offered", None) or [str(m.get("id") or "") for m in getattr(provider, "_available_models", None) or []])
         threading.Thread(target=self._warm, args=(brain,), daemon=True).start()
         desk = GateDesk(backend, self.runtime.mcp, self.token, cancel)
         # The tabs of this task, before the first look; the gate says the same again with every call.

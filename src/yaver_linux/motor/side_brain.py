@@ -42,7 +42,25 @@ class SideBrain:
     def warm(self) -> None:
         model = self.fast or self.model
         if self.talk.spare is None or self.talk.spare[0] != model:
-            self.talk.spare = model, self._opening(model)
+            opened = self._opening(model)
+            self.talk.spare = model, self._with_model(opened, model) if self.talk.acp and model else opened
+
+    def _with_model(self, opened: queue.Queue, model: str) -> queue.Queue:
+        """The same answer, once the new conversation also has its model: that wait is over before the question comes."""
+        ready: queue.Queue = queue.Queue()
+
+        def work() -> None:
+            try:
+                data = opened.get(timeout=OPEN_S)
+                result = data.get("result") or {}
+                if (talk := result.get("sessionId")) and (result.get("models") or {}).get("currentModelId") != model:
+                    chosen = self.talk.ask("session/set_model", {"sessionId": talk, "modelId": model}).get(timeout=OPEN_S)
+                    data = chosen if "error" in chosen else {"result": {**result, "models": {"currentModelId": model}}}
+                ready.put(data)
+            except queue.Empty:
+                pass  # the one who waits for it has a limit of its own
+        threading.Thread(target=work, daemon=True).start()
+        return ready
 
     def _wait(self, events: queue.Queue, seconds: float) -> dict[str, Any] | None:
         """None: stopped by the user."""

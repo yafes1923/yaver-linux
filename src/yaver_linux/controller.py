@@ -386,6 +386,7 @@ class Controller(QObject):
         self._fallback_return_after = 0.0
         self._quota_probe = None
         self._quota_probe_at = 0.0
+        self._quota_probe_wait = 600.0
         self._preferred_provider_before_fallback: tuple[str, str] | None = None
         self._auto_fallback_notice = ""
         self._quota = "Kota bilgisi bağlantıdan sonra gösterilir"
@@ -7403,6 +7404,11 @@ class Controller(QObject):
                 self.acp_provider.close()
             else:
                 self.openai_provider.close()
+            if provider_id == 'antigravity_acp' and self.acp_provider.stage != 'closed':
+                # Opened for the quota question only: a connection that is already there would never report itself as ready.
+                if self._quota_probe is not None:
+                    self._quota_probe.stop()
+                self.acp_provider.close()
         finally:
             self._switching_provider = False
         self._chat_provider = provider_id
@@ -8065,7 +8071,7 @@ class Controller(QObject):
         """Between tasks on the paid API: a recorded Antigravity wall may be gone long before the announced time.
         Codex needs no question; it reports its own quota whenever it connects."""
         from .providers.fallback import select_gemini_hydrogen_model
-        from .providers.quota_probe import QuotaProbe, due
+        from .providers.quota_probe import LONGEST_S, QuotaProbe, due
         off = dict(self.preferences.values.get('manualDisconnect') or {})
         if (self._closed or self._busy or self._chat_provider != 'openai_api' or not self.autoFallbackEnabled
                 or getattr(self.openai_provider, 'is_free_service', False) is True
@@ -8075,12 +8081,13 @@ class Controller(QObject):
         pref, pref_model = self._preferred_provider_before_fallback
         model = ((pref_model if pref == 'antigravity_acp' else '')
                  or select_gemini_hydrogen_model(list(getattr(self.acp_provider, '_models', []) or [])))
-        if not due(self._quota_ledger, 'antigravity_acp', model, self._quota_probe_at):
+        if not due(self._quota_ledger, 'antigravity_acp', model, self._quota_probe_at, self._quota_probe_wait):
             return
         if self._quota_probe is None:
             self._quota_probe = QuotaProbe(self.acp_provider, self)
             self._quota_probe.finished.connect(self._subscription_probed)
         self._quota_probe_at = time.time()
+        self._quota_probe_wait = min(LONGEST_S, self._quota_probe_wait * 3)  # begins anew when a task went through on the subscription
         self._quota_probe.start(model)
 
     @Slot(bool)
@@ -11339,6 +11346,8 @@ class Controller(QObject):
                 msg['text'] = answer
             self._last_turn_end_mono = time.monotonic()
             if provider_turn:
+                if status == 'completed' and self._chat_provider == 'antigravity_acp':
+                    self._quota_probe_wait = 600.0
                 QTimer.singleShot(4000, self, self._probe_subscription)
             if provider_turn and not task_turn:
                 if (status == 'failed' and getattr(self.provider, 'failure_category', '') == 'model_quota'
