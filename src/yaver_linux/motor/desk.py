@@ -11,12 +11,36 @@ _CELL, _CELL_DELTA, _CELLS = 8, 6.0, 3  # of the 480x270 change channel; a blink
 _QUIET_S, _SETTLE_S = .06, .45
 
 
-def moved_cells(a: bytes, b: bytes, size: tuple[int, int]) -> int:
+def cells_of(window: dict | None, own: list[dict], screen: tuple[int, int, int, int], size: tuple[int, int]):
+    """The cells that belong to the window worked in, without what Yaver itself shows above it: its orb never stands still."""
+    import numpy as np
+    left, top, width, height = screen
+    kx, ky = size[0] / _CELL / max(1, width), size[1] / _CELL / max(1, height)
+
+    def part(bounds, outward: bool):
+        x0, y0 = (bounds["x"] - left) * kx, (bounds["y"] - top) * ky
+        x1, y1 = x0 + bounds["width"] * kx, y0 + bounds["height"] * ky
+        grow = .99 if outward else 0
+        return np.s_[max(0, int(y0)):max(0, int(y1 + grow)), max(0, int(x0)):max(0, int(x1 + grow))]
+
+    cells = np.zeros((size[1] // _CELL, size[0] // _CELL), bool)
+    cells[part(window["bounds"], True) if window and window.get("bounds") else np.s_[:]] = True
+    for other in own:
+        cells[part(other["bounds"], True)] = False
+    return cells
+
+
+def moved_cells(a: bytes, b: bytes, size: tuple[int, int], cells=None) -> int:
     import numpy as np
     w, h = size
     cw, ch = w // _CELL, h // _CELL
     diff = np.abs(np.frombuffer(a, np.uint8).reshape(h, w).astype(np.int16) - np.frombuffer(b, np.uint8).reshape(h, w))
-    return int((diff[:ch * _CELL, :cw * _CELL].reshape(ch, _CELL, cw, _CELL).mean(axis=(1, 3)) >= _CELL_DELTA).sum())
+    moved = diff[:ch * _CELL, :cw * _CELL].reshape(ch, _CELL, cw, _CELL).mean(axis=(1, 3)) >= _CELL_DELTA
+    return int((moved if cells is None else moved & cells).sum())
+
+
+def _is_yaver(app: str) -> bool:
+    return app.casefold().replace("-", "").replace("_", "") in ("yaver", "yaverlinux")
 
 
 class GateDesk:
@@ -24,6 +48,7 @@ class GateDesk:
         self.backend, self.mcp, self.token = backend, mcp, turn_token
         self.cancel = cancel or threading.Event()
         self._words = backend._user_words
+        self._front, self._cells = 0, None
         self.spent: dict[str, float] = {"read": 0.0, "act": 0.0, "wait": 0.0}
 
     def _timed(self, kind: str, started: float) -> None:
@@ -37,7 +62,10 @@ class GateDesk:
             app, number = str(window.get("app_id") or window.get("wm_class") or ""), int(window.get("window_id") or 0)
             if not number:
                 return Reading()
+            if _is_yaver(app):
+                return Reading(number, app, "Yaver")  # its own chat is never the place to work in
             left, top = getattr(self.backend.portal_input, "_stream_position", None) or (0, 0)
+            self._watch(window, (left, top))
             window, seen = self.backend.visible_lines(app_id=app, window_id=number, cancel_event=self.cancel)
             lines = [(x + w // 2 - left, y + h // 2 - top, text, w) for x, y, w, h, text in seen]
             title = str(window.get("title") or "") if lines else ""
@@ -45,6 +73,45 @@ class GateDesk:
             return Reading(number, app, title, tuple(lines))
         finally:
             self._timed("read", started)
+
+    def _watch(self, window: dict[str, Any], corner: tuple[int, int]) -> None:
+        """From now on a change means: in this window."""
+        stream = self._stream()
+        size = getattr(self.backend.portal_input, "_stream_size", None)
+        self._front, self._cells = int(window.get("window_id") or 0), None
+        if stream is None or not size:
+            return
+        listed, rows = self.backend._list_windows_raw(cancel_event=self.cancel)
+        height = next((w.get("stacking", -1) for w in rows if w.get("window_id") == self._front), None) if listed else None
+        own = [w for w in rows if _is_yaver(str(w.get("app_id") or "")) and w.get("bounds") and w.get("window_id") != self._front
+               and not (w.get("minimized") or w.get("hidden") or w.get("kwin_hidden"))
+               and w.get("stacking", -1) > height] if height is not None else []
+        self._cells = cells_of(window, own, (*corner, *size), stream.change_size)
+
+    def _other_window(self) -> bool:
+        now = (self.backend.focused_window(fresh=True) or {}).get("window") or {}
+        return bool(self._front and now.get("window_id") and now.get("window_id") != self._front)
+
+    def windows(self) -> list[tuple[int, str, str]]:
+        """The titles as every tool gives them: a tab outside the task is not named."""
+        rows = self.backend.list_windows(limit=30, internal=True)
+        rows = self.backend._veil_titles(rows).get("windows") or []
+        rows = [(int(w.get("window_id") or 0), str(w.get("app_id") or w.get("wm_class") or ""), str(w.get("title") or "")) for w in rows]
+        rows = [row for row in rows if row[0] and not _is_yaver(row[1])]
+        self._check("\n".join(row[2] for row in rows))
+        return rows
+
+    def observed(self, world) -> None:
+        """The look after the last input, for the turn's own record: without one an input counts as not checked."""
+        from ..agent.runtime import RuntimeToolRecord
+        import uuid
+        now = world.reading
+        if now.lines:
+            self.mcp._record_tool(RuntimeToolRecord(
+                call_id=f"motor-{uuid.uuid4().hex[:8]}", capability="desktop.get_app_state", tool_name="motor.read", namespace="motor",
+                ok=True, summary_tr=f"Ekran okundu: {now.title[:120]} ({len(now.lines)} satır)", elapsed_ms=0, verified=True,
+                data={"ok": True, "window_id": now.window, "app_id": now.app}),
+                conversation_id=self.mcp._conversation_id, turn_id=self.mcp._turn_id)
 
     def _check(self, text: str) -> None:
         # The engine reads the screen without a tool call, so it reports orders found in outside text itself.
@@ -92,9 +159,9 @@ class GateDesk:
             while (left := end - time.monotonic()) > 0 and not self.cancel.is_set():
                 frame = stream.latest_change(wait_after_seq=seq, wait_timeout_s=left, cancel=self.cancel)
                 if frame is None:
-                    return False
+                    break
                 seq = frame[0]
-                if moved_cells(base, frame[2], size) < _CELLS:
+                if moved_cells(base, frame[2], size, self._cells) < _CELLS:
                     continue
                 latest, quiet_from, limit = frame[2], time.monotonic(), time.monotonic() + _SETTLE_S
                 while (now := time.monotonic()) < min(limit, quiet_from + _QUIET_S):
@@ -103,13 +170,17 @@ class GateDesk:
                     if nxt is None:
                         break
                     seq = nxt[0]
-                    if moved_cells(latest, nxt[2], size) >= _CELLS:
+                    if moved_cells(latest, nxt[2], size, self._cells) >= _CELLS:
                         quiet_from = time.monotonic()
                     latest = nxt[2]
                 return True
-            return False
+            return self._other_window()  # a dialog or another program came to the front
         finally:
             self._timed("wait", started)
+
+    def settled(self) -> None:
+        """After a window came to the front: nothing may have moved, or it still fades in."""
+        self.changed(self.mark(), .25)
 
     def stopped(self) -> str:
         if self.cancel.is_set():

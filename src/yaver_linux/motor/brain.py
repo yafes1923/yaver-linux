@@ -1,7 +1,7 @@
 """Where a program comes from when no local rule knows it: a model that writes it line by line."""
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 import http.client
 import json
@@ -19,6 +19,7 @@ type 14 "text"      into that field; or type "text" where the cursor already is
 key Enter           also ctrl+l, Escape, Page_Down
 scroll down 2       pages; also up, top, bottom
 open https://…      a page in the user's browser; or open "KCalc", a program
+window "title"      bring an open window to the front, by words of its title or its program
 wait "words" 5      until these words are on the screen
 need "words"        continue only if they are there
 look                send me a picture next time (only if the words are not enough)
@@ -26,6 +27,7 @@ note "…"            keep a fact you just read; you only ever see the current s
 say "…"             tell the user something while working
 ask "…"             ask the user; ends the program
 done "…"            the final answer; ends the task
+pass                only as the first line: the task needs no screen (a question to you, files, system settings, reminders, news)
 
 Every line runs as soon as you finish it, so write the steps in order and start at once. The computer waits for each page and
 for named targets itself, so never repeat a step to be safe. Numbers are valid only for the screen shown. For a later screen use the words you are sure will be
@@ -68,7 +70,9 @@ class Brain(Protocol):
 class ResponsesBrain:
     """The paid API with the provider's own key store, budget and spending record. One warm connection for the whole task."""
 
-    def __init__(self, provider, model: str, effort: str = "low", cancel: threading.Event | None = None):
+    def __init__(self, provider, model: str, effort: str = "low", cancel: threading.Event | None = None,
+                 recorded: Callable[[dict], None] = lambda record: None):
+        self.recorded = recorded
         self.provider, self.model, self.effort = provider, model, effort
         self.cancel = cancel or threading.Event()
         self.last = Call()
@@ -156,6 +160,7 @@ class ResponsesBrain:
                          "output_tokens": 300}
             call.input_tokens, call.cached = usage["input_tokens"], usage["cached_input_tokens"]
             call.output_tokens = usage["output_tokens"]
-            provider.usage_store.record(model=self.model, response_model=label or self.model, input_tokens=call.input_tokens,
-                                        cached_input_tokens=call.cached, output_tokens=call.output_tokens,
-                                        status="completed" if ended else "interrupted", stage="motor_v2")
+            self.recorded(provider.usage_store.record(
+                model=self.model, response_model=label or self.model, input_tokens=call.input_tokens,
+                cached_input_tokens=call.cached, output_tokens=call.output_tokens,
+                status="completed" if ended else "interrupted", stage="motor_v2"))

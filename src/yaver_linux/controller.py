@@ -804,6 +804,7 @@ class Controller(QObject):
             self._agent,
             on_operation_log=self._record,
         )
+        self._agent.control_engine = lambda: self.preferences.values.get('controlEngine', 'v1')
         self._openai_runtime = OpenAIApiRuntime(self.openai_provider, self._agent, on_operation_log=self._record)
         self._provider_runtimes = {'codex': self._codex_runtime, 'antigravity_acp': self._acp_runtime,
                                    'openai_api': self._openai_runtime}
@@ -3921,6 +3922,15 @@ class Controller(QObject):
             self.provider.send(mask_tokens(outgoing), self._model, image_urls=list(image_urls))
         else:
             self.provider.send(mask_tokens(outgoing), self._model)
+
+    @Property(bool, notify=preferencesChanged)
+    def newControlEngine(self):
+        return self.preferences.values.get('controlEngine') == 'v2'
+
+    @Slot(bool)
+    def setNewControlEngine(self, enabled):
+        self.preferences.set(controlEngine='v2' if enabled else 'v1')
+        self.preferencesChanged.emit()
 
     @Property(str, notify=preferencesChanged)
     def addressName(self): return self.preferences.values['addressName']

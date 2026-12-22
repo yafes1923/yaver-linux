@@ -19,6 +19,7 @@ class FakeDesk:
     def __init__(self, start, links=None, refuse=()):
         self.now, self.links, self.refuse = start, links or {}, set(refuse)
         self.sent, self.version, self.stop, self.reads = [], 0, "", 0
+        self.no_field = False
         self.later = None  # a page that appears only while somebody waits
 
     def read(self):
@@ -30,9 +31,17 @@ class FakeDesk:
         if capability in self.refuse:
             return False, "Yaver politikası: izin yok"
         goal = self.links.get((params.get("x"), params.get("y"))) or self.links.get(params.get("key")) or self.links.get(params.get("url"))
+        if capability == "desktop.type_text" and not self.no_field:
+            self.version += 1
         if goal:
             self.now, self.version = goal, self.version + 1
         return True, ""
+
+    def windows(self):
+        return [(1, "brave-browser", "Forum - Brave"), (2, "org.kde.kate", "notlar.md — Kate"), (3, "org.kde.kate", "liste.md — Kate")]
+
+    def settled(self):
+        pass
 
     def mark(self):
         return self.version
@@ -161,6 +170,18 @@ class RunnerTest(unittest.TestCase):
         desk.links = {(100, 240): page("Forum", (100, 200, "Donanım"))}  # the hint inside the field disappears
         out = runner.run(parse(f'click {number}\ntype {number} "abc"'))
         self.assertEqual((out.status, [c for c, _ in desk.sent]), ("ran", ["desktop.click", "desktop.type_text"]))
+
+    def test_a_window_is_chosen_only_when_one_fits(self):
+        desk = FakeDesk(HOME)
+        self.assertEqual(Runner(desk).run(parse('window "NOTLAR"')).status, "ran")
+        self.assertEqual(desk.sent, [("desktop.activate_window", {"window_id": 2})])
+        self.assertEqual(Runner(desk).run(parse('window "kate"')).status, "failed")
+
+    def test_text_that_went_nowhere_ends_it(self):
+        desk = FakeDesk(HOME)
+        desk.no_field = True
+        out = Runner(desk).run(parse('type "abc"\nkey Enter'))
+        self.assertEqual((out.status, len(desk.sent)), ("failed", 1))
 
     def test_clicks_without_effect_end_it(self):
         desk = FakeDesk(HOME)

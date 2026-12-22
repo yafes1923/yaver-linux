@@ -6,6 +6,7 @@
     key Enter
     scroll down 2
     open https://ornek.org   a page in the user's browser (or: open "KCalc", a program)
+    window "Kate"            bring an open window to the front, by words of its title or its program
     wait "Sonuçlar" 5        until this text is there, at most so many seconds
     need "Arama Sonuçları"   go on only if this text is there
     look                     the model wants the picture as well
@@ -13,6 +14,7 @@
     ask "Hangi bölüm?"       a question to the user
     say "Buldum, okuyorum."  a word in between; the work goes on
     done "Bitti."            the answer; ends the task
+    pass                     not a task for the screen; ends the program
 
 Everything else is refused before anything is sent to the desktop."""
 from __future__ import annotations
@@ -29,7 +31,7 @@ _KEY = re.compile(r"(?i)(?:(?:ctrl|control|alt|shift|super|meta)\s*\+\s*){0,3}(?
 #: The same language for providers that can hold a model to a grammar (Lark).
 GRAMMAR = r"""start: step (NL step)* NL?
 step: "click " target | "type " (target " ")? STRING | "key " KEY | "scroll " DIRECTION (" " NUMBER)? | "open " (URL | STRING)
-    | "wait " STRING (" " NUMBER)? | "need " STRING | "look" | "note " STRING | "say " STRING | "ask " STRING | "done " STRING
+    | "window " STRING | "wait " STRING (" " NUMBER)? | "need " STRING | "look" | "pass" | "note " STRING | "say " STRING | "ask " STRING | "done " STRING
 target: NUMBER | POINT | STRING
 NL: "\n"
 NUMBER: /[0-9]{1,4}/
@@ -40,9 +42,9 @@ URL: /https?:\/\/[^\s"]{1,1900}/
 STRING: /"([^"\\\n]|\\["\\\/nt])*"/
 """
 PART_END = "\f"  # the model closed one message and may open another in the same reply
-ENDS = frozenset({"done", "ask"})
+ENDS = frozenset({"done", "ask", "pass"})
 #: These may load another page or view; the runner waits for the screen before it looks for the next target.
-MOVES = frozenset({"click", "key", "open", "scroll"})
+MOVES = frozenset({"click", "key", "open", "scroll", "window"})
 
 
 class ProgramError(ValueError):
@@ -153,12 +155,12 @@ def parse_line(line: str) -> Step | None:
         if not value.strip() or "\n" in value or len(value) > 2000:
             raise ProgramError("açılacak adres veya uygulama yok")
         return Step(verb, value.strip())
-    if verb in ("wait", "need"):
+    if verb in ("wait", "need", "window"):
         text, after = _quoted(rest)
         if not text.strip():
             raise ProgramError("beklenecek yazı boş")
         return Step(verb, text.strip()[:200], amount=_number(after, 5, .2, 20) if verb == "wait" else 0)
-    if verb == "look":
+    if verb in ("look", "pass"):
         _nothing_after(rest)
         return Step(verb)
     if verb in ("say", "note", "ask", "done"):

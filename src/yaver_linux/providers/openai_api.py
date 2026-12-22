@@ -9,6 +9,7 @@
 """
 import http.client
 import json
+import logging
 import socket
 import sqlite3
 import re
@@ -314,7 +315,7 @@ class OpenAIProvider(ChatProvider):
     def send(
         self, text: str, model: str = '', image_url: str = '', reasoning_effort: str = '',
         image_urls: list[str] | None = None, *, instructions: str = '', turn_context: str = '',
-        tools: list[dict] | None = None, tool_handler=None, tool_is_readonly_fn=None,
+        tools: list[dict] | None = None, tool_handler=None, tool_is_readonly_fn=None, pilot=None,
     ) -> None:
         self.last_failure = ''
         self.failure_category = ''
@@ -383,7 +384,7 @@ class OpenAIProvider(ChatProvider):
         thread = threading.Thread(
             target=self._send_worker,
             args=(gen, model, messages, self._cancel_event, str(reasoning_effort or '').strip().lower(),
-                  tuple(tools or ()) if tool_handler else (), tool_handler),
+                  tuple(tools or ()) if tool_handler else (), tool_handler, pilot),
             daemon=True,
         )
         thread.start()
@@ -556,7 +557,34 @@ class OpenAIProvider(ChatProvider):
             results.append(_invoke_one(c))
         return results
 
-    def _send_worker(self, gen, model, messages, cancel_event, reasoning_effort, tools, tool_handler):
+    def _fly(self, pilot, gen, model, messages, cancel_event) -> bool:
+        """The new control engine takes the turn first (motor/). False: the usual tool rounds go on from where it stopped."""
+        from ..motor.pilot import handover
+        try:
+            result = pilot(self, model, cancel_event, lambda record: self._usageRecorded.emit(gen, record))
+        except Exception as exc:
+            self.statusChanged.emit('Yeni kontrol motoru durdu; önceki motorla devam ediliyor.')
+            logging.getLogger(__name__).warning('motor v2: %s: %s', type(exc).__name__, exc)
+            return False
+        if cancel_event.is_set():
+            self._turnFinished.emit(gen, 'interrupted')
+            return True
+        if result.status in ('done', 'ask', 'stopped'):
+            self._chunkReceived.emit(gen, result.text)
+            self._turnFinished.emit(gen, 'completed')
+            return True
+        if note := handover(result):
+            last = messages[-1]
+            if isinstance(last.get('content'), str):
+                last['content'] += '\n\n' + note
+            else:
+                last['content'].append({'type': 'text', 'text': note})
+        return False
+
+    def _send_worker(self, gen, model, messages, cancel_event, reasoning_effort, tools, tool_handler, pilot=None):
+        if (pilot is not None and not self.is_free_service and uses_responses_api(model)
+                and self._fly(pilot, gen, model, messages, cancel_event)):
+            return
         tool_is_readonly_fn = getattr(self, '_active_readonly_fn', None)
         self.tool_budget_exhausted = False
         try:

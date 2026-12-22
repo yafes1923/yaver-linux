@@ -415,6 +415,7 @@ class OpenAIApiRuntime(YaverToolRuntime):
         return bool(getattr(self._provider, "supports_function_tools", False))
 
     def _send_turn(self, request: RuntimeTurnRequest, token: int) -> None:
+        from ..motor.pilot import pilot_for
         self._active_provider_name = "openai_api"
         tools = self.mcp.function_tools()
         instructions = build_base_instructions() + "\n" + _DEFERRED_GUIDANCE
@@ -452,4 +453,5 @@ class OpenAIApiRuntime(YaverToolRuntime):
             tools=tools,
             tool_handler=lambda name, args: self.mcp.call_tool(name, args, turn_token=token),
             tool_is_readonly_fn=self.is_read_only_tool,
+            pilot=pilot_for(self, request, token),
         )

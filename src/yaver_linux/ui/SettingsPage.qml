@@ -1353,6 +1353,7 @@ Rectangle {
                                 Text { text: "Paylaşım ve konum izinleri"; color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold }
                                 UiCheck { objectName: "shareMetrics"; text: "Sistem ölçümlerinin sayısal özetini modele gönder"; checked: backend.shareMetrics; onToggled: backend.setShareMetrics(checked) }
                                 UiCheck { objectName: "allowScreenSharing"; text: "KDE izniyle ekran paylaşımını kullan"; checked: backend.screenSharingAllowed; onToggled: backend.setScreenSharingAllowed(checked) }
+                                UiCheck { objectName: "newControlEngine"; text: "Yeni kontrol motorunu dene (deneysel; yalnız OpenAI API ile, takılırsa önceki motor devam eder)"; checked: backend.newControlEngine; onToggled: backend.setNewControlEngine(checked) }
                                 UiCheck { objectName: "allowDesktopNotifications"; text: "Uzun görev bitince yerel masaüstü bildirimi gönder (hassas içerik gösterilmez)"; checked: backend.desktopNotifications; onToggled: backend.setDesktopNotifications(checked) }
                                 UiCheck { objectName: "allowLocationUse"; text: "Hava durumu için kayıtlı veya seçtiğim konumu kullan"; checked: backend.network.locationUseAllowed; onToggled: backend.network.setLocationUseAllowed(checked) }
                                 UiCheck { text: "İsteğim üzerine yaklaşık cihaz konumunu sor"; checked: backend.network.autoLocation; onToggled: backend.network.setAutoLocation(checked) }

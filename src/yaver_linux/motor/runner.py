@@ -10,7 +10,7 @@ import time
 from typing import Any, Protocol
 
 from .program import MOVES, ProgramError, Step
-from .world import Ambiguous, Element, Reading, World
+from .world import Ambiguous, Element, Reading, World, fold
 
 FIND_S = 4.0  # how long a target may take to appear after a step that changes the screen
 QUIET_S = 1.8  # a screen that has stood still for so long will not bring the target any more
@@ -19,9 +19,11 @@ IDLE_LIMIT = 2  # clicks in a row that changed nothing
 
 class Desk(Protocol):
     def read(self) -> Reading: ...
+    def windows(self) -> list[tuple[int, str, str]]: ...
     def act(self, capability: str, params: dict[str, Any]) -> tuple[bool, str]: ...
     def mark(self) -> Any: ...
     def changed(self, mark: Any, timeout_s: float) -> bool: ...
+    def settled(self) -> None: ...
     def picture(self) -> tuple[str, str] | None: ...
     def stopped(self) -> str: ...
 
@@ -50,6 +52,10 @@ class Runner:
         self._idle = 0
         self._entered: int | str = ""
         self.picture = False  # the model has the picture of this very screen
+
+    @property
+    def stale(self) -> bool:
+        return self._stale
 
     def look(self) -> World:
         self.world.update(self.desk.read())
@@ -132,7 +138,10 @@ class Runner:
                 self._click(step)
             elif self._stale:
                 self.look()
+            mark = self.desk.mark()
             self._act("desktop.type_text", {"text": step.text, **self._place()})
+            if not self.desk.changed(mark, .6):
+                raise _Failed("yazılan metin ekranda görünmedi; imleç bir yazı alanında değil")
             return "yazıldı"
         if verb == "key":
             if self._stale:
@@ -157,6 +166,14 @@ class Runner:
             self._act("desktop.open_url" if address else "desktop.launch_app", {"url" if address else "app": step.target})
             self.desk.changed(mark, 2.0)
             return "açıldı"
+        if verb == "window":
+            wanted = fold(str(step.target))
+            found = [w for w in self.desk.windows() if wanted in fold(f"{w[2]} {w[1]}")]
+            if len(found) != 1:
+                raise _Failed(f'"{step.target}" adıyla {len(found)} pencere var' + "".join(f"; {w[2][:60]}" for w in found[:5]))
+            self._act("desktop.activate_window", {"window_id": found[0][0]})
+            self.desk.settled()
+            return "öne geldi"
         if verb in ("wait", "need"):
             if not self._until(lambda: self.world.has(str(step.target)), step.amount or (FIND_S if self._stale else 0)):
                 raise _Failed(f'"{step.target}" görünmedi')
@@ -181,7 +198,7 @@ class Runner:
                 if step.verb == "look":
                     out.look = True
                     continue
-                if step.verb in ("done", "ask"):
+                if step.verb in ("done", "ask", "pass"):
                     out.status, out.text = step.verb, step.text
                     break
                 out.acted = True

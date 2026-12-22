@@ -3,7 +3,7 @@ import unittest
 
 from test_motor_runner import HARDWARE, HOME, FakeDesk
 from yaver_linux.motor.brain import BrainError, Call
-from yaver_linux.motor.desk import moved_cells
+from yaver_linux.motor.desk import cells_of, moved_cells
 from yaver_linux.motor.engine import Engine
 
 
@@ -68,6 +68,21 @@ class EngineTest(unittest.TestCase):
             menu[y * 480 + 100:y * 480 + 160] = b"\xc8" * 60
         self.assertLess(moved_cells(blank, bytes(caret), size), 3)
         self.assertGreater(moved_cells(blank, bytes(menu), size), 20)
+
+    def test_what_yaver_shows_above_the_window_is_not_a_change(self):
+        size, screen = (480, 270), (0, 0, 1920, 1080)
+        cells = cells_of({"bounds": {"x": 500, "y": 0, "width": 900, "height": 1000}},
+                         [{"bounds": {"x": 880, "y": 10, "width": 120, "height": 106}}], screen, size)
+        blank = bytes(480 * 270)
+
+        def with_box(x, y, w, h):
+            picture = bytearray(blank)
+            for row in range(y // 4, (y + h) // 4):
+                picture[row * 480 + x // 4:row * 480 + (x + w) // 4] = b"\xc8" * (w // 4)
+            return bytes(picture)
+        self.assertEqual(moved_cells(blank, with_box(880, 10, 120, 106), size, cells), 0)
+        self.assertEqual(moved_cells(blank, with_box(100, 300, 200, 200), size, cells), 0)
+        self.assertGreater(moved_cells(blank, with_box(600, 300, 200, 200), size, cells), 10)
 
 
 if __name__ == "__main__":
