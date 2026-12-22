@@ -104,6 +104,8 @@ class Pilot:
                 self.result = engine.result
                 self.result.status, self.result.text = "failed", "Yeni kontrol motoru durdu."
             self.refusals = engine.runner.refusals
+            if self.tour is not None and self.result.status == "stopped":
+                self.result.text = "Burada duruyorum; sürdürmemi istersen söyle."
             if self.told and self.result.text:
                 self.result.text = "\n\n" + self.result.text
             if self.tour is not None:

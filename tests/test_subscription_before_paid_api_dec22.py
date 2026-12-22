@@ -111,6 +111,54 @@ class LeavePaidApiTests(unittest.TestCase):
         self.assertFalse(c._maybe_return_to_preferred_provider())
         self.assertEqual(c._chat_provider, "openai_api")
 
+    def _probed(self, c, answer, age=4 * 3600):
+        """The wall was recorded `age` seconds ago; the subscription answers the tiny question with `answer`."""
+        import yaver_linux.controller as controller
+        from yaver_linux.providers import quota_probe
+        self._on_paid_api(c, codex_reset=5 * 86400, acp_reset=5 * 86400)
+        c._quota_ledger._locked_update(lambda e: [v.update(recorded_at=time.time() - age) for v in e.values()] and None)
+        asked = []
+
+        class Brain:
+            def __init__(self, _talk, model, _cancel):
+                self.model = model
+
+            def write(self, text):
+                asked.append((self.model, text))
+                if isinstance(answer, Exception):
+                    raise answer
+                yield answer
+        c.acp_provider.connect_service = lambda: (setattr(c.acp_provider, "ready", True), setattr(c.acp_provider, "authenticated", True))
+        old = controller.check_agy_availability
+        controller.check_agy_availability = lambda *a, **k: (True, "")
+        self.addCleanup(setattr, controller, "check_agy_availability", old)
+        c._quota_probe = quota_probe.QuotaProbe(c.acp_provider, c, brain=Brain)
+        c._quota_probe.finished.connect(c._subscription_probed)
+        c._probe_subscription()
+        until = time.monotonic() + 5
+        while c._quota_probe.running and time.monotonic() < until:
+            self._app.processEvents()
+            time.sleep(.01)
+        return asked
+
+    def test_a_wall_that_fell_early_is_noticed_between_tasks(self):
+        c = self._controller()
+        asked = self._probed(c, 'done "ok"')
+        self.assertEqual(len(asked), 1)
+        self.assertFalse(c.acp_provider.ready, "opened only for the question")
+        self.assertTrue(c._maybe_return_to_preferred_provider())
+        self.assertEqual(c._chat_provider, "antigravity_acp")
+
+    def test_a_wall_that_stands_costs_one_question_and_changes_nothing(self):
+        c = self._controller()
+        self.assertEqual(len(self._probed(c, RuntimeError("quota"))), 1)
+        self.assertFalse(c._maybe_return_to_preferred_provider())
+        c._probe_subscription()
+        self.assertFalse(c._quota_probe.running, "not asked again for hours")
+
+    def test_a_fresh_wall_is_believed(self):
+        self.assertEqual(self._probed(self._controller(), 'done "ok"', age=60), [])
+
 
 if __name__ == "__main__":
     unittest.main()

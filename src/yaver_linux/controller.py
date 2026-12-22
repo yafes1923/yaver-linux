@@ -384,6 +384,8 @@ class Controller(QObject):
         self._explicit_redirect_text = ''
         self._fallback_handoff_context = ''
         self._fallback_return_after = 0.0
+        self._quota_probe = None
+        self._quota_probe_at = 0.0
         self._preferred_provider_before_fallback: tuple[str, str] | None = None
         self._auto_fallback_notice = ""
         self._quota = "Kota bilgisi bağlantıdan sonra gösterilir"
@@ -8059,6 +8061,43 @@ class Controller(QObject):
             return True
         return False
 
+    def _probe_subscription(self):
+        """Between tasks on the paid API: a recorded Antigravity wall may be gone long before the announced time.
+        Codex needs no question; it reports its own quota whenever it connects."""
+        from .providers.fallback import select_gemini_hydrogen_model
+        from .providers.quota_probe import QuotaProbe, due
+        off = dict(self.preferences.values.get('manualDisconnect') or {})
+        if (self._closed or self._busy or self._chat_provider != 'openai_api' or not self.autoFallbackEnabled
+                or getattr(self.openai_provider, 'is_free_service', False) is True
+                or not self._preferred_provider_before_fallback or off.get('antigravity_acp')
+                or not check_agy_availability()[0]):
+            return
+        pref, pref_model = self._preferred_provider_before_fallback
+        model = ((pref_model if pref == 'antigravity_acp' else '')
+                 or select_gemini_hydrogen_model(list(getattr(self.acp_provider, '_models', []) or [])))
+        if not due(self._quota_ledger, 'antigravity_acp', model, self._quota_probe_at):
+            return
+        if self._quota_probe is None:
+            self._quota_probe = QuotaProbe(self.acp_provider, self)
+            self._quota_probe.finished.connect(self._subscription_probed)
+        self._quota_probe_at = time.time()
+        self._quota_probe.start(model)
+
+    @Slot(bool)
+    def _subscription_probed(self, answered):
+        if self._closed:
+            return
+        if answered:
+            self._quota_ledger.clear('antigravity_acp', scope='account')  # Claude and GPT models there have a quota of their own
+            limits = self.acp_provider._model_quota_limits
+            for name in [n for n in limits if str(n).lower().startswith('gemini')]:
+                limits.pop(name)
+                self._quota_ledger.clear('antigravity_acp', scope='model', model=name)
+            self._set_fallback_return_after('antigravity_acp', 0.0)
+            self._record('sağlayıcı_yedekleme', 'Antigravity kotası beklenenden önce yenilendi; sıradaki görev abonelikle yapılacak.')
+        if self._quota_probe.opened and self._chat_provider != 'antigravity_acp':
+            self.acp_provider.close()
+
     def _set_fallback_return_after(self, provider, reset_at):
         """Only the preferred provider's own reset decides the return; a later hop must not postpone it."""
         if self._preferred_provider_before_fallback and self._preferred_provider_before_fallback[0] == provider:
@@ -11296,6 +11335,8 @@ class Controller(QObject):
                 answer = getattr(self.provider, 'last_failure', '') or 'Sağlayıcı isteği tamamlanamadı.'
                 msg['text'] = answer
             self._last_turn_end_mono = time.monotonic()
+            if provider_turn:
+                QTimer.singleShot(4000, self, self._probe_subscription)
             if provider_turn and not task_turn:
                 if (status == 'failed' and getattr(self.provider, 'failure_category', '') == 'model_quota'
                         and not self._turn_has_image):
