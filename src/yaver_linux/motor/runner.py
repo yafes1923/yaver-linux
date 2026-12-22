@@ -163,6 +163,7 @@ class Runner:
         self._entered: int | str = ""
         self._left = ""  # the page the last step was done on
         self.last = Outcome()
+        self.steps: list[str] | None = None  # the record of the task in hand: written while it runs, for the turn after an interruption
         self.pages: dict[str, str] = {}  # the last pages of this task: title -> its words
         self.refusals: list[str] = []  # what the policy did not allow; never forgotten during the task
         self.picture = False  # the model has the picture of this very screen
@@ -492,7 +493,7 @@ class Runner:
                 self.front = now
                 return "göründü"
             if not self._until(lambda: self.world.has(str(step.target)), step.amount or (FIND_S if self._stale else 0)):
-                raise _Failed(f'"{step.target}" görünmedi')
+                raise _Missing(f'"{step.target}" görünmedi')
             return "göründü"
         raise ProgramError(f"yürütülemeyen adım: {verb}")
 
@@ -550,6 +551,8 @@ class Runner:
                                        "page": page_key(now.app, now.title), "safe": step.verb == "scroll" and step.target in ("down", "up")})
                 out.pointed = out.pointed or step.point is not None
                 out.log.append(f"{step} -> {result}")
+                if self.steps is not None:
+                    self.steps.append(out.log[-1])
         except InterruptedError as exc:
             out.status, out.text = "stopped", str(exc)
         except Refused as exc:

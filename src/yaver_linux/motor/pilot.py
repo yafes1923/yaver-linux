@@ -18,6 +18,7 @@ from .side_brain import SideBrain
 from .tour import Tour, asks_for_tour
 from .ways import Ways
 from .wire import Wire
+from .work import Work
 
 # Work on something that is open on the screen. A wrong yes costs one short model call (`pass`), a wrong no costs nothing new.
 _PLACE = re.compile(r"\b(?:ekran|pencere|sekme|sayfa|site|forum|taray[ıi]c[ıi]|brave|firefox|chrome|uygulama|program|men[üu]|d[üu][ğg]me|"
@@ -83,7 +84,9 @@ def left_note(agent, request) -> str:
 class Pilot:
     """One turn. Called on the provider's worker thread, before its first model request."""
 
-    def __init__(self, runtime, request, token: int, left: Left | None = None, tour: Tour | None = None):
+    def __init__(self, runtime, request, token: int, left: Left | None = None, tour: Tour | None = None,
+                 work: Work | None = None):
+        self.work = work  # the user broke into it, or wants to go on with it
         self.runtime, self.request, self.token, self.left, self.tour = runtime, request, token, left, tour
         self.tell: Callable[[str], None] = lambda text: None  # into the chat while the work goes on
         self.told = False
@@ -103,11 +106,18 @@ class Pilot:
         desk = GateDesk(backend, self.runtime.mcp, self.token, cancel)
         # The tabs of this task, before the first look; the gate says the same again with every call.
         backend.task_request(str(self.request.raw_user_query or self.request.user_text).strip(), self.request.conversation_id, chat=True)
+        words = str(self.request.raw_user_query or self.request.user_text)
+        goes_on, before = self.work is not None, tuple(self.work.steps) if self.work else ()
+        work = self.work.goes_on(words) if self.work else Work(self.request.conversation_id, words)
+        if self.tour is None:
+            self.runtime._agent.motor_work = work
         try:
-            engine = Engine(desk, brain, say=self.runtime.events._statusQueued.emit, earlier=self.request.earlier,
+            engine = Engine(desk, brain, say=(lambda text: self._answer(work, text)) if goes_on else self.runtime.events._statusQueued.emit, earlier=self.request.earlier,
                             ways=self._ways(), chains=self._chains(),
-                            done=self.left.steps if self.left else (), refused=self.left.refusals if self.left else (),
+                            done=before or (self.left.steps if self.left else ()),
+                            refused=(*work.refusals, *(self.left.refusals if self.left else ())), work=work if goes_on else None,
                             tour=self.tour, tell=self._tell, typed=self._typed())
+            engine.runner.steps = work.steps
             try:
                 self.result = engine.run(self.request.raw_user_query or self.request.user_text)
             except Exception as exc:  # what was done stays done: the first engine must hear of it
@@ -115,6 +125,14 @@ class Pilot:
                 self.result = engine.result
                 self.result.status, self.result.text = "failed", "Yeni kontrol motoru durdu."
             self.refusals = engine.runner.refusals
+            work.window = engine.runner.world.reading.window or work.window
+            work.refusals[:] = self.refusals
+            taken = getattr(getattr(getattr(backend, "portal_input", None), "presence_marker", None), "taken_over", False) is True
+            work.ended(self.result.status, taken)
+            if taken and self.result.status == "stopped" and self.tour is None:
+                self.result.text = "Fareyi veya klavyeyi sen kullanmaya başladın, burada durdum. Bir şey söylersen onu yapıp devam ederim."
+            if self.result.status == "pass":
+                self.runtime._agent.motor_work = None
             if (desktop := getattr(self.runtime._agent, "desktop", None)) is not None and any(s.startswith("open ") for s in self.result.steps):
                 desktop.keep_opened_windows()  # opened before the user's eyes and for them: not a helper to close when the turn ends
             if self.tour is not None and self.result.status == "stopped":
@@ -137,6 +155,11 @@ class Pilot:
             return self.result
         finally:
             brain.stop()
+
+    def _answer(self, work: Work, text: str) -> None:
+        if text not in work.told:
+            work.told.append(text)
+            self._tell(text + "\n\n")
 
     def _tell(self, text: str) -> None:
         self.tell(text if self.told else text.lstrip())
@@ -190,7 +213,16 @@ def pilot_for(runtime, request, token: int) -> Pilot | None:
     goes_on = bool(request.conversation_id) and getattr(runtime, "motor_chat", "") == request.conversation_id
     words = str(request.raw_user_query or request.user_text)
     tour = tour_for(agent, request.conversation_id, words)
-    return Pilot(runtime, request, token, left, tour) if tour is not None or wants(words, goes_on) else None
+    work = work_for(agent, request.conversation_id, words) if tour is None and left is None else None
+    return Pilot(runtime, request, token, left, tour, work) if tour is not None or work is not None or wants(words, goes_on) else None
+
+
+def work_for(agent, chat: str, words: str) -> Work | None:
+    """The task in hand, when these words belong to it."""
+    work = getattr(agent, "motor_work", None)
+    if work is None or getattr(agent, "control_engine", lambda: "v1")() != "v2":
+        return None
+    return work if work.open_for(chat, words) else None
 
 
 def tour_for(agent, chat: str, words: str) -> Tour | None:

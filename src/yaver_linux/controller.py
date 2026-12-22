@@ -3537,7 +3537,7 @@ class Controller(QObject):
             and self.screenSharingAllowed
             and 'image' in model_info.get('inputModalities', [])
             and (self.screenActive or self._turn_expects_fresh_screen
-                 or screen_share_requested(self._turn_query) or bool(image_urls) or self._live_tour(self._turn_query))
+                 or screen_share_requested(self._turn_query) or bool(image_urls) or self._motor_goes_on(self._turn_query))
         )
         web_ok = not attachment_turn and not no_web_search(self._turn_query, explicit_only=use_native)
         browser_ok = True
@@ -9174,7 +9174,7 @@ class Controller(QObject):
                     and self._parked_checkpoint_id):
                 # "Önceki işine devam et" after another task was put in between.
                 self._active_checkpoint_id, self._parked_checkpoint_id = self._parked_checkpoint_id, ''
-            if is_continue_command(text) and getattr(self, "_active_checkpoint_id", "") and not self._live_tour(text):
+            if is_continue_command(text) and getattr(self, "_active_checkpoint_id", "") and not self._motor_goes_on(text):
                 checkpoint = self._agent.task_context.get_checkpoint(self._active_checkpoint_id)
                 if checkpoint:
                     return bool(self.resumeTaskCheckpoint(checkpoint.get('checkpoint_id') or ''))
@@ -9201,7 +9201,8 @@ class Controller(QObject):
             native_steer = bool(self._native_turn_id and self._native_turn_id == self._turn_id and self._runtime.active
                                 and hasattr(self.provider, 'steer_turn'))
             side_question = _red_rel.kind == 'new_independent_task' and native_steer and is_side_question(text)
-            if _red_rel.kind == 'new_independent_task' and not _explicit_red and not side_question:
+            motor_works = self._mode is Mode.ROOT and not native_steer and self._cut_motor_work()
+            if _red_rel.kind == 'new_independent_task' and not _explicit_red and not side_question and not motor_works:
                 # Independent new task arrived while a previous task is still running:
                 # NEVER merge it into the old turn via steer_turn / record_user_correction / checkpoint.
                 scope = (self._conversation_id, self.provider, self._mode, self._from_voice, self._turn_id)
@@ -9618,7 +9619,7 @@ class Controller(QObject):
         from .local_answers import continues_last_answer
         previous = self._messages[-1] if self._messages else {}
         follow_up = bool((use_native_unified or hibernated_ready) and not text.startswith('/') and previous.get('role') == 'assistant'
-                         and continues_last_answer(text, previous.get('text') or '')) or self._live_tour(text)  # what is asked in a tour is about its screen
+                         and continues_last_answer(text, previous.get('text') or '')) or self._motor_goes_on(text)  # what is asked in a tour is about its screen
         if local_response is None and not note and not recall and not follow_up:
             from .local_router import classify_local_capability
             local_route = classify_local_capability(
@@ -10696,6 +10697,19 @@ class Controller(QObject):
     def _live_tour(self, text) -> bool:
         from .motor.pilot import tour_for
         return self._mode is Mode.ROOT and tour_for(self._agent, self._conversation_id, str(text or '')) is not None
+
+    def _motor_goes_on(self, text) -> bool:
+        """These words belong to what the new engine shows or does on the screen."""
+        from .motor.pilot import work_for
+        return self._live_tour(text) or (self._mode is Mode.ROOT and work_for(self._agent, self._conversation_id, str(text or '')) is not None)
+
+    def _cut_motor_work(self) -> bool:
+        """The new engine is in the middle of a task: what the user says now goes to it together with what is done so far."""
+        work = getattr(self._agent, 'motor_work', None)
+        if work is None or work.state != 'runs' or work.chat != self._conversation_id or not work.steps:
+            return False
+        work.cut()
+        return True
 
     def _owner_is_talking(self) -> bool:
         """Called from tool threads: is the user in Yaver's window, writing or about to write?"""
@@ -12699,7 +12713,7 @@ class Controller(QObject):
                 self._voice.reply('Ekran görüntüsünün gönderim onayını bekliyorum.',True,voice_turn=True)
                 return
         # Natural voice continuation command ("devam et" / "sürdür")
-        if cleaned_stop in ('devam', 'devam et', 'sürdür', 'surdur', 'kaldığın yerden devam et') and not self._live_tour(text):
+        if cleaned_stop in ('devam', 'devam et', 'sürdür', 'surdur', 'kaldığın yerden devam et') and not self._motor_goes_on(text):
             if self._busy or self._agent.busy:
                 self._voice.clearTranscript()
                 self._voice.reply('Görev zaten devam ediyor.', True, voice_turn=True)

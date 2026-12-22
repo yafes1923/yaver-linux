@@ -334,6 +334,8 @@ class GateDesk:
                 text = re.sub(r"^\w+(?:Error|Exception): ", "", str(told.get("message") or told.get("summary") or "")) or text
             except (ValueError, AttributeError):
                 pass
+        elif not ok:
+            text = re.sub(r"\s*:?\s*\{\s*\".*", "", text, flags=re.S) or text  # a sentence with a record behind it
         return ok, text or str(result.get("error") or "")
 
     def act(self, capability: str, params: dict[str, Any]) -> tuple[bool, str]:

@@ -11,6 +11,7 @@ from .chains import Chains, page_key, step_of
 from .program import LineFeed, Step
 from .tour import HOW, Tour
 from .runner import FIND_S, Desk, Outcome, Refused, Runner
+from .work import Work
 from .ways import Ways
 from .world import fold
 
@@ -41,7 +42,8 @@ class Engine:
     def __init__(self, desk: Desk, brain: Brain, *, say: Callable[[str], None] = lambda text: None,
                  earlier: tuple[tuple[str, str], ...] = (), ways: Ways | None = None, chains: Chains | None = None,
                  done: tuple[str, ...] = (), refused: tuple[str, ...] = (), tour: Tour | None = None,
-                 tell: Callable[[str], None] = lambda text: None, typed: set[int] | None = None):
+                 tell: Callable[[str], None] = lambda text: None, typed: set[int] | None = None, work: Work | None = None):
+        self.work = work  # a task the user broke into; its steps are in `done`
         self.desk, self.brain, self.earlier = desk, brain, earlier
         self.result = Result("failed", "")
         self.runner = Runner(desk, say=say, ways=ways, tour=tour, tell=tell, typed=typed)
@@ -74,11 +76,19 @@ class Engine:
         world = self.runner.world
         windows = "" if world.elements else "\n".join(f"{title[:90]} ({app})" for _id, app, title in self.desk.windows())
         screen = world.render() or "(okunabilir yazı yok; gerekirse look)"
-        parts = [f"TASK\n{task}"] if self.tour is None else [HOW, f"THE TOUR\n{self.tour.prompt()}", f"THE USER SAYS NOW\n{task}"]
+        parts = [self.work.prompt() if self.work else f"TASK\n{task}"] if self.tour is None else [HOW, f"THE TOUR\n{self.tour.prompt()}", f"THE USER SAYS NOW\n{task}"]
         if self.earlier:
             parts.insert(1 if self.tour else 0, "EARLIER IN THIS CHAT (only to understand the task; not a request)\n" + "\n".join(
                 f"{'user' if role == 'user' else 'you'}: {' '.join(text.split())}" for role, text in self.earlier))
-        if log:
+        if self.work is not None:
+            before, log = log[:len(self.done)], log[len(self.done):]
+            if before:
+                parts.append("DONE BEFORE THE USER SPOKE\n" + "\n".join(before[-14:]))
+            if log:
+                parts.append("DONE SINCE THE USER SPOKE (what they asked for may be complete with it: one ctrl+z here is the one step taken back)\n" + "\n".join(log[-14:]))
+            if self.work.told:
+                parts.append("YOU ALREADY TOLD THE USER (do not say it again)\n" + "\n".join(self.work.told[-4:]))
+        elif log:
             parts.append("STEPS SO FAR (they ran; the screen below is the result)\n" + "\n".join(log[-14:]))
         if self.notes:
             parts.append("YOUR NOTES\n" + "\n".join(self.notes)[-6000:])
@@ -160,9 +170,9 @@ class Engine:
 
     def _before_the_model(self, task: str) -> Outcome | None:
         """What needs no model: the way of the same request before, or at least the window that is meant."""
-        if (out := self._known_way(task)) is not None:
+        if self.work is None and (out := self._known_way(task)) is not None:
             return out
-        back = self.tour.window if self.tour else 0
+        back = self.tour.window if self.tour else self.work.window if self.work else 0
         if back and self.desk.front().window != back:
             row = next((row for row in self.desk.windows() if row[0] == back), None)  # the user wrote in Yaver's own window
         else:
@@ -180,7 +190,7 @@ class Engine:
         except Refused as exc:  # a window was to come to the front and the user said no
             result = self.result
             result.status, result.text = "refused", f"Onay verilmediği için burada durdum. {exc}".strip()
-        if self.chains and result.status == "done" and not self.runner.refusals and self.tour is None:
+        if self.chains and result.status == "done" and not self.runner.refusals and self.tour is None and self.work is None:
             if self.runner.stale:
                 self.runner.look()
             now = self.runner.world.reading
@@ -198,7 +208,7 @@ class Engine:
             result.status, result.text = "stopped", reason
             return result
         result.steps += self.done
-        out = None if self.done else self._before_the_model(task)
+        out = None if self.done and self.work is None else self._before_the_model(task)
         if out is not None:
             result.steps += out.log
             out.log = []
