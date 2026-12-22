@@ -13,6 +13,7 @@ from .program import MOVES, ProgramError, Step
 from .world import Ambiguous, Element, Reading, World
 
 FIND_S = 4.0  # how long a target may take to appear after a step that changes the screen
+QUIET_S = 1.8  # a screen that has stood still for so long will not bring the target any more
 IDLE_LIMIT = 2  # clicks in a row that changed nothing
 
 
@@ -21,6 +22,7 @@ class Desk(Protocol):
     def act(self, capability: str, params: dict[str, Any]) -> tuple[bool, str]: ...
     def mark(self) -> Any: ...
     def changed(self, mark: Any, timeout_s: float) -> bool: ...
+    def picture(self) -> tuple[str, str] | None: ...
     def stopped(self) -> str: ...
 
 
@@ -31,6 +33,7 @@ class Outcome:
     look: bool = False
     acted: bool = False
     said: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
     log: list[str] = field(default_factory=list)
     first_action_s: float | None = None
 
@@ -45,6 +48,8 @@ class Runner:
         self.desk, self.world, self.say, self.clock = desk, world or World(), say, clock
         self._stale = True  # the screen may differ from the last reading
         self._idle = 0
+        self._entered: int | str = ""
+        self.picture = False  # the model has the picture of this very screen
 
     def look(self) -> World:
         self.world.update(self.desk.read())
@@ -57,18 +62,21 @@ class Runner:
 
     def _until(self, wanted: Callable[[], Any], timeout_s: float) -> Any:
         """wanted() on the newest screen; read again only when the picture changed."""
-        end = self.clock() + timeout_s
+        now = self.clock()
+        end, moved = now + timeout_s, now
         mark = self.desk.mark()
         if self._stale:
             self.look()
         while not (found := wanted()):
-            left = end - self.clock()
+            now = self.clock()
+            left = min(end, moved + QUIET_S) - now
             if left <= 0:
                 return found
             self._stop_if_asked()
             mark, before = self.desk.mark(), mark
             if self.desk.changed(before, min(.25, left)):
                 self.look()
+                moved = self.clock()
         return found
 
     def _target(self, target: int | str) -> Element:
@@ -98,24 +106,30 @@ class Runner:
         now = self.world.reading
         return {"app_id": now.app, "window_id": now.window} if now.window else {}
 
-    def _click(self, target: int | str) -> bool:
-        element = self._target(target)
+    def _click(self, step: Step) -> bool:
+        if step.point:
+            if not self.picture or self._stale:
+                raise _Failed("nokta yalnız az önce gösterilen görüntüde geçerli; look ile yenisini iste")
+            place = {"x": step.point[0], "y": step.point[1], "coordinate_space": "image"}
+        else:
+            element = self._target(step.target)
+            place = {"x": element.x if isinstance(step.target, int) else element.middle_of(step.target), "y": element.y}
         mark = self.desk.mark()
-        self._act("desktop.click", {"x": element.x, "y": element.y, **self._place()})
+        self._act("desktop.click", {**place, **self._place()})
         return self.desk.changed(mark, .7)
 
     def _step(self, step: Step) -> str:
         """What came of it, in a few words. Raises when it did not hold."""
         verb = step.verb
         if verb == "click":
-            moved = self._click(step.target)
+            moved = self._click(step)
             self._idle = 0 if moved else self._idle + 1
             if self._idle >= IDLE_LIMIT:
                 raise _Failed("art arda tıklamalar ekranda hiçbir şeyi değiştirmedi")
             return "ekran değişti" if moved else "ekran değişmedi"
         if verb == "type":
-            if step.target != "":
-                self._click(step.target)
+            if step.target != "" and step.target != self._entered:
+                self._click(step)
             elif self._stale:
                 self.look()
             self._act("desktop.type_text", {"text": step.text, **self._place()})
@@ -161,6 +175,9 @@ class Runner:
                     self.say(step.text)
                     out.said.append(step.text)
                     continue
+                if step.verb == "note":
+                    out.notes.append(step.text)
+                    continue
                 if step.verb == "look":
                     out.look = True
                     continue
@@ -171,6 +188,7 @@ class Runner:
                 if out.first_action_s is None:
                     out.first_action_s = self.clock() - started
                 result = self._step(step)
+                self._entered = step.target if step.verb == "click" else ""  # the field a `type` right after this means
                 if step.verb in MOVES:
                     self._stale = True
                 out.log.append(f"{step} -> {result}")

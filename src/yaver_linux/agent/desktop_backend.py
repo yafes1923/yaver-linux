@@ -4598,18 +4598,40 @@ class DesktopBackendAdapter:
         """What the front window says, as "x,y text" with the point to click. Local reading; nothing is asked or saved.
 
         only_new: the lines that were not there at the previous reading of this window, so an answer carries the change."""
-        if not getattr(self.portal_session, "active", False):
+        window, lines = self.visible_lines(app_id=app_id, window_id=window_id, cancel_event=cancel_event)
+        if not window:
             return []
+        key, known = window.get("window_id"), getattr(self, "_known_lines", (None, frozenset()))
+        self._known_lines = (key, frozenset(line[4] for line in lines))
+        out, used = [], 0
+        left, top = getattr(self.portal_input, "_stream_position", None) or (0, 0)
+        for x, y, w, h, text in lines:
+            if only_new and known[0] == key and text in known[1]:
+                continue
+            used += len(text) + 12
+            if used > limit:
+                out.append("…")
+                break
+            out.append(f"{x + w // 2 - left},{y + h // 2 - top} {text}")
+        if out:
+            self._text_given = time.monotonic()
+        return out
+
+    def visible_lines(self, *, app_id: str = "", window_id: int | None = None, cancel_event=None):
+        """(window, its text lines as (x, y, width, height, text) on the desktop, from the top). Empty for a window that must not
+        be read: a password or payment window, or a browser tab outside the task."""
+        if not getattr(self.portal_session, "active", False):
+            return {}, []
         try:
             from ..safety_constitution import is_sensitive_or_financial_window
             window = self.focused_target(self._resolve_target_app(app_id), fresh=True, window_id=window_id) or {}
             if is_sensitive_or_financial_window(str(window.get("title") or ""), str(window.get("app_id") or window.get("wm_class") or ""))[0]:
-                return []
+                return {}, []
             items, place, look = self._read_window(window, cancel_event)
             self._shown = look
             self.record_observed_window_title(window)  # the tab the model is shown is the tab it will type into
         except Exception:
-            return []
+            return {}, []
         lines = []
         for item in items:
             text, box = " ".join(str(item.get("text") or "").split()), item.get("box") or []
@@ -4617,23 +4639,8 @@ class DesktopBackendAdapter:
                 continue
             xs, ys = [p[0] for p in box], [p[1] for p in box]
             x, y, w, h = place(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
-            lines.append((y + h // 2, x + w // 2, text[:160]))
-        lines.sort()
-        key, known = window.get("window_id"), getattr(self, "_known_lines", (None, frozenset()))
-        self._known_lines = (key, frozenset(t for _y, _x, t in lines))
-        out, used = [], 0
-        left, top = getattr(self.portal_input, "_stream_position", None) or (0, 0)
-        for y, x, text in lines:
-            if only_new and known[0] == key and text in known[1]:
-                continue
-            used += len(text) + 12
-            if used > limit:
-                out.append("…")
-                break
-            out.append(f"{x - left},{y - top} {text}")
-        if out:
-            self._text_given = time.monotonic()
-        return out
+            lines.append((x, y, w, h, text[:160]))
+        return window, sorted(lines, key=lambda line: (line[1] + line[3] // 2, line[0] + line[2] // 2, line[4]))
 
     def locate_text(self, name: str, *, app_id: str = "", window_id: int | None = None, wait_ms: int = 0, cancel_event=None) -> dict[str, Any]:
         """The one place where this text is on the screen now. It waits for the text as long as the screen may still change;

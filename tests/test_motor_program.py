@@ -42,6 +42,11 @@ class ProgramTest(unittest.TestCase):
     def test_nothing_runs_after_the_end(self):
         self.assertEqual([s.verb for s in parse('ask "Hangisi?"\nclick 3')], ["ask"])
 
+    def test_a_message_that_starts_by_repeating_the_last_step(self):
+        feed = LineFeed()
+        steps = feed.feed("key Tab\nkey Tab\n\f") + feed.feed("key Tab\n\fkey Tab\nkey Enter\f") + feed.close()
+        self.assertEqual([s.target for s in steps], ["Tab", "Tab", "Enter"])
+
     def test_step_limit(self):
         with self.assertRaises(ProgramError):
             parse("key Tab\n" * (MAX_STEPS + 1))

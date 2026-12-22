@@ -42,6 +42,9 @@ class FakeDesk:
             self.now, self.later, self.version = self.later, None, self.version + 1
         return self.version != mark
 
+    def picture(self):
+        return None
+
     def stopped(self):
         return self.stop
 
@@ -85,6 +88,13 @@ class WorldTest(unittest.TestCase):
         self.assertIsNone(world.find("Aralık"))
         with self.assertRaises(Ambiguous):
             world.find("konu")
+
+    def test_words_inside_a_longer_line(self):
+        world = World()
+        world.update(page("L", (200, 10, "Forumlar > Linux Dağıtımları", 280)))
+        element = world.find("Linux Dağıtımları")
+        self.assertAlmostEqual(element.middle_of("Linux Dağıtımları"), 255, delta=3)
+        self.assertAlmostEqual(element.middle_of("Forumlar"), 100, delta=3)
 
     def test_a_long_screen_keeps_its_end(self):
         world = World()
@@ -133,6 +143,24 @@ class RunnerTest(unittest.TestCase):
             yield from parse('click "NVMe sıcaklığı"')
         out = Runner(desk).run(steps())
         self.assertEqual((out.status, len(desk.sent)), ("stopped", 1))
+
+    def test_a_point_needs_the_picture_of_this_screen(self):
+        desk = FakeDesk(HOME, {(100, 200): HARDWARE})
+        runner = Runner(desk)
+        runner.look()
+        self.assertEqual(runner.run(parse("click @5,5")).status, "failed")
+        runner.look()
+        runner.picture = True
+        self.assertEqual(runner.run(parse('type @5,5 "x"\nclick "Donanım"\nclick @5,5')).status, "failed")
+        self.assertEqual([c for c, _ in desk.sent], ["desktop.click", "desktop.type_text", "desktop.click"])
+
+    def test_typing_into_the_field_just_clicked(self):
+        desk = FakeDesk(HOME, {(400, 20): HARDWARE})
+        runner = Runner(desk)
+        number = runner.look().find("Yazılım").number
+        desk.links = {(100, 240): page("Forum", (100, 200, "Donanım"))}  # the hint inside the field disappears
+        out = runner.run(parse(f'click {number}\ntype {number} "abc"'))
+        self.assertEqual((out.status, [c for c, _ in desk.sent]), ("ran", ["desktop.click", "desktop.type_text"]))
 
     def test_clicks_without_effect_end_it(self):
         desk = FakeDesk(HOME)

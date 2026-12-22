@@ -22,7 +22,7 @@ class Reading:
     window: int = 0
     app: str = ""
     title: str = ""
-    lines: tuple[tuple[int, int, str], ...] = ()
+    lines: tuple[tuple, ...] = ()  # (x, y, words) or (x, y, words, width); x and y are the middle
 
 
 @dataclass
@@ -32,6 +32,15 @@ class Element:
     x: int
     y: int
     new: bool = True
+    width: int = 0
+
+    def middle_of(self, words: str) -> int:
+        """x of these words inside a longer line; a line may hold several links."""
+        whole, part = fold(self.text), fold(words)
+        at = whole.find(part)
+        if not self.width or at < 0 or len(part) == len(whole):
+            return self.x
+        return round(self.x - self.width / 2 + self.width * (at + len(part) / 2) / len(whole))
 
 
 class Ambiguous(LookupError):
@@ -51,21 +60,21 @@ class World:
         for element in old:
             by_text.setdefault(fold(element.text), []).append(element)
         count: dict[str, int] = {}
-        for _x, _y, text in reading.lines:
+        for _x, _y, text, *_ in reading.lines:
             count[fold(text)] = count.get(fold(text), 0) + 1
         now: dict[int, Element] = {}
-        for x, y, text in sorted(reading.lines, key=lambda line: (line[1], line[0])):
+        for x, y, text, *width in sorted(reading.lines, key=lambda line: (line[1], line[0])):
             key = fold(text)
             same = by_text.get(key, [])
             known = next((e for e in same if abs(e.x - x) <= _NEAR and abs(e.y - y) <= _NEAR), None)
             if known is None and same_page and len(same) == 1 and count[key] == 1:
                 known = same[0]  # the page was scrolled or the layout moved: still the only one with these words
             if known is None:
-                known = Element(self._next, text, x, y)
+                known = Element(self._next, text, x, y, width=width[0] if width else 0)
                 self._next += 1
             else:
                 same.remove(known)
-                known = Element(known.number, text, x, y, new=False)
+                known = Element(known.number, text, x, y, new=False, width=width[0] if width else 0)
             now[known.number] = known
         self.reading, self.elements = reading, now
 

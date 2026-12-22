@@ -1,6 +1,7 @@
 """The engine's step language: one short line per step, so that a step can run while the model still writes the next one.
 
     click 12                 the element with this number in the last reading (or: click "Donanım")
+    click @640,410           a point on the picture that was just shown, for things without words
     type 14 "Linux"          into that element (or: type "Linux" where the cursor is)
     key Enter
     scroll down 2
@@ -8,6 +9,7 @@
     wait "Sonuçlar" 5        until this text is there, at most so many seconds
     need "Arama Sonuçları"   go on only if this text is there
     look                     the model wants the picture as well
+    note "Konu 1: ..."       a fact to keep; the next screen replaces this one
     ask "Hangi bölüm?"       a question to the user
     say "Buldum, okuyorum."  a word in between; the work goes on
     done "Bitti."            the answer; ends the task
@@ -24,6 +26,20 @@ MAX_TEXT = 4000
 _VERB = re.compile(r"\s*(?:[-*]\s+|\d+[.)]\s+)?([a-z]+)\b[ \t]*(.*?)\s*$", re.S)
 _KEY = re.compile(r"(?i)(?:(?:ctrl|control|alt|shift|super|meta)\s*\+\s*){0,3}(?:[a-z0-9]|f(?:[1-9]|1[0-2])|enter|return|tab|escape|esc|space|backspace|"
                   r"delete|insert|home|end|page_?up|page_?down|up|down|left|right|[-+=/.,])")
+#: The same language for providers that can hold a model to a grammar (Lark).
+GRAMMAR = r"""start: step (NL step)* NL?
+step: "click " target | "type " (target " ")? STRING | "key " KEY | "scroll " DIRECTION (" " NUMBER)? | "open " (URL | STRING)
+    | "wait " STRING (" " NUMBER)? | "need " STRING | "look" | "note " STRING | "say " STRING | "ask " STRING | "done " STRING
+target: NUMBER | POINT | STRING
+NL: "\n"
+NUMBER: /[0-9]{1,4}/
+POINT: /@[0-9]{1,4},[0-9]{1,4}/
+KEY: /[A-Za-z0-9_+]{1,40}/
+DIRECTION: "up" | "down" | "top" | "bottom"
+URL: /https?:\/\/[^\s"]{1,1900}/
+STRING: /"([^"\\\n]|\\["\\\/nt])*"/
+"""
+PART_END = "\f"  # the model closed one message and may open another in the same reply
 ENDS = frozenset({"done", "ask"})
 #: These may load another page or view; the runner waits for the screen before it looks for the next target.
 MOVES = frozenset({"click", "key", "open", "scroll"})
@@ -40,10 +56,15 @@ class Step:
     text: str = ""
     amount: float = 0.0
 
+    @property
+    def point(self) -> tuple[int, int] | None:
+        m = re.fullmatch(r"@(\d{1,4}),(\d{1,4})", self.target) if isinstance(self.target, str) else None
+        return (int(m.group(1)), int(m.group(2))) if m else None
+
     def __str__(self) -> str:
         parts = [self.verb]
         if self.target != "":
-            parts.append(str(self.target) if isinstance(self.target, int) or self.verb in ("key", "open", "scroll")
+            parts.append(str(self.target) if isinstance(self.target, int) or self.point or self.verb in ("key", "open", "scroll")
                          else json.dumps(self.target, ensure_ascii=False))
         if self.text:
             parts.append(json.dumps(self.text, ensure_ascii=False))
@@ -94,6 +115,8 @@ def parse_line(line: str) -> Step | None:
     if verb == "click":
         if m := re.fullmatch(r"\[?(\d{1,4})\]?", rest):
             return Step(verb, int(m.group(1)))
+        if re.fullmatch(r"@\d{1,4},\d{1,4}", rest):
+            return Step(verb, rest)
         text, after = _quoted(rest)
         _nothing_after(after)
         if not text.strip():
@@ -103,6 +126,8 @@ def parse_line(line: str) -> Step | None:
         target: int | str = ""
         if m := re.match(r"\[?(\d{1,4})\]?\s+(?=\")", rest):
             target, rest = int(m.group(1)), rest[m.end():]
+        elif m := re.match(r"(@\d{1,4},\d{1,4})\s+(?=\")", rest):
+            target, rest = m.group(1), rest[m.end():]
         text, after = _quoted(rest)
         if target == "" and after.startswith('"'):  # type "Ara" "Linux": into the field with this name
             target, (text, after) = text.strip()[:200], _quoted(after)
@@ -136,7 +161,7 @@ def parse_line(line: str) -> Step | None:
     if verb == "look":
         _nothing_after(rest)
         return Step(verb)
-    if verb in ("say", "ask", "done"):
+    if verb in ("say", "note", "ask", "done"):
         text, after = _quoted(rest) if rest.startswith('"') else (rest, "")
         _nothing_after(after)
         if not text.strip():
@@ -154,11 +179,17 @@ class LineFeed:
         self._rest = ""
         self.count = 0
         self.ended = False
+        self._last: Step | None = None
+        self._new_part = False
 
     def _take(self, line: str) -> list[Step]:
         step = None if self.ended else parse_line(line)
         if step is None:
             return []
+        repeated, self._new_part = self._new_part and step == self._last, False
+        self._last = step
+        if repeated:
+            return []  # the next message starts by saying the last step again; inside one message a repetition is meant
         self.count += 1
         if self.count > MAX_STEPS:
             raise ProgramError(f"bir seferde en çok {MAX_STEPS} adım")
@@ -170,6 +201,11 @@ class LineFeed:
         return len(re.findall(r'(?<!\\)"', line)) % 2 == 1
 
     def feed(self, text: str) -> list[Step]:
+        if PART_END in text:
+            before, _, after = text.partition(PART_END)
+            steps = self.feed(before) + self.close()
+            self._new_part = self._last is not None
+            return steps + self.feed(after)
         self._rest += text
         steps: list[Step] = []
         while "\n" in self._rest:

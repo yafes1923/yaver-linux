@@ -10,8 +10,11 @@ import threading
 import time
 from typing import Any, Protocol
 
+from .program import GRAMMAR, PART_END
+
 SYSTEM = """You operate the user's Linux desktop by writing a short program. One step per line, nothing else: no comments, no Markdown.
 click 12            element number from the screen list; or click "exact words on it"
+click @640,410      a point on the picture, only if a picture is attached; for icons and empty fields without words
 type 14 "text"      into that field; or type "text" where the cursor already is
 key Enter           also ctrl+l, Escape, Page_Down
 scroll down 2       pages; also up, top, bottom
@@ -19,12 +22,13 @@ open https://…      a page in the user's browser; or open "KCalc", a program
 wait "words" 5      until these words are on the screen
 need "words"        continue only if they are there
 look                send me a picture next time (only if the words are not enough)
+note "…"            keep a fact you just read; you only ever see the current screen, everything else is forgotten
 say "…"             tell the user something while working
 ask "…"             ask the user; ends the program
 done "…"            the final answer; ends the task
 
 Every line runs as soon as you finish it, so write the steps in order and start at once. The computer waits for each page and
-for named targets itself. Numbers are valid only for the screen shown. For a later screen use the words you are sure will be
+for named targets itself, so never repeat a step to be safe. Numbers are valid only for the screen shown. For a later screen use the words you are sure will be
 there; if you cannot know them, stop writing after the step that leads there and you will see the new screen.
 Example. Task: open the news section and tell me who wrote the storm article. The screen shows "31 News":
 click 31
@@ -68,6 +72,7 @@ class ResponsesBrain:
         self.provider, self.model, self.effort = provider, model, effort
         self.cancel = cancel or threading.Event()
         self.last = Call()
+        self.grammar = True  # the model can write nothing but steps
         self._conn: http.client.HTTPSConnection | None = None
 
     def warm(self) -> None:
@@ -105,6 +110,11 @@ class ResponsesBrain:
             content.append({"type": "input_image", "image_url": f"data:{image[0]};base64,{image[1]}"})
         payload: dict[str, Any] = {"model": self.model, "instructions": SYSTEM, "input": [{"role": "user", "content": content}],
                                    "stream": True, "store": False, "max_output_tokens": 3000}
+        if self.grammar:
+            payload["tools"] = [{"type": "custom", "name": "run", "description": "Runs the program on the user's desktop.",
+                                 "format": {"type": "grammar", "syntax": "lark", "definition": GRAMMAR}}]
+            payload["tool_choice"] = {"type": "custom", "name": "run"}
+            payload["parallel_tool_calls"] = False
         if effort := normalize_reasoning_effort(self.model, self.effort):
             payload["reasoning"] = {"effort": effort}
         call = self.last = Call()
@@ -117,12 +127,12 @@ class ResponsesBrain:
                 raise BrainError(*provider._classify_http_error(response.status, response.read(200_000)))
             for event in provider._sse_events(response, self.cancel):
                 kind = str((event or {}).get("type") or "")
-                if kind == "response.output_text.delta" and isinstance(event.get("delta"), str):
+                if kind in ("response.output_text.delta", "response.custom_tool_call_input.delta") and isinstance(event.get("delta"), str):
                     if call.first_text_s is None:
                         call.first_text_s = time.monotonic() - started
                     yield event["delta"]
-                elif kind == "response.output_text.done":
-                    yield "\n"  # a remark before the program is a text of its own
+                elif kind in ("response.output_text.done", "response.custom_tool_call_input.done"):
+                    yield PART_END
                 elif kind in ("response.completed", "response.incomplete", "response.failed"):
                     answer = event.get("response") or {}
                     label = provider._model_label(answer.get("model"))

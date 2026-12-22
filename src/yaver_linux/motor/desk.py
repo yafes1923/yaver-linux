@@ -37,14 +37,11 @@ class GateDesk:
             app, number = str(window.get("app_id") or window.get("wm_class") or ""), int(window.get("window_id") or 0)
             if not number:
                 return Reading()
-            lines = []
-            for raw in self.backend.visible_text(app_id=app, window_id=number, limit=20_000, cancel_event=self.cancel):
-                place, _, text = raw.partition(" ")
-                x, comma, y = place.partition(",")
-                if comma and text:
-                    lines.append((int(x), int(y), text))
+            left, top = getattr(self.backend.portal_input, "_stream_position", None) or (0, 0)
+            window, seen = self.backend.visible_lines(app_id=app, window_id=number, cancel_event=self.cancel)
+            lines = [(x + w // 2 - left, y + h // 2 - top, text, w) for x, y, w, h, text in seen]
             title = str(window.get("title") or "") if lines else ""
-            self._check("\n".join([title, *(text for _x, _y, text in lines)]))
+            self._check("\n".join([title, *(line[2] for line in lines)]))
             return Reading(number, app, title, tuple(lines))
         finally:
             self._timed("read", started)

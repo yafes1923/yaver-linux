@@ -45,6 +45,11 @@ class EngineTest(unittest.TestCase):
         result = engine.run("x")
         self.assertEqual((result.status, result.rounds), ("failed", 3))
 
+    def test_notes_survive_the_next_screen(self):
+        brain = FakeBrain('note "Ana sayfada iki bölüm var."\nclick "Donanım"', 'done "Tamam."')
+        Engine(FakeDesk(HOME, {(100, 200): HARDWARE}), brain).run("x")
+        self.assertIn("Ana sayfada iki bölüm var.", brain.prompts[1])
+
     def test_a_plain_sentence_is_the_answer(self):
         result = Engine(FakeDesk(HOME), FakeBrain("Bu bölümde konu yok.")).run("x")
         self.assertEqual((result.status, result.text, result.rounds), ("done", "Bu bölümde konu yok.", 1))
