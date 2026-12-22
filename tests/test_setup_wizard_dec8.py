@@ -274,9 +274,10 @@ ui_dir = Path({str(Path(__file__).resolve().parents[1] / "src/yaver_linux/ui")!r
 engine.load(QUrl.fromLocalFile(str(ui_dir / "Main.qml")))
 assert engine.rootObjects(), f"Main.qml failed: {{warnings}}"
 win = engine.rootObjects()[0]
+for _ in range(5):
+    app.processEvents()
 dialog = win.findChild(QObject, "setupWizard")
 assert dialog is not None
-dialog.open()
 for _ in range(5):
     app.processEvents()
 
