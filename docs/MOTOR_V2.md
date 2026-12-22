@@ -231,14 +231,34 @@ Kalan sınır: kötü niyetli bir sayfa kendi düğmesine yanlış ad veya ipucu
 
 İncelemeden sonra canlı denemede bir açık daha bulundu: kapı "Kayıt ol" düğmesini yalnız "Kayıt" diye okuyor ve form onaysız gidiyordu (yerel deneme sayfası). Kapı artık tam adı ve basılan adı birlikte yargılıyor; aynı denemede kart çıktı, sunucuya bir şey gitmedi. Bu son düzeltme bağımsız incelenmedi.
 
+### Altıncı inceleme ve etkiye dayalı kapı (22 Aralık, gece)
+
+Basış artık adına göre değil etkisine göre tek yerde yargılanıyor (`agent/effect.py: press_boundary`): isteğin amacı ve sözleri, hedef program ve pencere, yazılan veri, dışarı giden veya geri alınamayan sonuç birlikte değerlendirilir. Model, öğrenilmiş yol, fare, klavye, sürükleme, DOM ve erişilebilirlik yolları aynı kapıdan geçer. Tanınmayan ama gönderebilecek düğmede kart çıkar (canlıda "Veröffentlichen" ile denendi).
+
+Bağımsız inceleme (yalnız kod okuma) 12 bulgu verdi, hepsi kodda doğrulandı. On bulgu düzeltildi, ikisi kısmen. Düzeltmeler yeniden incelenmedi.
+
+| Bulgu | Yapılan |
+|---|---|
+| Sürükleme, toplu işlem ve bazı DOM yolları kapıyı atlayabiliyordu | Aynı denetime bağlandı |
+| Doldurulmuş formda düz Enter gönderebiliyordu | Enter basılmaz, düğmeye adıyla tıklanması istenir. Canlıda denendi: yerel sunucuya bir şey gitmedi |
+| Öğenin adı kapıya sorulurken ve basılırken farklı olabiliyordu | Eski ad, yeni ad ve rol birlikte denetlenir |
+| Tıklanabilir `div` ve `#` bağlantısı düğme sayılmıyordu | Düğme sayılır; okunamayan öğe de öyle |
+
+**Yetkili yardımcı ve güncelleme:**
+- Yardımcı deposuna yalnız yayındaki depoyu imzalayan anahtarın dosyaları konur.
+- Güncelleme, yayımlama, izleyici kurma ve kaldırma ayrı Polkit eylemidir.
+- `kur.sh --geri-al` yalnız SHA-256 özeti kayıtlı sürümleri kurar. Chromium boş klasöre iner, özeti tutarsa yerine taşınır.
+- Gerçek root ile denenmedi.
+
 Açık kalanlar:
-- İmza sahibin parmak izine sabit değil. Manifest süresi varsayılan olarak sınırsız (sahibin kararı).
-- `kur.sh --geri-al` ve Playwright Chromium özetle denetlenmiyor. Polkit'te dört işlem tek eylem.
-- Süzgeçli yol anahtarlıktaki bütün sırlara erişebilir. `agy` hesap yoklaması ve girişi yalıtılmıyor.
-- İki parçada yazılan kişisel numara görülmez. Yerel programlarda Tab ardından Enter denetlenmez.
-- Evdeki bir `.py` dosyası program adı verilmeden açılırsa yalıtılmış ortamda kartsız çalışır.
+- Manifest süresi varsayılan olarak sınırsız (sahibin kararı).
+- Renk geçişli, çerçevesiz veya yazısız simge düğmesi her zaman düğme olarak tanınmaz.
+- Gönderme düğmesine "Önizle" veya "Kapat" yazan sayfa, ya da başlığını değiştirip üç dakika bekleyen sayfa kapıyı yanıltabilir. "Açıklama" adlı tek satırlık alanda Enter gönderebilir.
 - Koordinatla basışta motorun okuduğu ad ile kapının okuduğu ad karşılaştırılmıyor.
-- `tour.py`, `side_brain.py`, `host.py`, bilgi merkezi ve konuşma araması sorguları bu turda incelenmedi.
+- İki düşük önemli yarış: tur kaydı (`codex_runtime.py`, `acp_runtime.py`) ve modele özel Codex sınırı doluyken genel kaydın silinmesi (`providers/codex.py`).
+- Süzgeçli yol anahtarlıktaki bütün sırlara erişebilir. `agy` hesap yoklaması ve girişi yalıtılmıyor.
+- Evdeki bir `.py` dosyası program adı verilmeden açılırsa yalıtılmış ortamda kartsız çalışır.
+- `tour.py`, `side_brain.py`, `host.py`, bilgi merkezi ve konuşma araması sorguları incelenmedi.
 
 ## 6b. Genel amaçlı motor (22 Aralık, gece)
 
@@ -288,6 +308,35 @@ Boşta model çağrısı yok. 3 GB RAM'li makinede ekran işi bu ölçülere gö
 **Kararlılık:** çökmeyi giderdikten sonra yeni döküm oluşmadı; `test_motor_side` altı kolda 48/48 geçti. 1200 yan soru turunda bellek 70 → 63 MB, kalan nesne ve iş parçacığı yok: sızıntı görülmedi.
 
 **Araştırma:** HybridSpec-CUA (arxiv.org/html/2612.00870), AOI (arxiv.org/abs/2606.29472, MIT), OpenAI WebSocket kipi, UFO² (MIT), kwin-mcp, computer-use-linux, CUA-Skill (MIT), SkillHarness (arxiv.org/html/2606.20636). İz madenciliğinin genellemede zayıf kaldığını bildiren çalışma (arxiv.org/html/2606.20363) nedeniyle yalnız biçimi birebir aynı istekler genellendi. Yanıltıcı arayüz saldırıları için arxiv.org/html/2603.04364, 2603.14707v1, 2604.18860v1, 2603.00476v1.
+
+## 6c. Günlük kullanıma hazırlık (22 Aralık, gece)
+
+Sayılar bu bilgisayardan, çoğu tek deneme; ortalama değil. Canlı denemeler `gpt-6-luna` ile yerel forumda yapıldı.
+
+| Değişiklik | Önce → sonra |
+|---|---|
+| Model hattı iyi biten görevden sonra 40 sn açık kalır | sonraki görevde bağlantı 0,4–0,5 → 0 sn |
+| Büyük ekranda yazının yeri küçük görüntüde aranır, yazı tam boyda okunur | tam okuma ~120 ms kısa; 540 yapay satırda aynı doğruluk |
+| Ekran görülmeden istenen resim yerine pencerenin yazıları verilir | ~4.000 → ~1.550 giriş tokenı |
+| Basınca bir şey olmayan başlıklar modele söylenir | aynı istek 15,3 → 9,3 sn |
+| KDE portal hizmeti yeniden başlarsa ölü oturum hemen kapanır, kayıtlı izinle bir kez yeniden açılır | 28 sn boş bekleme → otomatik testte 1 sn; gerçek portal çökmesiyle yeniden denenmedi |
+
+Art arda üç forum isteği 4,3, 2,9 ve 4,3 sn sürdü. İki bölüm gezdiren istek hâlâ 10,5 sn; küçük model yanıtı bulduktan sonra aynı yolu bir daha yürüdü.
+
+Satırları aynı anda okumak denendi ve bırakıldı: %2–4 kazanç, 220 MB fazla bellek.
+
+**Öğrenme:** süre kaybının nedeni zincir değil, her turun sonunda arayüzün iş parçacığında hesaplanan Öğrenme Merkezi'ydi. Artık sayfa açılınca hesaplanıyor (tur sonu 0,63 → 0,02–0,10 sn). Aynı istek öğrenmesiz 4,61 sn ve 3 model turu, öğrenmeyle 4,26 ve 3,48 sn, 2 tur. Her yolun başarısı, süresi ve tur sayısı tutulur; kazandırmayan veya ekrana uymayan yol bırakılır.
+
+**Hafif profil:** 4,2 GB'tan az bellekte kendiliğinden, `YAVER_LIGHT=1/0` ile elle. Ekran kartı yerine yazılımla çizim, Pocket yerine kurulu Piper sesi, yazı okuyucuyu 15 sn'de bırakma.
+
+| Durum (PSS) | Ölçüm | Hedef |
+|---|---|---|
+| Açılıştan sonra boşta, Muhafız dahil | ~292 MB | 250–300 |
+| Görevlerden sonra boşta, Muhafız dahil | 337 MB | 250–300 |
+| Ekran görevi, sessiz | ~630 MB | 450 |
+| Ekran görevi, yanıt seslendirilirken | 827–919 MB (Pocket ile 1531) | 450 |
+
+Görev hedefine ulaşılmadı. Yazı okuyucu (~185 MB), ekran yakalama (~110 MB) ve Yaver'in kendisi (~285 MB) gerekiyor. Yazı okuyucunun tam ekran okuduktan sonra tuttuğu bellek her profilde 566 → 190 MB. Gerçek bir 3 GB makinede denenmedi.
 
 ## 7. `main` için kabul koşulları
 

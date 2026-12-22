@@ -154,3 +154,7 @@ ilk eyleme kadar 58 sn, son yanıt 79 sn. 305 ekran çağrısının 164'ü yaln�
 - Üçüncüsü gerçek hataydı: `test_motor_side` yük altında yaklaşık %30 çöküyordu. Yan oturum ile sağlayıcı birbirini tuttuğu için çöp toplayıcı Qt nesnelerini işçi iş parçacığında siliyordu. Döngü kırıldı; 96 tekrarda çökme yok.
 - Son tam koşu (`20261222-motor-v2e`): 499 modül, 4140 test, 4136 geçti, 0 kaldı, 4 atlandı, 121 sn.
 - Genel amaçlı motor ve beşinci inceleme düzeltmelerinden sonra tam koşu: `20261222-motor-v2f`: 509 modül, 4289 test, 4285 geçti, 0 kaldı, 4 atlandı, 155 sn.
+- Günlük kullanım hazırlığından sonra ilk tam koşu (`gunluk-motor`): 517 modül, 4362 test, 4356 geçti, 2 kaldı, 4 atlandı, 162 sn. İkisi de tek başına geçti.
+  - `test_conversation_history_limit` gerçek hataydı: hafıza sorgusunun iki saniyelik sınırı duvar saatiyle ölçülüyor, yükte listeleme yarıda kesiliyordu (yük altında 24 denemede 3 ile 6 arası düşme). İşlem süresi sayılınca 32 denemede düşme yok.
+  - `test_portal_scroll_uses_realistic_ticks_and_visual_change_check`: ilk düşmenin iletisi kaydedilmemişti. Girdi kilidi başka süreçteyken aynı düşme üretildi; ama tam koşuda kilidi kimin tuttuğu bulunamadı (aynı sıra 14 kez yinelendi, düşmedi). Test artık nedeni yazıyor.
+- Bu iki düzeltmeden sonra tam koşu (`20261222-motor-v2h`): 519 modül, 4366 test, 4362 geçti, 0 kaldı, 4 atlandı, 147 sn.

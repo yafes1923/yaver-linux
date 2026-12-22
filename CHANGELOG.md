@@ -7,6 +7,15 @@ Bu dosya [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) düzenini ve [
 > `v1.0.0` kararlı sürüm hazırlığı aşamasındadır; Ed25519 güven kökü açık anahtarı yerleştirilip sahip onayıyla etiketlendiğinde sürüm notları yayımlanacaktır.
 
 ### Yeni Kontrol Motoru, deneysel (22 Aralık 2026)
+- **Etkiye dayalı güvenlik (`agent/effect.py`):** Basışlar düğmenin adına göre değil sonucuna göre tek kapıda değerlendiriliyor. Doldurulmuş formda Enter basılmıyor; tanınmayan gönderme düğmesinde onay isteniyor.
+- **Hız (`wire.py`, `ocr_worker.py`, `engine.py`):** Model bağlantısı sonraki göreve kalıyor, büyük ekran daha kısa sürede okunuyor, gereksiz resim gönderilmiyor.
+- **Hafif profil (`workload_state.py`):** Az bellekli bilgisayarda yazılımla çizim ve hafif ses kullanılıyor. Yazı okuma işçisi bütün profillerde daha az bellek tutuyor.
+- **Öğrenme (`qt_bridge.py`, `chains.py`):** Öğrenme Merkezi her yanıttan sonra değil, açıldığında hesaplanıyor. Kazandırmayan yollar bırakılıyor.
+- **Ekran paylaşımı (`screen_share.py`):** KDE portal hizmeti yeniden başlarsa oturum kayıtlı izinle bir kez yenileniyor.
+- **Hafıza (`memory.py`):** Bilgisayar yoğunken sohbet kaydı yazıldığı hâlde "Hafıza veritabanına erişilemedi" denebiliyordu. Süre sınırı artık geçen saati değil, sorgunun kendi işlem süresini sayıyor.
+- **Beklenmedik pencereler (`interaction.py`):** Kaydedilmemiş iş sorulduğunda "Kaydetme" veya "Hayır"a basılmıyor; yalnız "İptal" ile dönülüyor, o da yoksa kullanıcıya soruluyor.
+- **Kota:** Kalan kota yuvarlanmış yüzdeye veya eski bir rede göre kapatılmıyor. Otomatik geçiş kayıtlı modeli koruyor.
+- **Yetkili yardımcılar ve kurulum:** İmza sahibi sabitlendi, Polkit eylemleri ayrıldı. Geri alma ve Chromium indirme SHA-256 ile doğrulanıyor.
 - **Genel amaçlı kullanım (`motor/`):** Görev boyunca pencere, menü ve sayfa değişiklikleri ortak bellekte tutuluyor. Dolphin, KWrite, Kate, KCalc, Sistem Ayarları, Gwenview ve ONLYOFFICE'te denendi. Araya soru sorulabiliyor, talimat değiştirilebiliyor, önceki adıma dönülebiliyor.
 - **Öğrenme (`alike.py`, `chains.py`):** Öğrenilen yol aynı biçimdeki başka isteklerde de kullanılıyor; istek metni değil, özeti saklanıyor.
 - **Yanıltıcı düğmeler (`boundaries.py`):** Onay düğmesi üstündeki soruyla, form düğmesi sayfanın durumuyla değerlendiriliyor. Sahibin vermediği kişisel veri web sayfasına yazılmadan önce soruluyor.
