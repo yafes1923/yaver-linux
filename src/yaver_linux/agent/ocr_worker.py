@@ -124,6 +124,16 @@ def _load(threads: int):
     return engine
 
 
+def _give_back() -> None:
+    """A read leaves about 40 MB of freed memory in the allocator; it goes back after the answer is out (184 MB -> 144, same speed and
+    text on the next read, 2026-12-22)."""
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
 def main() -> int:
     _configure_bounded_cpu_env()
     try:
@@ -228,6 +238,8 @@ def main() -> int:
                 ),
                 flush=True,
             )
+            res = raw_boxes = None
+            _give_back()
         except Exception as exc:
             print(json.dumps({"id": req_id, "ok": False, "error": str(exc)[:240]}, ensure_ascii=False), flush=True)
     return 0
