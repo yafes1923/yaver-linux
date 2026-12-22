@@ -1088,6 +1088,24 @@ class SeparateBrowserWallTests(unittest.TestCase):
         self.ANSWER = "Brave'de de CAPTCHA çıktı; çözmedim.\n\n**Kısmi sonuç:** Taslak yazılmadı."
         self.assertFalse(self.decide(records, rounds=1).should_continue)
 
+    def test_a_page_asked_for_in_the_users_browser_is_tried_there_once(self):
+        """2026-12-22: "tarayıcıda aç" ended at the separate browser's wall although the site opens in the user's browser."""
+        from yaver_linux.agent.continuation import CompletionLedger
+        answer = "Site insan doğrulaması istediği için tamamlayamadım.\n\nKısmi sonuç: Başlıklar doğrulanamadı."
+        for prompt, records, goes_on in (
+            ("Forumun projeler bölümünü tarayıcıda aç ve ilk başlığı söyle", [self.wall()], True),
+            ("Brave'de forumu aç ve ilk başlığı söyle", [self.wall()], True),
+            ("Forumdaki ilk başlığı söyle", [self.wall()], False),
+            ("Forumu tarayıcıda aç", [self.wall("desktop.capture_screen")], False),
+            ("Forumu tarayıcıda aç", [self.wall(), self.rec("desktop.open_url", False, "açılamadı")], False),
+        ):
+            ledger = CompletionLedger(user_prompt=prompt)
+            decision = ledger.evaluate(answer, records)
+            self.assertEqual(decision.should_continue, goes_on, (prompt, decision))
+            if goes_on:
+                self.assertIn("desktop_open_url", decision.continuation_prompt)
+                self.assertFalse(ledger.evaluate(answer, records + [self.wall("desktop.capture_screen")]).should_continue)
+
     def test_a_wall_in_the_users_browser_or_without_it_still_stops(self):
         self.assertFalse(self.decide([self.wall()]).should_continue)
         self.assertFalse(self.decide([self.rec("desktop.open_url"), self.wall("desktop.capture_screen")]).should_continue)

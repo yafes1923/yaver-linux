@@ -1090,7 +1090,7 @@ class BrowserAutomationService:
             CapabilitySpec(
                 name="browser.navigate",
                 title_tr="İzole tarayıcıda sayfa aç",
-                description_tr="Kişisel çerez ve oturumlardan tamamen yalıtılmış geçici bağlamda sayfa yükler.",
+                description_tr="Kişisel çerez ve oturumlardan tamamen yalıtılmış geçici bağlamda sayfa yükler. Kullanıcı bunu görmez: “tarayıcıda aç” dediyse desktop.open_url kullan.",
                 category="browser",
                 risk=RiskLevel.READ_ONLY,
                 read_only=True,

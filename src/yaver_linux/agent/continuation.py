@@ -939,7 +939,22 @@ def isolated_wall_only(rt_records: list[Any]) -> bool:
         getattr(rec, "ok", False) and str(getattr(rec, "capability", "")) in _USER_BROWSER_CAPS for rec in rt_records)
 
 
-def _stopping_blocker(rt_records: list[Any]) -> bool:
+# "tarayıcıda aç", "Brave'de bak": the user named their own browser as the place of the work.
+_OWN_BROWSER_RE = re.compile(
+    r"(?i)\b(?:taray[ıi]c[ıi](?:m|n)?(?:da|dan|[ıi]nda|[ıi]mda|y[ıi])|(?:brave|firefox|chrome|chromium|vivaldi|edge)['’]?\s?(?:de|da|te|ta|i|ı))\b")
+
+
+def own_browser_untried(rt_records: list[Any], user_prompt: str) -> bool:
+    """The user asked for the page in their browser, but only Yaver's separate browser was tried and met a bot wall.
+
+    Opening the page where it was asked for is not a way around the wall: a check shown there is left to the user."""
+    walls = [rec for rec in rt_records if _site_blocked(rec)]
+    return bool(walls and _OWN_BROWSER_RE.search(user_prompt or "")) and all(
+        not getattr(rec, "denied", False) and str(getattr(rec, "capability", "")).startswith(_ISOLATED_PREFIXES) for rec in walls
+    ) and not any(str(getattr(rec, "capability", "")) in _USER_BROWSER_CAPS for rec in rt_records)
+
+
+def _stopping_blocker(rt_records: list[Any], user_prompt: str = "") -> bool:
     """A blocker that really ends the request, judged on the latest evidence.
 
     - Something waiting for the user (Portal consent, approval card, game in progress) always stops.
@@ -947,7 +962,7 @@ def _stopping_blocker(rt_records: list[Any]) -> bool:
       (the user's normal browser can still be used; Yaver never solves the CAPTCHA itself).
     - A user's denial of one tool is not a stop: it is a constraint (see CompletionLedger.denied).
     """
-    separate_only = isolated_wall_only(rt_records)
+    separate_only = isolated_wall_only(rt_records) or own_browser_untried(rt_records, user_prompt)
     for i, rec in enumerate(rt_records):
         data = getattr(rec, "data", None)
         data = data if isinstance(data, dict) else {}
@@ -1502,7 +1517,7 @@ class CompletionLedger:
             return ContinuationDecision(False, reason="no_tools_used")
         if any(_record_awaits_approval(r) for r in rt_records):
             return ContinuationDecision(False, reason="awaiting_approval", blocker_detected=True)
-        if _stopping_blocker(rt_records):
+        if _stopping_blocker(rt_records, self.user_prompt if self.rounds == 0 else ""):
             return ContinuationDecision(False, reason="tool_blocker", blocker_detected=True)
         for r in rt_records:
             if getattr(r, "denied", False) and getattr(r, "capability", ""):
@@ -1549,7 +1564,8 @@ class CompletionLedger:
             # If the agent marked a plan step blocked on round 0 WITHOUT any hard system/security blocker
             # (no Polkit/CAPTCHA/login/quota/tool denial), allow ONE autonomous strategy-switch continuation
             # instead of abandoning the task with open criteria!
-            has_hard_block = bool(_HARD_BLOCKER_RE.search(text)) and not isolated_wall_only(rt_records)
+            has_hard_block = bool(_HARD_BLOCKER_RE.search(text)) and not (
+                isolated_wall_only(rt_records) or own_browser_untried(rt_records, self.user_prompt))
             if not has_hard_block and self.rounds == 0 and (found or contract_gaps):
                 plan_blocked = False
                 self._force_strategy_switch = True
@@ -1579,6 +1595,13 @@ class CompletionLedger:
                 "Bot koruması yalnız Yaver'in ayrı tarayıcısında çıktı; kullanıcının kendi tarayıcısındaki sayfa açık. "
                 "Ayrı tarayıcıya dönme: aynı pencerede `desktop_*` araçlarıyla ekranı okuyup işi orada sürdür. "
                 "CAPTCHA orada da çıkarsa çözme, kullanıcıya bırak.")
+        elif self.rounds == 0 and own_browser_untried(rt_records, self.user_prompt):
+            separate_wall = True
+            current.pop("text:partial", None)
+            current["access:own_browser"] = (
+                "Kullanıcı sayfayı kendi tarayıcısında istedi ama yalnız Yaver'in ayrı tarayıcısı denendi. Sayfayı "
+                "`desktop_open_url` ile kullanıcının tarayıcısında aç ve işi orada `desktop_*` araçlarıyla yap. "
+                "Doğrulama orada da çıkarsa çözme, kullanıcıya bırak.")
         asking = next((ln for ln in last_lines if _ASKS_PERMISSION_RE.search(ln)), "")
         if (full_access and self.rounds == 0 and current and asking and not self.denied
                 and not _SYSTEM_PERMISSION_RE.search(asking)):

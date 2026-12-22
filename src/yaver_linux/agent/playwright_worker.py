@@ -734,7 +734,8 @@ def main() -> int:
             return {
                 "ok": False,
                 "blocked_by_captcha": True,
-                "error": "Site Cloudflare insan doğrulaması istiyor.",
+                "error": "Site Cloudflare insan doğrulaması istiyor; aşılmadı. Bu yalnız Yaver'in görünmeyen ayrı tarayıcısı: "
+                         "kullanıcı sayfayı kendi tarayıcısında istediyse işi orada sürdür. Doğrulama orada da çıkarsa kullanıcı tamamlar.",
             }
         # Bounded dynamic-content readiness check: if SPA body is still nearly empty after domcontentloaded,
         # give a single 1500ms networkidle grace window (never looping or reloading!).
