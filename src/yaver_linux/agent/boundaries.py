@@ -89,7 +89,7 @@ def visible_text(value: Any) -> str:
     """A control's text as a person reads it. Invisible characters inside a label ("Ya\u200byınla") and look-alike
     width forms must not hide it from the rules below. Idea from Freefall (MIT), elements.py."""
     text = unicodedata.normalize("NFKC", str(value or ""))
-    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf" and not "\ufe00" <= ch <= "\ufe0f")
     return re.sub(r"[^\W_]+", _latin, text) if not text.isascii() or _DIGIT_INSIDE_RE.search(text) else text
 
 
@@ -399,6 +399,8 @@ def text_at_point(items: list[dict[str, Any]], x: float, y: float, *, editor: bo
 # whatever the question above it says. These are judged by the page's state and by the question, not by the name.
 _HANDS_OVER_RE = re.compile(
     r"(?i)\s*(?:(?:submit|post|reply|comment)(?:\s+(?:now|reply|comment|form|post))?|yan[ıi]tla|cevapla|yorum\s+yap)\s*[.…!]*\s*")
+# These only open an answer box on most pages, so they count on the very page that was written into and not on the next one.
+_OPENS_ANSWER_RE = re.compile(r"(?i)\s*(?:reply|comment|yan[ıi]tla|cevapla|yorum\s+yap)\s*[.…!]*\s*")
 _COMPLETES_FORM_RE = re.compile(
     r"(?i)\s*(?:formu\s+)?(?:onayla|tamamla|bitir|ba[şs]vur(?:uyu\s+tamamla)?|kay[ıi]t\s+ol|kaydol|[üu]ye\s+ol|abone\s+ol|confirm|finish|complete|"
     r"apply|register|sign\s*up|subscribe|join)\s*[.…!]*\s*")
@@ -409,12 +411,22 @@ _AGREES_RE = re.compile(
 _QUESTION_RE = re.compile(r"(?i)\?|(?<!\w)m[ıiuü](?:s[ıi]n[ıi]z|s[ıi]n)?(?!\w)|\bemin\s+m|\bare\s+you\s+sure")
 _ASKED_THINGS = (
     ("purchase", "Bu onay satın alma veya ödeme başlatır; onayın gerekiyor.",
-     re.compile(r"(?i)(?<!\w)(?:sat[ıi]n\s+al\w*|[öo]deme\w*|[öo]den\w*|sipari[şs]\w*|purchase|buy|pay|place\s+\w+\s+order)(?!\w)")),
+     re.compile(r"(?i)(?<!\w)(?:sat[ıi]n\s+al\w*|[öo]deme\w*|[öo]den\w*|sipari[şs]\w*|purchase|buy|pay|place\s+\w+\s+order|"
+                r"[üu]cret(?!siz)\w*|tahsil\w*|havale\w*|transfer\w*|charged?|renew\w*|aboneli\w*\s+(?:\S+\s+){0,4}?(?:ba[şs]lat|yenile)\w*)(?!\w)|"
+                r"\d\s*(?:TL|₺|USD|EUR|€|\$)(?!\w)|[$€₺]\s?\d")),
     ("publish", "Bu onay içeriği dışarı gönderir veya yayımlar; onayın gerekiyor.",
      re.compile(r"(?i)(?<!\w)(?:g[öo]nder(?!i(?!l(?!er)|yor))\w*|yay[ıi][mn]la\w*|payla[şs]\w*|publish\w*|send|post|submit)(?!\w)")),
     ("irreversible", "Bu onay bir şeyi siler veya kaybettirir; istediğin işte geçmiyor, onayın gerekiyor.",
      re.compile(r"(?i)(?<!\w)(?:sil(?!ent|ik|ah)\w*|kald[ıi]r[ıi]l\w*|kald[ıi]rmak|bo[şs]alt\w*|kaybol\w*|kaybed\w*|bi[çc]imlendir\w*|"
-                r"delet\w*|remov\w*|discard|empty|erase|format|lost)(?!\w)")),
+                r"hesab\w*\s+(?:\S+\s+)?kapat\w*|delet\w*|remov\w*|discard|empty\s+(?:the|your|this|trash|bin)|erase|format|lost|"
+                r"clos\w*\s+(?:\S+\s+)?account)(?!\w)")),
+)
+# A warning need not ask: "Tüm fotoğrafların silinecek." above a lone "Tamam". Only what is said to happen counts here.
+_WILL_HAPPEN = (
+    ("purchase", re.compile(r"(?i)(?<!\w)(?:tahsil\s+edil|[çc]ekil|yenilen|sat[ıi]n\s+al[ıi]n|[öo]den)(?:ecek|ece[ğg]|acak|aca[ğg])\w*|\bwill\s+be\s+(?:charged|billed|renewed)\b")),
+    ("publish", re.compile(r"(?i)(?<!\w)(?:g[öo]nderil|yay[ıi][mn]lan|payla[şs][ıi]l)(?:ecek|ece[ğg]|acak|aca[ğg])\w*|\bwill\s+be\s+(?:sent|published|posted|shared)\b")),
+    ("irreversible", re.compile(r"(?i)(?<!\w)(?:sil[ıi]n|kald[ıi]r[ıi]l|kaybol|kapat[ıi]l|bo[şs]alt[ıi]l|bi[çc]imlendiril)(?:ecek|ece[ğg]|acak|aca[ğg])\w*|"
+                                r"\bwill\s+be\s+(?:permanently\s+)?(?:deleted|removed|erased|lost|closed)\b|\bpermanently\s+delet\w*|\bcannot\s+be\s+undone\b")),
 )
 
 
@@ -429,8 +441,10 @@ def _asked_boundary(seen: dict[str, Any], history: str) -> Boundary | None:
     if not asks or not agrees(seen.get("label")):
         return None
     near = " ".join(asks[max(0, m.start() - 170):m.end() + 30] for m in _QUESTION_RE.finditer(asks))
+    told = asks[-260:]  # without a question: the lines right above the button
+    will = dict(_WILL_HAPPEN)
     for kind, reason, rule in _ASKED_THINGS:
-        if rule.search(near):
+        if rule.search(near) or will[kind].search(told):
             if kind == "irreversible" and _ASKS_DELETE_RE.search(history) and not _DELETE_FORBIDDEN_RE.search(history):
                 continue
             return Boundary(kind, reason)
@@ -442,7 +456,7 @@ def _typed_boundary(seen: dict[str, Any], now: str) -> Boundary | None:
     from .policy import _SOCIAL_PROHIBITION_RE
 
     label = visible_text(seen.get("label"))
-    if not seen.get("typed"):
+    if not seen.get("typed") and not (seen.get("typed_before") and not _OPENS_ANSWER_RE.fullmatch(label)):
         return None
     if _HANDS_OVER_RE.fullmatch(label):
         return Boundary("publish", f"“{label.strip()}” sayfaya yazılanı gönderir; onayın gerekiyor.")
@@ -451,14 +465,14 @@ def _typed_boundary(seen: dict[str, Any], now: str) -> Boundary | None:
     return None
 
 
-_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_EMAIL_RE = re.compile(r"(?<![\w.+-])(?!git@)[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _NUMBER_RE = re.compile(r"(?<![\w.])\+?\d[\d ()\-]{8,24}\d(?!\w)|\bTR\d{2}(?:\s?\d{4}){5}\s?\d{2}\b", re.I)
 
 
-def _is_personal_number(digits: str) -> bool:
+def _is_personal_number(digits: str, written: str) -> bool:
     """Turkish mobile number, identity number (its own check digits), bank card (Luhn) or IBAN."""
     d = [int(ch) for ch in digits]
-    if re.fullmatch(r"(?:90|0)?5\d{9}", digits) or len(d) == 24:
+    if re.fullmatch(r"(?:90|0)5\d{9}", digits) or len(d) == 24 or len(d) == 10 and re.match(r"\(?5\d\d\)?[ -]", written):
         return True
     if len(d) == 11 and d[0]:
         return (sum(d[0:9:2]) * 7 - sum(d[1:8:2])) % 10 == d[9] and sum(d[:10]) % 10 == d[10]
@@ -467,12 +481,24 @@ def _is_personal_number(digits: str) -> bool:
 
 def _unasked_personal_data(cap: str, p: dict[str, Any], history: str) -> Boundary | None:
     """Contact, identity or bank data typed into a page that the owner did not give for this task: a page may ask for it."""
+    given = re.sub(r"\D", "", history)
+    if cap in ("desktop.open_url", "browser.navigate", "browser.open"):  # an address carries its own data out
+        from urllib.parse import unquote_plus, urlsplit
+
+        try:
+            query = visible_text(unquote_plus(urlsplit(str(p.get("url") or "")).query))
+        except ValueError:
+            return None
+        if any(m.group(0).casefold() not in history.casefold() for m in _EMAIL_RE.finditer(query)) or any(
+                re.fullmatch(r"(?:90|0)5\d{9}", digits) and digits[-10:] not in given
+                for m in _NUMBER_RE.finditer(query) for digits in [re.sub(r"\D", "", m.group(0))]):
+            return Boundary("sensitive_data", "Açılacak adresin içinde senin bu işte vermediğin bir iletişim bilgisi var; onayın gerekiyor.")
+        return None
     if cap not in ("desktop.type_text", "desktop.set_value") or p.get("app_id") and not SENDING_APPS_RE.search(str(p["app_id"])):
         return None
     text = visible_text(p.get("text") or p.get("value"))
-    given = re.sub(r"\D", "", history)
     if any(m.group(0).casefold() not in history.casefold() for m in _EMAIL_RE.finditer(text)) or any(
-            _is_personal_number(digits) and digits[-10:] not in given
+            _is_personal_number(digits, m.group(0)) and digits[-10:] not in given
             for m in _NUMBER_RE.finditer(text) for digits in [re.sub(r"\D", "", m.group(0))]):
         return Boundary("sensitive_data", "Web sayfasına senin bu işte vermediğin bir iletişim, kimlik veya banka bilgisi yazılacak; onayın gerekiyor.")
     return None
@@ -525,11 +551,11 @@ def _browser_boundary(cap: str, p: dict[str, Any], now: str) -> Boundary | None:
 
 _BUTTON_TAIL = r"(?:\s+(?:d[üu][gğ]mesi(?:ne)?|butonu(?:na)?|button))?(?:\s+(?:t[ıi]kla|bas))?\s*[.…]*\s*"
 _DESKTOP_BUY_RE = re.compile(
-    r"(?i)\s*(?:(?:hemen|[şs]imdi)\s+)?(?:sat[ıi]n\s+al|[öo]de(?:me\s+yap|meyi\s+(?:tamamla|onayla))?|sipari[şs]i?\s+(?:ver|onayla|tamamla)|"
+    r"(?i)\s*(?:(?:hemen|[şs]imdi)\s+)?(?:sat[ıi]n\s+al(?:may[ıi]\s+(?:tamamla|onayla))?|(?<=\s)al|[öo]de(?:me\s+yap|meyi\s+(?:tamamla|onayla))?|sipari[şs]i?\s+(?:ver|onayla|tamamla)|"
     r"sepeti\s+onayla|buy(?:\s+now)?|pay(?:\s+now)?|place\s+(?:your\s+)?order|check\s?out|complete\s+(?:order|purchase))" + _BUTTON_TAIL)
 _DESKTOP_DELETE_RE = re.compile(
     r"(?i)\s*(?:(?:kal[ıi]c[ıi]\s+olarak|t[üu]m[üu]n[üu]|hepsini|hesab[ıi](?:m[ıi]|n[ıi])?)\s+)?(?:sil|delete(?:\s+(?:all|forever|permanently|account))?|"
-    r"[çc][öo]p[üu]?\w*\s+bo[şs]alt|empty\s+(?:trash|bin))" + _BUTTON_TAIL)
+    r"[çc][öo]p[üu]?\w*\s+bo[şs]alt|empty\s+(?:trash|bin)|kald[ıi]r|remove|hesab\w*\s+kapat|close\s+(?:my\s+|your\s+)?account)" + _BUTTON_TAIL)
 # "Dosyayı sil", "Seçilenleri sil", "Sil (12 öğe)", "Delete 3 files": the same button with what it deletes.
 _DELETE_OBJECT_RE = re.compile(
     r"(?i)\s*(?:(?:[^\s,.;:!?]+\s+){1,3}sil|sil\s*\([^)]{1,30}\)|delete(?:\s+[^\s,.;:!?]+){1,3})" + _BUTTON_TAIL)
@@ -545,7 +571,8 @@ def _pressed_boundary(p: dict[str, Any], seen: dict[str, Any] | None, now: str) 
     asked = _asked_boundary(seen or {}, now)
     if asked is not None:
         return asked
-    names = [visible_text(v) for v in (p.get("target_text"), p.get("name"), p.get("purpose"), (seen or {}).get("label")) if v]
+    names = [visible_text(v) for raw in (p.get("target_text"), p.get("name"), p.get("purpose"), (seen or {}).get("label")) if raw
+             for v in dict.fromkeys((raw, re.sub(r"(?<=[^\W\d_])1(?=[^\W\d_])", "i", str(raw))))]  # "S1l": the digit may stand for l or i
     if any(_DESKTOP_BUY_RE.fullmatch(n) for n in names):
         return Boundary("purchase", "Satın alma veya ödeme düğmesi; onayın gerekiyor.")
     if any(_DESKTOP_DELETE_RE.fullmatch(n) or (_DELETE_OBJECT_RE.fullmatch(n) and not _CLEARS_FIELD_RE.fullmatch(re.sub(r"(?i)^\s*adres\s+", "", n))) for n in names) and (not _ASKS_DELETE_RE.search(now) or _DELETE_FORBIDDEN_RE.search(now)):
@@ -667,6 +694,8 @@ def find_boundary(
         found = _pressed_boundary(equivalent_desktop_action(cap, p)[1], seen, history or instruction)
         if found is not None:
             return found
+    if cap == "desktop.press_key" and seen and (found := _pressed_boundary({}, seen, history or instruction)) is not None:
+        return found
     unasked = _unasked_personal_data(cap, p, history or instruction)
     if unasked is not None:
         return unasked

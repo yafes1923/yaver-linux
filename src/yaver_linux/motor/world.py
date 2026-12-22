@@ -105,8 +105,8 @@ class World:
             return True
 
     def words(self, limit: int) -> str:
-        """The page without numbers, for later."""
-        text = "\n".join(e.text[:120] for e in sorted(self.elements.values(), key=lambda e: (e.y, e.x)) if len(e.text) > 3)
+        """The page without numbers, for later. The mark keeps a line of the page from passing for a heading of the prompt."""
+        text = "\n".join("> " + e.text[:120] for e in sorted(self.elements.values(), key=lambda e: (e.y, e.x)) if len(e.text) > 3)
         return text[:limit]
 
     def render(self, limit: int = 3000, *, only_new: bool = False) -> str:

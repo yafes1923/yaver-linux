@@ -52,6 +52,24 @@ class QuestionTest(unittest.TestCase):
         self.assertEqual(self.judge("Bağlantı adresi (URL) Tamam İptal", "Tamam"), "")
         self.assertEqual(self.judge("Dosya silinsin mi?", asked="eski dosyayı sil"), "")
         self.assertEqual(self.judge("Dosya silinsin mi?", label="Hayır"), "")
+        self.assertEqual(self.judge("The document is empty. Continue?", "Yes"), "")
+        self.assertEqual(self.judge("Deneme sürümü ücretsiz başlatılsın mı?"), "")
+
+    def test_a_warning_without_a_question_counts_too(self):
+        for asks, kind in (("Tüm fotoğrafların kalıcı olarak silinecek. Tamam", "irreversible"), ("Your account will be permanently deleted. OK", "irreversible"),
+                           ("Aboneliğin 99 TL ile yenilenecek, onaylıyor musunuz? Onayla", "purchase"), ("Kartından 99 TL tahsil edilecek. Tamam", "purchase"),
+                           ("Mesajın herkese gönderilecek. Tamam", "publish"), ("Hesabın kapatılsın mı? Evet", "")):
+            self.assertEqual(self.judge(asks, "Tamam"), kind or "irreversible", asks)
+        for asks in ("Dosya kaydedildi. Tamam", "Silinen öğeler çöp kutusunda. Tamam", "Gönderilenler klasörü boş. Tamam", "Ayarlar uygulanacak. Tamam"):
+            self.assertEqual(self.judge(asks, "Tamam"), "", asks)
+
+    def test_more_names_that_buy_delete_or_close(self):
+        for name, kind in (("Hemen Al", "purchase"), ("Satın almayı tamamla", "purchase"), ("Hesabı kapat", "irreversible"), ("Hesabımı kapat", "irreversible"),
+                           ("Kaldır", "irreversible"), ("Remove", "irreversible"), ("S1l", "irreversible"), ("Si\ufe0fl", "irreversible")):
+            found = _pressed_boundary({}, {"label": name}, "sayfaya bak")
+            self.assertEqual(found.kind if found else "", kind, name)
+        for name in ("Al", "Alarm", "Kapat", "Kaldırım", "Removed items", "Hemen başla"):
+            self.assertIsNone(_pressed_boundary({}, {"label": name}, "sayfaya bak"), name)
 
 
 class PersonalDataTest(unittest.TestCase):
@@ -67,8 +85,16 @@ class PersonalDataTest(unittest.TestCase):
         self.assertFalse(self.judge("deneme@ornek.com", "forma deneme@ornek.com yaz"))
         self.assertFalse(self.judge("0532 111 22 33", "telefonum 05321112233"))
         self.assertFalse(self.judge("deneme@ornek.com", app="org.kde.kate"))
-        for text in ("2026-12-22 saat 10:30", "Sürüm 1.2.3.4", "12345678901", "1000000000000"):
+        for text in ("5000000000", "git clone git@github.com:x/y.git", "2026-12-22 saat 10:30", "Sürüm 1.2.3.4", "12345678901", "1000000000000"):
             self.assertFalse(self.judge(text), text)
+
+    def test_an_address_does_not_carry_it_out(self):
+        def judge(url, history="sayfayı aç"):
+            return _unasked_personal_data("desktop.open_url", {"url": url}, history) is not None
+        self.assertTrue(judge("https://ornek.com/k?tel=05321112233"))
+        self.assertTrue(judge("https://ornek.com/k?e=deneme%40ornek.com"))
+        self.assertFalse(judge("https://ornek.com/k?e=deneme%40ornek.com", "deneme@ornek.com ile aç"))
+        self.assertFalse(judge("https://ornek.com/urun/5321112233?id=5321112233&t=10000000146"))
 
     def test_the_gate_uses_it(self):
         spec = SimpleNamespace(risk=RiskLevel.LOW, name="desktop.type_text")
@@ -90,6 +116,51 @@ class TypedPageStateTest(unittest.TestCase):
         self.assertTrue(b._holds_our_text({**page, "title": "(3) Kayıt formu - Brave"}))
         self.assertFalse(b._holds_our_text({**page, "title": "Teşekkürler - Brave"}))
         self.assertFalse(b._holds_our_text({**page, "window_id": 8}))
+        self.assertTrue(b._held_our_text({**page, "title": "Başka ad - Brave"}))
+        self.assertFalse(b._held_our_text({**page, "window_id": 8}))
+
+    def test_a_page_that_renames_itself_still_holds_the_text(self):
+        for name in ("Submit", "Onayla", "Kayıt ol"):
+            self.assertIsNotNone(_seen_boundary({"label": name, "typed": False, "typed_before": True}, "formu doldur"), name)
+        self.assertIsNone(_seen_boundary({"label": "Yanıtla", "typed": False, "typed_before": True}, "sayfayı aç"))
+
+    def live(self, title="Kayıt formu - Brave", app="brave-browser"):
+        """The whole way of an input: only the portal and the window list are stand-ins."""
+        from yaver_linux.agent.desktop_backend import DesktopBackendAdapter
+        window = {"window_id": 7, "title": title, "app_id": app, "wm_class": app, "pid": 5, "bounds": {"x": 0, "y": 0, "width": 900, "height": 700}}
+        portal = SimpleNamespace(active=True, execute_action=lambda *_a, **_k: {"ok": True, "verified": True, "method": "keysym"})
+        b = self.backend()
+        b._tabbed, b._entry_kind, b._entry_click = None, "", None
+        b._note_typed_lines = lambda *_a: None
+        b._resolve_target_app = lambda app_id: app_id or app
+        b.focused_target = lambda *_a, **_k: window
+        b._run_portal_input = lambda action, **_k: DesktopBackendAdapter._with_target(action(portal), window, app)
+        b._is_multitab_browser = lambda _a: False
+        return b, window
+
+    def test_typing_marks_the_page_through_the_real_call(self):
+        b, window = self.live()
+        self.assertTrue(b.portal_type_text(text="deneme", app_id="brave-browser")["ok"])
+        self.assertTrue(b._holds_our_text(window))
+
+    def test_a_button_chosen_with_tab_is_not_pressed_unread(self):
+        b, window = self.live()
+        press = lambda key: b.read_click_target("desktop.press_key", {"app_id": "brave-browser", "key": key})
+        self.assertEqual(press("space"), {})  # it scrolls the page
+        b._note_entry_key("Tab", 7)
+        for key in ("space", "Enter"):
+            self.assertIsNotNone(_seen_boundary(press(key), "formu doldur"), key)
+        self.assertTrue(b.portal_type_text(text="Ankara", app_id="brave-browser")["ok"])
+        self.assertEqual(press("space"), {})  # Tab led into a field
+
+    def test_past_the_trash_is_asked_in_a_file_manager_only(self):
+        spec, verdict = SimpleNamespace(risk=RiskLevel.LOW, name="desktop.press_key"), SimpleNamespace(decision="allow", category="")
+        for app, key, asked, stops in (("org.kde.dolphin", "shift+Delete", "klasöre bak", True), ("org.kde.dolphin", "shift+Delete", "eski.txt dosyasını sil", False),
+                                       ("org.kde.dolphin", "Delete", "klasöre bak", False), ("org.kde.kate", "shift+Delete", "satırı düzenle", False)):
+            b, _window = self.live("Belgeler", app)
+            seen = b.read_click_target("desktop.press_key", {"app_id": app, "key": key})
+            found = find_boundary("desktop.press_key", {"key": key, "app_id": app}, spec=spec, verdict=verdict, instruction=asked, seen=seen)
+            self.assertEqual(found is not None, stops, (app, key, asked))
 
     def test_a_search_and_a_local_program_mark_nothing(self):
         for kind, app in (("search", "brave-browser"), ("", "org.kde.kate")):

@@ -276,7 +276,7 @@ class GateDesk:
         if now.lines:
             self.mcp._record_tool(RuntimeToolRecord(
                 call_id=f"motor-{uuid.uuid4().hex[:8]}", capability="desktop.get_app_state", tool_name="motor.read", namespace="motor",
-                ok=True, summary_tr=f"Ekran okundu: {now.title[:120]} ({len(now.lines)} satır)", elapsed_ms=0, verified=True,
+                ok=True, summary_tr=f"Ekran okundu ({len(now.lines)} satır)", elapsed_ms=0, verified=True,
                 data={"ok": True, "window_id": now.window, "app_id": now.app}),
                 conversation_id=self.mcp._conversation_id, turn_id=self.mcp._turn_id)
 

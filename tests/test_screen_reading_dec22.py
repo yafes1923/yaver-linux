@@ -163,7 +163,7 @@ class AimTests(unittest.TestCase):
         caret[10:26, 60] = 0
         self.assertTrue(same_place(empty, caret, 0, 0, 200, 40))
 
-    def test_a_place_the_model_saw_before_a_change_is_questioned_once(self):
+    def test_a_place_the_model_saw_before_a_change_is_questioned_once_for_each_look(self):
         b = Fake(screen((50, 50, 60)))
         with mock.patch("yaver_linux.agent.ocr.extract_text_from_png", side_effect=b.recognise):
             b.focused_target = lambda *a, **k: dict(WINDOW)
@@ -172,6 +172,10 @@ class AimTests(unittest.TestCase):
         self.assertEqual(b._stale_target(None, 80, 57), "")
         b.image = screen((50, 58, 60))
         self.assertIn("değişti", b._stale_target(None, 80, 57))
+        self.assertIn("değişti", b._stale_target(None, 80, 57))  # nobody has looked again
+        with mock.patch("yaver_linux.agent.ocr.extract_text_from_png", side_effect=b.recognise):
+            b.visible_text()
+        b.image = screen((50, 66, 60))
         self.assertEqual(b._stale_target(None, 80, 57), "")  # a video never holds still
 
     def test_the_place_is_found_again_when_it_moved_while_aiming(self):

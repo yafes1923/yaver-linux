@@ -230,6 +230,9 @@ class _DeadlineEvent(threading.Event):
         return self.is_set()
 
 
+_FILE_MANAGER_RE = re.compile(r"(?i)dolphin|nautilus|nemo|thunar|pcmanfm|krusader|caja|plasmashell")
+
+
 def _page_title(window: dict[str, Any]) -> str:
     """A page's title without the counters and marks that change while it stays open."""
     return re.sub(r"^\s*(?:\(\d+\+?\)|[*•●])\s*", "", str(window.get("title") or "")).strip()
@@ -239,6 +242,8 @@ class DesktopBackendAdapter:
     # A human reads and answers the KDE consent dialog; never discard a slow approval.
     _portal_consent_wait_s: float = 120.0
     """Single replaceable desktop backend: `computer-use-linux` MCP primary + native QtDBus fallback."""
+
+    _tabbed: int | None = None  # window in which Tab moved the focus to a control nobody has read
 
     def __init__(
         self,
@@ -311,7 +316,7 @@ class DesktopBackendAdapter:
         self._last_target_app: str = ""
         self._entry_kind: str = ""  # field the caret is in, when known: search | title | message
         self._entry_click: dict[str, Any] | None = None
-        self._typed_pages: dict[int, str] = {}  # browser window -> title of the page Yaver wrote into
+        self._typed_pages: dict[int, tuple[str, float]] = {}  # browser window -> (title of the page Yaver wrote into, when)
         self._entry_where: tuple[Any, str] = (None, "")
         self.lookup_turn = False  # the current request only looks something up; set where the call is authorized
         self._last_target_window_id: int | None = None
@@ -3520,18 +3525,11 @@ class DesktopBackendAdapter:
             return {**failed(str(exc)), "user_takeover": True}
         except (PolicyError, OSError, RuntimeError) as exc:
             return failed(str(exc))
-        if isinstance(result, dict):
-            self._notify_desktop_mutation("portal_input")
-            return result
         self._notify_desktop_mutation("portal_input")
+        if isinstance(result, dict):
+            return self._with_target(result, focused_win, app_id)
         return {"ok": True, "verified": False, "backend": "kde_remotedesktop",
-                "target_window": {
-                    "app_id": focused_win.get("app_id") or focused_win.get("wm_class") or app_id,
-                    "title": str(focused_win.get("title") or "")[:120],
-                    "bounds": focused_win.get("bounds") or {},
-                    "window_id": focused_win.get("window_id"),
-                    "pid": focused_win.get("pid"),
-                },
+                **self._with_target({}, focused_win, app_id),
                 "summary": "KDE girdiyi kabul etti. Uygulama sonucunu yeni durum gözlemiyle doğrula."}
 
     def portal_action(self, kind: str, payload: dict[str, Any], *, cancel_event=None):
@@ -4355,6 +4353,9 @@ class DesktopBackendAdapter:
         editor = bool(EDITOR_PAGE_RE.search(str(window.get("title") or "")))
         if capability == "desktop.press_key":
             press = enter_press(params.get("key") or params.get("keys"))
+            if self._tabbed and self._tabbed == window.get("window_id") and (
+                    press == "plain" or str(params.get("key") or params.get("keys") or "").strip().casefold() in ("space", "boşluk", " ")):
+                return {"label": "Klavyeyle seçilen düğme", "editor": True, "unreadable": True}  # Tab chose it, and nobody read what it is
             if press == "plain" and (CHAT_APPS_RE.search(f"{app} {window.get('app_id') or ''}") or CHAT_PAGE_RE.search(
                     str(window.get("title") or ""))) and self._entry_field(window) not in ("search", "find"):
                 return {"label": "Gönder", "editor": False}  # Enter sends the message there
@@ -4362,7 +4363,7 @@ class DesktopBackendAdapter:
         if capability == "desktop.perform_action":
             names = self._live_element(str(params.get("snapshot_id") or ""), params.get("element_index"))
             label = (names[1] or names[0]) if names else str(params.get("name") or params.get("target_id") or "")
-            self._entry_kind, self._entry_click = "", None  # the caret may be in another field now
+            self._entry_kind, self._entry_click, self._tabbed = "", None, None  # the caret may be in another field now
             return {"label": label, "editor": editor, "unreadable": not label}
         if str(params.get("button") or "left") != "left":
             return {}
@@ -4378,7 +4379,7 @@ class DesktopBackendAdapter:
             return {"label": "", "editor": editor, "unreadable": True}
         lx, ly = self._to_logical_xy(int(params["x"]), int(params["y"]), str(params.get("coordinate_space") or "logical"))
         # Kept unread: only a later Enter needs to know which field this was, and by then its hint text is gone.
-        self._entry_kind = ""
+        self._entry_kind, self._tabbed = "", None
         self._entry_click = {"frame": frame["raw_bytes"], "x": lx * image.width() / size[0], "y": ly * image.height() / size[1],
                              "scale": image.width() / size[0], "window_id": window.get("window_id"), "title": str(window.get("title") or "")}
         if editor and self._in_tab_strip(window.get("bounds"), ly, size, frame.get("monitor_pos")):
@@ -4389,11 +4390,16 @@ class DesktopBackendAdapter:
         items = read.get("items") or []
         label = text_at_point(items, lx * sx - x0, ly * sy - y0, editor=editor)
         return {"label": label, "editor": editor, "typed": self._holds_our_text(window),
+                "typed_before": self._held_our_text(window),
                 **self._question_around(frame["raw_bytes"], items, label, lx, ly, sx, sy, x0, y0)}
 
     def _holds_our_text(self, window: dict[str, Any]) -> bool:
         """Yaver wrote into this very page (not into its search box) and nothing has replaced the page since."""
-        return bool(window.get("window_id")) and self._typed_pages.get(window.get("window_id")) == _page_title(window)
+        return bool(window.get("window_id")) and self._typed_pages.get(window.get("window_id"), ("", 0))[0] == _page_title(window)
+
+    def _held_our_text(self, window: dict[str, Any]) -> bool:
+        """The same window shortly after, under another title: a page can change its own name to look like a new one."""
+        return time.monotonic() - self._typed_pages.get(window.get("window_id") or 0, ("", float("-inf")))[1] < 180
 
     def _question_around(self, raw: bytes, items, label: str, lx, ly, sx, sy, x0, y0) -> dict[str, str]:
         """For a button that only says yes: the words around and above it, which tell what it agrees to."""
@@ -4419,6 +4425,9 @@ class DesktopBackendAdapter:
             names = self._live_element(str(params.get("snapshot_id") or ""), params.get("element_index"))
             label = (names[1] or names[0]) if names else str(params.get("name") or params.get("target_id") or "")
             return {"label": label, "local": True} if label else {}
+        if capability == "desktop.press_key" and _FILE_MANAGER_RE.search(f"{app} {window.get('app_id') or ''}") and re.sub(
+                r"\s+", "", str(params.get("key") or params.get("keys") or "").casefold()) in ("shift+delete", "shift+del"):
+            return {"label": "Kalıcı olarak sil", "local": True}  # past the trash, and its question is answered with Enter
         if capability != "desktop.click" or str(params.get("button") or "left") != "left":
             return {}
         if params.get("target_text"):
@@ -4517,6 +4526,7 @@ class DesktopBackendAdapter:
         from .boundaries import enter_press
 
         k = re.sub(r"\s+", "", str(key or "").casefold()).replace("control", "ctrl")
+        self._tabbed = window_id if k in ("tab", "shift+tab") else None if enter_press(k) or k in ("space", "escape", "esc") or "+" in k else self._tabbed
         opens = "search" if k in ("ctrl+l", "alt+d", "f6", "ctrl+t", "ctrl+k", "ctrl+e") else "find" if k in ("ctrl+f", "f3") else ""
         if opens:
             self._entry_kind, self._entry_click, self._entry_where = opens, None, (window_id, "")
@@ -4525,12 +4535,21 @@ class DesktopBackendAdapter:
         elif enter_press(k) or k in ("tab", "shift+tab", "escape", "esc", "ctrl+tab", "ctrl+shift+tab", "ctrl+w"):
             self._entry_kind, self._entry_click = "", None
 
+    @staticmethod
+    def _with_target(result: Any, window: dict[str, Any], app_id: str) -> Any:
+        """Which window got the input: the rules about a page that was written into depend on it."""
+        if isinstance(result, dict):
+            result.setdefault("target_window", {
+                "app_id": window.get("app_id") or window.get("wm_class") or app_id, "title": str(window.get("title") or "")[:120],
+                "bounds": window.get("bounds") or {}, "window_id": window.get("window_id"), "pid": window.get("pid")})
+        return result
+
     def _note_typed_page(self, app: str, window: dict[str, Any]) -> None:
         from .boundaries import SENDING_APPS_RE
 
         if window.get("window_id") and SENDING_APPS_RE.search(f"{app} {window.get('app_id') or ''} {window.get('wm_class') or ''}") \
                 and self._entry_field(window) not in ("search", "find"):
-            self._typed_pages[window["window_id"]] = _page_title(window)
+            self._typed_pages[window["window_id"]] = _page_title(window), time.monotonic()
 
     def _note_typed_lines(self, text: str, app: str, window_id: int | None) -> None:
         """A field that took several lines is a text body. A line end after the text proves nothing: one-line fields drop it."""
@@ -4646,9 +4665,9 @@ class DesktopBackendAdapter:
         if aimed is None:
             old_x, old_y, when = self._refused_point
             self._refused_point = (x, y, time.monotonic())
-            if abs(old_x - x) < 12 and abs(old_y - y) < 12 and time.monotonic() - when < 20:
+            if abs(old_x - x) < 12 and abs(old_y - y) < 12 and time.monotonic() - when < 20 and look.t > when:  # and it was read again
                 return ""  # told already; a video or an animation is never still
-        return "Tıklanacak yer, okunduğundan beri değişti; tıklanmadı."
+        return "Tıklanacak yer, okunduğundan beri değişti; tıklanmadı. Önce ekrana yeniden bak."
 
     def _find_text_rects(self, window: dict[str, Any], name: str, cancel_event) -> list[list[int]]:
         """Where this text is visible in the window, read locally from the screen the user shares."""
@@ -5964,6 +5983,7 @@ class DesktopBackendAdapter:
         )
         if isinstance(res, dict):
             if res.get("ok"):
+                self._tabbed = None  # it went into a field
                 self._note_typed_lines(text, eff_app, window_id)
                 self._note_typed_page(eff_app, res.get("target_window") or {})
             if res.get("ok") and self._is_multitab_browser(eff_app) and self._is_rich_editor_payload(text, html):

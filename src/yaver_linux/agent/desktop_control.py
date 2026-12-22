@@ -27,6 +27,7 @@ from .files import FileOperationService
 from .registry import CapabilityRegistry
 
 BLOCKED_OPEN_SUFFIXES = frozenset({
+    ".jar", ".msi", ".bat", ".cmd", ".com", ".scr", ".ps1", ".vbs", ".flatpakref", ".flatpak",
     ".desktop", ".sh", ".bash", ".zsh", ".fish", ".AppImage", ".exe", ".bin", ".run", ".so",
 })
 
