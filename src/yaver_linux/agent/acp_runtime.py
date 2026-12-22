@@ -125,7 +125,9 @@ class YaverToolRuntime(AgentRuntime):
     @property
     def active(self) -> bool:
         with self._lock:
-            return bool(self._active or self.mcp.pending_approvals)
+            if self._active:
+                return True
+        return bool(self.mcp.pending_approvals)  # never asked with this lock held: the gate reports back to this object
 
     @property
     def turn_sources(self) -> list[dict[str, str]]:

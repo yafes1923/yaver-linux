@@ -8308,8 +8308,10 @@ class Controller(QObject):
     def _set_switch_model(self, model):
         """Model for an automatic provider switch. Unlike selectModel it never clears the conversation and does not
         overwrite the owner's saved model preference: it applies as soon as the new provider's model list arrives
-        ('' = the provider's own default)."""
+        ('' = the model the owner chose for Codex, else the provider's own default)."""
         model = str(model or '').strip()
+        if not model and self._chat_provider == 'codex':
+            model = str(self.preferences.values.get('selectedModel') or '').strip()
         self._saved_model = model
         ids = [m.get('id') for m in (self._models or [])]
         self._model = model if model and model in ids else ''
@@ -11063,6 +11065,8 @@ class Controller(QObject):
             self._model_unavailable_warning = ""
             self._watch_portal_changed()
             self.stateChanged.emit();return
+        if self._saved_model and self._saved_model not in ids and self._preferred_provider_before_fallback:
+            self._saved_model = ""  # Yaver itself came here because the quota ran out: a retired model must not stop the work
         if self._saved_model and self._saved_model not in ids:
             # Never silently fall back to another model when the user's saved model is unavailable.
             self._model = ""

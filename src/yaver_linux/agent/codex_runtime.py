@@ -933,7 +933,8 @@ class CodexAppServerRuntime(AgentRuntime):
     @property
     def turn_verified_actions(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [*self.mcp.turn_verified_actions, *self._turn_verified_actions]
+            own = list(self._turn_verified_actions)
+        return [*self.mcp.turn_verified_actions, *own]
 
     def completion_audit(self) -> dict[str, Any]:
         with self._lock:
@@ -942,7 +943,8 @@ class CodexAppServerRuntime(AgentRuntime):
     @property
     def turn_active_target(self) -> dict[str, Any]:
         with self._lock:
-            return dict(self._turn_active_target) or dict(self.mcp.turn_active_target)
+            own = dict(self._turn_active_target)
+        return own or dict(self.mcp.turn_active_target)
 
     def clear_turn_telemetry(self) -> None:
         with self._lock:
@@ -960,8 +962,10 @@ class CodexAppServerRuntime(AgentRuntime):
 
     @property
     def pending_approvals(self) -> list[PendingToolApproval]:
+        # The gate has a lock of its own and reports to this object: asked with this lock held, the two could wait for each other.
         with self._lock:
-            return [a for a in self._pending_approvals.values() if not a.resolved] + self.mcp.pending_approvals
+            own = [a for a in self._pending_approvals.values() if not a.resolved]
+        return own + self.mcp.pending_approvals
 
     def start_turn(self, request: RuntimeTurnRequest) -> bool:
         """Send one user turn through native Codex app-server with dynamicTools."""

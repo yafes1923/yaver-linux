@@ -1394,7 +1394,8 @@ class YaverCoreMcpServer:
             if self._turn_token != token or handle.cancelled:
                 return {"isError": True, "content": [{"type": "text", "text": "İşlem çalışma sırasında iptal edildi."}]}
             self._record_task_context(capability, raw_data, ok=ok, summary=summary, cid=cid, scope=scope, spec=spec)
-            self._record_tool(rec, conversation_id=cid, turn_id=tid)
+            self._keep_record(rec, cid, tid)
+        self._tell_of(rec)  # without the lock: whoever listens may hold its own and be asking this object something
 
         # Step 9: UntrustedContent wrapping + optional validated MCP image content
         result = self._format_mcp_result(capability, ok, raw_data, summary, skip_image=dedup_img)
@@ -1649,11 +1650,15 @@ class YaverCoreMcpServer:
                 pass
 
     def _record_tool(self, rec: RuntimeToolRecord, *, conversation_id: str = "", turn_id: str = "") -> None:
+        self._keep_record(rec, conversation_id, turn_id)
+        self._tell_of(rec)
+
+    def _keep_record(self, rec: RuntimeToolRecord, conversation_id: str, turn_id: str) -> None:
         self._agent.gate_calls = getattr(self._agent, "gate_calls", 0) + 1
         with self._lock:
-            cid = conversation_id or self._conversation_id
-            tid = turn_id or self._turn_id
-            self._turn_records.append((cid, tid, rec))
+            self._turn_records.append((conversation_id or self._conversation_id, turn_id or self._turn_id, rec))
+
+    def _tell_of(self, rec: RuntimeToolRecord) -> None:
         if callable(self._on_tool_executed):
             try:
                 self._on_tool_executed(rec)
