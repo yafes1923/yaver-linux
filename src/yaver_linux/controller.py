@@ -11481,21 +11481,8 @@ class Controller(QObject):
                             f'Eksik/kusurlu çıktı tespit edildi ({len(cont_dec.detected_issues)} kriter); otonom düzeltme turu {self._turn_continuation_round}/{eff_max} başlatılıyor'
                             + (' (yöntem değiştiriliyor).' if cont_dec.strategy_switch_required else '.'),
                         )
-                        q_low = (self._turn_query or '').casefold()
-                        if cont_dec.strategy_switch_required:
-                            friendly_prog = 'Alternatif yöntemle devam ediliyor…'
-                        elif any(k in q_low for k in ('güvenlik', 'muhafız', 'cve', 'açık', 'güncelleme')):
-                            friendly_prog = 'Güvenlik güncellemeleri doğrulanıyor…'
-                        elif any(k in q_low for k in ('forum', 'tht', 'techolay', 'konu', 'rehber')):
-                            friendly_prog = 'Forum konusu hazırlanıyor…'
-                        elif any(k in q_low for k in ('görsel', 'resim', 'fotoğraf', 'infografik')):
-                            friendly_prog = 'Görseller yerleştiriliyor…'
-                        elif any(k in q_low for k in ('ekran', 'pencere', 'tıkla', 'imleç', 'buraya')):
-                            friendly_prog = 'Ekran yeniden okunuyor…'
-                        elif any(k in q_low for k in ('dosya', 'pdf', 'belge', 'rapor', 'sunum')):
-                            friendly_prog = 'Dosya kontrol ediliyor…'
-                        else:
-                            friendly_prog = 'Eksik adımlar tamamlanıyor…'
+                        from .agent.continuation import continuation_progress_tr
+                        friendly_prog = continuation_progress_tr(cont_dec.detected_issues, cont_dec.strategy_switch_required)
                         msg['progressText'] = friendly_prog
                         # The current answer stays on screen; the round's integrated report replaces it at the end.
                         self._continuation_shadow = answer

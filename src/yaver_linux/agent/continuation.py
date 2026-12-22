@@ -150,6 +150,49 @@ def count_verified_progress(records: list[Any]) -> int:
     })
 
 
+_PICTURE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+_COUNT_WORDS = {"bir": 1, "tek": 1, "iki": 2, "üç": 3, "dört": 4, "beş": 5, "altı": 6}
+_ASKED_PICTURES_RE = re.compile(
+    r"\b(\d{1,2}|" + "|".join(_COUNT_WORDS) + r")(?:\s*(?:[-–]|veya|ya da)\s*\w+)?\s+(?:(?:adet|tane|\w+(?:li|lı|lu|lü)?)\s+){0,3}?"
+    r"(?:görsel|resim|fotoğraf|ekran görüntü)", re.I)
+
+
+def _placed_pictures(records: list[Any]) -> set[str]:
+    """Picture files handed to an editor or page and confirmed there: by the step itself or on a later screen."""
+    placed: set[str] = set()
+    offered: set[str] = set()
+    seen: set[str] = set()
+    for r in records:
+        data = getattr(r, "data", None) or {}
+        seen.update(str(p) for p in data.get("pictures_seen") or ())
+        if getattr(r, "ok", False) and getattr(r, "capability", "") in (
+                "desktop.paste_image", "browser.upload_file", "desktop.file_dialog_select"):
+            path = str(data.get("source_path") or next(iter(getattr(r, "targets", ()) or ()), ""))
+            if path.lower().endswith(_PICTURE_SUFFIXES):
+                (placed if getattr(r, "verified", None) is True else offered).add(path)
+    return placed | (offered & seen)
+
+
+def _asked_pictures(request: str) -> int:
+    """How many pictures the user named ("3 ekran görüntüsü", "iki görsel"); 0 when no number was given."""
+    found = _ASKED_PICTURES_RE.search(str(request or "").replace("I", "ı").replace("İ", "i").lower())
+    return 0 if not found else int(found[1]) if found[1].isdigit() else _COUNT_WORDS[found[1]]
+
+
+def continuation_progress_tr(issues: list[str], switched: bool = False) -> str:
+    """What the extra round is doing, told from what was found missing and not from words in the request."""
+    if switched:
+        return "Alternatif yöntemle devam ediliyor…"
+    text = " ".join(issues or ()).casefold()
+    if "görsel" in text:
+        return "Görseller tamamlanıyor…"
+    if "önizleme" in text or "ekran" in text:
+        return "Son görünüm yeniden denetleniyor…"
+    if "dosya" in text or "belge" in text:
+        return "Dosya denetleniyor…"
+    return "Eksik adımlar tamamlanıyor…"
+
+
 @dataclass(frozen=True)
 class ContinuationDecision:
     should_continue: bool
@@ -1364,7 +1407,11 @@ class CompletionLedger:
                 if c == "web.download_file" and getattr(r, "ok", False)
                 and any(str(t).lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")) for t in (getattr(r, "targets", ()) or ()))
             )
-            total_visual_assets = img_gen_count + web_img_count + downloaded_imgs
+            # The user's own pictures count too, once they are proven to stand in the target. A prepared picture that is
+            # pasted afterwards is the same picture, so the two counts are not added up.
+            placed = len(_placed_pictures(rt_records))
+            total_visual_assets = max(img_gen_count + web_img_count + downloaded_imgs, placed)
+            as_asked = 0 < _asked_pictures(self.user_prompt) <= placed
             # Input delivery and screenshots alone do not prove that the
             # requested target rendered the content. Invalidate after edits.
             last_edit = max((i for i, (cap, r) in enumerate(zip(caps, rt_records))
@@ -1397,7 +1444,7 @@ class CompletionLedger:
                     # Holistic non-fixed-count check: if a multi-section content piece was drafted with only a cover
                     # or minimal visuals (<= 2 assets) and no holistic multi-section visual audit was completed yet,
                     # prompt the agent to evaluate which sections benefit from additional visuals/diagrams/screenshots.
-                    if drafted and total_visual_assets <= 2 and cid not in self.met:
+                    if drafted and total_visual_assets <= 2 and not as_asked and cid not in self.met:
                         contract_open_extra[cid] = (
                             "Çok bölümlü içerik üretildi ancak görsel kapsamı yetersiz görünüyor "
                             f"(yalnız {total_visual_assets} görsel kaynağı kullanıldı). İçeriğin bölümlerini bütünsel "
@@ -1405,7 +1452,7 @@ class CompletionLedger:
                             "hangilerinde güvenilir kaynak görseli (`web.search_images`) veya ekran görüntüsü/GIF "
                             "faydalı olacaksa kendin karar verip tamamla."
                         )
-                    elif total_visual_assets > 2:
+                    elif total_visual_assets > 2 or as_asked:
                         self.met[cid] = "Bölüm bazlı görsel ve medya kapsamı tamamlandı."
                         self.open.pop(cid, None)
                 elif kind == "target_preview":
