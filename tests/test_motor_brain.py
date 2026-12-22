@@ -5,7 +5,8 @@ import types
 import unittest
 
 from yaver_linux.motor.brain import BrainError, ResponsesBrain
-from yaver_linux.motor.wire import Wire, WireClosed
+from yaver_linux.motor import brain as brain_module
+from yaver_linux.motor.wire import Waiting, Wire, WireClosed
 
 
 class Line:
@@ -138,7 +139,11 @@ class WireTest(unittest.TestCase):
         self.records = []
         service = provider(Line, self.records)
         service._classify_http_error = lambda status, raw: ("model_quota" if status == 429 else "invalid_request", raw.decode())
+        self.service = service
         self.brain = ResponsesBrain(service, "gpt-6-luna", line=FakeWire)
+        waiting = brain_module.WAITING
+        brain_module.WAITING = Waiting(.2)
+        self.addCleanup(setattr, brain_module, "WAITING", waiting)
 
     def test_one_line_serves_the_whole_task(self):
         FakeWire.script = [[TEXT, DONE], [TEXT, DONE]]
@@ -172,6 +177,50 @@ class WireTest(unittest.TestCase):
         with self.assertRaises(BrainError) as caught:
             list(self.brain.write("x"))
         self.assertEqual(caught.exception.category, "model_quota")
+
+    def _task(self, early):
+        """One whole task with a brain of its own; early: the program ends before the answer does, as with every done."""
+        brain = ResponsesBrain(self.service, "gpt-6-luna", line=FakeWire)
+        program = brain.write("x")
+        if early:
+            next(program)
+            program.close()
+        else:
+            list(program)
+        brain.leave()
+        for thread in brain._late:
+            thread.join(2)
+        return brain
+
+    def test_the_next_task_goes_on_over_the_same_line(self):
+        for early in (False, True):
+            FakeWire.made, FakeWire.script = [], [[TEXT, TEXT, DONE], [TEXT, TEXT, DONE]]
+            self._task(early)
+            self.assertFalse(FakeWire.made[0].closed)
+            self._task(early)
+            self.assertEqual([len(w.sent) for w in FakeWire.made], [2], early)
+            time.sleep(.35)
+            self.assertTrue(FakeWire.made[0].closed, "a line nobody needs is closed")
+
+    def test_a_waiting_line_the_service_closed_costs_no_question(self):
+        FakeWire.script = [[TEXT, DONE], [], [TEXT, DONE]]
+        self._task(False)
+        self._task(False)
+        self.assertEqual((len(FakeWire.made), FakeWire.made[0].closed, len(self.records)), (2, True, 2))
+
+    def test_another_key_or_a_stop_never_gets_the_old_line(self):
+        FakeWire.script = [[TEXT, DONE]] * 2
+        self._task(False)
+        self.service.store.get = lambda _n: "başka"
+        self._task(False)
+        self.assertEqual((len(FakeWire.made), FakeWire.made[0].closed), (2, True))
+        FakeWire.made, FakeWire.script = [], [[TEXT, DONE]]
+        brain = ResponsesBrain(self.service, "gpt-6-luna", line=FakeWire)
+        brain_module.WAITING.take("")
+        list(brain.write("x"))
+        brain.cancel.set()
+        brain.leave()
+        self.assertTrue(FakeWire.made[0].closed)
 
     def test_nothing_stays_open_after_the_task(self):
         FakeWire.script = [[TEXT, TEXT, DONE]]

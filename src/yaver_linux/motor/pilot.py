@@ -168,7 +168,7 @@ class Pilot:
                     logging.getLogger(__name__).warning("motor v2 kaydı: %s: %s", type(exc).__name__, exc)
             return self.result
         finally:
-            brain.stop()
+            (brain.leave if self.result is not None and self.result.status in ("done", "ask") and hasattr(brain, "leave") else brain.stop)()
 
     def _answer(self, work: Work, text: str) -> None:
         if text not in work.told:

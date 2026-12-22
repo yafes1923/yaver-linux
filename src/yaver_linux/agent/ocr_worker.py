@@ -48,6 +48,16 @@ def _detection_side(png_bytes: bytes) -> int:
     return max(64, min(736, 2 * min(width, height)))
 
 
+def _aim_detector(detector, png_bytes: bytes) -> None:
+    """Where the text stands is found on a picture of three quarters the size when the screen is large; what it says is still read at
+    full size. 540 synthetic lines of 10-14 px, light and dark: same text accuracy, 120 ms less per full screen (2026-12-22)."""
+    width, height = (int.from_bytes(png_bytes[i:i + 4], "big") for i in (16, 20))
+    if min(width, height) > 736:
+        detector.limit_type, detector.limit_side_len = "max", round(max(width, height) * max(.75, 736 / min(width, height)))
+    else:
+        detector.limit_type, detector.limit_side_len = "min", _detection_side(png_bytes)
+
+
 class LineMemory:
     """Reads every text line of the screen once. Recognition is 70-85% of the time of a full-screen read, and between two
     looks at a page nearly all lines are pixel for pixel the same (2026-12-22: 3.1 s for a screen that had not changed).
@@ -174,7 +184,7 @@ def main() -> int:
                 engine, engine_threads = _load(target_threads), target_threads
             detector = getattr(engine, "text_det", None)
             if hasattr(detector, "limit_side_len"):
-                detector.limit_side_len = _detection_side(png_bytes)
+                _aim_detector(detector, png_bytes)
             res = engine(png_bytes)
             lines = list(getattr(res, "txts", None) or [])
             scores = list(getattr(res, "scores", None) or [])

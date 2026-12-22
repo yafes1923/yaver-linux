@@ -11,7 +11,9 @@ import time
 from typing import Any, Protocol
 
 from .program import GRAMMAR, PART_END
-from .wire import Wire, WireClosed
+from .wire import Waiting, Wire, WireClosed
+
+WAITING = Waiting()
 
 SYSTEM = """You operate the user's Linux desktop by writing a short program. One step per line, nothing else: no comments, no Markdown.
 click 12            element number from the screen list; or click "exact words on it"
@@ -109,6 +111,7 @@ class ResponsesBrain:
         self._conn: http.client.HTTPSConnection | Wire | None = None
         self._rests: tuple[Any, threading.Thread] | None = None  # a line on which an earlier answer is still ending
         self._opening = threading.Lock()
+        self._left = False  # the task is over; its line waits for the next one
         self._sent = False  # something the service may bill has left
         late = getattr(provider, "late_costs", None)
         self._late: list[threading.Thread] = late if isinstance(late, list) else []
@@ -134,7 +137,11 @@ class ResponsesBrain:
 
     def _wire(self) -> Wire | None:
         try:
-            wire = self.line("api.openai.com", "/v1/responses", self._headers(), factory=self.provider.connection_factory)
+            headers = self._headers()
+            if (wire := WAITING.take(headers["Authorization"])) is not None:
+                self.provider.watch_connection(wire)
+                return wire  # closed by the service meanwhile: the first question finds out and opens another
+            wire = self.line("api.openai.com", "/v1/responses", headers, factory=self.provider.connection_factory)
             if wire.status == 101:
                 self.provider.watch_connection(wire)
                 return wire
@@ -150,6 +157,25 @@ class ResponsesBrain:
         if conn is not None:
             self.provider.watch_connection(None)
             conn.close()
+
+    def leave(self) -> None:
+        """The task ended well: its line may serve the next one, also when the rest of the last answer is still being read."""
+        with self._opening:
+            resting = self._rests is not None and not self.cancel.is_set()
+            conn = self._conn
+            if resting or (isinstance(conn, Wire) and not self.cancel.is_set()):
+                self._left, self._conn = True, None
+        if not self._left:
+            return self.stop()
+        self.provider.watch_connection(None)
+        if isinstance(conn, Wire):
+            self._wait_for_next(conn)
+
+    def _wait_for_next(self, wire: Wire) -> None:
+        try:
+            WAITING.keep(wire, self._headers()["Authorization"])
+        except BrainError:  # the key was removed
+            wire.close()
 
     def _told(self, wire: Wire, first: dict | None = None) -> Iterator[dict]:
         event = first
@@ -300,8 +326,11 @@ class ResponsesBrain:
                     self._rests = None
                 if kept:
                     conn.sock.settimeout(60)
-                    self._conn = conn  # the next question goes over the same line
-                    self.provider.watch_connection(conn)
+                    if not self._left:
+                        self._conn = conn  # the next question goes over the same line
+                        self.provider.watch_connection(conn)
+            if kept and self._left:
+                self._wait_for_next(conn)
             if conn is not None and not kept:
                 conn.close()
             self._account(call, usage, label, ended, length, image)

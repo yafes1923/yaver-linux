@@ -9,7 +9,7 @@ from PySide6.QtCore import QBuffer, QIODevice, QRect, Qt
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QImage, QPainter
 
 from yaver_linux.agent.boundaries import PUBLISH_TEXT_RE
-from yaver_linux.agent.ocr_worker import _detection_side
+from yaver_linux.agent.ocr_worker import _aim_detector, _detection_side
 
 
 def button(text, width=260, height=48):
@@ -37,6 +37,14 @@ class SmallCropTests(unittest.TestCase):
         self.assertEqual(_detection_side(button("x")), 96)
         self.assertEqual(_detection_side(button("x", 900, 1000)), 736)
         self.assertEqual(_detection_side(button("x", 200, 20)), 64)
+
+    def test_a_large_screen_is_searched_smaller_and_never_below_the_known_good_side(self):
+        from types import SimpleNamespace
+        for size, wanted in (((2560, 1440), ("max", 1920)), ((1600, 950), ("max", 1240)), ((900, 740), ("max", 895)),
+                             ((1600, 700), ("min", 736)), ((260, 48), ("min", 96))):
+            detector = SimpleNamespace()
+            _aim_detector(detector, button("x", *size))
+            self.assertEqual((detector.limit_type, detector.limit_side_len), wanted, size)
 
     @unittest.skipUnless(importlib.util.find_spec("rapidocr"), "OCR bileşeni kurulu değil")
     def test_words_on_a_red_button_are_read(self):

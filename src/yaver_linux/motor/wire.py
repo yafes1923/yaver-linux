@@ -8,12 +8,47 @@ import json
 import os
 import ssl
 import struct
+import threading
 
 _LIMIT = 16 * 1024 * 1024
 
 
 class WireClosed(ConnectionError):
     pass
+
+
+class Waiting:
+    """The line of the last task, held a moment for the next one: opening another takes about half a second. Nothing is sent on it
+    meanwhile, and it only serves the same key again."""
+
+    def __init__(self, hold_s: float = 40.0):
+        self.hold_s = hold_s
+        self._lock = threading.Lock()
+        self._held: tuple[Wire, str] | None = None
+
+    def keep(self, wire: Wire, key: str) -> None:
+        with self._lock:
+            old, self._held = self._held, (wire, key)
+        if old is not None:
+            old[0].close()
+        timer = threading.Timer(self.hold_s, self._drop, (wire,))
+        timer.daemon = True
+        timer.start()
+
+    def _drop(self, wire: Wire) -> None:
+        with self._lock:
+            if self._held is None or self._held[0] is not wire:
+                return
+            self._held = None
+        wire.close()
+
+    def take(self, key: str) -> Wire | None:
+        with self._lock:
+            held, self._held = self._held, None
+        if held is None or held[1] == key:
+            return held and held[0]
+        held[0].close()
+        return None
 
 
 class Wire:
