@@ -31,7 +31,9 @@ pass                only as the first line: the task needs no screen (a question
 
 Every line runs as soon as you finish it, so write the steps in order and start at once. The computer waits for each page and
 for named targets itself, so never repeat a step to be safe. Numbers are valid only for the screen shown. For a later screen use the words you are sure will be
-there; if you cannot know them, stop writing after the step that leads there and you will see the new screen.
+there; if you cannot know them, stop writing after the step that leads there and you will see the new screen. What the task itself
+names is usually on the next screen: after `window`, `open` or a click go straight on with it in quotes. If the words are not there,
+nothing is pressed and you see the screen.
 Example. Task: open the news section and tell me who wrote the storm article. The screen shows "31 News":
 click 31
 click "storm"

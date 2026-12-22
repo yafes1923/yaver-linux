@@ -3,6 +3,7 @@ what it does not finish goes on in the first engine within the same turn, which 
 from __future__ import annotations
 
 from collections.abc import Callable
+import logging
 import re
 import threading
 
@@ -35,8 +36,13 @@ class Pilot:
         threading.Thread(target=self._warm, args=(brain,), daemon=True).start()
         desk = GateDesk(backend, self.runtime.mcp, self.token, cancel)
         try:
-            engine = Engine(desk, brain, say=self.runtime.events._statusQueued.emit)
-            self.result = engine.run(self.request.raw_user_query or self.request.user_text)
+            engine = Engine(desk, brain, say=self.runtime.events._statusQueued.emit, earlier=self.request.earlier)
+            try:
+                self.result = engine.run(self.request.raw_user_query or self.request.user_text)
+            except Exception as exc:  # what was done stays done: the first engine must hear of it
+                logging.getLogger(__name__).warning("motor v2: %s: %s", type(exc).__name__, exc)
+                self.result = engine.result
+                self.result.status, self.result.text = "failed", "Yeni kontrol motoru durdu."
             if self.result.status in ("done", "ask") and self.result.steps:
                 desk.observed(engine.runner.look() if engine.runner.stale else engine.runner.world)
             return self.result
@@ -56,7 +62,7 @@ def pilot_for(runtime, request, token: int) -> Pilot | None:
     agent = runtime._agent
     if getattr(agent, "control_engine", lambda: "v1")() != "v2" or request.mode is not Mode.ROOT:
         return None
-    if not request.allow_screen_tools or request.scope != "chat" or request.image_urls or request.recovery_context:
+    if not request.allow_screen_tools or request.scope != "chat" or (request.image_urls and not request.own_picture):
         return None
     portal = getattr(getattr(agent, "desktop_backend", None), "portal_session", None)
     if not (getattr(portal, "active", False) and getattr(portal, "control_active", False)):

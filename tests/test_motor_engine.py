@@ -29,6 +29,29 @@ class EngineTest(unittest.TestCase):
         result = Engine(FakeDesk(HOME, {(100, 200): HARDWARE}), brain).run("Donanım bölümünü aç")
         self.assertEqual((result.status, result.text, result.rounds), ("done", "Bölüm açık.", 1))
 
+    def test_steps_done_before_an_answer_broke_off_are_kept(self):
+        class Broken(FakeBrain):
+            def write(self, text, image=None):
+                yield 'click "Donanım"\n'
+                raise BrainError("network", "bağlantı koptu")
+        result = Engine(FakeDesk(HOME, {(100, 200): HARDWARE}), Broken()).run("Donanım bölümünü aç")
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(len(result.steps), 1)
+        self.assertIn("Donanım", result.steps[0])
+
+    def test_a_step_that_broke_may_have_been_done(self):
+        desk = FakeDesk(HOME)
+        desk.changed = lambda mark, timeout: 1 / 0
+        engine = Engine(desk, FakeBrain('click "Donanım"\n'))
+        with self.assertRaises(ZeroDivisionError):
+            engine.run("Donanım bölümünü aç")
+        self.assertIn("yapılmış olabilir", engine.result.steps[0])
+
+    def test_the_earlier_words_of_the_chat_come_before_the_task(self):
+        brain = FakeBrain('done "Tamam."')
+        Engine(FakeDesk(HOME), brain, earlier=(("user", "Donanım bölümünü aç"), ("assistant", "Açtım."))).run("Şimdi ilkine gir")
+        self.assertLess(brain.prompts[0].index("user: Donanım"), brain.prompts[0].index("TASK\nŞimdi ilkine gir"))
+
     def test_after_a_failure_the_model_sees_the_new_screen_and_what_was_done(self):
         brain = FakeBrain('click "Donanım"\nclick "Yok böyle"\ndone "Bitti."', 'done "Bir konu var."')
         desk = FakeDesk(HOME, {(100, 200): HARDWARE})

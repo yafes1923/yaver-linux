@@ -9,7 +9,7 @@ from yaver_linux.motor.pilot import handover, pilot_for, wants
 
 
 def turn(**more):
-    values = dict(mode=Mode.ROOT, allow_screen_tools=True, scope="chat", image_urls=(), recovery_context="",
+    values = dict(mode=Mode.ROOT, allow_screen_tools=True, scope="chat", image_urls=(), recovery_context="", earlier=(), own_picture=False,
                   raw_user_query="Açık forum sayfasında Donanım bölümünü aç", user_text="")
     return types.SimpleNamespace(**{**values, **more})
 
@@ -31,8 +31,12 @@ class RouteTest(unittest.TestCase):
         self.assertIsNotNone(pilot_for(runtime(), turn(), 1))
         self.assertIsNone(pilot_for(runtime("v1"), turn(), 1))
         self.assertIsNone(pilot_for(runtime(active=False), turn(), 1))
-        for more in ({"mode": Mode.ADVICE}, {"allow_screen_tools": False}, {"scope": "attachment"}, {"recovery_context": "x"}):
+        for more in ({"mode": Mode.ADVICE}, {"allow_screen_tools": False}, {"scope": "attachment"}, {"image_urls": ("data:x",)}):
             self.assertIsNone(pilot_for(runtime(), turn(**more), 1), more)
+
+    def test_a_later_turn_of_a_chat_and_yavers_own_picture_are_no_obstacle(self):
+        for more in ({"recovery_context": "[önceki turlar]"}, {"image_urls": ("data:x",), "own_picture": True}):
+            self.assertIsNotNone(pilot_for(runtime(), turn(**more), 1), more)
 
     def test_what_was_done_is_handed_over(self):
         self.assertEqual(handover(Result("pass", "")), "")

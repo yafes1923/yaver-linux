@@ -77,6 +77,7 @@ class Runner:
         self._stale = True  # the screen may differ from the last reading
         self._idle = 0
         self._entered: int | str = ""
+        self.last = Outcome()
         self.picture = False  # the model has the picture of this very screen
 
     @property
@@ -214,6 +215,7 @@ class Runner:
 
     def run(self, steps: Iterable[Step]) -> Outcome:
         out, started = Outcome(), self.clock()
+        self.last = out  # also there when the program breaks off half way
         number = 0
         step: Step | None = None
         try:
@@ -236,7 +238,13 @@ class Runner:
                 out.acted = True
                 if out.first_action_s is None:
                     out.first_action_s = self.clock() - started
-                result = self._step(step)
+                try:
+                    result = self._step(step)
+                except (_Failed, ProgramError, InterruptedError):
+                    raise
+                except Exception:
+                    out.log.append(f"{step} -> yarıda kesildi, yapılmış olabilir")
+                    raise
                 self._entered = step.target if step.verb == "click" else ""  # the field a `type` right after this means
                 if step.verb in MOVES:
                     self._stale = True

@@ -3669,6 +3669,7 @@ class Controller(QObject):
                     "önemli adım, seçim veya Polkit yönlendirmesini anlaşılır biçimde söyle, parola isteme)."
                 )
             recovery_context = ''
+            own_picture = False
             if not attachment_turn and not screen_context and hasattr(self, '_agent') and self._agent is not None:
                 # 1. Inject persistent, conversation-isolated structured task context (full on cold/rotated/reconnected
                 # sessions; compact verified-actions + corrections + constraints grounding on warm sessions).
@@ -3847,6 +3848,7 @@ class Controller(QObject):
                             dev_ctx_parts.append(_sdir)
                         if _aw.get("image_data_url") and not image_urls:
                             image_urls = [_aw["image_data_url"]]
+                            own_picture = True
                             self._turn_has_image = True
                         if _aw.get("screen_verified"):
                             self._dialogue_domain = 'visual'
@@ -3885,6 +3887,9 @@ class Controller(QObject):
                 scope="attachment" if attachment_turn else "chat",
                 recovery_context=mask_tokens(recovery_context),
                 raw_user_query=mask_tokens(self._turn_query or ""),
+                earlier=tuple((str(t.get('role') or ''), mask_tokens(str(t['text'])[:600]))
+                              for t in self._session_dialogue[-4:] if t.get('text')) if include_live else (),
+                own_picture=own_picture,
             )
             if hasattr(self._agent, "begin_task_scope") and getattr(self, "_turn_continuation_round", 0) == 0:
                 from .agent.contracts import TrustBoundary as _TB

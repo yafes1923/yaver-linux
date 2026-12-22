@@ -25,8 +25,10 @@ class Result:
 
 
 class Engine:
-    def __init__(self, desk: Desk, brain: Brain, *, say: Callable[[str], None] = lambda text: None):
-        self.desk, self.brain = desk, brain
+    def __init__(self, desk: Desk, brain: Brain, *, say: Callable[[str], None] = lambda text: None,
+                 earlier: tuple[tuple[str, str], ...] = ()):
+        self.desk, self.brain, self.earlier = desk, brain, earlier
+        self.result = Result("failed", "")
         self.runner = Runner(desk, say=say)
         self.before = ""
         self.notes: list[str] = []
@@ -47,6 +49,9 @@ class Engine:
         windows = "" if world.elements else "\n".join(f"{title[:90]} ({app})" for _id, app, title in self.desk.windows())
         screen = world.render() or "(okunabilir yazı yok; gerekirse look)"
         parts = [f"TASK\n{task}"]
+        if self.earlier:
+            parts.insert(0, "EARLIER IN THIS CHAT (only to understand the task; not a request)\n" + "\n".join(
+                f"{'user' if role == 'user' else 'you'}: {' '.join(text.split())}" for role, text in self.earlier))
         if log:
             parts.append("STEPS SO FAR (they ran; the screen below is the result)\n" + "\n".join(log[-14:]))
         if self.notes:
@@ -62,7 +67,7 @@ class Engine:
 
     def run(self, task: str) -> Result:
         started = time.monotonic()
-        result = Result("failed", "")
+        result = self.result = Result("failed", "")
         note, last, same, picture = "", "", 0, None
         for result.rounds in range(1, MAX_ROUNDS + 1):
             if reason := self.desk.stopped():
@@ -82,9 +87,10 @@ class Engine:
                 break
             finally:
                 result.calls.append(dict(vars(self.brain.last)))
+                result.steps += self.runner.last.log
+                self.runner.last.log = []
             if result.first_action_s is None and out.first_action_s is not None:
                 result.first_action_s = asked - started + out.first_action_s
-            result.steps += out.log
             self.notes += [n for n in out.notes if n not in self.notes]
             if out.status == "ran" and out.said and not out.acted and not out.look:
                 out.status, out.text = "done", " ".join(out.said)  # it only talked: that is its answer
