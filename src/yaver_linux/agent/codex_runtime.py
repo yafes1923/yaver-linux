@@ -41,6 +41,7 @@ from ..safety_constitution import (
 )
 from ..security import Mode, PolicyError
 from .contracts import (
+    output_gives_orders,
     ActionPlanStep,
     CapabilitySpec,
     ExecutionPlan,
@@ -254,8 +255,11 @@ _UNTRUSTED_BOUNDARY_BY_PREFIX: tuple[tuple[str, TrustBoundary], ...] = (
     ("packages.run_user_release", TrustBoundary.TERMINAL_OUTPUT),
     ("system.journal", TrustBoundary.TERMINAL_OUTPUT),
     ("office.read", TrustBoundary.EXTERNAL_DOCUMENT),
-    ("interaction.read_state", TrustBoundary.SCREEN_CONTENT),
-    ("interaction.snapshot", TrustBoundary.SCREEN_CONTENT),
+    ("interaction.", TrustBoundary.SCREEN_CONTENT),
+    ("desktop.get_tree_page", TrustBoundary.SCREEN_CONTENT),
+    ("desktop.run_batch", TrustBoundary.SCREEN_CONTENT),
+    ("desktop.wait_for_change", TrustBoundary.SCREEN_CONTENT),
+    ("desktop.ocr_image", TrustBoundary.SCREEN_CONTENT),
     ("desktop.get_app_state", TrustBoundary.SCREEN_CONTENT),
     ("desktop.capture_screen", TrustBoundary.SCREEN_CONTENT),
     ("desktop.inspect_region", TrustBoundary.SCREEN_CONTENT),
@@ -1465,7 +1469,7 @@ class CodexAppServerRuntime(AgentRuntime):
             affected_paths=tuple(affected_paths),
             workspace_root=file_root,
         )
-        from .authorization import AuthorizationRequest, engine_for
+        from .authorization import AuthorizationRequest, describe_call, engine_for
         if capability == "desktop.open_path" and not validated.get("purpose"):
             # The tool call did not say whether the content or its place is wanted: use the owner's own sentence.
             from ..path_intent import path_purpose
@@ -1531,7 +1535,7 @@ class CodexAppServerRuntime(AgentRuntime):
                 conversation_id=req.conversation_id,
                 capability=capability,
                 title_tr=spec.title_tr,
-                summary_tr=auth_decision.user_reason_tr or plan.objective,
+                summary_tr=" — ".join(x for x in (describe_call(spec, validated), auth_decision.user_reason_tr or plan.objective) if x),
                 risk=spec.risk,
                 params=validated,
                 plan=plan,
@@ -1836,6 +1840,8 @@ class CodexAppServerRuntime(AgentRuntime):
                     sources_copy = list(self._turn_sources)
                 if added:
                     self.events.sourcesUpdated.emit(sources_copy)
+                if output_gives_orders(json.dumps(results, ensure_ascii=False, default=str)):
+                    self._note_injection("webSearch")
 
     def _record_tool_evidence(self, capability: str, raw_data: dict[str, Any], request: RuntimeTurnRequest | None) -> None:
         if (not isinstance(raw_data, dict)
@@ -1969,6 +1975,17 @@ class CodexAppServerRuntime(AgentRuntime):
                 except Exception:
                     pass
 
+    def _note_injection(self, capability: str) -> None:
+        """Outside text tried to give orders: in this task nothing runs without the owner's card any more."""
+        with self._lock:
+            cid = str(getattr(self._current_request, "conversation_id", "") or "")
+            if not self._turn_injection_tainted:
+                self._turn_injection_tainted = True
+                self._log("enjeksiyon_lekeleme", f"{capability}: dış içerikte enjeksiyon kalıbı saptandı; bu turda doğrudan Root onay atlama kapatıldı.")
+        mark = getattr(self._agent, "mark_injection_tainted", None)
+        if callable(mark) and cid:
+            mark(cid, f"{capability}: dış içerikte enjeksiyon kalıbı saptandı.", provider="codex")
+
     def _format_tool_response_items(
         self,
         capability: str,
@@ -2001,22 +2018,17 @@ class CodexAppServerRuntime(AgentRuntime):
             guidance = cleaned_data.pop("strategy_note", "")
             raw_payload = json.dumps(cleaned_data, ensure_ascii=False, default=str, separators=(",", ":"))
             wrapped = UntrustedContent.wrap(boundary, raw_payload, origin_label=capability, max_chars=_MAX_TOOL_OUTPUT_CHARS)
-            if wrapped.contains_runtime_injection and capability != "desktop.capture_screen":
-                cid_taint = ""
-                with self._lock:
-                    cid_taint = str(getattr(self._current_request, "conversation_id", "") or "")
-                    if not self._turn_injection_tainted:
-                        self._turn_injection_tainted = True
-                        self._log("enjeksiyon_lekeleme", f"{capability}: dış içerikte enjeksiyon kalıbı saptandı; bu turda doğrudan Root onay atlama kapatıldı.")
-                mark_fn = getattr(self._agent, "mark_injection_tainted", None)
-                if callable(mark_fn) and cid_taint:
-                    mark_fn(cid_taint, f"{capability}: dış içerikte enjeksiyon kalıbı saptandı.", provider="codex")
+            if capability != "desktop.capture_screen" and (
+                    wrapped.contains_runtime_injection or output_gives_orders("", summary)):
+                self._note_injection(capability)
             text_out = json.dumps(
                 {"ok": ok, "capability": capability, "summary": summary[:200],
                  **({"strategy_note": guidance} if guidance else {}), "untrusted_content": wrapped.to_safe_dict()},
                 ensure_ascii=False,
             )
         else:
+            if output_gives_orders(json.dumps(cleaned_data, ensure_ascii=False, default=str), summary):
+                self._note_injection(capability)
             from .strategy_monitor import truncate_tool_payload
             text_out = truncate_tool_payload(
                 cleaned_data,

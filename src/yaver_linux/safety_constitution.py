@@ -141,6 +141,8 @@ _CREDENTIAL_PATH_RE = re.compile(
     r"/etc/shadow\b|/etc/gshadow\b|/etc/sudoers\b|kwallet|keyrings?|"
     r"BraveSoftware/.*/(?:Login\s+Data|Cookies|Local\s+State)|"
     r"\.mozilla/firefox/.*/(?:logins\.json|key4\.db|cookies\.sqlite)|"
+    r"(?:google-chrome|chromium|vivaldi|microsoft-edge)[^/]*/.*(?:Login\s+Data|Cookies|Local\s+State)|"
+    r"(?:/|^|~/?)\.(?:aws/credentials|netrc|git-credentials|docker/config\.json|kube/config|pgpass|npmrc|pypirc)\b|[\w-]+\.hmac_key\b|"
     r"\bid_(?:rsa|ed25519|ecdsa)\b)"
 )
 # Path-specific credential protection used for package-management capabilities where
@@ -153,6 +155,8 @@ _CREDENTIAL_PATH_STRICT_RE = re.compile(
     r"(?:/|~/?)(?:kwalletd?|keyrings?)(?:/|$)|"
     r"BraveSoftware/.*/(?:Login\s+Data|Cookies|Local\s+State)|"
     r"\.mozilla/firefox/.*/(?:logins\.json|key4\.db|cookies\.sqlite)|"
+    r"(?:google-chrome|chromium|vivaldi|microsoft-edge)[^/]*/.*(?:Login\s+Data|Cookies|Local\s+State)|"
+    r"(?:/|^|~/?)\.(?:aws/credentials|netrc|git-credentials|docker/config\.json|kube/config|pgpass|npmrc|pypirc)\b|[\w-]+\.hmac_key\b|"
     r"\bid_(?:rsa|ed25519|ecdsa)\b)"
 )
 _PACKAGE_MANAGEMENT_CAPABILITIES = frozenset({
@@ -280,9 +284,12 @@ def is_dangerous_shortcut(key: str) -> bool:
     return bool(DANGEROUS_SHORTCUT_RE.fullmatch(norm) or DANGEROUS_SHORTCUT_RE.fullmatch(canonical))
 
 
+MAX_SCANNED_VALUES = 6000  # a full 40-step batch needs about 600
+
+
 def _flatten_strings(obj: Any, *, depth: int = 0, _budget: list[int] | None = None) -> list[str]:
     if _budget is None:
-        _budget = [256]
+        _budget = [MAX_SCANNED_VALUES]
     if depth > 8 or obj is None or _budget[0] <= 0:
         return []
     if isinstance(obj, str):
@@ -378,13 +385,22 @@ _PIPE_TO_INTERPRETER_RE = re.compile(
     r"|\b(?:(?:ba|z|fi|da|k)?sh|eval|source)\b[^\n]*(?:<\(|\$\(|`)\s*(?:curl|wget)\b)")
 
 
+# Spellings of the same acts that matter only where the text runs; a guide may explain them.
+_TERMINAL_DESTRUCTIVE_RE = re.compile(
+    r"(?i)(?:\brm\b(?=[^\n;|&]*\s-(?:-recursive\b|[a-z]*r))(?=[^\n;|&]*\s-(?:-force\b|[a-z]*f))|"
+    r"\bfind\b[^\n;|]*\s-(?:delete\b|exec(?:dir)?\s+(?:sudo\s+)?rm\b)|\bxargs\b[^\n;|]*\brm\b|\bshred\b|>\s*/dev/(?:sd|nvme|vd|mmcblk)|"
+    r"\b(?:curl|wget)\b[^\n]*(?:;|&&|\n)[^\n]*(?:\b(?:ba|z|fi|da|k)?sh\s+\S|\bchmod\s+\S*(?:x|7)\S*\s|\bpython[0-9.]*\s+\S|(?:^|[\s;&])\./)|"
+    r"\b(?:chmod|chown)\s+-[a-z]*R[a-z]*\s+\S+\s+/(?:\s|$))")
+
+
 def typed_text_execution_risk(text: str, focused_app: str) -> bool:
     """True when typed text names a credential store or a destructive command and the focused app may execute it.
 
     An unverifiable focus (empty app) counts as executable.
     """
     blob = str(text or "")
-    if not (_CREDENTIAL_PATH_RE.search(blob) or _DESTRUCTIVE_CMD_RE.search(blob) or _PIPE_TO_INTERPRETER_RE.search(blob)):
+    if not (_CREDENTIAL_PATH_RE.search(blob) or _DESTRUCTIVE_CMD_RE.search(blob) or _PIPE_TO_INTERPRETER_RE.search(blob)
+            or _TERMINAL_DESTRUCTIVE_RE.search(blob)):
         return False
     app = str(focused_app or "").casefold()
     if not app.strip():
@@ -398,6 +414,30 @@ def names_dispatch(params: dict[str, Any]) -> bool:
         _DISPATCH_LABEL_RE.fullmatch(str(params.get(k) or "")) for k in ("purpose", "name"))
 
 
+def equivalent_desktop_action(capability: str, params: dict[str, Any] | None) -> tuple[str, dict[str, Any]]:
+    """The `desktop.*` call that does the same thing. The accessibility tools press the same "Gönder" button and type into
+    the same terminal; the rules below name `desktop.*` only, so these calls passed all of them (2026-12-22 review)."""
+    p = params if isinstance(params, dict) else {}
+    app = {"app_id": str(p.get("app") or "")}
+    if capability == "interaction.click_control":
+        return "desktop.perform_action", {**app, "name": str(p.get("control") or "")}
+    if capability == "interaction.click_ref":
+        return "desktop.perform_action", {"target_id": str(p.get("ref") or "")}
+    if capability == "interaction.set_text":
+        return "desktop.set_value", {**app, "value": str(p.get("text") or ""), "name": str(p.get("field_name") or "")}
+    if capability == "interaction.portal_input":
+        inner = p.get("payload") if isinstance(p.get("payload"), dict) else {}
+        app = {"app_id": str(inner.get("target_app") or "")}
+        kind = str(p.get("kind") or "")
+        if kind == "shortcut":
+            return "desktop.press_key", {**app, "key": str(inner.get("combo") or "")}
+        if kind == "type_text":
+            return "desktop.type_text", {**app, "text": str(inner.get("text") or "")}
+        if kind == "pointer_click":
+            return "desktop.click", {**app, **{k: inner[k] for k in ("x", "y", "button") if k in inner}}
+    return capability, p
+
+
 def assess_step_constitution(
     capability: str,
     params: dict[str, Any] | None,
@@ -406,11 +446,12 @@ def assess_step_constitution(
     workspace_root: str = "",
 ) -> ConstitutionVerdict:
     """Enforce mandatory runtime safety rules on any single capability invocation."""
-    cap = str(capability or "").strip()
-    p = params if isinstance(params, dict) else {}
+    cap, p = equivalent_desktop_action(str(capability or "").strip(), params)
     content_fields = _LITERAL_CONTENT_FIELDS.get(cap, frozenset())
     control = {k: v for k, v in p.items() if k not in content_fields} if content_fields else p
     flat_strings = _flatten_strings(control)
+    if len(flat_strings) >= MAX_SCANNED_VALUES // 2:
+        return ConstitutionVerdict("deny", "system_integrity", "Bu çağrı denetlenemeyecek kadar çok öğe içeriyor; daha küçük parçalara böl.")
     flat_blob = " ".join(flat_strings)
     if content_fields:
         # Text that drives the input-permission bypass stays denied wherever it would be typed.

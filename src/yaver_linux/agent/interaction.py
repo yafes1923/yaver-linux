@@ -740,10 +740,7 @@ class DesktopInteractionService:
             "summary": f"'{app_query}' içinde {len(safe_rows)} erişilebilir öge keşfedildi ({elapsed_ms} ms):\n" + "\n".join(lines[:15]),
         }
 
-    def click_control(self, app_query: str, control_name: str, *, cancel_event=None) -> dict[str, Any]:
-        require_normal_user()
-        if cancel_event and cancel_event.is_set():
-            return {"ok": False, "error": "Etkileşim iptal edildi."}
+    def _control(self, app_query: str, control_name: str, *, cancel_event=None):
         elems = self.atspi.discover_elements(app_query, cancel_event=cancel_event)
         needle = _tr_norm(control_name)
         target = next(
@@ -755,6 +752,13 @@ class DesktopInteractionService:
                 (e for e in elems if e.actions and len(needle) >= 3 and (needle in _tr_norm(e.name) or needle in _tr_norm(e.description))),
                 None,
             )
+        return target
+
+    def click_control(self, app_query: str, control_name: str, *, cancel_event=None) -> dict[str, Any]:
+        require_normal_user()
+        if cancel_event and cancel_event.is_set():
+            return {"ok": False, "error": "Etkileşim iptal edildi."}
+        target = self._control(app_query, control_name, cancel_event=cancel_event)
         if target is None:
             return {
                 "ok": False,
@@ -771,6 +775,16 @@ class DesktopInteractionService:
             "role": target.role,
             "summary": f"AT-SPI üzerinden '{target.name}' ({target.role}) kontrolüne tıklandı." if ok else "Tıklama eylemi doğrulanamadı.",
         }
+
+    def control_behind(self, capability: str, params: dict[str, Any]) -> tuple[str, str]:
+        """(name, app) of the control a click would press. A part of a name is enough to click ("Gönd"), so the call's own
+        words do not show what it presses."""
+        if capability == "interaction.click_ref":
+            ref = self.atspi._ref_store.get(str(params.get("ref") or ""))
+            return (ref.element.name or ref.element.description, "") if ref is not None else ("", "")
+        app = str(params.get("app") or "")
+        target = self._control(app, str(params.get("control") or ""))
+        return (target.name or target.description if target is not None else str(params.get("control") or "")), app
 
     def enter_text(self, app_query: str, text: str, *, field_name: str = "", replace_all: bool = False, cancel_event=None) -> dict[str, Any]:
         """Application-independent safe text entry into non-sensitive accessible text widgets (e.g. Kate/KWrite)."""

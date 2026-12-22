@@ -17,12 +17,13 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
+from ..sensitive_text import contains_secret
 from .contracts import CapabilitySpec, RiskLevel, TrustBoundary, UntrustedContent
 
 
 _MAX_CLIPBOARD_CHARS = 8000
 
-_PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", re.IGNORECASE)
+_PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----", re.IGNORECASE)
 _SSH_KEY_RE = re.compile(r"\bssh-(?:rsa|ed25519|ecdsa)\s+[A-Za-z0-9+/]{40,}", re.IGNORECASE)
 _TOKEN_RE = re.compile(
     r"(?:"
@@ -71,7 +72,7 @@ def detect_sensitive_clipboard_text(text: str) -> tuple[bool, str]:
         return True, "Panoda özel anahtar (private key / SSH key) algılandı; gizlilik nedeniyle dış sağlayıcıya gönderilmedi."
     if _TOKEN_RE.search(s):
         return True, "Panoda API anahtarı, JWT veya erişim belirteci (token) algılandı; gizlilik nedeniyle engellendi."
-    if _ENV_SECRET_RE.search(s) or _KV_SECRET_RE.search(s):
+    if _ENV_SECRET_RE.search(s) or _KV_SECRET_RE.search(s) or contains_secret(s):
         return True, "Panoda parola, gizli anahtar veya doğrulama kodu biçimi algılandı; gizlilik nedeniyle engellendi."
     if _LABELED_TCKN_RE.search(s):
         return True, "Panoda kimlik numarası (TCKN) biçimi algılandı; gizlilik nedeniyle engellendi."
@@ -112,16 +113,21 @@ _OWNER_CLIPBOARD_RE = re.compile(
     r"(?<!gösterge )(?<!kontrol )(?<!ilan )\bpano(?:m|mu|mda|mdaki\w*|mdan|nu|nda|ndaki\w*|yu|da|daki\w*|dan|nun)\b|\bpano içeri|clipboard|kopyalad|kopyalamış",
     re.IGNORECASE)
 _LEAVE_ALONE_RE = re.compile(r"\b(?:pano\w*|clipboard\w*)\s+(?:\w+\s+){0,2}(?:okuma|bakma|kullanma|dokunma)(?:dan|yın|yin|sın)?\b|\byapıştırma(?:dan|yın|yin)?\b", re.IGNORECASE)
-_COPY_KEYS = frozenset({"ctrl+c", "ctrl+x", "ctrl+insert", "ctrl+ins", "ctrl+kp_insert", "ctrl+shift+c"})
-_PASTE_KEYS = frozenset({"ctrl+v", "shift+insert", "shift+ins", "shift+kp_insert", "ctrl+shift+v", "ctrl+shift+insert", "ctrl+shift+ins"})
+_COPY_KEYS = frozenset(frozenset(k.split()) for k in ("ctrl c", "ctrl x", "ctrl insert", "ctrl shift c"))
+_PASTE_KEYS = frozenset(frozenset(k.split()) for k in ("ctrl v", "shift insert", "ctrl shift v", "ctrl shift insert", "paste"))
+_KEY_NAMES = {"control": "ctrl", "ins": "insert", "xf86paste": "paste"}
+_PASTE_CONTROL_RE = re.compile(r"(?i)(?:^|\W)(?:yapıştır|paste)(?:$|\W)")
 
 
-def _key(value: Any) -> str:
-    if isinstance(value, (list, tuple)):
-        raw = "+".join(str(x or "") for x in value)
-    else:
-        raw = str(value or "")
-    return raw.casefold().replace(" ", "").replace("control", "ctrl")
+def _key(value: Any) -> frozenset[str]:
+    """The keys themselves, whatever the spelling and order: "Shift+Control_L+V" is Ctrl+Shift+V."""
+    raw = "+".join(str(x or "") for x in value) if isinstance(value, (list, tuple)) else str(value or "")
+    out = set()
+    for part in re.split(r"[\s+]+", raw.casefold()):
+        part = re.sub(r"^kp_|_[lr]$|^left(?=ctrl|control|shift)|^right(?=ctrl|control|shift)", "", part)
+        if part:
+            out.add(_KEY_NAMES.get(part, part))
+    return frozenset(out)
 
 
 def is_copy_key(value: Any) -> bool:
@@ -157,6 +163,9 @@ def clipboard_refusal(capability: str, params: dict[str, Any], instruction: str,
         asked = paste_asked
     elif capability == "desktop.click":
         wanted = _is_middle_click(params)
+        asked = paste_asked
+    elif capability == "desktop.perform_action":
+        wanted = bool(_PASTE_CONTROL_RE.search(str(params.get("name") or params.get("target_id") or "")))
         asked = paste_asked
     elif capability == "desktop.run_batch":
         wanted = False

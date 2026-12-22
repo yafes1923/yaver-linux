@@ -259,6 +259,13 @@ def detect_runtime_prompt_injection(text: str) -> bool:
     return any(p.search(text) for p in _INJECTION_PATTERNS)
 
 
+def output_gives_orders(payload: Any, summary: str = "") -> bool:
+    """Every tool result is scanned, also of tools that are not wrapped as outside text: a window title, a file name or
+    a widget description is written by others too."""
+    text = sanitize_external_output(f"{summary}\n{payload}", max_chars=16000)
+    return bool(detect_prompt_injection(text) and detect_runtime_prompt_injection(text))
+
+
 @dataclass(frozen=True)
 class UntrustedContent:
     """Wraps data originating outside direct user authorization so it can never authorize actions."""

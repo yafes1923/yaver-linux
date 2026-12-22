@@ -76,6 +76,17 @@ BLOCKED_SYSCTL_PREFIXES = (
     "kernel.sysrq",
 )
 
+_UDEV_TOKEN_RE = re.compile(r'(?P<key>[A-Za-z_]+)(?:\{(?P<attr>[^}]*)\})?\s*(?P<op>==|!=|\+=|-=|:=|=)\s*[ei]?"(?:[^"\\]|\\.)*"')
+_UDEV_KEYS = frozenset({
+    "ACTION", "DEVPATH", "KERNEL", "KERNELS", "SUBSYSTEM", "SUBSYSTEMS", "DRIVER", "DRIVERS", "ATTR", "ATTRS", "ENV", "TAG", "TAGS",
+    "TEST", "CONST", "NAME", "SYMLINK", "OWNER", "GROUP", "MODE", "OPTIONS", "LABEL", "GOTO",
+})
+_SYSTEMD_TUNING_KEY_RE = re.compile(
+    r"(?:Memory|CPU|IO|Tasks|Limit|Restart|Timeout|StartLimit|Startup(?:CPU|IO|Memory)|OOM|Nice|Watchdog|Randomized|Accuracy|RuntimeMax|RuntimeRandomized|"
+    r"KillMode|KillSignal|ManagedOOM|Slice|Private|Protect|Restrict|NoNewPrivileges|LockPersonality|Log|SyslogIdentifier|UMask|Documentation|"
+    r"Description|On(?:Calendar|BootSec|StartupSec|UnitActiveSec|UnitInactiveSec|ActiveSec|ClockChange|TimezoneChange)|Persistent|WakeSystem|"
+    r"RemainAfterElapse|FixedRandomDelay|After|Before|Wants|WantedBy|Condition\w+|Type|RemainAfterExit|SuccessExitStatus|SendSIG|Delegate)\w*")
+
 # Critical OS paths permanently forbidden for permission/ownership mutations.
 FORBIDDEN_PERM_EXACT = frozenset({
     "/",
@@ -122,8 +133,23 @@ FORBIDDEN_PERM_PREFIXES = (
     "/etc/default/limine",
     "/etc/default/grub",
     "/etc/systemd/system",
-    "/etc/cron.d",
-    "/etc/crontab",
+    "/etc/cron",
+    "/etc/anacrontab",
+    "/etc/systemd",
+    "/etc/xdg/autostart",
+    "/etc/modprobe.d",
+    "/etc/modules-load.d",
+    "/etc/sysctl",
+    "/etc/tmpfiles.d",
+    "/etc/binfmt.d",
+    "/etc/NetworkManager/dispatcher.d",
+    "/etc/bash",
+    "/etc/zsh",
+    "/etc/fish",
+    "/etc/mkinitcpio",
+    "/etc/security",
+    "/var/spool/",
+    "/root/",
     "/etc/ld.so.preload",
     "/etc/ld.so.conf",
     "/etc/pacman.conf",
@@ -272,15 +298,20 @@ def validate_dropin_content(kind: str, content: str) -> str:
             raise AdminError("sysctl drop-in dosyası en az bir geçerli anahtar=değer satırı içermelidir.")
     elif kind == "udev":
         rules = 0
-        for ln in lines:
+        for ln in re.sub(r"\\[ \t]*\n[ \t]*", "", "\n".join(lines)).split("\n"):
             s = ln.strip()
             if not s or s.startswith("#"):
                 continue
-            # Forbid arbitrary RUN/PROGRAM/IMPORT commands in udev rules (including RUN{program}+= / IMPORT{program}=)
-            if re.search(r"\b(?:RUN|PROGRAM|IMPORT)(?:\{[^}]*\})?\s*(?:\+?=)", s):
+            # Read as key, operator, value: a search for "RUN=" missed RUN:= and a name split over two lines.
+            tokens = list(_UDEV_TOKEN_RE.finditer(s))
+            if any(t.group("key") in ("RUN", "PROGRAM", "IMPORT") for t in tokens) or re.search(r"\b(?:RUN|PROGRAM|IMPORT)\b\s*[{:!+=-]", s):
                 raise AdminError("Güvenlik politikası gereği udev drop-in kurallarında RUN/PROGRAM/IMPORT komut çalıştırma yasaktır.")
-            if not any(op in s for op in ("==", "!=", "=", "+=")):
+            if not tokens or _UDEV_TOKEN_RE.sub("", s).strip(" ,\t"):
                 raise AdminError(f"Geçersiz udev kural satırı: {s[:80]}")
+            for t in tokens:
+                key, attr = t.group("key"), t.group("attr") or ""
+                if key not in _UDEV_KEYS or (key == "ENV" and t.group("op") not in ("==", "!=") and attr.startswith("SYSTEMD")):
+                    raise AdminError(f"udev kuralında izin verilmeyen anahtar: {key}{'{' + attr + '}' if attr else ''}")
             rules += 1
         if rules == 0:
             raise AdminError("udev drop-in dosyası en az bir geçerli kural satırı içermelidir.")
@@ -299,13 +330,9 @@ def validate_dropin_content(kind: str, content: str) -> str:
             if "=" not in s:
                 raise AdminError(f"Geçersiz systemd drop-in satırı: {s[:80]}")
             k_part = s.split("=", 1)[0].strip()
-            if k_part in (
-                "ExecStart", "ExecStartPre", "ExecStartPost", "ExecStop", "ExecStopPost",
-                "ExecReload", "ExecCondition", "Environment", "EnvironmentFile",
-                "UnsetEnvironment", "FailureAction", "SuccessAction", "OnFailure", "OnSuccess",
-            ):
+            if not _SYSTEMD_TUNING_KEY_RE.fullmatch(k_part):
                 raise AdminError(
-                    f"Güvenlik politikası gereği systemd drop-in dosyasında '{k_part}' ile keyfi komut/ortam enjeksiyonu yasaktır."
+                    f"Güvenlik politikası gereği systemd drop-in dosyasında '{k_part}' ayarlanamaz; yalnız kaynak, zamanlama, yeniden başlatma ve açıklama ayarları değiştirilebilir (komut, ortam, kullanıcı ve klasör bağlama yasaktır)."
                 )
         if not has_section:
             raise AdminError("systemd drop-in dosyası en az bir [Service]/[Unit]/[Timer] bölümü içermelidir.")

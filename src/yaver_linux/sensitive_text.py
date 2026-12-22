@@ -15,10 +15,11 @@ import re
 
 MARK = "[gizlendi]"
 
-_PEM_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", re.S)
+_PEM_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\Z)", re.S)
 _TOKEN_RE = re.compile(
     r"\b(?:(?:sk|rk|pk)-(?=[\w-]{0,200}\d)[\w-]{16,}|nvapi-[\w-]{20,}|gsk_\w{20,}|hf_\w{20,}|glpat-[\w-]{16,}"
     r"|(?:gh[pousr]|github_pat)_\w{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}\b|AIza[\w-]{20,}|xox[abeprs]-[\w-]{10,}"
+    r"|(?:[srp]k_(?:live|test)|whsec|npm|dop_v1|shp(?:at|ss|ca|pa))_\w{16,}|pypi-[\w-]{30,}|SG\.[\w-]{16,}\.[\w-]{16,}|AGE-SECRET-KEY-1\w{40,}"
     r"|\d{8,10}:AA[\w-]{30,}|ya29\.[\w.-]{16,}|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{4,})")
 _BEARER_RE = re.compile(r"(?i)\b(bearer\s+)(?!\[)[\w.~+/=-]{12,}")
 _COOKIE_RE = re.compile(r"(?i)\b((?:set-)?cookie\s*:(?!\s*\[)\s*)[^\r\n]+")
@@ -30,6 +31,10 @@ _LABEL = (r"(?:parola|şifre|sifre)(?:m|n|si|sı|niz|nız|miz|mız)?|password|pa
 _LABELLED_RE = re.compile(
     rf"(?i)(?<![\w-])([\"']?(?:\w*_)?(?:{_LABEL})[\"']?\s*(?:[:=]|\s(?:şu|şudur)\s*:?)\s*)(?!\[)"
     r"(\"[^\"\r\n]{3,400}\"|'[^'\r\n]{3,400}'|(?=[^\s,;]{0,200}[\d!@#$%^&*+_?])[^\s,;\"']{3,}|[^\s,;\"']{3,200}(?=[ \t]{0,20}(?:$|[\r\n])))")
+# DB_PASS=…, DISCORD_TOKEN=…, AWS_SECRET_ACCESS_KEY=… A key or token needs a digit, so SORT_KEY="created_at" stays readable.
+_ENV_RE = re.compile(
+    r"(?m)(?<![\w-])([A-Z][A-Z0-9_]{0,60}(?:_PASS(?:WORD|WD|PHRASE)?=|_(?:TOKEN|SECRET|KEY)=(?=['\"]?[^\s'\"]{0,200}\d))['\"]?)(?!\[)[^\s'\"]{6,}")
+_NETRC_RE = re.compile(r"(?i)(\bmachine[ \t]+\S{1,200}\s+login[ \t]+\S{1,200}\s+password[ \t]+|\blogin[ \t]+\S{1,200}\s+password[ \t]+(?=\S{0,200}\d))(?!\[)\S+")
 _FIRST_PERSON_RE = re.compile(r"(?i)\b((?:parolam|şifrem|sifrem)\s+)(?=\S{0,200}\d)(?!\[)[^\s,;]{4,}")
 _ONE_TIME_RE = re.compile(
     r"(?i)\b((?:(?:doğrulama|onay|güvenlik|giriş|sms|tek kullanımlık)\s+(?:kod|şifre)\w*|otp|verification code)"
@@ -61,14 +66,14 @@ def _card(m: re.Match[str]) -> str:
 def mask_tokens(text: str) -> str:
     """Only unmistakable keys, for the owner's own message: a Wi-Fi password given on purpose must still work."""
     s = str(text or "")
-    if "PRIVATE KEY-----" in s:
+    if "PRIVATE KEY" in s:
         s = _PEM_RE.sub("[özel anahtar gizlendi]", s)
     return _TOKEN_RE.sub(MARK, s)
 
 
 def mask_secrets(text: str) -> str:
     s = str(text or "")
-    if "PRIVATE KEY-----" in s:
+    if "PRIVATE KEY" in s:
         s = _PEM_RE.sub("[özel anahtar gizlendi]", s)
     s = _TOKEN_RE.sub(MARK, s)
     s = _BEARER_RE.sub(rf"\1{MARK}", s)
@@ -77,6 +82,8 @@ def mask_secrets(text: str) -> str:
         s = _URL_LOGIN_RE.sub(rf"\1{MARK}@", s)
     s = _LABELLED_RE.sub(rf"\1{MARK}", s)
     s = _FIRST_PERSON_RE.sub(rf"\1{MARK}", s)
+    s = _ENV_RE.sub(rf"\1{MARK}", s)
+    s = _NETRC_RE.sub(rf"\1{MARK}", s)
     s = _ONE_TIME_RE.sub(rf"\1{MARK}", s)
     return _CARD_RE.sub(_card, s)
 

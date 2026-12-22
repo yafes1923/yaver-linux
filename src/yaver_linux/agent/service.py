@@ -1582,12 +1582,17 @@ class AgentService(QObject):
     def read_click_target(self, capability: str, params: dict) -> dict:
         """The control a click would press, read from the page or the screen; {} when there is nothing to read."""
         try:
+            if capability in ("interaction.click_control", "interaction.click_ref"):
+                name, app = self.interaction.control_behind(capability, params)
+                backend = getattr(self.desktop, "desktop_backend", None) or getattr(self, "desktop_backend", None)
+                return backend.read_click_target("desktop.perform_action", {"app_id": app, "name": name}) if backend is not None else {}
             if capability == "browser.click_element":
                 return self.browser.describe_element(str(params.get("selector") or ""))
             backend = getattr(self.desktop, "desktop_backend", None) or getattr(self, "desktop_backend", None)
             return backend.read_click_target(capability, params) if backend is not None else {}
         except Exception:
-            return {}
+            # Not read is not the same as nothing there: on a page that publishes, the owner is asked.
+            return {} if capability == "browser.click_element" else {"label": "", "editor": True, "unreadable": True}
 
     def begin_task_scope(
         self,

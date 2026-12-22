@@ -47,6 +47,7 @@ from .codex_runtime import (
     classify_tool_error,
 )
 from .contracts import (
+    output_gives_orders,
     ActionPlanStep,
     CapabilitySpec,
     ExecutionPlan,
@@ -729,7 +730,8 @@ class YaverCoreMcpServer:
         with self._lock:
             for existing, meta in self._subagent_tokens.items():
                 if secrets.compare_digest(token, existing):
-                    return dict(meta)
+                    # A call that arrives after the next request began has no say in it.
+                    return dict(meta) if meta.get("turn_token") == self._turn_token else None
         return None
 
     def build_dynamic_tools_for_subagent(self, subagent_token: str) -> list[dict[str, Any]]:
@@ -1122,7 +1124,7 @@ class YaverCoreMcpServer:
             affected_paths=tuple(affected_paths),
             workspace_root=file_root,
         )
-        from .authorization import AuthorizationRequest, engine_for
+        from .authorization import AuthorizationRequest, describe_call, engine_for
         if capability == "desktop.open_path" and not validated.get("purpose"):
             # The tool call did not say whether the content or its place is wanted: use the owner's own sentence.
             from ..path_intent import path_purpose
@@ -1173,6 +1175,7 @@ class YaverCoreMcpServer:
         # Step 6: Asynchronous one-use human approval (supports 5s, 30s, 90s+ waits without blocking UI)
         if auth_decision.requires_approval:
             target_hint = ", ".join(affected_paths[:2]) or str(validated.get("app") or validated.get("target") or validated.get("unit") or "").strip()
+            target_hint = target_hint or describe_call(spec, validated).partition(": ")[2]
             gate_reason = auth_decision.user_reason_tr
             approval_rule_id = auth_decision.rule_id
             # The gate reason already opens with the step title; do not repeat it on the card.
@@ -1395,6 +1398,17 @@ class YaverCoreMcpServer:
                 self._strategy_monitor.record_sent_image(capability, raw_data)
         return result
 
+    def _note_injection(self, capability: str) -> None:
+        """Outside text tried to give orders: in this task nothing runs without the owner's card any more."""
+        with self._lock:
+            cid = str(self._conversation_id or "")
+            if not self._turn_injection_tainted:
+                self._turn_injection_tainted = True
+                self._log("enjeksiyon_lekeleme", f"{capability}: dış içerikte enjeksiyon kalıbı saptandı; bu turda doğrudan Root onay atlama kapatıldı.")
+        mark = getattr(self._agent, "mark_injection_tainted", None)
+        if callable(mark) and cid:
+            mark(cid, f"{capability}: dış içerikte enjeksiyon kalıbı saptandı.", provider=self._provider_name or "mcp_core")
+
     def _format_mcp_result(
         self, capability: str, ok: bool, raw_data: dict[str, Any], summary: str, *, skip_image: bool = False
     ) -> dict[str, Any]:
@@ -1423,16 +1437,9 @@ class YaverCoreMcpServer:
             guidance = cleaned.pop("strategy_note", "")
             raw_payload = json.dumps(cleaned, ensure_ascii=False, default=self._json_tool_value, separators=(",", ":"))
             wrapped = UntrustedContent.wrap(boundary, raw_payload, origin_label=capability, max_chars=_MAX_TOOL_OUTPUT_CHARS)
-            if wrapped.contains_runtime_injection and capability != "desktop.capture_screen":
-                cid_taint = ""
-                with self._lock:
-                    cid_taint = str(self._conversation_id or "")
-                    if not self._turn_injection_tainted:
-                        self._turn_injection_tainted = True
-                        self._log("enjeksiyon_lekeleme", f"{capability}: dış içerikte enjeksiyon kalıbı saptandı; bu turda doğrudan Root onay atlama kapatıldı.")
-                mark_fn = getattr(self._agent, "mark_injection_tainted", None)
-                if callable(mark_fn) and cid_taint:
-                    mark_fn(cid_taint, f"{capability}: dış içerikte enjeksiyon kalıbı saptandı.", provider=self._provider_name or "mcp_core")
+            if capability != "desktop.capture_screen" and (
+                    wrapped.contains_runtime_injection or output_gives_orders("", summary)):
+                self._note_injection(capability)
             structured = {
                 "ok": ok,
                 "capability": capability,
@@ -1442,6 +1449,8 @@ class YaverCoreMcpServer:
             }
             text_out = json.dumps(structured, ensure_ascii=False)
         else:
+            if output_gives_orders(json.dumps(cleaned, ensure_ascii=False, default=str), summary):
+                self._note_injection(capability)
             from .strategy_monitor import truncate_tool_payload
             structured = dict(cleaned, ok=ok, capability=capability)
             text_out = truncate_tool_payload(

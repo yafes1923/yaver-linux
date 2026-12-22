@@ -958,7 +958,7 @@ class AppUpdateManager:
         files_dir = backup_dir / "files"
         entries = list(meta.get("entries") or [])
         for entry in entries:
-            if entry in PROTECTED_USER_PATHS:
+            if entry in PROTECTED_USER_PATHS or entry not in MANAGED_APP_ENTRIES:
                 continue
             src = files_dir / entry
             dst = self.app_root / entry
@@ -1052,6 +1052,11 @@ class AppUpdateManager:
                 previous_version=self.current_version,
                 error="İmzası doğrulanmış geçerli bir güncelleme bulunamadı; kurulum güvenlik nedeniyle engellendi.",
             )
+
+        if not is_newer_stable(str(info.available_version or ""), self.current_version):
+            # The answer may be from an earlier check; a signature says who made a version, not that it is newer.
+            return AppUpdateResult(ok=False, previous_version=self.current_version,
+                                   error="Bulunan sürüm kurulu olandan yeni değil; güncellemeleri yeniden denetle.")
 
         supported, guidance = self.self_update_support()
         if not supported:

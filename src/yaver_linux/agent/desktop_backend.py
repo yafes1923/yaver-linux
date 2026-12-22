@@ -5984,7 +5984,7 @@ class DesktopBackendAdapter:
                     try:
                         seen = self.read_click_target(cap_name, args)
                     except Exception:
-                        seen = {}
+                        seen = {"label": "", "editor": True, "unreadable": True}
                     sends = _seen_boundary(seen, "") if seen else None
                     if sends is not None:
                         verdict = ConstitutionVerdict("require_approval", "external_interaction", sends.reason_tr)

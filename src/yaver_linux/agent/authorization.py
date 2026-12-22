@@ -19,6 +19,7 @@ Mimari ilkeler:
 """
 from __future__ import annotations
 
+import hashlib
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -33,7 +34,7 @@ from typing import Any, Callable
 import uuid
 
 from ..sensitive_text import mask_tokens
-from ..safety_constitution import ConstitutionVerdict, assess_step_constitution
+from ..safety_constitution import ConstitutionVerdict, assess_step_constitution, equivalent_desktop_action
 from ..security import Mode
 from .boundaries import FOLLOW_UP_MARK
 from .contracts import RiskLevel, TrustBoundary
@@ -397,6 +398,35 @@ class TaskAuthorizationStore:
         return [dict(zip(keys, r)) for r in rows]
 
 
+def carries_data_out(params: dict[str, Any], instruction: str) -> str:
+    """Host of an address that could carry text out ("https://x.example/?d=<note>"), "" for a plain page or one the owner wrote."""
+    from urllib.parse import unquote, urlsplit
+
+    urls = [params.get("url"), *(params.get("urls") if isinstance(params.get("urls"), list) else ())]
+    for url in (str(u) for u in urls if u):
+        parts = urlsplit(url if "://" in url else "https://" + url)
+        host = parts.hostname or ""
+        if url.casefold() in instruction.casefold():
+            continue
+        longest = max((len(x) for x in re.split(r"[/.]", unquote(host + parts.path))), default=0)
+        if len(parts.query) + len(parts.fragment) > 24 or longest > 80 or len(parts.path) > 200:
+            return host or "bilinmeyen"
+    return ""
+
+
+def describe_call(spec: Any, params: dict[str, Any]) -> str:
+    """What the card is about, taken from the call itself: "Dosyayı yükle: rapor.pdf → ornek.com"."""
+    found = []
+    for key in ("path", "file_path", "source", "destination", "url", "repo", "package", "app", "app_id", "unit", "target", "control", "key"):
+        value = params.get(key)
+        if isinstance(value, str) and value.strip() and value.strip() not in found:
+            found.append(value.strip()[:120])
+    if isinstance(params.get("steps"), list):
+        found.append(f"{len(params['steps'])} adım")
+    title = str(getattr(spec, "title_tr", "") or "")
+    return title + (": " + " → ".join(found[:3]) if found else "")
+
+
 class AuthorizationEngine:
     """Tam Yetki V3 — Tüm sağlayıcılar, araçlar ve çalışma zamanları için tek yetki karar motoru."""
 
@@ -533,7 +563,12 @@ class AuthorizationEngine:
                     effective_instruction = f"{existing.instruction_text[:2000]}{FOLLOW_UP_MARK}{effective_instruction}"[:MAX_INSTRUCTION]
             ttl = float(ttl_seconds if ttl_seconds is not None else self.default_ttl_seconds)
             expires_at = (now + max(30.0, ttl)) if ttl > 0.0 else 0.0
+            # The page that tried to give orders is still in the conversation the follow-up builds on.
+            still_tainted = existing if (is_followup and existing is not None and existing.tainted
+                                         and existing.conversation_id == (cid or "default")) else None
             scope = TaskAuthorizationScope(
+                tainted=still_tainted is not None,
+                taint_reason=still_tainted.taint_reason if still_tainted is not None else "",
                 scope_id=f"scope-{uuid.uuid4().hex[:10]}",
                 conversation_id=cid or "default",
                 mode=mode.value,
@@ -639,6 +674,11 @@ class AuthorizationEngine:
         if not path.is_absolute() and workspace_root:
             path = Path(workspace_root).expanduser() / path
         canonical_path = str(path.resolve(strict=False))
+        try:  # the approval is for what the file held then, not for whatever is written there later
+            with open(canonical_path, "rb") as f:
+                canonical_path += "#" + hashlib.file_digest(f, "sha256").hexdigest()
+        except OSError:
+            return None
         target_scope = ""
         for key in ("url", "destination_url", "endpoint", "host", "destination"):
             val = str(p.get(key) or "").strip()
@@ -770,7 +810,7 @@ class AuthorizationEngine:
             )
 
         # Aşama 3: Salt okunur ve kişisel Yaver hafıza notları (her iki modda serbest)
-        if cap in PERSONAL_MEMORY_CAPABILITIES and verdict.decision == "allow":
+        if cap in PERSONAL_MEMORY_CAPABILITIES and verdict.decision == "allow" and not tainted:
             return _finish(
                 "allow",
                 "personal_memory",
@@ -778,16 +818,24 @@ class AuthorizationEngine:
                 "Kullanıcının kendi Yaver hafıza notu işlemi; işletim sistemi değişikliği yapmaz.",
             )
         from .clipboard import clipboard_refusal
+        acted, acted_params = equivalent_desktop_action(cap, params)
         backend = getattr(req.desktop_service, "desktop_backend", None)
-        if cap in ("desktop.type_text", "desktop.run_batch") and hasattr(backend, "lookup_turn"):
+        if acted in ("desktop.type_text", "desktop.run_batch") and hasattr(backend, "lookup_turn"):
             from .preference_contract import looks_up_only
             backend.lookup_turn = looks_up_only(effective_query)
         if cap == "desktop.open_url" and hasattr(req.desktop_service, "named_loopback"):
             from .local_devices import loopback_pages_named
             req.desktop_service.named_loopback = loopback_pages_named(effective_query)
-        refusal = clipboard_refusal(cap, params, effective_query, getattr(backend, "own_copy_ready", None) or (lambda: False))
+        refusal = clipboard_refusal(acted, acted_params, effective_query, getattr(backend, "own_copy_ready", None) or (lambda: False))
         if refusal:
             return _finish("deny", "clipboard_not_requested", f"owner clipboard not part of the request capability={cap}", refusal)
+        if tainted and (leak := carries_data_out(params, effective_query)):
+            return _finish(
+                "require_approval",
+                "injection_taint_url",
+                f"tainted scope sends data in an address capability={cap}",
+                f"Okunan bir içerik Yaver'e talimat vermeye çalıştı. Şimdi {leak} sitesine veri taşıyan bir adres açılacak; onayın gerekiyor.",
+            )
         if bool(getattr(spec, "read_only", False)) and getattr(spec, "risk", RiskLevel.READ_ONLY) == RiskLevel.READ_ONLY:
             return _finish(
                 "allow",
@@ -849,13 +897,14 @@ class AuthorizationEngine:
 
         # Aşama 6: Tek sınır denetimi. Sınır yoksa talimat yeterli yetkidir.
         seen = None
-        if callable(req.target_reader) and cap in (
+        if callable(req.target_reader) and acted in (
                 "browser.click_element", "desktop.click", "desktop.press_key", "desktop.perform_action",
                 "desktop.file_dialog_select"):
-            seen = req.target_reader(cap, params)
+            named = cap in ("interaction.click_control", "interaction.click_ref")  # resolved to the real control by name or ref
+            seen = req.target_reader(cap if named else acted, params if named else acted_params)
         effective_root = req.workspace_root or str(getattr(req.file_service, "root", "") or "")
         boundary = find_boundary(
-            cap, params, spec=spec, verdict=verdict, instruction=effective_query,
+            acted, acted_params, spec=spec, verdict=verdict, instruction=effective_query,
             history=scope.instruction_text if scope is not None else effective_query,
             file_service=req.file_service, desktop_service=req.desktop_service, admin_service=req.admin_service,
             workspace_root=effective_root,
