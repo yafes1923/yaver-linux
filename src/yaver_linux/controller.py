@@ -1202,6 +1202,14 @@ class Controller(QObject):
                     pass
         self._schedule_heap_trim(250)
 
+    @Slot()
+    def releaseClosedPages(self):
+        """Give the memory of pages that were just taken down back to the system."""
+        cb = getattr(self, '_release_ui_resources_cb', None)
+        if callable(cb):
+            cb()
+        self._schedule_heap_trim(250)
+
     def _component_update_idle(self) -> bool:
         portal_input = self._agent.portal_input
         scheduler = self._automation_bridge._scheduler_thread

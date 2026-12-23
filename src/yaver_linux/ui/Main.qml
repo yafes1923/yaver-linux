@@ -76,6 +76,68 @@ ApplicationWindow {
         return window.page === idx || Boolean(_visitedPages && _visitedPages[idx])
     }
 
+    // A page that has not been looked at for ten minutes gives its memory back and is built again when it is opened. Its tab and
+    // scroll position return with it; a page with something typed into it stays.
+    property int pageKeepMs: 600000
+    property int _shownPage: 0
+    property var _pageLeftAt: ({})
+    property var _pageStates: ({})
+
+    function _pageLoader(idx) {
+        return [null, null, healthPageLoader, securityPageLoader, automationPageLoader, learningPageLoader, softwarePageLoader,
+                hardwarePageLoader, logsPageLoader, settingsPageLoader][idx] || (idx === pageIndex("knowledge") ? knowledgePageLoader : null)
+    }
+    function _eachItem(item, visit) {
+        visit(item)
+        for (var i = 0; i < item.children.length; ++i) _eachItem(item.children[i], visit)
+    }
+    function _releaseUnusedPages() {
+        var now = Date.now(), kept = Object.assign({}, _visitedPages), released = 0
+        for (var key in _visitedPages) {
+            var idx = Number(key), loader = _pageLoader(idx)
+            if (idx === page || !loader || !loader.item || !_pageLeftAt[idx] || now - _pageLeftAt[idx] < pageKeepMs) continue
+            var typed = false, scrolls = [], tabs = ({})
+            _eachItem(loader.item, function(it) {
+                if (it.canUndo === true) typed = true
+                if (it.flickableDirection !== undefined) scrolls.push(it.contentY)
+            })
+            if (typed) continue
+            var names = ["currentCategory", "tab", "activeTab"]
+            for (var n = 0; n < names.length; ++n)
+                if (loader.item[names[n]] !== undefined) tabs[names[n]] = loader.item[names[n]]
+            _pageStates[idx] = { tabs: tabs, scrolls: scrolls }
+            delete kept[idx]
+            released += 1
+        }
+        if (released === 0) return
+        _visitedPages = kept
+        Qt.callLater(backend.releaseClosedPages)
+    }
+    function _restorePage(idx) {
+        var state = _pageStates[idx], loader = _pageLoader(idx)
+        if (!state || !loader || !loader.item) return
+        delete _pageStates[idx]
+        // A page opened for one card or category keeps that; only what is still at its beginning is set back.
+        for (var name in state.tabs) if (loader.item[name] === 0) loader.item[name] = state.tabs[name]
+        scrollBack.scrolls = state.scrolls; scrollBack.target = loader.item; scrollBack.restart()
+    }
+    Timer {
+        id: scrollBack
+        property var target: null
+        property var scrolls: []
+        interval: 60
+        onTriggered: {
+            var at = 0, wanted = scrolls
+            if (target) window._eachItem(target, function(it) {
+                if (it.flickableDirection === undefined) return
+                var y = wanted[at++] || 0
+                if (y > 0 && it.contentY === 0) it.contentY = Math.min(y, Math.max(0, it.contentHeight - it.height))
+            })
+            target = null
+        }
+    }
+    Timer { interval: 60000; repeat: true; running: window.visible; onTriggered: window._releaseUnusedPages() }
+
     onVisibilityChanged: {
         if (window.visibility === Window.Hidden) {
             _trayUnloaded = true
@@ -95,7 +157,10 @@ ApplicationWindow {
             if (restoreMax) Qt.callLater(function() { window.showMaximized() })
         }
         _trayUnloaded = false
+        _pageLeftAt[_shownPage] = Date.now()
+        _shownPage = page
         _markPageVisited(window.page)
+        if (_pageStates[page]) Qt.callLater(_restorePage, page)
         var pk = pageKeys[page] || "overview"
         if (typeof backend.updateAppContextState === "function") {
             backend.updateAppContextState(pk === "overview" ? "chat" : pk, "", "", "")
