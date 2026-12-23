@@ -196,8 +196,10 @@ UiScrollView {
 
                     Flow {
                         Layout.fillWidth: true; spacing: 14
-                        Text { text: "Sıcaklık: " + page.tempText(page.m.gpuTemp); color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
-                        Text { text: "VRAM: " + (page.isNum(page.gpu.vramTotal) ? page.gib(page.gpu.vramUsed) + " / " + page.gib(page.gpu.vramTotal) : "Ölçülemiyor"); color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
+                        Text { objectName: "gpuAwakeNote"; visible: page.gpu.usageKind === "awake"; text: "Yüzde: etkin süre"; color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
+                        Text { visible: page.gpu.integrated === true && page.isNum(page.gpu.coreClockMhz); text: "Frekans: " + page.freqText(page.gpu.coreClockMhz); color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
+                        Text { visible: page.gpu.integrated !== true || page.isNum(page.m.gpuTemp); text: "Sıcaklık: " + page.tempText(page.m.gpuTemp); color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
+                        Text { text: page.gpu.integrated === true ? "Bellek: RAM ile paylaşımlı" : "VRAM: " + (page.isNum(page.gpu.vramTotal) ? page.gib(page.gpu.vramUsed) + " / " + page.gib(page.gpu.vramTotal) : "Ölçülemiyor"); color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
                         Text { visible: page.isNum(page.gpu.powerWatts); text: "Güç: " + page.wattText(page.gpu.powerWatts); color: theme.muted; font.pixelSize: 12; textFormat: Text.PlainText }
                     }
 
@@ -210,7 +212,7 @@ UiScrollView {
                         samples: page.hist.gpu || []
                         strokeColor: theme.accentSoft
                         fillColor: Qt.rgba(theme.accentSoft.r, theme.accentSoft.g, theme.accentSoft.b, 0.14)
-                        emptyText: page.isNum(page.gpu.usage) ? "GPU geçmişi toplanıyor…" : "Desteklenen GPU sensörü yok"
+                        emptyText: page.isNum(page.gpu.usage) || page.gpu.usageKind === "awake" ? "GPU geçmişi toplanıyor…" : "Desteklenen GPU sensörü yok"
                     }
                 }
             }
@@ -476,7 +478,7 @@ UiScrollView {
                     glyph: "screen"
                     rows: [
                         { label: "Tam model", value: page.safeText(page.gpu.name) },
-                        { label: "VRAM", value: page.isNum(page.gpu.vramTotal) ? page.gib(page.gpu.vramUsed) + " / " + page.gib(page.gpu.vramTotal) : "Ölçülemiyor" },
+                        { label: "VRAM", value: page.gpu.integrated === true ? "Paylaşımlı sistem belleği" : page.isNum(page.gpu.vramTotal) ? page.gib(page.gpu.vramUsed) + " / " + page.gib(page.gpu.vramTotal) : "Ölçülemiyor" },
                         { label: "Çekirdek / Bellek saati", value: page.freqText(page.gpu.coreClockMhz) + " / " + page.freqText(page.gpu.memClockMhz) },
                         { label: "Güç / Sınır", value: page.wattText(page.gpu.powerWatts) + " / " + page.wattText(page.gpu.powerCapWatts) },
                         { label: "Fan / Ölçüm kaynağı", value: page.gpuFanText() + " · " + page.safeText(page.gpu.usageSource) }

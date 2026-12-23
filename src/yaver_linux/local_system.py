@@ -11,6 +11,7 @@ import platform
 import re
 import socket
 import subprocess
+import time
 
 from .memory_store import fold
 
@@ -628,9 +629,14 @@ def execute_local_query(aspect: str) -> str:
 
     if aspect == 'gpu_usage':
         gname = gpu.get('name') or 'GPU'
+        if gpu.get('usageKind') == 'awake' and gpu.get('usage') is None:  # a share needs two readings
+            time.sleep(0.25)
+            gpu = reader.gpu()
         u = gpu.get('usage')
         vram_u, vram_t = _gib(gpu.get('vramUsed')), _gib(gpu.get('vramTotal'))
         vram_str = f" · VRAM: {vram_u} / {vram_t} GiB" if vram_u is not None and vram_t is not None else ''
+        if u is not None and gpu.get('usageKind') == 'awake':
+            return f"Ekran kartı (GPU) zamanın %{u:g} kadarında etkindi ({gname}; yükün üst sınırıdır)."
         if u is not None:
             return f"Ekran kartı (GPU) kullanımı: %{u:g} ({gname}{vram_str})."
         return f"Ekran kartı kullanım sayacı okunamadı ({gname}{vram_str})."

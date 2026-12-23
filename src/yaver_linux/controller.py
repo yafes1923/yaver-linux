@@ -11028,7 +11028,7 @@ class Controller(QObject):
                 pass
             outgoing += (f"\n\n[Kullanıcının paylaşmayı seçtiği anlık sistem ölçümü {m['timestamp']}: "
                          f"CPU %{m.get('cpu')}, RAM %{m.get('ram')}, {disk_summary}, "
-                         f"GPU %{m.get('gpu', {}).get('usage')}, CPU sıcaklığı {m.get('cpuTemp')} °C. "
+                         f"GPU{' etkin süresi' if m.get('gpu', {}).get('usageKind') == 'awake' else ''} %{m.get('gpu', {}).get('usage')}, CPU sıcaklığı {m.get('cpuTemp')} °C. "
                          "None değeri bilinmiyor anlamındadır. "
                          "Kullanıcı anlık disk türü/modeli/doluluğu sorarsa yalnız bu güncel ölçümü kullan; eski mesajlardaki sayıları tekrarlama ve terminal komutu isteme.]")
         target_label = "OpenAI API'ye" if self._chat_provider == 'openai_api' else ("Gemini'ye" if self._chat_provider == 'antigravity_acp' else "Codex'e")

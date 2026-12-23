@@ -1,6 +1,7 @@
 """Read real, bounded OS counters; missing readings remain None."""
 
 from datetime import datetime
+import time
 from pathlib import Path
 import math
 import platform
@@ -33,6 +34,7 @@ class TelemetryReader:
         self._gpu_busy_path: Path | None = None
         self._gpu_busy_sum = 0.0
         self._gpu_busy_count = 0
+        self._intel_sleep: tuple[Path, float, dict[str, float]] | None = None
         self.cpu_name = platform.machine()
         try:
             for line in Path("/proc/cpuinfo").read_text().splitlines():
@@ -193,7 +195,35 @@ class TelemetryReader:
                     "usage": usage, "usageSamples": count if usage is not None else 0,
                     "usageSource": str(busy_path), "rawUsage": busy,
                     "vramTotal": total, "vramUsed": used, "source": str(device)}
-        return {"name": "GPU", "usage": None, "vramTotal": None, "vramUsed": None, "source": "Desteklenen sysfs sayacı yok"}
+        return self._intel_gpu() or {
+            "name": "GPU", "usage": None, "vramTotal": None, "vramUsed": None, "source": "Desteklenen sysfs sayacı yok"}
+
+    def _intel_gpu(self) -> dict | None:
+        """i915 has no busy counter for unprivileged readers, but it counts the time the GPU slept (RC6).
+
+        The awake share is an upper bound of the load, so the card names it "etkin süre" instead of usage."""
+        for card in sorted((self.sysroot / "class/drm").glob("card[0-9]*")):
+            if "-" in card.name or "DRIVER=i915" not in read_text(card / "device/uevent", ""):
+                continue
+            device = card / "device"
+            asleep = {c.parent.name: v for c in card.glob("gt/gt[0-9]*/rc6_residency_ms")
+                      if (v := read_number(c)) is not None and read_number(c.parent / "rc6_enable") != 0}
+            now, last = time.monotonic(), self._intel_sleep
+            self._intel_sleep = (card, now, asleep) if asleep else None
+            usage = None
+            if asleep and last and last[0] == card and now - last[1] >= .2:
+                span = (now - last[1]) * 1000
+                shares = [(v - last[2][gt]) / span for gt, v in asleep.items() if v >= last[2].get(gt, float("inf"))]
+                if shares:  # the busiest engine group decides
+                    usage = round(100 * min(1.0, max(0.0, 1 - min(shares))), 1)
+            if str(device) not in self.gpu_names:
+                from .system_info import gpu_name
+                self.gpu_names[str(device)] = gpu_name(device)
+            clock = read_number(card / "gt_act_freq_mhz")
+            return {"name": self.gpu_names[str(device)], "usage": usage, "usageKind": "awake", "integrated": True,
+                    "usageSource": str(card / "gt/gt0/rc6_residency_ms"), "activeClockMhz": clock if clock else None,
+                    "vramTotal": None, "vramUsed": None, "source": str(device)}
+        return None
 
     def _hwmon_extra(self, gpu_device: str) -> tuple[dict, dict]:
         """Read optional GPU clocks/power/mem-temp and NVMe temperatures from hwmon safely."""
@@ -263,6 +293,8 @@ class TelemetryReader:
         gpu_mem_temp = next((x["value"] for x in temps if x["name"] == "amdgpu" and x["label"] == "mem" and (not gpu_device or x["device"] == gpu_device)), None)
         gpu_extra, disk_temps = self._hwmon_extra(gpu_device)
         gpu_extra['memTemp'] = gpu_mem_temp
+        if gpu.get('activeClockMhz'):
+            gpu_extra['coreClockMhz'] = gpu['activeClockMhz']
         vram_total = gpu.get('vramTotal')
         vram_used = gpu.get('vramUsed')
         vram_pct = round(vram_used / vram_total * 100, 1) if (isinstance(vram_total, (int, float)) and vram_total > 0 and isinstance(vram_used, (int, float)) and vram_used >= 0) else None
