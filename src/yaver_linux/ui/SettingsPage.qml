@@ -397,13 +397,13 @@ Rectangle {
                             RowLayout {
                                 Layout.fillWidth: true; spacing: 8
                                 SettingInput { id: address; objectName: "addressName"; text: backend.addressName; placeholderText: "İsim (isteğe bağlı)"; maximumLength: 60; Layout.fillWidth: true }
-                                ActionButton { text: "Kaydet"; onClicked: backend.setAddressName(address.text) }
+                                ActionButton { objectName: "saveAddressName"; text: "Kaydet"; enabled: address.text.trim() !== backend.addressName; onClicked: backend.setAddressName(address.text) }
                             }
                             Text { text: "Kayıtlı konum"; color: theme.textSecondary; font.pixelSize: 12 }
                             RowLayout {
                                 Layout.fillWidth: true; spacing: 8
                                 SettingInput { id: savedPlace; objectName: "savedLocation"; text: backend.network.savedLocation; placeholderText: "Şehir ve ilçe"; maximumLength: 120; Layout.fillWidth: true }
-                                ActionButton { objectName: "saveLocation"; text: "Kaydet"; onClicked: backend.network.saveLocation(savedPlace.text) }
+                                ActionButton { objectName: "saveLocation"; text: "Kaydet"; enabled: savedPlace.text.trim() !== backend.network.savedLocation; onClicked: backend.network.saveLocation(savedPlace.text) }
                                 ActionButton { objectName: "clearLocation"; text: "Sil"; quiet: true; enabled: backend.network.savedLocation.length > 0; onClicked: backend.network.clearLocation() }
                             }
                             Text { visible: text.length > 0; Layout.fillWidth: true; text: backend.network.status; color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap }

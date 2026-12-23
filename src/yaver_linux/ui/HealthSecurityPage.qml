@@ -310,11 +310,11 @@ Item {
     }
     function fallbackSixBlocks() {
         return [
-            { id: "malware_status", title_tr: "Zararlı Yazılım Durumu", tier: "clean", count: 0, headline_tr: "Tarama sonucu hazırlanıyor", detail_tr: "Gerçek zamanlı koruma ve dosya taraması sonuçları burada özetlenir.", items_preview: [] },
-            { id: "verified_vulnerabilities", title_tr: "Doğrulanmış Açıklar", tier: "clean", count: 0, headline_tr: "Tarama sonucu hazırlanıyor", detail_tr: "Yalnız aktif sistemi etkileyen doğrulanmış paket ve Python açıkları gösterilir.", items_preview: [] },
-            { id: "needs_review", title_tr: "İncelenmesi Gereken Kayıtlar", tier: "clean", count: 0, headline_tr: "Bekleyen kayıt yok", detail_tr: "Çalışmayan yedek çekirdek kayıtları ve belirsiz uyarılar burada ayrılır.", items_preview: [] },
+            { id: "malware_status", title_tr: "Zararlı Yazılım Durumu", tier: "unverified", count: 0, headline_tr: "Tarama sonucu hazırlanıyor", detail_tr: "Gerçek zamanlı koruma ve dosya taraması sonuçları burada özetlenir.", items_preview: [] },
+            { id: "verified_vulnerabilities", title_tr: "Doğrulanmış Açıklar", tier: "unverified", count: 0, headline_tr: "Tarama sonucu hazırlanıyor", detail_tr: "Yalnız aktif sistemi etkileyen doğrulanmış paket ve Python açıkları gösterilir.", items_preview: [] },
+            { id: "needs_review", title_tr: "İncelenmesi Gereken Kayıtlar", tier: "unverified", count: 0, headline_tr: "Kayıtlar hazırlanıyor", detail_tr: "Çalışmayan yedek çekirdek kayıtları ve belirsiz uyarılar burada ayrılır.", items_preview: [] },
             { id: "unverified_packages", title_tr: "Doğrulanamayan Paketler", tier: "unverified", count: 0, headline_tr: "Kapsam bilgisi hazırlanıyor", detail_tr: "CachyOS'a özel, AUR veya yerel paketler güvenli ilan edilmeden ayrıca listelenir.", items_preview: [] },
-            { id: "pending_security_updates", title_tr: "Bekleyen Güvenlik Güncellemeleri", tier: "clean", count: 0, headline_tr: "Güncelleme durumu kontrol ediliyor", detail_tr: "Doğrulanmış güvenlik düzeltmesi içeren bekleyen paketler burada özetlenir.", items_preview: [] },
+            { id: "pending_security_updates", title_tr: "Bekleyen Güvenlik Güncellemeleri", tier: "unverified", count: 0, headline_tr: "Güncelleme durumu kontrol ediliyor", detail_tr: "Doğrulanmış güvenlik düzeltmesi içeren bekleyen paketler burada özetlenir.", items_preview: [] },
             { id: "recommended_safe_actions", title_tr: "Önerilen Güvenli İşlemler", tier: "clean", count: 1, headline_tr: "Akıllı Tarama veya Yaver ile inceleme başlatabilirsiniz", detail_tr: "Sisteminizde izinsiz değişiklik yapılmaz; tüm adımlar onaylı ilerler.", items_preview: [] }
         ]
     }

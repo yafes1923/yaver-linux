@@ -581,7 +581,6 @@ Item {
                             }
                             ActionButton {
                                 objectName: "newTaskButton"
-                                implicitHeight: 36
                                 accentFill: !root.showCreateForm
                                 quiet: root.showCreateForm
                                 glyph: root.showCreateForm ? "close" : "plus"
