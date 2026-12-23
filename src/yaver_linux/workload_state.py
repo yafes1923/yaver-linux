@@ -227,6 +227,15 @@ def read_memory_pressure() -> dict[str, Any]:
     }
 
 
+def _read_proc(path: str) -> bytes:
+    """The first 512 bytes. This runs for every process every two seconds, and file objects and paths cost three times the read itself."""
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        return os.read(fd, 512)
+    finally:
+        os.close(fd)
+
+
 def _scan_proc_workloads() -> tuple[list[str], list[str]]:
     """Single lightweight pass over /proc to find running games and heavy workloads."""
     from . import _native
@@ -238,16 +247,15 @@ def _scan_proc_workloads() -> tuple[list[str], list[str]]:
     heavy: list[str] = []
     seen_g: set[str] = set()
     seen_h: set[str] = set()
-    proc_root = Path("/proc")
     try:
-        entries = list(proc_root.iterdir())
+        entries = os.listdir("/proc")
     except OSError:
         return games, heavy
     for entry in entries:
-        if not entry.name.isdigit():
+        if not entry.isdigit():
             continue
         try:
-            comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip().casefold()
+            comm = _read_proc(f"/proc/{entry}/comm").decode("utf-8", errors="ignore").strip().casefold()
         except OSError:
             continue
         if not comm:
@@ -266,7 +274,7 @@ def _scan_proc_workloads() -> tuple[list[str], list[str]]:
         if comm in ("python", "python3", "bash", "sh", "zsh", "fish", "yaver", "agy", "codex", "claude", "node"):
             continue
         try:
-            raw_cmd = (entry / "cmdline").read_bytes()[:512]
+            raw_cmd = _read_proc(f"/proc/{entry}/cmdline")
         except OSError:
             continue
         if not raw_cmd:
