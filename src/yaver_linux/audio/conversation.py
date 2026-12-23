@@ -2912,6 +2912,7 @@ class VoiceConversation(QObject):
         self.levelsChanged.emit()
 
     @Slot()
+    @Slot(str, str)
     def stop(self, reason: str = 'explicit_stop', initiator: str = 'voice'):
         was_active = self._active
         was_continuous = self.continuous
