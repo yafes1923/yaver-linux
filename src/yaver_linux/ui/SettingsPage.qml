@@ -10,7 +10,8 @@ Rectangle {
     Theme { id: theme }
 
     readonly property var lrn: (typeof learning !== "undefined" && learning) ? learning : null
-    readonly property var learningPrefs: (lrn && typeof lrn.learningResourcePrefs !== "undefined" && lrn.learningResourcePrefs) ? lrn.learningResourcePrefs : ({})
+    // Read only for its own category: it measures what the computer is doing right now.
+    readonly property var learningPrefs: (category.currentIndex === 8 && lrn && typeof lrn.learningResourcePrefs !== "undefined" && lrn.learningResourcePrefs) ? lrn.learningResourcePrefs : ({})
     readonly property bool sideNavigation: width >= 820
     readonly property var activeMeta: category.categories[Math.max(0, Math.min(category.currentIndex, category.categories.length - 1))]
 

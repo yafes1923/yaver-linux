@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 import sqlite3
 import threading
+import time
 from typing import Any, Callable
 
 from PySide6.QtCore import Property, QObject, QTimer, Qt, Signal, Slot
@@ -211,6 +212,7 @@ class LearningCenterBridge(QObject):
         self._shown = False  # the page is open
         self._behind = False  # something was learned since the page was last worked out
         self._research_guard_events: list[dict[str, Any]] = []
+        self._worked_out = 0.0
         self._research_progress: dict[str, Any] = _empty_progress()
         self._observation = LearningObservationTracker(store)
         self._observation_summary: dict[str, Any] = {}
@@ -383,10 +385,13 @@ class LearningCenterBridge(QObject):
     @Slot(bool)
     def setShown(self, shown: bool) -> None:
         self._shown = bool(shown)
-        if self._shown and self._behind:
+        # A page being built reads everything first and says it is shown afterwards; that is not worked out a second time.
+        if self._shown and (self._behind or time.monotonic() - self._worked_out > 3.0):
             self.refresh()
 
     def _refresh_content(self) -> None:
+        self._behind = False
+        self._worked_out = time.monotonic()
         self._settings = self.store.get_settings()
         self._counts = self.store.summary_counts()
         self._impact_metrics = self.store.compute_impact_metrics()

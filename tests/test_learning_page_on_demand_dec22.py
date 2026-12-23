@@ -38,6 +38,17 @@ class OnDemandTest(unittest.TestCase):
         self.bridge.turn_finished()  # while it is open every answer shows at once
         self.assertEqual(len(self.bridge.lessons), 2)
 
+    def test_opening_the_page_works_it_out_once(self):
+        self.learn("demo")
+        with patch.object(self.bridge, "_refresh_content", wraps=self.bridge._refresh_content) as whole:
+            self.assertEqual(len(self.bridge.lessons), 1)  # the page reads while it is being built ...
+            self.bridge.setShown(True)                     # ... and then says that it is shown
+            self.assertEqual(whole.call_count, 1)
+            self.bridge.setShown(False)
+            self.bridge._worked_out -= 10  # opened again later: worked out anew
+            self.bridge.setShown(True)
+            self.assertEqual(whole.call_count, 2)
+
     def test_the_pause_state_stays_live_while_the_page_is_closed(self):
         self.bridge._workload_getter = lambda: ("gaming", 80.0, 40.0)
         self.bridge._on_auto_resume_tick()

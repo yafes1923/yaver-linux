@@ -742,7 +742,7 @@ class VoiceConversation(QObject):
 
     @Property(str, notify=changed)
     def wakeWordSetupInfo(self):
-        from .wake_word import WAKEWORD_SETUP_INFO_TR
+        from .wake_word_info import WAKEWORD_SETUP_INFO_TR
         return WAKEWORD_SETUP_INFO_TR
 
     @Property(str, notify=changed)

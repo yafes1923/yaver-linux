@@ -38,13 +38,6 @@ WAKEWORD_PHRASE = "Yaver uyan"
 # instead of third-party CC BY-NC-SA openWakeWord English models.
 WAKEWORD_MODEL_SPECS: tuple[dict[str, Any], ...] = ()
 
-WAKEWORD_SETUP_INFO_TR = (
-    "Uyandırma komutu ('Yaver uyan') tamamen yerel ve çevrimdışıdır; varsayılan olarak kapalıdır.\n"
-    "• Silero VAD v6 + yerel faster-whisper kısa konuşma doğrulaması kullanır (sıfır bulut maliyeti, ek ticari olmayan model yok).\n"
-    "• Boştayken yalnızca yerel konuşma etkinliği (VAD) çalışır; konuşma algılandığında kısa yerel doğrulama yapılır.\n"
-    "• Yaver konuşurken mikrofon yankı korumasıyla susturulur; kendi sesiyle tetiklenmez."
-)
-
 # Turkish phonetic & ASR variants of "Yaver uyan" recognized in local short-burst verification.
 # Legacy "Hey Jarvis" is intentionally NOT a default wake phrase in Yaver Linux.
 _WAKE_PHRASE_PATTERNS: tuple[re.Pattern[str], ...] = (
