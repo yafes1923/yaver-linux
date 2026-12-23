@@ -306,7 +306,7 @@ def mask_user_paths(value: Any) -> Any:
     """Recursively replace `/home/<user>` with `~` and redact secret key=value tokens."""
     if isinstance(value, str):
         s = value
-        home = str(Path.home())
+        home = os.path.expanduser("~")  # called hundreds of times per summary; Path.home() took a third of it
         if home and home in s:
             s = s.replace(home, "~")
         s = _HOME_PATH_RE.sub("~", s)
