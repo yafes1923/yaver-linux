@@ -515,6 +515,8 @@ if [[ "${YAVER_SKIP_PIP:-0}" == "1" ]]; then
   PYTHONPATH="$ROOT/src" "$VENV/bin/python" -c "import yaver_linux; print('  ✓ yaver_linux çekirdeği doğrulandı (test modu)')"
 else
   PYTHONPATH="$ROOT/src" "$VENV/bin/python" -c "import yaver_linux, yaver_linux.agent.guardian, yaver_linux.agent.automation, yaver_linux.agent.yaver_core_mcp, yaver_linux.agent.desktop_backend, yaver_linux.agent.desktop_control, yaver_linux.video_player_host, yaver_linux.video_player_worker; print('  ✓ Yaver çekirdeği, Muhafız, Zamanlayıcı, MCP, Video Oynatıcı ve Computer Use modülleri doğrulandı')"
+  mkdir -p -m 700 "$ROOT/.runtime"  # sayfalar ilk açılışta değil şimdi derlensin; olmazsa Qt ilk açılışta kendisi derler
+  PYTHONPATH="$ROOT/src" timeout 180 "$VENV/bin/python" -m yaver_linux.qml_ready "$ROOT/.runtime/qml-cache" || warn "Arayüz önceden hazırlanamadı; sayfaların ilk açılışı biraz daha uzun sürer"
 fi
 [[ -x "$ROOT/tools/yaver-bilgisayar-denetimi" ]] && ok "Computer Use başlatıcısı hazır (tools/yaver-bilgisayar-denetimi)"
 [[ -f "$YAVER_DATA_HOME/applications/yaver-linux.desktop" || $DESKTOP -eq 0 ]] && ok "Başlatıcı hazır"
