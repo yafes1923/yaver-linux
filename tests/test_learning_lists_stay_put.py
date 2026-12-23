@@ -45,6 +45,20 @@ class LearningListsTests(unittest.TestCase):
         shown = [x for g in self.bridge.skillsByCategory for x in g["items"] if x["slug"] == skill]
         self.assertEqual([x["status"] for x in shown], ["disabled"])
 
+    def test_counts_read_before_the_lists_are_corrected_when_the_page_is_shown(self) -> None:
+        fresh = LearningCenterBridge(self.bridge.store)
+        self.addCleanup(fresh.close)
+        self.assertNotIn("skills_catalog_total", fresh.counts)  # the page reads its tab labels first
+        self.assertTrue(fresh.lessons)  # this works everything out, without a signal
+        told = []
+        fresh.changed.connect(lambda: told.append(fresh.counts["skills_catalog_total"]))
+        fresh.setShown(False)  # Qt says so first, while the page is being built
+        fresh.setShown(True)
+        self.assertEqual(len(told), 1)
+        self.assertGreater(told[0], 0)
+        fresh.setShown(True)
+        self.assertEqual(len(told), 1)
+
     def test_search_and_filter_still_change_the_lists(self) -> None:
         total = sum(g["count"] for g in self.bridge.skillsByCategory)
         self.bridge.setSkillSearchQuery("tarayıcı")

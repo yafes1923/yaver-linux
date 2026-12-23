@@ -218,6 +218,7 @@ class LearningCenterBridge(QObject):
         self._behind = False  # something was learned since the page was last worked out
         self._research_guard_events: list[dict[str, Any]] = []
         self._worked_out = 0.0
+        self._unannounced = False  # worked out by a read: what was read just before it still shows the old values
         self._research_progress: dict[str, Any] = _empty_progress()
         self._observation = LearningObservationTracker(store)
         self._observation_summary: dict[str, Any] = {}
@@ -261,6 +262,7 @@ class LearningCenterBridge(QObject):
     def _ensure_hydrated(self) -> None:
         if not self._hydrated and not self._closed:
             self._cache_refresh()
+            self._unannounced = True
 
     def _deferred_hydrate(self) -> None:
         if not self._closed and not self._hydrated:
@@ -403,6 +405,10 @@ class LearningCenterBridge(QObject):
         # A page being built reads everything first and says it is shown afterwards; that is not worked out a second time.
         if self._shown and (self._behind or time.monotonic() - self._worked_out > 3.0):
             self.refresh()
+        elif self._shown and self._unannounced:
+            self.changed.emit()
+        if self._shown:
+            self._unannounced = False
 
     def _refresh_content(self) -> None:
         self._behind = False

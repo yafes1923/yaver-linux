@@ -11,7 +11,8 @@ from yaver_linux.learning.presenter import build_learning_trend_summary, present
 from yaver_linux.learning.skills import SkillCompiler
 from yaver_linux.learning.store import LearningStore
 
-QML = Path(__file__).resolve().parents[1] / "src" / "yaver_linux" / "ui" / "LearningCenterPage.qml"
+UI = Path(__file__).resolve().parents[1] / "src" / "yaver_linux" / "ui"
+PARTS = ("LearningCenterPage.qml", "LearnOverviewTab.qml", "LearnLessonsTab.qml", "LearnSkillsTab.qml", "LearnAdvancedTab.qml")
 
 
 class SkillCategoryContractTest(unittest.TestCase):
@@ -33,7 +34,7 @@ class SkillCategoryContractTest(unittest.TestCase):
         self.assertGreater(total, 0, "hazır beceriler kategorilere dağıtılmalı")
 
     def test_qml_reads_the_same_keys(self) -> None:
-        src = QML.read_text(encoding="utf-8")
+        src = "".join((UI / name).read_text(encoding="utf-8") for name in PARTS)
         for key in ("modelData.category_label_tr", "modelData.items", "modelData.category_key"):
             self.assertIn(key, src)
 
@@ -94,7 +95,7 @@ class ImpactHonestyTest(unittest.TestCase):
         self.assertIn("araç çağrısı", out["tool_saving_tr"])
 
     def test_qml_quota_card_not_from_step_value_and_negative_speed_colored(self) -> None:
-        src = QML.read_text(encoding="utf-8")
+        src = "".join((UI / name).read_text(encoding="utf-8") for name in PARTS)
         quota = src[src.index('objectName: "impactQuotaCard"'):src.index('objectName: "statStaleLessonsBox"')]
         self.assertNotIn("quota_saving.display_value", quota)
         speed = src[src.index('objectName: "impactSpeedCard"'):src.index('objectName: "impactErrorCard"')]
@@ -122,7 +123,7 @@ class ImpactHonestyTest(unittest.TestCase):
         self.assertTrue(out["complexity_note_tr"])
 
     def test_skill_tab_total_equals_category_sum(self) -> None:
-        src = QML.read_text(encoding="utf-8")
+        src = "".join((UI / name).read_text(encoding="utf-8") for name in PARTS)
         self.assertIn("skills_catalog_total", src)
         from PySide6.QtCore import QCoreApplication
         QCoreApplication.instance() or QCoreApplication([])
