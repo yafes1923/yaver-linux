@@ -133,6 +133,11 @@ void main() {
         vec2 dir2 = p / max(r, 0.0001);
         float dr = r - 1.0;
         float tFlow = time * 0.30 * speedMul;
+        // Alev yüksekliği çeper boyunca doğal biçimde değişir. Önce o bulunur: alevin üstünde kalan piksel için gerisi hesaplanmaz.
+        float height = 0.12 + 0.34 * smoothstep(0.30, 0.80, softFbm(vec3(dir2 * 2.2, tFlow * 0.35 + 3.0)));
+        height *= 1.0 + energy * 0.35;
+        float env = (1.0 - smoothstep(-0.02, height + 0.02, dr)) * smoothstep(0.94, 1.0, r);
+        if (env > 0.0) {
         vec3 q = vec3(dir2 * 3.1, dr * 2.4 - tFlow);
         vec3 w = vec3(
             softFbm(q + vec3(0.0, 2.3, tFlow * 0.4)) - 0.5,
@@ -141,16 +146,13 @@ void main() {
         );
         float f = ridgedFbm(q + w * 1.7);
         float g = ridgedFbm(vec3(dir2 * 6.5, dr * 4.2 - tFlow * 1.5) + w * 1.2);
-        // Alev yüksekliği çeper boyunca doğal biçimde değişir
-        float height = 0.12 + 0.34 * smoothstep(0.30, 0.80, softFbm(vec3(dir2 * 2.2, tFlow * 0.35 + 3.0)));
-        height *= 1.0 + energy * 0.35;
-        float env = 1.0 - smoothstep(-0.02, height + 0.02, dr);
         float tongue = pow(clamp(f * 1.15, 0.0, 1.2), 2.4) + pow(clamp(g, 0.0, 1.0), 3.4) * 0.70;
-        float flame = tongue * env * smoothstep(0.94, 1.0, r) * (0.95 + energy * 0.45) * calmDim;
+        float flame = tongue * env * (0.95 + energy * 0.45) * calmDim;
         float hotness = clamp(flame * 0.9 + (1.0 - clamp(dr / height, 0.0, 1.0)) * 0.35, 0.0, 1.0);
         vec3 fc = mix(col1 * 1.15, mix(col1, col2, 0.55) * 1.25, smoothstep(0.30, 0.95, hotness));
         col += fc * flame * 1.75;
         alpha = max(alpha, clamp(flame * 1.45, 0.0, 1.0));
+        }
     }
 
     // 3) İnce ışık eksenleri (referanstaki zarif yatay/dikey kırılımlar)
@@ -197,10 +199,12 @@ void main() {
     }
 
     // Çeperin hemen dışında plazmayla bütünleşik yumuşak taç ışıması
-    float rimNoise = 0.70 + 0.50 * softFbm(vec3(p * 3.8, time * 0.22 * speedMul));
-    float outerShellGlow = exp(-pow((r - 1.0) * 30.0, 2.0)) * rimNoise * (0.55 + energy * 0.35) * calmDim;
-    col += mix(col1, col2, 0.7) * outerShellGlow;
-    alpha = max(alpha, clamp(outerShellGlow, 0.0, 1.0));
+    if (abs(r - 1.0) < 0.10) {  // ötesinde katkısı 1/8000'in altında
+        float rimNoise = 0.70 + 0.50 * softFbm(vec3(p * 3.8, time * 0.22 * speedMul));
+        float outerShellGlow = exp(-pow((r - 1.0) * 30.0, 2.0)) * rimNoise * (0.55 + energy * 0.35) * calmDim;
+        col += mix(col1, col2, 0.7) * outerShellGlow;
+        alpha = max(alpha, clamp(outerShellGlow, 0.0, 1.0));
+    }
     // 5) Konuşma / dinleme sırasında iki yana yayılan gerçek ses seviyesine bağlı enerji dalgaları
     float gap = bars < 14.0 ? 7.0 : 9.0;
     float waveStart = R * 1.48;
@@ -233,6 +237,7 @@ void main() {
     }
 
     // 6) Küre çevresinde hafifçe süzülen ince enerji kıvılcımları (kürenin üzerinde nokta yok!)
+    if (r > 1.03 && r < 1.84)  // kıvılcımların merkeze uzaklığı 1,09 ile 1,77 arasındadır
     for (int f = 0; f < 14; f++) {
         float ff = float(f);
         float m3 = mod(ff, 3.0);
