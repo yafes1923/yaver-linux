@@ -44,6 +44,29 @@ ApplicationWindow {
 
     function pageIndex(key) { return pageKeys.indexOf(key) }
     function openPage(key) { var i = pageIndex(key); if (i >= 0) page = i }
+    function openSettings(category) {
+        _pendingSettingsCategory = category
+        page = settingsIndex
+        if (settingsPageLoader.item) {
+            _pendingSettingsCategory = -1
+            settingsPageLoader.item.currentCategory = category
+        }
+    }
+    function togglePalette() {
+        var palette = paletteLoader.item
+        if (palette && palette.opened) { palette.close(); return }
+        if (_popupHasFocus()) return
+        paletteLoader.active = true
+        paletteLoader.item.pages = pageKeys.map(function(key, i) {
+            return { key: key, title: sections[i], words: key === "health" ? "Bilgisayarım" : "" }  // its name in the side bar
+        })
+        paletteLoader.item.open()
+    }
+    // The keyboard is in a popup, such as an approval dialog
+    function _popupHasFocus() {
+        for (var it = window.activeFocusItem; it; it = it.parent) if (it === Overlay.overlay) return true
+        return false
+    }
     function toggleYaverFullscreen() {
         if (!yaverFullscreen) {
             _wasMaximizedBeforeFullscreen = window.isMaximized
@@ -174,6 +197,19 @@ ApplicationWindow {
     palette.buttonText: theme.text
     palette.highlight: theme.accentBorder
     Shortcut { objectName: "stopSpeechShortcut"; sequence: "Ctrl+Shift+Space"; context: Qt.ApplicationShortcut; onActivated: backend.voice.interruptSpeech() }
+
+    // Ctrl+K: go to a page or a settings section by name. Built at the first use; an open dialog keeps the keyboard.
+    Shortcut {
+        objectName: "commandPaletteShortcut"; sequence: "Ctrl+K"; context: Qt.ApplicationShortcut
+        enabled: !window.yaverFullscreen
+        onActivated: window.togglePalette()
+    }
+    Loader { id: paletteLoader; active: false; source: active ? "CommandPalette.qml" : "" }
+    Connections {
+        target: paletteLoader.item
+        function onPageChosen(key) { window.openPage(key) }
+        function onSettingsChosen(category) { window.openSettings(category) }
+    }
 
     // Integrated theme-matched Wayland-native titlebar (black in dark theme, warm light in light theme)
     Rectangle {

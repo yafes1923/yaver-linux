@@ -1,1 +1,2 @@
 singleton SharedTheme 1.0 SharedTheme.qml
+singleton SettingsCategories 1.0 SettingsCategories.qml
