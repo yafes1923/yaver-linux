@@ -480,6 +480,7 @@ class AcpAccountSwitchingTests(unittest.TestCase):
                     self.assertTrue(engine.rootObjects(), f"QML failed to load: {warnings}")
                     win = engine.rootObjects()[0]
                     win.setProperty("page", win.property("settingsIndex"))
+                    win.findChild(QObject, "settingsCategory").setProperty("currentIndex", 1)  # built when it is first shown
                     _pump(80)
 
                     code_input = win.findChild(QObject, "acpAuthCodeInput")
@@ -682,6 +683,7 @@ class AcpAccountSwitchingTests(unittest.TestCase):
                     self.assertTrue(engine.rootObjects(), f"QML failed: {warnings}")
                     win = engine.rootObjects()[0]
                     win.setProperty("page", win.property("settingsIndex"))
+                    win.findChild(QObject, "settingsCategory").setProperty("currentIndex", 1)  # built when it is first shown
                     _pump(80)
 
                     badge_txt = win.findChild(QObject, "accountVerificationBadgeText")

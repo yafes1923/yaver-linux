@@ -88,7 +88,7 @@ class Item3FallbackUiAndBudgetTests(unittest.TestCase):
             for m in re.finditer(r"\btheme\.(\w+)\b", txt):
                 self.assertIn(m.group(1), defined, f"Undefined theme token in {qml.name}: theme.{m.group(1)}")
 
-        sp = (ui_dir / "SettingsPage.qml").read_text(encoding="utf-8")
+        sp = "".join((ui_dir / name).read_text(encoding="utf-8") for name in ("SettingsPage.qml", "AccountSettings.qml"))
         self.assertNotIn("theme.surfaceElevated", sp)
         self.assertNotIn("backend.openAiBudgetUsd", sp)
         self.assertIn("backend.openaiBudgetDisplay", sp)
