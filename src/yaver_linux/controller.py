@@ -997,6 +997,12 @@ class Controller(QObject):
             QTimer.singleShot(500, self._refresh_initial_voice_devices)
         if auto_connect and not background_launch:
             QTimer.singleShot(0, self._retry_auto_reconnect)
+            QTimer.singleShot(4000, self._prepare_first_message)
+
+    def _prepare_first_message(self):
+        if not self._closed:
+            from .first_message import prepare
+            threading.Thread(target=prepare, args=(lambda: self._closed,), name='yaver-first-message', daemon=True).start()
 
     def _refresh_initial_voice_devices(self):
         if not self._closed and self._voice.enabled:
