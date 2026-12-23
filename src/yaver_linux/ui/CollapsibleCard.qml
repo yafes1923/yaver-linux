@@ -4,7 +4,6 @@ import QtQuick.Layouts
 
 SurfaceCard {
     id: card
-    Theme { id: theme }
     property string title: ""
     property string subtitle: ""
     property string glyph: ""
@@ -13,9 +12,9 @@ SurfaceCard {
     default property alias content: body.data
 
     implicitHeight: layout.implicitHeight + 16
-    radius: theme.radiusCard
-    color: theme.surface
-    border.color: theme.border
+    radius: SharedTheme.radiusCard
+    color: SharedTheme.surface
+    border.color: SharedTheme.border
 
     data: [ColumnLayout {
         id: layout
@@ -45,7 +44,7 @@ SurfaceCard {
                     kind: card.glyph
                     Layout.preferredWidth: 17
                     Layout.preferredHeight: 17
-                    ink: card.expanded ? theme.accent : theme.muted
+                    ink: card.expanded ? SharedTheme.accent : SharedTheme.muted
                 }
                 ColumnLayout {
                     Layout.fillWidth: true
@@ -55,7 +54,7 @@ SurfaceCard {
                         text: card.title
                         textFormat: Text.PlainText
                         wrapMode: Text.WordWrap
-                        color: theme.text
+                        color: SharedTheme.text
                         font.pixelSize: 14
                         font.weight: Font.DemiBold
                     }
@@ -65,7 +64,7 @@ SurfaceCard {
                         text: card.subtitle
                         textFormat: Text.PlainText
                         wrapMode: Text.WordWrap
-                        color: theme.muted
+                        color: SharedTheme.muted
                         font.pixelSize: 11
                     }
                 }
@@ -73,14 +72,14 @@ SurfaceCard {
                     kind: card.expanded ? "down" : "right"
                     Layout.preferredWidth: 15
                     Layout.preferredHeight: 15
-                    ink: theme.muted
+                    ink: SharedTheme.muted
                 }
             }
             background: Rectangle {
-                radius: theme.radiusControl
-                color: headerButton.hovered ? theme.buttonHover : "transparent"
+                radius: SharedTheme.radiusControl
+                color: headerButton.hovered ? SharedTheme.buttonHover : "transparent"
                 border.width: headerButton.activeFocus ? 1.5 : 0
-                border.color: theme.accent
+                border.color: SharedTheme.accent
             }
         }
 
@@ -88,7 +87,7 @@ SurfaceCard {
             visible: card.expanded
             Layout.fillWidth: true
             height: 1
-            color: theme.borderSubtle
+            color: SharedTheme.borderSubtle
         }
 
         ColumnLayout {

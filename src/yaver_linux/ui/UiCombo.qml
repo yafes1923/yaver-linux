@@ -3,13 +3,12 @@ import QtQuick.Controls
 
 ComboBox {
     id: control
-    Theme { id: theme }
     property string leadingGlyph: ""
     property string label: ""   // what is being chosen, for screen readers and Computer Use
-    property color emphasis: theme.accent
+    property color emphasis: SharedTheme.accent
     property bool emphasized: false
     implicitWidth: Math.max(132, Math.min(340, implicitContentWidth + leftPadding + rightPadding))
-    implicitHeight: theme.controlHeight
+    implicitHeight: SharedTheme.controlHeight
     hoverEnabled: true
     focusPolicy: Qt.StrongFocus
     leftPadding: leadingGlyph ? 31 : 12
@@ -21,10 +20,10 @@ ComboBox {
         else control.popup.open()
     }
     background: Rectangle {
-        color: !control.enabled ? theme.buttonDisabled : control.hovered || control.popup.visible ? theme.buttonHover : theme.inputBg
-        radius: theme.radiusControl
+        color: !control.enabled ? SharedTheme.buttonDisabled : control.hovered || control.popup.visible ? SharedTheme.buttonHover : SharedTheme.inputBg
+        radius: SharedTheme.radiusControl
         border.width: control.activeFocus ? 1.5 : 1
-        border.color: control.activeFocus ? theme.accent : control.emphasized ? control.emphasis : theme.border
+        border.color: control.activeFocus ? SharedTheme.accent : control.emphasized ? control.emphasis : SharedTheme.border
     }
     LineIcon {
         objectName: "modeSymbol"
@@ -39,13 +38,13 @@ ComboBox {
         anchors.verticalCenter: parent.verticalCenter
         width: 16; height: 16
         kind: "down"
-        ink: control.enabled ? theme.textSecondary : theme.subtle
+        ink: control.enabled ? SharedTheme.textSecondary : SharedTheme.subtle
     }
     contentItem: Text {
         text: control.displayText
         textFormat: Text.PlainText
-        font.pixelSize: theme.fontBody
-        color: control.enabled ? theme.text : theme.subtle
+        font.pixelSize: SharedTheme.fontBody
+        color: control.enabled ? SharedTheme.text : SharedTheme.subtle
         verticalAlignment: Text.AlignVCenter
         elide: Text.ElideRight
     }
@@ -68,8 +67,8 @@ ComboBox {
             text: option.text
             textFormat: Text.PlainText
             wrapMode: Text.Wrap
-            color: theme.text
-            font.pixelSize: theme.fontBody
+            color: SharedTheme.text
+            font.pixelSize: SharedTheme.fontBody
             font.weight: control.currentIndex === option.index ? Font.DemiBold : Font.Normal
             leftPadding: 4
             rightPadding: 22
@@ -81,9 +80,9 @@ ComboBox {
             width: 15; height: 15; kind: "check"; ink: control.emphasis
         }
         background: Rectangle {
-            radius: theme.radiusControl - 2
-            color: option.highlighted || option.hovered ? theme.buttonHover
-                : control.currentIndex === option.index ? theme.selectedBg : "transparent"
+            radius: SharedTheme.radiusControl - 2
+            color: option.highlighted || option.hovered ? SharedTheme.buttonHover
+                : control.currentIndex === option.index ? SharedTheme.selectedBg : "transparent"
         }
     }
     popup: Popup {
@@ -93,7 +92,7 @@ ComboBox {
         implicitHeight: list.contentHeight + topPadding + bottomPadding
         padding: 4
         margins: 6
-        background: Rectangle { radius: theme.radiusControl; color: theme.surface; border.color: theme.borderStrong }
+        background: Rectangle { radius: SharedTheme.radiusControl; color: SharedTheme.surface; border.color: SharedTheme.borderStrong }
         contentItem: ListView {
             id: list
             clip: true

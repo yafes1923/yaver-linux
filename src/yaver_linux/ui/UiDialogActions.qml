@@ -2,12 +2,11 @@ import QtQuick
 import QtQuick.Controls
 
 DialogButtonBox {
-    Theme { id: theme }
     alignment: Qt.AlignRight
-    spacing: theme.spaceSmall
+    spacing: SharedTheme.spaceSmall
     topPadding: 3
-    bottomPadding: theme.spaceMedium
-    leftPadding: theme.spaceMedium
-    rightPadding: theme.spaceMedium
+    bottomPadding: SharedTheme.spaceMedium
+    leftPadding: SharedTheme.spaceMedium
+    rightPadding: SharedTheme.spaceMedium
     background: Item {}
 }

@@ -4,7 +4,6 @@ import QtQuick.Layouts
 
 CheckBox {
     id: control
-    Theme { id: theme }
     Layout.fillWidth: true
     spacing: 9
     padding: 3
@@ -25,7 +24,7 @@ CheckBox {
         wrapMode: Text.Wrap
         textFormat: Text.PlainText
         verticalAlignment: Text.AlignVCenter
-        color: control.enabled ? theme.textSecondary : theme.subtle
-        font.pixelSize: theme.fontBody
+        color: control.enabled ? SharedTheme.textSecondary : SharedTheme.subtle
+        font.pixelSize: SharedTheme.fontBody
     }
 }

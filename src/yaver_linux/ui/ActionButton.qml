@@ -4,7 +4,6 @@ import QtQuick.Controls
 Button {
     id: control
     property string glyph: ""
-    Theme { id: theme }
     property bool primary: false
     property bool accentFill: false
     property bool quiet: false
@@ -36,7 +35,7 @@ Button {
         sourceComponent: UiTooltip { visible: true; text: control.hint }
     }
 
-    implicitHeight: compact ? 34 : theme.controlHeight
+    implicitHeight: compact ? 34 : SharedTheme.controlHeight
     implicitWidth: label.implicitWidth + (compact ? 22 : 28) + (glyph ? (compact ? 22 : 26) : 0)
     hoverEnabled: true
     focusPolicy: Qt.StrongFocus
@@ -51,12 +50,12 @@ Button {
                 width: control.compact ? 16 : 19
                 height: control.compact ? 16 : 19
                 anchors.verticalCenter: parent.verticalCenter
-                ink: control.destructiveTone ? theme.danger
-                    : control.accentFill && !control.privileged ? theme.accentTextOn
-                    : control.selected ? theme.accent
-                    : control.primary && !theme.obsidian && !control.privileged ? theme.accentTextOn
-                    : control.primary ? theme.text
-                    : theme.textSecondary
+                ink: control.destructiveTone ? SharedTheme.danger
+                    : control.accentFill && !control.privileged ? SharedTheme.accentTextOn
+                    : control.selected ? SharedTheme.accent
+                    : control.primary && !SharedTheme.obsidian && !control.privileged ? SharedTheme.accentTextOn
+                    : control.primary ? SharedTheme.text
+                    : SharedTheme.textSecondary
                 opacity: control.enabled ? 1 : .4
             }
             Text {
@@ -64,12 +63,12 @@ Button {
                 readonly property real maxLabelW: Math.max(0, control.width - (control.compact ? 20 : 26) - (control.glyph ? (control.compact ? 22 : 27) : 0))
                 width: control.width > 0 && implicitWidth > maxLabelW ? maxLabelW : implicitWidth
                 elide: Text.ElideRight
-                color: !control.enabled ? theme.subtle
-                    : control.destructiveTone ? theme.danger
-                    : control.accentFill && !control.privileged ? theme.accentTextOn
+                color: !control.enabled ? SharedTheme.subtle
+                    : control.destructiveTone ? SharedTheme.danger
+                    : control.accentFill && !control.privileged ? SharedTheme.accentTextOn
                     : control.primary
-                        ? (theme.obsidian || control.privileged ? theme.text : theme.accentTextOn)
-                        : theme.text
+                        ? (SharedTheme.obsidian || control.privileged ? SharedTheme.text : SharedTheme.accentTextOn)
+                        : SharedTheme.text
                 font.pixelSize: control.compact ? 12 : 13
                 font.weight: (control.primary || control.accentFill) ? Font.DemiBold : Font.Medium
                 anchors.verticalCenter: parent.verticalCenter
@@ -77,30 +76,30 @@ Button {
         }
     }
     background: Rectangle {
-        radius: theme.radiusControl
+        radius: SharedTheme.radiusControl
         color: !control.enabled
-            ? theme.buttonDisabled
+            ? SharedTheme.buttonDisabled
             : control.destructiveTone && control.primary
-                ? (control.hovered ? theme.dangerHover : theme.dangerBg)
+                ? (control.hovered ? SharedTheme.dangerHover : SharedTheme.dangerBg)
                 : control.accentFill && !control.privileged
-                    ? (control.down ? Qt.darker(theme.accent, 1.15) : control.hovered ? theme.accentSoft : theme.accent)
-                    : control.selected ? theme.selectedBg
+                    ? (control.down ? Qt.darker(SharedTheme.accent, 1.15) : control.hovered ? SharedTheme.accentSoft : SharedTheme.accent)
+                    : control.selected ? SharedTheme.selectedBg
                     : control.primary
-                        ? (theme.obsidian || control.privileged
-                            ? (control.down ? theme.inputBg : control.hovered ? theme.primaryHover : theme.raised)
-                            : (control.down ? Qt.darker(theme.accent, 1.15) : control.hovered ? theme.accentSoft : theme.accent))
+                        ? (SharedTheme.obsidian || control.privileged
+                            ? (control.down ? SharedTheme.inputBg : control.hovered ? SharedTheme.primaryHover : SharedTheme.raised)
+                            : (control.down ? Qt.darker(SharedTheme.accent, 1.15) : control.hovered ? SharedTheme.accentSoft : SharedTheme.accent))
                         : control.hovered
-                            ? theme.buttonHover
+                            ? SharedTheme.buttonHover
                             : control.quiet
                                 ? "transparent"
-                                : theme.buttonBg
+                                : SharedTheme.buttonBg
         border.width: control.activeFocus ? 1.5 : 1
-        border.color: control.activeFocus ? (control.destructiveTone ? theme.danger : (control.accentFill ? theme.text : theme.accent))
-            : control.destructiveTone ? theme.dangerBorder
-            : control.accentFill && !control.privileged ? (control.enabled ? theme.accent : theme.border)
-            : control.selected ? theme.accentBorder
-            : control.primary ? (theme.obsidian || control.privileged ? theme.borderStrong : "transparent")
-            : (control.quiet ? theme.border : theme.borderStrong)
-        Behavior on color { ColorAnimation { duration: theme.motion } }
+        border.color: control.activeFocus ? (control.destructiveTone ? SharedTheme.danger : (control.accentFill ? SharedTheme.text : SharedTheme.accent))
+            : control.destructiveTone ? SharedTheme.dangerBorder
+            : control.accentFill && !control.privileged ? (control.enabled ? SharedTheme.accent : SharedTheme.border)
+            : control.selected ? SharedTheme.accentBorder
+            : control.primary ? (SharedTheme.obsidian || control.privileged ? SharedTheme.borderStrong : "transparent")
+            : (control.quiet ? SharedTheme.border : SharedTheme.borderStrong)
+        Behavior on color { ColorAnimation { duration: SharedTheme.motion } }
     }
 }

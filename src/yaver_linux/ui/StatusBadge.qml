@@ -5,11 +5,10 @@ RowLayout {
     id: badge
     property string text: ""
     property string tone: ""
-    readonly property color ink: tone === "cancelled" ? theme.muted : tone === "success" ? theme.success
-        : tone === "error" ? theme.danger
-        : tone === "warning" ? theme.warning
-        : tone === "info" || tone === "running" || tone === "pending" ? theme.info : theme.textSecondary
-    Theme { id: theme }
+    readonly property color ink: tone === "cancelled" ? SharedTheme.muted : tone === "success" ? SharedTheme.success
+        : tone === "error" ? SharedTheme.danger
+        : tone === "warning" ? SharedTheme.warning
+        : tone === "info" || tone === "running" || tone === "pending" ? SharedTheme.info : SharedTheme.textSecondary
     spacing: 6
     LineIcon {
         Layout.preferredWidth: 15; Layout.preferredHeight: 15
@@ -24,6 +23,6 @@ RowLayout {
         color: badge.ink
         textFormat: Text.PlainText
         wrapMode: Text.Wrap
-        font.pixelSize: theme.fontSmall
+        font.pixelSize: SharedTheme.fontSmall
     }
 }
