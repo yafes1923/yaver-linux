@@ -1110,6 +1110,18 @@ def read_ssd_io_stat() -> dict[str, Any]:
     return out
 
 
+def system_journal_readable(roots: tuple[Path, ...] = (Path("/var/log/journal"), Path("/run/log/journal"))) -> bool:
+    """Kernel, service and coredump messages are in the system journal, which only root and the `adm`/`systemd-journal`
+    groups can read. For everybody else journalctl succeeds with an empty answer, which is not "no error"."""
+    for root in roots:
+        try:
+            if any(os.access(f, os.R_OK) for f in root.glob("*/system*.journal")):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def read_incremental_journal(cursor_file: Path, *, max_lines: int = 120) -> dict[str, Any]:
     """Read new priority>=err journal entries using bounded fields + cursor file (zero daemon, no env leaks)."""
     res: dict[str, Any] = {
@@ -1148,6 +1160,7 @@ def read_incremental_journal(cursor_file: Path, *, max_lines: int = 120) -> dict
         if r.returncode != 0:
             return res
         res["available"] = True
+        res["system_visible"] = system_journal_readable()
         last_cursor = saved_cursor
         for ln in r.stdout.splitlines():
             ln = ln.strip()
@@ -4761,6 +4774,8 @@ class GuardianService:
         gpu = snap.get("gpu") or {}
         vulns = snap.get("vulnerabilities") or {}
         j = snap.get("journal") or {}
+        j_full = bool(j.get("available")) and bool(j.get("system_visible", True))
+        j_note = " · sistem günlüğü için adm veya systemd-journal grubu gerekir" if j.get("available") and not j_full else ""
         ssd_io = snap.get("ssd_io") or {}
         adv_age = vulns.get("advisory_age_hours")
         adv_fresh = bool(vulns.get("advisory_fresh", False))
@@ -4803,7 +4818,7 @@ class GuardianService:
                     + (f" · G/Ç gecikme izleme aktif ({ssd_io.get('device')})" if ssd_io.get("available") else "")
                 ),
             },
-            {"area": "Çekirdek / KWin / AMDGPU / OOM günlükleri", "domain": "health", "status": "Aktif" if j.get("available") else "Kısıtlı", "available": bool(j.get("available")), "detail": "Artımlı journalctl --after-cursor (sınırlı alanlar)"},
+            {"area": "Çekirdek / KWin / AMDGPU / OOM günlükleri", "domain": "health", "status": "Aktif" if j_full else "Kısıtlı", "available": j_full, "detail": "Artımlı journalctl --after-cursor (sınırlı alanlar)" + j_note},
         ]
         if is_live_host or self._realtime_monitor is not None:
             rows.append({
@@ -4817,7 +4832,7 @@ class GuardianService:
                 ),
             })
         rows.extend([
-            {"area": "Oturum açma / yetki yükseltme günlükleri", "domain": "security", "status": "Aktif" if j.get("available") else "Kısıtlı", "available": bool(j.get("available")), "detail": "journald (sshd, sudo, pkexec, polkit) artımlı okuma"},
+            {"area": "Oturum açma / yetki yükseltme günlükleri", "domain": "security", "status": "Aktif" if j_full else "Kısıtlı", "available": j_full, "detail": "journald (sshd, sudo, pkexec, polkit) artımlı okuma" + j_note},
             {
                 "area": "Paket Güvenlik Açıkları (Arch/CachyOS)",
                 "domain": "security",
@@ -5063,22 +5078,26 @@ class GuardianService:
         amd_errs = len(j.get("amdgpu_errors") or [])
         kwin_errs = len(j.get("kwin_errors") or [])
         drv_total = amd_errs + kwin_errs
-        hw_err_st, hw_err_lbl = _card_state(hw_err_issues, measured=bool(j.get("available")))
-        if drv_total > 0 and hw_err_st == "ok":
+        # Only the user's own messages are visible without the journal groups: found events count, silence does not.
+        j_full = bool(j.get("available")) and bool(j.get("system_visible", True))
+        j_gap_tr = "Sistem günlüğünü okuma izni yok" if j.get("available") else "Sistem günlüğü okunamadı"
+        hw_err_st, hw_err_lbl = _card_state(hw_err_issues, measured=j_full)
+        if drv_total > 0 and hw_err_st in ("ok", "partial"):
             hw_err_st, hw_err_lbl = "attention", f"{drv_total} kayıt"
         hw_err_card = {
             "id": "hardware_errors", "title": "Donanım ve Sürücü Hataları", "icon": "driver",
-            "status": hw_err_st, "status_tr": hw_err_lbl if (hw_err_issues or drv_total) else ("Temiz" if j.get("available") else "Ölçülemedi"),
-            "measured": bool(j.get("available")),
-            "headline": "Hata yok" if (j.get("available") and drv_total == 0 and not hw_err_issues) else (f"{max(drv_total, len(hw_err_issues))} sürücü hatası" if j.get("available") else "Ölçülemedi"),
-            "subtitle": "Grafik sürücüsü ve ekran yöneticisi" if drv_total == 0 else "Son günlüklerde sürücü hatası görüldü",
+            "status": hw_err_st, "status_tr": hw_err_lbl if (hw_err_issues or drv_total) else ("Temiz" if j_full else "Ölçülemedi"),
+            "measured": j_full,
+            "headline": f"{max(drv_total, len(hw_err_issues))} sürücü hatası" if (drv_total or hw_err_issues) else ("Hata yok" if j_full else "Ölçülemedi"),
+            "subtitle": ("Grafik sürücüsü ve ekran yöneticisi" if j_full else j_gap_tr) if drv_total == 0 else "Son günlüklerde sürücü hatası görüldü",
             "summary_tr": "Ekran kartı sıfırlamaları, Wayland/KWin hataları ve donanım arıza kayıtları.",
             "details": [
-                {"label": "Grafik sürücüsü (AMDGPU) hatası", "value": str(amd_errs)},
+                {"label": "Grafik sürücüsü (AMDGPU) hatası", "value": str(amd_errs) if (j_full or amd_errs) else "ölçülemedi"},
                 {"label": "Masaüstü / KWin hatası", "value": str(kwin_errs)},
                 {"label": "İşlemci modeli", "value": hw.get("cpu_model") or "Bilinmiyor"},
                 {"label": "Ekran kartı", "value": hw.get("gpu_model") or "Bilinmiyor"},
-                {"label": "Günlük kaynağı", "value": "Artımlı sistem günlüğü (journald)" if j.get("available") else "Okunamadı"},
+                {"label": "Günlük kaynağı", "value": "Artımlı sistem günlüğü (journald)" if j_full else (
+                    "Yalnız kullanıcı günlüğü; sistem günlüğü için systemd-journal grubu gerekir" if j.get("available") else "Okunamadı")},
             ],
             "issue_count": len(hw_err_issues),
             "issue_keys": [str(i.get("key") or "") for i in hw_err_issues],
@@ -5090,20 +5109,20 @@ class GuardianService:
         crash_errs = len(j.get("crashes") or [])
         crash_apps = Counter(str(r.get("app") or "") for r in (j.get("crash_records") or []) if r.get("app"))
         crash_apps_tr = ", ".join(f"{app} ({n})" for app, n in crash_apps.most_common(3))
-        stab_st, stab_lbl = _card_state(stab_issues, measured=bool(j.get("available")))
-        if (oom_errs > 0 or crash_errs > 0) and stab_st == "ok":
+        stab_st, stab_lbl = _card_state(stab_issues, measured=j_full)
+        if (oom_errs > 0 or crash_errs > 0) and stab_st in ("ok", "partial"):
             stab_st, stab_lbl = "attention", f"{oom_errs + crash_errs} çökme"
         stab_card = {
             "id": "stability", "title": "Sistem Kararlılığı", "icon": "pulse",
-            "status": stab_st, "status_tr": stab_lbl if (stab_issues or oom_errs or crash_errs) else ("Kararlı" if j.get("available") else "Ölçülemedi"),
-            "measured": bool(j.get("available")),
-            "headline": "Kararlı" if (j.get("available") and oom_errs == 0 and crash_errs == 0 and not stab_issues) else (f"{max(oom_errs + crash_errs, len(stab_issues))} olay" if j.get("available") else "Ölçülemedi"),
-            "subtitle": "Çökme veya bellek taşması yok" if (oom_errs == 0 and crash_errs == 0 and not stab_issues) else (
+            "status": stab_st, "status_tr": stab_lbl if (stab_issues or oom_errs or crash_errs) else ("Kararlı" if j_full else "Ölçülemedi"),
+            "measured": j_full,
+            "headline": f"{max(oom_errs + crash_errs, len(stab_issues))} olay" if (oom_errs or crash_errs or stab_issues) else ("Kararlı" if j_full else "Ölçülemedi"),
+            "subtitle": ("Çökme veya bellek taşması yok" if j_full else j_gap_tr) if (oom_errs == 0 and crash_errs == 0 and not stab_issues) else (
                 f"Çöken: {crash_apps_tr}" if crash_apps_tr else "Uygulama çökmesi veya bellek baskısı saptandı"),
             "summary_tr": "Bellek taşması (OOM), beklenmeyen uygulama çökmeleri ve Yaver kararlılığı.",
             "details": [
-                {"label": "Bellek taşması (OOM Killer)", "value": str(oom_errs)},
-                {"label": "Uygulama çökmesi (coredump)", "value": str(crash_errs) + (f" · {crash_apps_tr}" if crash_apps_tr else "")},
+                {"label": "Bellek taşması (OOM Killer)", "value": str(oom_errs) if (j_full or oom_errs) else "ölçülemedi"},
+                {"label": "Uygulama çökmesi (coredump)", "value": (str(crash_errs) if (j_full or crash_errs) else "ölçülemedi") + (f" · {crash_apps_tr}" if crash_apps_tr else "")},
                 {"label": "Diğer sistem hata kayıtları", "value": str(j.get("other_errors", 0))},
                 {"label": "Yaver bellek kullanımı (PSS)", "value": f"{snap.get('jarvis_pss_mib', 0):.0f} MiB ({snap.get('jarvis_procs', 1)} süreç)"},
             ],
@@ -5463,8 +5482,8 @@ class GuardianService:
         stab_card["view"] = {
             "kind": "stability",
             "rows": [
-                {"label": "Uygulama çökmesi", "value": f"{crash_errs} olay" if j.get("available") else "Ölçülemedi"},
-                {"label": "Bellek taşması (OOM)", "value": f"{oom_errs} olay" if j.get("available") else "Ölçülemedi"},
+                {"label": "Uygulama çökmesi", "value": f"{crash_errs} olay" if (j_full or crash_errs) else "Ölçülemedi"},
+                {"label": "Bellek taşması (OOM)", "value": f"{oom_errs} olay" if (j_full or oom_errs) else "Ölçülemedi"},
                 {"label": "Yaver bellek kullanımı (PSS)", "value": f"{snap.get('jarvis_pss_mib', 0):.0f} MiB ({snap.get('jarvis_procs', 1)} süreç)"},
                 {"label": "Diğer sistem hataları", "value": f"{int(j.get('other_errors') or 0)} kayıt" if j.get("available") else "Ölçülemedi"},
             ],
@@ -5524,7 +5543,7 @@ class GuardianService:
         hw_err_card["view"] = {
             "kind": "rows",
             "rows": [
-                {"label": "Grafik sürücüsü (AMDGPU) hatası", "value": f"{amd_errs} kayıt" if j.get("available") else "Ölçülemedi"},
+                {"label": "Grafik sürücüsü (AMDGPU) hatası", "value": f"{amd_errs} kayıt" if (j_full or amd_errs) else "Ölçülemedi"},
                 {"label": "Masaüstü / KWin hatası", "value": f"{kwin_errs} kayıt" if j.get("available") else "Ölçülemedi"},
                 {"label": "Ekran kartı", "value": hw.get("gpu_model") or "Bilinmiyor"},
                 {"label": "İşlemci", "value": hw.get("cpu_model") or "Bilinmiyor"},
@@ -8656,11 +8675,15 @@ class GuardianService:
                 if active_quarantine
                 else "Karantinada dosya bulunmuyor."
             )
-            b1_detail = (
-                f"Son dosya taraması: {last_file_scan.get('scanned_at_tr')} ({last_file_scan.get('scanned_files', 0)} dosya). {q_tail}"
-                if last_file_scan.get("scanned_at_tr")
-                else f"Gerçek zamanlı koruma izlemede; {q_tail.lower()}"
-            )
+            if last_file_scan.get("scanned_at_tr"):
+                b1_detail = f"Son dosya taraması: {last_file_scan.get('scanned_at_tr')} ({last_file_scan.get('scanned_files', 0)} dosya). {q_tail}"
+            elif self.realtime_status().get("antivirus_worker_alive"):
+                b1_detail = f"Anlık antivirüs izlemede; henüz tam dosya taraması yapılmadı. {q_tail}"
+            else:
+                # Nothing has ever looked at a file, so "no finding" must not be shown as a clean result.
+                b1_tier = "unverified"
+                b1_headline = "Henüz dosya taraması yapılmadı"
+                b1_detail = f"Anlık antivirüs çalışmıyor; Tarama sekmesinden tarama başlatabilirsiniz. {q_tail}"
 
         # 2. Doğrulanmış açıklar (yalnız aktif sistem + etkilenen Python paketleri; yedek çekirdek HARİÇ!)
         active_vulns = [m for m in (vulns.get("matched") or []) if isinstance(m, dict) and m.get("impact_scope") != "standby_kernel"]
@@ -8681,7 +8704,13 @@ class GuardianService:
             for v in verified_vuln_cards
         )
         b2_count = len(verified_vuln_cards)
-        if b2_count == 0:
+        vulns_checked = bool(vulns.get("available"))
+        if b2_count == 0 and not vulns_checked:
+            # No package was compared with any advisory: zero matches proves nothing.
+            b2_tier = "unverified"
+            b2_headline = "Sistem paketleri henüz denetlenmedi"
+            b2_detail = "Paketler güvenlik duyurularıyla karşılaştırılmadı; bilinen açık olup olmadığı doğrulanamadı."
+        elif b2_count == 0:
             b2_tier = "clean"
             b2_headline = "Aktif sistemde doğrulanmış açık yok"
             b2_detail = (
@@ -8909,7 +8938,10 @@ class GuardianService:
             "critical": "Kritik dikkat gerekiyor",
             "attention_vuln": f"{b2_count} doğrulanmış açık takip ediliyor",
             "attention": "İncelenmesi gereken kayıtlar var",
-            "unverified": "Kısmi doğrulama (kapsam dışı paketler var)",
+            "unverified": (
+                "Kısmi doğrulama (kapsam dışı paketler var)" if vulns_checked and b1_tier != "unverified"
+                else "Denetim henüz tamamlanmadı"
+            ),
             "clean": "Aktif doğrulanmış tehdit yok",
         }
         simple_cards: list[dict[str, Any]] = []
