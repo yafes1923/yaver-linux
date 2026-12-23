@@ -140,6 +140,9 @@ class LearningCenterBridge(QObject):
     """Live Qt QObject bridge connecting LearningStore + Profilers + Skills + Research + Proposals to QML."""
 
     changed = Signal()
+    # The long lists have their own signals: sending every skill text to QML after each click took 140 ms and rebuilt the cards.
+    lessonsChanged = Signal()
+    skillsChanged = Signal()
     statusMessageChanged = Signal()
     researchProgressChanged = Signal()
     _researchDone = Signal(dict)
@@ -161,6 +164,8 @@ class LearningCenterBridge(QObject):
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
+        self._announced: dict[str, Any] = {}
+        self.changed.connect(self._announce_lists)
         self.store = store
         self.skills = skills or SkillCompiler(store)
         self.desktop_profiler = desktop_profiler or DesktopMethodProfiler(store)
@@ -373,6 +378,16 @@ class LearningCenterBridge(QObject):
         self._refresh_content()
         self._refresh_status()
 
+    @Slot()
+    def _announce_lists(self) -> None:
+        for name, signal, value in (
+            ("lessons", self.lessonsChanged, self._lessons),
+            ("skills", self.skillsChanged, (self._skills_by_category, self._bundled_skills, self._learned_skills)),
+        ):
+            if name not in self._announced or self._announced[name] != value:
+                self._announced[name] = value
+                signal.emit()
+
     def turn_finished(self) -> None:
         """After an answer: only the counts that stand outside the page. The rest waits until somebody looks at it."""
         if self._shown:
@@ -524,10 +539,10 @@ class LearningCenterBridge(QObject):
             int(self._counts.get("skills_active", 0)) + bundled_active_cnt + core_active_cnt
         )
         try:
-            self._counts["skills_catalog_total"] = sum(
-                int(g.get("count") or 0) for g in self.skills.list_skills_by_category()
-            )
+            groups = self.skills.list_skills_by_category(bundled=all_bundled)
+            self._counts["skills_catalog_total"] = sum(int(g.get("count") or 0) for g in groups)
         except Exception:
+            groups = []
             self._counts["skills_catalog_total"] = (
                 len(core_all) + len(all_bundled) + int(self._counts["skills_learned_total"])
             )
@@ -574,9 +589,8 @@ class LearningCenterBridge(QObject):
                 ),
             })
         self._bundled_skills = bundled_out
-        self._skills_by_category = self.skills.list_skills_by_category(
-            search_query=self._skill_search_query,
-        )
+        self._skills_by_category = groups if groups and not self._skill_search_query.strip() else (
+            self.skills.list_skills_by_category(search_query=self._skill_search_query, bundled=all_bundled))
 
         envp = self.skills.bundled.env_profile
         is_ver, _, ver_badge = envp.verification_status(["cachyos-kde-wayland"])
@@ -783,7 +797,7 @@ class LearningCenterBridge(QObject):
         self._ensure_hydrated()
         return list(self._recent_lessons)
 
-    @Property("QVariantList", notify=changed)
+    @Property("QVariantList", notify=lessonsChanged)
     def lessons(self) -> list[dict[str, Any]]:
         self._ensure_hydrated()
         return list(self._lessons)
@@ -795,17 +809,17 @@ class LearningCenterBridge(QObject):
                  "check": " · ".join(m.get("verification") or []), "tested": m["verification_badge_tr"]}
                 for m in self.skills.bundled.list_adapted()]
 
-    @Property("QVariantList", notify=changed)
+    @Property("QVariantList", notify=skillsChanged)
     def skillsList(self) -> list[dict[str, Any]]:
         self._ensure_hydrated()
         return list(self._skills)
 
-    @Property("QVariantList", notify=changed)
+    @Property("QVariantList", notify=skillsChanged)
     def bundledSkillsList(self) -> list[dict[str, Any]]:
         self._ensure_hydrated()
         return list(self._bundled_skills)
 
-    @Property("QVariantList", notify=changed)
+    @Property("QVariantList", notify=skillsChanged)
     def learnedSkillsList(self) -> list[dict[str, Any]]:
         self._ensure_hydrated()
         return list(self._learned_skills)
@@ -920,7 +934,7 @@ class LearningCenterBridge(QObject):
         self._ensure_hydrated()
         return dict(self._learning_trend_summary)
 
-    @Property("QVariantList", notify=changed)
+    @Property("QVariantList", notify=skillsChanged)
     def skillsByCategory(self) -> list[dict[str, Any]]:
         self._ensure_hydrated()
         return list(self._skills_by_category)

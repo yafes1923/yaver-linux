@@ -690,12 +690,13 @@ class SkillCompiler:
         *,
         only_active: bool = False,
         search_query: str = "",
+        bundled: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         """Group mandatory core + bundled + learned skills into the 6 plain-Turkish user categories."""
         sq = str(search_query or "").strip().casefold()
         all_items: list[dict[str, Any]] = []
         all_items.extend(self.list_core_skills())
-        all_items.extend(self.list_bundled_skills(only_active=only_active))
+        all_items.extend(self.list_bundled_skills(only_active=only_active) if bundled is None else bundled)
         all_items.extend(self.list_skills(only_active=only_active, include_bundled=False))
 
         buckets: dict[str, list[dict[str, Any]]] = {k: [] for k, _ in USER_SKILL_CATEGORIES}
