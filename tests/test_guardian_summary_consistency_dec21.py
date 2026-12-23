@@ -4,12 +4,11 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
-from pathlib import Path
 
+from tests.health_security_qml import page_source
 from tests.test_muhafiz_cve_and_report_dec20 import InspectReportSixBlocksAndInvestigationTests as _Seed
 from yaver_linux.agent.guardian_alerts import build_vulnerability_plain_card
 
-QML = Path(__file__).resolve().parents[1] / "src" / "yaver_linux" / "ui" / "HealthSecurityPage.qml"
 
 
 class UnknownSeverityTest(unittest.TestCase):
@@ -59,7 +58,7 @@ class DashboardConsistencyTest(unittest.TestCase):
             self.assertNotEqual(vc.get("status_tr"), "Temiz")
 
     def test_qml_hides_agent_hint_and_uses_badges(self) -> None:
-        src = QML.read_text(encoding="utf-8")
+        src = page_source()
         self.assertNotIn("reportManifest.hint_tr", src)
         self.assertIn("badge_tr", src)
         self.assertIn("facts_tr", src)

@@ -8,6 +8,7 @@ import tempfile
 import types
 import unittest
 
+from tests.health_security_qml import PARTS, page_source
 from yaver_linux.agent.authorization import AuthorizationEngine, AuthorizationRequest, Mode
 from yaver_linux.agent.clipboard import (
     clipboard_refusal,
@@ -221,13 +222,14 @@ class MuhafizV2AndCoverageTests(unittest.TestCase):
                 g.close()
 
             qml_path = Path(__file__).resolve().parents[1] / "src" / "yaver_linux" / "ui" / "HealthSecurityPage.qml"
-            qml_text = qml_path.read_text(encoding="utf-8")
+            qml_text = page_source()
             self.assertIn("extendedCoverageCard", qml_text)
             for label in ("Denetlendi", "Açık kayıt", "Yeni sürüm", "Doğrulanamadı"):
                 self.assertIn(label, qml_text)
             engine = QQmlEngine()
-            comp = QQmlComponent(engine, QUrl.fromLocalFile(str(qml_path)))
-            self.assertEqual(comp.status(), QQmlComponent.Status.Ready, comp.errorString())
+            for part in PARTS:
+                comp = QQmlComponent(engine, QUrl.fromLocalFile(str(qml_path.with_name(part))))
+                self.assertEqual(comp.status(), QQmlComponent.Status.Ready, comp.errorString())
 
 
 if __name__ == "__main__":

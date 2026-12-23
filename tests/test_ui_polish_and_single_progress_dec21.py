@@ -22,6 +22,8 @@ import subprocess
 import sys
 import unittest
 
+from tests.health_security_qml import PARTS
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 UI_DIR = REPO_ROOT / "src" / "yaver_linux" / "ui"
 
@@ -56,7 +58,7 @@ ui_dir = Path({str(UI_DIR)!r})
 comp_engine = QQmlEngine()
 comp_engine.addImportPath(str(ui_dir))
 for name in (
-    "HealthSecurityPage.qml",
+    *{PARTS!r},
     "ChatPanel.qml",
     "TaskProgressStrip.qml",
     "WeatherCard.qml",

@@ -213,6 +213,7 @@ Window {{
     width: 1280; height: 860; visible: true
     HealthSecurityPage {{
         id: page
+        objectName: "sectionHost"
         anchors.fill: parent
         scope: "security"
     }}
@@ -223,6 +224,12 @@ assert engine.rootObjects(), f"QML failed to load: {{warnings}}"
 win = engine.rootObjects()[0]
 for _ in range(10):
     app.processEvents()
+# Sections are built when first opened: visit settings and history, then return to the overview.
+page = win.findChild(QObject, "sectionHost")
+assert win.findChild(QObject, "guardianRollbackFeedsBtn") is None, "Unopened section was built at start"
+for tab in (3, 4, 0):
+    page.setProperty("tab", tab)
+    for _ in range(5): app.processEvents()
 
 # Check required Overview controls exist and duplicated bottom cards do NOT exist
 hero = win.findChild(QObject, "securityStatusCard")

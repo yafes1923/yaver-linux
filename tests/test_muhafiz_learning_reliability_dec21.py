@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 from PySide6.QtCore import QCoreApplication, QObject, Property, Signal, Slot, QUrl
 
+from tests.health_security_qml import PARTS, page_source
 from yaver_linux import automation_bridge as ab
 from yaver_linux import desktop_notifications as dn
 from yaver_linux.agent.continuation import (
@@ -244,7 +245,7 @@ class MuhafizNotificationsAndBridgeTests(unittest.TestCase):
 
     def test_health_security_qml_wires_follow_security_update_and_focus_highlight(self) -> None:
         qml_path = Path(__file__).resolve().parents[1] / "src" / "yaver_linux" / "ui" / "HealthSecurityPage.qml"
-        src = qml_path.read_text(encoding="utf-8")
+        src = page_source()
         # Verify real followSecurityUpdate wiring and focusIssueKey highlighting in VulnerabilityPlainCard
         self.assertIn("backend.automation.followSecurityUpdate(vCard.rawPkgName, vCard.cardKey)", src)
         self.assertIn("vCard.isWaitFollowAction", src)
@@ -260,8 +261,9 @@ class MuhafizNotificationsAndBridgeTests(unittest.TestCase):
         from PySide6.QtQml import QQmlComponent, QQmlEngine
         _ensure_qapp()
         engine = QQmlEngine()
-        comp = QQmlComponent(engine, QUrl.fromLocalFile(str(qml_path)))
-        self.assertFalse(comp.isError(), f"QML compile errors: {[e.toString() for e in comp.errors()]}")
+        for part in PARTS:
+            comp = QQmlComponent(engine, QUrl.fromLocalFile(str(qml_path.with_name(part))))
+            self.assertFalse(comp.isError(), f"{part} compile errors: {[e.toString() for e in comp.errors()]}")
 
 
 class TaskReliabilityTests(unittest.TestCase):
