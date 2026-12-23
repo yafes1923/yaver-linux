@@ -554,7 +554,7 @@ Item {
             // Animation timer — strictly pauses when page is hidden or window minimized/inactive
             Timer {
                 id: orbTimer
-                interval: (backend && backend.animationQuality === 0) ? 66 : 33
+                interval: !backend ? 33 : backend.animationQuality === 0 ? 66 : backend.animationQuality === 2 ? 16 : 33
                 running: yaverPage.animate && yaverPage.visible && Qt.application.state === Qt.ApplicationActive
                 repeat: true
                 onTriggered: {
@@ -565,7 +565,7 @@ Item {
                              : (yaverPage.assistantState === "listening") ? 0.008
                              : (yaverPage.assistantState === "muted") ? 0.0035
                              : 0.0065
-                    if (orbTimer.interval > 40) step *= 2.0
+                    step *= orbTimer.interval / 33  // the same speed at every frame rate
                     orbStage.phase += step
                     if (orbCanvas.visible) orbCanvas.requestPaint()
                 }
