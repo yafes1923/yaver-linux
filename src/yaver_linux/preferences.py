@@ -10,7 +10,7 @@ from .providers.free_api import normalize_service
 from .providers.fallback import DEFAULT_FALLBACK_ORDER, normalize_fallback_order
 from .workload_state import PROFILES, suggested_profile
 
-DEFAULTS = {'selectedMode':'Sadece Öneri','selectedModel':'','chatProvider':'codex','acpModel':'','acpAutoConnect':True,'codexEffort':'','acpEffort':'','openaiApiEffort':'','manualDisconnect':{},'accountLabels':{},'accountProfiles':{},'autoFallbackEnabled':False,'autoFallbackOrder':list(DEFAULT_FALLBACK_ORDER),'autoFallbackAllowPaidApi':False,'freeQuotaSaverEnabled':False,'openaiApiConfigured':False,'openaiApiService':'openai','openrouterFreeConfigured':False,'openrouterFreeModel':'','openaiApiAutoConnect':True,'openaiApiModel':'','openaiApiBudgetUsd':4.84,'theme':'obsidian','rememberSession': False, 'autoConnect': False, 'sttModel': '', 'ttsModel': '',
+DEFAULTS = {'selectedMode':'Sadece Öneri','selectedModel':'','chatProvider':'codex','acpModel':'','acpAutoConnect':True,'codexEffort':'','acpEffort':'','openaiApiEffort':'','manualDisconnect':{},'accountLabels':{},'accountProfiles':{},'autoFallbackEnabled':False,'autoFallbackOrder':list(DEFAULT_FALLBACK_ORDER),'autoFallbackAllowPaidApi':False,'freeQuotaSaverEnabled':False,'openaiApiConfigured':False,'openaiApiService':'openai','openrouterFreeConfigured':False,'openrouterFreeModel':'','openaiApiAutoConnect':True,'openaiApiModel':'','openaiApiBudgetUsd':4.84,'theme':'obsidian','themeFollowsSystem':False,'rememberSession': False, 'autoConnect': False, 'sttModel': '', 'ttsModel': '',
             'ttsEngine': 'pocket', 'pocketPython': '', 'setupCompleted': False,
             'pocketModel': '', 'pocketVoice': 'male_1',
             'chirp3Voice': 'tr-TR-Chirp3-HD-Charon', 'chirp3ApiConfigured': False,

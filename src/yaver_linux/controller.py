@@ -364,6 +364,9 @@ class Controller(QObject):
         self._video_player = None
         self._runtime_dir = runtime
         self._memory_directory = memory_directory
+        from PySide6.QtGui import QGuiApplication
+        if isinstance(QGuiApplication.instance(), QGuiApplication):
+            QGuiApplication.styleHints().colorSchemeChanged.connect(self._system_scheme_changed)
         self._game_mode_status_cache = {
             'mode': 'normal', 'active': False, 'cooldown_active': False, 'defer_heavy': False,
             'status_label_tr': 'Normal Mod', 'status_detail_tr': '', 'detected_game_display': '',
@@ -7039,12 +7042,44 @@ class Controller(QObject):
 
     @Property(str, notify=preferencesChanged)
     def themeName(self):
-        return self.preferences.values.get('theme', 'obsidian')
+        chosen = self.preferences.values.get('theme', 'obsidian')
+        if not self.themeFollowsSystem:
+            return chosen
+        scheme = self._system_color_scheme()
+        if scheme == Qt.ColorScheme.Light:
+            return 'sandstone'
+        return 'obsidian' if scheme == Qt.ColorScheme.Dark and chosen == 'sandstone' else chosen
+
+    @staticmethod
+    def _system_color_scheme():
+        from PySide6.QtGui import QGuiApplication
+        return QGuiApplication.styleHints().colorScheme() if isinstance(QGuiApplication.instance(), QGuiApplication) else Qt.ColorScheme.Unknown
+
+    @Property(bool, notify=preferencesChanged)
+    def themeFollowsSystem(self):
+        return bool(self.preferences.values.get('themeFollowsSystem', False))
+
+    @Slot(bool)
+    def setThemeFollowsSystem(self, value):
+        """Light on a light desktop; on a dark one the dark theme chosen last. A theme picked by hand ends it."""
+        if bool(value) != self.themeFollowsSystem:
+            self.preferences.set(themeFollowsSystem=bool(value))
+            self._theme_may_have_changed()
+            self._record('ayar', f"Sistemin açık/koyu düzenini izleme {'açıldı' if value else 'kapatıldı'}")
+
+    def _theme_may_have_changed(self, *_):
+        self.preferencesChanged.emit()
+        self.messagesChanged.emit()
+
+    @Slot()
+    def _system_scheme_changed(self, *_):
+        if self.themeFollowsSystem:
+            self._theme_may_have_changed()
 
     @Slot(str)
     def setThemeName(self, value):
-        if value in ('obsidian', 'classic_blue', 'sandstone') and value != self.themeName:
-            self.preferences.set(theme=value)
+        if value in ('obsidian', 'classic_blue', 'sandstone') and (value != self.themeName or self.themeFollowsSystem):
+            self.preferences.set(theme=value, themeFollowsSystem=False)
             self.preferencesChanged.emit()
             self.messagesChanged.emit()
             self._record('ayar', f'Tema değiştirildi: {value}')

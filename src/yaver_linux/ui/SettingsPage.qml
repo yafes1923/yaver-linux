@@ -1308,9 +1308,10 @@ Rectangle {
                                 onActivated: backend.setThemeName(currentIndex === 1 ? "classic_blue" : currentIndex === 2 ? "sandstone" : "obsidian")
                                 Connections {
                                     target: backend
-                                    function onPreferencesChanged() { themeSelector.syncTheme() }
+                                    function onPreferencesChanged() { themeSelector.syncTheme(); followsSystem.checked = backend.themeFollowsSystem }
                                 }
                             }
+                            UiCheck { id: followsSystem; objectName: "themeFollowsSystem"; text: "Masaüstünün açık/koyu düzenini izle"; checked: backend.themeFollowsSystem; onToggled: backend.setThemeFollowsSystem(checked) }
                             Text {
                                 Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 12
                                 text: "Tema değişikliği yeniden başlatma gerekmeden anında tüm menülere, sohbet kartlarına ve ayarlara uygulanır."
