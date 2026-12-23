@@ -1082,13 +1082,12 @@ def read_listening_ports(*, resolve_owners: bool = True) -> list[dict[str, Any]]
     return listeners
 
 
-def read_ssd_io_stat() -> dict[str, Any]:
-    """Read unprivileged kernel block I/O counters from `/sys/block/nvme*/stat` for latency deltas."""
+def read_ssd_io_stat(block: Path = Path("/sys/block")) -> dict[str, Any]:
+    """Read unprivileged kernel block I/O counters of the NVMe, SATA or eMMC disk for latency deltas."""
     out: dict[str, Any] = {"available": False, "device": "", "reads": 0, "read_ms": 0, "writes": 0, "write_ms": 0}
-    block = Path("/sys/block")
     if not block.is_dir():
         return out
-    cands = sorted(block.glob("nvme*n*")) or sorted(block.glob("sd[a-z]"))
+    cands = sorted(block.glob("nvme*n*")) or sorted(block.glob("sd[a-z]")) or sorted(block.glob("mmcblk[0-9]"))
     for dev in cands:
         st_p = dev / "stat"
         if not st_p.is_file():
@@ -4669,7 +4668,8 @@ class GuardianService:
 
         # 8. SSD I/O latency & Thermal Trend (rolling baseline delta)
         ssd_lat = snap.get("ssd_latency_ms")
-        if isinstance(ssd_lat, (int, float)) and ssd_lat >= thr["ssd_io_latency_warn_ms"] and not heavy_wl:
+        slower_kind = str((snap.get("ssd_io") or {}).get("device") or "").startswith("mmcblk")  # eMMC: shown, but these limits are for an SSD
+        if isinstance(ssd_lat, (int, float)) and not slower_kind and ssd_lat >= thr["ssd_io_latency_warn_ms"] and not heavy_wl:
             sev = "critical" if ssd_lat >= thr["ssd_io_latency_crit_ms"] else "high"
             add(
                 "ssd_io_latency", sev, "SSD / NVMe G/Ç Gecikmesi",
@@ -5001,7 +5001,7 @@ class GuardianService:
                 else (f"%{disk_pct:.1f} dolu" if isinstance(disk_pct, (int, float)) else "ölçülemedi")
             )},
             {"label": "NVMe sıcaklık", "value": f"{temps['nvme_c']:.1f} °C" if temps.get("nvme_c") is not None else (f"{m_ssd['temperature_c']:.1f} °C" if isinstance(m_ssd.get("temperature_c"), (int, float)) else "ölçülemedi")},
-            {"label": "G/Ç gecikmesi", "value": f"{snap['ssd_latency_ms']:.2f} ms" if snap.get("ssd_latency_ms") is not None else ("aralıkta G/Ç yok" if snap.get("ssd_latency_state") == "no_io" else "sonraki ölçümde hesaplanır")},
+            {"label": "G/Ç gecikmesi", "value": f"{snap['ssd_latency_ms']:.2f} ms" if snap.get("ssd_latency_ms") is not None else ("aralıkta G/Ç yok" if snap.get("ssd_latency_state") == "no_io" else "bu disk bildirmiyor" if snap.get("ssd_latency_state") == "unavailable" else "sonraki ölçümde hesaplanır")},
         ]
         if no_smart:
             unknown = "Bu disk türü bildirmez"
