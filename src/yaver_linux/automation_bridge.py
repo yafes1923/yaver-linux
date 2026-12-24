@@ -1594,8 +1594,9 @@ class AutomationBridge(QObject):
         self.refresh()
 
     @Slot(str)
-    def dismissAllGuardianIssues(self, domain: str) -> None:
-        res = self._guardian.dismiss_all_issues(str(domain or "security"))
+    @Slot(str, "QVariantList")
+    def dismissAllGuardianIssues(self, domain: str, confirmed_critical: Any = ()) -> None:
+        res = self._guardian.dismiss_all_issues(str(domain or "security"), [str(k) for k in confirmed_critical or ()])
         self._status_message = str(res.get("summary_tr") or "")
         self.refresh()
 

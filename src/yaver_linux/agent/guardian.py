@@ -36,7 +36,7 @@ import threading
 import time
 import urllib.request
 import uuid
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 from zoneinfo import ZoneInfo
 
 import psutil
@@ -7880,19 +7880,28 @@ class GuardianService:
                 pass
         return {"ok": changed, "summary_tr": "Uyarı kapatıldı (kalıcı izin verilmedi)." if changed else "Aktif uyarı bulunamadı."}
 
-    def dismiss_all_issues(self, domain: str) -> dict[str, Any]:
+    def dismiss_all_issues(self, domain: str, confirmed_critical: Iterable[str] = ()) -> dict[str, Any]:
         """Close every active alert of one domain ("security" / "health") without granting any permission,
-        deleting files or marking anything safe. Each closed alert re-opens on its own if it worsens."""
+        deleting files or marking anything safe. Each closed alert re-opens on its own if it worsens.
+
+        Critical alerts need the user's explicit confirmation: `confirmed_critical` holds the keys the user was shown.
+        Without it nothing is closed while one is active; one that appeared after the question stays open."""
         dom = "health" if str(domain or "") == "health" else "security"
-        keys = [i["key"] for i in self.list_issues("active", limit=1000) if i.get("domain") == dom]
+        confirmed = {str(k) for k in confirmed_critical}
+        active = [i for i in self.list_issues("active", limit=1000) if i.get("domain") == dom]
+        waiting = [i["key"] for i in active if i.get("critical_alert") and i["key"] not in confirmed]
+        if waiting and not confirmed:
+            return {"ok": False, "count": 0, "needs_confirmation": True, "critical_keys": waiting,
+                    "summary_tr": f"{len(waiting)} kritik uyarı var; onayınız olmadan hiçbir kayıt kapatılmadı."}
+        closing = [(i["key"], i["severity"]) for i in active if i["key"] not in waiting]
         now_iso = _now_utc_iso()
         count = 0
         with self._lock, self._connect() as conn:
-            for key in keys:
+            for key, severity in closing:
                 cur = conn.execute(
                     "UPDATE guardian_issues SET status='acknowledged', acknowledged_at=?, acknowledged_severity=severity, "
-                    "resolution_tr='Kullanıcı uyarıyı izin vermeden kapattı.' WHERE key=? AND status='active'",
-                    (now_iso, key),
+                    "resolution_tr='Kullanıcı uyarıyı izin vermeden kapattı.' WHERE key=? AND status='active' AND severity=?",
+                    (now_iso, key, severity),
                 )
                 count += cur.rowcount
             conn.commit()
@@ -7904,9 +7913,10 @@ class GuardianService:
             except Exception:
                 pass
         label = "uyarı" if dom == "security" else "sorun kaydı"
-        return {"ok": count > 0, "count": count,
+        left = f" Onaydan sonra gelen {len(waiting)} kritik uyarı açık bırakıldı." if waiting else ""
+        return {"ok": count > 0, "count": count, "needs_confirmation": bool(waiting), "critical_keys": waiting,
                 "summary_tr": (f"{count} {label} kapatıldı (izin verilmedi, dosya silinmedi)." if count
-                               else "Kapatılacak aktif kayıt yok.")}
+                               else "Kapatılacak aktif kayıt yok.") + left}
 
     def block_issue(self, key: str) -> dict[str, Any]:
         """Execute a genuinely supported blocking action (terminate user-owned suspicious PID or quarantine autostart)."""

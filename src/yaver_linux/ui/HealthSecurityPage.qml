@@ -288,6 +288,18 @@ Item {
         if (st === "unverified") return theme.muted
         return theme.muted
     }
+    // Critical alerts are never closed in bulk without a confirmation; the keys are the ones the dialog names.
+    property var pendingDismissAll: ({ domain: "security", critical: [], total: 0 })
+    function requestDismissAll(domain) {
+        var active = root.byDomain(root.activeIssues, domain)
+        var critical = active.filter(function(i) { return Boolean(i.critical_alert) })
+        if (critical.length === 0) {
+            backend.automation.dismissAllGuardianIssues(domain)
+            return
+        }
+        root.pendingDismissAll = { domain: domain, critical: critical, total: active.length }
+        dismissCriticalDialog.open()
+    }
     function issueTier(issue) {
         if (!issue) return "unverified"
         if (issue.false_positive) return "unverified"
@@ -720,6 +732,34 @@ Item {
             width: parent.width
             active: false
             source: "HsCardDetail.qml"
+        }
+    }
+
+    // ---- EXPLICIT CONFIRMATION BEFORE CRITICAL ALERTS ARE CLOSED IN BULK ----
+    UiDialog {
+        id: dismissCriticalDialog
+        objectName: "dismissCriticalDialog"
+        anchors.centerIn: Overlay.overlay
+        preferredWidth: 500
+        glyph: "alert"
+        tone: "error"
+        destructive: true
+        hasActions: true
+        confirmText: "Kritikler dahil kaldır"
+        title: root.pendingDismissAll.critical.length + " kritik uyarı da kapatılacak"
+        onAccepted: backend.automation.dismissAllGuardianIssues(
+            root.pendingDismissAll.domain, root.pendingDismissAll.critical.map(function(i) { return String(i.key) }))
+        contentItem: Text {
+            objectName: "dismissCriticalText"
+            wrapMode: Text.WordWrap; textFormat: Text.PlainText
+            color: theme.textSecondary; font.pixelSize: 13
+            text: {
+                var critical = root.pendingDismissAll.critical
+                var names = critical.slice(0, 5).map(function(i) { return "• " + String(i.short_title || i.title_tr || "Kritik uyarı") })
+                if (critical.length > 5) names.push("• ve " + (critical.length - 5) + " kritik uyarı daha")
+                return "Bu sekmedeki " + root.pendingDismissAll.total + " uyarının tümü kapatılacak. Kritik olanlar:\n\n" + names.join("\n")
+                    + "\n\nKapatmak sorunu gidermez: dosya silinmez, karantinaya alınmaz ve izin verilmez."
+            }
         }
     }
 

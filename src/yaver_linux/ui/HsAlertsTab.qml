@@ -20,8 +20,8 @@ UiScrollView {
             visible: root.byDomain(root.activeIssues, "security").length > 1
             enabled: !backend.automation.busy
             text: "Tümünü kaldır (" + root.byDomain(root.activeIssues, "security").length + ")"
-            hint: "Yalnızca bu sekmedeki uyarıları kapatır. Dosya silmez, programa izin vermez; kötüleşen veya yeni olaylar yeniden gösterilir."
-            onClicked: backend.automation.dismissAllGuardianIssues("security")
+            hint: "Yalnızca bu sekmedeki uyarıları kapatır; kritik uyarı varsa önce onay ister. Dosya silmez, programa izin vermez; kötüleşen veya yeni olaylar yeniden gösterilir."
+            onClicked: root.requestDismissAll("security")
         }
         Repeater {
             model: root.byDomain(root.activeIssues, "security")

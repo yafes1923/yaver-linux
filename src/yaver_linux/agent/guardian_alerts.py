@@ -1619,6 +1619,11 @@ def enrich_issue_for_ui(issue: dict[str, Any]) -> dict[str, Any]:
             (("Kesin tehdit" if confirmed else "Şüpheli olay") if domain == "security" else str(out.get("severity_tr") or ""))
         ),
     })
+    # "Tümünü kaldır" closes these only after an explicit confirmation: critical by severity or shown as critical.
+    out["critical_alert"] = bool(
+        str(out.get("status") or "active") == "active" and not out.get("false_positive")
+        and (sev == "critical" or tier == "critical")
+    )
     sc_issue = build_issue_simple_card(issue, enriched=out, info=info)
     out["simple_card"] = sc_issue
     out["severity_label"] = sc_issue.get("severity_label") or ""
