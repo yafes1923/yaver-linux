@@ -5,10 +5,9 @@ import QtQuick.Dialogs
 // Part of HealthSecurityPage; "root" and "theme" are that page's.
 UiScrollView {
     id: scanTabScroll
-    FolderDialog {
+    FolderPicker {
         id: scanFolderDialog
         title: "Taranacak klasörü seçin"
-        acceptLabel: "Seç"; rejectLabel: "Vazgeç"
         onAccepted: customScanInput.text = backend.automation.localPathFromUrl(selectedFolder.toString())
     }
     FileDialog {
@@ -29,6 +28,9 @@ UiScrollView {
             implicitHeight: scanCenterCol.implicitHeight + 28
             ColumnLayout {
                 id: scanCenterCol
+                readonly property var sigs: root.enginesStatus.signatures || root.feedState.signatures || ({})
+                readonly property int known: Number(sigs.total_signatures || sigs.malware_signatures || 0)
+                readonly property bool narrow: known > 0 && known < 1000
                 anchors { left: parent.left; right: parent.right; top: parent.top; margins: 14 }
                 spacing: 10
                 RowLayout {
@@ -41,12 +43,18 @@ UiScrollView {
                         Text {
                             objectName: "guardianEnginesSummaryText"
                             Layout.fillWidth: true
-                            readonly property var sigs: root.enginesStatus.signatures || root.feedState.signatures || ({})
-                            readonly property int total: Number(sigs.total_signatures || sigs.malware_signatures || 0)
+                            readonly property int total: scanCenterCol.known
                             text: (root.enginesStatus.active_engines_tr || "Yerleşik Muhafız")
                                 + (total > 0 ? " · " + root.fmtCount(total) + " imza" : "")
                                 + (root.feedState.last_success_tr && root.feedState.last_success_tr !== "—" ? " · güncellendi " + root.feedState.last_success_tr : " · imzalar henüz indirilmedi")
                             color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap
+                        }
+                        Text {
+                            objectName: "guardianNarrowScanNote"
+                            Layout.fillWidth: true
+                            visible: scanCenterCol.narrow
+                            text: "Tarama kapsamı çok dar: yalnız birkaç yerleşik kural var, yaygın zararlıların çoğu tanınmaz. Genel Bakış’taki “Güvenlik veritabanını güncelle” kapsamı genişletir; tam bir virüs taraması için ClamAV kurulu olmalıdır."
+                            color: theme.warning; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                         }
                         Text {
                             objectName: "guardianScanPrivacyNote"
@@ -168,7 +176,7 @@ UiScrollView {
                     Text {
                         objectName: "guardianScanResultTitle"
                         text: root.lastFileScan.cancelled ? "Tarama durduruldu"
-                            : (scanResCol.hits > 0 ? (scanResCol.hits + " bulgu") : "Tehdit bulunamadı")
+                            : (scanResCol.hits > 0 ? (scanResCol.hits + " bulgu") : (scanCenterCol.narrow ? "Bilinen kurallarla eşleşen dosya yok" : "Tehdit bulunamadı"))
                         color: theme.text; font.pixelSize: 18; font.weight: Font.DemiBold
                     }
                 }

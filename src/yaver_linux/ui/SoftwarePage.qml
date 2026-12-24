@@ -132,8 +132,8 @@ UiScrollView {
                 rows: [
                     { label: "Önyükleyici", value: page.value(page.s.bootloader), highlight: page.s.bootloader === "Limine" },
                     { label: "Kök (/) dosya sistemi", value: page.value(page.s.rootFilesystem) },
-                    { label: "/boot dosya sistemi", value: page.value(page.s.bootFilesystem) },
-                    { label: "Snapshot aracı", value: page.value(page.s.snapshotTool) },
+                    { label: (page.s.bootMount || "/boot") + " dosya sistemi", value: page.s.bootMount ? page.value(page.s.bootFilesystem) : "Ayrı önyükleme bölümü görünmüyor" },
+                    { label: "Snapshot aracı", value: page.s.snapshotTool === "Doğrulanamadı" ? "Snapper veya Timeshift kurulu değil" : page.value(page.s.snapshotTool) },
                     { label: "Paket yöneticisi", value: page.value(page.s.packageManager) }
                 ]
             }

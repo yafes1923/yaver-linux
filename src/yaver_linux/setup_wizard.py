@@ -408,7 +408,8 @@ def detect_system_hardware() -> dict[str, Any]:
     except Exception:
         ram_gib = 0.0
     try:
-        root_usage = psutil.disk_usage("/")
+        from .telemetry import system_root
+        root_usage = psutil.disk_usage(system_root())
         free_gib = round(root_usage.free / (1024 ** 3), 1)
         total_gib = round(root_usage.total / (1024 ** 3), 1)
     except OSError:

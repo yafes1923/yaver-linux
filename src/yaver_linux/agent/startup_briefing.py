@@ -264,7 +264,7 @@ def read_pending_updates(
         "sample_packages": [],
         "source": "",
     }
-    lines: list[str] | None = None
+    lines: list[Any] | None = None
     if raw_lines_override is not None:
         lines = [str(ln).strip() for ln in raw_lines_override if str(ln).strip()]
         out["available"] = True
@@ -278,16 +278,19 @@ def read_pending_updates(
             cmd = ["pacman", "-Qu"]
             out["source"] = "pacman -Qu"
         else:
-            return out
+            from .guardian import _query_pending_updates
+            lines = _query_pending_updates()  # apt; None: no answer
+            out["available"], out["source"] = lines is not None, "apt" if lines is not None else ""
 
-        try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
-            no_update_code = 2 if out["source"] == "checkupdates" else 1
-            if r.returncode == 0 or (r.returncode == no_update_code and not r.stderr.strip()):
-                lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
-                out["available"] = True
-        except Exception:
-            return out
+        if cmd is not None:
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+                no_update_code = 2 if out["source"] == "checkupdates" else 1
+                if r.returncode == 0 or (r.returncode == no_update_code and not r.stderr.strip()):
+                    lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+                    out["available"] = True
+            except Exception:
+                return out
 
     if lines is None:
         return out
@@ -296,7 +299,7 @@ def read_pending_updates(
     sec_pkgs: list[str] = []
     samples: list[str] = []
     for ln in lines:
-        pkg = ln.split()[0]
+        pkg = ln["name"] if isinstance(ln, dict) else ln.split()[0]
         if len(samples) < 6:
             samples.append(pkg)
         low = pkg.lower()
@@ -725,7 +728,8 @@ def collect_system_vitals() -> dict[str, Any]:
         pass
 
     try:
-        du = shutil.disk_usage("/")
+        from ..telemetry import system_root
+        du = shutil.disk_usage(system_root())
         if du.total > 0:
             vitals["disk_root_pct"] = round((du.used / du.total) * 100.0, 1)
             vitals["disk_root_free_gib"] = round(du.free / (1024 ** 3), 1)

@@ -4,6 +4,7 @@ from datetime import datetime
 import time
 from pathlib import Path
 import math
+import os
 import platform
 import psutil
 from .time_format import TURKEY_TZ
@@ -22,6 +23,25 @@ def read_text(path: Path, default: str = "") -> str:
         return path.read_text().strip()[:120]
     except OSError:
         return default
+
+
+
+def system_root(mounts: Path = Path("/proc/self/mounts")) -> str:
+    """Where the system disk can be measured. "/" may live in memory (live media, stateless roots, a sandbox); /usr is then on the disk."""
+    kinds = {}
+    for line in read_text(mounts, "").splitlines():
+        parts = line.split()
+        if len(parts) > 2:
+            kinds[parts[1]] = parts[2]
+    return "/usr" if kinds.get("/") in ("tmpfs", "ramfs", "rootfs") and kinds.get("/usr") not in (None, "tmpfs", "ramfs") else "/"
+
+
+def shared_gpu_power_gap(sysroot: Path = Path("/sys")) -> str:
+    """Why an integrated GPU shows no watts: Intel counts them (RAPL "uncore"), but the kernel lets only root read the counter."""
+    for zone in (sysroot / "class/powercap").glob("intel-rapl:*"):
+        if read_text(zone / "name", "") == "uncore" and not os.access(zone / "energy_uj", os.R_OK):
+            return "Sayaç yalnız yöneticiye açık"
+    return "Sürücü bu değeri vermiyor"
 
 
 class TelemetryReader:
@@ -222,6 +242,7 @@ class TelemetryReader:
             clock = read_number(card / "gt_act_freq_mhz")
             return {"name": self.gpu_names[str(device)], "usage": usage, "usageKind": "awake", "integrated": True,
                     "usageSource": str(card / "gt/gt0/rc6_residency_ms"), "activeClockMhz": clock if clock else None,
+                    "powerGap": shared_gpu_power_gap(self.sysroot),
                     "vramTotal": None, "vramUsed": None, "source": str(device)}
         return None
 
@@ -279,7 +300,7 @@ class TelemetryReader:
             swap_total, swap_used, swap_percent = swap.total, swap.used, swap.percent
         except OSError:
             swap_total, swap_used, swap_percent = 0, 0, None
-        disk = psutil.disk_usage("/")
+        disk = psutil.disk_usage(system_root())
         temps, fans = self.sensors()
         cpu_temp = self.read_cpu_temp(temps)
         gpu = self.gpu()

@@ -1811,7 +1811,8 @@ class AutomationService:
             elif metric == "ram_percent":
                 observed = float(psutil.virtual_memory().percent)
             elif metric == "disk_percent":
-                observed = float(psutil.disk_usage("/").percent)
+                from ..telemetry import system_root
+                observed = float(psutil.disk_usage(system_root()).percent)
         if observed is None or threshold is None:
             return False, f"Metrik okunamadı: {metric}"
         thr = float(threshold)

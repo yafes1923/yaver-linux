@@ -815,24 +815,22 @@ def detect_active_workload() -> dict[str, Any]:
 
 
 def read_failed_services() -> dict[str, list[str]]:
-    failed = {"system": [], "user": []}
-    if not shutil.which("systemctl"):
-        return failed
-    for scope, cmd in (
-        ("system", ["systemctl", "--failed", "--no-legend", "--no-pager"]),
-        ("user", ["systemctl", "--user", "--failed", "--no-legend", "--no-pager"]),
-    ):
+    """Failed units per scope. "unread" names the scopes systemd did not answer for: no answer is not "none failed"."""
+    failed: dict[str, list[str]] = {"system": [], "user": [], "unread": []}
+    for scope, extra in (("system", []), ("user", ["--user"])):
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=3.0, check=False)
-            if r.returncode == 0:
-                for ln in r.stdout.splitlines():
-                    parts = ln.strip().split()
-                    if parts:
-                        unit = parts[0].lstrip("●").strip()
-                        if unit:
-                            failed[scope].append(unit)
-        except Exception:
-            pass
+            r = subprocess.run(["systemctl", *extra, "--failed", "--plain", "--no-legend", "--no-pager"],
+                               capture_output=True, text=True, timeout=3.0, check=False)
+        except (OSError, subprocess.SubprocessError):
+            failed["unread"].append(scope)
+            continue
+        if r.returncode != 0:
+            failed["unread"].append(scope)
+            continue
+        for ln in r.stdout.splitlines():
+            parts = ln.replace("●", " ").split()  # systemctl marks failed units with a bullet of its own
+            if parts:
+                failed[scope].append(parts[0])
     return failed
 
 
@@ -2165,6 +2163,9 @@ def _apply_package_coverage(
             out["matched"].append(entry)
 
 
+VULN_UNSUPPORTED_TR = "Paket açığı karşılaştırması yalnız Arch tabanlı dağıtımlarda var; bu bilgisayarın paketleri denetlenmedi."
+
+
 def check_arch_package_vulnerabilities(
     cache_path: Path,
     *,
@@ -2211,7 +2212,8 @@ def check_arch_package_vulnerabilities(
         installed = dict(installed_override)
     else:
         if not shutil.which("pacman"):
-            out["note_tr"] = "pacman bulunamadı."
+            out["unsupported"] = True
+            out["note_tr"] = VULN_UNSUPPORTED_TR
             return out
         try:
             r = subprocess.run(["pacman", "-Q"], capture_output=True, text=True, timeout=4.0, check=False)
@@ -2566,57 +2568,58 @@ def _pending_updates_known() -> bool:
         return _PENDING_UPDATES_CACHE[0] > 0.0 and _PENDING_UPDATES_ANSWERED
 
 
+_APT_LISTS = Path("/var/lib/apt/lists")
+
+
+def _query_pending_updates() -> list[dict[str, str]] | None:
+    """Ask the package manager from its local lists (zero network, zero root). None: it gave no answer."""
+    if shutil.which("pacman"):
+        cmd, codes, limit = ["pacman", "-Qu"], (0, 1), 2.5  # 1: nothing to update
+    elif shutil.which("apt") and any(_APT_LISTS.glob("*_Packages*")):  # without the lists apt answers "nothing to update"
+        cmd, codes, limit = ["apt", "list", "--upgradable"], (0,), 20.0
+    else:
+        return None
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=limit, check=False, env={**os.environ, "LC_ALL": "C"})
+    except Exception:
+        return None
+    if r.returncode not in codes:
+        return None
+    rows: list[dict[str, str]] = []
+    for ln in (r.stdout or "").splitlines():
+        if m := re.match(r"^(\S+)\s+(\S+)\s*(?:->|→)\s*(\S+)", ln.strip()):
+            rows.append({"name": m.group(1), "old_version": m.group(2), "new_version": m.group(3)})
+        elif m := re.match(r"^([^/\s]+)/(\S+)\s+(\S+)\s+\S+\s+\[upgradable from: ([^\]]+)\]", ln.strip()):
+            rows.append({"name": m.group(1), "old_version": m.group(4), "new_version": m.group(3), "suite": m.group(2)})
+    return rows
+
+
 def _read_local_pending_updates(*, nonblocking: bool = False, ttl_s: float = 60.0) -> list[dict[str, str]]:
-    """Fast, read-only local `pacman -Qu` reader with 60s TTL cache and non-blocking GUI mode (zero network, zero root)."""
+    """Fast, read-only pending update reader with 60s TTL cache and non-blocking GUI mode (zero network, zero root)."""
     global _PENDING_UPDATES_CACHE, _PENDING_UPDATES_INFLIGHT, _PENDING_UPDATES_ANSWERED
     now = time.monotonic()
+
+    def _store(rows: list[dict[str, str]] | None) -> None:
+        global _PENDING_UPDATES_CACHE, _PENDING_UPDATES_INFLIGHT, _PENDING_UPDATES_ANSWERED
+        with _PENDING_UPDATES_CACHE_LOCK:
+            _PENDING_UPDATES_CACHE = (time.monotonic(), list(rows or []))
+            _PENDING_UPDATES_ANSWERED = rows is not None
+            _PENDING_UPDATES_INFLIGHT = False
+
     with _PENDING_UPDATES_CACHE_LOCK:
         cached_ts, cached_rows = _PENDING_UPDATES_CACHE
         if cached_ts > 0.0 and (now - cached_ts) < ttl_s:
             return list(cached_rows)
         if nonblocking:
-            if not _PENDING_UPDATES_INFLIGHT and shutil.which("pacman"):
+            if not _PENDING_UPDATES_INFLIGHT:
                 _PENDING_UPDATES_INFLIGHT = True
-
-                def _bg_refresh() -> None:
-                    global _PENDING_UPDATES_CACHE, _PENDING_UPDATES_INFLIGHT, _PENDING_UPDATES_ANSWERED
-                    rows_bg: list[dict[str, str]] = []
-                    answered = False
-                    try:
-                        r = subprocess.run(["pacman", "-Qu"], capture_output=True, text=True, timeout=2.5, check=False)
-                        if r.returncode in (0, 1):
-                            answered = True
-                            for ln in (r.stdout or "").splitlines():
-                                m = re.match(r"^(\S+)\s+(\S+)\s*(?:->|→)\s*(\S+)", ln.strip())
-                                if m:
-                                    rows_bg.append({"name": m.group(1), "old_version": m.group(2), "new_version": m.group(3)})
-                    except Exception:
-                        pass
-                    finally:
-                        with _PENDING_UPDATES_CACHE_LOCK:
-                            _PENDING_UPDATES_CACHE = (time.monotonic(), rows_bg)
-                            _PENDING_UPDATES_ANSWERED = answered
-                            _PENDING_UPDATES_INFLIGHT = False
-
-                threading.Thread(target=_bg_refresh, name="yaver-pacman-qu-cache", daemon=True).start()
+                threading.Thread(target=lambda: _store(_query_pending_updates()), name="yaver-pending-updates", daemon=True).start()
             return list(cached_rows)
 
-    if not shutil.which("pacman"):
+    rows = _query_pending_updates()
+    if rows is None:
         return []
-    try:
-        r = subprocess.run(["pacman", "-Qu"], capture_output=True, text=True, timeout=2.5, check=False)
-    except Exception:
-        return []
-    if r.returncode not in (0, 1):
-        return []
-    rows: list[dict[str, str]] = []
-    for ln in (r.stdout or "").splitlines():
-        m = re.match(r"^(\S+)\s+(\S+)\s*(?:->|→)\s*(\S+)", ln.strip())
-        if m:
-            rows.append({"name": m.group(1), "old_version": m.group(2), "new_version": m.group(3)})
-    with _PENDING_UPDATES_CACHE_LOCK:
-        _PENDING_UPDATES_CACHE = (time.monotonic(), list(rows))
-        _PENDING_UPDATES_ANSWERED = True
+    _store(rows)
     return rows
 
 
@@ -2721,6 +2724,7 @@ def classify_pending_security_updates(
         matched_ids: list[str] = []
         matched_sources: list[str] = []
         severity = ""
+        suite = str(raw.get("suite") or "") if isinstance(raw, dict) else ""
 
         # 1. Arch Security Tracker cache check
         for adv in adv_by_pkg.get(name, ()):
@@ -2779,6 +2783,16 @@ def classify_pending_security_updates(
                 f"({', '.join(matched_ids[:3])})."
                 + (" (Yedek çekirdek; şu an çalışmıyor.)" if is_standby_kernel else "")
             )
+        elif suite:  # apt names the archive each update comes from
+            if any(part.endswith("-security") for part in suite.split(",")):
+                cls = "confirmed_security_fix"
+                label_tr = "Dağıtımın güvenlik deposundan gelen düzeltme"
+                reason_tr = f"{old_v} → {new_v} güncellemesi dağıtımın güvenlik deposunda ({suite}) yayımlandı."
+                matched_sources.append("Dağıtım güvenlik deposu")
+            else:
+                cls = "regular_update"
+                label_tr = "Olağan güncelleme"
+                reason_tr = f"Güncelleme {suite} deposundan geliyor; güvenlik deposunda yayımlanmamış."
         elif (
             _SECURITY_SENSITIVE_PKG_RE.match(name)
             or cov_status in ("unverified", "advisories_only", "needs_review")
@@ -3889,7 +3903,8 @@ class GuardianService:
 
     def collect_quick_metrics(self) -> dict[str, float]:
         vm = psutil.virtual_memory()
-        disk = psutil.disk_usage("/")
+        from ..telemetry import system_root
+        disk = psutil.disk_usage(system_root())
         temps = read_sensors_temps()
         psi = read_linux_psi()
         out = {
@@ -3916,7 +3931,8 @@ class GuardianService:
     ) -> dict[str, Any]:
         vm = psutil.virtual_memory()
         swap = psutil.swap_memory()
-        disk = psutil.disk_usage("/")
+        from ..telemetry import system_root
+        disk = psutil.disk_usage(system_root())
         psi = read_linux_psi()
         temps = read_sensors_temps()
         if self._hw_profile_cache is None:
@@ -4855,9 +4871,9 @@ class GuardianService:
             {
                 "area": "Paket Güvenlik Açıkları (Arch/CachyOS)",
                 "domain": "security",
-                "status": "Aktif" if (vulns.get("available") and adv_fresh) else ("Kısmi (Eski Önbellek)" if vulns.get("available") else "Erişilemez/Çevrimdışı"),
+                "status": "Aktif" if (vulns.get("available") and adv_fresh) else ("Kısmi (Eski Önbellek)" if vulns.get("available") else ("Bu dağıtımda yok" if vulns.get("unsupported") else "Erişilemez/Çevrimdışı")),
                 "available": bool(vulns.get("available") and adv_fresh),
-                "detail": vuln_detail,
+                "detail": VULN_UNSUPPORTED_TR if vulns.get("unsupported") else vuln_detail,
             },
             {"area": "Açık ağ portları ve bağlantılar", "domain": "security", "status": "Aktif", "available": "listeners" in snap, "detail": "/proc/net/tcp*, /proc/net/tcp6 ve olağandışı dış port denetimi"},
             {"area": "Başlangıç ve kalıcılık öğeleri", "domain": "security", "status": "Aktif", "available": bool(snap.get("persistence")), "detail": "autostart .desktop, systemd kullanıcı/sistem birimleri; Yaver'in yazdıkları içerik özetiyle ayrılır"},
@@ -5181,17 +5197,24 @@ class GuardianService:
         sys_f = list(fsvc.get("system") or [])
         usr_f = list(fsvc.get("user") or [])
         all_f = sys_f + usr_f
-        svc_st, svc_lbl = _card_state(svc_issues, measured=True)
+        svc_unread = list(fsvc.get("unread") or []) if fsvc else ["system", "user"]
+        svc_read = len(svc_unread) < 2
+        svc_st, svc_lbl = _card_state(svc_issues, measured=svc_read, partial=bool(svc_unread))
+        if all_f and svc_st in ("ok", "partial"):
+            svc_st, svc_lbl = "attention", f"{len(all_f)} hatalı"
+
+        def _unit_row(scope: str, units: list[str]) -> str:
+            return "ölçülemedi (systemd yanıt vermedi)" if scope in svc_unread else (", ".join(units[:5]) if units else "yok")
         svc_card = {
             "id": "services", "title": "Sistem Servisleri", "icon": "server",
-            "status": svc_st, "status_tr": svc_lbl if svc_issues else "Çalışıyor",
-            "measured": True,
-            "headline": "Tümü çalışıyor" if not all_f else f"{len(all_f)} hatalı",
-            "subtitle": "Başarısız arka plan servisi yok" if not all_f else f"Hatalı: {', '.join(all_f[:2])}",
+            "status": svc_st, "status_tr": "Çalışıyor" if svc_st == "ok" else svc_lbl,
+            "measured": svc_read,
+            "headline": f"{len(all_f)} hatalı" if all_f else ("Tümü çalışıyor" if not svc_unread else ("Kısmen ölçüldü" if svc_read else "Ölçülemedi")),
+            "subtitle": f"Hatalı: {', '.join(all_f[:2])}" if all_f else ("Başarısız arka plan servisi yok" if not svc_unread else "Servis yöneticisine (systemd) ulaşılamadı"),
             "summary_tr": "Başlatılamayan veya çöken sistem ve kullanıcı servislerinin denetimi.",
             "details": [
-                {"label": "Hatalı sistem birimi", "value": ", ".join(sys_f[:5]) if sys_f else "yok"},
-                {"label": "Hatalı kullanıcı birimi", "value": ", ".join(usr_f[:5]) if usr_f else "yok"},
+                {"label": "Hatalı sistem birimi", "value": _unit_row("system", sys_f)},
+                {"label": "Hatalı kullanıcı birimi", "value": _unit_row("user", usr_f)},
             ],
             "issue_count": len(svc_issues),
             "issue_keys": [str(i.get("key") or "") for i in svc_issues],
@@ -5416,11 +5439,11 @@ class GuardianService:
             "headline": (
                 f"{total_vuln_n} doğrulanmış açık" + (f" ({kev_matched} KEV)" if kev_matched else "")
                 if total_vuln_n else "Bilinen açık kaydı yok"
-            ) if vuln_avail else "Ölçülemedi",
+            ) if vuln_avail else ("Bu dağıtımda denetlenemiyor" if vulns.get("unsupported") else "Ölçülemedi"),
             "subtitle": ((f"{audited_n} paket denetlendi · {untracked_n + ext_unv_n} {unseen_tr}"
                           + (f" ({untracked_n} paket + {ext_unv_n} bileşen)" if ext_unv_n else "")
                           + (" (çekirdek dâhil)" if kernels else "")) if (untracked_n or ext_unv_n)
-                         else f"{vulns.get('installed_count', 0)} paket tarandı") if vuln_avail else "Duyuru kaynağına ulaşılamadı",
+                         else f"{vulns.get('installed_count', 0)} paket tarandı") if vuln_avail else ("Karşılaştırma yalnız Arch paketleri için var" if vulns.get("unsupported") else "Duyuru kaynağına ulaşılamadı"),
             "summary_tr": "Paketler Arch, kernel.org, OSV, üretici duyuruları ve CISA KEV kayıtlarıyla karşılaştırılır.",
             "details": [
                 {"label": "Eşleşen zafiyetli paket", "value": str(len(vuln_matched)) if vuln_avail else "ölçülemedi"},
@@ -6382,7 +6405,8 @@ class GuardianService:
             return self.run_scan(manual=False, include_vulnerabilities=False, allow_network=False)
         vm = psutil.virtual_memory()
         swap = psutil.swap_memory()
-        disk = psutil.disk_usage("/")
+        from ..telemetry import system_root
+        disk = psutil.disk_usage(system_root())
         psi = read_linux_psi()
         temps = read_sensors_temps()
         ssd_io = read_ssd_io_stat()
@@ -6749,6 +6773,14 @@ class GuardianService:
             live_f = read_failed_services()
             sys_f = list(live_f.get("system") or [])
             usr_f = list(live_f.get("user") or [])
+            if live_f.get("unread") and not sys_f and not usr_f:
+                return _store({
+                    "id": rem_id, "ok": False, "status": "guided", "key": key, "rule_id": rid,
+                    "title_tr": "Servis durumu okunamadı",
+                    "root_cause_tr": "Servis yöneticisi (systemd) yanıt vermedi; servislerin düzelip düzelmediği bilinmiyor.",
+                    "action_taken_tr": "Hiçbir şey değiştirilmedi. `systemctl --failed` ile elle denetleyebilirsiniz.",
+                    "verified": False, "can_rollback": False,
+                })
             if not sys_f and not usr_f:
                 reason = "Yeniden doğrulandı: Başarısız systemd servisi kalmadı."
                 self._resolve_issue_with_reason(key, reason)
@@ -6775,7 +6807,7 @@ class GuardianService:
                     subprocess.run(["systemctl", "--user", "reset-failed", unit], capture_output=True, text=True, timeout=5.0, check=False)
                     subprocess.run(["systemctl", "--user", "restart", unit], capture_output=True, text=True, timeout=8.0, check=False)
                 after_f = read_failed_services()
-                if not after_f.get("user") and not after_f.get("system"):
+                if not after_f.get("user") and not after_f.get("system") and not after_f.get("unread"):
                     self._resolve_issue_with_reason(key, f"Kullanıcı servisleri yeniden başlatıldı ve sağlıklı olduğu doğrulandı: {', '.join(usr_f[:5])}.")
                     self.run_scan(manual=False, include_vulnerabilities=False, allow_network=False)
                     return _store({
@@ -7105,7 +7137,7 @@ class GuardianService:
             ("nvme_temp", temps.get("nvme_c")),
             ("disk_capacity", snap.get("disk_root_pct")),
             ("smart_err_", (snap.get("smart") or {}).get("available") or None),
-            ("systemd_failed_services", snap.get("failed_services")),
+            ("systemd_failed_services", None if (snap.get("failed_services") or {}).get("unread") else snap.get("failed_services")),
             ("arch_pkg_vulnerabilities", (snap.get("vulnerabilities") or {}).get("available") or None),
             ("ssd_io_latency", snap.get("ssd_latency_ms")),
             ("jarvis_self_pss", snap.get("jarvis_pss_mib")),
@@ -8501,6 +8533,8 @@ class GuardianService:
             "running_kernel_package": running_pkg,
             "running_kernel_release": running_rel,
         }
+        if not shutil.which("pacman"):
+            out["unsupported"] = True
         cov_path = Path(self.runtime_dir) / pc.FILE_NAME
         stored = pc.load(cov_path)
         pkgs = stored.get("packages") if isinstance(stored, dict) else None
@@ -8727,6 +8761,9 @@ class GuardianService:
             )
             if _broad_scan_done(last_file_scan):
                 b1_detail = f"Son dosya taraması: {last_file_scan.get('scanned_at_tr')} ({last_file_scan.get('scanned_files', 0)} dosya). {q_tail}"
+                known = int((last_file_scan.get("engines") or {}).get("total_signatures") or 0)
+                if 0 < known < 1000:
+                    b1_detail += f" Tarama yalnız {known} yerleşik kuralla yapıldı; yaygın zararlıların çoğunu tanımaz."
             elif self.realtime_status().get("antivirus_worker_alive"):
                 b1_detail = f"Anlık antivirüs izlemede; henüz tam dosya taraması yapılmadı. {q_tail}"
             else:
@@ -8759,6 +8796,10 @@ class GuardianService:
             b2_tier = "unverified"
             b2_headline = "Güvenlik duyuruları güncel değil"
             b2_detail = "Eski duyuru listesinde eşleşme yok; yeni açıklar için güvenlik veritabanını güncelleyin."
+        elif b2_count == 0 and not vulns_checked and vulns.get("unsupported"):
+            b2_tier = "unverified"
+            b2_headline = "Paket açıkları bu dağıtımda denetlenemiyor"
+            b2_detail = VULN_UNSUPPORTED_TR + " Dağıtımın yayımladığı güvenlik güncellemeleri aşağıda ayrıca izlenir."
         elif b2_count == 0 and not vulns_checked:
             # No package was compared with any advisory: zero matches proves nothing.
             b2_tier = "unverified"
@@ -8840,6 +8881,10 @@ class GuardianService:
             b4_tier = "clean"
             b4_headline = "Kapsam dışı paket yok"
             b4_detail = "Tüm kurulu bileşenler güvenilir veritabanlarıyla eşleştirildi."
+        elif b4_count == 0:
+            b4_tier = "unverified"
+            b4_headline = "Paket kapsamı bu dağıtımda ölçülemiyor" if vulns.get("unsupported") else "Paket kapsamı henüz ölçülmedi"
+            b4_detail = "Hangi paketin güvenlik veritabanlarında bulunmadığı bilinmiyor; sayı verilemiyor."
         else:
             b4_tier = "unverified"
             b4_headline = f"{b4_count} paket/bileşen otomatik doğrulanamadı"

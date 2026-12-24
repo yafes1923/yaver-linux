@@ -4039,7 +4039,8 @@ class SystemOpsService:
 
             vm = psutil.virtual_memory()
             sw = psutil.swap_memory()
-            dk = psutil.disk_usage("/")
+            from ..telemetry import system_root
+            dk = psutil.disk_usage(system_root())
             cpu_pct = round(float(psutil.cpu_percent(interval=0.10)), 1)
             load1, load5, load15 = (round(x, 2) for x in os.getloadavg())
 

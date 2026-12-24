@@ -10,7 +10,7 @@ import subprocess
 import time
 import psutil
 from PySide6.QtCore import qVersion
-from .telemetry import read_text
+from .telemetry import read_text, system_root
 from .time_format import TURKEY_TZ
 
 # Strictly allowlisted unprivileged DMI identity files (NEVER serial numbers, UUIDs, or asset tags).
@@ -30,6 +30,9 @@ _PLACEHOLDER_DMI_VALUES = frozenset({
     '', 'default string', 'to be filled by o.e.m.', 'not specified',
     'system product name', 'system manufacturer', 'none', 'n/a', 'unknown',
 })
+
+
+_EMMC_SERVICE_AREA = re.compile(r'mmcblk\d+(?:boot\d+|rpmb)')  # firmware areas of the eMMC chip, not disks
 
 
 def _clean_dmi_value(raw: str) -> str:
@@ -89,7 +92,7 @@ def read_dmi_identity(dmi_root: Path = Path('/sys/class/dmi/id')) -> dict:
             'vendor': fields['board_vendor'],
             'model': fields['board_name'],
             'revision': fields['board_version'],
-            'display': board_display or 'Bilinmiyor',
+            'display': board_display or 'Üretici anakart adını BIOS’a yazmamış',
             'source': str(dmi_root),
             'uncertainty': '' if fields['board_version'] else 'Anakart revizyonu (board_version) DMI içinde belirtilmemiş.',
         },
@@ -108,6 +111,7 @@ def read_dmi_identity(dmi_root: Path = Path('/sys/class/dmi/id')) -> dict:
             'vendor': fields['sys_vendor'],
             'name': fields['product_name'],
             'version': fields['product_version'],
+            'display': ' '.join(dict.fromkeys(p for p in (fields['sys_vendor'], fields['product_name']) if p)),
         },
         'readable_fields': readable_files,
         'unavailable_fields': unavailable_files,
@@ -994,6 +998,8 @@ def detect_environment(partitions=None, exists=None):
             partitions = []
     by_mount = {getattr(m, 'mountpoint', ''): getattr(m, 'fstype', '') for m in partitions}
     root_fs = by_mount.get('/') or 'Doğrulanamadı'
+    if root_fs in ('tmpfs', 'ramfs'):
+        root_fs = by_mount.get('/usr') or root_fs  # the root is in memory; this is the disk the system is read from
     boot_fs = by_mount.get('/boot') or by_mount.get('/boot/efi') or by_mount.get('/efi') or 'Doğrulanamadı'
     if any(path_exists(p) for p in (
         '/boot/limine.conf', '/boot/limine/limine.conf', '/boot/EFI/limine/limine.conf',
@@ -1006,7 +1012,7 @@ def detect_environment(partitions=None, exists=None):
     elif any(path_exists(p) for p in ('/boot/loader/loader.conf', '/efi/loader/loader.conf', '/boot/EFI/systemd/systemd-bootx64.efi')):
         bootloader = 'systemd-boot'
     elif any(path_exists(p) for p in ('/boot/grub/grub.cfg', '/boot/grub2/grub.cfg')) or (
-        path_exists('/etc/default/grub') and path_exists('/usr/bin/grub-mkconfig')
+        path_exists('/etc/default/grub') and any(path_exists(p) for p in ('/usr/bin/grub-mkconfig', '/usr/sbin/grub-mkconfig', '/usr/sbin/grub2-mkconfig'))
     ):
         bootloader = 'GRUB'
     else:
@@ -1020,6 +1026,7 @@ def detect_environment(partitions=None, exists=None):
     return {
         'rootFilesystem': root_fs,
         'bootFilesystem': boot_fs,
+        'bootMount': next((p for p in ('/boot', '/boot/efi', '/efi') if by_mount.get(p)), ''),
         'bootloader': bootloader,
         'snapshotTool': snapshot_tool,
     }
@@ -1086,11 +1093,12 @@ def inventory():
         software = {'distribution': 'Bilinmiyor', 'packageManager': 'Doğrulanamadı'}
     dmi = read_dmi_identity()
     hardware = {'Çekirdek / iş parçacığı': f'{psutil.cpu_count(logical=False) or "Bilinmiyor"} / {psutil.cpu_count() or "Bilinmiyor"}',
+                'Bilgisayar': dmi['system_product']['display'],
                 'Anakart': dmi['motherboard']['display'],
                 'BIOS': dmi['bios']['display']}
     disks = []
     for disk in Path('/sys/block').glob('*'):
-        if disk.name.startswith(('loop', 'ram', 'zram', 'dm-')): continue
+        if disk.name.startswith(('loop', 'ram', 'zram', 'dm-')) or _EMMC_SERVICE_AREA.fullmatch(disk.name): continue
         size = read_text(disk/'size')
         disks.append(f'{disk.name}: {int(size)*512/1073741824:.1f} GiB' if size.isdigit() else disk.name + ': Kapasite bilinmiyor')
     hardware['Depolama'] = '; '.join(disks) or 'Bilinmiyor'
@@ -1170,11 +1178,11 @@ def disk_model(device,sysclass=Path('/sys/class/block'),_seen=None):
     return model or 'Ölçülemiyor'
 
 def disk_inventory(sysblock=Path('/sys/block')):
-    import re
     result=[]
+    root=system_root()
     mounts=sorted(psutil.disk_partitions(all=False),key=lambda m:(m.mountpoint!='/' ,len(m.mountpoint),m.mountpoint))
     for disk in sorted(sysblock.glob('*')):
-        if disk.name.startswith(('loop','ram','zram','dm-')) or re.fullmatch(r'mmcblk\d+(?:boot\d+|rpmb)',disk.name): continue
+        if disk.name.startswith(('loop','ram','zram','dm-')) or _EMMC_SERVICE_AREA.fullmatch(disk.name): continue
         size=read_text(disk/'size')
         usage=[]
         partitions=[]
@@ -1192,7 +1200,8 @@ def disk_inventory(sysblock=Path('/sys/block')):
                     free_gib=round(free_bytes/1073741824,1)
                     usage.append(f'{mount.mountpoint}: {used_gib:.1f} / {total_gib:.1f} GiB (%{stats.percent:.0f})')
                     partitions.append({
-                        'mountpoint': mount.mountpoint,
+                        # "/" is in memory here: name the partition by what it is, not by whichever folder of it is mounted first
+                        'mountpoint': 'Sistem bölümü' if root != '/' and os.stat(mount.mountpoint).st_dev == os.stat(root).st_dev else mount.mountpoint,
                         'device': mount.device,
                         'fstype': mount.fstype or 'Bilinmiyor',
                         'usedGiB': used_gib,

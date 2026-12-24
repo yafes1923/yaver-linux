@@ -41,9 +41,18 @@ UiScrollView {
         return s.length > 42 ? s.slice(0, 40) + "…" : s
     }
     function gpuFanText() {
+        if (gpu.integrated === true) return "Kendi fanı yok (işlemciyle ortak)"
         var fans = m.gpuFans || []
         if (!fans.length) return "Ölçülemiyor"
         return isNum(fans[0].value) ? fans[0].value.toFixed(0) + " RPM" : "Ölçülemiyor"
+    }
+
+    // What the usage figure is computed from; the raw file path says nothing to a reader
+    function gpuSourceText() {
+        var s = String(gpu.usageSource || "")
+        if (s.indexOf("rc6_residency") >= 0) return "Çekirdeğin uyku sayacı (RC6)"
+        if (s.indexOf("gpu_busy_percent") >= 0) return "Sürücünün kullanım sayacı"
+        return s.length ? s : "Desteklenen sayaç yok"
     }
 
     ColumnLayout {
@@ -198,7 +207,7 @@ UiScrollView {
                         Layout.fillWidth: true; spacing: 14
                         Text { objectName: "gpuAwakeNote"; visible: page.gpu.usageKind === "awake"; text: "Yüzde: etkin süre"; color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
                         Text { visible: page.gpu.integrated === true && page.isNum(page.gpu.coreClockMhz); text: "Frekans: " + page.freqText(page.gpu.coreClockMhz); color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
-                        Text { visible: page.gpu.integrated !== true || page.isNum(page.m.gpuTemp); text: "Sıcaklık: " + page.tempText(page.m.gpuTemp); color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
+                        Text { text: "Sıcaklık: " + (page.gpu.integrated === true && !page.isNum(page.m.gpuTemp) ? "işlemciyle aynı yongada" : page.tempText(page.m.gpuTemp)); color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
                         Text { text: page.gpu.integrated === true ? "Bellek: RAM ile paylaşımlı" : "VRAM: " + (page.isNum(page.gpu.vramTotal) ? page.gib(page.gpu.vramUsed) + " / " + page.gib(page.gpu.vramTotal) : "Ölçülemiyor"); color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
                         Text { visible: page.isNum(page.gpu.powerWatts); text: "Güç: " + page.wattText(page.gpu.powerWatts); color: theme.muted; font.pixelSize: 12; textFormat: Text.PlainText }
                     }
@@ -386,7 +395,7 @@ UiScrollView {
                     Text { text: "Sıcaklık Sensörleri"; color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold }
                     Item { Layout.fillWidth: true }
                     Text {
-                        text: (page.m.temperatures || []).length > 0 ? ((page.m.temperatures || []).length + " aktif sensör") : "Sensör bekleniyor"
+                        text: (page.m.temperatures || []).length > 0 ? ((page.m.temperatures || []).length + " sensör okunuyor") : "Sensör bekleniyor"
                         color: theme.muted; font.pixelSize: 12; textFormat: Text.PlainText
                     }
                 }
@@ -402,6 +411,7 @@ UiScrollView {
                             if (page.isNum(page.gpu.memTemp)) out.push({label: "GPU Bellek", value: page.gpu.memTemp})
                             var allT = page.m.temperatures || []
                             var nvmeAdded = false
+                            var boardAdded = false
                             for (var i = 0; i < allT.length && out.length < 6; i++) {
                                 var t = allT[i]
                                 if (!t || !page.isNum(t.value) || t.vendorDefined) continue
@@ -410,6 +420,11 @@ UiScrollView {
                                 if ((nm.indexOf("nvme") >= 0 || lb.indexOf("composite") >= 0) && !nvmeAdded) {
                                     out.push({label: "NVMe SSD", value: t.value, warn: t.max, crit: t.crit})
                                     nvmeAdded = true
+                                } else if (nm === "acpitz" && !boardAdded) {
+                                    out.push({label: "Sistem (ACPI)", value: t.value, warn: t.max, crit: t.crit})
+                                    boardAdded = true
+                                } else if (nm.indexOf("iwlwifi") === 0) {
+                                    out.push({label: "Wi-Fi kartı", value: t.value, warn: 90, crit: 105})
                                 }
                             }
                             return out
@@ -479,9 +494,10 @@ UiScrollView {
                     rows: [
                         { label: "Tam model", value: page.safeText(page.gpu.name) },
                         { label: "VRAM", value: page.gpu.integrated === true ? "Paylaşımlı sistem belleği" : page.isNum(page.gpu.vramTotal) ? page.gib(page.gpu.vramUsed) + " / " + page.gib(page.gpu.vramTotal) : "Ölçülemiyor" },
-                        { label: "Çekirdek / Bellek saati", value: page.freqText(page.gpu.coreClockMhz) + " / " + page.freqText(page.gpu.memClockMhz) },
-                        { label: "Güç / Sınır", value: page.wattText(page.gpu.powerWatts) + " / " + page.wattText(page.gpu.powerCapWatts) },
-                        { label: "Fan / Ölçüm kaynağı", value: page.gpuFanText() + " · " + page.safeText(page.gpu.usageSource) }
+                        { label: "Çekirdek / Bellek saati", value: page.freqText(page.gpu.coreClockMhz) + " / " + (page.gpu.integrated === true ? "RAM ile ortak" : page.freqText(page.gpu.memClockMhz)) },
+                        { label: "Güç / Sınır", value: page.gpu.integrated === true && !page.isNum(page.gpu.powerWatts) ? String(page.gpu.powerGap || "Sürücü bu değeri vermiyor") : page.wattText(page.gpu.powerWatts) + " / " + page.wattText(page.gpu.powerCapWatts) },
+                        { label: "Fan", value: page.gpuFanText() },
+                        { label: "Ölçüm kaynağı", value: page.gpuSourceText() }
                     ]
                 }
                 KeyValueCard {
@@ -498,6 +514,7 @@ UiScrollView {
                     title: "Anakart ve BIOS"
                     glyph: "driver"
                     rows: [
+                        { label: "Bilgisayar", value: String(page.hardware.Bilgisayar || "Üretici model adını yazmamış") },
                         { label: "Anakart", value: page.safeText(page.hardware.Anakart) },
                         { label: "BIOS", value: page.safeText(page.hardware.BIOS) },
                         { label: "SMART durumu", value: "Sistem Sağlığı ekranından denetlenir" }
