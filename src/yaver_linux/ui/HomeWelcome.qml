@@ -4,9 +4,26 @@ import QtQuick
 Item {
     id: welcome
     signal chosen(string text)
+    signal goTo(string page)
+    signal resumed(string chat)
     readonly property bool roomy: height >= 380
     readonly property color light: typeof backend !== "undefined" && backend.activity && backend.activity.state !== "idle" && backend.activity.state !== "mic_off"
         ? backend.activity.color : SharedTheme.accent
+    // What matters at this moment comes first: a warning, then the chat left last. The rest is offered as before.
+    readonly property var now: {
+        const out = [], issues = (backend.automation ? backend.automation.guardianIssuesActive : null) || []
+        const worst = issues.find(i => i.severity === "critical") || issues.find(i => i.severity === "high") || issues[0]
+        if (worst) {
+            const page = (worst.domain || "health") === "security" ? "security" : "health"
+            out.push({ glyph: "alert", tone: worst.severity === "critical" ? "danger" : "warning", title: String(worst.short_title || worst.title_tr || "Dikkat isteyen bir durum var"),
+                       note: issues.length > 1 ? "ve " + (issues.length - 1) + " uyarı daha · Aç" : "Ayrıntıyı aç", page: page })
+        }
+        const chat = backend.memory.ready ? backend.memory.conversations[0] : null
+        if (chat) out.push({ glyph: "clock", title: chat.title, note: "Kaldığın yerden sürdür · " + backend.formatDateTime(chat.updated), chat: String(chat.id) })
+        return out
+    }
+    readonly property var offers: now.concat(starters).slice(0, 4)
+    function use(o) { o.page ? goTo(o.page) : o.chat ? resumed(o.chat) : chosen(o.text) }
     readonly property var starters: [
         { glyph: "screen", title: "Ekranımdakine bak", note: "Hatayı veya pencereyi açıklar", text: "Ekranımda ne olduğuna bak ve " },
         { glyph: "pulse", title: "Bilgisayarımı denetle", note: "Yavaşlığın nedenini ölçer", text: "Bilgisayarım neden yavaş? Ölçüp anlat." },
@@ -42,7 +59,7 @@ Item {
             columns: width >= 460 ? 2 : 1
             spacing: 10
             Repeater {
-                model: welcome.starters
+                model: welcome.offers
                 delegate: Rectangle {
                     id: starter
                     required property var modelData
@@ -55,17 +72,17 @@ Item {
                     activeFocusOnTab: true
                     Accessible.role: Accessible.Button
                     Accessible.name: modelData.title
-                    Accessible.description: modelData.note + ". Yazı kutusunu doldurur, göndermez."
-                    Accessible.onPressAction: welcome.chosen(modelData.text)
-                    Keys.onReturnPressed: welcome.chosen(modelData.text)
-                    Keys.onSpacePressed: welcome.chosen(modelData.text)
-                    LineIcon { x: 16; anchors.verticalCenter: parent.verticalCenter; width: 20; height: 20; kind: starter.modelData.glyph; ink: SharedTheme.accent }
+                    Accessible.description: modelData.note + (modelData.text ? ". Yazı kutusunu doldurur, göndermez." : "")
+                    Accessible.onPressAction: welcome.use(modelData)
+                    Keys.onReturnPressed: welcome.use(modelData)
+                    Keys.onSpacePressed: welcome.use(modelData)
+                    LineIcon { x: 16; anchors.verticalCenter: parent.verticalCenter; width: 20; height: 20; kind: starter.modelData.glyph; ink: starter.modelData.tone === "danger" ? SharedTheme.danger : starter.modelData.tone ? SharedTheme.warning : SharedTheme.accent }
                     Column {
                         x: 50; width: parent.width - 62; anchors.verticalCenter: parent.verticalCenter; spacing: 3
-                        Text { width: parent.width; elide: Text.ElideRight; text: starter.modelData.title; color: SharedTheme.text; font.pixelSize: SharedTheme.fontBody; font.weight: Font.DemiBold }
+                        Text { width: parent.width; elide: Text.ElideRight; text: starter.modelData.title; textFormat: Text.PlainText; color: SharedTheme.text; font.pixelSize: SharedTheme.fontBody; font.weight: Font.DemiBold }
                         Text { width: parent.width; elide: Text.ElideRight; text: starter.modelData.note; color: SharedTheme.muted; font.pixelSize: SharedTheme.fontSmall }
                     }
-                    MouseArea { id: tap; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: welcome.chosen(starter.modelData.text) }
+                    MouseArea { id: tap; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: welcome.use(starter.modelData) }
                 }
             }
         }

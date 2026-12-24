@@ -37,7 +37,8 @@ def run():
         yield o
         for k in o.childItems(): yield from walk(k)
     find = lambda n: next((o for o in walk(win.contentItem()) if o.objectName() == n and o.isVisible()), None)
-    starter, box = find("starter_1"), find("messageComposer")
+    box = find("messageComposer")
+    starter = next(o for o in walk(win.contentItem()) if o.objectName().startswith("starter_") and "Bilgisayarımı denetle" in [k.property("text") for k in walk(o)])
     assert find("homeWelcome") and starter, "an empty chat offers something to begin with"
     QTest.mouseClick(win, Qt.LeftButton, Qt.NoModifier, starter.mapToScene(QPointF(starter.width() / 2, starter.height() / 2)).toPoint()); rest(.2)
     assert box.property("text") == "Bilgisayarım neden yavaş? Ölçüp anlat.", box.property("text")

@@ -248,6 +248,8 @@ Rectangle {
                 active: history.count === 0 && !backend.busy
                 sourceComponent: HomeWelcome {
                     objectName: "homeWelcome"
+                    onGoTo: page => panel.Window.window.openPage(page)
+                    onResumed: chat => backend.openConversation(chat)
                     onChosen: text => { composer.text = text; composer.cursorPosition = text.length; composer.forceActiveFocus() }
                 }
             }
