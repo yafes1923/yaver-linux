@@ -49,7 +49,7 @@ with tempfile.TemporaryDirectory() as temporary:
         settings.setProperty('currentCategory',5)
         assert item('privacySettings').isVisible()
         assert item('shareMetrics').isVisible()
-        assert not item('reduceMotion').isVisible()
+        assert not (item('reduceMotion') and item('reduceMotion').isVisible())  # a category is built when it is first shown
         settings.setProperty('currentCategory',6)
         assert item('componentUpdatesPage').isVisible()
         settings.setProperty('currentCategory',7)
