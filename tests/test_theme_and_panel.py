@@ -87,6 +87,7 @@ with tempfile.TemporaryDirectory(prefix="jarvis-ui-panel-") as tmp:
             assert len(visible_by_name(win.contentItem(), "modeSelector")) == 1
             assert len(visible_by_name(win.contentItem(), "jarvisIdentity")) == 0
             assert len(visible_by_name(win.contentItem(), "toggleOrbPanel")) == 0
+            assert not c.voice.canRecord and len(visible_by_name(win.contentItem(), "voiceSetup")) == 0  # its place is the settings page
             assert len(visible_by_name(win.contentItem(), "sidebarProviderStatus")) == 1
             assert len(visible_by_name(win.contentItem(), "chatActionsMenuButton")) == 1
             assert len(visible_by_name(win.contentItem(), "copyChatMessage")) == 0

@@ -259,7 +259,7 @@ ColumnLayout {
             }
             ActionButton { id: retryVoice; objectName: "retryVoice"; compact: true; focusPolicy: Qt.NoFocus; text: "Yeniden dene"; visible: backend.voice.canRetry; onClicked: backend.voice.retry() }
             ActionButton { id: stopVoice; objectName: "stopSpeech"; compact: true; focusPolicy: Qt.NoFocus; text: "Sesi durdur"; visible: backend.voice.continuous && backend.voice.canStop && backend.voice.state !== "listening" && backend.voice.state !== "error"; onClicked: backend.voice.interruptSpeech(); hint: "Ctrl+Shift+Space · Yalnız seslendirmeyi sustur (yanıt/görev devam eder)" }
-            ActionButton { id: voiceSetup; objectName: "voiceSetup"; compact: true; visible: !backend.voice.canRecord; text: "Ses ayarları"; quiet: true; onClicked: backend.showVoiceSetup(); hint: "Türkçe ses modellerini ve mikrofon durumunu kontrol et" }
+            ActionButton { id: voiceSetup; objectName: "voiceSetup"; compact: true; visible: !header.overview && !backend.voice.canRecord; text: "Ses ayarları"; quiet: true; onClicked: backend.showVoiceSetup(); hint: "Türkçe ses modellerini ve mikrofon durumunu kontrol et" }
         }
     }
 
