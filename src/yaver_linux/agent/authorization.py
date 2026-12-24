@@ -741,6 +741,9 @@ class AuthorizationEngine:
         self._fresh_conversations: set[str] = set()  # bu oturumda bağımsız yeni görev verilen sohbetler
         self._last_user_instruction_by_conversation: dict[str, str] = {}
         self._approved_transfers: dict[str, set[tuple[str, str]]] = {}
+        from .owner_bans import Memory
+        self.owner = Memory()
+        self.automation_steps: Callable[[str], list[dict[str, Any]]] | None = None
         self.mandatory_update_active_fn: Callable[[], bool] | None = None
 
     def _emit_log(self, kind: str, detail: str) -> None:
@@ -811,6 +814,12 @@ class AuthorizationEngine:
             if q and not is_followup:
                 self._tainted_conversations.pop(cid, None)
                 self._fresh_conversations.add(cid)
+            continues = is_followup or is_continuation_instruction(q)
+            if cid and cid not in self.owner and continues:  # after a restart the task is known from disk only
+                kept = self.store.load_latest_scope(cid)
+                for part in (kept.instruction_text.split(FOLLOW_UP_MARK) if kept is not None else ()):
+                    self.owner.hear(cid, part)
+            self.owner.hear(cid, q, same_task=continues)
             existing = self.active_scope(cid, mode=mode)
             # Devam / tekrar deneme turları ("devam et", "tekrar dene", "geçtim aç", "izin verdim")
             # aktif, iptal edilmemiş görev kapsamını korur (ve lekeli ise lekeli kalır!).
@@ -894,12 +903,41 @@ class AuthorizationEngine:
         q = mask_tokens(str(text or "").strip())
         with self._lock:
             scope = self.active_scope(conversation_id, mode=mode)
+            self.owner.hear(str(conversation_id or "").strip(), q)
             if scope is None or not q:
                 return False
             scope.instruction_text = f"{scope.instruction_text[:MAX_INSTRUCTION - 700]}{FOLLOW_UP_MARK}{q[:600]}"
             scope.prohibitions = tuple(dict.fromkeys((*scope.prohibitions, *self._derive_domains_and_prohibitions(q)[1])))
             self.store.save_scope(scope)
             return True
+
+    def owner_ban(self, capability: str, params: dict[str, Any], *, conversation_id: str = "", instruction: str = "",
+                  spec: Any = None, seen: dict[str, Any] | None = None, only_hard: bool = False) -> tuple[str, str]:
+        """Does the owner's own word stand against this call? Asked for the decision and once more right before the call runs:
+        a ban written while the card was waiting still counts."""
+        from .owner_bans import HARD, calls_of
+
+        if spec is not None and getattr(spec, "read_only", False):
+            return "", ""
+        cid = str(conversation_id or "").strip()
+        p = params if isinstance(params, dict) else {}
+        calls = calls_of(capability, p, seen)
+        if capability == "automation.control_task" and str(p.get("action") or "") in ("run_now", "retry", "resume") and callable(self.automation_steps):
+            try:
+                steps = self.automation_steps(str(p.get("task_id") or ""))
+            except Exception:
+                steps = []
+            calls += calls_of("desktop.run_batch", {"steps": steps})
+        with self._lock:
+            scope = self._scopes_by_conversation.get(cid)
+            state, why = self.owner.judge(cid, capability, p, instruction="" if is_continuation_instruction(instruction) else instruction,
+                                          kept=scope.instruction_text if scope is not None else "", mark=FOLLOW_UP_MARK, calls=calls)
+        return (state, why) if state == HARD or not only_hard else ("", "")
+
+    def note_refused(self, conversation_id: str, capability: str, params: dict[str, Any]) -> None:
+        """The owner pressed "Reddet": the same change is not made by another tool either."""
+        with self._lock:
+            self.owner.refuse(str(conversation_id or "").strip(), capability, params)
 
     def active_scope(self, conversation_id: str, *, mode: Mode) -> TaskAuthorizationScope | None:
         """Aktif, süresi dolmamış ve iptal edilmemiş görev yetkisini bellekte veya SQLite'tan döndürür."""
@@ -1149,6 +1187,9 @@ class AuthorizationEngine:
         if cap == "desktop.open_url" and hasattr(req.desktop_service, "named_loopback"):
             from .local_devices import loopback_pages_named
             req.desktop_service.named_loopback = loopback_pages_named(effective_query)
+        banned, ban_reason = self.owner_ban(cap, params, conversation_id=cid, instruction=str(effective_query or ""), spec=spec)
+        if banned == "hard":
+            return _finish("deny", "owner_prohibited", f"owner ban stands against capability={cap}", ban_reason)
         refusal = clipboard_refusal(acted, acted_params, effective_query, getattr(backend, "own_copy_ready", None) or (lambda: False))
         if refusal:
             return _finish("deny", "clipboard_not_requested", f"owner clipboard not part of the request capability={cap}", refusal)
@@ -1228,6 +1269,11 @@ class AuthorizationEngine:
                 "desktop.file_dialog_select"):
             named = cap in ("interaction.click_control", "interaction.click_ref")  # resolved to the real control by name or ref
             seen = req.target_reader(cap if named else acted, params if named else acted_params)
+        if seen:
+            banned, ban_reason = max((banned, ban_reason), self.owner_ban(
+                cap, params, conversation_id=cid, instruction=str(effective_query or ""), spec=spec, seen=seen), key=lambda x: ("", "ask", "hard").index(x[0]))
+            if banned == "hard":
+                return _finish("deny", "owner_prohibited", f"owner ban stands against capability={cap}", ban_reason)
         effective_root = req.workspace_root or str(getattr(req.file_service, "root", "") or "")
         effective_source = derive_request_source(
             explicit_source=req.source,
@@ -1283,9 +1329,12 @@ class AuthorizationEngine:
                 f"capability={cap} target={unrelated_file} outside named files in turn",
                 f"'{unrelated_file}' bu görevde istenmedi; istekte adı geçmeyen mevcut dosyaya dokunulmadı.",
             )
+        history = scope.instruction_text if scope is not None else effective_query
+        # A long follow-up replaces the stored text; what the owner forbade in this task still counts.
+        history = FOLLOW_UP_MARK.join([*(b for b in self.owner.bans(cid) if b[:200] not in history), history])
         boundary = find_boundary(
             acted, acted_params, spec=spec, verdict=verdict, instruction=effective_query,
-            history=scope.instruction_text if scope is not None else effective_query,
+            history=history,
             file_service=req.file_service, desktop_service=req.desktop_service, admin_service=req.admin_service,
             workspace_root=effective_root,
             conversation_id=req.conversation_id,
@@ -1361,6 +1410,8 @@ class AuthorizationEngine:
                 f"capability={cap} source={effective_source} category={policy_res.category} rule={rule_tag}",
                 reason_tr,
             )
+        if banned:
+            return _finish("require_approval", "boundary:owner_words", f"owner words may stand against capability={cap}", ban_reason)
         return _finish(
             "allow_direct_root",
             "owner_instruction",

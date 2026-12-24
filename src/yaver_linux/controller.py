@@ -9640,9 +9640,11 @@ class Controller(QObject):
                         self._runtime.withdraw_pending(
                             'Bu işlem çalıştırılmadı: kullanıcı onaylamadan önce yeni bir şey yazdı. Önce onu yanıtla veya '
                             'uygula; işlem hâlâ gerekiyorsa yeniden iste, onay kartı yeniden açılır.')
+                    from .agent.owner_bans import holds_ban
+                    if not side_question or holds_ban(text):  # "bu arada servislere dokunma" is a limit, whatever else it is
+                        self._agent.auth_engine.add_instruction(self._conversation_id, text, mode=self._mode)
                     if not side_question:
                         self._turn_redirections.append(text)
-                        self._agent.auth_engine.add_instruction(self._conversation_id, text, mode=self._mode)
                         self._note_user_method_hint(text)
                         if hasattr(self._agent, 'multi_agent') and self._agent.multi_agent is not None:
                             self._agent.multi_agent.broadcast_redirection(text)

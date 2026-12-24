@@ -489,6 +489,7 @@ class PermissionGate:
         self._admin_service = admin_service
         self._file_service = file_service
         self._desktop_service = desktop_service
+        self.conversation_id_getter: Callable[[], str] = lambda: ""
         self.auth_engine = None
         self.target_reader = None
         self._approvals: dict[str, ApprovalRecord] = {}
@@ -527,6 +528,11 @@ class PermissionGate:
         workspace = str(plan.workspace_root or "") or str(getattr(self._file_service, "root", "") or "")
         cards: list[str] = []
         for step in plan.steps:
+            # The plan's own words are the instruction; what the owner forbade in the open conversation stands above them.
+            stands, why = engine_for(self).owner_ban(step.capability, step.params, conversation_id=str(self.conversation_id_getter() or ""),
+                                                     instruction=plan.objective, spec=self.registry.get(step.capability), only_hard=True)
+            if stands and mode is not Mode.ADVICE:
+                return ApprovalDecision(allowed=False, requires_approval=False, reason_tr=why)
             decision = engine_for(self).authorize(AuthorizationRequest(
                 capability=step.capability, params=step.params, mode=mode, spec=self.registry.get(step.capability),
                 source="user" if str(plan.objective or "").strip() else "unknown",

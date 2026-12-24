@@ -2261,6 +2261,11 @@ class AutomationService:
 
         ctx = {"workspace_root": ws, "automation_task_id": task["id"], "prev_outputs": prev_outputs}
         handle = _StepHandle(cancel_event)
+        from .authorization import engine_for
+        stands, why = engine_for(self._agent).owner_ban(  # also for an approved run: the task's own text may forbid the step
+            cap, validated_args, instruction=" ".join(str(task.get(k) or "") for k in ("title", "description")), spec=spec, only_hard=True)
+        if stands:
+            return {"ok": False, "error": why}
         out = spec.handler(validated_args, ctx, handle)
         if isinstance(out, dict):
             return out

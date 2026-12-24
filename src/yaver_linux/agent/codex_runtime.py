@@ -1232,6 +1232,8 @@ class CodexAppServerRuntime(AgentRuntime):
                 return False
             msg = reason.strip() or "Kullanıcı bu işlemi reddetti; sistemde veya dosyalarda hiçbir değişiklik yapılmadı."
             self._resolve_denial_locked(approval, msg)
+        from .authorization import engine_for
+        engine_for(self._agent).note_refused(getattr(approval, "conversation_id", ""), approval.capability, getattr(approval, "params", {}))
         self._log("araç_ret", f"Kullanıcı '{approval.capability}' işlemini reddetti.")
         return True
 
@@ -1653,6 +1655,12 @@ class CodexAppServerRuntime(AgentRuntime):
                     blocked = self._strategy_monitor.preflight(
                         capability, validated_params,
                         arguments_digest=tool_arguments_digest(validated_params), read_only=bool(spec.read_only))
+                from .authorization import engine_for
+                stands, why = engine_for(self._agent).owner_ban(
+                    capability, validated_params, conversation_id=ctx["conversation_id"], spec=spec, only_hard=True,
+                    instruction=str((request.raw_user_query or request.user_text or "") if request else ""))
+                if stands:  # written or refused after the decision
+                    blocked = {"ok": False, "verified": False, "error": why, "denied": True}
                 out = blocked if blocked is not None else spec.handler(validated_params, ctx, handle)
                 if handle.cancelled:
                     return

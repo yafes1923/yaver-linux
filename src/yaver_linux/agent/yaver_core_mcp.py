@@ -559,13 +559,17 @@ class YaverCoreMcpServer:
                 pass
         return True
 
-    def reject_pending(self, approval_id: str = "", reason: str = "") -> bool:
+    def reject_pending(self, approval_id: str = "", reason: str = "", *, withdrawn: bool = False) -> bool:
         with self._lock:
             waiter = self._select_waiter_locked(approval_id)
             if waiter is None or waiter.approval.resolved:
                 return False
             msg = reason.strip() or "Kullanıcı bu işlemi reddetti; hiçbir değişiklik yapılmadı."
             self._deny_waiter_locked(waiter, msg)
+        if not withdrawn:
+            from .authorization import engine_for
+
+            engine_for(self._agent).note_refused(waiter.approval.conversation_id, waiter.approval.capability, waiter.approval.params)
         return True
 
     def start(self) -> str:
@@ -1336,6 +1340,9 @@ class YaverCoreMcpServer:
             with self._lock:
                 blocked = self._strategy_monitor.preflight(
                     capability, validated, arguments_digest=tool_arguments_digest(validated), read_only=bool(spec.read_only))
+            stands, why = engine_for(self._agent).owner_ban(capability, validated, conversation_id=cid, instruction=user_query, spec=spec, only_hard=True)
+            if stands:  # written or refused after the decision above
+                blocked = {"ok": False, "verified": False, "error": why, "denied": True}
             out = blocked if blocked is not None else spec.handler(validated, ctx, handle)
             if handle.cancelled or self._turn_token != token:
                 return {"isError": True, "content": [{"type": "text", "text": "İşlem çalışma sırasında iptal edildi."}]}

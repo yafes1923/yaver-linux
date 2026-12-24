@@ -76,6 +76,8 @@ class AgentService(QObject):
         self.auth_engine = AuthorizationEngine(db_path=self.runtime_dir / "authorization.sqlite3")
         self.gate = PermissionGate(self.registry)
         self.gate.auth_engine = self.auth_engine
+        self.gate.conversation_id_getter = lambda: getattr(self, "_active_conversation_id", "")
+        self.auth_engine.automation_steps = lambda task_id: list((self.automation.store.get_task(task_id) or {}).get("steps") or [])
         self.gate.target_reader = self.read_click_target
         self.files = FileOperationService(
             base_root=workspace_root,
@@ -2057,6 +2059,8 @@ class AgentService(QObject):
         if self._plan is None or not self._awaiting_approval:
             return
         plan = self._plan
+        for step in plan.steps:
+            self.auth_engine.note_refused(self._active_conversation_id, step.capability, step.params)
         self.gate.clear()
         self._awaiting_approval = False
         self._state = ExecutionState.DENIED
