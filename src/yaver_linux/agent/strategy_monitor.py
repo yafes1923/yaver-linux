@@ -212,57 +212,94 @@ CONSECUTIVE_FAILURE_LIMIT = 2
 CONSECUTIVE_METHOD_HARD_STOP = 3
 _REPEATABLE_CALL_RE = re.compile(r"(?:wait|poll|sleep|scroll|press_key|next_page|tree_page)")
 
-_METHOD_ALTERNATIVES: tuple[tuple[tuple[str, ...], tuple[str, ...], str], ...] = (
-    (
-        ("web.search", "web.read_page", "web.read_pages"),
-        ("browser.navigate", "desktop.open_url", "web.search", "web.read_pages"),
-        "Aynı web/arama çağrısını yinelemek yerine farklı arama terimi dene veya sayfayı görünür/yalıtılmış tarayıcıyla açıp doğrula.",
-    ),
-    (
-        ("browser.upload_file", "desktop.paste_image", "desktop.file_dialog_select", "media.transfer_image"),
-        ("browser.upload_file", "desktop.file_dialog_select", "desktop.paste_image", "browser.open_local_preview"),
-        "Aynı görsel/dosya aktarım yöntemini tekrarlama; dosya yükleme penceresi, dosya seçici veya yerel önizleme doğrulaması gibi farklı bir aktarım yoluna geç.",
-    ),
-    (
-        ("browser.click_element", "browser.fill_input", "browser.navigate"),
-        ("browser.discover_elements", "browser.aria_snapshot", "desktop.open_url", "desktop.capture_screen"),
-        "Tarayıcı öğesi bulunamadıysa önce sayfa yapısını keşfet (`browser.discover_elements` / `browser.aria_snapshot`) veya kullanıcının açık tarayıcısında gözlemle ilerle.",
-    ),
-    (
-        ("desktop.click", "desktop.type_text", "desktop.set_value"),
-        ("desktop.get_app_state", "desktop.perform_action", "desktop.press_key", "desktop.inspect_region"),
-        "Aynı fiziksel girdiyi tekrarlamak yerine erişilebilirlik ağacıyla (`desktop.get_app_state` + `desktop.perform_action`), klavye kısayoluyla (`desktop.press_key`) veya bölge incelemesiyle hedefi doğrula.",
-    ),
-    (
-        ("media.generate_image", "media.edit_image", "media.generate_images_batch"),
-        ("media.generate_image", "media.edit_image", "web.search_images"),
-        "Görsel üretimini aynı parametrelerle yineleme; daha sade kompozisyon/parametrelerle farklı bir görsel yöntemi dene veya kullanıcı izin veriyorsa doğrulanmış kaynak görseli kullan.",
-    ),
-    (
-        ("office.create_document", "office.export_pdf", "office.create_spreadsheet", "office.create_presentation"),
-        ("files.write_text", "convert.files", "files.list"),
-        "Belge oluşturma aracı başarısız olduysa hedef klasörü kontrol et veya önce temiz HTML/Markdown üretip dönüştürme yolunu dene.",
-    ),
-    (
-        ("files.write_text", "files.patch_text", "files.copy", "files.move"),
-        ("files.list", "files.read_text", "files.write_text"),
-        "Aynı dosya işlemini tekrarlama; hedef klasörün varlığını ve çalışma alanı sınırlarını (`files.list`) doğrulayıp izinli konuma yaz.",
-    ),
-    (
-        ("video.render_motion_graphic", "video.render_timeline", "video.tts_export", "video.verify_output"),
-        ("video.verify_output", "files.list", "desktop.capture_screen"),
-        "Video üretim adımını aynı parametrelerle tekrarlama; mevcut proje çıktısını ve çalışma alanı yollarını kontrol edip yalnızca bozuk aşamayı yenile.",
-    ),
-    (
-        ("packages.prepare_install", "packages.discover_sources", "packages.install_user_release", "packages.verify_installed"),
-        ("packages.discover_sources", "packages.discover_external_sources", "system.inspect_executable", "web.search"),
-        "Aynı paket/kurulum çağrısını tekrarlama; önce paketin kurulu/mevcut durumunu doğrula veya yetki/depo engelini kullanıcıya açıkça bildir.",
-    ),
-    (
-        ("system.service_status", "system.journal_query", "system.diagnose_performance"),
-        ("system.diagnose_performance", "system.service_status", "files.read_text"),
-        "Aynı sistem sorgusunu tekrarlamak yerine daha dar kapsamlı veya farklı bir salt-okunur tanı aracıyla doğrulama yap.",
-    ),
+# Tools that reach the same end by different means. A failed tool is answered with the others of its row, in this order; a tool in
+# several rows takes the first. Looking tools stand where the usual reason of a failure is a wrong name or an old state.
+_WAYS: tuple[tuple[str, str, str], ...] = (
+    ("web.search web.read_page web.read_pages web.search_images web.search_videos web.inspect_video_transcript research.news_digest research.ai_benchmarks "
+     "research.software_release research.package_release_notes weather.forecast",
+     "web.search web.read_pages browser.navigate desktop.open_url",
+     "Aynı web/arama çağrısını yinelemek yerine farklı arama terimi dene veya sayfayı görünür/yalıtılmış tarayıcıyla açıp doğrula."),
+    ("web.download_file", "browser.navigate web.read_page packages.discover_sources", "Bağlantı eskimiş olabilir: sayfadan güncel indirme adresini bul, başka güvenilir kaynağa bak."),
+    ("browser.upload_file desktop.paste_image desktop.file_dialog_select media.transfer_image",
+     "browser.upload_file desktop.file_dialog_select desktop.paste_image browser.open_local_preview",
+     "Aynı görsel/dosya aktarım yöntemini tekrarlama; dosya yükleme penceresi, dosya seçici veya yerel önizleme doğrulaması gibi farklı bir aktarım yoluna geç."),
+    ("browser.click_element browser.fill_input browser.navigate browser.wait_for browser.tabs",
+     "browser.discover_elements browser.aria_snapshot desktop.open_url desktop.capture_screen",
+     "Tarayıcı öğesi bulunamadıysa önce sayfa yapısını keşfet (`browser.discover_elements` / `browser.aria_snapshot`) veya kullanıcının açık tarayıcısında gözlemle ilerle."),
+    ("browser.read_content browser.discover_elements browser.aria_snapshot browser.extract_structured browser.screenshot browser.batch_inspect_pages browser.discover_and_filter",
+     "browser.read_content browser.aria_snapshot browser.screenshot web.read_page", "Sayfayı başka biçimde oku: metin, erişilebilirlik ağacı veya görüntü."),
+    ("interaction.click_control interaction.click_ref interaction.set_text interaction.dismiss_dialog interaction.portal_input",
+     "interaction.snapshot interaction.click_ref desktop.press_key desktop.click", "Pencerenin güncel hâlini yeniden oku; aynı işi menü, klavye kısayolu veya görünen düğmeyle yap."),
+    ("interaction.discover interaction.probe interaction.read_state interaction.snapshot desktop.get_app_state desktop.get_tree_page desktop.inspect_region desktop.capture_screen desktop.ocr_image",
+     "desktop.get_app_state desktop.capture_screen interaction.snapshot desktop.list_windows", "Pencere başka yoldan okunur: erişilebilirlik ağacı yoksa görüntü, görüntü yoksa ağaç."),
+    ("desktop.click desktop.type_text desktop.set_value desktop.perform_action desktop.press_key desktop.drag desktop.run_batch desktop.quick_task desktop.scroll desktop.hover",
+     "desktop.get_app_state desktop.perform_action desktop.press_key desktop.inspect_region",
+     "Aynı fiziksel girdiyi tekrarlamak yerine erişilebilirlik ağacıyla (`desktop.get_app_state` + `desktop.perform_action`), klavye kısayoluyla (`desktop.press_key`) veya bölge incelemesiyle hedefi doğrula."),
+    ("desktop.launch_app desktop.focus_app desktop.activate_window desktop.restart_app desktop.close_app desktop.set_window_state desktop.open_path desktop.open_url desktop.open_local_device",
+     "desktop.discover_apps desktop.list_windows desktop.launch_app desktop.activate_window", "Uygulamanın veya pencerenin gerçek adını bul; açıksa onu öne getir, değilse o adla aç."),
+    ("media.generate_image media.edit_image media.generate_images_batch", "media.generate_image media.edit_image web.search_images",
+     "Görsel üretimini aynı parametrelerle yineleme; daha sade kompozisyon/parametrelerle farklı bir görsel yöntemi dene veya kullanıcı izin veriyorsa doğrulanmış kaynak görseli kullan."),
+    ("media.control media.status", "media.status desktop.list_windows interaction.click_control", "Hangi oynatıcının açık olduğuna bak; o pencerenin kendi düğmesini kullan."),
+    ("office.create_document office.export_pdf office.create_spreadsheet office.create_presentation convert.files",
+     "convert.files files.write_text convert.formats files.list",
+     "Belge oluşturma aracı başarısız olduysa hedef klasörü kontrol et veya önce temiz HTML/Markdown üretip dönüştürme yolunu dene."),
+    ("documents.read_document files.read_text", "files.stat documents.read_document convert.files desktop.open_path",
+     "Uzantı yanıltabilir: dosyanın gerçek türüne bak, ona uygun okuyucuyla, dönüştürerek veya açıp görerek oku."),
+    ("documents.combine_pdf", "documents.read_document convert.files files.stat", "Parçaları tek tek denetle; bozuk olanı dönüştür, sağlam olanlarla sürdür ve eksiği söyle."),
+    ("archive.create archive.extract archive.list", "archive.list files.stat files.list", "Arşivin gerçek türüne ve bütünlüğüne bak; açılabilen parçaları çıkar."),
+    ("files.find files.search_text files.list files.stat files.size files.user_folders workspace.inspect", "files.find files.user_folders files.search_text files.list",
+     "Adı daha kısa yaz, başka klasöre veya içeriğe göre ara."),
+    ("files.write_text files.patch_text files.revise_created_text files.mkdir files.copy files.move files.rename files.export_to_user_folder files.organize",
+     "files.list files.stat files.write_text files.export_to_user_folder",
+     "Aynı dosya işlemini tekrarlama; hedef klasörün varlığını ve çalışma alanı sınırlarını (`files.list`) doğrulayıp izinli konuma yaz."),
+    ("files.trash files.trash_batch files.restore_trashed files.analyze_cleanup", "files.stat files.list files.find", "Dosyanın hâlâ orada olduğunu ve tam yolunu doğrula; başka bir dosyaya geçme."),
+    ("video.render_motion_graphic video.render_timeline video.tts_export video.verify_output video.record_screen video.find_projects",
+     "video.verify_output video.find_projects files.list",
+     "Video üretim adımını aynı parametrelerle tekrarlama; mevcut proje çıktısını ve çalışma alanı yollarını kontrol edip yalnızca bozuk aşamayı yenile."),
+    ("packages.prepare_install packages.discover_sources packages.install_user_release packages.verify_installed packages.discover_external_sources packages.build_user_release_from_source "
+     "packages.run_user_release packages.repair_user_release_launcher packages.software_inventory",
+     "packages.discover_sources packages.discover_external_sources system.inspect_executable web.search",
+     "Aynı paket/kurulum çağrısını tekrarlama; önce paketin kurulu/mevcut durumunu doğrula veya yetki/depo engelini kullanıcıya açıkça bildir."),
+    ("packages.prepare_uninstall packages.remove_user_release packages.prepare_app_update packages.update_user_release packages.prepare_system_update packages.execute_cleanup",
+     "packages.software_inventory packages.verify_installed system.diagnose_update_errors", "Paketin gerçek adını, kaynağını ve sürümünü doğrula; hatanın kendisini tanıla."),
+    ("admin.manage_service system.service_lifecycle", "system.service_status system.read_unit_config system.journal_query",
+     "Birimin gerçek adına, kullanıcıya mı sisteme mi ait olduğuna ve son hatasına bak; sonra doğru birimle dene."),
+    ("system.service_status system.services_failed system.services_inspect system.service_logs system.service_dependencies system.read_unit_config system.journal_query",
+     "system.services_inspect system.journal_query system.service_status admin.inspect_state", "Aynı sistem sorgusunu tekrarlamak yerine daha dar kapsamlı veya farklı bir salt-okunur tanı aracıyla doğrulama yap."),
+    ("admin.power_profile admin.set_sysctl admin.apply_dropin admin.set_permissions admin.rollback", "admin.inspect_state admin.list_operations system.read_unit_config",
+     "Şimdiki değeri ve son yönetici işlemlerini oku; değişikliği, geri dönüşünü ve gereken izni yazıp hazırla."),
+    ("system.network_inspect system.network_quality system.diagnose_network_dns system.process_network_usage", "system.network_inspect system.diagnose_network_dns system.journal_query",
+     "Bağlantıyı başka katmandan incele: arayüz, ad çözümü, günlük."),
+    ("system.diagnose_app_launch system.coredump_inspect system.verify_gui_app system.verify_python_script system.check_script_syntax", "system.inspect_executable system.journal_query desktop.discover_apps",
+     "Programın dosyasına ve günlüğüne bak; hatayı başka yoldan yeniden üret."),
+    ("system.disks_inspect system.storage_health system.inspect_disk_hogs system.app_storage_usage system.hardware_inventory system.privileged_hardware_info system.inspect_usb_state system.display_modes "
+     "system.diagnose_hardware_audio_gpu", "system.hardware_inventory system.disks_inspect system.journal_query system.diagnostics", "Aynı bilgiyi başka salt-okunur araçtan al; olmayan değeri uydurma, okunamadığını söyle."),
+    ("system.diagnose_performance system.processes_inspect system.diagnostics system.safe_command yaver.doctor", "system.processes_inspect system.diagnostics system.journal_query", "Ölçümü daha dar kapsamlı bir salt-okunur araçla al."),
+    ("kde.apply_appearance kde.install_theme kde.inspect_themes kde.set_animation_speed kde.toggle_effect kde.set_window_behavior kde.set_show_desktop kde.apply_window_rule kde.manage_virtual_desktops",
+     "kde.inspect_themes kde.inspect_desktop interaction.click_control", "Temanın veya ayarın kurulu adını oku; olmuyorsa aynı ayarı Sistem Ayarları penceresinden yap."),
+    ("kde.add_desktop_widget kde.add_panel_widget kde.configure_widget kde.install_widget kde.remove_desktop_widget kde.replace_widget kde.widget_settings kde.discover_widgets kde.configure_panel "
+     "kde.pin_app kde.unpin_app kde.reorder_pinned_apps kde.inspect_desktop", "kde.inspect_desktop kde.discover_widgets kde.widget_settings interaction.click_control",
+     "Panelin ve bileşenlerin şimdiki hâlini oku, doğru kimlikle dene; olmuyorsa aynı işi düzenleme kipinden yap."),
+    ("kde.undo_last_change", "kde.inspect_desktop kde.apply_appearance", "Şimdiki durumu oku ve eski değeri doğrudan uygula."),
+    ("automation.create_task automation.control_task automation.list_tasks", "automation.list_tasks tasks.history", "Görevin kimliğini listeden oku; zamanlama ifadesini sadeleştir."),
+    ("memory.save_note memory.update_note memory.delete_note memory.list_notes", "memory.list_notes", "Notun kimliğini listeden oku."),
+    ("clipboard.read", "desktop.get_app_state files.read_text", "İçeriği kopyalandığı yerden doğrudan oku."),
+)
+
+
+# Whole words: "dizin" is a folder, no "izin"; "kaynak kotası yok" names no limit that ran out.
+_ERROR_KINDS = (
+    # Refused on purpose: no other way is looked for, whatever else the sentence says.
+    ("permission", re.compile(r"\b(?:güvenli[kğ]|gizlilik)\s+(?:politikası|nedeniyle|gereği|kuralı|anayasası|için)|\berişim\w*\s+kapalı|\b(?:simgesel|sembolik)\s+bağlantı|\bsymlink|"
+                              r"\b(?:hassas|gizli)\s+(?:dosya|veya|parola|kimlik)|\bkimlik\s+bilgisi|\bgüvensiz\b|dışına\s+(?:çık|taş)|\bkabul\s+edilmez|"
+                              r"\bonaylı\b.*\b(?:yok|olmalı\w*)\b|\bonay\s+süresi|\bizinler\w*|\byasak\w*|\bizinli\s+değil|\bizinsiz\b|\bonayla(?:yın|yınız)?\b|"
+                              r"\bkök\s+dizin\w*.*eklenemez|\btls\b.*doğrulanamadı|\bgüvenilmeyen\b|\bgüvenli\s+değil")),
+    ("quota_exhausted", re.compile(r"\b(?:kota\w*\s+(?:\S+\s+)?(?:dol|bit|tüken(?!en)|aş)|\bkotası/\S+\s+dol|quota|rate\s+limit|429\b|limit\w*\s+(?:dol(?!dur)|aş|bit))")),
+    ("timeout", re.compile(r"\btime\s?out|zaman\s+aşım|\btimed\s+out|\bsüre\w*\s+(?:doldu|aşıldı)")),
+    ("permission", re.compile(r"\bpolkit|\bportal(?:\s+iz\w*|ı)?\b(?!\w)|\bizin\b(?:\s+(?:ver|yok|gerek|iste|red|redd)\w*)?|\bizni\w*|\biznin\w*|\byetki(?:n|niz|si|siz|sizsiniz|yok)?\b|\byetkisiz\w*|"
+                              r"\bpermission|\bdenied\b|\bnot\s+permitted|\bonay(?:ı|ın|ınız|a)?\b\s*(?:gerek|ver|bek|iste|yok|olma|red)?|\breddet\w*|\breddedil\w*|\bistemedi\w*|\bsöyledin\b")),
+    ("connection_lost", re.compile(r"\bbağlantı\w*\s+(?:kur|kes|kop|yok|hata|başarısız|redd|sağlan)\w*|\bconnection\b|\bnetwork\b|\boffline\b|\bçevrimdışı\b|\bdns\b|\bssl\b")),
+    ("not_found", re.compile(r"bulunamadı|bulunamıyor|bulamadım|\bnot\s+found|\bno\s+such\b|\bselector\b|\b(?:dosya|dizin|klasör|öğe|pencere)\s+yok\b")),
 )
 
 
@@ -270,17 +307,10 @@ def _normalize_error_kind(error_kind: str, error_text: str) -> str:
     raw = str(error_kind or "").strip().lower()
     if raw:
         return raw[:48]
-    low = str(error_text or "").casefold()
-    if any(k in low for k in ("kota", "quota", "rate limit", "429", "limit doldu")):
-        return "quota_exhausted"
-    if any(k in low for k in ("timeout", "zaman aşım", "timed out")):
-        return "timeout"
-    if any(k in low for k in ("polkit", "portal", "izin", "yetki", "permission", "denied", "onay")):
-        return "permission"
-    if any(k in low for k in ("bağlantı", "connection", "network", "offline", "dns", "ssl")):
-        return "connection_lost"
-    if any(k in low for k in ("bulunamadı", "not found", "no such file", "selector")):
-        return "not_found"
+    low = str(error_text or "").replace("İ", "i").casefold()
+    for kind, form in _ERROR_KINDS:
+        if form.search(low):
+            return kind
     return "tool_failure"
 
 
@@ -306,7 +336,8 @@ def suggest_alternative_method(
             "alternatives": [],
             "suggestion_tr": (
                 "İzin, Polkit, KDE Portal veya kullanıcı onayı sınırını aşmaya çalışma; "
-                "gerekiyorsa salt-okunur/izinli bir yol kullan ya da gerçek izin gereksinimini kullanıcıya açıkça bildir."
+                "gerekiyorsa salt-okunur/izinli bir yol kullan ya da gerçek izin gereksinimini kullanıcıya açıkça bildir. "
+                "Yalnız bu adım bekler: ona bağlı olmayan adımları bitir; bu adım için yapılacak işlemi, denetimi ve geri dönüşü hazırlayıp yaz."
             ),
             "should_stop_retrying": True,
         }
@@ -329,23 +360,11 @@ def suggest_alternative_method(
             candidates.append(e_str)
 
     suggestion_tr = ""
-    for triggers, alts, note in _METHOD_ALTERNATIVES:
-        if cap in triggers:
-            for a in alts:
-                if a not in tried and a not in candidates:
-                    candidates.append(a)
+    for tools, others, note in _WAYS:
+        if cap in tools.split():
+            candidates += [a for a in others.split() if a not in tried and a not in candidates]
             suggestion_tr = note
             break
-
-    if not suggestion_tr:
-        prefix = cap.split(".", 1)[0] if "." in cap else ""
-        for triggers, alts, note in _METHOD_ALTERNATIVES:
-            if prefix and any(t.startswith(prefix + ".") for t in triggers):
-                for a in alts:
-                    if a not in tried and a not in candidates:
-                        candidates.append(a)
-                suggestion_tr = note
-                break
 
     if not suggestion_tr:
         if norm_kind in ("timeout", "connection_lost"):

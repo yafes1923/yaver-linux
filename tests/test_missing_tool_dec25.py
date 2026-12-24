@@ -59,8 +59,8 @@ class Monitor(unittest.TestCase):
     def test_every_suggested_tool_exists(self):
         source = "\n".join(p.read_text(encoding="utf-8") for p in (Path(M.__file__).parents[1]).rglob("*.py"))
         known = set(re.findall(r'name="([a-z_]+\.[a-z_]+)"', source))
-        for triggers, alternatives, note in M._METHOD_ALTERNATIVES:
-            named = set(triggers) | set(alternatives) | set(re.findall(r"`([a-z_]+\.[a-z_]+)`", note))
+        for triggers, alternatives, note in M._WAYS:
+            named = set(triggers.split()) | set(alternatives.split()) | set(re.findall(r"`([a-z_]+\.[a-z_]+)`", note))
             self.assertEqual(named - known, set())
 
 
