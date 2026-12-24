@@ -104,9 +104,12 @@ Item {
         Component.onCompleted: requestPaint()
     }
     Timer {
-        interval: orb.quality === 0 ? 66 : orb.quality === 2 ? 16 : 33
+        id: motion
+        // 60 frames only while something is happening, as on the Yaver page
+        readonly property bool lively: orb.busy || ["idle", "error", ""].indexOf(orb.voiceState) < 0
+        interval: orb.quality === 0 ? 66 : orb.quality === 2 && lively ? 16 : 33
         running: orb.running && orb.visible && Qt.application.state === Qt.ApplicationActive
         repeat: true
-        onTriggered: { orb.phase += orb.busy || orb.voiceState === "thinking" || orb.voiceState === "transcribing" ? .012 : .004 + orb.energy * .008; canvas.requestPaint() }
+        onTriggered: { orb.phase += (motion.interval / 33) * (orb.busy || orb.voiceState === "thinking" || orb.voiceState === "transcribing" ? .012 : .004 + orb.energy * .008); canvas.requestPaint() }
     }
 }

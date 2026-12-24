@@ -547,7 +547,10 @@ Item {
             // Animation timer — strictly pauses when page is hidden or window minimized/inactive
             Timer {
                 id: orbTimer
-                interval: !backend ? 33 : backend.animationQuality === 0 ? 66 : backend.animationQuality === 2 ? 16 : 33
+                // 60 frames only while something is happening: the resting motion is so slow that more frames
+                // cannot be seen and only cost processor time.
+                readonly property bool lively: ["speaking", "listening", "thinking"].indexOf(yaverPage.assistantState) >= 0
+                interval: !backend ? 33 : backend.animationQuality === 0 ? 66 : backend.animationQuality === 2 && lively ? 16 : 33
                 running: yaverPage.animate && yaverPage.visible && Qt.application.state === Qt.ApplicationActive
                 repeat: true
                 onTriggered: {
