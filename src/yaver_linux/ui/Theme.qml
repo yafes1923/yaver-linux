@@ -93,6 +93,7 @@ QtObject {
     readonly property int fontHeading: 15
     readonly property int fontTitle: 18
     readonly property int fontDisplay: 22
+    readonly property int fontGreeting: 28  // the one line that greets, nowhere else
     readonly property int motion: typeof backend !== "undefined" && backend.reducedMotion ? 0 : 145
     readonly property int gap: 14
 }

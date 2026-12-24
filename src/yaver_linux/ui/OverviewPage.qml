@@ -13,6 +13,7 @@ ColumnLayout {
         id: overviewHeader
         Layout.fillWidth: true
         rootDialog: overview.rootDialog
+        greeted: chatPanel.empty
         onOpenHistoryRequested: chatPanel.openHistoryDialog()
     }
 

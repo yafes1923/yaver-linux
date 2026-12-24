@@ -109,7 +109,8 @@ class MemoryWorker(QObject):
             elif op != 'refresh': raise MemoryError('Bilinmeyen hafıza işlemi.')
             _limit(s.db)  # the lists have a time of their own: what was asked for is done
             result.update(scope=s.memory_scope(),history_scope=s.history_scope(),settings=s.settings(), memories=s.memories(request.get('memoryQuery',''),request.get('memoryOffset',0)),
-                          conversations=s.conversations(request.get('historyQuery',''),request.get('historyOffset',0)))
+                          conversations=s.conversations(request.get('historyQuery',''),request.get('historyOffset',0)),
+                          latest_conversation=s.latest_conversation())
         except MemoryError as exc:
             result = {'error': str(exc)}
             if self.store and request.get('op') in ('save_memory','prepare','delete_memory','delete_conversation','clear_memories','clear_conversations','append','begin_turn','finish_turn','discard_turn','prune_conversations'):
@@ -146,6 +147,7 @@ class MemoryService(QObject):
         self._ready = False
         self._settings = {'enabled':False,'history':False,'voice':False}
         self._memories, self._conversations = [], []
+        self._latest = {}
         self._status = 'Hafıza hazırlanıyor…'
         self._pending, self.sequence = set(), 0
         self.memory_query = self.history_query = ''
@@ -195,6 +197,8 @@ class MemoryService(QObject):
     def historyRevision(self):return self._history_scope['revision']
     @Property('QVariantList', notify=changed)
     def conversations(self): return self._conversations
+    @Property('QVariantMap', notify=changed)
+    def latestConversation(self): return self._latest
 
     def request(self, data):
         if self._closed or len(self._pending) >= 32: return 0
@@ -215,12 +219,14 @@ class MemoryService(QObject):
                 self._scope=data.get('scope',self._scope)
                 self._history_scope=data.get('history_scope',self._history_scope)
                 self._settings=data['settings'];self._memories=data['memories'];self._conversations=data['conversations']
+                self._latest=data.get('latest_conversation',{})
         else:
             self._scope=data.get('scope',self._scope)
             self._history_scope=data.get('history_scope',self._history_scope)
             self._ready = True
             self._settings = data['settings']
             self._memories, self._conversations = data['memories'], data['conversations']
+            self._latest = data.get('latest_conversation', {})
             self._status = 'Hafıza açık · kayıtlar yalnızca seçtiğin kapsamda kullanılır' if self.enabled else 'Uzun süreli hafıza ve arşiv bağlamı kapalı; geçmiş kaydı ayrı ayardır'
             if data.get('remembered'): self._status = 'İstediğin bilgi hafızaya kaydedildi.'
             elif data.get('cleared_history'): self._status = 'Bütün konuşma geçmişi silindi; kalıcı hafıza notları korunuyor.'

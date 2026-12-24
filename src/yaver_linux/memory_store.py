@@ -863,6 +863,11 @@ class MemoryStore:
             'ORDER BY c.archived ASC, c.updated DESC, COALESCE((SELECT MAX(m.id) FROM messages m WHERE m.conversation=c.id), 0) DESC, c.rowid DESC '
             'LIMIT ? OFFSET ?', (q,q,q,self.MAX_CONVERSATIONS,max(0,int(offset))))]
 
+    def latest_conversation(self):
+        """The chat used last, whatever the list on the history page is searched for."""
+        row = self.db.execute('SELECT id,title,updated FROM conversations WHERE archived=0 ORDER BY updated DESC, rowid DESC LIMIT 1').fetchone()
+        return {'id': row[0], 'title': row[1], 'updated': row[2]} if row else {}
+
     def open_conversation(self, ident):
         messages = []
         rows = self.db.execute(

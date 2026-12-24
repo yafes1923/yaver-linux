@@ -396,6 +396,7 @@ class Controller(QObject):
         self._orb_tool_active = False
         self.toolText = ''
         self._activity = None
+        self._home = None
         self._authenticated = False
         self._models = []
         saved_key = (
@@ -7548,6 +7549,14 @@ class Controller(QObject):
             from .activity import Activity
             self._activity = Activity(self, self)
         return self._activity
+
+    @Property(QObject, constant=True)
+    def home(self):
+        """What the empty conversation shows (home.py)."""
+        if self._home is None:
+            from .home import Home
+            self._home = Home(self, self)
+        return self._home
 
     @Property(str, notify=stateChanged)
     def statusOrbTurnPhase(self) -> str:

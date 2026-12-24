@@ -7,6 +7,7 @@ ColumnLayout {
     id: header
     Theme { id: theme }
     property bool overview: true
+    property bool greeted: false  // the page itself greets: no second title
     property string pageTitle: ""
     property var rootDialog: null
     readonly property bool panelHostsMode: false
@@ -61,6 +62,7 @@ ColumnLayout {
                 spacing: 2
                 Text {
                     id: titleLabel; objectName: "conversationTitle"
+                    visible: !header.greeted
                     Layout.fillWidth: true
                     elide: Text.ElideRight; textFormat: Text.PlainText
                     text: header.overview ? "Merhaba" + (backend.addressName ? " " + backend.addressName : "") : header.pageTitle

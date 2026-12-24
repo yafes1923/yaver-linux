@@ -9,6 +9,7 @@ Rectangle {
     Theme { id: theme }
     color: "transparent"; radius: 20; border.color: "transparent"
     property alias draft: composer.text
+    readonly property bool empty: history.count === 0
     function openHistoryDialog() {
         backend.memory.searchHistory("")
         savedChats.open()
@@ -245,11 +246,9 @@ Rectangle {
             clip: true; spacing: 10; model: backend.chatModel
             Loader {
                 parent: history; anchors.fill: history
-                active: history.count === 0 && !backend.busy
+                active: panel.empty && !backend.busy
                 sourceComponent: HomeWelcome {
                     objectName: "homeWelcome"
-                    onGoTo: page => panel.Window.window.openPage(page)
-                    onResumed: chat => backend.openConversation(chat)
                     onChosen: text => { composer.text = text; composer.cursorPosition = text.length; composer.forceActiveFocus() }
                 }
             }

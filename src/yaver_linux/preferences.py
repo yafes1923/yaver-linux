@@ -26,7 +26,7 @@ DEFAULTS = {'selectedMode':'Sadece Öneri','selectedModel':'','chatProvider':'co
             'wakeWordEnabled': False, 'wakeWordSensitivity': 0.50, 'wakeWordChime': True, 'wakeWordShowWindow': True,
             'startAtLogin': False, 'startInBackground': False, 'closeToTray': False,
             'startupVoiceGreeting': False,
-            'animationQuality': 1, 'performanceProfile': 'auto', 'addressName': '', 'weatherPlace': {}, 'savedLocation':'', 'locationUseAllowed':True,
+            'animationQuality': 1, 'performanceProfile': 'auto', 'addressName': '', 'homeChatTitle': True, 'weatherPlace': {}, 'savedLocation':'', 'locationUseAllowed':True,
             'navigationOpen':True,'backgroundResearchEnabled':True,'backgroundResearchInterval':60,
             'backgroundResearchDisabledCategories':[],
             'reducedMotion':False,'orbPaused':False,'orbPanelOpen':False,'yaverViewMode':'orb','shareMetrics':False,'screenSharingAllowed':True,'desktopNotifications':True,'voiceEnabled':True,'defaultLanguage':'tr',

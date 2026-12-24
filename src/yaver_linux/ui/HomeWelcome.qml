@@ -1,90 +1,188 @@
 import QtQuick
 
-// The empty conversation. The sphere is one still frame of the desktop orb: it is redrawn only when its colour changes.
+// The empty conversation: a greeting and, under it, a plain list. What it says comes from home.py; nothing here moves by itself.
 Item {
     id: welcome
     signal chosen(string text)
-    signal goTo(string page)
-    signal resumed(string chat)
-    readonly property bool roomy: height >= 380
-    readonly property color light: typeof backend !== "undefined" && backend.activity && backend.activity.state !== "idle" && backend.activity.state !== "mic_off"
-        ? backend.activity.color : SharedTheme.accent
-    // What matters at this moment comes first: a warning, then the chat left last. The rest is offered as before.
-    readonly property var now: {
-        const out = [], issues = (backend.automation ? backend.automation.guardianIssuesActive : null) || []
-        const worst = issues.find(i => i.severity === "critical") || issues.find(i => i.severity === "high") || issues[0]
-        if (worst) {
-            const page = (worst.domain || "health") === "security" ? "security" : "health"
-            out.push({ glyph: "alert", tone: worst.severity === "critical" ? "danger" : "warning", title: String(worst.short_title || worst.title_tr || "Dikkat isteyen bir durum var"),
-                       note: issues.length > 1 ? "ve " + (issues.length - 1) + " uyarı daha · Aç" : "Ayrıntıyı aç", page: page })
+    readonly property var home: backend.home
+    readonly property var alert: home.alert
+    readonly property var work: home.work
+    readonly property var chat: home.chat
+    readonly property bool quiet: !alert.title && !work.title && !chat.id
+    readonly property bool narrow: width < 520
+    readonly property int gutter: narrow ? 0 : 128
+
+    onVisibleChanged: home.setShown(visible)
+    Component.onCompleted: home.setShown(visible)
+    Component.onDestruction: home.setShown(false)
+
+    // One line of the list: what it is, what it says, and the word for what a press does.
+    component Entry: Item {
+        id: entry
+        property string label: ""
+        property color labelInk: SharedTheme.muted
+        property string title: ""
+        property string note: ""
+        property string action: ""
+        property real share: -1
+        property bool plain: false      // a way to begin, not a thing that happened
+        property bool titleQuiet: false
+        property string side: ""        // a second, smaller choice about this line
+        signal pressed()
+        signal sidePressed()
+        readonly property bool lit: tap.containsMouse || activeFocus
+        readonly property real firstLine: words.y + titleText.y + titleText.contentHeight / Math.max(1, titleText.lineCount) / 2
+        width: parent ? parent.width : 0
+        height: words.height + (plain ? 16 : 30)
+        activeFocusOnTab: true
+        Accessible.role: Accessible.Button
+        Accessible.name: (label ? label + ": " : "") + title
+        Accessible.description: plain ? "Yazı kutusunu doldurur, göndermez." : [note, action].filter(s => s).join(". ")
+        Accessible.onPressAction: pressed()
+        Keys.onReturnPressed: pressed()
+        Keys.onEnterPressed: pressed()
+        Keys.onSpacePressed: pressed()
+
+        Rectangle { visible: !entry.plain || entry.label.length > 0; width: parent.width; height: 1; color: SharedTheme.border }
+        Rectangle {
+            anchors { fill: parent; topMargin: 1; leftMargin: -12; rightMargin: -12 }
+            visible: entry.lit; color: SharedTheme.controlSoft; radius: 6
+            border.width: entry.activeFocus ? 1.5 : 0; border.color: SharedTheme.accent
         }
-        const chat = backend.memory.ready ? backend.memory.conversations[0] : null
-        if (chat) out.push({ glyph: "clock", title: chat.title, note: "Kaldığın yerden sürdür · " + backend.formatDateTime(chat.updated), chat: String(chat.id) })
-        return out
-    }
-    readonly property var offers: now.concat(starters).slice(0, 4)
-    function use(o) { o.page ? goTo(o.page) : o.chat ? resumed(o.chat) : chosen(o.text) }
-    readonly property var starters: [
-        { glyph: "screen", title: "Ekranımdakine bak", note: "Hatayı veya pencereyi açıklar", text: "Ekranımda ne olduğuna bak ve " },
-        { glyph: "pulse", title: "Bilgisayarımı denetle", note: "Yavaşlığın nedenini ölçer", text: "Bilgisayarım neden yavaş? Ölçüp anlat." },
-        { glyph: "layers", title: "Bir işi yaptır", note: "Uygulamayı açar ve kullanır", text: "Şu işi benim için yap: " },
-        { glyph: "search", title: "Araştır", note: "Güncel kaynakları karşılaştırır", text: "Güncel kaynaklardan araştır: " }
-    ]
-    Column {
-        anchors.centerIn: parent
-        width: Math.min(620, parent.width - 24)
-        spacing: welcome.roomy ? 22 : 12
-        ShaderEffect {
-            visible: welcome.roomy
-            width: 116; height: 116
-            anchors.horizontalCenter: parent.horizontalCenter
-            fragmentShader: "shaders/yaver_status_orb.frag.qsb"
-            property real time: 2.4
-            property real energy: 0
-            property real pulse: 0.25
-            property real flow: 0.45
-            property real calm: 0
-            property real glyph: 0
-            property color tint: welcome.light
-        }
+        MouseArea { id: tap; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: entry.pressed() }
         Text {
-            objectName: "welcomeTitle"
-            width: parent.width; horizontalAlignment: Text.AlignHCenter
-            text: "Ne yapalım?"
-            color: SharedTheme.text; font.pixelSize: SharedTheme.fontDisplay; font.weight: Font.DemiBold
+            id: tag
+            visible: !welcome.narrow
+            y: entry.firstLine - height / 2; width: welcome.gutter - 16
+            text: entry.label; elide: Text.ElideRight
+            color: entry.labelInk; font.pixelSize: SharedTheme.fontSmall; font.weight: Font.Medium
         }
-        Grid {
-            id: grid
-            width: parent.width
-            columns: width >= 460 ? 2 : 1
-            spacing: 10
-            Repeater {
-                model: welcome.offers
-                delegate: Rectangle {
-                    id: starter
-                    required property var modelData
-                    required property int index
-                    objectName: "starter_" + index
-                    width: (grid.width - (grid.columns - 1) * grid.spacing) / grid.columns
-                    height: 62; radius: SharedTheme.radius
-                    color: tap.containsMouse || activeFocus ? SharedTheme.controlFirm : SharedTheme.controlSoft
-                    border.width: activeFocus ? 1.5 : 0; border.color: SharedTheme.accent
-                    activeFocusOnTab: true
-                    Accessible.role: Accessible.Button
-                    Accessible.name: modelData.title
-                    Accessible.description: modelData.note + (modelData.text ? ". Yazı kutusunu doldurur, göndermez." : "")
-                    Accessible.onPressAction: welcome.use(modelData)
-                    Keys.onReturnPressed: welcome.use(modelData)
-                    Keys.onSpacePressed: welcome.use(modelData)
-                    LineIcon { x: 16; anchors.verticalCenter: parent.verticalCenter; width: 20; height: 20; kind: starter.modelData.glyph; ink: starter.modelData.tone === "danger" ? SharedTheme.danger : starter.modelData.tone ? SharedTheme.warning : SharedTheme.accent }
-                    Column {
-                        x: 50; width: parent.width - 62; anchors.verticalCenter: parent.verticalCenter; spacing: 3
-                        Text { width: parent.width; elide: Text.ElideRight; text: starter.modelData.title; textFormat: Text.PlainText; color: SharedTheme.text; font.pixelSize: SharedTheme.fontBody; font.weight: Font.DemiBold }
-                        Text { width: parent.width; elide: Text.ElideRight; text: starter.modelData.note; color: SharedTheme.muted; font.pixelSize: SharedTheme.fontSmall }
-                    }
-                    MouseArea { id: tap; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: welcome.use(starter.modelData) }
+        Column {
+            id: words
+            x: welcome.gutter; anchors.verticalCenter: parent.verticalCenter
+            width: parent.width - x - (go.visible ? go.width + 20 : 0)
+            spacing: 4
+            Text {
+                visible: welcome.narrow && entry.label.length > 0
+                text: entry.label; color: entry.labelInk; font.pixelSize: SharedTheme.fontSmall; font.weight: Font.Medium
+            }
+            Text {
+                id: titleText
+                objectName: "homeEntryTitle"
+                width: parent.width
+                text: entry.title; textFormat: Text.PlainText
+                wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight
+                color: entry.titleQuiet ? SharedTheme.muted : entry.plain && !entry.lit ? SharedTheme.textSecondary : SharedTheme.text
+                font.pixelSize: entry.plain ? SharedTheme.fontBody : SharedTheme.fontHeading
+                font.weight: entry.plain || entry.titleQuiet ? Font.Normal : Font.Medium
+            }
+            Item {
+                visible: entry.note.length > 0
+                width: parent.width; height: noteText.height
+                Text {
+                    id: noteText
+                    width: Math.min(implicitWidth, parent.width - (sideText.visible ? sideText.width + 14 : 0))
+                    text: entry.note; textFormat: Text.PlainText; elide: Text.ElideRight
+                    color: SharedTheme.muted; font.pixelSize: SharedTheme.fontSmall
+                }
+                Text {
+                    id: sideText
+                    objectName: "homeEntrySide"
+                    visible: entry.side.length > 0
+                    opacity: entry.titleQuiet || entry.lit || activeFocus || sideTap.containsMouse ? 1 : 0  // offered when the line is looked at
+                    x: noteText.width + 14
+                    text: entry.side
+                    activeFocusOnTab: visible
+                    color: sideTap.containsMouse || activeFocus ? SharedTheme.text : SharedTheme.muted
+                    font.pixelSize: SharedTheme.fontSmall; font.underline: sideTap.containsMouse || activeFocus
+                    Accessible.role: Accessible.Button; Accessible.name: text
+                    Accessible.onPressAction: entry.sidePressed()
+                    Keys.onReturnPressed: entry.sidePressed()
+                    Keys.onSpacePressed: entry.sidePressed()
+                    MouseArea { id: sideTap; anchors { fill: parent; margins: -6 } hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: entry.sidePressed() }
                 }
             }
+            Item {
+                visible: entry.share >= 0
+                width: parent.width; height: 8
+                Rectangle { y: 5; width: parent.width; height: 3; radius: 1.5; color: SharedTheme.controlFirm }
+                Rectangle { objectName: "homeWorkShare"; y: 5; width: parent.width * Math.max(0, entry.share); height: 3; radius: 1.5; color: SharedTheme.accent }
+            }
         }
+        Text {
+            id: go
+            visible: entry.action.length > 0
+            anchors.right: parent.right
+            y: entry.firstLine - height / 2
+            text: entry.action
+            color: entry.lit ? SharedTheme.accent : SharedTheme.textSecondary
+            font.pixelSize: SharedTheme.fontSmall; font.weight: Font.Medium
+        }
+    }
+
+    Column {
+        id: sheet
+        objectName: "homeSheet"
+        width: Math.min(680, parent.width - 48)
+        anchors.horizontalCenter: parent.horizontalCenter
+        y: Math.max(8, (parent.height - height) * .42)  // the eye rests a little above the middle
+        Text {
+            objectName: "homeGreeting"
+            width: parent.width
+            text: welcome.home.greeting; textFormat: Text.PlainText
+            wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight
+            color: SharedTheme.text; font.pixelSize: SharedTheme.fontGreeting; font.weight: Font.Medium; font.letterSpacing: -.4
+            Accessible.role: Accessible.Heading; Accessible.name: text
+        }
+        Text {
+            visible: welcome.quiet
+            width: parent.width; topPadding: 6
+            text: "Sorunu ya da yapılacak işi aşağıya yaz."
+            wrapMode: Text.Wrap
+            color: SharedTheme.textSecondary; font.pixelSize: SharedTheme.fontBody
+        }
+        Item { width: 1; height: welcome.height < 420 ? 16 : 30 }
+        Entry {
+            objectName: "homeAlert"
+            visible: !!welcome.alert.title
+            label: welcome.alert.critical ? "Kritik uyarı" : "Uyarı"
+            labelInk: welcome.alert.critical ? SharedTheme.danger : SharedTheme.warning
+            title: welcome.alert.title || ""; note: welcome.alert.note || ""; action: "İncele"
+            onPressed: welcome.home.open("alert")
+        }
+        Entry {
+            objectName: "homeWork"
+            visible: !!welcome.work.title
+            label: "Sürüyor"; labelInk: SharedTheme.accent
+            title: welcome.work.title || ""; note: welcome.work.note || ""; share: welcome.work.share === undefined ? -1 : welcome.work.share; action: "Göster"
+            onPressed: welcome.home.open("work")
+        }
+        Entry {
+            objectName: "homeChat"
+            visible: !!welcome.chat.id
+            label: "Son sohbet"
+            title: welcome.chat.title || ""; titleQuiet: !!welcome.chat.hidden; note: welcome.chat.note || ""; action: "Sürdür"
+            side: welcome.chat.hidden === "sharing" ? "" : welcome.chat.hidden ? "Başlığı göster" : "Başlığı gizle"
+            onPressed: welcome.home.open("chat")
+            onSidePressed: welcome.home.setChatTitleShown(!!welcome.chat.hidden)
+        }
+        Repeater {
+            model: !welcome.quiet ? [] : [
+                backend.screenSharingAllowed ? "Ekranımdaki hatayı açıkla" : "",
+                "Bilgisayarım neden yavaş?",
+                "Diskimde en çok yeri ne kaplıyor?",
+                "Yarın sabah bana hatırlat: "
+            ].filter(s => s)
+            delegate: Entry {
+                required property string modelData
+                required property int index
+                objectName: "homeOffer_" + index
+                plain: true
+                label: index === 0 ? "Örneğin" : ""
+                title: modelData.trim().replace(/:$/, "…")
+                onPressed: welcome.chosen(modelData)
+            }
+        }
+        Rectangle { width: parent.width; height: 1; color: SharedTheme.border }
     }
 }
