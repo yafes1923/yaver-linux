@@ -427,6 +427,7 @@ ColumnLayout {
             ? "Henüz kaydedilmiş bir bilgisayar işlemi yok."
             : "Bu filtreye uyan işlem kaydı bulunmuyor."
     }
+    Item { Layout.fillHeight: true; visible: logsRoot.visible && !technicalToggle.checked && logsRoot.activeTab === 0 && logsRoot.filteredOperations.length === 0 }  // keeps the rows above together
 
     ListView {
         id: operationsList
@@ -627,6 +628,7 @@ ColumnLayout {
                 : "Bu açılışta kaydedilmiş sistem, çekirdek veya servis olayı bulunmuyor.")
             : "Bu filtreye uyan sistem olayı bulunmuyor."
     }
+    Item { Layout.fillHeight: true; visible: logsRoot.visible && !technicalToggle.checked && logsRoot.activeTab === 1 && logsRoot.filteredSystemEvents.length === 0 }  // keeps the rows above together
 
     ListView {
         id: systemList
