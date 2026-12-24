@@ -226,7 +226,7 @@ ColumnLayout {
                         Layout.minimumWidth: 110
                         readonly property string current: component.modelData.installed || "—"
                         readonly property string latest: component.modelData.available || ""
-                        text: "Kurulu " + current + (latest === "" || latest.replace(/^v/, "") === current.replace(/^v/, "") ? ""
+                        text: (current === "Kurulu değil" ? current : "Kurulu " + current) + (latest === "" || latest.replace(/^v/, "") === current.replace(/^v/, "") ? ""
                               : "  →  " + (component.modelData.stale ? "son görülen " : "") + latest)
                         color: theme.textSecondary; font.pixelSize: 12; elide: Text.ElideRight; textFormat: Text.PlainText
                     }

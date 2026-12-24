@@ -47,8 +47,11 @@ def nodes(pointer):
 
 
 def config(*args):
-    result = subprocess.run(['/usr/bin/pacman-conf', *args], capture_output=True,
-                            text=True, timeout=8, env={'PATH':'/usr/bin:/bin','LC_ALL':'C'})
+    try:
+        result = subprocess.run(['/usr/bin/pacman-conf', *args], capture_output=True,
+                                text=True, timeout=8, env={'PATH':'/usr/bin:/bin','LC_ALL':'C'})
+    except FileNotFoundError:
+        raise PackageError('Bu bilgisayarda pacman yok; bu bölüm yalnız Arch tabanlı dağıtımlarda çalışır.') from None
     if result.returncode: raise PackageError('Paket yöneticisi yapılandırması okunamadı.')
     return [line.strip() for line in result.stdout.splitlines() if line.strip()]
 

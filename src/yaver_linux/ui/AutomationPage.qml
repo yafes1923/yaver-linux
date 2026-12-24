@@ -498,6 +498,14 @@ Item {
             visible: backend.automation.automationStatusMessage !== ""
             tone: backend.automation.automationStatusMessage.indexOf("başarısız") >= 0 || backend.automation.automationStatusMessage.indexOf("oluşturulamadı") >= 0 ? "error" : backend.automation.automationStatusMessage.indexOf("Rahatsız Etme") >= 0 ? "warning" : "success"
             text: backend.automation.automationStatusMessage
+            // An outcome stays long enough to be read, a failure longer, and then leaves
+            onTextChanged: statusLeaves.restart()
+            Timer {
+                id: statusLeaves
+                interval: parent.tone === "success" ? 6000 : 15000
+                running: parent.visible
+                onTriggered: backend.automation.dismissAutomationStatus()
+            }
         }
 
         // ---- TAB 0: GÖREVLER ----

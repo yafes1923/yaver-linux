@@ -668,6 +668,12 @@ class AutomationBridge(QObject):
     def automationStatusMessage(self) -> str:
         return self._automation_status_message
 
+    @Slot()
+    def dismissAutomationStatus(self) -> None:
+        if self._automation_status_message:
+            self._automation_status_message = ""
+            self.changed.emit()
+
     @Property(bool, notify=changed)
     def dbusConnected(self) -> bool:
         return self._dbus_connected
