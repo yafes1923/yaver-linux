@@ -2993,6 +2993,7 @@ class GuardianService:
         self._failed_svc_cache_ts: float = 0.0
         self._config_cache: dict[str, Any] | None = None
         self._config_cache_sig: tuple[int, int, int, int] | None = None
+        self._closed_issues: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
         self._last_baseline_write_ts: float = 0.0
         self._last_baseline_sig: tuple[Any, ...] | None = None
         self._wal_initialized: bool = False
@@ -6033,6 +6034,9 @@ class GuardianService:
         absent: it can run and delete itself."""
         from .guardian_alerts import extract_issue_actor_and_scope, file_is_gone
         closed: list[dict[str, Any]] = []
+        with self._lock, self._connect() as conn:  # asked with every summary; nearly always there is none
+            if not conn.execute("SELECT 1 FROM guardian_issues WHERE status='active' AND rule_id='malware_eicar_test' LIMIT 1").fetchone():
+                return closed
         for issue in self.list_issues("active"):
             if (issue.get("rule_id") == "malware_eicar_test"
                     and file_is_gone(extract_issue_actor_and_scope(issue)["target_path"])):
@@ -7424,6 +7428,17 @@ class GuardianService:
         from .guardian_alerts import enrich_issue_for_ui
         return enrich_issue_for_ui(d)
 
+    def _closed_issue_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        """What a closed or acknowledged alert says follows from its record alone, so an unchanged record is explained once:
+        every switch on the page explained up to 110 of them again. Active alerts look at live files and processes each time."""
+        record = tuple(row)
+        kept = self._closed_issues.get(row["key"])
+        if kept is None or kept[0] != record:
+            kept = self._closed_issues[row["key"]] = (record, self._issue_row(row))
+            while len(self._closed_issues) > 1000:
+                self._closed_issues.pop(next(iter(self._closed_issues)))
+        return copy.deepcopy(kept[1])
+
     def list_issues(self, status: str = "active", *, limit: int = 100) -> list[dict[str, Any]]:
         """status: active | acknowledged | resolved | all."""
         where = "" if status == "all" else "WHERE status = ?"
@@ -7433,7 +7448,7 @@ class GuardianService:
                 f"SELECT * FROM guardian_issues {where} ORDER BY last_seen DESC LIMIT ?",
                 (*args, max(1, min(500, int(limit)))),
             ).fetchall()
-        items = [self._issue_row(r) for r in rows]
+        items = [self._issue_row(r) if r["status"] == "active" else self._closed_issue_row(r) for r in rows]
         if status == "active":
             items.sort(key=lambda i: (-_SEV_RANK.get(i.get("severity", ""), 0), i.get("last_seen", "")), reverse=False)
         return items
