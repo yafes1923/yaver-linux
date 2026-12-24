@@ -2587,11 +2587,24 @@ _SECURITY_SENSITIVE_PKG_RE = re.compile(
 _PENDING_UPDATES_CACHE_LOCK = threading.Lock()
 _PENDING_UPDATES_CACHE: tuple[float, list[dict[str, str]]] = (0.0, [])
 _PENDING_UPDATES_INFLIGHT = False
+_PENDING_UPDATES_ANSWERED = False
+
+
+def _broad_scan_done(scan: dict[str, Any]) -> bool:
+    """A finished look at the usual places. A stopped scan or one chosen file says nothing about the computer."""
+    looked = int(scan.get("scanned_files") or 0) + int(scan.get("cached_skipped") or 0)
+    return bool(scan.get("scanned_at_tr")) and not scan.get("cancelled") and not scan.get("custom_paths") and looked > 0
+
+
+def _pending_updates_known() -> bool:
+    """Whether the package manager really answered: an empty list also stands for "could not be read"."""
+    with _PENDING_UPDATES_CACHE_LOCK:
+        return _PENDING_UPDATES_CACHE[0] > 0.0 and _PENDING_UPDATES_ANSWERED
 
 
 def _read_local_pending_updates(*, nonblocking: bool = False, ttl_s: float = 60.0) -> list[dict[str, str]]:
     """Fast, read-only local `pacman -Qu` reader with 60s TTL cache and non-blocking GUI mode (zero network, zero root)."""
-    global _PENDING_UPDATES_CACHE, _PENDING_UPDATES_INFLIGHT
+    global _PENDING_UPDATES_CACHE, _PENDING_UPDATES_INFLIGHT, _PENDING_UPDATES_ANSWERED
     now = time.monotonic()
     with _PENDING_UPDATES_CACHE_LOCK:
         cached_ts, cached_rows = _PENDING_UPDATES_CACHE
@@ -2602,11 +2615,13 @@ def _read_local_pending_updates(*, nonblocking: bool = False, ttl_s: float = 60.
                 _PENDING_UPDATES_INFLIGHT = True
 
                 def _bg_refresh() -> None:
-                    global _PENDING_UPDATES_CACHE, _PENDING_UPDATES_INFLIGHT
+                    global _PENDING_UPDATES_CACHE, _PENDING_UPDATES_INFLIGHT, _PENDING_UPDATES_ANSWERED
                     rows_bg: list[dict[str, str]] = []
+                    answered = False
                     try:
                         r = subprocess.run(["pacman", "-Qu"], capture_output=True, text=True, timeout=2.5, check=False)
                         if r.returncode in (0, 1):
+                            answered = True
                             for ln in (r.stdout or "").splitlines():
                                 m = re.match(r"^(\S+)\s+(\S+)\s*(?:->|→)\s*(\S+)", ln.strip())
                                 if m:
@@ -2616,6 +2631,7 @@ def _read_local_pending_updates(*, nonblocking: bool = False, ttl_s: float = 60.
                     finally:
                         with _PENDING_UPDATES_CACHE_LOCK:
                             _PENDING_UPDATES_CACHE = (time.monotonic(), rows_bg)
+                            _PENDING_UPDATES_ANSWERED = answered
                             _PENDING_UPDATES_INFLIGHT = False
 
                 threading.Thread(target=_bg_refresh, name="yaver-pacman-qu-cache", daemon=True).start()
@@ -2636,6 +2652,7 @@ def _read_local_pending_updates(*, nonblocking: bool = False, ttl_s: float = 60.
             rows.append({"name": m.group(1), "old_version": m.group(2), "new_version": m.group(3)})
     with _PENDING_UPDATES_CACHE_LOCK:
         _PENDING_UPDATES_CACHE = (time.monotonic(), list(rows))
+        _PENDING_UPDATES_ANSWERED = True
     return rows
 
 
@@ -5161,7 +5178,7 @@ class GuardianService:
             "details": [
                 {"label": "Bellek taşması (OOM Killer)", "value": str(oom_errs) if (j_full or oom_errs) else "ölçülemedi"},
                 {"label": "Uygulama çökmesi (coredump)", "value": (str(crash_errs) if (j_full or crash_errs) else "ölçülemedi") + (f" · {crash_apps_tr}" if crash_apps_tr else "")},
-                {"label": "Diğer sistem hata kayıtları", "value": str(j.get("other_errors", 0))},
+                {"label": "Diğer sistem hata kayıtları", "value": str(j.get("other_errors", 0)) if (j_full or j.get("other_errors")) else "ölçülemedi"},
                 {"label": "Yaver bellek kullanımı (PSS)", "value": f"{snap.get('jarvis_pss_mib', 0):.0f} MiB ({snap.get('jarvis_procs', 1)} süreç)"},
             ],
             "issue_count": len(stab_issues),
@@ -5297,22 +5314,25 @@ class GuardianService:
 
         app_issues = _match_issues(("realtime_suspicious_process", "realtime_ransomware_behavior", "malware_", "suspicious_desktop_launcher", "ransomware_note_detected"))
         inv_sus = len((inv.get("suspicious") or [])) if isinstance(inv, dict) else 0
-        app_st, app_lbl = _card_state(app_issues, measured=rt_active or bool(inv) or bool(self._last_malware_scan))
+        last_scan = dict(self._last_malware_scan or self.get_state("last_malware_scan", {}) or {})
+        app_measured = rt_active or bool(inv) or _broad_scan_done(last_scan)
+        app_st, app_lbl = _card_state(app_issues, measured=app_measured)
         if inv_sus > 0 and app_st == "ok":
             app_st, app_lbl = "attention", f"{inv_sus} inceleme bulgusu"
         app_card = {
             "id": "suspicious_apps", "title": "Zararlı ve Şüpheli Etkinlik", "icon": "app_scan",
-            "status": app_st, "status_tr": app_lbl if (app_issues or inv_sus) else ("Bulgu yok" if (rt_active or inv or self._last_malware_scan) else "Bekliyor"),
-            "measured": rt_active or bool(inv) or bool(self._last_malware_scan),
-            "headline": f"{len(app_issues)} aktif uyarı" if app_issues else (f"{inv_sus} inceleme bulgusu" if inv_sus else "Tehdit saptanmadı"),
+            "status": app_st, "status_tr": app_lbl if (app_issues or inv_sus) else ("Bulgu yok" if app_measured else "Bekliyor"),
+            "measured": app_measured,
+            "headline": f"{len(app_issues)} aktif uyarı" if app_issues else (f"{inv_sus} inceleme bulgusu" if inv_sus else "Tehdit saptanmadı" if app_measured else "Henüz denetlenmedi"),
             "subtitle": (
-                "İndirilen dosyalar, süreçler ve fidye yazılımı davranışı temiz"
-                if not (app_issues or inv_sus) else "İncelenmesi gereken dosya veya süreç etkinliği"
+                "İncelenmesi gereken dosya veya süreç etkinliği" if (app_issues or inv_sus)
+                else "Denetlenen dosya ve süreçlerde bulgu yok" if app_measured
+                else "Anlık koruma kapalı, dosya taraması yapılmadı"
             ),
             "summary_tr": "İndirilen dosyalar, EICAR/IOC imzaları, fidye yazılımı davranışı ve çalışan süreç kökeni yerel olarak denetlenir.",
             "details": [
                 {"label": "Gerçek zamanlı indirme ve süreç koruması", "value": "Etkin" if rt_active else "Kapalı"},
-                {"label": "Son dosya taraması", "value": str(self._last_malware_scan.get("summary_tr") or "Henüz çalıştırılmadı")},
+                {"label": "Son dosya taraması", "value": str(last_scan.get("summary_tr") or "Henüz çalıştırılmadı")},
                 {"label": "Son derin süreç incelemesi", "value": f"{len((inv.get('legitimate') or []))} paketli · {len((inv.get('unknown') or []))} paketsiz · {inv_sus} şüpheli" if inv else "Henüz çalıştırılmadı"},
                 {"label": "Görünürlük sınırı", "value": "Normal kullanıcı yetkisiyle görülebilen süreçler ve dosyalar incelenir; çekirdek içi gizlenmeler bu yöntemle dışlanamaz"},
             ],
@@ -5523,7 +5543,7 @@ class GuardianService:
                 {"label": "Uygulama çökmesi", "value": f"{crash_errs} olay" if (j_full or crash_errs) else "Ölçülemedi"},
                 {"label": "Bellek taşması (OOM)", "value": f"{oom_errs} olay" if (j_full or oom_errs) else "Ölçülemedi"},
                 {"label": "Yaver bellek kullanımı (PSS)", "value": f"{snap.get('jarvis_pss_mib', 0):.0f} MiB ({snap.get('jarvis_procs', 1)} süreç)"},
-                {"label": "Diğer sistem hataları", "value": f"{int(j.get('other_errors') or 0)} kayıt" if j.get("available") else "Ölçülemedi"},
+                {"label": "Diğer sistem hataları", "value": f"{int(j.get('other_errors') or 0)} kayıt" if (j_full or j.get("other_errors")) else "Ölçülemedi"},
             ],
             "active_events": active_crashes[:6],
             "resolved_events": resolved_stab,
@@ -5756,7 +5776,7 @@ class GuardianService:
             "kind": "rows",
             "rows": [
                 {"label": "Gerçek zamanlı indirme ve süreç izleme", "value": "Etkin" if rt_active else "Devre dışı"},
-                {"label": "Son dosya taraması", "value": str(self._last_malware_scan.get("summary_tr") or "Henüz çalıştırılmadı")},
+                {"label": "Son dosya taraması", "value": str(last_scan.get("summary_tr") or "Henüz çalıştırılmadı")},
                 {"label": "Son süreç incelemesi", "value": f"{len(inv.get('legitimate') or [])} paketli · {len(inv.get('unknown') or [])} paketsiz · {inv_sus} şüpheli" if inv else "Henüz çalıştırılmadı"},
             ],
             "investigate_card_id": "suspicious_apps",
@@ -5767,7 +5787,7 @@ class GuardianService:
             "rows": [
                 {"label": "Başlangıç öğeleri", "value": f"{len(pers.get('autostart_files') or [])} autostart · {len(pers.get('user_systemd_units') or [])} kullanıcı birimi"},
                 {"label": "Hassas dosya metaverisi", "value": f"{len(pers.get('sensitive_metadata') or {})} hedef (içerik okunmaz)"},
-                {"label": "Kimlik doğrulama hatası", "value": f"{len(j.get('auth_failures') or [])} kayıt"},
+                {"label": "Kimlik doğrulama hatası", "value": f"{len(j.get('auth_failures') or [])} kayıt" if (j_full or j.get("auth_failures")) else "Ölçülemedi"},
                 {"label": "Çekirdek koruması (/etc/shadow)", "value": "Etkin" if _acc_active else ("Kurulu ama kapalı" if _acc.get("installed") else "Kısıtlı (kurulu değil)")},
             ],
             "investigate_card_id": "integrity",
@@ -8741,14 +8761,14 @@ class GuardianService:
                 if active_quarantine
                 else "Karantinada dosya bulunmuyor."
             )
-            if last_file_scan.get("scanned_at_tr"):
+            if _broad_scan_done(last_file_scan):
                 b1_detail = f"Son dosya taraması: {last_file_scan.get('scanned_at_tr')} ({last_file_scan.get('scanned_files', 0)} dosya). {q_tail}"
             elif self.realtime_status().get("antivirus_worker_alive"):
                 b1_detail = f"Anlık antivirüs izlemede; henüz tam dosya taraması yapılmadı. {q_tail}"
             else:
                 # Nothing has ever looked at a file, so "no finding" must not be shown as a clean result.
                 b1_tier = "unverified"
-                b1_headline = "Henüz dosya taraması yapılmadı"
+                b1_headline = "Dosya taraması tamamlanmadı" if last_file_scan.get("scanned_at_tr") else "Henüz dosya taraması yapılmadı"
                 b1_detail = f"Anlık antivirüs çalışmıyor; Tarama sekmesinden tarama başlatabilirsiniz. {q_tail}"
 
         # 2. Doğrulanmış açıklar (yalnız aktif sistem + etkilenen Python paketleri; yedek çekirdek HARİÇ!)
@@ -8770,8 +8790,12 @@ class GuardianService:
             for v in verified_vuln_cards
         )
         b2_count = len(verified_vuln_cards)
-        vulns_checked = bool(vulns.get("available"))
-        if b2_count == 0 and not vulns_checked:
+        vulns_checked = bool(vulns.get("available") and vulns.get("advisory_fresh"))
+        if b2_count == 0 and not vulns_checked and vulns.get("available") and vulns.get("advisory_age_hours") is not None:
+            b2_tier = "unverified"
+            b2_headline = "Güvenlik duyuruları güncel değil"
+            b2_detail = "Eski duyuru listesinde eşleşme yok; yeni açıklar için güvenlik veritabanını güncelleyin."
+        elif b2_count == 0 and not vulns_checked:
             # No package was compared with any advisory: zero matches proves nothing.
             b2_tier = "unverified"
             b2_headline = "Sistem paketleri henüz denetlenmedi"
@@ -8876,10 +8900,13 @@ class GuardianService:
         elif p_reg > 0:
             b5_tier = "clean"
             b5_headline = f"{p_reg} olağan güncelleme var (açık güvenlik düzeltmesi yok)"
+        elif pending_rows is None and not _pending_updates_known():
+            b5_tier = "unverified"
+            b5_headline = "Bekleyen güncellemeler okunamadı"
         else:
             b5_tier = "clean"
             b5_headline = "Bekleyen güvenlik güncellemesi yok"
-        b5_detail = str(pending_sec.get("summary_tr") or "")
+        b5_detail = str(pending_sec.get("summary_tr") or "") if b5_headline != "Bekleyen güncellemeler okunamadı" else "Paket yöneticisinden yanıt alınamadı; bekleyen güvenlik düzeltmesi olup olmadığı bilinmiyor."
 
         # 6. Önerilen güvenli işlemler
         actions: list[dict[str, str]] = []

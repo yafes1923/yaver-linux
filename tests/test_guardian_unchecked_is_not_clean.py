@@ -31,7 +31,7 @@ class UncheckedIsNotCleanTests(unittest.TestCase):
         self.assertEqual(dash["overall_label_tr"], "Denetim henüz tamamlanmadı")
 
     def test_checked_packages_without_match_are_clean(self) -> None:
-        dash = self.summary(vulnerabilities={"available": True, "matched": []})
+        dash = self.summary(vulnerabilities={"available": True, "advisory_fresh": True, "matched": []})
         self.assertEqual(dash["by_id"]["verified_vulnerabilities"]["tier"], "clean")
 
     def test_finished_file_scan_is_reported_as_clean(self) -> None:
