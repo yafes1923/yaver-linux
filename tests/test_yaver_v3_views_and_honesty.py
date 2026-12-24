@@ -109,7 +109,7 @@ class YaverV3ViewsAndHonestyTests(unittest.TestCase):
         self.assertNotIn("#1e293b", main_qml)
         theme_qml = (root / "src" / "yaver_linux" / "ui" / "Theme.qml").read_text(encoding="utf-8")
         self.assertIn("titleBarBg", theme_qml)
-        self.assertIn("#080808", theme_qml)
+        self.assertIn("#13171A", theme_qml)
         self.assertIn("#E7DFD0", theme_qml)
 
 

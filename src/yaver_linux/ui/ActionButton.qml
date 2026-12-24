@@ -53,7 +53,7 @@ Button {
                 height: control.compact ? 16 : 19
                 anchors.verticalCenter: parent.verticalCenter
                 ink: control.destructiveTone ? SharedTheme.danger
-                    : control.accentFill && !control.privileged ? SharedTheme.accentTextOn
+                    : control.accentFill && !control.privileged ? (control.enabled ? SharedTheme.accentTextOn : SharedTheme.accentDisabledInk)
                     : control.selected ? SharedTheme.accent
                     : control.primary && !SharedTheme.obsidian && !control.privileged ? SharedTheme.accentTextOn
                     : control.primary ? SharedTheme.text

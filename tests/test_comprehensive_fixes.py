@@ -102,7 +102,7 @@ class ComprehensiveFixesTests(unittest.TestCase):
         # Normal answers hide clickable links until sources are explicitly requested
         self.assertNotIn("href=\"https://store.steampowered.com/search/?maxprice=free&amp;specials=1\"", html_obs)
         self.assertIn("href=\"https://store.steampowered.com/search/?maxprice=free&amp;specials=1\"", html_obs_src)
-        self.assertIn("#292929", html_obs)
+        self.assertIn("#30383C", html_obs)
         self.assertIn("#294256", html_blue)
 
     def test_4_wal_event_store_fast_non_blocking_writes(self):

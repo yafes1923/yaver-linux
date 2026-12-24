@@ -68,9 +68,9 @@ with tempfile.TemporaryDirectory(prefix="jarvis-ui-panel-") as tmp:
             QTest.qWait(80)
 
             # 1. Obsidian Black default colors
-            assert QColor(win.property("color")).name().lower() == "#080808", win.property("color")
+            assert QColor(win.property("color")).name().lower() == "#1b2023", win.property("color")
             sidebar = visible_by_name(win.contentItem(), "navigationPanel")[0]
-            assert QColor(sidebar.property("color")).name().lower() == "#111111", sidebar.property("color")
+            assert QColor(sidebar.property("color")).name().lower() == "#13171a", sidebar.property("color")
 
             # 2. Instant switch to Classic Blue without restart
             c.setThemeName("classic_blue")
@@ -81,7 +81,7 @@ with tempfile.TemporaryDirectory(prefix="jarvis-ui-panel-") as tmp:
             # 3. Switch back to Obsidian Black
             c.setThemeName("obsidian")
             QTest.qWait(50)
-            assert QColor(win.property("color")).name().lower() == "#080808"
+            assert QColor(win.property("color")).name().lower() == "#1b2023"
 
             # 4. Panel closed by default -> fallback modeSelector in top bar, sidebarProviderStatus visible
             assert not c.orbPanelOpen
@@ -166,7 +166,7 @@ class ThemeAndPanelTests(unittest.TestCase):
             c = Controller(d, auto_connect=False)
             try:
                 self.assertEqual(c.themeName, "obsidian")
-                self.assertIn("#101010", message_html("```bash\nls\n```", theme="obsidian"))
+                self.assertIn("#161B1D", message_html("```bash\nls\n```", theme="obsidian"))
                 self.assertIn("#0b1523", message_html("```bash\nls\n```", theme="classic_blue"))
                 c.setThemeName("classic_blue")
                 self.assertEqual(c.themeName, "classic_blue")

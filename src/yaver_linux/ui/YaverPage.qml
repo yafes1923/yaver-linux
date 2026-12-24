@@ -147,9 +147,9 @@ Item {
         radius: yaverPage.fullscreenActive ? 0 : 18
         clip: true
         gradient: Gradient {
-            GradientStop { position: 0.0; color: "#030712" }
-            GradientStop { position: 0.52; color: "#061024" }
-            GradientStop { position: 1.0; color: "#02040a" }
+            GradientStop { position: 0.0; color: theme.stageTop }
+            GradientStop { position: 0.52; color: theme.stageMid }
+            GradientStop { position: 1.0; color: theme.stageBottom }
         }
         border.width: yaverPage.fullscreenActive ? 0 : 1
         border.color: Qt.rgba(yaverPage.secondaryColor.r, yaverPage.secondaryColor.g, yaverPage.secondaryColor.b, 0.18)
@@ -191,7 +191,7 @@ Item {
                 height: 34
                 width: viewSwitcherRow.implicitWidth + 8
                 radius: 17
-                color: "#0b1326"
+                color: theme.stagePanel
                 border.color: Qt.rgba(yaverPage.secondaryColor.r, yaverPage.secondaryColor.g, yaverPage.secondaryColor.b, 0.28)
                 border.width: 1
 
@@ -287,8 +287,8 @@ Item {
                 Accessible.role: Accessible.Button
                 Accessible.name: yaverPage.fullscreenActive ? "Tam ekrandan çık" : "Tam ekran"
                 Accessible.onPressAction: yaverPage.toggleFullscreenRequested()
-                color: fsArea.containsMouse ? "#1e293b" : "#0f172a"
-                border.color: "#334155"
+                color: fsArea.containsMouse ? theme.stageButtonHover : theme.stageButtonQuiet
+                border.color: theme.stageBorder
                 LineIcon {
                     anchors.centerIn: parent
                     width: 16; height: 16
@@ -680,7 +680,7 @@ Item {
             height: 58
             width: dockRow.implicitWidth + 32
             radius: 29
-            color: "#0b1326"
+            color: theme.stagePanel
             border.color: Qt.rgba(yaverPage.secondaryColor.r, yaverPage.secondaryColor.g, yaverPage.secondaryColor.b, 0.28)
 
             RowLayout {
@@ -705,7 +705,7 @@ Item {
                             else backend.voice.start(true)
                         }
                     width: 44; height: 44; radius: 22
-                    color: yaverPage.micActive ? yaverPage.primaryColor : "#162038"
+                    color: yaverPage.micActive ? yaverPage.primaryColor : theme.stageMic
                     border.color: yaverPage.secondaryColor
                     border.width: yaverPage.micActive ? 2 : 1
                     LineIcon { anchors.centerIn: parent; width: 20; height: 20; kind: "mic"; ink: "#f8fafc" }
@@ -734,8 +734,8 @@ Item {
                     }
                     height: 36; radius: 18
                     implicitWidth: muteLbl.implicitWidth + 24
-                    color: yaverPage.isOutputSilent ? "#7f1d1d" : (muteMouse.containsMouse ? "#1e293b" : "#111c33")
-                    border.color: yaverPage.isOutputSilent ? "#ef4444" : "#334155"
+                    color: yaverPage.isOutputSilent ? "#7f1d1d" : (muteMouse.containsMouse ? theme.stageButtonHover : theme.stageButton)
+                    border.color: yaverPage.isOutputSilent ? "#ef4444" : theme.stageBorder
                     Text {
                         id: muteLbl
                         anchors.centerIn: parent
@@ -768,8 +768,8 @@ Item {
                         }
                     height: 36; radius: 18
                     implicitWidth: stopLbl.implicitWidth + 24
-                    color: stopMouse.containsMouse ? "#1e293b" : "#111c33"
-                    border.color: "#334155"
+                    color: stopMouse.containsMouse ? theme.stageButtonHover : theme.stageButton
+                    border.color: theme.stageBorder
                     opacity: (yaverPage.isBusy || yaverPage.assistantState === "speaking" || yaverPage.micActive) ? 1.0 : 0.45
                     Text {
                         id: stopLbl
@@ -799,7 +799,7 @@ Item {
                     }
                     height: 36; radius: 18
                     implicitWidth: steerLbl.implicitWidth + 24
-                    color: steerMouse.containsMouse ? "#1e293b" : "#11243d"
+                    color: steerMouse.containsMouse ? theme.stageButtonHover : theme.stageSteer
                     border.color: yaverPage.secondaryColor
                     Text {
                         id: steerLbl
@@ -826,8 +826,8 @@ Item {
                     function activate() { yaverPage.showSubtitles = !yaverPage.showSubtitles }
                     height: 36; radius: 18
                     implicitWidth: subLbl.implicitWidth + 24
-                    color: yaverPage.showSubtitles ? "#162a4a" : "#111c33"
-                    border.color: yaverPage.showSubtitles ? yaverPage.secondaryColor : "#334155"
+                    color: yaverPage.showSubtitles ? theme.stageButtonOn : theme.stageButton
+                    border.color: yaverPage.showSubtitles ? yaverPage.secondaryColor : theme.stageBorder
                     Text {
                         id: subLbl
                         anchors.centerIn: parent
@@ -848,8 +848,8 @@ Item {
                     Accessible.onPressAction: activate()
                     function activate() { yaverPage.openVoiceSettingsRequested() }
                     width: 36; height: 36; radius: 18
-                    color: setMouse.containsMouse ? "#1e293b" : "#111c33"
-                    border.color: "#334155"
+                    color: setMouse.containsMouse ? theme.stageButtonHover : theme.stageButton
+                    border.color: theme.stageBorder
                     LineIcon { anchors.centerIn: parent; width: 16; height: 16; kind: "settings"; ink: "#cbd5e1" }
                     ClickArea {
                         id: setMouse

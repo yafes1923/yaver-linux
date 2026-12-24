@@ -31,10 +31,10 @@ def theme_palette(index):
 
 
 class SandstoneThemeTests(unittest.TestCase):
-    def test_obsidian_black_values_are_unchanged(self):
+    def test_obsidian_black_keeps_its_calm_dark_surfaces(self):
         obs = theme_palette(0)
-        for key, value in {"background": "#080808", "surface": "#191919", "accent": "#22D3EE", "text": "#EAEAEA",
-                           "border": "#2C2C2C", "danger": "#F06464", "success": "#34D399"}.items():
+        for key, value in {"background": "#1B2023", "surface": "#21272A", "accent": "#22D3EE", "text": "#E7EBE8",
+                           "border": "#30383C", "danger": "#F59C90", "success": "#34D399"}.items():
             self.assertEqual(obs[key].upper(), value.upper(), key)
 
     def test_sandstone_text_contrast_meets_wcag_aa(self):

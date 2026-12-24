@@ -450,7 +450,7 @@ class Item7CardsInlineCodeAndMemoryCleanupTests(unittest.TestCase):
         self.assertNotIn("#1B222C", html)
         self.assertNotIn("#67E8F9", html)
         self.assertIn("#E2E2E5", html)
-        self.assertIn("#242426", html)
+        self.assertIn("#2B3337", html)
 
     def test_memory_strips_conversational_command_fragments_and_persists_across_restart(self):
         self.assertEqual(

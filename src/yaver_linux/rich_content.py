@@ -150,7 +150,7 @@ def _palette(theme: str) -> dict[str, str]:
         "builtin": "#9fd3ff" if is_blue else "#93C5FD",
         "string": "#f2cc8f" if is_blue else "#E5C07B",
         "number": "#7ee787" if is_blue else "#6EE7B7",
-        "comment": "#7a95ab" if is_blue else "#7A828E",
+        "comment": "#7a95ab" if is_blue else "#8C959E",
         "key": "#79c0ff" if is_blue else "#67E8F9",
         "var": "#d2a8ff" if is_blue else "#C4B5FD",
         "tag": "#58e0d8" if is_blue else "#22D3EE",

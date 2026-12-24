@@ -50,6 +50,23 @@ class ReadableAndKeyboardTest(unittest.TestCase):
                     low, high = sorted((light(palette[ink][number]), light(palette[ground][number])))
                     self.assertGreaterEqual(round((high + 0.05) / (low + 0.05), 2), 4.5, (name, ink, ground))
 
+    def test_the_dark_theme_keeps_its_words_and_buttons_apart_from_the_ground(self):
+        theme = (UI / "Theme.qml").read_text(encoding="utf-8")
+        dark = {name: re.findall(r"#[0-9A-Fa-f]{6}", values)[0] for name, values in re.findall(r"color (\w+): pick\(([^)]*)\)", theme) if name != "dropVeil" and name != "overlay"}
+
+        def contrast(a, b):
+            low, high = sorted((light(dark[a]), light(dark[b])))
+            return (high + 0.05) / (low + 0.05)
+        for ink in ("text", "textSecondary", "muted", "subtle", "accent", "accentSoft", "danger", "warning", "success"):
+            for ground in ("background", "sidebar", "surface", "raised", "inputBg", "buttonBg", "selectedBg", "navActiveTop", "userBubbleTop", "dangerBg", "stagePanel", "stageButton"):
+                self.assertGreaterEqual(round(contrast(ink, ground), 2), 4.5, (ink, ground))
+        for ground in ("background", "surface"):  # a button is seen before its words are read
+            self.assertGreaterEqual(contrast("buttonBg", ground), 1.15, ground)
+
+    def test_the_full_screen_page_takes_its_surfaces_from_the_theme(self):
+        page = (UI / "YaverPage.qml").read_text(encoding="utf-8").lower()
+        self.assertFalse([c for c in ("#030712", "#061024", "#02040a", "#0b1326", "#111c33", "#1e293b", "#334155") if c in page])
+
     def test_no_text_is_smaller_than_ten_pixels(self):
         small = [f.name for f in UI.glob("*.qml") if re.search(r"font\.pixelSize:\s*[1-9]\b", f.read_text(encoding="utf-8"))]
         self.assertEqual(small, [])
