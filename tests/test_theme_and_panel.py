@@ -99,7 +99,7 @@ with tempfile.TemporaryDirectory(prefix="jarvis-ui-panel-") as tmp:
             tools = visible_by_name(win.contentItem(), "conversationTools")[0]
             visible_tool_names = [n.objectName() for n in sorted(walk(tools), key=lambda n: n.mapToItem(tools, 0, 0).x())
                                   if n.isVisible() and n.objectName() in primary_tools + ["researchStatusPanel"]]
-            assert visible_tool_names == primary_tools, visible_tool_names
+            assert visible_tool_names == ["researchStatusPanel"] + primary_tools, visible_tool_names
             check_right_aligned(win.contentItem(), primary_tools)
             win.resize(800, 700)
             QTest.qWait(80)
