@@ -137,7 +137,7 @@ ColumnLayout {
                 Layout.fillWidth: true
                 wrapMode: Text.WordWrap
                 textFormat: Text.PlainText
-                color: backend.helpersOutdated ? theme.warning : theme.success
+                color: backend.helpersOutdated ? theme.warning : (backend.helperStatusSummary.indexOf("kurulamaz") >= 0 ? theme.textSecondary : theme.success)
                 font.pixelSize: 12
                 text: backend.helperStatusSummary
             }

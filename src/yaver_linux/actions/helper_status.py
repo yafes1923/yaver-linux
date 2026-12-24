@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import stat
 from zipfile import BadZipFile, ZipFile
 
@@ -169,17 +170,27 @@ def inspect_all_helpers(
     }
 
 
+HELPERS_ARCH_ONLY_TR = "Bu koruma yalnız Arch tabanlı dağıtımlar için paketleniyor; bu bilgisayara kurulamaz."
+
+
+def helpers_unavailable_tr() -> str:
+    """Why the helper package cannot be installed here; empty where it can."""
+    return "" if shutil.which("pacman") else HELPERS_ARCH_ONLY_TR
+
+
 def helper_lifecycle_summary(*, repo_root: Path = _REPO_ROOT) -> dict:
     """Return a concise UI-safe summary of helper installation & update status."""
     statuses = inspect_all_helpers(repo_root=repo_root)
     outdated = [st for st in statuses.values() if not st.up_to_date]
+    unavailable = helpers_unavailable_tr() if not any(st.installed for st in statuses.values()) else ""
     return {
         "all_up_to_date": len(outdated) == 0,
+        "unavailable_tr": unavailable,
         "outdated_names": [st.name for st in outdated],
         "summary_tr": (
             "Tüm yetkili sistem yardımcıları güncel ve doğrulandı."
             if not outdated
-            else "Güncellenmesi veya kurulması gereken yardımcılar: "
+            else unavailable or "Güncellenmesi veya kurulması gereken yardımcılar: "
             + " · ".join(st.status_tr for st in outdated)
         ),
         "helpers": {

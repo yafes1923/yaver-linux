@@ -8118,7 +8118,8 @@ class Controller(QObject):
     def helpersOutdated(self):
         try:
             from .actions.helper_status import helper_lifecycle_summary
-            return not bool(helper_lifecycle_summary().get('all_up_to_date', True))
+            summary = helper_lifecycle_summary()
+            return not bool(summary.get('all_up_to_date', True)) and not summary.get('unavailable_tr')
         except Exception:
             return False
 

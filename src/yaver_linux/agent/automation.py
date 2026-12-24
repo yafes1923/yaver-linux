@@ -404,7 +404,9 @@ def describe_schedule_tr(schedule: dict[str, Any], condition: dict[str, Any] | N
             return f"Koşullu: {metric}"
         if metric_key == "file_exists":
             return f"Koşullu: {metric} ({condition.get('path') or ''})"
-        return f"Koşullu: {metric} {op} {val}"
+        words = {">=": "en az {}", ">": "{} üstünde", "<=": "en çok {}", "<": "{} altında", "==": "tam {}"}.get(op, op + " {}")
+        number = f"{val:g}".replace(".", ",") if isinstance(val, (int, float)) and not isinstance(val, bool) else str(val)
+        return f"Koşullu: {metric} {words.format(number)}"
     if kind in LOGIN_SCHEDULES:
         return LOGIN_SCHEDULES[kind]
 

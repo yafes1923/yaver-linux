@@ -421,6 +421,9 @@ class AutomationBridge(QObject):
         st.update((self._guardian_state.get("realtime") or {}).get("access_monitor") or {})
         if getattr(self, "_access_technical_detail", ""):
             st["technical_detail"] = self._access_technical_detail
+        if not st.get("installed"):
+            from .actions.helper_status import helpers_unavailable_tr
+            st["unavailable_tr"] = helpers_unavailable_tr()
         return st
 
     @Property(bool, notify=guardianChanged)

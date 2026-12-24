@@ -176,7 +176,7 @@ UiScrollView {
                     }
                     Text {
                         Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.textSecondary; font.pixelSize: 12
-                        text: (parent.acc.label_tr || "") + "\nParola kasalarını ve /etc/shadow dosyasını hangi uygulamanın açtığını gösterir. "
+                        text: (parent.acc.unavailable_tr || parent.acc.label_tr || "") + "\nParola kasalarını ve /etc/shadow dosyasını hangi uygulamanın açtığını gösterir. "
                             + "Dosya içeriklerini okumaz, hiçbir şeyi engellemez. Kurulum Polkit onayı ister."
                     }
                     RowLayout {
@@ -184,7 +184,7 @@ UiScrollView {
                             objectName: "installAccessMonitor"
                             text: parent.parent.acc.installed ? "Muhafız korumasını güncelle" : "Muhafız korumasını etkinleştir (Polkit onayı)"
                             primary: !parent.parent.acc.installed
-                            enabled: !backend.automation.guardianAccessBusy
+                            enabled: !backend.automation.guardianAccessBusy && !parent.parent.acc.unavailable_tr
                             onClicked: backend.automation.installGuardianAccessMonitor()
                         }
                         ActionButton {

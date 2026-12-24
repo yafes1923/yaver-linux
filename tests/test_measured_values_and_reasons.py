@@ -104,6 +104,17 @@ class DebianTest(unittest.TestCase):
         self.assertIn("bu dağıtımda", blocks["verified_vulnerabilities"]["headline_tr"])
         self.assertNotIn("0 paket", blocks["unverified_packages"]["headline_tr"])
 
+    def test_the_arch_only_protection_is_not_offered(self):
+        from yaver_linux.actions import helper_status
+        for pacman, reason in ((None, helper_status.HELPERS_ARCH_ONLY_TR), ("/usr/bin/pacman", "")):
+            with patch.object(helper_status.shutil, "which", return_value=pacman):
+                self.assertEqual(helper_status.helpers_unavailable_tr(), reason)
+
+    def test_a_condition_is_written_in_words(self):
+        from yaver_linux.agent.automation import describe_schedule_tr
+        for op, value, words in ((">=", 90.0, "en az 90"), ("<", 12.5, "12,5 altında")):
+            self.assertTrue(describe_schedule_tr({}, {"metric": "disk_percent", "op": op, "threshold": value}).endswith(words))
+
     def test_components_survive_without_pacman(self):
         with patch.object(native_alpm.subprocess, "run", side_effect=FileNotFoundError()):
             with self.assertRaises(native_alpm.PackageError):
