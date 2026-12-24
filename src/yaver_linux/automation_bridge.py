@@ -21,6 +21,9 @@ from .agent.automation_summary import group_runs, presentation
 from .plain_turkish import humanize_error
 
 
+RUNS_PER_PAGE = 30
+
+
 class AutomationBridge(QObject):
     changed = Signal()
     guardianChanged = Signal()
@@ -60,6 +63,8 @@ class AutomationBridge(QObject):
         self._maintenance_active = lambda: False
         self._tasks: list[dict[str, Any]] = []
         self._runs: list[dict[str, Any]] = []
+        self._run_page = 0
+        self._run_total = 0
         self._timer_status: dict[str, Any] = {}
         self._guardian_state: dict[str, Any] = {}
         self._last_investigation_context: dict[str, Any] = {}
@@ -355,6 +360,22 @@ class AutomationBridge(QObject):
     @Property("QVariantList", notify=changed)
     def runs(self):
         return self._runs
+
+    @Property("QVariantMap", notify=changed)
+    def runPage(self):
+        """Which part of the whole history the list shows; older runs come from the archive."""
+        first = self._run_page * RUNS_PER_PAGE
+        return {"first": first + 1, "last": min(first + RUNS_PER_PAGE, self._run_total), "total": self._run_total,
+                "newer": self._run_page > 0, "older": first + RUNS_PER_PAGE < self._run_total}
+
+    @Slot(int)
+    def turnRunPage(self, step: int) -> None:
+        """+1: older runs, -1: newer ones."""
+        pages = max(1, -(-self._run_total // RUNS_PER_PAGE))
+        page = max(0, min(pages - 1, self._run_page + int(step)))
+        if page != self._run_page:
+            self._run_page = page
+            self.refresh()
 
     @Property("QVariantMap", notify=changed)
     def timerStatus(self):
@@ -744,7 +765,7 @@ class AutomationBridge(QObject):
         raw_tasks = self._automation.store.list_tasks(limit=80)
         if any(t.get("enabled") for t in raw_tasks):
             self._ensure_background_scheduler_async()
-        raw_runs = self._automation.store.list_runs(limit=30)
+        raw_runs = self._automation.store.list_runs(limit=RUNS_PER_PAGE)
         _dnd_note = ("KDE Rahatsız Etme açık: otomasyon bildirimleri ekranda balon olarak çıkmıyor, "
                      "yalnız KDE bildirim geçmişine düşüyor.")
         _last_notified = next((r for r in raw_runs if r.get("notified")), None)
@@ -784,8 +805,8 @@ class AutomationBridge(QObject):
             enriched_tasks.append(td)
             title_map[str(td.get("id") or "")] = str(td.get("title") or "")
         self._tasks = enriched_tasks
-        self._runs = [
-            dict(
+        def shown(r):
+            return dict(
                 r,
                 task_title=r.get("task_title") or title_map.get(str(r.get("task_id") or ""), "Görev"),
                 result_items=self._extract_items_from_result(r.get("result")),
@@ -795,8 +816,8 @@ class AutomationBridge(QObject):
                     else ""
                 ),
             )
-            for r in raw_runs
-        ]
+
+        self._runs = [shown(r) for r in raw_runs]
         for run in self._runs:
             run["cards"], run["caption"] = presentation(run["result_items"], run.get("summary") or "")
         for task in self._tasks:
@@ -817,7 +838,14 @@ class AutomationBridge(QObject):
             task["caption"] = "" if cards and caption.startswith("Yeni değişiklik yok") else caption
             ended = (task.get("last_result") or {}).get("ended_items")
             task["ended_cards"] = presentation(ended if isinstance(ended, list) else [], "")[0]
-        self._run_groups = group_runs(self._runs)
+        history = self._automation.store.run_history(offset=self._run_page * RUNS_PER_PAGE, limit=RUNS_PER_PAGE)
+        self._run_total = history["total"]
+        listed = self._runs
+        if self._run_page:
+            listed = [shown(r) for r in history["runs"]]
+            for run in listed:
+                run["cards"], run["caption"] = presentation(run["result_items"], run.get("summary") or "")
+        self._run_groups = group_runs(listed)
         if not getattr(self, "_units_migrated", False):
             self._units_migrated = True
             try:

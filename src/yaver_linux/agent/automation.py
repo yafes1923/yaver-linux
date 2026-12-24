@@ -25,6 +25,7 @@ import fcntl
 import hashlib
 import json
 import math
+import logging
 import os
 from pathlib import Path
 import re
@@ -39,6 +40,7 @@ import uuid
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
+from .automation_archive import AutomationArchive
 from .contracts import CapabilitySpec, RiskLevel
 from ..security import PolicyError
 
@@ -875,6 +877,7 @@ class AutomationStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self.archive = AutomationArchive(self.db_path)
         self._init_schema()
 
     def _connect(self):
@@ -1207,7 +1210,9 @@ class AutomationStore:
     def delete_task(self, task_id: str) -> bool:
         with self._lock, self._connect() as conn:
             cur = conn.execute("DELETE FROM automation_tasks WHERE id = ?", (task_id,))
-            return cur.rowcount > 0
+        if cur.rowcount > 0:
+            self.archive.forget_task(task_id)
+        return cur.rowcount > 0
 
     def has_enabled_login_tasks(self) -> bool:
         with self._lock, self._connect() as conn:
@@ -1459,13 +1464,20 @@ class AutomationStore:
                     run_id,
                 ),
             )
+            owner = conn.execute("SELECT task_id FROM automation_runs WHERE run_id = ?", (run_id,)).fetchone()
+            try:
+                if owner is not None:
+                    self.archive.move_old_runs(conn, str(owner["task_id"]))
+            except (OSError, sqlite3.Error) as exc:
+                # The run itself is saved and the old ones are still in place; the next run tries again.
+                logging.getLogger(__name__).warning("Eski otomasyon çalışmaları arşivlenemedi: %s", exc)
 
     def get_run_steps(self, run_id: str) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM automation_steps WHERE run_id = ? ORDER BY step_index ASC",
                 (run_id,),
-            ).fetchall()
+            ).fetchall() or (self.archive.get(run_id) or {}).get("steps") or []
             out = []
             for r in rows:
                 d = dict(r)
@@ -1505,6 +1517,30 @@ class AutomationStore:
                     (max(1, min(100, int(limit))),),
                 ).fetchall()
             return [self._row_to_run(r) for r in rows]
+
+    def run_history(self, *, task_id: str = "", offset: int = 0, limit: int = 30) -> dict[str, Any]:
+        """A page of the whole history, newest first, over the task database and the archive: {"runs", "total", "archived"}."""
+        offset, limit = max(0, int(offset)), max(1, min(100, int(limit)))
+        where, values = ("WHERE task_id = ? ", (task_id,)) if task_id else ("", ())
+        with self._lock, self._connect() as conn:
+            near = conn.execute(f"SELECT started_at, run_id FROM automation_runs {where}ORDER BY started_at DESC, run_id DESC LIMIT ?",
+                                (*values, offset + limit)).fetchall()
+            here = {str(r["run_id"]) for r in near}
+            total = conn.execute(f"SELECT COUNT(*) FROM automation_runs {where}", values).fetchone()[0]
+            archived = self.archive.count(task_id)
+            # A move cut half way leaves a run in both places: the task database's copy is the one shown.
+            old = [k for k in self.archive.index(task_id, offset + limit) if k[1] not in here]
+            page = sorted([(str(r["started_at"]), str(r["run_id"])) for r in near] + old, reverse=True)[offset:offset + limit]
+            titles = {str(r["id"]): str(r["title"]) for r in conn.execute("SELECT id, title FROM automation_tasks")}
+            runs = []
+            for _started, run_id in page:
+                if run_id in here:
+                    row = dict(conn.execute("SELECT * FROM automation_runs WHERE run_id = ?", (run_id,)).fetchone())
+                else:
+                    row = dict((self.archive.get(run_id) or {}).get("run") or {})
+                if row:
+                    runs.append(dict(self._row_to_run(row), task_title=titles.get(row["task_id"]), archived=run_id not in here))
+        return {"runs": runs, "total": int(total) + archived, "archived": archived}
 
     def reconcile_schedule_mismatches(self, *, now: datetime | None = None) -> list[dict[str, Any]]:
         """Repair existing login-scheduled tasks whose title/description explicitly states a wall-clock time."""
@@ -3092,7 +3128,7 @@ class AutomationService:
             CapabilitySpec(
                 name="automation.list_tasks",
                 title_tr="Otomasyon görevlerini ve geçmişini listele",
-                description_tr="Kayıtlı zamanlanmış/koşullu görevleri, durumlarını, sonraki çalışma zamanlarını ve son çalışma geçmişini listeler.",
+                description_tr="Kayıtlı zamanlanmış/koşullu görevleri, durumlarını, sonraki çalışma zamanlarını ve son çalışma geçmişini listeler; task_id ve runs_offset ile bir görevin arşivlenmiş eski çalışmalarını da.",
                 category="automation",
                 risk=RiskLevel.READ_ONLY,
                 read_only=True,
@@ -3103,6 +3139,8 @@ class AutomationService:
                         "status": {"type": "string"},
                         "include_runs": {"type": "boolean"},
                         "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                        "task_id": {"type": "string"},
+                        "runs_offset": {"type": "integer", "minimum": 0},
                     },
                     "additionalProperties": False,
                 },
@@ -3216,7 +3254,11 @@ class AutomationService:
 
     def _cap_list_tasks(self, p: dict[str, Any], _ctx, _h) -> dict[str, Any]:
         tasks = self.store.list_tasks(status=str(p.get("status") or ""), limit=int(p.get("limit") or 25))
-        runs = self.store.list_runs(limit=15) if p.get("include_runs", True) else []
+        wanted = str(p.get("task_id") or "")
+        if wanted:
+            tasks = [t for t in tasks if t["id"] == wanted] or [t for t in (self.store.get_task(wanted),) if t]
+        history = self.store.run_history(task_id=wanted, offset=int(p.get("runs_offset") or 0), limit=15) if p.get("include_runs", True) else {}
+        runs = history.get("runs", [])
         lines = [f"Kayıtlı otomasyon görevleri ({len(tasks)} adet):"]
         for t in tasks[:12]:
             lines.append(f"- [{t['status']}] {t['title']} ({t['id']}) · {t['schedule_label']} · Sonraki: {t['next_run_tr']}")
@@ -3226,6 +3268,7 @@ class AutomationService:
             "count": len(tasks),
             "tasks": tasks,
             "runs": runs,
+            "runs_total": history.get("total", 0),
             "summary": "\n".join(lines) if tasks else "Kayıtlı otomasyon görevi bulunmuyor.",
         }
 

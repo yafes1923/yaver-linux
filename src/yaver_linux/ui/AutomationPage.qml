@@ -1384,6 +1384,29 @@ Item {
                         }
                     }
                 }
+
+                RowLayout {
+                    readonly property var page: (backend && backend.automation && backend.automation.runPage) || ({})
+                    objectName: "automationRunPager"
+                    Layout.fillWidth: true
+                    spacing: 8
+                    visible: Boolean(page.newer || page.older)
+                    ActionButton {
+                        objectName: "automationRunsNewer"
+                        text: "Daha yeni"; compact: true; quiet: true; enabled: Boolean(parent.page.newer)
+                        onClicked: { backend.automation.turnRunPage(-1); runsScroll.contentItem.contentY = 0 }
+                    }
+                    Text {
+                        text: parent.page.first + "–" + parent.page.last + " / " + parent.page.total + " çalışma"
+                        color: theme.muted; font.pixelSize: 12; textFormat: Text.PlainText
+                    }
+                    ActionButton {
+                        objectName: "automationRunsOlder"
+                        text: "Daha eski"; compact: true; quiet: true; enabled: Boolean(parent.page.older)
+                        onClicked: { backend.automation.turnRunPage(1); runsScroll.contentItem.contentY = 0 }
+                    }
+                    Item { Layout.fillWidth: true }
+                }
             }
         }
     }
