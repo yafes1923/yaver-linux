@@ -184,7 +184,7 @@ def summarize_events(raw_events, *, tz_name=None):
             continue
         # Collapse consecutive identical entries on the same day cleanly.
         if out and out[-1]['summary'] == summary and out[-1]['date'] == day_label and out[-1]['level'] == level:
-            out[-1]['count'] += 1
+            out[-1]['count'] += int(event.get('count') or 1)
             continue
         out.append({
             'time': hhmm,
@@ -193,7 +193,7 @@ def summarize_events(raw_events, *, tz_name=None):
             'summary': summary,
             'category': category,
             'level': level,
-            'count': 1,
+            'count': int(event.get('count') or 1),
         })
     for row in out:
         if row['count'] > 1:
@@ -215,5 +215,7 @@ def technical_events(raw_events, *, tz_name=None):
             'kind': kind,
             'level': level,
             'detail': detail,
+            'count': int(event.get('count') or 1),
+            'firstTime': format_local_datetime(event.get('first_time') or raw_time, tz_name=tz_name),
         })
     return out

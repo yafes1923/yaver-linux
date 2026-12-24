@@ -811,13 +811,14 @@ ColumnLayout {
                 id: body
                 anchors { left: parent.left; right: parent.right; top: parent.top; margins: 9 }
                 spacing: 4
+                readonly property string repeats: modelData.count > 1 ? " · " + modelData.count + " kez, ilk " + modelData.firstTime : ""
                 RowLayout {
                     Text {
-                        text: modelData.fullTime + " · " + modelData.level + (modelData.kind ? " · " + modelData.kind : "")
+                        text: modelData.fullTime + " · " + modelData.level + (modelData.kind ? " · " + modelData.kind : "") + body.repeats
                         color: modelData.level === "Hata" ? theme.danger : theme.textSecondary
                         font.pixelSize: 11; textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.WordWrap
                     }
-                    ActionButton { text: "Kopyala"; compact: true; implicitHeight: 26; quiet: true; onClicked: backend.copyText(modelData.fullTime + " · " + modelData.level + " · " + modelData.detail) }
+                    ActionButton { text: "Kopyala"; compact: true; implicitHeight: 26; quiet: true; onClicked: backend.copyText(modelData.fullTime + " · " + modelData.level + body.repeats + " · " + modelData.detail) }
                 }
                 Text {
                     text: modelData.detail

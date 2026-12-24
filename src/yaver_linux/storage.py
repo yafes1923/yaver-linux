@@ -1,6 +1,6 @@
 """Bounded event metadata only; conversations and OAuth data are never stored."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import os
 import sqlite3
@@ -9,6 +9,12 @@ from .db_recovery import LiveConnection, delete_backups, ensure_private_file, op
 from .security import redact
 from .diagnostics import sanitize
 from .sensitive_text import mask_personal
+
+
+# The same event again within this time counts up on its own row; after a quieter spell it is a new row.
+REPEAT_WINDOW = timedelta(hours=24)
+# What the owner did or allowed keeps one row each: when each one happened matters there.
+_ONE_ROW_EACH = frozenset({"sohbet", "güvenlik", "ayar", "hesap", "görev", "paket", "kontrol_devri"})
 
 
 class EventStore:
@@ -45,6 +51,12 @@ class EventStore:
         db = LiveConnection(path, setup)
         try:
             db.execute("CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, time TEXT, kind TEXT, detail TEXT)")
+            # Columns are only added: rows from before stay as they are, and an older Yaver still reads and writes the file.
+            have = {row[1] for row in db.execute("PRAGMA table_info(events)")}
+            if "count" not in have:
+                db.execute("ALTER TABLE events ADD COLUMN count INTEGER NOT NULL DEFAULT 1")
+            if "first_time" not in have:
+                db.execute("ALTER TABLE events ADD COLUMN first_time TEXT NOT NULL DEFAULT ''")
             db.commit()
         except BaseException:
             db.close()
@@ -52,17 +64,30 @@ class EventStore:
         return db
 
     def add(self, kind: str, detail: str) -> None:
-        self.db.execute(
-            "INSERT INTO events(time,kind,detail) VALUES(?,?,?)",
-            (datetime.now(timezone.utc).isoformat(timespec="seconds"), kind, mask_personal(redact(sanitize(detail)))),
-        )
+        """`time` is when it was last seen. Only the very same kind and text is a repeat: a different error is a new row."""
+        now = datetime.now(timezone.utc)
+        stamp = now.isoformat(timespec="seconds")
+        text = mask_personal(redact(sanitize(detail)))
+        repeat = None
+        if kind not in _ONE_ROW_EACH and not str(kind).startswith("sesli_onay"):
+            repeat = self.db.execute(
+                "SELECT id FROM events WHERE kind=? AND detail=? AND time>=? AND time<=? ORDER BY id DESC LIMIT 1",
+                (kind, text, (now - REPEAT_WINDOW).isoformat(timespec="seconds"), stamp),
+            ).fetchone()
+        if repeat:
+            # A fresh id puts it on top, so what still happens is neither buried nor pruned as old.
+            self.db.execute(
+                "UPDATE events SET count=count+1, first_time=CASE first_time WHEN '' THEN time ELSE first_time END, time=?,"
+                " id=(SELECT MAX(id) FROM events)+1 WHERE id=?", (stamp, repeat[0]))
+        else:
+            self.db.execute("INSERT INTO events(time,kind,detail,first_time) VALUES(?,?,?,?)", (stamp, kind, text, stamp))
         self.db.execute("DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 500)")
         self.db.commit()
 
     def recent(self) -> list[dict]:
         return [
-            {"time": t, "kind": k, "detail": d}
-            for t, k, d in self.db.execute("SELECT time,kind,detail FROM events ORDER BY id DESC LIMIT 100")
+            {"time": t, "kind": k, "detail": d, "count": n, "first_time": f or t}
+            for t, k, d, n, f in self.db.execute("SELECT time,kind,detail,count,first_time FROM events ORDER BY id DESC LIMIT 100")
         ]
 
     def clear(self) -> None:
