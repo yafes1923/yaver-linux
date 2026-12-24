@@ -34,6 +34,7 @@ class AutomationBridge(QObject):
     investigationContextRequested = Signal(str, dict)
     schedulerTick = Signal()
     _refreshRequested = Signal()
+    criticalDismissAsked = Signal(str, "QVariantList", int)
     _scanProgressUpdated = Signal(dict)
     _securityUpdateProgressUpdated = Signal(dict)
     _speakRequested = Signal(str, str)
@@ -1596,9 +1597,13 @@ class AutomationBridge(QObject):
     @Slot(str)
     @Slot(str, "QVariantList")
     def dismissAllGuardianIssues(self, domain: str, confirmed_critical: Any = ()) -> None:
-        res = self._guardian.dismiss_all_issues(str(domain or "security"), [str(k) for k in confirmed_critical or ()])
+        """`confirmed_critical`: the {key, mark} rows of `criticalDismissAsked` that the user was shown and confirmed."""
+        dom = str(domain or "security")
+        res = self._guardian.dismiss_all_issues(dom, {str(c["key"]): str(c["mark"]) for c in confirmed_critical or ()})
         self._status_message = str(res.get("summary_tr") or "")
         self.refresh()
+        if res.get("needs_confirmation"):
+            self.criticalDismissAsked.emit(dom, res["critical"], int(res["total"]))
 
     @Slot(str)
     def deleteGuardianHistoryIssue(self, key: str) -> None:

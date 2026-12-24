@@ -4,6 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from PySide6.QtCore import QObject, Signal
+
 from yaver_linux.agent.guardian import GuardianService
 from yaver_linux.automation_bridge import AutomationBridge
 
@@ -21,6 +23,9 @@ class CriticalAlertsNeedConfirmationTest(unittest.TestCase):
                 "VALUES(?,?,?,?,'Deneme',?,?,'active','2026-01-01','2026-01-01')",
                 (key, rule, domain, severity, json.dumps({"path": "/tmp/deneme"}), finding))
 
+    def mark(self, key):
+        return next(i["seen_mark"] for i in self.guardian.list_issues("active") if i["key"] == key)
+
     def open_keys(self):
         return {i["key"] for i in self.guardian.list_issues("active")}
 
@@ -35,7 +40,7 @@ class CriticalAlertsNeedConfirmationTest(unittest.TestCase):
         self.alert("a", "new_listening_port")
         self.alert("k", "malware_clamav_match", "critical", finding="confirmed")
         got = self.guardian.dismiss_all_issues("security")
-        self.assertEqual((got["ok"], got["count"], got["needs_confirmation"], got["critical_keys"]), (False, 0, True, ["k"]))
+        self.assertEqual((got["ok"], got["count"], got["needs_confirmation"], [c["key"] for c in got["critical"]]), (False, 0, True, ["k"]))
         self.assertIn("onayınız olmadan", got["summary_tr"])
         self.assertEqual(self.open_keys(), {"a", "k"})
 
@@ -43,10 +48,42 @@ class CriticalAlertsNeedConfirmationTest(unittest.TestCase):
         self.alert("a", "new_listening_port")
         self.alert("k", "malware_clamav_match", "critical", finding="confirmed")
         self.alert("later", "malware_hash_match", "critical", finding="confirmed")
-        got = self.guardian.dismiss_all_issues("security", ["k"])
-        self.assertEqual((got["count"], got["critical_keys"]), (2, ["later"]))
+        got = self.guardian.dismiss_all_issues("security", {"k": self.mark("k")})
+        self.assertEqual((got["count"], [c["key"] for c in got["critical"]]), (2, ["later"]))
         self.assertIn("1 kritik uyarı açık bırakıldı", got["summary_tr"])
         self.assertEqual(self.open_keys(), {"later"})
+
+    def test_a_new_event_under_the_same_key_is_not_covered_by_the_confirmation(self):
+        self.alert("realtime_password_access:kasa", "realtime_password_access", "critical")
+        shown = {c["key"]: c["mark"] for c in self.guardian.dismiss_all_issues("security")["critical"]}
+        with self.guardian._connect() as conn:  # a second program reads the same store while the question is open
+            conn.execute("UPDATE guardian_issues SET evidence_json='{\"process\":\"b\"}', last_seen='2026-01-02', occurrences=occurrences+1")
+        got = self.guardian.dismiss_all_issues("security", shown)
+        self.assertEqual((got["ok"], got["count"], got["needs_confirmation"]), (False, 0, True))
+        self.assertEqual(self.open_keys(), {"realtime_password_access:kasa"})
+        self.assertTrue(self.guardian.dismiss_all_issues("security", {c["key"]: c["mark"] for c in got["critical"]})["ok"])
+
+    def test_a_critical_alert_the_page_does_not_hold_is_asked_about_too(self):
+        self.alert("old", "malware_clamav_match", "critical", finding="confirmed")
+        with self.guardian._connect() as conn:
+            conn.execute("UPDATE guardian_issues SET last_seen='2020-01-01'")
+        for n in range(120):
+            self.alert(f"n{n}", "new_listening_port")
+        self.assertNotIn("old", self.open_keys())  # the interface gets the newest hundred
+        asked = []
+
+        class Bridge(QObject):
+            criticalDismissAsked = Signal(str, "QVariantList", int)
+            dismissAllGuardianIssues = AutomationBridge.dismissAllGuardianIssues
+            _guardian = self.guardian
+            def refresh(self): pass
+        bridge = Bridge()
+        bridge.criticalDismissAsked.connect(lambda *question: asked.append(question))
+        bridge.dismissAllGuardianIssues("security")
+        domain, critical, total = asked[0]
+        self.assertEqual((domain, [c["key"] for c in critical], total), ("security", ["old"], 121))
+        bridge.dismissAllGuardianIssues(domain, critical)
+        self.assertEqual((self.open_keys(), len(asked)), (set(), 1))
 
     def test_critical_by_severity_or_by_what_the_card_shows(self):
         self.alert("suspected", "realtime_cookie_access", "critical")

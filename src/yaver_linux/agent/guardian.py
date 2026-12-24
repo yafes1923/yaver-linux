@@ -7917,28 +7917,32 @@ class GuardianService:
                 pass
         return {"ok": changed, "summary_tr": "Uyarı kapatıldı (kalıcı izin verilmedi)." if changed else "Aktif uyarı bulunamadı."}
 
-    def dismiss_all_issues(self, domain: str, confirmed_critical: Iterable[str] = ()) -> dict[str, Any]:
+    def dismiss_all_issues(self, domain: str, confirmed_critical: dict[str, str] | None = None) -> dict[str, Any]:
         """Close every active alert of one domain ("security" / "health") without granting any permission,
         deleting files or marking anything safe. Each closed alert re-opens on its own if it worsens.
 
-        Critical alerts need the user's explicit confirmation: `confirmed_critical` holds the keys the user was shown.
-        Without it nothing is closed while one is active; one that appeared after the question stays open."""
+        Critical alerts need the user's explicit confirmation: `confirmed_critical` holds the alerts the user was shown, as
+        key -> `seen_mark`. Without it nothing is closed while one is active. One that appeared or got a new event after the
+        question stays open: a second program reading the same password store shares the key of the first."""
         dom = "health" if str(domain or "") == "health" else "security"
-        confirmed = {str(k) for k in confirmed_critical}
+        confirmed = {str(k): str(v) for k, v in dict(confirmed_critical or {}).items()}
         active = [i for i in self.list_issues("active", limit=1000) if i.get("domain") == dom]
-        waiting = [i["key"] for i in active if i.get("critical_alert") and i["key"] not in confirmed]
+        waiting = [i for i in active if i.get("critical_alert") and confirmed.get(i["key"]) != i["seen_mark"]]
+        asked = [{"key": i["key"], "mark": i["seen_mark"], "title": str(i.get("short_title") or i.get("title_tr") or "Kritik uyarı")} for i in waiting]
         if waiting and not confirmed:
-            return {"ok": False, "count": 0, "needs_confirmation": True, "critical_keys": waiting,
+            return {"ok": False, "count": 0, "needs_confirmation": True, "critical": asked, "total": len(active),
                     "summary_tr": f"{len(waiting)} kritik uyarı var; onayınız olmadan hiçbir kayıt kapatılmadı."}
-        closing = [(i["key"], i["severity"]) for i in active if i["key"] not in waiting]
+        left_open = {i["key"] for i in waiting}
+        closing = [(i["key"], i["severity"], i["last_seen"], i["occurrences"]) for i in active if i["key"] not in left_open]
         now_iso = _now_utc_iso()
         count = 0
         with self._lock, self._connect() as conn:
-            for key, severity in closing:
+            for row in closing:
                 cur = conn.execute(
                     "UPDATE guardian_issues SET status='acknowledged', acknowledged_at=?, acknowledged_severity=severity, "
-                    "resolution_tr='Kullanıcı uyarıyı izin vermeden kapattı.' WHERE key=? AND status='active' AND severity=?",
-                    (now_iso, key, severity),
+                    "resolution_tr='Kullanıcı uyarıyı izin vermeden kapattı.' "
+                    "WHERE key=? AND status='active' AND severity=? AND last_seen=? AND occurrences=?",
+                    (now_iso, *row),
                 )
                 count += cur.rowcount
             conn.commit()
@@ -7950,8 +7954,8 @@ class GuardianService:
             except Exception:
                 pass
         label = "uyarı" if dom == "security" else "sorun kaydı"
-        left = f" Onaydan sonra gelen {len(waiting)} kritik uyarı açık bırakıldı." if waiting else ""
-        return {"ok": count > 0, "count": count, "needs_confirmation": bool(waiting), "critical_keys": waiting,
+        left = f" Siz onaylarken gelen veya değişen {len(waiting)} kritik uyarı açık bırakıldı." if waiting else ""
+        return {"ok": count > 0, "count": count, "needs_confirmation": bool(waiting), "critical": asked, "total": len(active) - count,
                 "summary_tr": (f"{count} {label} kapatıldı (izin verilmedi, dosya silinmedi)." if count
                                else "Kapatılacak aktif kayıt yok.") + left}
 

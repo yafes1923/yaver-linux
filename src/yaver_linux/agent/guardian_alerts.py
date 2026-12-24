@@ -1635,6 +1635,8 @@ def enrich_issue_for_ui(issue: dict[str, Any]) -> dict[str, Any]:
         str(out.get("status") or "active") == "active" and not out.get("false_positive")
         and (sev == "critical" or tier == "critical")
     )
+    # Changes with every new event under the same key, so a confirmation only covers what the user was shown.
+    out["seen_mark"] = f"{out.get('severity')}|{out.get('last_seen')}|{out.get('occurrences')}"
     sc_issue = build_issue_simple_card(issue, enriched=out, info=info)
     out["simple_card"] = sc_issue
     out["severity_label"] = sc_issue.get("severity_label") or ""
