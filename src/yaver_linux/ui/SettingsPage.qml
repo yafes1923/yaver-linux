@@ -403,7 +403,12 @@ Rectangle {
                             RowLayout {
                                 Layout.fillWidth: true; spacing: 8
                                 SettingInput { id: savedPlace; objectName: "savedLocation"; text: backend.network.savedLocation; placeholderText: "Şehir ve ilçe"; maximumLength: 120; Layout.fillWidth: true }
-                                ActionButton { objectName: "saveLocation"; text: "Kaydet"; enabled: savedPlace.text.trim() !== backend.network.savedLocation; onClicked: backend.network.saveLocation(savedPlace.text) }
+                                ActionButton { objectName: "saveLocation"
+                                    // The same name again starts the search anew: the way back from a wrongly chosen place.
+                                    readonly property bool again: savedPlace.text.trim() === backend.network.savedLocation
+                                    text: again && backend.network.savedPlaceChosen ? "Yeniden seç" : "Kaydet"
+                                    enabled: !again || backend.network.savedPlaceChosen
+                                    onClicked: backend.network.saveLocation(savedPlace.text) }
                                 ActionButton { objectName: "clearLocation"; text: "Sil"; quiet: true; enabled: backend.network.savedLocation.length > 0; onClicked: backend.network.clearLocation() }
                             }
                             Text { visible: text.length > 0; Layout.fillWidth: true; text: backend.network.status; color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap }

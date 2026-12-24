@@ -128,6 +128,11 @@ class NetworkTools(QObject):
         return self.preferences.values.get('savedLocation','') or self.preferences.values.get('weatherPlace',{}).get('name','')
 
     @Property(bool,notify=changed)
+    def savedPlaceChosen(self):
+        """The saved name was matched to a place, perhaps the wrong one of several: saving it again asks anew."""
+        return bool(self.preferences and self.preferences.values.get('savedLocation') and self.preferences.values.get('weatherPlace'))
+
+    @Property(bool,notify=changed)
     def locationUseAllowed(self):return not self.preferences or self.preferences.values.get('locationUseAllowed',True)
 
     @Slot(str)
