@@ -734,7 +734,7 @@ class Phase6LearningEngineTests(unittest.TestCase):
                         ) VALUES ('perm_1', 'brave', '/usr/bin/brave', 'browser_cookies', 'always', 'active', ?)""",
                         (now_iso,),
                     )
-                # UI Fix #3: suspected event NEVER labeled "Kesin tehdit"; unified spoken & UI text
+                # UI Fix #3: suspected event NEVER labeled "Doğrulanmış tehdit"; unified spoken & UI text
                 act = g.list_issues("active")
                 self.assertEqual(len(act), 1)
                 self.assertEqual(act[0]["threat_badge_tr"], "Şüpheli olay")
@@ -744,8 +744,8 @@ class Phase6LearningEngineTests(unittest.TestCase):
                 spoken = format_guardian_spoken_text(act[0])
                 notif = format_guardian_notification_body(act[0])
                 self.assertIn("Şüpheli", spoken)
-                self.assertNotIn("Kesin tehdit", spoken)
-                self.assertNotIn("Kesin tehdit", notif)
+                self.assertNotIn("Doğrulanmış tehdit", spoken)
+                self.assertNotIn("Doğrulanmış tehdit", notif)
 
                 # UI Fix #2: Active issue CANNOT be deleted via history delete
                 self.assertFalse(g.delete_history_issue("sec_active_1")["ok"])

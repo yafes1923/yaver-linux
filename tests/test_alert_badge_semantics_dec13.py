@@ -36,7 +36,7 @@ class AlertBadgeSemanticsTests(unittest.TestCase):
         issue = {"rule_id": "malware_signature", "domain": "security", "severity": "critical",
                  "finding_class": "confirmed", "evidence": {"threat_name": "X", "path": "/home/u/a"}}
         self.assertTrue(is_confirmed_threat(issue))
-        self.assertEqual(enrich_issue_for_ui(issue)["threat_badge_tr"], "Kesin tehdit")
+        self.assertEqual(enrich_issue_for_ui(issue)["threat_badge_tr"], "Doğrulanmış tehdit")
 
     def test_directory_listing_explained_as_low_risk(self):
         ui = enrich_issue_for_ui(_cookie_issue(0x40000020))  # IN_ISDIR | IN_OPEN

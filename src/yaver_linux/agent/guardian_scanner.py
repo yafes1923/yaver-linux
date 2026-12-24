@@ -965,6 +965,6 @@ def run_targeted_file_scan(
             f"{mode_tr} kullanıcı tarafından durduruldu ({scanned_files}/{total_candidates} dosya)."
             if cancelled else
             f"{mode_tr} tamamlandı ({scanned_files} dosya tarandı{cache_note}, {duration_ms} ms{throttle_note} · {eng_info['active_engines_tr']}): "
-            + (f"{confirmed} kesin tehdit, {suspected} şüpheli bulgu." if findings else "Tehdit saptanmadı.")
+            + (f"{confirmed} doğrulanmış tehdit, {suspected} şüpheli bulgu." if findings else "Tehdit saptanmadı.")
         ),
     }

@@ -278,7 +278,7 @@ class FakeAutomation(QObject):
                 "severity": "critical",
                 "severity_tr": "Kritik",
                 "severity_tier": "critical",
-                "threat_badge_tr": "Kesin tehdit",
+                "threat_badge_tr": "Doğrulanmış açık",
                 "title_tr": "Doğrulanmış paket güvenlik açığı",
                 "component": "openssl",
                 "first_seen_tr": "20.12.2026 20:10",

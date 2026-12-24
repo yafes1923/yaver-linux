@@ -85,6 +85,8 @@ SurfaceCard {
             }
             Rectangle {
                 objectName: "issueVerificationBadge_" + (card.issue.key || "")
+                Accessible.role: Accessible.StaticText
+                Accessible.name: "Doğrulama durumu: " + card.resolvedIssueVerificationLabel
                 visible: card.issue.status === "active" && card.resolvedIssueVerificationLabel.length > 0 && card.resolvedIssueVerificationLabel !== card.resolvedIssueSeverityLabel
                 radius: 8; implicitHeight: 22; implicitWidth: issueVerTxt.implicitWidth + 14
                 color: card.resolvedIssueVerificationStatus === "unverified"
@@ -96,6 +98,7 @@ SurfaceCard {
                     : Qt.rgba(root.verificationColor(card.resolvedIssueVerificationStatus).r, root.verificationColor(card.resolvedIssueVerificationStatus).g, root.verificationColor(card.resolvedIssueVerificationStatus).b, 0.34)
                 Text {
                     id: issueVerTxt
+                    Accessible.ignored: true  // the badge itself is read out
                     anchors.centerIn: parent
                     text: card.resolvedIssueVerificationLabel
                     color: root.verificationColor(card.resolvedIssueVerificationStatus)

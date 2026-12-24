@@ -334,7 +334,7 @@ def format_technical_details(issue: dict[str, Any], info: dict[str, Any]) -> str
     lines: list[str] = [
         f"Kural kimliği: {issue.get('rule_id') or '—'}",
         f"Olay anahtarı: {issue.get('key') or '—'}",
-        f"Sınıflandırma: {('Ölçülen sağlık sorunu' if str(issue.get('domain') or '') == 'health' else 'Kesin tehdit') if is_confirmed_threat(issue) else 'Şüpheli / inceleme gerekir'} (güven: {issue.get('confidence') or 'orta'})",
+        f"Sınıflandırma: {('Ölçülen sağlık sorunu' if str(issue.get('domain') or '') == 'health' else confirmed_label_tr(str(issue.get('rule_id') or ''), 'security')) if is_confirmed_threat(issue) else 'Şüpheli / inceleme gerekir'} (güven: {issue.get('confidence') or 'orta'})",
     ]
     if info["app_name"]:
         lines.append(f"Uygulama / süreç: {info['app_name']}" + (f" (PID {info['pid']})" if info["pid"] else ""))
@@ -357,13 +357,22 @@ def format_technical_details(issue: dict[str, Any], info: dict[str, Any]) -> str
 
 
 # Rules whose finding_class "confirmed" only means the accessing/changing process was identified. That
-# is proof of an event, not proof of malice, so these are never labelled "Kesin tehdit".
+# is proof of an event, not proof of malice, so these are never labelled "Doğrulanmış tehdit".
 _ATTRIBUTION_ONLY_RULES = frozenset((
     "realtime_password_access", "realtime_cookie_access", "realtime_persistence_event",
     "realtime_suspicious_process", "persistence_changed",
 ))
 _IN_ISDIR = 0x40000000
 _INOTIFY_WRITE_BITS = 0x00000002 | 0x00000008 | 0x00000040 | 0x00000080 | 0x00000100 | 0x00000200 | 0x00000400
+
+
+def confirmed_label_tr(rule_id: str, domain: str) -> str:
+    """What a proven finding is called: a flaw in an installed package, a harmless test file, a threat, or a measured fault."""
+    if rule_id == "malware_eicar_test":
+        return "Zararsız test dosyası"
+    if rule_id == "arch_pkg_vulnerabilities":
+        return "Doğrulanmış açık"
+    return "Doğrulanmış tehdit" if domain == "security" else "Doğrulanmış sorun"
 
 
 def is_confirmed_threat(issue: dict[str, Any]) -> bool:
@@ -1172,7 +1181,9 @@ def build_issue_simple_card(
         else ("unaffected" if bool(src.get("false_positive"))
               else ("verified_affected" if confirmed else "potential_match"))
     )
-    v_label = VERIFICATION_STATUS_LABELS_TR[v_status]
+    v_label = confirmed_label_tr(rid, domain) if v_status == "verified_affected" else VERIFICATION_STATUS_LABELS_TR[v_status]
+    if v_status == "verified_affected" and rid == "malware_eicar_test":
+        v_status = "unaffected"
     primary_action_key, primary_action_short_tr = resolve_single_primary_action(action)
 
     return mask_user_paths({
@@ -1453,7 +1464,7 @@ def enrich_issue_for_ui(issue: dict[str, Any]) -> dict[str, Any]:
         threat = str(ev.get("threat_name") or "zararlı/şüpheli kalıp")
         what = f"‘{target_name}’ dosyasında ‘{threat}’ eşleşmesi bulundu."
         risk = (
-            "Kesin tehdit: Dosya bilinen bir zararlı yazılım imzasıyla eşleşti; çalıştırılması sistem güvenliğini tehlikeye atar."
+            "Doğrulanmış tehdit: Dosya bilinen bir zararlı yazılım imzasıyla eşleşti; çalıştırılması sistem güvenliğini tehlikeye atar."
             if confirmed else
             "Şüpheli dosya: Zararlı yazılım kalıplarına benzer yapı içeriyor ancak kesin zararlı olduğu henüz doğrulanmadı."
         )
@@ -1616,7 +1627,7 @@ def enrich_issue_for_ui(issue: dict[str, Any]) -> dict[str, Any]:
         "threat_badge_tr": (
             "Yanlış alarm" if out.get("false_positive") else
             # A measured health fault (memory pressure, temperature) is real, but it is no threat.
-            (("Kesin tehdit" if confirmed else "Şüpheli olay") if domain == "security" else str(out.get("severity_tr") or ""))
+            ((confirmed_label_tr(rid, domain) if confirmed else "Şüpheli olay") if domain == "security" else str(out.get("severity_tr") or ""))
         ),
     })
     # "Tümünü kaldır" closes these only after an explicit confirmation: critical by severity or shown as critical.
@@ -1643,7 +1654,7 @@ def format_guardian_spoken_text(issue: dict[str, Any]) -> str:
     domain = str(enriched.get("domain") or "health")
     confirmed = is_confirmed_threat(enriched)
     prefix = (
-        "Kesin güvenlik tehdidi"
+        confirmed_label_tr(str(enriched.get("rule_id") or ""), domain)
         if (domain == "security" and confirmed)
         else ("Şüpheli güvenlik olayı" if domain == "security" else "Sistem sağlığı uyarısı")
     )

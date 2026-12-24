@@ -343,8 +343,8 @@ class InterfaceAuditTests(unittest.TestCase):
                  "title_tr": "Bellek baskısı", "evidence": {}}
         out = enrich_issue_for_ui(issue)
         self.assertEqual(out["threat_badge_tr"], "Yüksek")
-        self.assertNotIn("Kesin tehdit", out["technical_details_tr"])
-        self.assertEqual(enrich_issue_for_ui({**issue, "domain": "security", "rule_id": "yara_match"})["threat_badge_tr"], "Kesin tehdit")
+        self.assertNotIn("Doğrulanmış tehdit", out["technical_details_tr"])
+        self.assertEqual(enrich_issue_for_ui({**issue, "domain": "security", "rule_id": "yara_match"})["threat_badge_tr"], "Doğrulanmış tehdit")
 
     def test_a_notification_names_only_the_result_file(self):
         import tempfile
