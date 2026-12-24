@@ -514,7 +514,6 @@ ApplicationWindow {
                 objectName: "sidebarFooterStatus"
                 Layout.topMargin: 6; Layout.bottomMargin: 6; spacing: 8
                 Rectangle {
-                    visible: !(window.page === 0 && backend.orbPanelOpen)
                     width: 7; height: 7; radius: 4
                     color: backend.authenticated ? theme.success : theme.subtle
                 }
@@ -523,7 +522,6 @@ ApplicationWindow {
                     spacing: 3
                     Text {
                         objectName: "sidebarProviderStatus"
-                        visible: !(window.page === 0 && backend.orbPanelOpen)
                         width: parent.width
                         elide: Text.ElideRight
                         textFormat: Text.PlainText
@@ -675,7 +673,7 @@ ApplicationWindow {
 
         StackLayout {
             Layout.fillWidth: true; Layout.fillHeight: true; currentIndex: window.page
-            OverviewPage { rootDialog: rootModeDialog; animate: !backend.reducedMotion && !backend.orbPaused && window.visibility !== Window.Minimized && window.visible && window.active }
+            OverviewPage { rootDialog: rootModeDialog }
             Loader {
                 id: yaverPageLoader
                 active: window._isPageActive(1) || (backend.voice && (backend.voice.active || backend.voice.continuous))

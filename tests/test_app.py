@@ -129,20 +129,19 @@ def load(engine, url):
         sig = signal.SIGINT if scenario == 'sigint' else signal.SIGTERM
         QTimer.singleShot(200, lambda: os.kill(os.getpid(), sig))
     elif scenario == 'voice_animation':
-        window.setProperty('page', 0)
-        assert window.findChild(QQuickItem, 'jarvisOrb') is None
-        backend.setOrbPanelOpen(True)
+        window.setProperty('page', 1)  # the Yaver page is the only place with a sphere
+        level = lambda: window.findChild(QQuickItem, 'yaverEnergyOrbPage').property('realAudioLevel')
         voice = backend.voice
         voice._active = True
         voice._set('listening', 'Sahte mikrofon')
         voice._mic_changed(True)
         voice._input_meter(.7)
         def verify_listening():
-            assert abs(window.findChild(QQuickItem, 'jarvisOrb').property('energy') - .7) < .01
+            assert abs(level() - .7) < .01
             voice._set('speaking', 'Sahte ses çıkışı')
             voice._output_meter(.4)
         def verify_speaking():
-            assert abs(window.findChild(QQuickItem, 'jarvisOrb').property('energy') - .4) < .01
+            assert abs(level() - .4) < .01
             voice._set('error', 'Sahte hata')
         QTimer.singleShot(250, verify_listening)
         QTimer.singleShot(500, verify_speaking)

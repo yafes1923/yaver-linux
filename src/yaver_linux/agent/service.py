@@ -899,7 +899,6 @@ class AgentService(QObject):
             "volume",
             "reduced_motion",
             "desktop_notifications",
-            "orb_panel_open",
             "wake_word_enabled",
             "address_name",
             "default_language",
@@ -960,7 +959,6 @@ class AgentService(QObject):
             "volume": round(float(v.get("volume", 0.8)), 2),
             "reduced_motion": bool(v.get("reducedMotion", False)),
             "desktop_notifications": bool(v.get("desktopNotifications", True)),
-            "orb_panel_open": bool(v.get("orbPanelOpen", False)),
             "wake_word_enabled": bool(v.get("wakeWordEnabled", False)),
             "address_name": str(v.get("addressName", "")),
             "default_language": str(v.get("defaultLanguage", "tr")),
@@ -980,7 +978,7 @@ class AgentService(QObject):
             readonly_sensitive["owner_bans"] = "okunamadı"
         summary = (
             "Yaver mevcut hassas olmayan ayarları:\n"
-            f"• Tema: {settings['theme']} · Hareketi azalt: {settings['reduced_motion']} · Yaver paneli: {settings['orb_panel_open']}\n"
+            f"• Tema: {settings['theme']} · Hareketi azalt: {settings['reduced_motion']}\n"
             f"• Sesli yanıt: {settings['spoken_replies']} · Sesli uzunluk: {settings['voice_response_length']} · Yazılı uzunluk: {settings['text_response_length']}\n"
             f"• Konuşma hızı: {settings['speech_rate']} · Ses düzeyi: {settings['volume']} · Uyandırma sözcüğü: {settings['wake_word_enabled']}\n"
             f"• Bildirimler: {settings['desktop_notifications']} · Dil: {settings['default_language']} · Hitap adı: {settings['address_name'] or '(yok)'}\n"
@@ -1103,14 +1101,13 @@ class AgentService(QObject):
             return {"ok": abs(actual - num) <= 0.02, "verified": abs(actual - num) <= 0.02, "setting": setting, "previous": before_vals.get("volume"), "value": actual,
                     "summary": f"Ses düzeyi %{int(round(actual * 100))} ({actual}) olarak güncellendi ve doğrulandı."}
 
-        if setting in ("reduced_motion", "desktop_notifications", "orb_panel_open", "wake_word_enabled", "auto_fallback_enabled"):
+        if setting in ("reduced_motion", "desktop_notifications", "wake_word_enabled", "auto_fallback_enabled"):
             b = _parse_bool(raw_val)
             if b is None:
                 return {"ok": False, "verified": False, "error": f"{setting} için açık (true) veya kapalı (false) belirtilmelidir."}
             key_map = {
                 "reduced_motion": ("reducedMotion", "Hareketi azalt"),
                 "desktop_notifications": ("desktopNotifications", "Masaüstü bildirimleri"),
-                "orb_panel_open": ("orbPanelOpen", "Yaver paneli"),
                 "wake_word_enabled": ("wakeWordEnabled", "'Yaver uyan' uyandırma sözcüğü"),
                 "auto_fallback_enabled": ("autoFallbackEnabled", "Otomatik yedek sağlayıcı"),
             }

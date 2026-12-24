@@ -5,9 +5,7 @@ import QtQuick.Controls
 ColumnLayout {
     id: root
     Theme { id: theme }
-    property bool compactPanel: false
     property bool compactHeader: false
-    property bool inlineExpanded: false
     readonly property var quota: backend.network.budget.status
     readonly property var serperQuota: backend.network.serperBudget.status
     readonly property bool automatic: backend.network.searchRoutingMode === "auto"
@@ -31,106 +29,29 @@ ColumnLayout {
     spacing: 6
 
     Item {
-        Layout.fillWidth: root.compactPanel
         implicitWidth: panel.implicitWidth
         implicitHeight: panel.implicitHeight
 
         ActionButton {
             id: panel
             objectName: "researchStatusPanel"
-            anchors.horizontalCenter: root.compactPanel ? parent.horizontalCenter : undefined
-            glyph: root.compactPanel ? "" : "search"
+            glyph: "search"
             quiet: true
-            compact: root.compactPanel || root.compactHeader
-            implicitHeight: root.compactPanel ? 24 : 34
-            text: root.compactPanel
-                ? (root.inlineExpanded ? "Ayrıntılar ▴" : "Ayrıntılar ▾")
-                : (root.compactHeader ? "Durum" : (root.modelBadgeText + " · " + root.routingText))
+            compact: root.compactHeader
+            implicitHeight: 34
+            text: root.compactHeader ? "Durum" : (root.modelBadgeText + " · " + root.routingText)
             Accessible.description: "Model bağlantısı, arama yolu ve kota ayrıntıları"
             onClicked: {
-                if (root.compactPanel) {
-                    root.inlineExpanded = !root.inlineExpanded
-                } else {
-                    if (details.visible) details.close()
-                    else details.open()
-                }
+                if (details.visible) details.close()
+                else details.open()
             }
         }
     }
 
-    // Inline details card directly underneath the "Ayrıntılar" button INSIDE the right Yaver panel
-    Rectangle {
-        id: inlineDetails
-        objectName: root.compactPanel ? "researchStatusDetails" : "researchStatusInlineUnused"
-        visible: root.compactPanel && root.inlineExpanded
-        Layout.fillWidth: true
-        implicitHeight: visible ? Math.min(230, inlineCol.implicitHeight + 16) : 0
-        radius: 10
-        color: theme.surface
-        border.color: theme.border
-        clip: true
-
-        Flickable {
-            anchors.fill: parent
-            anchors.margins: 8
-            contentWidth: width
-            contentHeight: inlineCol.implicitHeight
-            clip: true
-            boundsBehavior: Flickable.StopAtBounds
-
-            ColumnLayout {
-                id: inlineCol
-                width: parent.width
-                spacing: 5
-                Text {
-                    visible: backend.integrations.serperConfigured || root.serperQuota.known
-                    Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
-                    font.pixelSize: 12; color: theme.textSecondary
-                    text: "Serper · Kalan " + (root.serperQuota.remaining !== undefined ? root.serperQuota.remaining : 2500) + "/" + (root.serperQuota.total || 2500)
-                }
-                Text {
-                    visible: backend.integrations.exaConfigured
-                    Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
-                    font.pixelSize: 12; color: theme.textSecondary
-                    text: "Exa · Bu ay " + backend.network.exaUsage.requests + " istek"
-                }
-                Text {
-                    visible: backend.integrations.tavilyConfigured
-                    Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
-                    font.pixelSize: 12; color: theme.textSecondary
-                    text: "Tavily · " + backend.network.tavilyUsage.used + "/1000 kredi"
-                }
-                Text {
-                    visible: root.quota.known
-                    Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
-                    font.pixelSize: 12; color: theme.textSecondary
-                    text: "Brave · Gün " + root.quota.daily + " · Ay " + root.quota.monthly
-                }
-                Text {
-                    Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
-                    font.pixelSize: 12; color: theme.muted
-                    text: "Bilgi deposu · " + (backend.backgroundResearch.lastUpdate.length > 0 ? backend.backgroundResearch.lastUpdate : backend.backgroundResearch.status)
-                }
-                Text {
-                    visible: backend.backgroundResearch.aiModelsSummary.length > 0
-                    Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
-                    font.pixelSize: 12; color: theme.muted
-                    text: "AA · " + backend.backgroundResearch.aiModelsSummary
-                }
-                Text {
-                    visible: backend.network.lastResearchRoute.length > 0
-                    Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
-                    font.pixelSize: 12; color: theme.subtle
-                    text: "Son rota · " + backend.network.lastResearchRoute
-                }
-            }
-        }
-    }
-
-    // Anchored dropdown directly underneath the "Durum" button when right panel is closed
+    // Anchored dropdown directly underneath the "Durum" button
     UiPopup {
         id: details
-        objectName: root.compactPanel ? "researchStatusPopupUnused" : "researchStatusDetails"
+        objectName: "researchStatusDetails"
         parent: Overlay.overlay
         width: Math.min(290, parent ? parent.width - 16 : 290)
         function syncAnchor() {

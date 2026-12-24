@@ -36,18 +36,7 @@ def exercise():
  try:
   def exists(name):
    return any(n.objectName()==name and n.isVisible() for n in walk(window.contentItem()))
-  check('orb_closed_by_default',not exists('jarvisOrb') and not backend.orbPanelOpen)
-  before=item('chatPanel').width();click(item('toggleOrbPanel'));QTest.qWait(100)
-  panel=item('jarvisIdentity');chat=item('chatPanel')
-  check('panel_right_no_overlay',panel.mapToScene(QPointF()).x()>=chat.mapToScene(QPointF()).x()+chat.width()-1)
-  check('chat_narrows',chat.width()<before)
-  orb=item('jarvisOrb');phase=orb.property('phase');QTest.qWait(150);check('orb_animation',orb.property('phase')!=phase);check('no_false_listening',not backend.voice.microphoneActive and orb.property('voiceState')!='listening')
-  capture('panel-open-narrow')
-  from yaver_linux.preferences import Preferences
-  check('open_preference_saved',Preferences(directory).values['orbPanelOpen'])
-  click(item('toggleOrbPanel'));QTest.qWait(100)
-  check('orb_unloaded_and_chat_widens',not exists('jarvisOrb') and abs(item('chatPanel').width()-before)<2)
-  check('closed_preference_saved',not Preferences(directory).values['orbPanelOpen'])
+  check('no_side_panel',not exists('jarvisOrb') and not exists('jarvisIdentity') and not exists('toggleOrbPanel'))
   check('status_details_closed_by_default',not exists('braveBudgetStatus'))
   check('status_badge_excludes_brave_quota','50/50' not in item('researchStatusPanel').property('text'))
   click(item('researchStatusPanel'));QTest.qWait(100)
@@ -133,7 +122,7 @@ def capture(label):
  for name in ('voiceSessionToggle','startScreenShare','modeSelector'):
   node=item(name);pos=node.mapToScene(QPointF(0,0));check(name+'_within_'+label,pos.x()>=0 and pos.x()+node.width()<=window.width()+1)
  tools=item('conversationTools')
- names=('voiceSessionToggle','screenShareTool','modeSelector','toggleOrbPanel','researchStatusPanel','voiceSetup','retryVoice','stopSpeech')
+ names=('voiceSessionToggle','screenShareTool','modeSelector','researchStatusPanel','voiceSetup','retryVoice','stopSpeech')
  buttons=[node for node in tools.childItems() if node.isVisible() and node.objectName() in names]
  frames=[(node.x(),node.y(),node.width(),node.height()) for node in buttons]
  rows=len({y for _,y,_,_ in frames})

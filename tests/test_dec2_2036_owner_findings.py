@@ -86,7 +86,7 @@ class Item3ConversationalYaverSettingsTests(unittest.TestCase):
                 ctrl2.close()
 
     def test_orb_pauses_canvas_timer_when_window_inactive_for_gaming_safety(self):
-        orb_qml = (Path(__file__).resolve().parents[1] / "src" / "yaver_linux" / "ui" / "Orb.qml").read_text(encoding="utf-8")
+        orb_qml = (Path(__file__).resolve().parents[1] / "src" / "yaver_linux" / "ui" / "YaverPage.qml").read_text(encoding="utf-8")
         self.assertIn("Qt.application.state === Qt.ApplicationActive", orb_qml)
 
 

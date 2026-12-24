@@ -83,44 +83,17 @@ with tempfile.TemporaryDirectory(prefix="jarvis-ui-panel-") as tmp:
             QTest.qWait(50)
             assert QColor(win.property("color")).name().lower() == "#1b2023"
 
-            # 4. Panel closed by default -> fallback modeSelector in top bar, sidebarProviderStatus visible
-            assert not c.orbPanelOpen
+            # 4. No side panel on the overview: the Yaver page is its place. One modeSelector in the top bar, connection state in the sidebar
             assert len(visible_by_name(win.contentItem(), "modeSelector")) == 1
             assert len(visible_by_name(win.contentItem(), "jarvisIdentity")) == 0
+            assert len(visible_by_name(win.contentItem(), "toggleOrbPanel")) == 0
             assert len(visible_by_name(win.contentItem(), "sidebarProviderStatus")) == 1
             assert len(visible_by_name(win.contentItem(), "chatActionsMenuButton")) == 1
             assert len(visible_by_name(win.contentItem(), "copyChatMessage")) == 0
-            primary_tools = ["modeSelector", "voiceSessionToggle", "startScreenShare", "chatActionsMenuButton", "toggleOrbPanel"]
+            primary_tools = ["modeSelector", "voiceSessionToggle", "startScreenShare", "chatActionsMenuButton"]
             check_right_aligned(win.contentItem(), primary_tools + ["researchStatusPanel"])
             assert not visible_by_name(win.contentItem(), "liveTelemetryLabel")
             assert not visible_by_name(win.contentItem(), "screenCloudNotice")
-
-            # 5. Open right Yaver panel -> modeSelector moves inside jarvisIdentity (zero duplication)
-            #    and bottom-left sidebarProviderStatus hides on Overview so status is not duplicated
-            c.setOrbPanelOpen(True)
-            QTest.qWait(100)
-            panels = visible_by_name(win.contentItem(), "jarvisIdentity")
-            assert len(panels) == 1
-            modes = visible_by_name(win.contentItem(), "modeSelector")
-            assert len(modes) == 1
-            assert len(visible_by_name(win.contentItem(), "sidebarProviderStatus")) == 0
-            panel_item = panels[0]
-            assert panel_item.width() <= 225, f"right panel too wide: {panel_item.width()}"
-            assert len(visible_by_name(panel_item, "modeSelector")) == 0, "duplicate modeSelector inside right panel"
-
-            # 6. Compact status strip directly underneath Yaver identity (not pushed to panel bottom)
-            strips = visible_by_name(win.contentItem(), "jarvisPanelStatusStrip")
-            assert len(strips) == 1
-            strip_pos = strips[0].mapToItem(panel_item, 0, 0)
-            assert strip_pos.y() < panel_item.height() * 0.72, f"status strip pushed too far down: {strip_pos.y()} vs {panel_item.height()}"
-            assert len(visible_by_name(win.contentItem(), "panelModelStatus")) == 1
-            assert len(visible_by_name(win.contentItem(), "panelSearchModeStatus")) == 1
-            for name in ("panelModelStatus", "panelSearchModeStatus"):
-                node = visible_by_name(panel_item, name)[0]
-                alignment, _ = QQmlExpression(qmlContext(node), node, "Number(horizontalAlignment)").evaluate()
-                assert alignment == Qt.AlignmentFlag.AlignHCenter.value
-                assert abs(node.mapToItem(panel_item, node.width() / 2, 0).x() - panel_item.width() / 2) < 2
-            assert QColor(visible_by_name(panel_item, "jarvisPanelTitle")[0].property("color")).name() == "#22d3ee"
 
             # 7. The three primary controls fill the right edge of the toolbar.
             tools = visible_by_name(win.contentItem(), "conversationTools")[0]

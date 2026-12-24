@@ -7674,15 +7674,6 @@ class Controller(QObject):
         self.preferences.set(navigationOpen=value)
         self.preferencesChanged.emit()
 
-    @Property(bool, notify=preferencesChanged)
-    def orbPanelOpen(self):
-        return self.preferences.values['orbPanelOpen']
-
-    @Slot(bool)
-    def setOrbPanelOpen(self, value):
-        self.preferences.set(orbPanelOpen=value)
-        self.preferencesChanged.emit()
-
     @Property(str,notify=preferencesChanged)
     def defaultLanguage(self):return self.preferences.values.get('defaultLanguage','tr')
     @Slot(str)

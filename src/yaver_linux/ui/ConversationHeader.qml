@@ -98,7 +98,7 @@ ColumnLayout {
 
         Flow {
             id: tools; objectName: "conversationTools"
-            readonly property var buttons: [panelToggle, chatMenuButton, stopDesktopControlBtn, stopScreenShareBtn,
+            readonly property var buttons: [chatMenuButton, stopDesktopControlBtn, stopScreenShareBtn,
                                             screenShareTool, voiceToggle, modeBox, researchStatus,
                                             retryVoice, stopVoice, voiceSetup]
             readonly property real singleRowWidth: {
@@ -112,17 +112,6 @@ ColumnLayout {
             layoutDirection: Qt.RightToLeft
             spacing: 6
 
-            ActionButton {
-                id: panelToggle; objectName: "toggleOrbPanel"
-                compact: true
-                visible: header.overview
-                text: "Yaver paneli"
-                checkable: true
-                checked: backend.orbPanelOpen
-                primary: checked
-                Accessible.description: checked ? "Sağ Yaver panelini gizle" : "Sağ Yaver panelini göster"
-                onClicked: backend.setOrbPanelOpen(checked)
-            }
             ActionButton {
                 id: chatMenuButton; objectName: "chatActionsMenuButton"
                 compact: true
@@ -263,10 +252,9 @@ ColumnLayout {
                 visible: true
                 width: 128; height: 34
             }
-            // Compact status trigger only when right panel is closed
             ResearchStatus {
                 id: researchStatus
-                visible: header.overview && !backend.orbPanelOpen
+                visible: header.overview
                 compactHeader: true
             }
             ActionButton { id: retryVoice; objectName: "retryVoice"; compact: true; focusPolicy: Qt.NoFocus; text: "Yeniden dene"; visible: backend.voice.canRetry; onClicked: backend.voice.retry() }

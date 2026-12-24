@@ -29,7 +29,7 @@ DEFAULTS = {'selectedMode':'Sadece Öneri','selectedModel':'','chatProvider':'co
             'animationQuality': 1, 'performanceProfile': 'auto', 'addressName': '', 'homeChatTitle': True, 'weatherPlace': {}, 'savedLocation':'', 'locationUseAllowed':True,
             'navigationOpen':True,'backgroundResearchEnabled':True,'backgroundResearchInterval':60,
             'backgroundResearchDisabledCategories':[],
-            'reducedMotion':False,'orbPaused':False,'orbPanelOpen':False,'yaverViewMode':'orb','shareMetrics':False,'screenSharingAllowed':True,'desktopNotifications':True,'voiceEnabled':True,'defaultLanguage':'tr',
+            'reducedMotion':False,'orbPaused':False,'yaverViewMode':'orb','shareMetrics':False,'screenSharingAllowed':True,'desktopNotifications':True,'voiceEnabled':True,'defaultLanguage':'tr',
             'startupBriefingEnabled':False,'startupBriefingFrequency':'once_daily',
             'startupBriefingScheduledTime':'08:30','startupBriefingNotifyDesktop':True,
             'startupBriefingReminders':True,'startupBriefingInterruptedTasks':True,
