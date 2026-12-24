@@ -64,7 +64,20 @@ CRITICAL_UNITS = frozenset({
     "iptables.service",
     "yaver-muhafiz-erisim.service",
     "sshd.service",
+    "ssh.service",
+    "apparmor.service",
+    "auditd.service",
+    "fail2ban.service",
+    "emergency.service",
+    "rescue.service",
+    "systemd-poweroff.service",
+    "systemd-reboot.service",
+    "systemd-halt.service",
+    "systemd-kexec.service",
+    "systemd-soft-reboot.service",
 })
+_BUS_NAMES = ("dbus-org.freedesktop.", "dbus-org.bluez.")  # second names of the units above and their like
+_NEVER_STARTED = frozenset({"debug-shell.service"})  # a root shell on a text screen, without a password
 
 # Sysctl keys that must NEVER be mutated by automated administration.
 BLOCKED_SYSCTL_PREFIXES = (
@@ -81,6 +94,34 @@ _UDEV_KEYS = frozenset({
     "ACTION", "DEVPATH", "KERNEL", "KERNELS", "SUBSYSTEM", "SUBSYSTEMS", "DRIVER", "DRIVERS", "ATTR", "ATTRS", "ENV", "TAG", "TAGS",
     "TEST", "CONST", "NAME", "SYMLINK", "OWNER", "GROUP", "MODE", "OPTIONS", "LABEL", "GOTO",
 })
+# Who may open a device is only decided for devices a person plugs in or uses directly. A rule that hands over a disk or the memory
+# hands over the whole computer.
+_UDEV_DEVICES = frozenset({"usb", "usb_device", "usbmisc", "hidraw", "tty", "video4linux", "sound", "backlight", "leds", "i2c-dev", "rfkill"})
+_UDEV_DEVICE_NODES = re.compile(r"(?:hidraw|ttyUSB|ttyACM|video|js|uinput|rfkill|i2c-|kvm)[\w*?\[\]-]*", re.I)
+
+
+def _udev_value(token: str) -> str:
+    return token[token.index('"') + 1:-1]
+
+
+def _opens_only_devices(tokens: list[re.Match[str]]) -> bool:
+    named = False
+    asked = {t.group("key") for t in tokens if t.group("op") == "==" and t.group("key") in ("ATTR", "ATTRS")}
+    for t in tokens:
+        key = t.group("key")
+        if t.group("op") != "==" or key not in ("SUBSYSTEM", "SUBSYSTEMS", "KERNEL"):
+            continue
+        for part in _udev_value(t.group(0)).split("|"):
+            if key == "KERNEL":
+                ok = bool(_UDEV_DEVICE_NODES.fullmatch(part)) or part.startswith("event") and bool(asked)
+            else:
+                ok = part.casefold() in _UDEV_DEVICES or part == "input" and bool(asked)
+            if not ok:
+                return False
+            named = True
+    return named
+
+
 _SYSTEMD_TUNING_KEY_RE = re.compile(
     r"(?:Memory|CPU|IO|Tasks|Limit|Restart|Timeout|StartLimit|Startup(?:CPU|IO|Memory)|OOM|Nice|Watchdog|Randomized|Accuracy|RuntimeMax|RuntimeRandomized|"
     r"KillMode|KillSignal|ManagedOOM|Slice|Private|Protect|Restrict|NoNewPrivileges|LockPersonality|Log|SyslogIdentifier|UMask|Documentation|"
@@ -159,7 +200,12 @@ FORBIDDEN_PERM_PREFIXES = (
     "/etc/environment",
     "/var/lib/pacman",
     "/usr/lib/yaver-linux",
+    "/var/lib/yaver-linux",
 )
+
+# Where files belong to people. Everywhere else a file belongs to the system: it is never handed to a person or opened for writing.
+_PERSONAL_PLACES = ("/home/", "/srv/", "/opt/", "/mnt/", "/media/", "/run/media/", "/var/www/", "/tmp/", "/var/tmp/")
+_FIRST_PERSON = 1000
 
 SENSITIVE_USER_PARTS = frozenset({
     ".ssh",
@@ -208,6 +254,67 @@ def _check_no_symlink_components(target: Path, stop_at: Path) -> None:
         cur = cur.parent
 
 
+def _open_beneath(abs_path: str, root_prefix: Path | None) -> int:
+    """Open the file folder by folder without following a link anywhere, so a folder swapped after the check leads nowhere else."""
+    flags = os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(root_prefix or "/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        parts = Path(abs_path).parts[1:]
+        for i, part in enumerate(parts):
+            last = i == len(parts) - 1
+            deeper = os.open(part, flags | (os.O_RDONLY | os.O_NONBLOCK if last else os.O_PATH | os.O_DIRECTORY), dir_fd=fd)
+            os.close(fd)
+            fd = deeper
+        info = os.fstat(fd)
+        if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+            raise AdminError(f"Yalnız dosya ve klasörlerin izni değiştirilebilir: {abs_path}")
+        if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+            raise AdminError(f"Dosyanın başka adları da var (sabit bağlantı); izni değiştirilmedi: {abs_path}")
+        return fd
+    except FileNotFoundError:
+        os.close(fd)
+        raise AdminError(f"Hedef yol bulunamadı: {abs_path}") from None
+    except OSError as exc:
+        os.close(fd)
+        raise AdminError(f"Hedef güvenle açılamadı (bağlantı veya erişim): {abs_path}: {exc.strerror}") from exc
+    except AdminError:
+        os.close(fd)
+        raise
+
+
+def _check_own_records(*paths: Path) -> None:
+    """As root, a record is only believed if nobody else could have written it."""
+    if os.geteuid() != 0:
+        return
+    for path in paths:
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise AdminError("Yedek kaydı güvenilir değil; işlem yapılmadı.")
+
+
+def _sysctl_now(keys: list[str], root_prefix: Path | None) -> dict[str, str]:
+    now = {}
+    for key in keys:
+        try:
+            now[key] = _resolve_under_root("/proc/sys/" + key.replace(".", "/"), root_prefix).read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            pass
+    return now
+
+
+def _sysctl_back(before: dict[str, str], runner: Callable[..., Any]) -> bool:
+    """Give the running kernel its earlier values again; False if one did not come back."""
+    done = True
+    for key, value in before.items():
+        try:
+            line = f"{validate_sysctl_key(key)}={validate_sysctl_value(value)}"
+        except AdminError:
+            done = False
+            continue
+        done = runner(["/usr/bin/sysctl", "-w", line], capture_output=True, text=True, timeout=10, check=False).returncode == 0 and done
+    return done
+
+
 def validate_unit_name(unit: str) -> str:
     clean = str(unit or "").strip()
     if not UNIT_RE.fullmatch(clean) or clean.startswith("-"):
@@ -216,7 +323,8 @@ def validate_unit_name(unit: str) -> str:
 
 
 def is_critical_unit(unit: str) -> bool:
-    return validate_unit_name(unit) in CRITICAL_UNITS
+    clean = validate_unit_name(unit)
+    return clean in CRITICAL_UNITS or clean in _NEVER_STARTED or clean.startswith(_BUS_NAMES)
 
 
 def validate_service_action(action: str) -> str:
@@ -319,6 +427,10 @@ def validate_dropin_content(kind: str, content: str) -> str:
                     mode = re.fullmatch(r'[ei]?"([0-7]{3,4})"', t.group(0).split("=", 1)[1].strip())
                     if mode is None or int(mode.group(1), 8) & 0o2:
                         raise AdminError("udev kuralı bir aygıtı bütün kullanıcıların yazmasına açamaz; uaccess etiketi veya grup kullan.")
+            opens = any(t.group("op") not in ("==", "!=") and (t.group("key") in ("OWNER", "GROUP", "MODE") or
+                        t.group("key") == "TAG" and _udev_value(t.group(0)) in ("uaccess", "seat", "master-of-seat")) for t in tokens)
+            if opens and not _opens_only_devices(tokens):
+                raise AdminError("udev kuralı erişimi yalnız adı belli bir aygıt türüne (usb, hidraw, tty, kamera, ses, oyun kolu) açabilir; disk ve bellek açılamaz.")
             rules += 1
         if rules == 0:
             raise AdminError("udev drop-in dosyası en az bir geçerli kural satırı içermelidir.")
@@ -337,7 +449,7 @@ def validate_dropin_content(kind: str, content: str) -> str:
             if "=" not in s:
                 raise AdminError(f"Geçersiz systemd drop-in satırı: {s[:80]}")
             k_part = s.split("=", 1)[0].strip()
-            if not _SYSTEMD_TUNING_KEY_RE.fullmatch(k_part):
+            if not _SYSTEMD_TUNING_KEY_RE.fullmatch(k_part) or k_part.endswith("Action"):  # StartLimitAction= can switch the computer off
                 raise AdminError(
                     f"Güvenlik politikası gereği systemd drop-in dosyasında '{k_part}' ayarlanamaz; yalnız kaynak, zamanlama, yeniden başlatma ve açıklama ayarları değiştirilebilir (komut, ortam, kullanıcı ve klasör bağlama yasaktır)."
                 )
@@ -380,6 +492,10 @@ def validate_permission_target(
     if any(part in SENSITIVE_USER_PARTS for part in Path(norm).parts):
         raise AdminError(f"Gizlilik koruması gereği hassas kimlik dizininde ('{norm}') izin değişikliği engellendi.")
 
+    personal = norm.startswith(_PERSONAL_PLACES)
+    if norm.startswith("/run/") and not personal:
+        raise AdminError(f"Güvenlik politikası gereği '{norm}' yolu üzerinde izin/sahiplik değişikliği engellendi.")
+
     mode_int: int | None = None
     if mode_octal:
         m = str(mode_octal).strip()
@@ -397,6 +513,18 @@ def validate_permission_target(
         raise AdminError(f"Geçersiz kullanıcı adı: {owner_clean}")
     if group_clean and not OWNER_RE.fullmatch(group_clean):
         raise AdminError(f"Geçersiz grup adı: {group_clean}")
+    if not personal:
+        if mode_int is not None and mode_int & 0o022:
+            raise AdminError(f"Sistem dosyası ('{norm}') grup veya herkes için yazılabilir yapılamaz.")
+        for name, find in ((owner_clean, lambda n: pwd.getpwnam(n).pw_uid), (group_clean, lambda n: grp.getgrnam(n).gr_gid)):
+            if not name:
+                continue
+            try:
+                number = find(name)
+            except KeyError:
+                raise AdminError(f"Kullanıcı veya grup bulunamadı: {name}") from None
+            if number >= _FIRST_PERSON:
+                raise AdminError(f"Sistem dosyası ('{norm}') bir kullanıcıya devredilemez: {name}")
     if mode_int is None and not owner_clean and not group_clean:
         raise AdminError("En az bir izin modu (mode_octal), sahip (owner) veya grup (group) belirtilmelidir.")
 
@@ -523,6 +651,8 @@ def apply_admin_operation(
 
     bbase = backup_base or _backup_root(root_prefix)
     bbase.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if root_prefix is None:
+        _check_own_records(bbase)
     op_dir = bbase / op_id
 
     if op_type == "apply_dropin":
@@ -552,6 +682,8 @@ def apply_admin_operation(
             "old_sha256": old_sha,
             "old_mode": old_mode,
             "new_sha256": sha256_bytes(new_content.encode("utf-8")),
+            "running": _sysctl_now([ln.split("=", 1)[0].strip().lstrip("-").replace("/", ".") for ln in new_content.splitlines()
+                                    if "=" in ln and not ln.strip().startswith(("#", ";"))], root_prefix) if norm_kind == "sysctl" else {},
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
         (op_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -577,7 +709,8 @@ def apply_admin_operation(
                         _atomic_write_text(target, old_bytes.decode("utf-8", errors="replace"), mode=old_mode)
                     else:
                         target.unlink(missing_ok=True)
-                    raise AdminError(f"sysctl --load başarısız, değişiklik geri alındı: {(p.stderr or p.stdout).strip()[:220]}")
+                    back = "değişiklik geri alındı" if _sysctl_back(manifest["running"], runner) else "dosya geri alındı, çalışan değerlerin bir kısmı geri alınamadı"
+                    raise AdminError(f"sysctl --load başarısız, {back}: {(p.stderr or p.stdout).strip()[:220]}")
                 reload_note = "sysctl --load uygulandı"
             elif norm_kind == "udev":
                 p = runner(["/usr/bin/udevadm", "control", "--reload-rules"], capture_output=True, text=True, timeout=10, check=False)
@@ -667,6 +800,8 @@ def apply_admin_operation(
     if op_type == "manage_service":
         unit = validate_unit_name(str(operation.get("unit") or ""))
         action = validate_service_action(str(operation.get("action") or ""))
+        if unit in _NEVER_STARTED and action not in ("stop", "disable"):
+            raise AdminError(f"Güvenlik politikası gereği '{unit}' başlatılamaz: parola sormadan yönetici komut satırı açar.")
         scope = str(operation.get("scope") or "system").strip().lower()
         if scope not in ("system", "user"):
             raise AdminError("Geçersiz systemd kapsamı (system veya user olmalıdır).")
@@ -730,32 +865,25 @@ def apply_admin_operation(
         )
         target = _resolve_under_root(spec["path"], root_prefix)
         _check_no_symlink_components(target, root_prefix or Path("/"))
-        if not target.exists():
-            raise AdminError(f"Hedef yol bulunamadı: {spec['path']}")
-        st = target.lstat()
-        old_mode = stat.S_IMODE(st.st_mode)
-        old_uid = st.st_uid
-        old_gid = st.st_gid
-
-        op_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        manifest = {
-            "op_id": op_id,
-            "op": "set_permissions",
-            "path": spec["path"],
-            "old_mode": old_mode,
-            "old_uid": old_uid,
-            "old_gid": old_gid,
-            "new_mode": spec["mode_int"],
-            "owner": spec["owner"],
-            "group": spec["group"],
-            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        }
-        (op_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-
-        # Apply chown/chmod on an O_NOFOLLOW file descriptor to prevent symlink TOCTOU as root
-        perm_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
-        perm_fd = os.open(target, perm_flags)
+        perm_fd = _open_beneath(spec["path"], root_prefix)
         try:
+            st = os.fstat(perm_fd)
+            old_mode, old_uid, old_gid = stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid
+            op_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            manifest = {
+                "op_id": op_id,
+                "op": "set_permissions",
+                "path": spec["path"],
+                "file": [st.st_dev, st.st_ino],
+                "old_mode": old_mode,
+                "old_uid": old_uid,
+                "old_gid": old_gid,
+                "new_mode": spec["mode_int"],
+                "owner": spec["owner"],
+                "group": spec["group"],
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            }
+            (op_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
             if spec["owner"] or spec["group"]:
                 uid = pwd.getpwnam(spec["owner"]).pw_uid if spec["owner"] else -1
                 gid = grp.getgrnam(spec["group"]).gr_gid if spec["group"] else -1
@@ -791,6 +919,8 @@ def apply_admin_operation(
         manifest_file = src_dir / "manifest.json"
         if not manifest_file.is_file():
             raise AdminError(f"'{target_op_id}' için yedek/geri alma kaydı bulunamadı.")
+        if root_prefix is None:
+            _check_own_records(src_dir, *src_dir.iterdir())
         manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
         orig_op = manifest.get("op")
 
@@ -815,6 +945,8 @@ def apply_admin_operation(
                     runner(["/usr/bin/udevadm", "control", "--reload-rules"], capture_output=True, text=True, timeout=10, check=False)
                 elif manifest.get("kind") == "systemd":
                     runner(["/usr/bin/systemctl", "daemon-reload"], capture_output=True, text=True, timeout=10, check=False)
+                elif manifest.get("kind") == "sysctl":
+                    verified = _sysctl_back(manifest.get("running") or {}, runner) and verified and "running" in manifest
             return {
                 "ok": True,
                 "verified": verified,
@@ -856,13 +988,14 @@ def apply_admin_operation(
         if orig_op == "set_permissions":
             target = _resolve_under_root(manifest["path"], root_prefix)
             _check_no_symlink_components(target, root_prefix or Path("/"))
-            if not target.exists():
-                raise AdminError(f"Geri alma hedefi artık mevcut değil: {manifest['path']}")
-            rb_fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+            rb_fd = _open_beneath(manifest["path"], root_prefix)
             try:
+                now, old_mode = os.fstat(rb_fd), int(manifest["old_mode"])
+                if manifest.get("file") != [now.st_dev, now.st_ino]:
+                    old_mode &= 0o1777  # another file stands there now: it does not inherit the right to run as its owner
                 if os.geteuid() == 0:
                     os.fchown(rb_fd, int(manifest["old_uid"]), int(manifest["old_gid"]))
-                os.fchmod(rb_fd, int(manifest["old_mode"]))
+                os.fchmod(rb_fd, old_mode)
                 after = os.fstat(rb_fd)
             finally:
                 os.close(rb_fd)
@@ -895,9 +1028,11 @@ def apply_admin_operation(
                     raise AdminError(f"Servis geri alma başarısız ({rev_action} {unit}).")
             post_active = runner([*base_cmd, "is-active", unit], capture_output=True, text=True, timeout=8, check=False).stdout.strip()
             post_enabled = runner([*base_cmd, "is-enabled", unit], capture_output=True, text=True, timeout=8, check=False).stdout.strip()
+            back = {"start": post_active == "active", "stop": post_active != "active",
+                    "enable": post_enabled == "enabled", "disable": post_enabled != "enabled"}
             return {
                 "ok": True,
-                "verified": True,
+                "verified": back.get(rev_action, True),
                 "op_id": op_id,
                 "rolled_back_op_id": target_op_id,
                 "orig_op": orig_op,
