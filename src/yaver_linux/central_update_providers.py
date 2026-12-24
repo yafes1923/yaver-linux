@@ -22,6 +22,8 @@ import subprocess
 import tempfile
 from typing import Any
 
+from .pacman_order import pacman_order
+
 CENTRAL_COMPONENT_IDS = frozenset({
     "yaver-app",
     "yaver-helpers",
@@ -224,10 +226,10 @@ def _vercmp_newer(candidate: str, installed: str) -> bool:
     if vercmp:
         try:
             out = subprocess.run([vercmp, candidate, installed], capture_output=True, text=True, timeout=4, check=False).stdout.strip()
-            return int(out or "0") > 0
+            return int(out) > 0
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
-    return candidate != installed
+    return pacman_order(candidate, installed) > 0
 
 
 def inspect_yaver_app_component(app_manager: Any | None, *, allow_network: bool = False) -> dict[str, Any]:
