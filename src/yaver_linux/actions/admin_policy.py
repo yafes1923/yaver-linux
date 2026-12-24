@@ -304,14 +304,14 @@ def _sysctl_now(keys: list[str], root_prefix: Path | None) -> dict[str, str]:
 
 def _sysctl_back(before: dict[str, str], runner: Callable[..., Any]) -> bool:
     """Give the running kernel its earlier values again; False if one did not come back."""
-    done = True
+    done, sysctl = True, shutil.which("sysctl", path="/usr/bin:/usr/sbin") or "/usr/bin/sysctl"
     for key, value in before.items():
         try:
             line = f"{validate_sysctl_key(key)}={validate_sysctl_value(value)}"
         except AdminError:
             done = False
             continue
-        done = runner(["/usr/bin/sysctl", "-w", line], capture_output=True, text=True, timeout=10, check=False).returncode == 0 and done
+        done = runner([sysctl, "-w", line], capture_output=True, text=True, timeout=10, check=False).returncode == 0 and done
     return done
 
 
