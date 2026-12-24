@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 import re
 from typing import Any
 from ..plain_turkish import humanize_capability
+from .missing_tool import left_missing, way_on
 from .turn_outcome import _TRANSIENT_INPUT, declared_partial
 
 MAX_AUTONOMOUS_CONTINUATION_ROUNDS = 2
@@ -543,6 +544,9 @@ def collect_open_criteria(
                              f"Tespit edilen kusur/eksiklik: {', '.join(unique_defects)}", "text"))
     elif declared_partial(text):
         out.append(Criterion("text:partial", "Önceki yanıtta kullanıcının istediği sonucun bir bölümü eksik bildirildi.", "text"))
+
+    if missing := left_missing(rt_records):
+        out.append(Criterion("tool:missing:" + missing.casefold(), way_on(missing), "tool"))
 
     placeholder_matches = _PLACEHOLDER_ARTIFACT_RE.findall(text)
     if placeholder_matches:

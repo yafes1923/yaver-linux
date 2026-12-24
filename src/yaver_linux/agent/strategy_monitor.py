@@ -13,6 +13,8 @@ import json
 import re
 from typing import Any, Iterable
 
+from .missing_tool import missing_program, way_on
+
 
 def _elide_middle(text: str, budget: int) -> tuple[str, int]:
     """Keep head + tail of a verbose string so root-cause errors and log tails survive truncation."""
@@ -212,7 +214,7 @@ _REPEATABLE_CALL_RE = re.compile(r"(?:wait|poll|sleep|scroll|press_key|next_page
 
 _METHOD_ALTERNATIVES: tuple[tuple[tuple[str, ...], tuple[str, ...], str], ...] = (
     (
-        ("web.search", "web.read_page", "web.read_pages", "web.fetch", "web.fetch_news"),
+        ("web.search", "web.read_page", "web.read_pages"),
         ("browser.navigate", "desktop.open_url", "web.search", "web.read_pages"),
         "Aynı web/arama çağrısını yinelemek yerine farklı arama terimi dene veya sayfayı görünür/yalıtılmış tarayıcıyla açıp doğrula.",
     ),
@@ -222,12 +224,12 @@ _METHOD_ALTERNATIVES: tuple[tuple[tuple[str, ...], tuple[str, ...], str], ...] =
         "Aynı görsel/dosya aktarım yöntemini tekrarlama; dosya yükleme penceresi, dosya seçici veya yerel önizleme doğrulaması gibi farklı bir aktarım yoluna geç.",
     ),
     (
-        ("browser.click", "browser.click_element", "browser.fill", "browser.fill_input", "browser.navigate"),
+        ("browser.click_element", "browser.fill_input", "browser.navigate"),
         ("browser.discover_elements", "browser.aria_snapshot", "desktop.open_url", "desktop.capture_screen"),
         "Tarayıcı öğesi bulunamadıysa önce sayfa yapısını keşfet (`browser.discover_elements` / `browser.aria_snapshot`) veya kullanıcının açık tarayıcısında gözlemle ilerle.",
     ),
     (
-        ("desktop.click", "desktop.double_click", "desktop.type_text", "desktop.set_value"),
+        ("desktop.click", "desktop.type_text", "desktop.set_value"),
         ("desktop.get_app_state", "desktop.perform_action", "desktop.press_key", "desktop.inspect_region"),
         "Aynı fiziksel girdiyi tekrarlamak yerine erişilebilirlik ağacıyla (`desktop.get_app_state` + `desktop.perform_action`), klavye kısayoluyla (`desktop.press_key`) veya bölge incelemesiyle hedefi doğrula.",
     ),
@@ -238,26 +240,26 @@ _METHOD_ALTERNATIVES: tuple[tuple[tuple[str, ...], tuple[str, ...], str], ...] =
     ),
     (
         ("office.create_document", "office.export_pdf", "office.create_spreadsheet", "office.create_presentation"),
-        ("files.write_text", "convert.files", "files.list_dir"),
+        ("files.write_text", "convert.files", "files.list"),
         "Belge oluşturma aracı başarısız olduysa hedef klasörü kontrol et veya önce temiz HTML/Markdown üretip dönüştürme yolunu dene.",
     ),
     (
         ("files.write_text", "files.patch_text", "files.copy", "files.move"),
-        ("files.list_dir", "files.read_text", "files.write_text"),
-        "Aynı dosya işlemini tekrarlama; hedef klasörün varlığını ve çalışma alanı sınırlarını (`files.list_dir`) doğrulayıp izinli konuma yaz.",
+        ("files.list", "files.read_text", "files.write_text"),
+        "Aynı dosya işlemini tekrarlama; hedef klasörün varlığını ve çalışma alanı sınırlarını (`files.list`) doğrulayıp izinli konuma yaz.",
     ),
     (
-        ("video.render_slides", "video.render_timeline", "video.tts_export", "video.verify_output"),
-        ("video.verify_output", "files.list_dir", "desktop.capture_screen"),
+        ("video.render_motion_graphic", "video.render_timeline", "video.tts_export", "video.verify_output"),
+        ("video.verify_output", "files.list", "desktop.capture_screen"),
         "Video üretim adımını aynı parametrelerle tekrarlama; mevcut proje çıktısını ve çalışma alanı yollarını kontrol edip yalnızca bozuk aşamayı yenile.",
     ),
     (
-        ("packages.install", "packages.search", "packages.update", "app.install"),
-        ("packages.search", "system.check_command", "web.search"),
+        ("packages.prepare_install", "packages.discover_sources", "packages.install_user_release", "packages.verify_installed"),
+        ("packages.discover_sources", "packages.discover_external_sources", "system.inspect_executable", "web.search"),
         "Aynı paket/kurulum çağrısını tekrarlama; önce paketin kurulu/mevcut durumunu doğrula veya yetki/depo engelini kullanıcıya açıkça bildir.",
     ),
     (
-        ("system.service_status", "system.journal_tail", "system.diagnose_performance"),
+        ("system.service_status", "system.journal_query", "system.diagnose_performance"),
         ("system.diagnose_performance", "system.service_status", "files.read_text"),
         "Aynı sistem sorgusunu tekrarlamak yerine daha dar kapsamlı veya farklı bir salt-okunur tanı aracıyla doğrulama yap.",
     ),
@@ -928,6 +930,10 @@ class TurnStrategyMonitor:
                 arguments_digest=str(arguments_digest or ""),
                 safe_alternatives=data.get("safe_alternatives") or (),
             )
+            name = "" if data.get("denied") or fail_decision["error_kind"] == "user_takeover" else missing_program(err_msg)
+            if name and "missing:" + name not in self._guided:
+                self._guided.add("missing:" + name)
+                return " ".join(x for x in (fail_decision["note_tr"], way_on(name)) if x)
             if fail_decision["stop_retrying"]:
                 return fail_decision["note_tr"]
         else:
