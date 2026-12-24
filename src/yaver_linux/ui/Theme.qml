@@ -35,8 +35,9 @@ QtObject {
     readonly property color accentBorder: pick("#1A4D57", "#285363", "#E0B49C")
     readonly property color text: pick("#EAEAEA", "#e4eef7", "#1C2433")
     readonly property color textSecondary: pick("#B0B0B0", "#b7cbdc", "#384255")
-    readonly property color muted: pick("#8A8A8A", "#91a8bb", "#555D6C")
-    readonly property color subtle: pick("#787878", "#657e98", "#636A77")
+    readonly property color muted: pick("#969696", "#91a8bb", "#555D6C")
+    // At least 4.5:1 on every surface up to "raised"; it carries small texts such as times and hints.
+    readonly property color subtle: pick("#898989", "#768da6", "#5C6370")
     readonly property color navActiveTop: pick("#1E1E1E", "#155362", "#F6E6DA")
     readonly property color navActiveBottom: pick("#161616", "#102d3d", "#F1DCCC")
     readonly property color navHover: pick("#191919", "#122535", "#EAE1D2")

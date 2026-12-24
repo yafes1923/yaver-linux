@@ -32,16 +32,17 @@ Rectangle {
         // Clickable toggle header
         Rectangle {
             objectName: "detailsToggleHeader"
+            Accessible.role: Accessible.Button
+            Accessible.name: card.title
+            Accessible.description: card.expanded ? "Açık" : "Kapalı"
+            Accessible.onPressAction: card.expanded = !card.expanded
             Layout.fillWidth: true
             implicitHeight: hdrRow.implicitHeight + 10
             radius: theme.radiusControl
             color: hdrMouse.containsMouse ? theme.buttonHover : "transparent"
 
-            MouseArea {
+            ClickArea {
                 id: hdrMouse
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
                 onClicked: card.expanded = !card.expanded
             }
 

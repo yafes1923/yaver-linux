@@ -217,9 +217,7 @@ Item {
                             font.pixelSize: 12
                             font.weight: yaverPage.viewMode === "orb" ? Font.DemiBold : Font.Normal
                         }
-                        MouseArea {
-                            anchors.fill: parent
-                            cursorShape: Qt.PointingHandCursor
+                        ClickArea {
                             onClicked: parent.activate()
                         }
                     }
@@ -246,9 +244,7 @@ Item {
                             font.pixelSize: 12
                             font.weight: yaverPage.viewMode === "face" ? Font.DemiBold : Font.Normal
                         }
-                        MouseArea {
-                            anchors.fill: parent
-                            cursorShape: Qt.PointingHandCursor
+                        ClickArea {
                             onClicked: parent.activate()
                         }
                     }
@@ -294,11 +290,8 @@ Item {
                     kind: yaverPage.fullscreenActive ? "close" : "screen"
                     ink: "#cbd5e1"
                 }
-                MouseArea {
+                ClickArea {
                     id: fsArea
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
                     onClicked: yaverPage.toggleFullscreenRequested()
                 }
                 ToolTip.visible: fsArea.containsMouse
@@ -636,9 +629,7 @@ Item {
                         font.pixelSize: 11
                         font.weight: Font.Medium
                     }
-                    MouseArea {
-                        anchors.fill: parent
-                        cursorShape: Qt.PointingHandCursor
+                    ClickArea {
                         onClicked: parent.activate()
                     }
                 }
@@ -710,9 +701,8 @@ Item {
                     border.color: yaverPage.secondaryColor
                     border.width: yaverPage.micActive ? 2 : 1
                     LineIcon { anchors.centerIn: parent; width: 20; height: 20; kind: "mic"; ink: "#f8fafc" }
-                    MouseArea {
+                    ClickArea {
                         id: micMouse
-                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                         onClicked: parent.activate()
                     }
                     ToolTip.visible: micMouse.containsMouse
@@ -746,9 +736,8 @@ Item {
                         font.pixelSize: 12
                         font.weight: Font.Medium
                     }
-                    MouseArea {
+                    ClickArea {
                         id: muteMouse
-                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                         onClicked: parent.activate()
                     }
                 }
@@ -782,9 +771,8 @@ Item {
                         font.pixelSize: 12
                         font.weight: Font.Medium
                     }
-                    MouseArea {
+                    ClickArea {
                         id: stopMouse
-                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                         onClicked: parent.activate()
                     }
                 }
@@ -813,9 +801,8 @@ Item {
                         font.pixelSize: 12
                         font.weight: Font.Medium
                     }
-                    MouseArea {
+                    ClickArea {
                         id: steerMouse
-                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                         onClicked: parent.activate()
                     }
                     ToolTip.visible: steerMouse.containsMouse
@@ -840,8 +827,7 @@ Item {
                         color: "#f1f5f9"
                         font.pixelSize: 12
                     }
-                    MouseArea {
-                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                    ClickArea {
                         onClicked: parent.activate()
                     }
                 }
@@ -857,9 +843,8 @@ Item {
                     color: setMouse.containsMouse ? "#1e293b" : "#111c33"
                     border.color: "#334155"
                     LineIcon { anchors.centerIn: parent; width: 16; height: 16; kind: "settings"; ink: "#cbd5e1" }
-                    MouseArea {
+                    ClickArea {
                         id: setMouse
-                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                         onClicked: parent.activate()
                     }
                     ToolTip.visible: setMouse.containsMouse

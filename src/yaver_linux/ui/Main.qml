@@ -451,10 +451,10 @@ ApplicationWindow {
                 Column {
                     spacing: 2
                     Text { text: "YAVER"; color: theme.text; font.pixelSize: 21; font.letterSpacing: 3; font.weight: Font.DemiBold }
-                    Text { text: "L I N U X"; color: theme.accentSoft; font.pixelSize: 9; opacity: 0.78 }
+                    Text { text: "L I N U X"; color: theme.accentSoft; font.pixelSize: 10; opacity: 0.78 }
                 }
             }
-            Text { Layout.topMargin: window.height < 850 ? 8 : 20; Layout.leftMargin: 10; text: "ÇALIŞMA ALANI"; color: theme.subtle; font.pixelSize: 9; font.letterSpacing: 1.8 }
+            Text { Layout.topMargin: window.height < 850 ? 8 : 20; Layout.leftMargin: 10; text: "ÇALIŞMA ALANI"; color: theme.subtle; font.pixelSize: 11; font.letterSpacing: 1.8 }
             Repeater {
                 model: window.navigationItems
                 delegate: NavItem {
@@ -496,7 +496,7 @@ ApplicationWindow {
                     Text { objectName: "mottoTitle"; width: parent.width; text: "ATATÜRK'ÜN İZİNDE."; color: theme.text; font.pixelSize: 14; font.weight: Font.Bold; fontSizeMode: Text.HorizontalFit; minimumPixelSize: 9; maximumLineCount: 1 }
                     Text { objectName: "mottoSubtitle"; width: parent.width; text: "Akıl ve bilim yolunda."; color: theme.textSecondary; font.pixelSize: 11; fontSizeMode: Text.HorizontalFit; minimumPixelSize: 9; maximumLineCount: 1 }
                     Rectangle { width: parent.width; height: 1; color: theme.accentBorder }
-                    Text { objectName: "mottoTagline"; width: parent.width; text: "YAVER LINUX • TÜRKÇE ASİSTAN"; color: theme.accent; font.pixelSize: 9; fontSizeMode: Text.HorizontalFit; minimumPixelSize: 6; maximumLineCount: 1 }
+                    Text { objectName: "mottoTagline"; width: parent.width; text: "YAVER LINUX • TÜRKÇE ASİSTAN"; color: theme.accent; font.pixelSize: 10; fontSizeMode: Text.HorizontalFit; minimumPixelSize: 6; maximumLineCount: 1 }
                 }
             }
             Rectangle { Layout.fillWidth: true; height: 1; color: theme.borderSubtle }
@@ -524,7 +524,7 @@ ApplicationWindow {
                         color: theme.textSecondary
                         font.pixelSize: 11
                     }
-                    Text { text: "v" + (backend.about ? backend.about.appVersion : "0.1.0") + "  /  KDE & Wayland"; color: theme.subtle; font.pixelSize: 9 }
+                    Text { text: "v" + (backend.about ? backend.about.appVersion : "0.1.0") + "  /  KDE & Wayland"; color: theme.subtle; font.pixelSize: 11 }
                 }
             }
         }

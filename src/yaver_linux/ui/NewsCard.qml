@@ -167,7 +167,7 @@ Rectangle {
                                         text: String(article.modelData.category || "")
                                         textFormat: Text.PlainText
                                         color: theme.accentSoft
-                                        font.pixelSize: 9
+                                        font.pixelSize: 10
                                         font.weight: Font.DemiBold
                                     }
                                 }

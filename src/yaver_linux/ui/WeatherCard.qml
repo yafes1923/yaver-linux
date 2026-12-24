@@ -230,7 +230,7 @@ Rectangle {
                                     text: "💧%" + String(modelData.precipProb)
                                     textFormat: Text.PlainText
                                     color: Number(modelData.precipProb) >= 50 ? theme.accentSoft : theme.muted
-                                    font.pixelSize: 9
+                                    font.pixelSize: 10
                                 }
                             }
                         }

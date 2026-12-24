@@ -48,11 +48,8 @@ Rectangle {
         }
     }
 
-    MouseArea {
+    ClickArea {
         id: tileHover
-        anchors.fill: parent
-        hoverEnabled: true
-        cursorShape: Qt.PointingHandCursor
         onClicked: root.openCardDetail(cardData.id)
     }
 }

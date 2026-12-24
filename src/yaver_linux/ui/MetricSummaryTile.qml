@@ -12,6 +12,10 @@ SurfaceCard {
     property bool active: false
     signal clicked()
 
+    Accessible.role: Accessible.Button
+    Accessible.name: tile.label + ": " + tile.value
+    Accessible.onPressAction: tile.clicked()
+
     Layout.fillWidth: true
     Layout.preferredWidth: 1
     implicitHeight: 76
@@ -59,11 +63,8 @@ SurfaceCard {
         }
     }
 
-    MouseArea {
+    ClickArea {
         id: mouse
-        anchors.fill: parent
-        hoverEnabled: true
-        cursorShape: Qt.PointingHandCursor
         onClicked: tile.clicked()
     }
 }
