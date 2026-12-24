@@ -63,7 +63,7 @@ UiScrollView {
                             objectName: "healthHeroTitle"
                             Layout.fillWidth: true
                             text: root.heroTitle()
-                            color: theme.text; font.pixelSize: 20; font.weight: Font.DemiBold
+                            color: theme.text; font.pixelSize: 22; font.weight: Font.DemiBold
                             wrapMode: Text.WordWrap; textFormat: Text.PlainText
                         }
                         Text {
@@ -127,7 +127,7 @@ UiScrollView {
                         Text {
                             Layout.fillWidth: true
                             text: "Otomatik sağlık izleme"
-                            color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold
+                            color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold
                             textFormat: Text.PlainText
                         }
                         Text {
@@ -356,7 +356,7 @@ UiScrollView {
                             objectName: "securityHeroTitle"
                             Layout.fillWidth: true
                             text: root.heroTitle()
-                            color: theme.text; font.pixelSize: 20; font.weight: Font.DemiBold
+                            color: theme.text; font.pixelSize: 22; font.weight: Font.DemiBold
                             wrapMode: Text.WordWrap; textFormat: Text.PlainText
                         }
                         Text {
@@ -387,7 +387,7 @@ UiScrollView {
                         Text {
                             Layout.fillWidth: true
                             text: "Anlık antivirüs"
-                            color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold
+                            color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold
                             textFormat: Text.PlainText
                         }
                         Text {
@@ -585,7 +585,7 @@ UiScrollView {
                             Text {
                                 visible: root.securityUpdating
                                 text: String(root.securityUpdateProgress.completed || 0) + " / " + String(root.securityUpdateProgress.total || 6)
-                                color: theme.accent; font.pixelSize: 11; font.weight: Font.DemiBold
+                                color: theme.accent; font.pixelSize: 12; font.weight: Font.DemiBold
                             }
                         }
 
@@ -602,7 +602,7 @@ UiScrollView {
                             Layout.fillWidth: true
                             visible: !root.securityUpdating && (root.securityUpdateProgress.succeeded || []).length > 0
                             text: "Başarılı (" + (root.securityUpdateProgress.succeeded || []).length + "): " + root.sourceNamesCsv(root.securityUpdateProgress.succeeded)
-                            color: theme.success; font.pixelSize: 11
+                            color: theme.success; font.pixelSize: 12
                             wrapMode: Text.WordWrap; textFormat: Text.PlainText
                         }
 
@@ -611,7 +611,7 @@ UiScrollView {
                             Layout.fillWidth: true
                             visible: !root.securityUpdating && (root.securityUpdateProgress.failed || []).length > 0
                             text: "Başarısız (" + (root.securityUpdateProgress.failed || []).length + "): " + root.sourceNamesCsv(root.securityUpdateProgress.failed)
-                            color: theme.danger; font.pixelSize: 11
+                            color: theme.danger; font.pixelSize: 12
                             wrapMode: Text.WordWrap; textFormat: Text.PlainText
                         }
                     }
@@ -675,7 +675,7 @@ UiScrollView {
                 Text {
                     visible: Boolean(root.dashboardSummary && root.dashboardSummary.updated_at_tr)
                     text: "Güncel: " + String((root.dashboardSummary && root.dashboardSummary.updated_at_tr) || "")
-                    color: theme.subtle; font.pixelSize: 11; textFormat: Text.PlainText
+                    color: theme.subtle; font.pixelSize: 12; textFormat: Text.PlainText
                 }
             }
 
@@ -729,7 +729,7 @@ UiScrollView {
                 Text {
                     Layout.fillWidth: true
                     text: root.scope === "security" ? "Aktif güvenlik uyarıları" : "Aktif sağlık sorunları"
-                    color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold
+                    color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold
                 }
                 ActionButton {
                     compact: true; quiet: true

@@ -165,7 +165,7 @@ Rectangle {
                     + ((card.lightboxItem && card.lightboxItem.domain) ? " · " + card.lightboxItem.domain : "")
                 textFormat: Text.PlainText
                 color: theme.muted
-                font.pixelSize: 11
+                font.pixelSize: 12
                 wrapMode: Text.WordWrap
             }
         }
@@ -233,7 +233,7 @@ Rectangle {
                         text: card.loadError
                         textFormat: Text.PlainText
                         color: theme.muted
-                        font.pixelSize: 11
+                        font.pixelSize: 12
                         wrapMode: Text.WordWrap
                         horizontalAlignment: Text.AlignHCenter
                     }
@@ -263,7 +263,7 @@ Rectangle {
             textFormat: Text.PlainText
             wrapMode: Text.WordWrap
             color: theme.muted
-            font.pixelSize: 11
+            font.pixelSize: 12
         }
         Text {
             objectName: "imageGenerationInfo"
@@ -273,7 +273,7 @@ Rectangle {
             textFormat: Text.PlainText
             wrapMode: Text.WordWrap
             color: theme.muted
-            font.pixelSize: 11
+            font.pixelSize: 12
             Accessible.role: Accessible.StaticText
             Accessible.name: text
         }

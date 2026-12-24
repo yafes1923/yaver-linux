@@ -140,7 +140,7 @@ ColumnLayout {
             visible: technicalToggle.checked
             Layout.fillWidth: true
             text: "Teknik tanılama kayıtları"
-            color: theme.text; font.pixelSize: 16; font.weight: Font.DemiBold
+            color: theme.text; font.pixelSize: 18; font.weight: Font.DemiBold
         }
 
         RowLayout {
@@ -332,7 +332,7 @@ ColumnLayout {
         text: "En fazla " + (backend.actions.maxHistoryRecords || 200) + " işlem kaydı saklanır; yeni kayıt eklendikçe en eski kayıt otomatik temizlenir."
         textFormat: Text.PlainText
         color: theme.muted
-        font.pixelSize: 11
+        font.pixelSize: 12
         wrapMode: Text.WordWrap
     }
 
@@ -377,10 +377,10 @@ ColumnLayout {
         objectName: "systemEventsFilters"
         Layout.fillWidth: true; spacing: 6
         visible: !technicalToggle.checked && logsRoot.activeTab === 1
-        TabAction { objectName: "sysFilterAll"; text: "Tümü (" + (logsRoot.systemSummary.totalCount || 0) + ")"; selected: logsRoot.systemFilter === "all"; quiet: !selected; implicitHeight: 28; onClicked: logsRoot.systemFilter = "all" }
-        TabAction { objectName: "sysFilterCritical"; text: ((logsRoot.systemSummary.criticalCount || 0) > 0 ? "Kritik (" + (logsRoot.systemSummary.criticalCount || 0) + ")" : "Kritik"); selected: logsRoot.systemFilter === "critical"; quiet: !selected; implicitHeight: 28; onClicked: logsRoot.systemFilter = "critical" }
-        TabAction { objectName: "sysFilterWarning"; text: ((logsRoot.systemSummary.warningCount || 0) > 0 ? "Uyarı (" + (logsRoot.systemSummary.warningCount || 0) + ")" : "Uyarı"); selected: logsRoot.systemFilter === "warning"; quiet: !selected; implicitHeight: 28; onClicked: logsRoot.systemFilter = "warning" }
-        TabAction { objectName: "sysFilterInfo"; text: ((logsRoot.systemSummary.infoCount || 0) > 0 ? "Bilgilendirme (" + (logsRoot.systemSummary.infoCount || 0) + ")" : "Bilgilendirme"); selected: logsRoot.systemFilter === "info"; quiet: !selected; implicitHeight: 28; onClicked: logsRoot.systemFilter = "info" }
+        TabAction { chip: true; objectName: "sysFilterAll"; text: "Tümü (" + (logsRoot.systemSummary.totalCount || 0) + ")"; selected: logsRoot.systemFilter === "all"; quiet: !selected; implicitHeight: 28; onClicked: logsRoot.systemFilter = "all" }
+        TabAction { chip: true; objectName: "sysFilterCritical"; text: ((logsRoot.systemSummary.criticalCount || 0) > 0 ? "Kritik (" + (logsRoot.systemSummary.criticalCount || 0) + ")" : "Kritik"); selected: logsRoot.systemFilter === "critical"; quiet: !selected; implicitHeight: 28; onClicked: logsRoot.systemFilter = "critical" }
+        TabAction { chip: true; objectName: "sysFilterWarning"; text: ((logsRoot.systemSummary.warningCount || 0) > 0 ? "Uyarı (" + (logsRoot.systemSummary.warningCount || 0) + ")" : "Uyarı"); selected: logsRoot.systemFilter === "warning"; quiet: !selected; implicitHeight: 28; onClicked: logsRoot.systemFilter = "warning" }
+        TabAction { chip: true; objectName: "sysFilterInfo"; text: ((logsRoot.systemSummary.infoCount || 0) > 0 ? "Bilgilendirme (" + (logsRoot.systemSummary.infoCount || 0) + ")" : "Bilgilendirme"); selected: logsRoot.systemFilter === "info"; quiet: !selected; implicitHeight: 28; onClicked: logsRoot.systemFilter = "info" }
         ActionButton {
             objectName: "copyFilteredSystemEventsButton"
             visible: logsRoot.systemFilter !== "all"
@@ -410,7 +410,7 @@ ColumnLayout {
                 delegate: Text {
                     required property var modelData
                     Layout.fillWidth: true; textFormat: Text.PlainText; wrapMode: Text.Wrap
-                    color: theme.muted; font.pixelSize: 11
+                    color: theme.muted; font.pixelSize: 12
                     text: (modelData.displayTime || "") + " · " + (modelData.displayTitle || modelData.title || "") + " (" + (modelData.displayState || "") + ")"
                 }
             }
@@ -453,7 +453,7 @@ ColumnLayout {
                 visible: opItem.newDay
                 topPadding: opItem.index === 0 ? 0 : 8
                 text: opItem.modelData.dateLabel || ""
-                color: theme.muted; font.pixelSize: 11; font.weight: Font.DemiBold; font.letterSpacing: 0.6
+                color: theme.muted; font.pixelSize: 12; font.weight: Font.DemiBold; font.letterSpacing: 0.6
             }
 
             SurfaceCard {
@@ -494,7 +494,7 @@ ColumnLayout {
                                 text: (opItem.modelData.displayType || "İşlem")
                                     + (opItem.modelData.displayClock ? " · " + opItem.modelData.displayClock : "")
                                     + (opItem.modelData.displayDuration ? " · " + opItem.modelData.displayDuration : "")
-                                color: theme.muted; font.pixelSize: 11; elide: Text.ElideRight; textFormat: Text.PlainText
+                                color: theme.muted; font.pixelSize: 12; elide: Text.ElideRight; textFormat: Text.PlainText
                             }
                         }
                         Rectangle {
@@ -506,7 +506,7 @@ ColumnLayout {
                                 objectName: "operationStatusLabel"
                                 anchors.centerIn: parent
                                 text: opItem.modelData.displayState || opItem.modelData.state || ""
-                                color: opItem.kColor; font.pixelSize: 10; font.weight: Font.DemiBold
+                                color: opItem.kColor; font.pixelSize: 12; font.weight: Font.DemiBold
                             }
                         }
                         ActionButton {
@@ -606,7 +606,7 @@ ColumnLayout {
                                 Layout.maximumWidth: Math.max(0, entry.width - 20)
                                 text: opItem.detailsOpen ? (opItem.modelData.technicalMetaText || "") : ""
                                 readOnly: true; selectByMouse: true; textFormat: TextEdit.PlainText
-                                color: theme.muted; font.pixelSize: 11; font.family: "monospace"
+                                color: theme.muted; font.pixelSize: 12; font.family: "monospace"
                                 wrapMode: TextEdit.WrapAtWordBoundaryOrAnywhere
                             }
                         }
@@ -682,7 +682,7 @@ ColumnLayout {
                                 + " · " + (modelData.lastSeen || modelData.fullTime || modelData.time || "")
                                 + ((modelData.count || 1) > 1 ? " · " + modelData.count + " kez" : "")
                                 + ((modelData.newSinceDismiss || 0) > 0 ? " · kaldırıldıktan sonra " + modelData.newSinceDismiss + " yeni kayıt" : "")
-                            textFormat: Text.PlainText; color: theme.muted; font.pixelSize: 11; elide: Text.ElideRight
+                            textFormat: Text.PlainText; color: theme.muted; font.pixelSize: 12; elide: Text.ElideRight
                         }
                     }
                     Rectangle {
@@ -694,7 +694,7 @@ ColumnLayout {
                         Text {
                             id: stateText; anchors.centerIn: parent
                             text: modelData.stateLabel || ""
-                            textFormat: Text.PlainText; color: theme.muted; font.pixelSize: 10; font.weight: Font.DemiBold
+                            textFormat: Text.PlainText; color: theme.muted; font.pixelSize: 12; font.weight: Font.DemiBold
                         }
                     }
                     Rectangle {
@@ -704,7 +704,7 @@ ColumnLayout {
                         Text {
                             id: sevText; anchors.centerIn: parent
                             text: modelData.severity || modelData.level || "Bilgi"
-                            textFormat: Text.PlainText; color: eventCard.evTone; font.pixelSize: 10; font.weight: Font.DemiBold
+                            textFormat: Text.PlainText; color: eventCard.evTone; font.pixelSize: 12; font.weight: Font.DemiBold
                         }
                     }
                 }
@@ -722,7 +722,7 @@ ColumnLayout {
                     visible: (modelData.stateNote || "").length > 0
                     Layout.fillWidth: true; Layout.leftMargin: 40
                     text: "Güncel durum: " + (modelData.stateNote || "")
-                    textFormat: Text.PlainText; color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap
+                    textFormat: Text.PlainText; color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap
                 }
 
                 Text {
@@ -730,7 +730,7 @@ ColumnLayout {
                     visible: (modelData.action || "").length > 0
                     Layout.fillWidth: true; Layout.leftMargin: 40
                     text: "Öneri: " + (modelData.action || "")
-                    textFormat: Text.PlainText; color: modelData.needsAction ? eventCard.evTone : theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap
+                    textFormat: Text.PlainText; color: modelData.needsAction ? eventCard.evTone : theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap
                 }
 
                 Flow {
@@ -779,7 +779,7 @@ ColumnLayout {
                         spacing: 6
                         RowLayout {
                             Layout.fillWidth: true
-                            Text { Layout.fillWidth: true; text: "Ham journalctl kaydı (" + (modelData.source || "sistem") + ")"; color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
+                            Text { Layout.fillWidth: true; text: "Ham journalctl kaydı (" + (modelData.source || "sistem") + ")"; color: theme.muted; font.pixelSize: 12; textFormat: Text.PlainText }
                             ActionButton { compact: true; quiet: true; implicitHeight: 24; text: "Kopyala"; onClicked: backend.copyText(modelData.rawFullLog || modelData.rawLog || "") }
                         }
                         TextEdit {
@@ -787,7 +787,7 @@ ColumnLayout {
                             Layout.fillWidth: true
                             text: modelData.rawLog || ""
                             readOnly: true; selectByMouse: true; textFormat: TextEdit.PlainText
-                            color: theme.textSecondary; font.pixelSize: 11; font.family: "monospace"; wrapMode: TextEdit.WrapAnywhere
+                            color: theme.textSecondary; font.pixelSize: 12; font.family: "monospace"; wrapMode: TextEdit.WrapAnywhere
                         }
                     }
                 }
@@ -818,13 +818,13 @@ ColumnLayout {
                     Text {
                         text: modelData.fullTime + " · " + modelData.level + (modelData.kind ? " · " + modelData.kind : "") + body.repeats
                         color: modelData.level === "Hata" ? theme.danger : theme.textSecondary
-                        font.pixelSize: 11; textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.WordWrap
+                        font.pixelSize: 12; textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.WordWrap
                     }
                     ActionButton { text: "Kopyala"; compact: true; implicitHeight: 26; quiet: true; onClicked: backend.copyText(modelData.fullTime + " · " + modelData.level + body.repeats + " · " + modelData.detail) }
                 }
                 Text {
                     text: modelData.detail
-                    textFormat: Text.PlainText; color: theme.muted; font.pixelSize: 11; font.family: "monospace"
+                    textFormat: Text.PlainText; color: theme.muted; font.pixelSize: 12; font.family: "monospace"
                     wrapMode: Text.WrapAnywhere; Layout.fillWidth: true
                 }
             }

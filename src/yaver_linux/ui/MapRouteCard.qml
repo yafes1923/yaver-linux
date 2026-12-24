@@ -56,7 +56,7 @@ Rectangle {
                     text: card.title
                     textFormat: Text.PlainText
                     color: theme.text
-                    font.pixelSize: 14
+                    font.pixelSize: 15
                     font.weight: Font.DemiBold
                     wrapMode: Text.WordWrap
                 }
@@ -66,7 +66,7 @@ Rectangle {
                     textFormat: Text.PlainText
                     color: theme.muted
                     font.family: "monospace"
-                    font.pixelSize: 10
+                    font.pixelSize: 12
                 }
             }
             Rectangle {
@@ -82,7 +82,7 @@ Rectangle {
                     text: card.travelMode
                     textFormat: Text.PlainText
                     color: theme.accentSoft
-                    font.pixelSize: 10
+                    font.pixelSize: 12
                     font.weight: Font.Medium
                 }
             }
@@ -163,7 +163,7 @@ Rectangle {
                         textFormat: Text.PlainText
                         color: theme.text
                         font.family: "monospace"
-                        font.pixelSize: 10
+                        font.pixelSize: 12
                         font.weight: Font.DemiBold
                     }
                 }
@@ -181,7 +181,7 @@ Rectangle {
                         textFormat: Text.PlainText
                         color: theme.accentSoft
                         font.family: "monospace"
-                        font.pixelSize: 10
+                        font.pixelSize: 12
                         font.weight: Font.DemiBold
                     }
                 }
@@ -199,7 +199,7 @@ Rectangle {
                 Layout.fillWidth: true
                 spacing: 8
                 Rectangle { width: 8; height: 8; radius: 4; color: theme.accent }
-                Text { text: "Başlangıç:"; textFormat: Text.PlainText; color: theme.muted; font.pixelSize: 11 }
+                Text { text: "Başlangıç:"; textFormat: Text.PlainText; color: theme.muted; font.pixelSize: 12 }
                 Text {
                     Layout.fillWidth: true
                     text: card.origin
@@ -218,13 +218,13 @@ Rectangle {
                     Layout.fillWidth: true
                     spacing: 8
                     Rectangle { width: 6; height: 6; radius: 3; color: theme.muted; Layout.leftMargin: 1 }
-                    Text { text: "Durak:"; textFormat: Text.PlainText; color: theme.subtle; font.pixelSize: 11 }
+                    Text { text: "Durak:"; textFormat: Text.PlainText; color: theme.subtle; font.pixelSize: 12 }
                     Text {
                         Layout.fillWidth: true
                         text: String(modelData || "")
                         textFormat: Text.PlainText
                         color: theme.textSecondary
-                        font.pixelSize: 11
+                        font.pixelSize: 12
                         wrapMode: Text.WordWrap
                     }
                 }
@@ -235,7 +235,7 @@ Rectangle {
                 Layout.fillWidth: true
                 spacing: 8
                 Rectangle { width: 8; height: 8; radius: 4; color: theme.success }
-                Text { text: "Varış:"; textFormat: Text.PlainText; color: theme.muted; font.pixelSize: 11 }
+                Text { text: "Varış:"; textFormat: Text.PlainText; color: theme.muted; font.pixelSize: 12 }
                 Text {
                     Layout.fillWidth: true
                     text: card.destination
@@ -269,7 +269,7 @@ Rectangle {
             text: card.note
             textFormat: Text.PlainText
             color: theme.textSecondary
-            font.pixelSize: 11
+            font.pixelSize: 12
             wrapMode: Text.WordWrap
         }
 

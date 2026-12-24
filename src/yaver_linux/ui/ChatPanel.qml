@@ -229,7 +229,7 @@ Rectangle {
         RowLayout {
             visible: backend.network.busy
             UiBusy { objectName: "chatSearchProgress"; running: backend.network.busy; Layout.preferredWidth: 24; Layout.preferredHeight: 24 }
-            Text { Layout.fillWidth: true; text: backend.network.status; color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap }
+            Text { Layout.fillWidth: true; text: backend.network.status; color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap }
         }
         Text {
             objectName: "voiceTranscriptBanner"
@@ -237,12 +237,20 @@ Rectangle {
             visible: backend.voice.transcript.length > 0 && (backend.voice.active || backend.voice.state === "transcribing" || backend.voice.state === "thinking")
             text: "Duyulan: " + backend.voice.transcript
             textFormat: Text.PlainText
-            elide: Text.ElideRight; color: theme.muted; font.pixelSize: 11
+            elide: Text.ElideRight; color: theme.muted; font.pixelSize: 12
         }
         ListView {
             id: history; objectName: "messageHistory"
             Layout.fillWidth: true; Layout.fillHeight: true
             clip: true; spacing: 10; model: backend.chatModel
+            Loader {
+                parent: history; anchors.fill: history
+                active: history.count === 0 && !backend.busy
+                sourceComponent: HomeWelcome {
+                    objectName: "homeWelcome"
+                    onChosen: text => { composer.text = text; composer.cursorPosition = text.length; composer.forceActiveFocus() }
+                }
+            }
             cacheBuffer: 4000
             property string activeVideoId: ""
             property bool followTail: true
@@ -417,8 +425,8 @@ Rectangle {
                                 LineIcon { anchors.centerIn: parent; width: 17; height: 17; kind: modelData.status === "Tamamlanamadı" ? "alert" : "user"; visible: messageRow.isUser || modelData.status === "Tamamlanamadı"; ink: modelData.status === "Tamamlanamadı" ? theme.danger : theme.textSecondary }
                                 Image { anchors.fill: parent; anchors.margins: 3; visible: !messageRow.isUser && modelData.status !== "Tamamlanamadı"; source: Qt.resolvedUrl("../assets/yaver-linux.png"); sourceSize.width: 56; sourceSize.height: 56; fillMode: Image.PreserveAspectFit; smooth: true; mipmap: true }
                             }
-                            Text { text: messageRow.isUser ? "Sen" : "Yaver"; color: messageRow.isUser ? theme.textSecondary : theme.accent; font.pixelSize: 11; font.weight: Font.DemiBold; font.letterSpacing: 0.6 }
-                            Text { text: backend.displayMessageTime(modelData.time || ""); color: theme.subtle; font.pixelSize: 10 }
+                            Text { text: messageRow.isUser ? "Sen" : "Yaver"; color: messageRow.isUser ? theme.textSecondary : theme.accent; font.pixelSize: 12; font.weight: Font.DemiBold; font.letterSpacing: 0.6 }
+                            Text { text: backend.displayMessageTime(modelData.time || ""); color: theme.subtle; font.pixelSize: 12 }
                             Text {
                                 objectName: "messageStatusLabel"
                                 visible: messageColumn.displayStatusText.length > 0 && !messageColumn.showProgressStrip
@@ -426,7 +434,7 @@ Rectangle {
                                 color: messageColumn.isAwaitingAuthorization
                                     ? theme.info
                                     : (messageColumn.isAwaitingApprovalStatus ? theme.warning : theme.muted)
-                                font.pixelSize: 10
+                                font.pixelSize: 12
                                 font.weight: messageColumn.isAwaitingApprovalStatus ? Font.DemiBold : Font.Normal
                             }
                         }
@@ -437,7 +445,7 @@ Rectangle {
                             weatherData: modelData.weatherCard || ({})
                             Layout.fillWidth: true
                         }
-                        Text { visible: (modelData.weather || []).length > 0 && !messageColumn.hasStructuredWeather && !modelData.weatherCard; Layout.fillWidth: true; text: (modelData.text || "").split("\n")[0]; textFormat: Text.PlainText; color: theme.text; font.pixelSize: 16; font.weight: Font.DemiBold }
+                        Text { visible: (modelData.weather || []).length > 0 && !messageColumn.hasStructuredWeather && !modelData.weatherCard; Layout.fillWidth: true; text: (modelData.text || "").split("\n")[0]; textFormat: Text.PlainText; color: theme.text; font.pixelSize: 18; font.weight: Font.DemiBold }
                         Text {
                             objectName: "weatherCurrentLine"
                             readonly property string currentText: {
@@ -469,7 +477,7 @@ Rectangle {
                         Text { visible: (modelData.diskWarnings || []).length > 0; Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText; color: theme.warning; text: (modelData.diskWarnings || []).join("\n") }
                         Text { visible: modelData.status === "Tamamlanamadı"; Layout.fillWidth: true; text: "İşlem tamamlanamadı"; color: theme.danger; font.pixelSize: 13; font.weight: Font.DemiBold }
                         Text { visible: modelData.status === "Kısmen tamamlandı" && !messageColumn.isAwaitingApprovalStatus; Layout.fillWidth: true; text: "İşlem kısmen tamamlandı"; color: theme.warning; font.pixelSize: 13; font.weight: Font.DemiBold }
-                        Text { objectName: "providerSwitchNote"; visible: !messageRow.isUser && (modelData.providerNote || "").length > 0; Layout.fillWidth: true; text: modelData.providerNote || ""; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 11; font.italic: true; textFormat: Text.PlainText }
+                        Text { objectName: "providerSwitchNote"; visible: !messageRow.isUser && (modelData.providerNote || "").length > 0; Layout.fillWidth: true; text: modelData.providerNote || ""; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 12; font.italic: true; textFormat: Text.PlainText }
                         Flow {
                             objectName: "messageAttachments"
                             visible: (modelData.attachments || []).length > 0
@@ -511,13 +519,13 @@ Rectangle {
                                             elide: Text.ElideMiddle
                                             Layout.maximumWidth: 155
                                             color: theme.text
-                                            font.pixelSize: 11
+                                            font.pixelSize: 12
                                         }
                                         Text {
                                             text: modelData.sizeLabel || ""
                                             textFormat: Text.PlainText
                                             color: theme.subtle
-                                            font.pixelSize: 10
+                                            font.pixelSize: 12
                                         }
                                     }
                                 }
@@ -559,7 +567,7 @@ Rectangle {
                                             anchors.centerIn: parent
                                             text: String(welcomeBriefingCard.bc.status_badge_tr || "")
                                             color: welcomeBriefingCard.bcTone
-                                            font.pixelSize: 11; font.weight: Font.DemiBold; textFormat: Text.PlainText
+                                            font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText
                                         }
                                     }
                                 }
@@ -591,7 +599,7 @@ Rectangle {
                                     visible: Boolean(welcomeBriefingCard.bc.scope_note_tr)
                                     Layout.fillWidth: true
                                     text: String(welcomeBriefingCard.bc.scope_note_tr || "")
-                                    color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                    color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                                 }
                             }
                         }
@@ -671,28 +679,28 @@ Rectangle {
                                     Layout.fillWidth: true
                                     text: "Tamamlanan: " + ((taskTransparencyCard.ts && taskTransparencyCard.ts.completed_steps) ? taskTransparencyCard.ts.completed_steps.join(" · ") : "")
                                     textFormat: Text.PlainText; wrapMode: Text.WordWrap
-                                    color: theme.success; font.pixelSize: 11
+                                    color: theme.success; font.pixelSize: 12
                                 }
                                 Text {
                                     visible: !!(taskTransparencyCard.ts && (taskTransparencyCard.ts.current_step || "").length > 0)
                                     Layout.fillWidth: true
                                     text: "Kaldığı aşama: " + String((taskTransparencyCard.ts && taskTransparencyCard.ts.current_step) || "")
                                     textFormat: Text.PlainText; wrapMode: Text.WordWrap
-                                    color: theme.accentSoft; font.pixelSize: 11
+                                    color: theme.accentSoft; font.pixelSize: 12
                                 }
                                 Text {
                                     visible: !!(taskTransparencyCard.ts && (taskTransparencyCard.ts.remaining_steps || []).length > 0)
                                     Layout.fillWidth: true
                                     text: "Kalan: " + ((taskTransparencyCard.ts && taskTransparencyCard.ts.remaining_steps) ? taskTransparencyCard.ts.remaining_steps.join(" · ") : "")
                                     textFormat: Text.PlainText; wrapMode: Text.WordWrap
-                                    color: theme.muted; font.pixelSize: 11
+                                    color: theme.muted; font.pixelSize: 12
                                 }
                                 Text {
                                     visible: !!(taskTransparencyCard.ts && (taskTransparencyCard.ts.resume_hint || "").length > 0)
                                     Layout.fillWidth: true
                                     text: String((taskTransparencyCard.ts && taskTransparencyCard.ts.resume_hint) || "")
                                     textFormat: Text.PlainText; wrapMode: Text.WordWrap
-                                    color: theme.muted; font.pixelSize: 11
+                                    color: theme.muted; font.pixelSize: 12
                                 }
                                 RowLayout {
                                     visible: !!(taskTransparencyCard.ts && taskTransparencyCard.ts.can_resume)
@@ -832,7 +840,7 @@ Rectangle {
                         }
                         UiCheck { id: diagnosticDetails; objectName: "showDiagnosticDetails"; visible: !!modelData.details; text: "Detaylı analiz"; checked: false }
                         MessageBody { visible: !!modelData.details && diagnosticDetails.checked; message: modelData.details || "" }
-                        Text { objectName: "searchProviderDetails"; visible: !!modelData.showSources && !!modelData.searchProvider; Layout.fillWidth: true; text: modelData.searchProvider ? "Arama/veri kaynağı: " + modelData.searchProvider + (modelData.searchWarning ? " · " + modelData.searchWarning : "") : ""; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
+                        Text { objectName: "searchProviderDetails"; visible: !!modelData.showSources && !!modelData.searchProvider; Layout.fillWidth: true; text: modelData.searchProvider ? "Arama/veri kaynağı: " + modelData.searchProvider + (modelData.searchWarning ? " · " + modelData.searchWarning : "") : ""; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 12; textFormat: Text.PlainText }
                         GridLayout {
                             Layout.fillWidth: true
                             visible: (modelData.images || []).length > 0
@@ -878,7 +886,7 @@ Rectangle {
                                     text: "Kaynaklar (" + sourcesSection.allSources.length + ")"
                                     textFormat: Text.PlainText
                                     color: theme.accentSoft
-                                    font.pixelSize: 11
+                                    font.pixelSize: 12
                                     font.weight: Font.DemiBold
                                 }
                                 Item { Layout.fillWidth: true }
@@ -908,7 +916,7 @@ Rectangle {
                                         Layout.fillWidth: true
                                         ActionButton { objectName: "sourceLink"; text: "↗ [" + (index + 1) + "] " + (modelData.title || modelData.domain || modelData.url); quiet: true; Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.preferredWidth: 0; onClicked: backend.openSource(modelData.url) }
                                     }
-                                    Text { objectName: "sourceDetails"; Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.preferredWidth: 0; wrapMode: Text.WrapAnywhere; font.pixelSize: 11; color: theme.muted; textFormat: Text.PlainText; text: (modelData.domain ? modelData.domain + " · " : "") + modelData.url + (modelData.data_time ? "\nVeri zamanı: " + backend.displaySourceTime(modelData.data_time) : (modelData.published ? "\nYayın tarihi: " + backend.displaySourceTime(modelData.published) : "")) + (modelData.modified ? " · Güncelleme: " + backend.displaySourceTime(modelData.modified) : "") + (modelData.crawled ? " · Tarama: " + backend.displaySourceTime(modelData.crawled) : "") + (modelData.retrieved ? " · Erişim: " + backend.displaySourceTime(modelData.retrieved) : "") + (modelData.verification ? "\n" + modelData.verification : "") }
+                                    Text { objectName: "sourceDetails"; Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.preferredWidth: 0; wrapMode: Text.WrapAnywhere; font.pixelSize: 12; color: theme.muted; textFormat: Text.PlainText; text: (modelData.domain ? modelData.domain + " · " : "") + modelData.url + (modelData.data_time ? "\nVeri zamanı: " + backend.displaySourceTime(modelData.data_time) : (modelData.published ? "\nYayın tarihi: " + backend.displaySourceTime(modelData.published) : "")) + (modelData.modified ? " · Güncelleme: " + backend.displaySourceTime(modelData.modified) : "") + (modelData.crawled ? " · Tarama: " + backend.displaySourceTime(modelData.crawled) : "") + (modelData.retrieved ? " · Erişim: " + backend.displaySourceTime(modelData.retrieved) : "") + (modelData.verification ? "\n" + modelData.verification : "") }
                                 }
                             }
                         }
@@ -998,14 +1006,14 @@ Rectangle {
                                         elide: Text.ElideMiddle
                                         Layout.maximumWidth: 180
                                         color: theme.text
-                                        font.pixelSize: 11
+                                        font.pixelSize: 12
                                         font.weight: Font.Medium
                                     }
                                     Text {
                                         text: (modelData.sizeLabel ? modelData.sizeLabel + " · " : "") + (modelData.statusLabel || "")
                                         textFormat: Text.PlainText
                                         color: modelData.injectionDetected ? theme.warning : theme.subtle
-                                        font.pixelSize: 10
+                                        font.pixelSize: 12
                                     }
                                 }
                                 Button {
@@ -1042,7 +1050,7 @@ Rectangle {
                         visible: backend.attachments.processing
                         text: "Dosya işleniyor…"
                         color: theme.muted
-                        font.pixelSize: 11
+                        font.pixelSize: 12
                     }
                     ActionButton {
                         objectName: "cancelAttachmentsButton"
@@ -1064,7 +1072,7 @@ Rectangle {
                         visible: backend.attachments.conversationCount > 0 && backend.attachments.pendingCount === 0
                         text: "Bu sohbette " + backend.attachments.conversationCount + " ek bağlı"
                         color: theme.subtle
-                        font.pixelSize: 10
+                        font.pixelSize: 12
                     }
                 }
             }
@@ -1215,9 +1223,9 @@ Rectangle {
             }
         }
         RowLayout {
-            Text { text: "↵ Gönder   ·   Shift + ↵ Yeni satır   ·   Dosya ekle / sürükle-bırak / Ctrl+V görsel"; color: theme.subtle; font.pixelSize: 10 }
+            Text { text: "↵ Gönder   ·   Shift + ↵ Yeni satır   ·   Dosya ekle / sürükle-bırak / Ctrl+V görsel"; color: theme.subtle; font.pixelSize: 12 }
             Item { Layout.fillWidth: true }
-            Text { visible: panel.width > 650; text: "Model çıktıları komut olarak çalıştırılmaz."; color: theme.subtle; font.pixelSize: 10 }
+            Text { visible: panel.width > 650; text: "Model çıktıları komut olarak çalıştırılmaz."; color: theme.subtle; font.pixelSize: 12 }
         }
     }
     DropArea {
@@ -1247,14 +1255,14 @@ Rectangle {
                     Layout.alignment: Qt.AlignHCenter
                     text: "Dosyaları sohbete eklemek için bırak"
                     color: theme.text
-                    font.pixelSize: 14
+                    font.pixelSize: 15
                     font.weight: Font.DemiBold
                 }
                 Text {
                     Layout.alignment: Qt.AlignHCenter
                     text: "PNG, JPEG, WebP, PDF, DOCX, metin, kod ve günlük dosyaları desteklenir"
                     color: theme.muted
-                    font.pixelSize: 11
+                    font.pixelSize: 12
                 }
             }
         }

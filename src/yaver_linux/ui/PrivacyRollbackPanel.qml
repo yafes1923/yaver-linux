@@ -361,7 +361,7 @@ SurfaceCard {
                     text: "Gizlilik Merkezi ve Güvenli Geri Alma"
                     color: theme.text
                     textFormat: Text.PlainText
-                    font.pixelSize: 16
+                    font.pixelSize: 18
                     font.weight: Font.DemiBold
                     wrapMode: Text.WordWrap
                 }
@@ -487,7 +487,7 @@ SurfaceCard {
                         text: "1. Bağlı Sağlayıcılar ve Servisler"
                         color: theme.text
                         textFormat: Text.PlainText
-                        font.pixelSize: 14
+                        font.pixelSize: 15
                         font.weight: Font.DemiBold
                     }
                     Repeater {
@@ -589,7 +589,7 @@ SurfaceCard {
                                     color: theme.muted
                                     textFormat: Text.PlainText
                                     wrapMode: Text.WordWrap
-                                    font.pixelSize: 11
+                                    font.pixelSize: 12
                                 }
                             }
                         }
@@ -640,7 +640,7 @@ SurfaceCard {
                                     color: theme.muted
                                     textFormat: Text.PlainText
                                     wrapMode: Text.WordWrap
-                                    font.pixelSize: 11
+                                    font.pixelSize: 12
                                 }
                             }
                         }
@@ -664,7 +664,7 @@ SurfaceCard {
                         text: "2. Yalnız Bu Cihazda Kalan Veriler"
                         color: theme.text
                         textFormat: Text.PlainText
-                        font.pixelSize: 14
+                        font.pixelSize: 15
                         font.weight: Font.DemiBold
                     }
                     Repeater {
@@ -709,7 +709,7 @@ SurfaceCard {
                                     color: theme.muted
                                     textFormat: Text.PlainText
                                     wrapMode: Text.WordWrap
-                                    font.pixelSize: 11
+                                    font.pixelSize: 12
                                 }
                             }
                         }
@@ -733,7 +733,7 @@ SurfaceCard {
                         text: "3. İzin Matrisi ve Hızlı İptal"
                         color: theme.text
                         textFormat: Text.PlainText
-                        font.pixelSize: 14
+                        font.pixelSize: 15
                         font.weight: Font.DemiBold
                     }
                     Repeater {
@@ -794,7 +794,7 @@ SurfaceCard {
                                     color: theme.muted
                                     textFormat: Text.PlainText
                                     wrapMode: Text.WordWrap
-                                    font.pixelSize: 11
+                                    font.pixelSize: 12
                                 }
                             }
                         }
@@ -818,7 +818,7 @@ SurfaceCard {
                         text: "4. Veri Paylaşımı Tercihleri (Etkin Ayarlar)"
                         color: theme.text
                         textFormat: Text.PlainText
-                        font.pixelSize: 14
+                        font.pixelSize: 15
                         font.weight: Font.DemiBold
                     }
                     Repeater {
@@ -864,7 +864,7 @@ SurfaceCard {
                         text: "5. Saklama ve Temizleme Politikaları"
                         color: theme.text
                         textFormat: Text.PlainText
-                        font.pixelSize: 14
+                        font.pixelSize: 15
                         font.weight: Font.DemiBold
                     }
                     Text {
@@ -904,7 +904,7 @@ SurfaceCard {
                                     color: theme.muted
                                     textFormat: Text.PlainText
                                     wrapMode: Text.WordWrap
-                                    font.pixelSize: 11
+                                    font.pixelSize: 12
                                 }
                             }
                             ActionButton {
@@ -1026,7 +1026,7 @@ SurfaceCard {
                                     color: theme.muted
                                     textFormat: Text.PlainText
                                     wrapMode: Text.WordWrap
-                                    font.pixelSize: 11
+                                    font.pixelSize: 12
                                 }
                             }
                             StatusBadge {
@@ -1058,7 +1058,7 @@ SurfaceCard {
                                 anchors.margins: 7
                                 wrapMode: Text.WordWrap
                                 textFormat: Text.PlainText
-                                font.pixelSize: 11
+                                font.pixelSize: 12
                                 color: modelData.external_modification_detected
                                     ? theme.danger
                                     : (modelData.requires_explicit_approval ? theme.warning : theme.textSecondary)
@@ -1081,7 +1081,7 @@ SurfaceCard {
                                 color: theme.subtle
                                 textFormat: Text.PlainText
                                 wrapMode: Text.WordWrap
-                                font.pixelSize: 11
+                                font.pixelSize: 12
                             }
                             ActionButton {
                                 objectName: "rollbackActionBtn_" + index

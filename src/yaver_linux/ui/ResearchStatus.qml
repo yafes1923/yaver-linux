@@ -85,42 +85,42 @@ ColumnLayout {
                 Text {
                     visible: backend.integrations.serperConfigured || root.serperQuota.known
                     Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
-                    font.pixelSize: 10; color: theme.textSecondary
+                    font.pixelSize: 12; color: theme.textSecondary
                     text: "Serper · Kalan " + (root.serperQuota.remaining !== undefined ? root.serperQuota.remaining : 2500) + "/" + (root.serperQuota.total || 2500)
                 }
                 Text {
                     visible: backend.integrations.exaConfigured
                     Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
-                    font.pixelSize: 10; color: theme.textSecondary
+                    font.pixelSize: 12; color: theme.textSecondary
                     text: "Exa · Bu ay " + backend.network.exaUsage.requests + " istek"
                 }
                 Text {
                     visible: backend.integrations.tavilyConfigured
                     Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
-                    font.pixelSize: 10; color: theme.textSecondary
+                    font.pixelSize: 12; color: theme.textSecondary
                     text: "Tavily · " + backend.network.tavilyUsage.used + "/1000 kredi"
                 }
                 Text {
                     visible: root.quota.known
                     Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
-                    font.pixelSize: 10; color: theme.textSecondary
+                    font.pixelSize: 12; color: theme.textSecondary
                     text: "Brave · Gün " + root.quota.daily + " · Ay " + root.quota.monthly
                 }
                 Text {
                     Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
-                    font.pixelSize: 10; color: theme.muted
+                    font.pixelSize: 12; color: theme.muted
                     text: "Bilgi deposu · " + (backend.backgroundResearch.lastUpdate.length > 0 ? backend.backgroundResearch.lastUpdate : backend.backgroundResearch.status)
                 }
                 Text {
                     visible: backend.backgroundResearch.aiModelsSummary.length > 0
                     Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
-                    font.pixelSize: 10; color: theme.muted
+                    font.pixelSize: 12; color: theme.muted
                     text: "AA · " + backend.backgroundResearch.aiModelsSummary
                 }
                 Text {
                     visible: backend.network.lastResearchRoute.length > 0
                     Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
-                    font.pixelSize: 10; color: theme.subtle
+                    font.pixelSize: 12; color: theme.subtle
                     text: "Son rota · " + backend.network.lastResearchRoute
                 }
             }

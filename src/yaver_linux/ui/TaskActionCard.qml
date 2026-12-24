@@ -85,7 +85,7 @@ ColumnLayout {
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
                 color: theme.muted
-                font.pixelSize: 11
+                font.pixelSize: 12
                 textFormat: Text.PlainText
                 text: "İzin: " + (backend.agent.plan.permission || "—")
                     + "\nÖnizleme: " + (backend.agent.plan.command || "—")
@@ -221,7 +221,7 @@ ColumnLayout {
             visible: text.length > 0
             color: theme.text
         }
-        Text { Layout.fillWidth: true; color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; text: "Taslak RAM'dedir; gerçek gönderim bu sürümde kapalı. Doğrulanmış adaptör olmadan gönderildi denmez." }
+        Text { Layout.fillWidth: true; color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; text: "Taslak RAM'dedir; gerçek gönderim bu sürümde kapalı. Doğrulanmış adaptör olmadan gönderildi denmez." }
         Flow {
             Layout.fillWidth: true; spacing: 8
             ActionButton { objectName: "startWorkflow"; text: "Adımlı görevi başlat"; visible: backend.desktopTasks.requiresSecondConsent !== false; enabled: backend.desktopTasks.canStart; onClicked: backend.desktopTasks.start() }

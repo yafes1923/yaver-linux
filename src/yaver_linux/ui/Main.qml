@@ -224,7 +224,11 @@ ApplicationWindow {
         color: theme.titleBarBg
         Rectangle {
             anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
-            height: 1; color: theme.borderSubtle
+            // Yaver's light: the one line that shows on every page, even with the side bar closed, that it is at work or needs you.
+            objectName: "activityLight"
+            readonly property bool lit: activityLine.shown
+            height: lit ? 2 : 1; color: lit ? backend.activity.color : theme.borderSubtle
+            Behavior on color { ColorAnimation { duration: theme.motion } }
         }
 
         // Native Wayland window drag & double-click maximize/restore area
@@ -293,7 +297,7 @@ ApplicationWindow {
                         : "Oyun Modu"
                     textFormat: Text.PlainText
                     color: theme.warning
-                    font.pixelSize: 10
+                    font.pixelSize: 12
                     font.weight: Font.DemiBold
                 }
             }
@@ -445,16 +449,16 @@ ApplicationWindow {
                     Text {
                         objectName: "sidebarLogoFallback"
                         visible: sidebarLogo.status !== Image.Ready
-                        anchors.centerIn: parent; text: "Y"; color: theme.accent; font.pixelSize: 24; font.weight: Font.DemiBold
+                        anchors.centerIn: parent; text: "Y"; color: theme.accent; font.pixelSize: 22; font.weight: Font.DemiBold
                     }
                 }
                 Column {
                     spacing: 2
-                    Text { text: "YAVER"; color: theme.text; font.pixelSize: 21; font.letterSpacing: 3; font.weight: Font.DemiBold }
-                    Text { text: "L I N U X"; color: theme.accentSoft; font.pixelSize: 10; opacity: 0.78 }
+                    Text { text: "YAVER"; color: theme.text; font.pixelSize: 22; font.letterSpacing: 3; font.weight: Font.DemiBold }
+                    Text { text: "L I N U X"; color: theme.accentSoft; font.pixelSize: 12; opacity: 0.78 }
                 }
             }
-            Text { Layout.topMargin: window.height < 850 ? 8 : 20; Layout.leftMargin: 10; text: "ÇALIŞMA ALANI"; color: theme.subtle; font.pixelSize: 11; font.letterSpacing: 1.8 }
+            Text { Layout.topMargin: window.height < 850 ? 8 : 20; Layout.leftMargin: 10; text: "ÇALIŞMA ALANI"; color: theme.subtle; font.pixelSize: 12; font.letterSpacing: 1.8 }
             Repeater {
                 model: window.navigationItems
                 delegate: NavItem {
@@ -487,22 +491,22 @@ ApplicationWindow {
             }
             Item { Layout.fillHeight: true }
             ActivityLine {
-                objectName: "activityLine"
+                id: activityLine; objectName: "activityLine"
                 roomy: window.height >= 850
                 Layout.fillWidth: true
                 onPressed: window.openPage("overview")
             }
             Rectangle {
                 objectName: "sidebarMotto"
-                Layout.fillWidth: true; implicitHeight: window.height < 850 ? 88 : 146; radius: 16
+                Layout.fillWidth: true; implicitHeight: window.height < 850 ? 78 : 146; radius: 16
                 gradient: Gradient { GradientStop { position: 0; color: theme.mottoTop } GradientStop { position: 1; color: theme.mottoBottom } }
                 border.color: theme.border
                 Column {
-                    anchors.centerIn: parent; width: parent.width - 28; spacing: window.height < 850 ? 6 : 14
-                    Text { objectName: "mottoTitle"; width: parent.width; text: "ATATÜRK'ÜN İZİNDE."; color: theme.text; font.pixelSize: 14; font.weight: Font.Bold; fontSizeMode: Text.HorizontalFit; minimumPixelSize: 9; maximumLineCount: 1 }
-                    Text { objectName: "mottoSubtitle"; width: parent.width; text: "Akıl ve bilim yolunda."; color: theme.textSecondary; font.pixelSize: 11; fontSizeMode: Text.HorizontalFit; minimumPixelSize: 9; maximumLineCount: 1 }
+                    anchors.centerIn: parent; width: parent.width - 28; spacing: window.height < 850 ? 4 : 14
+                    Text { objectName: "mottoTitle"; width: parent.width; text: "ATATÜRK'ÜN İZİNDE."; color: theme.text; font.pixelSize: 15; font.weight: Font.Bold; fontSizeMode: Text.HorizontalFit; minimumPixelSize: 9; maximumLineCount: 1 }
+                    Text { objectName: "mottoSubtitle"; width: parent.width; text: "Akıl ve bilim yolunda."; color: theme.textSecondary; font.pixelSize: 12; fontSizeMode: Text.HorizontalFit; minimumPixelSize: 9; maximumLineCount: 1 }
                     Rectangle { width: parent.width; height: 1; color: theme.accentBorder }
-                    Text { objectName: "mottoTagline"; width: parent.width; text: "YAVER LINUX • TÜRKÇE ASİSTAN"; color: theme.accent; font.pixelSize: 10; fontSizeMode: Text.HorizontalFit; minimumPixelSize: 6; maximumLineCount: 1 }
+                    Text { objectName: "mottoTagline"; width: parent.width; text: "YAVER LINUX • TÜRKÇE ASİSTAN"; color: theme.accent; font.pixelSize: 12; fontSizeMode: Text.HorizontalFit; minimumPixelSize: 6; maximumLineCount: 1 }
                 }
             }
             Rectangle { Layout.fillWidth: true; height: 1; color: theme.borderSubtle }
@@ -528,9 +532,9 @@ ApplicationWindow {
                             : backend.providerBadgeText
                         Accessible.name: text
                         color: theme.textSecondary
-                        font.pixelSize: 11
+                        font.pixelSize: 12
                     }
-                    Text { text: "v" + (backend.about ? backend.about.appVersion : "0.1.0") + "  /  KDE & Wayland"; color: theme.subtle; font.pixelSize: 11 }
+                    Text { text: "v" + (backend.about ? backend.about.appVersion : "0.1.0") + "  /  KDE & Wayland"; color: theme.subtle; font.pixelSize: 12 }
                 }
             }
         }
@@ -584,7 +588,7 @@ ApplicationWindow {
                             wrapMode: Text.WordWrap
                             textFormat: Text.PlainText
                             color: theme.textSecondary
-                            font.pixelSize: 11
+                            font.pixelSize: 12
                             text: backend.appUpdates && backend.appUpdates.installing
                                 ? backend.appUpdates.stageMessage
                                 : (backend.appUpdates && backend.appUpdates.errorMessage.length > 0
@@ -644,10 +648,16 @@ ApplicationWindow {
             }
         }
 
-        Flow {
-            Layout.fillWidth: true
+        // Three pages of one subject: one track with the current page raised, so it is not read as three buttons.
+        Rectangle {
             visible: window.computerPageActive
-            spacing: 8
+            implicitWidth: computerSegments.implicitWidth + 6
+            implicitHeight: computerSegments.implicitHeight + 6
+            radius: theme.radiusControl + 3; color: theme.controlSoft
+            Row {
+            id: computerSegments
+            anchors.centerIn: parent
+            spacing: 2
             Repeater {
                 model: window.computerPages
                 delegate: ActionButton {
@@ -655,10 +665,11 @@ ApplicationWindow {
                     objectName: modelData === "health" ? "nav_computer_health" : "nav_" + modelData
                     text: window.sections[window.pageIndex(modelData)]
                     selected: window.pageKeys[window.page] === modelData
-                    quiet: true
+                    segment: true
                     compact: true
                     onClicked: window.openPage(modelData)
                 }
+            }
             }
         }
 
@@ -766,7 +777,7 @@ ApplicationWindow {
             visible: text.length > 0
             text: backend.packages.busy ? backend.packages.state
                 : (backend.network.busy && window.page !== 0) ? "Web verisi alınıyor…" : ""  // a running task: ActivityLine
-            color: theme.subtle; font.pixelSize: 10
+            color: theme.subtle; font.pixelSize: 12
         }
     }
 
@@ -873,7 +884,7 @@ ApplicationWindow {
                 value: backend.appUpdates ? backend.appUpdates.progress : 0
             }
             Text {
-                Layout.fillWidth: true; wrapMode: Text.WordWrap; font.pixelSize: 11; color: theme.subtle
+                Layout.fillWidth: true; wrapMode: Text.WordWrap; font.pixelSize: 12; color: theme.subtle
                 text: "Ed25519 imza ve SHA-256 doğrulaması yapılır. Hesaplar, hafıza, öğrenme kayıtları ve ayarlar korunur; başarısız olursa otomatik geri dönülür."
             }
         }

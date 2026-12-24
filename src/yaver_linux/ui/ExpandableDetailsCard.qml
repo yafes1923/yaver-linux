@@ -76,7 +76,7 @@ Rectangle {
                         text: card.summary
                         textFormat: Text.PlainText
                         color: theme.muted
-                        font.pixelSize: 11
+                        font.pixelSize: 12
                         elide: Text.ElideRight
                     }
                 }
@@ -94,7 +94,7 @@ Rectangle {
                         text: card.badge
                         textFormat: Text.PlainText
                         color: theme.textSecondary
-                        font.pixelSize: 10
+                        font.pixelSize: 12
                     }
                 }
 
@@ -102,7 +102,7 @@ Rectangle {
                     text: card.expanded ? "Gizle" : "Göster"
                     textFormat: Text.PlainText
                     color: theme.accentSoft
-                    font.pixelSize: 11
+                    font.pixelSize: 12
                     font.weight: Font.Medium
                 }
             }
@@ -149,7 +149,7 @@ Rectangle {
                                 text: String(modelData.label || "")
                                 textFormat: Text.PlainText
                                 color: theme.muted
-                                font.pixelSize: 11
+                                font.pixelSize: 12
                                 Layout.preferredWidth: Math.min(180, implicitWidth + 4)
                                 elide: Text.ElideRight
                             }
@@ -159,7 +159,7 @@ Rectangle {
                                 textFormat: Text.PlainText
                                 color: theme.text
                                 font.family: "monospace"
-                                font.pixelSize: 11
+                                font.pixelSize: 12
                                 wrapMode: Text.WordWrap
                             }
                         }

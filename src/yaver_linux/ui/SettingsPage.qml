@@ -355,7 +355,7 @@ Rectangle {
                                     ? backend.startupVoiceGreetingStatus
                                     : "Etkin ancak Sesli Asistan kapalı olduğu için sesli karşılama çalışmayacak."
                                 color: theme.muted
-                                font.pixelSize: 11
+                                font.pixelSize: 12
                                 wrapMode: Text.WordWrap
                             }
                             Text { Layout.fillWidth: true; visible: text.length > 0; text: backend.desktopStartupError; color: theme.warning; wrapMode: Text.WordWrap }

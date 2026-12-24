@@ -39,7 +39,7 @@ Rectangle {
                 text: card.rows.length + " satır · " + card.headers.length + " sütun"
                 textFormat: Text.PlainText
                 color: theme.subtle
-                font.pixelSize: 10
+                font.pixelSize: 12
             }
             Item { Layout.fillWidth: true }
             Text {
@@ -47,7 +47,7 @@ Rectangle {
                 text: "Tablo kopyalandı"
                 textFormat: Text.PlainText
                 color: theme.success
-                font.pixelSize: 11
+                font.pixelSize: 12
             }
             IconButton {
                 objectName: "copyTableButton"

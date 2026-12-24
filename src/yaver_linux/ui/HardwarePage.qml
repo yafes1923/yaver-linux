@@ -109,7 +109,7 @@ UiScrollView {
                         }
                         ColumnLayout {
                             Layout.fillWidth: true; spacing: 1
-                            Text { text: "İşlemci (CPU)"; color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold }
+                            Text { text: "İşlemci (CPU)"; color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold }
                             Text {
                                 Layout.fillWidth: true
                                 text: page.shortName(page.m.cpuName, "İşlemci")
@@ -175,7 +175,7 @@ UiScrollView {
                         }
                         ColumnLayout {
                             Layout.fillWidth: true; spacing: 1
-                            Text { text: "Ekran Kartı (GPU)"; color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold }
+                            Text { text: "Ekran Kartı (GPU)"; color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold }
                             Text {
                                 Layout.fillWidth: true
                                 text: page.shortName(page.gpu.name, "Ekran kartı")
@@ -243,7 +243,7 @@ UiScrollView {
                         }
                         ColumnLayout {
                             Layout.fillWidth: true; spacing: 1
-                            Text { text: "Bellek (RAM)"; color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold }
+                            Text { text: "Bellek (RAM)"; color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold }
                             Text {
                                 Layout.fillWidth: true
                                 text: page.gib(page.m.ramUsed) + " / " + page.gib(page.m.ramTotal) + " kullanılıyor"
@@ -309,7 +309,7 @@ UiScrollView {
                         }
                         ColumnLayout {
                             Layout.fillWidth: true; spacing: 1
-                            Text { text: "Depolama"; color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold }
+                            Text { text: "Depolama"; color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold }
                             Text {
                                 Layout.fillWidth: true
                                 text: page.disks.length > 0
@@ -350,7 +350,7 @@ UiScrollView {
                                             Layout.fillWidth: true
                                             Text { text: modelData.mountpoint + " (" + modelData.fstype + ")"; color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
                                             Item { Layout.fillWidth: true }
-                                            Text { text: modelData.usedGiB.toFixed(1) + " / " + modelData.totalGiB.toFixed(1) + " GiB (%" + modelData.percent.toFixed(0) + ")"; color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
+                                            Text { text: modelData.usedGiB.toFixed(1) + " / " + modelData.totalGiB.toFixed(1) + " GiB (%" + modelData.percent.toFixed(0) + ")"; color: theme.muted; font.pixelSize: 12; textFormat: Text.PlainText }
                                         }
                                         Rectangle {
                                             Layout.fillWidth: true; height: 5; radius: 3; color: theme.background
@@ -383,11 +383,11 @@ UiScrollView {
                     Layout.fillWidth: true
                     spacing: 10
                     LineIcon { width: 18; height: 18; kind: "thermometer"; ink: theme.accent }
-                    Text { text: "Sıcaklık Sensörleri"; color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold }
+                    Text { text: "Sıcaklık Sensörleri"; color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold }
                     Item { Layout.fillWidth: true }
                     Text {
                         text: (page.m.temperatures || []).length > 0 ? ((page.m.temperatures || []).length + " aktif sensör") : "Sensör bekleniyor"
-                        color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText
+                        color: theme.muted; font.pixelSize: 12; textFormat: Text.PlainText
                     }
                 }
 
@@ -531,7 +531,7 @@ UiScrollView {
                                 text: "Kaynak: " + page.safeText(modelData.source)
                                     + (page.isNum(modelData.max) ? " · Uyarı: " + page.tempText(modelData.max) : "")
                                     + (page.isNum(modelData.crit) ? " · Kritik: " + page.tempText(modelData.crit) : "")
-                                color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                             }
                         }
                     }

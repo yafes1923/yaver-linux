@@ -55,7 +55,7 @@ SurfaceCard {
                         textFormat: Text.PlainText
                         wrapMode: Text.WordWrap
                         color: SharedTheme.text
-                        font.pixelSize: 14
+                        font.pixelSize: 15
                         font.weight: Font.DemiBold
                     }
                     Text {
@@ -65,7 +65,7 @@ SurfaceCard {
                         textFormat: Text.PlainText
                         wrapMode: Text.WordWrap
                         color: SharedTheme.muted
-                        font.pixelSize: 11
+                        font.pixelSize: 12
                     }
                 }
                 LineIcon {

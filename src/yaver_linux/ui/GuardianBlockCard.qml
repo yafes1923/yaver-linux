@@ -42,7 +42,7 @@ SurfaceCard {
             Text {
                 Layout.fillWidth: true
                 text: String(blk.blockData.title_tr || "")
-                color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold
+                color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold
                 wrapMode: Text.WordWrap; textFormat: Text.PlainText
             }
             Rectangle {
@@ -60,7 +60,7 @@ SurfaceCard {
                     anchors.centerIn: parent
                     text: blk.blockData.badge_tr ? String(blk.blockData.badge_tr)
                         : (blk.itemCount > 0 ? (String(blk.itemCount) + " · " + root.tierLabel(blk.tier)) : root.tierLabel(blk.tier))
-                    color: blk.toneInk; font.pixelSize: 10; font.weight: Font.DemiBold
+                    color: blk.toneInk; font.pixelSize: 12; font.weight: Font.DemiBold
                     textFormat: Text.PlainText
                 }
             }
@@ -88,7 +88,7 @@ SurfaceCard {
                 required property var modelData
                 Layout.fillWidth: true
                 text: String(modelData)
-                color: theme.text; font.pixelSize: 11
+                color: theme.text; font.pixelSize: 12
                 wrapMode: Text.WordWrap; textFormat: Text.PlainText
             }
         }
@@ -124,7 +124,7 @@ SurfaceCard {
                             if (modelData.package) return String(modelData.package)
                             return ""
                         }
-                        color: theme.muted; font.pixelSize: 11
+                        color: theme.muted; font.pixelSize: 12
                         wrapMode: Text.WordWrap; maximumLineCount: 2; elide: Text.ElideRight
                         textFormat: Text.PlainText
                     }

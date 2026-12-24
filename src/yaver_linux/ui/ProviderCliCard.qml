@@ -34,7 +34,7 @@ Rectangle {
                 text: card.google ? "Google hesabı · Gemini (agy)" : "ChatGPT aboneliği (Codex)"
                 color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold
             }
-            Text { text: "Ek API ücreti yok"; color: theme.accentSoft; font.pixelSize: 11 }
+            Text { text: "Ek API ücreti yok"; color: theme.accentSoft; font.pixelSize: 12 }
         }
         Text {
             objectName: card.prefix + "ProviderProgram_" + card.provider
@@ -62,7 +62,7 @@ Rectangle {
             Text {
                 Layout.fillWidth: true; wrapMode: Text.WrapAnywhere; textFormat: Text.PlainText
                 text: card.setup ? card.setup.installStage : ""
-                color: theme.text; font.pixelSize: 11
+                color: theme.text; font.pixelSize: 12
             }
             UiProgress { Layout.fillWidth: true; indeterminate: true }
         }
@@ -70,7 +70,7 @@ Rectangle {
             visible: !card.cli.usable && !card.cli.installing && card.cli.error.length > 0
             Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
             text: card.cli.error
-            color: theme.danger; font.pixelSize: 11
+            color: theme.danger; font.pixelSize: 12
         }
         RowLayout {
             visible: Boolean(card.signing && card.google && card.app.loginCodeRequired)
@@ -136,7 +136,7 @@ Rectangle {
             visible: !card.cli.usable && !card.cli.installing
             Layout.fillWidth: true; wrapMode: Text.WrapAnywhere; textFormat: Text.PlainText
             text: card.cli.command
-            color: theme.muted; font.pixelSize: 11; font.family: "monospace"
+            color: theme.muted; font.pixelSize: 12; font.family: "monospace"
         }
     }
 }

@@ -223,13 +223,13 @@ Item {
                             visible: Boolean(modelData.is_new) && modelData.offer_kind !== "free_to_play"
                             radius: 5; implicitHeight: 18; implicitWidth: newTagTxt.implicitWidth + 10
                             color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.16)
-                            Text { id: newTagTxt; anchors.centerIn: parent; text: "Yeni"; color: theme.accent; font.pixelSize: 10; font.weight: Font.DemiBold }
+                            Text { id: newTagTxt; anchors.centerIn: parent; text: "Yeni"; color: theme.accent; font.pixelSize: 12; font.weight: Font.DemiBold }
                         }
                         Rectangle {
                             visible: root.isUnverifiedSteamOffer(modelData)
                             radius: 5; implicitHeight: 18; implicitWidth: unvTagTxt.implicitWidth + 10
                             color: Qt.rgba(theme.warning.r, theme.warning.g, theme.warning.b, 0.14)
-                            Text { id: unvTagTxt; anchors.centerIn: parent; text: "Doğrulanmadı"; color: theme.warning; font.pixelSize: 10; font.weight: Font.DemiBold }
+                            Text { id: unvTagTxt; anchors.centerIn: parent; text: "Doğrulanmadı"; color: theme.warning; font.pixelSize: 12; font.weight: Font.DemiBold }
                         }
                         Rectangle {
                             visible: {
@@ -238,18 +238,18 @@ Item {
                             }
                             radius: 5; implicitHeight: 18; implicitWidth: kindTagTxt.implicitWidth + 10
                             color: Qt.rgba(article.badgeInk.r, article.badgeInk.g, article.badgeInk.b, 0.14)
-                            Text { id: kindTagTxt; anchors.centerIn: parent; text: root.itemTypeLabel(modelData); color: article.badgeInk; font.pixelSize: 10; font.weight: Font.DemiBold }
+                            Text { id: kindTagTxt; anchors.centerIn: parent; text: root.itemTypeLabel(modelData); color: article.badgeInk; font.pixelSize: 12; font.weight: Font.DemiBold }
                         }
                         Text {
                             Layout.fillWidth: true
                             text: [article.domainLabel, article.extraCount > 0 ? ("+" + article.extraCount + " kaynak") : "", article.dateLabel].filter(Boolean).join(" · ")
-                            color: theme.muted; font.pixelSize: 11; elide: Text.ElideRight; textFormat: Text.PlainText
+                            color: theme.muted; font.pixelSize: 12; elide: Text.ElideRight; textFormat: Text.PlainText
                         }
                     }
                     Text {
                         Layout.fillWidth: true
                         text: modelData.title || "Sonuç"
-                        color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold; lineHeight: 1.25
+                        color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold; lineHeight: 1.25
                         wrapMode: Text.Wrap; textFormat: Text.PlainText
                     }
                     Text {
@@ -278,7 +278,7 @@ Item {
                             return parts.join(" · ")
                         }
                         visible: text.length > 0
-                        color: theme.warning; font.pixelSize: 11; font.weight: Font.Medium; wrapMode: Text.Wrap; textFormat: Text.PlainText
+                        color: theme.warning; font.pixelSize: 12; font.weight: Font.Medium; wrapMode: Text.Wrap; textFormat: Text.PlainText
                     }
                     RowLayout {
                         Layout.fillWidth: true
@@ -611,7 +611,7 @@ Item {
                                     Text {
                                         Layout.fillWidth: true
                                         text: root.editingTaskId !== "" ? "Görevi Düzenle" : "Yeni Otomasyon Görevi"
-                                        color: theme.accent; font.pixelSize: 14; font.weight: Font.DemiBold
+                                        color: theme.accent; font.pixelSize: 15; font.weight: Font.DemiBold
                                     }
                                     ActionButton {
                                         compact: true; quiet: true
@@ -804,24 +804,28 @@ Item {
                     spacing: 8
 
                     TabAction {
+                        chip: true
                         objectName: "autoStatTotal"
                         text: "Tümü (" + root.allTasks.length + ")"
                         selected: root.taskFilter === "all"
                         onClicked: root.taskFilter = "all"
                     }
                     TabAction {
+                        chip: true
                         objectName: "autoStatActive"
                         text: "Aktif (" + root.activeTaskCount + ")"
                         selected: root.taskFilter === "active"
                         onClicked: root.taskFilter = (root.taskFilter === "active" ? "all" : "active")
                     }
                     TabAction {
+                        chip: true
                         objectName: "autoStatPaused"
                         text: "Duraklatılan (" + root.pausedTaskCount + ")"
                         selected: root.taskFilter === "paused"
                         onClicked: root.taskFilter = (root.taskFilter === "paused" ? "all" : "paused")
                     }
                     TabAction {
+                        chip: true
                         objectName: "autoStatAttention"
                         visible: root.attentionTaskCount > 0 || root.taskFilter === "attention"
                         text: "Dikkat (" + root.attentionTaskCount + ")"
@@ -849,7 +853,7 @@ Item {
                         id: steamFilters
                         anchors.fill: parent
                         anchors.margins: 12
-                        Text { text: "Steam sonuçları"; color: theme.text; font.pixelSize: 14 }
+                        Text { text: "Steam sonuçları"; color: theme.text; font.pixelSize: 15 }
                         GridLayout {
                             Layout.fillWidth: true
                             columns: width >= 580 ? 2 : 1
@@ -965,7 +969,7 @@ Item {
                                                 id: newBadgeTxt
                                                 anchors.centerIn: parent
                                                 text: "Yeni: " + taskCard.newItemsCount
-                                                color: theme.accent; font.pixelSize: 10; font.weight: Font.DemiBold
+                                                color: theme.accent; font.pixelSize: 12; font.weight: Font.DemiBold
                                             }
                                         }
                                         // Status pill
@@ -978,7 +982,7 @@ Item {
                                             Row {
                                                 id: stRow; anchors.centerIn: parent; spacing: 5
                                                 Rectangle { width: 6; height: 6; radius: 3; anchors.verticalCenter: parent.verticalCenter; color: parent.parent.sTone }
-                                                Text { text: root.statusLabel(modelData.status); color: parent.parent.sTone; font.pixelSize: 10; font.weight: Font.DemiBold }
+                                                Text { text: root.statusLabel(modelData.status); color: parent.parent.sTone; font.pixelSize: 12; font.weight: Font.DemiBold }
                                             }
                                         }
                                     }
@@ -994,7 +998,7 @@ Item {
                                             Text {
                                                 id: catMetaTxt; anchors.centerIn: parent
                                                 text: root.categoryLabel(modelData) + (modelData.schedule_label ? " · " + modelData.schedule_label : "")
-                                                color: theme.textSecondary; font.pixelSize: 11; textFormat: Text.PlainText
+                                                color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText
                                             }
                                         }
                                         Rectangle {
@@ -1003,7 +1007,7 @@ Item {
                                             Text {
                                                 id: lastMetaTxt; anchors.centerIn: parent
                                                 text: "Son kontrol: " + (modelData.last_run_tr || "Henüz çalışmadı")
-                                                color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText
+                                                color: theme.muted; font.pixelSize: 12; textFormat: Text.PlainText
                                             }
                                         }
                                         Rectangle {
@@ -1015,7 +1019,7 @@ Item {
                                                     : (modelData.status === "deferred_quota" || modelData.status === "deferred_offline"
                                                         ? "Yeniden değerlendirme: " : "Sonraki çalışma: ") + (modelData.next_run_tr || "Planlanmadı")
                                                 color: modelData.next_run_tr ? theme.accent : theme.muted
-                                                font.pixelSize: 11; textFormat: Text.PlainText
+                                                font.pixelSize: 12; textFormat: Text.PlainText
                                             }
                                         }
                                     }
@@ -1064,7 +1068,7 @@ Item {
                                     Text {
                                         visible: taskCard.resultItems.length > 4 && !taskCard.detailsOpen
                                         text: "+" + (taskCard.resultItems.length - 4) + " sonuç daha"
-                                        color: theme.muted; font.pixelSize: 11
+                                        color: theme.muted; font.pixelSize: 12
                                     }
                                 }
 
@@ -1075,7 +1079,7 @@ Item {
                                     textFormat: Text.PlainText
                                     wrapMode: Text.Wrap
                                     color: theme.text
-                                    font.pixelSize: 14
+                                    font.pixelSize: 15
                                     lineHeight: 1.25
                                 }
                                 SourceGrid { entries: taskCard.visibleResultItems }
@@ -1109,7 +1113,7 @@ Item {
                                         Text {
                                             readonly property date when: new Date(endedRow.modelData.ended_at || "")
                                             text: isNaN(when.getTime()) ? "Bitti" : (endedRow.modelData.ended_at_is_observation ? "Ücretli görüldü " : "Bitiş ") + Qt.formatDateTime(when, "dd.MM.yyyy")
-                                            color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText
+                                            color: theme.muted; font.pixelSize: 12; textFormat: Text.PlainText
                                         }
                                     }
                                 }
@@ -1252,9 +1256,10 @@ Item {
                     Layout.fillWidth: true
                     spacing: 8
                     visible: root.runFilter !== "all" || root.failedRunCount > 0 || root.resultRunCount !== root.runGroups.length
-                    TabAction { text: "Tümü"; selected: root.runFilter === "all"; quiet: !selected; implicitHeight: 30; onClicked: root.runFilter = "all" }
-                    TabAction { objectName: "automationRunFilterResult"; text: "Yeni sonuç (" + root.resultRunCount + ")"; selected: root.runFilter === "result"; quiet: !selected; implicitHeight: 30; onClicked: root.runFilter = "result" }
+                    TabAction { chip: true; text: "Tümü"; selected: root.runFilter === "all"; quiet: !selected; implicitHeight: 30; onClicked: root.runFilter = "all" }
+                    TabAction { chip: true; objectName: "automationRunFilterResult"; text: "Yeni sonuç (" + root.resultRunCount + ")"; selected: root.runFilter === "result"; quiet: !selected; implicitHeight: 30; onClicked: root.runFilter = "result" }
                     TabAction {
+                        chip: true
                         visible: root.failedRunCount > 0 || root.runFilter === "failed"
                         text: "Başarısız (" + root.failedRunCount + ")"
                         selected: root.runFilter === "failed"; quiet: !selected; implicitHeight: 30
@@ -1305,12 +1310,12 @@ Item {
                                     radius: 8; implicitHeight: 22; implicitWidth: rSt.implicitWidth + 12
                                     color: Qt.rgba(runCard.rTone.r, runCard.rTone.g, runCard.rTone.b, 0.14)
                                     border.color: Qt.rgba(runCard.rTone.r, runCard.rTone.g, runCard.rTone.b, 0.36)
-                                    Text { id: rSt; anchors.centerIn: parent; text: root.statusLabel(modelData.status); color: runCard.rTone; font.pixelSize: 10; font.weight: Font.DemiBold }
+                                    Text { id: rSt; anchors.centerIn: parent; text: root.statusLabel(modelData.status); color: runCard.rTone; font.pixelSize: 12; font.weight: Font.DemiBold }
                                 }
                                 Text {
                                     text: modelData.count > 1 ? (modelData.count + " kontrol · " + modelData.first_tr + " – " + modelData.started_tr)
                                         : ((modelData.started_tr || "") + " · " + root.formatDuration(modelData.duration_ms))
-                                    color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText
+                                    color: theme.muted; font.pixelSize: 12; textFormat: Text.PlainText
                                 }
                             }
 
@@ -1375,7 +1380,7 @@ Item {
                                         textFormat: TextEdit.PlainText
                                         color: theme.muted
                                         font.family: "monospace"
-                                        font.pixelSize: 11
+                                        font.pixelSize: 12
                                         text: "Teknik ayrıntı: " + String(modelData.error || "")
                                     }
                                 }

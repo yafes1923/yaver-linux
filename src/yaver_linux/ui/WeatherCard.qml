@@ -146,7 +146,7 @@ Rectangle {
                     }
                     textFormat: Text.PlainText
                     color: theme.muted
-                    font.pixelSize: 11
+                    font.pixelSize: 12
                     elide: Text.ElideRight
                 }
             }
@@ -165,7 +165,7 @@ Rectangle {
                 text: "Saatlik Tahmin"
                 textFormat: Text.PlainText
                 color: theme.muted
-                font.pixelSize: 11
+                font.pixelSize: 12
                 font.weight: Font.DemiBold
             }
 
@@ -207,7 +207,7 @@ Rectangle {
                                     text: String(modelData.time || "")
                                     textFormat: Text.PlainText
                                     color: index === 0 ? theme.weatherNowText : theme.muted
-                                    font.pixelSize: 10
+                                    font.pixelSize: 12
                                     font.weight: index === 0 ? Font.DemiBold : Font.Normal
                                 }
                                 Text {
@@ -230,7 +230,7 @@ Rectangle {
                                     text: "💧%" + String(modelData.precipProb)
                                     textFormat: Text.PlainText
                                     color: Number(modelData.precipProb) >= 50 ? theme.accentSoft : theme.muted
-                                    font.pixelSize: 10
+                                    font.pixelSize: 12
                                 }
                             }
                         }
@@ -253,7 +253,7 @@ Rectangle {
                 text: "Günlük Tahmin"
                 textFormat: Text.PlainText
                 color: theme.muted
-                font.pixelSize: 11
+                font.pixelSize: 12
                 font.weight: Font.DemiBold
             }
 
@@ -287,7 +287,7 @@ Rectangle {
                         Text {
                             text: String(modelData.icon || "🌤️")
                             textFormat: Text.PlainText
-                            font.pixelSize: 16
+                            font.pixelSize: 18
                             Layout.preferredWidth: 22
                             horizontalAlignment: Text.AlignHCenter
                         }
@@ -315,7 +315,7 @@ Rectangle {
                                     : "❄ Kar"
                                 textFormat: Text.PlainText
                                 color: theme.weatherNowText
-                                font.pixelSize: 10
+                                font.pixelSize: 12
                                 font.weight: Font.DemiBold
                             }
                         }
@@ -333,7 +333,7 @@ Rectangle {
                                 text: "💧%" + String(modelData.precipProb)
                                 textFormat: Text.PlainText
                                 color: Number(modelData.precipProb) >= 50 ? theme.accentSoft : theme.muted
-                                font.pixelSize: 10
+                                font.pixelSize: 12
                                 font.weight: Font.Medium
                             }
                         }
@@ -355,7 +355,7 @@ Rectangle {
                                 text: "/"
                                 textFormat: Text.PlainText
                                 color: theme.muted
-                                font.pixelSize: 11
+                                font.pixelSize: 12
                             }
                             Text {
                                 Layout.fillWidth: true
@@ -391,21 +391,21 @@ Rectangle {
                     text: "Kaynak: " + card.providerText
                     textFormat: Text.PlainText
                     color: theme.muted
-                    font.pixelSize: 10
+                    font.pixelSize: 12
                 }
                 Text {
                     visible: card.updatedAtText.length > 0
                     text: "· Güncelleme: " + card.updatedAtText
                     textFormat: Text.PlainText
                     color: theme.subtle
-                    font.pixelSize: 10
+                    font.pixelSize: 12
                 }
                 Text {
                     visible: card.updatedAtText.length === 0 && card.horizonText.length > 0
                     text: (card.providerText.length > 0 ? "· " : "") + card.horizonText
                     textFormat: Text.PlainText
                     color: theme.subtle
-                    font.pixelSize: 10
+                    font.pixelSize: 12
                 }
             }
         }

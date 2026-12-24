@@ -142,7 +142,7 @@ SurfaceCard {
                     Layout.fillWidth: true
                     wrapMode: Text.WordWrap
                     color: theme.muted
-                    font.pixelSize: 11
+                    font.pixelSize: 12
                     text: "Son başarılı güncelleme: " + (backend.backgroundResearch.lastUpdate.length > 0 ? backend.backgroundResearch.lastUpdate : "Henüz tamamlanmadı")
                 }
                 Text {
@@ -150,7 +150,7 @@ SurfaceCard {
                     Layout.fillWidth: true
                     wrapMode: Text.WordWrap
                     color: theme.muted
-                    font.pixelSize: 11
+                    font.pixelSize: 12
                     text: "Artificial Analysis: " + backend.backgroundResearch.aiModelsSummary
                 }
             }

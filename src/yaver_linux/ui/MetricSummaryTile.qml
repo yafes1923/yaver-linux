@@ -47,7 +47,7 @@ SurfaceCard {
                 Layout.fillWidth: true
                 text: tile.value
                 color: theme.text
-                font.pixelSize: 20
+                font.pixelSize: 22
                 font.weight: Font.DemiBold
                 elide: Text.ElideRight
                 textFormat: Text.PlainText
@@ -56,7 +56,7 @@ SurfaceCard {
                 Layout.fillWidth: true
                 text: tile.label
                 color: theme.muted
-                font.pixelSize: 11
+                font.pixelSize: 12
                 elide: Text.ElideRight
                 textFormat: Text.PlainText
             }

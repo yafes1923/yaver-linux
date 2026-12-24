@@ -41,7 +41,7 @@ SurfaceCard {
                 Layout.fillWidth: true
                 text: kvCard.title
                 color: theme.text
-                font.pixelSize: 14
+                font.pixelSize: 15
                 font.weight: Font.DemiBold
                 elide: Text.ElideRight
                 textFormat: Text.PlainText

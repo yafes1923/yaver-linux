@@ -641,7 +641,7 @@ Item {
                 Layout.fillWidth: true
                 text: "Güvenlik sınırı: Öğrenme kayıtları güvenlik kurallarını, onay sınırlarını veya kullanıcı yetkilerini değiştiremez."
                 color: theme.muted
-                font.pixelSize: 11
+                font.pixelSize: 12
                 wrapMode: Text.WordWrap
                 textFormat: Text.PlainText
             }

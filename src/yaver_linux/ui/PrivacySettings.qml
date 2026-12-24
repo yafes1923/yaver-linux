@@ -76,7 +76,7 @@ ColumnLayout {
                     onClicked: backend.forgetPortalPermissions()
                 }
             }
-            Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 11; text: "Fiziksel fare/klavye kontrolü yalnızca Tam Yetki modunda ve KDE Uzaktan Denetim onayınla açılır; doğrudan sistem girişi atlatılmaz ve parola veya yetkilendirme pencerelerinde otomatik olarak engellenir." }
+            Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 12; text: "Fiziksel fare/klavye kontrolü yalnızca Tam Yetki modunda ve KDE Uzaktan Denetim onayınla açılır; doğrudan sistem girişi atlatılmaz ve parola veya yetkilendirme pencerelerinde otomatik olarak engellenir." }
 
             Rectangle { Layout.fillWidth: true; height: 1; color: theme.borderSubtle; Layout.topMargin: 2; Layout.bottomMargin: 2 }
 

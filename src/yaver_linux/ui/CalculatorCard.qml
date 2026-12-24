@@ -260,7 +260,7 @@ Rectangle {
             text: parent.fieldLabel
             textFormat: Text.PlainText
             color: theme.muted
-            font.pixelSize: 11
+            font.pixelSize: 12
         }
         TextField {
             id: input
@@ -300,7 +300,7 @@ Rectangle {
                     text: card.title
                     textFormat: Text.PlainText
                     color: theme.text
-                    font.pixelSize: 14
+                    font.pixelSize: 15
                     font.weight: Font.DemiBold
                     wrapMode: Text.WordWrap
                 }
@@ -310,7 +310,7 @@ Rectangle {
                     text: card.subtitle
                     textFormat: Text.PlainText
                     color: theme.muted
-                    font.pixelSize: 11
+                    font.pixelSize: 12
                     wrapMode: Text.WordWrap
                 }
             }
@@ -468,7 +468,7 @@ Rectangle {
                         text: card.computed.secondary
                         textFormat: Text.PlainText
                         color: theme.textSecondary
-                        font.pixelSize: 11
+                        font.pixelSize: 12
                         wrapMode: Text.WordWrap
                     }
                 }
@@ -492,7 +492,7 @@ Rectangle {
             text: card.note
             textFormat: Text.PlainText
             color: theme.subtle
-            font.pixelSize: 10
+            font.pixelSize: 12
             wrapMode: Text.WordWrap
         }
     }

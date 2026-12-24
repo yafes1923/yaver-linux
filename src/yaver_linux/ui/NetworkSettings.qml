@@ -142,7 +142,7 @@ SurfaceCard {
                 spacing: 8
                 RowLayout {
                     Layout.fillWidth: true
-                    Text { text: "Google (Serper)"; color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold }
+                    Text { text: "Google (Serper)"; color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold }
                     Item { Layout.fillWidth: true }
                     Text {
                         objectName: "serperConfiguredBadge"
@@ -211,7 +211,7 @@ SurfaceCard {
                     text: "Uyarı: Serper bağlantı testi google.serper.dev uç noktasına 1 gerçek arama isteği gönderir ve 1 kredi tüketebilir. 2.500 ücretsiz başlangıç kredisi aylık yenilenmez."
                     color: theme.muted
                     wrapMode: Text.WordWrap
-                    font.pixelSize: 11
+                    font.pixelSize: 12
                     textFormat: Text.PlainText
                 }
             }
@@ -228,7 +228,7 @@ SurfaceCard {
                 spacing: 8
                 Text {
                     text: backend.integrations.exaConfigured ? "Exa · Anahtar kayıtlı" : "Exa · Anahtar eklenmedi"
-                    color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold
+                    color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold
                 }
                 SettingInput {
                     id: exaKey
@@ -361,7 +361,7 @@ SurfaceCard {
                 spacing: 8
                 RowLayout {
                     Layout.fillWidth: true
-                    Text { text: "Brave Search"; color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold }
+                    Text { text: "Brave Search"; color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold }
                     Item { Layout.fillWidth: true }
                     Text {
                         text: backend.integrations.braveConfigured ? "Anahtar kayıtlı" : "Anahtar eklenmedi"
@@ -461,7 +461,7 @@ SurfaceCard {
                 text: "Sohbette /ara konu; güncel haber, yazılım sürümü veya Linux hata araştırmaları seçili sağlayıcıyı kullanır. Kaynak tarihleri doğrulanamazsa canlı veri iddiası yapılmaz."
                 color: theme.muted
                 wrapMode: Text.WordWrap
-                font.pixelSize: 11
+                font.pixelSize: 12
                 textFormat: Text.PlainText
             }
         }

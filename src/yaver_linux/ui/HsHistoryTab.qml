@@ -13,10 +13,10 @@ UiScrollView {
             Flow {
                 Layout.fillWidth: true
                 spacing: 8
-                TabAction { text: "Tümü"; selected: root.historyFilter === "all"; onClicked: root.historyFilter = "all" }
-                TabAction { text: "Çözülenler (" + root.scoped(root.resolvedIssues).length + ")"; selected: root.historyFilter === "resolved"; onClicked: root.historyFilter = "resolved" }
-                TabAction { text: "Doğrulananlar (" + root.scoped(root.ackIssues).length + ")"; selected: root.historyFilter === "acknowledged"; onClicked: root.historyFilter = "acknowledged" }
-                TabAction { objectName: "hsHistoryNotifications"; text: "Olay kaydı (" + root.scopedLogHistory().length + ")"; selected: root.historyFilter === "log"; onClicked: root.historyFilter = "log" }
+                TabAction { chip: true; text: "Tümü"; selected: root.historyFilter === "all"; onClicked: root.historyFilter = "all" }
+                TabAction { chip: true; text: "Çözülenler (" + root.scoped(root.resolvedIssues).length + ")"; selected: root.historyFilter === "resolved"; onClicked: root.historyFilter = "resolved" }
+                TabAction { chip: true; text: "Doğrulananlar (" + root.scoped(root.ackIssues).length + ")"; selected: root.historyFilter === "acknowledged"; onClicked: root.historyFilter = "acknowledged" }
+                TabAction { chip: true; objectName: "hsHistoryNotifications"; text: "Olay kaydı (" + root.scopedLogHistory().length + ")"; selected: root.historyFilter === "log"; onClicked: root.historyFilter = "log" }
                 TabAction {
                     objectName: "hsHistoryUpdates"
                     visible: root.scope === "security"
@@ -24,7 +24,7 @@ UiScrollView {
                     selected: root.historyFilter === "updates"
                     onClicked: root.historyFilter = "updates"
                 }
-                TabAction { text: (root.scope === "security" ? "Güvenlik Kapsamı (" : "Sağlık Kapsamı (") + root.domainMeasured + "/" + root.domainCoverage.length + ")"; selected: root.historyFilter === "coverage"; onClicked: root.historyFilter = "coverage" }
+                TabAction { chip: true; text: (root.scope === "security" ? "Güvenlik Kapsamı (" : "Sağlık Kapsamı (") + root.domainMeasured + "/" + root.domainCoverage.length + ")"; selected: root.historyFilter === "coverage"; onClicked: root.historyFilter = "coverage" }
             }
             ActionButton {
                 objectName: "clearMuhafızHistoryBtn"
@@ -75,7 +75,7 @@ UiScrollView {
                     Text {
                         Layout.fillWidth: true
                         text: String(modelData.detail || "")
-                        color: theme.textSecondary; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                        color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                     }
                 }
             }
@@ -126,7 +126,7 @@ UiScrollView {
                             id: logTechTxt
                             anchors { left: parent.left; right: parent.right; top: parent.top; margins: 7 }
                             readOnly: true; selectByMouse: true; wrapMode: TextEdit.Wrap
-                            color: theme.textSecondary; font.pixelSize: 11; font.family: "monospace"
+                            color: theme.textSecondary; font.pixelSize: 12; font.family: "monospace"
                             text: root.formatTechLines(modelData.technical_details, String(modelData.measurements_tr || ("Kural: " + (modelData.rule_id || "—"))))
                         }
                     }
@@ -154,9 +154,9 @@ UiScrollView {
                             RowLayout {
                                 Layout.fillWidth: true
                                 Text { Layout.fillWidth: true; text: modelData.area || ""; color: theme.text; font.pixelSize: 12; font.weight: Font.DemiBold }
-                                Text { text: modelData.status || ""; color: modelData.available ? theme.success : theme.info; font.pixelSize: 11 }
+                                Text { text: modelData.status || ""; color: modelData.available ? theme.success : theme.info; font.pixelSize: 12 }
                             }
-                            Text { Layout.fillWidth: true; text: modelData.detail || ""; color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap }
+                            Text { Layout.fillWidth: true; text: modelData.detail || ""; color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap }
                         }
                     }
                 }
@@ -183,7 +183,7 @@ UiScrollView {
                     Text {
                         visible: Boolean(root.extendedCoverage.checked_at_tr)
                         text: "Son denetim: " + String(root.extendedCoverage.checked_at_tr || "")
-                        color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText
+                        color: theme.muted; font.pixelSize: 12; textFormat: Text.PlainText
                     }
                 }
                 Flow {
@@ -205,7 +205,7 @@ UiScrollView {
                             Text {
                                 id: bLbl; anchors.centerIn: parent
                                 text: modelData.label + ": " + modelData.cnt
-                                color: bTone; font.pixelSize: 11; font.weight: Font.Medium; textFormat: Text.PlainText
+                                color: bTone; font.pixelSize: 12; font.weight: Font.Medium; textFormat: Text.PlainText
                             }
                         }
                     }
@@ -229,7 +229,7 @@ UiScrollView {
                                     radius: 8; implicitHeight: 20; implicitWidth: stTxt.implicitWidth + 12
                                     color: Qt.rgba(rowTone.r, rowTone.g, rowTone.b, 0.14)
                                     border.width: 1; border.color: Qt.rgba(rowTone.r, rowTone.g, rowTone.b, 0.35)
-                                    Text { id: stTxt; anchors.centerIn: parent; text: modelData.badge_tr || ""; color: rowTone; font.pixelSize: 10; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                                    Text { id: stTxt; anchors.centerIn: parent; text: modelData.badge_tr || ""; color: rowTone; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText }
                                 }
                             }
                             Text {
@@ -239,9 +239,9 @@ UiScrollView {
                                     + Number(modelData.affected_count || 0) + "'i etkilendi ("
                                     + Number(modelData.clean_count || 0) + " tanesinde bilinen açık kaydı yok)."
                                 color: Number(modelData.affected_count || 0) > 0 ? theme.warning : theme.success
-                                font.pixelSize: 11; font.weight: Font.Medium; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                font.pixelSize: 12; font.weight: Font.Medium; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                             }
-                            Text { Layout.fillWidth: true; text: modelData.note_tr || ""; color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                            Text { Layout.fillWidth: true; text: modelData.note_tr || ""; color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
                         }
                     }
                 }

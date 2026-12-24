@@ -68,7 +68,7 @@ Rectangle {
                     text: card.subtitle
                     textFormat: Text.PlainText
                     color: theme.muted
-                    font.pixelSize: 11
+                    font.pixelSize: 12
                     wrapMode: Text.WordWrap
                 }
             }
@@ -86,7 +86,7 @@ Rectangle {
                     text: card.products.length + " Seçenek"
                     textFormat: Text.PlainText
                     color: theme.textSecondary
-                    font.pixelSize: 10
+                    font.pixelSize: 12
                     font.weight: Font.Medium
                 }
             }
@@ -199,7 +199,7 @@ Rectangle {
                                     text: String(prodCard.modelData.badge || "")
                                     textFormat: Text.PlainText
                                     color: prodCard.isWinner ? theme.success : theme.textSecondary
-                                    font.pixelSize: 10
+                                    font.pixelSize: 12
                                     font.weight: Font.DemiBold
                                 }
                             }
@@ -235,7 +235,7 @@ Rectangle {
                                     text: "★ " + String(prodCard.modelData.rating || "")
                                     textFormat: Text.PlainText
                                     color: theme.warning
-                                    font.pixelSize: 10
+                                    font.pixelSize: 12
                                     font.weight: Font.DemiBold
                                 }
                             }
@@ -256,7 +256,7 @@ Rectangle {
                                         text: String(modelData.label || "")
                                         textFormat: Text.PlainText
                                         color: theme.muted
-                                        font.pixelSize: 11
+                                        font.pixelSize: 12
                                         Layout.preferredWidth: Math.min(110, implicitWidth + 2)
                                         elide: Text.ElideRight
                                     }
@@ -266,7 +266,7 @@ Rectangle {
                                         text: String(modelData.value || "")
                                         textFormat: Text.PlainText
                                         color: theme.text
-                                        font.pixelSize: 11
+                                        font.pixelSize: 12
                                         wrapMode: Text.WordWrap
                                     }
                                 }
@@ -286,7 +286,7 @@ Rectangle {
                                     text: "+ " + String(modelData || "")
                                     textFormat: Text.PlainText
                                     color: theme.success
-                                    font.pixelSize: 11
+                                    font.pixelSize: 12
                                     wrapMode: Text.WordWrap
                                 }
                             }
@@ -305,7 +305,7 @@ Rectangle {
                                     text: "− " + String(modelData || "")
                                     textFormat: Text.PlainText
                                     color: theme.danger
-                                    font.pixelSize: 11
+                                    font.pixelSize: 12
                                     wrapMode: Text.WordWrap
                                 }
                             }
@@ -351,7 +351,7 @@ Rectangle {
                             text: String(modelData.label || "")
                             textFormat: Text.PlainText
                             color: theme.muted
-                            font.pixelSize: 11
+                            font.pixelSize: 12
                             font.weight: Font.Medium
                             Layout.preferredWidth: card.compact ? 84 : 120
                             elide: Text.ElideRight
@@ -364,7 +364,7 @@ Rectangle {
                                 text: String(modelData || "—")
                                 textFormat: Text.PlainText
                                 color: theme.text
-                                font.pixelSize: 11
+                                font.pixelSize: 12
                                 wrapMode: Text.WordWrap
                             }
                         }
@@ -403,7 +403,7 @@ Rectangle {
                         text: "Öneri"
                         textFormat: Text.PlainText
                         color: theme.accent
-                        font.pixelSize: 11
+                        font.pixelSize: 12
                         font.weight: Font.DemiBold
                     }
                     Text {

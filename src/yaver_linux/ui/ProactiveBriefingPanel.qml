@@ -460,7 +460,7 @@ SurfaceCard {
                         text: "Zamanlayıcı (yaver-zamanlayici.timer) ile uyumlu · izinsiz etkinleştirme veya paket kurulumu yapılmaz."
                         textFormat: Text.PlainText
                         color: theme.muted
-                        font.pixelSize: 11
+                        font.pixelSize: 12
                         wrapMode: Text.WordWrap
                     }
                 }
@@ -725,7 +725,7 @@ SurfaceCard {
                                 text: "Öneri: " + String(cardItem.modelData.suggested_action_tr || "")
                                 textFormat: Text.PlainText
                                 color: theme.muted
-                                font.pixelSize: 11
+                                font.pixelSize: 12
                                 wrapMode: Text.WordWrap
                             }
 

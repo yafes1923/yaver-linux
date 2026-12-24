@@ -34,7 +34,7 @@ Rectangle {
                     Layout.fillWidth: true
                     text: String(modelData.name || modelData.title_tr || "Beceri")
                     color: theme.text
-                    font.pixelSize: 14
+                    font.pixelSize: 15
                     font.weight: Font.DemiBold
                     wrapMode: Text.WordWrap
                     textFormat: Text.PlainText
@@ -56,7 +56,7 @@ Rectangle {
                     anchors.centerIn: parent
                     text: String(modelData.protection_label_tr || (skillItemCard.protTier === "core" ? "Zorunlu temel" : (skillItemCard.protTier === "protected" ? "Korunan" : "Kişisel")))
                     color: parent.ptc
-                    font.pixelSize: 11
+                    font.pixelSize: 12
                     font.weight: Font.DemiBold
                     textFormat: Text.PlainText
                 }
@@ -180,7 +180,7 @@ Rectangle {
                         text: String(modelData.technical_details_tr || "")
                         color: theme.accentSoft
                         font.family: "monospace"
-                        font.pixelSize: 11
+                        font.pixelSize: 12
                         wrapMode: Text.WordWrap
                         textFormat: Text.PlainText
                     }
@@ -190,7 +190,7 @@ Rectangle {
                         text: String(modelData.content_md || "")
                         color: theme.textSecondary
                         font.family: "monospace"
-                        font.pixelSize: 11
+                        font.pixelSize: 12
                         wrapMode: Text.WordWrap
                         textFormat: Text.PlainText
                     }

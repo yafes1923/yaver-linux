@@ -59,7 +59,7 @@ UiScrollView {
                             objectName: "softwareDistroTitle"
                             Layout.fillWidth: true
                             text: page.value(page.s.distribution)
-                            color: theme.text; font.pixelSize: 20; font.weight: Font.DemiBold
+                            color: theme.text; font.pixelSize: 22; font.weight: Font.DemiBold
                             wrapMode: Text.WordWrap; textFormat: Text.PlainText
                         }
                         Text {
@@ -93,17 +93,17 @@ UiScrollView {
 
                     ColumnLayout {
                         Layout.fillWidth: true; spacing: 2
-                        Text { text: "Linux dağıtımı"; color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
+                        Text { text: "Linux dağıtımı"; color: theme.muted; font.pixelSize: 12; textFormat: Text.PlainText }
                         Text { Layout.fillWidth: true; text: page.value(page.s.distribution); color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold; elide: Text.ElideRight; textFormat: Text.PlainText }
                     }
                     ColumnLayout {
                         Layout.fillWidth: true; spacing: 2
-                        Text { text: "Çekirdek (Kernel)"; color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
+                        Text { text: "Çekirdek (Kernel)"; color: theme.muted; font.pixelSize: 12; textFormat: Text.PlainText }
                         Text { Layout.fillWidth: true; text: page.value(page.s.kernel); color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold; elide: Text.ElideRight; textFormat: Text.PlainText }
                     }
                     ColumnLayout {
                         Layout.fillWidth: true; spacing: 2
-                        Text { text: "Masaüstü ortamı"; color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
+                        Text { text: "Masaüstü ortamı"; color: theme.muted; font.pixelSize: 12; textFormat: Text.PlainText }
                         Text { Layout.fillWidth: true; text: page.value(page.s.desktop) + " · " + page.cleanPlasma(page.s.plasmaVersion); color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold; elide: Text.ElideRight; textFormat: Text.PlainText }
                     }
                 }

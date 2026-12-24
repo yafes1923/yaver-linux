@@ -52,7 +52,7 @@ UiScrollView {
                             objectName: "guardianScanPrivacyNote"
                             Layout.fillWidth: true
                             text: "Parola kasaları, SSH/GPG anahtarları ve tarayıcı parola/çerez dosyaları gizlilik için taranmaz; bu dosyalara erişim Gizlilik ve Parola Koruması ile izlenir."
-                            color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap
+                            color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap
                         }
                     }
                     Flow {
@@ -98,11 +98,11 @@ UiScrollView {
                         Text {
                             Layout.fillWidth: true
                             text: "Taranıyor: " + (root.scanProgress.current || "…")
-                            color: theme.textSecondary; font.pixelSize: 11; elide: Text.ElideMiddle
+                            color: theme.textSecondary; font.pixelSize: 12; elide: Text.ElideMiddle
                         }
                         Text {
                             text: String(root.scanProgress.scanned || 0) + (root.scanProgress.total > 0 ? " / " + root.scanProgress.total : " dosya")
-                            color: theme.accent; font.pixelSize: 11; font.weight: Font.DemiBold
+                            color: theme.accent; font.pixelSize: 12; font.weight: Font.DemiBold
                         }
                     }
                     UiProgress {
@@ -169,7 +169,7 @@ UiScrollView {
                         objectName: "guardianScanResultTitle"
                         text: root.lastFileScan.cancelled ? "Tarama durduruldu"
                             : (scanResCol.hits > 0 ? (scanResCol.hits + " bulgu") : "Tehdit bulunamadı")
-                        color: theme.text; font.pixelSize: 17; font.weight: Font.DemiBold
+                        color: theme.text; font.pixelSize: 18; font.weight: Font.DemiBold
                     }
                 }
                 Text {

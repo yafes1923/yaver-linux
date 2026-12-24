@@ -21,7 +21,7 @@ ColumnLayout {
         var days = ["Pazar", "Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi"]
         var hh = (now.getHours() < 10 ? "0" : "") + now.getHours()
         var mm = (now.getMinutes() < 10 ? "0" : "") + now.getMinutes()
-        header.currentDateTimeText = now.getDate() + " " + months[now.getMonth()] + " " + now.getFullYear()
+        header.currentDateTimeText = now.getDate() + " " + months[now.getMonth()]
             + " " + days[now.getDay()] + " · " + hh + ":" + mm
     }
     Component.onCompleted: refreshClock()
@@ -38,12 +38,13 @@ ColumnLayout {
         id: topBar; Layout.fillWidth: true
         Layout.leftMargin: 0
         columns: width >= titleReserve + columnSpacing + tools.singleRowWidth ? 2 : 1; columnSpacing: 14; rowSpacing: 6
-        readonly property real titleReserve: Math.max(150, Math.min(340, titleRow.implicitWidth))
+        readonly property real titleReserve: Math.max(150, Math.min(320, titleRow.implicitWidth))
 
         RowLayout {
             id: titleRow
             Layout.fillWidth: true
             Layout.minimumWidth: topBar.columns === 2 ? topBar.titleReserve : 0
+            Layout.maximumWidth: topBar.columns === 2 ? topBar.width - topBar.columnSpacing - tools.singleRowWidth : Infinity  // the title gives way, not the buttons
             spacing: 10
             ActionButton {
                 id: navToggle
@@ -58,27 +59,12 @@ ColumnLayout {
             ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 2
-                Flow {
+                Text {
+                    id: titleLabel; objectName: "conversationTitle"
                     Layout.fillWidth: true
-                    spacing: 10
-                    Text {
-                        id: titleLabel; objectName: "conversationTitle"
-                        elide: Text.ElideRight; textFormat: Text.PlainText
-                        text: header.overview ? "Merhaba" + (backend.addressName ? " " + backend.addressName : "") : header.pageTitle
-                        color: theme.text; font.pixelSize: 20; font.weight: Font.DemiBold
-                    }
-                    Text {
-                        id: headerDateTime
-                        objectName: "headerDateTime"
-                        visible: header.overview && header.currentDateTimeText.length > 0
-                        text: header.currentDateTimeText
-                        textFormat: Text.PlainText
-                        color: theme.muted
-                        font.pixelSize: 12
-                        topPadding: 5
-                        Accessible.role: Accessible.StaticText
-                        Accessible.name: text
-                    }
+                    elide: Text.ElideRight; textFormat: Text.PlainText
+                    text: header.overview ? "Merhaba" + (backend.addressName ? " " + backend.addressName : "") : header.pageTitle
+                    color: theme.text; font.pixelSize: theme.fontDisplay; font.weight: Font.DemiBold
                 }
                 RowLayout {
                     id: chatSubtitleBar
@@ -87,16 +73,20 @@ ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 6
                     Text {
-                        text: "SOHBET"
-                        color: theme.textSecondary
-                        font.pixelSize: 10
-                        font.letterSpacing: 1.8
-                        font.weight: Font.DemiBold
+                        id: headerDateTime
+                        objectName: "headerDateTime"
+                        visible: header.overview && header.currentDateTimeText.length > 0
+                        text: header.currentDateTimeText
+                        textFormat: Text.PlainText
+                        color: theme.muted
+                        font.pixelSize: theme.fontSmall
+                        Accessible.role: Accessible.StaticText
+                        Accessible.name: text
                     }
                     Text {
-                        text: backend.memory.historyEnabled ? "·  Yazılı geçmiş kaydı açık" : "·  Geçici sohbet"
-                        color: theme.subtle
-                        font.pixelSize: 11
+                        text: backend.memory.historyEnabled ? "·  Geçmiş kaydı açık" : "·  Geçici sohbet"
+                        color: theme.muted
+                        font.pixelSize: 12
                         elide: Text.ElideRight
                         Layout.fillWidth: true
                     }

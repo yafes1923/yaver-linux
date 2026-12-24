@@ -81,7 +81,7 @@ Rectangle {
                             textFormat: Text.PlainText
                             elide: Text.ElideRight
                             color: theme.muted
-                            font.pixelSize: 11
+                            font.pixelSize: 12
                         }
                     }
                     ActionButton {

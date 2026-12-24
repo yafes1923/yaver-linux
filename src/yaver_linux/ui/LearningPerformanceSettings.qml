@@ -98,7 +98,7 @@ ColumnLayout {
                         ? "Yeniden başlama koşulu: Aşağıdaki «Manuel yeniden başlat» düğmesine bastığınızda devam eder."
                         : "Yeniden başlama koşulu: «Otomatik öğrenmeyi etkinleştir» anahtarını açtığınızda devam eder.")
                 color: theme.muted
-                font.pixelSize: 11
+                font.pixelSize: 12
                 wrapMode: Text.WordWrap
                 textFormat: Text.PlainText
             }
@@ -192,7 +192,7 @@ ColumnLayout {
                 Layout.leftMargin: 4
                 text: "Oyun algılandığında duraklar; oyun ve kısa bekleme süresi bittiğinde otomatik devam eder."
                 color: theme.muted
-                font.pixelSize: 11
+                font.pixelSize: 12
                 wrapMode: Text.WordWrap
                 textFormat: Text.PlainText
             }
@@ -210,7 +210,7 @@ ColumnLayout {
                 Layout.leftMargin: 4
                 text: "Kullanılabilir bellek %20'nin altına indiğinde duraklar, %28'in üzerine çıktığında devam eder. Linux disk önbelleği bellek baskısı sayılmaz."
                 color: theme.muted
-                font.pixelSize: 11
+                font.pixelSize: 12
                 wrapMode: Text.WordWrap
                 textFormat: Text.PlainText
             }
@@ -228,7 +228,7 @@ ColumnLayout {
                 Layout.leftMargin: 4
                 text: "İşlemci kullanımı %85'in üzerine çıktığında duraklar, %70'in altına indiğinde devam eder."
                 color: theme.muted
-                font.pixelSize: 11
+                font.pixelSize: 12
                 wrapMode: Text.WordWrap
                 textFormat: Text.PlainText
             }
@@ -289,7 +289,7 @@ ColumnLayout {
                 Layout.leftMargin: 4
                 text: "Varsayılan olarak kapalıdır. Etkinleştirilse bile zorunlu temel kayıtları ve sabitli/korunan kayıtları asla etkilemez; silmeden önce yerel yedek saklar."
                 color: learningPerfRoot.autoPermDeleteVal ? theme.warning : theme.muted
-                font.pixelSize: 11
+                font.pixelSize: 12
                 wrapMode: Text.WordWrap
                 textFormat: Text.PlainText
             }

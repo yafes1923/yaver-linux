@@ -88,7 +88,7 @@ SurfaceCard {
                         objectName: "chirp3AuthBadge"
                         text: backend.integrations.chirp3ApiConfigured ? "● API anahtarı kayıtlı" : "○ İsteğe bağlı (anahtar yok · yerel yedek)"
                         color: backend.integrations.chirp3ApiConfigured ? theme.success : theme.muted
-                        font.pixelSize: 11
+                        font.pixelSize: 12
                     }
                 }
                 RowLayout {
@@ -118,7 +118,7 @@ SurfaceCard {
                 }
                 Text {
                     objectName: "chirp3DiscoveryStatusText"
-                    Layout.fillWidth: true; wrapMode: Text.WordWrap; font.pixelSize: 11; color: theme.muted
+                    Layout.fillWidth: true; wrapMode: Text.WordWrap; font.pixelSize: 12; color: theme.muted
                     text: backend.voice.chirp3DiscoveryStatus
                 }
                 Text {
@@ -164,7 +164,7 @@ SurfaceCard {
                 }
                 Text {
                     objectName: "chirp3BillingNoticeText"
-                    Layout.fillWidth: true; wrapMode: Text.WordWrap; font.pixelSize: 11; color: theme.subtle
+                    Layout.fillWidth: true; wrapMode: Text.WordWrap; font.pixelSize: 12; color: theme.subtle
                     text: backend.voice.chirp3BillingNotice
                 }
             }
@@ -252,7 +252,7 @@ SurfaceCard {
             checked: backend.startupVoiceGreeting
             onToggled: backend.setStartupVoiceGreeting(checked)
         }
-        Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 11; text: "Bir seçeneği kapatmak o anki seslendirmeyi durdurur ve bekleyen sesli bildirimleri siler. Pencereyi X ile kapatmak sesi susturur; tepsi, Muhafız ve zamanlanmış görevler çalışmaya devam eder." }
+        Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 12; text: "Bir seçeneği kapatmak o anki seslendirmeyi durdurur ve bekleyen sesli bildirimleri siler. Pencereyi X ile kapatmak sesi susturur; tepsi, Muhafız ve zamanlanmış görevler çalışmaya devam eder." }
         UiCheck { id: detailed; objectName: "showAdvancedVoiceSettings"; text: "Detaylı ayarları göster"; checked: false }
         ColumnLayout {
             objectName: "advancedVoiceSettings"; visible: detailed.checked; Layout.fillWidth: true; spacing: 12
@@ -291,7 +291,7 @@ SurfaceCard {
                 ActionButton { text: "Piper dosyasını seç"; onClicked: { advancedModels.checked=true; piperFile.open() } }
             }
             UiCheck { id: advancedModels; text: "Model yolları ve kurulum adımları"; checked: false }
-            Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: "Seçtiğin yolları ‘Ses ayarlarını kaydet’ ile uygula. Kaynak düğmeleri model sayfasını açar; uygulama indirme başlatmaz."; color: theme.muted; font.pixelSize: 11 }
+            Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: "Seçtiğin yolları ‘Ses ayarlarını kaydet’ ile uygula. Kaynak düğmeleri model sayfasını açar; uygulama indirme başlatmaz."; color: theme.muted; font.pixelSize: 12 }
             MessageBody { visible: advancedModels.checked; message: backend.voice.setupInstructions }
             ActionButton { text: "Kaydedilen modelleri denetle"; onClicked: backend.voice.checkModels() }
             Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: "Konuşma bitiş beklemesi · Kısa duraklamalarda kayıt sürer"; color: theme.textSecondary }
@@ -305,7 +305,7 @@ SurfaceCard {
                 Text { text: threshold.value.toFixed(3); color: theme.textSecondary }
             }
             UiProgress { Layout.fillWidth: true; from: 0; to: 1; value: backend.voice.inputLevel }
-            Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: "Mikrofon seviyesi yalnızca dinlerken gösterilir. Sesli görüşmede konuşma bölümleri en fazla 20 saniye işlenir. Yanıt bittikten sonra mikrofonun yeniden açılması için kısa bir ses sönme aralığı bırakılır. Görüşmeyi bitirerek mikrofonu kapatabilirsin."; color: theme.muted; font.pixelSize: 11 }
+            Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: "Mikrofon seviyesi yalnızca dinlerken gösterilir. Sesli görüşmede konuşma bölümleri en fazla 20 saniye işlenir. Yanıt bittikten sonra mikrofonun yeniden açılması için kısa bir ses sönme aralığı bırakılır. Görüşmeyi bitirerek mikrofonu kapatabilirsin."; color: theme.muted; font.pixelSize: 12 }
             UiCheck { id: spoken; visible: false; checked: backend.voice.speechPreferences.spokenReplies }
             GridLayout {
                 Layout.fillWidth: true
@@ -328,8 +328,8 @@ SurfaceCard {
                 }
             }
             Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: backend.voice.status; color: backend.voice.state === "error" ? theme.danger : theme.muted; font.pixelSize: 12 }
-            Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: backend.voice.wakeWordSetupInfo; color: theme.subtle; font.pixelSize: 11 }
-            Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: "Özgün sakin ses profili · Oyuncu klonlama yok · Perde kontrolü bu motorda sunulmuyor."; color: theme.subtle; font.pixelSize: 11 }
+            Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: backend.voice.wakeWordSetupInfo; color: theme.subtle; font.pixelSize: 12 }
+            Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: "Özgün sakin ses profili · Oyuncu klonlama yok · Perde kontrolü bu motorda sunulmuyor."; color: theme.subtle; font.pixelSize: 12 }
         }
     }
 }

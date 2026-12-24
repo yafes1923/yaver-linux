@@ -102,7 +102,7 @@ ColumnLayout {
                                     Layout.fillWidth: true
                                     text: String(modelData.goal_display_tr || modelData.goal_signature || "Görev")
                                     color: theme.text
-                                    font.pixelSize: 14
+                                    font.pixelSize: 15
                                     font.weight: Font.DemiBold
                                     wrapMode: Text.WordWrap
                                     textFormat: Text.PlainText
@@ -115,7 +115,7 @@ ColumnLayout {
                                     color: Qt.rgba(pillTone.r, pillTone.g, pillTone.b, 0.16)
                                     border.width: 1
                                     border.color: Qt.rgba(pillTone.r, pillTone.g, pillTone.b, 0.45)
-                                    Text { id: epPill; anchors.centerIn: parent; text: root.outcomeLabel(modelData.outcome_class); color: parent.pillTone; font.pixelSize: 11; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                                    Text { id: epPill; anchors.centerIn: parent; text: root.outcomeLabel(modelData.outcome_class); color: parent.pillTone; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText }
                                 }
                             }
                             Text {
@@ -136,7 +136,7 @@ ColumnLayout {
                                         + (modelData.user_corrected ? " · Düzeltmenizle güncellendi" : "")
                                         + " · " + String(modelData.created_tr || "")
                                     color: theme.muted
-                                    font.pixelSize: 11
+                                    font.pixelSize: 12
                                     wrapMode: Text.WordWrap
                                     textFormat: Text.PlainText
                                 }
@@ -174,7 +174,7 @@ ColumnLayout {
                                     text: String(modelData.technical_details_tr || "")
                                     color: theme.textSecondary
                                     font.family: "monospace"
-                                    font.pixelSize: 11
+                                    font.pixelSize: 12
                                     wrapMode: Text.WordWrap
                                     textFormat: Text.PlainText
                                 }
@@ -274,7 +274,7 @@ ColumnLayout {
                                             }
                                         }
                                         Text { Layout.fillWidth: true; text: String(modelData.summary_tr || ""); color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
-                                        Text { visible: root.profilesTechExpanded; Layout.fillWidth: true; text: String(modelData.technical_details_tr || ""); color: theme.muted; font.family: "monospace"; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                                        Text { visible: root.profilesTechExpanded; Layout.fillWidth: true; text: String(modelData.technical_details_tr || ""); color: theme.muted; font.family: "monospace"; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
                                     }
                                 }
                             }
@@ -363,7 +363,7 @@ ColumnLayout {
                                             Layout.fillWidth: true
                                             text: String(modelData.progress_tr || ("Ölçüm sayısı: " + String(modelData.sample_count || 0) + " · Son güncelleme: " + String(modelData.updated_tr || "")))
                                             color: theme.muted
-                                            font.pixelSize: 11
+                                            font.pixelSize: 12
                                             wrapMode: Text.WordWrap
                                             textFormat: Text.PlainText
                                         }
@@ -373,7 +373,7 @@ ColumnLayout {
                                             text: String(modelData.technical_details_tr || "")
                                             color: theme.muted
                                             font.family: "monospace"
-                                            font.pixelSize: 11
+                                            font.pixelSize: 12
                                             wrapMode: Text.WordWrap
                                             textFormat: Text.PlainText
                                         }
@@ -487,7 +487,7 @@ ColumnLayout {
                 Text {
                     text: "Bekleyen ve Doğrulanmış Geliştirme Önerileri (" + root.proposalsModel.length + ")"
                     color: theme.text
-                    font.pixelSize: 14
+                    font.pixelSize: 15
                     font.weight: Font.DemiBold
                     textFormat: Text.PlainText
                 }
@@ -514,7 +514,7 @@ ColumnLayout {
                             RowLayout {
                                 Layout.fillWidth: true
                                 spacing: 10
-                                Text { Layout.fillWidth: true; text: String(modelData.title_tr || ""); color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                                Text { Layout.fillWidth: true; text: String(modelData.title_tr || ""); color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
                                 Rectangle {
                                     implicitWidth: prSt.implicitWidth + 14
                                     implicitHeight: 22
@@ -523,7 +523,7 @@ ColumnLayout {
                                     color: Qt.rgba(t.r, t.g, t.b, 0.16)
                                     border.width: 1
                                     border.color: Qt.rgba(t.r, t.g, t.b, 0.45)
-                                    Text { id: prSt; anchors.centerIn: parent; text: String(modelData.status_tr || root.statusLabel(modelData.status)); color: parent.t; font.pixelSize: 11; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                                    Text { id: prSt; anchors.centerIn: parent; text: String(modelData.status_tr || root.statusLabel(modelData.status)); color: parent.t; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText }
                                 }
                             }
                             Text { Layout.fillWidth: true; text: "Ne bulundu: " + String(modelData.finding_tr || modelData.summary_tr || ""); color: theme.text; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
@@ -581,8 +581,8 @@ ColumnLayout {
                                     id: prTechCol
                                     anchors { left: parent.left; right: parent.right; top: parent.top; margins: 9 }
                                     spacing: 6
-                                    Text { Layout.fillWidth: true; text: String(modelData.technical_details_tr || ""); color: theme.accentSoft; font.family: "monospace"; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
-                                    Text { Layout.fillWidth: true; text: String(modelData.diff_text || "(kod farkı yok)"); color: theme.textSecondary; font.family: "monospace"; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                                    Text { Layout.fillWidth: true; text: String(modelData.technical_details_tr || ""); color: theme.accentSoft; font.family: "monospace"; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                                    Text { Layout.fillWidth: true; text: String(modelData.diff_text || "(kod farkı yok)"); color: theme.textSecondary; font.family: "monospace"; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
                                 }
                             }
                         }
@@ -597,7 +597,7 @@ ColumnLayout {
                         Layout.fillWidth: true
                         text: "Gerçek Araştırma Geçmişi (" + root.researchRunsModel.length + ")"
                         color: theme.text
-                        font.pixelSize: 14
+                        font.pixelSize: 15
                         font.weight: Font.DemiBold
                         textFormat: Text.PlainText
                     }
@@ -628,7 +628,7 @@ ColumnLayout {
                             Flow {
                                 Layout.fillWidth: true
                                 spacing: 8
-                                Text { text: String(modelData.created_tr || ""); color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
+                                Text { text: String(modelData.created_tr || ""); color: theme.muted; font.pixelSize: 12; textFormat: Text.PlainText }
                                 ActionButton {
                                     objectName: "deleteResearchRunBtn_" + String(modelData.id || "")
                                     compact: true

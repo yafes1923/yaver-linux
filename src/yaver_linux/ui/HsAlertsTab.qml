@@ -30,7 +30,7 @@ UiScrollView {
         Text {
             visible: root.byDomain(root.ackIssues, "security").length > 0 || root.byDomain(root.resolvedIssues, "security").length > 0
             text: "Çözülen ve doğrulanan kayıtlar Olay Geçmişi sekmesinde saklanır."
-            color: theme.subtle; font.pixelSize: 11
+            color: theme.subtle; font.pixelSize: 12
         }
         Item { Layout.preferredHeight: 6 }
     }

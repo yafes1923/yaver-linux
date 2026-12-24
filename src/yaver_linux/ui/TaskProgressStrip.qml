@@ -137,7 +137,7 @@ Rectangle {
                     text: strip.displayPhaseLabel
                     textFormat: Text.PlainText
                     color: theme.accentSoft
-                    font.pixelSize: 10
+                    font.pixelSize: 12
                     font.weight: Font.Medium
                 }
             }
@@ -149,7 +149,7 @@ Rectangle {
                 textFormat: Text.PlainText
                 color: theme.accentSoft
                 font.family: "monospace"
-                font.pixelSize: 11
+                font.pixelSize: 12
                 font.weight: Font.DemiBold
             }
 
@@ -160,7 +160,7 @@ Rectangle {
                 textFormat: Text.PlainText
                 color: theme.subtle
                 font.family: "monospace"
-                font.pixelSize: 10
+                font.pixelSize: 12
             }
 
             ActionButton {
@@ -224,7 +224,7 @@ Rectangle {
                         text: String((modelData && modelData.title) || "")
                         textFormat: Text.PlainText
                         color: st === "completed" ? theme.muted : theme.text
-                        font.pixelSize: 11
+                        font.pixelSize: 12
                         font.weight: st === "in_progress" ? Font.DemiBold : Font.Normal
                         wrapMode: Text.WordWrap
                     }
@@ -236,7 +236,7 @@ Rectangle {
                         color: st === "completed" ? theme.success
                             : st === "in_progress" ? theme.accentSoft
                             : st === "failed" ? theme.danger : theme.subtle
-                        font.pixelSize: 10
+                        font.pixelSize: 12
                     }
                 }
             }

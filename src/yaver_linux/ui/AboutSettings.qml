@@ -42,7 +42,7 @@ ColumnLayout {
                             objectName: "aboutAppNameText"
                             text: backend.about ? backend.about.appName : "Yaver Linux"
                             color: theme.text
-                            font.pixelSize: 20
+                            font.pixelSize: 22
                             font.weight: Font.DemiBold
                         }
                         Rectangle {
@@ -58,7 +58,7 @@ ColumnLayout {
                                 anchors.centerIn: parent
                                 text: "v" + (backend.about ? backend.about.appVersion : "0.1.0")
                                 color: theme.accent
-                                font.pixelSize: 11
+                                font.pixelSize: 12
                                 font.weight: Font.DemiBold
                             }
                         }
@@ -149,7 +149,7 @@ ColumnLayout {
                 textFormat: Text.PlainText
                 text: backend.about ? backend.about.feedbackChannelNote : ""
                 color: theme.subtle
-                font.pixelSize: 11
+                font.pixelSize: 12
             }
             Text {
                 objectName: "aboutStatusText"
@@ -159,7 +159,7 @@ ColumnLayout {
                 textFormat: Text.PlainText
                 text: backend.about ? backend.about.statusMessage : ""
                 color: theme.accentSoft
-                font.pixelSize: 11
+                font.pixelSize: 12
             }
         }
     }
@@ -198,7 +198,7 @@ ColumnLayout {
                         anchors.centerIn: parent
                         text: backend.appUpdates ? backend.appUpdates.updateLevelLabel : ""
                         color: (backend.appUpdates && backend.appUpdates.mandatoryActive) ? theme.danger : theme.accent
-                        font.pixelSize: 11
+                        font.pixelSize: 12
                         font.weight: Font.DemiBold
                     }
                 }
@@ -235,7 +235,7 @@ ColumnLayout {
                     wrapMode: Text.WordWrap
                     text: backend.appUpdates ? backend.appUpdates.stageMessage : ""
                     color: theme.muted
-                    font.pixelSize: 11
+                    font.pixelSize: 12
                 }
             }
 
@@ -289,7 +289,7 @@ ColumnLayout {
             Text {
                 Layout.fillWidth: true
                 wrapMode: Text.WordWrap
-                font.pixelSize: 11
+                font.pixelSize: 12
                 color: theme.subtle
                 text: "Güncellemeler hesaplarınızı, hafızanızı, öğrenme kayıtlarınızı ve ayarlarınızı korur; başarısız olursa otomatik geri döner ve bilgisayarı yeniden başlatmaz."
             }
@@ -365,7 +365,7 @@ ColumnLayout {
             anchors.fill: parent
             spacing: 8
             Text {
-                Layout.fillWidth: true; wrapMode: Text.WordWrap; font.pixelSize: 11; color: theme.muted
+                Layout.fillWidth: true; wrapMode: Text.WordWrap; font.pixelSize: 12; color: theme.muted
                 text: "Gizlilik güvencesi: Siz inceleyip onaylamadan hiçbir rapor, günlük, ekran görüntüsü veya kişisel veri gönderilmez."
             }
             SettingInput {
@@ -406,7 +406,7 @@ ColumnLayout {
                         wrapMode: Text.WordWrap
                         textFormat: Text.PlainText
                         color: theme.text
-                        font.pixelSize: 11
+                        font.pixelSize: 12
                         text: backend.about ? backend.about.bugReportPreview : ""
                     }
                 }
@@ -446,7 +446,7 @@ ColumnLayout {
                 Text {
                     objectName: "aboutThirdPartyNoticesText"
                     Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
-                    color: theme.textSecondary; font.pixelSize: 11
+                    color: theme.textSecondary; font.pixelSize: 12
                     text: backend.about ? backend.about.thirdPartyNotices : ""
                 }
             }

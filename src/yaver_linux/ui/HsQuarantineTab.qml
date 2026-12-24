@@ -74,7 +74,7 @@ UiScrollView {
                         Text {
                             Layout.fillWidth: true
                             text: modelData.name || modelData.id || ""
-                            color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold
+                            color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold
                             wrapMode: Text.WordWrap; textFormat: Text.PlainText
                         }
                         Rectangle {
@@ -87,7 +87,7 @@ UiScrollView {
                                 anchors.centerIn: parent
                                 text: modelData.status_tr || "Karantinada"
                                 color: theme.warning
-                                font.pixelSize: 11; font.weight: Font.DemiBold
+                                font.pixelSize: 12; font.weight: Font.DemiBold
                             }
                         }
                     }
@@ -148,13 +148,13 @@ UiScrollView {
                                     + "\nTarih: " + (modelData.quarantined_at_tr || "—")
                                     + (modelData.size_bytes ? " · Boyut: " + modelData.size_bytes + " bayt" : "")
                                     + (modelData.sha256 ? "\nSHA-256: " + String(modelData.sha256) : "")
-                                color: theme.muted; font.pixelSize: 11; font.family: "monospace"; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                color: theme.muted; font.pixelSize: 12; font.family: "monospace"; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                             }
                             TextEdit {
                                 id: qEvTxt
                                 Layout.fillWidth: true
                                 readOnly: true; selectByMouse: true; wrapMode: TextEdit.Wrap
-                                color: theme.textSecondary; font.pixelSize: 11; font.family: "monospace"
+                                color: theme.textSecondary; font.pixelSize: 12; font.family: "monospace"
                                 text: JSON.stringify(modelData.evidence || {}, null, 2)
                             }
                         }
@@ -252,13 +252,13 @@ UiScrollView {
                                         anchors.centerIn: parent
                                         text: modelData.status_tr || (modelData.status === "restored" ? "Geri yüklendi" : (modelData.status === "deleted" ? "Kalıcı silindi" : "Kaldırıldı"))
                                         color: qHistRow.badgeColor
-                                        font.pixelSize: 10; font.weight: Font.DemiBold
+                                        font.pixelSize: 12; font.weight: Font.DemiBold
                                     }
                                 }
                                 Text {
                                     text: qHistRow.actionDateText
                                     color: theme.muted
-                                    font.pixelSize: 11
+                                    font.pixelSize: 12
                                     textFormat: Text.PlainText
                                 }
                                 ActionButton {
@@ -290,7 +290,7 @@ UiScrollView {
                                             + (modelData.deleted_at_tr ? "\nKalıcı silindi: " + modelData.deleted_at_tr : "")
                                             + (modelData.size_bytes ? " · Boyut: " + modelData.size_bytes + " bayt" : "")
                                             + (modelData.sha256 ? "\nSHA-256: " + String(modelData.sha256) : "")
-                                        color: theme.muted; font.pixelSize: 11; font.family: "monospace"; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                        color: theme.muted; font.pixelSize: 12; font.family: "monospace"; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                                     }
                                     ActionButton {
                                         objectName: "investigateQuarantine_" + (modelData.id || "")

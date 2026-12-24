@@ -154,7 +154,7 @@ ColumnLayout {
                         Text {
                             Layout.fillWidth: true
                             text: String(modelData.detail || "")
-                            color: theme.muted; font.pixelSize: 11; elide: Text.ElideRight
+                            color: theme.muted; font.pixelSize: 12; elide: Text.ElideRight
                         }
                     }
                 }
@@ -180,7 +180,7 @@ ColumnLayout {
     // 2. Kurulu bileşenler
     RowLayout {
         Layout.fillWidth: true
-        Text { Layout.fillWidth: true; color: theme.text; font.pixelSize: 16; font.weight: Font.DemiBold; text: "Kurulu bileşenler" }
+        Text { Layout.fillWidth: true; color: theme.text; font.pixelSize: 18; font.weight: Font.DemiBold; text: "Kurulu bileşenler" }
         ActionButton {
             objectName: "componentShowSupport"
             visible: updates.showSupport || updates.everyRow.length > updates.allRows.length
@@ -305,7 +305,7 @@ ColumnLayout {
                     text: updates.supportText(component.modelData)
                         + (component.modelData.checked ? " · Son kontrol " + new Date(component.modelData.checked).toLocaleString(Qt.locale("tr_TR"), "d MMM HH:mm") : "")
                     color: ((component.modelData.compatibility || ({})).tier === "blocked_compat") ? theme.warning : theme.subtle
-                    font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                    font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                 }
                 Text {
                     objectName: "updateExplanation_" + component.modelData.id
@@ -399,25 +399,25 @@ ColumnLayout {
                         Layout.fillWidth: true
                         text: (component.modelData.purpose || "") + (component.modelData.owner ? " · " + component.modelData.owner : "")
                             + (component.modelData.date ? " · Yayın: " + component.modelData.date : "")
-                        color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                        color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                     }
                     Text {
                         Layout.fillWidth: true
                         visible: !!component.modelData.dependencies
                         text: "Bağımlılıklar: " + (component.modelData.dependencies || "")
-                        color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                        color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                     }
                     Text {
                         Layout.fillWidth: true
                         visible: text.length > 0
                         text: component.modelData.highlights && component.modelData.highlights.length
                               ? "Yayımlayanın notları: " + updates.labels(component.modelData.highlights) : ""
-                        color: theme.textSecondary; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                        color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                     }
                     Text {
                         Layout.fillWidth: true
                         visible: text.length > 0
-                        color: theme.textSecondary; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                        color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                         text: {
                             const r = component.modelData.comparison
                             return r ? "Yerel ölçüm " + r.old + " → " + r.new + ": " + r.before.ms + " → " + r.after.ms + " ms · CPU "
@@ -429,7 +429,7 @@ ColumnLayout {
                     Text {
                         Layout.fillWidth: true
                         visible: !!component.modelData.browserComparison
-                        color: theme.textSecondary; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                        color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                         text: {
                             const r = component.modelData.browserComparison
                             return r ? "Yerel tarayıcı ölçümü " + r.old + " → " + r.new + ": " + r.before.ms + " → " + r.after.ms + " ms"
@@ -448,7 +448,7 @@ ColumnLayout {
                             return (last ? "Son başarılı güncelleme " + new Date(last.time).toLocaleString(Qt.locale("tr_TR")) + " · " : "")
                                    + updates.service.backups.length + " sürüm yedeği"
                         }
-                        color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap
+                        color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap
                     }
                     ActionButton {
                         objectName: "componentReleaseNotes_" + component.modelData.id
@@ -529,7 +529,7 @@ ColumnLayout {
             ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 2
-                Text { text: "Yedekler ve geri yükleme"; color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold }
+                Text { text: "Yedekler ve geri yükleme"; color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold }
                 Text {
                     Layout.fillWidth: true
                     text: "Computer Use: " + (updates.service ? updates.service.backups.length : 0) + " ikili yedeği (en fazla "

@@ -295,14 +295,14 @@ SurfaceCard {
                                 textFormat: Text.PlainText
                                 elide: Text.ElideRight
                                 color: theme.muted
-                                font.pixelSize: 11
+                                font.pixelSize: 12
                             }
                         }
                         Text {
                             text: modelData.value
                             textFormat: Text.PlainText
                             color: theme.text
-                            font.pixelSize: 16
+                            font.pixelSize: 18
                             font.weight: Font.DemiBold
                         }
                     }
@@ -430,7 +430,7 @@ SurfaceCard {
                             textFormat: Text.PlainText
                             elide: Text.ElideMiddle
                             color: theme.muted
-                            font.pixelSize: 11
+                            font.pixelSize: 12
                         }
                         Text {
                             Layout.fillWidth: true
@@ -440,7 +440,7 @@ SurfaceCard {
                             textFormat: Text.PlainText
                             elide: Text.ElideRight
                             color: theme.subtle
-                            font.pixelSize: 11
+                            font.pixelSize: 12
                         }
                     }
                     ActionButton {
@@ -614,7 +614,7 @@ SurfaceCard {
                                 text: String(modelData.kindLabel || modelData.kind || "Kayıt")
                                 textFormat: Text.PlainText
                                 color: theme.accentSoft
-                                font.pixelSize: 11
+                                font.pixelSize: 12
                                 font.weight: Font.Medium
                             }
                         }
@@ -637,7 +637,7 @@ SurfaceCard {
                                 : modelData.status === "failed" ? theme.danger
                                 : modelData.status === "partial" || modelData.status === "interrupted" ? theme.warning
                                 : theme.info
-                            font.pixelSize: 11
+                            font.pixelSize: 12
                             font.weight: Font.Medium
                         }
 
@@ -646,7 +646,7 @@ SurfaceCard {
                             text: hubRoot.formatTurkishDate(modelData.timestamp)
                             textFormat: Text.PlainText
                             color: theme.subtle
-                            font.pixelSize: 11
+                            font.pixelSize: 12
                         }
                     }
 

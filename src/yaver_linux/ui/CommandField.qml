@@ -57,7 +57,7 @@ SurfaceCard {
                     textFormat: Text.PlainText
                     color: theme.accentSoft
                     font.family: "monospace"
-                    font.pixelSize: 10
+                    font.pixelSize: 12
                     font.weight: Font.Medium
                 }
             }

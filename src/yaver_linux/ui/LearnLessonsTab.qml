@@ -62,7 +62,7 @@ ColumnLayout {
                     id: methodCol
                     anchors { left: parent.left; right: parent.right; top: parent.top; margins: 14 }
                     spacing: 6
-                    Text { Layout.fillWidth: true; text: method.modelData.title; color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                    Text { Layout.fillWidth: true; text: method.modelData.title; color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
                     Text { Layout.fillWidth: true; text: method.modelData.what; color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
                     Repeater {
                         model: method.modelData.steps
@@ -74,8 +74,8 @@ ColumnLayout {
                             color: theme.text; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                         }
                     }
-                    Text { Layout.fillWidth: true; text: "Nasıl denetler: " + method.modelData.check; color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
-                    Text { Layout.fillWidth: true; text: method.modelData.group + " · " + method.modelData.tested; color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                    Text { Layout.fillWidth: true; text: "Nasıl denetler: " + method.modelData.check; color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                    Text { Layout.fillWidth: true; text: method.modelData.group + " · " + method.modelData.tested; color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
                 }
             }
         }
@@ -93,13 +93,13 @@ ColumnLayout {
             onTextChanged: if (lrn) lrn.setSearchQuery(text)
         }
 
-        TabAction { text: "Tümü"; selected: lrn && lrn.lessonFilter === "all"; onClicked: if (lrn) lrn.setLessonFilter("all") }
-        TabAction { text: "Etkin"; selected: lrn && lrn.lessonFilter === "active"; onClicked: if (lrn) lrn.setLessonFilter("active") }
-        TabAction { text: "Bekleyen"; selected: lrn && lrn.lessonFilter === "candidate"; onClicked: if (lrn) lrn.setLessonFilter("candidate") }
-        TabAction { text: "Korunan / Sabitli"; selected: lrn && lrn.lessonFilter === "pinned"; onClicked: if (lrn) lrn.setLessonFilter("pinned") }
-        TabAction { objectName: "filterStaleBtn"; text: root.countLabel("Eskiyen", root.cnt.lessons_stale); selected: lrn && lrn.lessonFilter === "stale"; onClicked: if (lrn) lrn.setLessonFilter("stale") }
-        TabAction { objectName: "filterArchivedBtn"; text: "Arşiv"; selected: lrn && lrn.lessonFilter === "archived"; onClicked: if (lrn) lrn.setLessonFilter("archived") }
-        TabAction { objectName: "filterQuarantinedBtn"; text: root.countLabel("Engellenen", root.cnt.lessons_quarantined); selected: lrn && lrn.lessonFilter === "quarantined"; onClicked: if (lrn) lrn.setLessonFilter("quarantined") }
+        TabAction { chip: true; text: "Tümü"; selected: lrn && lrn.lessonFilter === "all"; onClicked: if (lrn) lrn.setLessonFilter("all") }
+        TabAction { chip: true; text: "Etkin"; selected: lrn && lrn.lessonFilter === "active"; onClicked: if (lrn) lrn.setLessonFilter("active") }
+        TabAction { chip: true; text: "Bekleyen"; selected: lrn && lrn.lessonFilter === "candidate"; onClicked: if (lrn) lrn.setLessonFilter("candidate") }
+        TabAction { chip: true; text: "Korunan / Sabitli"; selected: lrn && lrn.lessonFilter === "pinned"; onClicked: if (lrn) lrn.setLessonFilter("pinned") }
+        TabAction { chip: true; objectName: "filterStaleBtn"; text: root.countLabel("Eskiyen", root.cnt.lessons_stale); selected: lrn && lrn.lessonFilter === "stale"; onClicked: if (lrn) lrn.setLessonFilter("stale") }
+        TabAction { chip: true; objectName: "filterArchivedBtn"; text: "Arşiv"; selected: lrn && lrn.lessonFilter === "archived"; onClicked: if (lrn) lrn.setLessonFilter("archived") }
+        TabAction { chip: true; objectName: "filterQuarantinedBtn"; text: root.countLabel("Engellenen", root.cnt.lessons_quarantined); selected: lrn && lrn.lessonFilter === "quarantined"; onClicked: if (lrn) lrn.setLessonFilter("quarantined") }
     }
 
     // Seçici temizlik ve arşivleme şeridi
@@ -157,7 +157,7 @@ ColumnLayout {
                     Layout.fillWidth: true
                     text: "• " + String(modelData.title || "") + " — " + String(modelData.reason || "")
                     color: theme.muted
-                    font.pixelSize: 11
+                    font.pixelSize: 12
                     wrapMode: Text.WordWrap
                     textFormat: Text.PlainText
                 }
@@ -249,7 +249,7 @@ ColumnLayout {
                                     anchors.centerIn: parent
                                     text: root.lessonProtectionLabel(modelData)
                                     color: parent.pc
-                                    font.pixelSize: 11
+                                    font.pixelSize: 12
                                     font.weight: Font.DemiBold
                                     textFormat: Text.PlainText
                                 }
@@ -268,7 +268,7 @@ ColumnLayout {
                                     anchors.centerIn: parent
                                     text: root.statusLabel(modelData.status)
                                     color: parent.t
-                                    font.pixelSize: 11
+                                    font.pixelSize: 12
                                     font.weight: Font.DemiBold
                                     textFormat: Text.PlainText
                                 }
@@ -315,7 +315,7 @@ ColumnLayout {
                                 Layout.fillWidth: true
                                 text: "Son kullanım: " + String(modelData.last_used_tr || modelData.updated_tr || "Henüz kullanılmadı")
                                 color: theme.muted
-                                font.pixelSize: 11
+                                font.pixelSize: 12
                                 wrapMode: Text.WordWrap
                                 textFormat: Text.PlainText
                             }
@@ -426,7 +426,7 @@ ColumnLayout {
                             Layout.fillWidth: true
                             text: root.lessonDeleteBlockReason(modelData)
                             color: theme.muted
-                            font.pixelSize: 11
+                            font.pixelSize: 12
                             wrapMode: Text.WordWrap
                             textFormat: Text.PlainText
                         }
@@ -455,7 +455,7 @@ ColumnLayout {
                                         + " · Güncellik: %" + String(modelData.decay_pct || 0)
                                         + " · Güncelleme: " + String(modelData.updated_tr || "—")
                                     color: theme.accentSoft
-                                    font.pixelSize: 11
+                                    font.pixelSize: 12
                                     font.weight: Font.Medium
                                     wrapMode: Text.WordWrap
                                     textFormat: Text.PlainText
@@ -466,7 +466,7 @@ ColumnLayout {
                                     Layout.fillWidth: true
                                     text: "Token istatistikleri: " + String(modelData.token_stats_tr || "")
                                     color: theme.textSecondary
-                                    font.pixelSize: 11
+                                    font.pixelSize: 12
                                     wrapMode: Text.WordWrap
                                     textFormat: Text.PlainText
                                 }
@@ -476,7 +476,7 @@ ColumnLayout {
                                     Layout.fillWidth: true
                                     text: "Yöntem geçmişi ve token kullanımı:"
                                     color: theme.text
-                                    font.pixelSize: 11
+                                    font.pixelSize: 12
                                     font.weight: Font.DemiBold
                                     textFormat: Text.PlainText
                                 }
@@ -492,7 +492,7 @@ ColumnLayout {
                                             + " · Token: " + String(modelData.tokens_tr || "—")
                                             + " · " + String(modelData.created_tr || "")
                                         color: theme.textSecondary
-                                        font.pixelSize: 11
+                                        font.pixelSize: 12
                                         wrapMode: Text.WordWrap
                                         textFormat: Text.PlainText
                                     }
@@ -511,7 +511,7 @@ ColumnLayout {
                                     text: String(modelData.technical_details_tr || "")
                                     color: theme.textSecondary
                                     font.family: "monospace"
-                                    font.pixelSize: 11
+                                    font.pixelSize: 12
                                     wrapMode: Text.WordWrap
                                     textFormat: Text.PlainText
                                 }

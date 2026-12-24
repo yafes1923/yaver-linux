@@ -64,13 +64,13 @@ UiScrollView {
                         Layout.fillWidth: true
                         text: "Tür: " + (modelData.grant_type_tr || "") + " · Verildi: " + (modelData.created_at_tr || "—")
                             + " · Geçerlilik: " + (modelData.expires_at_tr || "Süresiz")
-                        color: theme.textSecondary; font.pixelSize: 11; wrapMode: Text.WordWrap
+                        color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap
                     }
                     Text {
                         Layout.fillWidth: true
                         visible: Boolean(modelData.reason_tr)
                         text: String(modelData.reason_tr || "")
-                        color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap
+                        color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap
                     }
                 }
             }

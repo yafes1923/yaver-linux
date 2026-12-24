@@ -65,7 +65,7 @@ UiScrollView {
                                     Layout.fillWidth: true
                                     text: root.effectiveLearningStateLabel
                                     color: theme.text
-                                    font.pixelSize: 17
+                                    font.pixelSize: 18
                                     font.weight: Font.DemiBold
                                     wrapMode: Text.WordWrap
                                     textFormat: Text.PlainText
@@ -86,7 +86,7 @@ UiScrollView {
                                             ? "Açık"
                                             : (root.effectiveLearningState === "manually_off" ? "Kapalı" : "Duraklatıldı")
                                         color: parent.stc
-                                        font.pixelSize: 11
+                                        font.pixelSize: 12
                                         font.weight: Font.DemiBold
                                         textFormat: Text.PlainText
                                     }
@@ -198,7 +198,7 @@ UiScrollView {
                             anchors.centerIn: parent
                             text: root.anyImpactMeasured ? "Doğrulanmış Ölçüm" : "Ölçüm Sürüyor"
                             color: parent.tc
-                            font.pixelSize: 11
+                            font.pixelSize: 12
                             font.weight: Font.DemiBold
                             textFormat: Text.PlainText
                         }
@@ -253,7 +253,7 @@ UiScrollView {
                             id: spCol
                             anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
                             spacing: 3
-                            Text { text: "Hız ve Süre Farkı"; color: theme.muted; font.pixelSize: 11; font.weight: Font.Medium; textFormat: Text.PlainText }
+                            Text { text: "Hız ve Süre Farkı"; color: theme.muted; font.pixelSize: 12; font.weight: Font.Medium; textFormat: Text.PlainText }
                             Text {
                                 objectName: "impactSpeedValue"
                                 Layout.fillWidth: true
@@ -272,7 +272,7 @@ UiScrollView {
                                     ? String(root.impact.speed_gain.display_detail || "")
                                     : "Aynı görev türü ve aynı model"
                                 color: theme.textSecondary
-                                font.pixelSize: 11
+                                font.pixelSize: 12
                                 wrapMode: Text.WordWrap
                                 textFormat: Text.PlainText
                             }
@@ -291,7 +291,7 @@ UiScrollView {
                             id: errCol
                             anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
                             spacing: 3
-                            Text { text: "İlk Denemede Başarı"; color: theme.muted; font.pixelSize: 11; font.weight: Font.Medium; textFormat: Text.PlainText }
+                            Text { text: "İlk Denemede Başarı"; color: theme.muted; font.pixelSize: 12; font.weight: Font.Medium; textFormat: Text.PlainText }
                             Text {
                                 Layout.fillWidth: true
                                 text: root.errorMeasured
@@ -312,7 +312,7 @@ UiScrollView {
                                     + "Tüm görevler: " + String(root.measurable.total_episodes || 0)
                                     + " · Genel başarı " + String(root.measurable.overall_success_rate_tr || "—")
                                 color: theme.textSecondary
-                                font.pixelSize: 11
+                                font.pixelSize: 12
                                 wrapMode: Text.WordWrap
                                 textFormat: Text.PlainText
                             }
@@ -331,7 +331,7 @@ UiScrollView {
                             id: qCol
                             anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
                             spacing: 3
-                            Text { text: "Kota ve Token Farkı"; color: theme.muted; font.pixelSize: 11; font.weight: Font.Medium; textFormat: Text.PlainText }
+                            Text { text: "Kota ve Token Farkı"; color: theme.muted; font.pixelSize: 12; font.weight: Font.Medium; textFormat: Text.PlainText }
                             // Yalnız token farkı; işlem adımı (araç çağrısı) karşılaştırma satırlarında ayrı gösterilir.
                             Text {
                                 objectName: "impactQuotaValue"
@@ -349,7 +349,7 @@ UiScrollView {
                                 text: "Yalnız token ölçümü olan, aynı alandaki görevler · Toplam: "
                                     + String(root.measurable.total_tokens_tr || "Token ölçümü yok")
                                 color: theme.textSecondary
-                                font.pixelSize: 11
+                                font.pixelSize: 12
                                 wrapMode: Text.WordWrap
                                 textFormat: Text.PlainText
                             }
@@ -368,7 +368,7 @@ UiScrollView {
                             id: slCol
                             anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
                             spacing: 3
-                            Text { text: "Eskiyen / Kullanılmayan"; color: theme.muted; font.pixelSize: 11; font.weight: Font.Medium; textFormat: Text.PlainText }
+                            Text { text: "Eskiyen / Kullanılmayan"; color: theme.muted; font.pixelSize: 12; font.weight: Font.Medium; textFormat: Text.PlainText }
                             Text {
                                 Layout.fillWidth: true
                                 text: String(root.measurable.stale_count || 0) + " kayıt"
@@ -382,7 +382,7 @@ UiScrollView {
                                 Layout.fillWidth: true
                                 text: "Ort. süre: " + String(root.measurable.avg_episode_duration_tr || "—")
                                 color: theme.textSecondary
-                                font.pixelSize: 11
+                                font.pixelSize: 12
                                 wrapMode: Text.WordWrap
                                 textFormat: Text.PlainText
                             }
@@ -411,7 +411,7 @@ UiScrollView {
                         Layout.fillWidth: true
                         text: String(root.measurable.complexity_note_tr || "")
                         color: theme.warning
-                        font.pixelSize: 11
+                        font.pixelSize: 12
                         wrapMode: Text.WordWrap
                         textFormat: Text.PlainText
                     }
@@ -447,7 +447,7 @@ UiScrollView {
                                         + " (" + String(modelData.duration_diff_tr || "—") + ")"
                                     color: Boolean(modelData.duration_improved) ? theme.success
                                         : (String(modelData.duration_diff_tr || "").indexOf("yavaş") >= 0 ? theme.warning : theme.textSecondary)
-                                    font.pixelSize: 11
+                                    font.pixelSize: 12
                                     wrapMode: Text.WordWrap
                                     textFormat: Text.PlainText
                                 }
@@ -458,7 +458,7 @@ UiScrollView {
                                         + " · İşlem adımı (araç çağrısı): " + String(modelData.tools_tr || "—")
                                         + " · Başarı: " + String(modelData.success_diff_tr || "—")
                                     color: theme.textSecondary
-                                    font.pixelSize: 11
+                                    font.pixelSize: 12
                                     wrapMode: Text.WordWrap
                                     textFormat: Text.PlainText
                                 }
@@ -467,7 +467,7 @@ UiScrollView {
                                     Layout.fillWidth: true
                                     text: String(modelData.comparability_tr || "")
                                     color: theme.warning
-                                    font.pixelSize: 11
+                                    font.pixelSize: 12
                                     wrapMode: Text.WordWrap
                                     textFormat: Text.PlainText
                                 }
@@ -583,7 +583,7 @@ UiScrollView {
             Layout.fillWidth: true
             text: String((root.trendSummary && root.trendSummary.scopeNoteTr) || "")
             color: theme.textSecondary
-            font.pixelSize: 11
+            font.pixelSize: 12
             wrapMode: Text.WordWrap
             textFormat: Text.PlainText
         }
@@ -760,7 +760,7 @@ UiScrollView {
                     Text {
                         text: "Otomatik Bakım ve Depolama"
                         color: theme.text
-                        font.pixelSize: 14
+                        font.pixelSize: 15
                         font.weight: Font.DemiBold
                         textFormat: Text.PlainText
                     }
@@ -794,7 +794,7 @@ UiScrollView {
                         + " · Öğrenilen beceri: " + String(maintCard.cap.active_skills || 0) + "/" + String(maintCard.cap.active_skills_target || 100)
                         + " · Arşiv: " + String(maintCard.cap.archived_lessons || 0)
                     color: theme.muted
-                    font.pixelSize: 11
+                    font.pixelSize: 12
                     wrapMode: Text.WordWrap
                     textFormat: Text.PlainText
                 }

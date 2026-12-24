@@ -45,7 +45,7 @@ Rectangle {
                     text: (card.cardData && card.cardData.title) ? String(card.cardData.title) : "Özet Bilgi"
                     textFormat: Text.PlainText
                     color: theme.text
-                    font.pixelSize: 14
+                    font.pixelSize: 15
                     font.weight: Font.DemiBold
                     wrapMode: Text.WordWrap
                 }
@@ -55,7 +55,7 @@ Rectangle {
                     text: (card.cardData && card.cardData.subtitle) ? String(card.cardData.subtitle) : ""
                     textFormat: Text.PlainText
                     color: theme.muted
-                    font.pixelSize: 11
+                    font.pixelSize: 12
                     wrapMode: Text.WordWrap
                 }
             }
@@ -72,7 +72,7 @@ Rectangle {
                     text: (card.cardData && card.cardData.badge) ? String(card.cardData.badge) : ""
                     textFormat: Text.PlainText
                     color: card.tone === "neutral" ? theme.textSecondary : card.toneColor
-                    font.pixelSize: 11
+                    font.pixelSize: 12
                     font.weight: Font.DemiBold
                 }
             }
@@ -153,7 +153,7 @@ Rectangle {
                         text: String(modelData.detail || "")
                         textFormat: Text.PlainText
                         color: theme.subtle
-                        font.pixelSize: 10
+                        font.pixelSize: 12
                         wrapMode: Text.WordWrap
                     }
                 }

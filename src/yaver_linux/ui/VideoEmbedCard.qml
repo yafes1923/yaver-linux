@@ -251,7 +251,7 @@ Rectangle {
                         text: card.providerLabel
                         textFormat: Text.PlainText
                         color: theme.text
-                        font.pixelSize: 10
+                        font.pixelSize: 12
                         font.weight: Font.Medium
                     }
                 }
@@ -272,7 +272,7 @@ Rectangle {
                         textFormat: Text.PlainText
                         color: theme.text
                         font.family: "monospace"
-                        font.pixelSize: 10
+                        font.pixelSize: 12
                         font.weight: Font.DemiBold
                     }
                 }
@@ -339,7 +339,7 @@ Rectangle {
                         text: "Kapatıldığında oynatıcı süreci ve belleği tamamen serbest bırakılır."
                         textFormat: Text.PlainText
                         color: theme.textSecondary
-                        font.pixelSize: 11
+                        font.pixelSize: 12
                         wrapMode: Text.WordWrap
                     }
                 }
@@ -367,7 +367,7 @@ Rectangle {
                     text: card.title
                     textFormat: Text.PlainText
                     color: theme.text
-                    font.pixelSize: 14
+                    font.pixelSize: 15
                     font.weight: Font.DemiBold
                     wrapMode: Text.WordWrap
                     maximumLineCount: 2
@@ -384,7 +384,7 @@ Rectangle {
                     ].filter(Boolean).join(" · ")
                     textFormat: Text.PlainText
                     color: theme.muted
-                    font.pixelSize: 11
+                    font.pixelSize: 12
                     elide: Text.ElideRight
                 }
             }
@@ -401,7 +401,7 @@ Rectangle {
                     text: card.langLabel + (card.languageVerified ? " ✓" : "")
                     textFormat: Text.PlainText
                     color: card.languageVerified ? theme.success : theme.textSecondary
-                    font.pixelSize: 10
+                    font.pixelSize: 12
                     font.weight: Font.Medium
                 }
             }
@@ -414,7 +414,7 @@ Rectangle {
             text: "Not: Bu videonun Türkçe ses/dil uyumu kaynak meta verisiyle kesin doğrulanmadı."
             textFormat: Text.PlainText
             color: theme.warning
-            font.pixelSize: 11
+            font.pixelSize: 12
             wrapMode: Text.WordWrap
         }
 
@@ -426,7 +426,7 @@ Rectangle {
             text: card.embedError.length > 0 ? card.embedError : card.externalNavNotice
             textFormat: Text.PlainText
             color: card.embedError.length > 0 ? theme.warning : theme.muted
-            font.pixelSize: 11
+            font.pixelSize: 12
             wrapMode: Text.WordWrap
         }
 
@@ -459,7 +459,7 @@ Rectangle {
                 text: "Gizli Oturum"
                 textFormat: Text.PlainText
                 color: theme.subtle
-                font.pixelSize: 10
+                font.pixelSize: 12
             }
         }
     }

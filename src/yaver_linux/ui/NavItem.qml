@@ -51,7 +51,7 @@ Button {
                 anchors.centerIn: parent
                 text: String(control.badgeCount)
                 color: theme.warning
-                font.pixelSize: 10
+                font.pixelSize: 12
                 font.weight: Font.DemiBold
             }
         }

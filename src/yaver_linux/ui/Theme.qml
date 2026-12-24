@@ -75,6 +75,11 @@ QtObject {
     readonly property color info: pick("#22D3EE", "#39d9eb", "#1F5A82")
     readonly property color dropVeil: pick("#E00D0D0D", "#DB0A121C", "#E6F5F0E6")
     readonly property color overlay: pick("#A6000000", "#A6000000", "#66201A12")
+    // Controls carry no outline: how strongly a surface stands out tells what it is. "soft" for the many quiet ones, "firm" for the
+    // ordinary ones, the accent for the one main action. An outline means keyboard focus, a text field or a warning.
+    readonly property color controlSoft: pick("#14FFFFFF", "#26508FB0", "#0F1C2433")
+    readonly property color controlFirm: pick("#24FFFFFF", "#40508FB0", "#1A1C2433")
+    readonly property color controlHover: pick("#33FFFFFF", "#595E9CBE", "#291C2433")
     readonly property int radiusControl: 10
     readonly property int radius: 14
     readonly property int radiusCard: 16
@@ -85,7 +90,9 @@ QtObject {
     readonly property int controlHeight: 38
     readonly property int fontSmall: 12
     readonly property int fontBody: 13
+    readonly property int fontHeading: 15
     readonly property int fontTitle: 18
+    readonly property int fontDisplay: 22
     readonly property int motion: typeof backend !== "undefined" && backend.reducedMotion ? 0 : 145
     readonly property int gap: 14
 }

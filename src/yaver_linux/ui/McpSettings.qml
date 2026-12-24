@@ -85,7 +85,7 @@ CollapsibleCard {
                         Layout.fillWidth: true
                         wrapMode: Text.WordWrap
                         color: theme.muted
-                        font.pixelSize: 11
+                        font.pixelSize: 12
                         textFormat: Text.PlainText
                         text: "Protokol: " + (modelData.protocolVersion || "—")
                             + " · Varsayılan risk: R" + modelData.defaultRisk
@@ -97,7 +97,7 @@ CollapsibleCard {
                         visible: (modelData.tools || []).length > 0
                         wrapMode: Text.WordWrap
                         color: theme.textSecondary
-                        font.pixelSize: 11
+                        font.pixelSize: 12
                         textFormat: Text.PlainText
                         text: "Araçlar: " + (modelData.tools || []).join(", ")
                     }
@@ -107,7 +107,7 @@ CollapsibleCard {
                         visible: (modelData.lastError || "").length > 0
                         wrapMode: Text.WordWrap
                         color: theme.danger
-                        font.pixelSize: 11
+                        font.pixelSize: 12
                         textFormat: Text.PlainText
                         text: "Son hata: " + modelData.lastError
                     }

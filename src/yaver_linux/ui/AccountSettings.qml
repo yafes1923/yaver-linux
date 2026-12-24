@@ -31,7 +31,7 @@ SurfaceCard {
                 color: backend.providerHealthState === "auth_pending"
                     ? theme.warning
                     : (backend.authenticated ? theme.success : theme.muted)
-                font.pixelSize: 11
+                font.pixelSize: 12
             }
         }
         Repeater {
@@ -124,7 +124,7 @@ SurfaceCard {
                             visible: backend.accountAvatar.length === 0
                             text: backend.accountInitials
                             color: backend.authenticated ? theme.text : theme.muted
-                            font.pixelSize: 14
+                            font.pixelSize: 15
                             font.weight: Font.DemiBold
                         }
                     }
@@ -170,7 +170,7 @@ SurfaceCard {
                                         : (backend.accountIdentityVerified
                                             ? theme.success
                                             : (backend.accountCustomLabel.length > 0 ? theme.warning : theme.muted))
-                                    font.pixelSize: 10
+                                    font.pixelSize: 12
                                     font.weight: Font.Medium
                                 }
                             }
@@ -198,7 +198,7 @@ SurfaceCard {
                                 return parts.length > 0 ? parts.join(" · ") : "Abonelik aktif"
                             }
                             color: theme.textSecondary
-                            font.pixelSize: 11
+                            font.pixelSize: 12
                         }
                     }
                     ColumnLayout {
@@ -218,7 +218,7 @@ SurfaceCard {
                                         : ((backend.providerHealthState === "connected_quota_limited" || backend.providerHealthState === "auth_pending")
                                             ? theme.warning
                                             : (backend.providerHealthState === "failed" ? theme.danger : theme.muted)))
-                                font.pixelSize: 11
+                                font.pixelSize: 12
                                 font.weight: Font.Medium
                             }
                             ActionButton {
@@ -362,18 +362,18 @@ SurfaceCard {
                                 objectName: "freeProviderLimitsText"
                                 Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                                 text: "Kullanım limitleri: " + (backend.freeProviderSummary.limits || "")
-                                color: theme.textSecondary; font.pixelSize: 11
+                                color: theme.textSecondary; font.pixelSize: 12
                             }
                             Text {
                                 objectName: "freeProviderTasksText"
                                 Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                                 text: "Uygun görevler: " + (backend.freeProviderSummary.suitable_tasks || "") + " " + (backend.freeProviderSummary.restricted_tasks || "")
-                                color: theme.textSecondary; font.pixelSize: 11
+                                color: theme.textSecondary; font.pixelSize: 12
                             }
                             Text {
                                 Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                                 text: (backend.freeProviderSummary.privacy || "") + " Anahtar: openrouter.ai/keys"
-                                color: theme.muted; font.pixelSize: 11
+                                color: theme.muted; font.pixelSize: 12
                             }
                             UiCheck {
                                 objectName: "freeQuotaSaverCheck"
@@ -704,7 +704,7 @@ SurfaceCard {
                     textFormat: Text.PlainText
                     text: backend.autoFallbackStatusText
                     color: theme.accent
-                    font.pixelSize: 11
+                    font.pixelSize: 12
                 }
                 ColumnLayout {
                     objectName: "autoFallbackOptions"
@@ -717,7 +717,7 @@ SurfaceCard {
                         textFormat: Text.PlainText
                         text: "Öncelik sırası (1–3 arası doğrudan seçin; çakışan öncelikler otomatik yer değiştirir. Kotası müsait ilk sağlayıcı seçilir; ücretli API, sırası ne olursa olsun ancak kullanılabilir aboneliklerin tamamı tükenince seçilir ve bir abonelik yenilenince bırakılır; değişiklik yapan işlemler tekrarlanmaz):"
                         color: theme.textSecondary
-                        font.pixelSize: 11
+                        font.pixelSize: 12
                         lineHeight: 1.3
                     }
                     Repeater {
@@ -785,9 +785,9 @@ SurfaceCard {
                 text: backend.accountLimitation
                 color: theme.subtle; font.pixelSize: theme.fontSmall; lineHeight: 1.3
             }
-            Text { Layout.fillWidth: true; text: "Durum: " + backend.status; wrapMode: Text.WordWrap; textFormat: Text.PlainText; color: theme.textSecondary; font.pixelSize: 11 }
-            Text { objectName: "modelDiagnostics"; Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText; text: backend.modelDiagnostics; color: theme.textSecondary; font.pixelSize: 11 }
-            Text { text: "Model değişimi yeni sohbet açar."; color: theme.muted; font.pixelSize: 11 }
+            Text { Layout.fillWidth: true; text: "Durum: " + backend.status; wrapMode: Text.WordWrap; textFormat: Text.PlainText; color: theme.textSecondary; font.pixelSize: 12 }
+            Text { objectName: "modelDiagnostics"; Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText; text: backend.modelDiagnostics; color: theme.textSecondary; font.pixelSize: 12 }
+            Text { text: "Model değişimi yeni sohbet açar."; color: theme.muted; font.pixelSize: 12 }
             Text { text: "OpenAI ses tanıma API · Abonelikten ayrı"; color: theme.textSecondary; font.pixelSize: 12 }
             SettingInput { id: sttKey; maximumLength: 512; objectName: "sttApiKeyInput"; Layout.fillWidth: true; echoMode: TextInput.Password; placeholderText: "OpenAI API anahtarı · ChatGPT aboneliğinden ayrıdır"; selectByMouse: true }
             Flow {
@@ -795,7 +795,7 @@ SurfaceCard {
                 ActionButton { text: "Anahtarı güvenli kaydet"; enabled: !backend.integrations.busy && sttKey.text.length > 0; onClicked: { backend.integrations.saveKey("openai-stt",sttKey.text); sttKey.clear() } }
                 ActionButton { text: "API anahtarını kaldır"; quiet: true; enabled: backend.integrations.sttConfigured && !backend.integrations.busy; onClicked: backend.integrations.clearKey("openai-stt") }
             }
-            Text { Layout.fillWidth: true; wrapMode: Text.Wrap; color: theme.muted; font.pixelSize: 11; text: backend.integrations.status + "\nÜcretli ses tanıma her kayıt için onay ister." }
+            Text { Layout.fillWidth: true; wrapMode: Text.Wrap; color: theme.muted; font.pixelSize: 12; text: backend.integrations.status + "\nÜcretli ses tanıma her kayıt için onay ister." }
         }
     }
 }

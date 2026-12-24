@@ -354,7 +354,7 @@ ApprovalCard {
         visible: !!backend.voice && backend.voice.active && backend.packages.canApprove
         text: "Sesli olarak onaylayabilir veya iptal edebilirsin."
         color: theme.muted
-        font.pixelSize: 11
+        font.pixelSize: 12
         wrapMode: Text.WordWrap
         textFormat: Text.PlainText
     }

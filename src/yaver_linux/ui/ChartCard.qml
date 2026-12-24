@@ -43,7 +43,7 @@ Rectangle {
                         text: card.title
                         textFormat: Text.PlainText
                         color: theme.text
-                        font.pixelSize: 14
+                        font.pixelSize: 15
                         font.weight: Font.DemiBold
                         wrapMode: Text.WordWrap
                     }
@@ -61,7 +61,7 @@ Rectangle {
                             textFormat: Text.PlainText
                             color: theme.text
                             font.family: "monospace"
-                            font.pixelSize: 10
+                            font.pixelSize: 12
                             font.weight: Font.Bold
                         }
                     }
@@ -72,7 +72,7 @@ Rectangle {
                     text: [card.subtitle, (card.chartData && card.chartData.asOf) ? ("Veri: " + String(card.chartData.asOf)) : ""].filter(Boolean).join(" · ")
                     textFormat: Text.PlainText
                     color: theme.muted
-                    font.pixelSize: 11
+                    font.pixelSize: 12
                     wrapMode: Text.WordWrap
                 }
             }
@@ -94,7 +94,7 @@ Rectangle {
                             : card.chartType === "progress" ? "Karşılaştırma" : "Sütun Grafik"
                     textFormat: Text.PlainText
                     color: theme.accentSoft
-                    font.pixelSize: 10
+                    font.pixelSize: 12
                     font.weight: Font.Medium
                 }
             }
@@ -127,7 +127,7 @@ Rectangle {
                     textFormat: Text.PlainText
                     color: theme.text
                     font.family: "monospace"
-                    font.pixelSize: 20
+                    font.pixelSize: 22
                     font.weight: Font.Bold
                 }
                 Rectangle {
@@ -150,7 +150,7 @@ Rectangle {
                         textFormat: Text.PlainText
                         color: card.changeDirection === "flat" ? theme.muted : card.financeColor
                         font.family: "monospace"
-                        font.pixelSize: 11
+                        font.pixelSize: 12
                         font.weight: Font.DemiBold
                     }
                 }
@@ -160,7 +160,7 @@ Rectangle {
                     text: (card.chartData && card.chartData.period) ? String(card.chartData.period) : ""
                     textFormat: Text.PlainText
                     color: theme.muted
-                    font.pixelSize: 11
+                    font.pixelSize: 12
                 }
             }
         }
@@ -217,7 +217,7 @@ Rectangle {
                         text: modelData.note || ""
                         textFormat: Text.PlainText
                         color: theme.subtle
-                        font.pixelSize: 10
+                        font.pixelSize: 12
                         wrapMode: Text.WordWrap
                     }
                 }
@@ -406,7 +406,7 @@ Rectangle {
                             textFormat: Text.PlainText
                             color: theme.muted
                             font.family: "monospace"
-                            font.pixelSize: 11
+                            font.pixelSize: 12
                         }
                     }
                 }

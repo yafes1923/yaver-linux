@@ -9,6 +9,8 @@ Button {
     property bool quiet: false
     property bool compact: false
     property bool selected: false
+    property bool tab: false       // a place to go, not something to press: a word with a light under it
+    property bool segment: false   // one of a few choices inside a shared track
     property string tone: ""
     property string hint: ""
     readonly property bool privileged: tone === "root"
@@ -66,19 +68,22 @@ Button {
                 color: !control.enabled ? SharedTheme.subtle
                     : control.destructiveTone ? SharedTheme.danger
                     : control.accentFill && !control.privileged ? SharedTheme.accentTextOn
+                    : (control.tab || control.segment) && !control.selected ? SharedTheme.muted
                     : control.primary
                         ? (SharedTheme.obsidian || control.privileged ? SharedTheme.text : SharedTheme.accentTextOn)
                         : SharedTheme.text
                 font.pixelSize: control.compact ? 12 : 13
-                font.weight: (control.primary || control.accentFill) ? Font.DemiBold : Font.Medium
+                font.weight: (control.primary || control.accentFill || (control.tab || control.segment) && control.selected) ? Font.DemiBold : Font.Medium
                 anchors.verticalCenter: parent.verticalCenter
             }
         }
     }
     background: Rectangle {
         radius: SharedTheme.radiusControl
-        color: !control.enabled
-            ? SharedTheme.buttonDisabled
+        color: control.segment ? (control.selected ? SharedTheme.controlFirm : control.hovered ? SharedTheme.controlSoft : "transparent")
+            : control.tab ? (control.hovered && !control.selected ? SharedTheme.controlSoft : "transparent")
+            : !control.enabled
+            ? SharedTheme.controlSoft
             : control.destructiveTone && control.primary
                 ? (control.hovered ? SharedTheme.dangerHover : SharedTheme.dangerBg)
                 : control.accentFill && !control.privileged
@@ -86,14 +91,14 @@ Button {
                     : control.selected ? SharedTheme.selectedBg
                     : control.primary
                         ? (SharedTheme.obsidian || control.privileged
-                            ? (control.down ? SharedTheme.inputBg : control.hovered ? SharedTheme.primaryHover : SharedTheme.raised)
+                            ? (control.down ? SharedTheme.controlSoft : control.hovered ? SharedTheme.controlHover : SharedTheme.controlFirm)
                             : (control.down ? Qt.darker(SharedTheme.accent, 1.15) : control.hovered ? SharedTheme.accentSoft : SharedTheme.accent))
                         : control.hovered
-                            ? SharedTheme.buttonHover
+                            ? SharedTheme.controlHover
                             : control.quiet
-                                ? "transparent"
-                                : SharedTheme.buttonBg
-        border.width: control.activeFocus ? 1.5 : 1
+                                ? SharedTheme.controlSoft
+                                : SharedTheme.controlFirm
+        border.width: control.activeFocus ? 1.5 : control.destructiveTone || control.privileged ? 1 : 0
         border.color: control.activeFocus ? (control.destructiveTone ? SharedTheme.danger : (control.accentFill ? SharedTheme.text : SharedTheme.accent))
             : control.destructiveTone ? SharedTheme.dangerBorder
             : control.accentFill && !control.privileged ? (control.enabled ? SharedTheme.accent : SharedTheme.border)
@@ -101,5 +106,10 @@ Button {
             : control.primary ? (SharedTheme.obsidian || control.privileged ? SharedTheme.borderStrong : "transparent")
             : (control.quiet ? SharedTheme.border : SharedTheme.borderStrong)
         Behavior on color { ColorAnimation { duration: SharedTheme.motion } }
+        Rectangle {
+            visible: control.tab && control.selected
+            anchors { bottom: parent.bottom; horizontalCenter: parent.horizontalCenter }
+            width: label.width; height: 2; radius: 1; color: SharedTheme.accent
+        }
     }
 }

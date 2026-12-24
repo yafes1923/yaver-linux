@@ -20,9 +20,9 @@ SurfaceCard {
                 objectName: "diskHeaderText"
                 Layout.fillWidth: true
                 text: (card.diskData.title || "Depolama") + " · " + (card.diskData.type || "Türü ölçülemiyor") + (card.diskData.model && card.diskData.model !== "Ölçülemiyor" ? " · " + card.diskData.model : "")
-                color: theme.text; font.pixelSize: 17; textFormat: Text.PlainText; elide: Text.ElideRight
+                color: theme.text; font.pixelSize: 18; textFormat: Text.PlainText; elide: Text.ElideRight
             }
-            Text { objectName: "diskPercent"; text: "%" + Number(card.diskData.percent || 0).toFixed(1); color: theme.accent; font.pixelSize: 20 }
+            Text { objectName: "diskPercent"; text: "%" + Number(card.diskData.percent || 0).toFixed(1); color: theme.accent; font.pixelSize: 22 }
         }
         UiProgress {
             objectName: "diskUsageProgress"
@@ -32,7 +32,7 @@ SurfaceCard {
         }
         Text {
             objectName: "diskCapacityText"
-            Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.textSecondary; font.pixelSize: 14
+            Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.textSecondary; font.pixelSize: 15
             text: "Toplam " + Number(card.diskData.totalGiB || 0).toFixed(1) + " GiB  ·  Kullanılan " + Number(card.diskData.usedGiB || 0).toFixed(1) + " GiB  ·  Boş " + Number(card.diskData.freeGiB || 0).toFixed(1) + " GiB"
         }
         ActionButton { objectName: "toggleDiskDetails"; text: card.expanded ? "Ayrıntıları gizle" : "Ayrıntıları göster"; quiet: true; implicitHeight: 30; onClicked: card.expanded = !card.expanded }

@@ -94,6 +94,6 @@ Item {
         text: root.emptyText
         textFormat: Text.PlainText
         color: theme.subtle
-        font.pixelSize: 11
+        font.pixelSize: 12
     }
 }

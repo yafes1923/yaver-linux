@@ -60,7 +60,7 @@ UiScrollView {
                             anchors.centerIn: parent
                             text: String((root.envSummary && root.envSummary.verification_badge_tr) || "6 Beceri Kategorisi")
                             color: parent.tc
-                            font.pixelSize: 11
+                            font.pixelSize: 12
                             font.weight: Font.DemiBold
                             textFormat: Text.PlainText
                         }
@@ -90,6 +90,7 @@ UiScrollView {
                     Repeater {
                         model: root.skillCategoryGroups
                         delegate: TabAction {
+                            chip: true
                             required property var modelData
                             objectName: "skillCat_" + String(modelData.category_key || "")
                             text: String(modelData.category_label_tr || "") + " (" + String((modelData.items || []).length) + ")"
@@ -136,7 +137,7 @@ UiScrollView {
                         Text {
                             text: String(skillGroupCard.groupItems.length) + " beceri"
                             color: theme.muted
-                            font.pixelSize: 11
+                            font.pixelSize: 12
                             textFormat: Text.PlainText
                         }
                     }

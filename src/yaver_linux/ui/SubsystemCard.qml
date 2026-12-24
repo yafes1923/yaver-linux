@@ -37,11 +37,11 @@ Rectangle {
             Layout.fillWidth: true
             spacing: 6
             Text { Layout.fillWidth: true; text: cardData.title || ""; color: theme.textSecondary; font.pixelSize: 13; elide: Text.ElideRight }
-            Text { Layout.fillWidth: true; text: cardData.headline || "—"; color: theme.text; font.pixelSize: 20; font.weight: Font.DemiBold; elide: Text.ElideRight }
+            Text { Layout.fillWidth: true; text: cardData.headline || "—"; color: theme.text; font.pixelSize: 22; font.weight: Font.DemiBold; elide: Text.ElideRight }
             Text { Layout.fillWidth: true; text: cardData.subtitle || ""; color: theme.muted; font.pixelSize: 12; elide: Text.ElideRight }
             RowLayout {
                 Rectangle { implicitWidth: 7; implicitHeight: 7; radius: 4; color: tile.stColor }
-                Text { text: cardData.status_tr || ""; color: tile.stColor; font.pixelSize: 11 }
+                Text { text: cardData.status_tr || ""; color: tile.stColor; font.pixelSize: 12 }
                 Item { Layout.fillWidth: true }
                 Text { text: "Ayrıntı ›"; color: theme.accent; font.pixelSize: 12 }
             }

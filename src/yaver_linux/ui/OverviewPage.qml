@@ -72,7 +72,7 @@ ColumnLayout {
                             Layout.alignment: Qt.AlignHCenter
                             text: "Yaver"
                             color: theme.accent
-                            font.pixelSize: 16
+                            font.pixelSize: 18
                             font.weight: Font.DemiBold
                         }
                         Text {
@@ -91,7 +91,7 @@ ColumnLayout {
                             color: backend.voice.state === "error" ? theme.danger : theme.textSecondary
                             horizontalAlignment: Text.AlignHCenter
                             wrapMode: Text.Wrap
-                            font.pixelSize: 11
+                            font.pixelSize: 12
                         }
 
                         // Compact status directly underneath Yaver identity (not pushed to bottom)
@@ -113,7 +113,7 @@ ColumnLayout {
                                 horizontalAlignment: Text.AlignHCenter
                                 textFormat: Text.PlainText
                                 elide: Text.ElideRight
-                                font.pixelSize: 11
+                                font.pixelSize: 12
                                 color: backend.authenticated && backend.modelWarning.length > 0 ? theme.danger : theme.textSecondary
                                 text: backend.providerBadgeText
                                 Accessible.name: text
@@ -125,7 +125,7 @@ ColumnLayout {
                                 horizontalAlignment: Text.AlignHCenter
                                 textFormat: Text.PlainText
                                 elide: Text.ElideRight
-                                font.pixelSize: 10
+                                font.pixelSize: 12
                                 color: theme.muted
                                 text: backend.selectedModelLabel
                                 Accessible.name: text
@@ -136,7 +136,7 @@ ColumnLayout {
                                 horizontalAlignment: Text.AlignHCenter
                                 textFormat: Text.PlainText
                                 elide: Text.ElideRight
-                                font.pixelSize: 10
+                                font.pixelSize: 12
                                 color: theme.subtle
                                 text: (backend.network.searchRoutingMode === "auto" ? "Arama: Otomatik" : "Arama: Manuel")
                                     + (backend.network.mainSearchProviderLabel ? " · " + backend.network.mainSearchProviderLabel : "")

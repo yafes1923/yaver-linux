@@ -82,7 +82,7 @@ SurfaceCard {
             ActionButton { text: "Yeni not"; onClicked: { editor.memoryId = ""; editor.text = "" } }
             ActionButton { objectName: "clearAllMemories"; text: "Bütün notları sil"; enabled: !backend.memory.busy && !backend.busy; onClicked: eraseAll.open() }
         }
-        Text { objectName: "historyHeader"; text: "Konuşma geçmişi (" + backend.memory.historyCount + " / " + backend.memory.maxConversations + (backend.memory.archivedHistoryCount > 0 ? " · " + backend.memory.archivedHistoryCount + " arşivde" : "") + ")"; color: theme.text; font.pixelSize: 17 }
+        Text { objectName: "historyHeader"; text: "Konuşma geçmişi (" + backend.memory.historyCount + " / " + backend.memory.maxConversations + (backend.memory.archivedHistoryCount > 0 ? " · " + backend.memory.archivedHistoryCount + " arşivde" : "") + ")"; color: theme.text; font.pixelSize: 18 }
         Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 12; text: "En fazla " + backend.memory.maxConversations + " konuşma saklanır; 51. konuşma kaydedildiğinde en eski konuşma silinmez, arşive alınır; arşivdekiler aramada bulunur ve açılabilir. Konuşma içindeki mesaj sayısı sınırlandırılmaz." }
         RowLayout {
             Layout.fillWidth: true

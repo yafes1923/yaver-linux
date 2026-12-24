@@ -80,7 +80,7 @@ SurfaceCard {
                 objectName: "issueShortTitle_" + (card.issue.key || "")
                 Layout.fillWidth: true
                 text: card.shortTitle
-                color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold
+                color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold
                 wrapMode: Text.WordWrap; textFormat: Text.PlainText
             }
             Rectangle {
@@ -102,7 +102,7 @@ SurfaceCard {
                     anchors.centerIn: parent
                     text: card.resolvedIssueVerificationLabel
                     color: root.verificationColor(card.resolvedIssueVerificationStatus)
-                    font.pixelSize: 11; font.weight: Font.DemiBold
+                    font.pixelSize: 12; font.weight: Font.DemiBold
                     textFormat: Text.PlainText
                 }
             }
@@ -123,7 +123,7 @@ SurfaceCard {
                         ? card.resolvedIssueSeverityLabel
                         : (card.issue.status_tr || card.resolvedIssueSeverityLabel)
                     color: card.toneInk
-                    font.pixelSize: 11; font.weight: Font.DemiBold
+                    font.pixelSize: 12; font.weight: Font.DemiBold
                     textFormat: Text.PlainText
                 }
             }
@@ -226,7 +226,7 @@ SurfaceCard {
             visible: card.issueActionFeedback.length > 0
             Layout.fillWidth: true
             text: card.issueActionFeedback
-            color: theme.success; font.pixelSize: 11
+            color: theme.success; font.pixelSize: 12
             wrapMode: Text.WordWrap; textFormat: Text.PlainText
         }
         ActionButton {
@@ -252,19 +252,19 @@ SurfaceCard {
                             : "")
                         + "İlk: " + (card.issue.first_seen_tr || "—") + " · Son: " + (card.issue.last_seen_tr || "—")
                         + (card.issue.occurrences > 1 ? " (" + card.issue.occurrences + " kez)" : "")
-                    color: theme.subtle; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                    color: theme.subtle; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                 }
                 Text {
                     Layout.fillWidth: true
                     visible: Boolean(card.issue.permission_scope_tr) && card.issue.status === "active"
                     text: "İzin kapsamı: " + String(card.issue.permission_scope_tr || "")
-                    color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                    color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                 }
                 TextEdit {
                     id: evTxt
                     Layout.fillWidth: true
                     readOnly: true; selectByMouse: true; wrapMode: TextEdit.Wrap
-                    color: theme.textSecondary; font.pixelSize: 11; font.family: "monospace"
+                    color: theme.textSecondary; font.pixelSize: 12; font.family: "monospace"
                     text: root.formatTechLines(
                         card.issue.technical_details,
                         String(card.issue.technical_details_tr || JSON.stringify(card.issue.evidence || {}, null, 2))

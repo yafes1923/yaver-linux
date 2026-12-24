@@ -49,7 +49,7 @@ Rectangle {
                     text: card.subtitle
                     textFormat: Text.PlainText
                     color: theme.muted
-                    font.pixelSize: 11
+                    font.pixelSize: 12
                     wrapMode: Text.WordWrap
                 }
             }
@@ -65,7 +65,7 @@ Rectangle {
                     text: card.items.length + " Haber"
                     textFormat: Text.PlainText
                     color: theme.textSecondary
-                    font.pixelSize: 10
+                    font.pixelSize: 12
                     font.weight: Font.Medium
                 }
             }
@@ -167,7 +167,7 @@ Rectangle {
                                         text: String(article.modelData.category || "")
                                         textFormat: Text.PlainText
                                         color: theme.accentSoft
-                                        font.pixelSize: 10
+                                        font.pixelSize: 12
                                         font.weight: Font.DemiBold
                                     }
                                 }
@@ -175,7 +175,7 @@ Rectangle {
                                     text: String(article.modelData.source || article.modelData.domain || "")
                                     textFormat: Text.PlainText
                                     color: theme.accentSoft
-                                    font.pixelSize: 11
+                                    font.pixelSize: 12
                                     font.weight: Font.Medium
                                     elide: Text.ElideRight
                                 }
@@ -184,7 +184,7 @@ Rectangle {
                                     text: "· " + String(article.modelData.published || "")
                                     textFormat: Text.PlainText
                                     color: theme.subtle
-                                    font.pixelSize: 10
+                                    font.pixelSize: 12
                                 }
                                 Item { Layout.fillWidth: true }
                             }
@@ -221,7 +221,7 @@ Rectangle {
                                     text: String(article.modelData.domain || "")
                                     textFormat: Text.PlainText
                                     color: theme.subtle
-                                    font.pixelSize: 10
+                                    font.pixelSize: 12
                                     elide: Text.ElideRight
                                 }
                                 ActionButton {

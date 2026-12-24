@@ -20,7 +20,7 @@ ColumnLayout {
                 Rectangle { width: 7; height: 7; radius: 4; anchors.verticalCenter: parent.verticalCenter; color: cardDetailDialog.ink }
                 Text {
                     text: String(cardDetailDialog.dataCard.status_tr || "—")
-                    color: cardDetailDialog.ink; font.pixelSize: 11; font.weight: Font.DemiBold; textFormat: Text.PlainText
+                    color: cardDetailDialog.ink; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText
                 }
             }
         }
@@ -80,11 +80,11 @@ ColumnLayout {
                                     Layout.fillWidth: true; spacing: 8
                                     LineIcon { width: 16; height: 16; kind: modelData.icon || "thermometer"; ink: tInk }
                                     Text { Layout.fillWidth: true; text: modelData.name || ""; color: theme.textSecondary; font.pixelSize: 12; font.weight: Font.Medium; textFormat: Text.PlainText }
-                                    Text { text: modelData.status_tr || ""; color: tInk; font.pixelSize: 11; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                                    Text { text: modelData.status_tr || ""; color: tInk; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText }
                                 }
                                 Text {
                                     text: modelData.value || "—"
-                                    color: theme.text; font.pixelSize: 24; font.weight: Font.DemiBold; textFormat: Text.PlainText
+                                    color: theme.text; font.pixelSize: 22; font.weight: Font.DemiBold; textFormat: Text.PlainText
                                 }
                             }
                         }
@@ -120,13 +120,13 @@ ColumnLayout {
                     ColumnLayout {
                         visible: (cardDetailDialog.viewData.history_cpu || []).length >= 2
                         Layout.fillWidth: true; spacing: 4
-                        Text { text: "İşlemci sıcaklık geçmişi (°C)"; color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
+                        Text { text: "İşlemci sıcaklık geçmişi (°C)"; color: theme.muted; font.pixelSize: 12; textFormat: Text.PlainText }
                         MetricSparkline { Layout.fillWidth: true; implicitHeight: 46; samples: cardDetailDialog.viewData.history_cpu || []; strokeColor: theme.accent }
                     }
                     ColumnLayout {
                         visible: (cardDetailDialog.viewData.history_gpu || []).length >= 2
                         Layout.fillWidth: true; spacing: 4
-                        Text { text: "GPU sıcaklık geçmişi (°C)"; color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
+                        Text { text: "GPU sıcaklık geçmişi (°C)"; color: theme.muted; font.pixelSize: 12; textFormat: Text.PlainText }
                         MetricSparkline { Layout.fillWidth: true; implicitHeight: 46; samples: cardDetailDialog.viewData.history_gpu || []; strokeColor: theme.info }
                     }
                 }
@@ -174,9 +174,9 @@ ColumnLayout {
                                 RowLayout {
                                     Layout.fillWidth: true
                                     Text { Layout.fillWidth: true; text: modelData.app || "Bilinmeyen uygulama"; color: theme.text; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText }
-                                    Text { text: (modelData.time_tr || "—") + " · " + (modelData.status_tr || "Aktif"); color: theme.warning; font.pixelSize: 11; textFormat: Text.PlainText }
+                                    Text { text: (modelData.time_tr || "—") + " · " + (modelData.status_tr || "Aktif"); color: theme.warning; font.pixelSize: 12; textFormat: Text.PlainText }
                                 }
-                                Text { Layout.fillWidth: true; text: modelData.reason || "Neden bilinmiyor"; color: theme.textSecondary; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                                Text { Layout.fillWidth: true; text: modelData.reason || "Neden bilinmiyor"; color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
                             }
                         }
                     }
@@ -191,9 +191,9 @@ ColumnLayout {
                         delegate: RowLayout {
                             required property var modelData
                             Layout.fillWidth: true; spacing: 8
-                            Text { text: "• " + (modelData.app || ""); color: theme.textSecondary; font.pixelSize: 11; font.weight: Font.Medium; textFormat: Text.PlainText }
-                            Text { Layout.fillWidth: true; text: modelData.reason || "Çözüldü"; color: theme.muted; font.pixelSize: 11; elide: Text.ElideRight; textFormat: Text.PlainText }
-                            Text { text: modelData.time_tr || ""; color: theme.subtle; font.pixelSize: 10; textFormat: Text.PlainText }
+                            Text { text: "• " + (modelData.app || ""); color: theme.textSecondary; font.pixelSize: 12; font.weight: Font.Medium; textFormat: Text.PlainText }
+                            Text { Layout.fillWidth: true; text: modelData.reason || "Çözüldü"; color: theme.muted; font.pixelSize: 12; elide: Text.ElideRight; textFormat: Text.PlainText }
+                            Text { text: modelData.time_tr || ""; color: theme.subtle; font.pixelSize: 12; textFormat: Text.PlainText }
                         }
                     }
                 }
@@ -216,7 +216,7 @@ ColumnLayout {
                         RowLayout {
                             Layout.fillWidth: true; spacing: 8
                             LineIcon { width: 18; height: 18; kind: "disk"; ink: cardDetailDialog.ink }
-                            Text { Layout.fillWidth: true; text: cardDetailDialog.viewData.disk_name || "Ana Disk"; color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold; elide: Text.ElideRight; textFormat: Text.PlainText }
+                            Text { Layout.fillWidth: true; text: cardDetailDialog.viewData.disk_name || "Ana Disk"; color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold; elide: Text.ElideRight; textFormat: Text.PlainText }
                             Text { text: cardDetailDialog.viewData.capacity_tr || ""; color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
                         }
                         // Single meaningful usage bar ONLY for disk fullness
@@ -292,10 +292,10 @@ ColumnLayout {
                                 RowLayout {
                                     spacing: 6
                                     LineIcon { width: 14; height: 14; kind: modelData.icon || "gauge"; ink: theme.accent }
-                                    Text { text: modelData.name || ""; color: theme.textSecondary; font.pixelSize: 11; font.weight: Font.Medium; textFormat: Text.PlainText }
+                                    Text { text: modelData.name || ""; color: theme.textSecondary; font.pixelSize: 12; font.weight: Font.Medium; textFormat: Text.PlainText }
                                 }
-                                Text { text: modelData.value || "—"; color: theme.text; font.pixelSize: 20; font.weight: Font.DemiBold; textFormat: Text.PlainText }
-                                Text { text: modelData.sub || ""; color: theme.muted; font.pixelSize: 10; elide: Text.ElideRight; Layout.fillWidth: true; textFormat: Text.PlainText }
+                                Text { text: modelData.value || "—"; color: theme.text; font.pixelSize: 22; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                                Text { text: modelData.sub || ""; color: theme.muted; font.pixelSize: 12; elide: Text.ElideRight; Layout.fillWidth: true; textFormat: Text.PlainText }
                             }
                         }
                     }
@@ -307,13 +307,13 @@ ColumnLayout {
                     ColumnLayout {
                         visible: (cardDetailDialog.viewData.history_cpu || []).length >= 2
                         Layout.fillWidth: true; spacing: 4
-                        Text { text: "İşlemci kullanım geçmişi (%)"; color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
+                        Text { text: "İşlemci kullanım geçmişi (%)"; color: theme.muted; font.pixelSize: 12; textFormat: Text.PlainText }
                         MetricSparkline { Layout.fillWidth: true; implicitHeight: 44; samples: cardDetailDialog.viewData.history_cpu || []; strokeColor: theme.accent }
                     }
                     ColumnLayout {
                         visible: (cardDetailDialog.viewData.history_ram || []).length >= 2
                         Layout.fillWidth: true; spacing: 4
-                        Text { text: "Bellek kullanım geçmişi (%)"; color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
+                        Text { text: "Bellek kullanım geçmişi (%)"; color: theme.muted; font.pixelSize: 12; textFormat: Text.PlainText }
                         MetricSparkline { Layout.fillWidth: true; implicitHeight: 44; samples: cardDetailDialog.viewData.history_ram || []; strokeColor: theme.info }
                     }
                 }
@@ -332,7 +332,7 @@ ColumnLayout {
                                 required property var modelData
                                 Layout.fillWidth: true; spacing: 8
                                 Text { Layout.fillWidth: true; text: modelData.name || ""; color: theme.textSecondary; font.pixelSize: 12; elide: Text.ElideRight; textFormat: Text.PlainText }
-                                Text { visible: Number(modelData.cpu_pct || 0) > 0; text: "CPU %" + Number(modelData.cpu_pct || 0).toFixed(1); color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
+                                Text { visible: Number(modelData.cpu_pct || 0) > 0; text: "CPU %" + Number(modelData.cpu_pct || 0).toFixed(1); color: theme.muted; font.pixelSize: 12; textFormat: Text.PlainText }
                                 Text { Layout.preferredWidth: 82; horizontalAlignment: Text.AlignRight; text: Number(modelData.ram_mib || 0).toFixed(0) + " MiB"; color: theme.text; font.pixelSize: 12; font.weight: Font.Medium; textFormat: Text.PlainText }
                             }
                         }
@@ -360,7 +360,7 @@ ColumnLayout {
                         Text {
                             Layout.fillWidth: true
                             text: "Parola kasalarınıza, sistem başlangıç dosyalarına ve isteğe bağlı anlık antivirüs açıksa yeni indirilen dosyalara erişimleri izler. Parola veya kişisel dosya içeriği asla okunmaz."
-                            color: theme.textSecondary; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                            color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                         }
                     }
                 }
@@ -381,13 +381,13 @@ ColumnLayout {
                                 ColumnLayout {
                                     Layout.fillWidth: true; spacing: 2
                                     Text { text: modelData.name || ""; color: theme.text; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText }
-                                    Text { Layout.fillWidth: true; text: modelData.note || ""; color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                                    Text { Layout.fillWidth: true; text: modelData.note || ""; color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
                                 }
                                 Rectangle {
                                     radius: 7; implicitHeight: 22; implicitWidth: rtPillTxt.implicitWidth + 14
                                     color: Qt.rgba(mInk.r, mInk.g, mInk.b, 0.13)
                                     border.width: 1; border.color: Qt.rgba(mInk.r, mInk.g, mInk.b, 0.35)
-                                    Text { id: rtPillTxt; anchors.centerIn: parent; text: modelData.status_tr || ""; color: mInk; font.pixelSize: 10; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                                    Text { id: rtPillTxt; anchors.centerIn: parent; text: modelData.status_tr || ""; color: mInk; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText }
                                 }
                             }
                         }
@@ -405,7 +405,7 @@ ColumnLayout {
                             ColumnLayout {
                                 id: rtCntCol; anchors { left: parent.left; right: parent.right; top: parent.top; margins: 9 }
                                 spacing: 3
-                                Text { text: modelData.label || ""; color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
+                                Text { text: modelData.label || ""; color: theme.muted; font.pixelSize: 12; textFormat: Text.PlainText }
                                 Text { text: modelData.value || "0"; color: theme.text; font.pixelSize: 18; font.weight: Font.DemiBold; textFormat: Text.PlainText }
                             }
                         }
@@ -436,13 +436,13 @@ ColumnLayout {
                                 Layout.fillWidth: true; spacing: 8
                                 LineIcon { width: 14; height: 14; kind: "lock"; ink: theme.success }
                                 Text { Layout.fillWidth: true; text: modelData.label_tr || modelData.tag || ""; color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
-                                Text { text: "İzleniyor"; color: theme.success; font.pixelSize: 11; textFormat: Text.PlainText }
+                                Text { text: "İzleniyor"; color: theme.success; font.pixelSize: 12; textFormat: Text.PlainText }
                             }
                         }
                         Text {
                             visible: (cardDetailDialog.viewData.vaults || []).length === 0
                             text: "KWallet, SSH, GnuPG ve sistem anahtarlığı dizinleri otomatik izlenir."
-                            color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                            color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                         }
                         Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: theme.borderSubtle }
                         Text {
@@ -456,13 +456,13 @@ ColumnLayout {
                                 Layout.fillWidth: true; spacing: 8
                                 LineIcon { width: 14; height: 14; kind: "globe"; ink: theme.info }
                                 Text { Layout.fillWidth: true; text: (modelData.label_tr || modelData.tag || "") + (modelData.profile ? " · " + modelData.profile : ""); color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
-                                Text { text: "İzleniyor"; color: theme.success; font.pixelSize: 11; textFormat: Text.PlainText }
+                                Text { text: "İzleniyor"; color: theme.success; font.pixelSize: 12; textFormat: Text.PlainText }
                             }
                         }
                         Text {
                             visible: (cardDetailDialog.viewData.browsers || []).length === 0
                             text: "Kurulu Brave, Firefox ve Chromium profilleri otomatik izlenir."
-                            color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                            color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                         }
                     }
                 }
@@ -473,8 +473,8 @@ ColumnLayout {
                     ColumnLayout {
                         id: privNoteCol; anchors { left: parent.left; right: parent.right; top: parent.top; margins: 9 }
                         spacing: 4
-                        Text { Layout.fillWidth: true; text: cardDetailDialog.viewData.monitoring_note || "Parola ve çerez içeriği hiçbir koşulda okunmaz; yalnızca hangi uygulamanın eriştiği izlenir."; color: theme.textSecondary; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
-                        Text { Layout.fillWidth: true; visible: Boolean(cardDetailDialog.viewData.identity_mode); text: cardDetailDialog.viewData.identity_mode || ""; color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                        Text { Layout.fillWidth: true; text: cardDetailDialog.viewData.monitoring_note || "Parola ve çerez içeriği hiçbir koşulda okunmaz; yalnızca hangi uygulamanın eriştiği izlenir."; color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                        Text { Layout.fillWidth: true; visible: Boolean(cardDetailDialog.viewData.identity_mode); text: cardDetailDialog.viewData.identity_mode || ""; color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
                     }
                 }
             }
@@ -492,7 +492,7 @@ ColumnLayout {
                         id: netIntroTxt
                         anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
                         text: "Yerel dinleyiciler bilgisayarınızın olağan çalışmasıdır ve tehdit sayılmaz. Kırmızı renk yalnızca doğrulanmış şüpheli bağlantılarda, amber renk ise incelenmesi gereken kayıtlarda kullanılır."
-                        color: theme.textSecondary; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                        color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                     }
                 }
 
@@ -505,7 +505,7 @@ ColumnLayout {
                         RowLayout {
                             Layout.fillWidth: true
                             Text { Layout.fillWidth: true; text: "Ağ bağlantıları ve açık portlar"; color: theme.text; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText }
-                            Text { text: "Toplam yerel dinleyici: " + Number(cardDetailDialog.viewData.total_listeners || 0); color: theme.muted; font.pixelSize: 11; textFormat: Text.PlainText }
+                            Text { text: "Toplam yerel dinleyici: " + Number(cardDetailDialog.viewData.total_listeners || 0); color: theme.muted; font.pixelSize: 12; textFormat: Text.PlainText }
                         }
                         Text {
                             visible: (cardDetailDialog.viewData.ports || []).length === 0
@@ -538,7 +538,7 @@ ColumnLayout {
                                             radius: 7; implicitHeight: 20; implicitWidth: pStTxt.implicitWidth + 10
                                             color: Qt.rgba(portCard.pInk.r, portCard.pInk.g, portCard.pInk.b, 0.14)
                                             border.width: 1; border.color: Qt.rgba(portCard.pInk.r, portCard.pInk.g, portCard.pInk.b, 0.38)
-                                            Text { id: pStTxt; anchors.centerIn: parent; text: root.tierLabel(portCard.pTier); color: portCard.pInk; font.pixelSize: 10; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                                            Text { id: pStTxt; anchors.centerIn: parent; text: root.tierLabel(portCard.pTier); color: portCard.pInk; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText }
                                         }
                                     }
                                     SimpleFindingBody {
@@ -557,7 +557,7 @@ ColumnLayout {
                                         visible: portCard.techOpen
                                         Layout.fillWidth: true
                                         text: "Port: " + String(modelData.port || "—") + " · Kapsam: " + String(modelData.scope || "—") + " · Uygulama: " + String(modelData.app || "—")
-                                        color: theme.muted; font.pixelSize: 11; font.family: "monospace"; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                        color: theme.muted; font.pixelSize: 12; font.family: "monospace"; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                                     }
                                 }
                             }
@@ -626,8 +626,8 @@ ColumnLayout {
                         ColumnLayout {
                             id: vTrkCol; anchors { left: parent.left; right: parent.right; top: parent.top; margins: 9 }
                             spacing: 3
-                            Text { text: "Denetlenen sistem paketi"; color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
-                            Text { text: cardDetailDialog.viewData.tracked_count !== null && cardDetailDialog.viewData.tracked_count !== undefined ? String(cardDetailDialog.viewData.tracked_count) : "Ölçülemedi"; color: theme.text; font.pixelSize: 19; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                            Text { text: "Denetlenen sistem paketi"; color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                            Text { text: cardDetailDialog.viewData.tracked_count !== null && cardDetailDialog.viewData.tracked_count !== undefined ? String(cardDetailDialog.viewData.tracked_count) : "Ölçülemedi"; color: theme.text; font.pixelSize: 18; font.weight: Font.DemiBold; textFormat: Text.PlainText }
                         }
                     }
                     Rectangle {
@@ -636,8 +636,8 @@ ColumnLayout {
                         ColumnLayout {
                             id: vUntCol; anchors { left: parent.left; right: parent.right; top: parent.top; margins: 9 }
                             spacing: 3
-                            Text { Layout.fillWidth: true; text: "Doğrulanamayan paket"; color: theme.muted; font.pixelSize: 11; elide: Text.ElideRight; textFormat: Text.PlainText }
-                            Text { text: cardDetailDialog.viewData.untracked_count !== null && cardDetailDialog.viewData.untracked_count !== undefined ? String(cardDetailDialog.viewData.untracked_count) : "—"; color: theme.textSecondary; font.pixelSize: 19; font.weight: Font.DemiBold; textFormat: Text.PlainText }
+                            Text { Layout.fillWidth: true; text: "Doğrulanamayan paket"; color: theme.muted; font.pixelSize: 12; elide: Text.ElideRight; textFormat: Text.PlainText }
+                            Text { text: cardDetailDialog.viewData.untracked_count !== null && cardDetailDialog.viewData.untracked_count !== undefined ? String(cardDetailDialog.viewData.untracked_count) : "—"; color: theme.textSecondary; font.pixelSize: 18; font.weight: Font.DemiBold; textFormat: Text.PlainText }
                         }
                     }
                     Rectangle {
@@ -647,18 +647,18 @@ ColumnLayout {
                         ColumnLayout {
                             id: vPyCol; anchors { left: parent.left; right: parent.right; top: parent.top; margins: 9 }
                             spacing: 3
-                            Text { text: "Python bağımlılıkları"; color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+                            Text { text: "Python bağımlılıkları"; color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
                             Text {
                                 objectName: "guardianPythonDepsSummaryValue"
                                 text: vulnSection.pyAffected > 0
                                     ? (vulnSection.pyAffected + " / " + vulnSection.pyTotal + " etkilendi")
                                     : (vulnSection.pyTotal + " / " + vulnSection.pyTotal + " temiz")
                                 color: vulnSection.pyAffected > 0 ? theme.warning : theme.success
-                                font.pixelSize: 17; font.weight: Font.DemiBold; textFormat: Text.PlainText
+                                font.pixelSize: 18; font.weight: Font.DemiBold; textFormat: Text.PlainText
                             }
                             Text {
                                 text: vulnSection.pyClean + " paket temiz"
-                                color: theme.success; font.pixelSize: 10; textFormat: Text.PlainText
+                                color: theme.success; font.pixelSize: 12; textFormat: Text.PlainText
                             }
                         }
                     }
@@ -765,7 +765,7 @@ ColumnLayout {
                     Text {
                         Layout.fillWidth: true
                         text: "Bu kayıtlar şu an bilgisayarınızda çalışmayan yedek çekirdeğe (ör. LTS) aittir; yalnızca açılışta bu çekirdeği seçerseniz etkili olur."
-                        color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                        color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                     }
                     Repeater {
                         model: vulnSection.standbyList
@@ -816,7 +816,7 @@ ColumnLayout {
                         Text {
                             Layout.fillWidth: true
                             text: cardDetailDialog.viewData.partial_note || ""
-                            color: theme.textSecondary; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                            color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                         }
                     }
                 }
@@ -841,8 +841,8 @@ ColumnLayout {
                                 readonly property color cTone: root.extStatusColor(modelData.status)
                                 Layout.fillWidth: true; spacing: 8
                                 Rectangle { width: 7; height: 7; radius: 4; color: cTone }
-                                Text { Layout.fillWidth: true; text: modelData.title_tr || ""; color: theme.textSecondary; font.pixelSize: 11; textFormat: Text.PlainText }
-                                Text { text: modelData.badge_tr || ""; color: cTone; font.pixelSize: 11; font.weight: Font.Medium; textFormat: Text.PlainText }
+                                Text { Layout.fillWidth: true; text: modelData.title_tr || ""; color: theme.textSecondary; font.pixelSize: 12; textFormat: Text.PlainText }
+                                Text { text: modelData.badge_tr || ""; color: cTone; font.pixelSize: 12; font.weight: Font.Medium; textFormat: Text.PlainText }
                             }
                         }
                     }
@@ -899,7 +899,7 @@ ColumnLayout {
                         delegate: RowLayout {
                             required property var modelData
                             Layout.fillWidth: true; spacing: 10
-                            Text { Layout.preferredWidth: 195; text: modelData.label || ""; color: theme.muted; font.pixelSize: 11; wrapMode: Text.Wrap; textFormat: Text.PlainText }
+                            Text { Layout.preferredWidth: 195; text: modelData.label || ""; color: theme.muted; font.pixelSize: 12; wrapMode: Text.Wrap; textFormat: Text.PlainText }
                             Text { Layout.fillWidth: true; text: modelData.value || ""; color: theme.text; font.pixelSize: 12; wrapMode: Text.Wrap; textFormat: Text.PlainText }
                         }
                     }
@@ -914,7 +914,7 @@ ColumnLayout {
                     id: invDlgTxt
                     anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
                     readOnly: true; selectByMouse: true; wrapMode: TextEdit.Wrap
-                    color: theme.textSecondary; font.pixelSize: 11
+                    color: theme.textSecondary; font.pixelSize: 12
                     text: String((backend.automation.guardianSecurityInvestigation || ({})).summary || "")
                 }
             }

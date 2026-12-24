@@ -656,7 +656,7 @@ Item {
                     Layout.fillWidth: true
                     visible: Boolean(root.lastRemediation.risk_tr)
                     text: "Etki: " + String(root.lastRemediation.risk_tr || "")
-                    color: theme.warning; font.pixelSize: 11; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                    color: theme.warning; font.pixelSize: 12; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                 }
                 Flow {
                     Layout.fillWidth: true
@@ -842,7 +842,7 @@ Item {
             Text {
                 Layout.fillWidth: true
                 wrapMode: Text.WordWrap; textFormat: Text.PlainText
-                color: theme.muted; font.pixelSize: 11
+                color: theme.muted; font.pixelSize: 12
                 text: root.pendingDeleteQuarantine
                     ? ("Özgün konum: " + (root.pendingDeleteQuarantine.original_path || "—"))
                     : ""

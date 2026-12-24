@@ -45,7 +45,7 @@ UiScrollView {
                 Text {
                     objectName: "guardianAntivirusRealtimeNote"
                     visible: root.scope === "security"
-                    Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 11
+                    Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 12
                     text: backend.automation.guardianAntivirusRealtimeEnabled
                         ? "Açık: Yeni indirilen dosyalar ve fidye yazılımı davranışı anlık taranır. Kapattığınızda ilgili tarama işçisi durur; parola, bütünlük, ağ ve sistem sağlığı izlemesi bağımsız sürer."
                         : "Kapalı: Antivirüs anlık tarama işçisi çalışmıyor (yeni kurulumda varsayılan kapalı). Parola kasaları, sistem bütünlüğü, ağ ve sistem sağlığı izlemesi bağımsız olarak devam eder."
@@ -59,7 +59,7 @@ UiScrollView {
                 }
                 Text {
                     visible: root.scope === "security"
-                    Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 11
+                    Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 12
                     text: String(root.daemonStatus.label_tr || "")
                 }
                 UiSwitch {
@@ -154,12 +154,12 @@ UiScrollView {
                         }
                     }
                     Text {
-                        Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 11
+                        Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 12
                         text: "Oyun veya yüksek işlemci/ekran kartı yükünde ağır taramalar otomatik ertelenir; sıcaklık yükseldiğinde yavaşlatılır. Değişmeyen temiz dosyalar yeni imzalar gelene kadar tekrar taranmaz."
                     }
                     Text {
                         visible: Boolean(scanSchedCard.defStatus && scanSchedCard.defStatus.reason_tr)
-                        Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.warning; font.pixelSize: 11
+                        Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.warning; font.pixelSize: 12
                         text: "Son erteleme: " + String(scanSchedCard.defStatus.mode_tr || "Tarama") + " — " + String(scanSchedCard.defStatus.reason_tr || "")
                             + (scanSchedCard.defStatus.at_tr ? " (" + scanSchedCard.defStatus.at_tr + ")" : "")
                     }
@@ -175,7 +175,7 @@ UiScrollView {
                         color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold
                     }
                     Text {
-                        Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.textSecondary; font.pixelSize: 11
+                        Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.textSecondary; font.pixelSize: 12
                         text: (parent.acc.label_tr || "") + "\nParola kasalarını ve /etc/shadow dosyasını hangi uygulamanın açtığını gösterir. "
                             + "Dosya içeriklerini okumaz, hiçbir şeyi engellemez. Kurulum Polkit onayı ister."
                     }
@@ -201,7 +201,7 @@ UiScrollView {
                         visible: Boolean(parent.acc.technical_detail)
                         wrapMode: Text.WordWrap
                         color: theme.subtle
-                        font.pixelSize: 11
+                        font.pixelSize: 12
                         font.family: "monospace"
                         textFormat: Text.PlainText
                         text: String(parent.acc.technical_detail || "")
@@ -236,7 +236,7 @@ UiScrollView {
                         onToggled: backend.automation.setGuardianEngineAutoUpdate(checked)
                     }
                     Text {
-                        Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 11
+                        Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 12
                         text: "Her güncelleme önce test edilir; sorun çıkarsa önceki sürüme dönülür."
                     }
                     Flow {
@@ -257,7 +257,7 @@ UiScrollView {
                         color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold
                     }
                     Text {
-                        Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.textSecondary; font.pixelSize: 11
+                        Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.textSecondary; font.pixelSize: 12
                         readonly property var acFeed: (root.feedState.feeds && root.feedState.feeds.abuse_ch) ? root.feedState.feeds.abuse_ch : ({})
                         readonly property var acSrc: acFeed.sources || ({})
                         text: (root.feedState.abuse_ch_key_configured
@@ -301,7 +301,7 @@ UiScrollView {
                     text: root.scope === "security"
                         ? "Yenileme sıklığı: Sistem sağlığı 5 dk · SSD kontrolü günde bir · Tehdit veritabanı 4 saatte bir · Hızlı tarama günlük · Tam tarama haftalık · Gerçek zamanlı olaylar anında algılanır."
                         : "Yenileme sıklığı: Sayfa açıkken canlı değerler 3 sn · Sistem sağlığı taraması 5 dk · Ayrıntılı SSD SMART kontrolü günde bir · Kritik olaylar anında."
-                    color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap
+                    color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap
                 }
             }
         }
@@ -312,7 +312,7 @@ UiScrollView {
             visible: root.scope === "health"
             spacing: 12
 
-            Text { text: "Yerleşik donanım eşikleri"; color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold }
+            Text { text: "Yerleşik donanım eşikleri"; color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold }
             SurfaceCard {
                 Layout.fillWidth: true
                 implicitHeight: thrFlow.implicitHeight + 24
@@ -349,32 +349,32 @@ UiScrollView {
                         spacing: 8
                         ColumnLayout {
                             spacing: 3
-                            Text { text: "Ölçüm"; color: theme.muted; font.pixelSize: 11 }
+                            Text { text: "Ölçüm"; color: theme.muted; font.pixelSize: 12 }
                             UiCombo { label: "Ölçüm"; id: nrMetric; objectName: "newRuleMetric"; implicitWidth: 220; model: (backend.automation.guardianRuleMetrics || []).map(function(m) { return m.label + " (" + m.unit + ")" }) }
                         }
                         ColumnLayout {
                             spacing: 3
-                            Text { text: "Koşul"; color: theme.muted; font.pixelSize: 11 }
+                            Text { text: "Koşul"; color: theme.muted; font.pixelSize: 12 }
                             UiCombo { label: "Koşul"; id: nrOp; implicitWidth: 80; model: root.ops }
                         }
                         ColumnLayout {
                             spacing: 3
-                            Text { text: "Eşik"; color: theme.muted; font.pixelSize: 11 }
+                            Text { text: "Eşik"; color: theme.muted; font.pixelSize: 12 }
                             SettingInput { id: nrThr; objectName: "newRuleThreshold"; implicitWidth: 90; placeholderText: "ör. 90" }
                         }
                         ColumnLayout {
                             spacing: 3
-                            Text { text: "Kesintisiz süre (sn)"; color: theme.muted; font.pixelSize: 11 }
+                            Text { text: "Kesintisiz süre (sn)"; color: theme.muted; font.pixelSize: 12 }
                             SettingInput { id: nrSust; objectName: "newRuleSustain"; implicitWidth: 130; placeholderText: "0 = hemen"; text: "300" }
                         }
                         ColumnLayout {
                             spacing: 3
-                            Text { text: "Önem"; color: theme.muted; font.pixelSize: 11 }
+                            Text { text: "Önem"; color: theme.muted; font.pixelSize: 12 }
                             UiCombo { label: "Önem"; id: nrSev; implicitWidth: 120; model: root.severities.map(function(s) { return s.label }); currentIndex: 1 }
                         }
                         ColumnLayout {
                             spacing: 3
-                            Text { text: " "; font.pixelSize: 11 }
+                            Text { text: " "; font.pixelSize: 12 }
                             ActionButton {
                                 objectName: "createRuleButton"
                                 text: "Kuralı ekle"
@@ -395,7 +395,7 @@ UiScrollView {
                 }
             }
 
-            Text { text: "Özel kurallar (" + backend.automation.guardianCustomRules.length + ")"; color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold }
+            Text { text: "Özel kurallar (" + backend.automation.guardianCustomRules.length + ")"; color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold }
             EmptyState {
                 Layout.fillWidth: true
                 visible: backend.automation.guardianCustomRules.length === 0
@@ -434,7 +434,7 @@ UiScrollView {
                                     text: (modelData.metric_label_tr || modelData.metric) + " " + (modelData.op || ">=") + " " + modelData.threshold + (modelData.unit || "")
                                         + ((modelData.sustained_seconds || 0) > 0 ? " · " + root.minutes(modelData.sustained_seconds) + " boyunca" : " · anında")
                                         + " · " + ({critical: "Kritik", high: "Yüksek", medium: "Orta", low: "Düşük"}[modelData.severity] || "Yüksek")
-                                    color: theme.textSecondary; font.pixelSize: 11; wrapMode: Text.WordWrap
+                                    color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap
                                 }
                             }
                             ActionButton { compact: true; quiet: true; text: ruleCard.editing ? "Vazgeç" : "Düzenle"; onClicked: root.editingRuleId = ruleCard.editing ? "" : modelData.id }
