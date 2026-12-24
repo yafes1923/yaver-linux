@@ -436,7 +436,7 @@ class LearningCenterBridge(QObject):
         ]
         recent = sorted(
             [l for l in all_lessons_presented if l.get("status") == "active"],
-            key=lambda lesson: lesson.get("updated_at", 0),
+            key=lambda lesson: lesson.get("created_at") or lesson.get("updated_at") or 0,
             reverse=True,
         )
         self._recent_lessons = recent[:3]

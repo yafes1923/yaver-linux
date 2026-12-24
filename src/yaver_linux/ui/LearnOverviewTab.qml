@@ -717,7 +717,7 @@ UiScrollView {
                             spacing: 4
                             Text {
                                 Layout.fillWidth: true
-                                text: String(modelData.what_learned_tr || modelData.title_tr || modelData.display_title_tr || modelData.summary_tr || modelData)
+                                text: String(modelData.title_tr || modelData.display_title_tr || modelData.summary_tr || "")
                                 color: theme.text
                                 font.pixelSize: 13
                                 font.weight: Font.DemiBold
@@ -725,12 +725,21 @@ UiScrollView {
                                 textFormat: Text.PlainText
                             }
                             Text {
-                                visible: Boolean(modelData.how_used_tr || modelData.detail_tr)
+                                objectName: "recentHighlightContent"
+                                visible: text.length > 0
                                 Layout.fillWidth: true
-                                text: String(modelData.how_used_tr || modelData.detail_tr || "")
+                                text: String(modelData.plain_what_learned_tr || modelData.what_learned_tr || "")
                                 color: theme.textSecondary
                                 font.pixelSize: 12
                                 wrapMode: Text.WordWrap
+                                textFormat: Text.PlainText
+                            }
+                            Text {
+                                visible: Boolean(modelData.learned_at_tr)
+                                Layout.fillWidth: true
+                                text: "Öğrenildi: " + String(modelData.learned_at_tr || "")
+                                color: theme.muted
+                                font.pixelSize: 12
                                 textFormat: Text.PlainText
                             }
                         }

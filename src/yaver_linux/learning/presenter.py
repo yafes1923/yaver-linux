@@ -531,6 +531,7 @@ def present_lesson(
         "how_used_tr": how_used,
         "quarantine_reason_plain_tr": q_reason_plain,
         "updated_tr": fmt_ts_tr(les.get("updated_at")),
+        "learned_at_tr": fmt_ts_tr(les.get("created_at") or les.get("updated_at")),
         "provider_tr": provider_tr(les.get("provider_origin", "")),
         "decay_pct": decay_pct,
         "episode_usage_count": ep_uses,
@@ -1289,7 +1290,8 @@ def build_learning_trend_summary(
         if is_useful:
             useful_lessons.append(les)
 
-    useful_lessons.sort(key=lambda x: float(x.get("updated_at") or x.get("created_at") or 0.0), reverse=True)
+    # "Son öğrenilen" follows the day a lesson was learned: use and maintenance touch updated_at and would keep the same few on top.
+    useful_lessons.sort(key=lambda x: float(x.get("created_at") or x.get("updated_at") or 0.0), reverse=True)
     highlights = [
         {
             "id": str(l.get("id") or ""),
@@ -1300,6 +1302,7 @@ def build_learning_trend_summary(
             "protection_tier": str(l.get("protection_tier") or "cleanable"),
             "protection_label_tr": str(l.get("protection_label_tr") or "Temizlenebilir"),
             "updated_tr": str(l.get("updated_tr") or "—"),
+            "learned_at_tr": fmt_ts_tr(l.get("created_at") or l.get("updated_at")),
         }
         for l in useful_lessons[:4]
     ]
