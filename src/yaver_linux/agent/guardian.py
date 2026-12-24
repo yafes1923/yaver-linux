@@ -1481,8 +1481,45 @@ def read_persistence_and_integrity_metadata() -> dict[str, Any]:
     }
 
 
+def _version_part_order(a: str, b: str) -> int:
+    """pacman's own ordering of one version part: numbers by value, letters before numbers, "1.0rc" before "1.0"."""
+    while a and b:
+        gap_a, gap_b = (len(x) - len(x.lstrip("".join({c for c in x if not c.isalnum()}))) for x in (a, b))
+        a, b = a[gap_a:], b[gap_b:]
+        if not a or not b:
+            break
+        if gap_a != gap_b:
+            return -1 if gap_a < gap_b else 1
+        pattern = r"[0-9]+" if a[0].isdigit() else r"[^\W\d_]+"
+        run_a, run_b = re.match(pattern, a), re.match(pattern, b)
+        if run_a is None or run_b is None:  # one is a number, the other a word
+            return 1 if a[0].isdigit() else -1
+        key_a, key_b = run_a[0], run_b[0]
+        if a[0].isdigit():
+            key_a, key_b = int(key_a), int(key_b)
+        if key_a != key_b:
+            return -1 if key_a < key_b else 1
+        a, b = a[run_a.end():], b[run_b.end():]
+    if not a and not b:
+        return 0
+    return -1 if (not a and not b[0].isalpha()) or a[:1].isalpha() else 1
+
+
+def _vercmp_plain(v1: str, v2: str) -> int:
+    """`vercmp` without pacman. Comparing the texts called 8.9 newer than 8.10, so an affected package looked unaffected."""
+    def split(v: str) -> tuple[str, str, str]:
+        epoch, colon, rest = v.partition(":")
+        if not colon or not epoch.isdigit():
+            epoch, rest = "0", v
+        name, _dash, release = rest.rpartition("-")
+        return (epoch, name, release) if name else (epoch, rest, "")
+    (epoch1, ver1, rel1), (epoch2, ver2, rel2) = split(v1.strip()), split(v2.strip())
+    return (_version_part_order(epoch1, epoch2) or _version_part_order(ver1, ver2)
+            or (_version_part_order(rel1, rel2) if rel1 and rel2 else 0))
+
+
 def _vercmp(v1: str, v2: str) -> int:
-    """Exact Arch Linux version comparison via `/usr/bin/vercmp` (fallback to tuple compare)."""
+    """Exact Arch Linux version comparison via `/usr/bin/vercmp`, or the same rules in Python where it is missing or fails."""
     if shutil.which("vercmp"):
         try:
             r = subprocess.run(["vercmp", str(v1), str(v2)], capture_output=True, text=True, timeout=2.0, check=False)
@@ -1490,7 +1527,7 @@ def _vercmp(v1: str, v2: str) -> int:
                 return int(r.stdout.strip())
         except Exception:
             pass
-    return -1 if str(v1) < str(v2) else (1 if str(v1) > str(v2) else 0)
+    return _vercmp_plain(str(v1), str(v2))
 
 
 _ARCH_VULN_MEM_CACHE: dict[tuple[str, int, int], tuple[float, dict[str, Any]]] = {}
