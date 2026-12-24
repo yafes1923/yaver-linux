@@ -234,6 +234,11 @@ class TaskAuthorizationStore:
                     provider_origin TEXT NOT NULL DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS idx_task_scopes_conv ON task_scopes(conversation_id, created_at DESC);
+                CREATE TABLE IF NOT EXISTS owner_words (
+                    conversation_id TEXT PRIMARY KEY,
+                    updated_at REAL NOT NULL,
+                    words_json TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS authorization_audit (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     recorded_at TEXT NOT NULL,
@@ -294,6 +299,30 @@ class TaskAuthorizationStore:
                 "(SELECT scope_id FROM task_scopes ORDER BY created_at DESC LIMIT ?)",
                 (MAX_SCOPES_RETAINED,),
             )
+            conn.commit()
+
+    def save_words(self, conversation_id: str, words: str) -> None:
+        """What the owner asked, forbade and refused in this chat: a ban must outlive a restart."""
+        if self.path is None:
+            return
+        with self._lock, closing(self._connect()) as conn:
+            conn.execute("INSERT OR REPLACE INTO owner_words VALUES (?, ?, ?)", (conversation_id, time.time(), words))
+            conn.execute("DELETE FROM owner_words WHERE conversation_id NOT IN (SELECT conversation_id FROM owner_words ORDER BY updated_at DESC LIMIT ?)",
+                         (MAX_SCOPES_RETAINED,))
+            conn.commit()
+
+    def load_words(self, conversation_id: str) -> str:
+        if self.path is None:
+            return ""
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute("SELECT words_json FROM owner_words WHERE conversation_id = ?", (conversation_id,)).fetchone()
+        return str(row[0]) if row else ""
+
+    def delete_words(self, conversation_id: str) -> None:
+        if self.path is None:
+            return
+        with self._lock, closing(self._connect()) as conn:
+            conn.execute("DELETE FROM owner_words WHERE ? IN ('', conversation_id)", (conversation_id,))
             conn.commit()
 
     def load_latest_scope(self, conversation_id: str) -> TaskAuthorizationScope | None:
@@ -742,7 +771,7 @@ class AuthorizationEngine:
         self._last_user_instruction_by_conversation: dict[str, str] = {}
         self._approved_transfers: dict[str, set[tuple[str, str]]] = {}
         from .owner_bans import Memory
-        self.owner = Memory()
+        self.owner = Memory(self.store)
         self.automation_steps: Callable[[str], list[dict[str, Any]]] | None = None
         self.mandatory_update_active_fn: Callable[[], bool] | None = None
 
@@ -915,7 +944,7 @@ class AuthorizationEngine:
                   spec: Any = None, seen: dict[str, Any] | None = None, only_hard: bool = False) -> tuple[str, str]:
         """Does the owner's own word stand against this call? Asked for the decision and once more right before the call runs:
         a ban written while the card was waiting still counts."""
-        from .owner_bans import HARD, calls_of
+        from .owner_bans import HARD, Call, calls_of
 
         if spec is not None and getattr(spec, "read_only", False):
             return "", ""
@@ -925,9 +954,9 @@ class AuthorizationEngine:
         if capability == "automation.control_task" and str(p.get("action") or "") in ("run_now", "retry", "resume") and callable(self.automation_steps):
             try:
                 steps = self.automation_steps(str(p.get("task_id") or ""))
+                calls += calls_of("desktop.run_batch", {"steps": steps})
             except Exception:
-                steps = []
-            calls += calls_of("desktop.run_batch", {"steps": steps})
+                calls.append(Call("system", sure=False))  # what it does is not known: with a ban in force the owner is asked
         with self._lock:
             scope = self._scopes_by_conversation.get(cid)
             state, why = self.owner.judge(cid, capability, p, instruction="" if is_continuation_instruction(instruction) else instruction,
@@ -938,6 +967,12 @@ class AuthorizationEngine:
         """The owner pressed "Reddet": the same change is not made by another tool either."""
         with self._lock:
             self.owner.refuse(str(conversation_id or "").strip(), capability, params)
+
+    def forget_chat(self, conversation_id: str) -> None:
+        """The owner deleted this chat, or all of them (""): the sentences kept for it go as well."""
+        with self._lock:
+            self.owner.forget(str(conversation_id or "").strip())
+            self.store.delete_words(str(conversation_id or "").strip())
 
     def active_scope(self, conversation_id: str, *, mode: Mode) -> TaskAuthorizationScope | None:
         """Aktif, süresi dolmamış ve iptal edilmemiş görev yetkisini bellekte veya SQLite'tan döndürür."""

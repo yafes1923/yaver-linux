@@ -6,7 +6,9 @@ asks and forbids, or nobody can tell what "dokunma" was about, the owner is aske
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+import hashlib
+import json
 import re
 from typing import Any, Iterable
 
@@ -34,6 +36,7 @@ class Call:
     domain: str
     kind: str = "any"  # on | off | restart | install | remove | update | any
     targets: tuple[str, ...] = ()
+    sure: bool = True  # False: it may well be this change; against a ban the owner is asked then, instead of a refusal
 
 
 _SERVICE_KIND = {"start": "on", "enable": "on", "stop": "off", "disable": "off", "restart": "restart", "reload": "restart"}
@@ -45,11 +48,40 @@ _PACKAGE_KIND = {
 }
 _NO_TARGET = frozenset("service timer socket target system user daemon manager local org kde www com desktop net session settings".split())
 _SYSTEM_COMMAND_RE = re.compile(
-    r"\b(?:(?P<service>systemctl|service|loginctl|rc-service)|(?P<power>powerprofilesctl|cpupower|tuned-adm|x86_energy_perf_policy)|"
-    r"(?P<packages>pacman|yay|paru|apt|apt-get|dnf|zypper|flatpak|snap|dpkg|rpm)|(?P<kernel>sysctl|modprobe|udevadm)|"
-    r"(?P<rights>chmod|chown|setfacl))\b")
+    r"\b(?:(?P<service>systemctl|service|loginctl|rc-service)|(?P<power>powerprofilesctl|cpupower|tuned-adm|x86_energy_perf_policy|ryzenadj|tlp)|"
+    r"(?P<packages>pacman|pamac|yay|paru|apt|apt-get|dnf|zypper|flatpak|snap|dpkg|rpm|makepkg|(?:pip3?|pipx|npm|cargo|gem)\s+(?:-\S+\s+)*(?:install|uninstall|i|update|remove)\b)|"
+    r"(?P<kernel>sysctl|modprobe|insmod|rmmod|udevadm|mkinitcpio|grub-mkconfig|update-grub|(?:tee|>)\s*(?:-a\s+)?/(?:proc/)?sys/)|"
+    r"(?P<rights>chmod|chown|chattr|setfacl|usermod)|"
+    r"(?P<desktop>kwriteconfig\d?|plasma-apply-\w+|lookandfeeltool|gsettings\s+(?:set|reset)|dconf\s+(?:write|reset|load))|"
+    r"(?P<bus>busctl|dbus-send|gdbus|qdbus\d?)|(?P<stops>p?kill|killall))(?![\w-])")
+# The same programs only telling something: "systemctl status bluetooth" is what the owner may have asked for.
+_ONLY_TELLS_RE = re.compile(
+    r"systemctl(?:\s+--?\S+)*\s+(?:status|show|cat|list-\S+|is-\S+)\b|loginctl(?:\s+(?:list-\S+|show-\S+|\S*status))?\s*(?:$|[\n;|&])|"
+    r"powerprofilesctl(?:\s+(?:get|list))?\s*(?:$|[\n;|&])|cpupower\s+\S*info\b|(?:pacman|yay|paru)\s+-(?:q\w*|s[si]+)\b|"
+    r"flatpak\s+(?:list|info|search|remotes)\b|(?:apt|dnf|zypper|pamac|snap)\s+(?:list|search|info|show)\b|sysctl\s+(?:-a|-n\s+\S+|[\w.]+)\s*(?:$|[\n;|&])|"
+    r"udevadm\s+(?:info|monitor)\b|(?:busctl|qdbus\d?)(?:\s+--?\S+)*\s+(?:list|tree|introspect|status|get-property)\b")
+_LINE_HEAD_RE = re.compile(r"(?:^|\n|&&|;)\s*(?:\$\s*)?(?:(?:sudo|run0|pkexec|doas)\s+(?:-\S+\s+)*)?$")
+_RUNNER_RE = re.compile(r"krunner")
 _TERMINAL_RE = re.compile(r"konsole|yakuake|kitty|alacritty|\bfoot\b|wezterm|ghostty|terminal|kgx|xterm|tilix|ucbirim")
 _UNIT_FILE_RE = re.compile(r"/systemd/|\.(?:service|timer|socket|mount)$")
+# Buttons that say what they do but not to what: "Yükle" in a store, "Performans" in the battery panel.
+_INSTALLS_RE = re.compile(r"(?:simdi\s+|hemen\s+|yine\s+de\s+)?(?:(?P<install>kur|yukle|indir\s+ve\s+kur|install|get)|(?P<remove>kaldir|uninstall|remove)|"
+                          r"(?P<update>(?:tumunu\s+|hepsini\s+)?guncelle|(?:update|upgrade)(?:\s+all)?))(?:\s+now)?")
+_POWER_LABEL_RE = re.compile(r"(?:high\s+|yuksek\s+)?performan(?:ce|s)|(?:power|battery)\s+sav\w+|balanced|dengeli|(?:guc\s+)?tasarruf\w*")
+_STORE_RE = re.compile(r"discover|pamac|octopi|bauh|synaptic|software|yazilim|muon|apper")
+_PANEL_RE = re.compile(r"plasmashell|plasma|systemsettings|powerdevil|tuned|corectrl")
+# Settings kept in a file: writing it is the same change as pressing the button.
+_SETTINGS_FILES = (
+    ("power", True, re.compile(r"powerdevil|power-?profiles|/tlp|/tuned")),
+    ("desktop", True, re.compile(r"/\.config/(?:kwin\w*|kdeglobals|plasma[\w.-]*|kglobalshortcutsrc|kcminputrc|kscreen\w*|ksplashrc|gtk-\d[^/]*/)|"
+                                 r"/\.local/share/(?:plasma|kwin|color-schemes|aurorae|icons|wallpapers)/")),
+    ("service", False, re.compile(r"/autostart/")),
+    ("system", False, re.compile(r"/environment\.d/|/\.(?:bashrc|bash_profile|profile|zshrc|zprofile|xprofile|pam_environment)$|/config\.fish$")),
+)
+_PATH_KEYS = ("path", "destination", "destination_dir", "output_path", "save_path", "source", "source_path", "archive_path", "paths", "sources")
+_UNDOES = {"svc": ("service",), "cfg": ("service", "kernel"), "sys": ("kernel",), "prm": ("rights",), "pwr": ("power",)}
+_PREVIEWS = frozenset({"admin.manage_service", "admin.apply_dropin", "admin.set_sysctl", "admin.set_permissions", "packages.update_user_release",
+                       "packages.prepare_system_update", "packages.prepare_install"})
 _BUTTON_RE = re.compile(r"\b(?:uygula|kaydet|apply|save)\b")
 _DELETES_RE = re.compile(r"\b(?:sil|kaldir|temizle|bosalt|delete|remove|erase|empty|uninstall)\b")
 _PRESSES = frozenset({"desktop.click", "desktop.perform_action", "desktop.press_key", "browser.click_element", "desktop.drag", "desktop.set_value"})
@@ -74,13 +106,39 @@ def _label_kind(words: str) -> str:
     return found or next((kind for verb, kind in _ENGLISH_KIND.items() if re.search(rf"\b{verb}", words)), "any")
 
 
+def _typed(text: str, app: str) -> list[Call]:
+    """The changes a written command makes. The model names the window, so a command counts in any program: where it is no terminal
+    it may be a note as well, and the owner decides."""
+    runs = not app or bool(_TERMINAL_RE.search(app) or _RUNNER_RE.search(app))
+    out: list[Call] = []
+    for m in _SYSTEM_COMMAND_RE.finditer(text):
+        if _ONLY_TELLS_RE.match(text, m.start()) or not runs and not _LINE_HEAD_RE.search(text[:m.start()]):
+            continue
+        rest = re.split(r"[\n;|&]", text[m.end():])[0][:120]
+        targets, kind = _names(rest), next((k for verb, k in _SERVICE_KIND.items() if re.search(rf"\b{verb}\b", rest)), "any")
+        if m.lastgroup == "bus":
+            domain = "service" if "systemd1" in rest else "power" if re.search(r"power", rest) else "system"
+            out.append(Call(domain, "any", targets, runs and domain != "system"))
+        elif m.lastgroup == "stops":
+            out += [Call("app", "off", targets, runs), Call("service", "off", targets, False)]
+        else:
+            out.append(Call(m.lastgroup or "system", kind if m.lastgroup == "service" else "any", targets, runs))
+    return out
+
+
+def _settings_files(p: dict[str, Any]) -> list[Call]:
+    paths = [str(v) for key in _PATH_KEYS for v in (p[key] if isinstance(p.get(key), (list, tuple)) else [p.get(key)]) if v]
+    out = [Call("service", targets=_names(path.rsplit("/", 1)[-1])) for path in paths if _UNIT_FILE_RE.search(fold(path))]
+    return out + [Call(domain, "any", _names(path.rsplit("/", 1)[-1]), sure) for path in paths for domain, sure, rule in _SETTINGS_FILES if rule.search(fold(path))]
+
+
 def calls_of(capability: str, params: dict[str, Any] | None, seen: dict[str, Any] | None = None, *, depth: int = 0) -> list[Call]:
     """The system changes in one tool call; [] for a call that makes none (a preview, a file, a plain click)."""
     from ..safety_constitution import equivalent_desktop_action
 
     raw = params if isinstance(params, dict) else {}
     cap, p = equivalent_desktop_action(str(capability or ""), raw)
-    if raw.get("preview_only") is True or raw.get("check_only") is True:
+    if cap in _PREVIEWS and (raw.get("preview_only") is True or raw.get("check_only") is True):
         return []
     if cap in ("admin.manage_service", "system.service_lifecycle"):
         return [Call("service", _SERVICE_KIND.get(str(p.get("action") or "").lower(), "any"), _names(p.get("unit")))]
@@ -93,7 +151,8 @@ def calls_of(capability: str, params: dict[str, Any] | None, seen: dict[str, Any
     if cap == "admin.apply_dropin":
         return [Call("service" if str(p.get("kind") or "") == "systemd" else "kernel", targets=_names(p.get("unit"), p.get("name")))]
     if cap == "admin.rollback":
-        return [Call(domain) for domain in ("service", "kernel", "rights")]
+        undone = _UNDOES.get(str(p.get("op_id") or "").split("-")[0], ("service", "kernel", "rights", "power"))
+        return [Call(domain) for domain in undone]
     if cap in _PACKAGE_KIND:
         return [Call("packages", _PACKAGE_KIND[cap], _names(p.get("package"), str(p.get("repo") or "").rsplit("/", 1)[-1]))]
     if cap.startswith("kde."):
@@ -120,17 +179,22 @@ def calls_of(capability: str, params: dict[str, Any] | None, seen: dict[str, Any
         return calls_of(*words[p["kind"]], depth=depth + 1) if p.get("kind") in words and depth < 3 else []
     if cap == "automation.control_task":
         return [Call("automation", "remove" if fold(p.get("action")) in ("delete", "cancel") else "any")]
-    if cap.startswith("files.") and _UNIT_FILE_RE.search(fold(p.get("path") or p.get("destination"))):
-        return [Call("service", targets=_names(str(p.get("path") or p.get("destination")).rsplit("/", 1)[-1]))]
+    if cap.startswith(("files.", "archive.", "web.download")):
+        return _settings_files(p)
+    if cap.startswith("mcp."):
+        return [Call("system", "any", _names(cap), False)]  # a server the owner added; only it knows what its tools change
     if cap in ("desktop.type_text", "desktop.set_value"):
-        text = fold(p.get("text") or p.get("value"))
-        if not p.get("app_id") or _TERMINAL_RE.search(fold(p.get("app_id"))):
-            return [Call(m.lastgroup or "system", targets=_names(text[m.end():][:80])) for m in _SYSTEM_COMMAND_RE.finditer(text)]
-        return []
+        return _typed(fold(p.get("text") or p.get("value")), fold(" ".join(str(x) for x in (p.get("app_id"), (seen or {}).get("app_id")) if x)))
     if cap in _PRESSES:
-        words = fold(" ".join(str(v) for v in (p.get("target_text"), p.get("name"), p.get("purpose"), p.get("label"), (seen or {}).get("label"),
-                                                (seen or {}).get("named"), (seen or {}).get("button")) if isinstance(v, str)))
+        labels = [v for v in (p.get("target_text"), p.get("name"), p.get("purpose"), p.get("label"), (seen or {}).get("label"),
+                              (seen or {}).get("named"), (seen or {}).get("button")) if isinstance(v, str)]
+        words, app = fold(" ".join(labels)), fold(p.get("app_id") or p.get("app"))
         out = [Call(d, _label_kind(words), _names(words)) for d, r in _DOMAINS.items() if d not in ("automation", "app") and r.search(words)]
+        for label in dict.fromkeys(re.sub(r"[^\w\s]|_", " ", fold(v)).strip() for v in labels):
+            if m := _INSTALLS_RE.fullmatch(label):
+                out.append(Call("packages", m.lastgroup or "any", (), bool(_STORE_RE.search(app))))
+            elif _POWER_LABEL_RE.fullmatch(label) and not any(c.domain == "power" for c in out):
+                out.append(Call("power", "any", (), bool(_PANEL_RE.search(app))))
         if _DELETES_RE.search(words):
             out.append(Call("content", "remove", _names(words)))
         elif not out and _BUTTON_RE.search(words):
@@ -441,22 +505,57 @@ def same_change(one: Call, other: Call) -> bool:
         one.targets == other.targets or bool(set(one.targets) & set(other.targets)))
 
 
+def _digest(capability: str, params: dict[str, Any] | None) -> str:
+    return hashlib.sha256(json.dumps([capability, params or {}], sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
+
 class Memory:
-    """The owner's sentences and refused cards of each conversation. Only what the owner wrote or pressed gets in here."""
+    """The owner's sentences and refused cards of each conversation. Only what the owner wrote or pressed gets in here.
 
-    MAX_CHATS, MAX_SAID = 64, 40
+    ``store`` keeps them over a restart: load(cid) -> text or "", save(cid, text). Of a refused call only what it changes is kept."""
 
-    def __init__(self) -> None:
+    MAX_CHATS, MAX_SAID, MAX_KEPT = 64, 40, 600
+
+    def __init__(self, store: Any = None) -> None:
         self._chats: dict[str, dict[str, Any]] = {}
+        self._store = store
 
     def __contains__(self, cid: str) -> bool:
-        return cid in self._chats
+        return cid in self._chats or self._load(cid) is not None
 
-    def _chat(self, cid: str) -> dict[str, Any]:
-        chat = self._chats.pop(cid, None) or {"older": [], "now": [], "refused": []}
+    def _load(self, cid: str) -> dict[str, Any] | None:
+        """What an earlier run of Yaver kept of this chat, taken into memory."""
+        try:
+            kept = json.loads(self._store.load_words(cid) or "null") if self._store is not None and cid else None
+            if not isinstance(kept, dict):
+                return None
+            chat = {"older": [str(m) for m in kept["older"]], "now": [str(m) for m in kept["now"]],
+                    "refused": [{**r, "calls": [Call(**{**c, "targets": tuple(c["targets"])}) for c in r["calls"]]} for r in kept["refused"]]}
+        except Exception:
+            return None  # an unreadable note; the task's own text on disk is still heard
+        self._keep(cid, chat)
+        return chat
+
+    def _save(self, cid: str) -> None:
+        if self._store is None:
+            return
+        chat = self._chats[cid]
+
+        def short(message: str) -> str:
+            return message if len(message) <= self.MAX_KEPT or holds_ban(message) else message[:self.MAX_KEPT]
+        self._store.save_words(cid, json.dumps({
+            "older": chat["older"], "now": [short(m) for m in chat["now"]],
+            "refused": [{**r, "calls": [asdict(c) for c in r["calls"]]} for r in chat["refused"]]}, ensure_ascii=False))
+
+    def _keep(self, cid: str, chat: dict[str, Any]) -> None:
         self._chats[cid] = chat
         while len(self._chats) > self.MAX_CHATS:
             del self._chats[next(iter(self._chats))]
+
+    def _chat(self, cid: str) -> dict[str, Any]:
+        chat = self._chats.pop(cid, None) or self._load(cid) or {"older": [], "now": [], "refused": []}
+        self._chats.pop(cid, None)
+        self._keep(cid, chat)
         return chat
 
     def hear(self, cid: str, message: str, *, same_task: bool = True) -> None:
@@ -474,24 +573,27 @@ class Memory:
                 del chat["now"][drop]
         for refused in chat["refused"]:
             refused["fresh"] = False  # the owner spoke again: it may be asked again, still not done silently
+        self._save(cid)
 
     def refuse(self, cid: str, capability: str, params: dict[str, Any]) -> None:
         if cid:
             chat = self._chat(cid)
-            chat["refused"] = [*chat["refused"][-19:], {
-                "cap": capability, "params": dict(params or {}), "calls": calls_of(capability, params), "fresh": True, "after": len(chat["now"])}]
+            chat["refused"] = [*chat["refused"][-19:], {"same": _digest(capability, params), "calls": calls_of(capability, params), "fresh": True}]
+            self._save(cid)
 
     def forget(self, cid: str = "") -> None:
+        """Out of memory only; the engine takes a deleted chat off the disk."""
         self._chats.pop(cid, None) if cid else self._chats.clear()
 
     def bans(self, cid: str) -> list[str]:
-        return [m for m in self._chats.get(cid, {}).get("now", ()) if holds_ban(m)]
+        return [m for m in (self._chats.get(cid) or self._load(cid) or {}).get("now", ()) if holds_ban(m)]
 
     def judge(self, cid: str, capability: str, params: dict[str, Any], *, instruction: str = "", kept: str = "", mark: str = "\n",
               seen: dict[str, Any] | None = None, calls: list[Call] | None = None) -> tuple[str, str]:
         """(HARD | ASK | FREE, reason for the owner). ``kept`` is the task text on disk, used when this process has not heard the task."""
-        chat = self._chats.get(cid) or {}
+        chat = self._chats.get(cid) or self._load(cid) or {}
         now = list(chat.get("now", ()))
+        own = tuple(now)  # what follows may hold the model's question the owner said yes to: it can open a card, never lift a ban
         if not now:
             now = [part for part in str(kept or "").split(mark) if part.strip()]
         if instruction.strip() and not any(part in now for part in (instruction.strip(), *instruction.split(mark))):
@@ -499,21 +601,25 @@ class Memory:
         calls = calls_of(capability, params, seen) if calls is None else calls
         worst, why = FREE, ""
         for refused in chat.get("refused", ()):
-            again = refused["cap"] == capability and refused["params"] == params or any(same_change(a, b) for a in refused["calls"] for b in calls)
-            if not again or not refused["fresh"] and any(_judge(m, c)[0] == "want" for m in now[-1:] for c in calls):
+            again = refused["same"] == _digest(capability, params) or any(same_change(a, b) for a in refused["calls"] for b in calls)
+            if not again or not refused["fresh"] and any(_judge(m, c)[0] == "want" for m in (own or now)[-1:] for c in calls):
                 continue
             if refused["fresh"]:
                 return HARD, "Bu işlemi az önce reddettin; başka bir yoldan da yapılmaz. İstersen yeni bir mesajla söyle."
             worst, why = ASK, "Bu işlemi daha önce reddetmiştin; yeniden yapılması için onayın gerekiyor."
         for call in calls:
             state, quote = verdict(call, now, chat.get("older", ()))
+            if state != HARD and own and len(own) < len(now) and (before := verdict(call, list(own), chat.get("older", ())))[0] == HARD:
+                state, quote = ASK, before[1]
+            if state == HARD and not call.sure:
+                state = ASK
             if state == HARD:
                 return HARD, f"Bunu yapmamamı söyledin (“{quote}”); işlem yapılmadı ve onay istenmeyecek. İstersen yeni bir mesajla açıkça söyle."
             if state == ASK:
                 worst, why = ASK, f"“{quote}” demiştin; bu işlem onunla çelişebilir. Onayın gerekiyor."
         if not worst:
             for call in (c for c in calls if c.domain in SYSTEM):
-                if not now or only_looks(now):
+                if call.sure and only_looks(now):  # no words at all (a scheduled step) is no ban
                     return ASK, "Bunu yapmamı istemedin; sistemde değişiklik yapacağı için onayın gerekiyor."
                 # A ban nobody could place never passes silently: only what was asked for in plain words does.
                 if any(_LIMITS_RE.search(_ELSEWHERE_RE.sub(" ", fold(m))) for m in now) and not any(_judge(m, call)[0] == "want" or _asked(m, call) for m in now):

@@ -3423,6 +3423,9 @@ class Controller(QObject):
         if not conv_ids:
             return
         self._quota_wait.drop_conversations(conv_ids)
+        if getattr(self, '_agent', None) is not None:
+            for ident in conv_ids:
+                self._agent.auth_engine.forget_chat(ident)  # what the owner forbade there is kept on disk
         self._action_messages = {
             pid: ref for pid, ref in self._action_messages.items()
             if ref[0] not in conv_ids
