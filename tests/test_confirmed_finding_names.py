@@ -38,6 +38,13 @@ class ConfirmedFindingNamesTest(unittest.TestCase):
         self.assertEqual(shown("malware_eicar_test")[0]["verification_status"], "unaffected")
         self.assertEqual(shown("malware_clamav_match")[0]["verification_status"], "verified_affected")
 
+    def test_a_password_typed_wrong_is_an_event_and_not_a_proven_threat(self):
+        for rule in ("realtime_privilege_escalation", "realtime_sensitive_file_event"):
+            issue = {"key": "a", "rule_id": rule, "domain": "security", "severity": "high", "finding_class": "confirmed", "evidence": {}, "status": "active"}
+            shown = enrich_issue_for_ui(issue)
+            self.assertNotEqual(shown["threat_badge_tr"], "Doğrulanmış tehdit")
+            self.assertFalse(shown["critical_alert"])
+
 
 if __name__ == "__main__":
     unittest.main()

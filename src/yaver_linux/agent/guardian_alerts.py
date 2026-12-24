@@ -361,6 +361,8 @@ def format_technical_details(issue: dict[str, Any], info: dict[str, Any]) -> str
 _ATTRIBUTION_ONLY_RULES = frozenset((
     "realtime_password_access", "realtime_cookie_access", "realtime_persistence_event",
     "realtime_suspicious_process", "persistence_changed",
+    # A password typed wrong or a known program touching a sensitive file is a certain event too, and mostly the owner's own.
+    "realtime_privilege_escalation", "realtime_sensitive_file_event",
 ))
 _IN_ISDIR = 0x40000000
 _INOTIFY_WRITE_BITS = 0x00000002 | 0x00000008 | 0x00000040 | 0x00000080 | 0x00000100 | 0x00000200 | 0x00000400
