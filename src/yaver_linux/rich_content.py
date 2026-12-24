@@ -2725,8 +2725,32 @@ def _sanitize_progress_note(raw: Any) -> str:
     return txt[:140]
 
 
+_LOOKING = frozenset((
+    "desktop.capture_screen", "desktop.screenshot", "desktop.ocr_image", "desktop.inspect_region", "desktop.get_app_state",
+    "desktop.get_tree_page", "desktop.read_window_text", "desktop.focused_window", "desktop.list_windows", "desktop.cursor_context",
+    "desktop.running_apps", "browser.aria_snapshot", "browser.read_content", "browser.discover_elements", "browser.screenshot",
+    "browser.verify_preview_images",
+))
+_WAITING = frozenset(("desktop.wait_for_change", "browser.wait_for"))
+_PROGRESS_KINDS: dict[str, str] = {}
+
+
+def progress_kind(text: str) -> str:
+    """"look", "wait" or "act" for a sentence `friendly_tool_progress` gave; the model may have worded it, the kind is the tool's."""
+    return _PROGRESS_KINDS.get(str(text or "").strip(), "act")
+
+
 def friendly_tool_progress(capability: str, title_tr: str = "", params: dict[str, Any] | None = None) -> str:
     """Return a concise, calm, natural Turkish progress sentence for an actually running tool."""
+    text = _tool_progress_text(capability, title_tr, params)
+    cap = str(capability or "").strip()
+    if len(_PROGRESS_KINDS) > 200:
+        _PROGRESS_KINDS.clear()
+    _PROGRESS_KINDS[text.strip()] = "look" if cap in _LOOKING else "wait" if cap in _WAITING else "act"
+    return text
+
+
+def _tool_progress_text(capability: str, title_tr: str, params: dict[str, Any] | None) -> str:
     cap = str(capability or "").strip()
     if cap in _POLKIT_PROGRESS_CAPABILITIES:
         return polkit_guidance_progress(cap, params)

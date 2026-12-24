@@ -47,7 +47,12 @@ Item {
 
     // State color palette:
     // idle=sakin mavi, listening=turkuaz, thinking=mor, speaking=parlak mavi+beyaz, muted=kırmızı, error=amber
-    readonly property color primaryColor: {
+    // Working states come from the one activity source, so this page, the side bar and the desktop orb say the same.
+    readonly property var activity: backend && backend.activity ? backend.activity : null
+    readonly property bool telling: activity !== null && ["looking", "processing", "waiting", "approval"].indexOf(activity.state) >= 0
+    readonly property color primaryColor: telling ? Qt.darker(activity.color, 1.25) : restingPrimary
+    readonly property color secondaryColor: telling ? activity.color : restingSecondary
+    readonly property color restingPrimary: {
         switch (assistantState) {
         case "listening": return "#14b8a6"
         case "thinking":  return "#8b5cf6"
@@ -57,7 +62,7 @@ Item {
         default:          return "#2563eb"
         }
     }
-    readonly property color secondaryColor: {
+    readonly property color restingSecondary: {
         switch (assistantState) {
         case "listening": return "#2dd4bf"
         case "thinking":  return "#c084fc"
@@ -536,7 +541,7 @@ Item {
                 }
                 Text {
                     objectName: "yaverStateLabel"
-                    text: yaverPage.stateLabelTr
+                    text: yaverPage.telling ? yaverPage.activity.label : yaverPage.stateLabelTr
                     color: "#e2e8f0"
                     font.pixelSize: 13
                     font.weight: Font.Medium

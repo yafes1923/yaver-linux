@@ -1076,7 +1076,8 @@ def install_status_orb(engine: Any, controller: Any, main_window: Any = None) ->
             pass
         _ACTIVE_ORB[0] = None
     try:
-        orb = StatusOrb(engine, controller, main_window)
+        activity = getattr(controller, "activity", None)  # one reader of the controller for the orb and the application
+        orb = StatusOrb(engine, controller, main_window, source=getattr(activity, "source", None))
         _ACTIVE_ORB[0] = orb
         return orb
     except Exception as exc:                    # the orb must never break the main application

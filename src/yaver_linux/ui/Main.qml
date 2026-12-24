@@ -486,6 +486,12 @@ ApplicationWindow {
                 }
             }
             Item { Layout.fillHeight: true }
+            ActivityLine {
+                objectName: "activityLine"
+                roomy: window.height >= 850
+                Layout.fillWidth: true
+                onPressed: window.openPage("overview")
+            }
             Rectangle {
                 objectName: "sidebarMotto"
                 Layout.fillWidth: true; implicitHeight: window.height < 850 ? 88 : 146; radius: 16
@@ -759,8 +765,7 @@ ApplicationWindow {
             horizontalAlignment: Text.AlignRight
             visible: text.length > 0
             text: backend.packages.busy ? backend.packages.state
-                : (backend.network.busy && window.page !== 0) ? "Web verisi alınıyor…"
-                : (backend.busy && window.page !== 0) ? "Yanıt hazırlanıyor…" : ""
+                : (backend.network.busy && window.page !== 0) ? "Web verisi alınıyor…" : ""  // a running task: ActivityLine
             color: theme.subtle; font.pixelSize: 10
         }
     }

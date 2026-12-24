@@ -316,6 +316,7 @@ class Controller(QObject):
     desktopEngineChanged = Signal()
     _desktopEngineDone = Signal(object, str)
     _packageResolved = Signal(int, object)
+    toolTextChanged = Signal()
 
     @Slot()
     def showVoiceSetup(self): self.voiceSetupRequested.emit()
@@ -393,6 +394,8 @@ class Controller(QObject):
         self._quota = "Kota bilgisi bağlantıdan sonra gösterilir"
         self._busy = False
         self._orb_tool_active = False
+        self.toolText = ''
+        self._activity = None
         self._authenticated = False
         self._models = []
         saved_key = (
@@ -7538,6 +7541,14 @@ class Controller(QObject):
             or getattr(self, 'screenNeedsMonitorChoice', False)
         )
 
+    @Property(QObject, constant=True)
+    def activity(self):
+        """What Yaver is doing now, for every place that shows it (activity.py)."""
+        if self._activity is None:
+            from .activity import Activity
+            self._activity = Activity(self, self)
+        return self._activity
+
     @Property(str, notify=stateChanged)
     def statusOrbTurnPhase(self) -> str:
         if not self._busy:
@@ -11695,6 +11706,9 @@ class Controller(QObject):
         status_str = str(status or '').strip()
         if status_str and self._busy and not status_str.startswith('Onay bekleniyor'):
             new_tool_active = not status_str.startswith('Yanıt hazırlanıyor')
+            if new_tool_active and status_str != self.toolText:
+                self.toolText = status_str
+                self.toolTextChanged.emit()
             if new_tool_active != getattr(self, '_orb_tool_active', False):
                 self._orb_tool_active = new_tool_active
                 self.stateChanged.emit()
