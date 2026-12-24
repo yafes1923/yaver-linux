@@ -29,7 +29,7 @@ DEFAULTS = {'selectedMode':'Sadece Öneri','selectedModel':'','chatProvider':'co
             'animationQuality': 1, 'performanceProfile': 'auto', 'addressName': '', 'homeChatTitle': True, 'weatherPlace': {}, 'savedLocation':'', 'locationUseAllowed':True,
             'navigationOpen':True,'backgroundResearchEnabled':True,'backgroundResearchInterval':60,
             'backgroundResearchDisabledCategories':[],
-            'reducedMotion':False,'orbPaused':False,'yaverViewMode':'orb','shareMetrics':False,'screenSharingAllowed':True,'desktopNotifications':True,'voiceEnabled':True,'defaultLanguage':'tr',
+            'reducedMotion':False,'orbPaused':False,'yaverViewMode':'face','yaverViewChosen':False,'shareMetrics':False,'screenSharingAllowed':True,'desktopNotifications':True,'voiceEnabled':True,'defaultLanguage':'tr',
             'startupBriefingEnabled':False,'startupBriefingFrequency':'once_daily',
             'startupBriefingScheduledTime':'08:30','startupBriefingNotifyDesktop':True,
             'startupBriefingReminders':True,'startupBriefingInterruptedTasks':True,
@@ -91,8 +91,9 @@ class Preferences:
             self.values['theme']='obsidian'
         if self.values.get('performanceProfile') not in PROFILES:
             self.values['performanceProfile'] = 'auto'
-        if self.values.get('yaverViewMode') not in ('orb', 'face'):
-            self.values['yaverViewMode'] = 'orb'
+        # Every default used to be written to disk, so an old 'orb' says nothing about what the owner picked.
+        if self.values.get('yaverViewMode') not in ('orb', 'face') or not self.values['yaverViewChosen']:
+            self.values['yaverViewMode'] = 'face'
         for ek in ('codexEffort', 'acpEffort', 'openaiApiEffort'):
             if self.values.get(ek) not in ('', 'low', 'medium', 'high'):
                 self.values[ek] = ''

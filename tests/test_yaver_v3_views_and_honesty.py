@@ -49,14 +49,14 @@ class YaverV3ViewsAndHonestyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             rt = Path(td)
             prefs = Preferences(rt)
-            self.assertEqual(prefs.values["yaverViewMode"], "orb")
-            prefs.set(yaverViewMode="face")
-            reloaded = Preferences(rt)
-            self.assertEqual(reloaded.values["yaverViewMode"], "face")
-            # Invalid value falls back safely to 'orb'
-            reloaded.set(yaverViewMode="invalid-mode")
-            reloaded2 = Preferences(rt)
-            self.assertEqual(reloaded2.values["yaverViewMode"], "orb")
+            self.assertEqual(prefs.values["yaverViewMode"], "face")
+            # A file written before the choice was recorded holds 'orb' only as the old default
+            prefs.set(yaverViewMode="orb")
+            self.assertEqual(Preferences(rt).values["yaverViewMode"], "face")
+            prefs.set(yaverViewMode="orb", yaverViewChosen=True)
+            self.assertEqual(Preferences(rt).values["yaverViewMode"], "orb")
+            prefs.set(yaverViewMode="invalid-mode")
+            self.assertEqual(Preferences(rt).values["yaverViewMode"], "face")
 
     def test_orb_v3_shader_and_qsb_present_and_volumetric(self) -> None:
         root = Path(__file__).resolve().parents[1] / "src" / "yaver_linux" / "ui" / "shaders"

@@ -1026,16 +1026,16 @@ class Controller(QObject):
 
     @Property(str, notify=preferencesChanged)
     def yaverViewMode(self):
-        val = str(self.preferences.values.get('yaverViewMode', 'orb') or 'orb').strip().lower()
-        return 'face' if val == 'face' else 'orb'
+        val = str(self.preferences.values.get('yaverViewMode') or 'face').strip().lower()
+        return 'orb' if val == 'orb' else 'face'
 
     @Slot(str)
     def setYaverViewMode(self, mode):
-        clean = 'face' if str(mode or '').strip().lower() == 'face' else 'orb'
+        clean = 'orb' if str(mode or '').strip().lower() == 'orb' else 'face'
         if clean == self.yaverViewMode:
             return
         try:
-            self.preferences.set(yaverViewMode=clean)
+            self.preferences.set(yaverViewMode=clean, yaverViewChosen=True)
         except OSError:
             pass
         self.preferencesChanged.emit()

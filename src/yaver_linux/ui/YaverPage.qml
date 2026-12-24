@@ -11,7 +11,7 @@ Item {
     property bool animate: true
     property bool fullscreenActive: false
     property bool showSubtitles: true
-    readonly property string viewMode: (backend && backend.yaverViewMode === "face") ? "face" : "orb"
+    readonly property string viewMode: (backend && backend.yaverViewMode === "orb") ? "orb" : "face"
     signal toggleFullscreenRequested()
     signal openVoiceSettingsRequested()
 
@@ -184,7 +184,7 @@ Item {
 
             Item { Layout.fillWidth: true }
 
-            // Persistent view switcher: Enerji Küresi | Holografik Yüz (never interrupts voice)
+            // Persistent view switcher: Holografik Yüz | Enerji Küresi (never interrupts voice)
             Rectangle {
                 id: viewSwitcher
                 objectName: "yaverViewSwitcher"
@@ -199,33 +199,6 @@ Item {
                     id: viewSwitcherRow
                     anchors.centerIn: parent
                     spacing: 4
-
-                    Rectangle {
-                        objectName: "yaverViewOrbBtn"
-                        Accessible.role: Accessible.Button
-                        Accessible.name: "Enerji Küresi"
-                        Accessible.onPressAction: activate()
-                        function activate() {
-                            if (backend && backend.setYaverViewMode) backend.setYaverViewMode("orb")
-                        }
-                        height: 26
-                        implicitWidth: orbModeLbl.implicitWidth + 18
-                        radius: 13
-                        color: yaverPage.viewMode === "orb" ? Qt.rgba(yaverPage.primaryColor.r, yaverPage.primaryColor.g, yaverPage.primaryColor.b, 0.35) : "transparent"
-                        border.color: yaverPage.viewMode === "orb" ? yaverPage.secondaryColor : "transparent"
-                        border.width: yaverPage.viewMode === "orb" ? 1 : 0
-                        Text {
-                            id: orbModeLbl
-                            anchors.centerIn: parent
-                            text: "Enerji Küresi"
-                            color: yaverPage.viewMode === "orb" ? "#f8fafc" : "#94a3b8"
-                            font.pixelSize: 12
-                            font.weight: yaverPage.viewMode === "orb" ? Font.DemiBold : Font.Normal
-                        }
-                        ClickArea {
-                            onClicked: parent.activate()
-                        }
-                    }
 
                     Rectangle {
                         objectName: "yaverViewFaceBtn"
@@ -248,6 +221,33 @@ Item {
                             color: yaverPage.viewMode === "face" ? "#f8fafc" : "#94a3b8"
                             font.pixelSize: 12
                             font.weight: yaverPage.viewMode === "face" ? Font.DemiBold : Font.Normal
+                        }
+                        ClickArea {
+                            onClicked: parent.activate()
+                        }
+                    }
+
+                    Rectangle {
+                        objectName: "yaverViewOrbBtn"
+                        Accessible.role: Accessible.Button
+                        Accessible.name: "Enerji Küresi"
+                        Accessible.onPressAction: activate()
+                        function activate() {
+                            if (backend && backend.setYaverViewMode) backend.setYaverViewMode("orb")
+                        }
+                        height: 26
+                        implicitWidth: orbModeLbl.implicitWidth + 18
+                        radius: 13
+                        color: yaverPage.viewMode === "orb" ? Qt.rgba(yaverPage.primaryColor.r, yaverPage.primaryColor.g, yaverPage.primaryColor.b, 0.35) : "transparent"
+                        border.color: yaverPage.viewMode === "orb" ? yaverPage.secondaryColor : "transparent"
+                        border.width: yaverPage.viewMode === "orb" ? 1 : 0
+                        Text {
+                            id: orbModeLbl
+                            anchors.centerIn: parent
+                            text: "Enerji Küresi"
+                            color: yaverPage.viewMode === "orb" ? "#f8fafc" : "#94a3b8"
+                            font.pixelSize: 12
+                            font.weight: yaverPage.viewMode === "orb" ? Font.DemiBold : Font.Normal
                         }
                         ClickArea {
                             onClicked: parent.activate()
