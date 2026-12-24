@@ -47,6 +47,10 @@ _PROVIDER_LABELS_TR: dict[str, str] = {
 }
 
 
+def _client_installed(program: str) -> bool:
+    return bool(shutil.which(program)) or (Path.home() / ".local" / "bin" / program).exists()
+
+
 def _file_with_wal_size(path: Path) -> int:
     total = 0
     for candidate in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
@@ -363,10 +367,12 @@ class PrivacyCenterService:
         acct_profiles = v.get("accountProfiles") if isinstance(v.get("accountProfiles"), dict) else {}
         api_service = str(v.get("openaiApiService") or "openai")
 
-        codex_connected = (
+        # A preference is not a connection: without its program on this computer a provider cannot receive anything.
+        codex_here, acp_here = _client_installed("codex"), _client_installed("agy")
+        codex_connected = codex_here and (
             bool(acct_profiles.get("codex")) or (active_chat == "codex" and not manual_disc.get("codex"))
         )
-        acp_connected = (
+        acp_connected = acp_here and (
             (bool(acct_profiles.get("antigravity_acp")) or bool(v.get("acpAutoConnect", True)))
             and not bool(manual_disc.get("antigravity_acp"))
         )
@@ -407,7 +413,7 @@ class PrivacyCenterService:
                 "connected": codex_connected,
                 "active": active_chat == "codex" and codex_connected,
                 "cloud_data_leaves_device": True,
-                "status_tr": "Etkin sağlayıcı" if (active_chat == "codex" and codex_connected) else ("Bağlı" if codex_connected else "Bağlı değil"),
+                "status_tr": "Etkin sağlayıcı" if (active_chat == "codex" and codex_connected) else ("Bağlı" if codex_connected else ("Bağlı değil" if codex_here else "Programı kurulu değil")),
                 "policy_summary_tr": (
                     "Aktif kullanıldığında sohbet mesajları ve seçili tur bağlamı OpenAI Codex "
                     "hizmetine gönderilir; açıkça eklendiğinde dosya/ekran özeti paylaşılır."
@@ -420,7 +426,7 @@ class PrivacyCenterService:
                 "connected": acp_connected,
                 "active": active_chat == "antigravity_acp" and acp_connected,
                 "cloud_data_leaves_device": True,
-                "status_tr": "Etkin sağlayıcı" if (active_chat == "antigravity_acp" and acp_connected) else ("Hazır / Bağlı" if acp_connected else "Bağlı değil"),
+                "status_tr": "Etkin sağlayıcı" if (active_chat == "antigravity_acp" and acp_connected) else ("Hazır / Bağlı" if acp_connected else ("Bağlı değil" if acp_here else "Programı kurulu değil")),
                 "policy_summary_tr": (
                     "Aktif kullanıldığında sohbet mesajları ve seçili tur bağlamı Antigravity ACP "
                     "(Google Gemini) hattına iletilir; KWallet sırları ve ham çerezler gönderilmez."
