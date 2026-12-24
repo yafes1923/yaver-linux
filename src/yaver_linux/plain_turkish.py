@@ -102,6 +102,7 @@ CAPABILITY_LABELS_TR: dict[str, str] = {
     "files.restore_trashed": "çöpten geri getirme",
     "files.copy": "dosya kopyalama",
     "files.scan_threats": "dosya ve klasör güvenlik taraması",
+    "files.checksum": "dosya özeti (SHA-256) hesaplama",
     "files.analyze_cleanup": "gereksiz dosya ve yinelenen içerik analizi",
     "files.trash_batch": "seçili dosyaları çöp kutusuna taşıma",
     "files.organize": "dosyaları türlerine göre klasörleme",

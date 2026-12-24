@@ -101,6 +101,31 @@ def _file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+_DIGEST_KIND = {32: "MD5", 40: "SHA-1", 96: "SHA-384", 128: "SHA-512"}
+
+
+def given_sha256(text: str, name: str) -> tuple[str, str]:
+    """(the SHA-256 in what the owner gave, why there is none to compare with). A whole SHA256SUMS list is searched for this file's line."""
+    found: dict[str, str] = {}
+    for line in str(text or "").splitlines():
+        for m in re.finditer(r"(?<![0-9A-Za-z])[0-9A-Fa-f]{64}(?![0-9A-Za-z])", line):
+            found[m.group(0).lower()] = line
+    if len(found) == 1:
+        digest, line = next(iter(found.items()))
+        other = re.fullmatch(r"\s*[0-9A-Fa-f]{64}\s+[* ]?(\S.*?)\s*", line)
+        if other and other.group(1).rsplit("/", 1)[-1] != name:
+            return "", f"Verilen özet başka bir dosyanın: {other.group(1)[:120]}"
+        return digest, ""
+    if found:
+        mine = [d for d, line in found.items() if name in re.split(r"[\s*()/]+", line)]
+        return (mine[0], "") if len(mine) == 1 else ("", "Listede birden çok özet var; bu dosyanın adıyla eşleşen tek satır bulunamadı.")
+    joined = re.sub(r"(?i)^\s*sha-?256\s*[:=]?|[\s:-]", "", str(text or ""))  # "AB CD …" or "ab:cd:…"
+    if re.fullmatch(r"[0-9A-Fa-f]{64}", joined):
+        return joined.lower(), ""
+    kind = _DIGEST_KIND.get(len(joined)) if re.fullmatch(r"[0-9A-Fa-f]+", joined) else None
+    return "", f"Verilen değer {kind} özeti; SHA-256 ile karşılaştırılamaz." if kind else "Verilen değer geçerli bir SHA-256 özeti değil (64 onaltılık karakter olmalı)."
+
+
 MAX_BACKUP_BYTES = 2 * 1024 ** 3
 # Recordings, conversions, edits and documents can carry the owner's own data, so they are not listed.
 GENERATED_FROM_REQUEST = frozenset({"media.generate_image", "video.render_motion_graphic"})
@@ -1396,6 +1421,61 @@ class FileOperationService:
         )
         return {"ok": True, "verified": True, "metadata": info, "summary": summary}
 
+    def checksum(self, path: str, expected: str = "", *, root_override: Path | None = None, cancel_event=None) -> dict[str, Any]:
+        """SHA-256 of one regular file, read only. It says whether two numbers are equal, never that a file is safe."""
+        boundary = (root_override or self.root).resolve()
+        target = self.resolve_safe_path(path, must_exist=True, allow_dir=False, root_override=boundary)
+        disp = self.display_path(target, boundary)
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        try:
+            fd = os.open(target, flags | getattr(os, "O_NOATIME", 0))  # not even the access time changes
+        except PermissionError:
+            try:
+                fd = os.open(target, flags)
+            except OSError as exc:
+                raise PolicyError(f"Dosya okunamadı: {disp} ({exc.strerror})") from None
+        except OSError as exc:
+            raise PolicyError(f"Dosya okunamadı: {disp} ({exc.strerror})") from None
+        digest = hashlib.sha256()
+        try:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode):
+                raise PolicyError("Yalnızca normal dosyaların özeti hesaplanır.")
+            done = 0
+            buffer = bytearray(1024 * 1024)
+            while count := os.readv(fd, [buffer]):
+                digest.update(memoryview(buffer)[:count])
+                done += count
+                if cancel_event is not None and cancel_event.is_set():
+                    return {"ok": False, "verified": False, "cancelled": True, "error": f"{disp}: özet hesabı durduruldu, sonuç yok."}
+                if done % (64 * 1024 * 1024) == 0:
+                    os.posix_fadvise(fd, 0, done, os.POSIX_FADV_DONTNEED)  # a 5 GB image must not push everything else out of memory
+            after = os.fstat(fd)
+        except OSError as exc:
+            raise PolicyError(f"Dosya okunurken hata oluştu: {disp} ({exc.strerror})") from None
+        finally:
+            os.close(fd)
+        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns) or done != after.st_size:
+            return {"ok": False, "verified": False, "error": f"{disp} okunurken değişti; özet geçersiz. İndirme veya yazma bitince yeniden dene."}
+        value = digest.hexdigest()
+        info: dict[str, Any] = {"ok": True, "verified": True, "path": str(target), "size": done, "algorithm": "SHA-256", "sha256": value, "matches": None}
+        lines = [f"{disp} ({format_bytes_tr(done)})", f"• SHA-256: {value}"]
+        if str(expected or "").strip():
+            wanted, problem = given_sha256(expected, target.name)
+            if problem:
+                info["comparison_error"] = problem
+                lines.append(f"• Karşılaştırılamadı: {problem}")
+            else:
+                info.update(expected=wanted, matches=wanted == value)
+                lines.append(f"• Verilen özet: {wanted}")
+                lines.append("• Sonuç: EŞLEŞİYOR. Dosya, bu özetin ait olduğu dosyayla birebir aynı. Bu tek başına dosyanın güvenilir olduğunu "
+                             "göstermez; özetin üreticinin kendi sayfasından alındığını ayrıca doğrula." if wanted == value else
+                             "• Sonuç: EŞLEŞMİYOR. Dosya eksik, bozuk, değiştirilmiş ya da başka bir sürüm olabilir; kullanma, resmî kaynaktan yeniden indir.")
+        else:
+            lines.append("• Karşılaştırma yapılmadı: resmî özet verilmedi.")
+        info["summary"] = "\n".join(lines)
+        return info
+
     def scan_threats(self, path: str, *, root_override: Path | None = None, cancel_event=None) -> dict[str, Any]:
         """Scan one file or folder with the local Guardian engines; nothing is moved or recorded."""
         from .guardian_scanner import run_targeted_file_scan
@@ -2606,6 +2686,30 @@ class FileOperationService:
                     "additionalProperties": False,
                 },
                 handler=lambda p, ctx, h: self.inspect_metadata(p["path"], root_override=_root(ctx)),
+                source="files",
+            ),
+            CapabilitySpec(
+                name="files.checksum",
+                title_tr="Dosyanın SHA-256 özetini hesapla",
+                description_tr=(
+                    "Bir dosyanın SHA-256 özetini (sağlama toplamı) hesaplar ve `expected` verilirse onunla karşılaştırır. Yalnız okur; dosyayı "
+                    "değiştirmez, açmaz, çalıştırmaz. `expected`: kullanıcının verdiği ya da üreticinin resmî sayfasında okunan özet veya "
+                    "SHA256SUMS satırları; tahmin etme, yoksa boş bırak. Eşleşme dosyanın güvenilir olduğu anlamına gelmez, böyle söyleme."
+                ),
+                category="files",
+                risk=RiskLevel.READ_ONLY,
+                read_only=True,
+                idempotent=True,
+                timeout_s=600.0,
+                input_schema={
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 400},
+                                   "expected": {"type": "string", "maxLength": 20000}},
+                    "additionalProperties": False,
+                },
+                handler=lambda p, ctx, h: self.checksum(p["path"], str(p.get("expected") or ""), root_override=_root(ctx),
+                                                        cancel_event=getattr(h, "cancel_event", None)),
                 source="files",
             ),
             CapabilitySpec(
