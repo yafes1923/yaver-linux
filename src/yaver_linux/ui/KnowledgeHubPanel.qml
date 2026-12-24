@@ -17,7 +17,6 @@ SurfaceCard {
             : null)
 
     // Signals allow parent containers (Main.qml / SettingsPage.qml) to intercept or forward actions.
-    signal browseFolderRequested()
     signal addFolderRequested(string folderPath)
     signal removeFolderRequested(string folderPath)
     signal syncAllRequested()
@@ -62,6 +61,11 @@ SurfaceCard {
     function formatTurkishDate(rawVal) {
         var s = String(rawVal || "").trim()
         if (!s) return ""
+        // Stored times carry their zone (UTC); show them on the reader's clock
+        if (/T.*(Z|[+-]\d{2}:?\d{2})$/.test(s)) {
+            var zoned = new Date(s.replace(/(\.\d{3})\d+/, "$1"))
+            if (!isNaN(zoned.getTime())) return Qt.formatDateTime(zoned, "dd.MM.yyyy HH:mm")
+        }
         var m = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}:\d{2}))?/.exec(s)
         if (m) {
             return m[3] + "." + m[2] + "." + m[1] + (m[4] ? (" " + m[4]) : "")
@@ -78,9 +82,24 @@ SurfaceCard {
         if (!trimmed.length) return
         addFolderRequested(trimmed)
         if (hub !== null && typeof hub.addFolder === "function") {
-            hub.addFolder(trimmed)
+            hub.addFolder(trimmed)  // the text stays until the folder is really added
         }
-        folderInput.text = ""
+    }
+
+    Connections {
+        target: hubRoot.hub
+        ignoreUnknownSignals: true
+        function onFolderAdded(path) { if (folderInput.text.trim() === path) folderInput.text = "" }
+    }
+
+    FolderPicker {
+        id: folderDialog
+        objectName: "knowledgeHubFolderDialog"
+        title: "Bilgi Merkezi için klasör seçin"
+        acceptLabel: "Bu klasörü ekle"
+        homeAllowed: false
+        homeNote: "Ev klasörünün tamamı eklenemez; içinden bir klasör açın."
+        onAccepted: if (hubRoot.hub !== null && typeof hubRoot.hub.addFolderUrl === "function") hubRoot.hub.addFolderUrl(selectedFolder.toString())
     }
 
     function runRemoveFolder(path) {
@@ -337,33 +356,28 @@ SurfaceCard {
         RowLayout {
             Layout.fillWidth: true
             spacing: 8
+            ActionButton {
+                objectName: "knowledgeHubBrowseFolderBtn"
+                text: "Klasör seç…"
+                glyph: "plus"
+                primary: true
+                enabled: !hubRoot.hubBusy
+                onClicked: folderDialog.open()
+            }
             SettingInput {
                 id: folderInput
                 objectName: "knowledgeHubFolderInput"
                 Layout.fillWidth: true
-                placeholderText: "Klasör yolu girin (ör. ~/Belgeler/Notlar)"
+                placeholderText: "ya da klasör yolunu yazın (ör. ~/Belgeler/Notlar)"
                 enabled: !hubRoot.hubBusy
                 onAccepted: hubRoot.runAddFolder()
             }
             ActionButton {
                 objectName: "knowledgeHubAddFolderBtn"
-                text: "Klasör Ekle"
-                glyph: "plus"
-                primary: true
+                text: "Yolu ekle"
+                quiet: true
                 enabled: !hubRoot.hubBusy && folderInput.text.trim().length > 0
                 onClicked: hubRoot.runAddFolder()
-            }
-            ActionButton {
-                objectName: "knowledgeHubBrowseFolderBtn"
-                text: "Gözat"
-                quiet: true
-                enabled: !hubRoot.hubBusy
-                onClicked: {
-                    hubRoot.browseFolderRequested()
-                    if (hubRoot.hub !== null && typeof hubRoot.hub.pickFolder === "function") {
-                        hubRoot.hub.pickFolder()
-                    }
-                }
             }
         }
 
@@ -463,7 +477,7 @@ SurfaceCard {
             objectName: "knowledgeHubEmptyRoots"
             visible: hubRoot.indexedRoots.length === 0
             glyph: "layers"
-            text: "Henüz eklenmiş klasör yok. Aramaya belge eklemek için yukarıdaki «Gözat» düğmesiyle bir klasör seçin ya da klasör yolunu (ör. ~/Belgeler/Notlar) yazıp «Klasör Ekle»ye basın."
+            text: "Henüz eklenmiş klasör yok. Aramaya belge eklemek için yukarıdaki «Klasör seç…» düğmesine basın."
         }
 
         // ---- Divider ----

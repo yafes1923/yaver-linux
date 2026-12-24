@@ -5,7 +5,7 @@ import QtQuick.Dialogs
 
 SurfaceCard {
     Theme { id: theme }
-    FolderDialog { id: whisperFolder; title: "Whisper model klasörünü seç"; acceptLabel: "Seç"; rejectLabel: "Vazgeç"; onAccepted: stt.text=backend.voice.localModelPath(selectedFolder.toString()) }
+    FolderPicker { id: whisperFolder; title: "Whisper model klasörünü seç"; onAccepted: stt.text=backend.voice.localModelPath(selectedFolder.toString()) }
     FileDialog { id: piperFile; title: "Türkçe Piper modelini seç"; nameFilters: ["Piper modeli (*.onnx)"]; acceptLabel: "Seç"; rejectLabel: "Vazgeç"; onAccepted: tts.text=backend.voice.localModelPath(selectedFile.toString()) }
     implicitHeight: settings.implicitHeight + 36
     ColumnLayout {

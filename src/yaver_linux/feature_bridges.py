@@ -24,6 +24,7 @@ class KnowledgeHubBridge(QObject):
 
     changed = Signal()
     inspectDocumentRequested = Signal(str)
+    folderAdded = Signal(str)
     _opDone = Signal(dict)
 
     def __init__(
@@ -257,7 +258,9 @@ class KnowledgeHubBridge(QObject):
                 if not isinstance(res, dict):
                     res = {}
             except Exception as exc:
-                res = {"status": f"İşlem tamamlanamadı ({type(exc).__name__}): {exc}"}
+                from .plain_turkish import humanize_error
+                plain = isinstance(exc, ValueError) and not isinstance(exc, UnicodeError)  # the hub's own refusals are written for the reader
+                res = {"status": str(exc) if plain else f"İşlem tamamlanamadı. {humanize_error(exc, fallback='')}".strip()}
             if not self._closed:
                 self._opDone.emit(res)
 
@@ -274,6 +277,8 @@ class KnowledgeHubBridge(QObject):
             self._search_results = list(payload["results"])
         if "status" in payload:
             self._status = str(payload.get("status") or "")
+        if payload.get("addedFolder"):
+            self.folderAdded.emit(str(payload["addedFolder"]))
         self._sync_watched_directories()
         self.changed.emit()
 
@@ -301,21 +306,16 @@ class KnowledgeHubBridge(QObject):
                 excl = int(getattr(res, "excluded_secret_or_hidden", 0) or 0)
             return {
                 "stats": st,
+                "addedFolder": raw,
                 "status": f"Klasör indekslendi: {added} güncel/yeni, {skipped} değişmemiş, {excl} gizli/korumalı dosya hariç tutuldu.",
             }
 
         self._run_bg(_job, name="yaver-kh-add")
 
-    @Slot()
-    def pickFolder(self) -> None:
-        try:
-            from PySide6.QtWidgets import QFileDialog
-            chosen = QFileDialog.getExistingDirectory(None, "Bilgi Merkezi için klasör seçin")
-            if chosen:
-                self.addFolder(chosen)
-        except Exception as exc:
-            self._status = f"Klasör seçici açılamadı ({type(exc).__name__})."
-            self.changed.emit()
+    @Slot(str)
+    def addFolderUrl(self, url: str) -> None:
+        from PySide6.QtCore import QUrl
+        self.addFolder(QUrl(str(url or "")).toLocalFile())
 
     @Slot(str)
     def removeFolder(self, folder_path: str) -> None:
