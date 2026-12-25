@@ -2880,9 +2880,16 @@ class TaskContextStore:
                     "DELETE FROM task_checkpoints WHERE user_scope = ? AND conversation_id = ?",
                     (self.user_scope, cid),
                 )
+                self._delete_steps(conn, cid)
                 conn.commit()
             finally:
                 conn.close()
+
+    def _delete_steps(self, conn: sqlite3.Connection, cid: str = "") -> None:
+        """The step journal lives in the same file and goes with its conversation."""
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'task_steps'").fetchone():
+            conn.execute("DELETE FROM task_steps WHERE user_scope = ? AND (? = '' OR conversation_id = ?)",
+                         (self.user_scope, cid, cid))
 
     def clear_conversation(self, conversation_id: str) -> None:
         """Alias for delete_conversation()."""
@@ -2895,6 +2902,7 @@ class TaskContextStore:
             try:
                 conn.execute("DELETE FROM task_contexts WHERE user_scope = ?", (self.user_scope,))
                 conn.execute("DELETE FROM task_checkpoints WHERE user_scope = ?", (self.user_scope,))
+                self._delete_steps(conn)
                 conn.commit()
             finally:
                 conn.close()
@@ -3500,6 +3508,7 @@ class TaskContextStore:
         preconditions: dict[str, Any] | None = None,
         verified_findings: list[Any] | None = None,
         citations: list[Any] | None = None,
+        uncertain_steps: list[str] | None = None,
     ) -> dict[str, Any] | None:
         """One-call helper for `controller.py` to persist a turn's real progress, files, and side effects.
 
@@ -3517,6 +3526,8 @@ class TaskContextStore:
             is_read_only=is_read_only,
             workspace_root=workspace_root,
         )
+        # Started changes without an answer come first: they are checked before anything goes on.
+        snap["pending_steps"] = [*(uncertain_steps or ()), *snap["pending_steps"]]
         if not is_meaningful_interrupted_task(
             snap["goal"] or goal,
             status=status,

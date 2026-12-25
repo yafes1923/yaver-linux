@@ -34,6 +34,7 @@ from .portal_input import WaylandPortalInputController
 from .registry import CapabilityRegistry
 from .system_admin import SystemAdminService
 from .system_ops import SystemOpsService
+from .step_journal import StepJournal
 from .task_context import TaskContextStore
 from .task_history import register_task_history_capability
 from .web_research import WebResearchToolService
@@ -224,6 +225,8 @@ class AgentService(QObject):
             desktop_profiler=self.desktop_profiler,
         )
         self.task_context = TaskContextStore(self.runtime_dir / "task-context.db")
+        self.step_journal = StepJournal(self.task_context)
+        self.step_journal.recover()
         # Wire cooperative desktop recovery & recovery-context persistence cleanly
         self.desktop_backend._desktop_control = self.desktop
         self.desktop_backend._task_context_store = self.task_context
@@ -2297,6 +2300,7 @@ class AgentService(QObject):
         self.mcp.close()
         if hasattr(self, "learning_store") and self.learning_store is not None:
             self.learning_store.close()
+        self.step_journal.release()
         self.browser.close()
         try:
             from .ocr import close_ocr_worker

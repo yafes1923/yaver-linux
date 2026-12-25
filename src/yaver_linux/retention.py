@@ -49,6 +49,7 @@ RECORDS: dict[str, tuple[str, str]] = {
     "operational_lessons": (BOUND, "120"),
     "task_contexts": (BOUND, "40 chats"),
     "task_checkpoints": (BOUND, "newest per owner"),
+    "task_steps": (BOUND, "the last turn of the newest 40 chats"),
     "artifact_registry": (OWNER, "one row per file Yaver made"),
     "monthly_usage": (LEDGER, "one row per month"),
     "usage_events": (BOUND, "newest calls"),

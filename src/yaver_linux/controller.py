@@ -4765,6 +4765,21 @@ class Controller(QObject):
         if changed_ui:
             self.messagesChanged.emit()
 
+    def _cut_off_checkpoint(self) -> str:
+        """The task that ended with the process: of this conversation, or the last one when nothing was said here yet."""
+        try:
+            context = self._agent.task_context
+            rows = context.list_resumable_checkpoints(conversation_id=self._conversation_id, limit=1)
+            if not rows and not self._messages:
+                rows = context.list_resumable_checkpoints(limit=1)
+            row = rows[0] if rows else {}
+            fresh = time.time() - float(row.get('updated_at') or 0) < 7 * 86400
+            cut = row.get('status') == 'interrupted' and row.get('interruption_reason') == 'app_restart'
+            return str(row.get('checkpoint_id') or '') if cut and fresh else ''
+        except Exception as exc:
+            self._record('görev', f'Yarım kalan görev okunamadı: {type(exc).__name__}')
+            return ''
+
     # --- Task Checkpoint Resume / Cancel (Task Transparency) ---
     @Slot(str)
     def resumeTaskCheckpoint(self, checkpoint_id=''):
@@ -9609,6 +9624,8 @@ class Controller(QObject):
                     and self._parked_checkpoint_id):
                 # "Önceki işine devam et" after another task was put in between.
                 self._active_checkpoint_id, self._parked_checkpoint_id = self._parked_checkpoint_id, ''
+            if is_continue_command(text) and not self._active_checkpoint_id:
+                self._active_checkpoint_id = self._cut_off_checkpoint()
             if is_continue_command(text) and getattr(self, "_active_checkpoint_id", ""):
                 checkpoint = self._agent.task_context.get_checkpoint(self._active_checkpoint_id)
                 if checkpoint:
@@ -12273,6 +12290,7 @@ class Controller(QObject):
                     _cp_report = None
                     _mon = getattr(self._runtime, '_strategy_monitor', None)
                     _plan_steps = getattr(_mon, 'plan_steps', None) if _mon is not None else None
+                    _doubts = self._agent.step_journal.doubts(self._conversation_id)
                     if status in ('partial', 'interrupted', 'failed') and (rt_records or self._turn_query):
                         _cp_doc = self._agent.task_context.save_checkpoint_from_turn(
                             self._conversation_id,
@@ -12293,6 +12311,7 @@ class Controller(QObject):
                             ledger=getattr(self, '_turn_ledger', None),
                             is_read_only=_is_read_only,
                             workspace_root=str(self._agent.workspace_root or ''),
+                            uncertain_steps=_doubts,
                         )
                         if _cp_doc and _cp_doc.get('checkpoint_id'):
                             self._active_checkpoint_id = str(_cp_doc['checkpoint_id'])
@@ -12362,8 +12381,9 @@ class Controller(QObject):
                             strategy_monitor=_mon,
                             current_goal=self._turn_query or '',
                         )
-                except Exception:
-                    pass
+                    self._agent.step_journal.close(self._conversation_id)
+                except Exception as exc:
+                    self._record('görev', f'Görev kontrol noktası yazılamadı: {type(exc).__name__}')
                 # Gather real token/continuation/fallback metrics for Smart Learning V2 episodes
                 _usage_raw = (
                     getattr(self.provider, 'last_token_usage', None)
@@ -12487,6 +12507,16 @@ class Controller(QObject):
                     except (ValueError, OSError, sqlite3.Error) as exc:
                         self._record('görev', f'Görev geçmişi kaydı yazılamadı: {type(exc).__name__}')
                 self._finish_task_context_run(status, answer, [])
+                try:  # stopped inside the very first step: no record came back, only its beginning is known
+                    doubts = self._agent.step_journal.doubts(self._conversation_id)
+                    if doubts and status != 'completed':
+                        self._agent.task_context.save_checkpoint_from_turn(
+                            self._conversation_id, goal=self._turn_query or '', status=status, rt_records=[],
+                            mode=self._mode.value, interruption_reason='user_paused' if status == 'interrupted' else 'tool_failure',
+                            uncertain_steps=doubts)
+                    self._agent.step_journal.close(self._conversation_id)
+                except Exception as exc:
+                    self._record('görev', f'Görev kontrol noktası yazılamadı: {type(exc).__name__}')
                 if status == 'failed' and provider_turn:
                     self._notify_chat_task_result(status, 0)
             self._pending_app_focus = None

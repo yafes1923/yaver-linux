@@ -60,6 +60,7 @@ from .contracts import (
     UntrustedContent,
 )
 from .executor import ExecutionHandle
+from .step_journal import run_step
 from .turn_outcome import record_produced_targets, record_targets
 from .runtime import tool_arguments_digest, tool_intent_digest
 from .runtime import PendingToolApproval, RuntimeToolRecord, is_browser_tool, is_network_tool
@@ -1343,7 +1344,8 @@ class YaverCoreMcpServer:
             stands, why = engine_for(self._agent).owner_ban(capability, validated, conversation_id=cid, instruction=user_query, spec=spec, only_hard=True)
             if stands:  # written or refused after the decision above
                 blocked = {"ok": False, "verified": False, "error": why, "denied": True}
-            out = blocked if blocked is not None else spec.handler(validated, ctx, handle)
+            out = blocked if blocked is not None else run_step(
+                self._agent, spec, validated, ctx, handle, plan=self._strategy_monitor.plan_steps)
             if handle.cancelled or self._turn_token != token:
                 return {"isError": True, "content": [{"type": "text", "text": "İşlem çalışma sırasında iptal edildi."}]}
             if isinstance(out, dict):

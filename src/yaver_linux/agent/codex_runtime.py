@@ -54,6 +54,7 @@ from .contracts import (
     UntrustedContent,
 )
 from .executor import ExecutionHandle
+from .step_journal import run_step
 from .turn_outcome import record_produced_targets, record_targets
 from .runtime import tool_arguments_digest, tool_intent_digest
 from .runtime import (
@@ -1661,7 +1662,8 @@ class CodexAppServerRuntime(AgentRuntime):
                     instruction=str((request.raw_user_query or request.user_text or "") if request else ""))
                 if stands:  # written or refused after the decision
                     blocked = {"ok": False, "verified": False, "error": why, "denied": True}
-                out = blocked if blocked is not None else spec.handler(validated_params, ctx, handle)
+                out = blocked if blocked is not None else run_step(
+                    self._agent, spec, validated_params, ctx, handle, plan=self._strategy_monitor.plan_steps)
                 if handle.cancelled:
                     return
                 if isinstance(out, dict):
