@@ -62,6 +62,7 @@ CRITICAL_UNITS = frozenset({
     "ufw.service",
     "nftables.service",
     "iptables.service",
+    "ip6tables.service",
     "yaver-muhafiz-erisim.service",
     "sshd.service",
     "ssh.service",
@@ -76,7 +77,7 @@ CRITICAL_UNITS = frozenset({
     "systemd-kexec.service",
     "systemd-soft-reboot.service",
 })
-_BUS_NAMES = ("dbus-org.freedesktop.", "dbus-org.bluez.")  # second names of the units above and their like
+_BUS_NAMES = ("dbus-",)  # second names of the units above and their like
 _NEVER_STARTED = frozenset({"debug-shell.service"})  # a root shell on a text screen, without a password
 
 # Sysctl keys that must NEVER be mutated by automated administration.
@@ -94,10 +95,13 @@ _UDEV_KEYS = frozenset({
     "ACTION", "DEVPATH", "KERNEL", "KERNELS", "SUBSYSTEM", "SUBSYSTEMS", "DRIVER", "DRIVERS", "ATTR", "ATTRS", "ENV", "TAG", "TAGS",
     "TEST", "CONST", "NAME", "SYMLINK", "OWNER", "GROUP", "MODE", "OPTIONS", "LABEL", "GOTO",
 })
-# Who may open a device is only decided for devices a person plugs in or uses directly. A rule that hands over a disk or the memory
-# hands over the whole computer.
-_UDEV_DEVICES = frozenset({"usb", "usb_device", "usbmisc", "hidraw", "tty", "video4linux", "sound", "backlight", "leds", "i2c-dev", "rfkill"})
-_UDEV_DEVICE_NODES = re.compile(r"(?:hidraw|ttyUSB|ttyACM|video|js|uinput|rfkill|i2c-|kvm)[\w*?\[\]-]*", re.I)
+# Who may open a device is only decided for devices a person plugs in or uses directly. A rule that hands over a disk or the memory hands
+# over the whole computer, and one that hands over a keyboard hands over every
+# password typed on it. "hidraw" holds USB keyboards too; opening it was accepted on 22 December and is left as it is.
+_UDEV_DEVICES = frozenset({"video4linux", "sound", "backlight", "leds", "i2c-dev", "rfkill", "hidraw"})
+_UDEV_ONE_DEVICE = frozenset({"usb", "usb_device", "usbmisc"})  # only with the maker's number: a disk in a USB case is there too
+_UDEV_NODES = re.compile(r"(?:hidraw|ttyUSB|ttyACM|video|js|uinput|rfkill|i2c-|kvm)[\w*?\[\]-]*", re.I)
+_UDEV_GAMES = frozenset({"ID_INPUT_JOYSTICK", "ID_INPUT_TABLET", "ID_INPUT_ACCELEROMETER"})
 
 
 def _udev_value(token: str) -> str:
@@ -105,22 +109,47 @@ def _udev_value(token: str) -> str:
 
 
 def _opens_only_devices(tokens: list[re.Match[str]]) -> bool:
+    asked = {(t.group("key").rstrip("S"), t.group("attr") or ""): _udev_value(t.group(0)) for t in tokens if t.group("op") == "=="}
+    maker = bool(re.fullmatch(r"[0-9a-fA-F]{4}", asked.get(("ATTR", "idVendor"), "")))
+    game = any(asked.get(("ENV", key)) == "1" for key in _UDEV_GAMES)
     named = False
-    asked = {t.group("key") for t in tokens if t.group("op") == "==" and t.group("key") in ("ATTR", "ATTRS")}
     for t in tokens:
         key = t.group("key")
         if t.group("op") != "==" or key not in ("SUBSYSTEM", "SUBSYSTEMS", "KERNEL"):
             continue
         for part in _udev_value(t.group(0)).split("|"):
+            kind = part.casefold()
             if key == "KERNEL":
-                ok = bool(_UDEV_DEVICE_NODES.fullmatch(part)) or part.startswith("event") and bool(asked)
+                ok = bool(_UDEV_NODES.fullmatch(part)) or part.startswith("event") and game
+            elif key == "SUBSYSTEMS":  # any device behind it, a disk in a USB case too: it narrows, it does not name
+                ok = kind in _UDEV_DEVICES | _UDEV_ONE_DEVICE | {"input", "tty"}
             else:
-                ok = part.casefold() in _UDEV_DEVICES or part == "input" and bool(asked)
+                ok = kind in _UDEV_DEVICES or kind in _UDEV_ONE_DEVICE and maker or kind == "input" and game or kind == "tty"
             if not ok:
                 return False
-            named = True
+            named = named or key == "KERNEL" or key == "SUBSYSTEM" and kind != "tty"  # "tty" alone is every console of the computer
     return named
 
+
+_PROTECTS_RE = re.compile(r"(?:Private|Protect|Restrict|NoNewPrivileges|LockPersonality)\w*")
+_UNIT_LIST_RE = re.compile(r"(?:Wants|WantedBy|After|Before)")
+
+
+def _check_systemd_value(key: str, value: str) -> None:
+    """The name of a setting is not enough: its value can start another unit or take a protection away."""
+    value = value.strip()
+    if _UNIT_LIST_RE.fullmatch(key):
+        for unit in value.split():
+            if not re.fullmatch(r"[A-Za-z0-9@._:-]{1,120}\.(?:service|timer|target|socket|path|mount|slice)", unit) or key in ("Wants", "WantedBy") and (
+                    unit in _NEVER_STARTED or unit in CRITICAL_UNITS or unit.startswith(_BUS_NAMES)):
+                raise AdminError(f"Güvenlik politikası gereği drop-in dosyası '{unit}' birimini çağıramaz.")
+    elif _PROTECTS_RE.fullmatch(key) and value.casefold() in ("", "no", "false", "off", "0"):
+        raise AdminError(f"Güvenlik politikası gereği drop-in dosyası bir korumayı kapatamaz: {key}={value}")
+    elif key == "UMask" and not (re.fullmatch(r"[0-7]{3,4}", value) and int(value, 8) & 0o022 == 0o022):
+        raise AdminError("Servisin oluşturduğu dosyalar başkalarının yazmasına açılamaz (UMask en az 0022).")
+
+
+_GUARD_MODULES_RE = re.compile(r"(?:nf|nft|ip|ip6|x|xt|arp|eb)_?t(?:ables)?\w*|nf_\w+|nft_\w+|ip6?t_\w+|xt_\w+|ip6?table_\w+|apparmor|selinux|lockdown|yama|landlock", re.I)
 
 _SYSTEMD_TUNING_KEY_RE = re.compile(
     r"(?:Memory|CPU|IO|Tasks|Limit|Restart|Timeout|StartLimit|Startup(?:CPU|IO|Memory)|OOM|Nice|Watchdog|Randomized|Accuracy|RuntimeMax|RuntimeRandomized|"
@@ -252,6 +281,24 @@ def _check_no_symlink_components(target: Path, stop_at: Path) -> None:
         if cur == stop or cur.parent == cur:
             break
         cur = cur.parent
+
+
+def _a_persons_group(name: str) -> bool:
+    """wheel, users, video: a small number, but people are in it."""
+    group = grp.getgrnam(name)
+    people = [u for u in pwd.getpwall() if _FIRST_PERSON <= u.pw_uid < 60000]
+    return any(u.pw_name in group.gr_mem or u.pw_gid == group.gr_gid for u in people)
+
+
+def _content_of(fd: int, info: os.stat_result) -> str:
+    """What is in the file, so that a file filled anew does not get its old owner back; "" for a folder or a very large file."""
+    if not stat.S_ISREG(info.st_mode) or info.st_size > 512 * 1024 * 1024:
+        return ""
+    digest, at = hashlib.sha256(), 0
+    while chunk := os.pread(fd, 1024 * 1024, at):
+        digest.update(chunk)
+        at += len(chunk)
+    return digest.hexdigest()
 
 
 def _open_beneath(abs_path: str, root_prefix: Path | None) -> int:
@@ -429,8 +476,10 @@ def validate_dropin_content(kind: str, content: str) -> str:
                         raise AdminError("udev kuralı bir aygıtı bütün kullanıcıların yazmasına açamaz; uaccess etiketi veya grup kullan.")
             opens = any(t.group("op") not in ("==", "!=") and (t.group("key") in ("OWNER", "GROUP", "MODE") or
                         t.group("key") == "TAG" and _udev_value(t.group(0)) in ("uaccess", "seat", "master-of-seat")) for t in tokens)
+            if any("\\" in t.group(0) and t.group("op") not in ("==", "!=") for t in tokens):
+                raise AdminError("udev kuralında kaçış karakteriyle yazılmış değer kabul edilmez.")
             if opens and not _opens_only_devices(tokens):
-                raise AdminError("udev kuralı erişimi yalnız adı belli bir aygıt türüne (usb, hidraw, tty, kamera, ses, oyun kolu) açabilir; disk ve bellek açılamaz.")
+                raise AdminError("udev kuralı erişimi yalnız adı belli bir aygıta açabilir: usb için üretici numarası (idVendor), oyun kolu için ID_INPUT_JOYSTICK, seri port için ttyUSB/ttyACM yaz; disk, bellek, klavye ve konsol açılamaz.")
             rules += 1
         if rules == 0:
             raise AdminError("udev drop-in dosyası en az bir geçerli kural satırı içermelidir.")
@@ -453,6 +502,7 @@ def validate_dropin_content(kind: str, content: str) -> str:
                 raise AdminError(
                     f"Güvenlik politikası gereği systemd drop-in dosyasında '{k_part}' ayarlanamaz; yalnız kaynak, zamanlama, yeniden başlatma ve açıklama ayarları değiştirilebilir (komut, ortam, kullanıcı ve klasör bağlama yasaktır)."
                 )
+            _check_systemd_value(k_part, s.split("=", 1)[1])
         if not has_section:
             raise AdminError("systemd drop-in dosyası en az bir [Service]/[Unit]/[Timer] bölümü içermelidir.")
     elif kind == "modprobe":
@@ -466,6 +516,8 @@ def validate_dropin_content(kind: str, content: str) -> str:
                 raise AdminError("modprobe drop-in dosyası yalnızca 'options', 'blacklist' veya 'softdep' içerebilir (install/remove yasaktır).")
             if len(parts) < 2 or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", parts[1]):
                 raise AdminError(f"Geçersiz çekirdek modülü adı: {s[:80]}")
+            if _GUARD_MODULES_RE.fullmatch(parts[1].replace("-", "_")) and parts[0] != "softdep":
+                raise AdminError(f"Güvenlik politikası gereği koruma modülü ('{parts[1]}') kapatılamaz veya ayarlanamaz.")
             entries += 1
         if entries == 0:
             raise AdminError("modprobe drop-in dosyası en az bir geçerli kayıt içermelidir.")
@@ -486,7 +538,7 @@ def validate_permission_target(
     p = Path(raw)
     if not p.is_absolute() or ".." in p.parts:
         raise AdminError("İzin değişikliği için mutlak ve geçişsiz (..) dosya yolu gereklidir.")
-    norm = os.path.normpath(raw)
+    norm = "/" + os.path.normpath(raw).lstrip("/")  # "//etc/shadow" is the same file and matched no rule below
     if norm in FORBIDDEN_PERM_EXACT or any(norm == pref or norm.startswith(pref) for pref in FORBIDDEN_PERM_PREFIXES):
         raise AdminError(f"Güvenlik politikası gereği '{norm}' yolu üzerinde izin/sahiplik değişikliği engellendi.")
     if any(part in SENSITIVE_USER_PARTS for part in Path(norm).parts):
@@ -516,14 +568,16 @@ def validate_permission_target(
     if not personal:
         if mode_int is not None and mode_int & 0o022:
             raise AdminError(f"Sistem dosyası ('{norm}') grup veya herkes için yazılabilir yapılamaz.")
-        for name, find in ((owner_clean, lambda n: pwd.getpwnam(n).pw_uid), (group_clean, lambda n: grp.getgrnam(n).gr_gid)):
+        def group_number(name: str) -> int:
+            return grp.getgrnam(name).gr_gid
+        for name, find in ((owner_clean, lambda n: pwd.getpwnam(n).pw_uid), (group_clean, group_number)):
             if not name:
                 continue
             try:
                 number = find(name)
             except KeyError:
                 raise AdminError(f"Kullanıcı veya grup bulunamadı: {name}") from None
-            if number >= _FIRST_PERSON:
+            if number >= _FIRST_PERSON or number and find is group_number and _a_persons_group(name):
                 raise AdminError(f"Sistem dosyası ('{norm}') bir kullanıcıya devredilemez: {name}")
     if mode_int is None and not owner_clean and not group_clean:
         raise AdminError("En az bir izin modu (mode_octal), sahip (owner) veya grup (group) belirtilmelidir.")
@@ -651,9 +705,11 @@ def apply_admin_operation(
 
     bbase = backup_base or _backup_root(root_prefix)
     bbase.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if root_prefix is None:
+    if root_prefix is None or str(root_prefix) == "/":
         _check_own_records(bbase)
     op_dir = bbase / op_id
+    if os.path.lexists(op_dir):
+        raise AdminError("Bu işlem kimliği daha önce kullanıldı; eski yedeğin üzerine yazılmaz.")
 
     if op_type == "apply_dropin":
         kind = str(operation.get("kind") or "").strip().lower()
@@ -869,12 +925,21 @@ def apply_admin_operation(
         try:
             st = os.fstat(perm_fd)
             old_mode, old_uid, old_gid = stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid
+            new_mode = old_mode if spec["mode_int"] is None else spec["mode_int"]
+            if stat.S_ISREG(st.st_mode) and old_mode & 0o6000:
+                raise AdminError(f"'{spec['path']}' sahibinin yetkisiyle çalışan bir program (SUID/SGID); izni ve sahibi değiştirilmez.")
+            if not spec["path"].startswith(_PERSONAL_PLACES):
+                if new_mode & 0o004 and not old_mode & 0o004:
+                    raise AdminError(f"Gizli sistem dosyası ('{spec['path']}') herkesin okumasına açılamaz.")
+                if new_mode & 0o020 and spec["group"] not in ("", "root"):
+                    raise AdminError(f"Grubun yazabildiği sistem dosyası ('{spec['path']}') başka gruba verilemez.")
             op_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             manifest = {
                 "op_id": op_id,
                 "op": "set_permissions",
                 "path": spec["path"],
                 "file": [st.st_dev, st.st_ino],
+                "content": _content_of(perm_fd, st),
                 "old_mode": old_mode,
                 "old_uid": old_uid,
                 "old_gid": old_gid,
@@ -919,7 +984,7 @@ def apply_admin_operation(
         manifest_file = src_dir / "manifest.json"
         if not manifest_file.is_file():
             raise AdminError(f"'{target_op_id}' için yedek/geri alma kaydı bulunamadı.")
-        if root_prefix is None:
+        if root_prefix is None or str(root_prefix) == "/":
             _check_own_records(src_dir, *src_dir.iterdir())
         manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
         orig_op = manifest.get("op")
@@ -991,8 +1056,11 @@ def apply_admin_operation(
             rb_fd = _open_beneath(manifest["path"], root_prefix)
             try:
                 now, old_mode = os.fstat(rb_fd), int(manifest["old_mode"])
-                if manifest.get("file") != [now.st_dev, now.st_ino]:
-                    old_mode &= 0o1777  # another file stands there now: it does not inherit the right to run as its owner
+                same = manifest.get("file") == [now.st_dev, now.st_ino] and manifest.get("content") == _content_of(rb_fd, now)
+                if not same or stat.S_ISREG(now.st_mode):
+                    old_mode &= 0o1777  # nothing gets the right to run as its owner from a record
+                if not same and stat.S_ISREG(now.st_mode) and int(manifest["old_uid"]) != now.st_uid:
+                    raise AdminError(f"'{manifest['path']}' o günden beri değişmiş; eski sahibine geri verilmedi. İçeriğini denetleyip sahibini ayrıca değiştirin.")
                 if os.geteuid() == 0:
                     os.fchown(rb_fd, int(manifest["old_uid"]), int(manifest["old_gid"]))
                 os.fchmod(rb_fd, old_mode)

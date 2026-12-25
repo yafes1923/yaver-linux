@@ -41,8 +41,10 @@ def _limine_conf_path(default_cfg=Path('/etc/default/limine')):
 
 def _verify_blake2b(file_path, expected_hex):
     """Verify Limine ENABLE_VERIFICATION=yes BLAKE2b checksum when attached as #<128-hex>."""
-    if not expected_hex or len(expected_hex) != 128:
+    if not expected_hex:
         return True
+    if len(expected_hex) != 128:
+        return False  # a cut checksum proves nothing
     try:
         h = hashlib.blake2b()
         with file_path.open('rb') as stream:
@@ -269,7 +271,7 @@ def prepare_snapshot(adapter,executable,workspace):
                 hookdir.mkdir(mode=0o700,exist_ok=True)
                 _mask_hooks(hookdir,overlap)
                 adapter.add_hook_dir(hookdir)
-            protection=snapshot(config_path=config_path)
+            protection=snapshot(config_path=config_path,limine_conf=_limine_conf_path())
             if protection['ok']:
                 protection['post_snapshot_id']=0
                 protection['after']=lambda changed: _fallback_after(

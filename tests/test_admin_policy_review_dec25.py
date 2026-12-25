@@ -80,17 +80,49 @@ class Rights(Case):
         self.assertTrue(self.run_op(op="rollback", op_id="geri-1", target_op_id="izin-1")["verified"])
         self.assertEqual((home / "x").stat().st_mode & 0o7777, 0o640)
 
-    def test_a_file_put_in_its_place_does_not_inherit_the_right_to_run_as_its_owner(self) -> None:
+    def test_a_program_that_runs_as_its_owner_is_left_alone(self) -> None:
+        tool = self.root / "opt/x/sandbox"
+        tool.parent.mkdir(parents=True)
+        tool.write_text("1")
+        os.chmod(tool, 0o4755)
+        self.assertIn("SUID", self.refused(self.run_op, op="set_permissions", op_id="izin-2", path="/opt/x/sandbox", mode_octal="0755"))
+        self.assertEqual(tool.stat().st_mode & 0o7777, 0o4755)
+
+    def test_a_file_filled_anew_does_not_get_its_old_owner_back(self) -> None:
+        tool = self.root / "opt/x/arac"
+        tool.parent.mkdir(parents=True)
+        tool.write_text("1")
+        self.run_op(op="set_permissions", op_id="izin-3", path="/opt/x/arac", mode_octal="0700")
+        record = self.root / "var/lib/yaver-linux/backups/izin-3/manifest.json"
+        kept = json.loads(record.read_text())
+        kept["old_uid"], kept["old_mode"] = 0, 0o4755
+        record.write_text(json.dumps(kept))
+        tool.write_text("başka program")  # in place: the same file for the disk
+        self.assertIn("değişmiş", self.refused(self.run_op, op="rollback", op_id="geri-4", target_op_id="izin-3"))
+        self.assertEqual(tool.stat().st_mode & 0o7777, 0o700)
+
+    def test_two_slashes_are_one(self) -> None:
+        for path in ("//etc/shadow", "//etc/sudoers", "//var/lib/yaver-linux/backups", "//run/yaver-linux/x", "//usr/bin/x"):
+            with self.subTest(path=path):
+                self.refused(policy.validate_permission_target, path, mode_octal="0600")
+
+    def test_a_secret_of_the_system_is_not_opened_for_reading(self) -> None:
+        secret = self.root / "etc/baglanti.conf"
+        secret.parent.mkdir(parents=True)
+        secret.write_text("x")
+        os.chmod(secret, 0o600)
+        self.assertIn("Gizli", self.refused(self.run_op, op="set_permissions", op_id="izin-4", path="/etc/baglanti.conf", mode_octal="0644"))
+        mine = SimpleNamespace(pw_name="biri", pw_uid=1000, pw_gid=1000)
+        with mock.patch.object(policy.pwd, "getpwall", return_value=[mine]), \
+                mock.patch.object(policy.grp, "getgrnam", return_value=SimpleNamespace(gr_gid=27, gr_mem=["biri"])):
+            self.assertIn("devredilemez", self.refused(policy.validate_permission_target, "/etc/baglanti.conf", group="wheel"))
+
+    def test_an_old_record_is_never_written_over(self) -> None:
         home = self.root / "home/k"
         home.mkdir(parents=True)
         (home / "x").write_text("1")
-        os.chmod(home / "x", 0o4755)
-        self.run_op(op="set_permissions", op_id="izin-2", path="/home/k/x", mode_octal="0755")
-        (home / "yeni").write_text("2")
-        os.replace(home / "yeni", home / "x")
-        back = self.run_op(op="rollback", op_id="geri-2", target_op_id="izin-2")
-        self.assertEqual((home / "x").stat().st_mode & 0o7777, 0o755)
-        self.assertFalse(back["verified"])
+        self.run_op(op="set_permissions", op_id="izin-5", path="/home/k/x", mode_octal="0600")
+        self.assertIn("daha önce", self.refused(self.run_op, op="set_permissions", op_id="izin-5", path="/home/k/x", mode_octal="0640"))
 
     def test_root_does_not_believe_a_record_others_could_write(self) -> None:
         with mock.patch.object(policy.os, "geteuid", return_value=0):  # the files here belong to an ordinary user
@@ -101,26 +133,35 @@ class Rules(Case):
     def test_no_disk_and_no_memory_for_everyone(self) -> None:
         for rule in ('KERNEL=="sda", OWNER="k"', 'SUBSYSTEM=="block", GROUP="users", MODE="0660"', 'SUBSYSTEM=="block", TAG+="uaccess"',
                      'KERNEL=="mem", GROUP="users", MODE="0660"', 'SUBSYSTEM=="usb|block", TAG+="uaccess"', 'SUBSYSTEMS=="usb", KERNEL=="sd*", MODE="0660"',
-                     'SUBSYSTEM=="i2c-dev", KERNEL=="nvme*", OWNER="k"', 'TAG+="uaccess"', 'SUBSYSTEM!="usb", MODE="0660"', 'SUBSYSTEM=="input", TAG+="uaccess"',
+                     'SUBSYSTEM=="i2c-dev", KERNEL=="nvme*", OWNER="k"', 'TAG+="uaccess"', 'SUBSYSTEM!="usb", MODE="0660"', 'SUBSYSTEM=="input", TAG+="uaccess"', 'SUBSYSTEMS=="usb", ATTRS{idVendor}=="1234", OWNER="k", MODE="0660"',
+                     'SUBSYSTEM=="input", KERNEL=="event*", ATTRS{uevent}=="*", OWNER="k"', 'SUBSYSTEM=="tty", OWNER="k"', r'KERNEL=="nvme0n1", TAG+=e"u\x61ccess"',
+                     'SUBSYSTEM=="usb", ATTR{idVendor}=="*", MODE="0660"', 'SUBSYSTEM=="usb", MODE="0660"',
                      'KERNEL=="*", GROUP="users"', 'SUBSYSTEM==i"BLOCK", OWNER="k"', 'KERNEL=="dm-*", OWNER:="k"'):
             with self.subTest(rule=rule):
                 self.refused(policy.validate_dropin_content, "udev", rule)
 
     def test_devices_one_plugs_in_may_be_opened(self) -> None:
         for rule in ('SUBSYSTEM=="usb", ATTR{idVendor}=="1234", MODE="0660", TAG+="uaccess"', 'KERNEL=="hidraw*", ATTRS{idVendor}=="1234", TAG+="uaccess"',
-                     'KERNEL=="uinput", GROUP="input", MODE="0660"', 'KERNEL=="ttyUSB[0-9]*", GROUP="dialout"', 'SUBSYSTEM=="input", ATTRS{idVendor}=="054c", TAG+="uaccess"',
+                     'KERNEL=="uinput", GROUP="input", MODE="0660"', 'KERNEL=="ttyUSB[0-9]*", GROUP="dialout"', 'SUBSYSTEM=="input", ENV{ID_INPUT_JOYSTICK}=="1", TAG+="uaccess"', 'SUBSYSTEM=="tty", KERNEL=="ttyACM*", MODE="0660"',
+                     'SUBSYSTEMS=="usb", KERNEL=="hidraw*", ATTRS{idVendor}=="054c", MODE="0660"',
                      'ACTION=="add|change", KERNEL=="nvme*", ATTR{queue/scheduler}="none"', 'SUBSYSTEM=="block", TAG+="systemd"'):
             with self.subTest(rule=rule):
                 self.assertTrue(policy.validate_dropin_content("udev", rule))
 
     def test_a_limit_cannot_switch_the_computer_off(self) -> None:
         self.refused(policy.validate_dropin_content, "systemd", "[Unit]\nStartLimitAction=poweroff-force\n")
+        for line in ("[Unit]\nWants=debug-shell.service", "[Service]\nProtectSystem=no", "[Service]\nNoNewPrivileges=false", "[Service]\nUMask=0000", "[Install]\nWantedBy=../x"):
+            with self.subTest(line=line):
+                self.refused(policy.validate_dropin_content, "systemd", line + "\n")
+        self.assertTrue(policy.validate_dropin_content("systemd", "[Unit]\nWants=network-online.target\n[Service]\nProtectSystem=strict\nUMask=0077\n"))
+        self.refused(policy.validate_dropin_content, "modprobe", "blacklist nf_tables\n")
+        self.assertTrue(policy.validate_dropin_content("modprobe", "blacklist pcspkr\noptions snd_hda_intel power_save=1\n"))
         self.assertTrue(policy.validate_dropin_content("systemd", "[Unit]\nStartLimitBurst=5\n[Service]\nRestartSec=2\n"))
 
 
 class Services(Case):
     def test_guards_and_second_names_are_critical(self) -> None:
-        for unit in ("ssh.service", "apparmor.service", "auditd.service", "dbus-org.freedesktop.login1.service", "systemd-poweroff.service", "emergency.service"):
+        for unit in ("ssh.service", "apparmor.service", "auditd.service", "dbus-org.freedesktop.login1.service", "dbus-org.fedoraproject.FirewallD1.service", "ip6tables.service", "systemd-poweroff.service", "emergency.service"):
             self.assertTrue(policy.is_critical_unit(unit), unit)
         for unit in ("bluetooth.service", "cups.service", "yedek.timer"):
             self.assertFalse(policy.is_critical_unit(unit), unit)
