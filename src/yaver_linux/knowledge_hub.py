@@ -24,6 +24,7 @@ from html.parser import HTMLParser
 import csv
 import hashlib
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -37,7 +38,7 @@ import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from .memory_trust import scan_prompt_injection
 from .safety_constitution import _CREDENTIAL_PATH_RE
@@ -50,6 +51,7 @@ DEFAULT_MAX_TOTAL_BYTES_PER_ROOT = 512 * 1024 * 1024  # 512 MB
 MAX_ARCHIVE_MEMBERS = 500
 MAX_ARCHIVE_UNCOMPRESSED_BYTES = 40 * 1024 * 1024
 MAX_ARCHIVE_EXPANSION_RATIO = 100.0
+MAX_PDF_INFLATED_BYTES = 16 * 1024 * 1024
 MAX_PDF_PAGES = 150
 TRUST_BOUNDARY_DOCUMENT = "untrusted_local_document"
 UNTRUSTED_SAFETY_NOTICE_TR = (
@@ -752,6 +754,14 @@ def _flatten_json_to_text(obj: Any, prefix: str = "", out: list[str] | None = No
     return "\n".join(out)
 
 
+def _hide_secret_columns(row_no: int, cells: list[tuple[int, str]], hidden: set[int]) -> list[str]:
+    """The cells of one row, without those below a heading like "Parola". A title or an empty line may stand above the headings."""
+    out = ["[gizlendi]" if col in hidden else value for col, value in cells]
+    if row_no < 20:
+        hidden.update(col for col, value in cells if len(value) <= 40 and _SENSITIVE_JSON_KEY_RE.search(value))
+    return out
+
+
 def _open_safe_office_zip(raw: bytes) -> zipfile.ZipFile:
     """Validate and open a ZIP-based office document with zip-bomb, traversal, and macro protections."""
     if not raw.startswith(b"PK\x03\x04"):
@@ -782,6 +792,20 @@ def _open_safe_office_zip(raw: bytes) -> zipfile.ZipFile:
     return zf
 
 
+def _read_member(zf: zipfile.ZipFile, name: str) -> bytes:
+    """One member, piece by piece: the size written in the archive is only what its maker says."""
+    out = bytearray()
+    try:
+        with zf.open(name) as stream:
+            while chunk := stream.read(1024 * 1024):
+                out += chunk
+                if len(out) > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
+                    raise ValueError("Belge arşiv boyutu güvenlik sınırını aşıyor.")
+    except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, NotImplementedError) as exc:
+        raise ValueError("Belge arşivi bozuk ya da şifreli.") from exc
+    return bytes(out)
+
+
 def _parse_safe_xml_bytes(xml_bytes: bytes) -> ET.Element:
     """Parse XML bytes after enforcing size limits and rejecting XXE DOCTYPE/ENTITY declarations."""
     if len(xml_bytes) > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
@@ -800,7 +824,7 @@ def _extract_zip_xml_safely(raw: bytes, member_name: str) -> ET.Element:
     with _open_safe_office_zip(raw) as zf:
         if member_name not in zf.namelist():
             raise ValueError(f"Arşiv içinde `{member_name}` bulunamadı.")
-        xml_bytes = zf.read(member_name)
+        xml_bytes = _read_member(zf, member_name)
     return _parse_safe_xml_bytes(xml_bytes)
 
 
@@ -916,7 +940,7 @@ def _extract_xlsx_structured(raw: bytes, max_chars: int) -> tuple[str, list[dict
         # 1. Shared strings table (optional)
         shared_strings: list[str] = []
         if "xl/sharedStrings.xml" in names:
-            ss_root = _parse_safe_xml_bytes(zf.read("xl/sharedStrings.xml"))
+            ss_root = _parse_safe_xml_bytes(_read_member(zf, "xl/sharedStrings.xml"))
             for si in ss_root.iter():
                 if si.tag.endswith("}si") or si.tag == "si":
                     parts = [t.text for t in si.iter() if (t.tag.endswith("}t") or t.tag == "t") and t.text]
@@ -925,7 +949,7 @@ def _extract_xlsx_structured(raw: bytes, max_chars: int) -> tuple[str, list[dict
         # 2. Resolve sheet names -> worksheet XML paths via workbook.xml + rels
         rel_map: dict[str, str] = {}
         if "xl/_rels/workbook.xml.rels" in names:
-            rel_root = _parse_safe_xml_bytes(zf.read("xl/_rels/workbook.xml.rels"))
+            rel_root = _parse_safe_xml_bytes(_read_member(zf, "xl/_rels/workbook.xml.rels"))
             for rel in rel_root.iter():
                 if rel.tag.endswith("}Relationship") or rel.tag == "Relationship":
                     rid = str(rel.attrib.get("Id") or "")
@@ -936,7 +960,7 @@ def _extract_xlsx_structured(raw: bytes, max_chars: int) -> tuple[str, list[dict
 
         sheets_to_read: list[tuple[str, str]] = []
         if "xl/workbook.xml" in names:
-            wb_root = _parse_safe_xml_bytes(zf.read("xl/workbook.xml"))
+            wb_root = _parse_safe_xml_bytes(_read_member(zf, "xl/workbook.xml"))
             for idx, sheet in enumerate(
                 [el for el in wb_root.iter() if el.tag.endswith("}sheet") or el.tag == "sheet"],
                 start=1,
@@ -965,7 +989,7 @@ def _extract_xlsx_structured(raw: bytes, max_chars: int) -> tuple[str, list[dict
         for s_idx, (sheet_name, ws_path) in enumerate(sheets_to_read, start=1):
             if used >= max_chars:
                 break
-            ws_root = _parse_safe_xml_bytes(zf.read(ws_path))
+            ws_root = _parse_safe_xml_bytes(_read_member(zf, ws_path))
             sheet_lines: list[str] = [f"[{sheet_name}]"]
             sensitive_cols: set[int] = set()
             row_seen = 0
@@ -1005,16 +1029,7 @@ def _extract_xlsx_structured(raw: bytes, max_chars: int) -> tuple[str, list[dict
                         cells.append((c_idx, val))
                 if not cells:
                     continue
-                if row_seen == 0:
-                    for c_idx, cell_val in cells:
-                        if _SENSITIVE_JSON_KEY_RE.search(cell_val):
-                            sensitive_cols.add(c_idx)
-                    line = " | ".join(cell_val for _, cell_val in cells)
-                else:
-                    line = " | ".join(
-                        "[gizlendi]" if c_idx in sensitive_cols else cell_val
-                        for c_idx, cell_val in cells
-                    )
+                line = " | ".join(_hide_secret_columns(row_seen, cells, sensitive_cols))
                 row_seen += 1
                 sheet_lines.append(line)
                 if row_seen >= 3000:
@@ -1071,16 +1086,7 @@ def _extract_ods_structured(raw: bytes, max_chars: int) -> tuple[str, list[dict[
                 col_cursor += min(rep, 256)
             if not row_cells:
                 continue
-            if row_seen == 0:
-                for c_idx, val in row_cells:
-                    if _SENSITIVE_JSON_KEY_RE.search(val):
-                        sensitive_cols.add(c_idx)
-                line = " | ".join(val for _, val in row_cells)
-            else:
-                line = " | ".join(
-                    "[gizlendi]" if c_idx in sensitive_cols else val
-                    for c_idx, val in row_cells
-                )
+            line = " | ".join(_hide_secret_columns(row_seen, row_cells, sensitive_cols))
             row_seen += 1
             sheet_lines.append(line)
             if row_seen >= 3000:
@@ -1138,11 +1144,47 @@ def _unescape_pdf_literal(raw_str: bytes) -> str:
         return out.decode("latin-1", errors="replace")
 
 
+def _pdf_literals(blob: bytes) -> Iterator[bytes]:
+    """The innermost (...) of a stream, in one pass."""
+    start = -1
+    for m in re.finditer(rb"\\.|[()]", blob, flags=re.S):
+        if m.group() == b"(":
+            start = m.end()
+        elif m.group() == b")":
+            if start >= 0:
+                yield blob[start:m.start()]
+            start = -1
+
+
+def _pdf_streams(body: bytes) -> Iterator[bytes]:
+    at = 0
+    while (begin := re.compile(rb"stream\r?\n").search(body, at)) and (end := re.compile(rb"\r?\nendstream").search(body, begin.end())):
+        yield body[begin.end():end.start()]
+        at = end.end()
+
+
+class _Inflater:
+    """Unpacks the streams of one PDF; together they get no more than MAX_PDF_INFLATED_BYTES."""
+
+    def __init__(self) -> None:
+        self.left = MAX_PDF_INFLATED_BYTES
+
+    def __call__(self, packed: bytes) -> bytes:
+        if self.left <= 0:
+            return b""
+        try:
+            plain = zlib.decompressobj().decompress(packed, self.left)
+        except zlib.error:
+            plain = packed[:self.left]
+        self.left -= len(plain)
+        return plain
+
+
 def _extract_pdf_blob_literals(blob: bytes, max_chars: int) -> str:
     chunks: list[str] = []
     used = 0
-    for literal in re.findall(rb"\((?:\\.|[^\\()])*\)", blob):
-        piece = _unescape_pdf_literal(literal[1:-1]).strip()
+    for literal in _pdf_literals(blob):
+        piece = _unescape_pdf_literal(literal).strip()
         if piece:
             chunks.append(piece)
             used += len(piece) + 1
@@ -1156,19 +1198,15 @@ def _extract_pdf_pages_fallback_pure_python(raw: bytes, max_chars: int) -> list[
     obj_streams: dict[int, bytes] = {}
     page_content_refs: list[list[int]] = []
 
-    for m in re.finditer(rb"(\d+)\s+0\s+obj\b(.*?)endobj", raw, flags=re.S):
+    inflate, begins, at = _Inflater(), re.compile(rb"(?<!\d)(\d{1,10})\s{1,20}0\s{1,20}obj\b"), 0
+    while (m := begins.search(raw, at)) and (at := raw.find(b"endobj", m.end())) >= 0:
         obj_num = int(m.group(1))
-        body = m.group(2)
-        st_match = re.search(rb"stream\r?\n(.*?)\r?\nendstream", body, flags=re.S)
-        if st_match:
-            st = st_match.group(1)
-            try:
-                obj_streams[obj_num] = zlib.decompress(st)
-            except zlib.error:
-                obj_streams[obj_num] = st
+        body = raw[m.end():at]
+        if (st := next(_pdf_streams(body), None)) is not None:
+            obj_streams[obj_num] = inflate(st)
         if re.search(rb"/Type\s*/Page(?![A-Za-z])", body):
             refs: list[int] = []
-            m_arr = re.search(rb"/Contents\s*\[(.*?)\]", body, flags=re.S)
+            m_arr = re.search(rb"/Contents\s{0,20}\[([^\]]{0,20000})\]", body)
             if m_arr:
                 refs = [int(x) for x in re.findall(rb"(\d+)\s+0\s+R", m_arr.group(1))]
             else:
@@ -1198,13 +1236,9 @@ def _extract_pdf_pages_fallback_pure_python(raw: bytes, max_chars: int) -> list[
         if pages:
             return pages
 
-    streams = re.findall(rb"stream\r?\n(.*?)\r?\nendstream", raw, flags=re.S)
-    blobs: list[bytes] = []
-    for st in streams:
-        try:
-            blobs.append(zlib.decompress(st))
-        except zlib.error:
-            blobs.append(st)
+    obj_streams.clear()
+    inflate = _Inflater()
+    blobs = [inflate(st) for st in itertools.islice(_pdf_streams(raw), MAX_PDF_PAGES)]
     if not blobs:
         blobs = [raw]
 
@@ -1310,22 +1344,10 @@ def _extract_csv_text(raw: bytes, max_chars: int) -> str:
         decoded = raw.decode("latin-1", errors="replace")
     reader = csv.reader(io.StringIO(decoded))
     rows: list[str] = []
-    headers: list[str] = []
     sensitive_cols: set[int] = set()
     used = 0
     for idx, row in enumerate(reader):
-        if idx == 0:
-            headers = [c.strip() for c in row]
-            for c_idx, col_name in enumerate(headers):
-                if _SENSITIVE_JSON_KEY_RE.search(col_name):
-                    sensitive_cols.add(c_idx)
-            line = " | ".join(headers)
-        else:
-            cleaned_cells = [
-                "[gizlendi]" if c_idx in sensitive_cols else cell.strip()
-                for c_idx, cell in enumerate(row)
-            ]
-            line = " | ".join(cleaned_cells)
+        line = " | ".join(_hide_secret_columns(idx, [(col, cell.strip()) for col, cell in enumerate(row)], sensitive_cols))
         if line.strip():
             if used + len(line) > max_chars:
                 rows.append(line[: max(0, max_chars - used)])
@@ -1446,6 +1468,8 @@ def _extract_document_content_structured(
     seen_tags: set[str] = set()
     unique_tags: list[str] = []
     for tag in tags:
+        if mask_secrets(tag) != tag:
+            continue
         ft = fold_turkish(tag)
         if ft and ft not in seen_tags:
             seen_tags.add(ft)
@@ -1826,6 +1850,15 @@ class KnowledgeHub:
         self._tighten_sidecar_permissions()
         return conn
 
+    def _wipe_removed(self) -> None:
+        """The search table keeps words of deleted rows until it is rewritten, and the log file keeps whole pages."""
+        try:
+            with self._conn:
+                self._conn.execute("INSERT INTO documents_fts(documents_fts) VALUES('optimize')")
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        except sqlite3.Error:
+            pass  # another process reads right now; the rows themselves are gone
+
     def _tighten_sidecar_permissions(self) -> None:
         for p in (self.db_path, Path(f"{self.db_path}-wal"), Path(f"{self.db_path}-shm")):
             if p.exists() and not p.is_symlink():
@@ -2136,7 +2169,7 @@ class KnowledgeHub:
                     continue
 
                 abs_str = str(fpath.resolve())
-                if abs_str in excluded_doc_paths:
+                if abs_str in excluded_doc_paths or not Path(abs_str).is_relative_to(root_dir.resolve()):
                     report.excluded_secret_or_hidden += 1
                     continue
 
@@ -2176,6 +2209,8 @@ class KnowledgeHub:
                     fd = os.open(fpath, os.O_RDONLY | os.O_NOFOLLOW)
                     try:
                         fst = os.fstat(fd)
+                        if os.readlink(f"/proc/self/fd/{fd}") != abs_str:
+                            raise OSError("Klasör okunurken değişti.")  # O_NOFOLLOW looks at the last name only
                         if not stat.S_ISREG(fst.st_mode) or fst.st_size > self.max_file_bytes:
                             report.skipped_oversize_or_unsupported += 1
                             seen_paths.discard(abs_str)
@@ -2219,8 +2254,9 @@ class KnowledgeHub:
                     title, content, tags, sections = _extract_document_content_structured(
                         fpath, raw, self.max_extracted_chars
                     )
-                except ValueError as exc:
-                    report.errors.append(f"{fpath.name}: {exc}")
+                except Exception as exc:  # one broken document is no reason to leave out the rest of the folder
+                    why = exc if isinstance(exc, ValueError) else "Belge okunamadı; yapısı bozuk ya da çok karmaşık."
+                    report.errors.append(f"{fpath.name}: {why}")
                     report.skipped_oversize_or_unsupported += 1
                     seen_paths.discard(abs_str)
                     files_accepted -= 1
@@ -2409,6 +2445,7 @@ class KnowledgeHub:
                         (root_prefix, root_prefix.rstrip("/") + "/%"),
                     )
                     self._conn.execute("DELETE FROM indexed_roots WHERE id = ?", (root["id"],))
+            self._wipe_removed()
             self._tighten_sidecar_permissions()
         return removed_docs
 
@@ -2444,6 +2481,7 @@ class KnowledgeHub:
                     "UPDATE indexed_roots SET file_count = ? WHERE id = ?",
                     (new_cnt, root_id),
                 )
+            self._wipe_removed()
             self._tighten_sidecar_permissions()
         return True
 
