@@ -922,6 +922,13 @@ SurfaceCard {
             }
         }
 
+        WipeCard {
+            visible: panelRoot.activeTab === 0 && bridge !== null
+            Layout.fillWidth: true
+            bridge: panelRoot.host !== null && panelRoot.host.wipePlan !== undefined ? panelRoot.host
+                : panelRoot.host !== null && panelRoot.host.privacyRollback !== undefined ? panelRoot.host.privacyRollback : null
+        }
+
         // ============================================================
         // TAB 1: GÜVENLİ GERİ ALMA (ROLLBACK YÖNETİCİSİ)
         // ============================================================

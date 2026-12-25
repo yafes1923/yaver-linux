@@ -135,6 +135,10 @@ def main() -> int:
     if (args.profile and not is_default_profile) or args.smoke_test:
         from .credentials import isolate_profile
         isolate_profile(args.profile or project / ".runtime" / "smoke-test")
+    if args.guardian_daemon or args.update_guardian_feeds or args.discover_component_updates or args.run_autonomous_research or args.run_due_jobs:
+        from .wipe import running
+        if running(args.profile.resolve() if args.profile else project / ".runtime"):
+            return 0  # the owner is deleting everything at this moment
     if args.guardian_daemon:
         from .agent.guardian_daemon import run_guardian_daemon
         runtime_dir = args.profile.resolve() if args.profile else project / ".runtime"
@@ -189,6 +193,17 @@ def main() -> int:
         with TemporaryDirectory(prefix="jarvis-smoke-") as directory:
             return _run(args, project, Path(directory))
     return _run(args, project, args.profile.resolve() if args.profile else project / ".runtime")
+
+
+def _again_argv() -> list[str]:
+    """How this Yaver was started, now as an open window on the page with the result."""
+    out, skip = [sys.executable], False
+    for word in sys.orig_argv[1:]:
+        if skip or word in ("--open-page", "--focus-detail"):
+            skip = not skip
+        elif word != "--autostart" and not word.startswith(("--open-page=", "--focus-detail=")):
+            out.append(word)
+    return [*out, "--open-page", "settings", "--focus-detail", "privacy"]
 
 
 def _run(args, project: Path, runtime: Path) -> int:
@@ -419,8 +434,14 @@ def _run(args, project: Path, runtime: Path) -> int:
         pulse.start(250)
         for sig in (signal.SIGINT, signal.SIGTERM):
             previous_handlers[sig] = signal.signal(sig, lambda *_: app.quit())
-        return app.exec()
+        code = app.exec()
     finally:
         shutdown()
         for sig, handler in previous_handlers.items():
             signal.signal(sig, handler)
+    if controller.wipe_order is not None and not args.smoke_test:
+        from .wipe import hand_over
+        server.close()
+        profile_lock.unlock()
+        hand_over(runtime, runtime / 'personal' if isolated else data_directory(), files_too=controller.wipe_order['files_too'], start_again=_again_argv())
+    return code

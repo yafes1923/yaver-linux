@@ -701,6 +701,11 @@ ApplicationWindow {
                 } else {
                     window._pendingSettingsCategory = 6
                 }
+            } else if (pageKey === "settings" && detailId === "privacy") {
+                if (settingsPageLoader.item)
+                    settingsPageLoader.item.currentCategory = 5
+                else
+                    window._pendingSettingsCategory = 5
             } else if (pageKey === "settings" && detailId === "app-update") {
                 if (settingsPageLoader.item) {
                     settingsPageLoader.item.currentCategory = 7

@@ -676,6 +676,7 @@ class Controller(QObject):
         self._knowledge_hub_bridge = None
         self._privacy_rollback_bridge = None
         from .feature_bridges import StandingBansBridge
+        self.wipe_order = None  # set by the owner's press; app.py acts on it once everything is closed
         self._standing_bans_bridge = StandingBansBridge(
             lambda: self._agent.auth_engine,
             chats=lambda: self._memory.conversations if self._memory is not None else [],
@@ -4987,6 +4988,8 @@ class Controller(QObject):
                 on_revoke_portal=self.stopDesktopControl,
                 on_revoke_root_mode=lambda: self.setMode(Mode.ADVICE.value),
                 on_preferences_updated=lambda: self.preferencesChanged.emit(),
+                on_wipe=self._leave_to_wipe,
+                at_work=lambda: self._busy or self.desktopControlActive,
                 parent=self,
             )
             self._privacy_rollback_bridge.changed.connect(self.privacyRollbackChanged)
@@ -4995,6 +4998,10 @@ class Controller(QObject):
     @Property(QObject, constant=True)
     def knowledgeHub(self):
         return self._ensure_knowledge_hub()
+
+    def _leave_to_wipe(self, files_too):
+        self.wipe_order = {'files_too': bool(files_too)}
+        QTimer.singleShot(0, QCoreApplication.quit)  # not while the pressed button is still at work
 
     @Property(QObject, constant=True)
     def privacyRollback(self):

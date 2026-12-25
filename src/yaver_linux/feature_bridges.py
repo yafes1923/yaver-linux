@@ -545,10 +545,15 @@ class PrivacyRollbackBridge(QObject):
         on_revoke_portal: Callable[[], None] | None = None,
         on_revoke_root_mode: Callable[[], None] | None = None,
         on_preferences_updated: Callable[[], None] | None = None,
+        on_wipe: Callable[[bool], None] | None = None,
+        at_work: Callable[[], bool] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._runtime_dir = Path(runtime_dir)
+        self._on_wipe, self._at_work = on_wipe, at_work or (lambda: False)
+        self._wipe_plan: dict[str, Any] = {}
+        self._wipe_note: str | None = None  # None: the result of the last time
         self._preferences = preferences
         self._memory_dir = Path(memory_dir) if memory_dir is not None else (self._runtime_dir / "personal")
         self._on_revoke_portal = on_revoke_portal
@@ -635,6 +640,41 @@ class PrivacyRollbackBridge(QObject):
         except Exception as exc:
             self._status = f"Temizlik tamamlanamadı ({type(exc).__name__})."
         self.refreshPrivacyRollback()
+
+    # ---- "Her şeyi sil": this only counts and asks; wipe.py deletes after the window is closed
+    @Property("QVariantMap", notify=changed)
+    def wipePlan(self) -> dict[str, Any]:
+        return dict(self._wipe_plan)
+
+    @Property(str, notify=changed)
+    def wipeStatus(self) -> str:
+        from .wipe import last_result, result_text
+        return self._wipe_note if self._wipe_note is not None else result_text(last_result(self._runtime_dir))
+
+    @Property(bool, notify=changed)
+    def wipeOk(self) -> bool:
+        from .wipe import last_result
+        return self._wipe_note is None and bool(last_result(self._runtime_dir).get("ok"))
+
+    @Slot()
+    def loadWipePlan(self) -> None:
+        from .wipe import plan
+        try:
+            found = plan(self._runtime_dir, self._memory_dir)
+            self._wipe_plan, self._wipe_note = {**found, "nothing": not found["groups"]}, None
+        except Exception as exc:
+            self._wipe_plan, self._wipe_note = {}, f"Kayıtlar sayılamadı ({type(exc).__name__}); hiçbir şey silinmedi."
+        self.changed.emit()
+
+    @Slot(bool)
+    def confirmWipe(self, files_too: bool) -> None:
+        if not self._wipe_plan.get("groups") or not callable(self._on_wipe):
+            return  # only what was shown can be confirmed
+        if self._at_work():
+            self._wipe_note = "Yaver bir görev yaparken silme başlamaz. Görev bitince ya da durdurunca yeniden dene."
+            self.changed.emit()
+            return
+        self._on_wipe(bool(files_too))
 
     @Slot(str, bool, bool)
     def rollbackEntry(self, tx_id: str, approved: bool = False, allow_overwrite_external: bool = False) -> None:
