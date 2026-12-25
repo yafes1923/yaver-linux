@@ -49,34 +49,34 @@ class Rights(Case):
 
     def test_a_folder_swapped_after_the_check_leads_nowhere(self) -> None:
         for name, mode in (("a", 0o644), ("gizli", 0o600)):
-            (self.root / "home/k" / name).mkdir(parents=True)
-            (self.root / "home/k" / name / "x").write_text("1")
-            os.chmod(self.root / "home/k" / name / "x", mode)
+            (self.root / "srv/k" / name).mkdir(parents=True)
+            (self.root / "srv/k" / name / "x").write_text("1")
+            os.chmod(self.root / "srv/k" / name / "x", mode)
         real = policy._check_no_symlink_components
 
         def swap(target, stop):
             real(target, stop)
-            os.rename(self.root / "home/k/a", self.root / "home/k/b")
-            os.symlink(self.root / "home/k/gizli", self.root / "home/k/a")
+            os.rename(self.root / "srv/k/a", self.root / "srv/k/b")
+            os.symlink(self.root / "srv/k/gizli", self.root / "srv/k/a")
         with mock.patch.object(policy, "_check_no_symlink_components", swap):
-            self.refused(self.run_op, op="set_permissions", op_id="yaris-1", path="/home/k/a/x", mode_octal="0666")
-        self.assertEqual((self.root / "home/k/gizli/x").stat().st_mode & 0o777, 0o600)
+            self.refused(self.run_op, op="set_permissions", op_id="yaris-1", path="/srv/k/a/x", mode_octal="0666")
+        self.assertEqual((self.root / "srv/k/gizli/x").stat().st_mode & 0o777, 0o600)
 
     def test_a_second_name_and_a_pipe_are_refused_without_waiting(self) -> None:
-        home = self.root / "home/k"
+        home = self.root / "srv/k"
         home.mkdir(parents=True)
         (home / "x").write_text("1")
         os.link(home / "x", home / "y")
         os.mkfifo(home / "boru")
-        self.assertIn("sabit bağlantı", self.refused(self.run_op, op="set_permissions", op_id="ad-1234", path="/home/k/y", mode_octal="0666"))
-        self.refused(self.run_op, op="set_permissions", op_id="boru-12", path="/home/k/boru", mode_octal="0666")
+        self.assertIn("sabit bağlantı", self.refused(self.run_op, op="set_permissions", op_id="ad-1234", path="/srv/k/y", mode_octal="0666"))
+        self.refused(self.run_op, op="set_permissions", op_id="boru-12", path="/srv/k/boru", mode_octal="0666")
 
     def test_change_and_take_back(self) -> None:
-        home = self.root / "home/k"
+        home = self.root / "srv/k"
         home.mkdir(parents=True)
         (home / "x").write_text("1")
         os.chmod(home / "x", 0o640)
-        self.assertTrue(self.run_op(op="set_permissions", op_id="izin-1", path="/home/k/x", mode_octal="0600")["verified"])
+        self.assertTrue(self.run_op(op="set_permissions", op_id="izin-1", path="/srv/k/x", mode_octal="0600")["verified"])
         self.assertTrue(self.run_op(op="rollback", op_id="geri-1", target_op_id="izin-1")["verified"])
         self.assertEqual((home / "x").stat().st_mode & 0o7777, 0o640)
 
@@ -118,11 +118,11 @@ class Rights(Case):
             self.assertIn("devredilemez", self.refused(policy.validate_permission_target, "/etc/baglanti.conf", group="wheel"))
 
     def test_an_old_record_is_never_written_over(self) -> None:
-        home = self.root / "home/k"
+        home = self.root / "srv/k"
         home.mkdir(parents=True)
         (home / "x").write_text("1")
-        self.run_op(op="set_permissions", op_id="izin-5", path="/home/k/x", mode_octal="0600")
-        self.assertIn("daha önce", self.refused(self.run_op, op="set_permissions", op_id="izin-5", path="/home/k/x", mode_octal="0640"))
+        self.run_op(op="set_permissions", op_id="izin-5", path="/srv/k/x", mode_octal="0600")
+        self.assertIn("daha önce", self.refused(self.run_op, op="set_permissions", op_id="izin-5", path="/srv/k/x", mode_octal="0640"))
 
     def test_root_does_not_believe_a_record_others_could_write(self) -> None:
         with mock.patch.object(policy.os, "geteuid", return_value=0):  # the files here belong to an ordinary user
