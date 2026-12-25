@@ -651,3 +651,65 @@ class PrivacyRollbackBridge(QObject):
         except Exception as exc:
             self._status = f"Geri alma tamamlanamadı ({type(exc).__name__})."
         self.refreshPrivacyRollback()
+
+
+class StandingBansBridge(QObject):
+    """The owner's lasting bans for the settings page (`backend.standingBans`): shown, and taken back one at a time by the owner's own press."""
+
+    changed = Signal()
+
+    def __init__(self, engine: Callable[[], Any], *, chats: Callable[[], list[dict[str, Any]]] | None = None,
+                 at_work: Callable[[], bool] | None = None, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._engine, self._chats, self._at_work = engine, chats or (lambda: []), at_work or (lambda: False)
+        self._bans: list[dict[str, Any]] = []
+        self._status, self._failed = "", False
+
+    @Property("QVariantList", notify=changed)
+    def bans(self) -> list[dict[str, Any]]:
+        return list(self._bans)
+
+    @Property(str, notify=changed)
+    def status(self) -> str:
+        return self._status
+
+    @Property(bool, notify=changed)
+    def failed(self) -> bool:
+        return self._failed
+
+    def _read(self) -> None:
+        import time
+
+        titles = {str(c.get("id")): str(c.get("title") or "") for c in self._chats() or ()}
+        rows = []
+        for ban in self._engine().owner.standing():
+            where = "Her sohbette ve otomasyonda geçerli" if ban.always else "Söylendiği sohbette geçerli; başka yerde önce sorulur"
+            title = titles.get(ban.conversation_id, "")
+            rows.append({"id": ban.id, "text": ban.text, "always": ban.always, "detail": " · ".join(
+                [where, time.strftime("%d.%m.%Y %H:%M", time.localtime(ban.said_at)), *([f"“{title[:60]}”"] if title else [])])})
+        self._bans = rows
+
+    def _show(self, status: str, failed: bool) -> None:
+        self._status, self._failed = status, failed
+        self.changed.emit()
+
+    @Slot()
+    def refresh(self) -> None:
+        try:
+            self._read()
+            self._show("", False)
+        except Exception:
+            self._bans = []
+            self._show("Yasakların şu anda okunamıyor; hepsi yürürlükte sayılır ve Yaver önce sorar.", True)
+
+    @Slot(int, str)
+    def takeBack(self, ban_id: int, text: str) -> None:
+        if self._at_work():
+            self._show("Yaver bir görev yaparken yasak kaldırılamaz. Görev bitince ya da durdurunca yeniden dene.", True)
+            return
+        try:
+            done = self._engine().take_back_ban(int(ban_id), str(text))
+            self._read()
+        except Exception:
+            done = False
+        self._show("Yasak kaldırıldı." if done else "Yasak kaldırılamadı ve yürürlükte kaldı. Listeyi yenileyip yeniden dene.", not done)

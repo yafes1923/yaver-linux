@@ -360,11 +360,19 @@ class TaskAuthorizationStore:
             return [(int(i), float(at), str(cid), bool(always), str(text)) for i, at, cid, always, text in conn.execute(
                 "SELECT id, said_at, conversation_id, always, text FROM owner_standing_bans WHERE lifted_at = 0 ORDER BY always DESC, id")]
 
-    def lift_ban(self, ban_id: int, words: str) -> None:
+    def chats_saying(self, words: str) -> list[str]:
+        if self.path is None:
+            return []
+        with self._lock, closing(self._connect()) as conn:
+            return [str(row[0]) for row in conn.execute("SELECT conversation_id FROM owner_words WHERE instr(words_json, ?) > 0", (json.dumps(words, ensure_ascii=False)[1:-1],))]
+
+    def lift_ban(self, ban_id: int, words: str, chats: dict[str, str] | None = None) -> None:
+        """``chats``: the words of the chats without this ban, in the same transaction."""
         if self.path is None:
             return
         with self._lock, closing(self._connect()) as conn:
             conn.execute("UPDATE owner_standing_bans SET lifted_at = ?, lifted_by = ? WHERE id = ?", (time.time(), words, ban_id))
+            conn.executemany("UPDATE owner_words SET words_json = ? WHERE conversation_id = ?", [(w, c) for c, w in (chats or {}).items()])
             conn.commit()
 
     def load_latest_scope(self, conversation_id: str) -> TaskAuthorizationScope | None:
@@ -1014,6 +1022,13 @@ class AuthorizationEngine:
         Nothing else may set or lift a lasting ban: no model text, no log line, no page, no repeated task."""
         with self._lock:
             self.owner.said(str(conversation_id or "").strip(), mask_tokens(str(text or "").strip()))
+
+    def take_back_ban(self, ban_id: int, text: str) -> bool:
+        """The owner pressed "Yasağı kaldır" in the settings. No tool, no model text and no page leads here."""
+        with self._lock:
+            done = self.owner.take_back(ban_id, text)
+        self._emit_log("owner_ban_lifted" if done else "owner_ban_not_lifted", "Ayarlar")
+        return done
 
     def note_refused(self, conversation_id: str, capability: str, params: dict[str, Any]) -> None:
         """The owner pressed "Reddet": the same change is not made by another tool either."""

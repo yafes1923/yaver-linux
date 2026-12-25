@@ -675,6 +675,13 @@ class Controller(QObject):
         self._proactive_timer.timeout.connect(self.refreshProactiveSuggestions)
         self._knowledge_hub_bridge = None
         self._privacy_rollback_bridge = None
+        from .feature_bridges import StandingBansBridge
+        self._standing_bans_bridge = StandingBansBridge(
+            lambda: self._agent.auth_engine,
+            chats=lambda: self._memory.conversations if self._memory is not None else [],
+            at_work=lambda: self._busy or self.desktopControlActive,
+            parent=self,
+        )
         from .app_context import AppContextHub
         self._app_context_hub = AppContextHub(
             profile_root=runtime,
@@ -4992,6 +4999,10 @@ class Controller(QObject):
     @Property(QObject, constant=True)
     def privacyRollback(self):
         return self._ensure_privacy_rollback()
+
+    @Property(QObject, constant=True)
+    def standingBans(self):
+        return self._standing_bans_bridge
 
     @Property('QVariantMap', notify=privacyRollbackChanged)
     def privacySummary(self):

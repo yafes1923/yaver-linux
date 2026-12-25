@@ -599,17 +599,22 @@ class Standing:
 
 def standing_parts(message: str, before: str = "") -> list[tuple[bool, str]]:
     """The bans of a message that outlive their chat, as (said for good, text). ``before``: the message it answers, for "bunu bir daha yapma"."""
+    return [(always, text) for _said, always, text in _standing_sentences(message, before)]
+
+
+def _standing_sentences(message: str, before: str = "") -> list[tuple[str, bool, str]]:
+    """The same with the sentence as it was said in front."""
     parts = [p.strip() for p in re.split(r"(?<=[.!?;\n])\s+", str(message or "")) if p.strip()]
-    out: list[tuple[bool, str]] = []
+    out: list[tuple[str, bool, str]] = []
     for i, part in enumerate(parts):
         bans = [s for s in _read(part)[0] if s.ban]
         if not bans:
             # Said for good and plainly a limit, but not in a form that is understood: kept as it is, so that the owner is asked.
             words = fold(part)
             if _FOREVER_RE.search(words) and (_LIMITS_RE.search(words) or _LOST_COMMA_RE.search(words)) and not _lift_order(words) and not part.endswith("?"):
-                out.append((True, part[:Memory.MAX_KEPT]))
+                out.append((part, True, part[:Memory.MAX_KEPT]))
             continue
-        words = fold(part)
+        said, words = part, fold(part)
         forever = bool(_FOREVER_RE.search(words))
         limited = re.sub(r"\bsu\s+an\w*", " ", words) if forever else words  # "şu an çalışan servislere asla dokunma"
         if _THIS_TASK_RE.search(limited) and not _FROM_NOW_RE.search(words):
@@ -617,7 +622,7 @@ def standing_parts(message: str, before: str = "") -> list[tuple[bool, str]]:
         if all(not s.words or all(_FILL.match(w) or _PRONOUN.match(w) for w in s.words) for s in bans):
             head = parts[i - 1] if i else str(before or "").strip()
             part = f"{head[-300:].rstrip(' .!?;')}. {part}" if head else part  # what "bunu" is stands in the sentence before
-        out.append((forever, part[:Memory.MAX_KEPT]))
+        out.append((said, forever, part[:Memory.MAX_KEPT]))
     return out
 
 
@@ -796,17 +801,19 @@ class Memory:
                 chat["torn"] = before.get("torn", False)
                 chat["refused"] = [*before["refused"], *chat["refused"]][-20:]
 
-        def short(message: str) -> str:
-            return message if len(message) <= self.MAX_KEPT or holds_ban(message) else message[:self.MAX_KEPT]
-        words = json.dumps({
-            "older": chat["older"], "now": [short(m) for m in chat["now"]], "at": chat["at"],
-            "refused": [{**r, "calls": [asdict(c) for c in r["calls"]]} for r in chat["refused"]], **({"torn": True} if chat.get("torn") else {})}, ensure_ascii=False)
         try:
-            self._store.save_words(cid, words)
+            self._store.save_words(cid, self._written(chat))
             self._unwritten.discard(cid)
         except Exception as exc:
             self._unwritten.add(cid)
             logging.getLogger(__name__).warning("owner words not written: %s", type(exc).__name__)
+
+    def _written(self, chat: dict[str, Any]) -> str:
+        def short(message: str) -> str:
+            return message if len(message) <= self.MAX_KEPT or holds_ban(message) else message[:self.MAX_KEPT]
+        return json.dumps({
+            "older": chat["older"], "now": [short(m) for m in chat["now"]], "at": chat["at"],
+            "refused": [{**r, "calls": [asdict(c) for c in r["calls"]]} for r in chat["refused"]], **({"torn": True} if chat.get("torn") else {})}, ensure_ascii=False)
 
     def _keep(self, cid: str, chat: dict[str, Any]) -> None:
         self._chats[cid] = chat
@@ -870,10 +877,46 @@ class Memory:
             key, i, part = found[n]
             chat[key][i] = chat[key][i].replace(part, " ").strip()
 
-    def _lift(self, ban: Standing, words: str) -> None:
-        if ban.id >= 0:
-            self._store.lift_ban(ban.id, words[:200])
-        else:
+    def take_back(self, ban_id: int, text: str) -> bool:
+        """Exactly this ban, shown to the owner with these words, goes: from the record and from every chat it was said in.
+        Both in one step on the disk: when anything fails on the way, the ban stays as it was, everywhere."""
+        ban = next((b for b in self.standing() if b.id == ban_id and b.text == text), None)
+        if ban is None:
+            return False
+        last = [p for p in re.split(r"(?<=[.!?;\n])\s+", ban.text) if p.strip()][-1]
+        without: dict[str, dict[str, Any]] = {}
+        for cid in {*self._chats, *(self._store.chats_saying(last) if self._store is not None else ())}:
+            if cid in self._chats and (cid in self._blind or cid in self._unwritten):
+                self._save(cid)  # what the disk has and what is known here become one first
+            chat = self._chats.get(cid) or self._load(cid)
+            if cid in self._blind or cid in self._unwritten:
+                raise OSError("Bir sohbetin kaydı okunamadı ya da yazılamadı; yasak yerinde.")
+            if chat and any(last in m for key in ("older", "now") for m in chat[key]):
+                kept = self._without([*chat["older"], *chat["now"]], ban.text, its_own=cid == ban.conversation_id)
+                without[cid] = {**chat, "older": kept[:len(chat["older"])], "now": kept[len(chat["older"]):]}
+        self._lift(ban, "Ayarlar", {cid: self._written(chat) for cid, chat in without.items()})
+        for cid, chat in without.items():
+            self._keep(cid, chat)
+        return all(b.text != text for b in self.standing())
+
+    @staticmethod
+    def _without(messages: list[str], ban: str, *, its_own: bool) -> list[str]:
+        """The messages without the sentence that became this ban. "Bunu bir daha yapma" is another ban behind another sentence;
+        in the chat of the ban it also goes when the sentence before it is no longer kept."""
+        def told(i: int) -> str:
+            return next((m for m in reversed(messages[:i]) if m != messages[i]), "")
+        found = [(i, said) for i, m in enumerate(messages) for said, _always, text in _standing_sentences(m, told(i)) if text == ban]
+        if not found and its_own:
+            found = [(i, said) for i, m in enumerate(messages) for said, _always, _text in _standing_sentences(m) if ban.endswith(f". {said}")]
+        out = list(messages)
+        for i, said in found:
+            out[i] = out[i].replace(said, " ", 1).strip()
+        return out
+
+    def _lift(self, ban: Standing, words: str, chats: dict[str, str] | None = None) -> None:
+        if ban.id >= 0 or chats:
+            self._store.lift_ban(ban.id, words[:200], chats or {})
+        if ban.id < 0:
             self._unsaved = [b for b in self._unsaved if b != ban]
 
     def _still_blind(self, cid: str) -> bool:
