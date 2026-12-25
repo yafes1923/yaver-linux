@@ -23,6 +23,7 @@ import time
 from typing import Any, Callable
 import uuid
 
+from ..retention import add_line
 from ..actions.admin_policy import (
     AdminError,
     POWER_PROFILES,
@@ -75,8 +76,7 @@ class SystemAdminService:
             path = self._audit_log_path()
             rec = dict(entry)
             rec.setdefault("recorded_at", time.strftime("%Y-%m-%dT%H:%M:%S%z"))
-            with path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            add_line(path, json.dumps(rec, ensure_ascii=False))
 
     def list_operations(self, *, limit: int = 20) -> dict[str, Any]:
         """Read-only list of recent administration operations and rollback IDs."""

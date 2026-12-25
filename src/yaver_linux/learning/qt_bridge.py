@@ -192,6 +192,7 @@ class LearningCenterBridge(QObject):
         self._learning_trend_summary: dict[str, Any] = {}
         self._skills_by_category: list[dict[str, Any]] = []
         self._maintenance_summary: dict[str, Any] = {}
+        self._sweeper: threading.Thread | None = None
         self._quota_pct_getter = quota_pct_getter
         self._workload_getter = workload_getter
         self._search_query = ""
@@ -1042,6 +1043,12 @@ class LearningCenterBridge(QObject):
                         self.changed.emit()
                 except Exception:
                     pass
+            if self._settings.get("auto_maintenance_enabled", True) and not (self._sweeper and self._sweeper.is_alive()):
+                from ..retention import RecordArchive
+                archive = RecordArchive(self.store.learning_dir.parent)
+                if archive.due():  # once a day, off the window's thread
+                    self._sweeper = threading.Thread(target=archive.due_sweep, name="record-sweep", daemon=True)
+                    self._sweeper.start()
             if self._settings.get("self_improvement_research"):
                 self.check_and_auto_resume(trigger_mode="gui_auto_resume", allow_network=True)
 

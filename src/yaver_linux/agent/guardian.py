@@ -7547,6 +7547,11 @@ class GuardianService:
                     "INSERT OR REPLACE INTO guardian_deleted_history(key, deleted_at) VALUES (?, ?)",
                     (k, now_iso),
                 )
+        from ..retention import RecordArchive, profile_of
+        try:
+            RecordArchive(profile_of(self.runtime_dir)).forget("guardian_issues", lambda row: dom == "all" or row.get("domain") == dom)
+        except (OSError, sqlite3.Error):
+            pass  # the archive is asked again at the next clearing
         if (deleted_issues or deleted_logs) and callable(self._on_changed):
             try:
                 self._on_changed()

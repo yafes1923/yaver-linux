@@ -16,6 +16,7 @@ from pathlib import Path
 import time
 from typing import Any
 
+from ..retention import add_line
 from .store import LearningStore
 
 
@@ -87,12 +88,7 @@ class LearningObservationTracker:
             "note": str(note or "")[:160],
         }
         self.log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        line = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
-        fd = os.open(self.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
-        try:
-            os.write(fd, line)
-        finally:
-            os.close(fd)
+        add_line(self.log_path, json.dumps(entry, ensure_ascii=False))
         return entry
 
     def summarize(self, *, now_ts: float | None = None) -> dict[str, Any]:
