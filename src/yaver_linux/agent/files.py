@@ -2126,7 +2126,11 @@ class FileOperationService:
                 shutil.move(str(src_at), str(staged))
                 try:
                     put(staged)
-                except BaseException:
+                except BaseException as exc:
+                    if os.path.lexists(src_at):  # the old place is taken as well: nothing there is written over either
+                        kept = staged.with_name(f"Yaver-taşınan-{uuid.uuid4().hex[:6]}-{dst_at.name}")
+                        os.rename(staged, kept)
+                        raise PolicyError(f"Taşıma yarıda kaldı: eski ve yeni yerde bu sırada başka bir öge oluştu. Dosyan hedef klasörde “{kept.name}” adıyla duruyor.") from exc
                     shutil.move(str(staged), str(src_at))
                     raise
         except FileExistsError as exc:

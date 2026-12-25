@@ -104,6 +104,22 @@ class OtherFileSystem(TargetTakenMeanwhile):
         self.assertTrue(self.files.move_file("a.txt", "k/b.txt")["ok"])
         self.assertEqual([p.name for p in (self.root / "k").iterdir()], ["b.txt"])
 
+    def test_what_came_to_the_old_place_meanwhile_is_not_written_over_on_the_way_back(self):
+        content, real = (self.root / "a.txt").read_text(), F.shutil.move
+
+        def move(a, b, *rest, **k):
+            done = real(a, b, *rest, **k)
+            if Path(a).name == "a.txt":  # between the two halves both places are taken by somebody
+                (self.root / "a.txt").write_text("sahibinin yenisi")
+                (self.root / "k/b.txt").write_text("başkasının")
+            return done
+        with mock.patch.object(F.shutil, "move", move), self.assertRaises(PolicyError) as told:
+            self.files.move_file("a.txt", "k/b.txt")
+        self.assertEqual(((self.root / "a.txt").read_text(), (self.root / "k/b.txt").read_text()), ("sahibinin yenisi", "başkasının"))
+        kept = next(p for p in (self.root / "k").iterdir() if p.name != "b.txt")
+        self.assertEqual(kept.read_text(), content)  # nothing is lost, and the answer names the place
+        self.assertIn(kept.name, str(told.exception))
+
 
 class NoPromise(TargetTakenMeanwhile):
     """A file system that does not know the exclusive rename."""
