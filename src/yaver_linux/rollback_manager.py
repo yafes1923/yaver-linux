@@ -70,6 +70,7 @@ STATUS_LABELS_TR: dict[str, str] = {
     "irreversible": "Geri Alınamaz",
     "prepared": "Hazırlanıyor",
     "failed": "Tamamlanmadı",
+    "elsewhere": "Yaver'den geri alınır",
 }
 
 _HOME_SEGMENT_RE = re.compile(r"/home/[A-Za-z0-9._-]+(?=/|$)")
@@ -438,6 +439,214 @@ class RollbackManager:
         self._write_manifest_atomic(tdir, manifest)
         return self._evaluate_entry(tdir, manifest)
 
+    # ------------------------------------------------------------------
+    # Changes made by Yaver's tools (`agent/undo_keeper.py`): recorded before, sealed after
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _mark(path: Path) -> dict[str, Any]:
+        """What tells later whether this is still the same thing."""
+        try:
+            st = path.lstat()
+        except OSError:
+            return {}
+        mark: dict[str, Any] = {"dev": st.st_dev, "ino": st.st_ino, "size": st.st_size, "mtime_ns": st.st_mtime_ns, "folder": stat.S_ISDIR(st.st_mode)}
+        if stat.S_ISREG(st.st_mode) and st.st_size <= 64 * 1024 * 1024:
+            mark["sha256"] = _read_regular_file_sha256(path)[2]
+        return mark
+
+    @classmethod
+    def _same(cls, path: Path, mark: dict[str, Any]) -> bool:
+        now = cls._mark(path)
+        if not now or not mark or now["folder"] != mark["folder"]:
+            return False
+        if mark.get("sha256"):
+            return now.get("sha256") == mark["sha256"]
+        # Too large for a checksum: a move keeps size and time, writing into it does not.
+        what = ("dev", "ino") if mark["folder"] else ("size", "mtime_ns")
+        return all(now[k] == mark.get(k) for k in what)
+
+    def _open_record(self, extra: dict[str, Any]) -> str:
+        tx_id = f"chg-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
+        tdir = self._safe_tx_dir(tx_id)
+        tdir.mkdir(mode=0o700)
+        self._write_manifest_atomic(tdir, {
+            "tx_id": tx_id, "reversible": True, "status": "prepared", "category": "file_change", "path": "", "existed_before": False,
+            "sha256_before": "", "sha256_after": "", "size_before": 0, "size_after": 0, "timestamp_utc": _now_utc_iso(), **extra})
+        return tx_id
+
+    def begin_change(self, path: Path, extra: dict[str, Any]) -> str:
+        entry = self.begin_file_change(path, tool=str(extra["tool"]), reason=str(extra["title_tr"]))
+        tdir, manifest = self._read_manifest(entry["tx_id"])
+        way = {"tool": "files.restore_trashed", "args": {"paths": [manifest["path"]]}} if manifest["existed_before"] else {
+            "tool": "files.trash", "args": {"path": manifest["path"]}}
+        self._write_manifest_atomic(tdir, {**manifest, **extra, "undo": way})
+        return entry["tx_id"]
+
+    def begin_move(self, pairs: list[tuple[Path, Path]], extra: dict[str, Any]) -> str:
+        """``pairs``: (from, to). A file that will be written over is kept as well, so that going back loses nothing."""
+        rows = [{"from": str(a), "to": str(b), "mark": self._mark(a)} for a, b in pairs]
+        tx_id = self._open_record({**extra, "kind": "move", "pairs": rows, "path": rows[0]["to"],
+                                   "undo": {"tool": "files.move", "args": {"source": rows[0]["to"], "destination": rows[0]["from"]}}})
+        target = pairs[0][1]
+        if len(pairs) == 1 and target.is_file() and not target.is_symlink() and target.stat().st_size <= 64 * 1024 * 1024:
+            tdir, manifest = self._read_manifest(tx_id)
+            data = target.read_bytes()
+            fd = os.open(tdir / "original.bin", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            self._write_manifest_atomic(tdir, {**manifest, "covered_sha256": _sha256_bytes(data), "covered_size": len(data), "covered_mode": stat.S_IMODE(target.stat().st_mode)})
+        return tx_id
+
+    def begin_elsewhere(self, extra: dict[str, Any]) -> str:
+        return self._open_record({**extra, "kind": "elsewhere"})
+
+    def record_made(self, path: Path, extra: dict[str, Any]) -> str:
+        mark = self._mark(path)
+        return self._open_record({**extra, "status": "committed", "path": str(path), "sha256_after": mark.get("sha256", ""), "size_after": mark.get("size", 0),
+                                  "committed_at_utc": _now_utc_iso(), "undo": {"tool": "files.trash", "args": {"path": str(path)}}})
+
+    def path_of(self, tx_id: str) -> str:
+        return str(self._read_manifest(tx_id)[1].get("path") or "")
+
+    def _discard(self, tdir: Path) -> None:
+        if tdir.parent == self.root and tdir.is_dir() and not tdir.is_symlink():
+            shutil.rmtree(tdir)
+
+    def seal(self, tx_id: str, *, ok: bool, op_id: str = "", cut_off: bool = False) -> None:
+        """What the tool really did, read from the disk and not from its answer. A record of nothing is dropped."""
+        tdir, manifest = self._read_manifest(tx_id)
+        kind = manifest.get("kind")
+        path = Path(str(manifest.get("path") or "/"))
+        done = {**manifest, "status": "committed", "committed_at_utc": _now_utc_iso(), "tool_ok": ok, "cut_off": cut_off}
+        if kind == "move":
+            moved = [p for p in manifest["pairs"] if not os.path.lexists(p["from"]) and self._same(Path(p["to"]), p["mark"])]
+            if not moved:
+                return self._discard(tdir)
+            done["pairs"], done["path"] = moved, moved[0]["to"]
+            done["undo"] = {"tool": "files.move", "args": {"source": moved[0]["to"], "destination": moved[0]["from"]}}
+        elif kind == "elsewhere":
+            gone = bool(manifest.get("path")) and not os.path.lexists(path)
+            if manifest.get("path") and not gone or not manifest.get("path") and not ok and not cut_off:
+                return self._discard(tdir)
+            if op_id:
+                done["op_id"] = op_id
+                if manifest["undo"]["tool"] == "admin.rollback":
+                    done["undo"] = {"tool": "admin.rollback", "args": {"op_id": op_id}}
+        else:
+            exists, _link, sha, _err = _read_regular_file_sha256(path)
+            if exists == bool(manifest["existed_before"]) and (not exists or sha == manifest["sha256_before"]):
+                return self._discard(tdir)
+            done["sha256_after"], done["size_after"] = sha, path.stat().st_size if exists else 0
+        self._write_manifest_atomic(tdir, done)
+
+    def _manifests(self) -> list[tuple[Path, dict[str, Any]]]:
+        """Newest first. Several changes fall into one second: their exact order is in the record."""
+        out = []
+        for tdir in self.root.iterdir() if self.root.is_dir() else ():
+            try:
+                if not tdir.is_symlink() and tdir.is_dir():
+                    out.append(self._read_manifest(tdir.name))
+            except (PolicyError, OSError, ValueError):
+                continue
+        return sorted(out, key=lambda row: (str(row[1].get("timestamp_utc") or ""), int(row[1].get("at_ns") or 0)), reverse=True)
+
+    def settle(self, alive) -> int:
+        """Changes that were begun and never sealed, because their process died."""
+        count = 0
+        for _tdir, manifest in self._manifests():
+            if manifest.get("status") == "prepared" and manifest.get("owner") and not alive(str(manifest["owner"])):
+                self.seal(str(manifest["tx_id"]), ok=False, cut_off=True)
+                count += 1
+        return count
+
+    def _is_back(self, manifest: dict[str, Any]) -> bool:
+        """The state before the change is there again."""
+        path = Path(str(manifest.get("path") or "/"))
+        if manifest.get("kind") == "move":
+            return all(self._same(Path(p["from"]), p["mark"]) for p in manifest["pairs"]) and (
+                not manifest.get("covered_sha256") or _read_regular_file_sha256(path)[2] == manifest["covered_sha256"])
+        if manifest.get("kind") == "elsewhere":
+            return bool(manifest.get("path")) and os.path.lexists(path)
+        exists, _link, sha, _err = _read_regular_file_sha256(path)
+        return sha == manifest.get("sha256_before") if manifest.get("existed_before") else not exists
+
+    def note_undone(self, tool: str, *, op_id: str = "", scope: str = "", verified: bool = True, but: set[str] = frozenset()) -> list[str]:
+        """After a tool that can bring something back: which changes are really undone now."""
+        done = []
+        for tdir, manifest in self._manifests()[:60]:
+            if manifest.get("status") != "committed" or manifest.get("tx_id") in but:
+                continue
+            way = str((manifest.get("undo") or {}).get("tool") or "")
+            if tool != way and tool not in {"files.trash": ("files.trash_batch",), "files.move": ("files.rename",)}.get(way, ()):
+                continue  # a file that was moved on is not a file that was never made
+            if manifest.get("kind") == "elsewhere" and not manifest.get("path"):
+                back = verified and (
+                    bool(op_id) and manifest.get("op_id") == op_id if tool == "admin.rollback" else
+                    tool == "kde.undo_last_change" and (scope == "all" or not done))
+            else:
+                back = self._is_back(manifest)
+            if back:
+                self._write_manifest_atomic(tdir, {**manifest, "status": "rolled_back", "rolled_back_at_utc": _now_utc_iso(), "undone_by": tool})
+                done.append(str(manifest["tx_id"]))
+        return done
+
+    def trim(self, entries: int, size: int) -> None:
+        """The oldest finished records go when there are too many or they take too much room."""
+        total = 0
+        for n, (tdir, manifest) in enumerate(self._manifests()):
+            total += int(manifest.get("size_before") or 0) + int(manifest.get("covered_size") or 0)
+            if n and (n >= entries or total > size) and manifest.get("status") != "prepared":
+                self._discard(tdir)
+
+    def _move_back(self, tdir: Path, manifest: dict[str, Any], *, force: bool) -> dict[str, Any]:
+        """Each thing back to where it was; nothing that stands there meanwhile is written over."""
+        tx_id, left, error = str(manifest["tx_id"]), list(manifest["pairs"]), ""
+        while left and not error:
+            there, home = Path(left[0]["to"]), Path(left[0]["from"])
+            allowed, why = user_config_mutation_allowed(home, real_home=self._real_home, force_isolated_check=self._enforce_isolation)
+            if not allowed:
+                error = why
+            elif os.path.lexists(home):
+                error = f"{home.name} eski yerinde şimdi başka bir şey var; üzerine yazılmadı."
+            elif there.is_symlink() or not os.path.lexists(there):
+                error = f"{there.name} taşındığı yerde bulunamadı."
+            elif not force and not self._same(there, left[0]["mark"]):
+                error = f"{there.name} sonradan değiştirilmiş; geri taşınmadı."
+            elif not home.parent.is_dir():
+                error = f"{home.parent.name} klasörü artık yok."
+            elif home.parent.resolve() != home.parent or there.parent.resolve() != there.parent:
+                error = "Klasörlerden biri artık başka bir yere bağlı; geri taşınmadı."
+            else:
+                mark = self._mark(there)
+                shutil.move(str(there), str(home))
+                if os.path.lexists(there) or not self._same(home, mark):
+                    error = f"{home.name} geri taşındı ama doğrulanamadı."
+                else:
+                    left.pop(0)
+        if not error and manifest.get("covered_sha256"):
+            data = (tdir / "original.bin").read_bytes()
+            target = Path(manifest["pairs"][0]["to"])
+            if _sha256_bytes(data) != manifest["covered_sha256"]:
+                error = "Üzerine yazılan dosyanın yedeği bozuk; dosya geri konmadı."
+            else:
+                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, int(manifest.get("covered_mode") or 0o600))
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                if _read_regular_file_sha256(target)[2] != manifest["covered_sha256"]:
+                    error = "Üzerine yazılan dosya geri kondu ama doğrulanamadı."
+        count = len(manifest["pairs"]) - len(left)
+        if error:
+            if count and left:  # what is back is back; the record keeps the rest
+                self._write_manifest_atomic(tdir, {**manifest, "pairs": left, "path": left[0]["to"]})
+            return {"ok": False, "tx_id": tx_id, "status": "externally_modified" if left else "rollback_failed", "external_modification_detected": bool(left),
+                    "error_tr": error + (f" {count} öge geri taşındı." if count else "")}
+        self._write_manifest_atomic(tdir, {**manifest, "status": "rolled_back", "rolled_back_at_utc": _now_utc_iso(), "undone_by": "owner"})
+        return {"ok": True, "tx_id": tx_id, "status": "rolled_back", "message_tr": f"{count} öge eski yerine taşındı ve doğrulandı."}
+
     def _verify_backup_blob(self, tdir: Path, manifest: dict[str, Any]) -> tuple[bool, bool, str]:
         """Verify original.bin presence and SHA-256 when `existed_before` is True.
 
@@ -531,6 +740,16 @@ class RollbackManager:
             status = raw_status
             can_rollback = False
             warning_tr = "İşlem tamamlanmadığı için geri alma gerekmiyor."
+        elif manifest.get("kind") == "elsewhere":
+            status = "elsewhere"
+            warning_tr = ("Yaver kapanınca yarıda kaldı; uygulanıp uygulanmadığını denetlet." if manifest.get("cut_off") and not raw_path
+                          else "Yaver'e “bunu geri al” diyerek geri alınır.")
+        elif manifest.get("kind") == "move":
+            can_rollback = all(self._same(Path(p["to"]), p["mark"]) and not os.path.lexists(p["from"]) for p in manifest["pairs"])
+            status = "committed" if can_rollback else "externally_modified"
+            external_modified = not can_rollback
+            if external_modified:
+                warning_tr = "Taşınan öge sonradan değişmiş, yeniden taşınmış ya da eski yeri dolmuş."
         else:
             backup_ok, backup_corrupted, backup_err = self._verify_backup_blob(tdir, manifest)
             external_modified, target_is_symlink, ext_err = self._check_external_modification(manifest)
@@ -545,6 +764,8 @@ class RollbackManager:
             else:
                 status = "committed"
                 can_rollback = True
+                if manifest.get("cut_off"):
+                    warning_tr = "Yaver kapanınca yarıda kalan işlem; önceki hâli duruyor."
                 if requires_approval:
                     warning_tr = (
                         "Kritik sistem veya yapılandırma yolu: geri yükleme açık kullanıcı onayı "
@@ -584,7 +805,12 @@ class RollbackManager:
             "reason_tr": reason_tr,
             "warning_tr": warning_tr,
             "tool": str(manifest.get("tool") or "system"),
-            "path_masked": path_masked,
+            "at_ns": int(manifest.get("at_ns") or 0),
+            "undo": manifest.get("undo") if isinstance(manifest.get("undo"), dict) else {},
+            "cut_off": bool(manifest.get("cut_off")),
+            "has_path": bool(raw_path),
+            "has_op": bool(manifest.get("op_id")),
+            "path_masked": path_masked or mask_home_path(str(manifest.get("target") or ""), real_home=self._real_home),
             "timestamp_utc": str(manifest.get("timestamp_utc") or ""),
             "committed_at_utc": str(manifest.get("committed_at_utc") or ""),
             "rolled_back_at_utc": str(manifest.get("rolled_back_at_utc") or ""),
@@ -629,7 +855,7 @@ class RollbackManager:
                 continue
             entries.append(item)
 
-        entries.sort(key=lambda e: (str(e.get("timestamp_utc") or ""), str(e.get("tx_id") or "")), reverse=True)
+        entries.sort(key=lambda e: (str(e.get("timestamp_utc") or ""), e["at_ns"], str(e.get("tx_id") or "")), reverse=True)
         return entries[: max(1, int(limit))]
 
     def rollback_entry(
@@ -679,6 +905,12 @@ class RollbackManager:
                 "status": raw_status or "failed",
                 "error_tr": "Tamamlanmamış işlem geri alınamaz.",
             }
+
+        if manifest.get("kind") == "move":
+            return self._move_back(tdir, manifest, force=allow_overwrite_external)
+        if manifest.get("kind") == "elsewhere":
+            return {"ok": False, "tx_id": tx_id, "status": "elsewhere",
+                    "error_tr": "Bu değişikliği geri almak için Yaver'e “bunu geri al” de; kendi yedeğinden geri alır."}
 
         target_str = str(manifest.get("path") or "")
         target = Path(target_str)

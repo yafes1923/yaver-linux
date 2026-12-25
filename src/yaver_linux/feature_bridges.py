@@ -589,7 +589,7 @@ class PrivacyRollbackBridge(QObject):
 
     def _rollback_mgr(self):
         from .rollback_manager import RollbackManager
-        return RollbackManager(self._runtime_dir / "rollbacks")
+        return RollbackManager(self._runtime_dir)  # the same folder the tools write to and the summary counts
 
     @Property("QVariantMap", notify=changed)
     def privacySummary(self) -> dict[str, Any]:
@@ -687,7 +687,7 @@ class PrivacyRollbackBridge(QObject):
                 approved=bool(approved),
                 allow_overwrite_external=bool(allow_overwrite_external),
             )
-            self._status = str(res.get("message_tr") or ("İşlem geri alındı." if res.get("ok") else "İşlem geri alınamadı."))
+            self._status = str(res.get("message_tr") or res.get("error_tr") or ("İşlem geri alındı." if res.get("ok") else "İşlem geri alınamadı."))
         except Exception as exc:
             self._status = f"Geri alma tamamlanamadı ({type(exc).__name__})."
         self.refreshPrivacyRollback()

@@ -15,7 +15,7 @@ from .control_presence import ControlPresence
 from .app_install import AppInstallService
 from .browser import BrowserAutomationService, evaluate_browser_backends
 from .clipboard import SmartClipboardService
-from .contracts import ActionPlanStep, ExecutionOutcome, ExecutionPlan, ExecutionState, RiskLevel, StepResult, StepState, TrustBoundary
+from .contracts import ActionPlanStep, CapabilitySpec, ExecutionOutcome, ExecutionPlan, ExecutionState, RiskLevel, StepResult, StepState, TrustBoundary
 from .desktop_backend import DesktopBackendAdapter
 from .desktop_control import DesktopControlService
 from .documents import ArchiveAndDocumentService
@@ -36,6 +36,7 @@ from .system_admin import SystemAdminService
 from .system_ops import SystemOpsService
 from .step_journal import StepJournal
 from .task_context import TaskContextStore
+from .undo_keeper import UndoKeeper
 from .task_history import register_task_history_capability
 from .web_research import WebResearchToolService
 from .workspace import WorkspaceAwarenessService
@@ -227,6 +228,11 @@ class AgentService(QObject):
         self.task_context = TaskContextStore(self.runtime_dir / "task-context.db")
         self.step_journal = StepJournal(self.task_context)
         self.step_journal.recover()
+        self.undo_keeper = UndoKeeper(self.runtime_dir.parent if self.runtime_dir.name == "agent" else self.runtime_dir, self.files.resolve_safe_path)
+        try:
+            self.undo_keeper.settle()
+        except Exception as exc:  # an unreadable record must not keep Yaver from starting
+            self.task_context._record_error("undo_keeper_settle", exc)
         # Wire cooperative desktop recovery & recovery-context persistence cleanly
         self.desktop_backend._desktop_control = self.desktop
         self.desktop_backend._task_context_store = self.task_context
@@ -292,6 +298,12 @@ class AgentService(QObject):
 
         # Register all Phase 4 capabilities into the single unified registry
         self.files.register_capabilities(self.registry)
+        self.registry.register(CapabilitySpec(
+            name="files.list_changes", title_tr="Yaver'in son değişiklikleri", category="files", risk=RiskLevel.READ_ONLY,
+            description_tr="Yaver'in son değişikliklerini ve her birini geri alan araç çağrısını (undo_with) listeler; \"geri al\" isteğinde önce bunu oku.",
+            input_schema={"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 50}}, "additionalProperties": False},
+            handler=lambda p, ctx, h: self.undo_keeper.changes(int(p.get("limit") or 15)), read_only=True, idempotent=True, source="files",
+        ))
         self.web_research.register_capabilities(self.registry)
         self.desktop.register_capabilities(self.registry)
         self.desktop_backend.register_capabilities(self.registry, file_service=self.files)

@@ -236,6 +236,7 @@ def run_step(agent, spec, params: dict[str, Any], ctx: dict[str, Any], handle, *
     journal = getattr(agent, "step_journal", None)
     if journal is None:
         return spec.handler(params, ctx, handle)
+    keeper = getattr(agent, "undo_keeper", None)
 
     def note(action, *args, **kwargs):
         try:
@@ -250,11 +251,25 @@ def run_step(agent, spec, params: dict[str, Any], ctx: dict[str, Any], handle, *
                 capability=spec.name, title=spec.title_tr, changes=not spec.read_only, plan=plan,
                 targets=note(record_targets, params, capability=spec.name,
                                                     workspace_root=str(ctx.get("workspace_root") or "")) or (), mode=str(getattr(mode, "value", mode) or ""))
+    kept, change = None, keeper is not None and not spec.read_only
+    if change:
+        try:
+            kept = keeper.before(spec.name, params, title=spec.title_tr, root=str(ctx.get("workspace_root") or ""))
+        except Exception as exc:
+            journal.store._record_error("undo_keeper", exc, conversation_id=str(ctx.get("conversation_id") or ""))
+            if spec.name.startswith("admin."):  # the system is not changed without a note of how to come back
+                refused = "İşlem öncesi durum kaydı yazılamadı; sistem değişikliği yapılmadı. Disk alanını denetle ve yeniden dene."
+                note(journal.end, step, ok=False, summary=refused)
+                return {"ok": False, "verified": False, "error": refused, "summary": refused}
     try:
         out = spec.handler(params, ctx, handle)
     except BaseException as exc:
         note(journal.end, step, ok=False, summary=f"{type(exc).__name__}: {exc}")
+        if kept is not None:
+            note(keeper.after, kept, {"ok": False})
         raise
+    if kept is not None:
+        note(keeper.after, kept, out)
     if isinstance(out, dict):
         note(journal.end, step, ok=bool(out.get("ok", True)), summary=str(out.get("summary") or out.get("error") or ""))
     else:
