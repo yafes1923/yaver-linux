@@ -15,6 +15,7 @@ from collections import deque
 import ctypes
 import math
 import os
+import re
 from pathlib import Path
 import threading
 import time
@@ -69,6 +70,10 @@ def _dbus_uint32(value: int):
     arg = QDBusArgument()
     fn(shiboken6.getCppPointer(arg)[0], ctypes.c_uint32(val))
     return arg
+
+
+_SUM_RE = re.compile(r"[\d.,+\-*/×÷=()%^ ]*\d[\d.,+\-*/×÷=()%^ ]*")
+_SAME_KEY_S = 0.14
 
 
 def char_to_xkb_keysym(ch: str) -> int:
@@ -901,7 +906,8 @@ class WaylandPortalInputController(QObject):
             # rich-text formatting brackets, HTML, or >80 chars — prevents XKB keysym symbol
             # corruption in Chromium/Electron/Froala/TinyMCE rich-text editors.
             has_non_ascii = any(ord(ch) > 127 for ch in text)
-            use_paste = bool(html_payload) or has_non_ascii or ("\n" in text) or ("[" in text) or len(text) > 80
+            paste_only = bool(payload.get("paste_only"))
+            use_paste = paste_only or bool(html_payload) or has_non_ascii or ("\n" in text) or ("\t" in text) or ("[" in text) or len(text) > 80
             if use_paste:
                 pasted = self._try_clipboard_paste(text, target_app=target_app, html=html_payload)
                 if pasted:
@@ -926,6 +932,13 @@ class WaylandPortalInputController(QObject):
                                 "Biçimi editörün araç çubuğu veya kısayollarıyla uygula ve ekrandan doğrula."
                             )
                     return result
+            if paste_only:
+                message = "Metin panodan yapıştırılamadı; Tab ile seçilen yer bir düğme olabileceği için tuş tuş yazılmadı. Önce alana tıkla."
+                return {"ok": False, "verified": False, "error": message, "summary": message}
+            from .boundaries import SENDING_APPS_RE
+            if ("\n" in text or "\t" in text) and SENDING_APPS_RE.search(target_app or ""):
+                return {  # as keys these are Enter and Tab: they press buttons instead of writing
+                    "ok": False, "verified": False, "error": "Çok satırlı metin panodan yapıştırılamadı; web sayfasında tuş tuş yazılmadı."}
             if html_payload:
                 return {
                     "ok": False, "verified": False, "html_offered": False, "html_applied": False,
@@ -935,9 +948,14 @@ class WaylandPortalInputController(QObject):
             text, extra_stripped = _strip_decorative_symbols(text)
             symbols_stripped += extra_stripped
             delay_s = 0.012 if len(text) <= 240 else 0.005
+            # A calculator shows each key as pressed for a moment and drops the same key meanwhile: "499,90" became "49,0".
+            sums, pressed = len(text) <= 60 and bool(_SUM_RE.fullmatch(text)), {}
             for ch in text:
                 if cancel_event and cancel_event.is_set():
                     return {"ok": False, "verified": False, "error": "Yazma iptal edildi."}
+                if sums:
+                    time.sleep(max(0.0, pressed.get(ch, 0.0) + _SAME_KEY_S - time.monotonic()))
+                    pressed[ch] = time.monotonic()
                 self.send_keysym(char_to_xkb_keysym(ch), target_app=target_app)
                 time.sleep(delay_s)
             return {
@@ -968,25 +986,41 @@ class WaylandPortalInputController(QObject):
         return values[0] if values else None
 
     def _owner_snapshot(self, wl_paste: str) -> dict[str, Any] | None:
+        kept = self._owner_content(lambda: _snapshot_clipboard(wl_paste))
+        if isinstance(kept, str):  # remembered by the Klipper way
+            data = kept.encode("utf-8")
+            kept = {"type": "text/plain;charset=utf-8", "data": data, "items": [("text/plain;charset=utf-8", data)], "sensitive": False, "own": False} if kept else None
+        return kept
+
+    def _owner_content(self, read) -> Any:
         """The owner's clipboard. While an earlier paste is still unread the clipboard holds Yaver's text, not theirs."""
         late, self._late_paste = self._late_paste, None
         if late is not None:
             late["taken_over"].set()
             late["thread"].join(1.0)
             if not late["restored"]:
+                if not late["tells"]:  # nothing reports a new copy of the owner there: what lies on the clipboard does
+                    now = read()
+                    own = now.get("own") if isinstance(now, dict) else not isinstance(now, str) or _payload_digest(now.encode("utf-8")) in _OWN_PAYLOADS
+                    if now and not own:
+                        return now
                 return late["snapshot"]
-        return _snapshot_clipboard(wl_paste)
+        return read()
 
-    def _return_clipboard_after_read(self, offer: _PasteOffer, restore, snapshot) -> None:
-        """The window did not come for the paste. Keep offering it; its late read must not find the owner's content."""
-        late: dict[str, Any] = {"taken_over": threading.Event(), "snapshot": snapshot, "restored": False}
+    def _return_clipboard_after_read(self, offer: _PasteOffer | None, restore, snapshot) -> None:
+        """The window did not come for the paste, or (no offer) nothing can tell. Its late read must not find the owner's content."""
+        late: dict[str, Any] = {"taken_over": threading.Event(), "snapshot": snapshot, "restored": False, "tells": offer is not None}
 
         def wait() -> None:
-            offer.was_read(PASTE_LATE_READ_S, late["taken_over"])
+            if offer is None:
+                late["taken_over"].wait(PASTE_LATE_READ_S)
+            else:
+                offer.was_read(PASTE_LATE_READ_S, late["taken_over"])
             if not late["taken_over"].is_set():
                 restore()
                 late["restored"] = True
-            offer.close()
+            if offer is not None:
+                offer.close()
 
         late["thread"] = threading.Thread(target=wait, name="yaver-gec-yapistirma", daemon=True)
         self._late_paste = late
@@ -1003,14 +1037,15 @@ class WaylandPortalInputController(QObject):
         snapshot = offer = None
         blocked = False
         try:
-            earlier = self._owner_snapshot(wl_paste) if self._late_paste is not None else None  # Yaver's own unread text
+            unread = self._late_paste is not None and not self._late_paste["restored"]
+            earlier = self._owner_snapshot(wl_paste) if unread else None  # Yaver's own unread text
             types = subprocess.run([wl_paste, "--list-types"], capture_output=True, timeout=1.0, check=False)
             # Nothing was put on the clipboard yet: when refused, the restore step below must not touch or read it.
             blocked = True
-            if b"passwordmanagerhint" in types.stdout.lower():
+            if not unread and b"passwordmanagerhint" in types.stdout.lower():  # after an unread text the mark is Yaver's own
                 return {"ok": False, "verified": False, "blocked_by_policy": True,
                         "summary": "Parola yöneticisinin işaretlediği pano korunuyor."}
-            snapshot = self._owner_snapshot(wl_paste) if types.returncode == 0 and types.stdout.strip() else earlier
+            snapshot = self._owner_snapshot(wl_paste) if not unread and types.returncode == 0 and types.stdout.strip() else earlier
             if snapshot and snapshot.get("sensitive"):
                 return {"ok": False, "verified": False, "blocked_by_policy": True,
                         "summary": "Parola yöneticisinin işaretlediği pano korunuyor."}
@@ -1036,6 +1071,9 @@ class WaylandPortalInputController(QObject):
             if offer is None:
                 self.send_shortcut("ctrl+v", target_app=target_app)
                 time.sleep(0.3)
+                self._return_clipboard_after_read(
+                    None, lambda: _restore_clipboard(wl_copy, wl_paste, snapshot, payload, mime), snapshot)
+                blocked = True
             else:
                 offer.forget_reads()
                 self.send_shortcut("ctrl+v", target_app=target_app)
@@ -1110,9 +1148,13 @@ class WaylandPortalInputController(QObject):
                 return ""
             try:
                 if offer is None:
-                    # This desktop cannot tell when the text is read; give the window a generous moment.
+                    # This desktop cannot tell when the text is read, so the owner's content returns much later.
                     self.send_shortcut("ctrl+v", target_app=target_app)
                     time.sleep(0.3)
+                    if wl_paste:
+                        self._return_clipboard_after_read(
+                            None, lambda: _restore_clipboard(wl_copy, wl_paste, snapshot, payload, mime), snapshot)
+                        keep = True
                 else:
                     offer.forget_reads()
                     self.send_shortcut("ctrl+v", target_app=target_app)
@@ -1134,7 +1176,18 @@ class WaylandPortalInputController(QObject):
         if html:
             return ""
         try:
-            previous = self._klipper("getClipboardContents")
+            previous = self._owner_content(lambda: self._klipper("getClipboardContents"))
+            if isinstance(previous, dict):  # remembered by the wl-copy way; Klipper can give back text only
+                previous = previous["data"].decode("utf-8", "replace") if str(previous.get("type")).startswith("text/plain") and not previous.get("sensitive") else None
+
+            def restore() -> None:
+                try:  # a newer copy the owner made meanwhile stays
+                    if isinstance(previous, str) and previous and previous != text and self._klipper("getClipboardContents") == text:
+                        self._klipper("setClipboardContents", previous)
+                except Exception:
+                    pass
+
+            _OWN_PAYLOADS.append(_payload_digest(text.encode("utf-8")))
             self._klipper("setClipboardContents", text)
             if self._klipper("getClipboardContents") != text:
                 return ""
@@ -1143,16 +1196,12 @@ class WaylandPortalInputController(QObject):
         try:
             time.sleep(0.035)
             self.send_shortcut("ctrl+v", target_app=target_app)
-            time.sleep(0.18)
-            return "klipper_paste"
         except Exception:
+            restore()
             return ""
-        finally:
-            if isinstance(previous, str) and previous and previous != text:
-                try:
-                    self._klipper("setClipboardContents", previous)
-                except Exception:
-                    pass
+        time.sleep(0.18)
+        self._return_clipboard_after_read(None, restore, previous)
+        return "klipper_paste"
 
     @Slot()
     def stop(self) -> None:
