@@ -43,7 +43,7 @@ class Rights(Case):
     def test_ordinary_requests_still_work(self) -> None:
         for path, change in (("/etc/uygulama.conf", {"mode_octal": "0600"}), ("/etc/hosts", {"mode_octal": "0644", "owner": "root", "group": "root"}),
                              ("/opt/uygulama", {"owner": ME}), ("/srv/web", {"owner": ME, "mode_octal": "0775"}), ("/run/media/x/disk", {"owner": ME}),
-                             ("/home/biri/betik.sh", {"mode_octal": "0755"})):
+                             ("/srv/biri/betik.sh", {"mode_octal": "0755"})):
             with self.subTest(path=path):
                 self.assertEqual(policy.validate_permission_target(path, **change)["path"], path)
 
