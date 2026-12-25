@@ -16,6 +16,7 @@ import re
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 from . import install_guardian_access_monitor as access
@@ -25,7 +26,7 @@ HELPER_DIR = Path("/usr/lib/yaver-linux")
 OPERATIONS = ("helpers-update", "helpers-import", "access-install", "access-uninstall")
 _REPO_FILE_RE = re.compile(
     rf"(?:{YAVER_HELPER_PACKAGE}-[A-Za-z0-9][A-Za-z0-9._+:-]*\.pkg\.tar\.(?:zst|xz|gz)|{YAVER_HELPER_REPO}\.(?:db|files)\.tar\.gz)(?:\.sig)?")
-_MAX_FILE = 64 * 1024 * 1024
+_MAX_FILE, _MAX_FILES = 64 * 1024 * 1024, 16  # one package, two lists, their signatures, and room for a rebuild
 
 
 class SetupError(RuntimeError):
@@ -53,6 +54,28 @@ def refuse_older(package: str, *, run=_run) -> None:
     order = run(["/usr/bin/vercmp", new, old], timeout=20).stdout.strip() if offered.returncode == 0 and new and old else ""
     if order not in ("0", "1"):
         raise SetupError(f"Depodaki yardımcı sürümü ({new or 'okunamadı'}) kurulu olandan ({old or 'okunamadı'}) yeni değil; kurulmadı.")
+
+
+def check_list(database: Path, packages: list[Path], *, run=_run) -> None:
+    """The store's list and the packages beside it belong together. An old signed list would offer the old package again."""
+    versions = set()
+    for package in packages:
+        named = (run(["/usr/bin/pacman", "-Qp", str(package)], timeout=60).stdout.split() or [""])
+        if len(named) != 2 or named[0] != YAVER_HELPER_PACKAGE:
+            raise SetupError(f"Paket {YAVER_HELPER_PACKAGE} değil ({named[0][:60] or 'okunamadı'}); hiçbir dosya değiştirilmedi.")
+        versions.add(named[1])
+    listed: set[str] = set()
+    try:
+        with tarfile.open(database, "r:gz") as tar:
+            for entry in tar:
+                listed.add(entry.name.strip("/").split("/")[0])
+                if len(listed) > 8:
+                    break
+    except (OSError, EOFError, tarfile.TarError):
+        listed = set()
+    # None of the packages is older than the installed one (refuse_older), so neither is the one listed.
+    if len(listed) != 1 or not listed <= {f"{YAVER_HELPER_PACKAGE}-{version}" for version in versions}:
+        raise SetupError("Deponun listesi yanındaki paketi göstermiyor; hiçbir dosya değiştirilmedi.")
 
 
 def update_helpers(*, run=_run) -> str:
@@ -85,7 +108,10 @@ def collect_stage(stage: str, uid: int, target: Path) -> list[str]:
     try:
         if os.fstat(dir_fd).st_uid != uid:
             raise SetupError("Hazırlık dizini onayı veren kullanıcıya ait değil.")
-        for name in sorted(n for n in os.listdir(dir_fd) if _REPO_FILE_RE.fullmatch(n)):
+        expected = sorted(n for n in os.listdir(dir_fd) if _REPO_FILE_RE.fullmatch(n))
+        if len(expected) > _MAX_FILES:
+            raise SetupError("Hazırlık dizininde çok fazla dosya var; hiçbiri alınmadı.")
+        for name in expected:
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
             with os.fdopen(fd, "rb") as src:
                 info = os.fstat(fd)
@@ -130,6 +156,12 @@ def import_helpers(stage: str, uid: int, *, run=_run, repo_dir: Path = YAVER_HEL
             if signed_by(staged / f"{name}.sig", staged / name, run=run) != owner:
                 raise SetupError(f"{name} yayındaki depoyu imzalayan anahtarla imzalanmamış; hiçbir dosya değiştirilmedi. "
                                  "Anahtarı bilerek değiştirdiyseniz: docs/YETKILI_YARDIMCILAR.md")
+        for name in payload:
+            if ".pkg.tar." in name:
+                refuse_older(str(staged / name), run=run)  # before it is published: a later "pacman -S" would take it
+        for kind in ("db", "files"):
+            if (listing := f"{YAVER_HELPER_REPO}.{kind}.tar.gz") in payload:
+                check_list(staged / listing, [staged / n for n in payload if ".pkg.tar." in n], run=run)
         for name in names:
             if name.endswith(".sig") and name[:-4] not in payload:
                 continue

@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -118,16 +119,71 @@ class SetupHelperTests(unittest.TestCase):
         for name in ("yaver-linux-helpers-0.5.0-1-any.pkg.tar.zst", "yaver-local.db.tar.gz", "yaver-local.files.tar.gz"):
             (stage / name).write_text("sentetik")
             (stage / f"{name}.sig").write_text("imza")
+        self._database(stage, "yaver-linux-helpers-0.5.0-1")
         (stage / "apply-signed-helpers.sh").write_text("echo hayir")
         return stage, Path(tempfile.mkdtemp(dir=self.tmp.name))
 
+    @staticmethod
+    def _database(stage, *packages):
+        for kind in ("db", "files"):
+            with tarfile.open(stage / f"yaver-local.{kind}.tar.gz", "w:gz") as tar:
+                for package in packages:
+                    for name in (package, f"{package}/desc"):
+                        entry = tarfile.TarInfo(name)
+                        entry.type = tarfile.REGTYPE if name.endswith("desc") else tarfile.DIRTYPE
+                        tar.addfile(entry, io.BytesIO(b""))
+
     OWNER, OTHER = "A" * 40, "B" * 40
+    offered, package = "0.5.0-1", "yaver-linux-helpers"
+
+    def _refused(self, stage, words):
+        repo = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        with mock.patch.object(self.mod, "check_helper_repository"), self.assertRaisesRegex(Exception, words):
+            self.mod.import_helpers(str(stage), os.getuid(), repo_dir=repo, run=self._gpg(lambda _f: self.OWNER))
+        self.assertEqual(list(repo.iterdir()), [])
+
+    def test_an_old_list_of_the_store_does_not_come_back_with_a_new_package(self):
+        for packages in (("yaver-linux-helpers-0.3.0-1",), ("yaver-linux-helpers-0.5.0-1", "yaver-linux-helpers-0.3.0-1"),
+                         ("yaver-linux-helpers-0.5.0-1", "baska-paket-1-1"), ()):
+            stage, _ = self._stage()
+            self._database(stage, *packages)
+            self._refused(stage, "listesi")
+        stage, _ = self._stage()
+        (stage / "yaver-local.db.tar.gz").write_text("bozuk")
+        self._refused(stage, "listesi")
+
+    def test_another_signed_package_under_this_name_is_refused(self):
+        stage, _ = self._stage()
+        self.package = "baska-paket"
+        self._refused(stage, "baska-paket")
+
+    def test_a_flood_of_files_is_refused_before_it_is_copied(self):
+        stage, _ = self._stage()
+        for n in range(20):
+            (stage / f"yaver-linux-helpers-0.5.{n}-1-any.pkg.tar.zst").write_text("x")
+        target = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        with self.assertRaisesRegex(Exception, "çok fazla"):
+            self.mod.collect_stage(str(stage), os.getuid(), target)
+        self.assertEqual(list(target.iterdir()), [])
+
+    def test_an_older_package_is_not_even_published(self):
+        stage, repo = self._stage()
+        self.offered = "0.3.0-1"
+        with mock.patch.object(self.mod, "check_helper_repository"), self.assertRaisesRegex(Exception, "yeni değil"):
+            self.mod.import_helpers(str(stage), os.getuid(), repo_dir=repo, run=self._gpg(lambda _f: self.OWNER))
+        self.assertEqual(list(repo.iterdir()), [])
 
     def _gpg(self, keys, seen=None):
         """pacman-key accepts everything; gpg names the key of each file ("" = no good signature)."""
         def run(argv, **_):
             if seen is not None:
                 seen.append(argv)
+            if argv[:2] == ["/usr/bin/pacman", "-Q"]:
+                return _completed(0, "yaver-linux-helpers 0.4.0-1")
+            if argv[:2] == ["/usr/bin/pacman", "-Qp"]:
+                return _completed(0, f"{self.package} {self.offered}")
+            if argv[0] == "/usr/bin/vercmp":
+                return _completed(0, "1" if argv[1] > argv[2] else "-1")
             if argv[0] != "/usr/bin/gpg":
                 return _completed()
             key = keys(Path(argv[-1]))
