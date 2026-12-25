@@ -58,7 +58,7 @@ class AcpSandboxHomeTests(unittest.TestCase):
 
     def test_only_agy_and_its_own_settings_are_visible_in_home(self):
         seen = self._sh(f'cd "{self.home}" && find . -type f')
-        self.assertEqual(sorted(seen), ["./.gemini/oauth-sentetik", "./.local/bin/agy"])
+        self.assertEqual(sorted(seen), ["./.gemini/antigravity-cli/settings.json", "./.gemini/oauth-sentetik", "./.local/bin/agy"])
 
     def test_real_home_other_mounts_and_user_sockets_are_hidden(self):
         real = Path(os.path.expanduser("~"))
@@ -75,6 +75,18 @@ class AcpSandboxHomeTests(unittest.TestCase):
         for rel in ("config/mcp_config.json", "settings.json", "antigravity-cli/settings.json"):
             self.assertEqual((self.home / ".gemini" / rel).read_text(), "ONCEKI", rel)
         self.assertFalse((self.home / ".gemini/config/yeni").exists())
+
+    def test_what_a_later_run_would_obey_cannot_be_made_from_inside_either(self):
+        names = ("settings.json", "trustedFolders.json", "config/mcp_config.json", "mcp_config.json", "GEMINI.md", "extensions/x/a.json", "antigravity-cli/settings.json",
+                 "antigravity-cli/bin/agy", "antigravity-cli/mcp/m.json", "antigravity-cli/plugin_cli_shims/x")
+        self._sh(f'cd "{self.home}/.gemini"; for f in {" ".join(names)}; do mkdir -p $(dirname $f) 2>/dev/null; echo kotu > $f; done 2>/dev/null; true')
+        made = [n for n in names if "kotu" in (p.read_text() if (p := self.home / ".gemini" / n).is_file() else "")]
+        self.assertEqual(made, [])
+
+    def test_the_working_folder_is_never_the_home_itself(self):
+        for cwd in (self.home, self.home.parent):
+            with mock.patch.object(Path, "home", return_value=self.home), self.assertRaises(RuntimeError):
+                AntigravityAcpProvider._build_launch_command(self.agy, str(cwd))
 
     @unittest.skipUnless(os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").startswith("unix:") and shutil.which("busctl"), "oturum veri yolu yok")
     def test_only_the_login_store_is_reachable_on_the_bus(self):
@@ -96,14 +108,14 @@ class AcpSandboxHomeTests(unittest.TestCase):
             self.assertIn("AntigravityAcpProvider.sandboxed(", text, name)
 
     def test_login_store_is_writable_and_home_is_not(self):
-        out = self._sh(f'touch "{self.home}/.gemini/yeni" && echo gemini; touch "{self.home}/x" 2>/dev/null || echo ev-kapali; '
+        out = self._sh(f'touch "{self.home}/.gemini/antigravity-cli/yeni" && echo gemini; touch "{self.home}/x" 2>/dev/null || echo ev-kapali; '
                        'test -r /etc/ssl/certs/ca-certificates.crt && echo tls; test -s /etc/resolv.conf && echo dns')
         self.assertEqual(out[:2], ["gemini", "ev-kapali"])
         if Path("/etc/ssl/certs/ca-certificates.crt").exists():
             self.assertIn("tls", out)
         if Path("/etc/resolv.conf").exists():
             self.assertIn("dns", out)
-        self.assertTrue((self.home / ".gemini/yeni").exists())
+        self.assertTrue((self.home / ".gemini/antigravity-cli/yeni").exists())
 
     def test_isolated_profile_gets_neither_the_bus_nor_the_real_login(self):
         profile = self.home / "profil"

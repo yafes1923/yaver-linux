@@ -396,6 +396,8 @@ class AntigravityAcpProvider(ChatProvider):
                 elif link.is_dir():
                     cmd.extend(["--ro-bind", name, name])
             home = Path.home()
+            if home.resolve().is_relative_to(Path(cwd).resolve()):
+                raise RuntimeError("Antigravity ev klasörünün kendisinde çalıştırılmaz; yalıtım bütün dosyaları gösterirdi.")
             cmd.extend(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/var/tmp", "--tmpfs", str(home)])
             if not any(binary.resolve().is_relative_to(d) for d in ("/usr", "/opt")):
                 cmd.extend(["--ro-bind", str(binary), str(binary)])
@@ -410,11 +412,18 @@ class AntigravityAcpProvider(ChatProvider):
                     cmd.extend(["--ro-bind", str(door), f"/run/user/{os.getuid()}/bus"])
             gemini_dir = (isolated or home) / ".gemini"
             if gemini_dir.is_dir():
-                cmd.extend(["--bind", str(gemini_dir), str(gemini_dir)])
-                for kept in ("config", "settings.json", "trustedFolders.json", "antigravity-cli/settings.json", "antigravity-cli/bin",
-                             "antigravity-cli/mcp", "antigravity-cli/plugin_cli_shims"):
-                    # What a later run outside the sandbox would read as orders or start as a program.
-                    cmd.extend(["--ro-bind-try", str(gemini_dir / kept), str(gemini_dir / kept)])
+                # What a later run outside the sandbox would read as orders or start as a program can neither be changed nor made here:
+                # nothing new appears at the top, and what is missing among agy's own files is put there empty before it is closed.
+                own = gemini_dir / "antigravity-cli"
+                for folder in ("bin", "mcp", "plugin_cli_shims"):
+                    (own / folder).mkdir(mode=0o700, parents=True, exist_ok=True)
+                if not os.path.lexists(own / "settings.json"):
+                    (own / "settings.json").write_text("{}\n", encoding="utf-8")
+                cmd.extend(["--ro-bind", str(gemini_dir), str(gemini_dir)])
+                for data in (own, gemini_dir / "antigravity-unified-session"):
+                    cmd.extend(["--bind-try", str(data), str(data)])
+                for kept in ("settings.json", "bin", "mcp", "plugin_cli_shims"):
+                    cmd.extend(["--ro-bind", str(own / kept), str(own / kept)])
             cmd.extend(["--remount-ro", str(home)])
             cmd.extend(["--chdir", cwd])
             cmd.extend(agy_args)
