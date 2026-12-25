@@ -13,7 +13,7 @@ import json
 import re
 from typing import Any, Iterable
 
-from .missing_tool import missing_program, way_on
+from .missing_tool import format_way, missing_program, unreadable_format, way_on
 
 
 def _elide_middle(text: str, budget: int) -> tuple[str, int]:
@@ -950,6 +950,10 @@ class TurnStrategyMonitor:
                 safe_alternatives=data.get("safe_alternatives") or (),
             )
             name = "" if data.get("denied") or fail_decision["error_kind"] == "user_takeover" else missing_program(err_msg)
+            ending = "" if data.get("denied") or name or fail_decision["error_kind"] == "user_takeover" else unreadable_format(err_msg)
+            if ending and "format:" + ending not in self._guided:
+                self._guided.add("format:" + ending)
+                return " ".join(x for x in (fail_decision["note_tr"], format_way(ending)) if x)
             if name and "missing:" + name not in self._guided:
                 self._guided.add("missing:" + name)
                 return " ".join(x for x in (fail_decision["note_tr"], way_on(name)) if x)

@@ -162,6 +162,7 @@ _CREDENTIAL_PATH_STRICT_RE = re.compile(
 _PACKAGE_MANAGEMENT_CAPABILITIES = frozenset({
     "packages.software_inventory",
     "packages.discover_sources",
+    "packages.find_for_format",
     "packages.discover_external_sources",
     "packages.install_user_release",
     "packages.run_user_release",

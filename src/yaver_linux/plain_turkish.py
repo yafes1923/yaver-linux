@@ -126,6 +126,7 @@ CAPABILITY_LABELS_TR: dict[str, str] = {
     "system.journal_query": "sistem günlüklerini sorgulama",
     "system.run_command": "kabuk komutu çalıştırma",
     "packages.discover_sources": "kurulu paketleri kontrol etme",
+    "packages.find_for_format": "dosya türünü açan programı arama",
     "packages.discover_external_sources": "AUR ve resmî sürüm kaynaklarını araştırma",
     "system.network_quality": "ağ gecikmesini, paket kaybını ve hızı ölçme",
     "system.process_network_usage": "programların ağ kullanımını ölçme",

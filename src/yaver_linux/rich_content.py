@@ -2458,6 +2458,7 @@ _TOOL_PROGRESS_MAP: dict[str, str] = {
     "system.verify_gui_app": "Arayüz uygulamasını açıp doğruluyorum.",
     "packages.software_inventory": "Kurulu yazılım ve paket bilgilerini kontrol ediyorum.",
     "packages.discover_sources": "Yazılım kaynaklarını ve paket seçeneklerini araştırıyorum.",
+    "packages.find_for_format": "Bu dosya türünü açan programlara bakıyorum.",
     "packages.discover_external_sources": "Resmî depo dışındaki AUR ve resmî sürüm kaynaklarını inceliyorum.",
     "system.network_quality": "Gecikme, paket kaybı ve indirme hızını ölçüyorum.",
     "system.process_network_usage": "Programların ağ kullanımını ölçüyorum.",

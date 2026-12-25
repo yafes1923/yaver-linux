@@ -44,6 +44,20 @@ def way_on(name: str) -> str:
             "onayı Yaver'indir, kullanıcı kurulum istemediyse kurma, yalnız öner. Bu araca bağlı olmayan adımları her durumda tamamla.")
 
 
+_FORMAT = re.compile(r"(?:desteklenmeyen (?:metin dosyası uzantısı|belge biçimi)|metin okuma için desteklenmiyor): (?P<n>\.[\w+-]{1,15})(?![\w.])", re.I)
+
+
+def unreadable_format(text: Any) -> str:
+    """The file ending Yaver's own tool said it cannot read, or ""."""
+    found = _FORMAT.search(str(text or "")[:2000])
+    return found.group("n").casefold() if found else ""
+
+
+def format_way(ending: str) -> str:
+    return (f"Bu araç {ending} dosyasını işleyemiyor; bu yüzden görevi bırakma. `convert.formats` ile dönüştürme yoluna, "
+            f"`packages.find_for_format` ile bu türü açan kurulu programa bak ve onunla sürdür.")
+
+
 def _message(record: Any) -> str:
     data = getattr(record, "data", None)
     data = data if isinstance(data, dict) else {}

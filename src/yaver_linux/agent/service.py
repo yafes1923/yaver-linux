@@ -40,6 +40,7 @@ from .undo_keeper import UndoKeeper
 from .task_history import register_task_history_capability
 from .web_research import WebResearchToolService
 from .workspace import WorkspaceAwarenessService
+from . import format_programs
 
 
 class AgentService(QObject):
@@ -324,6 +325,7 @@ class AgentService(QObject):
         self.documents.register_capabilities(self.registry)
         self.converter.register_capabilities(self.registry)
         self.app_install.register_capabilities(self.registry)
+        format_programs.register(self.registry, self.desktop)
         self.kde_personalize.register_capabilities(self.registry)
         self.clipboard.register_capabilities(self.registry)
         self.workspace.register_capabilities(self.registry)
