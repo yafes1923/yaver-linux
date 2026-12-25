@@ -37,9 +37,10 @@ import time
 from typing import Any, Callable, Mapping
 from urllib.error import URLError
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
 from . import __version__ as APP_VERSION
+from .checked_fetch import open_checked
 from .release_trust_root import (
     TRUSTED_RELEASE_PUBLIC_KEYS,
     sha256_file,
@@ -296,9 +297,7 @@ def _default_fetch_bytes(
             "Accept": "application/vnd.github+json, application/octet-stream, application/json",
         },
     )
-    with urlopen(req, timeout=timeout) as resp:
-        final_url = resp.geturl()
-        _validate_download_url(final_url, allow_local_test_urls=allow_local_test_urls)
+    with open_checked(req, lambda u: _validate_download_url(u, allow_local_test_urls=allow_local_test_urls), timeout=timeout) as resp:
         data = resp.read(limit + 1)
     if len(data) > limit:
         raise ValueError("Güncelleme kaynağı boyut sınırını aştı.")
@@ -322,8 +321,7 @@ def _default_download_file(
     )
     total = 0
     downloaded = 0
-    with urlopen(req, timeout=timeout) as resp:
-        _validate_download_url(resp.geturl(), allow_local_test_urls=allow_local_test_urls)
+    with open_checked(req, lambda u: _validate_download_url(u, allow_local_test_urls=allow_local_test_urls), timeout=timeout) as resp:
         cl = resp.headers.get("Content-Length")
         if cl and cl.isdigit():
             total = int(cl)

@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -210,6 +211,54 @@ class AppUpdateSafetyTests(unittest.TestCase):
         self.assertFalse((backup / "files" / ".runtime").exists())
         self.assertIn('"0.1.0"', (backup / "files/src/yaver_linux/__init__.py").read_text(encoding="utf-8"))
         self.assertFalse(any(p.name.endswith(".part") for p in self.app.rglob("*")))
+
+    def test_a_foreign_address_is_not_even_asked(self) -> None:
+        """A redirect to a host that is not on the list is refused before the request goes there, not after."""
+        asked = []
+
+        class Elsewhere(_QuietHandler):
+            def do_GET(self) -> None:
+                asked.append(self.path)
+                self.send_response(302)
+                self.send_header("Location", home)
+                self.end_headers()
+        with _Server(self.serve) as srv:
+            home = f"{srv.base}/latest.json"
+            (self.serve / "latest.json").write_text("{}", encoding="utf-8")
+            other = ThreadingHTTPServer(("127.0.0.2", 0), lambda *a, **k: Elsewhere(*a, directory=str(self.serve), **k))
+            threading.Thread(target=other.serve_forever, daemon=True).start()
+            self.addCleanup(other.server_close)
+            self.addCleanup(other.shutdown)
+            there = f"http://127.0.0.2:{other.server_address[1]}/x"
+            hop = ThreadingHTTPServer(("127.0.0.1", 0), type("Hop", (_QuietHandler,), {"do_GET": lambda s: (
+                s.send_response(302), s.send_header("Location", there), s.end_headers())}))
+            threading.Thread(target=hop.serve_forever, daemon=True).start()
+            self.addCleanup(hop.server_close)
+            self.addCleanup(hop.shutdown)
+            start = f"http://127.0.0.1:{hop.server_address[1]}/a"
+            with self.assertRaises(ValueError):
+                au._default_fetch_bytes(start, allow_local_test_urls=True)
+            with self.assertRaises(ValueError):
+                au._default_download_file(start, self.base / "indir", allow_local_test_urls=True)
+        self.assertEqual(asked, [])
+
+    def test_a_version_that_became_old_while_waiting_is_not_installed(self) -> None:
+        with _Server(self.serve) as srv:
+            self._release(srv.base)
+            mgr = self._mgr(srv.base)
+            info, out = mgr.check_for_updates(), []
+            waits = threading.Event()
+            real = mgr.self_update_support
+            mgr.self_update_support = lambda: (waits.set(), real())[1]
+            with mgr._lock:  # another update is being installed
+                second = threading.Thread(target=lambda: out.append(mgr.install_update(info)))
+                second.start()
+                self.assertTrue(waits.wait(5))
+                time.sleep(.3)
+                mgr.current_version = "0.3.0"
+            second.join(30)
+        self.assertFalse(out[0].ok)
+        self.assertIn('"0.1.0"', (self.app / "src/yaver_linux/__init__.py").read_text(encoding="utf-8"))
 
     def test_sha256_mismatch_never_installs(self) -> None:
         with _Server(self.serve) as srv:
