@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from collections import deque
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+import ctypes
 from datetime import datetime
+import errno
 import hashlib
 import json
 import mimetypes
@@ -140,6 +142,17 @@ def _find_key(name: str) -> str:
     """'Güneş Rozeti', 'gunes-rozeti' and 'gunes_rozeti' are the same name to the person who is looking for it."""
     plain = unicodedata.normalize("NFKD", name.replace("I", "ı").casefold().replace("ı", "i"))
     return re.sub(r"[\s_\-.]+", " ", "".join(c for c in plain if not unicodedata.combining(c))).strip()
+
+
+def _rename_new(source: Path, target: Path) -> bool:
+    """rename(2) that fails with FileExistsError instead of writing over; False where the file system does not know it."""
+    done = ctypes.CDLL(None, use_errno=True).renameat2(-100, os.fsencode(source), -100, os.fsencode(target), 1)  # AT_FDCWD, RENAME_NOREPLACE
+    if done == 0:
+        return True
+    code = ctypes.get_errno()
+    if code in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP):
+        return False
+    raise OSError(code, os.strerror(code), str(target))
 
 
 class FileOperationService:
@@ -1009,7 +1022,11 @@ class FileOperationService:
                 )
         if not parents and not target.parent.is_dir():
             raise PolicyError(f"Üst klasör mevcut değil: {self.display_path(target.parent, boundary)}")
-        target.mkdir(parents=bool(parents), exist_ok=False)
+        if target.parent.is_dir():
+            with self._pinned(target) as pinned:
+                pinned.mkdir()
+        else:
+            self._make_folder(target)
         real_target = target.resolve(strict=False)
         verified = real_target.is_dir() and not target.is_symlink()
         if expected_parent and verified:
@@ -1220,8 +1237,19 @@ class FileOperationService:
         existed_before = dst.exists()
         was_jarvis_owned = existed_before and self.is_jarvis_owned_artifact(dst, root_override=boundary, require_unmodified=True)
         backup_path = self.backup_existing_user_file(dst) if (overwrite and existed_before) else ""
-        src_hash = _file_sha256(src)
-        shutil.copy2(src, dst)
+        with self._pinned(src, dst) as (src_at, dst_at), self._open_regular(src_at) as source:
+            fd = os.open(dst_at, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | (0 if overwrite and existed_before else os.O_EXCL), 0o600)
+            with os.fdopen(fd, "wb") as copy:
+                if os.path.sameopenfile(source.fileno(), fd):  # two names of one file: emptying one empties both
+                    raise PolicyError("Kaynak ve hedef aynı dosyanın iki adı; kopyalama yapılmadı.")
+                os.ftruncate(fd, 0)
+                hashed = hashlib.sha256()
+                while chunk := source.read(1024 * 1024):
+                    hashed.update(chunk)
+                    copy.write(chunk)
+                copy.flush()
+                shutil.copystat(f"/proc/self/fd/{source.fileno()}", f"/proc/self/fd/{copy.fileno()}")
+        src_hash = hashed.hexdigest()
         verified = dst.is_file() and _file_sha256(dst) == src_hash
         if verified and (not existed_before or was_jarvis_owned):
             self.record_jarvis_artifact(dst, capability="files.copy", digest=src_hash, root_override=boundary)
@@ -1264,7 +1292,8 @@ class FileOperationService:
         dst_jarvis_owned = existed_before and self.is_jarvis_owned_artifact(dst, root_override=boundary, require_unmodified=True)
         backup_path = self.backup_existing_user_file(dst) if (overwrite and existed_before) else ""
         src_hash = _file_sha256(src) if src.is_file() else ""
-        shutil.move(str(src), str(dst))
+        with self._pinned(src, dst) as (src_at, dst_at):
+            self._move_into(src_at, dst_at, replace=overwrite and existed_before)
         verified = dst.exists() and not src.exists() and (not src_hash or _file_sha256(dst) == src_hash)
         if verified:
             self.forget_jarvis_artifact(src)
@@ -1305,7 +1334,8 @@ class FileOperationService:
         src_jarvis_owned = self.is_jarvis_owned_artifact(src, root_override=boundary, require_unmodified=True)
         with self._artifact_lock:
             digest = str(self._created_artifacts.get(str(src), {}).get("sha256") or "") if src_jarvis_owned else ""
-        src.rename(dst)
+        with self._pinned(src, dst) as (src_at, dst_at):
+            self._move_into(src_at, dst_at)
         try:
             dst_stat = dst.lstat()
             verified = (src_stat.st_dev, src_stat.st_ino) == (dst_stat.st_dev, dst_stat.st_ino) and not src.exists()
@@ -1375,10 +1405,11 @@ class FileOperationService:
         moved: list[dict[str, str]] = []
         for src, dst in planned:
             dst.parent.mkdir(exist_ok=True)
-            if dst.exists():
+            if dst.exists() or dst.parent.is_symlink():  # a category folder that is a link leads out of the workspace
                 skipped.append(src.name)
                 continue
-            shutil.move(str(src), str(dst))
+            with self._pinned(src, dst) as (src_at, dst_at):
+                self._move_into(src_at, dst_at)
             if dst.is_file() and not src.exists():
                 moved.append({"from": src.name, "to": f"{dst.parent.name}/{dst.name}"})
         return {
@@ -1843,8 +1874,10 @@ class FileOperationService:
                 if not found:
                     raise PolicyError("Çöpte bu özgün konuma ait bir öge bulunamadı.")
                 _when, item, info = max(found, key=lambda f: f[0])
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(item), str(dst))
+                if not dst.parent.is_dir():
+                    self._make_folder(dst.parent)
+                with self._pinned(item, dst) as (item_at, dst_at):
+                    self._move_into(item_at, dst_at)
                 if not dst.exists() or item.exists():
                     raise PolicyError("Geri getirme doğrulanamadı.")
                 info.unlink(missing_ok=True)
@@ -1940,7 +1973,8 @@ class FileOperationService:
             encoding="utf-8",
         )
         try:
-            shutil.move(str(target), str(dest))
+            with self._pinned(target, dest) as (target_at, dest_at):
+                self._move_into(target_at, dest_at)
         except BaseException:
             if not dest.exists():
                 info.unlink(missing_ok=True)
@@ -2049,6 +2083,91 @@ class FileOperationService:
                 dst, capability="files.export_to_user_folder", digest=res.get("content_sha256", ""), root_override=home
             )
         return res
+
+    @contextmanager
+    def _pinned(self, *paths: Path):
+        """The checked paths, reached through their already opened folders: a folder replaced by a link after the check
+        no longer leads anywhere else. The last name may still be a link; open it with O_NOFOLLOW."""
+        with ExitStack() as stack:
+            pinned = []
+            for path in paths:
+                try:
+                    fd = self._directory_fd(path.parent)
+                except OSError as exc:
+                    raise PolicyError("Denetlenen klasör bu sırada değişti; işlem yapılmadı.") from exc
+                stack.callback(os.close, fd)
+                pinned.append(Path(f"/proc/self/fd/{fd}") / path.name)
+            yield pinned[0] if len(pinned) == 1 else pinned
+
+    @staticmethod
+    def _move_into(src_at: Path, dst_at: Path, *, replace: bool = False) -> None:
+        """The last step of a move between pinned folders. Whatever stands under the new name by now, a link or a file that came
+        after the check, is neither followed nor written over; `replace` is for the one file that was checked and kept a copy of."""
+        def put(source: Path) -> None:
+            if replace:
+                if dst_at.is_symlink() or not dst_at.is_file():
+                    raise PolicyError("Hedef bu sırada değişti; taşıma yapılmadı.")
+                os.replace(source, dst_at)
+                return
+            if _rename_new(source, dst_at):
+                return
+            # The file system cannot promise it in one step (FUSE, some network shares): the closest there is.
+            if os.path.lexists(dst_at):
+                raise FileExistsError(errno.EEXIST, "", str(dst_at))
+            os.rename(source, dst_at)
+        try:
+            try:
+                put(src_at)
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                # Another file system: all of it arrives under a name of our own first, and only then takes the asked one.
+                staged = dst_at.with_name(f".jarvis-move-{uuid.uuid4().hex}")
+                shutil.move(str(src_at), str(staged))
+                try:
+                    put(staged)
+                except BaseException:
+                    shutil.move(str(staged), str(src_at))
+                    raise
+        except FileExistsError as exc:
+            raise PolicyError(f"Hedefte bu sırada {dst_at.name} oluştu; üzerine yazılmadı, taşıma yapılmadı.") from exc
+
+    def _make_folder(self, path: Path) -> None:
+        """mkdir -p that does not follow a folder replaced by a link after the check. The last one must be new."""
+        there = path.parent
+        while not there.is_dir():
+            there = there.parent
+        try:
+            fd = self._directory_fd(there)
+        except OSError as exc:
+            raise PolicyError("Denetlenen klasör bu sırada değişti; işlem yapılmadı.") from exc
+        try:
+            names = path.relative_to(there).parts
+            for at, name in enumerate(names):
+                try:
+                    os.mkdir(name, dir_fd=fd)
+                except FileExistsError:
+                    if at == len(names) - 1:
+                        raise
+                below = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                os.close(fd)
+                fd = below
+        except OSError as exc:
+            raise PolicyError(f"Klasör oluşturulamadı: {exc.strerror}") from exc
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _open_regular(pinned: Path):
+        """The file itself for reading; a link or special file put in its place is refused."""
+        try:
+            fp = os.fdopen(os.open(pinned, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+        except OSError as exc:
+            raise PolicyError("Denetlenen dosya bu sırada değişti veya okunamıyor; işlem yapılmadı.") from exc
+        if not stat.S_ISREG(os.fstat(fp.fileno()).st_mode):
+            fp.close()
+            raise PolicyError("Yalnız normal dosyalar okunur.")
+        return fp
 
     @staticmethod
     def _directory_fd(path: Path) -> int:
