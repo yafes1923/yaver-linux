@@ -858,7 +858,7 @@ class AgentService(QObject):
             CapabilitySpec(
                 name="yaver.get_settings",
                 title_tr="Yaver'in hassas olmayan mevcut ayarlarını oku",
-                description_tr="Yalnızca mevcut Yaver ayarları sorulduğunda oku; ayar değiştirirken önce çağırmadan doğrudan yaver_update_setting kullan.",
+                description_tr="Yalnızca mevcut Yaver ayarları veya kullanıcının koyduğu yasaklar (`owner_bans`) sorulduğunda oku; ayar değiştirirken önce çağırmadan doğrudan yaver_update_setting kullan.",
                 category="system",
                 risk=RiskLevel.READ_ONLY,
                 read_only=True,
@@ -956,6 +956,11 @@ class AgentService(QObject):
             "auto_fallback_allow_paid_api": bool(ctrl.autoFallbackAllowPaidApi),
             "openai_budget_display": str(ctrl.openaiBudgetDisplay),
         }
+        try:  # the owner's own words; only the owner takes them back, in the chat ("bluetooth yasağını kaldır")
+            readonly_sensitive["owner_bans"] = [{"text": b.text, "everywhere": b.always, "since": time.strftime("%Y-%m-%d", time.localtime(b.said_at))}
+                                                for b in self.auth_engine.owner.standing()]
+        except Exception:
+            readonly_sensitive["owner_bans"] = "okunamadı"
         summary = (
             "Yaver mevcut hassas olmayan ayarları:\n"
             f"• Tema: {settings['theme']} · Hareketi azalt: {settings['reduced_motion']} · Yaver paneli: {settings['orb_panel_open']}\n"

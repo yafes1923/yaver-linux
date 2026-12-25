@@ -289,9 +289,9 @@ class EndToEndRiskAndApprovalPolicyTests(unittest.TestCase):
         self.assertTrue(runs_without_card(  # an ordinary service: enable undoes it, Polkit still asks
             "admin.manage_service", {"unit": "cups.service", "action": "disable"},
             mode=Mode.ROOT, verdict=v_allow, spec=spec_svc, user_query="cups açılışta başlamasın"))
-        self.assertFalse(runs_without_card(  # 2026-12-25: nobody asked for it, so the owner is asked first
+        self.assertFalse(runs_without_card(  # 2026-12-25: the owner only asked a question, so this is asked first
             "admin.manage_service", {"unit": "cups.service", "action": "disable"},
-            mode=Mode.ROOT, verdict=v_allow, spec=spec_svc,        ))
+            mode=Mode.ROOT, verdict=v_allow, spec=spec_svc, user_query="cups servisi çalışıyor mu?"))
 
         # Permission/ownership change -> MUST require approval
         spec_perm = self.svc.registry.get("admin.set_permissions")

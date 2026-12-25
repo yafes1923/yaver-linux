@@ -153,6 +153,7 @@ class AuthorizationRequest:
     admin_service: Any = None
     target_reader: Any = None  # reads the real control a click would press
     verdict: ConstitutionVerdict | None = None
+    said_at: float = 0.0  # when user_query was written, for words that are older than this moment (an automation)
 
 
 @dataclass(frozen=True)
@@ -239,6 +240,15 @@ class TaskAuthorizationStore:
                     updated_at REAL NOT NULL,
                     words_json TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS owner_standing_bans (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    said_at REAL NOT NULL,
+                    conversation_id TEXT NOT NULL,
+                    always INTEGER NOT NULL,
+                    text TEXT NOT NULL,
+                    lifted_at REAL NOT NULL DEFAULT 0,
+                    lifted_by TEXT NOT NULL DEFAULT ''
+                );
                 CREATE TABLE IF NOT EXISTS authorization_audit (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     recorded_at TEXT NOT NULL,
@@ -323,6 +333,38 @@ class TaskAuthorizationStore:
             return
         with self._lock, closing(self._connect()) as conn:
             conn.execute("DELETE FROM owner_words WHERE ? IN ('', conversation_id)", (conversation_id,))
+            conn.execute("DELETE FROM owner_standing_bans WHERE (always = 0 OR lifted_at > 0) AND ? IN ('', conversation_id)", (conversation_id,))
+            conn.execute("UPDATE owner_standing_bans SET conversation_id = '' WHERE ? IN ('', conversation_id)", (conversation_id,))
+            conn.commit()
+
+    def save_ban(self, said_at: float, conversation_id: str, always: bool, text: str, keep: int) -> bool:
+        """A ban that counts outside its chat. The same words again renew it; only bans of single chats have a limit."""
+        if self.path is None:
+            return False
+        with self._lock, closing(self._connect()) as conn:
+            changed = conn.execute("UPDATE owner_standing_bans SET said_at = max(said_at, ?), conversation_id = ? WHERE lifted_at = 0 AND always = ? AND text = ?",
+                                   (said_at, conversation_id, int(always), text)).rowcount
+            if not changed:
+                conn.execute("INSERT INTO owner_standing_bans (said_at, conversation_id, always, text) VALUES (?, ?, ?, ?)",
+                             (said_at, conversation_id, int(always), text))
+            for where in ("always = 0 AND lifted_at = 0", "lifted_at > 0"):
+                conn.execute(f"DELETE FROM owner_standing_bans WHERE {where} AND id NOT IN "
+                             f"(SELECT id FROM owner_standing_bans WHERE {where} ORDER BY said_at DESC, id DESC LIMIT ?)", (keep,))
+            conn.commit()
+        return True
+
+    def load_bans(self) -> list[tuple[int, float, str, bool, str]]:
+        if self.path is None:
+            return []
+        with self._lock, closing(self._connect()) as conn:
+            return [(int(i), float(at), str(cid), bool(always), str(text)) for i, at, cid, always, text in conn.execute(
+                "SELECT id, said_at, conversation_id, always, text FROM owner_standing_bans WHERE lifted_at = 0 ORDER BY always DESC, id")]
+
+    def lift_ban(self, ban_id: int, words: str) -> None:
+        if self.path is None:
+            return
+        with self._lock, closing(self._connect()) as conn:
+            conn.execute("UPDATE owner_standing_bans SET lifted_at = ?, lifted_by = ? WHERE id = ?", (time.time(), words, ban_id))
             conn.commit()
 
     def load_latest_scope(self, conversation_id: str) -> TaskAuthorizationScope | None:
@@ -941,10 +983,10 @@ class AuthorizationEngine:
             return True
 
     def owner_ban(self, capability: str, params: dict[str, Any], *, conversation_id: str = "", instruction: str = "",
-                  spec: Any = None, seen: dict[str, Any] | None = None, only_hard: bool = False) -> tuple[str, str]:
+                  spec: Any = None, seen: dict[str, Any] | None = None, only_hard: bool = False, said_at: float = 0.0) -> tuple[str, str]:
         """Does the owner's own word stand against this call? Asked for the decision and once more right before the call runs:
         a ban written while the card was waiting still counts."""
-        from .owner_bans import HARD, Call, calls_of
+        from .owner_bans import HARD, Call, calls_of, file_calls
 
         if spec is not None and getattr(spec, "read_only", False):
             return "", ""
@@ -961,7 +1003,17 @@ class AuthorizationEngine:
             scope = self._scopes_by_conversation.get(cid)
             state, why = self.owner.judge(cid, capability, p, instruction="" if is_continuation_instruction(instruction) else instruction,
                                           kept=scope.instruction_text if scope is not None else "", mark=FOLLOW_UP_MARK, calls=calls)
+            if state != HARD:
+                elsewhere, reason = self.owner.judge_standing(cid, calls + file_calls(capability, p), text=instruction, said_at=said_at, last=only_hard)
+                if elsewhere == HARD or elsewhere and not state:
+                    state, why = elsewhere, reason
         return (state, why) if state == HARD or not only_hard else ("", "")
+
+    def owner_said(self, conversation_id: str, text: str) -> None:
+        """Called once for what the owner typed or spoke, before anything is made of it, whatever route the message takes then.
+        Nothing else may set or lift a lasting ban: no model text, no log line, no page, no repeated task."""
+        with self._lock:
+            self.owner.said(str(conversation_id or "").strip(), mask_tokens(str(text or "").strip()))
 
     def note_refused(self, conversation_id: str, capability: str, params: dict[str, Any]) -> None:
         """The owner pressed "Reddet": the same change is not made by another tool either."""
@@ -969,7 +1021,7 @@ class AuthorizationEngine:
             self.owner.refuse(str(conversation_id or "").strip(), capability, params)
 
     def forget_chat(self, conversation_id: str) -> None:
-        """The owner deleted this chat, or all of them (""): the sentences kept for it go as well."""
+        """The owner deleted this chat, or all of them (""): the sentences kept for it go as well, except a ban said for good."""
         with self._lock:
             self.owner.forget(str(conversation_id or "").strip())
             self.store.delete_words(str(conversation_id or "").strip())
@@ -1203,7 +1255,8 @@ class AuthorizationEngine:
             )
 
         # Aşama 3: Salt okunur ve kişisel Yaver hafıza notları (her iki modda serbest)
-        if cap in PERSONAL_MEMORY_CAPABILITIES and verdict.decision == "allow" and not tainted:
+        if cap in PERSONAL_MEMORY_CAPABILITIES and verdict.decision == "allow" and not tainted and not self.owner_ban(
+                cap, params, conversation_id=cid, instruction=str(effective_query or ""), spec=spec, said_at=req.said_at)[0]:
             return _finish(
                 "allow",
                 "personal_memory",
@@ -1222,7 +1275,7 @@ class AuthorizationEngine:
         if cap == "desktop.open_url" and hasattr(req.desktop_service, "named_loopback"):
             from .local_devices import loopback_pages_named
             req.desktop_service.named_loopback = loopback_pages_named(effective_query)
-        banned, ban_reason = self.owner_ban(cap, params, conversation_id=cid, instruction=str(effective_query or ""), spec=spec)
+        banned, ban_reason = self.owner_ban(cap, params, conversation_id=cid, instruction=str(effective_query or ""), spec=spec, said_at=req.said_at)
         if banned == "hard":
             return _finish("deny", "owner_prohibited", f"owner ban stands against capability={cap}", ban_reason)
         refusal = clipboard_refusal(acted, acted_params, effective_query, getattr(backend, "own_copy_ready", None) or (lambda: False))
@@ -1306,7 +1359,7 @@ class AuthorizationEngine:
             seen = req.target_reader(cap if named else acted, params if named else acted_params)
         if seen:
             banned, ban_reason = max((banned, ban_reason), self.owner_ban(
-                cap, params, conversation_id=cid, instruction=str(effective_query or ""), spec=spec, seen=seen), key=lambda x: ("", "ask", "hard").index(x[0]))
+                cap, params, conversation_id=cid, instruction=str(effective_query or ""), spec=spec, seen=seen, said_at=req.said_at), key=lambda x: ("", "ask", "hard").index(x[0]))
             if banned == "hard":
                 return _finish("deny", "owner_prohibited", f"owner ban stands against capability={cap}", ban_reason)
         effective_root = req.workspace_root or str(getattr(req.file_service, "root", "") or "")

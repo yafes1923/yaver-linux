@@ -2707,6 +2707,13 @@ class Controller(QObject):
         distro_label = res['distro']['pretty_name'] if family == 'debian' else f"{res['distro']['pretty_name']} / Arch"
         raise PackageNotInOfficialRepos(f"'{pkg_raw}' için resmî {distro_label} depolarında uyumlu paket bulunamadı.{fp_note}")
 
+    def _owner_ban_on(self, action, params):
+        """("" | "ask" | "hard") for a package request that does not go through the model: a ban puts the plan on a card first."""
+        capability = {'package.install': 'packages.prepare_install', 'aur.install': 'packages.prepare_install', 'flatpak.install': 'packages.prepare_install',
+                      'package.remove': 'packages.prepare_uninstall', 'flatpak.remove': 'packages.prepare_uninstall'}.get(action, 'packages.prepare_system_update')
+        return self._agent.auth_engine.owner_ban(capability, {'package': params.get('package') or params.get('ref') or ''},
+                                                 conversation_id=self._conversation_id)[0]
+
     def _cancel_package_resolution(self, *, clear_origin: bool = False) -> bool:
         cancel = getattr(self, '_pkg_resolve_cancel', None)
         ctx = getattr(self, '_pkg_resolve_context', None)
@@ -2823,7 +2830,8 @@ class Controller(QObject):
             _pkg_tainted = bool(self._agent.auth_engine.conversation_taint(self._conversation_id))
         except Exception:
             _pkg_tainted = False
-        _exact_pkg = bool(action == 'system.update' or (not resolution_note and raw.get('package') == params.get('package')))
+        _pkg_ban = self._owner_ban_on(action, params)  # sahibinin yasağı varsa plan önce kartta sorulur
+        _exact_pkg = not _pkg_ban and bool(action == 'system.update' or (not resolution_note and raw.get('package') == params.get('package')))
         _pkg_source = 'tainted' if _pkg_tainted else 'user'
         if hasattr(self._packages, 'set_next_request_context'):
             self._packages.set_next_request_context(
@@ -2840,7 +2848,7 @@ class Controller(QObject):
                 params.get('package', ''), 'apt', 'system',
             )
         if hasattr(self._packages, 'set_next_direct_polkit'):
-            self._packages.set_next_direct_polkit(self._mode == Mode.ROOT)
+            self._packages.set_next_direct_polkit(self._mode == Mode.ROOT and not _pkg_ban)
         return self._packages.prepare(
             {'package.install': 'install', 'package.remove': 'remove', 'system.update': 'update'}[action],
             params.get('package', ''),
@@ -3419,11 +3427,11 @@ class Controller(QObject):
         if ident == self._conversation_id: self.clearConversation()
         self._memory.request({'op':'delete_conversation','id':ident})
 
-    def _drop_conversation_state(self, conv_ids):
+    def _drop_conversation_state(self, conv_ids, *, deleted=True):
         if not conv_ids:
             return
         self._quota_wait.drop_conversations(conv_ids)
-        if getattr(self, '_agent', None) is not None:
+        if deleted and getattr(self, '_agent', None) is not None:  # one that is only archived can be opened again
             for ident in conv_ids:
                 self._agent.auth_engine.forget_chat(ident)  # what the owner forbade there is kept on disk
         self._action_messages = {
@@ -3442,7 +3450,9 @@ class Controller(QObject):
         if self._closed: return
         pruned = result.get('pruned')
         if pruned:
-            self._drop_conversation_state(set(pruned))
+            self._drop_conversation_state(set(pruned), deleted=False)
+        if result.get('cleared_history'):
+            self._agent.auth_engine.forget_chat("")
         if not action:
             if result.get('cleared_history'):
                 self._cancel_package_resolution(clear_origin=True)
@@ -3525,7 +3535,7 @@ class Controller(QObject):
                 self._pending_followup=None
                 self._images.invalidate()
                 self._action_messages={}
-                self._messages[self._assistant_index]['text']='Bütün konuşma geçmişi silindi ve veritabanında doğrulandı. Kalıcı hafıza notları korunuyor.'
+                self._messages[self._assistant_index]['text']='Bütün konuşma geçmişi silindi ve veritabanında doğrulandı. Kalıcı hafıza notları ve “asla” ya da “bundan sonra” diyerek koyduğun yasaklar korunuyor.'
                 self._conversation_id=uuid.uuid4().hex
                 self._agent.set_active_conversation(self._conversation_id)
                 self._attachments.set_conversation(self._conversation_id)
@@ -9412,6 +9422,10 @@ class Controller(QObject):
         from .command_text import normalize_command
         text=normalize_command(text)
         text = text.strip()
+        # Before any route is chosen: a note, an offline answer or a refused redirection must not lose what the owner forbade.
+        # A task that Yaver repeats by itself and a review text that Yaver wrote are not the owner speaking.
+        if text and not getattr(self, '_same_task_resume', False) and not getattr(self, '_sending_checkpoint_resume', False) and text != normalize_command(self._pending_review_query or '').strip():
+            self._agent.auth_engine.owner_said(self._conversation_id, text)
         if text and not self._from_voice and hasattr(self._voice, 'stop_current_answer'):
             self._voice.stop_current_answer()
         from .actions.portal import screen_control_intent, screen_share_requested

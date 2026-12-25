@@ -1,15 +1,20 @@
 """What the owner's own words forbid on the system: services, power, packages, kernel settings, permissions, the desktop.
 
 An explicit ban is final. No card is offered for it and no other route (a batch, an automation, a plan, a button, a terminal)
-may do the same thing; only a new sentence of the owner that asks for that very thing lifts it. When the same sentence both
+may do the same thing; only a new sentence of the owner that asks for that very thing lifts it. A ban also reaches the other
+chats and the automations: "asla", "bundan sonra" and the like stand everywhere until the owner takes them back, any other ban
+opens a card there. When the same sentence both
 asks and forbids, or nobody can tell what "dokunma" was about, the owner is asked. The model's words never count here.
 """
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 import hashlib
 import json
+import logging
 import re
+import time
 from typing import Any, Iterable
 
 HARD, ASK, FREE = "hard", "ask", ""
@@ -132,6 +137,14 @@ def _settings_files(p: dict[str, Any]) -> list[Call]:
     return out + [Call(domain, "any", _names(path.rsplit("/", 1)[-1]), sure) for path in paths for domain, sure, rule in _SETTINGS_FILES if rule.search(fold(path))]
 
 
+def file_calls(capability: str, params: dict[str, Any] | None) -> list[Call]:
+    """Files put in the trash. In the chat itself the file rules ask about them; a ban of another chat has to know as well."""
+    if capability not in ("files.trash", "files.trash_batch"):
+        return []
+    p = params if isinstance(params, dict) else {}
+    return [Call("content", "remove", _names(*(str(x).rsplit("/", 1)[-1] for x in (p.get("path"), *(p["paths"] if isinstance(p.get("paths"), (list, tuple)) else [p.get("paths")])) if x)), False)]
+
+
 def calls_of(capability: str, params: dict[str, Any] | None, seen: dict[str, Any] | None = None, *, depth: int = 0) -> list[Call]:
     """The system changes in one tool call; [] for a call that makes none (a preview, a file, a plain click)."""
     from ..safety_constitution import equivalent_desktop_action
@@ -176,7 +189,7 @@ def calls_of(capability: str, params: dict[str, Any] | None, seen: dict[str, Any
         return out
     if cap == "desktop.quick_task":
         words = {"click": ("desktop.click", {"target_text": p.get("name")}), "type_in_new": ("desktop.type_text", {"text": p.get("text"), "app_id": p.get("app")})}
-        return calls_of(*words[p["kind"]], depth=depth + 1) if p.get("kind") in words and depth < 3 else []
+        return calls_of(*words[p["kind"]], depth=depth + 1) if isinstance(p.get("kind"), str) and p["kind"] in words and depth < 3 else []
     if cap == "automation.control_task":
         return [Call("automation", "remove" if fold(p.get("action")) in ("delete", "cancel") else "any")]
     if cap.startswith(("files.", "archive.", "web.download")):
@@ -221,7 +234,7 @@ _DOMAINS = {
     "automation": re.compile(r"\b(?P<one>gorev|hatirlatici|otomasyon)(?P<many>ler|lar)?\w*"),
 }
 _FILL = re.compile(
-    r"^(?:hicbir\w*|hic|bir|bu|su|o|mevcut|gercek|canli|asla|sakin|lutfen|simdilik|simdi|henuz|benim|yeni|kendi|kendin|daha|bundan|sonra|artik|"
+    r"^(?:hicbir\w*|hic|arada|itibaren|andan|kalici|olarak|bir|bu|su|o|mevcut|gercek|canli|asla|sakin|lutfen|simdilik|simdi|henuz|benim|yeni|kendi|kendin|daha|bundan|sonra|artik|"
     r"ama|fakat|ancak|ve|ile|veya|ya|da|de|once|kesinlikle|bile|tek|butun|tum|tumune|hepsi\w*|uzerinde\w*|ustunde\w*|icinde\w*|calisan|"
     r"yalniz\w*|sadece|any|anything|the|my|all|please|on|in|to|at|or|and|sistemde\w*|sistemimde|orada|burada)$")
 _GENERAL = re.compile(
@@ -261,34 +274,82 @@ _NOUN_HEAD = (r"(?:islem|dugme|tus|buton|yontem|secene|kilavuz|komut|ayar|sure|n
               r"emri|konusu|hakkinda|ozellig|ozellik|ekran|sirasinda|gunlug|gecmis|bildirim|zamani|sikligi|ne\b|neden|kac|bitti|basari|lazim|geldi|cikti|nedir|"
               r"mi\b|mu\b|hizi|tarihi|notlari|yap(?!m)|kontrolu|merkezi|araci|sayfasi|penceresi)")
 _BAN_RE = re.compile(
-    rf"\b(?P<stem>{_alt(_STEMS)})(?P<neg>m[ae])(?P<end>yin(?:iz)?|sin(?:lar|ler)?|d[ae]n|mali\w*|meli\w*|yalim|yelim|yacaks\w*|yeceks\w*|)\b"
+    rf"\b(?P<stem>{_alt(_STEMS)})(?P<neg>m[ae])(?P<end>yin(?:iz)?|sin(?:lar|ler)?|d[ae]n|mali\w*|meli\w*|yalim|yelim|yacaks\w*|yeceks\w*|yas[iu]n(?:iz)?|yes[iu]n(?:iz)?|zs[iu]n(?:iz)?|)\b"
     rf"(?!\s+{_NOUN_HEAD})")
+# "Bundan sonra … kapatamazsın", "… güncellenmeyecek": a rule for the time to come. Read only next to a word like "bundan sonra", never in a question.
+_BAN_LATER_RE = re.compile(rf"\b(?P<stem>{_alt(_STEMS)})(?:y?[ae]m[ae]zs[iu]n(?:iz)?|(?<=[ln])m[ae]y[ae]c[ae]k|m[ae]y[ae]c[ae]ks[iu]n(?:iz)?)\b")
+# The comma got lost: "hiçbir paketi güncelleme sonra sorun çıkıyor". Kept, and the owner is asked.
+_LOST_COMMA_RE = re.compile(rf"\w[iuea]\s+(?:{_alt(_STEMS)})m[ae]\s+(?:sonra|gerek|sorun|hata|ayar(?!l)|neden|ne\b|bozul|cik|lazim\s+(?:ol|deg))")
+# A deed named as a noun and then ordered: "paket güncelleme başlat", "güncelleme açık olsun".
+_NOUN_ORDER_RE = re.compile(r"\s+(?:baslat(?!m)|baslasin|calistir(?!m)|planla(?!m)|zamanla(?!m)|ac(?:ik\s+(?:ol|kal)|ar\s|\b)|et(?!m)|devam|serbest|olsun|olabilir)")
 # Only the forms that ask for something: "durdur", "durdurur musun", "durdurmanı istiyorum"; never "durumunu", "ayarlarım", "açılışta".
 _ASKING = (r"(?:|y?[iu]n(?:iz)?|s[ae]n(?:a|e|iz)?|s[iu]n(?:lar|ler)?|[iuae]?r\s*m[iu]\w*|y?[ae]bil\w*|y?[iu]p|y?[iu]ver\w*|y?[ae]l[iu]m|y?[ae]y[iu]m|"
            r"m[ae](?:k|n[iu]z?[iu]?|s[iu]n?[iu]?|y[iu])\s+(?:ist(?!em)\w*|lazim\w*|gerek(?!m)\w*|rica\w*)|m[ae]l[iu]\w*)\b")
 _WANT_RE = re.compile(rf"\b(?P<stem>{_alt((*_STEMS, *_HELPS))}){_ASKING}")
 _LOOK_RE = re.compile(rf"\b(?:{_alt(_LOOKS)}|kontrol\s+ed){_ASKING}")
-_REFUSES_RE = re.compile(r"(?P<what>\w+(?:m[ae]s[iu]n[iu]|m[ae]n[iu]|m[ae]k)|degisiklik)\s+(?:kesinlikle\s+)?(?:istemiyorum|istemem|yasak|olmasin|yok)\b|"
-                         r"(?P<what2>\w+m[ae]\w*(?:e|a))\s+izin\s+(?:vermiyorum|yok)\b")
+_REFUSES_RE = re.compile(r"\b(?P<what>\w{1,40}(?:m[ae]s[iu]n[iu]|m[ae]n[iu]|m[ae]k)|degisiklik\w*|guncelleme\w*|kurulum\w*|yukleme\w*|kaldirma\w*|durdurma\w*|kapatma\w*|baslatma\w*)\s+(?:kesinlikle\s+|artik\s+|bir\s+daha\s+)?"
+                         r"(?:istemiyorum|istemem|yasak\w*|olmasin|yok)\b|"
+                         r"\b(?P<what2>\w{1,30}m[ae]\w{0,20}[ea])\s+izin\s+(?:vermiyorum|yok)\b")
 _KEEP_RE = re.compile(r"\b(?:oldugu\s+gibi|aynen|ayni|(?P<on>acik)|(?P<off>kapali)|boyle|oyle|rahat)\s+(?:kalsin|birak\w*|kalmali|dursun|kalacak|tut)\b|\bdursun\b")
 _ENGLISH_KEEP_RE = re.compile(r"\bleave\s+(?P<what>[^.,;:!?\n]*?)\s+(?:alone|as\s+(?:it|they)\b|untouched)|\bhands\s+off\s+(?P<what2>[^.,;:!?\n]*)|"
                               r"\bkeep\s+(?P<what3>[^.,;:!?\n]*?)\s+(?:as\s+(?:it|they)\b|unchanged)")
 # Something is forbidden or limited here, even when nobody can tell what: enough to ask, not enough to refuse.
 _LIMITS_RE = re.compile(r"\b\w{2,}m[ae](?:yin(?:iz)?|yiniz)?\s*(?:[.,;!]|$|\b(?:ve|ama|fakat|yalniz\w*|sadece|lutfen)\b)|\b\w{2,}m[ae](?:d[ae]n|s[iu]n)\b|\bistemiyorum\b|\byasak\b|"
-                        r"\b(?:kalsin|dursun|sakin|asla)\b|\b(?:do\s+not|don'?t|never|without|leave|hands\s+off)\b")
+                        r"\b(?:kalsin|dursun|asla)\b|\bsakin\b(?!\s+(?:mod|bir|ol|kal|sekil|sessiz|ortam|renk|saat|calis))|\b(?:do\s+not|don'?t|never|without|leave|hands\s+off)\b")
 # Limits that plainly speak of the owner's own content, sound or windows say nothing about services, power or packages.
 _ELSEWHERE_RE = re.compile(r"\b(?:dosya|klasor|belge|notlar|resim|resm|foto|muzik|sarki|video|mesaj|mail|e-?posta|konu|taslak|ses[iu]?\b|sesimi\b|parlaklik|duvar\s+kagi[td]|pencere|sekme|"
                            r"metin|metn|yazi|rapor)\w*(?:\s+(?:\w+(?<!servis)){1,2})?\s+\w+m[ae](?:yin(?:iz)?|d[ae]n|s[iu]n)?\b")
 _ENGLISH_BAN_RE = re.compile(
-    r"\b(?:do\s+not|don'?t|never|without|must\s+not)\s+(?P<verb>touch|chang|modify|alter|stop|start|restart|disabl|enabl|install|remov|uninstall|updat|upgrad|"
-    r"apply|switch|kill|edit|delet)\w*\s*(?P<what>[^.,;:!?\n]*)|\b(?P<none>no\s+changes?)\b")
+    r"\b(?:do\s+not|don'?t|never|without|must\s+not)\s+(?:(?:ever|again|automatically|please|just|even)\s+)*(?P<verb>touch|chang|modify|alter|stop|start|restart|disabl|enabl|install|remov|"
+    r"uninstall|updat|upgrad|apply|switch|kill|edit|delet|turn(?:\s+(?:off|on))?|shut|set|run|clos|open|launch|reboot|reload|configur)\w*\s*(?P<what>[^.,;:!?\n]*)|\b(?P<none>no\s+changes?)\b")
 _ENGLISH_WANT_RE = re.compile(
     r"(?<!not )(?<!n't )(?<!never )\b(?P<verb>chang|stop|start|restart|disabl|enabl|install|remov|uninstall|updat|upgrad|switch|set|turn|fix|kill|make|optimi)\w*\s+(?P<what>[^.,;:!?\n]*)")
-_ENGLISH_KIND = {"stop": "off", "disabl": "off", "kill": "off", "start": "on", "enabl": "on", "restart": "restart", "install": "install", "remov": "remove",
+_ENGLISH_KIND = {"turn off": "off", "turn on": "on", "shut": "off", "clos": "off", "open": "on", "launch": "on", "run": "any", "reload": "restart", "reboot": "restart", "stop": "off", "disabl": "off", "kill": "off", "start": "on", "enabl": "on", "restart": "restart", "install": "install", "remov": "remove",
                  "uninstall": "remove", "delet": "remove", "updat": "update", "upgrad": "update"}
 _ASK_FIRST_RE = re.compile(
     r"\b(?:sormadan|onaysiz|izinsiz|habersiz|haber\s+vermeden|(?:onay|izin|izn)\w*\s+(?:almadan|olmadan)|ben\s+\w+meden|without\s+(?:asking|my))\b")
-_FOREVER_RE = re.compile(r"\b(?:asla|hicbir\s+zaman|bundan\s+(?:sonra|boyle)|bir\s+daha|her\s+zaman|never|ever\s+again|from\s+now\s+on)\b")
+# Said for this one task only: such a ban does not leave its chat.
+_THIS_TASK_RE = re.compile(r"\b(?:bu\s+(?:gorev|is|adim|islem|sohbet|konusma|test|deneme)(?:l[iu]k|[iu]?n?[dt][ae]|(?:\w{0,3}\s+(?:icin|boyunca|sirasinda|suresince)))\w*|bu\s+sefer\w*|simdilik|su\s+an(?:da|lik)?|henuz|bugunluk|(?:bitene|bitirene|donene|gelene)\s+kadar|"
+                           r"for\s+now|this\s+(?:time|task)|yet)\b")
+# "Bu işlemde ve bundan sonra": what is said for the time to come is not a word for this task only.
+_FROM_NOW_RE = re.compile(r"\b(?:hicbir\s+zaman|bundan\s+(?:sonra|boyle)|bir\s+daha|her\s+zaman|itibaren|kalici\s+olarak|ever\s+again|from\s+now\s+on|permanently)\b")
+# The owner takes a ban back with an order of its own: "bluetooth yasağını kaldır", "bütün yasakları sil". The whole sentence is the order.
+_LIFT_RE = re.compile(r"(?:(?:tamam|evet|peki|lutfen|artik|yaver|hey|please|yes|ok|okay)[\s,]+)*(?:(?P<what>[^.,!?;:\n]*?)\byasa(?:k|klar|kla|g)?(?:[iu]|[iu]n[iu]|lar[iu]|lar[iu]n[iu]|[iu]m[iu]|lar[iu]m[iu])?\s+"
+                      r"(?:artik\s+|tamamen\s+|lutfen\s+)?(?:kaldir|sil|iptal\s+e[td]|bitir)(?:[iu]n(?:iz)?|[iu]yorum|[ae]?bilirsin|[ae]?bilir\s+m[iu]s[iu]n(?:iz)?|[iae]?r\s+m[iu]s[iu]n(?:iz)?)?|"
+                      r"(?:lift|remove|drop)\s+(?:the\s+)?(?P<what2>[^.,!?;:\n]*?)\s*\bbans?)(?:[\s,]+(?:artik|lutfen|please|now|tesekkur\w*|sag\s*ol\w*|thanks?))*\s*[.!?]*")
+# Anything around the order that may turn it round: a quote, a condition, a refusal, a second thought. Then the ban stays.
+_LIFT_DOUBT_RE = re.compile(r"[\"“”„«»‘`]|(?:^|\s)'|'(?:\s|[.,!?]|$)|\b(?:de(?:di|me|mi|r|se|yi|nir|nil)\w*|diy\w*|diye|yaz(?:iyor|di|mis|ma)\w*|soyle(?:me|di|mis)\w*|vazgec\w*|hayir|saka\w*|degil\w*|kaldirma\w*|"
+                            r"iptal\s+etme\w*|silme(?!\s+yasa)\w*|bitirme\w*|istemi\w*|istemem|sormadan|yanlis\w*|(?:\w+(?:r|z|yor|d[iu]y|m[iu]s)|ol|al|et|de|iste|yap|git|bil|gel)s[ae](?:m|n|k|n[iu]z|l[ae]r)?|asla|sakin|hic|eger|yoksa|belki|bile|ne\s+zaman|neden|nasil|never|not|don't|if|unless|said)\b")
+# Said after the order: the owner thought again.
+_AFTER_ALL_RE = re.compile(r"\b(?:yok|kalsin\w*|dur|dursun|bekle\w*|bosver\w*|iptal\w*|yine|ama|fakat|gerek|wait|no|stop)\b")
+_ALL_RE = re.compile(r"\b(?:butun|tum|her|hepsi\w*|all|every)\b")
+_MAX_LIFT = 200  # an order to lift is short; in a long text it may be a quote
+
+
+def _sentences(message: str) -> list[str]:
+    return [p for p in re.split(r"(?<=[.!?;\n])\s*", message) if p.strip()]
+
+
+def _lift_order(sentence: str) -> re.Match[str] | None:
+    sentence = sentence.strip()
+    return _LIFT_RE.fullmatch(sentence) if len(sentence) <= _MAX_LIFT else None
+
+
+def _lift_orders(message: str) -> list[str]:
+    """What each order to lift names: ["bluetooth"]; [] when the message gives none or anything in it casts doubt on it."""
+    text = fold(message).strip()
+    if len(text) > _MAX_LIFT:
+        return []
+    found = [m for part in _sentences(text) if (m := _lift_order(part))]
+    around = " ".join(part for part in _sentences(text) if not _lift_order(part)) if found else ""
+    if not found or "?" in around or _LIFT_DOUBT_RE.search(around) or _AFTER_ALL_RE.search(around) or any(_LIFT_DOUBT_RE.search(m.group(0)) for m in found):
+        return []
+    if around and any(_ALL_RE.search(m["what"] or m["what2"] or "") for m in found):
+        return []  # what takes every ban away stands alone
+    return [m["what"] or m["what2"] or "" for m in found]
+
+
+_FOREVER_RE = re.compile(r"\b(?:asla|itibaren|kalici\s+olarak|permanently|hicbir\s+zaman|bundan\s+(?:sonra|boyle)|bir\s+daha|her\s+zaman|hicbir\s+(?:kosul|sekil|suret|durum)\w*|artik\s+hic\w*|never|ever\s+again|from\s+now\s+on)\b")
 # "devam et" goes on with the task as it was given, ban included; only "uygula" and the like may mean the forbidden part.
 _GO_RE = re.compile(r"^\s*(?:(?:tamam|evet|olur|peki|hadi|yes|ok|okay)[\s,.]*)?(?:(?:simdi|artik)\s+)?(?:bunu\s+|onu\s+|plani\s+)?"
                     r"(?:uygula|yap|yapabilirsin|uygulayabilirsin|do\s+it|go\s+ahead)\s*[.!]*\s*$")
@@ -307,6 +368,8 @@ class _Said:
 
 
 def _doing(stem: str, words: tuple[str, ...]) -> str:
+    if words and stem in ("baslat", "calistir", "ac", "yap") and (m := re.fullmatch(r"(\w+?)m[ae](?:s[iu](?:n[iu])?|y[iu])?", words[-1])) and m[1] in _STEMS:
+        return _STEMS[m[1]]  # "firefox kaldırma başlat"
     if words and words[-1].startswith("guncelleme") and stem in ("yukle", "kur", "indir", "yap", "al"):
         return "update"
     return _STEMS.get(stem, "any")
@@ -326,19 +389,26 @@ def _span_of(sentence: str, start: int, end: int) -> str:
     return out
 
 
-def _read(message: str) -> tuple[list[_Said], bool, bool]:
-    """(what is asked and forbidden, whether anything is to be done at all, whether something is only to be looked at)"""
+@lru_cache(maxsize=1024)
+def _read(message: str) -> tuple[tuple[_Said, ...], bool, bool]:
+    """(what is asked and forbidden, whether anything is to be done at all, whether something is only to be looked at)
+
+    Kept in memory: the same few sentences are weighed again for every tool call."""
     text = re.sub(r"(?<=\w)\.(?=\w)", "·", fold(message))  # "bluetooth.service" is one word
     said: list[_Said] = []
     does = looks = False
     for sentence in re.split(r"(?<=[.!?;\n])", text):
+        if _lift_order(sentence):
+            continue
         ask_first = bool(_ASK_FIRST_RE.search(sentence))
         looks |= bool(_QUESTION_RE.search(sentence))
         events: list[tuple[int, int, str, re.Match[str]]] = []
         for tag, pattern in (("ban", _BAN_RE), ("want", _WANT_RE), ("look", _LOOK_RE), ("refuse", _REFUSES_RE), ("keep", _KEEP_RE)):
             for m in pattern.finditer(sentence):
                 events.append((m.start(), m.end(), tag, m))
-        events.sort(key=lambda e: (e[0], {"refuse": 0, "keep": 0, "ban": 1, "want": 2, "look": 3}[e[2]], -e[1]))
+        if _FOREVER_RE.search(sentence) and "?" not in sentence:
+            events += [(m.start(), m.end(), "later", m) for m in _BAN_LATER_RE.finditer(sentence)]
+        events.sort(key=lambda e: (e[0], {"refuse": 0, "keep": 0, "ban": 1, "later": 1, "want": 2, "look": 3}[e[2]], -e[1]))
         cut = 0
         for start, end, tag, m in events:
             if start < cut:
@@ -351,10 +421,16 @@ def _read(message: str) -> tuple[list[_Said], bool, bool]:
                 said.append(_Said(True, "off" if m["on"] else "on" if m["off"] else "any", words, span, ask_first, (span + sentence[start:end]).strip()))
                 cut = end
                 continue
+            if tag == "later":
+                said.append(_Said(True, _doing(re.sub(r"\s+", " ", m["stem"]), words), words, span, ask_first, (span + sentence[start:end]).strip()))
+                cut = end
+                continue
             if tag == "ban":
                 stem = re.sub(r"\s+", " ", m["stem"])
                 last = next((w for w in reversed(words)), "")
-                urged = bool(re.search(r"\b(?:sakin|asla|lutfen|henuz|hic\w*|kesinlikle)\b", span))
+                if not m["end"] and _NOUN_ORDER_RE.match(sentence[end:]) and not _OBJECT_RE.search(last):
+                    continue  # the order that follows says what is to be done with it
+                urged = bool(re.search(r"\b(?:sakin|asla|lutfen|henuz|hic\w*|kesinlikle|itibaren|bundan\s+(?:sonra|boyle)|bir\s+daha)\b", span))
                 closed = re.match(r"\s*(?:[.,;!]|$)", sentence[end:]) and any(d.search(last) for d in _DOMAINS.values())
                 if stem in _LOOSE and not m["end"] and not urged and not closed and not _OBJECT_RE.search(last):
                     cut = end
@@ -389,7 +465,7 @@ def _read(message: str) -> tuple[list[_Said], bool, bool]:
         for m in _ENGLISH_WANT_RE.finditer(_ENGLISH_BAN_RE.sub(" ", sentence)):
             said.append(_Said(False, _ENGLISH_KIND.get(m["verb"], "any"), tuple(m["what"].replace("·", " ").split()), m["what"]))
             does = True
-    return said, does, looks
+    return tuple(said), does, looks
 
 
 def _meets(said: str, done: str, *, named: bool) -> bool:
@@ -400,19 +476,30 @@ def _meets(said: str, done: str, *, named: bool) -> bool:
     return named and done == "any"
 
 
+_CASE_RE = re.compile(r"y?[aeiu]|n[iu]n|[dt][ae]n?|l[ae]r\w*|s[iu]n[iu]|y[iu]")  # "ufwyi", "sshye", "vlcden"
+
+
+_KIND_WORD_RE = re.compile(r"cekirdek|kernel|sysctl|udev|modul|parametre|izin|izni|yetki|sahip|permission|chmod|dosya|klasor|yaver")
+
+
 def _about(s: _Said, call: Call, earlier: list[_Said]) -> str:
     """How this sentence part speaks of the call: "name", "domain", "one" (another single thing of that kind), "all", "others", "that", ""."""
     words = [w for w in s.words if w]
-    if any((w.startswith(t) if len(t) > 3 else w == t or w.startswith(t + "in") or w.startswith(t + "i")) or len(w) >= 5 and t.startswith(w) for t in call.targets for w in words):
+    if any((w.startswith(t) if len(t) > 3 else w == t or w.startswith(t + "in") or w.startswith(t + "i") or len(t) == 3 and bool(_CASE_RE.fullmatch(w[3:])) and w.startswith(t)) or len(w) >= 5 and t.startswith(w) for t in call.targets for w in words if not _FILL.match(w)):
         return "name"
     rest = [w for w in words if not _FILL.match(w) or _GENERAL.match(w)]
     others = any(_OTHERS.match(w) for w in rest)
     if call.domain == "content":
         return "" if s.kind != "remove" else "domain" if not s.ban else "others" if others else "all"
+    if call.domain == "packages" and s.kind in ("on", "off"):
+        return ""  # "hiçbir uygulamayı kapatma" is about running programs, not about what is installed
     pattern = _DOMAINS.get(call.domain)
     if pattern is not None and (m := pattern.search(s.text)):
         if others:
             return "others"
+        if call.domain in ("kernel", "rights", "yaver") and call.targets and any(
+                len(w) > 2 and not _GENERAL.match(w) and not _FILL.match(w) and not _KIND_WORD_RE.match(w) for w in re.split(r"[\s'/·]+", s.text)):
+            return "one"  # "swappiness ayarını değiştirme" names one of them
         many = "many" not in pattern.groupindex or bool(m["many"]) or "hic" in s.text or "tum" in s.text or "butun" in s.text
         strange = [w for w in rest if not pattern.search(w) and not _GENERAL.match(w)]
         return "domain" if many or not strange else "one"
@@ -427,8 +514,8 @@ def _about(s: _Said, call: Call, earlier: list[_Said]) -> str:
     return ""
 
 
-def _judge(message: str, call: Call) -> tuple[str, str]:
-    """(HARD | ASK | "want" | "go" | FREE, the words that forbid it)"""
+def _weigh(message: str, call: Call) -> tuple[list[tuple[_Said, str]], list[tuple[_Said, str]], bool]:
+    """(what in the message forbids the call, what asks for it, whether something close to it is asked)"""
     said, _does, _looks = _read(message)
     # Text before a bare "dokunma" that has no verb of its own still tells what it is about: "Güç profilim ne? Değiştirme."
     context: list[_Said] = []
@@ -437,7 +524,7 @@ def _judge(message: str, call: Call) -> tuple[str, str]:
         context = [_Said(False, "any", tuple(h.replace("'", " ").split()), h) for h in head[:-1]]
     bans, wants, near = [], [], False
     for i, s in enumerate(said):
-        about = _about(s, call, context + said[:i])
+        about = _about(s, call, [*context, *said[:i]])
         if not about:
             continue
         if s.ban:
@@ -449,6 +536,12 @@ def _judge(message: str, call: Call) -> tuple[str, str]:
             near = True
         elif about in ("name", "domain") and (s.kind == "any" or call.kind == "any" or s.kind == call.kind or {s.kind, call.kind} <= {"on", "restart"}):
             wants.append((s, about))
+    return bans, wants, near
+
+
+def _judge(message: str, call: Call) -> tuple[str, str]:
+    """(HARD | ASK | "want" | "go" | FREE, the words that forbid it)"""
+    bans, wants, near = _weigh(message, call)
     if not bans:
         if wants:
             return "want", ""
@@ -474,19 +567,154 @@ def _asked(message: str, call: Call) -> bool:
 
 def verdict(call: Call, now: list[str], older: list[str] = ()) -> tuple[str, str]:
     """`now`: the messages of this task, oldest first; `older`: what was said earlier in the same conversation."""
-    state, quote = FREE, ""
+    state, quote, lasting = FREE, "", ""
     for group, messages in (("older", older), ("now", now)):
         for message in messages:
             found, words = _judge(message, call)
+            if found == HARD and any(always for always, _ in standing_parts(message)):
+                lasting = words
             if found == HARD:
                 state, quote = (ASK if group == "older" and not _FOREVER_RE.search(fold(message)) else HARD), words
             elif found == ASK:
                 state, quote = ASK, words
-            elif found == "want":
-                state, quote = FREE, ""
+            elif found == "want":  # what was forbidden for good is done once, with a card; the ban stays
+                state, quote = (ASK, lasting) if lasting else (FREE, "")
             elif found in ("go", "near") and state == HARD:
                 state = ASK
     return state, quote
+
+
+_CONTENT_RE = re.compile(r"\b(?:dosya|klasor|belge|dokuman|resim|resm|foto|video|muzik|veri|kayit|kayd|not|proje|yedek|mesaj|mail|file|folder|document|data|photo)\w*")
+
+
+@dataclass(frozen=True)
+class Standing:
+    """A ban that left its chat. ``always``: said for good; otherwise it was a ban of another conversation."""
+    id: int
+    said_at: float
+    conversation_id: str
+    always: bool
+    text: str
+
+
+def standing_parts(message: str, before: str = "") -> list[tuple[bool, str]]:
+    """The bans of a message that outlive their chat, as (said for good, text). ``before``: the message it answers, for "bunu bir daha yapma"."""
+    parts = [p.strip() for p in re.split(r"(?<=[.!?;\n])\s+", str(message or "")) if p.strip()]
+    out: list[tuple[bool, str]] = []
+    for i, part in enumerate(parts):
+        bans = [s for s in _read(part)[0] if s.ban]
+        if not bans:
+            # Said for good and plainly a limit, but not in a form that is understood: kept as it is, so that the owner is asked.
+            words = fold(part)
+            if _FOREVER_RE.search(words) and (_LIMITS_RE.search(words) or _LOST_COMMA_RE.search(words)) and not _lift_order(words) and not part.endswith("?"):
+                out.append((True, part[:Memory.MAX_KEPT]))
+            continue
+        words = fold(part)
+        forever = bool(_FOREVER_RE.search(words))
+        limited = re.sub(r"\bsu\s+an\w*", " ", words) if forever else words  # "şu an çalışan servislere asla dokunma"
+        if _THIS_TASK_RE.search(limited) and not _FROM_NOW_RE.search(words):
+            continue
+        if all(not s.words or all(_FILL.match(w) or _PRONOUN.match(w) for w in s.words) for s in bans):
+            head = parts[i - 1] if i else str(before or "").strip()
+            part = f"{head[-300:].rstrip(' .!?;')}. {part}" if head else part  # what "bunu" is stands in the sentence before
+        out.append((forever, part[:Memory.MAX_KEPT]))
+    return out
+
+
+def stands_against(ban: Standing, call: Call, *, asked_since: bool = False) -> tuple[str, str]:
+    """What a ban of another chat means for this call. ``asked_since``: the owner asked for this very thing after that ban."""
+    bans, _wants, _near = _weigh(ban.text, call)
+    if call.domain == "content" and not _CONTENT_RE.search(fold(ban.text)):
+        return FREE, ""  # "o paketi asla kaldırma" is not about files
+    # Without its chat nobody can tell what a lone "bunu" was, and "hiçbir şeyi değiştirme" was that task's own limit unless said for good.
+    # A ban on another single thing of the same kind ("yazıcı servisi") may mean this one under another name, as long as nobody asked for it.
+    bans = [(s, about) for s, about in bans if about != "that" and (ban.always or about in ("name", "domain")) and not (about == "one" and asked_since)]
+    if not bans and ban.always and not any(s.ban for s in _read(ban.text)[0]):  # the sentence nobody could read
+        words = fold(ban.text)
+        rule = _DOMAINS.get(call.domain)
+        if not asked_since and (rule is not None and rule.search(words) or any(len(t) > 2 and re.search(rf"\b{re.escape(t)}", words) for t in call.targets)):
+            return ASK, ban.text[:90]
+    if not bans or not ban.always and asked_since:
+        return FREE, ""
+    quote = _as_written(ban.text, bans[0][0].quote[:90].replace("·", "."))
+    if call.domain == "content" and (own := [w for s, _ in bans for w in s.words if len(w) > 2 and not _FILL.match(w) and not _PRONOUN.match(w) and not _GENERAL.match(w)
+                                             and not re.match(r"(?:dosya|klasor|belge|dokuman|veri|kayit|kayd)", w)]) and not any(t[:5] == w[:5] for t in call.targets for w in own):
+        return ASK, quote  # "vergi dosyalarımı asla silme" and a button "Geçici dosyaları temizle"
+    # "Filtreyi temizle" is no document; a bare "Sil" may be one.
+    sure = ban.always and not asked_since and call.sure and call.domain != "button" and (
+        call.domain != "content" or any(_CONTENT_RE.search(t) for t in call.targets)) and not all(about == "one" for _, about in bans) and not any(s.ask_first for s, _ in bans)
+    return (HARD if sure else ASK), quote
+
+
+_LIFT_FILL = frozenset("koydugum soyledigim kalici eski onceki ettigim verdigim olan yasak yasagi ait ilgili icin karsi dair konusunda konusundaki hakkinda hakkindaki".split())
+_MORE_RE = re.compile(r"\b(?:hic\w*|tum\w*|butun\w*|her|hepsi\w*|dahil|ozellikle|basta|gibi|any|all|no|every)\b")
+
+
+# The words for a whole kind of thing. Any other word of that kind ("swappiness", "duvar kağıdı") names one thing in it.
+_KIND_NAMES = re.compile(r"(?:servis|hizmet|daemon|service|systemd|birim|zamanlayici|guc|enerji|pil|power|profil|mod|ayar|plan|paket|program|uygulama|yazilim|package|app|software|cekirdek|kernel|"
+                         r"izin|izni|yetki|permission|dosya|masaustu|desktop|muhafiz|guvenlik|yaver|gorev|otomasyon|hatirlatici)(?:s|l[ae]r)?(?:[iu]m)?(?:[iu]?n[iu]?|y?[aeiu]|n[ae]|[iu]n[ae]|[dt][ae]n?|s[iu]n?[iu]?|[iu]n[iu]n)?")
+
+
+_AND_RE = re.compile(r"\b(?:ve|veya|ya\s+da|ile|hem|and|or)\b|,")
+
+
+def _kind_words(text: str) -> set[str]:
+    """The general words in it, by their beginning: "güç profilini" -> {"guc", "prof"}."""
+    return {w[:4] for w in re.findall(r"\w+", text) if _KIND_NAMES.fullmatch(w) or _GENERAL.match(w)}
+
+
+def _scope(text: str) -> tuple[set[str], set[str], set[str]]:
+    """(kinds of things, single names, deeds) in a few words: "bluetooth servisini durdurma" -> ({"service"}, {"bluetooth"}, {"off"})."""
+    kinds = {d for d, rule in _DOMAINS.items() if rule.search(text)}
+    deeds, names = set(), set()
+    for w in re.sub(r"[^\w\s-]", " ", text.replace("·", " ")).split():
+        deed = re.fullmatch(r"(\w+?)m[ae](?:y[iu]|s[iu]|k)?", w)
+        if deed and deed[1] in _STEMS and w != "uygulama":  # a program, not "uygula" as a noun
+            deeds.add(_STEMS[deed[1]])
+        elif not (_KIND_NAMES.fullmatch(w) or _FILL.match(w) or _PRONOUN.match(w) or _GENERAL.match(w) or w in _LIFT_FILL or re.fullmatch(r"n?[iu]n|[ndty]?[aeiu]n?|l[ae]r\w*", w)):
+            names.add(w)
+    return kinds, names, deeds
+
+
+_ENDING_RE = re.compile(r"(?:l[ae]r)?(?:[iu]m)?(?:y?[aeiu]|n?[iu]n|n[aeiu]|[dt][ae]n?|s[iu]n?[iaeu]?|[iu]n[ae]|y?l[ae])?")
+
+
+def _same_name(a: str, b: str) -> bool:
+    short, long = sorted((a, b), key=len)
+    return len(short) >= 2 and long.startswith(short) and bool(_ENDING_RE.fullmatch(long[len(short):]))  # "docker-compose" is not docker
+
+
+def lifted_by(message: str, bans: Iterable[Standing]) -> list[Standing]:
+    """The standing bans the owner takes back with this message: only those it covers whole. "Bluetooth yasağını kaldır" leaves a ban on every
+    service, on bluetooth and sshd together, or on everything as it is; so does a word nobody can place ("gerekirse")."""
+    out: list[Standing] = []
+    bans = list(bans)
+    for what in _lift_orders(message):
+        kinds, names, deeds = _scope(what)
+        general = _kind_words(what)
+        if not kinds and not names and not deeds and not general:  # "yasağı kaldır" with only one there, or "bütün yasakları kaldır"
+            out += bans if _ALL_RE.search(what) or len(bans) == 1 else []
+            continue
+        for ban in bans:
+            read = [s for s in _read(ban.text)[0] if s.ban]
+            text = _FOREVER_RE.sub(" ", " ".join(s.text for s in read) if read else fold(ban.text))
+            its_kinds, its_names, _ = _scope(text)
+            its_deeds = {s.kind for s in read} or {"any"}
+            if deeds and not (its_deeds <= deeds or "any" in deeds and (names or kinds)):
+                continue
+            if _AND_RE.search(text) and not _AND_RE.search(what):
+                continue  # two things were forbidden, one is named
+            if names:
+                covered = (its_names and not _MORE_RE.search(text) and all(any(_same_name(n, t) for n in names) for t in its_names)
+                           and all(any(_same_name(n, t) for t in its_names) for n in names)
+                           and (its_kinds <= kinds if kinds and its_kinds else len(its_kinds - {"app"}) <= 1))
+            elif kinds or general:  # "servis yasağını kaldır": a ban on one named service only when no other ban can be meant
+                covered = (its_kinds == kinds or not kinds) and (not general or bool(general & _kind_words(text))) and (not its_names or len(bans) == 1)
+            else:
+                covered = len(bans) == 1 or not its_kinds and not its_names  # "silme yasağını kaldır": which one, only a single ban tells
+            if covered:
+                out.append(ban)
+    return list(dict.fromkeys(out))
 
 
 def only_looks(messages: list[str]) -> bool:
@@ -516,9 +744,14 @@ class Memory:
 
     MAX_CHATS, MAX_SAID, MAX_KEPT = 64, 40, 600
 
+    MAX_STANDING = 300  # bans of single chats; one said for good is never dropped
+
     def __init__(self, store: Any = None) -> None:
         self._chats: dict[str, dict[str, Any]] = {}
         self._store = store
+        self._unsaved: list[Standing] = []  # said while the disk refused: in force here, written down at the next chance
+        self._blind: set[str] = set()  # chats whose kept words the disk did not give
+        self._unwritten: set[str] = set()  # chats whose last words the disk did not take
 
     def __contains__(self, cid: str) -> bool:
         return cid in self._chats or self._load(cid) is not None
@@ -526,53 +759,180 @@ class Memory:
     def _load(self, cid: str) -> dict[str, Any] | None:
         """What an earlier run of Yaver kept of this chat, taken into memory."""
         try:
-            kept = json.loads(self._store.load_words(cid) or "null") if self._store is not None and cid else None
-            if not isinstance(kept, dict):
-                return None
-            chat = {"older": [str(m) for m in kept["older"]], "now": [str(m) for m in kept["now"]],
+            written = self._store.load_words(cid) if self._store is not None and cid else None
+        except Exception:
+            self._blind.add(cid)  # not "nothing was said": nobody knows, so the owner is asked
+            return None
+        self._blind.discard(cid)
+        if not written:
+            return None
+        try:
+            kept = json.loads(written)
+            now = [str(m) for m in kept["now"]]
+            at = [float(t) for t in kept.get("at", ())]
+            chat = {"older": [str(m) for m in kept["older"]], "now": now, "at": at if len(at) == len(now) else [0.0] * len(now), "torn": bool(kept.get("torn")),
                     "refused": [{**r, "calls": [Call(**{**c, "targets": tuple(c["targets"])}) for c in r["calls"]]} for r in kept["refused"]]}
         except Exception:
-            return None  # an unreadable note; the task's own text on disk is still heard
+            # Something was said here and nobody can read what: the owner is asked in this chat from now on.
+            chat = {"older": [], "now": [], "at": [], "refused": [], "torn": True}
         self._keep(cid, chat)
         return chat
 
     def _save(self, cid: str) -> None:
+        """Never stops the owner's message: what could not be written is written with the next words."""
         if self._store is None:
             return
         chat = self._chats[cid]
+        if cid in self._blind:  # first what was there before, or this would write over it
+            fresh = self._chats.pop(cid)
+            before = self._load(cid)
+            self._keep(cid, fresh)
+            if cid in self._blind:
+                return
+            if before:
+                chat["older"] = [*before["older"], *chat["older"]][-self.MAX_SAID:]
+                kept = [(m, t) for m, t in zip(before["now"], before["at"]) if holds_ban(m) and m not in chat["now"]]
+                chat["now"], chat["at"] = [*(m for m, _ in kept), *chat["now"]], [*(t for _, t in kept), *chat["at"]]
+                chat["torn"] = before.get("torn", False)
+                chat["refused"] = [*before["refused"], *chat["refused"]][-20:]
 
         def short(message: str) -> str:
             return message if len(message) <= self.MAX_KEPT or holds_ban(message) else message[:self.MAX_KEPT]
-        self._store.save_words(cid, json.dumps({
-            "older": chat["older"], "now": [short(m) for m in chat["now"]],
-            "refused": [{**r, "calls": [asdict(c) for c in r["calls"]]} for r in chat["refused"]]}, ensure_ascii=False))
+        words = json.dumps({
+            "older": chat["older"], "now": [short(m) for m in chat["now"]], "at": chat["at"],
+            "refused": [{**r, "calls": [asdict(c) for c in r["calls"]]} for r in chat["refused"]], **({"torn": True} if chat.get("torn") else {})}, ensure_ascii=False)
+        try:
+            self._store.save_words(cid, words)
+            self._unwritten.discard(cid)
+        except Exception as exc:
+            self._unwritten.add(cid)
+            logging.getLogger(__name__).warning("owner words not written: %s", type(exc).__name__)
 
     def _keep(self, cid: str, chat: dict[str, Any]) -> None:
         self._chats[cid] = chat
-        while len(self._chats) > self.MAX_CHATS:
-            del self._chats[next(iter(self._chats))]
+        while len(self._chats) > self.MAX_CHATS and (old := next((c for c in self._chats if c not in self._unwritten and c != cid), None)):
+            del self._chats[old]
 
     def _chat(self, cid: str) -> dict[str, Any]:
-        chat = self._chats.pop(cid, None) or self._load(cid) or {"older": [], "now": [], "refused": []}
+        chat = self._chats.pop(cid, None) or self._load(cid) or {"older": [], "now": [], "at": [], "refused": []}
         self._chats.pop(cid, None)
         self._keep(cid, chat)
         return chat
 
-    def hear(self, cid: str, message: str, *, same_task: bool = True) -> None:
+    def standing(self) -> list[Standing]:
+        """Every ban that is in force outside its own chat, read from the disk each time: another process may have written it."""
+        for ban in list(self._unsaved) if self._store is not None else ():
+            try:
+                if self._store.save_ban(ban.said_at, ban.conversation_id, ban.always, ban.text, self.MAX_STANDING):
+                    self._unsaved.remove(ban)
+            except Exception:
+                break
+        return [*(Standing(*row) for row in (self._store.load_bans() if self._store is not None else ())), *self._unsaved]
+
+    def said(self, cid: str, message: str, *, at: float | None = None) -> None:
+        """The owner typed or spoke this, now. Only here is a lasting ban set or lifted: hear() also gets task texts that were kept,
+        repeated or built by Yaver around a log line or a file name."""
         text = str(message or "").strip()
         if not cid or not text:
             return
+        at = time.time() if at is None else at
+        chat = self._chats.get(cid) or self._load(cid) or {}
+        before = next(iter(reversed(chat.get("now") or ())), "")
+        self._stand(cid, text, before if before != text else "", at)
+        if chat and chat["now"] and chat["now"][-1] == text:
+            chat["at"][-1] = at  # asked once more
+            for refused in chat["refused"]:
+                refused["fresh"] = False
+            self._save(cid)
+        if chat and _lift_orders(text):
+            self._forget_lifted(chat, text)
+            self._save(cid)
+
+    def _stand(self, cid: str, text: str, before: str, at: float) -> None:
+        try:
+            for ban in lifted_by(text, self.standing()):
+                self._lift(ban, text)
+        except Exception:
+            pass  # it stays in force; the owner sees that when it is refused again
+        for always, part in standing_parts(text, before):
+            try:
+                if self._store is None or not self._store.save_ban(at, cid, always, part, self.MAX_STANDING):
+                    raise OSError
+            except Exception:
+                self._unsaved.append(Standing(-1 - len(self._unsaved), at, cid, always, part))
+
+    def _forget_lifted(self, chat: dict[str, Any], words: str) -> None:
+        """The same in the chat itself: the sentence that forbade it no longer counts, the rest of its message does."""
+        found = [(key, i, part) for key in ("older", "now") for i, m in enumerate(chat[key])
+                 for part in re.split(r"(?<=[.!?;\n])\s+", m) if holds_ban(part)]
+        gone = {b.id for b in lifted_by(words, [Standing(n, 0.0, "", True, part) for n, (_k, _i, part) in enumerate(found)])}
+        for n in gone:
+            key, i, part = found[n]
+            chat[key][i] = chat[key][i].replace(part, " ").strip()
+
+    def _lift(self, ban: Standing, words: str) -> None:
+        if ban.id >= 0:
+            self._store.lift_ban(ban.id, words[:200])
+        else:
+            self._unsaved = [b for b in self._unsaved if b != ban]
+
+    def _still_blind(self, cid: str) -> bool:
+        for late in [c for c in (*self._unwritten, cid) if c in self._chats and (c in self._blind or c in self._unwritten)]:
+            self._save(late)  # tries once more
+        return cid in self._blind or bool((self._chats.get(cid) or {}).get("torn"))
+
+    def judge_standing(self, cid: str, calls: list[Call], *, text: str = "", said_at: float = 0.0, last: bool = False) -> tuple[str, str]:
+        """Bans from outside this chat. ``text``/``said_at``: the words of an automation and when they were written; they may be the
+        model's, so they answer a ban of another chat that is older than them, never one said for good.
+        ``last``: the check right before the call runs, where no card can be shown any more."""
+        if not calls:
+            return FREE, ""
+        try:
+            bans = self.standing()
+        except Exception:
+            if not last:
+                return ASK, "Kalıcı yasak kaydın okunamadı; bir yasağını aşmamak için onayın gerekiyor."
+            return HARD, "Kalıcı yasak kaydın okunamadı; bir yasağını aşmamak için işlem yapılmadı. Biraz sonra yeniden dene."
+        chat = self._chats.get(cid) or self._load(cid) or {} if cid else {}
+        worst, why = FREE, ""
+        if self._still_blind(cid):
+            worst, why = ASK, "Bu sohbette daha önce söylediklerin okunamadı; bir yasağını aşmamak için onayın gerekiyor."
+            if last:
+                return HARD, "Bu sohbette daha önce söylediklerin okunamadı; bir yasağını aşmamak için işlem yapılmadı. Biraz sonra yeniden dene."
+        for ban in bans:
+            if cid and ban.conversation_id == cid and chat and not chat.get("torn") and (
+                    not ban.always or any(ban.text in m for m in (*chat.get("older", ()), *chat["now"]))):
+                continue  # the chat's own words are weighed in full by judge()
+            for call in calls:
+                asked = any(at > ban.said_at and _judge(m, call)[0] == "want" for m, at in zip(chat.get("now", ()), chat.get("at", ())))
+                asked = asked or not ban.always and said_at > ban.said_at and _judge(text, call)[0] == "want"
+                state, quote = stands_against(ban, call, asked_since=asked)
+                if state == HARD:
+                    return HARD, (f"Bunun için kalıcı bir yasağın var (“{quote}”); işlem yapılmadı ve onay istenmeyecek. "
+                                  "Kaldırmak istersen yasağı kaldırdığını yaz.")
+                if state == ASK and not worst:
+                    worst, why = ASK, (f"Kalıcı yasağın var (“{quote}”), ama bunu şimdi sen istedin. Bu seferlik onayın gerekiyor; yasak yürürlükte kalır."
+                                       if ban.always and asked else f"Daha önce “{quote}” demiştin; bu işlem onunla çelişebilir. Onayın gerekiyor.")
+        return worst, why
+
+    def hear(self, cid: str, message: str, *, same_task: bool = True, at: float | None = None) -> None:
+        text = str(message or "").strip()
+        if not cid or not text:
+            return
+        at = time.time() if at is None else at
         chat = self._chat(cid)
         if not same_task:
             chat["older"] = [m for m in (*chat["older"], *chat["now"]) if holds_ban(m)][-self.MAX_SAID:]
-            chat["now"] = []
-        if not chat["now"] or chat["now"][-1] != text:
+            chat["at"] = [t for m, t in zip(chat["now"], chat["at"]) if m == text][-1:]
+            chat["now"] = [text] if chat["at"] else []
+        if not chat["now"] or chat["now"][-1] != text:  # a task that goes on by itself keeps the time it was asked
             chat["now"].append(text)
+            chat["at"].append(at)
+            for refused in chat["refused"]:
+                refused["fresh"] = False  # the owner spoke again: it may be asked again, still not done silently
             if len(chat["now"]) > self.MAX_SAID:  # a ban never falls out of a long task before ordinary words do
                 drop = next((i for i, m in enumerate(chat["now"][:-1]) if not holds_ban(m)), 0)
-                del chat["now"][drop]
-        for refused in chat["refused"]:
-            refused["fresh"] = False  # the owner spoke again: it may be asked again, still not done silently
+                del chat["now"][drop], chat["at"][drop]
         self._save(cid)
 
     def refuse(self, cid: str, capability: str, params: dict[str, Any]) -> None:
@@ -582,8 +942,9 @@ class Memory:
             self._save(cid)
 
     def forget(self, cid: str = "") -> None:
-        """Out of memory only; the engine takes a deleted chat off the disk."""
+        """Out of memory only; the engine takes a deleted chat off the disk. A ban said for good outlives its chat."""
         self._chats.pop(cid, None) if cid else self._chats.clear()
+        self._unsaved = [b for b in self._unsaved if b.always or cid and b.conversation_id != cid]
 
     def bans(self, cid: str) -> list[str]:
         return [m for m in (self._chats.get(cid) or self._load(cid) or {}).get("now", ()) if holds_ban(m)]
@@ -619,7 +980,7 @@ class Memory:
                 worst, why = ASK, f"“{quote}” demiştin; bu işlem onunla çelişebilir. Onayın gerekiyor."
         if not worst:
             for call in (c for c in calls if c.domain in SYSTEM):
-                if call.sure and only_looks(now):  # no words at all (a scheduled step) is no ban
+                if call.sure and only_looks(now):  # no words at all (a scheduled step, a button of Yaver's own) is no ban
                     return ASK, "Bunu yapmamı istemedin; sistemde değişiklik yapacağı için onayın gerekiyor."
                 # A ban nobody could place never passes silently: only what was asked for in plain words does.
                 if any(_LIMITS_RE.search(_ELSEWHERE_RE.sub(" ", fold(m))) for m in now) and not any(_judge(m, call)[0] == "want" or _asked(m, call) for m in now):

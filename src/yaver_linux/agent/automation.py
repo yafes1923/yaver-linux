@@ -2235,6 +2235,9 @@ class AutomationService:
         verdict = assess_step_constitution(cap, validated_args, mode=mode_enum, workspace_root=ws)
         if verdict.decision == "deny":
             return {"ok": False, "error": verdict.reason_tr or f"Güvenlik politikası '{cap}' adımını engelledi."}
+        # The task's text answers no ban that is younger than the task. An edit keeps the first date: rather one card too many.
+        written = parse_iso_dt(str(task.get("created_at") or ""))
+        written_at = written.timestamp() if written is not None else 0.0
         if mode_enum is Mode.ROOT and not bool(task.get("_approved_run", False)):
             # The owner wrote the task: its own text is the instruction, judged by the same engine as a chat request.
             from .authorization import AuthorizationRequest, engine_for
@@ -2245,9 +2248,10 @@ class AutomationService:
                 user_query=_auto_query,
                 file_service=getattr(self._agent, "files", None), desktop_service=getattr(self._agent, "desktop", None),
                 admin_service=getattr(self._agent, "system_admin", None),
-                target_reader=getattr(self._agent, "read_click_target", None), verdict=verdict))
+                target_reader=getattr(self._agent, "read_click_target", None), verdict=verdict, said_at=written_at))
             if not decision.allowed or decision.requires_approval:
-                return {"ok": False, "error": decision.user_reason_tr or f"'{cap}' adımı açık kullanıcı onayı gerektirir."}
+                return {"ok": False, "error": decision.user_reason_tr or f"'{cap}' adımı açık kullanıcı onayı gerektirir.",
+                        "owner_word": {"boundary:owner_words": "ask", "owner_prohibited": "hard"}.get(decision.rule_id, "")}
         elif verdict.decision == "require_approval" and not bool(task.get("_approved_run", False)):
             return {"ok": False, "error": verdict.reason_tr or f"'{cap}' adımı açık kullanıcı onayı gerektirir."}
         if mode_enum is Mode.ADVICE and not getattr(spec, "read_only", False) and cap not in SAFE_ADVICE_AUTOMATION_CAPS:
@@ -2262,10 +2266,17 @@ class AutomationService:
         ctx = {"workspace_root": ws, "automation_task_id": task["id"], "prev_outputs": prev_outputs}
         handle = _StepHandle(cancel_event)
         from .authorization import engine_for
-        stands, why = engine_for(self._agent).owner_ban(  # also for an approved run: the task's own text may forbid the step
-            cap, validated_args, instruction=" ".join(str(task.get(k) or "") for k in ("title", "description")), spec=spec, only_hard=True)
+        # Asked in every run, an approved one and "Sadece Öneri" included: what the owner forbade since the task was made counts now.
+        seen = None
+        reader = getattr(self._agent, "read_click_target", None)
+        if callable(reader) and cap in ("desktop.click", "desktop.press_key", "desktop.perform_action", "browser.click_element",
+                                        "desktop.type_text", "desktop.drag"):
+            seen = reader(cap, validated_args)
+        stands, why = engine_for(self._agent).owner_ban(
+            cap, validated_args, instruction=" ".join(str(task.get(k) or "") for k in ("title", "description")), spec=spec, seen=seen,
+            only_hard=bool(task.get("_approved_run", False)), said_at=written_at)
         if stands:
-            return {"ok": False, "error": why}
+            return {"ok": False, "error": why, "owner_word": stands}
         out = spec.handler(validated_args, ctx, handle)
         if isinstance(out, dict):
             return out
@@ -2409,6 +2420,7 @@ class AutomationService:
         final_status = "completed"
         final_error = ""
         approval_reason = ""
+        forbidden = False  # by the owner's own word: no second try
 
         try:
             for st_row in step_rows:
@@ -2444,7 +2456,13 @@ class AutomationService:
                 except Exception as exc:
                     out = {"ok": False, "error": str(exc)}
 
+                if out.get("owner_word") == "ask" and not approved:
+                    # Not a fault to try again: the owner said something since, so the owner decides.
+                    final_status, approval_reason = "awaiting_approval", str(out.get("error") or "")
+                    self.store.update_step(run_id, idx, status="awaiting_approval", error=approval_reason)
+                    break
                 if not out.get("ok", True):
+                    forbidden = out.get("owner_word") == "hard"
                     final_status = "failed"
                     final_error = str(out.get("error") or out.get("summary") or "Adım başarısız oldu.")
                     self.store.update_step(run_id, idx, status="failed", output=out, error=final_error)
@@ -2501,7 +2519,7 @@ class AutomationService:
         want_desktop = bool(task.get("notify_desktop"))
         want_spoken = bool(task.get("notify_spoken"))
         retries_next = int(task.get("retry_count") or 0) + 1
-        max_r_cfg = int(task.get("max_retries") or 0)
+        max_r_cfg = 0 if forbidden else int(task.get("max_retries") or 0)
         will_auto_retry = (
             final_status == "failed"
             and trigger_source != "manual"

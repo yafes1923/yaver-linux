@@ -530,8 +530,8 @@ class PermissionGate:
         for step in plan.steps:
             # The plan's own words are the instruction; what the owner forbade in the open conversation stands above them.
             stands, why = engine_for(self).owner_ban(step.capability, step.params, conversation_id=str(self.conversation_id_getter() or ""),
-                                                     instruction=plan.objective, spec=self.registry.get(step.capability), only_hard=True)
-            if stands and mode is not Mode.ADVICE:
+                                                     instruction=plan.objective, spec=self.registry.get(step.capability))
+            if stands == "hard" and mode is not Mode.ADVICE:
                 return ApprovalDecision(allowed=False, requires_approval=False, reason_tr=why)
             decision = engine_for(self).authorize(AuthorizationRequest(
                 capability=step.capability, params=step.params, mode=mode, spec=self.registry.get(step.capability),
@@ -549,8 +549,8 @@ class PermissionGate:
                         "Root moduna geçersen şu adımlar uygulanabilir:\n" + "\n".join(f"• {s.title_tr}" for s in plan.steps)))
             if not decision.allowed:
                 return ApprovalDecision(allowed=False, requires_approval=False, reason_tr=decision.user_reason_tr)
-            if decision.requires_approval:
-                cards.append(decision.user_reason_tr)
+            if decision.requires_approval or stands:
+                cards.append(decision.user_reason_tr if decision.requires_approval else why)
         if not cards:
             return ApprovalDecision(allowed=True, requires_approval=False, reason_tr="Talimatın kapsamındaki işlem.")
         details = ["Hedef: " + ", ".join(plan.affected_paths[:3])] if plan.affected_paths else []
