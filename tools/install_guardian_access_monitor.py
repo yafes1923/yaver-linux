@@ -83,6 +83,7 @@ def check_config(doc: dict, uid: int) -> dict:
     home = Path(pwd.getpwuid(uid).pw_dir).resolve()
     for t in doc.get("targets") or []:
         p = Path(str(t.get("path") or "")).resolve()
+        t["path"] = str(p)  # the place that was approved, not a name that can lead elsewhere later
         if str(p) in SYSTEM_TARGETS:
             continue
         if home not in p.parents:

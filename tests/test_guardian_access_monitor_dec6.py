@@ -71,6 +71,69 @@ class MonitorTests(unittest.TestCase):
             os.unlink(fh.name)
 
 
+class SwappedFolderTests(unittest.TestCase):
+    """The owner approved places in their own home. What such a name leads to later must not widen that."""
+
+    class Kernel:
+        def __init__(self):
+            self.marked = []
+
+        def fanotify_init(self, *_):
+            return os.open("/dev/null", os.O_RDONLY)
+
+        def fanotify_mark(self, _fan, _add, _mask, _at, path):
+            self.marked.append(os.path.realpath(path.decode()))
+            return 0
+
+        def name_to_handle_at(self, _at, path, *_):
+            self.marked.append(os.path.realpath(path.decode()))
+            return 0
+
+    def start(self, *targets):
+        kernel = self.Kernel()
+        monitor = gm.AccessMonitor(gm.validate_config({"owner_uid": 1000, "targets": list(targets)}), lib=kernel, socket_path=self.home / "s")
+        monitor._mark_attested_execs = monitor._open_socket = lambda: None
+        try:
+            monitor.start()
+        except gm.MonitorError:
+            pass
+        finally:
+            for fan in monitor.fans.values():
+                os.close(fan)
+        return monitor, kernel.marked
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name).resolve()
+        self.home, self.outside = root / "home", root / "root"
+        for base in (self.home / "a", self.outside):
+            (base / ".ssh").mkdir(parents=True)
+            (base / ".ssh/id").write_text("x")
+
+    def target(self, path, names=None):
+        return {"path": str(path), "category": "ssh_keys", "names": names}
+
+    def test_the_approved_places_are_watched(self):
+        opened = len(os.listdir("/proc/self/fd"))
+        monitor, marked = self.start(self.target(self.home / "a/.ssh"), self.target(self.home / "a", [".gitconfig"]), self.target(self.home / "a/.ssh/id"))
+        self.assertEqual(set(marked), {str(self.home / "a/.ssh"), str(self.home / "a/.ssh/id")})
+        self.assertEqual([e["dir"] for e in monitor.by_handle.values()], [str(self.home / "a/.ssh")])
+        self.assertEqual(len(os.listdir("/proc/self/fd")), opened)
+
+    def test_a_folder_on_the_way_that_became_a_link_is_not_followed(self):
+        (self.home / "a").rename(self.home / "old")
+        (self.home / "a").symlink_to(self.outside)
+        monitor, marked = self.start(self.target(self.home / "a/.ssh"), self.target(self.home / "a/.ssh/id"), self.target(self.home / "a/.ssh", ["id"]))
+        self.assertEqual((marked, monitor.by_handle, len(monitor.skipped)), ([], {}, 3))
+
+    def test_a_named_file_that_became_a_link_is_not_followed(self):
+        (self.home / "a/.ssh/id").unlink()
+        (self.home / "a/.ssh/id").symlink_to(self.outside / ".ssh/id")
+        _monitor, marked = self.start(self.target(self.home / "a/.ssh", ["id"]), self.target(self.home / "a/.ssh/id"))
+        self.assertNotIn(str(self.outside / ".ssh/id"), marked)
+
+
 class ClientVerdictTests(unittest.TestCase):
     def _ev(self, exe, label="brave", gone=False):
         return {"kind": "open", "time": 10.0, "category": "browser_credentials", "label": label,

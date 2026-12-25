@@ -42,6 +42,7 @@ FAN_REPORT_DIR_FID = 0x00000400
 FAN_REPORT_NAME = 0x00000800
 FAN_REPORT_DFID_NAME = FAN_REPORT_DIR_FID | FAN_REPORT_NAME
 FAN_MARK_ADD = 0x00000001
+FAN_MARK_DONT_FOLLOW = 0x00000004
 FAN_OPEN = 0x00000020
 FAN_OPEN_EXEC = 0x00001000
 FAN_EVENT_ON_CHILD = 0x08000000
@@ -121,6 +122,23 @@ def dir_handle_key(lib, path: str) -> bytes:
     if lib.name_to_handle_at(AT_FDCWD, path.encode(), ctypes.byref(fh), ctypes.byref(mount_id), 0) != 0:
         raise MonitorError(f"Tanıtıcı alınamadı: {path} ({os.strerror(ctypes.get_errno())})")
     return struct.pack("=Ii", fh.handle_bytes, fh.handle_type) + bytes(fh.f_handle[:fh.handle_bytes])
+
+
+def open_unlinked(path: str) -> int:
+    """The configured place itself, opened name by name. Its owner can turn a folder into a link after the approval; root must
+    not follow that out of the home it was approved for."""
+    fd = os.open("/", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for name in Path(path).parts[1:]:
+            below = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            os.close(fd)
+            fd = below
+            if stat.S_ISLNK(os.fstat(fd).st_mode):
+                raise MonitorError(f"Bağlantı izlenmedi: {path}")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def parse_events(buf: bytes) -> list[dict]:
@@ -217,39 +235,49 @@ class AccessMonitor:
 
     def start(self) -> None:
         for t in self.cfg["targets"]:
-            p = Path(t["path"])
-            if p.is_dir() and t["names"] is None:
-                # Small secret-store directories (files there are rewritten by rename, so watch the directory).
-                watch_dir, names, marks = str(p), None, [(str(p), FAN_OPEN | FAN_EVENT_ON_CHILD)]
-            elif p.is_dir():
-                # Busy directories (browser profiles): mark only the named credential files themselves.
-                watch_dir, names = str(p), t["names"]
-                marks = [(str(p / n), FAN_OPEN) for n in names if (p / n).is_file()]
-            elif p.is_file():
-                watch_dir, names, marks = str(p.parent), [p.name], [(str(p), FAN_OPEN)]
-            else:
-                continue  # Absent store (e.g. browser not installed): nothing to watch.
-            if not marks:
-                continue
+            p, held = Path(t["path"]), []
             try:
-                key = dir_handle_key(self.lib, watch_dir)
-                fan = self._group(watch_dir)
+                held.append(open_unlinked(str(p)))
+                if stat.S_ISREG(os.fstat(held[0]).st_mode):
+                    watch_dir, names = str(p.parent), [p.name]
+                    held.append(open_unlinked(watch_dir))
+                elif stat.S_ISDIR(os.fstat(held[0]).st_mode):
+                    # Without names: a small secret-store directory (files there are rewritten by rename, so watch the directory).
+                    # With names: a busy one (browser profiles), where only the named credential files are marked.
+                    watch_dir, names = str(p), t["names"]
+                else:
+                    continue
+                self._watch(t, watch_dir, names, f"/proc/self/fd/{held[-1]}/.")
+            except FileNotFoundError:
+                continue  # Absent store (e.g. browser not installed): nothing to watch.
             except (MonitorError, OSError) as exc:
                 self.skipped.append(str(exc))
-                continue
-            added = 0
-            for target, mask in marks:
-                if self.lib.fanotify_mark(fan, FAN_MARK_ADD, mask, AT_FDCWD, target.encode()) != 0:
-                    self.skipped.append(f"{target}: {os.strerror(ctypes.get_errno())}")
-                else:
-                    added += 1
-            if added:
-                entry = self.by_handle.setdefault(key, {"dir": watch_dir, "rules": []})
-                entry["rules"].append({"category": t["category"], "label": t["label"], "names": names})
+            finally:
+                for fd in held:
+                    os.close(fd)
         if not self.by_handle:
             raise MonitorError("Hiçbir hedef izlenemedi: " + "; ".join(self.skipped[:3]))
         self._mark_attested_execs()
         self._open_socket()
+
+    def _watch(self, target: dict, watch_dir: str, names: list[str] | None, at: str) -> None:
+        """`at` leads to the opened folder, whatever stands under the name `watch_dir` by now."""
+        if names is None:
+            marks = [(at, watch_dir, FAN_OPEN | FAN_EVENT_ON_CHILD)]
+        else:
+            marks = [(f"{at}/{n}", os.path.join(watch_dir, n), FAN_OPEN) for n in names
+                     if os.path.lexists(f"{at}/{n}") and stat.S_ISREG(os.lstat(f"{at}/{n}").st_mode)]
+        if not marks:
+            return
+        key, fan, added = dir_handle_key(self.lib, at), self._group(at), 0
+        for path, shown, mask in marks:
+            if self.lib.fanotify_mark(fan, FAN_MARK_ADD | FAN_MARK_DONT_FOLLOW, mask, AT_FDCWD, path.encode()) != 0:
+                self.skipped.append(f"{shown}: {os.strerror(ctypes.get_errno())}")
+            else:
+                added += 1
+        if added:
+            entry = self.by_handle.setdefault(key, {"dir": watch_dir, "rules": []})
+            entry["rules"].append({"category": target["category"], "label": target["label"], "names": names})
 
     def _mark_attested_execs(self) -> None:
         for path in EXEC_ATTESTED:
