@@ -1199,14 +1199,22 @@ class DesktopInteractionService:
         if app is None:
             return {"ok": False, "verified": False, "error": f"'{app_query}' AT-SPI üzerinde bulunamadı."}
         elems = self.atspi.discover_for_app(app, max_depth=10, max_nodes=200, use_cache=False, skip_menus=True, cancel_event=cancel_event)
+        # Only a dialog: "İptal" in the window itself would break off a download or an installation.
+        dialog = next((e for e in reversed(elems) if e.role.casefold() in ("dialog", "alert")), None)
+        elems = self.atspi.discover_for_app({"bus_name": dialog.bus_name, "path": dialog.path}, max_depth=10, max_nodes=200, use_cache=False,
+                                            skip_menus=True, cancel_event=cancel_event) if dialog else []
         buttons = [e for e in elems if e.actions and e.role.casefold() in ("push button", "button")]
         by_name = {}
         for b in buttons:
             by_name.setdefault(_tr_norm(b.name).replace("&", "").strip(" ."), b)
         # "Save changes?" is asked: only leaving the question open keeps the work.
-        asks_to_save = any(re.search(r"kayde[dt]|kaybol|kaybed|\bsav(?:e|ing)|discard|\blos[et]|unsaved", _tr_norm(str(e.name or ""))) for e in elems)
+        asks_to_save = any(re.search(r"kayde[dt]|kaybol|kaybed|sakla|geri yukle|geri yükle|kurtar|\bkoru|\bkeep|recover|restore|\bsav(?:e|ing)|discard|\blos[et]|unsaved", _tr_norm(str(e.name or ""))) for e in elems)
+        # A form somebody filled in: closing it in any way loses what was typed. A question about a document has a button for that.
+        filled = any(e.role.casefold() in ("text", "entry") and str(getattr(e, "text", "") or "").strip() for e in elems)
         order = ["iptal", "cancel", "vazgeç", "vazgec"]
-        if not asks_to_save:
+        if filled and by_name.keys() & {"kaydet", "save", "uygula", "apply"} and not by_name.keys() & {"kaydetme", "don't save", "don’t save", "discard"}:
+            order = []
+        elif not asks_to_save:
             order += ["hayır", "hayir", "no", "kapat", "close"]
             if len(by_name) == 1:
                 order += ["tamam", "ok"]

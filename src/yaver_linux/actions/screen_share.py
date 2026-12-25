@@ -181,8 +181,9 @@ class ScreenCastTransport(QtPortalTransport):
     def closed(self):
         # The owner ended the session in KDE. Do not let the next task silently reopen that authorization.
         from .screen_restore import closed_by_owner
-        if self._active_restore_record is not None and closed_by_owner(self.bus, self._backend_owner):
-            self._active_restore_record.forget()
+        if closed_by_owner(self.bus, self._backend_owner):
+            if self._active_restore_record is not None:
+                self._active_restore_record.forget()
             if self.owner_closed_callback:
                 self.owner_closed_callback()
         super().closed()

@@ -44,6 +44,14 @@ class TokenSurvivesBackendLossTests(unittest.TestCase):
     def test_owner_revocation_forgets(self):
         self.assertEqual(self._close(":1.50", ":1.50"), 1)
 
+    def test_the_owner_s_end_binds_also_where_nothing_was_to_be_remembered(self):
+        for now, told in ((":1.50", [1]), ("", [])):
+            fake = _transport(":1.50", None)
+            with mock.patch.object(screen_restore, "portal_backend_owner", return_value=now), \
+                    mock.patch("yaver_linux.actions.screen_share.super", lambda *a: SimpleNamespace(closed=fake.lock_callback), create=True):
+                ScreenCastTransport.closed(fake)
+            self.assertEqual((fake.told, fake.stopped), (told, [1]))
+
     def test_backend_gone_or_restarted_keeps(self):
         self.assertEqual(self._close(":1.50", ""), 0)
         self.assertEqual(self._close(":1.50", ":1.99"), 0)
