@@ -18,18 +18,22 @@ from __future__ import annotations
 from .paths import is_source_checkout, project_root
 
 import base64
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
 import threading
+import time
 from typing import Any, Callable, Mapping
 from urllib.error import URLError
 from urllib.parse import urlparse
@@ -122,6 +126,69 @@ WHEEL_INSTALL_GUIDANCE_TR = (
     "yöneticinizin güncelleme komutu. Hesaplarınız, ayarlarınız, öğrenme ve sohbet verileriniz "
     "(.runtime) paketten ayrı tutulur ve korunur."
 )
+
+
+# Dosyalar değişirken duran işaret: süreç ölürse `yaver` başlatıcısı bir sonraki açılışta yedeğe döner.
+PENDING_MARKER = ".yaver-update-pending"
+DEFER_HOURS = 24
+
+RESCUE_WAIT_S = 30.0
+# Kurtarmayı, yedekteki eski sürüm değil, bunu bilen sürümün kendi kodu yapar.
+RESCUE_DIR = "kurtarici"
+RESCUE_MODULES = ("__init__.py", "app_updates.py", "paths.py", "release_trust_root.py")
+
+NOTE_SECTIONS_TR = (
+    ("Güvenlik iyileştirmeleri", {"güvenlik", "güvenlik iyileştirmeleri", "güvenlik düzeltmeleri", "security", "security fixes"}),
+    ("Hata düzeltmeleri", {"düzeltmeler", "düzeltilenler", "hata düzeltmeleri", "düzeltilen hatalar", "fixes", "bug fixes", "fixed"}),
+    ("Yeni özellikler", {"yeni", "yenilikler", "yeni özellikler", "özellikler", "eklenenler", "eklenen özellikler", "features",
+                         "new features", "added"}),
+)
+
+
+class UpdateInProgress(RuntimeError):
+    """Başka bir Yaver süreci şu anda güncelliyor ya da geri alıyor."""
+
+
+def _note_heading(line: str) -> tuple[int, str] | None:
+    level = len(line) - len(line.lstrip("#"))
+    if not 1 <= level <= 6 or not line[level:level + 1].isspace():
+        return None
+    return level, line[level:].strip().rstrip("#").rstrip()
+
+
+def _note_rank(name: str) -> int:
+    # "FIXES" İngilizce, "YENİLİKLER" Türkçe küçülür; ikisi de denenir.
+    forms = {name.replace("İ", "i").lower().rstrip(":"), name.replace("İ", "i").replace("I", "ı").lower().rstrip(":")}
+    return next((i for i, (_, names) in enumerate(NOTE_SECTIONS_TR) if forms & names), len(NOTE_SECTIONS_TR))
+
+
+def format_notes_tr(notes: str) -> str:
+    """Bilinen başlıkları güvenlik, düzeltme, yenilik sırasına koyar; tanımadığı hiçbir şeyi silmez ya da yeniden adlandırmaz."""
+    text = str(notes or "").strip()
+    other = len(NOTE_SECTIONS_TR)
+    groups: list[tuple[int, int, str, list[str]]] = [(-1, 0, "", [])]  # sıra, başlık düzeyi, ad, satırlar
+    fenced = False
+    for line in text.splitlines():
+        fenced ^= line.lstrip().startswith("```")
+        heading = None if fenced else _note_heading(line)
+        if heading is None:
+            if line.strip():
+                body = line.rstrip()
+                bare = body.lstrip()
+                groups[-1][3].append(f"• {bare[2:].strip()}" if bare[:2] in ("- ", "* ") else body)
+            continue
+        level, name = heading
+        rank, (_, last_level, _, lines) = _note_rank(name), groups[-1]
+        if last_level and level > last_level and rank == other:
+            lines.append(name)  # alt başlık üst başlığının altında kalır
+            continue
+        if rank == other and all(g[0] == -1 for g in groups):
+            rank = -1  # ilk bilinen bölümden önceki başlık (sürüm adı, uyarı) en üstte kalır
+        groups.append((rank, level, NOTE_SECTIONS_TR[rank][0] if 0 <= rank < other else name, []))
+    if len(groups) == 1:
+        return text
+    return "\n\n".join("\n".join(([name] if name else []) + lines)
+                       for _, _, name, lines in sorted(groups, key=lambda g: g[0]) if name or lines)
 
 
 def utc_now_iso() -> str:
@@ -390,7 +457,9 @@ class AppUpdateManager:
             if self.state_path.is_file():
                 data = json.loads(self.state_path.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
-                    default.update(data)
+                    # Türü bozuk alan varsayılanda kalır.
+                    default.update({k: v for k, v in data.items() if k not in default or isinstance(v, type(default[k]))})
+                    default["history"] = [row for row in default["history"] if isinstance(row, dict)]
         except Exception:
             pass
         return default
@@ -438,6 +507,81 @@ class AppUpdateManager:
             and is_newer_stable(info.available_version, self.current_version)
         )
 
+    @contextmanager
+    def _exclusive(self, wait: float = 0.0):
+        """Aynı kurulumu iki süreç birden değiştiremez. Klasörün kendisi kilitlenir; geride dosya kalmaz."""
+        fd = os.open(self.app_root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            end = time.monotonic() + wait
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError as exc:
+                    if time.monotonic() >= end:
+                        raise UpdateInProgress("Yaver şu anda güncelleniyor. Birkaç dakika sonra yeniden deneyin.") from exc
+                    time.sleep(0.1)
+            yield fd
+        finally:
+            os.close(fd)
+
+    def _mark_pending(self, backup_dir: Path, target: str) -> None:
+        try:
+            self._write_pending(backup_dir, target)
+        except BaseException:
+            # Dosyalara henüz dokunulmadı: sağlam uygulama yarım sayılmaz.
+            (self.app_root / PENDING_MARKER).unlink(missing_ok=True)
+            raise
+
+    def _write_pending(self, backup_dir: Path, target: str) -> None:
+        rescue = backup_dir / RESCUE_DIR / "yaver_linux"
+        shutil.rmtree(rescue, ignore_errors=True)
+        rescue.mkdir(parents=True, mode=0o700)
+        for name in RESCUE_MODULES:
+            shutil.copyfile(Path(__file__).with_name(name), rescue / name)
+        os.sync()  # işaret diske yazıldıysa dayandığı yedek de yazılmış olsun
+        marker = self.app_root / PENDING_MARKER
+        tmp = self.app_root / f"{PENDING_MARKER}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            # Diskteki sürüm yazılır; bellekteki, Yaver açıkken dışarıdan güncellenmişse eskidir.
+            fh.write(f"{backup_dir}\n{_read_version_from_source_tree(self.app_root)}\n{target}\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, marker)
+        self._sync_root()
+
+    def _clear_pending(self) -> None:
+        os.sync()
+        (self.app_root / PENDING_MARKER).unlink(missing_ok=True)
+        self._sync_root()
+
+    def _sync_root(self) -> None:
+        fd = os.open(self.app_root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def recover_interrupted_update(self) -> str:
+        """Yarım kalan güncellemeyi ya da geri dönüşü yedekten tamamlar; yapılacak iş yoksa boş döner."""
+        with self._lock, self._exclusive(RESCUE_WAIT_S):
+            try:
+                lines = (self.app_root / PENDING_MARKER).read_text(encoding="utf-8").splitlines()
+            except FileNotFoundError:
+                return ""  # beklerken başka bir Yaver kurtardı
+            backup_dir = Path(lines[0])
+            broken = _read_version_from_source_tree(self.app_root)
+            if broken and len(lines) >= 3 and all(lines[1:3]) and broken not in lines[1:3]:
+                # Kullanıcı elle başka bir sürüm koymuş; eskisi üzerine yazılmaz.
+                self._clear_pending()
+                self._append_history({"action": "manual_repair", "ok": True, "to_version": broken})
+                return ""
+            restored = self._restore_from_backup(backup_dir)
+            self._append_history({"action": "interrupted_restored", "ok": True, "from_version": broken,
+                                  "to_version": restored, "backup_dir": str(backup_dir)})
+            return restored
+
     def has_rollback_backup(self) -> bool:
         bk = self.state.get("last_backup") or {}
         bdir = Path(str(bk.get("backup_dir") or ""))
@@ -448,9 +592,21 @@ class AppUpdateManager:
         return str(bk.get("previous_version") or "")
 
     def dismiss_version(self, version: str) -> None:
+        """Bildirimi `DEFER_HOURS` saat erteler; süre dolunca aynı sürüm yeniden gösterilir."""
         with self._lock:
             self.state["dismissed_version"] = str(version or "").strip()
+            self.state["deferred_until"] = (datetime.now(timezone.utc) + timedelta(hours=DEFER_HOURS)).isoformat()
             self._save_state()
+
+    def is_deferred(self, version: str) -> bool:
+        if not version or version != self.state.get("dismissed_version") or self.is_mandatory_restriction_active:
+            return False
+        try:
+            left = datetime.fromisoformat(str(self.state.get("deferred_until") or "")) - datetime.now(timezone.utc)
+        except (TypeError, ValueError):
+            return False
+        # Saat geri alındıysa erteleme sonsuza uzamasın.
+        return timedelta(0) < left <= timedelta(hours=DEFER_HOURS + 1)
 
     def is_check_due(
         self,
@@ -901,6 +1057,10 @@ class AppUpdateManager:
 
     def _create_app_backup(self, previous_version: str) -> Path:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        if self.backups_dir.is_dir():
+            for half in self.backups_dir.iterdir():  # yarıda kalmış yedek; üstveri en son yazılır
+                if half.is_dir() and not half.is_symlink() and not (half / "backup-meta.json").exists():
+                    shutil.rmtree(half, ignore_errors=True)
         backup_dir = self.backups_dir / f"{stamp}-v{previous_version}"
         files_dir = backup_dir / "files"
         files_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -958,20 +1118,24 @@ class AppUpdateManager:
         files_dir = backup_dir / "files"
         entries = list(meta.get("entries") or [])
         for entry in entries:
+            if entry == "yaver":
+                continue
             if entry in PROTECTED_USER_PATHS or entry not in MANAGED_APP_ENTRIES:
                 continue
             src = files_dir / entry
             dst = self.app_root / entry
             if not src.exists():
                 continue
-            if dst.is_dir():
+            if dst.is_dir() and not dst.is_symlink():
                 shutil.rmtree(dst)
-            elif dst.exists() or dst.is_symlink():
-                dst.unlink()
+            elif src.is_dir() and (dst.exists() or dst.is_symlink()):
+                dst.unlink()  # tek dosya aşağıda yerinde değişir: başlatıcı hiçbir an eksik kalmaz
             if src.is_dir():
                 shutil.copytree(src, dst, symlinks=False)
             else:
-                shutil.copy2(src, dst)
+                tmp_file = dst.with_name(f".{dst.name}.yaver-new")
+                shutil.copy2(src, tmp_file)
+                os.replace(tmp_file, dst)
         for entry in list(meta.get("absent_entries") or []):
             if entry in PROTECTED_USER_PATHS or entry not in MANAGED_APP_ENTRIES or entry in entries:
                 continue
@@ -986,7 +1150,13 @@ class AppUpdateManager:
                     shutil.rmtree(stale, ignore_errors=True)
                 elif stale.exists() or stale.is_symlink():
                     stale.unlink()
-        restored_ver =str(meta.get("previous_version") or _read_version_from_source_tree(self.app_root))
+        # Eski sürümün başlatıcısı işareti tanımaz: önce işaret kalkar, başlatıcı en son değişir.
+        self._clear_pending()
+        if "yaver" in entries and (files_dir / "yaver").is_file():
+            tmp_file = self.app_root / ".yaver.yaver-new"
+            shutil.copy2(files_dir / "yaver", tmp_file)
+            os.replace(tmp_file, self.app_root / "yaver")
+        restored_ver = _read_version_from_source_tree(self.app_root) or str(meta.get("previous_version") or "")
         self.current_version = restored_ver
         return restored_ver
 
@@ -1074,169 +1244,195 @@ class AppUpdateManager:
                 error="Güncelleme paketi adı güvenli değil; kurulum reddedildi.",
             )
 
-        with self._lock:
-            prev_ver = self.current_version
-            backup_dir: Path | None = None
-            swapped = False
-            try:
-                with tempfile.TemporaryDirectory(prefix="yaver-update-stage-") as td:
-                    os.chmod(td, 0o700)
-                    stage = Path(td)
-                    archive_path = stage / info.archive_name
-                    partial_path = stage / f"{info.archive_name}.part"
+        try:
+            with self._lock, self._exclusive() as lock_fd:
+                return self._install_locked(info, _prog, cancel_event, lock_fd)
+        except (UpdateInProgress, OSError) as exc:
+            return AppUpdateResult(ok=False, previous_version=self.current_version, error=str(exc))
 
-                    _prog(0.03, "İmzalı sürüm manifestosu yeniden doğrulanıyor…")
-                    self._reverify_release_info(info)
+    def _install_locked(self, info: AppReleaseInfo, _prog: Callable[[float, str], None],
+                        cancel_event: threading.Event | None, lock_fd: int) -> AppUpdateResult:
+        on_disk = _read_version_from_source_tree(self.app_root)
+        if on_disk and not is_newer_stable(info.available_version, on_disk):
+            return AppUpdateResult(ok=False, previous_version=self.current_version,
+                                   error=f"Diskteki sürüm ({on_disk}) zaten daha yeni ya da aynı. Yaver'i yeniden başlatın.")
+        if (self.app_root / PENDING_MARKER).exists():
+            return AppUpdateResult(ok=False, previous_version=self.current_version,
+                                   error="Önceki güncelleme yarım kaldı. Yaver'i yeniden başlatın; önceki sürüm geri yüklenecek.")
+        prev_ver = on_disk or self.current_version
+        backup_dir: Path | None = None
+        swapped = False
+        try:
+            with tempfile.TemporaryDirectory(prefix="yaver-update-stage-") as td:
+                os.chmod(td, 0o700)
+                stage = Path(td)
+                archive_path = stage / info.archive_name
+                partial_path = stage / f"{info.archive_name}.part"
 
-                    _prog(0.05, f"Sürüm {info.available_version} indiriliyor…")
+                _prog(0.03, "İmzalı sürüm manifestosu yeniden doğrulanıyor…")
+                self._reverify_release_info(info)
 
-                    def _dl_prog(done: int, total: int) -> None:
-                        ratio = (done / total) if total > 0 else 0.5
-                        _prog(0.05 + 0.35 * min(1.0, ratio), f"İndiriliyor ({done // 1024} KiB)…")
+                _prog(0.05, f"Sürüm {info.available_version} indiriliyor…")
 
-                    # Yarım indirme hiçbir zaman uygulanmaz: önce geçici .part dosyasına iner,
-                    # boyut + SHA-256 doğrulanmadan kurulum adımına geçilmez.
-                    self._download_file(
-                        info.archive_url,
-                        partial_path,
-                        max_bytes=MAX_ARCHIVE_BYTES,
-                        allow_local_test_urls=self.allow_local_test_urls,
-                        progress_cb=_dl_prog,
-                        cancel_event=cancel_event,
+                def _dl_prog(done: int, total: int) -> None:
+                    ratio = (done / total) if total > 0 else 0.5
+                    _prog(0.05 + 0.35 * min(1.0, ratio), f"İndiriliyor ({done // 1024} KiB)…")
+
+                # Yarım indirme hiçbir zaman uygulanmaz: önce geçici .part dosyasına iner,
+                # boyut + SHA-256 doğrulanmadan kurulum adımına geçilmez.
+                self._download_file(
+                    info.archive_url,
+                    partial_path,
+                    max_bytes=MAX_ARCHIVE_BYTES,
+                    allow_local_test_urls=self.allow_local_test_urls,
+                    progress_cb=_dl_prog,
+                    cancel_event=cancel_event,
+                )
+
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("Güncelleme indirme sonrasında iptal edildi.")
+
+                got_size = partial_path.stat().st_size if partial_path.is_file() else -1
+                if got_size <= 0 or (info.archive_size and got_size != int(info.archive_size)):
+                    raise ValueError(
+                        f"Güncelleme paketi eksik veya yarım indirildi ({max(got_size, 0)}/"
+                        f"{info.archive_size or '?'} bayt); mevcut sürüm değiştirilmedi."
+                    )
+                os.replace(partial_path, archive_path)
+
+                _prog(0.45, "SHA-256 bütünlük ve imza doğrulanıyor…")
+                actual_sha = sha256_file(archive_path)
+                if actual_sha.lower() != info.archive_sha256.lower():
+                    raise ValueError(
+                        f"Paket SHA-256 doğrulaması başarısız (beklenen: {info.archive_sha256[:12]}…, "
+                        f"ölçülen: {actual_sha[:12]}…)."
                     )
 
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise InterruptedError("Güncelleme indirme sonrasında iptal edildi.")
-
-                    got_size = partial_path.stat().st_size if partial_path.is_file() else -1
-                    if got_size <= 0 or (info.archive_size and got_size != int(info.archive_size)):
-                        raise ValueError(
-                            f"Güncelleme paketi eksik veya yarım indirildi ({max(got_size, 0)}/"
-                            f"{info.archive_size or '?'} bayt); mevcut sürüm değiştirilmedi."
-                        )
-                    os.replace(partial_path, archive_path)
-
-                    _prog(0.45, "SHA-256 bütünlük ve imza doğrulanıyor…")
-                    actual_sha = sha256_file(archive_path)
-                    if actual_sha.lower() != info.archive_sha256.lower():
-                        raise ValueError(
-                            f"Paket SHA-256 doğrulaması başarısız (beklenen: {info.archive_sha256[:12]}…, "
-                            f"ölçülen: {actual_sha[:12]}…)."
-                        )
-
-                    _prog(0.55, "Paket güvenli biçimde açılıyor ve doğrulanıyor…")
-                    extract_dir = stage / "extracted"
-                    extract_dir.mkdir(mode=0o700)
-                    staged_root = _safe_extract_tarball(archive_path, extract_dir)
-                    extracted_ver = _read_version_from_source_tree(staged_root)
-                    if extracted_ver != info.available_version:
-                        raise ValueError(
-                            f"Arşiv içindeki sürüm ({extracted_ver or 'yok'}) imzalı manifesto sürümüyle "
-                            f"({info.available_version}) uyuşmuyor."
-                        )
-
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise InterruptedError("Güncelleme kurulum öncesi iptal edildi.")
-
-                    _prog(0.65, "Mevcut sürüm yedekleniyor (kullanıcı verileri korunuyor)…")
-                    backup_dir = self._create_app_backup(prev_ver)
-                    self.state["last_backup"] = {
-                        "previous_version": prev_ver,
-                        "target_version": info.available_version,
-                        "backup_dir": str(backup_dir),
-                        "created_at": utc_now_iso(),
-                    }
-                    self._save_state()
-
-                    _prog(0.75, f"Yaver Linux {info.available_version} kuruluyor…")
-                    # Yedek hazır: kısmi uygulama hatasında da geri dönüş yapılabilmesi için
-                    # bayrak dosya yazımından ÖNCE kalkar.
-                    swapped = True
-                    self._apply_extracted_tree(staged_root)
-
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise InterruptedError("Güncelleme kurulum sırasında yarıda kesildi; otomatik geri dönülüyor.")
-
-                    if self.run_kur_sh and (self.app_root / "kur.sh").is_file():
-                        _prog(0.84, "kur.sh güncelleme ve bağımlılık doğrulaması çalışıyor…")
-                        env = dict(os.environ)
-                        env.setdefault("YAVER_SKIP_PIP", "0")
-                        res = subprocess.run(
-                            ["bash", str(self.app_root / "kur.sh"), "--guncelle", "--no-models", "--no-desktop", "--no-services"],
-                            cwd=str(self.app_root),
-                            env=env,
-                            capture_output=True,
-                            text=True,
-                            timeout=180,
-                            check=False,
-                        )
-                        if res.returncode != 0:
-                            raise RuntimeError(f"kur.sh güncelleme adımı başarısız oldu: {res.stderr.strip()[:260]}")
-
-                    _prog(0.92, "Kurulum sonrası bütünlük ve açılış doğrulaması yapılıyor…")
-                    if callable(self._post_install_hook):
-                        self._post_install_hook(self.app_root, info.available_version)
-                    else:
-                        self._verify_installed_import(info.available_version)
-
-                    self.current_version = info.available_version
-                    self.state["last_check"] = AppReleaseInfo(
-                        current_version=info.available_version,
-                        available_version=info.available_version,
-                        update_available=False,
-                        checked_at=utc_now_iso(),
-                    ).to_dict()
-                    self._append_history({
-                        "action": "update",
-                        "ok": True,
-                        "from_version": prev_ver,
-                        "to_version": info.available_version,
-                        "level": info.level,
-                        "backup_dir": str(backup_dir),
-                    })
-                    _prog(1.0, f"Yaver Linux {info.available_version} kuruldu. Uygulama yeniden başlatılmaya hazır.")
-                    return AppUpdateResult(
-                        ok=True,
-                        rolled_back=False,
-                        previous_version=prev_ver,
-                        new_version=info.available_version,
-                        backup_dir=str(backup_dir),
-                        restart_required=True,
-                        message_tr=(
-                            f"Yaver Linux {prev_ver} → {info.available_version} sürümüne güvenle güncellendi. "
-                            "Hesaplarınız, hafızanız ve ayarlarınız korundu. Değişikliklerin etkinleşmesi için "
-                            "yalnızca Yaver uygulaması yeniden başlatılacak (bilgisayar yeniden başlatılmaz)."
-                        ),
+                _prog(0.55, "Paket güvenli biçimde açılıyor ve doğrulanıyor…")
+                extract_dir = stage / "extracted"
+                extract_dir.mkdir(mode=0o700)
+                staged_root = _safe_extract_tarball(archive_path, extract_dir)
+                extracted_ver = _read_version_from_source_tree(staged_root)
+                if extracted_ver != info.available_version:
+                    raise ValueError(
+                        f"Arşiv içindeki sürüm ({extracted_ver or 'yok'}) imzalı manifesto sürümüyle "
+                        f"({info.available_version}) uyuşmuyor."
                     )
-            except Exception as exc:
-                rolled_back = False
-                rb_note = ""
-                if swapped and backup_dir is not None and backup_dir.is_dir():
-                    _prog(0.95, "Güncelleme başarısız oldu; önceki sürüme otomatik güvenli geri dönüş yapılıyor…")
-                    try:
-                        restored = self._restore_from_backup(backup_dir)
-                        rolled_back = True
-                        rb_note = f" Önceki sürüm ({restored}) otomatik geri yüklendi; kullanıcı verileri korundu."
-                    except Exception as rb_exc:
-                        rb_note = f" Otomatik geri alma sırasında ek hata: {rb_exc}"
+
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("Güncelleme kurulum öncesi iptal edildi.")
+
+                _prog(0.65, "Mevcut sürüm yedekleniyor (kullanıcı verileri korunuyor)…")
+                backup_dir = self._create_app_backup(prev_ver)
+                self.state["last_backup"] = {
+                    "previous_version": prev_ver,
+                    "target_version": info.available_version,
+                    "backup_dir": str(backup_dir),
+                    "created_at": utc_now_iso(),
+                }
+                self._save_state()
+
+                _prog(0.75, f"Yaver Linux {info.available_version} kuruluyor…")
+                # Yedek hazır: kısmi uygulama hatasında da geri dönüş yapılabilmesi için
+                # bayrak dosya yazımından ÖNCE, kesintiye karşı işaret yazıldıktan SONRA kalkar.
+                self._mark_pending(backup_dir, info.available_version)
+                swapped = True
+                self._apply_extracted_tree(staged_root)
+
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("Güncelleme kurulum sırasında yarıda kesildi; otomatik geri dönülüyor.")
+
+                if self.run_kur_sh and (self.app_root / "kur.sh").is_file():
+                    _prog(0.84, "kur.sh güncelleme ve bağımlılık doğrulaması çalışıyor…")
+                    env = dict(os.environ)
+                    env.setdefault("YAVER_SKIP_PIP", "0")
+                    self._run_kur_sh(env, lock_fd)
+
+                _prog(0.92, "Kurulum sonrası bütünlük ve açılış doğrulaması yapılıyor…")
+                if callable(self._post_install_hook):
+                    self._post_install_hook(self.app_root, info.available_version)
+                else:
+                    self._verify_installed_import(info.available_version)
+
+                self.current_version = info.available_version
+                self.state["last_check"] = AppReleaseInfo(
+                    current_version=info.available_version,
+                    available_version=info.available_version,
+                    update_available=False,
+                    checked_at=utc_now_iso(),
+                ).to_dict()
                 self._append_history({
-                    "action": "update_failed",
-                    "ok": False,
-                    "rolled_back": rolled_back,
+                    "action": "update",
+                    "ok": True,
                     "from_version": prev_ver,
                     "to_version": info.available_version,
-                    "error": str(exc)[:240],
+                    "level": info.level,
+                    "backup_dir": str(backup_dir),
                 })
+                self._clear_pending()  # en son: buraya kadar ölen kurulum bir sonraki açılışta geri alınır
+                _prog(1.0, f"Yaver Linux {info.available_version} kuruldu. Uygulama yeniden başlatılmaya hazır.")
                 return AppUpdateResult(
-                    ok=False,
-                    rolled_back=rolled_back,
+                    ok=True,
+                    rolled_back=False,
                     previous_version=prev_ver,
-                    new_version=prev_ver,
-                    backup_dir=str(backup_dir or ""),
-                    restart_required=False,
-                    message_tr=f"Güncelleme tamamlanamadı.{rb_note}",
-                    error=f"{exc}{rb_note}",
+                    new_version=info.available_version,
+                    backup_dir=str(backup_dir),
+                    restart_required=True,
+                    message_tr=(
+                        f"Yaver Linux {prev_ver} → {info.available_version} sürümüne güvenle güncellendi. "
+                        "Hesaplarınız, hafızanız ve ayarlarınız korundu. Değişikliklerin etkinleşmesi için "
+                        "yalnızca Yaver uygulaması yeniden başlatılacak (bilgisayar yeniden başlatılmaz)."
+                    ),
                 )
+        except Exception as exc:
+            rolled_back = False
+            rb_note = ""
+            if swapped and backup_dir is not None and backup_dir.is_dir():
+                _prog(0.95, "Güncelleme başarısız oldu; önceki sürüme otomatik güvenli geri dönüş yapılıyor…")
+                try:
+                    restored = self._restore_from_backup(backup_dir)
+                    rolled_back = True
+                    rb_note = f" Önceki sürüm ({restored}) otomatik geri yüklendi; kullanıcı verileri korundu."
+                except Exception as rb_exc:
+                    rb_note = f" Otomatik geri alma sırasında ek hata: {rb_exc}"
+            self._append_history({
+                "action": "update_failed",
+                "ok": False,
+                "rolled_back": rolled_back,
+                "from_version": prev_ver,
+                "to_version": info.available_version,
+                "error": str(exc)[:240],
+            })
+            return AppUpdateResult(
+                ok=False,
+                rolled_back=rolled_back,
+                previous_version=prev_ver,
+                new_version=prev_ver,
+                backup_dir=str(backup_dir or ""),
+                restart_required=False,
+                message_tr=f"Güncelleme tamamlanamadı.{rb_note}",
+                error=f"{exc}{rb_note}",
+            )
+
+    def _run_kur_sh(self, env: dict[str, str], lock_fd: int, timeout: float = 180) -> None:
+        # Kilit kur.sh'ye de geçer: Yaver ölse bile kur.sh bitmeden kurtarma başlamaz.
+        proc = subprocess.Popen(
+            ["bash", str(self.app_root / "kur.sh"), "--guncelle", "--no-models", "--no-desktop", "--no-services"],
+            cwd=str(self.app_root), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, pass_fds=(lock_fd,), start_new_session=True,
+        )
+        try:
+            _, err = proc.communicate(timeout=timeout)
+        except BaseException:
+            # Geri yükleme başlamadan kur.sh'nin alt süreçleri de durmuş olmalı.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+            raise
+        if proc.returncode != 0:
+            raise RuntimeError(f"kur.sh güncelleme adımı başarısız oldu: {err.strip()[:260]}")
 
     def _verify_installed_import(self, expected_version: str) -> None:
         env = dict(os.environ)
@@ -1259,44 +1455,59 @@ class AppUpdateManager:
 
     def rollback_last_update(self) -> AppUpdateResult:
         """Son uygulama güncelleme yedeğine güvenli geri dönüş yapar (çevrimdışında da çalışır)."""
-        with self._lock:
-            bk = self.state.get("last_backup") or {}
-            bdir = Path(str(bk.get("backup_dir") or ""))
-            if not bdir.is_dir() or not (bdir / "backup-meta.json").is_file():
-                return AppUpdateResult(
-                    ok=False,
-                    previous_version=self.current_version,
-                    error="Geri alınacak uygulama güncelleme yedeği bulunamadı.",
-                )
-            prev_before_rb = self.current_version
-            try:
-                restored = self._restore_from_backup(bdir)
-                self._append_history({
-                    "action": "rollback",
-                    "ok": True,
-                    "from_version": prev_before_rb,
-                    "to_version": restored,
-                    "backup_dir": str(bdir),
-                })
-                return AppUpdateResult(
-                    ok=True,
-                    rolled_back=True,
-                    previous_version=prev_before_rb,
-                    new_version=restored,
-                    backup_dir=str(bdir),
-                    restart_required=True,
-                    message_tr=(
-                        f"Yaver Linux {restored} sürümüne güvenle geri döndürüldü. "
-                        "Hesaplarınız, hafızanız, öğrenme verileriniz ve ayarlarınız korundu."
-                    ),
-                )
-            except Exception as exc:
-                return AppUpdateResult(
-                    ok=False,
-                    rolled_back=False,
-                    previous_version=prev_before_rb,
-                    error=f"Geri alma tamamlanamadı: {exc}",
-                )
+        try:
+            with self._lock, self._exclusive():
+                return self._rollback_locked()
+        except (UpdateInProgress, OSError) as exc:
+            return AppUpdateResult(ok=False, previous_version=self.current_version, error=str(exc))
+
+    def _rollback_locked(self) -> AppUpdateResult:
+        marker = self.app_root / PENDING_MARKER
+        half_done = marker.is_file()
+        if half_done:
+            # Ağaç zaten yarım: geçerli işaret ve kurtarıcı yeniden yazılmaz, işaretin gösterdiği yedeğe dönülür.
+            bdir = Path((marker.read_text(encoding="utf-8").splitlines() or [""])[0])
+        else:
+            bdir = Path(str((self.state.get("last_backup") or {}).get("backup_dir") or ""))
+        if not bdir.is_dir() or not (bdir / "backup-meta.json").is_file():
+            return AppUpdateResult(
+                ok=False,
+                previous_version=self.current_version,
+                error="Geri alınacak uygulama güncelleme yedeği bulunamadı.",
+            )
+        prev_before_rb = _read_version_from_source_tree(self.app_root) or self.current_version
+        try:
+            if not half_done:
+                self._mark_pending(bdir, _read_version_from_source_tree(bdir / "files"))
+            restored = self._restore_from_backup(bdir)
+            self._append_history({
+                "action": "rollback",
+                "ok": True,
+                "from_version": prev_before_rb,
+                "to_version": restored,
+                "backup_dir": str(bdir),
+            })
+            return AppUpdateResult(
+                ok=True,
+                rolled_back=True,
+                previous_version=prev_before_rb,
+                new_version=restored,
+                backup_dir=str(bdir),
+                restart_required=True,
+                message_tr=(
+                    f"Yaver Linux {restored} sürümüne güvenle geri döndürüldü. "
+                    "Hesaplarınız, hafızanız, öğrenme verileriniz ve ayarlarınız korundu."
+                ),
+            )
+        except Exception as exc:
+            self._append_history({"action": "rollback_failed", "ok": False, "from_version": prev_before_rb,
+                                  "error": str(exc)[:240]})
+            return AppUpdateResult(
+                ok=False,
+                rolled_back=False,
+                previous_version=prev_before_rb,
+                error=f"Geri alma tamamlanamadı: {exc}",
+            )
 
 
 def spawn_application_restart(app_root: Path, *, profile: Path | None = None, delay_seconds: float = 0.8) -> None:
@@ -1319,3 +1530,31 @@ def spawn_application_restart(app_root: Path, *, profile: Path | None = None, de
         start_new_session=True,
         close_fds=True,
     )
+
+
+def main(argv: list[str]) -> int:
+    """`yaver` başlatıcısı, yarım kalan güncellemeyi yedekteki sağlam kodla buradan geri alır."""
+    if len(argv) != 2 or argv[0] != "--recover":
+        return 2
+    root = Path(argv[1]).resolve()
+    try:
+        backup_dir = Path((root / PENDING_MARKER).read_text(encoding="utf-8").splitlines()[0])
+        restored = AppUpdateManager(app_root=root, state_dir=backup_dir.parent.parent).recover_interrupted_update()
+    except FileNotFoundError as exc:
+        if not (root / PENDING_MARKER).exists():
+            return 0
+        print(f"Yarım kalan güncelleme geri alınamadı: {exc}", file=sys.stderr)
+        return 1
+    except UpdateInProgress as exc:
+        print(exc, file=sys.stderr)
+        return 3
+    except Exception as exc:
+        print(f"Yarım kalan güncelleme geri alınamadı: {exc}", file=sys.stderr)
+        return 1
+    if restored:
+        print(f"Yarım kalan güncelleme geri alındı; Yaver Linux {restored} açılıyor.", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

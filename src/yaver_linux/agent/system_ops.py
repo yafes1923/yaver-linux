@@ -103,6 +103,7 @@ def run_safe_argv(
     timeout_s: float = 8.0,
     max_bytes: int = 65536,
     cancel_event=None,
+    language: str = "",
 ) -> dict[str, Any]:
     """Run a verified /usr/bin binary with shell=False, bounded output, cancellation, and exit verification."""
     require_normal_user()
@@ -121,6 +122,11 @@ def run_safe_argv(
         if k in os.environ
     }
     env.update(PATH="/usr/bin:/bin", LC_ALL="C.UTF-8", SYSTEMD_PAGER="", PAGER="cat")
+    if language:
+        # Only for tools that match localized metadata (AppStream); output labels stay C.
+        if not re.fullmatch(r"[a-z]{2}(_[A-Z]{2})?", language):
+            raise PolicyError("Geçersiz dil kodu.")
+        env["LANGUAGE"] = language
     started = time.monotonic()
     proc = subprocess.Popen(
         argv,

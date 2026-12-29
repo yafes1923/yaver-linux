@@ -75,7 +75,8 @@ class MinorPolishTests(unittest.TestCase):
                 self.assertEqual(c.actions.history[0]['state'], 'Reddedildi')
 
                 # 2. Create package plan 'sistemi güncelle' -> old rejected status MUST clear, history MUST remain!
-                with patch.object(c.packages.worker, 'submit', return_value=True):
+                with patch('yaver_linux.agent.app_install._package_family', return_value=('arch', 'CachyOS')), \
+                     patch.object(c.packages.worker, 'submit', return_value=True):
                     self.assertTrue(c.prepareTask('sistemi güncelle'))
                 self.assertEqual(c.actions.status, '')
                 self.assertEqual(c.actions.preview, {})

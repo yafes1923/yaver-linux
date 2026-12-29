@@ -8,6 +8,7 @@ from typing import Any, Callable
 from PySide6.QtCore import Property, QCoreApplication, QObject, QTimer, Qt, Signal, Slot
 
 from .app_updates import (
+    format_notes_tr,
     AppReleaseInfo,
     AppUpdateManager,
     AppUpdateResult,
@@ -47,11 +48,6 @@ class AppUpdateBridge(QObject):
         self._status_message = ""
         self._error_message = str(self._info.error or "")
         self._restart_required = False
-        self._dismissed = bool(
-            self._info.available_version
-            and self._info.available_version == manager.state.get("dismissed_version")
-            and not manager.is_mandatory_restriction_active
-        )
         self._cancel_event: threading.Event | None = None
         self._startup_timer = QTimer(self)
         self._startup_timer.setSingleShot(True)
@@ -90,7 +86,7 @@ class AppUpdateBridge(QObject):
             return False
         if self.mandatoryActive:
             return True
-        return not self._dismissed
+        return not self.manager.is_deferred(self._info.available_version)
 
     @Property(str, notify=changed)
     def updateLevel(self) -> str:
@@ -102,7 +98,7 @@ class AppUpdateBridge(QObject):
 
     @Property(str, notify=changed)
     def releaseNotes(self) -> str:
-        return self._info.notes_tr
+        return format_notes_tr(self._info.notes_tr)
 
     @Property(str, notify=changed)
     def releaseUrl(self) -> str:
@@ -172,6 +168,17 @@ class AppUpdateBridge(QObject):
     def history(self) -> list[dict[str, Any]]:
         return list(self.manager.state.get("history") or [])
 
+    @Property(str, notify=changed)
+    def historyText(self) -> str:
+        names = {"update": "Güncellendi", "update_failed": "Güncelleme başarısız", "rollback": "Önceki sürüme dönüldü",
+                 "rollback_failed": "Geri dönüş başarısız", "interrupted_restored": "Yarım kalan güncelleme geri alındı", "manual_repair": "Elle kurulan sürüm korundu"}
+        lines = []
+        for row in list(self.manager.state.get("history") or [])[:10]:
+            versions = " → ".join(str(v) for v in (row.get("from_version"), row.get("to_version")) if v)
+            text = f"{str(row.get('timestamp') or '')[:10]} · {names.get(row.get('action'), 'Kayıt')} · {versions}"
+            lines.append(text + (f"\n   {row['error']}" if row.get("error") else ""))
+        return "\n".join(lines)
+
     @Slot()
     def checkNow(self) -> None:
         if self._checking or self._installing:
@@ -192,10 +199,6 @@ class AppUpdateBridge(QObject):
         self._info = info
         self._error_message = str(info.error or "")
         if info.update_available and info.signature_verified:
-            self._dismissed = bool(
-                info.available_version == self.manager.state.get("dismissed_version")
-                and not info.mandatory_verified
-            )
             self._status_message = (
                 f"Yeni kararlı sürüm hazır: v{info.available_version} ({info.level_label_tr} · Ed25519 imzası doğrulandı)."
             )
@@ -213,7 +216,6 @@ class AppUpdateBridge(QObject):
     def dismissForNow(self) -> None:
         if self.mandatoryActive:
             return
-        self._dismissed = True
         if self._info.available_version:
             self.manager.dismiss_version(self._info.available_version)
         self.changed.emit()

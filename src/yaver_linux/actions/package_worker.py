@@ -291,6 +291,11 @@ def main():
                     result.setdefault('meta', {})['residuals'] = residuals
                     result['meta']['unusedDependencies'] = []
                 print(json.dumps(result,ensure_ascii=False),flush=True);continue
+            if data.get('provider')=='apt':
+                if set(data)!={'operation','package','mode','provider','scope'}:raise PackageError('Apt isteği geçersiz.')
+                from .apt_worker import transact
+                result=transact(data['operation'],data['package'],data['mode'],data['scope'])
+                print(json.dumps(result,ensure_ascii=False),flush=True);continue
             allowed_keys = {'operation', 'package', 'mode'}
             if not (set(data) == allowed_keys or (set(data) == (allowed_keys | {'packages'}) and data.get('operation') == 'remove')):
                 raise PackageError('Paket isteği geçersiz.')

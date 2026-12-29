@@ -188,16 +188,20 @@ class Item2TurkishPackageIntentAndResolutionTests(unittest.TestCase):
             try:
                 fake_qq = {"exit_code": 0, "output": "bash\nbtop\nfirefox\nripgrep\n"}
                 fake_q_miss = {"exit_code": 1, "output": ""}
-                with patch("yaver_linux.agent.system_ops.run_safe_argv", side_effect=[fake_q_miss, fake_qq]):
-                    resolved, note = ctrl._resolve_natural_package("package.remove", {"package": "btopu"})
-                self.assertEqual(resolved["package"], "btop")
-                self.assertIn("btop", note)
+                real_is_file = Path.is_file
+                fake_is_file = lambda p: True if str(p) == "/usr/bin/pacman" else real_is_file(p)
+                with patch("yaver_linux.agent.app_install._package_family", return_value=("arch", "CachyOS")), \
+                     patch.object(Path, "is_file", autospec=True, side_effect=fake_is_file):
+                    with patch("yaver_linux.agent.system_ops.run_safe_argv", side_effect=[fake_q_miss, fake_qq]):
+                        resolved, note = ctrl._resolve_natural_package("package.remove", {"package": "btopu"})
+                    self.assertEqual(resolved["package"], "btop")
+                    self.assertIn("btop", note)
 
-                # Conversational back-reference resolves from recent verified install review
-                ctrl._packages._last_review = {"operation": "install", "package": "ripgrep"}
-                with patch("yaver_linux.agent.system_ops.run_safe_argv", return_value={"exit_code": 0, "output": "ripgrep 14.1"}):
-                    resolved_ref, _ = ctrl._resolve_natural_package("package.remove", {"package": "", "_raw_ref": "şimdi onu"})
-                self.assertEqual(resolved_ref["package"], "ripgrep")
+                    # Conversational back-reference resolves from recent verified install review
+                    ctrl._packages._last_review = {"operation": "install", "package": "ripgrep"}
+                    with patch("yaver_linux.agent.system_ops.run_safe_argv", return_value={"exit_code": 0, "output": "ripgrep 14.1"}):
+                        resolved_ref, _ = ctrl._resolve_natural_package("package.remove", {"package": "", "_raw_ref": "şimdi onu"})
+                    self.assertEqual(resolved_ref["package"], "ripgrep")
             finally:
                 ctrl.close()
 

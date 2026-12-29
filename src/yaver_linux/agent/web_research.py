@@ -139,15 +139,15 @@ class WebResearchToolService:
         return present
 
     def _manual_search_order(self, flags: dict[str, Any]) -> tuple[str, ...]:
-        """Ayarlar'da elle kaydedilen sıra; yalnız etkin ve anahtarı bulunan sağlayıcılar. Otomatik modda boş."""
+        """Ayarlar'da görünen sıra (elle kaydedilen ya da otomatik); yalnız etkin ve anahtarı bulunan sağlayıcılar."""
         try:
             prefs = dict(self._preferences_getter() or {}) if callable(self._preferences_getter) else {}
         except Exception:
             return ()
         provider = effective_provider(prefs)
         # Tek sağlayıcı seçip sıra kaydetmemiş kullanıcının seçmediği sağlayıcılara geçilmez.
-        if provider in ("auto", "searxng") or not (valid_order(prefs.get("searchProviderOrder"))
-                                                   or provider in (prefs.get("searchDisabledProviders") or ())):
+        if provider == "searxng" or provider != "auto" and not (
+                valid_order(prefs.get("searchProviderOrder")) or provider in (prefs.get("searchDisabledProviders") or ())):
             return ()
         ready = {"brave": "configured", "serper": "serper_configured", "exa": "exa_configured", "tavily": "tavily_configured"}
         return tuple(p for p in available_order(prefs) if flags.get(ready[p]))
@@ -186,7 +186,8 @@ class WebResearchToolService:
             or flags["exa_configured"]
             or flags["tavily_configured"]
         )
-        # If the preferred provider's flag is stale (secret missing in KWallet), fall back cleanly
+        # Seçilen sağlayıcının anahtarı yoksa sorgu, kullanıcının seçmediği bir sağlayıcıya gönderilmez;
+        # elle kaydedilmiş sıra varsa onu _manual_search_order uygular.
         provider_ready = {
             "brave": flags["configured"],
             "serper": flags["serper_configured"],
@@ -194,10 +195,7 @@ class WebResearchToolService:
             "tavily": flags["tavily_configured"],
         }
         if provider in provider_ready and not provider_ready[provider]:
-            if any_api_cfg:
-                provider = "auto"
-            else:
-                provider = "searxng"
+            provider = "searxng"
         elif provider in disabled or (provider == "auto" and not any_api_cfg):
             provider = "searxng"
         return provider, endpoint, flags

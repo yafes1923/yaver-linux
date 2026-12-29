@@ -12,6 +12,7 @@ Capabilities:
 from __future__ import annotations
 from .paths import project_root as _yaver_root
 from .paths import is_source_checkout
+from .setup_info import COMPONENT_INFO, PRICE_DATE, SEARCH_GUIDES, distro, package_command, portal_backend
 
 from datetime import datetime
 import hashlib
@@ -47,15 +48,18 @@ STEP_TITLES = (
     "Uyumluluk",
     "Sağlayıcı",
     "Bağlantı",
+    "Arama",
     "Ses",
     "Ekran ve kontrol",
     "Muhafız",
     "Özet",
 )
 _STEP_COUNT = len(STEP_TITLES)
-_STATE_VERSION = 3
+_STATE_VERSION = 4
 # Sürüm 2 (6 adım: Sistem, Bileşenler, Yapay Zekâ, Ses, Muhafız, Doğrulama) → sürüm 3 (8 adım) karşılığı.
 _V2_STEP_MAP = (1, 1, 2, 4, 6, 7)
+# Sürüm 3 → sürüm 4: "Arama" adımı 5. sıraya girdi, sonrakiler birer kaydı.
+_SEARCH_STEP = 4
 _MAX_HISTORY = 30
 
 
@@ -250,12 +254,15 @@ class WizardStateStore:
         except (TypeError, ValueError):
             step = 0
         try:
-            old_layout = int(raw.get("version", _STATE_VERSION)) < _STATE_VERSION
+            layout = int(raw.get("version", _STATE_VERSION))
         except (TypeError, ValueError):
-            old_layout = False
+            layout = _STATE_VERSION
+        old_layout = layout < 3
 
         def _remap(idx: int) -> int:
-            return _V2_STEP_MAP[idx] if old_layout and 0 <= idx < len(_V2_STEP_MAP) else idx
+            if old_layout and 0 <= idx < len(_V2_STEP_MAP):
+                idx = _V2_STEP_MAP[idx]
+            return idx + 1 if layout < 4 and idx >= _SEARCH_STEP else idx
 
         state["currentStep"] = max(0, min(_STEP_COUNT - 1, _remap(step)))
         completed = raw.get("completedSteps")
@@ -425,7 +432,7 @@ def detect_system_hardware() -> dict[str, Any]:
     wayland_ok = str(sw.get("session") or "").casefold() == "wayland"
     kde_ok = "kde" in str(sw.get("desktop") or "").casefold()
     bwrap_ok = bool(shutil.which("bwrap"))
-    portal_ok = Path("/usr/lib/xdg-desktop-portal-kde").exists()
+    portal_ok = portal_backend() is not None
     secret_ok = bool(shutil.which("secret-tool"))
     p_ver = plasma_version()
     cores_txt = f"{cpu.get('physical_cores') or '?'} çekirdek / {cpu.get('logical_threads') or '?'} iş parçacığı"
@@ -632,9 +639,10 @@ def component_catalog(
     clamav_ok = bool(shutil.which("clamscan"))
     keys_ok = bool(shutil.which("secret-tool"))
     bwrap_ok = bool(shutil.which("bwrap"))
-    portal_ok = Path("/usr/lib/xdg-desktop-portal-kde").exists()
+    portal_ok = portal_backend() is not None
     py_ok = sys.version_info >= (3, 12) and _module("PySide6")
 
+    family = distro()[0]
     raw_items: list[dict[str, Any]] = [
         # ---- ZORUNLU (Mandatory) ----
         {
@@ -665,7 +673,7 @@ def component_catalog(
             "installable": False,
             "requiresPolkit": True,
             "actionType": "",
-            "manualCommand": "sudo pacman -S --needed libsecret",
+            "manualCommand": package_command("keys", family),
         },
         {
             "id": "sandbox",
@@ -680,7 +688,7 @@ def component_catalog(
             "installable": False,
             "requiresPolkit": True,
             "actionType": "",
-            "manualCommand": "sudo pacman -S --needed bubblewrap",
+            "manualCommand": package_command("sandbox", family),
         },
         {
             "id": "portal",
@@ -695,7 +703,7 @@ def component_catalog(
             "installable": False,
             "requiresPolkit": True,
             "actionType": "",
-            "manualCommand": "sudo pacman -S --needed xdg-desktop-portal-kde",
+            "manualCommand": package_command("portal", family),
         },
         # ---- ÖNERİLEN (Recommended) ----
         {
@@ -930,7 +938,7 @@ def component_catalog(
             "installable": False,
             "requiresPolkit": True,
             "actionType": "",
-            "manualCommand": "sudo pacman -S --needed clamav",
+            "manualCommand": package_command("clamav", family),
         },
         {
             "id": "root_helpers",
@@ -951,6 +959,7 @@ def component_catalog(
 
     for item in raw_items:
         item["manualCommand"] = install_command(item.get("manualCommand") or "")
+        item.update(COMPONENT_INFO.get(item["id"], {}))
         saved = comp_state.get(item["id"]) or {}
         rb = saved.get("rollback")
         item["rollbackAvailable"] = bool(isinstance(rb, dict) and (rb.get("createdPaths") or rb.get("backups")))
@@ -1430,6 +1439,14 @@ class SetupWizardBridge(QObject):
     @Property("QVariantList", constant=True)
     def stepTitles(self) -> list[str]:
         return list(STEP_TITLES)
+
+    @Property("QVariantList", constant=True)
+    def searchGuides(self) -> list[dict[str, str]]:
+        return [dict(g) for g in SEARCH_GUIDES]
+
+    @Property(str, constant=True)
+    def searchPriceDate(self) -> str:
+        return PRICE_DATE
 
     @Property(str, constant=True)
     def laterInstallHint(self) -> str:

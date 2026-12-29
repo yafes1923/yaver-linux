@@ -299,7 +299,7 @@ for name in (
 
 assert not warnings, f"QML warnings: {{warnings}}"
 ctrl.close()
-assert len(wiz.stepTitles) == 8
+assert len(wiz.stepTitles) == 9
 print("WIZARD_QML_ALLSTEPS_OK")
 """
         env = dict(os.environ)

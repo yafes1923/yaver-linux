@@ -2564,12 +2564,23 @@ class Controller(QObject):
         if not pkg_raw:
             return clean_params, ''
         clean_params['package'] = pkg_raw
+        from .agent.app_install import _DEBIAN_QUERY_RE, _package_family
+        family, _pretty_name = _package_family()
         from .actions.native_alpm import YAVER_HELPER_PACKAGE
-        if action == 'package.install' and pkg_raw == YAVER_HELPER_PACKAGE:
+        if family != 'debian' and action == 'package.install' and pkg_raw == YAVER_HELPER_PACKAGE:
             return clean_params, 'Yaver yardımcı paketi imzalı yerel depo üzerinden denetleniyor.'
         from .agent.system_ops import PKG_NAME_RE, run_safe_argv
         exact_ok = bool(PKG_NAME_RE.fullmatch(pkg_raw))
-        if exact_ok:
+        if exact_ok and family == 'debian':
+            from .agent.app_install import _apt_cache_policy, _dpkg_installed_version
+            if action == 'package.install':
+                iv, cv = _apt_cache_policy(pkg_raw)
+                if iv or cv:
+                    return clean_params, ''
+            else:
+                if _dpkg_installed_version(pkg_raw):
+                    return clean_params, ''
+        elif exact_ok:
             if action == 'package.install':
                 probe = run_safe_argv(['/usr/bin/pacman', '-Si', '--', pkg_raw], timeout_s=4.0)
                 if probe['exit_code'] == 0:
@@ -2580,7 +2591,7 @@ class Controller(QObject):
                     return clean_params, ''
         # Installed-package discovery for Turkish inflections without apostrophe
         # (e.g. "htopu", "firefoxu", "vlcyi", "btopu" -> match ONLY against real installed packages).
-        if action in ('package.remove', 'package.query') and Path('/usr/bin/pacman').is_file():
+        if family != 'debian' and action in ('package.remove', 'package.query') and Path('/usr/bin/pacman').is_file():
             q_all = run_safe_argv(['/usr/bin/pacman', '-Qq'], timeout_s=4.0, max_bytes=262144)
             if q_all['exit_code'] == 0 and q_all['output']:
                 installed_set = {ln.strip().lower() for ln in q_all['output'].splitlines() if ln.strip()}
@@ -2601,7 +2612,8 @@ class Controller(QObject):
                     return dict(clean_params, package=stem), f"'{pkg_raw}' → kurulu paket {stem}"
         # Only attempt safe natural-language resolution (reject shell metachars/flags)
         from .agent.app_install import QUERY_RE
-        if not QUERY_RE.fullmatch(pkg_raw) or pkg_raw.startswith('-'):
+        query_ok = bool(_DEBIAN_QUERY_RE.fullmatch(pkg_raw)) if family == 'debian' else bool(QUERY_RE.fullmatch(pkg_raw))
+        if not query_ok or pkg_raw.startswith('-'):
             return clean_params, ''
         app_svc = getattr(self, '_app_install_service', None)
         if app_svc is None:
@@ -2619,6 +2631,10 @@ class Controller(QObject):
                 resolved = res['installed_package']
                 note = f"'{pkg_raw}' → kurulu paket {resolved}"
                 return dict(clean_params, package=resolved), note
+            if inst_cands and family == 'debian' and action == 'package.remove':
+                # The name did not match a package exactly; removing a guess is never acceptable.
+                opts = '\n'.join(f"• {c['package']} ({c['version']}): {c['description']}" for c in inst_cands[:5])
+                raise PolicyError(f"'{pkg_raw}' adında kurulu bir paket yok. Bunlardan birini mi kaldırmak istiyorsun? Paket adıyla söyle:\n{opts}")
             if inst_cands:
                 resolved = inst_cands[0]['package']
                 note = f"'{pkg_raw}' → kurulu paket {resolved}"
@@ -2636,7 +2652,8 @@ class Controller(QObject):
             raise PolicyError(f"'{pkg_raw}' için birden fazla uyumlu paket adayı bulundu. Kurmak istediğin paketi belirt:\n{opts}")
         fp_note = f" Flatpak seçeneği: {', '.join(res['flatpak_matches'][:3])}." if res.get('flatpak_matches') else ''
         from .agent.app_install import PackageNotInOfficialRepos
-        raise PackageNotInOfficialRepos(f"'{pkg_raw}' için resmî {res['distro']['pretty_name']} / Arch depolarında uyumlu paket bulunamadı.{fp_note}")
+        distro_label = res['distro']['pretty_name'] if family == 'debian' else f"{res['distro']['pretty_name']} / Arch"
+        raise PackageNotInOfficialRepos(f"'{pkg_raw}' için resmî {distro_label} depolarında uyumlu paket bulunamadı.{fp_note}")
 
     def _prepare_package(self,intent):
         from .actions.catalog import parameters
@@ -2649,6 +2666,12 @@ class Controller(QObject):
         if action=='aur.install':return self._packages.prepare('install',params['package'],'aur')
         if action.startswith('flatpak.'):
             return self._packages.prepare({'flatpak.install':'install','flatpak.remove':'remove','flatpak.upgrade':'update'}[action],params.get('ref',''),'flatpak',params.get('scope','user'))
+        from .agent.app_install import _package_family
+        family, _pretty_name = _package_family()
+        if family == 'debian':
+            if hasattr(self._packages, 'set_next_direct_polkit'):
+                self._packages.set_next_direct_polkit(False)
+            return self._packages.prepare({'package.install':'install','package.remove':'remove','system.update':'update'}[action],params.get('package',''),'apt','system')
         if hasattr(self._packages, 'set_next_direct_polkit'):
             self._packages.set_next_direct_polkit(self._mode == Mode.ROOT)
         return self._packages.prepare({'package.install':'install','package.remove':'remove','system.update':'update'}[action],params.get('package',''))

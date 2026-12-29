@@ -138,7 +138,8 @@ class PlanActionFlowTests(unittest.TestCase):
                 self.assertTrue(c.prepareTask('disk kullanımını göster'))
                 self.assertTrue(bool(c.actions.preview.get('id')))
 
-                with patch.object(c.packages.worker, 'submit', return_value=True) as submit_mock:
+                with patch('yaver_linux.agent.app_install._package_family', return_value=('arch', 'CachyOS')), \
+                     patch.object(c.packages.worker, 'submit', return_value=True) as submit_mock:
                     self.assertTrue(c.prepareTask('sistemi güncelle'))
                     submit_mock.assert_called_once_with({'operation': 'update', 'package': '', 'mode': 'Sadece Öneri'}, timeout=30000)
                 # Stale action preview cleared cleanly

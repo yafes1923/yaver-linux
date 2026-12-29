@@ -1,11 +1,35 @@
 #!/usr/bin/env bash
 set -euo pipefail
-yaver_project_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+yaver_project_dir="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
 yaver_venv="${YAVER_VENV:-${JARVIS_VENV:-$yaver_project_dir/.venv}}"
 if [[ ! -x "$yaver_venv/bin/python" ]]; then
     echo "Yaver sanal ortamı bulunamadı. Kurulum: $yaver_project_dir/kur.sh" >&2
     exit 1
 fi
 export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
+# Güncelleme yarıda kesildiyse (elektrik, kapanma) yeni kod eksik olabilir: önce yedeğin yanındaki kurtarıcı geri döndürür.
+yaver_pending="$yaver_project_dir/.yaver-update-pending"
+yaver_args="$*"
+yaver_duramaz() {
+    echo "$1" >&2
+    # Arka plan servisi yeniden başladıkça bildirim yinelenmesin; pencereyi açan çağrı gösterir.
+    if [[ " $yaver_args " != *" --guardian-daemon "* && " $yaver_args " != *" --run-due-jobs "* && -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] && command -v notify-send >/dev/null; then
+        timeout 5 notify-send -u critical -a "Yaver Linux" "Yaver açılamadı" "$1" || true
+    fi
+    exit "$2"
+}
+if [[ -f "$yaver_pending" ]]; then
+    IFS= read -r yaver_backup < "$yaver_pending" || true
+    if [[ ! -f "$yaver_backup/kurtarici/yaver_linux/app_updates.py" ]]; then
+        yaver_duramaz "Güncelleme yarım kaldı ve yedeği bulunamadı. Yaver'i yeniden indirip $yaver_project_dir üzerine kurun, sonra .yaver-update-pending dosyasını silin. Kayıtlarınız duruyor." 1
+    fi
+    yaver_durum=0
+    yaver_ileti="$(PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$yaver_backup/kurtarici" \
+        "$yaver_venv/bin/python" -m yaver_linux.app_updates --recover "$yaver_project_dir" 2>&1)" || yaver_durum=$?
+    if (( yaver_durum != 0 )) || [[ -e "$yaver_pending" ]]; then
+        yaver_duramaz "${yaver_ileti:-Yarım kalan güncelleme geri alınamadı.}" "$(( yaver_durum ? yaver_durum : 1 ))"
+    fi
+    [[ -z "$yaver_ileti" ]] || echo "$yaver_ileti" >&2
+fi
 export PYTHONPATH="$yaver_project_dir/src"
 exec "$yaver_venv/bin/python" -m yaver_linux "$@"

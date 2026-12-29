@@ -110,6 +110,9 @@ class PackageService(QObject):
         if provider=='flatpak':
             from .flatpak_worker import validate
             validate(operation,package,self._mode.value,scope)
+        elif provider=='apt':
+            from .apt_worker import validate
+            validate(operation,package,self._mode.value,scope)
         elif provider=='pacman':request_valid(operation,package,self._mode.value,packages=extra_pkgs)
         elif provider=='aur':raise PolicyError('AUR kurulumu bu sürümde kapalı. PKGBUILD ve kaynak incelemesi ile izole derleme gerekir; AUR yardımcısına genel root izni verilmez.')
         else:raise PolicyError('Paket kaynağı desteklenmiyor.')
@@ -121,6 +124,7 @@ class PackageService(QObject):
         self._operation_started=time.monotonic();self._last_duration_ms=None;self._last_error='';self._last_review={}
         self._operation_name={'install':'Paket kurulumu','remove':'Paket kaldırma','update':'Sistem güncellemesi'}[operation]
         if provider=='flatpak':self._operation_name='Flatpak · '+self._operation_name
+        elif provider=='apt':self._operation_name='APT · '+self._operation_name
         if extra_pkgs:
             self._operation_name += f" · {package} (+{len(extra_pkgs)-1})"
         elif package:
@@ -134,7 +138,7 @@ class PackageService(QObject):
         data={'operation':operation,'package':package,'mode':self._mode.value}
         if extra_pkgs:
             data['packages']=extra_pkgs
-        if provider=='flatpak':data.update(provider=provider,scope=scope)
+        if provider in ('flatpak','apt'):data.update(provider=provider,scope=scope)
         if self.worker.submit(data,timeout=30000) is False:
             self._error('Paket işçisi meşgul; işlem başlatılmadı.')
         return True
@@ -201,7 +205,7 @@ class PackageService(QObject):
                 ver = meta.get('installedVersion') or ''
                 repo = meta.get('repo') or ''
                 distro = meta.get('distro') or ''
-                src_parts = [p for p in (distro, meta.get('manager') or 'pacman', f"{repo} deposu" if repo and repo != 'local' else '') if p]
+                src_parts = [p for p in (distro, meta.get('manager') or ('apt (PackageKit)' if provider == 'apt' else 'pacman'), f"{repo} deposu" if repo and repo != 'local' else '') if p]
                 src_txt = f" ({' · '.join(src_parts)})" if src_parts else ''
                 if meta.get('updateAvailable') and meta.get('targetVersion'):
                     return (
@@ -220,7 +224,7 @@ class PackageService(QObject):
         total_dl_txt = self._format_size(total_dl)
         target_row = next((r for r in changes if pkg and r.get('name') == pkg), None)
         distro = meta.get('distro') or ''
-        manager = 'Flatpak' if provider == 'flatpak' else (meta.get('manager') or 'pacman')
+        manager = 'Flatpak' if provider == 'flatpak' else ('apt (PackageKit)' if provider == 'apt' else (meta.get('manager') or 'pacman'))
         repo = (target_row.get('source') if target_row else meta.get('repo')) or ''
         src_parts = [p for p in (distro if provider != 'flatpak' else '', manager, f"{repo} deposu" if repo and repo != 'local' else '') if p]
         source_line = ' · '.join(src_parts) if src_parts else manager
@@ -354,8 +358,9 @@ class PackageService(QObject):
                 raise PolicyError('Sistem güncellemesinde doğrulanmış snapshot zorunludur.')
             if backup_override and not self._backup_failed:raise PolicyError('Yedek istisnası için önce başarısız yedek sonucunu incele.')
             if self._backup_failed and not backup_override:raise PolicyError('Yedek başarısız; devam için ayrı onay gerekli.')
-            flatpak=self._review.get('provider')=='flatpak'
-            if not flatpak:
+            provider=self._review.get('provider')
+            self_worker=provider in ('flatpak','apt')
+            if not self_worker:
                 self._trusted(self.helper);self._trusted(Path('/usr/bin/pkexec'))
                 self._check_helper_protocol()
             request={'review':self._review,'digest':self._digest,'issued':time.time(),'nonce':uuid.uuid4().hex,'backup_override':bool(backup_override)}
@@ -368,10 +373,15 @@ class PackageService(QObject):
             for key in ('HOME','LANG','DISPLAY','WAYLAND_DISPLAY','XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS','XAUTHORITY'):
                 if key in os.environ:environment.insert(key,os.environ[key])
             environment.insert('PATH','/usr/bin:/bin')
-            if flatpak:environment.insert('PYTHONPATH',str(Path(__file__).resolve().parents[2]))
+            if self_worker:environment.insert('PYTHONPATH',str(Path(__file__).resolve().parents[2]))
             self.process.setProcessEnvironment(environment)
             self._request=request
-            self.process.start(sys.executable,['-m','yaver_linux.actions.flatpak_worker']) if flatpak else self.process.start('/usr/bin/pkexec',[str(self.helper)])
+            if provider=='flatpak':
+                self.process.start(sys.executable,['-m','yaver_linux.actions.flatpak_worker'])
+            elif provider=='apt':
+                self.process.start(sys.executable,['-m','yaver_linux.actions.apt_worker'])
+            else:
+                self.process.start('/usr/bin/pkexec',[str(self.helper)])
             self._record('Hazırlanıyor',self._state)
             self._receipt_timer.start()
             self.changed.emit()
@@ -491,7 +501,7 @@ class PackageService(QObject):
             self._waiting_detached=True
             self._state='Yetkili paket süreci ve sonuç doğrulaması bekleniyor'
             self.changed.emit()
-        elif outcome and self._review.get('provider')=='flatpak':
+        elif outcome and self._review.get('provider') in ('flatpak','apt'):
             self._settle(outcome,code)
         elif outcome and outcome.get('event')=='result' and outcome.get('success') is not True:
             self._settle(outcome,code)
@@ -541,6 +551,8 @@ class PackageService(QObject):
             from .app_cleanup import execute_approved_residual_cleanup, verify_post_removal
             pkg = str(self._review.get('package') or '')
             prov = str(self._review.get('provider') or 'pacman')
+            if prov == 'apt':
+                return base_text
             residuals = self._meta.get('residuals') if isinstance(self._meta, dict) else None
             unused_deps = self._meta.get('unusedDependencies') if isinstance(self._meta, dict) else None
             extra_lines = []

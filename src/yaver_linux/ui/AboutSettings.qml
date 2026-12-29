@@ -275,6 +275,18 @@ ColumnLayout {
             }
 
             Text {
+                objectName: "aboutUpdateHistoryText"
+                visible: text.length > 0
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                textFormat: Text.PlainText
+                font.pixelSize: 11
+                color: theme.muted
+                text: backend.appUpdates && backend.appUpdates.historyText.length > 0
+                    ? "Güncelleme geçmişi\n" + backend.appUpdates.historyText : ""
+            }
+
+            Text {
                 Layout.fillWidth: true
                 wrapMode: Text.WordWrap
                 font.pixelSize: 11

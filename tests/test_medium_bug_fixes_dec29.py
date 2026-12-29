@@ -723,9 +723,25 @@ class SearchOrderTests(unittest.TestCase):
         self.ask(broker, **self.MANUAL)
         self.assertNotIn("brave", [c[0] for c in broker.calls])
 
-    def test_automatic_mode_is_unchanged(self):
+    def test_automatic_mode_follows_the_order_on_the_screen(self):
+        from yaver_linux.network.search_order import available_order
+        shown = available_order({**self.ALL, "searchRoutingMode": "auto"})
         calls, _ = self.ask(_Broker(), searchRoutingMode="auto")
-        self.assertEqual(calls, ["auto"])
+        self.assertEqual(calls, [shown[0]])
+        calls, _ = self.ask(_Broker(**{shown[0]: ValueError("kapalı"), shown[1]: []}), searchRoutingMode="auto")
+        self.assertEqual(calls, list(shown[:3]))
+
+    def test_automatic_mode_skips_disabled_providers(self):
+        calls, _ = self.ask(_Broker(), searchRoutingMode="auto", searchDisabledProviders=["exa", "serper"])
+        self.assertEqual(calls, ["tavily"])
+
+    def test_automatic_mode_without_keys_uses_the_free_server(self):
+        calls, _ = self.ask(_Broker(), searchRoutingMode="auto", **{k: False for k in self.ALL if k != "searchEndpoint"})
+        self.assertEqual(calls, ["searxng"])
+
+    def test_missing_key_of_the_single_choice_does_not_pick_another_paid_provider(self):
+        calls, _ = self.ask(_Broker(), searchRoutingMode="manual", searchProvider="exa", exaConfigured=False)
+        self.assertEqual(calls, ["searxng"])
 
     def test_single_provider_without_a_saved_order_is_unchanged(self):
         calls, _ = self.ask(_Broker(brave=ValueError("kapalı")), searchRoutingMode="manual", searchProvider="brave")

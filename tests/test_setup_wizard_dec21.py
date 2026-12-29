@@ -32,10 +32,10 @@ QML = REPO / "src/yaver_linux/ui/SetupWizard.qml"
 
 
 class StepLayoutTests(unittest.TestCase):
-    def test_eight_steps_in_required_order(self) -> None:
+    def test_nine_steps_in_required_order(self) -> None:
         self.assertEqual(
             STEP_TITLES,
-            ("Hoş geldiniz", "Uyumluluk", "Sağlayıcı", "Bağlantı", "Ses", "Ekran ve kontrol", "Muhafız", "Özet"),
+            ("Hoş geldiniz", "Uyumluluk", "Sağlayıcı", "Bağlantı", "Arama", "Ses", "Ekran ve kontrol", "Muhafız", "Özet"),
         )
         qml = QML.read_text(encoding="utf-8")
         fallback = re.search(r': \[("Hoş geldiniz".*?)\]', qml).group(1)
@@ -50,12 +50,12 @@ class StepLayoutTests(unittest.TestCase):
                 "version": 2, "status": "in_progress", "currentStep": 3, "completedSteps": [0, 1, 2],
             }), encoding="utf-8")
             state = WizardStateStore(pdir).load()
-            self.assertEqual(state["currentStep"], 4)  # eski "Ses" → yeni "Ses"
+            self.assertEqual(state["currentStep"], 5)  # eski "Ses" → yeni "Ses"
             self.assertEqual(state["completedSteps"], [0, 1, 2])
             WizardStateStore(pdir).save(state)
             again = WizardStateStore(pdir).load()
-            self.assertEqual(again["currentStep"], 4, "remap must not be applied twice")
-            self.assertEqual(again["version"], 3)
+            self.assertEqual(again["currentStep"], 5, "remap must not be applied twice")
+            self.assertEqual(again["version"], 4)
 
 
 class ProviderGuideTests(unittest.TestCase):
@@ -252,12 +252,12 @@ for _ in range(100):
 assert dialog.property("opened"), "fresh profile must open the wizard"
 for w, h in ((1420, 940), (760, 700)):
     win.setWidth(w); win.setHeight(h)
-    for i in range(8):
+    for i in range(9):
         wiz.setStep(i)
         for _ in range(5):
             app.processEvents()
         counter = win.findChild(QObject, "wizardStepCounter").property("text")
-        assert counter.startswith("Adım " + str(i + 1) + " / 8"), counter
+        assert counter.startswith("Adım " + str(i + 1) + " / 9"), counter
 for name in ("wizardWelcomeTitle",
              "wizardConnectCodex", "wizardConnectAcp", "wizardTestConnectionBtn", "wizardConnectApiBtn",
              "wizardConnectionSummary", "wizardLaterInstallHint", "wizardVoiceLaterHint", "wizardScreenSharingSwitch",

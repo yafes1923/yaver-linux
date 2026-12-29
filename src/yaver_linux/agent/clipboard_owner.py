@@ -1,4 +1,4 @@
-"""Multi-MIME Wayland clipboard owner (ext-data-control-v1), pure standard library.
+"""Multi-MIME Wayland clipboard owner (ext-data-control-v1, or wlr-data-control-v1 on older KWin), pure standard library.
 
 wl-copy serves one MIME type per selection, so restoring the owner's clipboard after a transient paste lost
 rich representations (text/html next to text/plain, an image next to its file URI, KDE password-manager hints).
@@ -21,6 +21,8 @@ import struct
 import sys
 
 _DISPLAY_ID = 1
+# Same requests and events in both; KWin before 6.4 only has the older name.
+_MANAGERS = ("ext_data_control_manager_v1", "zwlr_data_control_manager_v1")
 # X11 meta targets, plus KDE's "only fill an empty clipboard" hint (Spectacle): offered back verbatim it makes
 # Plasma cancel the restored selection at once, so it is never re-offered.
 _SKIP_TYPES = frozenset({"TARGETS", "MULTIPLE", "TIMESTAMP", "SAVE_TARGETS", "DELETE",
@@ -75,7 +77,7 @@ def _parse_str(payload: bytes, off: int = 0) -> tuple[str, int]:
     return s, off + 4 + n + ((-n) % 4)
 
 
-def serve(items: list[tuple[str, bytes]], reads_fd: int = -1) -> int:
+def serve(items: list[tuple[str, bytes]], reads_fd: int = -1, on_ready=lambda: None) -> int:
     items = [(m, d) for m, d in items if m and m not in _SKIP_TYPES]
     if not items:
         return 2
@@ -102,7 +104,8 @@ def serve(items: list[tuple[str, bytes]], reads_fd: int = -1) -> int:
                 done = True
             elif obj == _DISPLAY_ID and op == 0:
                 raise RuntimeError("Wayland protokol hatası.")
-    if "ext_data_control_manager_v1" not in globals_ or "wl_seat" not in globals_:
+    manager_name = next((m for m in _MANAGERS if m in globals_), "")
+    if not manager_name or "wl_seat" not in globals_:
         return 3
 
     def bind(iface: str, version: int) -> int:
@@ -111,7 +114,7 @@ def serve(items: list[tuple[str, bytes]], reads_fd: int = -1) -> int:
         w.send(registry, 0, struct.pack("=I", name) + _str(iface) + struct.pack("=II", version, oid))
         return oid
 
-    manager = bind("ext_data_control_manager_v1", 1)
+    manager = bind(manager_name, 1)
     seat = bind("wl_seat", 1)
     source = w.new_id()
     w.send(manager, 0, struct.pack("=I", source))  # create_data_source
@@ -123,9 +126,13 @@ def serve(items: list[tuple[str, bytes]], reads_fd: int = -1) -> int:
     device = w.new_id()
     w.send(manager, 1, struct.pack("=II", device, seat))  # get_data_device
     w.send(device, 0, struct.pack("=I", source))  # set_selection
+    ready_cb = w.new_id()
+    w.send(_DISPLAY_ID, 0, struct.pack("=I", ready_cb))  # wl_display.sync: the selection is in place once this answers
     while True:
         for obj, op, payload in w.read_events():
-            if obj == source and op == 0:  # send(mime_type, fd)
+            if obj == ready_cb and op == 0:
+                on_ready()
+            elif obj == source and op == 0:  # send(mime_type, fd)
                 mime, _ = _parse_str(payload, 0)
                 fd = w.fds.pop(0) if w.fds else -1
                 if fd >= 0:
@@ -181,12 +188,22 @@ def main() -> int:
         items = decode_payload(raw)
     except (ValueError, KeyError, struct.error):
         return 2
+    if not any(mime and mime not in _SKIP_TYPES for mime, _data in items):
+        return 2
     reads_fd = int(sys.argv[2]) if len(sys.argv) == 3 and sys.argv[1] == "--reads-fd" else -1
-    if os.fork() != 0:  # Parent returns at once (like wl-copy); the child keeps the selection.
-        return 0
+    ready_read, ready_write = os.pipe()
+    if os.fork() != 0:  # The parent returns once the child really owns the clipboard; the child keeps the selection.
+        os.close(ready_write)
+        return 0 if os.read(ready_read, 1) else 1
+    os.close(ready_read)
     os.setsid()
+
+    def on_ready() -> None:
+        os.write(ready_write, b".")
+        os.close(ready_write)
+
     try:
-        return serve(items, reads_fd)
+        return serve(items, reads_fd, on_ready)
     except (OSError, RuntimeError, ConnectionError):
         return 1
 

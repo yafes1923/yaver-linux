@@ -233,7 +233,8 @@ class RootSystemUpdateRestorationTests(unittest.TestCase):
                 self.assertTrue(ctrl._use_native_runtime())
 
                 prepared: list[tuple] = []
-                with patch.object(ctrl._packages, "prepare", side_effect=lambda op, pkg="", prov="pacman", scope="system": prepared.append((op, pkg, prov)) or True):
+                with patch("yaver_linux.agent.app_install._package_family", return_value=("arch", "CachyOS")), \
+                     patch.object(ctrl._packages, "prepare", side_effect=lambda op, pkg="", prov="pacman", scope="system": prepared.append((op, pkg, prov)) or True):
                     self.assertTrue(ctrl.sendMessage("sistemi güncelle"))
                 self.assertEqual(prepared, [("update", "", "pacman")])
 

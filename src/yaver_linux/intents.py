@@ -140,6 +140,12 @@ def network_intent(text):
         return None
     release=bool(re.search(r'\b(?:guncel|son|en yeni)\b.{0,45}\b(?:surum\w*|versiyon\w*|stabil|kararli)\b',folded))
     if release or request or news_requested(value):return ('search',value,0)
+    # "en son", "bugün", "canlı", "ne kadar" gibi sözcükler yerel isteklerde de geçer ("bugün yaptıklarımı nota yaz").
+    # Kendi belgesi, notu, diski ya da programı üzerinde bir iş isteyen cümle internete gönderilmez; model yolu gerekirse kendisi arar.
+    if (re.search(r'\b(?:belge(?:yi|ler\w*|m\w*)?|not(?:a|u|um\w*|lar\w*)|disk(?:te|im\w*|in)?|bilgisayar(?:da|im\w*)|program(?:i|ini)|uygulama(?:yi|sini))\b',folded)
+            and re.search(r'\b(?:ac|acar\s+misin|acsana|kapat\w*|bul|bulsana|goster\w*|yaz|yazsana|kaydet\w*|sil|tasi|temizle\w*|baslat\w*|kaldi)\b',folded)
+            and not re.search(r'\b(?:fiyat\w*|kac\s+(?:para|tl|lira|dolar|euro)|haber\w*|gundem\w*)\b',folded)):
+        return None
     if re.search(r'fiyat|ne kadar|kaç|canlı|güncel|kur(?:u|ları)?\b',lowered) and not re.search(r'haber|analiz|tahmin|neden',lowered):
         clean_folded=re.sub(r"[’']",'',folded)
         if (re.search(r'\b(?:(?:gr|gram(?:i|in|inin|lik)?)\s+altin(?:i|in|a|da|dan)?|altin(?:i|in)?\s+(?:gr|gram(?:i|in|inin)?))\b',clean_folded)

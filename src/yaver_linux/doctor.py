@@ -12,6 +12,7 @@ Every check uses one of five honest states:
 """
 from __future__ import annotations
 from .paths import project_root as _yaver_root
+from .setup_info import portal_backend
 
 from dataclasses import dataclass, asdict
 import importlib.util
@@ -139,9 +140,7 @@ def run_yaver_doctor(
         ))
 
     # 2. KDE Portal & Screen Sharing
-    portal_kde = shutil.which("xdg-desktop-portal-kde") or (
-        "/usr/lib/xdg-desktop-portal-kde" if Path("/usr/lib/xdg-desktop-portal-kde").is_file() else ""
-    )
+    portal_kde = shutil.which("xdg-desktop-portal-kde") or str(portal_backend() or "")
     screen_active = bool(getattr(controller, "screenActive", False)) if controller is not None else False
     screen_allowed = bool(getattr(controller, "screenSharingAllowed", True)) if controller is not None else True
     portal_dir = rt_dir / "screen-portal"

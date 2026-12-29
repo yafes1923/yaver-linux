@@ -110,6 +110,160 @@ _LOW_PRIORITY_SUFFIXES = (
 _USER_APP_SUFFIXES = ("-gtk-app", "-qt-app", "-app", "-gui", "-desktop", "-client")
 
 
+_DEBIAN_QUERY_RE = re.compile(r"^(?!-)[0-9A-Za-zÇĞİÖŞÜçğıöşü._+\- ]{1,60}$")
+
+
+def _package_family() -> tuple[str, str]:
+    """Return ('arch'|'debian'|'', pretty_name).
+
+    Uses pacman whenever /usr/bin/pacman exists or distro family is 'arch' so existing
+    Arch-mocked tests keep working on Debian hosts; uses apt only on Debian without pacman;
+    otherwise preserves legacy pacman behavior without raising new PolicyErrors.
+    """
+    from ..setup_info import distro
+    family, pretty_name = distro()
+    if Path("/usr/bin/pacman").is_file() or family == "arch":
+        return "arch", pretty_name
+    if family == "debian":
+        return "debian", pretty_name
+    return "", pretty_name
+
+
+def _parse_appstream_output(output: str) -> list[dict[str, Any]]:
+    """Parse `appstreamcli search` component blocks (supports both LC_ALL=C and LANG=tr labels)."""
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    blocks = re.split(r"\n\s*---\s*\n|\n{2,}", output or "")
+    for block in blocks:
+        pkg = ""
+        name = ""
+        summary = ""
+        for line in block.splitlines():
+            key, sep, val = line.partition(":")
+            if not sep:
+                continue
+            k = key.strip().casefold()
+            v = val.strip()
+            if not v:
+                continue
+            if k in ("package", "paket") and not pkg:
+                pkg = v.split()[0]
+            elif k in ("name", "ad") and not name:
+                name = v
+            elif k in ("summary", "özet", "ozet") and not summary:
+                summary = v
+        if pkg and pkg not in seen and PKG_NAME_RE.fullmatch(pkg):
+            seen.add(pkg)
+            desc = f"{name}: {summary}" if (name and summary) else (summary or name)
+            rows.append({
+                "repo": "apt",
+                "package": pkg,
+                "version": "",
+                "installed": False,
+                "description": desc[:180],
+                "source": "appstream",
+            })
+            if len(rows) >= 20:
+                break
+    return rows
+
+
+APT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]{1,99}$")
+_APP_FILLER_WORDS = frozenset({
+    "program", "programı", "programi", "programını", "uygulama", "uygulaması", "uygulamasi", "uygulamasını", "bir", "şu", "bana",
+})
+
+
+def _distro_family() -> tuple[str, str]:
+    return _package_family()
+
+
+def _parse_apt_search_output(output: str) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for line in output.splitlines():
+        if len(rows) >= 120:
+            break
+        pkg, sep, desc = line.partition(" - ")
+        pkg = pkg.strip()
+        if sep and pkg and PKG_NAME_RE.fullmatch(pkg):
+            rows.append({
+                "repo": "apt",
+                "package": pkg,
+                "version": "",
+                "installed": False,
+                "description": desc.strip()[:180],
+            })
+    return rows
+
+
+def _dpkg_installed_version(package: str, *, cancel_event=None) -> str:
+    res = run_safe_argv(
+        ["/usr/bin/dpkg-query", "-W", "-f=${Status}\t${Version}\n", "--", package],
+        timeout_s=4.0,
+        cancel_event=cancel_event,
+    )
+    if res["exit_code"] == 0 and res["output"].strip():
+        line = res["output"].splitlines()[0].strip()
+        status, sep, ver = line.partition("\t")
+        if sep and status.strip().lower().startswith("install ok installed"):
+            return ver.strip()
+    return ""
+
+
+def _apt_cache_policy(package: str, *, cancel_event=None) -> tuple[str, str]:
+    res = run_safe_argv(["/usr/bin/apt-cache", "policy", "--", package], timeout_s=5.0, cancel_event=cancel_event)
+    if res["exit_code"] != 0 or not res["output"].strip():
+        return "", ""
+    installed_ver = ""
+    candidate_ver = ""
+    for line in res["output"].splitlines():
+        stripped = line.strip()
+        if stripped.startswith("Installed:"):
+            val = stripped.split(":", 1)[1].strip()
+            installed_ver = "" if val in ("", "(none)") else val
+        elif stripped.startswith("Candidate:"):
+            val = stripped.split(":", 1)[1].strip()
+            candidate_ver = "" if val in ("", "(none)") else val
+    return installed_ver, candidate_ver
+
+
+def _apt_cache_show_fields(package: str, *, cancel_event=None) -> dict[str, str]:
+    res = run_safe_argv(["/usr/bin/apt-cache", "show", "--", package], timeout_s=6.0, cancel_event=cancel_event)
+    if res["exit_code"] != 0 or not res["output"].strip():
+        return {}
+    fields: dict[str, str] = {}
+    for line in res["output"].splitlines():
+        if not line.strip():
+            break
+        if ":" in line and not line[0].isspace():
+            k, v = line.split(":", 1)
+            fields[k.strip().lower()] = v.strip()
+    return fields
+
+
+def _apt_cache_rdepends(package: str, *, cancel_event=None) -> list[str]:
+    res = run_safe_argv(
+        [
+            "/usr/bin/apt-cache", "rdepends", "--installed",
+            "--no-recommends", "--no-suggests", "--no-conflicts",
+            "--no-breaks", "--no-replaces", "--no-enhances",
+            "--", package,
+        ],
+        timeout_s=5.0,
+        cancel_event=cancel_event,
+    )
+    if res["exit_code"] != 0 or not res["output"].strip():
+        return []
+    deps: list[str] = []
+    for line in res["output"].splitlines()[1:]:
+        name = line.strip().lstrip("|").strip()
+        if name and name != package and not name.lower().startswith("reverse depends") and name not in deps:
+            deps.append(name)
+            if len(deps) >= 12:
+                break
+    return deps
+
+
 def _distro_metadata() -> dict[str, str]:
     import platform
     try:
@@ -224,7 +378,9 @@ class AppInstallService:
     def resolve_package_candidates(self, query: str, *, cancel_event=None) -> dict[str, Any]:
         """Resolve natural-language application names into verified compatible distribution packages."""
         raw = _clean_natural_package_query(query)
-        if not raw or not QUERY_RE.fullmatch(raw) or raw.startswith("-"):
+        family, pretty_name = _package_family()
+        query_ok = bool(_DEBIAN_QUERY_RE.fullmatch(raw)) if family == "debian" else bool(QUERY_RE.fullmatch(raw))
+        if not raw or not query_ok or raw.startswith("-"):
             raise PolicyError("Geçersiz uygulama/paket sorgusu.")
         distro = _distro_metadata()
         tokens = [t for t in re.split(r"[\s/_]+", raw.casefold()) if t and not t.startswith("-")]
@@ -234,6 +390,11 @@ class AppInstallService:
         hyphen = "-".join(tokens)
         joined = "".join(tokens)
         direct_candidates = list(dict.fromkeys([c for c in (raw.casefold(), hyphen, joined) if PKG_NAME_RE.fullmatch(c)]))
+
+        if family == "debian":
+            return self._resolve_debian_candidates(
+                raw, tokens, direct_candidates, pretty_name, cancel_event=cancel_event
+            )
 
         # 1. Check installed exact/direct packages
         installed_pkg = ""
@@ -339,8 +500,221 @@ class AppInstallService:
             "flatpak_matches": flatpak_matches,
         }
 
+    def _resolve_debian_candidates(
+        self,
+        raw: str,
+        tokens: list[str],
+        direct_candidates: list[str],
+        pretty_name: str,
+        *,
+        cancel_event=None,
+    ) -> dict[str, Any]:
+        installed_pkg = ""
+        installed_version = ""
+        for cand in direct_candidates:
+            ver = _dpkg_installed_version(cand, cancel_event=cancel_event)
+            if ver:
+                installed_pkg, installed_version = cand, ver
+                break
+
+        def stopped() -> bool:
+            return bool(cancel_event and cancel_event.is_set())
+
+        # 1) Exact package name. 2) AppStream: real applications, Turkish names, own relevance order.
+        # 3) apt-cache substring search, only as a last resort.
+        raw_matches: list[dict[str, Any]] = []
+        from_appstream = False
+        exact_name = installed_pkg
+        for cand in direct_candidates:
+            if exact_name or stopped():
+                break
+            if APT_NAME_RE.fullmatch(cand) and any(_apt_cache_policy(cand, cancel_event=cancel_event)):
+                exact_name = cand
+        if not exact_name and not stopped() and Path("/usr/bin/appstreamcli").is_file():
+            short = " ".join(t for t in raw.split() if t.casefold() not in _APP_FILLER_WORDS)
+            for phrase in dict.fromkeys(q for q in (short, raw) if q):
+                # The first query after a metadata refresh builds the language cache (about 6 s measured).
+                ares = run_safe_argv(["/usr/bin/appstreamcli", "search", "--", phrase], timeout_s=15.0,
+                                     cancel_event=cancel_event, language="tr")
+                if ares["exit_code"] == 0:
+                    raw_matches = _parse_appstream_output(ares["output"])
+                if raw_matches or stopped():
+                    break
+            from_appstream = bool(raw_matches)
+
+        if not raw_matches and not stopped():
+            queries = [[exact_name]] if exact_name else [tokens]
+            if not exact_name and len(tokens) > 1:
+                queries += [["-".join(tokens)], ["".join(tokens)]]
+            for q_args in queries:
+                if stopped():
+                    break
+                sres = run_safe_argv(["/usr/bin/apt-cache", "search", "--", *q_args], timeout_s=6.0, cancel_event=cancel_event)
+                if sres["exit_code"] == 0:
+                    raw_matches = _parse_apt_search_output(sres["output"])
+                if raw_matches:
+                    break
+        if exact_name and not any(row["package"] == exact_name for row in raw_matches):
+            fields = _apt_cache_show_fields(exact_name, cancel_event=cancel_event)
+            raw_matches.insert(0, {
+                "repo": "apt", "package": exact_name, "version": installed_version, "installed": bool(installed_pkg),
+                "description": (fields.get("description-en") or fields.get("description") or "")[:180],
+            })
+
+        dedup: dict[str, dict[str, Any]] = {}
+        for row in raw_matches:
+            pkg = row["package"]
+            if pkg not in dedup:
+                dedup[pkg] = dict(row)
+
+        ranked: list[dict[str, Any]] = []
+        for row in dedup.values():
+            score, reason = _score_package_candidate(row, tokens, raw)
+            row["score"] = score
+            row["reason"] = "AppStream eşleşmesi" if from_appstream else reason
+            row["exact"] = row["package"].casefold() in direct_candidates
+            ranked.append(row)
+
+        if not from_appstream:  # AppStream already returns its own relevance order
+            ranked.sort(key=lambda m: (-m["score"], len(m["package"]), m["package"]))
+        top_limit = 5 if from_appstream else 8
+        top_candidates = ranked[:top_limit]
+        for row in top_candidates:
+            inst_ver = _dpkg_installed_version(row["package"], cancel_event=cancel_event)
+            if inst_ver:
+                row["installed"] = True
+                row["version"] = inst_ver
+            elif not row["version"]:
+                _iv, cand_ver = _apt_cache_policy(row["package"], cancel_event=cancel_event)
+                if cand_ver:
+                    row["version"] = cand_ver
+
+        if not installed_pkg and top_candidates and top_candidates[0].get("installed") and not (from_appstream and len(top_candidates) > 1):
+            installed_pkg = top_candidates[0]["package"]
+            installed_version = top_candidates[0].get("version", "")
+
+        if from_appstream and len(top_candidates) > 1:
+            recommended = None
+            ambiguous = True
+        else:
+            recommended = top_candidates[0] if top_candidates and (from_appstream or top_candidates[0]["score"] >= 35) else None
+            ambiguous = False
+            if len(top_candidates) >= 2 and recommended is not None:
+                top, second = top_candidates[0], top_candidates[1]
+                if not top["exact"] and (top["score"] - second["score"]) < 10 and second["score"] >= 50:
+                    ambiguous = True
+            # A substring hit, or a lone hit whose name does not match, is a guess: never a silent choice.
+            if recommended is not None and not recommended["exact"]:
+                title = f'{recommended["package"]} {recommended.get("description", "").partition(":")[0]}'.casefold()
+                named = recommended["package"] in tokens or (from_appstream and any(t in title for t in tokens))
+                if not named:
+                    recommended, ambiguous = None, True
+
+        flatpak_installed = Path("/usr/bin/flatpak").is_file()
+        flatpak_matches: list[str] = []
+        if flatpak_installed and not (cancel_event and cancel_event.is_set()):
+            try:
+                fres = run_safe_argv(
+                    ["/usr/bin/flatpak", "search", "--columns=application,name,version", raw],
+                    timeout_s=5.0,
+                    cancel_event=cancel_event,
+                )
+                if fres["exit_code"] == 0:
+                    for ln in fres["output"].splitlines()[:5]:
+                        if "\t" in ln and "." in ln.split("\t")[0]:
+                            flatpak_matches.append(ln.strip())
+            except Exception:
+                pass
+
+        return {
+            "ok": True,
+            "query": raw,
+            "tokens": tokens,
+            "distro": {"id": "debian", "id_like": "", "pretty_name": pretty_name},
+            "package_manager": "apt",
+            "already_installed": bool(installed_pkg),
+            "installed_package": installed_pkg,
+            "installed_version": installed_version,
+            "recommended": recommended,
+            "ambiguous": ambiguous,
+            "candidates": top_candidates,
+            "flatpak_installed": flatpak_installed,
+            "flatpak_matches": flatpak_matches,
+        }
+
     def discover_sources(self, query: str, *, cancel_event=None) -> dict[str, Any]:
         """Check whether an app is installed and discover trusted official repo / Flatpak / AUR options."""
+        family, pretty_name = _package_family()
+        if family == "debian":
+            resolved_info = self.resolve_package_candidates(query, cancel_event=cancel_event)
+            raw = resolved_info["query"]
+            tokens = resolved_info["tokens"]
+            token = resolved_info["installed_package"] or (resolved_info["recommended"]["package"] if resolved_info["recommended"] else "-".join(tokens))
+            installed_pkg_version = resolved_info["installed_version"]
+            binary_path = shutil.which(token) or (shutil.which(tokens[0]) if len(tokens) == 1 else "") or ""
+            desktop_match = ""
+            if self.desktop_service is not None:
+                try:
+                    resolved = self.desktop_service.resolve_app(raw)
+                    if resolved:
+                        desktop_match = f"{resolved.get('name', '')} ({resolved.get('desktop_id', '')})"
+                except Exception:
+                    pass
+            already_installed = bool(installed_pkg_version or binary_path or desktop_match)
+            official_matches = resolved_info["candidates"]
+            flatpak_installed = resolved_info["flatpak_installed"]
+            flatpak_matches = resolved_info["flatpak_matches"]
+            top_rec = resolved_info["recommended"]
+            if already_installed:
+                recommended = "already_installed"
+            elif top_rec:
+                recommended = f"official_apt:{top_rec['package']}"
+            elif flatpak_matches:
+                recommended = f"flatpak:{flatpak_matches[0].split()[0]}"
+            else:
+                recommended = "not_in_official_repos"
+
+            summary_lines = [f"Uygulama/paket kaynak incelemesi: '{raw}' ({pretty_name} · apt)"]
+            if already_installed:
+                summary_lines.append(
+                    "• Kurulu durumu: ZATEN KURULU"
+                    + (f" (apt: {token} {installed_pkg_version})" if installed_pkg_version else "")
+                    + (f" · İkili: {binary_path}" if binary_path else "")
+                    + (f" · Masaüstü: {desktop_match}" if desktop_match else "")
+                )
+            else:
+                summary_lines.append("• Kurulu durumu: Sistemde kurulu değil.")
+            if official_matches:
+                summary_lines.append(f"• Resmî {pretty_name} depoları ({len(official_matches)} uyumlu aday):")
+                for m in official_matches[:5]:
+                    tag = " [kurulu]" if m["installed"] else ""
+                    rec_tag = " [önerilen]" if top_rec and m["package"] == top_rec["package"] else ""
+                    ver_txt = f" ({m['version']})" if m.get("version") else ""
+                    summary_lines.append(f"  - apt/{m['package']}{ver_txt}{tag}{rec_tag}: {m['description']}")
+            else:
+                summary_lines.append(f"• Resmî {pretty_name} depolarında doğrudan eşleşme bulunamadı.")
+            if flatpak_installed:
+                summary_lines.append(f"• Flatpak: {', '.join(flatpak_matches[:3]) if flatpak_matches else 'Eşleşme yok.'}")
+            else:
+                summary_lines.append("• Flatpak: Sistemde kurulu değil.")
+            return {
+                "ok": True,
+                "verified": True,
+                "query": raw,
+                "distro": pretty_name,
+                "already_installed": already_installed,
+                "installed_package": resolved_info["installed_package"],
+                "installed_version": installed_pkg_version,
+                "binary_path": binary_path,
+                "desktop_match": desktop_match,
+                "official_matches": official_matches[:8],
+                "recommended_package": top_rec["package"] if top_rec else "",
+                "ambiguous": resolved_info["ambiguous"],
+                "flatpak_installed": flatpak_installed,
+                "flatpak_matches": flatpak_matches,
+                "recommended_source": recommended,
+                "summary": "\n".join(summary_lines),
+            }
         from ..actions.native_alpm import YAVER_HELPER_PACKAGE, YAVER_HELPER_REPO, PackageError, check_helper_repository
         if _clean_natural_package_query(query).casefold() == YAVER_HELPER_PACKAGE:
             try:
@@ -437,7 +811,17 @@ class AppInstallService:
         }
 
     def prepare_secure_install(self, package: str, *, mode_value: str = "Root", cancel_event=None, wait_for_result=False, preview_only=False) -> dict[str, Any]:
-        """Resolve natural-language app names if needed, prepare a real libalpm install preview, and STOP at Polkit/user approval."""
+        """Resolve natural-language app names if needed, prepare a real libalpm/apt install preview, and STOP at Polkit/user approval."""
+        family, pretty_name = _package_family()
+        if family == "debian":
+            return self._prepare_debian_install(
+                package,
+                pretty_name,
+                mode_value=mode_value,
+                cancel_event=cancel_event,
+                wait_for_result=wait_for_result,
+                preview_only=preview_only,
+            )
         raw_input = str(package or "").strip()
         clean = _clean_natural_package_query(raw_input).casefold()
         from ..actions.native_alpm import YAVER_HELPER_PACKAGE
@@ -600,7 +984,149 @@ class AppInstallService:
             ),
         }
 
-    def _wait_for_install(self, package, cancel_event, *, direct_polkit: bool = False):
+    def _prepare_debian_install(
+        self,
+        package: str,
+        pretty_name: str,
+        *,
+        mode_value: str = "Root",
+        cancel_event=None,
+        wait_for_result: bool = False,
+        preview_only: bool = False,
+    ) -> dict[str, Any]:
+        from ..actions.apt_worker import PKG_NAME_RE as APT_PKG_RE
+
+        raw_input = str(package or "").strip()
+        clean = _clean_natural_package_query(raw_input).casefold()
+        resolved_from = ""
+        alternatives: list[dict[str, Any]] = []
+
+        needs_resolve = not APT_PKG_RE.fullmatch(clean)
+        if not needs_resolve:
+            inst_v, cand_v = _apt_cache_policy(clean, cancel_event=cancel_event)
+            if not inst_v and not cand_v:
+                needs_resolve = True
+
+        if needs_resolve:
+            res = self.resolve_package_candidates(raw_input, cancel_event=cancel_event)
+            rec = res.get("recommended")
+            cands = res.get("candidates") or []
+            if res.get("already_installed") and res.get("installed_package"):
+                clean = res["installed_package"]
+                resolved_from = raw_input
+            elif rec and not res.get("ambiguous"):
+                clean = rec["package"]
+                resolved_from = raw_input
+                alternatives = [c for c in cands[1:4] if c["package"] != clean]
+            elif cands:
+                opts = "\n".join(
+                    f"• apt/{c['package']} ({c.get('version', '')}): {c['description']}" for c in cands[:5]
+                )
+                return {
+                    "ok": False,
+                    "verified": True,
+                    "already_installed": False,
+                    "executed": False,
+                    "authorization_required": False,
+                    "ambiguous": True,
+                    "query": raw_input,
+                    "candidates": cands[:5],
+                    "error": f"'{raw_input}' için birden fazla uyumlu paket adayı bulundu; hangisinin kurulacağını seçmelisin.",
+                    "summary": f"'{raw_input}' için uyumlu depo paketleri bulundu:\n{opts}",
+                }
+            elif not APT_PKG_RE.fullmatch(clean):
+                fp_note = f" Flatpak alternatifi: {', '.join(res['flatpak_matches'][:3])}." if res.get("flatpak_matches") else ""
+                return {
+                    "ok": False,
+                    "verified": True,
+                    "already_installed": False,
+                    "executed": False,
+                    "authorization_required": False,
+                    "query": raw_input,
+                    "error": f"'{raw_input}' için resmî {pretty_name} depolarında uyumlu paket bulunamadı.{fp_note}",
+                    "summary": f"'{raw_input}' resmî depolarda bulunamadı; güvenli kurulum planı hazırlanamadı.{fp_note}",
+                }
+
+        if not APT_PKG_RE.fullmatch(clean):
+            raise PolicyError("Geçersiz paket adı.")
+
+        normalized_mode = "Sadece Öneri" if str(mode_value).strip().lower() in ("advice", "sadece öneri") else "Root"
+        installed_ver = _dpkg_installed_version(clean, cancel_event=cancel_event)
+        if installed_ver:
+            return {
+                "ok": True,
+                "verified": True,
+                "already_installed": True,
+                "executed": False,
+                "authorization_required": False,
+                "package": clean,
+                "resolved_from": resolved_from,
+                "installed_version": installed_ver,
+                "summary": f"'{clean}' paketi zaten kurulu ({installed_ver}); yeniden kurulum gerekmiyor.",
+            }
+
+        fields = _apt_cache_show_fields(clean, cancel_event=cancel_event)
+        if not fields:
+            return {
+                "ok": False,
+                "verified": True,
+                "already_installed": False,
+                "executed": False,
+                "authorization_required": False,
+                "package": clean,
+                "error": f"'{clean}' paketi resmî {pretty_name} depolarında bulunamadı.",
+                "summary": f"'{clean}' resmî depolarda bulunamadı; güvenli kurulum planı hazırlanamadı.",
+            }
+        ver = fields.get("version", "")
+        dl = fields.get("size", "")
+        inst_sz = fields.get("installed-size", "")
+        deps = fields.get("depends", "")
+
+        if wait_for_result and not preview_only and self.package_service is not None and callable(self.gui_invoke):
+            res_wait = self._wait_for_install(clean, cancel_event, provider="apt", scope="system", direct_polkit=False)
+            if resolved_from:
+                res_wait["resolved_from"] = resolved_from
+            return res_wait
+
+        if self.package_service is not None and callable(self.gui_invoke) and not preview_only:
+            try:
+                self.gui_invoke(lambda: self.package_service.prepare("install", clean, "apt", "system", direct_polkit=False))
+            except Exception:
+                pass
+
+        resolved_line = f"• Doğal dil çözümlemesi: '{resolved_from}' → apt/{clean}\n" if resolved_from and resolved_from.casefold() != clean else ""
+        alt_line = (
+            "• Diğer uyumlu paketler: " + ", ".join(f"apt/{a['package']}" for a in alternatives) + "\n"
+            if alternatives
+            else ""
+        )
+        return {
+            "ok": True,
+            "verified": True,
+            "already_installed": False,
+            "executed": False,
+            "authorization_required": True,
+            "awaiting_approval": not preview_only,
+            "package": clean,
+            "resolved_from": resolved_from,
+            "alternatives": [a["package"] for a in alternatives],
+            "repo": "apt",
+            "version": ver,
+            "download_size": dl,
+            "installed_size": inst_sz,
+            "depends_on": deps[:300],
+            "summary": (
+                f"Güvenli paket kurulum önizlemesi hazırlandı — KURULUM HENÜZ UYGULANMADI (kullanıcı + Polkit onayı gerekli):\n"
+                f"{resolved_line}"
+                f"• Paket: apt/{clean} ({ver})\n"
+                f"• İndirme / Kurulum boyutu: {dl or '?'} / {inst_sz or '?'}\n"
+                f"• Bağımlılıklar: {deps[:200] or 'Yok'}\n"
+                f"{alt_line}"
+                f"• Güvenlik sınırı: Gerçek kurulum yalnızca Root modunda uygulanır. İşlem kartından onayladığında sistemin Polkit yetkilendirmesi açılır; şifren Yaver'e girmez."
+            ),
+        }
+
+    def _wait_for_install(self, package, cancel_event, *, direct_polkit: bool = False, provider: str = "pacman", scope: str = "system"):
         service = self.package_service
         done = threading.Event()
         operation = {}
@@ -616,10 +1142,11 @@ class AppInstallService:
                 return False
             service.operationChanged.connect(receive)
             try:
+                use_direct = bool(direct_polkit and provider == "pacman")
                 started_ok = (
-                    service.prepare("install", package, "pacman", direct_polkit=True)
-                    if direct_polkit
-                    else service.prepare("install", package, "pacman")
+                    service.prepare("install", package, provider, scope, direct_polkit=True)
+                    if use_direct
+                    else service.prepare("install", package, provider, scope)
                 )
                 if started_ok:
                     operation["id"] = service._operation_id
@@ -792,12 +1319,16 @@ class AppInstallService:
             cv = self.controlled_verifier(clean, app_name=app_name)
             if isinstance(cv, dict):
                 return cv
-        qres = run_safe_argv(["/usr/bin/pacman", "-Q", "--", clean], timeout_s=4.0, cancel_event=cancel_event)
+        family, _pretty_name = _package_family()
         installed_ver = ""
-        if qres["exit_code"] == 0 and qres["output"].strip():
-            parts = qres["output"].strip().split(None, 1)
-            if len(parts) == 2:
-                installed_ver = parts[1]
+        if family == "debian":
+            installed_ver = _dpkg_installed_version(clean, cancel_event=cancel_event)
+        else:
+            qres = run_safe_argv(["/usr/bin/pacman", "-Q", "--", clean], timeout_s=4.0, cancel_event=cancel_event)
+            if qres["exit_code"] == 0 and qres["output"].strip():
+                parts = qres["output"].strip().split(None, 1)
+                if len(parts) == 2:
+                    installed_ver = parts[1]
         bin_name = (app_name or clean).strip().split()[0]
         bin_path = shutil.which(bin_name) or shutil.which(clean) or ""
         if not (installed_ver or bin_path):
@@ -1211,6 +1742,9 @@ class AppInstallService:
         if not clean or len(clean) > 80:
             raise PolicyError("Geçersiz uygulama veya paket adı.")
         normalized_mode = "Sadece Öneri" if str(mode_value).strip().lower() in ("advice", "sadece öneri") else "Root"
+        family, pretty_name = _package_family()
+        if family == "debian":
+            return self._prepare_debian_uninstall(raw_input, clean, pretty_name, normalized_mode, cancel_event=cancel_event)
 
         # 1. Resolve installed target across pacman, .desktop -> pacman -Qo, and Flatpak (no hardcoded apps)
         provider = ""
@@ -1379,6 +1913,95 @@ class AppInstallService:
                 f"{unused_note}"
                 f"{residual_note}"
                 f"• Korunan veriler: {residuals.get('protected_note', '')}\n"
+                f"• Güvenlik sınırı: {mode_note}"
+            ),
+        }
+
+    def _prepare_debian_uninstall(
+        self,
+        raw_input: str,
+        clean: str,
+        pretty_name: str,
+        normalized_mode: str,
+        *,
+        cancel_event=None,
+    ) -> dict[str, Any]:
+        from ..actions.apt_worker import PKG_NAME_RE as APT_PKG_RE, _is_protected_package
+
+        target_id = ""
+        installed_ver = ""
+        if APT_PKG_RE.fullmatch(clean):
+            installed_ver = _dpkg_installed_version(clean, cancel_event=cancel_event)
+            if installed_ver:
+                target_id = clean
+        if not target_id:
+            try:
+                res = self.resolve_package_candidates(raw_input, cancel_event=cancel_event)
+                if res.get("already_installed") and res.get("installed_package"):
+                    target_id = str(res["installed_package"])
+                    installed_ver = str(res.get("installed_version") or "")
+            except Exception:
+                pass
+        if not target_id:
+            return {
+                "ok": False,
+                "verified": True,
+                "executed": False,
+                "authorization_required": False,
+                "query": raw_input,
+                "error": f"'{raw_input}' için sistemde kurulu uyumlu bir apt paketi bulunamadı.",
+                "summary": f"'{raw_input}' sistemde kurulu görünmüyor; kaldırma planı hazırlanmadı.",
+            }
+        if _is_protected_package(target_id):
+            msg = f"Koruma altındaki sistem paketi ({target_id}) kaldırılamaz."
+            return {
+                "ok": False,
+                "verified": True,
+                "executed": False,
+                "authorization_required": False,
+                "provider": "apt",
+                "package": target_id,
+                "error": msg,
+                "summary": msg,
+            }
+        required_by = _apt_cache_rdepends(target_id, cancel_event=cancel_event)
+        ui_card_opened = False
+        if normalized_mode == "Root" and self.package_service is not None and callable(self.gui_invoke):
+            try:
+                self.gui_invoke(lambda: self.package_service.prepare("remove", target_id, "apt", "system", direct_polkit=False))
+                ui_card_opened = True
+            except Exception:
+                ui_card_opened = False
+        dep_note = (
+            f"• Bağımlı paket uyarısı: {', '.join(required_by[:8])} bu pakete bağımlı.\n"
+            if required_by else "• Bağımlı paket: Bilinen zorunlu ters bağımlılık yok.\n"
+        )
+        mode_note = (
+            "Sadece Öneri modunda kaldırma yürütülmez; önizleme yalnızca salt okunur bilgi sunar."
+            if normalized_mode == "Sadece Öneri"
+            else (
+                "Kaldırma önizleme kartı açıldı; açık onay ve sistem Polkit yetkilendirmesi olmadan hiçbir paket silinmez."
+                if ui_card_opened
+                else "Kaldırma önizlemesi hazırlandı; açık kullanıcı onayı ve Polkit olmadan paket kaldırılmaz."
+            )
+        )
+        return {
+            "ok": True,
+            "verified": True,
+            "executed": False,
+            "authorization_required": normalized_mode == "Root",
+            "awaiting_approval": normalized_mode == "Root",
+            "ui_approval_card_opened": ui_card_opened,
+            "provider": "apt",
+            "scope": "system",
+            "package": target_id,
+            "packages": [target_id],
+            "installed_version": installed_ver,
+            "required_by": required_by,
+            "summary": (
+                f"Kaldırma önizlemesi hazırlandı — KALDIRMA HENÜZ UYGULANMADI ({pretty_name} · apt):\n"
+                f"• Hedef: apt/{target_id}" + (f" ({installed_ver})" if installed_ver else "") + " · kapsam: system\n"
+                f"{dep_note}"
                 f"• Güvenlik sınırı: {mode_note}"
             ),
         }
