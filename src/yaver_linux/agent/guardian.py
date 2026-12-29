@@ -24,6 +24,7 @@ import copy
 import hashlib
 import stat
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -40,7 +41,7 @@ from zoneinfo import ZoneInfo
 
 import psutil
 
-from .automation import send_kde_notification
+from .automation import finite_number, send_kde_notification
 from .contracts import CapabilitySpec, RiskLevel
 
 TZ_ISTANBUL = ZoneInfo("Europe/Istanbul")
@@ -70,6 +71,38 @@ DEFAULT_GUARDIAN_THRESHOLDS: dict[str, float] = {
     "cooldown_noncritical_s": 900.0,
     "cooldown_critical_s": 300.0,
 }
+
+def threshold_range(key: str) -> tuple[float, float]:
+    """Uyarının gerçekten çıkabileceği aralık; dışındaki değer uyarıyı susturur ya da sürekli çaldırır."""
+    if key == "thermal_trend_delta_c":
+        return 1.0, 100.0
+    if key.endswith("_c"):
+        return 30.0, 120.0
+    if "_pct" in key:
+        return 1.0, 99.0
+    if key.startswith("psi_"):
+        return 0.1, 100.0
+    if key.endswith("_ms"):
+        return 1.0, 10000.0
+    if key.endswith("_mib"):
+        return 1.0, 1048576.0
+    return 0.0, 604800.0
+
+
+THRESHOLD_LABELS_TR = {
+    "cpu_temp_warn_c": "İşlemci uyarı sıcaklığı", "cpu_temp_crit_c": "İşlemci kritik sıcaklığı",
+    "gpu_edge_warn_c": "GPU uyarı sıcaklığı", "gpu_edge_crit_c": "GPU kritik sıcaklığı",
+    "disk_used_pct_warn": "Disk doluluk uyarısı", "disk_used_pct_crit": "Disk doluluk kritik sınırı",
+    "ram_avail_pct_warn": "En az boş RAM uyarısı", "ram_avail_pct_crit": "En az boş RAM kritik sınırı",
+    "nvme_temp_warn_c": "NVMe uyarı sıcaklığı", "nvme_temp_crit_c": "NVMe kritik sıcaklığı",
+}
+
+
+def valid_threshold(key: str, value: Any) -> float | None:
+    number = finite_number(value)
+    low, high = threshold_range(key)
+    return number if number is not None and low <= number <= high else None
+
 
 # Finding lifecycle (2026-12-05): each rule is one tracked issue (active -> resolved, or
 # acknowledged by the owner) instead of a new row per scan.
@@ -2923,6 +2956,7 @@ class GuardianService:
     ) -> None:
         self.runtime_dir = Path(runtime_dir)
         self.db_path = self.runtime_dir / "tasks.sqlite3"
+        self._invalid_thresholds: set[str] = set()
         self.cursor_path = self.runtime_dir / "guardian.cursor"
         self.advisory_cache = self.runtime_dir / "arch_advisories_cache.json"
         self._on_alert = on_alert
@@ -3313,6 +3347,7 @@ class GuardianService:
                 "custom_rules": [],
             }
             seen_keys: set[str] = set()
+            invalid_thresholds: set[str] = set()
             with self._connect() as conn:
                 for row in conn.execute("SELECT key, value_json FROM guardian_config").fetchall():
                     key = str(row["key"])
@@ -3322,7 +3357,10 @@ class GuardianService:
                     except Exception:
                         continue
                     if key == "thresholds" and isinstance(val, dict):
-                        cfg["thresholds"].update({k: float(v) for k, v in val.items() if k in DEFAULT_GUARDIAN_THRESHOLDS})
+                        # Eski sürümün kaydettiği geçersiz eşik (NaN, -5, 99999) uyarıyı susturmasın: varsayılan kalır.
+                        checked = {k: valid_threshold(k, v) for k, v in val.items() if k in DEFAULT_GUARDIAN_THRESHOLDS}
+                        cfg["thresholds"].update({k: v for k, v in checked.items() if v is not None})
+                        invalid_thresholds = {k for k, v in checked.items() if v is None}
                     elif key == "custom_rules" and isinstance(val, list):
                         cfg["custom_rules"] = val
                     elif key == "custom_thresholds" and isinstance(val, list):
@@ -3337,6 +3375,8 @@ class GuardianService:
                         )
                     else:
                         cfg[key] = val
+            cfg["custom_thresholds"] = [k for k in cfg["custom_thresholds"] if k not in invalid_thresholds]
+            self._invalid_thresholds = invalid_thresholds
             # Preserve existing owner preference on upgrade: if `realtime_enabled` was previously saved
             # before `antivirus_realtime_enabled` existed, inherit that existing preference; fresh installs stay False.
             if "antivirus_realtime_enabled" not in seen_keys and "realtime_enabled" in seen_keys:
@@ -3344,6 +3384,29 @@ class GuardianService:
             self._config_cache = cfg
             self._config_cache_sig = self._db_file_sig()
             return json.loads(json.dumps(cfg))
+
+    def config_warnings(self) -> list[str]:
+        """Eski sürümün kaydettiği geçersiz eşikler; kullanıcı uyarının neden değiştiğini bilsin."""
+        try:
+            cfg = self.get_config()
+        except sqlite3.Error:
+            return []
+        out = [f"Muhafız: {THRESHOLD_LABELS_TR.get(k, k)} için kayıtlı değer geçersizdi, varsayılan "
+               f"{DEFAULT_GUARDIAN_THRESHOLDS[k]:g} kullanılıyor." for k in sorted(self._invalid_thresholds)]
+        out += [f"Muhafız: «{r.get('title') or 'adsız'}» kuralının eşiği geçersiz olduğu için kural çalışmıyor; "
+                "kuralı düzenleyin ya da silip yeniden ekleyin."
+                for r in cfg["custom_rules"] if isinstance(r, dict) and r.get("enabled", True)
+                and (finite_number(r.get("threshold", 0.0)) is None
+                     or (r.get("recovery_threshold") is not None and finite_number(r["recovery_threshold"]) is None))]
+        return out
+
+    def heal_thresholds(self) -> None:
+        """Bildirilen geçersiz eşiğin yerine varsayılanı kaydeder; aynı uyarı her açılışta yinelenmesin."""
+        if self._invalid_thresholds:
+            try:
+                self.update_config({"thresholds": {}})
+            except sqlite3.Error:
+                pass
 
     def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
         cur = self.get_config()
@@ -3385,7 +3448,11 @@ class GuardianService:
             custom_set = set(cur.get("custom_thresholds") or [])
             for k, v in patch["thresholds"].items():
                 if k in DEFAULT_GUARDIAN_THRESHOLDS:
-                    cur["thresholds"][k] = float(v)
+                    checked = valid_threshold(k, v)
+                    if checked is None:
+                        low, high = threshold_range(k)
+                        raise ValueError(f"{THRESHOLD_LABELS_TR.get(k, k)} {low:g} ile {high:g} arasında bir sayı olmalı.")
+                    cur["thresholds"][k] = checked
                     custom_set.add(k)
             cur["custom_thresholds"] = sorted(custom_set)
             changed_keys.extend(["thresholds", "custom_thresholds"])
@@ -3470,7 +3537,10 @@ class GuardianService:
         else:
             samp_s = max(10, min(3600, int(sample_interval_seconds)))
         cd_s = max(30, min(86400, int(cooldown_seconds or 600)))
-        rec_thr = float(recovery_threshold) if recovery_threshold is not None else None
+        limit = finite_number(threshold)
+        rec_thr = finite_number(recovery_threshold) if recovery_threshold is not None else None
+        if limit is None or (recovery_threshold is not None and rec_thr is None):
+            raise ValueError("Kural eşiği bir sayı olmalı.")
         cur = self.get_config()
         rules = list(cur.get("custom_rules") or [])
         rule = {
@@ -3480,7 +3550,7 @@ class GuardianService:
             "metric_label_tr": valid_metrics[m_key][0],
             "unit": valid_metrics[m_key][1],
             "op": clean_op,
-            "threshold": float(threshold),
+            "threshold": limit,
             "sustained_seconds": sust_s,
             "sample_interval_seconds": samp_s,
             "recovery_threshold": rec_thr,
@@ -3544,7 +3614,9 @@ class GuardianService:
             if obs is None or not rid:
                 continue
             obs_f = float(obs)
-            thr_val = float(rule.get("threshold", 0.0))
+            thr_val = finite_number(rule.get("threshold", 0.0))
+            if thr_val is None:
+                continue  # config_warnings() kullanıcıya bildirir; tek bozuk kural öbürlerini durdurmasın
             op = str(rule.get("op") or ">=")
             sust_s = max(0, int(rule.get("sustained_seconds") or 0))
             cd_s = max(30, int(rule.get("cooldown_seconds") or 600))
@@ -3730,10 +3802,14 @@ class GuardianService:
                     return False
                 rule["title"] = title
             if "threshold" in changes:
-                rule["threshold"] = float(changes["threshold"])
+                rule["threshold"] = finite_number(changes["threshold"])
+                if rule["threshold"] is None:
+                    return False
             if "recovery_threshold" in changes:
                 rv = changes["recovery_threshold"]
-                rule["recovery_threshold"] = None if rv in (None, "") else float(rv)
+                rule["recovery_threshold"] = None if rv in (None, "") else finite_number(rv)
+                if rv not in (None, "") and rule["recovery_threshold"] is None:
+                    return False
             if "sustained_seconds" in changes:
                 rule["sustained_seconds"] = max(0, min(86400, int(changes["sustained_seconds"])))
             if "sample_interval_seconds" in changes:
@@ -9635,6 +9711,8 @@ class GuardianService:
             # Updating thresholds via natural language implicitly enables Guardian unless explicitly disabled
             if "enabled" not in patch:
                 patch["enabled"] = True
+        if isinstance(p.get("add_rule"), dict) and finite_number(p["add_rule"].get("threshold", 0.0)) is None:
+            raise ValueError("Kural eşiği bir sayı olmalı.")  # isteğin yarısı kaydedilmesin
         if patch:
             self.update_config(patch)
 
@@ -9665,7 +9743,7 @@ class GuardianService:
                     "disk_root_pct": "disk_used_pct_warn",
                     "ram_avail_pct": "ram_avail_pct_warn",
                 }
-                if m_key in thr_sync_map:
+                if valid_threshold(thr_sync_map.get(m_key, ""), added_rule["threshold"]) is not None and m_key in thr_sync_map:
                     self.update_config({"thresholds": {thr_sync_map[m_key]: float(added_rule["threshold"])}})
 
         removed = False

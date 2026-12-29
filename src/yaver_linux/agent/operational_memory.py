@@ -23,6 +23,7 @@ import threading
 import time
 from typing import Any
 
+from ..db_recovery import connect, delete_backups, open_or_recover
 from ..safety_constitution import _CREDENTIAL_PATH_RE
 from .contracts import detect_prompt_injection
 from ..sensitive_text import contains_secret
@@ -232,11 +233,11 @@ class OperationalMemoryStore:
         self.db_path = Path(db_path)
         self._lock = threading.Lock()
         self._os_fp = current_os_fingerprint()
-        self._init_db()
+        open_or_recover(self.db_path, self._init_db, "İşlem deneyimleri kaydı")
 
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn = connect(self.db_path)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -385,9 +386,11 @@ class OperationalMemoryStore:
 
     def clear(self) -> None:
         with self._lock:
+            delete_backups(self.db_path)  # önce: silinemiyorsa kayıt silinmiş gibi görünmez
             conn = self._connect()
             try:
                 conn.execute("DELETE FROM operational_lessons")
                 conn.commit()
             finally:
                 conn.close()
+            delete_backups(self.db_path)  # arada başka bir süreç kaydı kurtarıp yedeklediyse

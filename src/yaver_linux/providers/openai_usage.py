@@ -10,6 +10,8 @@ import re
 import sqlite3
 import threading
 
+from ..db_recovery import acknowledge, connect, open_or_recover, recovered_at
+
 DEFAULT_TEST_BUDGET_USD = 4.84
 
 # USD per 1,000,000 tokens: (input, cached_input, output)
@@ -235,10 +237,22 @@ class OpenAIUsageStore:
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self.path.is_symlink():
             raise ValueError('OpenAI kullanım kayıt dosyası sembolik bağlantı olamaz.')
-        self._init_db()
+        open_or_recover(self.path, self._init_db, 'Ücretli API harcama kaydı',
+                        'Önceki harcama bilinmediği için ücretli OpenAI istekleri durduruldu; '
+                        'Ayarlar > Hesaplar bölümünden harcamayı sıfırdan saydırabilirsiniz.')
+
+    @property
+    def spend_unknown(self) -> bool:
+        """İşaret dosyadan okunur: kurtarmayı bu arada başka bir Yaver süreci yapmış olabilir."""
+        return bool(recovered_at(self.path))
+
+    def accept_unknown_spend(self) -> None:
+        """Kullanıcı önceki harcamanın bilinmediğini kabul etti: harcama sıfırdan sayılır."""
+        if self.spend_unknown:
+            acknowledge(self.path)
 
     def _connect(self):
-        conn = sqlite3.connect(self.path, timeout=5)
+        conn = connect(self.path)
         conn.execute('PRAGMA journal_mode=WAL')
         return conn
 
@@ -330,6 +344,7 @@ class OpenAIUsageStore:
 
     def summary(self, budget_usd: float = DEFAULT_TEST_BUDGET_USD):
         limit = max(0.05, float(budget_usd or DEFAULT_TEST_BUDGET_USD))
+        spend_unknown = self.spend_unknown
         with self._lock:
             conn = self._connect()
             try:
@@ -376,7 +391,8 @@ class OpenAIUsageStore:
             'estimated_cost_usd': cost,
             'budget_usd': round(limit, 2),
             'remaining_usd': remaining,
-            'budget_exceeded': cost >= limit,
+            'budget_exceeded': cost >= limit or spend_unknown,
+            'spend_unknown': spend_unknown,
             'unknown_pricing_calls': int(unknown_calls),
             'last_call': last_call,
         }

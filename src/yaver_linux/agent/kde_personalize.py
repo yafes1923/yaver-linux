@@ -30,6 +30,7 @@ import uuid
 import zipfile
 from typing import Any, Callable
 
+from ..db_recovery import connect, open_or_recover
 from ..security import PolicyError
 from .contracts import CapabilitySpec, RiskLevel
 from .registry import CapabilityRegistry
@@ -332,14 +333,14 @@ class KdeUndoStore:
     def __init__(self, db_path: Path, *, max_entries: int = 100) -> None:
         self.db_path = Path(db_path)
         self.max_entries = max(10, int(max_entries))
-        self._init_db()
+        open_or_recover(self.db_path, self._init_db, "KDE geri alma kaydı")
 
     def _connect(self) -> sqlite3.Connection:
         _verify_private_sqlite(self.db_path)
         if not self.db_path.exists():
             fd = os.open(self.db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
             os.close(fd)
-        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn = connect(self.db_path)
         conn.row_factory = sqlite3.Row
         return conn
 

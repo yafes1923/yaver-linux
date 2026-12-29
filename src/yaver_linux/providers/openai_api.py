@@ -330,6 +330,8 @@ class OpenAIProvider(ChatProvider):
         usage_now = self.usage_summary()
         if usage_now['budget_exceeded']:
             self._fail(
+                "Ücretli API harcama kaydı bozulup yenilendi; önceki harcama bilinmediği için istek gönderilmedi. "
+                "Devam etmek için Ayarlar > Hesaplar bölümünde «Harcamayı sıfırdan say» düğmesine bas." if usage_now.get('spend_unknown') else
                 f"OpenAI API yerel bütçe sınırına (${usage_now['budget_usd']:.2f}) ulaşıldı "
                 f"(tahmini harcama: ${usage_now['estimated_cost_usd']:.4f}). Yeni istek gönderilmedi.",
                 'model_quota',

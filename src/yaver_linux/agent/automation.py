@@ -24,6 +24,7 @@ from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -843,6 +844,30 @@ def _is_safe_in_advice(steps: list[dict[str, Any]]) -> bool:
     return True
 
 
+def finite_number(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _bad_threshold(condition: dict[str, Any]) -> bool:
+    if str(condition.get("metric") or "").strip().lower() in ("file_exists", "network_online"):
+        return False  # bu ölçümler eşik okumaz
+    return condition.get("threshold") not in (None, "") and finite_number(condition["threshold"]) is None
+
+
+def _checked_condition(condition: dict[str, Any] | None) -> dict[str, Any]:
+    """Sayı olmayan (NaN dahil) eşikle kaydedilen koşul hiç gerçekleşmez ve kullanıcı bunu fark etmez."""
+    cond = dict(condition or {})
+    if _bad_threshold(cond):
+        raise PolicyError("Koşul eşiği bir sayı olmalı.")
+    return cond
+
+
 class AutomationStore:
     """SQLite persistence for Phase 5 scheduled tasks, runs, and step checkpoints inside `tasks.sqlite3`."""
 
@@ -1013,7 +1038,7 @@ class AutomationStore:
         if sched.get("kind") in LOGIN_SCHEDULES:
             ttype = "recurring"
             sched["starts_at"] = to_iso_utc(now_utc())
-        cond = dict(condition or {})
+        cond = _checked_condition(condition)
         step_list = list(steps or [])
         only_reminder = (
             len(step_list) == 1
@@ -1082,6 +1107,16 @@ class AutomationStore:
             row = conn.execute("SELECT * FROM automation_tasks WHERE id = ?", (task_id,)).fetchone()
             return self._row_to_task(row) if row else None
 
+    def condition_warnings(self) -> list[str]:
+        """Eski sürümün geçersiz eşikle kaydettiği koşullu görevler; koşulları hiçbir zaman gerçekleşmez."""
+        try:
+            tasks = self.list_tasks(limit=200)
+        except sqlite3.Error:
+            return []
+        return [f"Görev: «{t.get('title') or 'adsız'}» koşulunun eşiği geçersiz olduğu için görev çalışmıyor; "
+                "görevi düzenleyin ya da silip yeniden ekleyin."
+                for t in tasks if t.get("enabled", True) and _bad_threshold(t.get("condition") or {})]
+
     def list_tasks(self, *, status: str = "", limit: int = 100) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
             if status:
@@ -1127,7 +1162,7 @@ class AutomationStore:
             values.append(patch["task_type"])
         if "condition" in patch and isinstance(patch["condition"], dict):
             fields.append("condition_json = ?")
-            values.append(json.dumps(patch["condition"], ensure_ascii=False))
+            values.append(json.dumps(_checked_condition(patch["condition"]), ensure_ascii=False))
         if "steps" in patch and isinstance(patch["steps"], list) and patch["steps"]:
             steps = list(patch["steps"])
             fields.append("steps_json = ?")

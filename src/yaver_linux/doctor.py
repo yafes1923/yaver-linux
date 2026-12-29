@@ -23,6 +23,7 @@ import subprocess
 from typing import Any
 
 from .agent.contracts import CapabilitySpec, RiskLevel
+from .db_recovery import connect_readonly
 from .diagnostics import sample_process_memory
 
 
@@ -56,7 +57,7 @@ def _check_sqlite_db(path: Path) -> tuple[str, str]:
     if not path.is_file():
         return "not_tested", "Henüz oluşturulmamış"
     try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1.5)
+        conn = connect_readonly(path, timeout=1.5)
         try:
             row = conn.execute("PRAGMA quick_check").fetchone()
             ok = bool(row and str(row[0]).strip().lower() == "ok")

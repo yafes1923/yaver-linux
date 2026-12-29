@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 import os
 import re
+import threading
 import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
@@ -31,7 +32,7 @@ from ..network.providers import VERIFIED_PUBLIC_PROVIDERS
 from ..network.ranking import classify_source_authority, rrf_merge, score_and_rank_hits
 from ..network.relevance import cross_lingual_technical_terms
 from ..network.search import SearchBroker
-from ..network.search_order import effective_provider
+from ..network.search_order import PROVIDER_LABELS, available_order, effective_provider, valid_order
 from ..network.web import read_page as default_read_page, request as default_http_request
 from ..security import PolicyError
 from .contracts import CapabilitySpec, RiskLevel, TrustBoundary, UntrustedContent
@@ -91,6 +92,10 @@ def _https(url: str) -> str:
     return "https://" + url[7:] if url[:7].lower() == "http://" else url
 
 
+# Kayıtlı sırada bir aramanın yapabileceği en çok sağlayıcı isteği: her sorgu bütün sırayı denerse kota boşa gider.
+MAX_ORDERED_CALLS = 6
+
+
 class WebResearchToolService:
     """Reusable, read-only internet research tool suite for the unified agent registry."""
 
@@ -132,6 +137,20 @@ class WebResearchToolService:
             present = False
         self._secret_presence_cache[service_name] = (now, present)
         return present
+
+    def _manual_search_order(self, flags: dict[str, Any]) -> tuple[str, ...]:
+        """Ayarlar'da elle kaydedilen sıra; yalnız etkin ve anahtarı bulunan sağlayıcılar. Otomatik modda boş."""
+        try:
+            prefs = dict(self._preferences_getter() or {}) if callable(self._preferences_getter) else {}
+        except Exception:
+            return ()
+        provider = effective_provider(prefs)
+        # Tek sağlayıcı seçip sıra kaydetmemiş kullanıcının seçmediği sağlayıcılara geçilmez.
+        if provider in ("auto", "searxng") or not (valid_order(prefs.get("searchProviderOrder"))
+                                                   or provider in (prefs.get("searchDisabledProviders") or ())):
+            return ()
+        ready = {"brave": "configured", "serper": "serper_configured", "exa": "exa_configured", "tavily": "tavily_configured"}
+        return tuple(p for p in available_order(prefs) if flags.get(ready[p]))
 
     def _active_search_config(self) -> tuple[str, str, dict[str, Any]]:
         prefs = {}
@@ -285,6 +304,9 @@ class WebResearchToolService:
         t0 = time.monotonic()
         clean_q, redactions = sanitize_external_query(query)
         provider, endpoint, flags = self._active_search_config()
+        manual_order = self._manual_search_order(flags)
+        if manual_order:
+            provider = manual_order[0]
         lang_code = "tr" if str(language or "").strip().lower().startswith("tr") else "en"
         search_kind = "news" if str(kind or "").strip().lower() == "news" or (
             recent and bool(re.search(r'\b(?:haber\w*|g[üu]ndem\w*|news|son\s+dakika|geli[şs]me\w*)\b', clean_q, re.I))
@@ -300,7 +322,7 @@ class WebResearchToolService:
             except PolicyError:
                 continue
 
-        cache_key = (tuple(q.casefold() for q in queries_to_run), lang_code, bool(recent), search_kind, provider,
+        cache_key = (tuple(q.casefold() for q in queries_to_run), lang_code, bool(recent), search_kind, provider, manual_order,
                      endpoint, tuple(flags.items()), max_n, bool(allow_retail))
         cached_hit = self._search_cache.get(cache_key)
         if cached_hit and (time.monotonic() - cached_hit[0]) <= 120.0:
@@ -313,7 +335,11 @@ class WebResearchToolService:
 
         # Run search calls with strict wall-clock cap (9s per query) so a stalling public SearXNG
         # instance fails fast instead of blocking the conversation for 40+ seconds.
+        order_lock = threading.Lock()
+        order_calls = [0]
+
         def _run_one_search(q_item: str, prov_override: str = "") -> dict[str, Any]:
+            started = time.monotonic()
             plan = {
                 "query": q_item,
                 "user_query": q_item,
@@ -321,16 +347,41 @@ class WebResearchToolService:
                 "time": "week" if recent else "none",
                 **({"risk": "news"} if search_kind == "news" else {}),
             }
-            return self._broker.search(
-                q_item,
-                provider=prov_override or provider,
-                endpoint=endpoint,
-                recent=bool(recent),
-                kind=search_kind,
-                language=lang_code,
-                plan=plan,
-                **flags,
-            )
+            def _ask(name: str) -> dict[str, Any]:
+                return self._broker.search(
+                    q_item,
+                    provider=name,
+                    # Yedek SearXNG sunucusu ancak kayıtlı sıranın tamamı başarısız olursa, aşağıda denenir.
+                    endpoint="" if manual_order and not prov_override else endpoint,
+                    recent=bool(recent),
+                    kind=search_kind,
+                    language=lang_code,
+                    plan=plan,
+                    **flags,
+                )
+
+            if prov_override or not manual_order:
+                return _ask(prov_override or provider)
+            failures: list[str] = []
+            # Yalnız kullanıcının asıl sorusu bütün sırayı dener; ek sorgular ilk sağlayıcıyla yetinir. Böylece
+            # çalışan tek sağlayıcı sonuncu olsa bile istek sınırı ona sıra gelmeden dolmaz.
+            for name in manual_order if q_item == clean_q else manual_order[:1]:
+                # Çağıran 9 saniyeden sonra beklemiyor; sonucu okunmayacak bir istek kota harcamasın.
+                with order_lock:
+                    if order_calls[0] >= MAX_ORDERED_CALLS or (failures and time.monotonic() - started > 8.0):
+                        break
+                    order_calls[0] += 1
+                try:
+                    res = _ask(name)
+                except (ValueError, OSError) as exc:
+                    if getattr(exc, "code", "") == "request_budget":
+                        raise
+                    failures.append(str(exc))
+                    continue
+                if (res or {}).get("hits"):
+                    return res
+                failures.append(f"{PROVIDER_LABELS[name]} sonuç döndürmedi.")
+            raise ValueError(" ".join(failures)[:600] or "Bu arama için istek sınırına ulaşıldı.")
 
         # Zero-cost authoritative public API fast path for Steam free games / promotions (avoids consuming paid search credits!)
         is_steam_free_query = bool(

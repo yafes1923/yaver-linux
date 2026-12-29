@@ -921,6 +921,18 @@ Rectangle {
                                             }
                                         }
                                         Text { visible: text.length > 0; Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 12; text: backend.integrations.status }
+                                        Text {
+                                            visible: backend.openaiSpendUnknown && !apiKeyCard.freeApi
+                                            Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.danger; font.pixelSize: 12
+                                            text: "Harcama kaydı bozulup yenilendi. Önceki harcama bilinmediği için ücretli istekler durduruldu. Devam edersen harcama sıfırdan sayılır (bütçe sınırı: " + backend.openaiBudgetDisplay + ")."
+                                        }
+                                        ActionButton {
+                                            objectName: "acceptUnknownSpendButton"
+                                            visible: backend.openaiSpendUnknown && !apiKeyCard.freeApi
+                                            text: "Harcamayı sıfırdan say"
+                                            quiet: true
+                                            onClicked: backend.acceptUnknownOpenAiSpend()
+                                        }
                                         Text { objectName: "openaiRecommendedModel"; Layout.fillWidth: true; visible: text.length > 0; wrapMode: Text.WordWrap; color: theme.textSecondary; font.pixelSize: 12; text: backend.openaiRecommendedModel }
                                     }
 

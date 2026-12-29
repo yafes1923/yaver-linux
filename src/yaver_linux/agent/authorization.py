@@ -33,12 +33,15 @@ import time
 from typing import Any, Callable
 import uuid
 
+from ..db_recovery import connect, ensure_private_file, open_or_recover, recovered_at
 from ..sensitive_text import mask_tokens
 from ..safety_constitution import ConstitutionVerdict, assess_step_constitution, equivalent_desktop_action
 from ..security import Mode
 from .boundaries import FOLLOW_UP_MARK
 from .contracts import RiskLevel, TrustBoundary
 
+LIMITS_LOST_TR = ("Yetki kaydı bozulup yenilendiği için bu sohbetin önceki sınırları bilinmiyor; "
+                  "işlem açık onayınıza sunuldu.")
 DEFAULT_SCOPE_TTL_SECONDS = 0.0  # 0.0 = görev yaşam döngüsüne bağlı (sabit 30 dk kesintisi yok)
 MAX_AUDIT_ROWS = 1000
 MAX_INSTRUCTION = 4000  # long requests name their files and limits late in the text
@@ -181,11 +184,18 @@ class TaskAuthorizationStore:
         self.path = Path(db_path) if db_path is not None else None
         self._lock = threading.RLock()
         if self.path is not None:
-            self._init_db()
+            open_or_recover(self.path, self._init_db, "Görev yetkileri kaydı",
+                            "Eski sohbetlerin devamında işlemler için onayınız istenecek.")
+
+    def limits_lost(self, conversation_id: str) -> bool:
+        """Kayıt bozulup yenilendi ve bu sohbetin önceki yasakları ile şüpheli içerik işareti artık okunamıyor."""
+        # İşaret her seferinde dosyadan okunur: kurtarmayı bu arada başka bir Yaver süreci yapmış olabilir.
+        return bool(conversation_id and self.path is not None and self.load_latest_scope(conversation_id) is None
+                    and recovered_at(self.path))
 
     def _connect(self) -> sqlite3.Connection:
         assert self.path is not None
-        conn = sqlite3.connect(str(self.path), timeout=5.0)
+        conn = connect(self.path)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         return conn
@@ -195,8 +205,7 @@ class TaskAuthorizationStore:
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if self.path.is_symlink():
             raise ValueError("Yetki deposu sembolik bağlantı olamaz.")
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        os.close(fd)
+        ensure_private_file(self.path)
         try:
             os.chmod(self.path, 0o600)
         except OSError:
@@ -449,6 +458,7 @@ class AuthorizationEngine:
         self._scopes_by_conversation: dict[str, TaskAuthorizationScope] = {}
         # Also without a scope (advice mode) or across a mode change: the bad page stays in the conversation.
         self._tainted_conversations: dict[str, str] = {}
+        self._fresh_conversations: set[str] = set()  # bu oturumda bağımsız yeni görev verilen sohbetler
         self._last_user_instruction_by_conversation: dict[str, str] = {}
         self._approved_transfers: dict[str, set[tuple[str, str]]] = {}
         self.mandatory_update_active_fn: Callable[[], bool] | None = None
@@ -520,6 +530,7 @@ class AuthorizationEngine:
 
             if q and not is_followup:
                 self._tainted_conversations.pop(cid, None)
+                self._fresh_conversations.add(cid)
             existing = self.active_scope(cid, mode=mode)
             # Devam / tekrar deneme turları ("devam et", "tekrar dene", "geçtim aç", "izin verdim")
             # aktif, iptal edilmemiş görev kapsamını korur (ve lekeli ise lekeli kalır!).
@@ -571,11 +582,9 @@ class AuthorizationEngine:
             ttl = float(ttl_seconds if ttl_seconds is not None else self.default_ttl_seconds)
             expires_at = (now + max(30.0, ttl)) if ttl > 0.0 else 0.0
             # The page that tried to give orders is still in the conversation the follow-up builds on.
-            still_tainted = existing if (is_followup and existing is not None and existing.tainted
-                                         and existing.conversation_id == (cid or "default")) else None
-            taint = still_tainted.taint_reason if still_tainted is not None else self._tainted_conversations.get(cid, "") if is_followup else ""
+            taint = self.conversation_taint(cid) if is_followup else ""
             scope = TaskAuthorizationScope(
-                tainted=still_tainted is not None or bool(taint),
+                tainted=bool(taint),
                 taint_reason=taint,
                 scope_id=f"scope-{uuid.uuid4().hex[:10]}",
                 conversation_id=cid or "default",
@@ -629,6 +638,24 @@ class AuthorizationEngine:
             if not scope.is_valid(now, mode=mode, conversation_id=cid):
                 return None
             return scope
+
+    def conversation_taint(self, conversation_id: str) -> str:
+        """Sohbetin şüpheli içerik nedeni; yoksa boş.
+
+        Mod değişince kapsam iptal edilir ama okunan içerik sohbette kalır. Bu yüzden iptal edilmiş son kapsamın
+        işareti de sayılır; işareti yalnız kullanıcının bağımsız yeni görevi kaldırır."""
+        cid = str(conversation_id or "").strip()
+        if not cid:
+            return ""
+        with self._lock:
+            if reason := self._tainted_conversations.get(cid, ""):
+                return reason
+            if cid in self._fresh_conversations:
+                return ""
+            last = self._scopes_by_conversation.get(cid) or self.store.load_latest_scope(cid)
+            if last is not None:
+                return (last.taint_reason or "Dış içerikte enjeksiyon kalıbı saptandı.") if last.tainted else ""
+            return LIMITS_LOST_TR if self.store.limits_lost(cid) else ""
 
     def mark_tainted(self, conversation_id: str, reason: str, *, provider: str = "") -> None:
         """Dış içerikte prompt-injection saptandığında görev kapsamını kalıcı lekeler (tüm sağlayıcılarda geçerlidir)."""
@@ -762,7 +789,10 @@ class AuthorizationEngine:
             else (req.user_query or (scope.instruction_text if scope is not None else ""))
         )
         verdict = req.verdict or assess_step_constitution(cap, params, mode=mode, workspace_root=req.workspace_root)
-        tainted = bool(req.tainted_by_injection or (scope is not None and scope.tainted))
+        taint = (scope.taint_reason or "lekeli" if scope.tainted else "") if scope is not None else (
+            self.conversation_taint(cid) if mode is Mode.ROOT else "")
+        limits_lost = taint == LIMITS_LOST_TR
+        tainted = bool(req.tainted_by_injection or taint)
 
         def _finish(
             outcome: str,
@@ -878,6 +908,7 @@ class AuthorizationEngine:
                 "require_approval",
                 "injection_taint_gate",
                 f"tainted scope/turn revoked automatic Root bypass for capability={cap}",
+                LIMITS_LOST_TR if limits_lost and not req.tainted_by_injection else
                 "Bu görevde dış içerikte şüpheli talimat kalıbı saptandığı için işlem açık onayınıza sunuldu.",
             )
 

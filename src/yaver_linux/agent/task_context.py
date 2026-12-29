@@ -32,6 +32,7 @@ import time
 from typing import Any, Iterable
 import uuid
 
+from ..db_recovery import connect, delete_backups, ensure_private_file, open_or_recover
 from ..safety_constitution import _CREDENTIAL_PATH_RE
 from ..intents import no_web_search
 from .contracts import TrustBoundary, UntrustedContent, detect_prompt_injection
@@ -1523,7 +1524,7 @@ class TaskContextStore:
         self.user_scope = user_scope.strip() or f"uid-{os.getuid()}"
         self._lock = threading.Lock()
         self.last_errors: list[dict[str, Any]] = []
-        self._init_db()
+        open_or_recover(self.db_path, self._init_db, "Yarım kalan görevler kaydı")
         self.mark_interrupted_on_startup()
 
     def _record_error(self, operation: str, exc: Exception, *, conversation_id: str = "") -> None:
@@ -1549,23 +1550,19 @@ class TaskContextStore:
         parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if parent.is_symlink():
             raise ValueError("Görev bağlamı dizini sembolik bağlantı olamaz.")
-        fd = os.open(self.db_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        try:
-            info = os.fstat(fd)
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.getuid()
-                or info.st_nlink != 1
-            ):
-                raise ValueError("Görev bağlamı veritabanının sahiplik/dosya güvenliği doğrulanamadı.")
-            if stat.S_IMODE(info.st_mode) != 0o600:
-                os.fchmod(fd, 0o600)
-        finally:
-            os.close(fd)
+        info = ensure_private_file(self.db_path)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_nlink != 1
+        ):
+            raise ValueError("Görev bağlamı veritabanının sahiplik/dosya güvenliği doğrulanamadı.")
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            os.chmod(self.db_path, 0o600)
 
     def _connect(self) -> sqlite3.Connection:
         self._ensure_secure_file()
-        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn = connect(self.db_path)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA journal_mode=WAL")
@@ -2893,6 +2890,7 @@ class TaskContextStore:
 
     def clear_all(self) -> None:
         with self._lock:
+            delete_backups(self.db_path)  # önce: silinemiyorsa kayıt silinmiş gibi görünmez
             conn = self._connect()
             try:
                 conn.execute("DELETE FROM task_contexts WHERE user_scope = ?", (self.user_scope,))
@@ -2900,6 +2898,7 @@ class TaskContextStore:
                 conn.commit()
             finally:
                 conn.close()
+            delete_backups(self.db_path)  # arada başka bir süreç kaydı kurtarıp yedeklediyse
 
     # ------------------------------------------------------------------
     # General-purpose, secret-free task checkpoints (Section 4)

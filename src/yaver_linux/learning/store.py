@@ -24,6 +24,7 @@ import time
 from typing import Any
 import uuid
 
+from ..db_recovery import LiveConnection, connect_readonly, open_or_recover, recovered_at
 from .guard import LearningSecurityGuard
 from .turkish_nlp import (
     _TR_STOPWORDS,
@@ -463,14 +464,29 @@ class LearningStore:
             frozenset() if os_fingerprint else compatible_legacy_os_fingerprints()
         )
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(str(self.db_path), timeout=10.0, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._init_db()
+        open_or_recover(self.db_path, self._open, "Öğrenme kaydı",
+                        "Öğrenme kapalı başlatıldı; Ayarlar'dan yeniden açabilirsiniz.")
+        self.recovered_at = recovered_at(self.db_path)
         if self.db_path.is_file():
             try:
                 os.chmod(self.db_path, 0o600)
             except OSError:
                 pass
+
+    @staticmethod
+    def _setup(conn: sqlite3.Connection) -> None:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+
+    def _open(self) -> None:
+        self._conn = LiveConnection(self.db_path, self._setup, timeout=10.0, check_same_thread=False)
+        try:
+            self._init_db()
+        except BaseException:
+            self._conn.close()
+            raise
 
     def os_fingerprint_matches(self, stored: Any) -> bool:
         """True when a record was verified on the same OS/desktop/session and kernel series."""
@@ -488,9 +504,6 @@ class LearningStore:
 
     def _init_db(self) -> None:
         with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.execute("PRAGMA synchronous=NORMAL;")
-            self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS learning_settings (
@@ -750,10 +763,13 @@ class LearningStore:
             # Ensure settings row exists (without rewriting if already present)
             row = self._conn.execute("SELECT id FROM learning_settings WHERE id = 1").fetchone()
             if row is None:
+                # Kayıt bozulup yenilendiyse kullanıcının öğrenmeyi kapatmış olması mümkün: tercih öğrenilene dek kapalı.
+                lost = self._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'yaver_recovery'").fetchone() is not None
                 with self._conn:
                     self._conn.execute(
                         "INSERT INTO learning_settings(id, settings_json, updated_at) VALUES (1, ?, ?)",
-                        (json.dumps(DEFAULT_SETTINGS, ensure_ascii=False), time.time()),
+                        (json.dumps({**DEFAULT_SETTINGS, "enabled": not lost}, ensure_ascii=False), time.time()),
                     )
 
     def _ensure_v2_columns(self) -> None:
@@ -1876,7 +1892,8 @@ class LearningStore:
                 chk = src_conn.execute("PRAGMA integrity_check;").fetchone()
                 if not chk or str(chk[0]).lower() != "ok":
                     return {"ok": False, "reason": "Yedek dosyası bütünlük denetiminden geçemedi."}
-                src_conn.backup(self._conn)
+                with self._conn.held() as live:
+                    src_conn.backup(live)
                 self._conn.commit()
             finally:
                 src_conn.close()
@@ -3196,7 +3213,7 @@ class LearningStore:
         if not legacy_path.is_file():
             return 0
         migrated = 0
-        con = sqlite3.connect(f"file:{legacy_path}?mode=ro", uri=True)
+        con = connect_readonly(legacy_path)
         con.row_factory = sqlite3.Row
         try:
             rows = con.execute("SELECT * FROM operational_lessons").fetchall()

@@ -25,6 +25,12 @@ Item {
     readonly property var permissionsList: (backend && backend.automation) ? (backend.automation.guardianPermissions || []) : []
     readonly property var followedSecurityPackages: (backend && backend.automation && backend.automation.guardianFollowedSecurityPackages)
         ? backend.automation.guardianFollowedSecurityPackages : []
+    // "85,5" -> 85.5; "abc" ve "90abc" -> NaN. Geçersiz değeri kaydetmeyi Muhafız reddeder.
+    function sayi(text) {
+        var clean = String(text).trim().replace(",", ".")
+        return clean.length > 0 ? Number(clean) : NaN
+    }
+
     function isSecurityPackageFollowed(pkg, pacmanPkg, cardKey) {
         var list = root.followedSecurityPackages || []
         var p1 = String(pkg || "").trim().toLowerCase()
@@ -2782,8 +2788,8 @@ Item {
                                     objectName: "saveThresholdsButton"
                                     text: "Eşikleri kaydet"
                                     onClicked: backend.automation.updateGuardianThresholds(
-                                        parseFloat(thrCpu.text || "85"), parseFloat(thrGpu.text || "85"),
-                                        parseFloat(thrDisk.text || "85"), parseFloat(thrRam.text || "12"))
+                                        root.sayi(thrCpu.text || "85"), root.sayi(thrGpu.text || "85"),
+                                        root.sayi(thrDisk.text || "85"), root.sayi(thrRam.text || "12"))
                                 }
                             }
                         }
@@ -2838,7 +2844,7 @@ Item {
                                                 var m = backend.automation.guardianRuleMetrics[nrMetric.currentIndex]
                                                 backend.automation.createGuardianRule({
                                                     title: nrTitle.text, metric: m.key, op: root.ops[nrOp.currentIndex],
-                                                    threshold: parseFloat(nrThr.text), sustained_seconds: parseInt(nrSust.text || "0"),
+                                                    threshold: root.sayi(nrThr.text), sustained_seconds: parseInt(nrSust.text || "0"),
                                                     severity: root.severities[nrSev.currentIndex].key
                                                 })
                                                 nrTitle.text = ""; nrThr.text = ""
@@ -2909,7 +2915,7 @@ Item {
                                             text: "Kaydet"; primary: true
                                             onClicked: {
                                                 var ruleId = modelData.id
-                                                var changes = { title: erTitle.text, op: root.ops[erOp.currentIndex], threshold: parseFloat(erThr.text), sustained_seconds: parseInt(erSust.text || "0"), severity: root.severities[erSev.currentIndex].key }
+                                                var changes = { title: erTitle.text, op: root.ops[erOp.currentIndex], threshold: root.sayi(erThr.text), sustained_seconds: parseInt(erSust.text || "0"), severity: root.severities[erSev.currentIndex].key }
                                                 root.editingRuleId = ""
                                                 backend.automation.updateGuardianRule(ruleId, changes)
                                             }

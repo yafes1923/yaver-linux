@@ -22,6 +22,7 @@ import re
 import sqlite3
 from typing import Any
 
+from .db_recovery import connect_readonly
 from .knowledge_hub import (
     KnowledgeHub,
     TRUST_BOUNDARY_DOCUMENT,
@@ -164,7 +165,7 @@ def _open_readonly(db_path: Path) -> sqlite3.Connection | None:
     try:
         if not db_path.is_file() or db_path.is_symlink():
             return None
-        conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.5)
+        conn = connect_readonly(db_path.resolve(), timeout=1.5)
         conn.row_factory = sqlite3.Row
         return conn
     except (OSError, ValueError, sqlite3.Error):

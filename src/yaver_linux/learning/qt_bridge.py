@@ -131,6 +131,8 @@ _PREF_TO_STORE_KEY: dict[str, str] = {
 }
 
 _STORE_TO_PREF_KEY: dict[str, str] = {v: k for k, v in _PREF_TO_STORE_KEY.items()}
+# Ayarlar sayfasının kullandığı kısa adlar: pauseOnHighRam -> learningPauseOnHighRam
+_UI_TO_PREF_KEY: dict[str, str] = {k[8].lower() + k[9:]: k for k in _LEARNING_PREF_KEYS}
 
 
 class LearningCenterBridge(QObject):
@@ -171,6 +173,16 @@ class LearningCenterBridge(QObject):
         self._local_resource_prefs: dict[str, Any] = {
             k: PREF_DEFAULTS[k] for k in _LEARNING_PREF_KEYS if k in PREF_DEFAULTS
         }
+        pref_values = getattr(self._preferences, "values", None)
+        if getattr(store, "recovered_at", 0.0) and isinstance(pref_values, dict):
+            # Ayrı dosyadaki tercihler geri yazılır, "açık" hariç: Gizlilik Merkezi öğrenmeyi yalnız kaybolan
+            # kayıtta kapatmış olabilir. Öğrenme, kullanıcı yeniden açana kadar kapalı kalır.
+            from ..db_recovery import acknowledge
+            store.update_settings(**{sk: pref_values[pk] for pk, sk in _PREF_TO_STORE_KEY.items()
+                                     if pk in pref_values and sk != "enabled"})
+            self._preferences.set(learningAutoEnabled=False)
+            acknowledge(store.db_path)
+            store.recovered_at = 0.0
         # Seed initial local prefs from store settings when no Preferences object was injected
         st_init = self.store.get_settings()
         for pk, sk in _PREF_TO_STORE_KEY.items():
@@ -801,7 +813,9 @@ class LearningCenterBridge(QObject):
 
     @Property("QVariantMap", notify=changed)
     def learningResourcePrefs(self) -> dict[str, Any]:
-        return dict(self._learning_resource_prefs)
+        prefs = dict(self._learning_resource_prefs)
+        prefs.update({ui: prefs[pref] for ui, pref in _UI_TO_PREF_KEY.items() if pref in prefs})
+        return prefs
 
     @Property("QVariantMap", notify=changed)
     def learningTrendSummary(self) -> dict[str, Any]:
@@ -1070,6 +1084,7 @@ class LearningCenterBridge(QObject):
     @Slot(str, "QVariant")
     def updateLearningPerfSetting(self, key: str, value: Any) -> None:
         k = str(key or "").strip()
+        k = _UI_TO_PREF_KEY.get(k, k)
         if not k:
             return
         if k in _LEARNING_PREF_KEYS or k in _STORE_TO_PREF_KEY:
@@ -1077,6 +1092,7 @@ class LearningCenterBridge(QObject):
         elif k in self._settings:
             self.store.update_settings(**{k: value})
         else:
+            self._set_status("Bu öğrenme ayarı tanınmadığı için kaydedilmedi.", "warning")
             return
         self._cache_refresh()
         self._sync_auto_resume_timer()

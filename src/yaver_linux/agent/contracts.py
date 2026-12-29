@@ -488,6 +488,7 @@ class ExecutionPlan:
     affected_paths: tuple[str, ...] = ()
     affected_services: tuple[str, ...] = ()
     workspace_root: str = ""
+    conversation_id: str = ""  # şüpheli içerik işareti bu sohbette aranır
 
     @property
     def id(self) -> str:

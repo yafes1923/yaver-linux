@@ -1,6 +1,7 @@
 """Explicit, half-duplex voice sessions; stale work is discarded on stop."""
 from ..paths import project_root as _yaver_root
 import base64
+from collections import deque
 import importlib.util
 import math
 import os
@@ -8,6 +9,8 @@ from pathlib import Path
 import time
 from PySide6.QtCore import QObject, Property, Signal, Slot, Qt, QCoreApplication, QFileSystemWatcher, QMicrophonePermission, QTimer, QUrl
 from ..jobs import JsonWorker
+from .echo_text import (
+    EARLY_WAIT_S, ECHO_TAIL_S, KEPT_QUIET_S, PRE_ROLL_S, READING_GAP_S, SPEAKER_TAIL_S, SYNTHESIS_LEAD_S, is_part_of_speech)
 from .mixer_state import (
     OutputMixerState,
     inspect_yaver_output_mixer_state,
@@ -63,7 +66,7 @@ class VoiceConversation(QObject):
         self._early_next = b''
         self._early_result = None
         self._early_running = False
-        self._early_started_mono = 0.0
+        self._early_started_mono = self._early_heard_mono = self._early_next_mono = 0.0
         self._early_commit_timer = QTimer(self)
         self._early_commit_timer.setSingleShot(True)
         self._early_commit_timer.timeout.connect(self._commit_early_utterance)
@@ -912,7 +915,7 @@ class VoiceConversation(QObject):
         except (ValueError, OSError):
             return ''
 
-    def _on_wake_word_burst(self, pcm: bytes, score: float, engine: str, latency_ms: float):
+    def _on_wake_word_burst(self, pcm: bytes, score: float, engine: str, latency_ms: float, heard: float | None = None):
         """Locally verify a short Silero-VAD-gated burst (0.3-3.2 s) without cloud calls."""
         if (self._closed or not self.enabled or not self.wakeWordEnabled
                 or self._active or self._state != 'idle' or not self._wake_listening):
@@ -940,6 +943,7 @@ class VoiceConversation(QObject):
         self._wake_verify_pending = True
         self._wake_last_verification_mono = now
         self._wake_pending_meta = (score, engine, latency_ms, time.monotonic())
+        self._note_utterance(pcm, now if heard is None else heard, 0.0)
         self.diagnostic.emit('Yerel uyandırma adayı', {'audio_ms': len(pcm) // 32, 'score': score, 'engine': engine})
         if self._wake_stt.submit({'op': 'stt', 'model': model_path, 'language': 'tr', 'wake': True, 'pcm': base64.b64encode(pcm).decode()}, timeout=10_000) is False:
             self._wake_verify_pending = False
@@ -951,7 +955,7 @@ class VoiceConversation(QObject):
             return
         pcm, score, engine, latency_ms, queued_at = queued
         if time.monotonic() - queued_at <= 2.5:
-            self._on_wake_word_burst(pcm, score, engine, latency_ms)
+            self._on_wake_word_burst(pcm, score, engine, latency_ms, queued_at)
 
     def _wake_verification_failed(self, _):
         self._wake_verify_pending = False
@@ -1256,10 +1260,23 @@ class VoiceConversation(QObject):
         s = _re.sub(r"[^\wçğıöşü ]+", ' ', s)
         return _re.sub(r'\s+', ' ', s).strip()
 
+    _utterance_span: tuple[float, float] | None = None  # son sözün kaydedildiği aralık
+
+    def _echo_log(self, name: str) -> deque:
+        """`_spoken_log`: (an, okunan metin). `_playback_spans`: [başlangıç, bitiş]; süren okumada bitiş sonsuz."""
+        return self.__dict__.setdefault(name, deque(maxlen=60))
+
+    def _note_utterance(self, pcm: bytes, arrived: float, waited_s: float) -> None:
+        """Sözün kaydedildiği aralık. Kayıt, `waited_s` sessizlikten sonra ve sessizliğin sonu kırpılarak gelir."""
+        end = arrived - max(0.0, waited_s - KEPT_QUIET_S)
+        seconds = len(pcm) / 32000.0  # 16 kHz, 16 bit, tek kanal
+        self._utterance_span = (end - max(seconds - PRE_ROLL_S, 0.1), end)
+
     def _record_spoken_text(self, text: str) -> None:
         norm = self._norm_echo_text(text)
         if not norm:
             return
+        self._echo_log('_spoken_log').append((time.monotonic(), norm))
         prev = str(getattr(self, '_last_spoken_text_norm', '') or '')
         if getattr(self, '_stream_speech_active', False) and prev:
             combined = f'{prev} {norm}'.strip()
@@ -1268,12 +1285,40 @@ class VoiceConversation(QObject):
             self._last_spoken_text_norm = norm[-600:]
 
     def _mark_tts_playback_started(self) -> None:
+        if not self._tts_playing:
+            self._echo_log('_playback_spans').append([time.monotonic(), float('inf')])
         self._tts_playing = True
 
     def _mark_tts_playback_ended(self) -> None:
         if getattr(self, '_tts_playing', False):
             self._tts_playing = False
             self._last_tts_end_mono = time.monotonic()
+            if spans := self._echo_log('_playback_spans'):
+                spans[-1][1] = self._last_tts_end_mono
+
+    def heard_while_speaking(self, tail_s: float = SPEAKER_TAIL_S) -> bool:
+        """Son söz Yaver okurken ya da sesi sönerken mi kaydedildi? Çözümleme süresi sonucu değiştirmez."""
+        if self._utterance_span is None:
+            return bool(self._tts_playing)
+        start, end = self._utterance_span
+        return any(begin <= end and start <= stop + tail_s for begin, stop in self._echo_log('_playback_spans'))
+
+    def repeats_spoken_text(self, text: str) -> bool:
+        """Yaver okurken kaydedilen söz, okuduğu metnin parçası mı? Araya giren başka komutlar elenmez."""
+        if not self.heard_while_speaking(ECHO_TAIL_S):
+            return False
+        start, end = self._utterance_span or (time.monotonic(),) * 2
+        # Yalnız o sıradaki okumanın metni: parça parça okunan yanıt tek okumadır, daha önceki yanıtlar sayılmaz.
+        reading = None
+        for begin, stop in reversed(self._echo_log('_playback_spans')):
+            if begin <= end and (stop + ECHO_TAIL_S >= start if reading is None else reading - stop <= READING_GAP_S):
+                reading = begin
+            elif reading is not None:
+                break
+        if reading is None:
+            return False
+        spoken = ' '.join(norm for at, norm in self._echo_log('_spoken_log') if at >= reading - SYNTHESIS_LEAD_S)
+        return is_part_of_speech(self._norm_echo_text(text), spoken)
 
     def is_likely_tts_echo(self, text: str, *, window_sec: float = 1.1) -> bool:
         """Return True if `text` is likely Yaver's own TTS audio bleeding back into STT."""
@@ -1281,6 +1326,8 @@ class VoiceConversation(QObject):
         if not cand:
             return False
         if bool(getattr(self, '_tts_playing', False)):
+            return True
+        if self.repeats_spoken_text(text):
             return True
         last_end = float(getattr(self, '_last_tts_end_mono', 0.0) or 0.0)
         if last_end <= 0.0 or (time.monotonic() - last_end) > float(window_sec):
@@ -1473,6 +1520,7 @@ class VoiceConversation(QObject):
         else:
             self.stopInput.emit()
         self._transcript = ''
+        self._note_utterance(pcm, self._early_heard_mono, EARLY_WAIT_S)
         self._pending_pcm = pcm
         self._api_requested = False
         self._local_fallback = False
@@ -1485,7 +1533,7 @@ class VoiceConversation(QObject):
         self._maybe_emit_speech_prewarm()
         self._use_early(result)
 
-    def _recognize_early(self, pcm):
+    def _recognize_early(self, pcm, heard: float | None = None):
         """`pcm` is the recording so far, sent at the first pause; empty means the speaker went on."""
         if not pcm:
             self._forget_early()
@@ -1493,14 +1541,16 @@ class VoiceConversation(QObject):
         if not self._active or self._state != 'listening' or self.sttEngine == 'openai':
             return
         if self._early_running:
-            self._early_next = pcm
+            self._early_next, self._early_next_mono = pcm, time.monotonic()
             return
+        heard = time.monotonic() if heard is None else heard
         if getattr(self.stt, 'busy', False):
             return
         self._forget_early()
         if self.stt.submit(self._stt_request(pcm)) is not False:
             self._early_pcm, self._early_running = pcm, True
             self._early_started_mono = time.monotonic()
+            self._early_heard_mono = heard
 
     def _stt_result(self, result):
         if not self._early_running:
@@ -1514,7 +1564,7 @@ class VoiceConversation(QObject):
                 self._submit_final()
             return
         if self._early_next:
-            self._recognize_early(self._early_next)
+            self._recognize_early(self._early_next, self._early_next_mono)
         elif self._early_pcm:
             self._early_result = result
             self._schedule_early_commit(result)
@@ -1547,6 +1597,7 @@ class VoiceConversation(QObject):
         else:
             self.stopInput.emit()
         self._transcript = ''
+        self._note_utterance(pcm, time.monotonic(), self.silenceMs / 1000.0 if self._continuous else 0.0)
         self._pending_pcm=pcm
         self._api_requested=False
         self._local_fallback=False

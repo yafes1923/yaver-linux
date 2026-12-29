@@ -25,6 +25,7 @@ import stat
 from urllib.parse import urlparse
 from typing import Any
 
+from .db_recovery import connect, connect_readonly
 from .knowledge_hub import KnowledgeHub
 from .preferences import Preferences
 from .rollback_manager import RollbackManager, _dir_size_bytes, _format_bytes, mask_home_path
@@ -62,7 +63,7 @@ def _open_ro_sqlite(path: Path) -> sqlite3.Connection | None:
     if not path.is_file() or path.is_symlink():
         return None
     try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.5)
+        conn = connect_readonly(path, timeout=0.5)
         conn.row_factory = sqlite3.Row
         return conn
     except sqlite3.Error:
@@ -1047,7 +1048,7 @@ class PrivacyCenterService:
             learn_db = self._learning_db_path()
             if learn_db.is_file() and not learn_db.is_symlink():
                 try:
-                    conn = sqlite3.connect(str(learn_db), timeout=2.0)
+                    conn = connect(learn_db, timeout=2.0)
                     row = conn.execute("SELECT settings_json FROM learning_settings WHERE id = 1").fetchone()
                     if row is not None:
                         data = json.loads(str(row[0] or "{}"))

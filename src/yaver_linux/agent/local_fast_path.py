@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from ..memory_store import fold
+from ..security import PolicyError
 
 
 @dataclass(frozen=True)
@@ -279,14 +280,64 @@ def classify_desktop_fast_path(
     return None
 
 
+_APP_CAPABILITIES = {"app_launch": "desktop.launch_app", "app_focus": "desktop.focus_app", "app_close": "desktop.close_app"}
+
+
+def route_call(route: DesktopFastPathRoute, agent_service: Any) -> tuple[str, dict[str, Any]] | None:
+    """Rotanın merkezi yetki motoruna sorulacak karşılığı; durum değiştirmeyen rotada None."""
+    params = route.params or {}
+    if route.kind in _APP_CAPABILITIES:
+        return _APP_CAPABILITIES[route.kind], {"app": str(route.target)}
+    if route.kind == "open_place":
+        return "desktop.open_path", {"path": str(route.target)}
+    if route.kind in ("portal_scroll", "scroll_again"):
+        backend = getattr(getattr(agent_service, "desktop", None), "desktop_backend", None)
+        last = getattr(backend, "_fast_scroll", (0.0, ""))[1] if route.kind == "scroll_again" else ""
+        return "desktop.scroll", {"direction": str(params.get("direction") or last or "down"),
+                                  "intensity": str(params.get("intensity") or "normal")}
+    if route.kind == "browser_key":
+        return "desktop.press_key", {"key": str(params.get("key") or "")}
+    return None
+
+
+def approval_target(call: tuple[str, dict[str, Any]], agent_service: Any) -> tuple[str, dict[str, Any]] | None:
+    """Onay kartına girecek kesin işlem; hedef uygulama ya da pencere yoksa None.
+
+    Kart Yaver'i öne getirir: tuş ve kaydırma, şimdi önde olan pencereye bağlanır."""
+    capability, params = call
+    if capability in _APP_CAPABILITIES.values():
+        # "Işığı kapat" gibi bilinen bir uygulamayı göstermeyen istek modele kalır, kart çıkmaz.
+        try:
+            found = agent_service.desktop.resolve_app(params["app"])
+        except Exception:
+            return None
+        return call if isinstance(found, dict) and found.get("ok") is not False else None
+    if capability not in ("desktop.press_key", "desktop.scroll"):
+        return call
+    backend = getattr(getattr(agent_service, "desktop", None), "desktop_backend", None)
+    if backend is None:
+        return None
+    window = _browser_in_front(backend) if capability == "desktop.press_key" else app_in_front(backend)
+    if not window.get("window_id"):
+        return None
+    return capability, {**params, "window_id": int(window["window_id"]),
+                        "app_id": str(window.get("app_id") or window.get("wm_class") or "")}
+
+
 def execute_desktop_fast_path(
     route: DesktopFastPathRoute,
     agent_service: Any,
+    *,
+    allowed_call: tuple[str, dict[str, Any]] | None = None,
 ) -> tuple[str, str, dict[str, Any]] | None:
     """Execute a classified desktop fast path with zero LLM calls.
 
     Returns (full_markdown_tr, concise_spoken_tr, meta) or None to fall back to AI provider.
     """
+    from .authorization import AuthorizationEngine
+    call = route_call(route, agent_service)
+    if call is not None and call != allowed_call and isinstance(getattr(agent_service, "auth_engine", None), AuthorizationEngine):
+        raise PolicyError("Bu işlem için merkezi yetki kararı alınmadı.")
     t0 = time.monotonic()
     desktop = getattr(agent_service, "desktop", None)
     backend = getattr(desktop, "desktop_backend", None) if desktop is not None else None

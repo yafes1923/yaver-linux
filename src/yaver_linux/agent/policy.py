@@ -531,7 +531,7 @@ class PermissionGate:
                 capability=step.capability, params=step.params, mode=mode, spec=self.registry.get(step.capability),
                 workspace_root=workspace, user_query=plan.objective, file_service=self._file_service,
                 desktop_service=self._desktop_service, admin_service=self._admin_service, provider="plan",
-                target_reader=self.target_reader,
+                target_reader=self.target_reader, conversation_id=plan.conversation_id,
                 verdict=assess_step_constitution(step.capability, step.params, mode=mode, workspace_root=workspace),
             ))
             if decision.rule_id == "advice_mode_readonly":

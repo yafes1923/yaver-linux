@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 from .time_format import TURKEY_TZ, format_local_datetime, format_message_time
 from .actions.store import HISTORY_UI_LIMIT
+from dataclasses import replace
 import sqlite3
 import json
 import uuid
@@ -509,6 +510,8 @@ class Controller(QObject):
         self._network.failed.connect(self._network_error)
         from .actions.controller import ActionService
         self._actions=ActionService(runtime/'actions',self)
+        self._action_request=('','')
+        self._actions.central_check=self._action_needs_no_approval
         self._actions.changed.connect(self.stateChanged)
         from .actions.packages import PackageService
         self._packages=PackageService(self)
@@ -774,6 +777,15 @@ class Controller(QObject):
             quota_pct_getter=_current_remaining_quota_pct,
             parent=self,
         )
+        from .db_recovery import take_notices
+        self._recovery_notices = [*take_notices(runtime), *self._agent.guardian.config_warnings(),
+                                  *self._agent.automation.store.condition_warnings()]
+        self._agent.guardian.heal_thresholds()
+        for notice in self._recovery_notices:
+            self._record('kurtarma', notice)
+        if self._recovery_notices:
+            self._error_scope = 'global'
+            self._error = ' '.join(self._recovery_notices)
         from .agent.startup_briefing import StartupBriefingService
         self._startup_briefing = StartupBriefingService(runtime, guardian=self._agent.guardian)
         self._startup_briefing_busy = False
@@ -7076,6 +7088,23 @@ class Controller(QObject):
     def openaiBudgetValid(self):
         return self.openaiBudgetUsd > 0.0
 
+    @Property(bool, notify=preferencesChanged)
+    def openaiSpendUnknown(self):
+        try:
+            return self.openai_provider.usage_store.spend_unknown
+        except sqlite3.Error:
+            return True  # okunamayan kayıtta ücretli istek de gönderilmez; kullanıcı nedenini görsün
+
+    @Slot()
+    def acceptUnknownOpenAiSpend(self):
+        """Harcama kaydı bozulup yenilendi; kullanıcı ücretli isteklerin sıfırdan sayılarak sürmesini onayladı."""
+        self.openai_provider.usage_store.accept_unknown_spend()
+        self._record('bağlantı', 'Ücretli API harcaması kullanıcı onayıyla sıfırdan sayılmaya başladı.')
+        if self._chat_provider == 'openai_api':
+            self._quota = self.openai_provider.usage_text()
+        self.preferencesChanged.emit()
+        self.stateChanged.emit()
+
     @Property(str, notify=preferencesChanged)
     def openaiBudgetDisplay(self):
         val = self.openaiBudgetUsd
@@ -7648,6 +7677,7 @@ class Controller(QObject):
         except (TypeError, ValueError):
             return
         self.preferences.set(openaiApiBudgetUsd=val)
+        self.openai_provider.usage_store.accept_unknown_spend()
         if self._chat_provider == 'openai_api':
             self._quota = self.openai_provider.usage_text()
         self.preferencesChanged.emit()
@@ -8825,6 +8855,28 @@ class Controller(QObject):
             self._record("uyarı", self._model_unavailable_warning)
             self.stateChanged.emit()
 
+    def _action_needs_no_approval(self, action: str, params: dict) -> bool:
+        """İşlem kataloğunun kendi kendine onayladığı işlemler de merkezi yetki motoruna sorulur."""
+        conversation, text = self._action_request
+        engine = self._agent.auth_engine
+        call = {
+            'desktop.open': ('desktop.launch_app', {'app': params.get('app')}),
+            'desktop.close': ('desktop.close_app', {'app': params.get('app')}),
+            'desktop.focus': ('desktop.focus_app', {'app': params.get('app')}),
+            'path.open': ('desktop.open_path', {'path': params.get('path')}),
+            'steam.start': ('desktop.launch_app', {'app': 'steam'}),
+            'steam.play': ('desktop.launch_app', {'app': 'steam'}),
+            'steam.library': ('desktop.launch_app', {'app': 'steam'}),
+            'steam.close': ('desktop.close_app', {'app': 'steam'}),
+        }.get(action)
+        if call is None:
+            return not engine.conversation_taint(conversation or self._conversation_id)
+        try:
+            decision = self._agent.authorize_local_call(*call, text, conversation or self._conversation_id)
+        except (ValueError, PolicyError):
+            return False
+        return decision.allowed and not decision.requires_approval
+
     def _dispatch_action(self,action_intent,text,semantic=False):
         self._dialogue_domain='system' if action_intent[0] in ('system.info','system.local','system.metrics','hardware.metrics','disk.usage','system.slowness','services.failed','kernel.errors','network.check') else 'action'
         self._turn_screen_diag['route']='action'
@@ -8884,6 +8936,7 @@ class Controller(QObject):
                 pass
         if self._packages.active and not self._packages.busy:
             self._packages.reject()
+        self._action_request=(self._conversation_id,text)
         self._actions.propose_intent(action_intent)
         if self._actions.busy:
             self._action_chat_id=self._actions.request_id;return True
@@ -9228,7 +9281,7 @@ class Controller(QObject):
                 self._packages.cancel()
                 return True
             if (decision == 'approve' and self._mode is Mode.ROOT and self._packages.canApprove
-                    and self._packages.presence() and not (self._from_voice and self._is_voice_tts_echo(text))
+                    and self._packages.presence() and not (self._from_voice and (self._is_voice_tts_echo(text) or self._heard_while_speaking()))
                     and len(self._collect_pending_approvals()) == 1
                     and time.time() - self._packages._issued <= 120):
                 self._packages.approve(False, self._packages.confirmationTarget, self._packages.reviewDigest)
@@ -9345,7 +9398,7 @@ class Controller(QObject):
                 self._op_notifier.mark_handled(getattr(self._packages, '_operation_id', ''), 'cancelled')
                 self._packages.cancel()
                 local_response = f'{op_label} isteği iptal edildi; sistemde hiçbir değişiklik yapılmadı.'
-            elif self._from_voice and self._is_voice_tts_echo(text):
+            elif self._from_voice and (self._is_voice_tts_echo(text) or self._heard_while_speaking()):
                 # Reject any confirmation coinciding with active TTS output or echo tail (echo defense).
                 self._record('sesli_onay_yanki_red', 'Hoparlör TTS yankı penceresindeki sesli onay reddedildi.')
                 local_response = 'Sesli yanıt yankısı nedeniyle onay işlenmedi; lütfen açıkça tekrar onayla veya işlem kartını kullan.'
@@ -9790,7 +9843,8 @@ class Controller(QObject):
             and not recall
         ):
             try:
-                from .agent.local_fast_path import classify_desktop_fast_path, execute_desktop_fast_path
+                from .agent.local_fast_path import (
+                    classify_desktop_fast_path, execute_desktop_fast_path, route_call, approval_target)
                 portal_obj = getattr(getattr(self, '_desktop_tasks', None), 'portal', None)
                 desktop_ctrl_active = bool(
                     self._mode is Mode.ROOT
@@ -9803,8 +9857,17 @@ class Controller(QObject):
                     mode_is_root=(self._mode is Mode.ROOT),
                     desktop_control_active=desktop_ctrl_active,
                 )
-                if fp_route is not None:
-                    fp_out = execute_desktop_fast_path(fp_route, self._agent)
+                fp_call = route_call(fp_route, self._agent) if fp_route is not None else None
+                fp_allowed = True
+                if fp_call is not None:
+                    decision = self._agent.authorize_local_call(*fp_call, text, self._conversation_id)
+                    fp_allowed = decision.allowed and not decision.requires_approval
+                    if not decision.allowed:
+                        local_response = local_spoken_override = decision.user_reason_tr
+                    elif not fp_allowed and (bound := approval_target(fp_call, self._agent)) is not None:
+                        agent_draft = self._agent.local_call_plan(*bound, uuid.uuid4().hex)
+                if fp_route is not None and fp_allowed:
+                    fp_out = execute_desktop_fast_path(fp_route, self._agent, allowed_call=fp_call)
                     if fp_out is not None:
                         self._agent.control_presence.end()
                         local_response, local_spoken_override, fp_meta = fp_out
@@ -10285,7 +10348,7 @@ class Controller(QObject):
             self._completed('completed')
             return True
         if agent_draft is not None:
-            plan = agent_draft
+            plan = replace(agent_draft, conversation_id=self._conversation_id)
             self._dialogue_domain = 'action'
             self._turn_screen_diag['route'] = 'agent'
             self._agent_messages[plan.plan_id] = (self._conversation_id, self._assistant_index, self._turn_id)
@@ -12211,6 +12274,20 @@ class Controller(QObject):
                 pass
         return str(getattr(voice, 'state', '') or '') == 'speaking'
 
+    def _heard_while_speaking(self) -> bool:
+        """Son söz, Yaver'in sesli okuması sürerken mi kaydedildi?"""
+        fn = getattr(getattr(self, '_voice', None), 'heard_while_speaking', None)
+        return callable(fn) and fn() is True
+
+    def _is_own_voice_command(self, text: str) -> bool:
+        fn = getattr(self._voice, 'repeats_spoken_text', None)
+        if callable(fn) and fn(text) is True:
+            return True
+        return bool(
+            getattr(self, '_mode', None) is Mode.ROOT
+            and (self._is_voice_tts_echo(text) or self._heard_while_speaking())
+            and self._agent.auth_engine.conversation_taint(self._conversation_id))
+
     def _collect_pending_approvals(self) -> list[dict]:
         """Collect all currently active pending user approval gates across subsystems (provider-agnostic)."""
         items: list[dict] = []
@@ -12402,8 +12479,16 @@ class Controller(QObject):
             return False
 
         # Speaker echo defense: never treat Yaver's own TTS output as user approval/rejection
-        if self._is_voice_tts_echo(text):
+        # Onay, Yaver konuşurken duyulduysa sahibinin sesinden ayırt edilemez; ret ve iptal her zaman geçerlidir.
+        # Kısa ret, okunan metinde geçse bile sayılır; yalnız Yaver'in uzun cümlesinin yankısı ret yerine geçmez.
+        if any_dec == 'reject':
+            repeats = getattr(self._voice, 'repeats_spoken_text', None)
+            own_voice = len(text.split()) > 4 and callable(repeats) and repeats(text) is True
+        else:
+            own_voice = self._is_voice_tts_echo(text) or self._heard_while_speaking()
+        if own_voice:
             self._voice.clearTranscript()
+            self._status = 'Onayı ben konuşurken duydum; güvenlik için ben susunca tekrar söyle ya da karttan onayla.'
             self._record('sesli_onay_yanki_red', 'Hoparlör TTS yankısı sırasında gelen sesli onay/ret reddedildi.')
             self._voice.reply('', False, voice_turn=True)
             return True
@@ -12521,6 +12606,7 @@ class Controller(QObject):
 
     def _voice_message(self, text):
         from .actions.portal import screen_control_intent
+        from .audio.echo_text import is_stop_request
         cleaned_stop = text.casefold().strip(' .?!,')
         stt_conf = dict(getattr(self._voice, '_last_stt_confidence', {}) or {})
         lp_val = stt_conf.get('avgLogprob')
@@ -12575,6 +12661,17 @@ class Controller(QObject):
                 self._voice.reply('Bekleyen paket önizlemesi iptal edildi.', True, voice_turn=True)
                 return
             self._voice.reply('Dinliyorum.', True, voice_turn=True)
+            return
+        # Yaver'in sesli okuduğu cümle mikrofondan komut olarak dönmesin. Şüpheli içerik okunan sohbette, Yaver
+        # konuşurken duyulan hiçbir söz komut sayılmaz. Durdurma komutları elenmez; uyarı sesli söylenmez,
+        # yoksa o da yankılanabilir.
+        if (screen_control_intent(text) not in ('stop', 'stop_control', 'cancel') and not is_stop_request(text)
+                and self._is_own_voice_command(text)):
+            self._voice.clearTranscript()
+            self._record('ses', 'Yaver\'in kendi sesi olabilecek komut çalıştırılmadı.')
+            self._status = 'Bunu kendi sesimden duymuş olabilirim. Sen söylediysen, ben susunca tekrar et.'
+            self._voice.reply('', False, voice_turn=True)
+            self.stateChanged.emit()
             return
         # Safety gate: NEVER execute destructive/mutating/irreversible voice commands on low-confidence or truncated STT!
         if self._is_unsafe_uncertain_voice_command(text, low_confidence=low_conf_control):

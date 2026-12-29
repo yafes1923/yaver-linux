@@ -33,6 +33,7 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 import uuid
 
+from ..db_recovery import connect_readonly
 from ..plain_turkish import WORKLOAD_PAUSE_PHRASES_TR, humanize_error
 from .auto_curator import LearningAutoCurator
 from .guardian_profiler import detect_active_workload
@@ -1314,10 +1315,12 @@ def learning_preflight_snapshot(db_path: Path) -> dict[str, Any]:
     except OSError:
         pending_wal = True
     read_mode = "wal_reader" if pending_wal else "immutable"
-    uri = f"file:{db_path}?mode=ro" + ("" if pending_wal else "&immutable=1")
     snap: dict[str, Any] = {"read_mode": read_mode, "enabled": True, "maintenance_due": False, "ok": False}
     try:
-        ro_con = sqlite3.connect(uri, uri=True, timeout=2.0)
+        if pending_wal:
+            ro_con = connect_readonly(db_path, timeout=2.0)
+        else:  # yan dosya açmaz ve oluşturmaz; bu yüzden kilit de gerekmez
+            ro_con = sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True, timeout=2.0)
     except sqlite3.Error as exc:
         snap["error"] = type(exc).__name__
         return snap

@@ -1977,6 +1977,24 @@ class AgentService(QObject):
             spec.risk, time.monotonic(), workspace_root=self.workspace_root,
         )
 
+    def authorize_local_call(self, capability: str, params: dict, text: str, conversation_id: str) -> AuthorizationDecision:
+        """Modele sorulmadan yapılan masaüstü işlemi için, modelin araçlarıyla aynı merkezi karar."""
+        return self.auth_engine.authorize(AuthorizationRequest(
+            capability=capability, params=self.registry.validate_params(capability, params), mode=self._mode,
+            spec=self.registry.get(capability), conversation_id=conversation_id, provider="plan",
+            workspace_root=str(self.workspace_root or ""), user_query=text, file_service=self.files,
+            desktop_service=self.desktop, admin_service=self.system_admin, target_reader=self.read_click_target))
+
+    def local_call_plan(self, capability: str, params: dict, plan_id: str) -> ExecutionPlan:
+        """Merkezi karar onay istediğinde kullanıcıya gösterilecek tek adımlık plan."""
+        spec = self.registry.get(capability)
+        validated = self.registry.validate_params(capability, params)
+        return ExecutionPlan(
+            plan_id, spec.title_tr, spec.title_tr, self._mode.value,
+            (ActionPlanStep("local", capability, spec.title_tr, validated, timeout_s=20.0, max_retries=0),),
+            spec.risk, time.monotonic(), workspace_root=self.workspace_root,
+        )
+
     def local_convert_plan(self, text: str, plan_id: str) -> ExecutionPlan | None:
         """Plan for a literal conversion request whose files exist; runs in the background under the normal policy."""
         from .format_convert import CATEGORY, format_of, parse_request

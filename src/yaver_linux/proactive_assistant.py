@@ -13,7 +13,7 @@ Design & Safety Invariants:
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
@@ -25,6 +25,8 @@ import shutil
 import sqlite3
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
+
+from .db_recovery import connect_readonly
 
 ISTANBUL_TZ = ZoneInfo("Europe/Istanbul")
 
@@ -493,7 +495,7 @@ def _load_cached_smart_payload(runtime_dir: Path) -> dict[str, Any] | None:
         if not db_cand.is_file():
             continue
         try:
-            with sqlite3.connect(f"file:{db_cand}?mode=ro", uri=True, timeout=2.0) as conn:
+            with closing(connect_readonly(db_cand, timeout=2.0)) as conn:
                 conn.row_factory = sqlite3.Row
                 tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
                 if "guardian_state" in tables:
@@ -1012,7 +1014,7 @@ class ProactiveAssistantEngine:
                 except Exception:
                     # Fallback strictly read-only SQLite query
                     try:
-                        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0) as conn:
+                        with closing(connect_readonly(db_path, timeout=2.0)) as conn:
                             conn.row_factory = sqlite3.Row
                             rows = conn.execute(
                                 "SELECT payload_json FROM task_checkpoints "
@@ -1497,7 +1499,7 @@ class ProactiveAssistantEngine:
                 if not db_path.is_file():
                     continue
                 try:
-                    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0) as conn:
+                    with closing(connect_readonly(db_path, timeout=2.0)) as conn:
                         conn.row_factory = sqlite3.Row
                         l_rows = conn.execute(
                             "SELECT id, kind, scope_key, title_tr, lesson_tr, alternative_tr, alpha, beta "
@@ -1683,7 +1685,7 @@ class ProactiveAssistantEngine:
                 if not db_path.is_file():
                     continue
                 try:
-                    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0) as conn:
+                    with closing(connect_readonly(db_path, timeout=2.0)) as conn:
                         conn.row_factory = sqlite3.Row
                         rows = conn.execute(
                             "SELECT goal_signature, created_at FROM learning_episodes "

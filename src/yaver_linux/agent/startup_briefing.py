@@ -15,6 +15,7 @@ import subprocess
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
+from ..db_recovery import connect_readonly
 from .automation import AutomationStore
 from .guardian import GuardianService, classify_vulnerability_status
 
@@ -671,7 +672,7 @@ def collect_interrupted_tasks(
         if not db_path.is_file():
             continue
         try:
-            with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2.0)) as conn:
+            with closing(connect_readonly(db_path.resolve(), timeout=2.0)) as conn:
                 rows = conn.execute(
                     "SELECT payload_json FROM task_checkpoints "
                     "WHERE user_scope = ? AND status IN ('paused','interrupted','partial','failed','resumed') "

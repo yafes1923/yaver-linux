@@ -408,6 +408,7 @@ class ActionService(QObject):
   self.window_control=WindowControl()
   self.registry=registry or DesktopRegistry();self.launcher=launcher or launch;self.presence=presence or foreground_session
   self.gate=Approvals();self.plan=None;self._mode=Mode.ADVICE;self._busy=False;self._desktop=False;self._auto_open=True;self._launching=False
+  self.central_check=None  # merkezi yetki motoru: (işlem, parametreler) -> onaysız yapılabilir mi
   self._status='Açık kullanıcı isteğinden bir plan oluştur. Öneri modu yalnız güvenli salt okunur işlemleri çalıştırır.';self._state='Planlandı';self._history=[]
   self._output='';self.resultData={};self._exec_started=0.0
   # The running chat/agent task, shown live at the top of İşlem Kayıtları. Memory only: never persisted,
@@ -501,6 +502,8 @@ class ActionService(QObject):
   if getattr(self,'_review_required',False):return False  # "Plan oluştur" asks for the plan, not for the action
   if not (self.autoOpenAllowed and self._mode!=Mode.ADVICE and self.canExecute and
           self.plan.action in SAFE_AUTO_OPEN_ACTIONS and self.presence()):return False
+  # Merkezi yetki motoru onay isterse plan, kullanıcının işlem kartındaki kararını bekler.
+  if self.central_check is not None and not self.central_check(self.plan.action,dict(self.plan.params)):return False
   self._desktop=True
   self.approve()
   return True

@@ -16,7 +16,7 @@ from typing import Any, Callable
 from PySide6.QtCore import Property, QObject, QTimer, Qt, Signal, Slot
 
 from .agent.automation import current_results, LOGIN_SCHEDULES, AutomationService, send_kde_notification
-from .agent.guardian import GuardianService
+from .agent.guardian import GuardianService, finite_number
 from .agent.automation_summary import group_runs, presentation
 from .plain_turkish import humanize_error
 
@@ -739,6 +739,7 @@ class AutomationBridge(QObject):
 
         self._start_background(work, "yaver-scheduler-ensure")
 
+    @Slot()
     def refresh(self) -> None:
         raw_tasks = self._automation.store.list_tasks(limit=80)
         if any(t.get("enabled") for t in raw_tasks):
@@ -879,7 +880,10 @@ class AutomationBridge(QObject):
             op = str(data.get("condition_op") or ">=").strip()
             cond = {"metric": metric, "op": op}
             if metric not in ("network_online", "file_exists"):
-                cond["threshold"] = float(data.get("condition_threshold") or 85)
+                limit = finite_number(data.get("condition_threshold") or 85)
+                if limit is None:
+                    raise ValueError("Koşul eşiği bir sayı olmalı.")
+                cond["threshold"] = limit
             elif metric == "file_exists":
                 cond["path"] = str(data.get("condition_path") or "")
             return "conditional", {"kind": "interval", "interval_seconds": max(30, dur_val * mult)}, cond
@@ -1278,15 +1282,18 @@ class AutomationBridge(QObject):
 
     @Slot(float, float, float, float)
     def updateGuardianThresholds(self, cpu_warn: float, gpu_warn: float, disk_warn: float, ram_avail_warn: float) -> None:
-        self._guardian.update_config({
-            "thresholds": {
-                "cpu_temp_warn_c": float(cpu_warn),
-                "gpu_edge_warn_c": float(gpu_warn),
-                "disk_used_pct_warn": float(disk_warn),
-                "ram_avail_pct_warn": float(ram_avail_warn),
-            }
-        })
-        self._status_message = "İzleme eşikleri güncellendi."
+        try:
+            self._guardian.update_config({
+                "thresholds": {
+                    "cpu_temp_warn_c": cpu_warn,
+                    "gpu_edge_warn_c": gpu_warn,
+                    "disk_used_pct_warn": disk_warn,
+                    "ram_avail_pct_warn": ram_avail_warn,
+                }
+            })
+            self._status_message = "İzleme eşikleri güncellendi."
+        except ValueError as exc:
+            self._status_message = f"Eşikler kaydedilmedi, eski değerler geçerli: {exc}"
         self.refresh()
 
     @Slot()
