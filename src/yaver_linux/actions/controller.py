@@ -908,7 +908,7 @@ class ActionService(QObject):
      if not filtered:
       ban_kind,ban_why=self._check_ban(choice_action,{'game':value['choices'][0].get('id','')} if value.get('game_choices') else {'app':value['choices'][0].get('id') or value['choices'][0].get('name','')})
       raise PolicyError(ban_why or 'Kullanıcı yasağı nedeniyle uygulama seçimi engellendi.')
-     self._choices=filtered;self._choice_action=choice_action;self._choice_deadline=time.monotonic()+60
+     self._choices=filtered[:3];self._choice_action=choice_action;self._choice_deadline=time.monotonic()+60
      self._status=str(value.get('prompt') or ('Birden fazla oyun var. Sohbetteki işlem kartından oyun adını ve AppID değerini seç; henüz başlatılmadı.' if value.get('game_choices') else 'Birden fazla veya benzer uygulama var. Sohbetteki işlem kartından doğru uygulamayı seç; henüz açılmadı.'))
     else:
      self._assumed_note=str(value.get('assumed_note') or '')
