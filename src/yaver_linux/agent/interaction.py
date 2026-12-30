@@ -15,6 +15,7 @@ Security invariants:
 """
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from decimal import Decimal
 import hashlib
@@ -82,6 +83,22 @@ def _gdbus_call(
         return False, str(exc)
 
 
+_LIB_SEARCH_DIRS = (
+    "/usr/lib/x86_64-linux-gnu",
+    "/usr/lib/aarch64-linux-gnu",
+    "/usr/lib",
+    "/usr/lib64",
+)
+
+
+def _find_shared_library(soname: str) -> str:
+    for directory in _LIB_SEARCH_DIRS:
+        candidate = Path(directory) / soname
+        if candidate.exists():
+            return str(candidate)
+    return ""
+
+
 def probe_desktop_interaction_capabilities() -> dict[str, Any]:
     """Inspect live KDE Wayland desktop interaction interfaces without bypassing any permissions."""
     atspi_ok, atspi_out = _gdbus_call("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus.GetAddress", timeout_s=1.5)
@@ -113,8 +130,12 @@ def probe_desktop_interaction_capabilities() -> dict[str, Any]:
     )
     eis_method = intro_ok and "ConnectToEIS" in intro_xml
 
-    libei_present = any(Path(p).exists() for p in ("/usr/lib/libei.so.1", "/usr/lib64/libei.so.1"))
-    libeis_present = any(Path(p).exists() for p in ("/usr/lib/libeis.so.1", "/usr/lib64/libeis.so.1"))
+    libei_path = _find_shared_library("libei.so.1")
+    libeis_path = _find_shared_library("libeis.so.1")
+    libei_present = bool(libei_path)
+    libeis_present = bool(libeis_path)
+    # ConnectToEIS permanently disables NotifyPointer*/NotifyKeyboard*; keep False until a verified libei client sender exists.
+    eis_client_sender_ready = False
     kwin_ok, _ = _gdbus_call("org.kde.KWin", "/KWin", "org.freedesktop.DBus.Peer.Ping", timeout_s=1.5)
     kde_tasks = Path("/usr/lib/qt6/qml/org/kde/taskmanager").is_dir()
 
@@ -130,7 +151,11 @@ def probe_desktop_interaction_capabilities() -> dict[str, Any]:
         "screencast_portal": sc_ok and "AvailableSourceTypes" in sc_out,
         "input_capture_portal": ic_ok and "SupportedCapabilities" in ic_out,
         "libei_library": libei_present,
+        "libei_library_path": libei_path,
         "libeis_library": libeis_present,
+        "libeis_library_path": libeis_path,
+        "eis_client_sender_ready": eis_client_sender_ready,
+        "eis_safe_to_connect": bool(libei_present and eis_client_sender_ready),
         "kwin_dbus": kwin_ok,
         "kde_tasks_model": kde_tasks,
     }
@@ -433,8 +458,14 @@ class AtSpiBridge:
         use_cache: bool = True,
         cache_ttl_s: float = 12.0,
         skip_menus: bool = False,
+        prioritize_visible: bool = True,
         cancel_event=None,
     ) -> list[AccessibleElement]:
+        app_label = str(app.get("name") or "")
+        if app_label:
+            self._check_not_auth_app(app_label)
+            if self.refuse_app is not None and (why := self.refuse_app(app_label)):
+                raise PolicyError(why)
         bus_key = app["bus_name"]
         role_needle = role_filter.strip().casefold()
         now = time.monotonic()
@@ -446,19 +477,21 @@ class AtSpiBridge:
                     return [e for e in all_elems if not role_needle or role_needle in e.role.casefold()]
 
         elements: list[AccessibleElement] = []
-        queue: list[tuple[str, str, int]] = [(app["bus_name"], app["path"], 0)]
+        queue: deque[tuple[str, str, int]] = deque([(app["bus_name"], app["path"], 0)])
+        deferred_menus: deque[tuple[str, str, int]] = deque()
         visited: set[tuple[str, str]] = set()
         action_roles = frozenset({
-            "push button", "toggle button", "check box", "radio button",
+            "push button", "push button menu", "button menu", "toggle button", "check box", "radio button",
             "menu item", "page tab", "combo box", "tree item", "list item",
         })
         text_roles = frozenset({"text", "label", "entry", "spin button", "status bar", "document frame", "document text"})
         skip_roles = frozenset({"menu bar", "menu", "menu item", "tool bar"}) if skip_menus else frozenset()
+        menu_container_roles = frozenset({"menu bar", "menu", "popup menu"})
 
-        while queue and len(visited) < max_nodes:
+        while (queue or deferred_menus) and len(visited) < max_nodes:
             if cancel_event and cancel_event.is_set():
                 break
-            bus_name, path, depth = queue.pop(0)
+            bus_name, path, depth = queue.popleft() if queue else deferred_menus.popleft()
             if (bus_name, path) in visited:
                 continue
             visited.add((bus_name, path))
@@ -488,9 +521,10 @@ class AtSpiBridge:
             ))
 
             if depth < max_depth:
+                target_q = deferred_menus if (prioritize_visible and role_low in menu_container_roles) else queue
                 for cb, cp in self._get_children(bus_name, path):
                     if (cb, cp) not in visited:
-                        queue.append((cb, cp, depth + 1))
+                        target_q.append((cb, cp, depth + 1))
 
         if use_cache and not skip_menus and elements and not (cancel_event and cancel_event.is_set()):
             with self._cache_lock:
@@ -610,6 +644,8 @@ class AtSpiBridge:
         removed = [v for k, v in prev_fps.items() if k not in current_fps]
         elapsed_ms = int(round((time.monotonic() - t0) * 1000))
         return {
+            "read_only": True,
+            "authority_granted": False,
             "app": app["name"],
             "bus_name": app_key,
             "collection_supported": collection_supported,
@@ -862,15 +898,22 @@ class DesktopInteractionService:
                 "summary": f"'{app_query}' penceresinde erişilebilir metin alanı bulunamadı.",
             }
 
-        # Prefer an element that exposes EditableText interface
-        target = candidates[-1]
-        for cand in candidates:
-            ifaces = self.atspi._get_interfaces(cand.bus_name, cand.path)
-            if any("EditableText" in iface for iface in ifaces):
-                target = cand
+        # Prefer named/non-empty EditableText controls (e.g. KWrite document editor over hidden search inputs)
+        editable_candidates = [
+            cand for cand in candidates
+            if any("EditableText" in iface for iface in self.atspi._get_interfaces(cand.bus_name, cand.path))
+        ]
+        ordered = sorted(
+            editable_candidates or [candidates[-1]],
+            key=lambda c: (not bool(c.name.strip() or c.text.strip()), c.role.casefold() not in ("document text", "document frame", "text")),
+        )
+        ok, observed = False, ""
+        target = ordered[0]
+        for cand in ordered:
+            target = cand
+            ok, observed = self.atspi.set_editable_text(cand, text, replace_all=replace_all, cancel_event=cancel_event)
+            if ok and text.strip()[:40] in (observed or ""):
                 break
-
-        ok, observed = self.atspi.set_editable_text(target, text, replace_all=replace_all, cancel_event=cancel_event)
         verified = bool(ok and text.strip()[:40] in (observed or ""))
         if verified:
             return {

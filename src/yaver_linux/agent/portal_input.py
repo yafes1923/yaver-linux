@@ -293,6 +293,7 @@ class WaylandPortalInputController(QObject):
         self._session_handle = ""
         self._devices = 0
         self._eis_fd = -1
+        self._eis_client_sender_ready = False
         self._shared_session = False
         self._backend_owner = ""
         self._stream_node = None
@@ -348,6 +349,8 @@ class WaylandPortalInputController(QObject):
         caps["portal_input_active"] = self.active
         caps["portal_input_pending"] = self._pending
         caps["eis_fd_connected"] = self._eis_fd >= 0
+        caps["eis_client_sender_ready"] = bool(getattr(self, "_eis_client_sender_ready", False))
+        caps["notify_input_preserved"] = self._eis_fd < 0
         return caps
 
     def request_session(self, mode: Mode, *, explicit_gesture: bool = False) -> None:
@@ -525,7 +528,17 @@ class WaylandPortalInputController(QObject):
             self._requests.remove(receiver)
 
     def _try_connect_eis(self) -> None:
-        """Probe optional ConnectToEIS fd (libei) if supported by compositor portal."""
+        """Probe ConnectToEIS fd ONLY when a functional libei client sender is verified.
+
+        Per XDG RemoteDesktop v2 spec, ConnectToEIS permanently disables D-Bus
+        NotifyPointer*/NotifyKeyboard* for the session. Never invoke ConnectToEIS
+        without a verified working libei client sender.
+        """
+        if not getattr(self, "_eis_client_sender_ready", False):
+            return
+        caps = probe_desktop_interaction_capabilities()
+        if not (caps.get("libei_library") and caps.get("eis_client_sender_ready")):
+            return
         if not self._bus or not self._session_handle:
             return
         try:
