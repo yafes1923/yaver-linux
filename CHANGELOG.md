@@ -4,7 +4,7 @@ Bu dosya [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) düzenini ve [
 
 ## [Yayınlanmadı]
 
-_Henüz yeni bir değişiklik yok._
+- **Masaüstü kısayolu:** Yaver artık uygulama menüsünün yanında masaüstünde de görünür. Kısayol bir kez eklenir; silersen geri gelmez.
 
 ## [0.3.0] - 2026-12-30
 
