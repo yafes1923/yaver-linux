@@ -168,7 +168,7 @@ class ClipboardPasteTests(unittest.TestCase):
         portal.focused_target = MagicMock(return_value={"window_id": 42})
         with patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"), \
              patch("subprocess.run", side_effect=[
-                 MagicMock(returncode=1, stdout=b""),
+                 MagicMock(returncode=0, stdout=b""),
                  MagicMock(returncode=0),
                  MagicMock(returncode=0, stdout=b"png"),
              ]), patch("time.sleep"), patch.dict("os.environ", {"WAYLAND_DISPLAY": "wayland-0"}):

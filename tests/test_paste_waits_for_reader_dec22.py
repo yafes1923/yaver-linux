@@ -28,6 +28,8 @@ class PasteWaitsForReaderTests(unittest.TestCase):
             from yaver_linux.agent.clipboard_owner import decode_payload
             self.board = dict(decode_payload(kw["input"]))
             if "--reads-fd" in cmd:
+                if self.write_fd >= 0:
+                    os.close(self.write_fd)
                 self.write_fd = os.dup(int(cmd[-1]))
         elif cmd[0].endswith("wl-copy"):
             self.board = {} if "--clear" in cmd else {cmd[cmd.index("--type") + 1]: kw["input"]}
@@ -61,7 +63,6 @@ class PasteWaitsForReaderTests(unittest.TestCase):
         self.portal.send_shortcut = lambda *a, **k: None  # the field was not focused
         with self.assertRaises(PolicyError):
             self.portal._try_clipboard_paste("yeni metin")
-        os.close(self.write_fd)
         self._window_reads_after(0.05)
         self.assertEqual(self.portal._try_clipboard_paste("yeni metin"), "clipboard_paste")
         self.assertEqual(self.board["text/plain;charset=utf-8"], b"sahibin eski panosu")
