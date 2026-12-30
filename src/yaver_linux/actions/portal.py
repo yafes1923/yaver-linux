@@ -1106,7 +1106,10 @@ class Response(QObject):
   self.done=True;self.owner.disconnect_request(self)
   try:self.callback(unpack_dbus(values) if code==0 else {'error':True, 'cancelled':code==1})
   except Exception:
-   self.owner.last_error='Portal yanıtı işlenemedi; oturum güvenli biçimde kapatıldı.';QtPortalTransport.closed(self.owner)  # our own failure, not the owner's decision
+   self.owner.last_error='Portal yanıtı işlenemedi; oturum güvenli biçimde kapatıldı.'
+   self.owner._internal_close=True
+   try:self.owner.closed()
+   finally:self.owner._internal_close=False
   finally:self.deleteLater()
 
 class QtPortalTransport(QObject):
