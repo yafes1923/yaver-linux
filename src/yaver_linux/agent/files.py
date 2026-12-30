@@ -469,11 +469,33 @@ class FileOperationService:
         """Put back the version saved before the last change; the current one is saved first, so this can be undone too."""
         bdir = self._backup_dir or self._ephemeral_backup_dir
         current = _file_sha256(target)
-        for origin in sorted((bdir / "origins").iterdir(), key=lambda p: p.name, reverse=True) if bdir and (bdir / "origins").is_dir() else ():
-            copy = bdir / origin.name
-            if copy.is_file() and origin.read_text(encoding="utf-8") == str(target) and _file_sha256(copy) != current:
-                break
-        else:
+        copy: Path | None = None
+        if self._state_dir is not None:
+            rdir = self._state_dir.parent / "rollbacks"
+            if rdir.is_dir() and not rdir.is_symlink():
+                from ..rollback_manager import RollbackManager
+                mgr = RollbackManager(self._state_dir.parent)
+                for entry in mgr.list_entries(limit=50, include_irreversible=False):
+                    try:
+                        tdir, manifest = mgr._read_manifest(entry["tx_id"])
+                    except PolicyError:
+                        continue
+                    if str(manifest.get("path") or "") != str(target) or not manifest.get("existed_before"):
+                        continue
+                    if entry["status"] == "externally_modified":
+                        raise PolicyError("Dosya Yaver'in değişikliğinden sonra dışarıda düzenlenmiş; veri kaybını önlemek için geri alınmadı.")
+                    if entry["status"] == "committed":
+                        orig = tdir / "original.bin"
+                        if orig.is_file() and not orig.is_symlink() and _file_sha256(orig) != current:
+                            copy = orig
+                            break
+        if copy is None:
+            for origin in sorted((bdir / "origins").iterdir(), key=lambda p: p.name, reverse=True) if bdir and (bdir / "origins").is_dir() else ():
+                cand = bdir / origin.name
+                if cand.is_file() and origin.read_text(encoding="utf-8") == str(target) and _file_sha256(cand) != current:
+                    copy = cand
+                    break
+        if copy is None:
             raise PolicyError("Dosya yerinde duruyor; çöpte ögesi veya Yaver'in sakladığı önceki bir sürümü yok.")
         wanted, mode = _file_sha256(copy), stat.S_IMODE(target.lstat().st_mode)
         with self._pinned(target) as pinned:
@@ -1167,6 +1189,7 @@ class FileOperationService:
                         ):
                             raise PolicyError('Dosya düzenleme sırasında değişti. İçerik korunuyor.')
                         updated = os.fstat(staged.fileno())
+                        self.backup_existing_user_file(target)
                         os.replace(prepared, pinned)
                     finally:
                         prepared.unlink(missing_ok=True)

@@ -158,7 +158,7 @@ class UndoKeeper:
         for item in self.manager.list_entries(limit=max(1, min(int(limit), 50))):
             row = {"id": item["tx_id"], "when": item["timestamp_utc"], "what": item["title_tr"], "where": item["path_masked"], "state": item["status_label_tr"]}
             way = item["undo"]
-            exact = item["status"] == "committed"
+            exact = item["status"] == "committed" and not item.get("has_covered")
             if item["status"] == "elsewhere":
                 # Only a way that can hit nothing else: a known operation, or "the last one" where this is the last one.
                 kde = way.get("tool") == "kde.undo_last_change"
@@ -167,6 +167,8 @@ class UndoKeeper:
                 last_kde = last_kde and not (kde and (cut or item["has_op"]))
             if exact:
                 row["undo_with"] = way
+            elif item["status"] == "committed" and item.get("has_covered"):
+                row["note"] = "Bu işlem mevcut bir dosyanın üzerine yazdı; iki dosyayı birlikte geri almak için Gizlilik Merkezi geri al düğmesini kullanın."
             if item["warning_tr"]:
                 row["note"] = item["warning_tr"]
             rows.append(row)

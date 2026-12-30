@@ -810,6 +810,7 @@ class RollbackManager:
             "cut_off": bool(manifest.get("cut_off")),
             "has_path": bool(raw_path),
             "has_op": bool(manifest.get("op_id")),
+            "has_covered": bool(manifest.get("covered_sha256")),
             "path_masked": path_masked or mask_home_path(str(manifest.get("target") or ""), real_home=self._real_home),
             "timestamp_utc": str(manifest.get("timestamp_utc") or ""),
             "committed_at_utc": str(manifest.get("committed_at_utc") or ""),
