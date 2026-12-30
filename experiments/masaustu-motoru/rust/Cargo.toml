@@ -1,0 +1,29 @@
+[package]
+name = "yk-cekirdek"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+name = "yk"
+path = "src/lib.rs"
+
+[[bin]]
+name = "yk-cekirdek"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+serde_json = { version = "1", default-features = false, features = ["std"] }
+jpeg-encoder = "0.6"
+
+[profile.dev]
+debug = 0
+opt-level = 1
+
+[profile.release]
+opt-level = 2
+debug = 0
+strip = true
+panic = "abort"
