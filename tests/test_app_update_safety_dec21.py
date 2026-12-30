@@ -379,7 +379,9 @@ class AppUpdateSafetyTests(unittest.TestCase):
             data_root = self.base / "xdg-data" / "yaver-linux"
             (data_root / ".runtime").mkdir(parents=True)
             (data_root / ".runtime" / "preferences.json").write_text("{}", encoding="utf-8")
-            mgr = self._mgr(srv.base, app_root=data_root)
+            # Kaynak ağacı olmayan kurulumda sürüm çalışan paketten gelir; sınama yayımlanan sürüme bağlı kalmasın.
+            with mock.patch.object(au, "APP_VERSION", "0.1.0"):
+                mgr = self._mgr(srv.base, app_root=data_root)
             info = mgr.check_for_updates()
             self.assertTrue(info.update_available)  # bildirim yine gösterilir
             before = _snapshot(data_root)

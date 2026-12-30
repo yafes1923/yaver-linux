@@ -351,6 +351,9 @@ def _run(args, project: Path, runtime: Path) -> int:
             return 2
         window = engine.rootObjects()[0]
         controller.attachWindow(window)
+        if not isolated:
+            from .desktop_entry import ensure_user_desktop_in_background
+            QTimer.singleShot(3000, app, ensure_user_desktop_in_background)
         from .status_orb import install_status_orb
         status_orb_ref[0] = install_status_orb(engine, controller, window)
         if status_orb_ref[0] is not None:

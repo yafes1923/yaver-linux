@@ -10,8 +10,10 @@ Logo kaynağı depo `assets/` veya paket içi `src/yaver_linux/assets/` kopyası
 import argparse
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
+import sys
 
 from .paths import PACKAGE_DIR, project_root
 
@@ -191,11 +193,72 @@ def install_user_desktop(data_home: Path | None = None, exec_path: Path | None =
     return desktop_dst, icon_dst
 
 
+def _entry_target(entry: Path) -> Path | None:
+    """Menü kaydındaki Exec satırının gösterdiği program (okunamazsa None)."""
+    try:
+        for line in entry.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("Exec="):
+                words = shlex.split(line[5:])
+                return Path(words[0].replace("%%", "%")) if words else None
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def user_desktop_missing(data_home: Path | None = None) -> bool:
+    """Uygulama menüsünde Yaver simgesi yok mu ya da artık var olmayan bir programı mı gösteriyor.
+
+    Kullanıcının elle düzenlediği ya da gizlediği, çalışan bir kayıt eksik sayılmaz.
+    """
+    xdg_data = data_home or Path(os.environ.get("XDG_DATA_HOME", "") or (Path.home() / ".local/share"))
+    entry = xdg_data / "applications" / "yaver-linux.desktop"
+    if not entry.is_file():
+        return True
+    target = _entry_target(entry)
+    if target is not None and target.is_absolute() and not target.exists():
+        return True
+    icons = xdg_data / "icons/hicolor"
+    return not ((icons / "scalable/apps/yaver-linux.svg").is_file() or (icons / "512x512/apps/yaver-linux.png").is_file())
+
+
+def ensure_user_desktop(data_home: Path | None = None) -> bool:
+    """Menü kaydı ya da simge eksikse kurar; tamamsa hiçbir dosyaya dokunmaz. Kurduysa True."""
+    if not user_desktop_missing(data_home):
+        return False
+    install_user_desktop(data_home)
+    return True
+
+
+def ensure_user_desktop_in_background() -> bool:
+    """Açılışta çağrılır: denetim anlıktır, eksikse kurulum ayrı süreçte yapılır ve pencereyi bekletmez.
+
+    0.1.0'ın güncelleyicisi `kur.sh`i `--no-desktop` ile çalıştırdığından eksik simgeyi yeni sürüm tamamlar.
+    """
+    if os.environ.get("YAVER_ISOLATED_TEST") == "1" or os.environ.get("YAVER_NO_DESKTOP_SIDE_EFFECTS") == "1" \
+            or os.environ.get("YAVER_DESKTOP_SIDE_EFFECTS") == "0":
+        return False
+    try:
+        if not user_desktop_missing():
+            return False
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(PACKAGE_DIR.parent), env.get("PYTHONPATH", ""))))
+        env["QT_QPA_PLATFORM"] = "offscreen"
+        subprocess.Popen([sys.executable, "-m", "yaver_linux.desktop_entry", "--ensure"], env=env, start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except OSError:
+        return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Yaver Linux kullanıcı masaüstü başlatıcısı ve simge kurulumu")
     parser.add_argument("--data-home", type=Path, help="Özel XDG veri dizini")
     parser.add_argument("--exec-path", type=Path, help="Çalıştırılacak ikili veya Python yolu")
+    parser.add_argument("--ensure", action="store_true", help="Yalnız eksikse kur; tamamsa hiçbir şeye dokunma")
     args = parser.parse_args()
+    if args.ensure:
+        print("Kuruldu" if ensure_user_desktop(args.data_home) else "Uygulama simgesi zaten var")
+        return 0
     desktop_dst, icon_dst = install_user_desktop(args.data_home, args.exec_path)
     print(f"Kuruldu:\n- {desktop_dst}\n- {icon_dst}")
     return 0

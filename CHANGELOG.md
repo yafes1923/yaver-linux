@@ -8,12 +8,13 @@ _Henüz yeni bir değişiklik yok._
 
 ## [0.2.0] - 2026-12-30
 
-Bu sürüm **zorunludur**: Yaver güncellenene kadar yeni işlem yapmaz; hesapların, ayarların, hafızan ve dosyaların korunur. İnternet yoksa Yaver kilitlenmez.
+Bu güncelleme **zorunludur**. Sen kurana kadar Yaver uyarıyı gösterir ve değişiklik yapan işlerde her seferinde onay ister. Hesapların, ayarların, hafızan ve dosyaların korunur; internet yokken kısıtlama uygulanmaz.
 
 ### Yenilikler
 - **Uygulama kurma ve kaldırma (Debian/Ubuntu):** "kruler kur", "kruler kaldır" yazman yeterli. Yaver paketi bulur, parolanı sistemin kendi penceresi sorar, sonuç denetlenir.
 - **Tam Yetki'de gereksiz onay yok:** Açıkça istediğin uygulama açma, kurma, dosya taşıma ve düzenleme gibi işler ayrıca sorulmaz. Kalıcı silme, sistem dosyası ve gizlilik gibi önemli işler bir kez sorulur. İstemediğin bir işi Yaver kendiliğinden yapmaz.
 - **Enter gönderir:** Sohbette Enter mesajı gönderir, Shift+Enter alt satıra geçer.
+- **Uygulama simgesi:** Yaver her kurulumda uygulama menüsünde kendi simgesiyle yer alır. Simge eksikse ya da eski klasörü gösteriyorsa Yaver açılışta kendisi tamamlar; terminal gerekmez.
 - **Yenilenen kurulum sihirbazı:** Dağıtımını tanır, eksikleri Türkçe anlatır. Normal ve minimal kurulum seçilebilir; ses modelleri kendiliğinden hazırlanır.
 
 ### Düzeltmeler
