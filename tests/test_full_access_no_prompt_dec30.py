@@ -116,7 +116,7 @@ class TestFullAccessNoPromptDec30(unittest.TestCase):
             ('system_usr', {'action': 'files.write_text', 'riskNumber': 1}, {'target_path': '/usr/bin/foo', 'has_undo_record': True}),
             ('system_boot', {'action': 'files.write_text', 'riskNumber': 1}, {'target_path': '/boot/grub/grub.cfg', 'has_undo_record': True}),
             ('system_var', {'action': 'files.write_text', 'riskNumber': 1}, {'target_path': '/var/log/syslog', 'has_undo_record': True}),
-            ('other_user', {'action': 'files.write_text', 'riskNumber': 1}, {'target_path': '/home/baskakullanici/not.txt', 'has_undo_record': True}),
+            ('other_user', {'action': 'files.write_text', 'riskNumber': 1}, {'target_path': '/home/alice/not.txt', 'has_undo_record': True}),
             ('permanent_delete', {'action': 'files.trash', 'riskNumber': 1}, {'permanent_delete': True}),
             ('empty_trash', {'action': 'files.trash', 'title': 'Çöpü boşalt', 'riskNumber': 1}, {}),
             ('multi_pkg_remove', {
