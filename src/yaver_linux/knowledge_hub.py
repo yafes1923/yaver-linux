@@ -1787,6 +1787,15 @@ class IndexSyncReport:
         }
 
 
+def forget_exclusions(conn: sqlite3.Connection, folder: str) -> None:
+    """Delete exclusions matching a folder or its descendants without SQL LIKE wildcard expansion."""
+    inside = folder.rstrip("/") + "/"
+    conn.execute(
+        "DELETE FROM excluded_documents WHERE file_path = ? OR substr(file_path, 1, ?) = ?",
+        (folder, len(inside), inside),
+    )
+
+
 class KnowledgeHub:
     """Local SQLite FTS5 Personal Knowledge Hub with strict privacy & prompt-injection boundaries."""
 
@@ -2440,10 +2449,7 @@ class KnowledgeHub:
                     for d in docs:
                         self._delete_document_locked(int(d["id"]), str(d["file_path"]))
                         removed_docs += 1
-                    self._conn.execute(
-                        "DELETE FROM excluded_documents WHERE file_path = ? OR file_path LIKE ?",
-                        (root_prefix, root_prefix.rstrip("/") + "/%"),
-                    )
+                    forget_exclusions(self._conn, root_prefix)
                     self._conn.execute("DELETE FROM indexed_roots WHERE id = ?", (root["id"],))
             self._wipe_removed()
             self._tighten_sidecar_permissions()
