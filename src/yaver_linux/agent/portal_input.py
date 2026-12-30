@@ -1037,7 +1037,9 @@ class WaylandPortalInputController(QObject):
             types = subprocess.run([wl_paste, "--list-types"], capture_output=True, timeout=1.0, check=False)
         except (OSError, subprocess.SubprocessError):
             return True, None, "Pano türleri okunamadığı için güvenlik amacıyla pano işlemi reddedildi."
-        if types.returncode != 0:
+        # An empty clipboard, as after every login, also ends with an error; there is nothing of the owner's to lose then.
+        empty = types.returncode == 1 and not types.stdout.strip() and (types.stderr or b"").strip() == b"Nothing is copied"
+        if types.returncode != 0 and not empty:
             return True, None, "Pano türleri okunamadığı için güvenlik amacıyla pano işlemi reddedildi."
         late = self._late_paste
         unread = late is not None and not late["restored"]
