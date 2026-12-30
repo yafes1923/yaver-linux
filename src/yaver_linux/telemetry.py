@@ -43,6 +43,11 @@ class TelemetryReader:
             pass
 
     def sensors(self) -> tuple[list[dict], list[dict]]:
+        from . import _native
+        if _native.is_available():
+            native_res = _native.read_hwmon_sensors(str(self.sysroot))
+            if native_res is not None:
+                return native_res
         temperatures, fans = [], []
         hwmon_root = self.sysroot / "class/hwmon"
         if not hwmon_root.exists():

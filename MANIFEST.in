@@ -4,9 +4,12 @@ recursive-include assets *.png *.svg
 recursive-include docs *.md
 recursive-include docs/screenshots *.png
 recursive-include packaging *
+recursive-include rust/yaver_core Cargo.toml Cargo.lock
+recursive-include rust/yaver_core/src *.rs
 recursive-include tests *.py
 recursive-include tools *.py
 include tools/yaver-bilgisayar-denetimi
+prune rust/yaver_core/target
 prune .agents
 prune .codex
 prune .claude

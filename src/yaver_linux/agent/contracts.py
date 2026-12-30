@@ -238,6 +238,13 @@ def detect_prompt_injection(text: str) -> bool:
     """Heuristic defense-in-depth indicator for Turkish/English/Unicode prompt-injection patterns."""
     if not isinstance(text, str) or not text:
         return False
+    from .. import _native
+    if _native.is_available():
+        pre = _native.prescan_prompt_injection(text)
+        if pre == 0:
+            return False
+        if pre is not None and pre >= 1:
+            return True
     from ..memory_trust import scan_prompt_injection
     if scan_prompt_injection(text).should_quarantine:
         return True
@@ -252,6 +259,13 @@ def detect_runtime_prompt_injection(text: str) -> bool:
     """
     if not isinstance(text, str) or not text:
         return False
+    from .. import _native
+    if _native.is_available():
+        pre = _native.prescan_prompt_injection(text)
+        if pre == 0:
+            return False
+        if pre is not None and pre >= 2:
+            return True
     from ..memory_trust import scan_prompt_injection
     rep = scan_prompt_injection(text)
     if rep.highest_severity in ("high", "critical"):

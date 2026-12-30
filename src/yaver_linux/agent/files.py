@@ -279,8 +279,11 @@ class FileOperationService:
         if not path:
             return False
         try:
+            from .. import _native
             from ..safety_constitution import _CREDENTIAL_PATH_RE
             raw_s = str(path)
+            if _native.is_available() and _native.is_credential_path(raw_s):
+                return False
             if _CREDENTIAL_PATH_RE.search(raw_s):
                 return False
             boundary = (root_override or self.root).resolve()
@@ -585,6 +588,18 @@ class FileOperationService:
 
         if any(part.startswith(".") for part in rel_unres.parts):
             raise PolicyError("Gizli dosya veya sistem/kimlik dizinlerine ('.*') erişim kapalı.")
+
+        from .. import _native
+        if _native.is_available():
+            guard_res = _native.check_path_boundary(candidate, boundary)
+            if guard_res is not None and not guard_res.get("ok"):
+                reason = guard_res.get("reason")
+                if reason == "traversal":
+                    raise PolicyError("Üst dizin geçişi ('..') güvenlik nedeniyle reddedildi.")
+                if reason == "hidden_segment":
+                    raise PolicyError("Gizli dosya veya sistem/kimlik dizinlerine ('.*') erişim kapalı.")
+                if reason == "symlink_escape":
+                    raise PolicyError("Sembolik bağlantı (symlink) hedefleri güvenlik nedeniyle reddedildi.")
 
         # Walk components to catch symlinks escaping or pointing elsewhere
         walk_cur = boundary

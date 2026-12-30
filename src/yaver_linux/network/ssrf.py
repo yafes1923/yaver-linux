@@ -15,6 +15,8 @@ import ipaddress
 import re
 import socket
 
+from .. import _native
+
 BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset({
     "169.254.169.254",
     "metadata.google.internal",
@@ -77,6 +79,13 @@ def parse_ip_any_form(host: str) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6
 
     Returns `(ip_obj, is_obfuscated_or_embedded)`.
     """
+    if _native.is_available():
+        packed = _native.ssrf_classify_host(host or "")
+        if packed is not None:
+            raw_ip, is_v6, obfuscated, _blocked, _meta = packed
+            if raw_ip is None:
+                return None, False
+            return (ipaddress.IPv6Address(raw_ip) if is_v6 else ipaddress.IPv4Address(raw_ip)), obfuscated
     clean = (host or "").strip().strip("[]").lower()
     if not clean:
         return None, False
@@ -125,6 +134,10 @@ def parse_ip_any_form(host: str) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6
 
 def is_blocked_non_global_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """Return True for ANY loopback, private, link-local, CGNAT, NAT64-private, 6to4-private, multicast, or reserved IP."""
+    if _native.is_available():
+        packed = _native.ssrf_classify_host(str(ip_obj))
+        if packed is not None and packed[0] is not None:
+            return packed[3]
     if isinstance(ip_obj, ipaddress.IPv6Address):
         emb = extract_embedded_ipv4(ip_obj)
         if emb is not None:
@@ -145,6 +158,10 @@ def is_blocked_non_global_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Addre
 
 
 def is_blocked_metadata_host(host: str) -> bool:
+    if _native.is_available():
+        packed = _native.ssrf_classify_host(host or "")
+        if packed is not None:
+            return packed[4]
     clean = (host or "").strip().strip("[]").lower().rstrip(".")
     if clean in BLOCKED_METADATA_HOSTS:
         return True

@@ -72,6 +72,7 @@ EXCLUDED_NAMES = frozenset({
     ".mypy_cache",
     "dist",
     "build",
+    "target",
 })
 EXCLUDED_SUFFIXES = (
     ".pyc", ".pyo", ".pem", ".key", ".p12", ".pfx", ".jks",

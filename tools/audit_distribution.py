@@ -62,6 +62,7 @@ EXPECTED_EXECUTABLES = frozenset({
     "tools/yaver-bilgisayar-denetimi",
     "tools/mk1/ikili/x86_64/yk-onay",  # MK v1 onay penceresi
     "tools/mk1/ikili/x86_64/yk-cekirdek",  # MK v1 çekirdeği; kaynağıyla eşleşmesi test_mk1_packaged_binary_dec30 ile denetlenir
+    "src/yaver_linux/_native/x86_64/libyaver_core.so",
     "tools/prepare_release.py",
     "tools/yaver_release_pipeline.py",
 })
@@ -294,7 +295,12 @@ def check_entry(source: str, e: Entry, report: Report, allowed_home: frozenset[s
         report.add(source, "izin", "yüksek", path, f"setuid/setgid biti var (mod {e.mode & 0o7777:o}).")
     if e.mode & 0o111 and source in ("git", "sdist") and path not in EXPECTED_EXECUTABLES:
         report.add(source, "izin", "düşük", path, "Beklenen listede olmayan yürütülebilir dosya.")
-    if e.mode & 0o111 and source == "wheel" and ".data/scripts/" not in path:
+    if (
+        e.mode & 0o111
+        and source == "wheel"
+        and ".data/scripts/" not in path
+        and not fnmatch.fnmatch(path, "yaver_linux/_native/*/*.so")
+    ):
         report.add(source, "izin", "düşük", path, "Wheel içinde yürütülebilir bit taşıyan dosya.")
 
     try:
@@ -379,6 +385,38 @@ def check_required_files(source: str, paths: set[str], report: Report) -> None:
         for logo in APPROVED_LOGO_SHA256:
             if f"{d}/{logo}" not in paths:
                 report.add(source, "logo", "orta", f"{d}/{logo}", "Onaylı logo bu dağıtımda yok (izlenmiyor/paketlenmemiş).")
+
+
+def _check_rust_core_digest(source: str, entries_bytes: dict[str, bytes], report: Report) -> None:
+    if source not in ("git", "sdist"):
+        return
+    kaynak_paths = [p for p in entries_bytes if fnmatch.fnmatch(p, "src/yaver_linux/_native/*/KAYNAK")]
+    rust_files = [
+        p for p in entries_bytes
+        if p in ("rust/yaver_core/Cargo.toml", "rust/yaver_core/Cargo.lock")
+        or (p.startswith("rust/yaver_core/src/") and p.endswith(".rs"))
+    ]
+    if not kaynak_paths or not rust_files:
+        return
+    h = hashlib.sha256()
+    prefix = "rust/yaver_core/"
+    for p in sorted(rust_files, key=lambda x: x[len(prefix):]):
+        rel = p[len(prefix):]
+        h.update(rel.encode("utf-8") + b"\0" + hashlib.sha256(entries_bytes[p]).digest())
+    digest = h.hexdigest()
+    for kp in kaynak_paths:
+        recorded = entries_bytes[kp].decode("ascii", errors="replace").strip()
+        if recorded != digest:
+            report.add(
+                source,
+                "surum",
+                "yüksek",
+                kp,
+                "Rust çekirdek KAYNAK özeti kaynak dosyalarla eşleşmiyor (tools/build_rust_core.py ile yeniden derleyin).",
+            )
+            report.checks[f"rust_core_digest:{source}"] = "uyumsuz"
+        else:
+            report.checks[f"rust_core_digest:{source}"] = "uyumlu"
 
 
 # --------------------------------------------------------------------------- sürüm & SBOM
@@ -493,15 +531,24 @@ def audit(
 
     def _run(source: str, entries: Iterable[Entry]) -> set[str]:
         seen: set[str] = set()
+        rust_bytes: dict[str, bytes] = {}
         for e in entries:
             seen.add(e.path)
             check_entry(source, e, report, allow)
+            if source in ("git", "sdist") and (
+                e.path.startswith("rust/yaver_core/") or fnmatch.fnmatch(e.path, "src/yaver_linux/_native/*/KAYNAK")
+            ):
+                try:
+                    rust_bytes[e.path] = e.read()
+                except Exception:
+                    pass
             if source == "sdist" and e.path == "PKG-INFO":
                 archive_meta.setdefault("sdist", {}).update(_parse_core_metadata(e.read()))
             if source == "wheel" and re.fullmatch(r"[^/]+\.dist-info/METADATA", e.path):
                 archive_meta.setdefault("wheel", {}).update(_parse_core_metadata(e.read()))
         report.files_scanned[source] = report.files_scanned.get(source, 0) + len(seen)
         check_required_files(source, seen, report)
+        _check_rust_core_digest(source, rust_bytes, report)
         return seen
 
     if use_git:

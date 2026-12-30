@@ -120,6 +120,16 @@ class DesktopRegistry:
   self.root=self.roots[0]
  def _trusted(self,path,owners=None,directory=False):
   owners={self.owner} if owners is None else owners
+  from .. import _native
+  if _native.is_available():
+   guard=_native.check_trusted_path(path,owners,owner_is_zero=(self.owner==0),is_dir=directory,follow_symlinks=True)
+   if guard is not None:
+    if not guard.get('ok'):
+     reason=guard.get('reason')
+     if reason=='parent_owner':raise PolicyError('Uygulama yolunun sahipliği doğrulanamadı.')
+     if reason=='parent_writable':raise PolicyError('Uygulama yolu başka kullanıcılarca yazılabilir.')
+     raise PolicyError('Uygulama kaydının güvenli sahipliği veya izinleri doğrulanamadı.')
+    return path.stat()
   info=path.stat()
   if not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)) or info.st_uid not in owners or info.st_mode&0o022:raise PolicyError('Uygulama kaydının güvenli sahipliği veya izinleri doğrulanamadı.')
   for parent in path.resolve().parents:

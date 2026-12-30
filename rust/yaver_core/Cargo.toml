@@ -1,0 +1,23 @@
+[package]
+name = "yaver-core"
+version = "0.4.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+name = "yaver_core"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+libc = "0.2"
+serde_json = { version = "1", default-features = false, features = ["std"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = 0
+strip = true
+panic = "abort"

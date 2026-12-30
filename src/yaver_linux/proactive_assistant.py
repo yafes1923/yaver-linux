@@ -264,6 +264,28 @@ def _resolve_profile_roots(runtime_dir: Path) -> tuple[Path, Path]:
 def _read_local_hwmon_temps() -> dict[str, float]:
     """Zero-subprocess read of CPU, GPU, and NVMe peak temperatures from `/sys/class/hwmon` (psutil fallback)."""
     peaks: dict[str, float] = {}
+    try:
+        from . import _native
+        if _native.is_available():
+            native_res = _native.read_hwmon_sensors("/sys")
+            if native_res is not None:
+                temps, _fans = native_res
+                for item in temps:
+                    val_c = item.get("value")
+                    if not isinstance(val_c, (int, float)) or not (0.0 < float(val_c) < 140.0):
+                        continue
+                    tag = f"{str(item.get('name') or '').lower()} {str(item.get('label') or '').lower()}"
+                    val = round(float(val_c), 1)
+                    if any(k in tag for k in ("nvme", "composite")):
+                        peaks["nvme_c"] = max(peaks.get("nvme_c", 0.0), val)
+                    elif any(k in tag for k in ("amdgpu", "nouveau", "nvidia", "radeon", "gpu", "edge", "junction")):
+                        peaks["gpu_c"] = max(peaks.get("gpu_c", 0.0), val)
+                    elif any(k in tag for k in ("k10temp", "coretemp", "zenpower", "tctl", "tdie", "package", "cpu")):
+                        peaks["cpu_c"] = max(peaks.get("cpu_c", 0.0), val)
+                if peaks:
+                    return peaks
+    except Exception:
+        pass
     hwmon_root = Path("/sys/class/hwmon")
     try:
         if hwmon_root.is_dir():
@@ -329,6 +351,29 @@ def _read_local_memory_pressure() -> dict[str, Any]:
     Linux page cache (`Cached`, `Buffers`, `SReclaimable`) is reclaimable memory and is NEVER
     treated as RAM exhaustion; pressure is derived strictly from `MemAvailable` and PSI.
     """
+    try:
+        from . import _native
+        if _native.is_available():
+            mp = _native.read_mem_pressure()
+            if mp is not None and "mem_total_mib" in mp:
+                mem_avail_mib = mp.get("mem_available_mib")
+                psi_avg10 = mp.get("psi_mem_some_avg10")
+                return {
+                    "mem_total_mib": mp.get("mem_total_mib"),
+                    "mem_available_mib": mem_avail_mib,
+                    "mem_available_pct": mp.get("mem_available_pct"),
+                    "mem_free_mib": mp.get("mem_free_mib"),
+                    "cached_mib": mp.get("cached_mib"),
+                    "buffers_mib": mp.get("buffers_mib"),
+                    "sreclaimable_mib": mp.get("sreclaimable_mib"),
+                    "psi_mem_some_avg10": psi_avg10,
+                    "memory_pressure": bool(
+                        (isinstance(mem_avail_mib, (int, float)) and float(mem_avail_mib) < _RAM_LOW_ATTN_MIB)
+                        or (isinstance(psi_avg10, (int, float)) and float(psi_avg10) >= _PSI_ATTN_AVG10)
+                    ),
+                }
+    except Exception:
+        pass
     mem_total_mib: float | None = None
     mem_avail_mib: float | None = None
     mem_free_mib: float | None = None

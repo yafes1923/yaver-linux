@@ -91,6 +91,7 @@ PROTECTED_USER_PATHS = frozenset({
 # Uygulama güncellemesi sırasında yedeklenip atomik güncellenecek proje kök girdileri.
 MANAGED_APP_ENTRIES = (
     "src",
+    "rust",
     "assets",
     "tools",
     "packaging",

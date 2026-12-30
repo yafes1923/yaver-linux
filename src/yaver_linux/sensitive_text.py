@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import re
 
+from . import _native
+
 MARK = "[gizlendi]"
 
 _PEM_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\Z)", re.S)
@@ -46,6 +48,10 @@ _PHONE_RE = re.compile(r"(?<![\w.,-])(?:\+90[ -]?|0)\(?5\d{2}\)?[ -]?\d{3}[ -]?\
 
 
 def _luhn(digits: str) -> bool:
+    if len(digits) in range(13, 20) and digits[0] in "3456" and _native.is_available():
+        res = _native.luhn_valid_card(digits)
+        if res is not None:
+            return res
     total = 0
     for i, ch in enumerate(reversed(digits)):
         n = int(ch) * (1 + i % 2)
@@ -54,18 +60,32 @@ def _luhn(digits: str) -> bool:
 
 
 def _tckn(d: str) -> bool:
+    if len(d) == 11 and d[0] != "0" and d.isdigit() and _native.is_available():
+        res = _native.tckn_valid(d)
+        if res is not None:
+            return res
     n = [int(c) for c in d]
     return (sum(n[0:9:2]) * 7 - sum(n[1:8:2])) % 10 == n[9] and sum(n[:10]) % 10 == n[10]
 
 
 def _card(m: re.Match[str]) -> str:
     digits = re.sub(r"\D", "", m[0])
+    if _native.is_available():
+        ok = _native.luhn_valid_card(digits)
+        if ok is not None:
+            return f"[kart gizlendi ···{digits[-4:]}]" if ok else m[0]
     return f"[kart gizlendi ···{digits[-4:]}]" if digits[0] in "3456" and _luhn(digits) else m[0]
 
 
 def mask_tokens(text: str) -> str:
     """Only unmistakable keys, for the owner's own message: a Wi-Fi password given on purpose must still work."""
     s = str(text or "")
+    if not s:
+        return ""
+    if _native.is_available():
+        mask = _native.sensitive_fast_mask(s)
+        if mask is not None and (mask & (_native.BIT_PEM | _native.BIT_TOKEN)) == 0:
+            return s
     if "PRIVATE KEY" in s:
         s = _PEM_RE.sub("[özel anahtar gizlendi]", s)
     return _TOKEN_RE.sub(MARK, s)
@@ -73,23 +93,37 @@ def mask_tokens(text: str) -> str:
 
 def mask_secrets(text: str) -> str:
     s = str(text or "")
-    if "PRIVATE KEY" in s:
+    if not s:
+        return ""
+    mask = _native.sensitive_fast_mask(s) if _native.is_available() else None
+    if mask == 0:
+        return s
+    if (mask is None or (mask & _native.BIT_PEM)) and "PRIVATE KEY" in s:
         s = _PEM_RE.sub("[özel anahtar gizlendi]", s)
-    s = _TOKEN_RE.sub(MARK, s)
-    s = _BEARER_RE.sub(rf"\1{MARK}", s)
-    s = _COOKIE_RE.sub(rf"\1{MARK}", s)
-    if "://" in s:
+    if mask is None or (mask & _native.BIT_TOKEN):
+        s = _TOKEN_RE.sub(MARK, s)
+    if mask is None or (mask & _native.BIT_STRUCTURED_SECRET):
+        s = _BEARER_RE.sub(rf"\1{MARK}", s)
+        s = _COOKIE_RE.sub(rf"\1{MARK}", s)
+    if (mask is None or (mask & _native.BIT_URL_LOGIN)) and "://" in s:
         s = _URL_LOGIN_RE.sub(rf"\1{MARK}@", s)
-    s = _LABELLED_RE.sub(rf"\1{MARK}", s)
-    s = _FIRST_PERSON_RE.sub(rf"\1{MARK}", s)
-    s = _ENV_RE.sub(rf"\1{MARK}", s)
-    s = _NETRC_RE.sub(rf"\1{MARK}", s)
-    s = _ONE_TIME_RE.sub(rf"\1{MARK}", s)
-    return _CARD_RE.sub(_card, s)
+    if mask is None or (mask & _native.BIT_STRUCTURED_SECRET):
+        s = _LABELLED_RE.sub(rf"\1{MARK}", s)
+        s = _FIRST_PERSON_RE.sub(rf"\1{MARK}", s)
+        s = _ENV_RE.sub(rf"\1{MARK}", s)
+        s = _NETRC_RE.sub(rf"\1{MARK}", s)
+        s = _ONE_TIME_RE.sub(rf"\1{MARK}", s)
+    if mask is None or (mask & _native.BIT_CARD):
+        s = _CARD_RE.sub(_card, s)
+    return s
 
 
 def contains_secret(text: str) -> bool:
     s = str(text or "")
+    if not s:
+        return False
+    if _native.is_available() and _native.sensitive_fast_mask(s) == 0:
+        return False
     return mask_secrets(s) != s
 
 
@@ -100,6 +134,13 @@ def mask_added(before: str, after: str) -> bool:
 
 
 def mask_personal(text: str) -> str:
-    s = _IBAN_RE.sub("[IBAN gizlendi]", str(text or ""))
+    s = str(text or "")
+    if not s:
+        return ""
+    if _native.is_available():
+        native_res = _native.mask_personal(s)
+        if native_res is not None:
+            return native_res
+    s = _IBAN_RE.sub("[IBAN gizlendi]", s)
     s = _PHONE_RE.sub("[telefon gizlendi]", s)
     return _TCKN_RE.sub(lambda m: "[kimlik no gizlendi]" if _tckn(m[0]) else m[0], s)

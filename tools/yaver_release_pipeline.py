@@ -59,8 +59,10 @@ def detect_changed_components(repo_root: Path = REPO_ROOT, *, base_ref: str = "H
         changed.append("yaver-helpers")
     if any(f in MONITOR_SOURCE_PATHS for f in files):
         changed.append("yaver-muhafiz-erisim")
-    if any(f.startswith(("src/yaver_linux/", "assets/", "pyproject.toml")) for f in files):
+    if any(f.startswith(("src/yaver_linux/", "rust/", "assets/", "pyproject.toml")) for f in files):
         changed.append("yaver-app")
+    if any(f.startswith("rust/") for f in files):
+        changed.append("yaver-rust-core")
     return {"changed_components": changed, "changed_files_count": len(files), "files": sorted(files)[:40]}
 
 

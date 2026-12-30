@@ -16,6 +16,8 @@ import re
 import unicodedata
 from typing import Any, Iterable, Sequence
 
+from . import _native
+
 TR_CHAR_MAP = str.maketrans({
     'I': 'i',
     'İ': 'i',
@@ -63,7 +65,14 @@ def _split_words(value: str) -> list[str]:
 
 def fold_tr(value: str) -> str:
     """Lowercase and fold Turkish diacritics to ASCII equivalents."""
-    text = unicodedata.normalize('NFKC', str(value or ''))
+    raw = str(value or '')
+    if not raw:
+        return ''
+    if _native.is_available() and (raw.isascii() or unicodedata.is_normalized('NFKC', raw)):
+        native_folded = _native.fold_tr(raw)
+        if native_folded is not None:
+            return native_folded
+    text = unicodedata.normalize('NFKC', raw)
     text = text.translate(TR_CHAR_MAP).casefold().replace('i\u0307', 'i')
     text = text.replace('ı', 'i').replace('’', "'")
     text = _PUNCT_RE.sub(' ', text)
@@ -91,6 +100,10 @@ def damerau_levenshtein(a: str, b: str, *, limit: int | None = None) -> int:
     """
     if a == b:
         return 0
+    if _native.is_available():
+        native_dist = _native.damerau_levenshtein(a, b, limit=limit)
+        if native_dist is not None:
+            return native_dist
     la, lb = len(a), len(b)
     if la == 0:
         return lb
@@ -182,6 +195,15 @@ def _effective_distance(query_forms: set[str], alias_forms: set[str]) -> tuple[i
 
     exact_flag is 0 for exact match, 1 for fuzzy match.
     """
+    common = query_forms & alias_forms
+    if common:
+        best_len = max(len(_compact(c)) for c in common)
+        if best_len > 0:
+            return (0, -best_len, 0)
+    if _native.is_available() and len(query_forms) * len(alias_forms) >= 4:
+        native_res = _native.effective_distance(query_forms, alias_forms)
+        if native_res is not None:
+            return native_res
     best_dist = 999
     best_len = 0
     for q in query_forms:

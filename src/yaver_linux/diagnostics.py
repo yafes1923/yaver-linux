@@ -16,6 +16,11 @@ _STD_MAC_RE = re.compile(r'(?<![0-9A-Fa-f:-])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f
 
 def mask_mac_addresses(text):
     """Mask Ethernet/Wi-Fi/Bluetooth MAC addresses and UFW MAC= frame headers without touching timestamps or PCI IDs."""
+    from . import _native
+    if _native.is_available():
+        native_res = _native.mask_mac_addresses(str(text or ''))
+        if native_res is not None:
+            return native_res
     s = _UFW_MAC_RE.sub(r'\1[MAC gizlendi]', str(text or ''))
     return _STD_MAC_RE.sub('[MAC gizlendi]', s)
 
@@ -402,6 +407,16 @@ class MemoryDiagnosticsMonitor:
 
     def _append_bounded(self, entry):
         try:
+            from . import _native
+            if _native.is_available():
+                res = _native.audit_append_jsonl(
+                    self.path,
+                    entry,
+                    max_entries=self.MAX_ENTRIES,
+                    with_chain=False,
+                )
+                if res is not None and res.get('ok'):
+                    return
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             line = json.dumps(entry, ensure_ascii=False, separators=(',', ':')) + '\n'
             existing = []

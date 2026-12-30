@@ -31,6 +31,11 @@ def signature(prepared, region=None):
 def different(left, right):
     if left is None or len(left) != len(right):
         return True
+    from .. import _native
+    if _native.is_available():
+        res = _native.screen_rgb_different(left, right)
+        if res is not None:
+            return res
     changes = [abs(a-b) for a, b in zip(left, right)]
     return sum(v > 20 for v in changes) / len(changes) >= .008 and sum(changes) / len(changes) >= .3
 

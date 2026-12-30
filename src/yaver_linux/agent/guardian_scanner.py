@@ -103,6 +103,11 @@ def user_desktop_dir() -> Path:
 def _shannon_entropy(data: bytes) -> float:
     if not data:
         return 0.0
+    from .. import _native
+    if _native.is_available():
+        ent = _native.shannon_entropy(data)
+        if ent is not None:
+            return ent
     counts = [0] * 256
     for b in data:
         counts[b] += 1
@@ -231,11 +236,31 @@ def scan_single_file(
         },
     }
 
-    sha256 = hashlib.sha256(data).hexdigest() if size <= _MAX_CONTENT_SCAN_BYTES else ""
+    from .. import _native
+    sha256 = ""
+    is_elf = False
+    if _native.is_available():
+        info = _native.inspect_bytes(data, compute_sha256=(size <= _MAX_CONTENT_SCAN_BYTES), compute_entropy=False)
+        if info and info.get("ok"):
+            sha256 = str(info.get("sha256") or "")
+            is_elf = bool(info.get("is_elf"))
+    if not sha256 and size <= _MAX_CONTENT_SCAN_BYTES:
+        sha256 = hashlib.sha256(data).hexdigest()
     if opened_content is None and not sha256 and size <= _MAX_HASH_SCAN_BYTES:
-        full_data, _ = _safe_read_regular(p, _MAX_HASH_SCAN_BYTES)
-        if full_data is not None:
-            sha256 = hashlib.sha256(full_data).hexdigest()
+        if _native.is_available():
+            finfo = _native.inspect_file(
+                p,
+                compute_sha256=True,
+                compute_entropy=False,
+                max_bytes=_MAX_HASH_SCAN_BYTES,
+            )
+            if finfo and finfo.get("ok"):
+                sha256 = str(finfo.get("sha256") or "")
+                is_elf = bool(finfo.get("is_elf"))
+        if not sha256:
+            full_data, _ = _safe_read_regular(p, _MAX_HASH_SCAN_BYTES)
+            if full_data is not None:
+                sha256 = hashlib.sha256(full_data).hexdigest()
 
     # 1. Exact EICAR or verified SHA-256 malware IOC -> CONFIRMED
     iocs = bundle.get("sha256_iocs") or {}
@@ -291,7 +316,7 @@ def scan_single_file(
     # 3. Structural disguising checks (ELF binary disguised as document/image, or double extension in Downloads)
     suffixes = [s.casefold() for s in p.suffixes]
     last_ext = suffixes[-1] if suffixes else ""
-    if last_ext in _DOC_IMAGE_EXTS and data.startswith(_ELF_MAGIC):
+    if last_ext in _DOC_IMAGE_EXTS and (is_elf or data.startswith(_ELF_MAGIC)):
         return _build_file_finding(
             p,
             rule_id="malware_disguised_executable",

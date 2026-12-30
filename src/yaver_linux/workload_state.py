@@ -148,6 +148,13 @@ def read_gpu_busy_percent(*, force: bool = False) -> int:
     now = time.monotonic()
     if not force and now - _GPU_CACHE_TS < _GPU_CACHE_TTL_S:
         return _GPU_CACHE_VALUE
+    from . import _native
+    if _native.is_available():
+        native_peak = _native.read_gpu_busy_percent("/sys")
+        if native_peak is not None:
+            _GPU_CACHE_TS = now
+            _GPU_CACHE_VALUE = native_peak
+            return native_peak
     peak = -1
     drm = Path("/sys/class/drm")
     try:
@@ -170,6 +177,15 @@ def read_gpu_busy_percent(*, force: bool = False) -> int:
 
 def read_memory_pressure() -> dict[str, Any]:
     """Read Linux MemAvailable (MiB) and PSI memory.some.avg10 without spawning subprocesses."""
+    from . import _native
+    if _native.is_available():
+        native_mp = _native.read_mem_pressure()
+        if native_mp is not None:
+            return {
+                "mem_available_mib": native_mp.get("mem_available_mib"),
+                "psi_mem_some_avg10": native_mp.get("psi_mem_some_avg10"),
+                "memory_pressure": bool(native_mp.get("memory_pressure")),
+            }
     mem_avail_mib: float | None = None
     psi_some_avg10: float | None = None
     try:
@@ -204,6 +220,11 @@ def read_memory_pressure() -> dict[str, Any]:
 
 def _scan_proc_workloads() -> tuple[list[str], list[str]]:
     """Single lightweight pass over /proc to find running games and heavy workloads."""
+    from . import _native
+    if _native.is_available():
+        native_scan = _native.scan_proc_workloads()
+        if native_scan is not None:
+            return native_scan
     games: list[str] = []
     heavy: list[str] = []
     seen_g: set[str] = set()

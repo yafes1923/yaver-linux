@@ -40,6 +40,11 @@ def _join(a, b):
 
 def scrolled_by(old: np.ndarray, new: np.ndarray) -> int:
     """Rows the content went down (negative: up) between two frames of one window, 0 when it did not simply scroll."""
+    from .. import _native
+    if _native.is_available():
+        native_scroll = _native.screen_scrolled_by(old, new)
+        if native_scroll is not None:
+            return native_scroll
     high, wide = new.shape
     if old.shape != new.shape or high < 200 or wide < 160:
         return 0
@@ -92,6 +97,12 @@ def reusable(old: np.ndarray, new: np.ndarray, items: list[dict]) -> tuple[list[
 def changed_regions(old: np.ndarray, new: np.ndarray, lines: list[tuple[int, int, int, int]], *, max_share: float = 0.45,
                     max_regions: int = 6, differs: np.ndarray | None = None) -> list[tuple[int, int, int, int]] | None:
     """Parts to read again, each holding every known line it touches. [] = same picture; None = read all of it."""
+    if differs is None:
+        from .. import _native
+        if _native.is_available():
+            native_out = _native.screen_changed_regions(old, new, lines, max_share=max_share, max_regions=max_regions)
+            if native_out is not None:
+                return native_out[1]
     if old.shape != new.shape or not old.size:
         return None
     high, wide = new.shape
@@ -139,6 +150,11 @@ def changed_regions(old: np.ndarray, new: np.ndarray, lines: list[tuple[int, int
 
 def same_place(old: np.ndarray, new: np.ndarray, left: int, top: int, right: int, bottom: int) -> bool:
     """Does this rectangle still show the same thing? A blinking caret or another shade of the button is still the same."""
+    from .. import _native
+    if _native.is_available():
+        native_same = _native.screen_same_place(old, new, left, top, right, bottom)
+        if native_same is not None:
+            return native_same
     if old.shape != new.shape:
         return False
     high, wide = old.shape

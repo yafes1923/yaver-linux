@@ -57,6 +57,11 @@ class TransactionLog:
                 return result
         except OSError:
             return result
+        from .. import _native
+        if _native.is_available():
+            native_res=_native.parse_alpm_log(data)
+            if native_res is not None:
+                return native_res
         for row in data.decode(errors='replace').splitlines():
             _,_,line=row.partition('] ')
             if line=='[ALPM] transaction completed':
