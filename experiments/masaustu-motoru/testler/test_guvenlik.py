@@ -125,7 +125,8 @@ class Denetci(Ortak):
         dugme = lambda: Sahte([d(43, "Gönder", ODAKTA)]); kutu = lambda: Sahte([d(29, "“a” kalıcı olarak silinsin mi?"), d(43, "Evet", ODAKTA)], kipli=True); uc = lambda: Sahte([d(60, "", ODAKTA, metin="$ ")], sinif="org.kde.konsole")
         s.reddet(dugme(), 'tus("boşluk")'); s.reddet(uc(), 'tus("control+m")'); s.reddet(kutu(), 'tus("alt+e")'); s.olmaz(uc(), 'tus("shift+insert")'); s.reddet(kutu(), 'tus("ENTER")')
         for t in ("kp_enter", "KP_Delete", "XF86PowerOff", "Return2", ""): s.assertIn("tanınmayan tuş", s.yapilmaz(uc(), f'tus("{t}")').gelen[1])
-        for sinif in ("org.kde.gwenview", "org.mozilla.Thunderbird", "org.kde.dolphin"): s.reddet(Sahte([d(32, "a", ODAKTA)], sinif=sinif), 'tus("delete")')
+        for sinif in ("org.kde.gwenview", "org.mozilla.Thunderbird"): s.reddet(Sahte([d(32, "a", ODAKTA)], sinif=sinif), 'tus("delete")')
+        s.reddet(Sahte([d(32, "a", SECILI | ODAKTA)], sinif="org.kde.dolphin"), 'tus("delete")')  # y13: seçili öge yokken Dolphin onay sormadan "seçili öge yok" döner (test_silme.py)
         s.gecer(Sahte([d(61, "Ad", ODAKTA | YAZILIR, metin="x")]), 'tus("delete")')
     def test_yaz_tusa_donusmez(s):
         for m in ("\\n", " ", "a b"): s.reddet(Sahte([d(43, "Gönder", ODAKTA, web=True)], sinif="firefox-esr"), f'yaz("{m}")')

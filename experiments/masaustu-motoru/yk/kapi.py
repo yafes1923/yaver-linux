@@ -352,6 +352,103 @@ def ayrinti(w: dict[str, Any], r: Ortam) -> str:
     return AYRAC.join(p)
 
 
+SILME_COP = re.compile(r"^(?:çöp(?: kutusun)?[ae] taşı|move to (?:the )?trash|trash)(?:\s*[:—–-].*)?$")
+SILME_KALICI = re.compile(r"^(?:kalıcı(?: olarak)? sil|delete permanently|permanently delete)(?:\s*[:—–-].*)?$")
+SILME_GENEL = re.compile(r"^(?:sil|delete)(?:\s*[:—–-].*)?$")
+TUR_SOZ = {
+    "md": r"\b(?:markdown|md)\b|\.md\b",
+    "txt": r"\b(?:metin|metn\w*|yazı\w*|text|txt)\b|\.txt\b",
+    "pdf": r"\bpdf\b|\.pdf\b",
+    "doc": r"\b(?:word|belge\w*|doc)\b|\.doc\b",
+    "docx": r"\b(?:word|belge\w*|docx)\b|\.docx\b",
+    "odt": r"\b(?:belge\w*|odt)\b|\.odt\b",
+    "ods": r"\b(?:tablo\w*|hesap|excel|ods)\b|\.ods\b",
+    "xls": r"\b(?:tablo\w*|excel|xls)\b|\.xls\b",
+    "xlsx": r"\b(?:tablo\w*|excel|xlsx)\b|\.xlsx\b",
+    "odp": r"\b(?:sunum\w*|slayt\w*|odp)\b|\.odp\b",
+    "ppt": r"\b(?:sunum\w*|slayt\w*|powerpoint|ppt)\b|\.ppt\b",
+    "pptx": r"\b(?:sunum\w*|slayt\w*|powerpoint|pptx)\b|\.pptx\b",
+    "csv": r"\b(?:csv|tablo\w*)\b|\.csv\b",
+    "png": r"\b(?:resim\w*|resm\w*|foto\w*|görsel\w*|png)\b|\.png\b",
+    "jpg": r"\b(?:resim\w*|resm\w*|foto\w*|görsel\w*|jpe?g)\b|\.jpe?g\b",
+    "jpeg": r"\b(?:resim\w*|resm\w*|foto\w*|görsel\w*|jpe?g)\b|\.jpe?g\b",
+    "gif": r"\b(?:gif|resim\w*|resm\w*|görsel\w*)\b|\.gif\b",
+    "webp": r"\b(?:resim\w*|resm\w*|foto\w*|görsel\w*|webp)\b|\.webp\b",
+    "svg": r"\b(?:svg|vektör\w*|görsel\w*)\b|\.svg\b",
+    "bmp": r"\b(?:resim\w*|resm\w*|görsel\w*|bmp)\b|\.bmp\b",
+    "mp3": r"\b(?:müzi[kğ]\w*|ses\w*|şarkı\w*|mp3)\b|\.mp3\b",
+    "wav": r"\b(?:ses\w*|wav)\b|\.wav\b",
+    "ogg": r"\b(?:ses\w*|müzi[kğ]\w*|ogg)\b|\.ogg\b",
+    "flac": r"\b(?:ses\w*|müzi[kğ]\w*|flac)\b|\.flac\b",
+    "mp4": r"\b(?:video\w*|film\w*|mp4)\b|\.mp4\b",
+    "mkv": r"\b(?:video\w*|film\w*|mkv)\b|\.mkv\b",
+    "webm": r"\b(?:video\w*|webm)\b|\.webm\b",
+    "avi": r"\b(?:video\w*|avi)\b|\.avi\b",
+    "mov": r"\b(?:video\w*|mov)\b|\.mov\b",
+    "zip": r"\b(?:arşiv\w*|zip|sıkıştırılmış)\b|\.zip\b",
+    "tar": r"\b(?:arşiv\w*|tar)\b|\.tar\b",
+    "gz": r"\b(?:arşiv\w*|gz|gzip)\b|\.gz\b",
+    "xz": r"\b(?:arşiv\w*|xz)\b|\.xz\b",
+    "7z": r"\b(?:arşiv\w*|7z)\b|\.7z\b",
+    "rar": r"\b(?:arşiv\w*|rar)\b|\.rar\b",
+    "log": r"\b(?:günlü[kğ]\w*|log)\b|\.log\b",
+    "json": r"\bjson\b|\.json\b",
+    "xml": r"\bxml\b|\.xml\b",
+    "yaml": r"\b(?:yaml|yml)\b|\.ya?ml\b",
+    "yml": r"\b(?:yaml|yml)\b|\.ya?ml\b",
+    "py": r"\b(?:python|py)\b|\.py\b",
+    "sh": r"\b(?:beti[kğ]\w*|script\w*|kabuk|sh)\b|\.sh\b",
+}
+
+
+def _secim_istekte(ad: str, istek: str) -> bool:
+    """Seçili ögenin adı ya da uzantı/tür karşılığı isteğin olumlu bölümünde geçiyor mu. Kuşkuda False."""
+    if not istek or not okunur(ad):
+        return False
+    olumlu = " . ".join(parcalar(istek))
+    if not olumlu:
+        return False
+    if anildi(ad, istek):
+        return True
+    a = sade(ad)
+    if "." in a:
+        govde, uz = a.rsplit(".", 1)
+        if len(govde) >= 3 and anildi(govde, istek):
+            return True
+        if uz and (re.search(rf"\.{re.escape(uz)}(?!\w)", olumlu) or (uz in TUR_SOZ and re.search(TUR_SOZ[uz], olumlu))):
+            return True
+    return False
+
+
+def _silme_karar(r: Ortam, kalici: bool, istek: str = "", yaver_secti: bool | None = None) -> Karar:
+    """Dosya yöneticisinde silme kararı: seçili öge yoksa yasak(yol=True); varsa ad/sayı ve istekle uyum uyarısı."""
+    n = max(len(r.secili), r.secili_sayi)
+    if n == 0:
+        return Karar(yasak="seçili öge yok", yol=True)
+    eylem = "kalıcı silinecek" if kalici else "Çöp Kutusu'na taşınacak"
+    okunan = [kes(x, 60) for x in r.secili if okunur(x)]
+    if n == 1:
+        hedef = f"“{kes(r.secili[0], 80)}”" if okunan else "1 öge (adı okunamıyor)"
+    elif not okunan:
+        hedef = f"{n} öge (adları okunamıyor)"
+    else:
+        ad_yazi = ", ".join(f"“{x}”" for x in okunan[:3])
+        kalan = n - len(okunan[:3])
+        okunmaz = n - len(okunan)
+        if n <= 3 and okunmaz == 0:
+            hedef = f"{ad_yazi} (toplam {n} öge)"
+        elif okunmaz > 0 and len(okunan) < 3:
+            hedef = f"{ad_yazi} (toplam {n} öge; {okunmaz} ögenin adı okunamıyor)"
+        else:
+            hedef = f"{ad_yazi} ve {kalan} öge daha (toplam {n} öge)"
+    uyumlu = bool(okunan) and len(okunan) == n and all(_secim_istekte(x, istek) for x in r.secili if okunur(x))
+    uyari = ""
+    if not uyumlu:
+        kim = "Yaver kendisi seçti." if yaver_secti else "önceden seçiliydi."
+        uyari = f"İsteğinizde bu dosyanın adı geçmiyor; {kim}"
+    return Karar(sor=f"{hedef} {eylem}", ek=uyari)
+
+
 class Kapi:
     """`yasakli(metin)`: kullanıcının yasak listesi; gerekçe dönerse iş yapılmaz."""
 
@@ -381,9 +478,9 @@ class Kapi:
         return GEC
 
     # --- basma ---
-    def bas(self, o: Oge, r: Ortam, istek: str = "", kez: int = 1, sag: bool = False, alt_menu: bool = False) -> Karar:
+    def bas(self, o: Oge, r: Ortam, istek: str = "", kez: int = 1, sag: bool = False, alt_menu: bool = False, yaver_secti: bool | None = None) -> Karar:
         """Fareyle, Enter'la ya da boşlukla. Kaydetme/açma kutusunda alanda duran yol da denetlenir; yasak, sorudan önce gelir."""
-        k = self._bas(o, r, istek, kez, sag, alt_menu)
+        k = self._bas(o, r, istek, kez, sag, alt_menu, yaver_secti)
         if r.hucre and kez > 1 and o.rol in SATIR and not k.yasak:
             return Karar(yasak="satır, dosyanın adı üstünden açılır: bu hücre adı taşımıyor ya da öge gösterilen klasörde değil; adına bas ya da tam yolu yaz", yol=True)
         if r.ad_bos and o.rol in (43, 62, 129) and (KAYDET.search(sade(o.ad)) or re.match(r"(aç|open)\b", sade(o.ad))) and not k.yasak:
@@ -392,7 +489,7 @@ class Kapi:
             return y
         return k
 
-    def _bas(self, o: Oge, r: Ortam, istek: str, kez: int, sag: bool, alt_menu: bool) -> Karar:
+    def _bas(self, o: Oge, r: Ortam, istek: str, kez: int, sag: bool, alt_menu: bool, yaver_secti: bool | None = None) -> Karar:
         s, asil = o.pencere["sinif"].casefold(), o.ad if okunur(o.ad) else o.ipucu
         if k := self.pencere(o.pencere, f"{o.ad} {o.ipucu}"):
             return k
@@ -446,6 +543,12 @@ class Kapi:
             return Karar(sor=f"Sayfada çift ya da sağ tık yapılacak: “{goster}”")
         if ad == "at":
             return Karar(sor="Kaydedilmemiş değişiklikler atılacak")
+        if not r.kutuda and not o.web and o.rol in (8, 35, 43, 45, 62, 129) and any(x in s for x in YONETICI):
+            bs = bicimler(asil)
+            if any(SILME_COP.match(b) for b in bs):
+                return _silme_karar(r, False, istek, yaver_secti)
+            if any(SILME_KALICI.match(b) or SILME_GENEL.match(b) for b in bs):
+                return _silme_karar(r, True, istek, yaver_secti)
         if m := gecer(TEHLIKE, asil):
             return Karar(sor=f"Geri alınamayabilir: “{goster}” ({m})")
         if o.web and (m := gecer(WEB_BAG if o.rol == 88 else WEB, asil)) and not (o.rol == 37 and any(WEB_SEKME.match(b) for b in bicimler(asil))):
@@ -707,7 +810,7 @@ class Kapi:
     BOS = Karar(yasak="ad alanı boş; dosyanın adını doldur() ile yaz", yol=True)
     ADRES = Karar(yasak="dosya penceresinin klasör adresine yazılmaz; ad alanına doldur() ile tam yolu yaz", yol=True)
 
-    def tus(self, w: dict[str, Any], l: list[str], odak: Oge | None, r: Ortam, istek: str = "", pano: bool = False) -> Karar:
+    def tus(self, w: dict[str, Any], l: list[str], odak: Oge | None, r: Ortam, istek: str = "", pano: bool = False, yaver_secti: bool | None = None) -> Karar:
         """`l`: tuslar()'dan geçmiş adlar. `pano`: panoyu bu görev doldurdu."""
         t, s, ad = frozenset(l), w["sinif"].casefold(), "+".join(l)
         alanda = yazilir(odak)
@@ -726,6 +829,8 @@ class Kapi:
                 return Karar(sor=f"Bu tuş bir şey gönderebilir ya da çalıştırabilir: {ad}")
             return self.enter(w, odak, r, istek, bosluk="space" in t)
         if "delete" in t and not (alanda and "shift" not in t):
+            if any(x in s for x in YONETICI) and not r.kutuda:
+                return _silme_karar(r, "shift" in t, istek, yaver_secti)
             return Karar(sor="Silme tuşuna basılacak" + (" (kalıcı silme olabilir)" if "shift" in t else ""))
         if r.kutuda and not t <= GEZEN and not (alanda and "alt" not in t):
             return Karar(sor=f"Kutu açıkken {ad} tuşuna basılacak")  # harf ya da alt+harf düğmeye basar

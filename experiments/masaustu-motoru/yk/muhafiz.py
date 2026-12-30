@@ -152,6 +152,8 @@ class Muhafiz:
         self.adlandir: _Ad | None = None
         self.adresler: set[tuple[str, str]] = set()    # dosya pencerelerinin klasör adresi kutuları
         self.son_satir: tuple[str, str] | None = None  # son tıklanan dosya satırı: pencere, ad
+        self.secim_yapti: set[tuple[str, str]] = set() # bu görevde Yaver'in tıklayarak seçtiği dosya satırları: (pencere_id, ad)
+        self.secim_tusla: set[str] = set()             # bu görevde Yaver'in klavyeyle seçim değiştirdiği dosya penceresi kimlikleri
         self.son_basis, self.son_tik = 0.0, ("", (0.0, 0.0), 0.0)  # pencere, nokta, an
         self.bekleyen: dict[tuple[str, str], dict[str, Any]] = {}  # alana yazılıp ekranda henüz doğrulanmayan
         self.supheli: list[tuple[str, str]] = []
@@ -173,6 +175,7 @@ class Muhafiz:
     def gorev(self, istek: str | None) -> None:
         """Yalnız ev sahibi (kullanıcı arayüzü) çağırır; motorun yolu yoktur."""
         self.istek, self.durdu, self.uc, self.okuma, self.pano, self._okunan_w, self.son_resim, self.ret, self.tumu = istek, False, {}, {}, False, "", "", 0, None  # bekleyen yazı, ad kutusu ve gezinti görevle birlikte bitmez: ekranda hâlâ duruyor olabilir
+        self.secim_yapti, self.secim_tusla = set(), set()
         self.defter.yaz("görev açıldı" if istek is not None else "görev kapandı", **({"istek": ozet(istek)} if istek is not None else {}))
 
     def durdur(self) -> None:
@@ -765,7 +768,9 @@ class Muhafiz:
             nokta = (o.kutu[0] + o.kutu[2] / 2, o.kutu[1] + o.kutu[3] / 2)
             ardarda = self.son_tik[0] == o.pencere["id"] and time.monotonic() - self.son_tik[2] < .7 and max(abs(nokta[0] - self.son_tik[1][0]), abs(nokta[1] - self.son_tik[1][1])) < 12  # aynı noktaya arka arkaya iki tek tık, çift tıktır
             acar = not sag and (kez > 1 or ardarda or (o.rol in SATIR and not o.web and self._tek_tik()))
-            k = self.kapi.bas(o, r, self.istek or "", 2 if acar else kez, sag, alt)
+            asil_id = (e.pencere or {}).get("id", "") if o.pencere.get("acilan") else o.pencere["id"]
+            yaver_secti = asil_id in self.secim_tusla or any((asil_id, x) in self.secim_yapti for x in r.secili)
+            k = self.kapi.bas(o, r, self.istek or "", 2 if acar else kez, sag, alt, yaver_secti=yaver_secti)
             if acar:
                 e, o, k = self._bagli(e, o, k)
                 r = self._ortam(e, o)
@@ -827,6 +832,8 @@ class Muhafiz:
             if onceki is not None and self.adlandir is None and not self._yarim:
                 self.adlandir = onceki  # tık gitmedi: kutu hâlâ açık olabilir
             raise
+        if o.rol in SATIR and not o.web and any(x in o.pencere["sinif"].casefold() for x in YONETICI):
+            self.secim_yapti.add((o.pencere["id"], o.ad))
         return "fare"
 
     def _ekle(self, k: Karar, w: dict[str, Any], r: Ortam) -> Karar:
@@ -1310,7 +1317,9 @@ class Muhafiz:
             elif harf and yazilir(o) and not e.acilan:  # alanda tek harf yazıdır: aynı denetimler
                 k = self.kapi.yaz(w, l[-1], o, r, self.istek or "")
             else:
-                k = self.kapi.tus(w, l, o, r, self.istek or "", self.pano)
+                asil_id = (e.pencere or {}).get("id", "") if w.get("acilan") else w["id"]
+                yaver_secti = asil_id in self.secim_tusla or any((asil_id, x) in self.secim_yapti for x in r.secili)
+                k = self.kapi.tus(w, l, o, r, self.istek or "", self.pano, yaver_secti=yaver_secti)
             if self._dolphin(o) and o is not None and not e.acilan and l[-1] in ("enter", "right"):  # ayrıntı görünümünde sağ ok, klasörün içini satırın altında açar
                 e, o, k = self._bagli(e, o, k)
                 r = self._ortam(e, o, klavye=True)
@@ -1341,6 +1350,8 @@ class Muhafiz:
             if self.adlandir:
                 self.adlandir.ad += ek[0]  # Enter başarısız olursa ikinci kez eklenmesin
         self._yap("tus", pencere=w["id"], tus=l, **({"odakta": [o.b, o.p]} if l[-1] in ("enter", "space", "delete") and o is not None and not uc else {}))
+        if not uc and not self.menude and any(x in w["sinif"].casefold() for x in YONETICI) and not yazilir(o) and (t == {"ctrl", "a"} or (t <= {"shift", "up", "down", "left", "right", "home", "end", "pageup", "pagedown", "space"} and l[-1] != "shift")):
+            self.secim_tusla.add(w["id"])
         if t <= {"up", "down", "pageup", "pagedown", "home", "end", "left", "right"} and not uc and not (t <= {"home", "end", "left", "right"} and yazilir(o)):
             self._gezinti(o)
         self.adres_secili = w["id"] if t == {"ctrl", "l"} and tarayici(w) else ""
