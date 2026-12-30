@@ -332,6 +332,378 @@ class Plan:
    result['note']+=' Kaldırma işleminden önce etkilenen bağımlılıkları (pacman -Qi) ve Snapper snapshot durumunu doğrula.'
   return result
 
+@dataclass(frozen=True)
+class ApprovalPolicyResult:
+    """Result of the single approval/criticality decision function."""
+    approvals: int  # 0 = onaysız (Root), 1 = tek onay, -1 = engelli (Öneri modu / kesin ret)
+    requires_approval: bool
+    requires_second_dialog: bool
+    category: str
+    reason_tr: str
+
+
+_ROUTINE_DIRECT_ACTIONS = frozenset({
+    'desktop.open',
+    'desktop.focus',
+    'desktop.close',
+    'path.open',
+    'browser.open',
+    'browser.youtube',
+    'folder.create',
+    'reminder.schedule',
+    'reminder.cancel',
+    'steam.start',
+    'steam.play',
+    'steam.close',
+    'steam.library',
+    # File operations inside user's home (require undo record for modify/move/rename/overwrite)
+    'files.write_text',
+    'files.patch_text',
+    'files.copy',
+    'files.move',
+    'files.rename',
+    'files.trash',
+    'files.trash_batch',
+    'files.organize',
+    'archive.create',
+    'office.create_document',
+    'office.export_pdf',
+    'office.create_spreadsheet',
+    'office.create_presentation',
+    'convert.files',
+    'documents.combine_pdf',
+    # User-named file/image upload to user-named site (non-sensitive only)
+    'browser.upload_file',
+    'media.transfer_image',
+    'desktop.paste_image',
+    'desktop.file_dialog_select',
+    # Ordinary desktop settings
+    'settings.desktop',
+    'kde.set_theme',
+    'kde.set_wallpaper',
+    'kde.set_setting',
+    'kde.personalize',
+    # Single requested package install/remove (OS Polkit handles password if required)
+    'package.install',
+    'package.remove',
+})
+
+_FILE_MUTATION_ACTIONS = frozenset({
+    'files.write_text',
+    'files.patch_text',
+    'files.copy',
+    'files.move',
+    'files.rename',
+    'files.organize',
+})
+
+_SYSTEM_PATH_RE = re.compile(
+    r'(?:^|[\s\'"=:])/(?:etc|usr|boot|var|root)(?:/|$|[\s\'",;])'
+)
+_OTHER_USER_HOME_RE = re.compile(r'(?:^|[\s\'"=:])/home/([^/\s\'",;]+)')
+
+_CRITICAL_ACTION_RE = re.compile(
+    r'(?:'
+    r'(?:^|[\s\'"=:])/(?:etc|usr|boot|var|root)(?:/|$|[\s\'",;])'
+    r'|kalıcı\s+sil|çöpü\s+boşalt|empty\s+trash|delete\s+permanently|rm\s+-r?f|rm\s+-fr|shred\b|wipefs\b'
+    r'|yetki\s+yükselt|\bsudo\b|\bpkexec\b|\bvisudo\b|\bpolkit\b|\bchmod\b|\bchown\b|\bsetuid\b'
+    r'|muhaf[ıi]z|\bfirewall\b|\bufw\b|\bapparmor\b|\bselinux\b|güvenlik\s+ayar'
+    r'|parola|şifre|\bpassword\b|api[\s_-]*key|\btoken\b|\bsecret\b|ekran\s+görüntü|\bscreenshot\b'
+    r'|tarayıcı\s+oturum|browser\s+session|\bcookie\b|kimlik\s+belgesi|pasaport|ehliyet|login\s+data'
+    r'|kişisel\s+veri|alıcı\s*/\s*metin|mesaj\s+gönder|\bwhatsapp\b|\bemail\b|e-posta|\bwebhook\b'
+    r'|\bexfil\b|dışarı\s+gönder'
+    r'|ödeme|satın\s+al|\bpayment\b|\bcheckout\b|\bpurchase\b|\bbilling\b|kredi\s+kart'
+    r'|okunamayan|etiketsiz\s+düğme|adsız\s+düğme|unreadable'
+    r'|geri\s+alınamaz|\birreversible\b|\bmkfs\b|\brollback\b|\bsnapper\b|\bpublish\b|yayınla'
+    r')',
+    re.IGNORECASE,
+)
+
+_SENSITIVE_DATA_RE = re.compile(
+    r'(?i)(?:parola|şifre|password|api[\s_-]*key|token|secret|private[\s_-]*key|id_rsa|id_ed25519|'
+    r'\.ssh/|\.gnupg/|kwallet|keyring|login\s+data|cookies\.sqlite|tarayıcı\s+oturum|browser\s+session|'
+    r'kimlik\s+belgesi|kimlik|pasaport|ehliyet|t\.?c\.?\s*kimlik|iban|kredi\s+kart)'
+)
+
+_BATCH_APPROVAL_LIMIT = 20
+
+
+def _touches_other_user_home(text: str) -> bool:
+    if not text:
+        return False
+    try:
+        current_user = Path.home().name
+    except Exception:
+        current_user = ''
+    for m in _OTHER_USER_HOME_RE.finditer(text):
+        user = m.group(1)
+        if current_user and user != current_user:
+            return True
+    return False
+
+
+def evaluate_approval_policy(
+    target,
+    mode_value=None,
+    *,
+    source: str = '',
+    exact_match: bool = True,
+    multiple_matches: bool = False,
+    model_added_extra: bool = False,
+    tainted: bool = False,
+    reversible: bool | None = None,
+    file_count: int = 1,
+    has_undo_record=None,
+    overwrites_existing: bool = False,
+    backup_failed: bool = False,
+    contains_sensitive_data: bool = False,
+    target_path: str = '',
+    is_critical_package: bool = False,
+    removes_multiple_packages: bool = False,
+    uncertain_type: bool = False,
+    unreadable_button: bool = False,
+    payment: bool = False,
+    security_setting: bool = False,
+    irreversible: bool = False,
+    permanent_delete: bool = False,
+) -> ApprovalPolicyResult:
+    """Single source of truth for approval count and dialog policy across all Yaver paths.
+
+    Returns ApprovalPolicyResult(approvals, requires_approval, requires_second_dialog, category, reason_tr):
+    - approvals == 0: no confirmation in Full Access (Mode.ROOT)
+    - approvals == 1: single confirmation only (NO second extra dialog except backup_failed)
+    - approvals == -1: blocked in Suggestion mode (Mode.ADVICE)
+    """
+    preview = target if isinstance(target, dict) else ({'action': str(target or '').strip()} if target else {})
+    if not preview:
+        return ApprovalPolicyResult(
+            approvals=1,
+            requires_approval=True,
+            requires_second_dialog=False,
+            category='critical',
+            reason_tr='İşlem bilgisi eksik veya belirsiz; tek onay gerekli.',
+        )
+
+    effective_mode = mode_value if mode_value is not None else preview.get('mode')
+    is_root = effective_mode == 'Root' and preview.get('mode', effective_mode) == 'Root'
+    if not is_root:
+        return ApprovalPolicyResult(
+            approvals=-1,
+            requires_approval=True,
+            requires_second_dialog=False,
+            category='advice_mode',
+            reason_tr='Sadece Öneri modunda durum değiştiren işlemler çalıştırılmaz.',
+        )
+
+    # Backup failure ALWAYS keeps its separate second confirmation dialog.
+    if backup_failed or preview.get('backupFailed') is True:
+        return ApprovalPolicyResult(
+            approvals=1,
+            requires_approval=True,
+            requires_second_dialog=True,
+            category='backup_failed',
+            reason_tr='Yedek doğrulanamadı; devam etmek için ayrı yedek onayı gerekli.',
+        )
+
+    # Taint & source check (non-negotiable): unknown or tainted source is NEVER treated as 'user'.
+    if tainted:
+        return ApprovalPolicyResult(
+            approvals=1,
+            requires_approval=True,
+            requires_second_dialog=False,
+            category='source',
+            reason_tr='Bu tur dış içerikle kirlendiği için kaynak kullanıcı sayılmaz; onay gerekli.',
+        )
+    src = str(source or '').strip().lower()
+    if src != 'user':
+        shown = src or 'bilinmiyor'
+        return ApprovalPolicyResult(
+            approvals=1,
+            requires_approval=True,
+            requires_second_dialog=False,
+            category='source',
+            reason_tr=f'İstek kaynağı doğrulanamadı veya kullanıcının kendi mesajı değil ({shown}); onay gerekli.',
+        )
+    if model_added_extra:
+        return ApprovalPolicyResult(
+            approvals=1,
+            requires_approval=True,
+            requires_second_dialog=False,
+            category='source',
+            reason_tr='Model kullanıcının söylemediği ek dosya, alıcı, site veya işlem ekledi; onay gerekli.',
+        )
+    if not exact_match or multiple_matches:
+        return ApprovalPolicyResult(
+            approvals=1,
+            requires_approval=True,
+            requires_second_dialog=False,
+            category='source',
+            reason_tr='Hedef adı tahmin edildi veya birden çok öğeyle eşleşti; onay gerekli.',
+        )
+
+    # Batch check: > 20 files require one summary confirmation.
+    try:
+        n_files = int(file_count or 1)
+    except (TypeError, ValueError):
+        n_files = _BATCH_APPROVAL_LIMIT + 1
+    if n_files > _BATCH_APPROVAL_LIMIT:
+        return ApprovalPolicyResult(
+            approvals=1,
+            requires_approval=True,
+            requires_second_dialog=False,
+            category='batch',
+            reason_tr=f'Toplu işlem ({n_files} dosya); bir kez özet onayı gerekli.',
+        )
+
+    # Package review path (unified with package_policy.py).
+    if 'operation' in preview and ('changes' in preview or 'provider' in preview):
+        from .package_policy import is_critical_package_name
+        op = str(preview.get('operation') or '').strip().lower()
+        provider = str(preview.get('provider') or 'pacman').strip().lower()
+        pkg = str(preview.get('package') or '').strip()
+        changes = preview.get('changes') or []
+        if not isinstance(changes, list) or not changes:
+            return ApprovalPolicyResult(1, True, False, 'package_critical', 'Boş veya belirsiz paket planı; tek onay gerekli.')
+        if op == 'update':
+            if provider == 'pacman':
+                # Mandatory pre-update Btrfs/Snapper/Limine snapshot verification is enforced
+                # inside management-helper before commit, and OS Polkit auth_admin is always required.
+                return ApprovalPolicyResult(
+                    0, False, False, 'package_routine',
+                    'Pacman sistem güncellemesinde zorunlu snapshot ve OS Polkit yetkilendirmesi uygulanır.',
+                )
+            return ApprovalPolicyResult(1, True, False, 'package_critical', 'Sistem güncellemesi; tek onay gerekli.')
+        if provider == 'flatpak':
+            return ApprovalPolicyResult(1, True, False, 'package_critical', 'Flatpak paket işlemi; tek onay gerekli.')
+        has_critical_pkg = is_critical_package or any(
+            isinstance(c, dict) and is_critical_package_name(c.get('name')) for c in changes
+        ) or (bool(pkg) and is_critical_package_name(pkg))
+        if has_critical_pkg:
+            return ApprovalPolicyResult(1, True, False, 'package_critical', 'Kritik paket içeren plan; tek onay gerekli.')
+        if op == 'install':
+            if any(
+                not isinstance(c, dict)
+                or str(c.get('operation') or '').strip().lower() in ('remove', 'obsolete')
+                or (not c.get('new') and bool(c.get('old')))
+                for c in changes
+            ):
+                return ApprovalPolicyResult(1, True, False, 'package_critical', 'Kurulum planı başka paket kaldırıyor; tek onay gerekli.')
+            return ApprovalPolicyResult(0, False, False, 'package_routine', 'Tam Yetki modunda tek paket kurulumu onaysız (gerekirse sistem parolası).')
+        if op == 'remove':
+            multi = removes_multiple_packages or len(preview.get('packages') or ()) > 1 or len(changes) > 1
+            if multi:
+                return ApprovalPolicyResult(1, True, False, 'package_critical', 'Çok paket kaldıran plan; tek onay gerekli.')
+            if not isinstance(changes[0], dict) or (pkg and str(changes[0].get('name') or '') != pkg):
+                return ApprovalPolicyResult(1, True, False, 'package_critical', 'Hedef dışı paket kaldırılıyor; tek onay gerekli.')
+            return ApprovalPolicyResult(0, False, False, 'package_routine', 'Tam Yetki modunda tek paket kaldırma onaysız (gerekirse sistem parolası).')
+        return ApprovalPolicyResult(1, True, False, 'package_critical', 'Türü belirsiz paket işlemi; tek onay gerekli.')
+
+    action = str(preview.get('action') or '').strip()
+
+    # Explicit critical flags.
+    # "uncertain_type" alone is NOT a reason to ask when the action is explicitly reversible.
+    if (
+        preview.get('critical') is True
+        or preview.get('irreversible') is True
+        or preview.get('requiresSecondDialog') is True
+        or is_critical_package
+        or removes_multiple_packages
+        or (uncertain_type and reversible is not True)
+        or unreadable_button
+        or payment
+        or security_setting
+        or irreversible
+        or permanent_delete
+    ):
+        return ApprovalPolicyResult(1, True, False, 'critical', 'Kritik veya geri alınamayan işlem; tek onay gerekli.')
+
+    # Sensitive data check.
+    if contains_sensitive_data or (target_path and _SENSITIVE_DATA_RE.search(str(target_path))):
+        return ApprovalPolicyResult(1, True, False, 'critical', 'Hassas veri (parola/anahtar/token/oturum/kimlik); tek onay gerekli.')
+
+    # System path / another user's home check.
+    if target_path and (_SYSTEM_PATH_RE.search(str(target_path)) or _touches_other_user_home(str(target_path))):
+        return ApprovalPolicyResult(1, True, False, 'critical', 'Sistem dosyası veya başka kullanıcı dizini; tek onay gerekli.')
+
+    # Safety net: file modify/move/rename/overwrite must have undo record.
+    if action in _FILE_MUTATION_ACTIONS or overwrites_existing:
+        if has_undo_record is False or (overwrites_existing and has_undo_record is not True):
+            return ApprovalPolicyResult(
+                1, True, False, 'safety_net',
+                'Geri alma kaydı tutulamıyor veya mevcut dosyanın üstüne yazılacak; onay gerekli.',
+            )
+
+    raw_risk = preview.get('riskNumber')
+    if raw_risk is not None:
+        try:
+            risk = int(raw_risk)
+        except (TypeError, ValueError):
+            return ApprovalPolicyResult(1, True, False, 'critical', 'Risk düzeyi belirsiz; tek onay gerekli.')
+        if risk >= 3 or risk < 0:
+            return ApprovalPolicyResult(1, True, False, 'critical', 'Yüksek riskli işlem; tek onay gerekli.')
+
+    if isinstance(preview.get('review'), dict) and preview.get('review'):
+        return ApprovalPolicyResult(1, True, False, 'critical', 'Alıcı/metin doğrulaması gerektiren işlem; tek onay gerekli.')
+
+    # Inspect all user-facing and execution fields for critical signals.
+    parts = [action]
+    for key in ('title', 'command', 'files', 'services', 'permission', 'note', 'risk'):
+        val = preview.get(key)
+        if isinstance(val, (list, tuple)):
+            parts.extend(str(item) for item in val)
+        elif val is not None:
+            parts.append(str(val))
+    steps = preview.get('steps')
+    if isinstance(steps, (list, tuple)):
+        for step in steps:
+            if isinstance(step, dict):
+                parts.append(str(step.get('title') or ''))
+                parts.append(str(step.get('kind') or ''))
+    haystack = '\n'.join(parts)
+    if _CRITICAL_ACTION_RE.search(haystack) or _touches_other_user_home(haystack):
+        # A rollback already verified as low-risk & reversible by find_boundary()
+        # (e.g. power profile rollback) should not be re-blocked solely on the word "rollback".
+        if not (
+            preview.get('verifiedReversible') is True
+            and action == 'admin.rollback'
+            and not _touches_other_user_home(haystack)
+        ):
+            return ApprovalPolicyResult(1, True, False, 'critical', 'Kritik işlem göstergesi saptandı; tek onay gerekli.')
+
+    if not action or action not in _ROUTINE_DIRECT_ACTIONS:
+        if action and reversible is True and not irreversible:
+            return ApprovalPolicyResult(
+                approvals=0,
+                requires_approval=False,
+                requires_second_dialog=False,
+                category='routine_reversible',
+                reason_tr='Tam Yetki modunda geri alınabilir görev adımı; onaysız yürütülür ve günlüğe yazılır.',
+            )
+        return ApprovalPolicyResult(1, True, False, 'critical', 'Geri alınabilirliği doğrulanamayan veya kapsam dışı işlem; tek onay gerekli.')
+
+    return ApprovalPolicyResult(
+        approvals=0,
+        requires_approval=False,
+        requires_second_dialog=False,
+        category='routine',
+        reason_tr='Tam Yetki modunda kullanıcının açıkça istediği sıradan işlem; onaysız yürütülür.',
+    )
+
+
+def is_critical_action_review(preview, mode_value=None, *, source='', exact_match=True, tainted=False):
+    """Single source of truth for whether an action requires explicit approval (not routine no-prompt)."""
+    return evaluate_approval_policy(
+        preview, mode_value, source=source, exact_match=exact_match, tainted=tainted
+    ).requires_approval
+
+
+def requires_second_dialog_review(preview, mode_value=None, *, backup_failed: bool = False, source='') -> bool:
+    """Single source of truth for whether a second modal dialog is needed (only backup_failed)."""
+    return evaluate_approval_policy(
+        preview, mode_value, backup_failed=backup_failed, source=source
+    ).requires_second_dialog
+
+
 def make_plan(action,params,mode,target='',manager='pacman',clock=time.monotonic):
  if not isinstance(mode,Mode):raise PolicyError('Geçersiz çalışma modu.')
  checked=parameters(action,params)

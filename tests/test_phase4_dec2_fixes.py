@@ -89,14 +89,14 @@ class GlobalRootAuthorizationTests(unittest.TestCase):
         rem_crit = make_review("remove", "systemd", "Root", [{"name": "systemd", "old": "256", "new": "", "source": "local", "operation": "remove", "download": 0, "installed_size": 100, "identity": ""}])
         flatpak_user = dict(inst_ok, provider="flatpak", scope="user")
 
-        self.assertTrue(is_routine_polkit_package_review(upd, mode_value="Root", backup_failed=False))
-        self.assertFalse(is_routine_polkit_package_review(upd, mode_value="Root", backup_failed=True))
-        self.assertFalse(is_routine_polkit_package_review(upd, mode_value="Sadece Öneri", backup_failed=False))
-        self.assertTrue(is_routine_polkit_package_review(inst_ok, mode_value="Root"))
-        self.assertFalse(is_routine_polkit_package_review(inst_conflict, mode_value="Root"))
-        self.assertTrue(is_routine_polkit_package_review(rem_ok, mode_value="Root"))
-        self.assertFalse(is_routine_polkit_package_review(rem_crit, mode_value="Root"))
-        self.assertFalse(is_routine_polkit_package_review(flatpak_user, mode_value="Root"))
+        self.assertTrue(is_routine_polkit_package_review(upd, mode_value="Root", backup_failed=False, source="user"))
+        self.assertFalse(is_routine_polkit_package_review(upd, mode_value="Root", backup_failed=True, source="user"))
+        self.assertFalse(is_routine_polkit_package_review(upd, mode_value="Sadece Öneri", backup_failed=False, source="user"))
+        self.assertTrue(is_routine_polkit_package_review(inst_ok, mode_value="Root", source="user"))
+        self.assertFalse(is_routine_polkit_package_review(inst_conflict, mode_value="Root", source="user"))
+        self.assertTrue(is_routine_polkit_package_review(rem_ok, mode_value="Root", source="user"))
+        self.assertFalse(is_routine_polkit_package_review(rem_crit, mode_value="Root", source="user"))
+        self.assertFalse(is_routine_polkit_package_review(flatpak_user, mode_value="Root", source="user"))
 
 
 class HelperStatusAndTransportTests(unittest.TestCase):

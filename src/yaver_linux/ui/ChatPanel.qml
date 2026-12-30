@@ -1145,10 +1145,21 @@ Rectangle {
                                 }
                             }
                         }
-                        Keys.onReturnPressed: function(event) {
-                            if (event.modifiers & Qt.ShiftModifier) { event.accepted = false }
-                            else { if (!backend.attachments.processing && backend.sendMessage(text)) text = ""; event.accepted = true }
+                        function handleEnterKey(event) {
+                            if (event.modifiers & Qt.ShiftModifier) {
+                                event.accepted = false
+                                return
+                            }
+                            if (inputMethodComposing || (preeditText && preeditText.length > 0)) {
+                                event.accepted = false
+                                return
+                            }
+                            event.accepted = true
+                            if (!backend.attachments.processing && backend.sendMessage(text))
+                                text = ""
                         }
+                        Keys.onReturnPressed: function(event) { handleEnterKey(event) }
+                        Keys.onEnterPressed: function(event) { handleEnterKey(event) }
                     }
                 }
                 ActionButton {

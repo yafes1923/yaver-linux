@@ -454,7 +454,7 @@ class AppInstallDebianAndArchTests(unittest.TestCase):
             prep = svc.prepare_secure_install('hesap makinesi kcalc', mode_value='Root')
             self.assertTrue(prep['ok'])
             self.assertEqual(prep['package'], 'kcalc')
-            pkg_svc.prepare.assert_called_once_with('install', 'kcalc', 'apt', 'system', direct_polkit=False)
+            pkg_svc.prepare.assert_called_once_with('install', 'kcalc', 'apt', 'system', direct_polkit=True)
 
     def _resolve_with(self, query, appstream='', search='', installed=()):
         calls = []

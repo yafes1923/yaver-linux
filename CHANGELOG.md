@@ -4,20 +4,47 @@ Bu dosya [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) düzenini ve [
 
 ## [Yayınlanmadı]
 
-> `v1.0.0` kararlı sürüm hazırlığı aşamasındadır; Ed25519 güven kökü açık anahtarı yerleştirilip sahip onayıyla etiketlendiğinde sürüm notları yayımlanacaktır.
+_Henüz yeni bir değişiklik yok._
 
-### Debian/Ubuntu Uygulama Yönetimi, Pano ve Yerel İstekler (30 Aralık 2026)
-- **Debian/Ubuntu `apt` / PackageKit akışı (`apt_worker.py`, `packages.py`, `package_worker.py`, `app_install.py`, `controller.py`):** Debian/Ubuntu ailesinde uygulama arama, değişiklik yapmayan önizleme (`ONLY_TRUSTED | SIMULATE`), Yaver onayı, sistemin Polkit yetkilendirmesi (`ONLY_TRUSTED`) ve kurulum/kaldırma sonrası sürüm doğrulaması eklendi. Kabuk komutu, `apt-get`, `sudo` veya `pkexec` kullanılmaz. Kaldırmada temel sistem ve masaüstü meta paketleri korunur; kurulum planı kaldırma/düşürme içerirse reddedilir. Arch/pacman davranışı korundu. *(Not: Gerçek kurulum ve kaldırma henüz denenmedi.)*
+## [0.2.0] - 2026-12-30
+
+Bu sürüm **zorunludur**: Yaver güncellenene kadar yeni işlem yapmaz; hesapların, ayarların, hafızan ve dosyaların korunur. İnternet yoksa Yaver kilitlenmez.
+
+### Yenilikler
+- **Uygulama kurma ve kaldırma (Debian/Ubuntu):** "kruler kur", "kruler kaldır" yazman yeterli. Yaver paketi bulur, parolanı sistemin kendi penceresi sorar, sonuç denetlenir.
+- **Tam Yetki'de gereksiz onay yok:** Açıkça istediğin uygulama açma, kurma, dosya taşıma ve düzenleme gibi işler ayrıca sorulmaz. Kalıcı silme, sistem dosyası ve gizlilik gibi önemli işler bir kez sorulur. İstemediğin bir işi Yaver kendiliğinden yapmaz.
+- **Enter gönderir:** Sohbette Enter mesajı gönderir, Shift+Enter alt satıra geçer.
+- **Yenilenen kurulum sihirbazı:** Dağıtımını tanır, eksikleri Türkçe anlatır. Normal ve minimal kurulum seçilebilir; ses modelleri kendiliğinden hazırlanır.
+
+### Düzeltmeler
+- Güncelleme yarıda kesilirse önceki sürüme güvenle dönülür.
+- Bozulan kayıtların onarımında veri kaybı olmaz; Yaver kendi sesini komut sanmaz.
+- Yazılı "dur" görevi hemen durdurur; görev sürerken yazdığın yeni talimat kaybolmaz.
+- Yaver yalnız kendi açtığı tarayıcı sekmesini okur ve kapatır; öteki sekmelerine dokunmaz.
+- Ekran okuma ve sayfa açma hızlandı; "tamamlandı" yalnız sonuç doğrulanınca yazılır.
+
+### Bilinen sınırlar
+- Uygulama kurma ve kaldırma gerçek bilgisayarda Debian 13 üzerinde denendi. Bu sürümün yenilikleri CachyOS/Arch üzerinde gerçek bilgisayarda henüz denenmedi.
+- Fare ve klavye için geliştirilen yeni motor bu sürümde yok; hazırlanıyor.
+
+### Teknik ayrıntılar
+
+#### Debian/Ubuntu Uygulama Yönetimi, Pano ve Yerel İstekler (30 Aralık 2026)
+- **Tam Yetki modunda kapsamlı onaysız işlem ve tek onay haritası (`catalog.py`, `package_policy.py`, `apt_worker.py`, `packages.py`, `actions/controller.py`, `actions/tasks.py`, `agent/boundaries.py`, `PackageReview.qml`, `TaskActionCard.qml`, `docs/onay-haritasi.md`):** Kararı tek `evaluate_approval_policy` işlevi verir. Tam Yetki'de kullanıcının kendi mesajıyla açıkça istediği sıradan işlemler (uygulama aç/kapat, ev klasöründe geri alma kayıtlı dosya işlemleri, adı verilen hassas olmayan dosyayı siteye yükleme, sıradan masaüstü ayarı, tam adla istenen tek paket kurma/kaldırma) onaysız yürür; kritik/hassas/belirsiz/kaynağı kullanıcı dışı işlemler ve >20 dosyalık toplu işler ikinci ek pencere olmadan tek onayda kalır (yalnız yedek hatası ayrı onayını korur).
+- **Debian/Ubuntu `apt` / PackageKit akışı (`apt_worker.py`, `packages.py`, `package_worker.py`, `app_install.py`, `controller.py`):** Debian/Ubuntu ailesinde uygulama arama, değişiklik yapmayan önizleme (`ONLY_TRUSTED | SIMULATE`), Yaver onayı, sistemin Polkit yetkilendirmesi (`ONLY_TRUSTED`) ve kurulum/kaldırma sonrası sürüm doğrulaması eklendi. Kabuk komutu, `apt-get`, `sudo` veya `pkexec` kullanılmaz. Kaldırmada temel sistem ve masaüstü meta paketleri korunur; kurulum planı kaldırma/düşürme içerirse reddedilir. Arch/pacman davranışı korundu. *(Debian 13'te gerçek kurma ve kaldırma denendi (kruler).)*
+- **Sohbet kutusunda Enter davranışı (`ChatPanel.qml`):** Ana Enter (`Key_Return`) ve sayısal bölüm Enter'ı (`Key_Enter`) ortak bir işlevle mesajı gönderiyor; Shift ile ikisi de yeni satır ekliyor. Girdi yöntemi harf birleştirirken ve gönderim reddedildiğinde yazı silinmeden korunuyor.
+- **Paket işlemlerinde tek onay adımı (`PackageReview.qml`):** Sıradan paket kurma ve kaldırmada ikinci onay penceresi kaldırıldı; kart paket ayrıntısını gösterip doğrudan "Onayla ve kur" / "Onayla ve kaldır" ile `approve()` çağırıyor. Plan değişirse düğme en az 1 sn kapalı kalıp "Plan değişti" gösterir; yedek hatası, çoklu/ek kaldırma, kritik paket ve sistem güncellemesinde ikinci pencere korunur.
+- **Tam Yetki modunda tek onay (`package_policy.py`, `packages.py`, `apt_worker.py`, `app_install.py`, `catalog.py`, `TaskActionCard.qml`):** Tam Yetki modunda sıradan `apt` kurma ve tek hedef kaldırmada doğrudan sistemin Polkit parola penceresi açılıyor; parola hatırlanıyorsa veya etkileşimsiz Polkit denetimi başarısızsa işlem başlatılmadan kartta tek düğmeyle onay isteniyor. `TaskActionCard.qml` sıradan işlemlerde tek düğmeyle onaylarken kritik ve belirsiz işlemlerde ikinci onay penceresini koruyor.
 - **Türkçe uygulama arama (`app_install.py`, `system_ops.py`):** `run_safe_argv(language=)` desteğiyle Debian'da arama sırası tam ad → Türkçe AppStream → `apt-cache` olarak güncellendi; belirsiz eşleşmelerde tahmin yapılmayıp aday listesi gösterilir.
 - **Kurulum sihirbazı, pano ve yerel istek düzeltmeleri (`setup_info.py`, `setup_wizard.py`, `clipboard_owner.py`):** Dağıtıma göre paket/portal tespiti, pano sahipliği ve yerel istek ayrımı iyileştirildi.
 - **Güncelleyici (`venv_updater.py`):** `packaging` paketi kurulu değilken Python sürüm uyumu denetlenmeden "uygun" sayılıyordu; artık bu durumda da denetlenir.
 
-### Kurulum ve Gizlilik (22 Aralık 2026)
+#### Kurulum ve Gizlilik (22 Aralık 2026)
 - **Normal ve minimal kurulum (`kur.sh`, `setup_wizard.py`):** `./kur.sh --normal` ses modelleri ve masaüstü kontrol motoru dahil her standart özelliği hazırlıyor; `./kur.sh --minimal` yalnız çekirdeği kuruyor. Güncelleme seçilen türü koruyor. Sihirbazda aynı iki seçenek var; bir bileşen inmezse diğerleri yine kuruluyor.
 - **Ses modelleri (`model_assets.py`):** Konuşma tanıma modelini hiçbir kurulum adımı indirmiyordu. Türkçe Piper sesi de üst proje dosyayı 11 Aralık'ta değiştirdiği için temiz kurulumda inmiyordu. İki model artık sabit sürümden ve SHA-256 denetimiyle iniyor.
 - **Görev dışı sekmeler (`tab_ownership.py`, `desktop_backend.py`):** Yaver bir görev için sayfa açtıktan sonra kullanıcının diğer sekmeleri okunmuyor, görüntüsü alınmıyor, oraya girdi gitmiyor. Sekme şeridine tıklanmıyor. Yanda duran kullanıcı tarayıcısı ekran görüntüsünde boyanıyor. Yaver yalnız kendi açtığı sekmeyi kapatıyor.
 
-### Bilgisayar Kontrolü ve Sağlayıcı Geçişi (22 Aralık 2026)
+#### Bilgisayar Kontrolü ve Sağlayıcı Geçişi (22 Aralık 2026)
 - **Enter güvenliği (`boundaries.py`, `desktop_backend.py`):** Tarayıcıda Enter, imlecin bulunduğu alana göre gönderiliyor. Arama ve adres kutusunda serbest; konu başlığında ya da yayımlama düğmesi olan sayfada tanınmayan bir alanda basılmıyor. Sohbet uygulamalarında Enter mesaj göndermek sayılıyor.
 - **Yalnız arama isteyen işler (`preference_contract.py`, `authorization.py`):** "Şunu ara, adını yaz" gibi isteklere rehber biçimi kuralları eklenmiyor ve yeni konu başlığına metin yazılmıyor.
 - **Hız (`quick_tasks.py`, `desktop_control.py`):** Adı yazılmış dosyayı bulma ve açma modelsiz yapılıyor. Sayfa açmada sabit 8 saniyelik bekleme kalktı. Açılan sayfanın ekranı istenirse aynı yanıtta geliyor.
@@ -64,6 +91,8 @@ Bu dosya [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) düzenini ve [
 - **PDF düzeni (`documents.py`):** Kenar boşluğu 2 cm. Tablo hücrelerinde iç boşluk var. Görsel sayfa sınırında bölünmüyor.
 - **Öğrenme Merkezi (`presenter.py`, `store.py`):** Toplam token önbelleği de içeriyor. Farklı büyüklükteki işler için hız karşılaştırması gösterilmiyor.
 - **Araçlar:** `tools/tam_regresyon.sh`, `docs/REGRESYON.md` ve gerçek forumlara dokunmadan deneme için `tools/yerel_forum/`.
+
+## [0.1.0] - 2026-12-21
 
 ### Gerçek Kullanım Hataları ve Sesli İletişim Düzeltmeleri (21 Aralık 2026)
 - **Onay, kullanıcı müdahalesi ve görev kartı tutarlılığı (`authorization.py`, `yaver_core_mcp.py`, `service.py`, `controller.py`, `control_presence.py`, `strategy_monitor.py`, `continuation.py`, `task_context.py`):** Onay kartı açılırken ve onay/`Devam Et` tıklanınca `ControlPresence` durdurularak Yaver'in kendi düğmelerinin `user_takeover` sanılması ve kilidin takılı kalması giderildi; normal fare/klavye müdahalesi koruması korundu. `boundary:data_transfer` onayı yalnızca aynı görev kapsamı, dosya ve doğrulanmış hedef host için saklandı; hedefi bilinmeyen onaylar fail-closed olarak başka sitelere taşınmıyor. Sonradan başarıyla tamamlanan adımlar `failed_methods` / açık kriterlerden düşürülüyor; eski görev kartlarında `Devam Et` kapatılıp reddediliyor; çelişkili devam metinleri sadeleştirildi.

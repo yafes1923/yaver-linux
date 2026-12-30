@@ -529,6 +529,7 @@ class PermissionGate:
         for step in plan.steps:
             decision = engine_for(self).authorize(AuthorizationRequest(
                 capability=step.capability, params=step.params, mode=mode, spec=self.registry.get(step.capability),
+                source="user" if str(plan.objective or "").strip() else "unknown",
                 workspace_root=workspace, user_query=plan.objective, file_service=self._file_service,
                 desktop_service=self._desktop_service, admin_service=self._admin_service, provider="plan",
                 target_reader=self.target_reader, conversation_id=plan.conversation_id,

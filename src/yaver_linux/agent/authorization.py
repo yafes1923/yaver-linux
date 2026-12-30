@@ -140,6 +140,9 @@ class AuthorizationRequest:
     mode: Mode
     spec: Any
     origin: TrustBoundary = TrustBoundary.USER
+    source: str = ""  # empty = derive from origin/taint/user_query; NEVER blindly assumed 'user'
+    exact_match: bool = True
+    attachments: tuple[str, ...] = ()
     conversation_id: str = ""
     provider: str = ""
     workspace_root: str = ""
@@ -421,6 +424,241 @@ def carries_data_out(params: dict[str, Any], instruction: str) -> str:
         if len(parts.query) + len(parts.fragment) > 24 or longest > 80 or len(parts.path) > 120 or len(host) > 60:
             return host or "bilinmeyen"
     return ""
+
+
+def _norm_tr(text: str) -> str:
+    return str(text or "").replace("İ", "i").replace("I", "i").casefold().replace("i\u0307", "i")
+
+
+def _target_in_user_text(target: str, user_text: str, attachments: tuple[str, ...] = ()) -> bool:
+    """Return True if a target name (package, file basename, host) appears in the user's message or attachments."""
+    needle = _norm_tr(target).strip()
+    if not needle:
+        return True
+    hay_parts = [str(user_text or ""), *(str(a or "") for a in (attachments or ()))]
+    hay = _norm_tr("\n".join(hay_parts))
+    if not hay.strip():
+        return False
+    base = Path(needle).name if ("/" in needle or "\\" in needle) else needle
+    if base and base in hay:
+        return True
+    if "://" in needle:
+        from urllib.parse import urlsplit
+        host = (urlsplit(needle).hostname or "").casefold()
+        if host and (host in hay or host.removeprefix("www.") in hay):
+            return True
+    return False
+
+
+_PACKAGE_INSTALL_CAPS = frozenset({
+    "package.install",
+    "flatpak.install",
+    "aur.install",
+    "packages.prepare_install",
+    "packages.install_user_release",
+})
+_PACKAGE_REMOVE_CAPS = frozenset({
+    "package.remove",
+    "flatpak.remove",
+    "packages.prepare_uninstall",
+})
+_PACKAGE_UPDATE_CAPS = frozenset({
+    "packages.prepare_app_update",
+})
+_PACKAGE_SOURCE_CHECK_CAPS = _PACKAGE_INSTALL_CAPS | _PACKAGE_REMOVE_CAPS | _PACKAGE_UPDATE_CAPS
+_STRICT_PACKAGE_DENY_CAPS = frozenset({
+    "packages.prepare_install",
+    "packages.prepare_uninstall",
+    "packages.prepare_app_update",
+})
+_NATURAL_PACKAGE_ALIASES: dict[str, tuple[str, ...]] = {
+    "kcalc": ("hesap makinesi", "hesap makinasi", "calculator"),
+    "kwrite": ("metin düzenleyici", "metin duzenleyici", "not defteri"),
+    "kate": ("metin düzenleyici", "metin duzenleyici"),
+    "kruler": ("ekran cetveli", "cetvel"),
+    "okular": ("pdf görüntüleyici", "pdf okuyucu"),
+    "gwenview": ("resim görüntüleyici", "görsel görüntüleyici"),
+    "vlc": ("video oynatıcı", "medya oynatıcı"),
+}
+_PKG_INSTALL_POS_RE = re.compile(r"(?i)\b(?:kur\w*|y[üu]kle\w*|derle\w*|install\w*|build\w*)\b")
+_PKG_INSTALL_NEG_RE = re.compile(
+    r"(?i)\b(?:kurma(?:y[ıi]n(?:[ıi]z)?|s[ıi]n)?|y[üu]kleme(?:y[ıi]n(?:[ıi]z)?|s[ıi]n)?|"
+    r"derleme(?:y[ıi]n(?:[ıi]z)?|s[ıi]n)?|kurmadan|do\s+not\s+(?:install|build)|don'?t\s+(?:install|build)|never\s+install)\b"
+)
+_PKG_REMOVE_POS_RE = re.compile(r"(?i)\b(?:kald[ıi]r\w*|sil\w*|uninstall\w*|remove\w*)\b")
+_PKG_REMOVE_NEG_RE = re.compile(
+    r"(?i)\b(?:kald[ıi]rma(?:y[ıi]n(?:[ıi]z)?|s[ıi]n)?|silme(?:y[ıi]n(?:[ıi]z)?|s[ıi]n)?|"
+    r"kald[ıi]rmadan|do\s+not\s+(?:remove|uninstall)|don'?t\s+(?:remove|uninstall)|never\s+(?:remove|uninstall))\b"
+)
+_PKG_UPDATE_POS_RE = re.compile(r"(?i)\b(?:g[üu]ncelle\w*|update\w*|upgrade\w*)\b")
+_PKG_UPDATE_NEG_RE = re.compile(
+    r"(?i)\b(?:g[üu]ncelleme(?:y[ıi]n(?:[ıi]z)?|s[ıi]n)(?=\s*(?:$|[.,;:!?)]|(?:lütfen|lutfen)\b))|"
+    r"g[üu]ncelleme(?=\s*(?:$|[.,;:!?)]|(?:lütfen|lutfen|yapma|istemiyorum)\b))|"
+    r"do\s+not\s+(?:update|upgrade)|don'?t\s+(?:update|upgrade)|never\s+(?:update|upgrade))\b"
+)
+
+
+def _has_positive_package_intent(capability: str, user_text: str) -> bool:
+    q = str(user_text or "").strip()
+    if not q:
+        return False
+    if capability in _PACKAGE_INSTALL_CAPS:
+        return bool(_PKG_INSTALL_POS_RE.search(q) and not _PKG_INSTALL_NEG_RE.search(q))
+    if capability in _PACKAGE_REMOVE_CAPS:
+        return bool(_PKG_REMOVE_POS_RE.search(q) and not _PKG_REMOVE_NEG_RE.search(q))
+    if capability in _PACKAGE_UPDATE_CAPS:
+        return bool(_PKG_UPDATE_POS_RE.search(q) and not _PKG_UPDATE_NEG_RE.search(q))
+    return False
+
+
+def _package_target_matches_user_text(
+    pkg: str,
+    user_text: str,
+    attachments: tuple[str, ...] = (),
+    resolved_from: str = "",
+) -> bool:
+    raw = str(pkg or "").strip()
+    if not raw:
+        return False
+    if _target_in_user_text(raw, user_text, attachments):
+        return True
+    if "/" in raw:
+        short = raw.split("/", 1)[1].strip()
+        if len(short) >= 2 and _target_in_user_text(short, user_text, attachments):
+            return True
+    res = str(resolved_from or "").strip()
+    if res and _target_in_user_text(res, user_text, attachments):
+        return True
+    hay = _norm_tr(user_text)
+    for alias in _NATURAL_PACKAGE_ALIASES.get(_norm_tr(raw), ()):
+        if _norm_tr(alias) in hay:
+            return True
+    return False
+
+
+def _file_in_named_source_folder(path: Path, user_text: str) -> bool:
+    """True when a parent folder of `path` is named as a source folder in `user_text`."""
+    hay = _norm_tr(user_text)
+    if not hay.strip():
+        return False
+    for parent in path.parents:
+        name = _norm_tr(parent.name)
+        if not name or len(name) < 3 or name in ("home", "tmp", "var", "usr", "etc", "opt"):
+            continue
+        if not re.search(rf"(?<!\w){re.escape(name)}(?!\w)", hay):
+            continue
+        # Exclude folders mentioned strictly as move/copy destinations (e.g., "Arşiv klasörüne taşı").
+        if re.search(rf"{re.escape(name)}['’]?(?:e|a|ye|ya|ne|na)\s*(?:ta[şs][ıi]|koy|aktar|kopyala|g[öo]nder)", hay):
+            continue
+        if re.search(rf"{re.escape(name)}\s+klas[öo]r[üu]ne\b", hay):
+            continue
+        return True
+    return False
+
+
+def _unrelated_named_file_target(
+    capability: str,
+    params: dict[str, Any],
+    instruction: str,
+    *,
+    file_service: Any = None,
+    workspace_root: str = "",
+) -> str:
+    """When the request names specific file(s), return the basename of an existing unrelated file
+    being deleted/moved/overwritten, or '' when allowed or when the request is general."""
+    if capability not in ("files.trash", "files.trash_batch", "files.move", "files.write_text", "files.copy"):
+        return ""
+    hints = _extract_file_target_hints(instruction)
+    if not hints:
+        return ""
+    base = Path(workspace_root).expanduser() if workspace_root else Path.home()
+    candidates: list[str] = []
+    if capability in ("files.trash", "files.trash_batch"):
+        raw = params.get("paths") if isinstance(params.get("paths"), (list, tuple)) else (params.get("path"),)
+        candidates = [str(x).strip() for x in (raw or ()) if str(x or "").strip()]
+    elif capability == "files.move":
+        src = str(params.get("source") or "").strip()
+        if src:
+            candidates.append(src)
+    elif capability == "files.write_text":
+        dst = str(params.get("path") or "").strip()
+        if dst:
+            candidates.append(dst)
+    elif capability == "files.copy":
+        dst = str(params.get("destination") or "").strip()
+        if dst and params.get("overwrite"):
+            candidates.append(dst)
+    if not candidates:
+        return ""
+    for raw_path in candidates:
+        p = Path(raw_path).expanduser()
+        if not p.is_absolute():
+            p = base / p
+        try:
+            resolved = p.resolve(strict=False)
+        except OSError:
+            resolved = p
+        if not resolved.exists():
+            continue
+        name_norm = _norm_tr(resolved.name)
+        if any(name_norm == _norm_tr(h) for h in hints):
+            continue
+        if _file_in_named_source_folder(resolved, instruction):
+            continue
+        if file_service is not None and hasattr(file_service, "is_jarvis_owned_artifact"):
+            try:
+                if file_service.is_jarvis_owned_artifact(resolved, root_override=base.resolve(), require_unmodified=True):
+                    continue
+            except Exception:
+                pass
+        return resolved.name
+    return ""
+
+
+def derive_request_source(
+    *,
+    explicit_source: str = "",
+    origin: TrustBoundary | None = None,
+    tainted: bool = False,
+    user_query: str = "",
+    attachments: tuple[str, ...] = (),
+    capability: str = "",
+    params: dict[str, Any] | None = None,
+) -> str:
+    """Compute the real request source for `evaluate_approval_policy`.
+
+    Never defaults an unknown or tainted call to 'user'.
+    Returns 'user' only when:
+    - origin is TrustBoundary.USER (if provided)
+    - the turn/scope is not tainted by external content
+    - explicit_source is empty or 'user'
+    - user_query (or attachments) is present
+    - any explicit package/site target required to come from the user is present in user_query/attachments.
+    """
+    if tainted:
+        return "tainted"
+    src = str(explicit_source or "").strip().lower()
+    if src and src != "user":
+        return src
+    if origin is None:
+        return "unknown"
+    if not origin.is_trusted_authorization_source:
+        return str(origin.value or "untrusted")
+    q = str(user_query or "").strip()
+    atts = tuple(str(a) for a in (attachments or ()) if str(a).strip())
+    if not q and not atts:
+        return "user" if src == "user" else "unknown"
+    p = params if isinstance(params, dict) else {}
+    cap = str(capability or "").strip()
+    # Package installs/removals/updates require BOTH a non-negated action intent AND a matching target name.
+    if cap in _PACKAGE_SOURCE_CHECK_CAPS:
+        if not _has_positive_package_intent(cap, q):
+            return "model"
+        pkg = str(p.get("package") or p.get("ref") or p.get("repo") or "").strip()
+        resolved_from = str(p.get("resolved_from") or "").strip()
+        if pkg and not _package_target_matches_user_text(pkg, q, atts, resolved_from=resolved_from):
+            return "model"
+    return "user"
 
 
 def describe_call(spec: Any, params: dict[str, Any]) -> str:
@@ -939,7 +1177,9 @@ class AuthorizationEngine:
                     "Yeni bir mesajla isteyince kayıtlı KDE izniyle yeniden devam eder.",
                 )
 
-        # Aşama 6: Tek sınır denetimi. Sınır yoksa talimat yeterli yetkidir.
+        # Aşama 6: Tek politika kapısı (`evaluate_approval_policy`) + gerçek sınır sinyalleri (`find_boundary`).
+        from ..actions.catalog import evaluate_approval_policy
+
         seen = None
         if callable(req.target_reader) and acted in (
                 "browser.click_element", "desktop.click", "desktop.press_key", "desktop.perform_action",
@@ -947,6 +1187,45 @@ class AuthorizationEngine:
             named = cap in ("interaction.click_control", "interaction.click_ref")  # resolved to the real control by name or ref
             seen = req.target_reader(cap if named else acted, params if named else acted_params)
         effective_root = req.workspace_root or str(getattr(req.file_service, "root", "") or "")
+        effective_source = derive_request_source(
+            explicit_source=req.source,
+            origin=req.origin,
+            tainted=tainted,
+            user_query=effective_query,
+            attachments=req.attachments,
+            capability=cap,
+            params=params,
+        )
+        # Package operations not requested by the user must be explicitly denied without opening a card.
+        if cap in _STRICT_PACKAGE_DENY_CAPS and effective_source == "model":
+            if _has_positive_package_intent(cap, effective_query) and not req.exact_match:
+                return _finish(
+                    "require_approval",
+                    "package_guess_requires_approval",
+                    f"capability={cap} source=model exact_match=False",
+                    "Paket adı tahmine dayandığı için onayınız gerekiyor.",
+                )
+            return _finish(
+                "deny",
+                "package_not_requested",
+                f"capability={cap} source=model not requested in turn",
+                "Bu paket işlemi bu görevde istenmedi; yürütülmedi ve onay kartı açılmadı.",
+            )
+        # If the turn names specific file(s), refuse deleting/moving/overwriting an unrelated existing file.
+        unrelated_file = _unrelated_named_file_target(
+            cap,
+            params,
+            effective_query,
+            file_service=req.file_service,
+            workspace_root=effective_root,
+        )
+        if unrelated_file:
+            return _finish(
+                "deny",
+                "unrelated_named_file",
+                f"capability={cap} target={unrelated_file} outside named files in turn",
+                f"'{unrelated_file}' bu görevde istenmedi; istekte adı geçmeyen mevcut dosyaya dokunulmadı.",
+            )
         boundary = find_boundary(
             acted, acted_params, spec=spec, verdict=verdict, instruction=effective_query,
             history=scope.instruction_text if scope is not None else effective_query,
@@ -955,26 +1234,80 @@ class AuthorizationEngine:
             conversation_id=req.conversation_id,
             seen=seen,
         )
+        if boundary is not None and boundary.kind == "data_transfer" and self.has_data_transfer_approval(
+            scope=scope, capability=cap, params=params, workspace_root=effective_root
+        ):
+            return _finish(
+                "allow_direct_root",
+                "approved_data_transfer",
+                f"previously approved data_transfer in scope={scope_id} capability={cap}",
+                "Bu görev ve hedef kapsamında aynı dosya aktarımı için verdiğiniz onay geçerli.",
+            )
+
+        policy_kwargs: dict[str, Any] = {
+            "source": effective_source,
+            "exact_match": bool(req.exact_match),
+            "tainted": tainted,
+            "reversible": True if boundary is None else bool(getattr(spec, "reversible", False)),
+        }
+        target_path = str(
+            params.get("file_path") or params.get("path") or params.get("destination") or params.get("source") or ""
+        )
+        if target_path:
+            policy_kwargs["target_path"] = target_path
+        if isinstance(params.get("paths"), list):
+            policy_kwargs["file_count"] = max(1, len(params["paths"]))
         if boundary is not None:
-            if boundary.kind == "data_transfer" and self.has_data_transfer_approval(
-                scope=scope, capability=cap, params=params, workspace_root=effective_root
-            ):
-                return _finish(
-                    "allow_direct_root",
-                    "approved_data_transfer",
-                    f"previously approved data_transfer in scope={scope_id} capability={cap}",
-                    "Bu görev ve hedef kapsamında aynı dosya aktarımı için verdiğiniz onay geçerli.",
-                )
+            bk = boundary.kind
+            if bk == "sensitive_data":
+                policy_kwargs["contains_sensitive_data"] = True
+            elif bk == "purchase":
+                policy_kwargs["payment"] = True
+            elif bk in ("weaker_protection", "owner_setting", "launcher"):
+                policy_kwargs["security_setting"] = True
+            elif bk == "critical_system":
+                policy_kwargs["is_critical_package"] = True
+            elif bk in ("irreversible", "broad_delete", "unrequested_delete"):
+                policy_kwargs["permanent_delete"] = (bk in ("broad_delete", "unrequested_delete"))
+                policy_kwargs["irreversible"] = True
+            elif bk == "batch":
+                policy_kwargs["file_count"] = max(21, int(policy_kwargs.get("file_count", 21)))
+            elif bk == "safety_net":
+                policy_kwargs["has_undo_record"] = False
+            elif bk in ("data_transfer", "foreign_code", "unrequested_software", "user_prohibited", "publish", "screen_stopped"):
+                policy_kwargs["model_added_extra"] = True
+            else:
+                policy_kwargs["model_added_extra"] = True
+        if isinstance(seen, dict) and seen.get("unreadable") is True and seen.get("editor"):
+            policy_kwargs["unreadable_button"] = True
+
+        spec_risk = int(getattr(spec, "risk", RiskLevel.LOW))
+        policy_res = evaluate_approval_policy(
+            {
+                "action": acted,
+                "title": str(getattr(spec, "title_tr", "") or ""),
+                "mode": mode.value,
+                # When find_boundary() already verified no closed-list boundary is crossed,
+                # do not let a coarse riskNumber>=3 re-block reversible tuning/service ops.
+                "riskNumber": min(2, spec_risk) if boundary is None else spec_risk,
+                "verifiedReversible": (boundary is None),
+            },
+            mode.value,
+            **policy_kwargs,
+        )
+        if boundary is not None or policy_res.requires_approval:
+            reason_tr = boundary.reason_tr if boundary is not None else policy_res.reason_tr
+            rule_tag = f"boundary:{boundary.kind}" if boundary is not None else f"policy:{policy_res.category}"
             return _finish(
                 "require_approval",
-                f"boundary:{boundary.kind}",
-                f"capability={cap} crosses {boundary.kind}",
-                boundary.reason_tr,
+                rule_tag,
+                f"capability={cap} source={effective_source} category={policy_res.category} rule={rule_tag}",
+                reason_tr,
             )
         return _finish(
             "allow_direct_root",
             "owner_instruction",
-            f"no boundary crossed capability={cap} risk={getattr(spec, 'risk', '')}",
+            f"policy=0 capability={cap} source={effective_source} category={policy_res.category} risk={getattr(spec, 'risk', '')}",
             "Talimatın kapsamındaki geri alınabilir işlem onay istenmeden yürütülüyor.",
         )
 

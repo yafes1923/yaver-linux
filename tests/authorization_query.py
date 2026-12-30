@@ -8,6 +8,8 @@ def runs_without_card(capability, params, *, mode, verdict, spec, file_service=N
         capability=capability, params=params, mode=mode, spec=spec, verdict=verdict, file_service=file_service,
         desktop_service=desktop_service, admin_service=admin_service, conversation_id=conversation_id,
         workspace_root=workspace_root, user_query=user_query, tainted_by_injection=tainted_by_injection,
+        # Test helper simulates an authorized user turn unless tainted_by_injection is explicitly True.
+        source="tainted" if tainted_by_injection else "user",
     )).outcome in ("allow", "allow_direct_root")
 
 

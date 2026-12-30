@@ -47,6 +47,8 @@ class DesktopTasks(QObject):
   self.actions.changed.connect(self.changed)
   self.portal.stopped.connect(self._portal_stop)
   self._status='Çok adımlı görevler için doğrulanmış uygulama köprüsü gerekir. Canlı WhatsApp gönderimi kapalı.'
+  self._request_source=''
+  self._tainted=False
   self.screen_allowed=lambda:True
  @Property(str,notify=changed)
  def status(self):return self.engine.status if self.engine.plan else self._status
@@ -79,12 +81,39 @@ class DesktopTasks(QObject):
  def busy(self):return self.engine.state in ('Çalışıyor','Onay bekliyor','Seçim bekliyor')
  @Property(bool,notify=changed)
  def canStart(self):return bool(self.engine.plan and self.engine.state=='Planlandı' and self.mode()!=Mode.ADVICE and self.actions.desktopAllowed)
+ @Property(bool,notify=changed)
+ def requiresSecondConsent(self):
+  from .catalog import is_critical_action_review
+  data=dict(self.plan) if self.plan else {}
+  if data:
+   data['review']=self.review
+   data['steps']=self.steps
+  return is_critical_action_review(
+   data,
+   self.mode().value,
+   source=getattr(self,'_request_source',''),
+   tainted=bool(getattr(self,'_tainted',False)),
+  )
+ @Property(bool,notify=changed)
+ def requiresSecondDialog(self):
+  from .catalog import requires_second_dialog_review
+  data=dict(self.plan) if self.plan else {}
+  if data:
+   data['review']=self.review
+   data['steps']=self.steps
+  return requires_second_dialog_review(
+   data,
+   self.mode().value,
+   source=getattr(self,'_request_source',''),
+  )
  @Slot(str,result=bool)
- def prepare(self,text):
+ def prepare(self,text,*,source='',tainted=False):
   try:
    intent=desktop_intent(text)
    if not intent:return False
    if intent[0]=='clarify':raise PolicyError('Uygulama/alıcı/kanal net değil. Tam uygulama ve hedef adını yeniden söyle; işlem yapılmadı.')
+   self._tainted=bool(tainted)
+   self._request_source='tainted' if self._tainted else str(source or '').strip().lower()
    self.engine.store=self.actions.store
    if intent[0]=='message':plan=message_plan(intent[1],self.mode())
    elif intent[0]=='steam_download':
@@ -112,7 +141,10 @@ class DesktopTasks(QObject):
      Step('update','Güncelleme öncesi Btrfs/Snapper kök snapshot oluşturmayı onayla'),
      Step('verify','Yeni snapshot kaydının oluştuğunu doğrula')],self.mode())
    else:plan=make_workflow('Discord kanal seçimi','discord',[Step('launch','Discord aç'),Step('observe','Discord penceresini doğrula'),Step('select','Kanal kimliğini doğrula',json.dumps(intent[1])),Step('verify','Kanalın açıldığını doğrula')],self.mode())
-   self.engine.prepare(plan);return True
+   self.engine.prepare(plan)
+   if not self.requiresSecondConsent and self.mode()==Mode.ROOT and self.canStart:
+    self.start()
+   return True
   except PolicyError as exc:self.engine.cancel();self.engine.plan=None;self._status=str(exc);self.changed.emit();return True
  def describe(self):
   if not self.engine.plan:return self._status

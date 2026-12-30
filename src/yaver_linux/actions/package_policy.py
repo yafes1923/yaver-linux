@@ -18,43 +18,37 @@ def is_critical_package_name(name):
     return bool(base) and any(base == c or base.startswith(c + '-') for c in CRITICAL)
 
 
-def is_routine_polkit_package_review(review, meta=None, *, mode_value='Root', backup_failed=False):
-    """Return True when an explicit Root-mode pacman request can proceed directly to OS Polkit.
+def is_routine_polkit_package_review(
+    review,
+    meta=None,
+    *,
+    mode_value='Root',
+    backup_failed=False,
+    source='',
+    exact_match=True,
+    multiple_matches=False,
+    tainted=False,
+):
+    """Return True when an explicit Root-mode pacman/apt request can proceed directly to OS Polkit.
 
-    Security invariants preserved:
-    - Advice mode ALWAYS fails closed (False).
-    - Missing/failed snapshot protection (`backup_failed`) ALWAYS requires explicit confirmation (False).
-    - Non-pacman providers without mandatory OS Polkit (e.g. user-scope Flatpak) keep explicit confirmation (False).
-    - Critical system package removals (`risk >= 3`), expanded-scope installs that remove existing packages,
-      or empty/ambiguous change sets ALWAYS preserve explicit Yaver confirmation (False).
-    - Routine scoped pacman installs, removals, and snapshot-protected system updates show an informative
-      execution preview (scope, dependencies, risks, recovery protection) and proceed directly to Polkit.
+    Delegates the decision to the single central `evaluate_approval_policy` function in `catalog.py`.
     """
-    if mode_value != 'Root' or backup_failed or not isinstance(review, dict):
-        return False
-    if review.get('mode') != 'Root':
+    from .catalog import evaluate_approval_policy
+    if not isinstance(review, dict):
         return False
     provider = str(review.get('provider') or 'pacman').strip().lower()
-    if provider != 'pacman':
+    if provider not in ('pacman', 'apt'):
         return False
-    changes = review.get('changes') or []
-    if not isinstance(changes, list) or not changes:
-        return False
-    op = str(review.get('operation') or '').strip().lower()
-    risk = int(review.get('risk', 3) or 3)
-    if op == 'update':
-        # Mandatory pre-update Btrfs/Snapper/Limine snapshot verification is enforced before commit
-        # inside management-helper, and OS Polkit auth_admin is always required.
-        return True
-    if op == 'install':
-        # Block direct Polkit if installing unexpectedly removes existing packages or touches critical base packages.
-        if any(str(c.get('operation') or '') == 'remove' for c in changes if isinstance(c, dict)):
-            return False
-        return risk < 3
-    if op == 'remove':
-        # Removing critical system/kernel/HoldPkg/secret-service packages ALWAYS preserves explicit confirmation.
-        return risk < 3
-    return False
+    result = evaluate_approval_policy(
+        review,
+        mode_value,
+        source=source,
+        exact_match=exact_match,
+        multiple_matches=multiple_matches,
+        backup_failed=backup_failed,
+        tainted=tainted,
+    )
+    return result.approvals == 0
 
 
 def critical(changes):

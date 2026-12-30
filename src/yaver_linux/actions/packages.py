@@ -36,6 +36,13 @@ class PackageService(QObject):
         self._backup_status=''
         self._fresh=False
         self._direct_polkit=False
+        self._dispatching_direct_polkit=False
+        self._request_source=''
+        self._user_initiated=False
+        self._exact_match=False
+        self._tainted=False
+        self._dispatching_user_initiated=False
+        self._dispatching_exact_match=False
         self._operation_id="";self._operation_name="";self.details={};self._staged=None;self._waiting_detached=False
         self._operation_started=0.0;self._last_duration_ms=None;self._last_error='';self._last_review={}
         self._receipt_timer=QTimer(self);self._receipt_timer.setInterval(750)
@@ -95,6 +102,10 @@ class PackageService(QObject):
     @Property(bool,notify=changed)
     def requiresTypedConfirmation(self):
         return False
+    @Property(bool,notify=changed)
+    def requiresSecondDialog(self):
+        from .catalog import requires_second_dialog_review
+        return requires_second_dialog_review(self._review, self._mode.value, backup_failed=self._backup_failed)
 
     def set_mode(self,mode,preserve_pending=False):
         self._mode=mode
@@ -104,7 +115,15 @@ class PackageService(QObject):
     def set_next_direct_polkit(self, enabled=True):
         self._next_direct_polkit = bool(enabled)
 
-    def prepare(self,operation,package='',provider='pacman',scope='system',packages=None,direct_polkit=None):
+    def set_next_request_context(self, *, user_initiated=None, exact_match=None, source=None, tainted=False):
+        self._next_request_context = {
+            'user_initiated': user_initiated,
+            'exact_match': exact_match,
+            'source': source,
+            'tainted': bool(tainted),
+        }
+
+    def prepare(self,operation,package='',provider='pacman',scope='system',packages=None,direct_polkit=None,*,user_initiated=None,exact_match=None,source=None,tainted=False):
         if self._busy or self.process.state()!=QProcess.ProcessState.NotRunning:return False
         extra_pkgs = list(packages) if (packages and len(packages) > 1 and operation == 'remove' and provider == 'pacman') else None
         if provider=='flatpak':
@@ -119,7 +138,33 @@ class PackageService(QObject):
         if self.active:self.reject()
         use_direct = getattr(self, '_next_direct_polkit', False) if direct_polkit is None else bool(direct_polkit)
         self._next_direct_polkit = False
-        self._direct_polkit = bool(use_direct and provider == 'pacman' and self._mode == Mode.ROOT)
+        pending_ctx = getattr(self, '_next_request_context', None)
+        self._next_request_context = None
+        if pending_ctx:
+            if user_initiated is None:
+                user_initiated = pending_ctx.get('user_initiated')
+            if exact_match is None:
+                exact_match = pending_ctx.get('exact_match')
+            if source is None:
+                source = pending_ctx.get('source')
+            if not tainted:
+                tainted = bool(pending_ctx.get('tainted'))
+        self._tainted = bool(tainted)
+        if self._tainted:
+            self._request_source = 'tainted'
+        elif source is not None:
+            self._request_source = str(source).strip().lower()
+        elif user_initiated is True:
+            self._request_source = 'user'
+        elif user_initiated is False:
+            self._request_source = 'model'
+        else:
+            self._request_source = ''
+        self._user_initiated = (
+            bool(user_initiated) if user_initiated is not None else (self._request_source == 'user')
+        ) and not self._tainted
+        self._exact_match = False if exact_match is None else bool(exact_match)
+        self._direct_polkit = bool(use_direct and provider in ('pacman', 'apt') and self._mode == Mode.ROOT)
         self._operation_id=uuid.uuid4().hex
         self._operation_started=time.monotonic();self._last_duration_ms=None;self._last_error='';self._last_review={}
         self._operation_name={'install':'Paket kurulumu','remove':'Paket kaldırma','update':'Sistem güncellemesi'}[operation]
@@ -160,7 +205,13 @@ class PackageService(QObject):
         direct = bool(
             self._direct_polkit
             and is_routine_polkit_package_review(
-                review, self._meta, mode_value=self._mode.value, backup_failed=self._backup_failed
+                review,
+                self._meta,
+                mode_value=self._mode.value,
+                backup_failed=self._backup_failed,
+                source=self._request_source,
+                exact_match=self._exact_match,
+                tainted=self._tainted,
             )
             and self.presence()
         )
@@ -176,9 +227,17 @@ class PackageService(QObject):
         self.changed.emit()
         self.finished.emit(preview_compact)
         if direct:
-            # Routine scoped Root pacman operation: informative preview already surfaced;
+            # Routine scoped Root pacman/apt operation: informative preview already surfaced;
             # proceed directly to mandatory OS Polkit authorization without a redundant Yaver confirmation.
-            self.approve(False, '', self._digest)
+            self._dispatching_direct_polkit = True
+            self._dispatching_user_initiated = bool(self._user_initiated)
+            self._dispatching_exact_match = bool(self._exact_match)
+            try:
+                self.approve(False, '', self._digest)
+            finally:
+                self._dispatching_direct_polkit = False
+                self._dispatching_user_initiated = False
+                self._dispatching_exact_match = False
 
     @staticmethod
     def _format_size(num_bytes):
@@ -309,7 +368,16 @@ class PackageService(QObject):
                 if row.get('name') != pkg:
                     lines.append(f"• {row['name']}: {row['old'] or 'kurulu değil'} → {row['new'] or 'kaldırılacak'} ({row['source']})")
 
-        if self._review['risk'] == 3:
+        single_apt_remove = (
+            provider == 'apt'
+            and op == 'remove'
+            and bool(pkg)
+            and len(changes) == 1
+            and isinstance(changes[0], dict)
+            and str(changes[0].get('name') or '') == pkg
+            and len(self._review.get('packages') or ()) <= 1
+        )
+        if self._review['risk'] == 3 and not single_apt_remove:
             if op == 'update':
                 lines.append('Temel sistem, çekirdek veya sürücü paketleri içeriyor.')
             elif op == 'remove':
@@ -364,6 +432,10 @@ class PackageService(QObject):
                 self._trusted(self.helper);self._trusted(Path('/usr/bin/pkexec'))
                 self._check_helper_protocol()
             request={'review':self._review,'digest':self._digest,'issued':time.time(),'nonce':uuid.uuid4().hex,'backup_override':bool(backup_override)}
+            if provider == 'apt' and self._dispatching_direct_polkit:
+                request['direct_polkit'] = True
+                request['user_initiated'] = bool(self._dispatching_user_initiated)
+                request['exact_match'] = bool(self._dispatching_exact_match)
             self._ttl_timer.stop()
             self._nonce=request['nonce']
             self._busy=True;self._committing=False;self._final=False;self._staged=None;self._buffer=b'';self._percent=0
@@ -426,7 +498,7 @@ class PackageService(QObject):
         if not self._busy or self._final:
             return
         kind=event.get('event')
-        if kind in ('result','review_changed','backup_failed'):
+        if kind in ('result','review_changed','backup_failed','auth_required'):
             if self._staged is None:
                 self._staged=event
             self._state='Süreç kapanışı ve paket sonucu doğrulanıyor'
@@ -527,6 +599,15 @@ class PackageService(QObject):
             self._ttl_timer.start(self._review_ttl_ms)
             text=self._output+'\n'+self.describe()
             self._record(self._state,text);self.changed.emit();self.finished.emit(text)
+        elif kind=='auth_required' and not code and self._review and self._review.get('provider')=='apt':
+            self._busy=False;self._final=False;self._committing=False
+            self._request=None;self._nonce='';self._staged=None
+            self._receipt_timer.stop()
+            self._issued=time.time()
+            self._state='Onay bekliyor'
+            self._ttl_timer.start(self._review_ttl_ms)
+            self._output=sanitize(str(event.get('text','Sistem yetkilendirmesi parola sormayabilir veya denetlenemedi; devam etmek için karttaki düğmeyle onayla.')))
+            self._record(self._state,self._output);self.changed.emit();self.finished.emit(self._output)
         elif kind=='backup_failed' and not code and self._review and not requires_snapshot(self._review):
             self._busy=False;self._final=True;self._receipt_timer.stop()
             self._backup_failed=True;self._state='Yedek onayı bekliyor';self._issued=time.time()

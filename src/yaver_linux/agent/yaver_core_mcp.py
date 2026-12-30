@@ -1147,6 +1147,7 @@ class YaverCoreMcpServer:
                 mode=mode,
                 spec=spec,
                 origin=TrustBoundary.USER,
+                source="tainted" if self._turn_injection_tainted else "user",
                 conversation_id=cid,
                 provider=self._provider_name or "mcp_core",
                 workspace_root=file_root,
@@ -1278,6 +1279,8 @@ class YaverCoreMcpServer:
                 "agent_name": agent_label,
                 "allow_approved_low_medium": allow_low_med,
                 "allow_web_tools": allow_web,
+                "user_query": user_query,
+                "tainted": bool(self._turn_injection_tainted),
             }
             with self._lock:
                 blocked = self._strategy_monitor.preflight(

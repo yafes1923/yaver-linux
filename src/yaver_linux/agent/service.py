@@ -1981,7 +1981,8 @@ class AgentService(QObject):
         """Modele sorulmadan yapılan masaüstü işlemi için, modelin araçlarıyla aynı merkezi karar."""
         return self.auth_engine.authorize(AuthorizationRequest(
             capability=capability, params=self.registry.validate_params(capability, params), mode=self._mode,
-            spec=self.registry.get(capability), conversation_id=conversation_id, provider="plan",
+            spec=self.registry.get(capability), source="user" if str(text or "").strip() else "unknown",
+            conversation_id=conversation_id, provider="plan",
             workspace_root=str(self.workspace_root or ""), user_query=text, file_service=self.files,
             desktop_service=self.desktop, admin_service=self.system_admin, target_reader=self.read_click_target))
 

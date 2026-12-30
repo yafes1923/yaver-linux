@@ -195,8 +195,30 @@ ColumnLayout {
         Text { Layout.fillWidth: true; color: theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; text: "Taslak RAM'dedir; gerçek gönderim bu sürümde kapalı. Doğrulanmış adaptör olmadan gönderildi denmez." }
         Flow {
             Layout.fillWidth: true; spacing: 8
-            ActionButton { objectName: "startWorkflow"; text: "Adımlı görevi başlat"; enabled: backend.desktopTasks.canStart; onClicked: backend.desktopTasks.start() }
-            ActionButton { objectName: "approveWorkflow"; consent: true; text: "Alıcı / metni onayla"; primary: true; visible: backend.desktopTasks.state === "Onay bekliyor"; enabled: backend.mode !== "Sadece Öneri"; onClicked: workflowConsent.open() }
+            ActionButton { objectName: "startWorkflow"; text: "Adımlı görevi başlat"; visible: backend.desktopTasks.requiresSecondConsent !== false; enabled: backend.desktopTasks.canStart; onClicked: backend.desktopTasks.start() }
+            ActionButton {
+                objectName: "approveWorkflow"; consent: true; text: "Alıcı / metni onayla"; primary: true
+                visible: backend.desktopTasks.state === "Onay bekliyor" && backend.desktopTasks.requiresSecondConsent !== false
+                enabled: backend.mode !== "Sadece Öneri"
+                onClicked: {
+                    var pid = backend.desktopTasks.plan.id || ""
+                    if (!pid) return
+                    if (backend.desktopTasks.requiresSecondDialog) {
+                        workflowConsent.open()
+                    } else {
+                        workflowConsent.planId = pid
+                        if (workflowConsent.planId === backend.desktopTasks.plan.id) backend.desktopTasks.approve(pid)
+                    }
+                }
+            }
+            Text {
+                objectName: "workflowAutoInfo"
+                visible: backend.desktopTasks.requiresSecondConsent === false && backend.mode !== "Sadece Öneri"
+                color: theme.textSecondary
+                font.pixelSize: 12
+                textFormat: Text.PlainText
+                text: "Tam Yetki: işlem onay beklenmeden başlatıldı."
+            }
             ActionButton { objectName: "cancelWorkflow"; text: "Görevi iptal et"; quiet: true; onClicked: backend.desktopTasks.cancel() }
         }
     }
@@ -260,8 +282,32 @@ ColumnLayout {
         Flow {
             Layout.fillWidth: true; spacing: 8
             ActionButton { objectName: "executeAction"; text: "Salt okunur işlemi çalıştır"; implicitHeight: 32; visible: backend.actions.preview.riskNumber === 0; enabled: backend.actions.canExecute; onClicked: backend.actions.execute() }
-            ActionButton { objectName: "approveAction"; primary: true; tone: "root"; text: backend.actions.preview.action === "desktop.close" ? "Yalnız bu pencereyi kapatmayı onayla" : "Onayla ve yalnız bu hedefi aç"; implicitHeight: 32; visible: backend.actions.preview.riskNumber === 1; enabled: backend.actions.canExecute && backend.actions.desktopAllowed; onClicked: actionConsent.open() }
-            ActionButton { objectName: "rejectAction"; text: "Reddet"; quiet: true; implicitHeight: 32; enabled: !backend.actions.busy; onClicked: backend.actions.reject() }
+            ActionButton {
+                objectName: "approveAction"; primary: true; tone: "root"
+                text: backend.actions.preview.action === "desktop.close" ? "Yalnız bu pencereyi kapatmayı onayla" : "Onayla ve yalnız bu hedefi aç"
+                implicitHeight: 32
+                visible: backend.actions.preview.riskNumber === 1 && backend.actions.requiresSecondConsent !== false
+                enabled: backend.actions.canExecute && backend.actions.desktopAllowed
+                onClicked: {
+                    var pid = backend.actions.preview.id || ""
+                    if (!pid) return
+                    if (backend.actions.requiresSecondDialog) {
+                        actionConsent.open()
+                    } else {
+                        actionConsent.planId = pid
+                        if (actionConsent.planId === backend.actions.preview.id) backend.actions.approve()
+                    }
+                }
+            }
+            Text {
+                objectName: "actionAutoInfo"
+                visible: backend.actions.preview.riskNumber === 1 && backend.actions.requiresSecondConsent === false && backend.mode !== "Sadece Öneri"
+                color: theme.textSecondary
+                font.pixelSize: 12
+                textFormat: Text.PlainText
+                text: "Tam Yetki: bilgi kartı — ek onay gerekmeden başlatıldı."
+            }
+            ActionButton { objectName: "rejectAction"; text: "Vazgeç"; quiet: true; implicitHeight: 32; enabled: !backend.actions.busy; onClicked: backend.actions.reject() }
             ActionButton { objectName: "cancelAction"; text: "Çalışan işlemi durdur"; implicitHeight: 32; visible: backend.actions.busy; enabled: backend.actions.busy; onClicked: backend.actions.cancel() }
             UiBusy { running: backend.actions.busy; visible: running; Layout.preferredWidth: 22; Layout.preferredHeight: 22 }
         }

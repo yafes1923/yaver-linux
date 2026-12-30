@@ -1495,6 +1495,7 @@ class CodexAppServerRuntime(AgentRuntime):
                     content_items=[{"type": "inputText", "text": json.dumps({"ok": False, "error": svg_redirect, "use_capability": "media.generate_image"}, ensure_ascii=False)}],
                 )
                 return
+        _codex_user_query = str(req.raw_user_query or req.user_text or "")
         auth_decision = engine_for(self._agent).authorize(
             AuthorizationRequest(
                 capability=capability,
@@ -1502,10 +1503,11 @@ class CodexAppServerRuntime(AgentRuntime):
                 mode=mode,
                 spec=spec,
                 origin=TrustBoundary.USER,
+                source="tainted" if self._turn_injection_tainted else ("user" if _codex_user_query.strip() else "unknown"),
                 conversation_id=req.conversation_id,
                 provider="codex",
                 workspace_root=file_root,
-                user_query=str(req.raw_user_query or req.user_text or ""),
+                user_query=_codex_user_query,
                 tainted_by_injection=bool(self._turn_injection_tainted),
                 file_service=getattr(self._agent, "files", None),
                 desktop_service=getattr(self._agent, "desktop", None),
@@ -1644,6 +1646,8 @@ class CodexAppServerRuntime(AgentRuntime):
                     "conversation_id": request.conversation_id if request else self._active_conversation_id,
                     "allow_approved_low_medium": bool(request.allow_approved_low_medium) if request else False,
                     "allow_web_tools": bool(request and request.allow_web_search),
+                    "user_query": str(request.raw_user_query or request.user_text or "") if request else "",
+                    "tainted": bool(self._turn_injection_tainted),
                 }
                 with self._lock:
                     blocked = self._strategy_monitor.preflight(

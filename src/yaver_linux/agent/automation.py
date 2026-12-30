@@ -2238,9 +2238,11 @@ class AutomationService:
         if mode_enum is Mode.ROOT and not bool(task.get("_approved_run", False)):
             # The owner wrote the task: its own text is the instruction, judged by the same engine as a chat request.
             from .authorization import AuthorizationRequest, engine_for
+            _auto_query = " ".join(str(task.get(k) or "") for k in ("title", "description")).strip()
             decision = engine_for(self._agent).authorize(AuthorizationRequest(
                 capability=cap, params=validated_args, mode=mode_enum, spec=spec, provider="automation", workspace_root=ws,
-                user_query=" ".join(str(task.get(k) or "") for k in ("title", "description")),
+                source="user" if _auto_query else "unknown",
+                user_query=_auto_query,
                 file_service=getattr(self._agent, "files", None), desktop_service=getattr(self._agent, "desktop", None),
                 admin_service=getattr(self._agent, "system_admin", None),
                 target_reader=getattr(self._agent, "read_click_target", None), verdict=verdict))

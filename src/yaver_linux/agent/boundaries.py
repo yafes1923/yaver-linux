@@ -193,15 +193,20 @@ def _paths(params: dict[str, Any], keys: tuple[str, ...], root: Path) -> list[Pa
 
 
 def _file_boundary(cap: str, p: dict[str, Any], now: str, whole: str, files: Any, root: str) -> Boundary | None:
+    from ..actions.catalog import evaluate_approval_policy
     from ..safety_constitution import resolve_write_targets
     from .policy import are_all_trash_targets_jarvis_owned
 
     base = Path(root).expanduser() if root else Path.home()
     if cap in _TRASH:
+        trash_targets = _paths(p, ("path", "paths"), Path())
+        if len(trash_targets) > 20:
+            res = evaluate_approval_policy(cap, "Root", source="user", file_count=len(trash_targets))
+            return Boundary(res.category, res.reason_tr)
         if are_all_trash_targets_jarvis_owned(cap, p, file_service=files, workspace_root=root):
             return None
         targets = []
-        for t in _paths(p, ("path", "paths"), Path()):
+        for t in trash_targets:
             try:
                 targets.append(files.resolve_safe_path(str(t), root_override=base.resolve()))
             except Exception:
@@ -226,11 +231,20 @@ def _file_boundary(cap: str, p: dict[str, Any], now: str, whole: str, files: Any
     if Path(new).suffix.lower() in _LAUNCHER_SUFFIXES and Path(new).suffix.lower() != Path(old).suffix.lower():
         return Boundary("launcher", "Bu işlem bir dosyayı çalıştırılabilir başlatıcıya dönüştürüyor; onayın gerekiyor.")
     targets, state = resolve_write_targets(cap, p, root)
+    batch_items = _paths(p, ("paths", "sources", "files"), base)
+    if len(batch_items) > 20 or len(targets) > 20:
+        res = evaluate_approval_policy(cap, "Root", source="user", file_count=max(len(batch_items), len(targets)))
+        return Boundary(res.category, res.reason_tr)
     touched = targets if state == "existing" else []
     if cap in ("files.move", "files.organize"):
         touched = touched + _paths(p, ("source", "directory"), base)
     if not touched:
         return None  # only new files appear; nothing of the owner's changes
+    if p.get("has_undo_record") is False or (
+        files is not None and getattr(files, "can_backup", True) is False
+    ):
+        res = evaluate_approval_policy(cap, "Root", source="user", has_undo_record=False, overwrites_existing=bool(p.get("overwrite")))
+        return Boundary(res.category, res.reason_tr)
     own = files is not None and hasattr(files, "is_jarvis_owned_artifact") and all(
         files.is_jarvis_owned_artifact(t, root_override=base.resolve(), require_unmodified=True) for t in touched if t.exists())
     if not own and (_edit_forbidden(whole, touched) or _outside_named_targets(whole, touched)):
@@ -289,6 +303,10 @@ def _picture_from_named_folder(path: str, now: str, root: str = "") -> bool:
 
 def _transfer_boundary(path: str, now: str, whole: str, files: Any, root: str, conversation: str) -> Boundary | None:
     """What Yaver made for a task that ends in a shared place belongs to that task; the owner's own files do not."""
+    from ..actions.catalog import evaluate_approval_policy
+    sens = evaluate_approval_policy("browser.upload_file", "Root", source="user", target_path=path)
+    if sens.requires_approval and sens.category == "critical":
+        return Boundary("sensitive_data", sens.reason_tr)
     if _forbidden(whole, _SHARE_FORBIDDEN_RE, _SHARE_INTENT_RE):
         return Boundary("user_prohibited", "Bu görevde dışarı bir şey gönderilmesini istemediğini söylemiştin; yine de yüklensin mi?")
     if _POSTING_RE.search(whole) and files is not None and hasattr(files, "is_generated_for_task") and \
@@ -573,6 +591,8 @@ def find_boundary(
         return Boundary("data_transfer", "Dış araç veri gönderebilir veya silebilir; onayın gerekiyor.")
     if cap.startswith(("desktop.", "interaction.")):
         return None  # KDE's own permission window is the boundary; sending and paying were checked above
+    if cap == "system.privileged_hardware_info":
+        return None  # read-only hardware query; Polkit handles any privilege prompt
     if getattr(spec, "risk", RiskLevel.CRITICAL) >= RiskLevel.CRITICAL or (
             spec.risk >= RiskLevel.MEDIUM and not getattr(spec, "reversible", False) and not cap.startswith("mcp.")):
         return Boundary("irreversible", f"{getattr(spec, 'title_tr', cap)}: geri alınamayan işlem; onayın gerekiyor.")

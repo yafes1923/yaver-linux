@@ -79,6 +79,14 @@ _PK_ERROR_MESSAGES = {
 _HINTS_NONINTERACTIVE = ('locale=tr_TR.UTF-8', 'background=false', 'interactive=false')
 _HINTS_INTERACTIVE = ('locale=tr_TR.UTF-8', 'background=false', 'interactive=true')
 
+POLKIT_BUS_NAME = 'org.freedesktop.PolicyKit1'
+POLKIT_OBJECT_PATH = '/org/freedesktop/PolicyKit1/Authority'
+POLKIT_IFACE = 'org.freedesktop.PolicyKit1.Authority'
+_POLKIT_ACTION_IDS = {
+    'install': 'org.freedesktop.packagekit.package-install',
+    'remove': 'org.freedesktop.packagekit.package-remove',
+}
+
 
 class _PackageKitTimeout(PackageError):
     """Raised when a running transaction exceeds the inactivity timeout."""
@@ -349,6 +357,41 @@ class PackageKitApi:
             raise PackageError(_format_pk_error(errors))
         return packages
 
+    def check_polkit_will_prompt(self, operation: str) -> tuple[bool, str]:
+        """Non-interactive Polkit CheckAuthorization check for this process.
+
+        Returns (True, '') ONLY when Polkit confirms the user is NOT already
+        authorized AND an authentication challenge (password prompt) will occur.
+        Fails closed (False, reason) when already authorized (e.g. auth_admin_keep
+        cache or permissive policy rule) or when the check cannot be completed.
+        """
+        action_id = _POLKIT_ACTION_IDS.get(str(operation or '').strip().lower())
+        if not action_id:
+            return False, 'Bilinmeyen apt işlemi için Polkit denetimi yapılamadı.'
+        Gio, GLib = self._Gio, self._GLib
+        try:
+            unique_name = str(self._bus.get_unique_name() or '').strip()
+            if not unique_name:
+                return False, 'Sistem D-Bus bağlantı adı alınamadı.'
+            polkit = Gio.DBusProxy.new_sync(
+                self._bus, Gio.DBusProxyFlags.NONE, None,
+                POLKIT_BUS_NAME, POLKIT_OBJECT_PATH, POLKIT_IFACE, None,
+            )
+            subject = ('system-bus-name', {'name': GLib.Variant('s', unique_name)})
+            params = GLib.Variant('((sa{sv})sa{ss}us)', (subject, action_id, {}, 0, ''))
+            result = polkit.call_sync('CheckAuthorization', params, Gio.DBusCallFlags.NONE, 5_000, None)
+            unpacked = result.unpack()
+            if not unpacked or not isinstance(unpacked[0], tuple) or len(unpacked[0]) < 2:
+                return False, 'Polkit denetim yanıtı geçersiz.'
+            is_authorized, is_challenge = bool(unpacked[0][0]), bool(unpacked[0][1])
+            if is_authorized:
+                return False, 'Yetki zaten hatırlanıyor veya parolasız geçiyor; açık kart onayı gerekli.'
+            if not is_challenge:
+                return False, 'Polkit parola penceresi açmayacak; açık kart onayı gerekli.'
+            return True, ''
+        except Exception as exc:
+            return False, f'Polkit yetki denetimi yapılamadı: {str(exc)[:120]}'
+
     def run(self, operation: str, ids: list[str], progress=None) -> tuple[int, str]:
         _, exit_code, errors = self._run_tx(
             lambda tx, Gio, GLib: self._invoke_op(tx, Gio, GLib, operation, ids, PK_FLAG_ONLY_TRUSTED),
@@ -471,8 +514,17 @@ def transact(operation, package, mode, scope='system', request=None, emit=lambda
     if request is not None:
         if mode == 'Sadece Öneri':
             raise PackageError('Sadece Öneri modunda apt değişikliği çalışmaz.')
-        if set(request) != {'review', 'digest', 'issued', 'nonce', 'backup_override'} or request['digest'] != digest(request['review']):
+        keys = set(request)
+        base_keys = {'review', 'digest', 'issued', 'nonce', 'backup_override'}
+        allowed_optional = {'direct_polkit', 'user_initiated', 'exact_match'}
+        if not (base_keys <= keys <= (base_keys | allowed_optional)) or request['digest'] != digest(request['review']):
             raise PackageError('Apt onay planı değişti.')
+        if 'direct_polkit' in request and type(request['direct_polkit']) is not bool:
+            raise PackageError('Apt onay kaydı geçersiz.')
+        if 'user_initiated' in request and type(request['user_initiated']) is not bool:
+            raise PackageError('Apt onay kaydı geçersiz.')
+        if 'exact_match' in request and type(request['exact_match']) is not bool:
+            raise PackageError('Apt onay kaydı geçersiz.')
         if type(request['issued']) not in (int, float) or not 0 <= time.time() - request['issued'] <= 120:
             raise PackageError('Apt onayı eskidi.')
 
@@ -539,6 +591,33 @@ def transact(operation, package, mode, scope='system', request=None, emit=lambda
     if review != request['review']:
         emit(dict(event='review_changed', **captured))
         return captured
+
+    if request.get('direct_polkit') is True:
+        # Fail closed: missing source/exact_match flags are treated as False, NEVER True.
+        user_initiated = request.get('user_initiated', False) is True
+        exact_match = request.get('exact_match', False) is True
+        # Non-interactive Polkit check is ONLY required when the request source is not the user
+        # or the package name was guessed. For an explicit user request with an exact name match,
+        # proceed without an extra card even when the OS Polkit password is remembered.
+        if not user_initiated or not exact_match:
+            checker = getattr(api, 'check_polkit_will_prompt', None)
+            if not callable(checker):
+                auth_ok, auth_reason = False, 'Polkit yetki denetimi kullanılamıyor; açık kart onayı gerekli.'
+            else:
+                try:
+                    auth_ok, auth_reason = checker(operation)
+                except Exception as exc:
+                    auth_ok, auth_reason = False, f'Polkit yetki denetimi yapılamadı: {str(exc)[:120]}'
+            if not auth_ok:
+                emit({
+                    'event': 'auth_required',
+                    'reason': str(auth_reason or 'Polkit parola penceresi doğrulanamadı.'),
+                    'text': (
+                        'İstek kaynağı kullanıcı değil veya paket adı tahmin edildiği için '
+                        'ek kart onayı gerekiyor; işlem başlatılmadı ve sistem değiştirilmedi.'
+                    ),
+                })
+                return captured
 
     emit({'event': 'committing', 'text': 'Onaylanan apt paket planı PackageKit ile uygulanıyor.'})
 

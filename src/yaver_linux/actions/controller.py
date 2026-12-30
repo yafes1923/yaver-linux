@@ -408,6 +408,7 @@ class ActionService(QObject):
   self.window_control=WindowControl()
   self.registry=registry or DesktopRegistry();self.launcher=launcher or launch;self.presence=presence or foreground_session
   self.gate=Approvals();self.plan=None;self._mode=Mode.ADVICE;self._busy=False;self._desktop=False;self._auto_open=True;self._launching=False
+  self._request_source='';self._tainted=False
   self.central_check=None  # merkezi yetki motoru: (işlem, parametreler) -> onaysız yapılabilir mi
   self._status='Açık kullanıcı isteğinden bir plan oluştur. Öneri modu yalnız güvenli salt okunur işlemleri çalıştırır.';self._state='Planlandı';self._history=[]
   self._output='';self.resultData={};self._exec_started=0.0
@@ -475,6 +476,23 @@ class ActionService(QObject):
  def autoOpenAllowed(self):return self._mode!=Mode.ADVICE and self._auto_open
  @Property(bool,notify=changed)
  def canExecute(self):return bool(self.store and self.plan and not self._busy and self._state in ('Planlandı','Onay bekliyor') and (self._mode!=Mode.ADVICE or read_allowed(self._mode,self.plan.action)) and CATALOG[self.plan.action][3])
+ @Property(bool,notify=changed)
+ def requiresSecondConsent(self):
+  from .catalog import is_critical_action_review
+  return is_critical_action_review(
+   self.preview,
+   self._mode.value,
+   source=getattr(self,'_request_source',''),
+   tainted=bool(getattr(self,'_tainted',False)),
+  )
+ @Property(bool,notify=changed)
+ def requiresSecondDialog(self):
+  from .catalog import requires_second_dialog_review
+  return requires_second_dialog_review(
+   self.preview,
+   self._mode.value,
+   source=getattr(self,'_request_source',''),
+  )
  def set_mode(self,mode):
   if self._busy:self.cancel()
   self.gate.clear();self._choices=[];self._mode=mode
@@ -544,17 +562,19 @@ class ActionService(QObject):
    info=Path(params['path']).stat();target['location']=[info.st_dev,info.st_ino]
   return json.dumps(target,sort_keys=True)
  @Slot(str,result=bool)
- def propose(self,text,review_required=False):
+ def propose(self,text,review_required=False,*,source='user',tainted=False):
   if not isinstance(text,str) or len(text)>12000:return False
   intent=recognize(text)
   if intent is None:return False
-  return self.propose_intent(intent,review_required=review_required)
- def propose_intent(self,intent,review_required=False):
+  return self.propose_intent(intent,review_required=review_required,source=source,tainted=tainted)
+ def propose_intent(self,intent,review_required=False,*,source='',tainted=False):
   # Shared typed/semantic entry. Parameter validation and approval policy below
   # are identical; no generated shell or executable is accepted here.
   if self._busy:self._status='Önce çalışan işlemi durdur.';self.changed.emit();return True
   if not isinstance(intent,tuple) or len(intent)!=2:return False
   self._review_required=bool(review_required)
+  self._tainted=bool(tainted)
+  self._request_source='tainted' if self._tainted else str(source or '').strip().lower()
   self.gate.clear()
   if self._busy:self.cancel()
   elif self.plan and self._state in ('Planlandı','Onay bekliyor'):
@@ -575,7 +595,8 @@ class ActionService(QObject):
    except OSError:manager=''
    self.plan=make_plan(action,checked,self._mode,target,manager)
    self._request_id=self.plan.id
-   state='Onay bekliyor' if CATALOG[action][1] and self._mode!=Mode.ADVICE else 'Planlandı'
+   needs_consent=bool(CATALOG[action][1] and self._mode!=Mode.ADVICE and self.requiresSecondConsent)
+   state='Onay bekliyor' if needs_consent else 'Planlandı'
    self._status='Plan hazır. '+self.plan.public()['note'];self._save(state,self._status)
   except (ValueError,OSError) as exc:
    self._status=str(exc) if isinstance(exc,PolicyError) else 'İşlem hedefi doğrulanamadı; hiçbir komut çalıştırılmadı.'

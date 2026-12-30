@@ -810,7 +810,53 @@ class AppInstallService:
             "summary": "\n".join(summary_lines),
         }
 
-    def prepare_secure_install(self, package: str, *, mode_value: str = "Root", cancel_event=None, wait_for_result=False, preview_only=False) -> dict[str, Any]:
+    def _package_request_context(
+        self,
+        *,
+        capability: str,
+        package: str,
+        resolved_from: str = "",
+        user_query: str = "",
+        tainted: bool = False,
+        exact_match: bool | None = None,
+    ) -> dict[str, Any]:
+        """Compute honest request context from the real user turn text — never from mode==Root."""
+        from .authorization import derive_request_source
+        from .contracts import TrustBoundary
+
+        q = str(user_query or "").strip()
+        if not q:
+            return {
+                "user_initiated": False,
+                "exact_match": False,
+                "source": "tainted" if tainted else "unknown",
+                "tainted": bool(tainted),
+            }
+        is_exact = (
+            bool(exact_match)
+            if exact_match is not None
+            else (not resolved_from or resolved_from.casefold() == str(package or "").casefold())
+        )
+        src = derive_request_source(
+            explicit_source="tainted" if tainted else "",
+            origin=TrustBoundary.USER,
+            tainted=bool(tainted),
+            user_query=q,
+            capability=capability,
+            params={
+                "package": str(package or ""),
+                "resolved_from": str(resolved_from or ""),
+            },
+        )
+        user_initiated = (src == "user") and not tainted
+        return {
+            "user_initiated": user_initiated,
+            "exact_match": is_exact and user_initiated,
+            "source": src,
+            "tainted": bool(tainted),
+        }
+
+    def prepare_secure_install(self, package: str, *, mode_value: str = "Root", cancel_event=None, wait_for_result=False, preview_only=False, user_query: str = "", tainted: bool = False) -> dict[str, Any]:
         """Resolve natural-language app names if needed, prepare a real libalpm/apt install preview, and STOP at Polkit/user approval."""
         family, pretty_name = _package_family()
         if family == "debian":
@@ -821,6 +867,8 @@ class AppInstallService:
                 cancel_event=cancel_event,
                 wait_for_result=wait_for_result,
                 preview_only=preview_only,
+                user_query=user_query,
+                tainted=tainted,
             )
         raw_input = str(package or "").strip()
         clean = _clean_natural_package_query(raw_input).casefold()
@@ -939,7 +987,14 @@ class AppInstallService:
         # "Kurulursa ne değişir, henüz kurma": read-only metadata preview only. No install card,
         # no Polkit prompt, no 150 s wait for an install the user did not ask for.
         if wait_for_result and not preview_only and self.package_service is not None and callable(self.gui_invoke):
-            res_wait = self._wait_for_install(clean, cancel_event, direct_polkit=(normalized_mode == "Root"))
+            res_wait = self._wait_for_install(
+                clean,
+                cancel_event,
+                direct_polkit=(normalized_mode == "Root"),
+                resolved_from=resolved_from,
+                user_query=user_query,
+                tainted=tainted,
+            )
             if resolved_from:
                 res_wait["resolved_from"] = resolved_from
             return res_wait
@@ -948,7 +1003,17 @@ class AppInstallService:
         # critical/expanded-scope/Advice ops always preserve explicit Yaver confirmation).
         if self.package_service is not None and callable(self.gui_invoke) and not preview_only:
             try:
-                self.gui_invoke(lambda: self.package_service.prepare("install", clean, "pacman", direct_polkit=(normalized_mode == "Root")))
+                is_root = (normalized_mode == "Root")
+                req_ctx = self._package_request_context(
+                    capability="packages.prepare_install",
+                    package=clean,
+                    resolved_from=resolved_from,
+                    user_query=user_query,
+                    tainted=tainted,
+                )
+                if hasattr(self.package_service, "set_next_request_context"):
+                    self.package_service.set_next_request_context(**req_ctx)
+                self.gui_invoke(lambda: self.package_service.prepare("install", clean, "pacman", direct_polkit=is_root))
             except Exception:
                 pass
 
@@ -993,6 +1058,8 @@ class AppInstallService:
         cancel_event=None,
         wait_for_result: bool = False,
         preview_only: bool = False,
+        user_query: str = "",
+        tainted: bool = False,
     ) -> dict[str, Any]:
         from ..actions.apt_worker import PKG_NAME_RE as APT_PKG_RE
 
@@ -1083,14 +1150,33 @@ class AppInstallService:
         deps = fields.get("depends", "")
 
         if wait_for_result and not preview_only and self.package_service is not None and callable(self.gui_invoke):
-            res_wait = self._wait_for_install(clean, cancel_event, provider="apt", scope="system", direct_polkit=False)
+            res_wait = self._wait_for_install(
+                clean,
+                cancel_event,
+                provider="apt",
+                scope="system",
+                direct_polkit=(normalized_mode == "Root"),
+                resolved_from=resolved_from,
+                user_query=user_query,
+                tainted=tainted,
+            )
             if resolved_from:
                 res_wait["resolved_from"] = resolved_from
             return res_wait
 
         if self.package_service is not None and callable(self.gui_invoke) and not preview_only:
             try:
-                self.gui_invoke(lambda: self.package_service.prepare("install", clean, "apt", "system", direct_polkit=False))
+                is_root = (normalized_mode == "Root")
+                req_ctx = self._package_request_context(
+                    capability="packages.prepare_install",
+                    package=clean,
+                    resolved_from=resolved_from,
+                    user_query=user_query,
+                    tainted=tainted,
+                )
+                if hasattr(self.package_service, "set_next_request_context"):
+                    self.package_service.set_next_request_context(**req_ctx)
+                self.gui_invoke(lambda: self.package_service.prepare("install", clean, "apt", "system", direct_polkit=is_root))
             except Exception:
                 pass
 
@@ -1126,7 +1212,7 @@ class AppInstallService:
             ),
         }
 
-    def _wait_for_install(self, package, cancel_event, *, direct_polkit: bool = False, provider: str = "pacman", scope: str = "system"):
+    def _wait_for_install(self, package, cancel_event, *, direct_polkit: bool = False, provider: str = "pacman", scope: str = "system", resolved_from: str = "", user_query: str = "", tainted: bool = False):
         service = self.package_service
         done = threading.Event()
         operation = {}
@@ -1142,9 +1228,18 @@ class AppInstallService:
                 return False
             service.operationChanged.connect(receive)
             try:
-                use_direct = bool(direct_polkit and provider == "pacman")
+                req_ctx = self._package_request_context(
+                    capability="packages.prepare_install",
+                    package=package,
+                    resolved_from=resolved_from,
+                    user_query=user_query,
+                    tainted=tainted,
+                )
+                use_direct = bool(direct_polkit and provider in ("pacman", "apt") and req_ctx["user_initiated"])
+                if hasattr(service, "set_next_request_context"):
+                    service.set_next_request_context(**req_ctx)
                 started_ok = (
-                    service.prepare("install", package, provider, scope, direct_polkit=True)
+                    service.prepare("install", package, provider, scope, direct_polkit=use_direct)
                     if use_direct
                     else service.prepare("install", package, provider, scope)
                 )
@@ -1735,6 +1830,8 @@ class AppInstallService:
         *,
         mode_value: str = "Root",
         cancel_event=None,
+        user_query: str = "",
+        tainted: bool = False,
     ) -> dict[str, Any]:
         """Resolve an installed app across pacman/.desktop/Flatpak, check reverse dependencies, and prepare removal preview."""
         raw_input = str(package or "").strip()
@@ -1744,7 +1841,7 @@ class AppInstallService:
         normalized_mode = "Sadece Öneri" if str(mode_value).strip().lower() in ("advice", "sadece öneri") else "Root"
         family, pretty_name = _package_family()
         if family == "debian":
-            return self._prepare_debian_uninstall(raw_input, clean, pretty_name, normalized_mode, cancel_event=cancel_event)
+            return self._prepare_debian_uninstall(raw_input, clean, pretty_name, normalized_mode, cancel_event=cancel_event, user_query=user_query, tainted=tainted)
 
         # 1. Resolve installed target across pacman, .desktop -> pacman -Qo, and Flatpak (no hardcoded apps)
         provider = ""
@@ -1838,6 +1935,16 @@ class AppInstallService:
         ui_card_opened = False
         if normalized_mode == "Root" and self.package_service is not None and callable(self.gui_invoke):
             try:
+                req_ctx = self._package_request_context(
+                    capability="packages.prepare_uninstall",
+                    package=target_id,
+                    resolved_from=raw_input if raw_input.casefold() != target_id.casefold() else "",
+                    user_query=user_query,
+                    tainted=tainted,
+                    exact_match=(clean == target_id),
+                )
+                if hasattr(self.package_service, "set_next_request_context"):
+                    self.package_service.set_next_request_context(**req_ctx)
                 direct_ok = (provider == "pacman")
                 if len(all_target_packages) > 1 and provider == "pacman":
                     self.gui_invoke(lambda: self.package_service.prepare("remove", target_id, provider, scope, packages=all_target_packages, direct_polkit=direct_ok))
@@ -1925,6 +2032,8 @@ class AppInstallService:
         normalized_mode: str,
         *,
         cancel_event=None,
+        user_query: str = "",
+        tainted: bool = False,
     ) -> dict[str, Any]:
         from ..actions.apt_worker import PKG_NAME_RE as APT_PKG_RE, _is_protected_package
 
@@ -1968,7 +2077,18 @@ class AppInstallService:
         ui_card_opened = False
         if normalized_mode == "Root" and self.package_service is not None and callable(self.gui_invoke):
             try:
-                self.gui_invoke(lambda: self.package_service.prepare("remove", target_id, "apt", "system", direct_polkit=False))
+                req_ctx = self._package_request_context(
+                    capability="packages.prepare_uninstall",
+                    package=target_id,
+                    resolved_from=raw_input if raw_input.casefold() != target_id.casefold() else "",
+                    user_query=user_query,
+                    tainted=tainted,
+                    exact_match=(clean == target_id),
+                )
+                if hasattr(self.package_service, "set_next_request_context"):
+                    self.package_service.set_next_request_context(**req_ctx)
+                is_direct = (normalized_mode == "Root")
+                self.gui_invoke(lambda: self.package_service.prepare("remove", target_id, "apt", "system", direct_polkit=is_direct))
                 ui_card_opened = True
             except Exception:
                 ui_card_opened = False
@@ -2556,8 +2676,14 @@ class AppInstallService:
                     "additionalProperties": False,
                 },
                 handler=lambda p, ctx, h: self.prepare_secure_install(
-                    str(p["package"]), cancel_event=h.cancel_event, wait_for_result=True,
-                    preview_only=bool(p.get("preview_only", False))),
+                    str(p["package"]),
+                    mode_value=str(getattr(ctx.get("mode"), "value", ctx.get("mode", "Root"))),
+                    cancel_event=h.cancel_event,
+                    wait_for_result=True,
+                    preview_only=bool(p.get("preview_only", False)),
+                    user_query=str(ctx.get("user_query") or ctx.get("user_text") or ""),
+                    tainted=bool(ctx.get("tainted", False)),
+                ),
                 source="packages",
             ),
             CapabilitySpec(
@@ -2580,6 +2706,8 @@ class AppInstallService:
                     str(p["package"]),
                     mode_value=str(getattr(ctx.get("mode"), "value", ctx.get("mode", "Root"))),
                     cancel_event=h.cancel_event,
+                    user_query=str(ctx.get("user_query") or ctx.get("user_text") or ""),
+                    tainted=bool(ctx.get("tainted", False)),
                 ),
                 source="packages",
             ),

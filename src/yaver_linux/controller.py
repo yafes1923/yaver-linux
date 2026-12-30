@@ -2668,6 +2668,20 @@ class Controller(QObject):
             return self._packages.prepare({'flatpak.install':'install','flatpak.remove':'remove','flatpak.upgrade':'update'}[action],params.get('ref',''),'flatpak',params.get('scope','user'))
         from .agent.app_install import _package_family
         family, _pretty_name = _package_family()
+        _pkg_tainted = False
+        try:
+            _pkg_tainted = bool(self._agent.auth_engine.conversation_taint(self._conversation_id))
+        except Exception:
+            _pkg_tainted = False
+        _exact_pkg = bool(action == 'system.update' or (not resolution_note and raw.get('package') == params.get('package')))
+        _pkg_source = 'tainted' if _pkg_tainted else 'user'
+        if hasattr(self._packages, 'set_next_request_context'):
+            self._packages.set_next_request_context(
+                user_initiated=(not _pkg_tainted),
+                exact_match=_exact_pkg,
+                source=_pkg_source,
+                tainted=_pkg_tainted,
+            )
         if family == 'debian':
             if hasattr(self._packages, 'set_next_direct_polkit'):
                 self._packages.set_next_direct_polkit(False)
