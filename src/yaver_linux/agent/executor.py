@@ -294,7 +294,37 @@ class AgentExecutor:
         failed_ids: list[str] = []
         skipped_ids: list[str] = []
         remaining_ids: list[str] = [s.step_id for s in plan.steps]
-        context: dict[str, Any] = {"step_outputs": {}, "artifacts": {}, "workspace_root": plan.workspace_root}
+        context: dict[str, Any] = {
+            "step_outputs": {},
+            "artifacts": {},
+            "workspace_root": plan.workspace_root,
+            "mode": mode,
+            "plan_objective": plan.objective,
+            "plan_approved": bool(decision.requires_approval),
+        }
+        try:
+            from .authorization import engine_for
+
+            cid = str(self.gate.conversation_id_getter() or "") if callable(getattr(self.gate, "conversation_id_getter", None)) else ""
+            eng = engine_for(self.gate)
+            scope = eng.active_scope(cid, mode=mode) if cid else None
+            context["initial_tainted"] = bool(
+                (scope is not None and scope.tainted)
+                or (cid and cid in getattr(eng, "_tainted_conversations", {}))
+            )
+            context["initial_step_bans"] = {
+                s.step_id: eng.owner_ban(
+                    s.capability,
+                    s.params,
+                    conversation_id=cid,
+                    instruction=plan.objective,
+                    spec=self.registry.get(s.capability),
+                )
+                for s in plan.steps
+            }
+        except Exception:
+            context["initial_tainted"] = False
+            context["initial_step_bans"] = {}
         if not decision.requires_approval and any(s.capability == "desktop.screen_share_start" for s in plan.steps):
             context["reuse_share_only"] = True
         deadline = started + self.max_task_timeout_s
@@ -355,6 +385,10 @@ class AgentExecutor:
                 else:
                     failed_ids.append(step.step_id)
                     failed_set.add(step.step_id)
+                    if isinstance(sr.data, dict) and sr.data.get("policy_halted"):
+                        if on_step_update:
+                            on_step_update(sr, handle)
+                        break
                     if sr.state is StepState.TIMED_OUT and not step.continue_on_error:
                         if on_step_update:
                             on_step_update(sr, handle)
@@ -466,6 +500,24 @@ class AgentExecutor:
             max(0.2, global_deadline - self.clock()),
         )
 
+        # Re-check owner bans, mid-task taint/revocation, and authorization before running step
+        halt_reason = self._check_step_policy(step, validated_params, spec, context, handle)
+        if halt_reason:
+            ev_fail = self.verification_engine.record_step_failure(spec, halt_reason)
+            return StepResult(
+                step_id=step.step_id,
+                capability=step.capability,
+                title_tr=step.title_tr,
+                state=StepState.FAILED,
+                summary_tr=halt_reason,
+                data={"policy_halted": True},
+                error=halt_reason,
+                verification_status=ev_fail.status.value,
+                verification_evidence=ev_fail.to_dict(),
+                attempts=0,
+                duration_ms=0,
+            )
+
         # Capture fresh pre-action baseline for mutating capabilities before execution
         baseline = None
         if not spec.read_only:
@@ -489,6 +541,23 @@ class AgentExecutor:
                     attempts=attempts,
                     duration_ms=max(0, int(round((self.clock() - step_started) * 1000))),
                 )
+            if attempt > 0:
+                retry_halt = self._check_step_policy(step, validated_params, spec, context, handle)
+                if retry_halt:
+                    ev_fail = self.verification_engine.record_step_failure(spec, retry_halt)
+                    return StepResult(
+                        step_id=step.step_id,
+                        capability=step.capability,
+                        title_tr=step.title_tr,
+                        state=StepState.FAILED,
+                        summary_tr=retry_halt,
+                        data={"policy_halted": True},
+                        error=retry_halt,
+                        verification_status=ev_fail.status.value,
+                        verification_evidence=ev_fail.to_dict(),
+                        attempts=attempts,
+                        duration_ms=max(0, int(round((self.clock() - step_started) * 1000))),
+                    )
             attempts += 1
             remaining_for_attempt = min(step_timeout, max(0.05, global_deadline - self.clock()))
             future = self._pool.submit(spec.handler, validated_params, context, handle)
@@ -694,6 +763,103 @@ class AgentExecutor:
         if remaining:
             lines.append(f"Çalıştırılmayan kalan adımlar: {', '.join(remaining)}")
         return "\n".join(lines)
+
+    def _check_step_policy(
+        self,
+        step: ActionPlanStep,
+        validated_params: dict[str, Any],
+        spec: Any,
+        context: dict[str, Any],
+        handle: ExecutionHandle,
+    ) -> str:
+        gate = getattr(self, "gate", None)
+        if gate is None:
+            return ""
+        plan = getattr(handle, "plan", None)
+        objective = str(context.get("plan_objective") or getattr(plan, "objective", "") or "")
+        workspace = str(
+            context.get("workspace_root")
+            or getattr(plan, "workspace_root", "")
+            or getattr(getattr(gate, "_file_service", None), "root", "")
+            or ""
+        )
+        mode = context.get("mode")
+        if not isinstance(mode, Mode):
+            raw_mode = getattr(plan, "mode", Mode.ROOT.value)
+            try:
+                mode = Mode(raw_mode)
+            except Exception:
+                mode = Mode.ROOT
+        mode_getter = getattr(gate, "mode_getter", None)
+        if callable(mode_getter):
+            try:
+                live_mode = mode_getter()
+                if isinstance(live_mode, Mode):
+                    mode = live_mode
+            except Exception:
+                return "Çalışma modu doğrulanamadığı için adım durduruldu."
+
+        cid = ""
+        cid_getter = getattr(gate, "conversation_id_getter", None)
+        if callable(cid_getter):
+            try:
+                cid = str(cid_getter() or "")
+            except Exception:
+                cid = ""
+
+        from ..safety_constitution import assess_step_constitution
+        from .authorization import AuthorizationRequest, engine_for
+
+        eng = engine_for(gate)
+        stands, why = eng.owner_ban(
+            step.capability,
+            validated_params,
+            conversation_id=cid,
+            instruction=objective,
+            spec=spec,
+        )
+        if stands == "hard":
+            return why or "Sahibin yasağı görev sürerken etkinleşti; kalan adım durduruldu."
+
+        initial_bans = context.get("initial_step_bans") or {}
+        plan_approved = bool(context.get("plan_approved", False))
+        if stands:
+            if not plan_approved or initial_bans.get(step.step_id) != (stands, why):
+                return why or "Görev sürerken yeni kısıt tespit edildi; onay olmadan devam edilemez."
+
+        scope = eng.active_scope(cid, mode=mode) if cid else None
+        if scope is not None and scope.revoked:
+            return scope.revoked_reason or "Görev kapsamı iptal edildiği için kalan adım durduruldu."
+        tainted_now = bool(
+            (scope is not None and scope.tainted)
+            or (cid and cid in getattr(eng, "_tainted_conversations", {}))
+        )
+        newly_tainted = tainted_now and not bool(context.get("initial_tainted", False))
+        if newly_tainted and not (spec is not None and bool(getattr(spec, "read_only", False))):
+            return "Görev sürerken dış içerikte yetkisiz yönlendirme saptandı; kalan adım durduruldu."
+
+        dec = eng.authorize(
+            AuthorizationRequest(
+                capability=step.capability,
+                params=validated_params,
+                mode=mode,
+                spec=spec,
+                conversation_id=cid,
+                workspace_root=workspace,
+                user_query=objective,
+                file_service=getattr(gate, "_file_service", None),
+                desktop_service=getattr(gate, "_desktop_service", None),
+                admin_service=getattr(gate, "_admin_service", None),
+                provider="plan",
+                target_reader=getattr(gate, "target_reader", None),
+                verdict=assess_step_constitution(step.capability, validated_params, mode=mode, workspace_root=workspace),
+            )
+        )
+        if not dec.allowed:
+            return dec.user_reason_tr or "Yetki politikası bu adımın yürütülmesine izin vermiyor."
+        if dec.requires_approval and not plan_approved:
+            return dec.user_reason_tr or "Görev sürerken ek onay gerekti; adım durduruldu."
+        return ""
 
     def _record_outcome(self, plan: ExecutionPlan, outcome: ExecutionOutcome) -> None:
         self._history.appendleft(outcome)
