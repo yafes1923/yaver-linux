@@ -15,7 +15,7 @@ import re,time,threading
 from urllib.parse import urlsplit
 from xml.etree import ElementTree as ET
 from .web import listing_url,page_publication,read_document,request,read_page,safe_url
-from .news_agenda import TZ,_terms,importance,origin,candidate_urls,lead_query,article_identity,independent_pages
+from .news_agenda import TZ,_terms,importance,origin,candidate_urls,article_identity,independent_pages
 from .relevance import fold
 
 # Neutral publisher rotation; no political labels or viewpoint scores.
@@ -612,71 +612,6 @@ def cluster(rows):
     return groups,duplicates
 
 
-def agenda_evidence(pages, plan, pinned=(), evaluated=None):
-    """Select discoveries and independent or temporal additions for review."""
-    from .research_policy import event_day_hints
-
-    groups,_=cluster(pages)
-    evaluated=evaluated or {}
-    pinned_ids={p['id'] for p in pinned}
-    scope=plan['news_scope']
-    candidates=[]
-    for group in groups:
-        lead=group[0]['id']
-        importance=event_rank(group,scope)
-        if importance<=-100:
-            continue
-        days={p['id']:event_day_hints(p,plan) for p in group}
-        best=sorted(group,key=lambda p:(bool(days[p['id']]),p.get('primary',False),p['id'] in pinned_ids,
-                    bool(known_feed_publisher(p)),not p.get('from_publisher_feed')),reverse=True)
-        witnesses=independent_pages(best)
-        origins={origin(p) for p in witnesses}
-        event_days=set().union(*(days[p['id']] for p in witnesses))
-        prior=[p for p in group if p['id'] in pinned_ids]
-        old_origins,old_days=evaluated.get(lead,({origin(p) for p in prior},
-                                               set().union(*(days[p['id']] for p in prior))))
-        reasons=[]
-        if lead not in evaluated and not prior:
-            reasons.append('new_event')
-        else:
-            if len(old_origins)<2 and origins-old_origins and len(origins|old_origins)>=2:
-                reasons.append('independent_confirmation')
-            if any(all(older_day!=day or strength>older_strength for older_day,older_strength in old_days)
-                   for day,strength in event_days):
-                reasons.append('event_date_evidence')
-        if reasons:
-            reliable=len(witnesses)>=2 or any(p.get('primary') or known_feed_publisher(p) for p in witnesses)
-            rank=(reliable,bool(event_days),importance,_published_instant(group[0]))
-            candidates.append((rank,lead,witnesses,reasons))
-    selected={p['id']:p for p in pinned}
-    changes={}
-    assessed={}
-    event_cap=max(5,min(12,int(plan.get('news_limit') or 10)))
-    page_cap=max(10,min(16,event_cap+4))
-    # If the free discovery pool already fits the existing prompt page budget,
-    # assess it together. The answer's event limit is enforced separately.
-    # Otherwise an underfilled first draft can trigger a provider request and
-    # a second model round just to see the articles already in this pool.
-    if event_cap >= 10 and not evaluated and len(pages) <= 16:
-        event_cap = page_cap = 16
-    for _,lead,witnesses,reasons in sorted(candidates,key=lambda item:item[0],reverse=True)[:event_cap]:
-        visible=[]
-        # Use the event's new witness before filling an already-stored pair.
-        known_origins,known_days=evaluated.get(lead,(set(),set()))
-        if 'independent_confirmation' in reasons:
-            witnesses=sorted(witnesses,key=lambda p:origin(p) not in known_origins,reverse=True)
-        for page in witnesses[:2]:
-            if len(selected)>=page_cap and page['id'] not in selected:
-                continue
-            selected[page['id']]=dict(selected.get(page['id'],page),news_event_group=lead,agenda_event=lead)
-            visible.append(page)
-        if visible:
-            changes[lead]=reasons
-            assessed[lead]=(known_origins|{origin(p) for p in visible},
-                            known_days|set().union(*(event_day_hints(p,plan) for p in visible)))
-    return list(selected.values()),changes,assessed,len(groups)
-
-
 def event_rank(group,news_scope):
     p=group[0];text=p['title']+' '+p['text'];q=fold(text)
     hist_penalty = -12 if detect_historical_event_reference(p.get('title', ''), p.get('text', ''), p.get('published', '')) else 0
@@ -948,18 +883,6 @@ def rank_news_hits(hits,plan,now):
             relevance+=5
         return (min(8,relevance)+recency+2*bool(_NEWS_ACTION.search(title))-7*bool(_ROUNDUP.search(intro[:300])))
     return sorted(hits,key=score,reverse=True)
-
-
-def world_discovery_query(plan, provider):
-    """Vary a single query per provider. Structured date filters stay in plan."""
-    period={'yesterday':'yesterday','week':'this week','24h':'past 24 hours'}.get(plan.get('time'),'today')
-    focus={
-        'exa':'world news major developments',
-        'serper':'top world news headlines',
-        'tavily':'international news diplomacy economy major developments',
-        'brave':'world news latest international stories',
-    }
-    return f'{focus[provider]} {period}'
 
 
 def retrieve_paid(broker,data,plan,now,reader):

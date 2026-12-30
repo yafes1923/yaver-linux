@@ -9,7 +9,7 @@
 * KWin betik hizmeti kullanılamazsa hedef bağlanmadan önce V1 güncel odak okuması yapar. Bağlandıktan sonra hedef değişirse işlem durur. Gönderilmiş girdi başka motorla tekrarlanmaz. Kilit, iptal, hassas pencere ve yetki sınırları korunur.
 * Aynı uygulamanın birden çok penceresi varsa `desktop.hover` ve `desktop.press_key` artık `window_id` alır. Toplu işlemler de aynı seçiciyi kullanır.
 * `desktop.wait_for_change` isteğe bağlı `region` alanında paylaşımın mantıksal koordinatlarıyla `[x, y, genişlik, yükseklik]` alır. Bu çağrı yalnız değişim bilgisini döndürür. Bölge belirtilmediğinde mevcut tam ekran davranışı geçerlidir. Ekran değişimi tek başına istenen işlemin gerçekleştiğini kanıtlamaz.
-* V1 ve V2 aynı merkezi yetkilendirme, Portal, AT-SPI ve fiziksel girdi yolunu kullanır. Yeni bağımlılık veya sürekli KWin eklentisi yoktur. GTK deneyi ayrı olarak `experiments/input_v2` altında kalır.
+* V1 ve V2 aynı merkezi yetkilendirme, Portal, AT-SPI ve fiziksel girdi yolunu kullanır. Yeni bağımlılık veya sürekli KWin eklentisi yoktur. (Eski `experiments/input_v2` GTK laboratuvar deneyi R2 sistem temizliğinde kaldırıldı.)
 
 ## Karşılaştırma yöntemi
 

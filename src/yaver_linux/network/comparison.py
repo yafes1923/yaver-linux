@@ -53,7 +53,6 @@ _PRERELEASE_DOC = re.compile(
 _STABLE_DOC_PATH = re.compile(r'(?i)/(?:stable|current)(?:/|$)')
 _ARCHIVED_DOC_PATH = re.compile(r'(?i)/(?:en|tr|docs?)/v?0\.\d+(?:\.\d+)?(?:/|$)')
 _NON_OFFICIAL_TERMS = re.compile(r'\b(?:independent|third[- ]party|audits?|white\s*papers?)\b', re.I)
-_REFERENCE = re.compile(r'\b(?:\w*bench\w*|leaderboard\w*|methodology|evaluation|assessment|audit\w*|advisory|advisories|release notes|results|olcum|denetim)\b')
 _COMMUNITY_SUBDOMAINS = {'community', 'forum', 'forums', 'discuss'}
 _BRAND_STOP = {'the', 'and', 'for', 'app', 'pro', 'web', 'new', 'top', 'net', 'org', 'com', 'dev', 'use', 'get', 'try', 'best', 'free', 'open', 'code', 'tech', 'blog', 'news', 'docs', 'info', 'help', 'labs', 'data', 'test', 'tests', 'guide', 'review', 'compare', 'bench', 'benchmark'}
 _HOST_SUFFIX = re.compile(r'(?:browser|browsers|app|apps|cloud|labs|lab|tech|soft|software|studio|hq|ai|io|os|db|llm|mail|chat|vpn)$')
@@ -287,38 +286,6 @@ def fallback_plan(raw_value, dimensions, query, risk, safe_query):
     return result
 
 
-def option_coverage(plan, pages):
-    """Count readable official and independent evidence per comparison option."""
-    contract = (plan or {}).get('comparison') or {}
-    options = contract.get('options', ())
-    sites = contract.get('official_sites', ())
-    usable = [p for p in pages if not p.get('live_read_failed') and not p.get('read_error') and not disqualified_source(p, plan)]
-    out = {}
-    for idx, opt in enumerate(options):
-        site = sites[idx] if idx < len(sites) else ''
-        opt_fold = fold(opt)
-        opt_words = [w for w in re.findall(r'[a-z0-9]{2,}', opt_fold) if w not in _BRAND_STOP]
-        official_n = 0
-        indep_n = 0
-        urls = []
-        for p in usable:
-            host = (urlsplit(p.get('url', '')).hostname or '').lower().removeprefix('www.')
-            blob = fold(' '.join(str(p.get(k, '')) for k in ('title', 'text')))
-            is_off = bool(site and _matches_official_site(host, site))
-            mentioned = is_off or bool(opt_fold and re.search(r'(?<!\w)' + re.escape(opt_fold) + r'(?!\w)', blob))
-            if not mentioned and opt_words:
-                mentioned = all(re.search(r'(?<!\w)' + re.escape(w) + r'(?!\w)', blob) for w in opt_words[:2])
-            if not mentioned:
-                continue
-            urls.append(p.get('url', ''))
-            if is_off:
-                official_n += 1
-            elif not is_vendor_source(p.get('url', ''), p.get('text', ''), contract):
-                indep_n += 1
-        out[opt] = {'total': len(urls), 'official': official_n, 'independent': indep_n, 'urls': urls}
-    return out
-
-
 def parse_plan(value, dimensions, safe_query):
     if not isinstance(value, dict):
         raise ValueError('comparison_plan_missing')
@@ -362,18 +329,6 @@ def parse_plan(value, dimensions, safe_query):
             raise ValueError('comparison_sites_invalid')
         result['official_sites']=[site.lower() for site in sites]
     return result
-
-
-def is_prerelease_doc(page, plan=None):
-    """True when a page URL or title explicitly denotes preliminary/beta/dev docs and user did not ask for prerelease."""
-    if not isinstance(page, dict):
-        return False
-    q_fold = fold(str((plan or {}).get('user_query') or (plan or {}).get('query') or ''))
-    if re.search(r'\b(?:beta|alpha|rc\d*|nightly|canary|dev|preview|on\s*surum)\b', q_fold):
-        return False
-    parsed = urlsplit(str(page.get('url') or ''))
-    path_and_title = (parsed.path or '') + ' ' + str(page.get('title') or '')
-    return bool(_PRERELEASE_DOC.search(path_and_title))
 
 
 def _primary_query(contract, criterion, indices):
@@ -501,117 +456,6 @@ def supplement_query(contract, coverage, first=''):
             if 2 <= len(candidate) <= 300 and distinct_query(first, candidate):
                 return candidate
     return ''
-
-
-def option_supplement(contract, coverage, searched):
-    """Prioritize a missing (option, criterion, evidence type) search lane."""
-    options = contract['options']
-    if not coverage:
-        coverage = [{'status':'missing'} for _ in contract['criteria']]
-    rows = zip(contract['criteria'], coverage)
-    targets = []
-    for index, (criterion, row) in enumerate(rows):
-        if criterion['priority']=='additional' or row['status']=='answered':
-            continue
-        requires = criterion['requires']
-        terms = criterion.get('terms') or criterion.get('supplement')
-        if not terms:
-            continue
-        priority = PRIORITIES.index(criterion['priority'])
-        if 'measurement' in requires:
-            query = _join_unique_terms(*options,terms,'benchmark methodology same test')
-            targets.append(((priority,False,index,0), query, dict(criterion=index+1, options=list(range(1,len(options)+1)),
-                                                                  evidence='measurement')))
-            continue
-        for option, name in enumerate(options, 1):
-            for lane, field, kind in (
-                    ('official','official_options','dokümantasyon inceleme' if contract.get('language')=='tr' else 'documentation'),
-                    ('independent','independent_options','inceleme karşılaştırma' if contract.get('language')=='tr' else 'independent review'),
-                    ('document','options','rehber inceleme' if contract.get('language')=='tr' else 'documentation')):
-                if (lane=='document' and {'official','independent'}.intersection(requires)
-                        or lane!='document' and lane not in requires or option in row.get(field,())):
-                    continue
-                query = _join_unique_terms(name,terms,kind)
-                if lane=='official':
-                    site_query = _primary_query(contract,criterion,[option-1])
-                    query = _join_unique_terms(name,site_query) if site_query else query
-                weight=(priority,option in row.get('options',()),index,option)
-                targets.append((weight,query,dict(criterion=index+1,options=[option],evidence=lane)))
-    for _, query, target in sorted(targets,key=lambda entry:entry[0]):
-        if len(query)<=300 and all(distinct_query(earlier,query) for earlier in searched):
-            return query,target
-    return '',{}
-
-
-def reference_leads(plan, pages, limit=2):
-    """Follow a small number of explicit measurement or audit citations."""
-    contract = plan['comparison']
-    requires = {kind for c in contract['criteria'] if c['priority'] != 'additional' for kind in c['requires']}
-    if not requires & {'measurement', 'independent', 'current'}:
-        return []
-    known = {p['url'] for p in pages}
-    ranked = {}
-    for page in pages:
-        for link in page.get('reference_links', ()):
-            url = link['url']
-            host = urlsplit(url).hostname or ''
-            if url in known or is_pdf_url(url) or community_host(host):
-                continue
-            signal = fold(link['label'] + ' ' + url)
-            if not _REFERENCE.search(signal) or disqualified_source(link, plan):
-                continue
-            if 'measurement' in requires:
-                expected = re.search(r'bench|leaderboard|methodology|evaluation|results', signal)
-            else:
-                expected = re.search(r'audit|assessment|advisori|advisory|release.notes', signal)
-            if not expected:
-                continue
-            context = fold(link.get('context', ''))
-            score = (bool(re.search(r'original|official|conducted by|published by|results|report|leaderboard', signal)),
-                     bool(_REFERENCE.search(context)),
-                     host != (urlsplit(page['url']).hostname or ''))
-            ranked[url] = max(score, ranked.get(url, score))
-    return sorted(ranked,key=ranked.get,reverse=True)[:limit]
-
-
-def documentation_leads(plan, pages, already_read, *, per_option=2):
-    """Find missing documentation from links the project's site actually publishes."""
-    contract = plan['comparison']
-    sites = contract.get('official_sites', ())
-    gaps = discovery_gaps(plan, pages)
-    known = set(already_read) | {p['url'] for p in pages}
-    chosen = []
-    for index, site in enumerate(sites, 1):
-        if not site:
-            continue
-        criteria = [criterion for criterion, gap in zip(contract['criteria'], gaps)
-                    if criterion['priority'] != 'additional'
-                    and index not in gap['official_options']
-                    and not {'measurement', 'independent'} & set(criterion['requires'])]
-        if not criteria:
-            continue
-        wanted = {word[:5] for c in criteria
-                  for word in re.findall(r'[a-z]{4,}', fold(c.get('terms', '')))}
-        ranked = {}
-        for page in pages:
-            if not _matches_official_site(urlsplit(page['url']).hostname or '', site):
-                continue
-            for link in page.get('reference_links', ()):
-                url = link.get('url', '')
-                p = urlsplit(url)
-                if (url in known or p.scheme != 'https' or p.query or not _matches_official_site(p.hostname or '', site)
-                        or p.path.lower().endswith(('.pdf', '.epub', '.zip', '.gz'))
-                        or disqualified_source(link, plan)):
-                    continue
-                label = fold(link.get('label', '') + ' ' + re.sub(r'[/_-]', ' ', p.path))
-                tokens = {word[:5] for word in re.findall(r'[a-z]{4,}', label)}
-                score = len(wanted & tokens) * 2
-                if re.search(r'\b(?:faq|manual|getting started|introduction)\b', label):
-                    score += 1
-                if score:
-                    ranked[url] = max(ranked.get(url, 0), score * 4 + (2 if '/stable/' in p.path else 0))
-        chosen.extend(sorted(ranked, key=ranked.get, reverse=True)[:per_option])
-    return list(dict.fromkeys(chosen))
 
 
 def discovery_gaps(plan, pages):
@@ -1131,120 +975,6 @@ def fetch_hardware_benchmark_pages(
                 continue
 
     return collected
-
-
-def normalize_hardware_model(raw: str) -> str:
-    """Normalize verbose lspci/CPU inventory strings into a clean benchmarkable model name.
-
-    Example:
-      'Advanced Micro Devices, Inc. [AMD/ATI] Navi 44 [Radeon RX 9050 / 9060 XT] (rev c0)'
-      -> 'AMD Radeon RX 9060 XT'
-    """
-    text = str(raw or '').strip()
-    if not text:
-        return ''
-    low = text.casefold()
-    vendor = ''
-    if 'amd' in low or 'radeon' in low or 'ryzen' in low:
-        vendor = 'AMD'
-    elif 'nvidia' in low or 'geforce' in low or 'rtx' in low or 'gtx' in low:
-        vendor = 'NVIDIA'
-    elif 'intel' in low or 'core(' in low or 'arc ' in low:
-        vendor = 'Intel'
-
-    # Prefer bracketed GPU/product marketing string like '[Radeon RX 9050 / 9060 XT]' or '[GeForce RTX 4070]'
-    brackets = re.findall(r'\[([^\]]+)\]', text)
-    picked = ''
-    for b in reversed(brackets):
-        bl = b.casefold()
-        if any(k in bl for k in ('radeon', 'geforce', 'rtx', 'gtx', 'arc', 'rx ', 'rx', 'vega', 'quadro', 'ryzen', 'core')):
-            picked = b.strip()
-            break
-    if not picked:
-        picked = re.sub(r'\s*\([^)]*\)\s*', ' ', text)
-        picked = re.sub(r'\b\d+-Core\s+Processor\b', '', picked, flags=re.I)
-        picked = re.sub(r'\bwith\s+Radeon\s+Graphics\b', '', picked, flags=re.I)
-        picked = ' '.join(picked.split())
-    else:
-        # Handle PCI ID slash aliases like 'Radeon RX 9050 / 9060 XT' -> 'Radeon RX 9060 XT'
-        if '/' in picked:
-            parts = [p.strip() for p in picked.split('/') if p.strip()]
-            if len(parts) >= 2:
-                first_prefix = re.sub(r'\b\d{3,5}\s*(?:xt|xtx|ti|super|gre|pro)?\b.*$', '', parts[0], flags=re.I).strip()
-                last_part = parts[-1]
-                if first_prefix and not last_part.casefold().startswith(first_prefix.casefold()):
-                    picked = f"{first_prefix} {last_part}".strip()
-                else:
-                    picked = last_part
-    picked = ' '.join(picked.split())
-    if vendor and not picked.casefold().startswith(vendor.casefold()):
-        picked = f"{vendor} {picked}"
-    return picked
-
-
-def classify_hardware_benchmark_query(query: str, *, hardware_context=None, prior_ctx=None) -> dict | None:
-    """Classify local-hardware benchmark queries and contextual OS/more-sources follow-ups."""
-    raw = str(query or '').strip()
-    if not raw or len(raw) > 220:
-        return None
-    folded = fold(raw).replace("'", '').replace('’', '').strip(' ?!.')
-    hw = hardware_context if isinstance(hardware_context, dict) else {}
-    gpu_model = normalize_hardware_model(hw.get('gpu') or hw.get('gpu_model') or '')
-    cpu_model = normalize_hardware_model(hw.get('cpu') or hw.get('cpu_model') or '')
-
-    # 1. Initial local GPU/CPU benchmark query
-    asks_bench = bool(re.search(
-        r'\b(?:oyun\s+test\w*|benchmark\w*|testlerin\w*|fps\s+test\w*|performans\w*|inceleme\w*|'
-        r'windows\w*\s+gore|linux\w*\s+gore|linux\w*\s+windows\w*)\b',
-        folded,
-    ))
-    asks_my_gpu = bool(re.search(r'\b(?:(?:benim|sistemimdeki|bilgisayarimdaki)\s+(?:ekran\s+kart\w*|gpu)|ekran\s+kartim\w*|gpum)\b', folded))
-    asks_my_cpu = bool(re.search(r'\b(?:(?:benim|sistemimdeki|bilgisayarimdaki)\s+(?:islemci\w*|cpu)|islemcim\w*|cpum)\b', folded))
-    if asks_bench and asks_my_gpu and gpu_model:
-        os_cmp = bool(re.search(r'\b(?:windows\w*|linux\w*\s+windows\w*|windows\w*\s+gore)\b', folded))
-        return {
-            'mode': 'os_compare' if os_cmp else 'initial',
-            'hardware_kind': 'gpu',
-            'model': gpu_model,
-            'query': f'{gpu_model} Linux vs Windows gaming performance benchmark' if os_cmp else f'{gpu_model} Linux gaming performance review benchmark',
-            'exclude_urls': [],
-        }
-    if asks_bench and asks_my_cpu and cpu_model:
-        os_cmp = bool(re.search(r'\b(?:windows\w*|linux\w*\s+windows\w*|windows\w*\s+gore)\b', folded))
-        return {
-            'mode': 'os_compare' if os_cmp else 'initial',
-            'hardware_kind': 'cpu',
-            'model': cpu_model,
-            'query': f'{cpu_model} Linux vs Windows performance benchmark' if os_cmp else f'{cpu_model} Linux performance review benchmark',
-            'exclude_urls': [],
-        }
-
-    # 2. Contextual follow-up when a hardware benchmark subject is active in this conversation
-    if isinstance(prior_ctx, dict) and prior_ctx.get('model'):
-        model = str(prior_ctx['model']).strip()
-        kind = str(prior_ctx.get('hardware_kind') or 'gpu')
-        seen_urls = [str(u) for u in (prior_ctx.get('seen_urls') or ()) if u]
-        if re.search(r'\b(?:windows\w*\s+gore|linux\w*\s+windows\w*|windows\s+karsilastir\w*|windows\s+fark\w*)\b', folded):
-            return {
-                'mode': 'os_compare',
-                'hardware_kind': kind,
-                'model': model,
-                'query': f'{model} Linux vs Windows gaming performance benchmark comparison',
-                'exclude_urls': [],
-            }
-        if re.search(
-            r'\b(?:baska\s+(?:kaynak\w*|yer\w*|site\w*|test\w*)|farkli\s+(?:kaynak\w*|yer\w*|site\w*)|'
-            r'diger\s+(?:kaynak\w*|test\w*)|daha\s+fazla\s+kaynak)\b',
-            folded,
-        ):
-            return {
-                'mode': 'more_sources',
-                'hardware_kind': kind,
-                'model': model,
-                'query': f'{model} gaming benchmark review TechSpot Tom\'s Hardware Notebookcheck Linux Windows',
-                'exclude_urls': seen_urls,
-            }
-    return None
 
 
 def resolve_comparative_subject(query, *, hardware_context=None, prior_options=()):

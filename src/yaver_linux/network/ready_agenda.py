@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from . import news_feeds as feeds
 from .news_agenda import TZ, article_identity, independent_pages, origin, _terms
 from .relevance import fold
-from .research_cache import AGENDA_MAX_AGE, ARTICLE_MAX_AGE, FEED_MAX_AGE, SCHEMA_VERSIONS, cached_forecast
+from .research_cache import AGENDA_MAX_AGE, ARTICLE_MAX_AGE, FEED_MAX_AGE, SCHEMA_VERSIONS
 
 AGENDA_SCHEMA_VERSION = SCHEMA_VERSIONS['agenda']
 
