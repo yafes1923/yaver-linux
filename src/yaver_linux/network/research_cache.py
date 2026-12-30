@@ -70,6 +70,7 @@ class ResearchCache:
         db = sqlite3.connect(self.path, timeout=2.0)
         try:
             db.execute('PRAGMA synchronous=NORMAL')
+            db.execute('PRAGMA temp_store=MEMORY')
             with db:
                 yield db
         finally:
@@ -86,6 +87,30 @@ class ResearchCache:
             except (sqlite3.Error, ValueError):
                 pass
         return None, None
+
+    def invalidate(self, kind, key=None):
+        if not self.usable:
+            return False
+        try:
+            with self.connection() as db:
+                if key is None:
+                    db.execute('DELETE FROM objects WHERE kind=?', (kind,))
+                else:
+                    db.execute('DELETE FROM objects WHERE kind=? AND key=?', (kind, key))
+            return True
+        except sqlite3.Error:
+            return False
+
+    def prune_expired(self, retention=RETENTION):
+        if not self.usable:
+            return 0
+        cutoff = self.clock() - retention
+        try:
+            with self.connection() as db:
+                cur = db.execute('DELETE FROM objects WHERE stored<?', (cutoff,))
+                return int(cur.rowcount or 0)
+        except sqlite3.Error:
+            return 0
 
     def put(self, kind, key, value):
         if not self.usable:

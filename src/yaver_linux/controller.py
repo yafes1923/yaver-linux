@@ -361,12 +361,9 @@ class Controller(QObject):
         self._review_turn_id = ''
         self._pending_app_focus = None
         self._active_video_id = ''
-        from .video_player_host import VideoPlayerHost
-        self._video_player = VideoPlayerHost(self)
-        self._video_player.activeVideoChanged.connect(self._on_isolated_video_changed)
-        self._video_player.playbackError.connect(self.videoPlaybackError)
-        self._video_player.playbackNotice.connect(self.videoPlaybackNotice)
-        self._video_player.playbackClosed.connect(self.videoPlaybackClosed)
+        self._video_player = None
+        self._runtime_dir = runtime
+        self._memory_directory = memory_directory
         self._game_mode_status_cache = {
             'mode': 'normal', 'active': False, 'cooldown_active': False, 'defer_heavy': False,
             'status_label_tr': 'Normal Mod', 'status_detail_tr': '', 'detected_game_display': '',
@@ -520,8 +517,7 @@ class Controller(QObject):
         self._op_notifier = OperationNotificationManager()
         self._pkg_exec_started_ids: set[str] = set()
         self._network = NetworkTools(self, preferences=self.preferences)
-        from .network.background import BackgroundResearch
-        self._background_research = BackgroundResearch(self.preferences, self._network, self)
+        self._background_research = None
         self._network.diagnostic.connect(self._record_network_diagnostic)
         self._network.context={'conversation_id':self._conversation_id,'turn_id':self._turn_id}
         self._network.changed.connect(self._network_status)
@@ -677,25 +673,8 @@ class Controller(QObject):
         self._proactive_timer = QTimer(self)
         self._proactive_timer.setInterval(60_000)
         self._proactive_timer.timeout.connect(self.refreshProactiveSuggestions)
-        from .feature_bridges import KnowledgeHubBridge, PrivacyRollbackBridge
-        self._knowledge_hub_bridge = KnowledgeHubBridge(
-            runtime,
-            memory_dir=memory_directory,
-            open_conversation_fn=lambda cid: (self.conversationOpened.emit(), self.openConversation(cid)),
-            open_file_fn=self._open_indexed_document,
-            navigate_logs_fn=lambda _task_id: self.showcasePageRequested.emit(8),
-            parent=self,
-        )
-        self._privacy_rollback_bridge = PrivacyRollbackBridge(
-            runtime,
-            preferences=self.preferences,
-            memory_dir=memory_directory,
-            on_revoke_portal=self.stopDesktopControl,
-            on_revoke_root_mode=lambda: self.setMode(Mode.ADVICE.value),
-            on_preferences_updated=lambda: self.preferencesChanged.emit(),
-            parent=self,
-        )
-        self._privacy_rollback_bridge.changed.connect(self.privacyRollbackChanged)
+        self._knowledge_hub_bridge = None
+        self._privacy_rollback_bridge = None
         from .app_context import AppContextHub
         self._app_context_hub = AppContextHub(
             profile_root=runtime,
@@ -807,8 +786,7 @@ class Controller(QObject):
         if self._recovery_notices:
             self._error_scope = 'global'
             self._error = ' '.join(self._recovery_notices)
-        from .agent.startup_briefing import StartupBriefingService
-        self._startup_briefing = StartupBriefingService(runtime, guardian=self._agent.guardian)
+        self._startup_briefing = None
         self._startup_briefing_busy = False
         self._startup_briefing_last_text = ""
         self._startup_briefing_last_result: dict = {}
@@ -819,7 +797,8 @@ class Controller(QObject):
         self._startup_briefing_timer = QTimer(self)
         self._startup_briefing_timer.setSingleShot(True)
         self._startup_briefing_timer.timeout.connect(self._maybe_trigger_startup_briefing)
-        self._startup_briefing_timer.start(1200)
+        if self.startupBriefingEnabled:
+            self._startup_briefing_timer.start(1200)
         if self.proactivePrefs['enabled']:
             self._proactive_timer.start()
             QTimer.singleShot(1500, self.refreshProactiveSuggestions)
@@ -4482,10 +4461,21 @@ class Controller(QObject):
             self._active_video_id = cleaned
             self.activeVideoIdChanged.emit()
 
+    def _ensure_video_player(self):
+        if self._video_player is None:
+            from .video_player_host import VideoPlayerHost
+            vp = VideoPlayerHost(self)
+            vp.activeVideoChanged.connect(self._on_isolated_video_changed)
+            vp.playbackError.connect(self.videoPlaybackError)
+            vp.playbackNotice.connect(self.videoPlaybackNotice)
+            vp.playbackClosed.connect(self.videoPlaybackClosed)
+            self._video_player = vp
+        return self._video_player
+
     @Slot(str, str, str, result=bool)
     @Slot(str, str, str, str, result=bool)
     def startVideoPlayback(self, video_id, embed_url, title='', source_url=''):
-        player = getattr(self, '_video_player', None)
+        player = self._ensure_video_player()
         if player is None:
             return False
         return bool(
@@ -4821,7 +4811,7 @@ class Controller(QObject):
                 'states': dict(Counter(str(row.get('state') or '') for row in rows))}
 
     def _knowledge_context(self, **_focus):
-        stats = self._knowledge_hub_bridge.stats
+        stats = self.knowledgeHub.stats
         return {'available': True, 'document_count': stats.get('documentCount', 0),
                 'folder_count': stats.get('rootCount', 0)}
 
@@ -4954,41 +4944,69 @@ class Controller(QObject):
             except Exception:
                 pass
 
+    def _ensure_knowledge_hub(self):
+        if self._knowledge_hub_bridge is None:
+            from .feature_bridges import KnowledgeHubBridge
+            self._knowledge_hub_bridge = KnowledgeHubBridge(
+                self._runtime_dir,
+                memory_dir=self._memory_directory,
+                open_conversation_fn=lambda cid: (self.conversationOpened.emit(), self.openConversation(cid)),
+                open_file_fn=self._open_indexed_document,
+                navigate_logs_fn=lambda _task_id: self.showcasePageRequested.emit(8),
+                parent=self,
+            )
+        return self._knowledge_hub_bridge
+
+    def _ensure_privacy_rollback(self):
+        if self._privacy_rollback_bridge is None:
+            from .feature_bridges import PrivacyRollbackBridge
+            self._privacy_rollback_bridge = PrivacyRollbackBridge(
+                self._runtime_dir,
+                preferences=self.preferences,
+                memory_dir=self._memory_directory,
+                on_revoke_portal=self.stopDesktopControl,
+                on_revoke_root_mode=lambda: self.setMode(Mode.ADVICE.value),
+                on_preferences_updated=lambda: self.preferencesChanged.emit(),
+                parent=self,
+            )
+            self._privacy_rollback_bridge.changed.connect(self.privacyRollbackChanged)
+        return self._privacy_rollback_bridge
+
     @Property(QObject, constant=True)
     def knowledgeHub(self):
-        return self._knowledge_hub_bridge
+        return self._ensure_knowledge_hub()
 
     @Property(QObject, constant=True)
     def privacyRollback(self):
-        return self._privacy_rollback_bridge
+        return self._ensure_privacy_rollback()
 
     @Property('QVariantMap', notify=privacyRollbackChanged)
     def privacySummary(self):
-        return self._privacy_rollback_bridge.privacySummary
+        return self._ensure_privacy_rollback().privacySummary
 
     @Property('QVariantList', notify=privacyRollbackChanged)
     def rollbackEntries(self):
-        return self._privacy_rollback_bridge.rollbackEntries
+        return self._ensure_privacy_rollback().rollbackEntries
 
     @Property(str, notify=privacyRollbackChanged)
     def privacyRollbackStatus(self):
-        return self._privacy_rollback_bridge.privacyRollbackStatus
+        return self._ensure_privacy_rollback().privacyRollbackStatus
 
     @Slot()
     def refreshPrivacyRollback(self):
-        self._privacy_rollback_bridge.refreshPrivacyRollback()
+        self._ensure_privacy_rollback().refreshPrivacyRollback()
 
     @Slot(str)
     def revokePrivacyPermission(self, perm_id):
-        self._privacy_rollback_bridge.revokePrivacyPermission(perm_id)
+        self._ensure_privacy_rollback().revokePrivacyPermission(perm_id)
 
     @Slot(str)
     def runPrivacyCleanup(self, action_id):
-        self._privacy_rollback_bridge.runPrivacyCleanup(action_id)
+        self._ensure_privacy_rollback().runPrivacyCleanup(action_id)
 
     @Slot(str, bool, bool)
     def rollbackEntry(self, tx_id, approved=False, allow_overwrite_external=False):
-        self._privacy_rollback_bridge.rollbackEntry(tx_id, approved, allow_overwrite_external)
+        self._ensure_privacy_rollback().rollbackEntry(tx_id, approved, allow_overwrite_external)
 
     @Slot(str)
     def cancelTaskCheckpoint(self, checkpoint_id=''):
@@ -5031,17 +5049,24 @@ class Controller(QObject):
             return
         self._run_startup_briefing_async(force=True, allow_network=True, post_to_chat=True)
 
+    def _ensure_startup_briefing(self):
+        if self._startup_briefing is None:
+            from .agent.startup_briefing import StartupBriefingService
+            self._startup_briefing = StartupBriefingService(self._runtime_dir, guardian=self._agent.guardian)
+        return self._startup_briefing
+
     def _run_startup_briefing_async(self, *, force: bool, allow_network: bool, post_to_chat: bool, overrides=None):
         if self._startup_briefing_busy:
             return
         self._startup_briefing_busy = True
         self.startupBriefingChanged.emit()
         prefs = self._startup_briefing_prefs()
+        svc = self._ensure_startup_briefing()
 
         def _worker():
             t0 = time.monotonic()
             try:
-                res = self._startup_briefing.run_briefing(
+                res = svc.run_briefing(
                     prefs,
                     force=force,
                     allow_network=allow_network,
@@ -5158,7 +5183,7 @@ class Controller(QObject):
             return 'research'
         if self._busy:
             return 'chat'
-        if self._background_research.busy:
+        if self._background_research is not None and self._background_research.busy:
             return 'background_research'
         return 'idle'
 
@@ -7494,6 +7519,9 @@ class Controller(QObject):
         self.preferences.set(orbPaused=bool(value));self.preferencesChanged.emit()
     @Property(QObject, constant=True)
     def backgroundResearch(self):
+        if self._background_research is None:
+            from .network.background import BackgroundResearch
+            self._background_research = BackgroundResearch(self.preferences, self._network, self)
         return self._background_research
 
     @Property(bool, notify=preferencesChanged)
@@ -12491,7 +12519,21 @@ class Controller(QObject):
         self._turn_start_index = None
         self._native_turn_id = ''
         self._turn_redirections = []
+        self._turn_prior_records = []
+        self._turn_mutating_actions = []
+        self._turn_output_files = []
+        if len(self._agent_messages) > 64:
+            self._agent_messages = dict(list(self._agent_messages.items())[-64:])
+        if len(self._action_messages) > 64:
+            self._action_messages = dict(list(self._action_messages.items())[-64:])
+        if len(self._workflow_messages) > 64:
+            self._workflow_messages = dict(list(self._workflow_messages.items())[-64:])
         self._turn_recordable = False
+        if hasattr(self, '_agent') and getattr(self._agent, 'desktop_backend', None) is not None:
+            try:
+                self._agent.desktop_backend.release_task_buffers(keep_raw_frame=bool(self.screenActive))
+            except Exception:
+                pass
         self._end_live_turn()
         self._busy = False
         self._orb_tool_active = False
@@ -13566,7 +13608,8 @@ class Controller(QObject):
         self._window_bridge.close()
         self._integrations.close()
         self._images.close()
-        self._background_research.close()
+        if getattr(self, '_background_research', None) is not None:
+            self._background_research.close()
         self._network.cancel()
         self._network.worker.close()
         self.session.disconnect()

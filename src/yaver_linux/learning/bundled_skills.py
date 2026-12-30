@@ -437,6 +437,9 @@ def _distinct_stems(tokens: set[str]) -> set[str]:
     return out
 
 
+_CATALOG_CACHE: dict[tuple[str, str], tuple[int, str, dict[str, str], list[dict[str, Any]], dict[str, dict[str, Any]]]] = {}
+
+
 class BundledSkillLibrary:
     """Read-only loader, environment adapter, and matcher for Yaver's bundled Linux skills."""
 
@@ -449,6 +452,7 @@ class BundledSkillLibrary:
     ) -> None:
         self.catalog_path = Path(catalog_path or CATALOG_PATH)
         self.env_profile = env_profile or detect_environment_profile()
+        self._custom_guard = guard is not None
         self._guard = guard or LearningSecurityGuard()
         self.schema_version = 1
         self.catalog_version = "6.8.0"
@@ -463,6 +467,17 @@ class BundledSkillLibrary:
             return
         raw_bytes = self.catalog_path.read_bytes()
         self.catalog_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        cache_key = (str(self.catalog_path.resolve()), self.catalog_sha256)
+        if not self._custom_guard:
+            cached = _CATALOG_CACHE.get(cache_key)
+            if cached is not None:
+                sc_ver, cat_ver, cats, loaded_c, by_slug_c = cached
+                self.schema_version = sc_ver
+                self.catalog_version = cat_ver
+                self.categories = dict(cats)
+                self._raw_skills = [dict(x) for x in loaded_c]
+                self._by_slug = {k: dict(v) for k, v in by_slug_c.items()}
+                return
         data = json.loads(raw_bytes.decode("utf-8"))
         self.schema_version = int(data.get("schema_version") or 1)
         self.catalog_version = str(data.get("catalog_version") or "6.8.0")
@@ -502,6 +517,17 @@ class BundledSkillLibrary:
             entry["allowed_capabilities"] = caps
             loaded.append(entry)
             by_slug[slug] = entry
+
+        if not self._custom_guard:
+            if len(_CATALOG_CACHE) >= 8:
+                _CATALOG_CACHE.clear()
+            _CATALOG_CACHE[cache_key] = (
+                self.schema_version,
+                self.catalog_version,
+                dict(self.categories),
+                [dict(x) for x in loaded],
+                {k: dict(v) for k, v in by_slug.items()},
+            )
 
         self._raw_skills = loaded
         self._by_slug = by_slug

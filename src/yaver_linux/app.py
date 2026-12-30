@@ -398,7 +398,7 @@ def _run(args, project: Path, runtime: Path) -> int:
         if pending_route is not None:
             QTimer.singleShot(150, lambda r=pending_route: _apply_activation_route(r[0], r[1]))
         if not args.smoke_test:
-            controller.backgroundResearch.start()
+            QTimer.singleShot(800, controller, lambda: (not controller._closed) and controller.backgroundResearch.start())
             controller._schedule_heap_trim(1500)
         if not app_icon.isNull() and hasattr(window, "setIcon"):
             window.setIcon(app_icon)

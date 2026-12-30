@@ -44,6 +44,8 @@ def _configure_bounded_cpu_env() -> None:
 def _detection_side(png_bytes: bytes) -> int:
     """Shortest side the text detector works on. Its default, 736, blew a 260x48 button crop up to 3986x736: 430 ms
     instead of 12, and white words on a red button were missed. Twice the real size reads interface text better."""
+    if len(png_bytes) < 24 or not png_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return 736
     width, height = (int.from_bytes(png_bytes[i:i + 4], "big") for i in (16, 20))
     return max(64, min(736, 2 * min(width, height)))
 
@@ -64,7 +66,16 @@ class LineMemory:
         images = args.img if isinstance(args.img, list) else None
         if not images or args.return_word_box:
             return self._read(args)
-        keys = [(im.shape, hashlib.blake2b(im.tobytes(), digest_size=16).digest()) for im in images]
+        keys = [
+            (
+                im.shape,
+                hashlib.blake2b(
+                    memoryview(im) if getattr(im, "flags", None) and im.flags["C_CONTIGUOUS"] else im.tobytes(),
+                    digest_size=16,
+                ).digest(),
+            )
+            for im in images
+        ]
         missing = [i for i, key in enumerate(keys) if key not in self._known]
         found = {keys[i]: self._known[keys[i]] for i in range(len(keys)) if keys[i] in self._known}
         out = None
@@ -134,6 +145,8 @@ def main() -> int:
             req_id = str(req.get("id") or "")
             op = str(req.get("op") or "")
             if op == "close":
+                cache.clear()
+                engine = None
                 print(json.dumps({"id": req_id, "ok": True}, ensure_ascii=False), flush=True)
                 break
             if op == "warm":
@@ -173,29 +186,71 @@ def main() -> int:
             if engine is None or (engine_threads and target_threads < engine_threads):
                 engine, engine_threads = _load(target_threads), target_threads
             detector = getattr(engine, "text_det", None)
-            if hasattr(detector, "limit_side_len"):
-                detector.limit_side_len = _detection_side(png_bytes)
-            res = engine(png_bytes)
-            lines = list(getattr(res, "txts", None) or [])
-            scores = list(getattr(res, "scores", None) or [])
-            raw_boxes = getattr(res, "boxes", None)
+            regions = req.get("regions")
             items = []
-            for idx, txt in enumerate(lines):
-                if not txt:
-                    continue
-                entry = {"text": str(txt)}
-                if idx < len(scores):
-                    try:
-                        entry["score"] = round(float(scores[idx]), 4)
-                    except Exception:
-                        pass
-                if raw_boxes is not None and idx < len(raw_boxes):
-                    try:
-                        pts = raw_boxes[idx]
-                        entry["box"] = [[round(float(p[0]), 1), round(float(p[1]), 1)] for p in pts]
-                    except Exception:
-                        pass
-                items.append(entry)
+            lines = []
+            if isinstance(regions, list) and regions:
+                import io
+                from PIL import Image
+                import numpy as np
+                with Image.open(io.BytesIO(png_bytes)) as src_im:
+                    rgb = src_im.convert("RGB")
+                    iw, ih = rgb.size
+                    for reg in regions[:12]:
+                        if not isinstance(reg, (list, tuple)) or len(reg) != 4:
+                            continue
+                        x0, y0, x1, y1 = (int(v) for v in reg)
+                        x0, y0 = max(0, x0), max(0, y0)
+                        x1, y1 = min(iw, x1), min(ih, y1)
+                        if x1 - x0 < 8 or y1 - y0 < 8:
+                            continue
+                        crop_arr = np.asarray(rgb.crop((x0, y0, x1, y1)))
+                        if hasattr(detector, "limit_side_len"):
+                            detector.limit_side_len = max(64, min(736, 2 * min(x1 - x0, y1 - y0)))
+                        res = engine(crop_arr)
+                        r_lines = list(getattr(res, "txts", None) or [])
+                        r_scores = list(getattr(res, "scores", None) or [])
+                        r_boxes = getattr(res, "boxes", None)
+                        for idx, txt in enumerate(r_lines):
+                            if not txt:
+                                continue
+                            lines.append(str(txt))
+                            entry = {"text": str(txt)}
+                            if idx < len(r_scores):
+                                try:
+                                    entry["score"] = round(float(r_scores[idx]), 4)
+                                except Exception:
+                                    pass
+                            if r_boxes is not None and idx < len(r_boxes):
+                                try:
+                                    pts = r_boxes[idx]
+                                    entry["box"] = [[round(float(p[0]) + x0, 1), round(float(p[1]) + y0, 1)] for p in pts]
+                                except Exception:
+                                    pass
+                            items.append(entry)
+            else:
+                if hasattr(detector, "limit_side_len"):
+                    detector.limit_side_len = _detection_side(png_bytes)
+                res = engine(png_bytes)
+                lines = list(getattr(res, "txts", None) or [])
+                scores = list(getattr(res, "scores", None) or [])
+                raw_boxes = getattr(res, "boxes", None)
+                for idx, txt in enumerate(lines):
+                    if not txt:
+                        continue
+                    entry = {"text": str(txt)}
+                    if idx < len(scores):
+                        try:
+                            entry["score"] = round(float(scores[idx]), 4)
+                        except Exception:
+                            pass
+                    if raw_boxes is not None and idx < len(raw_boxes):
+                        try:
+                            pts = raw_boxes[idx]
+                            entry["box"] = [[round(float(p[0]), 1), round(float(p[1]), 1)] for p in pts]
+                        except Exception:
+                            pass
+                    items.append(entry)
             raw_text = "\n".join(str(x) for x in lines if x)
             cache[digest] = (raw_text, items)
             if len(cache) > cache_limit:

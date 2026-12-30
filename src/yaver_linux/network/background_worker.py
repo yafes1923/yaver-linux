@@ -18,7 +18,8 @@ from .research_cache import CATEGORIES, INTERVALS, SCHEMA_VERSIONS, ResearchCach
 REFRESH_STATE_SCHEMA_VERSION = SCHEMA_VERSIONS['state']
 SOURCE_BUDGET = 20
 ARTICLE_BUDGET = 36
-PARALLEL = 6
+PARALLEL = min(6, max(2, (os.cpu_count() or 2) * 2))
+REFRESH_DEADLINE_S = 50.0
 
 # Verified, live-tested RSS/Atom catalogs per category (no paid APIs; 100% unique URLs across categories).
 _CATEGORY_PREFERENCE = {
@@ -141,10 +142,28 @@ def refresh(cache, payload, *, feed_reader=feeds.read_feed, article_reader=feeds
     from .ready_agenda import build_and_store_ready_agendas, build_category_entries
 
     started = time.monotonic()
+    deadline = started + REFRESH_DEADLINE_S
     previous_usage = resource.getrusage(resource.RUSAGE_SELF)
     interval = payload.get('interval', 60)
     interval = interval if interval in INTERVALS else 60
     categories = tuple(category for category in CATEGORIES if category in payload.get('categories', ()))
+    if not payload.get('force') and feed_reader is feeds.read_feed:
+        try:
+            from ..workload_state import detect_workload
+            wl = detect_workload()
+            if wl.get('gaming') or wl.get('cooldown_active') or wl.get('high_gpu_load') or (
+                wl.get('psi_mem_some_avg10') is not None and float(wl['psi_mem_some_avg10']) >= 8.0
+            ):
+                return dict(
+                    schema_version=REFRESH_STATE_SCHEMA_VERSION,
+                    enabled=list(categories),
+                    status='deferred_workload',
+                    cached=False,
+                    duration_ms=0,
+                    refresh_in_ms=120_000,
+                )
+        except Exception:
+            pass
     previous, age = cache.get('state', 'refresh')
     # Allow a 5-second jitter tolerance on scheduled hourly timers (e.g. 3599s vs 3600s) so planned refreshes do not return cached=True
     ttl_effective = max(1, interval * 60 - 5)
@@ -161,6 +180,9 @@ def refresh(cache, payload, *, feed_reader=feeds.read_feed, article_reader=feeds
     backoff = dict(stored_backoff) if isinstance(stored_backoff, dict) else {}
 
     def read_source(source):
+        if time.monotonic() >= deadline:
+            old, _ = cache.get('feed', source[2])
+            return (old['rows'] if old else []), 'deadline', 'deadline'
         return _feed(cache, source, interval * 60, payload.get('force', False), feed_reader, backoff)
 
     with ThreadPoolExecutor(max_workers=PARALLEL) as pool:
@@ -265,6 +287,8 @@ def refresh(cache, payload, *, feed_reader=feeds.read_feed, article_reader=feeds
 
     def read_article(pair):
         lead, _ = pair
+        if time.monotonic() >= deadline:
+            return 'deadline'
         return _article(cache, lead, interval * 60, article_reader)
 
     article_states = {}

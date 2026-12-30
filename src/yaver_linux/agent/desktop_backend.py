@@ -296,6 +296,8 @@ class DesktopBackendAdapter:
         self._last_capture_size: tuple[int, int] | None = None
         self._last_capture_mono = 0.0
         self._last_raw_frame: dict[str, Any] | None = None
+        self._decoded_snapshot_cache: OrderedDict[tuple[int, bytes], dict[str, Any]] = OrderedDict()
+        self._decoded_snapshot_cache_max: int = 2
         self._last_prepared_capture: dict[str, Any] | None = None
         self._last_ocr_cache: dict[str, Any] | None = None
         self._region_ocr_cache: OrderedDict[tuple[int, tuple[int, int, int, int], str], dict[str, Any]] = OrderedDict()
@@ -314,6 +316,8 @@ class DesktopBackendAdapter:
         self._last_scroll_app: str = ""
         self._copy_mark: dict[str, Any] = {}  # fingerprint of the user's clipboard before Yaver's own copy; kept in memory only
         self._seen_elements: dict[str, dict[int, tuple[str, str]]] = {}  # snapshot -> index -> (object, name as read)
+        self._tree_of: dict[str, Any] = {}
+        self._seen_lines: dict[tuple[int, ...], str] = {}
         self._scroll_ticks_per_viewport: dict[str, float] = {}
         self._focused_cache: tuple[float, dict[str, Any]] | None = None
         self._desktop_control = None
@@ -470,6 +474,9 @@ class DesktopBackendAdapter:
         title = str(win.get("title") or "").strip()
         if isinstance(wid, int) and title:
             self._last_observed_window_title[wid] = title
+            if len(self._last_observed_window_title) > 32:
+                for old_k in list(self._last_observed_window_title.keys())[:-32]:
+                    self._last_observed_window_title.pop(old_k, None)
             if self._own_tab is not None:
                 self._own_tab.seen(wid, title)
 
@@ -552,9 +559,10 @@ class DesktopBackendAdapter:
         cover = cover.intersected(QRegion(QRect(*monitor_pos, *size))) if logical_size else cover
         if cover.isEmpty():
             return raw
-        image = QImage.fromData(raw)
-        if image.isNull() or not logical_size:
+        snap = self._decode_frame_snapshot(raw, need_qimage=True)
+        if not snap.get("ok") or snap.get("qimage") is None or not logical_size:
             return None
+        image = snap["qimage"].copy()
         kx, ky = image.width() / size[0], image.height() / size[1]
         painter = QPainter(image)
         for r in cover:
@@ -603,8 +611,10 @@ class DesktopBackendAdapter:
             if not frame.get("ok") or front() is None:
                 return []
             bounds, top = live.get("bounds") or live.get("geometry"), frame["monitor_pos"]
-            from PySide6.QtGui import QImage
-            image, size = QImage.fromData(frame["raw_bytes"]), frame.get("logical_size")
+            snap = self._decode_frame_snapshot(frame["raw_bytes"], need_qimage=True)
+            if not snap.get("ok") or snap.get("qimage") is None:
+                return []
+            image, size = snap["qimage"], frame.get("logical_size")
             k = image.width() / size[0] if size else 1.0
             left, right = (bounds["x"] - top[0]) * k, (bounds["x"] - top[0] + bounds["width"]) * k
             upper, lower = ((bounds["y"] - top[1] + n) * k for n in ADDRESS_BAND)
@@ -856,10 +866,116 @@ class DesktopBackendAdapter:
         reused["reused_awareness_snapshot"] = True
         return reused
 
+    def _decode_frame_snapshot(
+        self,
+        raw_bytes: bytes,
+        *,
+        need_qimage: bool = False,
+        need_gray: bool = False,
+        need_pil: bool = False,
+    ) -> dict[str, Any]:
+        """Single Frame Snapshot decoder: decode raw PNG/JPEG bytes once per frame and share QImage/gray/PIL."""
+        if not raw_bytes:
+            return {"ok": False}
+        raw = bytes(raw_bytes) if isinstance(raw_bytes, bytearray) else raw_bytes
+        if not isinstance(raw, bytes):
+            return {"ok": False}
+        key = (len(raw), hashlib.blake2b(raw, digest_size=16).digest())
+        with self._lock:
+            cache = getattr(self, "_decoded_snapshot_cache", None)
+            if cache is None:
+                cache = self._decoded_snapshot_cache = OrderedDict()
+            existing = cache.get(key)
+            if existing is not None:
+                cache.move_to_end(key)
+                qimage = existing.get("qimage")
+                gray_arr = existing.get("gray")
+                pil_rgb = existing.get("pil_rgb")
+                size = existing.get("size")
+            else:
+                qimage = gray_arr = pil_rgb = size = None
+
+        if need_qimage and qimage is None:
+            from PySide6.QtGui import QImage
+            img = QImage.fromData(raw)
+            if img.isNull():
+                return {"ok": False}
+            qimage = img
+            size = (img.width(), img.height())
+
+        if need_pil and pil_rgb is None:
+            import io
+            from PIL import Image
+            if qimage is not None:
+                from PySide6.QtGui import QImage
+                qrgb = qimage.convertToFormat(QImage.Format.Format_RGB888)
+                w, h = qrgb.width(), qrgb.height()
+                if not qrgb.isNull() and qrgb.bytesPerLine() == w * 3:
+                    pil_rgb = Image.frombytes("RGB", (w, h), bytes(qrgb.constBits()))
+                    size = (w, h)
+            if pil_rgb is None:
+                try:
+                    with Image.open(io.BytesIO(raw)) as src:
+                        pil_rgb = src.convert("RGB")
+                        size = pil_rgb.size
+                except Exception:
+                    return {"ok": False}
+
+        if need_gray and gray_arr is None:
+            if qimage is not None:
+                from .screen_diff import gray
+                gray_arr = gray(qimage)
+            elif pil_rgb is not None:
+                import numpy as np
+                gray_arr = np.asarray(pil_rgb.convert("L"), dtype=np.uint8)
+            else:
+                from PySide6.QtGui import QImage
+                from .screen_diff import gray
+                img = QImage.fromData(raw)
+                if img.isNull():
+                    return {"ok": False}
+                qimage = img
+                size = (img.width(), img.height())
+                gray_arr = gray(img)
+
+        if qimage is None and gray_arr is None and pil_rgb is None:
+            return {"ok": False}
+
+        with self._lock:
+            cache = getattr(self, "_decoded_snapshot_cache", None)
+            if cache is None:
+                cache = self._decoded_snapshot_cache = OrderedDict()
+            entry = cache.get(key)
+            if entry is None:
+                entry = {"qimage": qimage, "gray": gray_arr, "pil_rgb": pil_rgb, "size": size}
+                cache[key] = entry
+                max_entries = max(1, int(getattr(self, "_decoded_snapshot_cache_max", 2) or 2))
+                while len(cache) > max_entries:
+                    cache.popitem(last=False)
+            else:
+                if entry.get("qimage") is None and qimage is not None:
+                    entry["qimage"] = qimage
+                if entry.get("gray") is None and gray_arr is not None:
+                    entry["gray"] = gray_arr
+                if entry.get("pil_rgb") is None and pil_rgb is not None:
+                    entry["pil_rgb"] = pil_rgb
+                if entry.get("size") is None and size is not None:
+                    entry["size"] = size
+                cache.move_to_end(key)
+            return {
+                "ok": True,
+                "qimage": entry["qimage"],
+                "gray": entry["gray"],
+                "pil_rgb": entry["pil_rgb"],
+                "size": entry["size"],
+            }
+
     def clear_raw_frame_cache(self) -> None:
         """Immediately wipe any cached raw frame, region OCR cache, awareness snapshot, and crop transform from RAM."""
         with self._lock:
             self._last_raw_frame = None
+            if hasattr(self, "_decoded_snapshot_cache"):
+                self._decoded_snapshot_cache.clear()
             self._look = self._shown = None
             self._last_prepared_capture = None
             self._last_ocr_cache = None
@@ -868,6 +984,29 @@ class DesktopBackendAdapter:
             self._last_crop_transform = None
             self._last_capture_sig = None
             self._last_capture_scope = ""
+            if hasattr(self, "_seen_lines") and isinstance(self._seen_lines, dict):
+                self._seen_lines.clear()
+
+    def release_task_buffers(self, *, keep_raw_frame: bool = False) -> None:
+        """Release transient per-task image, OCR, and element buffers at the end of a task/turn."""
+        if not keep_raw_frame:
+            self.clear_raw_frame_cache()
+        with self._lock:
+            if keep_raw_frame:
+                if hasattr(self, "_decoded_snapshot_cache"):
+                    self._decoded_snapshot_cache.clear()
+                self._last_prepared_capture = None
+                self._last_ocr_cache = None
+                self._region_ocr_cache.clear()
+                self._last_awareness_snapshot = None
+                if hasattr(self, "_seen_lines") and isinstance(self._seen_lines, dict):
+                    self._seen_lines.clear()
+            if isinstance(getattr(self, "_tree_of", None), dict) and len(self._tree_of) > 8:
+                self._tree_of = dict(list(self._tree_of.items())[-8:])
+            if isinstance(getattr(self, "_seen_elements", None), dict) and len(self._seen_elements) > 4:
+                self._seen_elements = dict(list(self._seen_elements.items())[-4:])
+            if isinstance(getattr(self, "_last_observed_window_title", None), dict) and len(self._last_observed_window_title) > 32:
+                self._last_observed_window_title = dict(list(self._last_observed_window_title.items())[-32:])
 
     def _notify_desktop_mutation(self, reason: str) -> None:
         with self._lock:
@@ -4086,39 +4225,41 @@ class DesktopBackendAdapter:
         try:
             import base64
             import io
-            from PIL import Image
 
-            with Image.open(io.BytesIO(frame["raw_bytes"])) as img:
-                iw, ih = img.size
-                if iw <= 0 or ih <= 0:
-                    return {}
-                lsize = frame.get("logical_size") or (iw, ih)
-                lw = max(1, int(lsize[0]))
-                lh = max(1, int(lsize[1]))
-                mpos = frame.get("monitor_pos") or (0, 0)
-                mx, my = int(mpos[0]), int(mpos[1])
-                rel_x, rel_y = cx - mx, cy - my
-                if rel_x < 0 or rel_y < 0 or rel_x >= lw or rel_y >= lh:
-                    return {}
-                box_w, box_h = min(320, lw), min(200, lh)
-                lx0 = max(0, min(lw - box_w, rel_x - box_w // 2))
-                ly0 = max(0, min(lh - box_h, rel_y - box_h // 2))
-                sx, sy = iw / lw, ih / lh
-                px0 = max(0, int(round(lx0 * sx)))
-                py0 = max(0, int(round(ly0 * sy)))
-                px1 = min(iw, max(px0 + 1, int(round((lx0 + box_w) * sx))))
-                py1 = min(ih, max(py0 + 1, int(round((ly0 + box_h) * sy))))
-                crop = img.crop((px0, py0, px1, py1))
-                if crop.mode in ("RGBA", "LA", "P"):
-                    crop = crop.convert("RGB")
-                crop_png = b""
-                if run_ocr:
-                    png_buf = io.BytesIO()
-                    crop.save(png_buf, format="PNG")
-                    crop_png = png_buf.getvalue()
-                jpg_buf = io.BytesIO()
-                crop.save(jpg_buf, format="JPEG", quality=78)
-                data_url = "data:image/jpeg;base64," + base64.b64encode(jpg_buf.getvalue()).decode("ascii")
+            snap = self._decode_frame_snapshot(frame["raw_bytes"], need_pil=True)
+            if not snap.get("ok") or snap.get("pil_rgb") is None:
+                return {}
+            img = snap["pil_rgb"]
+            iw, ih = img.size
+            if iw <= 0 or ih <= 0:
+                return {}
+            lsize = frame.get("logical_size") or (iw, ih)
+            lw = max(1, int(lsize[0]))
+            lh = max(1, int(lsize[1]))
+            mpos = frame.get("monitor_pos") or (0, 0)
+            mx, my = int(mpos[0]), int(mpos[1])
+            rel_x, rel_y = cx - mx, cy - my
+            if rel_x < 0 or rel_y < 0 or rel_x >= lw or rel_y >= lh:
+                return {}
+            box_w, box_h = min(320, lw), min(200, lh)
+            lx0 = max(0, min(lw - box_w, rel_x - box_w // 2))
+            ly0 = max(0, min(lh - box_h, rel_y - box_h // 2))
+            sx, sy = iw / lw, ih / lh
+            px0 = max(0, int(round(lx0 * sx)))
+            py0 = max(0, int(round(ly0 * sy)))
+            px1 = min(iw, max(px0 + 1, int(round((lx0 + box_w) * sx))))
+            py1 = min(ih, max(py0 + 1, int(round((ly0 + box_h) * sy))))
+            crop = img.crop((px0, py0, px1, py1))
+            if crop.mode in ("RGBA", "LA", "P"):
+                crop = crop.convert("RGB")
+            crop_png = b""
+            if run_ocr:
+                png_buf = io.BytesIO()
+                crop.save(png_buf, format="PNG")
+                crop_png = png_buf.getvalue()
+            jpg_buf = io.BytesIO()
+            crop.save(jpg_buf, format="JPEG", quality=78)
+            data_url = "data:image/jpeg;base64," + base64.b64encode(jpg_buf.getvalue()).decode("ascii")
         except Exception:
             return {}
         ocr_text = ""
@@ -4361,9 +4502,10 @@ class DesktopBackendAdapter:
                 return {"label": str(params["target_text"]), "editor": editor}
             params = found
         frame = self._acquire_authorized_raw_frame(fresh=True)
-        image = QImage.fromData(frame["raw_bytes"]) if frame.get("ok") else QImage()
+        snap = self._decode_frame_snapshot(frame["raw_bytes"], need_qimage=True) if frame.get("ok") else {}
+        image = snap.get("qimage") if snap.get("ok") else None
         size = frame.get("logical_size")
-        if image.isNull() or not size:
+        if image is None or image.isNull() or not size:
             return {"label": "", "editor": editor, "unreadable": True}
         lx, ly = self._to_logical_xy(int(params["x"]), int(params["y"]), str(params.get("coordinate_space") or "logical"))
         # Kept unread: only a later Enter needs to know which field this was, and by then its hint text is gone.
@@ -4462,13 +4604,13 @@ class DesktopBackendAdapter:
         """(recognised lines, function from image pixels to a rectangle on the desktop, the reading) of a window, read locally."""
         import numpy as np
         from PySide6.QtCore import QBuffer, QIODevice
-        from PySide6.QtGui import QImage
         from .ocr import extract_text_from_png
-        from .screen_diff import gray, reusable
+        from .screen_diff import reusable
         frame = self._acquire_authorized_raw_frame(fresh=True, cancel_event=cancel_event)
-        image = QImage.fromData(frame["raw_bytes"]) if frame.get("ok") else QImage()
+        snap = self._decode_frame_snapshot(frame["raw_bytes"], need_qimage=True, need_gray=True) if frame.get("ok") else {}
+        image = snap.get("qimage") if snap.get("ok") else None
         bounds, size = window.get("bounds") or {}, frame.get("logical_size")
-        if image.isNull() or not bounds or not size:
+        if image is None or image.isNull() or not bounds or not size:
             return [], None, None
         left, top = frame.get("monitor_pos") or (0, 0)
         sx, sy = image.width() / size[0], image.height() / size[1]
@@ -4476,15 +4618,18 @@ class DesktopBackendAdapter:
         crop = (x0, y0, min(image.width() - x0, int(bounds["width"] * sx)), min(image.height() - y0, int(bounds["height"] * sy)))
         if crop[2] < 8 or crop[3] < 8:
             return [], None, None
-        look = SimpleNamespace(window_id=window.get("window_id"), crop=crop, frame=gray(image), origin=(left, top), scale=(sx, sy),
+        look = SimpleNamespace(window_id=window.get("window_id"), crop=crop, frame=snap["gray"], origin=(left, top), scale=(sx, sy),
                                t=time.monotonic(), items=None)
 
         def read(part) -> list[dict] | None:
             a, b, c, d = part
-            data = QBuffer()
-            data.open(QIODevice.OpenModeFlag.WriteOnly)
-            image.copy(x0 + a, y0 + b, c - a, d - b).save(data, "PNG")
-            got = extract_text_from_png(bytes(data.data()), return_details=True)
+            if (x0 + a, y0 + b, c - a, d - b) == (0, 0, image.width(), image.height()) and frame["raw_bytes"].startswith(b"\x89PNG\r\n\x1a\n"):
+                got = extract_text_from_png(frame["raw_bytes"], return_details=True)
+            else:
+                data = QBuffer()
+                data.open(QIODevice.OpenModeFlag.WriteOnly)
+                image.copy(x0 + a, y0 + b, c - a, d - b).save(data, "PNG")
+                got = extract_text_from_png(bytes(data.data()), return_details=True)
             if not got.get("ok", True):
                 return None
             return [{**i, "box": [[px + a, py + b] for px, py in i["box"]]} for i in got.get("items") or [] if i.get("box")]
@@ -4532,27 +4677,30 @@ class DesktopBackendAdapter:
 
         aimed: (rectangle, reading) of a target found by its text. Without it the place is one the model read off the last
         picture or text it was given; when that part looks different now, it is told once and can look again."""
-        from PySide6.QtGui import QImage
-        from .screen_diff import gray, same_place
+        from .screen_diff import same_place
         rect, look = aimed or ([x - 48, y - 14, 96, 28], self._shown)
         with self._lock:
             raw = dict(self._last_raw_frame or {}) if aimed is None else {}
         if raw.get("raw_bytes") and raw.get("logical_size") and (look is None or raw["ts_mono"] > look.t):
-            shown = QImage.fromData(raw["raw_bytes"])
+            snap0 = self._decode_frame_snapshot(raw["raw_bytes"], need_qimage=True, need_gray=True)
             size = raw["logical_size"]
-            look = SimpleNamespace(frame=gray(shown), origin=raw.get("monitor_pos") or (0, 0), t=raw["ts_mono"],
-                                   scale=(shown.width() / size[0], shown.height() / size[1])) if not shown.isNull() else None
+            if snap0.get("ok") and snap0.get("size"):
+                w_px, h_px = snap0["size"]
+                look = SimpleNamespace(frame=snap0["gray"], origin=raw.get("monitor_pos") or (0, 0), t=raw["ts_mono"],
+                                       scale=(w_px / size[0], h_px / size[1]))
+            else:
+                look = None
         if look is None:
             return ""
         frame = self._acquire_authorized_raw_frame(fresh=True)
         if frame.get("outside_task"):
             return str(frame["error"])
-        image = QImage.fromData(frame["raw_bytes"]) if frame.get("ok") else QImage()
-        if image.isNull():
+        snap1 = self._decode_frame_snapshot(frame["raw_bytes"], need_gray=True) if frame.get("ok") else {}
+        if not snap1.get("ok") or snap1.get("gray") is None:
             return "Tıklamadan önce ekran okunamadı; tıklanmadı." if aimed else ""
         (left, top), (sx, sy) = look.origin, look.scale
         a, b = (rect[0] - left) * sx, (rect[1] - top) * sy
-        if same_place(look.frame, gray(image), int(a), int(b), int(a + rect[2] * sx), int(b + rect[3] * sy)):
+        if same_place(look.frame, snap1["gray"], int(a), int(b), int(a + rect[2] * sx), int(b + rect[3] * sy)):
             return ""
         if aimed is None:
             old_x, old_y, when = self._refused_point
@@ -5941,14 +6089,15 @@ class DesktopBackendAdapter:
 
     def _window_picture(self, app_id: str, window_id: int, cancel_event=None):
         """The window as it is on the shared screen now (PIL image), or None."""
-        import io
-        from PIL import Image
         try:
             frame = self._acquire_authorized_raw_frame(fresh=True, cancel_event=cancel_event)
             window = next(w for w in self.list_windows(limit=40, cancel_event=cancel_event).get("windows", [])
                           if w.get("window_id") == window_id)
             bounds, size = window["bounds"], frame["logical_size"]
-            image = Image.open(io.BytesIO(frame["raw_bytes"])).convert("RGB")
+            snap = self._decode_frame_snapshot(frame["raw_bytes"], need_pil=True)
+            if not snap.get("ok") or snap.get("pil_rgb") is None:
+                return None
+            image = snap["pil_rgb"]
             left, top = frame.get("monitor_pos") or (0, 0)
             sx, sy = image.width / size[0], image.height / size[1]
             x, y = (bounds["x"] - left) * sx, (bounds["y"] - top) * sy

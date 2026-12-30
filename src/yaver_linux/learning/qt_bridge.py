@@ -166,8 +166,7 @@ class LearningCenterBridge(QObject):
         self.guardian_profiler = guardian_profiler or GuardianBehaviorProfiler(store)
         self.proposals = proposals or ControlledProposalManager(store)
         self.researcher = researcher or AutonomousResearchService(store, proposals=self.proposals)
-        from .maintenance import LearningMaintenanceEngine
-        self.maintenance = LearningMaintenanceEngine(store)
+        self._maintenance = None
         self._preferences = preferences if preferences is not None else getattr(parent, "preferences", None)
         self._resource_guard = resource_guard or LearningResourceGuard()
         self._local_resource_prefs: dict[str, Any] = {
@@ -214,6 +213,19 @@ class LearningCenterBridge(QObject):
         self._observation_summary: dict[str, Any] = {}
         self._measurable_stats: dict[str, Any] = {}
         self._stale_lessons: list[dict[str, Any]] = []
+        self._settings = dict(st_init)
+        self._counts = self.store.summary_counts()
+        self._impact_metrics: dict[str, Any] = {}
+        self._episodes: list[dict[str, Any]] = []
+        self._recent_lessons: list[dict[str, Any]] = []
+        self._lessons: list[dict[str, Any]] = []
+        self._skills: list[dict[str, Any]] = []
+        self._desktop_profiles: list[dict[str, Any]] = []
+        self._guardian_profiles: list[dict[str, Any]] = []
+        self._proposals: list[dict[str, Any]] = []
+        self._research_runs: list[dict[str, Any]] = []
+        self._research_status: dict[str, Any] = {}
+        self._hydrated = False
         self._researchDone.connect(self._on_research_done, Qt.ConnectionType.QueuedConnection)
         self._researchProgressUpdated.connect(self._on_research_progress, Qt.ConnectionType.QueuedConnection)
 
@@ -222,8 +234,28 @@ class LearningCenterBridge(QObject):
         self._auto_resume_timer.setInterval(45_000)
         self._auto_resume_timer.timeout.connect(self._on_auto_resume_tick)
 
-        self._cache_refresh()
         self._sync_auto_resume_timer()
+        QTimer.singleShot(450, self, self._deferred_hydrate)
+
+    @property
+    def maintenance(self):
+        if self._maintenance is None:
+            from .maintenance import LearningMaintenanceEngine
+            self._maintenance = LearningMaintenanceEngine(self.store)
+        return self._maintenance
+
+    @maintenance.setter
+    def maintenance(self, value) -> None:
+        self._maintenance = value
+
+    def _ensure_hydrated(self) -> None:
+        if not self._hydrated and not self._closed:
+            self._cache_refresh()
+
+    def _deferred_hydrate(self) -> None:
+        if not self._closed and not self._hydrated:
+            self._cache_refresh()
+            self.changed.emit()
 
     def close(self) -> None:
         self._closed = True
@@ -330,6 +362,7 @@ class LearningCenterBridge(QObject):
         return self._resource_guard.evaluate(prefs)
 
     def _cache_refresh(self) -> None:
+        self._hydrated = True
         self._settings = self.store.get_settings()
         self._counts = self.store.summary_counts()
         self._impact_metrics = self.store.compute_impact_metrics()
@@ -689,50 +722,62 @@ class LearningCenterBridge(QObject):
 
     @Property("QVariantMap", notify=changed)
     def impactMetrics(self) -> dict[str, Any]:
+        self._ensure_hydrated()
         return dict(self._impact_metrics)
 
     @Property("QVariantMap", notify=changed)
     def measurableStats(self) -> dict[str, Any]:
+        self._ensure_hydrated()
         return dict(self._measurable_stats)
 
     @Property("QVariantList", notify=changed)
     def staleLessons(self) -> list[dict[str, Any]]:
+        self._ensure_hydrated()
         return list(self._stale_lessons)
 
     @Property("QVariantList", notify=changed)
     def comparisonRows(self) -> list[dict[str, Any]]:
+        self._ensure_hydrated()
         return list(self._measurable_stats.get("comparisons") or [])
 
     @Property("QVariantList", notify=changed)
     def episodes(self) -> list[dict[str, Any]]:
+        self._ensure_hydrated()
         return list(self._episodes)
 
     @Property("QVariantList", notify=changed)
     def recentLessons(self) -> list[dict[str, Any]]:
+        self._ensure_hydrated()
         return list(self._recent_lessons)
 
     @Property("QVariantList", notify=changed)
     def lessons(self) -> list[dict[str, Any]]:
+        self._ensure_hydrated()
         return list(self._lessons)
 
     @Property("QVariantList", notify=changed)
     def skillsList(self) -> list[dict[str, Any]]:
+        self._ensure_hydrated()
         return list(self._skills)
 
     @Property("QVariantList", notify=changed)
     def bundledSkillsList(self) -> list[dict[str, Any]]:
+        self._ensure_hydrated()
         return list(self._bundled_skills)
 
     @Property("QVariantList", notify=changed)
     def learnedSkillsList(self) -> list[dict[str, Any]]:
+        self._ensure_hydrated()
         return list(self._learned_skills)
 
     @Property("QVariantList", notify=changed)
     def skillCategories(self) -> list[dict[str, Any]]:
+        self._ensure_hydrated()
         return list(self._skill_categories)
 
     @Property("QVariantMap", notify=changed)
     def environmentSummary(self) -> dict[str, Any]:
+        self._ensure_hydrated()
         return dict(self._env_summary)
 
     @Property(str, notify=changed)
@@ -745,30 +790,37 @@ class LearningCenterBridge(QObject):
 
     @Property("QVariantList", notify=changed)
     def desktopProfiles(self) -> list[dict[str, Any]]:
+        self._ensure_hydrated()
         return list(self._desktop_profiles)
 
     @Property("QVariantList", notify=changed)
     def guardianProfiles(self) -> list[dict[str, Any]]:
+        self._ensure_hydrated()
         return list(self._guardian_profiles)
 
     @Property("QVariantList", notify=changed)
     def proposalsList(self) -> list[dict[str, Any]]:
+        self._ensure_hydrated()
         return list(self._proposals)
 
     @Property("QVariantList", notify=changed)
     def researchRuns(self) -> list[dict[str, Any]]:
+        self._ensure_hydrated()
         return list(self._research_runs)
 
     @Property("QVariantList", notify=changed)
     def researchGuardEvents(self) -> list[dict[str, Any]]:
+        self._ensure_hydrated()
         return list(self._research_guard_events)
 
     @Property("QVariantMap", notify=changed)
     def researchStatus(self) -> dict[str, Any]:
+        self._ensure_hydrated()
         return dict(self._research_status)
 
     @Property("QVariantMap", notify=changed)
     def observationSummary(self) -> dict[str, Any]:
+        self._ensure_hydrated()
         return dict(self._observation_summary)
 
     @Property("QVariantMap", notify=researchProgressChanged)
@@ -793,36 +845,44 @@ class LearningCenterBridge(QObject):
 
     @Property(str, notify=changed)
     def learningState(self) -> str:
+        self._ensure_hydrated()
         return str(self._learning_runtime.get("state") or "active")
 
     @Property(str, notify=changed)
     def learningStateLabelTr(self) -> str:
+        self._ensure_hydrated()
         return str(self._learning_runtime.get("state_label_tr") or "Etkin")
 
     @Property(str, notify=changed)
     def learningPauseReasonTr(self) -> str:
+        self._ensure_hydrated()
         return str(self._learning_runtime.get("pause_reason_tr") or "")
 
     @Property(bool, notify=changed)
     def learningAutoEnabled(self) -> bool:
+        self._ensure_hydrated()
         return bool(self._learning_resource_prefs.get("learningAutoEnabled", True))
 
     @Property(bool, notify=changed)
     def learningManualPaused(self) -> bool:
+        self._ensure_hydrated()
         return bool(self._learning_resource_prefs.get("learningManualPaused", False))
 
     @Property("QVariantMap", notify=changed)
     def learningResourcePrefs(self) -> dict[str, Any]:
+        self._ensure_hydrated()
         prefs = dict(self._learning_resource_prefs)
         prefs.update({ui: prefs[pref] for ui, pref in _UI_TO_PREF_KEY.items() if pref in prefs})
         return prefs
 
     @Property("QVariantMap", notify=changed)
     def learningTrendSummary(self) -> dict[str, Any]:
+        self._ensure_hydrated()
         return dict(self._learning_trend_summary)
 
     @Property("QVariantList", notify=changed)
     def skillsByCategory(self) -> list[dict[str, Any]]:
+        self._ensure_hydrated()
         return list(self._skills_by_category)
 
     # ---- Auto-Resume & Research Runner ----
@@ -1438,6 +1498,7 @@ class LearningCenterBridge(QObject):
 
     @Property("QVariantMap", notify=changed)
     def maintenanceSummary(self) -> dict:
+        self._ensure_hydrated()
         return dict(self._maintenance_summary)
 
     @Slot()

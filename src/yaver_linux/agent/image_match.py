@@ -33,27 +33,41 @@ def _edges(grey: np.ndarray) -> np.ndarray:
     return np.minimum(out, 48.0)
 
 
+def _smooth_fft_len(n: int) -> int:
+    """Smallest 2/3/5-smooth integer >= n so numpy rfft2/irfft2 avoids slow prime transforms."""
+    cur = max(16, int(n))
+    while True:
+        x = cur
+        for p in (2, 3, 5):
+            while x % p == 0:
+                x //= p
+        if x == 1:
+            return cur
+        cur += 1
+
+
 class _Area:
     def __init__(self, grey: np.ndarray):
         self.h, self.w = grey.shape
-        pixels = (grey - grey.mean()).astype(np.float64)
-        self.shape = (2 * self.h, 2 * self.w)
-        self.spectrum = np.fft.rfft2(pixels, self.shape)
-        self.sums = np.pad(pixels, ((1, 0), (1, 0))).cumsum(0).cumsum(1)
-        self.squares = np.pad(pixels ** 2, ((1, 0), (1, 0))).cumsum(0).cumsum(1)
+        pixels32 = (grey - grey.mean()).astype(np.float32)
+        pixels64 = pixels32.astype(np.float64)
+        self.shape = (_smooth_fft_len(2 * self.h), _smooth_fft_len(2 * self.w))
+        self.spectrum = np.fft.rfft2(pixels32, self.shape)
+        self.sums = np.pad(pixels64, ((1, 0), (1, 0))).cumsum(0).cumsum(1)
+        self.squares = np.pad(pixels64 ** 2, ((1, 0), (1, 0))).cumsum(0).cumsum(1)
 
     def best(self, part: np.ndarray) -> tuple[float, int, int]:
         """Highest correlation of `part` in this area, and where."""
         th, tw = part.shape
         if th > self.h or tw > self.w or part.std() < 2:
             return 0.0, 0, 0  # too large, or a plain area that would match anything
-        part = part - part.mean()
-        found = np.fft.irfft2(self.spectrum * np.conj(np.fft.rfft2(part, self.shape)), self.shape)
+        part32 = (part - part.mean()).astype(np.float32, copy=False)
+        found = np.fft.irfft2(self.spectrum * np.conj(np.fft.rfft2(part32, self.shape)), self.shape)
         found = found[: self.h - th + 1, : self.w - tw + 1]
 
         def box(t):
             return t[th:, tw:] - t[:-th, tw:] - t[th:, :-tw] + t[:-th, :-tw]
-        spread = np.sqrt(np.maximum(box(self.squares) - box(self.sums) ** 2 / (th * tw), th * tw * 1.0) * float((part ** 2).sum()))
+        spread = np.sqrt(np.maximum(box(self.squares) - box(self.sums) ** 2 / (th * tw), th * tw * 1.0) * float((part32.astype(np.float64) ** 2).sum()))
         score = found / spread
         y, x = np.unravel_index(int(score.argmax()), score.shape)
         return float(score[y, x]), int(x), int(y)
@@ -73,7 +87,7 @@ def visible_in(picture, screenshot) -> bool:
             for top, bottom in ((0, h), (0, h // 2), (h - h // 2, h)) if h >= 48 else ((0, h),):
                 score, x, y = area.best(small[top:bottom])
                 places.append((score, width, x, y, top / h, bottom / h))
-        width *= 1.07
+        width *= 1.11
     tried: list[tuple[float, float, float]] = []
     for score, width, x, y, top, bottom in sorted(places, reverse=True):
         spot = (width, x, y)

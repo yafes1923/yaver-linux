@@ -114,10 +114,21 @@ class SkillCompiler:
         self.store = store
         self.skills_root = Path(skills_root or (store.learning_dir / "skills"))
         self.skills_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.bundled = bundled or BundledSkillLibrary(
-            env_profile=env_profile,
-            guard=store.guard,
-        )
+        self._bundled = bundled
+        self._env_profile = env_profile
+
+    @property
+    def bundled(self) -> BundledSkillLibrary:
+        if self._bundled is None:
+            self._bundled = BundledSkillLibrary(
+                env_profile=self._env_profile,
+                guard=self.store.guard,
+            )
+        return self._bundled
+
+    @bundled.setter
+    def bundled(self, value: BundledSkillLibrary) -> None:
+        self._bundled = value
 
     def _skill_file(self, slug: str) -> Path:
         return self.skills_root / slug / "SKILL.md"

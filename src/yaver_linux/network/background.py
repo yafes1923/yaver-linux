@@ -87,7 +87,15 @@ class BackgroundResearch(QObject):
         # The first frame and model/session startup do not wait for data collection.
         self._schedule(500 if self.enabled else None)
         if not self.enabled and self.path.is_file():
-            self._submit(status_only=True)
+            try:
+                from .research_cache import ResearchCache
+                cached_state = ResearchCache(self.path).get('state', 'refresh')[0]
+                if isinstance(cached_state, dict):
+                    self._finished(dict(cached_state, status_only=True))
+                else:
+                    self._status = 'Otomatik güncelleme kapalı.'
+            except Exception:
+                self._submit(status_only=True)
 
     def _schedule(self, delay=None):
         self.timer.stop()

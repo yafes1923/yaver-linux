@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import ctypes
 import math
-import numpy as np
 from PySide6.QtCore import Property, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtQuick import (
@@ -19,10 +18,34 @@ from PySide6.QtQuick import (
     QSGVertexColorMaterial,
 )
 
-_VERTEX_DTYPE = np.dtype(
-    [("x", "<f4"), ("y", "<f4"), ("r", "u1"), ("g", "u1"), ("b", "u1"), ("a", "u1")],
-    align=False,
-)
+_VERTEX_DTYPE_CACHE = None
+_HEAD_MESH_CACHE = None
+
+
+def _ensure_vertex_dtype():
+    global _VERTEX_DTYPE_CACHE
+    if _VERTEX_DTYPE_CACHE is None:
+        import numpy as np
+        _VERTEX_DTYPE_CACHE = np.dtype(
+            [("x", "<f4"), ("y", "<f4"), ("r", "u1"), ("g", "u1"), ("b", "u1"), ("a", "u1")],
+            align=False,
+        )
+    return _VERTEX_DTYPE_CACHE
+
+
+def _ensure_head_mesh():
+    global _HEAD_MESH_CACHE
+    if _HEAD_MESH_CACHE is None:
+        _HEAD_MESH_CACHE = _build_holographic_head_geometry()
+    return _HEAD_MESH_CACHE
+
+
+def __getattr__(name: str):
+    if name == "_HEAD_MESH":
+        return _ensure_head_mesh()
+    if name == "_VERTEX_DTYPE":
+        return _ensure_vertex_dtype()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 _HEAD_CY = 0.06    # kafa merkezinin dikey konumu (çene -0.80, tepe 0.92)
@@ -34,12 +57,14 @@ _EYE_Y = 0.075
 _MOUTH_Y = -0.435
 
 
-def _g(x: np.ndarray, s: float) -> np.ndarray:
+def _g(x, s: float):
+    import numpy as np
     return np.exp(-(x / s) ** 2)
 
 
-def _head_section(y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _head_section(y):
     """Yükseklik başına (yarı genişlik, yarı derinlik) — oval kafatası, köşeli çene."""
+    import numpy as np
     s = np.clip((y - _HEAD_CY) / _HEAD_B, -0.999, 0.999)
     upper = np.sqrt(1.0 - s * s)
     lower = (1.0 - np.abs(s) ** 2.8) ** (1.0 / 2.8)  # süperelips: düz, güçlü çene
@@ -51,8 +76,9 @@ def _head_section(y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return _HEAD_A * base * temple * cheek * jaw, _HEAD_C * base
 
 
-def _face_relief(x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _face_relief(x, y):
     """Ön yüz kabartması (z ofseti) ve detay parlaklığı."""
+    import numpy as np
     ax = np.abs(x)
     brow = 0.050 * _g(y - 0.205, 0.06) * _g(ax - 0.20, 0.20)
     socket = -0.105 * _g(ax - _EYE_X, 0.105) * _g(y - _EYE_Y, 0.068)
@@ -77,7 +103,8 @@ def _face_relief(x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return z, np.clip(detail, 0.0, 1.0)
 
 
-def _surface(theta: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _surface(theta, y):
+    import numpy as np
     a, c = _head_section(y)
     x = a * np.sin(theta)
     z = c * np.cos(theta)
@@ -87,8 +114,9 @@ def _surface(theta: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray, 
     return np.stack([x, y, z], axis=1), detail * front, front
 
 
-def _build_holographic_head_geometry() -> dict[str, np.ndarray]:
+def _build_holographic_head_geometry():
     """Referans oranlarında belirlenimci 3B baş/boyun parçacık bulutu, ince bağlantılar ve aura."""
+    import numpy as np
     rng = np.random.default_rng(20261214)
     chunks: list[np.ndarray] = []
     brights: list[np.ndarray] = []
@@ -262,9 +290,6 @@ def _build_holographic_head_geometry() -> dict[str, np.ndarray]:
     }
 
 
-_HEAD_MESH = _build_holographic_head_geometry()
-
-
 class HolographicFaceItem(QQuickItem):
     """GPU SceneGraph 3D holographic particle & constellation face for YaverPage."""
 
@@ -272,6 +297,9 @@ class HolographicFaceItem(QQuickItem):
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
+        import numpy as np
+        head_mesh = _ensure_head_mesh()
+        vtype = _ensure_vertex_dtype()
         self.setFlag(QQuickItem.Flag.ItemHasContents, True)
         self._time = 0.0
         self._energy = 0.0
@@ -283,18 +311,18 @@ class HolographicFaceItem(QQuickItem):
         self._c2 = QColor("#38bdf8")
 
         # Pre-allocate reusable NumPy vertex buffers (zero per-frame heap churn)
-        self._n_verts = len(_HEAD_MESH["verts"])
-        self._n_edges = len(_HEAD_MESH["edges"])
-        self._n_amb = len(_HEAD_MESH["amb_ang"])
+        self._n_verts = len(head_mesh["verts"])
+        self._n_edges = len(head_mesh["edges"])
+        self._n_amb = len(head_mesh["amb_ang"])
 
-        self._line_buf = np.zeros(self._n_edges * 2, dtype=_VERTEX_DTYPE)
+        self._line_buf = np.zeros(self._n_edges * 2, dtype=vtype)
         # Each particle = 2 layered diamonds (outer soft halo + crisp core) = 4 triangles = 12 verts
         self._n_total_pts = self._n_verts + self._n_amb
-        self._pt_buf = np.zeros(self._n_total_pts * 12, dtype=_VERTEX_DTYPE)
+        self._pt_buf = np.zeros(self._n_total_pts * 12, dtype=vtype)
         # Backdrop + 2 glowing 3-layer eyes + speech mouth glow = radial fans
         self._fan_seg = 24
         # 1 head backdrop + 2*(3 eye layers) + 1 mouth glow = 8 fans * 24 triangles * 3 verts
-        self._glow_buf = np.zeros(8 * self._fan_seg * 3, dtype=_VERTEX_DTYPE)
+        self._glow_buf = np.zeros(8 * self._fan_seg * 3, dtype=vtype)
         self._fan_angles = np.linspace(0.0, 2.0 * math.pi, self._fan_seg + 1, dtype=np.float32)
         self._fan_cos = np.cos(self._fan_angles)
         self._fan_sin = np.sin(self._fan_angles)
@@ -434,6 +462,8 @@ class HolographicFaceItem(QQuickItem):
         return end
 
     def _compute_frame(self, w: float, h: float) -> None:
+        import numpy as np
+        head_mesh = _ensure_head_mesh()
         t = self._time
         en = self._energy
         spk = self._speaking
@@ -467,8 +497,8 @@ class HolographicFaceItem(QQuickItem):
         rot_m = (rz_m @ rx_m @ ry_m).T  # transpose for row-vector matmul
 
         # Copy base head vertices & apply real speech-synced jaw/lip articulation
-        verts = _HEAD_MESH["verts"].copy()
-        jaw_w = _HEAD_MESH["jaw"]
+        verts = head_mesh["verts"].copy()
+        jaw_w = head_mesh["jaw"]
         # Ağız/çene yalnız konuşurken gerçek çıkış ses düzeyiyle açılır (dinlerken kullanıcının sesiyle oynamaz)
         mouth_open = en * 0.085 * spk
         if mouth_open > 0.001:
@@ -509,7 +539,7 @@ class HolographicFaceItem(QQuickItem):
             pulse = 0.88 + 0.12 * np.sin(rot_v[:, 1] * 3.2 - t * 0.6)
 
         # --- 1) Constellation wireframe edges (DrawLines) ---
-        edges = _HEAD_MESH["edges"]
+        edges = head_mesh["edges"]
         e0 = edges[:, 0]
         e1 = edges[:, 1]
         self._line_buf["x"][0::2] = sx[e0]
@@ -518,7 +548,7 @@ class HolographicFaceItem(QQuickItem):
         self._line_buf["y"][1::2] = sy_px[e1]
 
         e_depth = 0.5 * (depth_vis[e0] + depth_vis[e1])
-        e_br = 0.5 * (_HEAD_MESH["bright"][e0] + _HEAD_MESH["bright"][e1])
+        e_br = 0.5 * (head_mesh["bright"][e0] + head_mesh["bright"][e1])
         e_pulse = 0.5 * (pulse[e0] + pulse[e1])
         e_alpha = np.clip((0.05 + 0.34 * e_depth * e_br * e_pulse) * calm * 255.0, 3.0, 170.0)
         e_mix = np.clip(e_depth * 0.65 + 0.20 * spk, 0.0, 1.0)
@@ -535,27 +565,27 @@ class HolographicFaceItem(QQuickItem):
             self._line_buf["a"][off::2] = e_alpha.astype(np.uint8)
 
         # --- 2) Head mesh particles + ambient aura particles (DrawTriangles, 2-layer glow diamonds) ---
-        amb_ang = _HEAD_MESH["amb_ang"] + t * _HEAD_MESH["amb_spd"] * (1.0 + 0.3 * bsy) * (1.0 - 0.6 * mut)
-        amb_x = np.cos(amb_ang) * _HEAD_MESH["amb_r"]
-        amb_z = np.sin(amb_ang) * _HEAD_MESH["amb_r"] * 0.85
-        amb_y = _HEAD_MESH["amb_y"] + 0.03 * np.sin(t * 0.35 + _HEAD_MESH["amb_phase"])
+        amb_ang = head_mesh["amb_ang"] + t * head_mesh["amb_spd"] * (1.0 + 0.3 * bsy) * (1.0 - 0.6 * mut)
+        amb_x = np.cos(amb_ang) * head_mesh["amb_r"]
+        amb_z = np.sin(amb_ang) * head_mesh["amb_r"] * 0.85
+        amb_y = head_mesh["amb_y"] + 0.03 * np.sin(t * 0.35 + head_mesh["amb_phase"])
         amb_persp = cam_d / np.maximum(0.9, cam_d - amb_z)
         amb_sx = cx + amb_x * scale * amb_persp
         amb_sy = cy_px - amb_y * scale * amb_persp
-        amb_twinkle = 0.25 + 0.50 * (0.5 + 0.5 * np.sin(t * 0.8 + _HEAD_MESH["amb_phase"]))
+        amb_twinkle = 0.25 + 0.50 * (0.5 + 0.5 * np.sin(t * 0.8 + head_mesh["amb_phase"]))
         amb_depth = np.clip((amb_z + 1.4) / 2.8, 0.15, 0.95) * amb_twinkle
 
         all_sx = np.concatenate([sx, amb_sx])
         all_sy = np.concatenate([sy_px, amb_sy])
-        mesh_rad = (0.85 + 1.05 * _HEAD_MESH["bright"] * z_norm) * (scale / 220.0) * (1.0 + 0.10 * en * spk)
-        amb_rad = _HEAD_MESH["amb_size"] * (scale / 220.0)
+        mesh_rad = (0.85 + 1.05 * head_mesh["bright"] * z_norm) * (scale / 220.0) * (1.0 + 0.10 * en * spk)
+        amb_rad = head_mesh["amb_size"] * (scale / 220.0)
         all_rad = np.concatenate([mesh_rad, amb_rad])
 
-        mesh_alpha = np.clip((0.28 + 0.90 * depth_vis * _HEAD_MESH["bright"] * pulse) * calm * 255.0, 14.0, 255.0)
+        mesh_alpha = np.clip((0.28 + 0.90 * depth_vis * head_mesh["bright"] * pulse) * calm * 255.0, 14.0, 255.0)
         amb_alpha = np.clip(amb_depth * 185.0 * calm, 10.0, 210.0)
         all_alpha = np.concatenate([mesh_alpha, amb_alpha])
 
-        mesh_hot_mix = np.clip(z_norm * _HEAD_MESH["bright"] * (0.68 + 0.32 * spk), 0.0, 1.0)
+        mesh_hot_mix = np.clip(z_norm * head_mesh["bright"] * (0.68 + 0.32 * spk), 0.0, 1.0)
         amb_hot_mix = np.full(self._n_amb, 0.55, dtype=np.float32)
         all_mix = np.concatenate([mesh_hot_mix, amb_hot_mix])
 
@@ -732,13 +762,14 @@ class HolographicFaceItem(QQuickItem):
             root = old_node
             glow_node, line_node, pt_node = self._sg_children
 
+        vtype = _ensure_vertex_dtype()
         for node, arr in (
             (glow_node, self._glow_buf),
             (line_node, self._line_buf),
             (pt_node, self._pt_buf),
         ):
             geom = node.geometry()
-            if geom is not None and geom.sizeOfVertex() == _VERTEX_DTYPE.itemsize and geom.vertexCount() == len(arr):
+            if geom is not None and geom.sizeOfVertex() == vtype.itemsize and geom.vertexCount() == len(arr):
                 ctypes.memmove(int(geom.vertexData()), arr.ctypes.data, arr.nbytes)
                 node.markDirty(QSGNode.DirtyStateBit.DirtyGeometry)
 

@@ -1,3 +1,5 @@
+from collections import OrderedDict
+import copy
 import http.client
 import ipaddress
 import json
@@ -23,7 +25,7 @@ ALLOWED_HOSTS = frozenset({
     'api.gold-api.com',
 })
 USER_AGENT = 'YaverLinux/0.4 (https://github.com/yaver-linux/yaver-linux)'
-_CACHE = {}
+_CACHE: OrderedDict[tuple[str, str, str], tuple[float, object]] = OrderedDict()
 _CACHE_LOCK = threading.Lock()
 _LAST_META = threading.local()
 
@@ -53,20 +55,59 @@ class PinnedHTTPS(http.client.HTTPSConnection):
         addresses = socket.getaddrinfo(self.host, 443, type=socket.SOCK_STREAM)
         if not addresses:
             raise ValueError('Sağlayıcı adresi güvenli bir genel ağ adresine çözümlenmedi.')
+        valid_ips: list[str] = []
         for item in addresses:
-            ip_obj, _ = parse_ip_any_form(item[4][0])
+            ip_str = item[4][0]
+            ip_obj, _ = parse_ip_any_form(ip_str)
             if ip_obj is None or is_blocked_non_global_ip(ip_obj):
                 raise ValueError('Sağlayıcı adresi güvenli bir genel ağ adresine çözümlenmedi.')
-        # Pin the validated IP, but verify TLS against the original provider name.
-        self.sock = socket.create_connection((addresses[0][4][0], 443), timeout=self.timeout)
-        self.sock = self._context.wrap_socket(self.sock, server_hostname=self.host)
+            if ip_str not in valid_ips:
+                valid_ips.append(ip_str)
+        # Pin validated IP(s), trying sequentially on connect/TLS OSError while verifying TLS hostname.
+        last_exc: OSError | None = None
+        for ip_str in valid_ips:
+            raw_sock = None
+            try:
+                raw_sock = socket.create_connection((ip_str, 443), timeout=self.timeout)
+                self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+                return
+            except OSError as exc:
+                last_exc = exc
+                if raw_sock is not None:
+                    try:
+                        raw_sock.close()
+                    except OSError:
+                        pass
+                self.sock = None
+        assert last_exc is not None
+        raise last_exc
 
 
-def get_json_with_headers(host, path, params, extra_headers=None):
+def _remaining_timeout(timeout_s: float, deadline: float | None) -> float:
+    base = max(0.5, float(timeout_s or 8.0))
+    if deadline is None:
+        return base
+    rem = float(deadline) - time.monotonic()
+    if rem <= 0:
+        raise TimeoutError('Ağ isteği süre sınırını aştı.')
+    return min(base, rem)
+
+
+def _apply_deadline(connection, timeout_s: float, deadline: float | None) -> None:
+    if deadline is None:
+        return
+    rem = _remaining_timeout(timeout_s, deadline)
+    sock = getattr(connection, 'sock', None)
+    if sock is not None and hasattr(sock, 'settimeout'):
+        sock.settimeout(rem)
+
+
+def get_json_with_headers(host, path, params, extra_headers=None, *, timeout_s: float = 8.0, deadline: float | None = None):
     """Fetch JSON over SSRF-pinned HTTPS with conditional-request support (If-Modified-Since / 304)."""
     if host not in ALLOWED_HOSTS or not path.startswith('/') or path.startswith('//'):
         raise ValueError('İzin verilmeyen ağ hedefi.')
-    connection = PinnedHTTPS(host, timeout=8, context=ssl.create_default_context())
+    eff_timeout = _remaining_timeout(timeout_s, deadline)
+    connection = PinnedHTTPS(host, timeout=eff_timeout, context=ssl.create_default_context())
     try:
         query = urlencode(params)
         headers = {'User-Agent': USER_AGENT, 'Accept': 'application/json'}
@@ -74,8 +115,11 @@ def get_json_with_headers(host, path, params, extra_headers=None):
             for k, v in extra_headers.items():
                 if v:
                     headers[str(k)] = str(v)
+        _apply_deadline(connection, timeout_s, deadline)
         connection.request('GET', path + (('?' + query) if query else ''), headers=headers)
+        _apply_deadline(connection, timeout_s, deadline)
         response = connection.getresponse()
+        _apply_deadline(connection, timeout_s, deadline)
         resp_headers = {k.lower(): v for k, v in response.getheaders()}
         if response.status == 304:
             response.read(1024)
@@ -90,7 +134,7 @@ def get_json_with_headers(host, path, params, extra_headers=None):
         connection.close()
 
 
-def get_json(host, path, params):
+def get_json(host, path, params, *, timeout_s: float = 8.0, deadline: float | None = None):
     if host not in ALLOWED_HOSTS or not path.startswith('/') or path.startswith('//'):
         raise ValueError('İzin verilmeyen ağ hedefi.')
     cache_key = (host, path, urlencode(params))
@@ -101,16 +145,17 @@ def get_json(host, path, params):
         with _CACHE_LOCK:
             cached = _CACHE.get(cache_key)
             if cached and now - cached[0] < ttl:
+                _CACHE.move_to_end(cache_key)
                 _LAST_META.value = {'cached': True, 'cache_age_seconds': round(now - cached[0], 2)}
-                return json.loads(json.dumps(cached[1]))
+                return copy.deepcopy(cached[1])
             _CACHE.pop(cache_key, None)
-    _, data, _ = get_json_with_headers(host, path, params)
+    _, data, _ = get_json_with_headers(host, path, params, timeout_s=timeout_s, deadline=deadline)
     if ttl:
         with _CACHE_LOCK:
-            _CACHE[cache_key] = (time.monotonic(), data)
-            if len(_CACHE) > 256:
-                oldest = min(_CACHE, key=lambda key: _CACHE[key][0])
-                _CACHE.pop(oldest, None)
+            _CACHE[cache_key] = (time.monotonic(), copy.deepcopy(data))
+            _CACHE.move_to_end(cache_key)
+            while len(_CACHE) > 256:
+                _CACHE.popitem(last=False)
     return data
 
 

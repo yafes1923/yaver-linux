@@ -159,7 +159,8 @@ def classify_local_capability(
 
     # A message that leans on earlier turns ("aynı PDF'e ekle", "onu da kur", "peki ya diğerleri")
     # is the model's: no deterministic rule can resolve what it refers to.
-    if analyze_request(raw).follow_up:
+    shape = analyze_request(raw)
+    if shape.follow_up:
         return None
     # A multi-sentence task or one naming files/paths is read by the model when one is connected.
     if provider_connected and _is_compound_request(raw):
@@ -206,7 +207,7 @@ def classify_local_capability(
     # Guard against hijacking AI-reasoning / web-research / mutating requests, including
     # conditional ("kurulursa"), negated ("kurma"), planned ("kurmayı düşünüyorum") and polite
     # ("kurar mısın") action requests: the model can preview without acting.
-    if _AI_ONLY_VERBS.search(q) or analyze_request(raw).shaped_action:
+    if _AI_ONLY_VERBS.search(q) or shape.shaped_action:
         return None
 
     # Single installed-or-not question about one named app/package ("htop kurulu mu?").
