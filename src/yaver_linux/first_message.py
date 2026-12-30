@@ -13,7 +13,7 @@ import time
 MODULES = (
     "command_text", "local_router", "local_system", "local_answers", "path_intent", "request_shape", "memory_policy",
     "agent.continuation", "agent.local_fast_path", "agent.tab_ownership", "learning.local_skill_router",
-    "network.ready_agenda", "network.latest_lookup", "motor.pilot",
+    "network.ready_agenda", "network.latest_lookup",
 )
 SAMPLE = "Bilgisayarımın durumunu özetle ve bugünkü hava nasıl söyle"
 

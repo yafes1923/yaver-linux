@@ -368,7 +368,7 @@ def _read_local_memory_pressure() -> dict[str, Any]:
                     "sreclaimable_mib": mp.get("sreclaimable_mib"),
                     "psi_mem_some_avg10": psi_avg10,
                     "memory_pressure": bool(
-                        (isinstance(mem_avail_mib, (int, float)) and float(mem_avail_mib) < _RAM_LOW_ATTN_MIB)
+                        (isinstance(mem_avail_mib, (int, float)) and float(mem_avail_mib) < low_memory_mib(mp.get("mem_total_mib")))
                         or (isinstance(psi_avg10, (int, float)) and float(psi_avg10) >= _PSI_ATTN_AVG10)
                     ),
                 }

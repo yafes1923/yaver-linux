@@ -64,8 +64,6 @@ RECORDS: dict[str, tuple[str, str]] = {
     "learned_lessons": (BOUND, "cleaned by learning upkeep"),
     "learned_lessons_fts_word": (BOUND, "with its lesson"),
     "learned_lessons_fts_tri": (BOUND, "with its lesson"),
-    "motor_chains": (BOUND, "400"),
-    "motor_chain_worth": (BOUND, "400"),
     "deleted_tombstones": (BOUND, "by age"),
     "learned_skills": (OWNER, "until the owner deletes the skill"),
     "desktop_method_profiles": (BOUND, "cleaned by learning upkeep"),

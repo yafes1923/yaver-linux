@@ -46,14 +46,6 @@ class UserStop(unittest.TestCase):
             self.assertEqual(session.control_revoked, revoked, answer)
             self.assertFalse(session.active or session.pending)
 
-    def test_work_on_the_screen_reaches_the_new_engine_before_anything_is_shared(self):
-        def begins(text, engine="v2", mode=Mode.ROOT):
-            return Controller._motor_begins(SimpleNamespace(_mode=mode, _agent=SimpleNamespace(control_engine=lambda: engine)), text)
-        self.assertTrue(begins("Öndeki forumda Python bölümünü aç"))
-        self.assertFalse(begins("Python nedir, kısaca anlat"))
-        self.assertFalse(begins("Öndeki forumda Python bölümünü aç", engine="v1"))
-        self.assertFalse(begins("Öndeki forumda Python bölümünü aç", mode=Mode.ADVICE))
-
 
 if __name__ == "__main__":
     unittest.main()
