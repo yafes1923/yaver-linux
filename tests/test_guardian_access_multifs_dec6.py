@@ -4,6 +4,7 @@ The monitor must open one fanotify group per filesystem and read all of them."""
 from __future__ import annotations
 
 import errno
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -26,7 +27,7 @@ class FakeLib:
         return self.next_fd
 
     def fanotify_mark(self, fan, flags, mask, dirfd, path):
-        path = path.decode()
+        path = os.path.realpath(path.decode())
         dev = self.devs[str(Path(path).parent) if Path(path).is_file() else path]
         if self.group_dev.setdefault(fan, dev) != dev:
             gm.ctypes.set_errno(errno.EXDEV)
@@ -45,8 +46,8 @@ class MultiFilesystemTests(unittest.TestCase):
                 {"path": a, "category": "password_store", "label": "kwallet", "names": None},
                 {"path": str(Path(b) / "shadow"), "category": "system_secrets", "label": "system", "names": None}]}
             m = gm.AccessMonitor(cfg, lib=lib)
-            with mock.patch.object(gm, "dir_handle_key", side_effect=lambda _l, p: p.encode()), \
-                    mock.patch.object(gm, "filesystem_key", side_effect=lambda p: devs[p]), \
+            with mock.patch.object(gm, "dir_handle_key", side_effect=lambda _l, p: os.path.realpath(p).encode()), \
+                    mock.patch.object(gm, "filesystem_key", side_effect=lambda p: devs[os.path.realpath(p)]), \
                     mock.patch.object(gm.AccessMonitor, "_open_socket", lambda self: None):
                 m.start()
             self.assertEqual(m.skipped, [])
