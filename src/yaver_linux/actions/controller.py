@@ -411,6 +411,7 @@ class ActionService(QObject):
   self._package_suggestion={}
   self.window_control=WindowControl()
   self.registry=registry or DesktopRegistry();self.launcher=launcher or launch;self.presence=presence or foreground_session
+  self.ban_check=None
   self.gate=Approvals();self.plan=None;self._mode=Mode.ADVICE;self._busy=False;self._desktop=False;self._auto_open=True;self._launching=False
   self._request_source='';self._tainted=False
   self.central_check=None  # merkezi yetki motoru: (işlem, parametreler) -> onaysız yapılabilir mi
@@ -547,11 +548,20 @@ class ActionService(QObject):
   elif not self._auto_open:
    self._desktop=False
   self.changed.emit()
+ def _check_ban(self,action,params,*,only_hard=False):
+  if callable(self.ban_check):
+   return self.ban_check(action,params or {},only_hard=only_hard)
+  return ('','')
  def try_auto_open(self):
   from .catalog import SAFE_AUTO_OPEN_ACTIONS
   if getattr(self,'_review_required',False):return False  # "Plan oluştur" asks for the plan, not for the action
   if not (self.autoOpenAllowed and self._mode!=Mode.ADVICE and self.canExecute and
           self.plan.action in SAFE_AUTO_OPEN_ACTIONS and self.presence()):return False
+  ban_kind,ban_why=self._check_ban(self.plan.action,self.plan.params)
+  if ban_kind:
+   if ban_kind=='hard':
+    self.plan=None;self._status=ban_why;self.changed.emit()
+   return False
   # Merkezi yetki motoru onay isterse plan, kullanıcının işlem kartındaki kararını bekler.
   if self.central_check is not None and not self.central_check(self.plan.action,dict(self.plan.params)):return False
   self._desktop=True
@@ -616,6 +626,8 @@ class ActionService(QObject):
   try:
    action,params=intent
    checked=parameters(action,params)
+   ban_kind,ban_why=self._check_ban(action,checked)
+   if ban_kind=='hard':raise PolicyError(ban_why)
    if self._resolve_async and action in ('desktop.open','desktop.close','desktop.focus','steam.start','steam.play'):
     self._request_id=uuid.uuid4().hex;self._pending_discovery=(action,checked,self._mode);self._busy=True
     self._status='Kurulu uygulamalar denetleniyor…';self.deadline.start(15000);self.changed.emit()
@@ -674,6 +686,8 @@ class ActionService(QObject):
   try:
    if CATALOG[plan.action][1]>0:raise PolicyError('Uygulama/konum açmak için ayrı Onayla düğmesini kullan.')
    execution_check(plan,self._mode)
+   ban_kind,ban_why=self._check_ban(plan.action,plan.params,only_hard=True)
+   if ban_kind=='hard':raise PolicyError(ban_why)
    if plan.action=='reminder.list':
     started=time.monotonic()
     now=started
@@ -774,6 +788,8 @@ class ActionService(QObject):
    if time.monotonic()-plan.created>120:raise PolicyError('Bekleyen işlem planının süresi doldu; güvenlik için isteği yeniden oluştur.')
    if not self.desktopAllowed or not self.presence():raise PolicyError('Etkin yerel oturum ve bu oturum için başlatma izni gerekli.')
    execution_check(plan,self._mode)
+   ban_kind,ban_why=self._check_ban(plan.action,plan.params,only_hard=True)
+   if ban_kind=='hard':raise PolicyError(ban_why)
    if self._resolve_async and plan.action in ('desktop.open','desktop.close','desktop.focus','steam.start','steam.play'):
     self.registry.verify(plan.target)
     if 'game' in json.loads(plan.target):self.games.verify(json.loads(plan.target)['game'])

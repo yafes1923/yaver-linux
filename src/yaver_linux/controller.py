@@ -598,6 +598,8 @@ class Controller(QObject):
             gui_app.focusWindowChanged.connect(self._own_focus_changed)
         self._agent.bind_controller(self)
         self._packages.ban_check = self._package_review_ban_check
+        self._actions.ban_check = self._action_ban_check
+        self._desktop_tasks.ban_check = self._action_ban_check
         from .providers.model_discovery import ModelDiscoveryService
         self._model_discovery = ModelDiscoveryService(
             runtime / "model-discovery-cache.json",
@@ -2744,6 +2746,29 @@ class Controller(QObject):
         from .agent.app_install import PackageNotInOfficialRepos
         distro_label = res['distro']['pretty_name'] if family == 'debian' else f"{res['distro']['pretty_name']} / Arch"
         raise PackageNotInOfficialRepos(f"'{pkg_raw}' için resmî {distro_label} depolarında uyumlu paket bulunamadı.{fp_note}")
+
+    def _action_ban_check(self, action, params, *, only_hard=False):
+        """(("" | "ask" | "hard"), reason) for offline ActionService / DesktopTasks requests."""
+        p = params if isinstance(params, dict) else {}
+        if action in ('package.install', 'aur.install', 'flatpak.install', 'package.remove', 'flatpak.remove', 'system.update', 'flatpak.upgrade'):
+            return self._owner_ban_check(action, p, only_hard=only_hard)
+        mapping = {
+            'desktop.open': ('desktop.launch_app', {'app': p.get('app', '')}),
+            'desktop.close': ('desktop.close_app', {'app': p.get('app', '')}),
+            'desktop.focus': ('desktop.focus_app', {'app': p.get('app', '')}),
+            'steam.start': ('desktop.launch_app', {'app': 'steam'}),
+            'steam.play': ('desktop.launch_app', {'app': 'steam'}),
+            'steam.library': ('desktop.launch_app', {'app': 'steam'}),
+            'steam.close': ('desktop.close_app', {'app': 'steam'}),
+            'browser.youtube': ('desktop.launch_app', {'app': 'brave'}),
+            'browser.open': ('desktop.launch_app', {'app': 'brave'}),
+            'folder.create': ('files.mkdir', {'path': p.get('path') or p.get('newpath') or ''}),
+            'path.open': ('files.open', {'path': p.get('path') or ''}),
+        }
+        mapped = mapping.get(action)
+        if not mapped:
+            return ('', '')
+        return self._agent.auth_engine.owner_ban(mapped[0], mapped[1], conversation_id=self._conversation_id, only_hard=only_hard)
 
     def _owner_ban_check(self, action, params, *, only_hard=False):
         """(("" | "ask" | "hard"), reason) for a package request outside the model."""

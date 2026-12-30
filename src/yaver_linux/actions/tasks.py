@@ -50,6 +50,7 @@ class DesktopTasks(QObject):
   self._request_source=''
   self._tainted=False
   self.screen_allowed=lambda:True
+  self.ban_check=None;self._ban_items=[]
  @Property(str,notify=changed)
  def status(self):return self.engine.status if self.engine.plan else self._status
  @Property(str,notify=changed)
@@ -106,6 +107,11 @@ class DesktopTasks(QObject):
    self.mode().value,
    source=getattr(self,'_request_source',''),
   )
+ def _verify_bans(self,items,*,only_hard=False):
+  if not callable(self.ban_check):return
+  for action,params in items:
+   ban_kind,ban_why=self.ban_check(action,params,only_hard=only_hard)
+   if ban_kind=='hard':raise PolicyError(ban_why)
  @Slot(str,result=bool)
  def prepare(self,text,*,source='',tainted=False):
   try:
@@ -114,6 +120,19 @@ class DesktopTasks(QObject):
    if intent[0]=='clarify':raise PolicyError('Uygulama/alıcı/kanal net değil. Tam uygulama ve hedef adını yeniden söyle; işlem yapılmadı.')
    self._tainted=bool(tainted)
    self._request_source='tainted' if self._tainted else str(source or '').strip().lower()
+   ban_items=[]
+   if intent[0]=='steam_download':ban_items=[('desktop.open',{'app':'steam'})]
+   elif intent[0]=='install_and_launch':
+    pkg=intent[1]['package']
+    ban_items=[('package.install',{'package':pkg}),('desktop.open',{'app':pkg})]
+   elif intent[0]=='open_and_focus':ban_items=[('desktop.open',{'app':intent[1]['app']})]
+   elif intent[0]=='check_and_snapshot':ban_items=[('system.update',{})]
+   elif intent[0]=='message':
+    app=str(intent[1].get('app') or '')
+    if app:ban_items=[('desktop.open',{'app':app})]
+   else:ban_items=[('desktop.open',{'app':'discord'})]
+   self._verify_bans(ban_items)
+   self._ban_items=ban_items
    self.engine.store=self.actions.store
    if intent[0]=='message':plan=message_plan(intent[1],self.mode())
    elif intent[0]=='steam_download':
@@ -151,10 +170,16 @@ class DesktopTasks(QObject):
   return self.engine.plan.title+': adımlar sohbetteki işlem kartında. Gerçek uygulama köprüsü doğrulanmadan çalıştırılmaz; gerçek mesaj gönderimi kapalı. Alıcı/metin yalnız RAM’dedir.'
  @Slot()
  def start(self):
-  try:self.engine.start(self.mode(),self.actions.desktopAllowed)
-  except PolicyError as exc:self.engine.status=str(exc);self.changed.emit()
+  try:
+   self._verify_bans(self._ban_items,only_hard=True)
+   self.engine.start(self.mode(),self.actions.desktopAllowed)
+  except PolicyError as exc:self.engine.cancel();self.engine.plan=None;self._status=str(exc);self.engine.status=str(exc);self.changed.emit()
  @Slot(str)
- def approve(self,identity):self.engine.approve(identity,self.mode())
+ def approve(self,identity):
+  try:
+   self._verify_bans(self._ban_items,only_hard=True)
+   self.engine.approve(identity,self.mode())
+  except PolicyError as exc:self.engine.cancel();self.engine.plan=None;self._status=str(exc);self.engine.status=str(exc);self.changed.emit()
  @Slot(int)
  def choose(self,index):
   try:self.engine.choose(index)
