@@ -753,6 +753,19 @@ def build_task_transparency_summary(
         except Exception:
             goal_report = None
 
+    # 2d. Never mark completed while any side-effecting step in checkpoint step_ledger remains 'belirsiz' or 'kalan'.
+    if isinstance(cp, dict) and isinstance(cp.get("step_ledger"), list) and eff_status == "completed":
+        uncertain_or_open = [
+            s for s in cp["step_ledger"]
+            if isinstance(s, dict) and s.get("status") in ("belirsiz", "kalan")
+        ]
+        if uncertain_or_open:
+            eff_status = "partial"
+            for s in uncertain_or_open[:6]:
+                lbl = _humanize_step_tr(str(s.get("title") or s.get("capability") or ""))
+                if lbl and lbl not in remaining_steps:
+                    remaining_steps.append(f"{lbl} ({s.get('status')})")
+
     # 3. Collect real created artifacts (disk-aware, secret-path filtered)
     artifacts_by_path: dict[str, dict[str, Any]] = {}
 
@@ -976,3 +989,31 @@ def build_task_transparency_summary(
         recovery_options=recovery_options,
     )
     return summary.to_dict()
+
+
+def summarize_step_ledger(
+    records: Iterable[RuntimeToolRecord] | None = None,
+    *,
+    plan_steps: list[dict[str, Any]] | None = None,
+    is_read_only: Callable[[str], bool] | None = None,
+    interrupted: bool = False,
+) -> dict[str, Any]:
+    """Return grouped (`bitti`, `belirsiz`, `kalan`) step status summary from real execution records."""
+    from .continuation import build_step_ledger
+
+    entries = build_step_ledger(
+        list(records or ()),
+        plan_steps,
+        is_read_only=is_read_only,
+        interrupted=interrupted,
+    )
+    grouped: dict[str, list[dict[str, Any]]] = {"bitti": [], "belirsiz": [], "kalan": []}
+    for entry in entries:
+        st = str(entry.get("status") or "kalan")
+        grouped.setdefault(st, []).append(entry)
+    return {
+        "bitti": grouped.get("bitti", []),
+        "belirsiz": grouped.get("belirsiz", []),
+        "kalan": grouped.get("kalan", []),
+        "entries": entries,
+    }

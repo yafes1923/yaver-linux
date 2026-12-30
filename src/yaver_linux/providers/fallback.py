@@ -22,6 +22,8 @@ DEFAULT_FALLBACK_ORDER: tuple[str, ...] = ("codex", "antigravity_acp", "openai_a
 VALID_FALLBACK_PROVIDERS: frozenset[str] = frozenset(DEFAULT_FALLBACK_ORDER)
 DEFAULT_ACP_FALLBACK_MODEL = "gemini-4-hydrogen-medium"
 GEMINI_HYDROGEN_PREFIX = "gemini-4-hydrogen"
+MAX_FALLBACK_HOPS = 2
+MAX_NETWORK_RETRIES = 2
 
 PROVIDER_DISPLAY_NAMES: dict[str, str] = {
     "codex": "ChatGPT (Codex)",
@@ -212,6 +214,12 @@ def choose_fallback(ctx: FallbackContext) -> FallbackDecision:
         return FallbackDecision(
             should_fallback=False,
             reason="Otomatik sağlayıcı yedekleme kapalı.",
+        )
+
+    if len(set(ctx.tried_providers or ()) - {ctx.current_provider}) >= MAX_FALLBACK_HOPS:
+        return FallbackDecision(
+            should_fallback=False,
+            reason=f"Otomatik sağlayıcı geçiş sınırı ({MAX_FALLBACK_HOPS} deneme) doldu; sonsuz geçiş durduruldu.",
         )
 
     if ctx.mutating_actions and not ctx.allow_continuation:

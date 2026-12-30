@@ -1002,14 +1002,23 @@ def build_checkpoint_payload_from_records(
                 if p_norm not in written_files:
                     written_files.append(p_norm)
 
-    preconditions: dict[str, Any] = {}
+    preconditions: dict[str, Any] | None = None
+    preconditions = {}
     if workspace_root:
         preconditions["workspace_root"] = str(workspace_root)[:240]
+
+    from .continuation import build_step_ledger
+    step_ledger = build_step_ledger(
+        list(rt_records or ()),
+        plan_steps,
+        is_read_only=is_read_only,
+    )
 
     return {
         "goal": str(goal or ""),
         "completed_steps": completed_steps,
         "pending_steps": pending_steps,
+        "step_ledger": step_ledger,
         "verified_artifacts": verified_artifacts,
         "written_files": written_files,
         "completed_side_effects": completed_side_effects,
@@ -1041,19 +1050,23 @@ def _normalize_failed_method(raw_fm: Any, *, now: float) -> tuple[dict[str, Any]
     if not method:
         return None, rejected
     err_kind = str(cleaned.get("error_kind") or cleaned.get("category") or "tool_failure")[:48]
+    root_cause_tr = str(cleaned.get("root_cause_tr") or "")[:200]
     err_tr = str(cleaned.get("error_tr") or cleaned.get("error") or cleaned.get("summary_tr") or "")[:200]
     alt_tr = str(
         cleaned.get("suggested_alternative_tr") or cleaned.get("alternative_tr") or cleaned.get("suggestion_tr") or ""
     )[:220]
     count = max(1, int(cleaned.get("count") or 1))
-    return {
+    out_fm = {
         "method": method,
         "error_kind": err_kind,
         "error_tr": err_tr,
         "count": count,
         "suggested_alternative_tr": alt_tr,
         "at": float(cleaned.get("at") or now),
-    }, rejected
+    }
+    if root_cause_tr:
+        out_fm["root_cause_tr"] = root_cause_tr
+    return out_fm, rejected
 
 
 def verify_resume_preconditions(
@@ -1064,6 +1077,8 @@ def verify_resume_preconditions(
     active_window: dict[str, Any] | None = None,
     available_permissions: Iterable[str] | None = None,
     verify_artifacts: bool = True,
+    owner_ban_checker: Any = None,
+    policy_violation: bool | str = False,
 ) -> dict[str, Any]:
     """Verify whether a checkpoint's targets, artifacts, mode, and permissions still hold before resuming."""
     if not isinstance(checkpoint, dict) or not checkpoint:
@@ -1076,6 +1091,10 @@ def verify_resume_preconditions(
             "missing_artifacts": [],
             "modified_artifacts": [],
             "protected_side_effects": [],
+            "uncertain_side_effect_steps": [],
+            "has_uncertain_side_effects": False,
+            "requires_user_confirmation_for_uncertain": False,
+            "can_auto_execute_uncertain": False,
             "resume_attempts": 0,
             "max_resume_attempts": DEFAULT_MAX_RESUME_ATTEMPTS,
             "remaining_attempts": 0,
@@ -1089,14 +1108,26 @@ def verify_resume_preconditions(
     blocking: list[str] = []
     warnings: list[str] = []
 
+    if policy_violation:
+        blocking.append(str(policy_violation) if isinstance(policy_violation, str) else "Güvenlik politikası ihlali nedeniyle devam engellendi.")
+    if callable(owner_ban_checker):
+        try:
+            ban_hit = owner_ban_checker(checkpoint)
+        except TypeError:
+            ban_hit = owner_ban_checker()
+        except Exception as exc:
+            ban_hit = f"Yasak denetimi başarısız (fail-closed): {exc}"
+        if ban_hit:
+            blocking.append(str(ban_hit) if isinstance(ban_hit, str) else "Yeni kullanıcı yasağı nedeniyle devam durduruldu.")
+
     if status == "completed":
         blocking.append("Görev zaten tamamlanmış görünüyor; tekrar devam ettirilmesine gerek yok.")
     elif status == "cancelled":
         blocking.append("Görev kullanıcı tarafından iptal edildiği için otomatik devam ettirilemez.")
     elif status == "in_progress":
         warnings.append("Kontrol noktası hâlâ etkin görünüyor; paralel çalışan başka bir oturum olmadığından emin olun.")
-    if checkpoint.get("interruption_reason") == "policy_boundary":
-        blocking.append("Bir erişim sınırı nedeniyle görev durdu. Uygun kapsamı açıkça seçip yeni bir istek gönderin.")
+    if checkpoint.get("interruption_reason") in ("policy_boundary", "owner_ban", "owner_ban_or_policy_violation"):
+        blocking.append("Bir erişim sınırı veya kullanıcı yasağı nedeniyle görev durdu. Uygun kapsamı açıkça seçip yeni bir istek gönderin.")
     elif attempts and checkpoint.get("interruption_reason") in ("stagnated", "no_new_action"):
         blocking.append("Devam denemesinde yeni ilerleme olmadı. Farklı bir yöntem veya ek bilgiyle yeni bir istek gönderin.")
     if attempts >= max_attempts:
@@ -1227,6 +1258,16 @@ def verify_resume_preconditions(
             if wf_obj.is_absolute() and not wf_obj.is_symlink() and not wf_obj.exists():
                 warnings.append(f"Daha önce yazılmış dosya diskte bulunamadı: {wf_obj.name}")
 
+    uncertain_steps: list[dict[str, Any]] = [
+        dict(s) for s in (checkpoint.get("step_ledger") or [])
+        if isinstance(s, dict) and s.get("status") == "belirsiz"
+    ]
+    if uncertain_steps:
+        warnings.append(
+            f"{len(uncertain_steps)} yan etkili adım yeniden başlatma/kesinti sonrası 'belirsiz' durumda; "
+            "kullanıcı açık onayı olmadan otomatik olarak yeniden çalıştırılmaz."
+        )
+
     ok = len(blocking) == 0
     return {
         "ok": ok,
@@ -1238,6 +1279,10 @@ def verify_resume_preconditions(
         "modified_artifacts": modified,
         "protected_side_effects": protected_se,
         "protected_written_files": protected_written_files,
+        "uncertain_side_effect_steps": uncertain_steps,
+        "has_uncertain_side_effects": bool(uncertain_steps),
+        "requires_user_confirmation_for_uncertain": bool(uncertain_steps),
+        "can_auto_execute_uncertain": False,
         "resume_attempts": attempts,
         "max_resume_attempts": max_attempts,
         "remaining_attempts": remaining,
@@ -1334,6 +1379,12 @@ def build_resume_brief(
     if warnings:
         lines.append("Önkoşul uyarıları (işlem öncesi doğrula):")
         lines.extend(f"- {w}" for w in warnings[:6])
+
+    uncertain_steps = list(report.get("uncertain_side_effect_steps") or [])
+    if uncertain_steps:
+        lines.append("BELİRSİZ YAN ETKİLİ ADIMLAR (kullanıcı onayı olmadan ASLA sessizce yeniden çalıştırma):")
+        for us in uncertain_steps[:6]:
+            lines.append(f"- [belirsiz] {us.get('title') or us.get('capability') or 'adım'}")
 
     if user_instruction:
         clean_ui, _ = sanitize_checkpoint_text(user_instruction, max_len=240)
@@ -1432,6 +1483,10 @@ def build_user_recovery_options(
     return {
         "checkpoint_id": str(cp.get("checkpoint_id") or ""),
         "can_resume": can_resume,
+        "auto_replay_allowed": False,
+        "can_auto_execute_uncertain": False,
+        "uncertain_steps": list((report or {}).get("uncertain_side_effect_steps") or []),
+        "requires_user_confirmation_for_uncertain": bool((report or {}).get("has_uncertain_side_effects", False)),
         "interruption_reason": reason_key,
         "summary_tr": " ".join(summary_parts),
         "ready_items": ready_items,
@@ -1759,6 +1814,13 @@ class TaskContextStore:
                     cp_doc["interruption_reason"] = cp_doc.get("interruption_reason") or "app_restart"
                     cp_doc["auto_replay_allowed"] = False
                     cp_doc["updated_at"] = now
+                    raw_sl = cp_doc.get("step_ledger")
+                    if isinstance(raw_sl, list):
+                        for s_item in raw_sl:
+                            if isinstance(s_item, dict) and s_item.get("status") != "bitti" and s_item.get("side_effect"):
+                                s_item["status"] = "belirsiz"
+                                s_item["requires_user_confirmation"] = True
+                                s_item["verified"] = False
                     conn.execute(
                         """
                         UPDATE task_checkpoints
@@ -2941,6 +3003,7 @@ class TaskContextStore:
         interruption_reason: str = "",
         completed_steps: list[Any] | None = None,
         pending_steps: list[Any] | None = None,
+        step_ledger: list[dict[str, Any]] | None = None,
         verified_artifacts: list[Any] | None = None,
         written_files: list[Any] | None = None,
         completed_side_effects: list[Any] | None = None,
@@ -3028,6 +3091,30 @@ class TaskContextStore:
                 else:
                     pend_list = [p for p in (prev_doc.get("pending_steps") or []) if p not in comp_list]
                 pend_list = pend_list[:16]
+
+                # Normalize explicit step_ledger (`bitti` | `belirsiz` | `kalan`)
+                sl_list: list[dict[str, Any]] = []
+                raw_sl_src = step_ledger if step_ledger is not None else prev_doc.get("step_ledger")
+                if isinstance(raw_sl_src, list):
+                    for idx_sl, raw_sl in enumerate(raw_sl_src[:32]):
+                        if not isinstance(raw_sl, dict):
+                            continue
+                        st_sl = str(raw_sl.get("status") or "kalan").strip().lower()
+                        if st_sl not in ("bitti", "belirsiz", "kalan"):
+                            st_sl = "kalan"
+                        title_sl, _ = sanitize_checkpoint_text(str(raw_sl.get("title") or raw_sl.get("capability") or f"Adım {idx_sl + 1}"), max_len=180)
+                        if not title_sl:
+                            continue
+                        side_eff_sl = bool(raw_sl.get("side_effect", False))
+                        sl_list.append({
+                            "step_id": str(raw_sl.get("step_id") or f"step:{idx_sl + 1}")[:48],
+                            "capability": str(raw_sl.get("capability") or "")[:64],
+                            "title": title_sl,
+                            "status": st_sl,
+                            "side_effect": side_eff_sl,
+                            "verified": bool(st_sl == "bitti"),
+                            "requires_user_confirmation": bool(st_sl == "belirsiz" and side_eff_sl),
+                        })
 
                 # Normalize preconditions (strictly rejecting sensitive keys)
                 raw_pre = dict(prev_doc.get("preconditions") or {})
@@ -3194,6 +3281,7 @@ class TaskContextStore:
                     "updated_at": now,
                     "completed_steps": comp_list,
                     "pending_steps": pend_list,
+                    "step_ledger": sl_list,
                     "verified_artifacts": arts_list,
                     "written_files": wf_list,
                     "completed_side_effects": se_list,
@@ -3553,6 +3641,7 @@ class TaskContextStore:
             interruption_reason=interruption_reason,
             completed_steps=snap["completed_steps"],
             pending_steps=snap["pending_steps"],
+            step_ledger=snap.get("step_ledger"),
             verified_artifacts=snap["verified_artifacts"],
             written_files=snap["written_files"],
             completed_side_effects=snap["completed_side_effects"],

@@ -353,7 +353,7 @@ def execute_desktop_fast_path(
         elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
         if not wins:
             msg = "Şu anda görünür açık pencere bulunmuyor."
-            return msg, msg, {"capability": "desktop.list_windows", "elapsed_ms": elapsed_ms, "fast_path": True}
+            return msg, msg, {"capability": "desktop.list_windows", "elapsed_ms": elapsed_ms, "fast_path": True, "llm_calls": 0}
         lines = [f"Şu anda **{len(wins)} açık pencere** bulunuyor:"]
         spoken_names: list[str] = []
         for w in wins[:15]:
@@ -364,7 +364,7 @@ def execute_desktop_fast_path(
             lines.append(f"- {label}{tag}")
             spoken_names.append((title or app_id or "pencere")[:40])
         spoken = f"Şu anda {len(wins)} pencere açık: " + ", ".join(spoken_names[:4]) + ("." if len(wins) <= 4 else " ve diğerleri.")
-        return "\n".join(lines), spoken, {"capability": "desktop.list_windows", "elapsed_ms": elapsed_ms, "fast_path": True}
+        return "\n".join(lines), spoken, {"capability": "desktop.list_windows", "elapsed_ms": elapsed_ms, "fast_path": True, "llm_calls": 0}
 
     if route.kind == "focused_window" and backend is not None:
         res = backend.focused_window(fresh=True)
@@ -377,7 +377,7 @@ def execute_desktop_fast_path(
         elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
         full = f"Odaktaki aktif pencere: **{title or app_id}** (`{app_id}`, PID {pid})."
         spoken = f"Şu anda {title or app_id} penceresi odakta."
-        return full, spoken, {"capability": "desktop.focused_window", "elapsed_ms": elapsed_ms, "fast_path": True}
+        return full, spoken, {"capability": "desktop.focused_window", "elapsed_ms": elapsed_ms, "fast_path": True, "llm_calls": 0}
 
     if route.kind == "desktop_status":
         portal = getattr(backend, "portal_session", None) if backend is not None else None
@@ -396,7 +396,7 @@ def execute_desktop_fast_path(
             f"fiziksel masaüstü kontrolü **{ctrl_tr}**."
         )
         spoken = f"Aktif mod {mode_tr}; ekran paylaşımı {share_tr}, masaüstü kontrolü {'açık' if ctrl else 'kapalı'}."
-        return full, spoken, {"capability": "desktop.screen_share_status", "elapsed_ms": elapsed_ms, "fast_path": True}
+        return full, spoken, {"capability": "desktop.screen_share_status", "elapsed_ms": elapsed_ms, "fast_path": True, "llm_calls": 0}
 
     if route.kind == "kde_inspect" and kde is not None:
         insp = kde.inspect_desktop()
@@ -455,6 +455,7 @@ def execute_desktop_fast_path(
             "capabilities": ["kde.inspect_desktop"] + (["desktop.list_windows"] if wins_data is not None else []),
             "elapsed_ms": elapsed_ms,
             "fast_path": True,
+            "llm_calls": 0,
         }
 
     if route.kind == "browser_key" and backend is not None and route.params:

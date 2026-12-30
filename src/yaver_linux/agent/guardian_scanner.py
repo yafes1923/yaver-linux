@@ -787,6 +787,7 @@ def run_targeted_file_scan(
     cancelled = bool(cancel_event is not None and cancel_event.is_set())
     deferred = False
     deferred_reason_tr = ""
+    clam_left_out = False
     throttled_ms = 0
 
     if files_to_scan and not cancelled and use_worker:
@@ -846,6 +847,7 @@ def run_targeted_file_scan(
                     clean_paths.extend(msg.get("clean_paths") or [])
                     throttled_ms = int(msg.get("throttled_ms") or throttled_ms)
                     engines_used = list(msg.get("engines_used") or engines_used)
+                    clam_left_out = bool(msg.get("clam_left_out"))
                     if mtype == "cancelled":
                         cancelled = True
                     elif mtype == "deferred":
@@ -940,6 +942,7 @@ def run_targeted_file_scan(
     return {
         "ok": True,
         "cancelled": cancelled,
+        "clam_left_out": clam_left_out,
         "deferred": deferred,
         "deferred_reason_tr": deferred_reason_tr,
         "mode": m,

@@ -1236,23 +1236,14 @@ class VoiceConversation(QObject):
         if callable(set_warm):
             set_warm(effective_warm or light, warm_idle_ms=8_000 if light else 60_000, default_idle_ms=25_000)
 
-    def release_warm_workers_for_resource_pressure(self) -> None:
+    def release_warm_workers_for_resource_pressure(self, *, begins: bool = True) -> None:
         """Called when gaming starts or real memory pressure rises: stop idle voice worker processes so ~1.8 GiB PSS returns to the OS."""
-        self._set_workers_keep_warm(False)
+        if begins:
+            self._set_workers_keep_warm(False)
         if self.state in ('idle', 'listening') and not self.microphoneActive:
-            if isinstance(self.stt, JsonWorker) and not self.stt._closed:
-                try:
-                    if not getattr(self.stt, 'busy', False):
-                        self.stt.stop()
-                except Exception:
-                    pass
-            pocket = getattr(self.tts, 'pocket', None)
-            if pocket is not None and not getattr(pocket, '_closed', False):
-                try:
-                    if not getattr(pocket, 'busy', False) and hasattr(pocket, 'stop'):
-                        pocket.stop()
-                except Exception:
-                    pass
+            for worker in (self.stt, getattr(self.tts, 'pocket', None), getattr(self.tts, 'piper', None)):
+                if isinstance(worker, JsonWorker) and worker.warm:
+                    worker.release_idle()
 
     @staticmethod
     def _norm_echo_text(text: str) -> str:

@@ -17,6 +17,29 @@ BASE = "/api/v1"
 KEY_SERVICE = "openrouter-free"
 SERVICES = ("openai", "openrouter_free")
 MIN_CONTEXT = 64_000  # Yaver's instructions, tools and history do not fit in less
+MAX_FREE_NETWORK_RETRIES = 2
+
+
+def can_retry_free_request(
+    attempt: int,
+    *,
+    status: int = 0,
+    error_category: str = "",
+) -> tuple[bool, float]:
+    """Bounded retry policy for OpenRouter free tier: at most MAX_FREE_NETWORK_RETRIES on 5xx/network only,
+    never retrying 401/402/403/404/429 and never triggering paid fallback."""
+    try:
+        idx = int(attempt)
+    except (TypeError, ValueError):
+        return False, 0.0
+    if idx < 0 or idx >= MAX_FREE_NETWORK_RETRIES:
+        return False, 0.0
+    cat = str(error_category or "").strip().lower()
+    if status in (401, 402, 403, 404, 429) or cat in ("model_auth", "model_quota", "model_access", "model_rate_limit", "invalid_request"):
+        return False, 0.0
+    if (500 <= int(status or 0) < 600) or cat in ("network", "model_network", "timeout", "model_timeout"):
+        return True, round(min(2.0, 0.25 * (2 ** idx)), 3)
+    return False, 0.0
 
 _ID_RE = re.compile(r"[a-z0-9~][a-z0-9._~-]{0,60}/[a-z0-9][a-z0-9._-]{0,90}:free")
 # General assistants first; narrow helpers (tool-call converters, tiny models) stay selectable but are never the default.

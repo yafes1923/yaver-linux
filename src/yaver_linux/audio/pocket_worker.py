@@ -135,7 +135,7 @@ def main():
         TRANSFORMERS_OFFLINE='1',
         HF_HUB_DISABLE_TELEMETRY='1',
         MALLOC_ARENA_MAX='2',
-        OMP_NUM_THREADS='4',
+        OMP_NUM_THREADS=str(min(4, len(os.sched_getaffinity(0)))),
     )
     idle_unload_s = float(os.environ.get('YAVER_POCKET_IDLE_UNLOAD_S', '45') or '45')
     protocol=sys.stdout

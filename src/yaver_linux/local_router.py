@@ -78,7 +78,7 @@ _MEMORY_STOPWORDS = frozenset({
     'kaydet', 'kayitli', 'kaydettin', 'kaydetmistin', 'kaydetmeni', 'kaydettir', 'kaydettirmistim',
     'soyle', 'soyledim', 'soylemistim', 'demistim', 'dedim', 'yazmistim', 'yazdim', 'vermistim',
     'biliyorsun', 'bilgi', 'bilgiler', 'taniyor', 'taniyorsun', 'goster', 'listele', 'oku', 'bak',
-    'once', 'daha', 'gecen', 'az', 'son', 'jarvis', 'lutfen', 'acaba', 'mısın', 'misin', 'musun',
+    'once', 'daha', 'gecen', 'az', 'son', 'jarvis', 'yaver', 'lutfen', 'acaba', 'mısın', 'misin', 'musun',
 })
 
 
@@ -278,7 +278,7 @@ def classify_local_capability(
         return LocalRoute(capability="admin.inspect_state", params={"kind": "power"}, domain="system")
 
     # 8. Yaver self-health / doctor (read-only)
-    if ('jarvis' in toks or 'jarvis' in _tokens(raw)) and _has_stem(toks, ('saglik', 'saglig', 'doctor', 'tani', 'tanila', 'durum', 'kontrol')):
+    if ('yaver' in toks or 'yaver' in _tokens(raw) or 'jarvis' in toks or 'jarvis' in _tokens(raw)) and _has_stem(toks, ('saglik', 'saglig', 'doctor', 'tani', 'tanila', 'durum', 'kontrol')):
         return LocalRoute(capability="yaver.doctor", params={}, domain="system")
 
     return None

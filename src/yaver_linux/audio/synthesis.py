@@ -1,14 +1,21 @@
 """Warm Pocket subprocess + Google Chirp 3 HD worker + independent Piper fallback; stale replies cannot speak."""
 from ..paths import project_root as _yaver_root
 import json
+import os
 import time
 from pathlib import Path
 from PySide6.QtCore import QObject, Signal, QProcess
 from ..jobs import JsonWorker
 from ..workload_state import light_profile
+from ..workload_state import NEEDS_MIB, fits_in_memory
 from .chirp3 import CHIRP3_DEFAULT_MONTHLY_LIMIT_CHARS, CHIRP3_DEFAULT_VOICE, sanitize_chirp3_voice_id
 from .pocket import assets
 from .providers import spoken_text
+
+
+def voice_threads():
+    """Four, but never more than the processor has: extra ones only wait for each other."""
+    return min(4, len(os.sched_getaffinity(0)))
 
 
 class PocketJob(JsonWorker):
@@ -20,7 +27,7 @@ class PocketJob(JsonWorker):
         self._keep_warm = False
         env = self.process.processEnvironment()
         env.insert('MALLOC_ARENA_MAX', '2')
-        env.insert('OMP_NUM_THREADS', '4')
+        env.insert('OMP_NUM_THREADS', str(voice_threads()))
         self.process.setProcessEnvironment(env)
         self.identity=0
 
@@ -106,7 +113,7 @@ class SpeechSynthesis(QObject):
         self._chirp3_unavailable=False;self._chirp3_retry_after=0.0;self._chirp3_last_error=''
         self._chirp3_req_id=0
         self.clock=clock or time.monotonic
-        self._retry_after=0;self._restart_attempts=0
+        self._retry_after=0;self._restart_attempts=0;self._small_voice=False
 
     def _quota_db_path(self) -> str:
         pref_path = getattr(self.preferences, 'path', None)
@@ -140,13 +147,19 @@ class SpeechSynthesis(QObject):
         if selected=='pocket' and self._pocket_unavailable and self._restart_attempts<2 and self.clock()>=self._retry_after:
             self._restart_attempts+=1;self._pocket_unavailable=False
             self.diagnostic.emit('Pocket TTS kontrollü yeniden başlatılıyor',{'attempt':self._restart_attempts})
-        # The natural voice needs about 800 MB. With 3 GB in all, the small voice speaks if it is installed.
-        small=selected=='pocket' and light_profile() and Path(str(request.get('model') or '')).is_file()
-        if selected=='pocket' and not self._pocket_unavailable and not small:
+        if selected=='pocket' and not self._pocket_unavailable and not self._small_voice_speaks():
             self._submit_pocket()
         else:
             self.engine='piper';self._submit_piper()
         return True
+
+    def _small_voice_speaks(self):
+        """The natural voice does not fit in the free memory and the small one is installed."""
+        if getattr(self.pocket, 'warm', False):
+            self._small_voice = False
+        elif not (self._small_voice and getattr(self.piper, 'warm', False)):
+            self._small_voice = Path(str(self.request.get('model') or '')).is_file() and (light_profile() or not fits_in_memory(NEEDS_MIB['pocket']))
+        return self._small_voice
 
     def _submit_pocket(self):
         self.engine='pocket'
@@ -171,7 +184,7 @@ class SpeechSynthesis(QObject):
         self._chirp3_last_error=str(message or 'Google Chirp 3 HD kullanılamadı.')
         self._chirp3_retry_after=self.clock()+60
         self.diagnostic.emit(f'{self._chirp3_last_error} Otomatik yerel sese geçildi.',{'fallback':'local'})
-        if not self._pocket_unavailable:
+        if not self._pocket_unavailable and not self._small_voice_speaks():
             self._submit_pocket()
         else:
             self.engine='piper';self._submit_piper()

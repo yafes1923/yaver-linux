@@ -141,6 +141,11 @@ class JsonWorker(QObject):
         if not self._closed and not self.busy:
             self.cancel()
 
+    @property
+    def warm(self):
+        """Its process runs, so what it loaded is already in memory."""
+        return not self._closed and self.process.state() != QProcess.ProcessState.NotRunning
+
     def release_idle(self):
         """Retire a warm worker when its owning session has ended."""
         self._retire_idle()

@@ -26,6 +26,11 @@ from typing import Any
 
 UNKNOWN_RESET_COOLDOWN_S = 900.0
 MAX_RESET_HORIZON_S = 8 * 24 * 3600.0
+MAX_NETWORK_RETRIES = 2
+NETWORK_RETRY_BASE_DELAY_S = 0.25
+MAX_NETWORK_RETRY_DELAY_S = 2.0
+_TRANSIENT_RETRY_CATEGORIES = frozenset({"network", "model_network", "timeout", "model_timeout"})
+_NON_RETRYABLE_CATEGORIES = frozenset({"model_quota", "model_auth", "model_access", "invalid_request", "model_rate_limit"})
 _VERSION = 1
 
 # Kesin kota ifadeleri (agy/Gemini, Codex, OpenAI). Kapsam: account | model | third_party.
@@ -238,6 +243,27 @@ def set_default_ledger(ledger: ProviderQuotaLedger | None) -> None:
 
 def default_ledger() -> ProviderQuotaLedger | None:
     return _DEFAULT
+
+
+def bounded_retry_plan(
+    attempt: int,
+    *,
+    category: str = "network",
+    max_retries: int = MAX_NETWORK_RETRIES,
+) -> tuple[bool, float]:
+    """Return `(should_retry, delay_seconds)` with a hard retry ceiling and zero paid fallback."""
+    try:
+        idx = int(attempt)
+    except (TypeError, ValueError):
+        return False, 0.0
+    cap = max(0, min(MAX_NETWORK_RETRIES, int(max_retries)))
+    cat = str(category or "").strip().lower()
+    if idx < 0 or idx >= cap:
+        return False, 0.0
+    if cat in _NON_RETRYABLE_CATEGORIES or cat not in _TRANSIENT_RETRY_CATEGORIES:
+        return False, 0.0
+    delay = min(MAX_NETWORK_RETRY_DELAY_S, NETWORK_RETRY_BASE_DELAY_S * (2 ** idx))
+    return True, round(float(delay), 3)
 
 
 def provider_ledger(provider: Any) -> ProviderQuotaLedger | None:

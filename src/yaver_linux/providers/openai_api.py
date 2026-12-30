@@ -14,6 +14,7 @@ import sqlite3
 import re
 import ssl
 import threading
+import time
 from PySide6.QtCore import Signal
 
 from ..answer_policy import VOICE_INSTRUCTIONS
@@ -30,6 +31,7 @@ from .openai_usage import (
 
 SYSTEM_INSTRUCTIONS = build_provider_system_prompt(VOICE_INSTRUCTIONS, allow_structured_tools=False)
 _MAX_TOOL_ROUNDS = 48
+MAX_NETWORK_RETRIES = 2
 # Long tasks: tool outputs older than the most recent few are shortened in fixed steps (prompt-cache friendly);
 # the turn's verified results live in Yaver's own records and the completion ledger, not in the raw outputs.
 _COMPACT_EVERY_ROUNDS = 12
@@ -109,6 +111,8 @@ class OpenAIProvider(ChatProvider):
         self.failure_category = ''
         self.recommended_model = ''
         self.last_usage = {}
+        self.network_retry_count = 0
+        self.failed_request_count = 0
         self._text = ''
         self._history = []
         self._closing = False
@@ -200,49 +204,67 @@ class OpenAIProvider(ChatProvider):
             )
             return
         conn = None
-        try:
-            if free and not self._free_key_ok(gen, key):
+        last_exc: Exception | None = None
+        for attempt in range(MAX_NETWORK_RETRIES + 1):
+            if self._closing or gen != self._generation:
                 return
-            conn = self.connection_factory(host, timeout=20, context=ssl.create_default_context())
-            conn.request(
-                'GET',
-                base + '/models',
-                headers={
-                    'Authorization': 'Bearer ' + key,
-                    'Accept': 'application/json',
-                    'User-Agent': 'YaverLinux/0.2',
-                },
-            )
-            resp = conn.getresponse()
-            limit = 8_000_000 if free else 2_000_000
-            raw = resp.read(limit + 1)
-            if resp.status != 200:
-                cat, msg = self._http_failure(resp.status, raw)
-                self._connectFailed.emit(gen, cat, msg)
+            conn = None
+            try:
+                if free and not self._free_key_ok(gen, key):
+                    return
+                conn = self.connection_factory(host, timeout=20, context=ssl.create_default_context())
+                conn.request(
+                    'GET',
+                    base + '/models',
+                    headers={
+                        'Authorization': 'Bearer ' + key,
+                        'Accept': 'application/json',
+                        'User-Agent': 'YaverLinux/0.2',
+                    },
+                )
+                resp = conn.getresponse()
+                limit = 8_000_000 if free else 2_000_000
+                raw = resp.read(limit + 1)
+                if resp.status != 200:
+                    cat, msg = self._http_failure(resp.status, raw)
+                    self.failed_request_count += 1
+                    self._connectFailed.emit(gen, cat, msg)
+                    return
+                if len(raw) > limit:
+                    self.failed_request_count += 1
+                    self._connectFailed.emit(gen, 'unknown', 'OpenAI model listesi boyut sınırını aştı.')
+                    return
+                payload = json.loads(raw)
+                rows = payload.get('data', []) if isinstance(payload, dict) else []
+                ids = [x.get('id', '') for x in rows if isinstance(x, dict) and isinstance(x.get('id'), str)]
+                entries, recommended = free_api.catalog(rows) if free else model_catalog_entries(ids)
+                self._free_vision = frozenset(e['id'] for e in entries if 'image' in e['inputModalities']) if free else frozenset()
+                if not entries:
+                    self.failed_request_count += 1
+                    self._connectFailed.emit(gen, 'model_access', 'Hesapta kullanılabilir sohbet modeli bulunamadı.')
+                    return
+                self._connectReady.emit(gen, entries, recommended)
                 return
-            if len(raw) > limit:
-                self._connectFailed.emit(gen, 'unknown', 'OpenAI model listesi boyut sınırını aştı.')
-                return
-            payload = json.loads(raw)
-            rows = payload.get('data', []) if isinstance(payload, dict) else []
-            ids = [x.get('id', '') for x in rows if isinstance(x, dict) and isinstance(x.get('id'), str)]
-            entries, recommended = free_api.catalog(rows) if free else model_catalog_entries(ids)
-            self._free_vision = frozenset(e['id'] for e in entries if 'image' in e['inputModalities']) if free else frozenset()
-            if not entries:
-                self._connectFailed.emit(gen, 'model_access', 'Hesapta kullanılabilir sohbet modeli bulunamadı.')
-                return
-            self._connectReady.emit(gen, entries, recommended)
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            cat, msg = model_failure(str(exc))
-            if cat == 'unknown':
-                msg = 'OpenAI API sunucusuna bağlanılamadı. İnternet bağlantını ve TLS ayarlarını kontrol et.'
-            self._connectFailed.emit(gen, cat, msg)
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+            except (OSError, http.client.HTTPException) as exc:
+                last_exc = exc
+                if attempt < MAX_NETWORK_RETRIES and not self._closing and gen == self._generation:
+                    self.network_retry_count += 1
+                    time.sleep(min(1.0, 0.2 * (2 ** attempt)))
+                    continue
+            except (ValueError, KeyError, TypeError) as exc:
+                last_exc = exc
+                break
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        self.failed_request_count += 1
+        cat, msg = model_failure(str(last_exc or ''))
+        if cat == 'unknown':
+            msg = 'OpenAI API sunucusuna bağlanılamadı. İnternet bağlantını ve TLS ayarlarını kontrol et.'
+        self._connectFailed.emit(gen, cat, msg)
 
     def _free_key_ok(self, gen: int, key: str) -> bool:
         """OpenRouter's model list is public, so the key itself is checked first."""
@@ -1138,6 +1160,7 @@ class OpenAIProvider(ChatProvider):
         message = message.replace('OpenAI API', self.service_label)
         self.failure_category = category
         self.last_failure = message
+        self.failed_request_count += 1
         if self.busy:
             self.busy = False
             self.completed.emit('failed')

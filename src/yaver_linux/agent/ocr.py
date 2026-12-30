@@ -10,6 +10,8 @@ Design & Memory Policy:
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
+import hashlib
 import importlib.util
 import json
 import os
@@ -66,8 +68,8 @@ class _IsolatedRapidOcrClient:
 
     def _idle_after(self) -> float:
         """How long the loaded models may stay: shorter when the computer is short of memory."""
-        from ..workload_state import light_profile
-        if light_profile():
+        from ..workload_state import light_profile, read_memory_pressure
+        if light_profile() or read_memory_pressure().get("memory_pressure"):
             return min(self.idle_timeout_s, 15.0)
         try:
             with open("/proc/meminfo", encoding="ascii") as fh:
@@ -203,6 +205,54 @@ class _IsolatedRapidOcrClient:
 
 
 _OCR_WORKER = _IsolatedRapidOcrClient(idle_timeout_s=45.0)
+_OCR_CACHE_LIMIT = 32
+_OCR_CACHE_LOCK = threading.Lock()
+_OCR_RESULT_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+_OCR_BACKEND_CACHE_TTL_S = 30.0
+_OCR_BACKEND_CACHE: tuple[float, str, bool, dict[str, Any]] | None = None
+
+
+def clear_ocr_caches() -> None:
+    """Clear in-process OCR backend probe and result caches."""
+    global _OCR_BACKEND_CACHE
+    with _OCR_CACHE_LOCK:
+        _OCR_RESULT_CACHE.clear()
+        _OCR_BACKEND_CACHE = None
+
+
+def is_ocr_diff_enabled() -> bool:
+    """Diff mode remains gated until B-01 line-loss verification explicitly passes."""
+    return os.environ.get("YAVER_OCR_DIFF_VERIFIED", "").strip() == "1"
+
+
+def _ocr_cache_get(png_bytes: bytes, crop_box: tuple[int, int, int, int] | None, return_details: bool) -> dict[str, Any] | None:
+    key = (hashlib.sha256(png_bytes).hexdigest(), crop_box, bool(return_details))
+    with _OCR_CACHE_LOCK:
+        hit = _OCR_RESULT_CACHE.get(key)
+        if hit is None:
+            return None
+        _OCR_RESULT_CACHE.move_to_end(key)
+        copy = dict(hit)
+        if "items" in copy:
+            copy["items"] = [dict(it) for it in copy["items"]]
+        copy["duration_ms"] = 0
+        copy["cache_hit"] = True
+        copy["mode"] = "cache"
+        return copy
+
+
+def _ocr_cache_put(png_bytes: bytes, crop_box: tuple[int, int, int, int] | None, return_details: bool, out: dict[str, Any]) -> None:
+    if not isinstance(out, dict) or not out.get("ok"):
+        return
+    key = (hashlib.sha256(png_bytes).hexdigest(), crop_box, bool(return_details))
+    stored = dict(out)
+    if "items" in stored:
+        stored["items"] = [dict(it) for it in stored["items"]]
+    with _OCR_CACHE_LOCK:
+        _OCR_RESULT_CACHE[key] = stored
+        _OCR_RESULT_CACHE.move_to_end(key)
+        while len(_OCR_RESULT_CACHE) > _OCR_CACHE_LIMIT:
+            _OCR_RESULT_CACHE.popitem(last=False)
 
 
 def close_ocr_worker() -> None:
@@ -221,8 +271,15 @@ def ocr_worker_pid() -> int:
 
 
 def evaluate_ocr_backends() -> dict[str, Any]:
+    global _OCR_BACKEND_CACHE
     rapid = importlib.util.find_spec("rapidocr") is not None
     tess = shutil.which("tesseract") or ""
+    now = time.monotonic()
+    with _OCR_CACHE_LOCK:
+        if _OCR_BACKEND_CACHE is not None:
+            ts, c_tess, c_rapid, cached = _OCR_BACKEND_CACHE
+            if (now - ts) < _OCR_BACKEND_CACHE_TTL_S and c_tess == tess and c_rapid == rapid:
+                return dict(cached)
     tess_langs: list[str] = []
     if tess:
         try:
@@ -231,7 +288,7 @@ def evaluate_ocr_backends() -> dict[str, Any]:
                 tess_langs = [ln.strip() for ln in proc.stdout.splitlines()[1:] if ln.strip()]
         except OSError:
             pass
-    return {
+    info = {
         "rapidocr_installed": rapid,
         "rapidocr_isolated_worker": rapid,
         "tesseract_path": tess,
@@ -240,6 +297,9 @@ def evaluate_ocr_backends() -> dict[str, Any]:
         "recommended_primary": "vision_model",
         "secondary_ocr_backend": "rapidocr_isolated" if rapid else ("tesseract" if tess else "none"),
     }
+    with _OCR_CACHE_LOCK:
+        _OCR_BACKEND_CACHE = (now, tess, rapid, dict(info))
+    return info
 
 
 def run_tesseract_ocr(
@@ -297,6 +357,9 @@ def extract_text_from_png(
     is_jpg = bool(png_bytes and png_bytes.startswith(b"\xff\xd8") and png_bytes.endswith(b"\xff\xd9"))
     if not (is_png or is_jpg) or len(png_bytes) > 12_000_000:
         return {"ok": False, "backend": "none", "text": "", "raw_text": "", "items": [], "error": "Geçersiz görüntü verisi."}
+    cached_hit = _ocr_cache_get(png_bytes, crop_box, return_details)
+    if cached_hit is not None:
+        return cached_hit
     data = png_bytes
     if is_jpg or crop_box is not None:
         try:
@@ -336,6 +399,7 @@ def extract_text_from_png(
             }
             if return_details:
                 out["items"] = items
+            _ocr_cache_put(png_bytes, crop_box, return_details, out)
             return out
         return {"ok": False, "backend": "rapidocr_isolated", "text": "", "raw_text": "", "items": [], "error": str(res.get("error") or "OCR başarısız.")[:200]}
 
@@ -343,9 +407,41 @@ def extract_text_from_png(
         tres = run_tesseract_ocr(data, psm=6, timeout_s=timeout_s)
         if return_details:
             tres["items"] = [{"text": ln, "score": 0.7} for ln in str(tres.get("raw_text") or "").splitlines() if ln.strip()]
+        _ocr_cache_put(png_bytes, crop_box, return_details, tres)
         return tres
 
     return {"ok": False, "backend": "none", "text": "", "raw_text": "", "items": [], "error": "Kurulu OCR motoru yok."}
+
+
+def extract_text_from_region(
+    png_bytes: bytes,
+    region: tuple[int, int, int, int],
+    *,
+    timeout_s: float = 12.0,
+    return_details: bool = False,
+    use_cache: bool = True,
+) -> dict[str, Any]:
+    """Read a target screen region with in-process caching and full-screen coordinate translation."""
+    if not isinstance(region, (tuple, list)) or len(region) != 4:
+        return {"ok": False, "backend": "none", "text": "", "raw_text": "", "items": [], "error": "Geçersiz OCR bölgesi."}
+    rx, ry, rw, rh = (int(region[0]), int(region[1]), max(1, int(region[2])), max(1, int(region[3])))
+    norm_region = (max(0, rx), max(0, ry), rw, rh)
+    if use_cache:
+        hit = _ocr_cache_get(png_bytes, norm_region, return_details)
+        if hit is not None:
+            return hit
+    res = extract_text_from_png(png_bytes, crop_box=norm_region, timeout_s=timeout_s, return_details=return_details)
+    if res.get("ok"):
+        if not res.get("cache_hit"):
+            res["mode"] = "region"
+        if return_details and res.get("items") and not res.get("cache_hit"):
+            ox, oy = norm_region[0], norm_region[1]
+            for it in res["items"]:
+                if isinstance(it, dict) and isinstance(it.get("box"), list):
+                    it["box"] = [[round(float(p[0]) + ox, 1), round(float(p[1]) + oy, 1)] for p in it["box"]]
+        if use_cache:
+            _ocr_cache_put(png_bytes, norm_region, return_details, res)
+    return res
 
 
 def extract_text_from_data_url(data_url: str, *, crop_box: tuple[int, int, int, int] | None = None) -> dict[str, Any]:

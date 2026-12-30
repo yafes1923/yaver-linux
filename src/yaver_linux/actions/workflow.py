@@ -45,16 +45,30 @@ class UnsupportedAdapter:
 
 class WorkflowEngine(QObject):
  changed=Signal();finished=Signal(str)
- def __init__(self,adapter=None,store=None,presence=None,parent=None,clock=time.monotonic):
-  super().__init__(parent);self.adapter=adapter or UnsupportedAdapter();self.store=store;self.presence=presence or (lambda:False);self.clock=clock
-  self.plan=None;self.index=0;self.state='Planlandı';self.status='Görev hazırlanmadı.';self.expected=None;self.results=[];self.generation=0;self.approval=None;self.choices=[];self.review={}
+ def __init__(self,adapter=None,store=None,presence=None,parent=None,clock=time.monotonic,ban_checker=None):
+  super().__init__(parent);self.adapter=adapter or UnsupportedAdapter();self.store=store;self.presence=presence or (lambda:False);self.clock=clock;self.ban_checker=ban_checker
+  self.plan=None;self.index=0;self.state='Planlandı';self.status='Görev hazırlanmadı.';self.expected=None;self.results=[];self.step_statuses=[];self.generation=0;self.approval=None;self.choices=[];self.review={}
   self.timer=QTimer(self);self.timer.setSingleShot(True);self.timer.timeout.connect(self._timeout)
  def prepare(self,plan):
-  self.cancel();self.plan=plan;self.index=0;self.expected=None;self.results=[];self.review={};self.choices=[]
+  self.cancel();self.plan=plan;self.index=0;self.expected=None;self.results=[];self.step_statuses=['kalan']*len(plan.steps);self.review={};self.choices=[]
   self.state='Planlandı';self.status='Plan hazır; henüz çalıştırılmadı.';self._save();self.changed.emit()
+ def _check_ban(self):
+  if not callable(self.ban_checker) or not self.plan:return None
+  try:
+   hit=self.ban_checker(self.plan,self.index)
+  except TypeError:
+   hit=self.ban_checker(self.plan)
+  except PolicyError as exc:
+   return str(exc)
+  except Exception:
+   return 'Yasak veya güvenlik politikası denetimi başarısız; görev durduruldu.'
+  if hit:
+   return str(hit) if isinstance(hit,str) else 'Yeni kullanıcı yasağı veya politika ihlali nedeniyle görev durduruldu.'
+  return None
  def start(self,mode,desktop_allowed=False):
   if not self.plan or self.state!='Planlandı' or mode==Mode.ADVICE or self.plan.mode!=mode.value:raise PolicyError('Bu mod veya durum görevi çalıştıramaz.')
   if not desktop_allowed or not self.presence():raise PolicyError('Etkin kullanıcı ve masaüstü izni gerekli.')
+  if (ban:=self._check_ban()):self.fail(ban);return
   try:supported=self.adapter.supported(self.plan)
   except Exception:supported=False
   if not supported:self.fail('Gerekli uygulama/odak köprüsü hazır değil; görev başlatılmadı.');return
@@ -66,8 +80,11 @@ class WorkflowEngine(QObject):
  def _advance(self):
   if self.state!='Çalışıyor':return
   if not self.presence():self.fail('Etkin kullanıcı oturumu doğrulanamadı; görev durdu.');return
+  if (ban:=self._check_ban()):self.fail(ban);return
   if self.clock()>self.deadline:self.fail('Görev süresi aşıldı.');return
   if self.index>=len(self.plan.steps):
+   if len(self.results)!=len(self.plan.steps) or any(st!='bitti' for st in self.step_statuses):
+    self.fail('Tüm adımlar doğrulanmadığı için görev tamamlanmış sayılmadı.');return
    self.state='Tamamlandı';self.status='Görev sonucu adaptör tarafından doğrulandı.';self.timer.stop();self._save();self.changed.emit();self.finished.emit(self.status);return
   step=self.plan.steps[self.index]
   if step.kind in ('draft','send','select','close','update','schedule'):
@@ -81,6 +98,7 @@ class WorkflowEngine(QObject):
   if self.state!='Onay bekliyor' or not self.approval or not self.plan:return
   approval,self.approval=self.approval,None
   try:
+   if (ban:=self._check_ban()):raise PolicyError(ban)
    self._focus_guard()
    if not self.presence() or mode==Mode.ADVICE or self.plan.mode!=mode.value or plan_id!=self.plan.id or approval[:4]!=(self.plan.digest,self.index,json.dumps(self.expected,sort_keys=True),json.dumps(self.review,sort_keys=True)) or self.clock()>approval[4]:raise PolicyError('Onay veya hedef değişti; yeni plan gerekli.')
    if not self.adapter.simulated:raise PolicyError('Gerçek mesaj/güncelleme/kapatma yürütmesi bu sürümde kapalı.')
@@ -96,6 +114,7 @@ class WorkflowEngine(QObject):
  def _perform(self,step):
   if self.clock()>self.deadline:self.fail('Görev süresi aşıldı; etki yürütülmedi.');return
   if not self.presence():self.fail('Etkin kullanıcı oturumu doğrulanamadı; görev durdu.');return
+  if (ban:=self._check_ban()):self.fail(ban);return
   generation=self.generation;index=self.index;self.status=step.title;self.timer.start(15000);self._save();self.changed.emit()
   if self.state!='Çalışıyor':return
   try:self.adapter.perform(step,self.plan,lambda result:self._result(generation,index,result))
@@ -120,7 +139,9 @@ class WorkflowEngine(QObject):
    if step_kind(self.plan,self.index)=='draft' and (self.review.get('recipient_id')!=self.expected.get('recipient') or self.review.get('text')!=self.plan.steps[self.index].args.get('text')):
     self.fail('Mesaj taslağı veya alıcı doğrulanamadı; gönderim yapılmadı.');return
   if step_kind(self.plan,self.index)=='verify' and result.get('verified') is not True:
+   if 0<=self.index<len(self.step_statuses):self.step_statuses[self.index]='belirsiz'
    self.fail('Sonuç doğrulanamadı; başarı bildirilmedi.');return
+  if 0<=self.index<len(self.step_statuses):self.step_statuses[self.index]='bitti'
   self.results.append({'step':self.index,'kind':step_kind(self.plan,self.index),'verified':bool(result.get('verified'))})
   self.index+=1;self._advance()
  def _save(self):
@@ -133,7 +154,10 @@ class WorkflowEngine(QObject):
  def _cancel_adapter(self):
   try:self.adapter.cancel()
   except Exception:pass  # Cleanup failure must never leave an approval or timer alive.
- def _timeout(self):self.fail('Adım/onay süresi aşıldı; sonuç belirsizse etki tekrarlanmadı.')
+ def _timeout(self):
+  if self.plan and 0<=self.index<len(self.step_statuses) and self.step_statuses[self.index]!='bitti':
+   self.step_statuses[self.index]='belirsiz'
+  self.fail('Adım/onay süresi aşıldı; sonuç belirsizse etki tekrarlanmadı.')
  def fail(self,message):
   if not self.plan or self.state in FINAL_STATES:return
   self.generation+=1;self.timer.stop();self._cancel_adapter();self.approval=None;self.choices=[];self.review={};self.state='Başarısız';self.status=message;self._save();self.changed.emit();self.finished.emit(message)

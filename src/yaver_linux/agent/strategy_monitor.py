@@ -378,12 +378,27 @@ def suggest_alternative_method(
                 "farklı ve güvenli bir araç/yönteme geç veya gerçek engeli kullanıcıya dürüstçe bildir."
             )
 
+    if (
+        norm_kind == "not_found"
+        or re.search(r"kurulu değil|yüklü değil|command not found|no module named", str(error_text or ""), re.I)
+    ):
+        missing_note = (
+            "Eksik araç/program nedeniyle görevi bırakma: önce kurulu güvenli alternatif araçları değerlendir; "
+            "kurulum gerekecekse önce güvenlik/bağımlılık denetimi (`packages.discover_sources`) ve kullanıcı onayı (`packages.prepare_install`) al."
+        )
+        suggestion_tr = f"{suggestion_tr} {missing_note}".strip()
+        for pkg_alt in ("packages.discover_sources", "system.inspect_executable"):
+            if pkg_alt not in tried and pkg_alt not in candidates:
+                candidates.append(pkg_alt)
+
     if candidates:
         suggestion_tr = f"{suggestion_tr} Önerilen güvenli alternatifler: {', '.join(candidates[:3])}."
 
+    root_cause_tr = f"[{norm_kind}] {str(error_text or '').strip()[:160]}".strip() if error_text else f"[{norm_kind}]"
     return {
         "failed_method": cap,
         "error_kind": norm_kind,
+        "root_cause_tr": root_cause_tr,
         "alternatives": candidates[:4],
         "suggestion_tr": suggestion_tr,
         "should_stop_retrying": True,
@@ -763,6 +778,7 @@ class TurnStrategyMonitor:
         entry = {
             "method": cap,
             "error_kind": alt_info["error_kind"],
+            "root_cause_tr": alt_info.get("root_cause_tr") or str(error_text or "")[:180],
             "error_tr": str(error_text or "")[:180],
             "count": consec,
             "suggested_alternative_tr": alt_info["suggestion_tr"],

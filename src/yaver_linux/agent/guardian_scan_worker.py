@@ -271,7 +271,11 @@ def _scan_files_worker(
         (clam_db and clam_db.is_dir() and any(clam_db.glob("*.c[lv]d")))
         or (Path("/var/lib/clamav").is_dir() and any(Path("/var/lib/clamav").glob("*.c[lv]d")))
     )
-    if valid_paths and shutil.which("clamscan") and has_clam_db:
+    from ..workload_state import NEEDS_MIB, fits_in_memory
+    # Started without room for its signatures it would be stopped again at once and the other engines would never get their turn.
+    clam_left_out = bool(background and valid_paths and shutil.which("clamscan") and has_clam_db
+                         and not fits_in_memory(NEEDS_MIB["clamscan"], background=True))
+    if valid_paths and shutil.which("clamscan") and has_clam_db and not clam_left_out:
         # Smaller batches in background mode keep clamscan responsive to sudden game starts.
         batch_size = 64 if background else 400
         for i in range(0, len(valid_paths), batch_size):
@@ -441,11 +445,12 @@ def _scan_files_worker(
                         os.close(fd)
             except OSError:
                 pass
-        if not yara_matched:
+        if not yara_matched and not clam_left_out:  # what ClamAV has not seen is not remembered as clean
             clean_paths.append(str(p))
 
     _emit({
         "type": "done",
+        "clam_left_out": clam_left_out,
         "scanned": scanned,
         "total": total,
         "engines_used": engines_used,

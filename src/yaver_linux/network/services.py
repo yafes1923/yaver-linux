@@ -49,6 +49,8 @@ def _cache_ttl(host, path):
 
 
 class PinnedHTTPS(http.client.HTTPSConnection):
+    MAX_CONNECT_IPS = 4
+
     def connect(self):
         if is_blocked_metadata_host(self.host):
             raise ValueError('Sağlayıcı adresi güvenli bir genel ağ adresine çözümlenmedi.')
@@ -65,7 +67,7 @@ class PinnedHTTPS(http.client.HTTPSConnection):
                 valid_ips.append(ip_str)
         # Pin validated IP(s), trying sequentially on connect/TLS OSError while verifying TLS hostname.
         last_exc: OSError | None = None
-        for ip_str in valid_ips:
+        for ip_str in valid_ips[:self.MAX_CONNECT_IPS]:
             raw_sock = None
             try:
                 raw_sock = socket.create_connection((ip_str, 443), timeout=self.timeout)

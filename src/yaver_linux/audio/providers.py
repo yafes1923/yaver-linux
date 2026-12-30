@@ -497,8 +497,8 @@ class PiperTTS:
         except ImportError:
             raise ValueError('piper-tts bağımlılığı proje ortamında kurulu değil.') from None
         if self.voice is None or self.path != str(path):
-            from ..workload_state import light_profile
-            if light_profile():
+            from ..workload_state import NEEDS_MIB, fits_in_memory, light_profile
+            if light_profile() or not fits_in_memory(NEEDS_MIB['piper']):
                 # Without its memory pool the voice holds 167 MB instead of 378; a sentence takes some 50 ms longer (2026-12-22).
                 import onnxruntime
                 options = onnxruntime.SessionOptions()

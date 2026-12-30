@@ -176,9 +176,19 @@ def read_gpu_busy_percent(*, force: bool = False) -> int:
 
 
 def low_memory_mib(total_mib: float | None) -> float:
-    """Less than this available counts as short of memory. A fixed 2560 MiB was more than a 3 GB computer ever has free, so its
-    learning upkeep and deep scans were put off for ever."""
+    """Less than this available counts as short of memory."""
     return min(2560.0, 0.18 * total_mib) if total_mib else 2560.0
+
+
+NEEDS_MIB = {"pocket": 800, "piper": 380, "clamscan": 1200}
+
+
+def fits_in_memory(need_mib: float, *, background: bool = False, proc_root: Path = Path("/proc")) -> bool:
+    """Whether this work fits in what is free now, on any computer."""
+    ram = _read_ram_info(proc_root)
+    if ram["available_mib"] is None:
+        return True
+    return ram["available_mib"] >= need_mib + (low_memory_mib(ram["total_mib"]) if background else 256)
 
 
 def read_memory_pressure() -> dict[str, Any]:

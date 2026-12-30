@@ -23,6 +23,137 @@ MAX_AUTONOMOUS_CONTINUATION_ROUNDS = 2
 HARD_MAX_CONTINUATION_ROUNDS = 6
 TOOL_BUDGET_CRITERION = "budget:tool_rounds"
 
+STEP_STATUS_BITTI = "bitti"
+STEP_STATUS_BELIRSIZ = "belirsiz"
+STEP_STATUS_KALAN = "kalan"
+STEP_VALID_STATUSES = frozenset({STEP_STATUS_BITTI, STEP_STATUS_BELIRSIZ, STEP_STATUS_KALAN})
+
+
+def _record_signals_ban_or_policy_violation(rec: Any) -> str:
+    """Return a Turkish reason string if a tool record reflects an owner ban or policy violation."""
+    data = getattr(rec, "data", None)
+    data = data if isinstance(data, dict) else {}
+    summary = str(getattr(rec, "summary_tr", "") or "")
+    if data.get("owner_ban") or data.get("banned") or data.get("deny_reason") == "deny_ban":
+        return summary or "Kullanıcı yasağı algılandı; görev devamı durduruldu."
+    if data.get("policy_violation") or data.get("blocked_by_constitution"):
+        return summary or "Güvenlik politikası ihlali algılandı; görev devamı durduruldu."
+    low = summary.casefold()
+    if any(tok in low for tok in ("kullanıcı yasağı", "owner_ban", "deny_ban", "güvenlik ihlali")):
+        return summary
+    return ""
+
+
+def _check_mid_task_ban_or_violation(
+    rt_records: list[Any],
+    *,
+    owner_ban_checker: Any = None,
+    ban_detected: bool | str = False,
+) -> str:
+    """Check whether a new owner ban or policy violation appeared mid-task."""
+    if ban_detected:
+        return str(ban_detected) if isinstance(ban_detected, str) else "Yeni kullanıcı yasağı veya politika ihlali nedeniyle görev durduruldu."
+    if callable(owner_ban_checker):
+        try:
+            hit = owner_ban_checker()
+        except Exception as exc:
+            return f"Yasak/politika denetimi başarısız (fail-closed): {exc}"
+        if hit:
+            return str(hit) if isinstance(hit, str) else "Yeni kullanıcı yasağı tespit edildi; görev durduruldu."
+    for r in rt_records or ():
+        msg = _record_signals_ban_or_policy_violation(r)
+        if msg:
+            return msg
+    return ""
+
+
+def build_step_ledger(
+    rt_records: list[Any] | None = None,
+    plan_items: list[dict[str, Any]] | None = None,
+    *,
+    is_read_only: Any = None,
+    interrupted: bool = False,
+) -> list[dict[str, Any]]:
+    """Build explicit per-step status persistence (`bitti`, `belirsiz`, `kalan`) from real records & plan."""
+    entries: list[dict[str, Any]] = []
+    seen_titles: set[str] = set()
+    recs = list(rt_records or ())
+
+    def _is_ro(cap: str) -> bool:
+        if callable(is_read_only):
+            try:
+                return bool(is_read_only(cap))
+            except Exception:
+                return False
+        return cap.startswith(_OBSERVATION_PREFIXES)
+
+    for idx, step in enumerate(plan_items or ()):
+        if not isinstance(step, dict):
+            continue
+        title = str(step.get("step") or step.get("title") or "").strip()[:180]
+        if not title:
+            continue
+        seen_titles.add(title.casefold())
+        raw_st = str(step.get("status") or "").strip().lower()
+        side_eff = bool(step.get("side_effect", False) or step.get("mutating", False))
+        verify_with = str(step.get("verify_with") or "").strip()
+        verified_ok = False
+        if verify_with:
+            verified_ok = any(
+                getattr(r, "capability", "") == verify_with
+                and getattr(r, "ok", False)
+                and getattr(r, "verified", None) is True
+                and not getattr(r, "denied", False)
+                for r in recs
+            )
+        if raw_st in (STEP_STATUS_BITTI, "completed") and (not verify_with or verified_ok):
+            status = STEP_STATUS_BITTI
+        elif raw_st == STEP_STATUS_BELIRSIZ or (raw_st in ("completed", "in_progress") and side_eff and not verified_ok) or (interrupted and side_eff and raw_st == "in_progress"):
+            status = STEP_STATUS_BELIRSIZ
+        else:
+            status = STEP_STATUS_KALAN
+        entries.append({
+            "step_id": f"plan:{idx + 1}",
+            "title": title,
+            "status": status,
+            "side_effect": side_eff,
+            "verified": status == STEP_STATUS_BITTI,
+            "requires_user_confirmation": status == STEP_STATUS_BELIRSIZ and side_eff,
+            "verify_with": verify_with,
+        })
+
+    for idx, rec in enumerate(recs):
+        cap = str(getattr(rec, "capability", "") or "").strip()
+        if not cap or cap == "task.update_plan" or getattr(rec, "denied", False):
+            continue
+        ok = bool(getattr(rec, "ok", False))
+        verified = getattr(rec, "verified", None)
+        ro = _is_ro(cap)
+        side_eff = not ro
+        data = getattr(rec, "data", None)
+        data = data if isinstance(data, dict) else {}
+        summary = str(getattr(rec, "summary_tr", "") or humanize_capability(cap) or cap).strip()[:180]
+        if ok and verified is True:
+            status = STEP_STATUS_BITTI
+        elif ok and ro and not data.get("postcondition_failed"):
+            status = STEP_STATUS_BITTI
+        elif side_eff and (ok or interrupted or data.get("timed_out") or data.get("uncertain")):
+            # Unverified or interrupted side-effecting step: NEVER mark "bitti" and NEVER auto-replay silently.
+            status = STEP_STATUS_BELIRSIZ
+        else:
+            status = STEP_STATUS_KALAN
+        entries.append({
+            "step_id": f"rec:{idx + 1}:{cap}",
+            "capability": cap,
+            "title": summary,
+            "status": status,
+            "side_effect": side_eff,
+            "verified": status == STEP_STATUS_BITTI,
+            "requires_user_confirmation": status == STEP_STATUS_BELIRSIZ and side_eff,
+            "root_cause_tr": "" if status == STEP_STATUS_BITTI else str(data.get("error") or data.get("error_tr") or summary)[:180],
+        })
+    return entries
+
 # Placeholder / uncleaned draft artifacts that mean the task is NOT complete
 _PLACEHOLDER_ARTIFACT_RE = re.compile(
     r"(?i)(?:"
@@ -312,8 +443,18 @@ def assess_turn_completion(
     stagnant_rounds: int = 0,
     remaining_quota_pct: float | None = None,
     dynamic_budget: bool = False,
+    owner_ban_checker: Any = None,
+    ban_detected: bool | str = False,
 ) -> ContinuationDecision:
     """Inspect whether a multi-step agent turn stopped prematurely without a genuine blocker."""
+    ban_reason = _check_mid_task_ban_or_violation(rt_records, owner_ban_checker=owner_ban_checker, ban_detected=ban_detected)
+    if ban_reason:
+        return ContinuationDecision(
+            should_continue=False,
+            blocker_detected=True,
+            detected_issues=[ban_reason],
+            reason="owner_ban_or_policy_violation",
+        )
     if cancelled or has_pending_approval:
         return ContinuationDecision(should_continue=False, blocker_detected=True, reason="cancelled_or_approval")
     if not rt_records:
@@ -1069,6 +1210,8 @@ class CompletionLedger:
     checkpoint_precondition_warnings: list[str] = field(default_factory=list)
     checkpoint_provider: str = ""
     checkpoint_interruption_reason: str = ""
+    checkpoint_step_ledger: list[dict[str, Any]] = field(default_factory=list)
+    checkpoint_uncertain_steps: list[dict[str, Any]] = field(default_factory=list)
     _force_strategy_switch: bool = False
 
     def attach_contract_criteria(self, criteria: list[dict[str, Any]] | None) -> None:
@@ -1186,6 +1329,11 @@ class CompletionLedger:
         self.checkpoint_precondition_warnings = [
             str(w).strip() for w in (report.get("warnings") or []) if str(w or "").strip()
         ][:8]
+        raw_ledger = checkpoint.get("step_ledger") if isinstance(checkpoint.get("step_ledger"), list) else []
+        self.checkpoint_step_ledger = [dict(s) for s in raw_ledger if isinstance(s, dict)][-32:]
+        self.checkpoint_uncertain_steps = [
+            dict(s) for s in self.checkpoint_step_ledger if s.get("status") == STEP_STATUS_BELIRSIZ
+        ]
         return report
 
     @classmethod
@@ -1273,6 +1421,8 @@ class CompletionLedger:
         nxt.checkpoint_precondition_warnings = list(self.checkpoint_precondition_warnings)
         nxt.checkpoint_provider = self.checkpoint_provider
         nxt.checkpoint_interruption_reason = self.checkpoint_interruption_reason
+        nxt.checkpoint_step_ledger = [dict(s) for s in self.checkpoint_step_ledger]
+        nxt.checkpoint_uncertain_steps = [dict(s) for s in self.checkpoint_uncertain_steps]
         if checkpoint is not None:
             nxt.attach_checkpoint(checkpoint, precondition_report=precondition_report)
         m = _CONTINUE_COMMAND_RE.match(str(instruction or "").strip())
@@ -1373,6 +1523,13 @@ class CompletionLedger:
         if self.checkpoint_precondition_warnings:
             lines.append("Devam öncesi doğrulama uyarıları:")
             lines.extend(f"- {w}" for w in self.checkpoint_precondition_warnings[-4:])
+        if self.checkpoint_uncertain_steps:
+            lines.append(
+                "BELİRSİZ DURUMLU YAN ETKİLİ ADIMLAR (kullanıcı onayı olmadan ASLA otomatik tekrarlama; "
+                "önce gerçek sistem/dosya durumunu salt okunur doğrula):"
+            )
+            for us in self.checkpoint_uncertain_steps[-6:]:
+                lines.append(f"- [belirsiz] {us.get('title') or us.get('capability') or 'adım'}")
         body = "\n".join(lines)
         if len(body) > max_chars:
             body = body[: max_chars - 1].rstrip() + "…"
@@ -1527,8 +1684,18 @@ class CompletionLedger:
         remaining_quota_pct: float | None = None,
         max_rounds: int = MAX_AUTONOMOUS_CONTINUATION_ROUNDS,
         full_access: bool = False,
+        owner_ban_checker: Any = None,
+        ban_detected: bool | str = False,
     ) -> ContinuationDecision:
         text = str(latest_text or "").strip()
+        ban_reason = _check_mid_task_ban_or_violation(rt_records, owner_ban_checker=owner_ban_checker, ban_detected=ban_detected)
+        if ban_reason:
+            return ContinuationDecision(
+                False,
+                reason="owner_ban_or_policy_violation",
+                blocker_detected=True,
+                detected_issues=[ban_reason],
+            )
         untested_access = full_access and unfounded_access_claim(text, rt_records, self.user_prompt)
         # Stateless providers (OpenAI API) start a continuation round without the previous answer; the ledger
         # carries the latest report itself so completed steps are not rediscovered or redone.
@@ -1851,4 +2018,6 @@ def build_continuation_context_from_checkpoint(
         "protected_written_files": list(report.get("protected_written_files") or checkpoint.get("written_files") or []),
         "protected_side_effects": list(report.get("protected_side_effects") or checkpoint.get("completed_side_effects") or []),
         "failed_methods": list(ledger.checkpoint_failed_methods),
+        "uncertain_side_effect_steps": list(report.get("uncertain_side_effect_steps") or ledger.checkpoint_uncertain_steps),
+        "can_auto_execute_uncertain": False,
     }
