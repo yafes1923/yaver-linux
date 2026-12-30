@@ -72,5 +72,5 @@ YAVER_GECIS_PLANI.md
 *~
 .DS_Store
 
-# MK v1 yerel derleme çıktısı (hazır çekirdek motor/ikili/ içindedir: tools/build_desktop_engine.py)
-/motor/rust/target/
+# MK v1 yerel derleme çıktısı (hazır çekirdek tools/mk1/ikili/ içindedir: tools/build_desktop_engine.py)
+/tools/mk1/rust/target/

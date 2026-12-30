@@ -419,7 +419,7 @@ def disable_desktop_permission(
 
 
 def default_motor_dir() -> Path:
-    return project_root() / "motor"
+    return project_root() / "tools" / "mk1"  # tools/: eski sürümlerin güncelleyicisi de bu klasörü kopyalar
 
 
 def default_rust_binary(motor_dir: Path | None = None) -> Path:

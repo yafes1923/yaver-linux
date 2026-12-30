@@ -13261,7 +13261,7 @@ class Controller(QObject):
                 data['candidate_decisions']=rows
         self._record('araştırma_tanı',json.dumps(dict(request_id=self._turn_id,**data),ensure_ascii=False,separators=(',',':')))
 
-    # --- Masaüstü Motoru (motor/yk/surec.py) ---
+    # --- Masaüstü Motoru (tools/mk1/yk/surec.py) ---
 
     def _can_start_motor_agy(self) -> tuple[bool, str]:
         acp = getattr(self, 'acp_provider', None)

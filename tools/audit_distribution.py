@@ -60,8 +60,8 @@ EXPECTED_EXECUTABLES = frozenset({
     "uninstall.sh",
     "tools/tam_regresyon.sh",
     "tools/yaver-bilgisayar-denetimi",
-    "motor/ikili/x86_64/yk-onay",  # MK v1 onay penceresi
-    "motor/ikili/x86_64/yk-cekirdek",  # MK v1 çekirdeği; kaynağıyla eşleşmesi test_mk1_packaged_binary_dec30 ile denetlenir
+    "tools/mk1/ikili/x86_64/yk-onay",  # MK v1 onay penceresi
+    "tools/mk1/ikili/x86_64/yk-cekirdek",  # MK v1 çekirdeği; kaynağıyla eşleşmesi test_mk1_packaged_binary_dec30 ile denetlenir
     "tools/prepare_release.py",
     "tools/yaver_release_pipeline.py",
 })

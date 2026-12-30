@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MK v1 çekirdeğini derleyip sürüm paketine hazır ikili olarak koyar: motor/ikili/<mimari>/yk-cekirdek + KAYNAK özeti."""
+"""MK v1 çekirdeğini derleyip sürüm paketine hazır ikili olarak koyar: tools/mk1/ikili/<mimari>/yk-cekirdek + KAYNAK özeti."""
 from __future__ import annotations
 
 import os
@@ -23,7 +23,7 @@ def _path_flags() -> str:
 
 
 def main() -> int:
-    motor = ROOT / "motor"
+    motor = ROOT / "tools" / "mk1"
     out = motor / "ikili" / platform.machine()
     with tempfile.TemporaryDirectory(prefix="yaver-mk1-") as target:
         subprocess.run(["cargo", "build", "--release", "--locked", "--bins"], cwd=motor / "rust",
