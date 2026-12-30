@@ -71,8 +71,8 @@ def _sample_params(schema: dict[str, str]) -> dict[str, str]:
         "app": "kruler",
         "game": "730",
         "site": "https://example.com",
-        "path": "/home/deneme/Belgeler",
-        "newpath": "/home/deneme/Belgeler/yeni",
+        "path": str(Path.home()) + "/Belgeler",
+        "newpath": str(Path.home()) + "/Belgeler/yeni",
         "query": "not.txt",
         "minutes": "5",
         "note": "test",
@@ -96,7 +96,7 @@ def scan_all_catalog_capabilities(mode: Mode = Mode.ROOT) -> dict[str, object]:
     for name, (title, risk, schema, _exec_ok, _files, _services) in sorted(CATALOG.items()):
         spec = _spec_for(name, title, risk)
         params = _sample_params(schema)
-        user_query = f"{name} kruler org.example.App https://example.com /home/deneme/Belgeler/yeni test.service"
+        user_query = f"{name} kruler org.example.App https://example.com {Path.home()}/Belgeler/yeni test.service"
         dec = engine_for(agent).authorize(
             AuthorizationRequest(
                 capability=name,
@@ -196,7 +196,7 @@ class TestFullAccessRealFlowDec30(unittest.TestCase):
         tainted_upload = engine_for(self.agent).authorize(
             AuthorizationRequest(
                 capability="browser.upload_file",
-                params={"file_path": "/home/deneme/Resimler/tatil.png", "url": "https://example.com"},
+                params={"file_path": str(Path.home()) + "/Resimler/tatil.png", "url": "https://example.com"},
                 mode=Mode.ROOT,
                 spec=upload_spec,
                 origin=TrustBoundary.USER,
@@ -210,7 +210,7 @@ class TestFullAccessRealFlowDec30(unittest.TestCase):
         extra_file = engine_for(self.agent).authorize(
             AuthorizationRequest(
                 capability="browser.upload_file",
-                params={"file_path": "/home/deneme/Belgeler/gizli_ikinci.pdf", "url": "https://example.com"},
+                params={"file_path": str(Path.home()) + "/Belgeler/gizli_ikinci.pdf", "url": "https://example.com"},
                 mode=Mode.ROOT,
                 spec=upload_spec,
                 origin=TrustBoundary.USER,
@@ -247,7 +247,7 @@ class TestFullAccessRealFlowDec30(unittest.TestCase):
         del_dec = engine_for(self.agent).authorize(
             AuthorizationRequest(
                 capability="files.trash_batch",
-                params={"paths": [f"/home/deneme/Belgeler/f{i}.txt" for i in range(25)]},
+                params={"paths": [f"{Path.home()}/Belgeler/f{i}.txt" for i in range(25)]},
                 mode=Mode.ROOT,
                 spec=trash_spec,
                 origin=TrustBoundary.USER,
@@ -260,7 +260,7 @@ class TestFullAccessRealFlowDec30(unittest.TestCase):
         pw_dec = engine_for(self.agent).authorize(
             AuthorizationRequest(
                 capability="browser.upload_file",
-                params={"file_path": "/home/deneme/.ssh/id_rsa", "url": "https://example.com"},
+                params={"file_path": str(Path.home()) + "/.ssh/id_rsa", "url": "https://example.com"},
                 mode=Mode.ROOT,
                 spec=upload_spec,
                 origin=TrustBoundary.USER,

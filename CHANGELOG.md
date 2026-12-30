@@ -26,6 +26,7 @@ Bu güncelleme **zorunludur**. Sen kurana kadar Yaver uyarıyı gösterir ve de�
 
 ### Bilinen sınırlar
 - Uygulama kurma ve kaldırma gerçek bilgisayarda Debian 13 üzerinde denendi. Bu sürümün yenilikleri CachyOS/Arch üzerinde gerçek bilgisayarda henüz denenmedi.
+- Debian/Ubuntu'da paket adını tam yazmazsan arama sırasında pencere yavaş bilgisayarda birkaç saniye donabilir; sonraki sürümde düzelecek.
 - Fare ve klavye için geliştirilen yeni motor bu sürümde yok; hazırlanıyor.
 
 ### Teknik ayrıntılar

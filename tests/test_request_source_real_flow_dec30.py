@@ -25,6 +25,9 @@ class _CaptureWorker:
         self.submitted.append(dict(data))
         return True
 
+    def cancel(self):
+        pass
+
 
 class RequestSourceRealFlowTests(unittest.TestCase):
     def setUp(self):
@@ -115,7 +118,8 @@ class RequestSourceRealFlowTests(unittest.TestCase):
         self.assertFalse((self.h.ws / "Karışık/eski.log").exists())
 
     def test_package_service_worker_user_initiated_matches_real_query(self):
-        pkg_svc = PackageService(mode=Mode.ROOT)
+        pkg_svc = PackageService()
+        pkg_svc.set_mode(Mode.ROOT)
         self.addCleanup(pkg_svc.cancel)
         worker = _CaptureWorker()
         pkg_svc.worker = worker
