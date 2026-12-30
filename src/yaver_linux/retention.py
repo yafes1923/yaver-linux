@@ -255,20 +255,75 @@ class RecordArchive:
                 if os.stat(path).st_ino == os.fstat(held.fileno()).st_ino:  # another round may have put a new file here while this one waited
                     return self._cut_held(path, lines)
 
+    def _has_record(self, source: str, key: str) -> bool:
+        if not self.path.is_file() or self.path.is_symlink():
+            return False
+        with self._connect() as conn:
+            return conn.execute("SELECT 1 FROM records WHERE source = ? AND key = ?", (source, key)).fetchone() is not None
+
     def _cut_held(self, path: Path, lines: Lines) -> int:
+        cursor_path = path.with_name(f".{path.name}.cut")
+        st = os.stat(path)
         whole = path.read_bytes()
         rows = whole.splitlines(keepends=True)
         head = rows[:1] if lines.first else []
         old = rows[len(head):max(len(head), len(rows) - lines.keep)]
         if not old:
+            cursor_path.unlink(missing_ok=True)
             return 0
-        self._write(path.name, {"lines": [x.decode("utf-8", "replace") for x in old]})
+
+        # Crash recovery: if a prior cut already committed its chunk to the archive before os.replace, finish truncating it once.
+        if cursor_path.exists() and not cursor_path.is_symlink():
+            try:
+                cur = json.loads(cursor_path.read_text(encoding="utf-8"))
+                cnt = int(cur.get("count", 0))
+                if (
+                    int(cur.get("ino", -1)) == int(st.st_ino)
+                    and 0 < cnt <= len(old)
+                    and hashlib.sha256(b"".join(old[:cnt])).hexdigest() == cur.get("sha256")
+                    and self._has_record(path.name, str(cur.get("key") or ""))
+                ):
+                    tmp = path.with_name(f".{path.name}.tmp")
+                    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "wb") as fh:
+                        fh.writelines([*head, *rows[len(head) + cnt:]])
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    os.replace(tmp, path)
+                    cursor_path.unlink(missing_ok=True)
+                    rows = rows[len(head) + cnt:]
+                    old = rows[:max(0, len(rows) - lines.keep)]
+                    if not old:
+                        return 0
+                    st = os.stat(path)
+                    rows = [*head, *rows]
+            except (OSError, ValueError, TypeError, sqlite3.Error):
+                pass
+            cursor_path.unlink(missing_ok=True)
+
+        row_list = [x.decode("utf-8", "replace") for x in old]
+        payload_bytes = json.dumps(row_list, ensure_ascii=False).encode()
+        chunk_key = f"lines#{hashlib.sha256(payload_bytes).hexdigest()[:16]}"
+        cursor_payload = json.dumps(
+            {
+                "ino": int(st.st_ino),
+                "count": len(old),
+                "sha256": hashlib.sha256(b"".join(old)).hexdigest(),
+                "key": chunk_key,
+            }
+        ).encode("utf-8")
+        with os.fdopen(os.open(cursor_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "wb") as cfh:
+            cfh.write(cursor_payload)
+            cfh.flush()
+            os.fsync(cfh.fileno())
+
+        self._write(path.name, {"lines": row_list})
         tmp = path.with_name(f".{path.name}.tmp")
         with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "wb") as fh:
             fh.writelines([*head, *rows[len(rows) - lines.keep:]])
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
+        cursor_path.unlink(missing_ok=True)
         return len(old)
 
     def due(self, *, now: float | None = None) -> bool:
