@@ -278,8 +278,6 @@ def _check_python_abi_compat(python_exe: Path | str | None, requires_python: str
     if not req:
         return ""
     try:
-        from packaging.specifiers import SpecifierSet
-        from packaging.version import Version
         py = Path(python_exe or sys.executable)
         if py == Path(sys.executable):
             py_ver_str = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
@@ -291,9 +289,34 @@ def _check_python_abi_compat(python_exe: Path | str | None, requires_python: str
             py_ver_str = (r.stdout or "").strip() if r.returncode == 0 else ""
         if not py_ver_str:
             return ""
-        spec = SpecifierSet(req)
-        if not spec.contains(Version(py_ver_str), prereleases=True):
-            return f"Python sürüm uyumsuzluğu: paket '{req}' gerektiriyor, hedef ortam Python {py_ver_str}."
+        try:
+            from packaging.specifiers import SpecifierSet
+            from packaging.version import Version
+            spec = SpecifierSet(req)
+            if not spec.contains(Version(py_ver_str), prereleases=True):
+                return f"Python sürüm uyumsuzluğu: paket '{req}' gerektiriyor, hedef ortam Python {py_ver_str}."
+            return ""
+        except ImportError:
+            cur_t = tuple(int(x) for x in re.findall(r"\d+", py_ver_str)[:3])
+            for clause in (c.strip() for c in req.split(",") if c.strip()):
+                m = re.fullmatch(r"(>=|<=|!=|==|>|<)\s*(\d+(?:\.\d+){0,2})", clause)
+                if not m:
+                    continue
+                op, ver = m.groups()
+                req_t = tuple(int(x) for x in ver.split("."))
+                req_t = req_t + (0,) * (3 - len(req_t))
+                cur_cmp = cur_t + (0,) * (3 - len(cur_t))
+                ok = {
+                    ">=": cur_cmp >= req_t,
+                    "<=": cur_cmp <= req_t,
+                    ">": cur_cmp > req_t,
+                    "<": cur_cmp < req_t,
+                    "==": cur_cmp == req_t,
+                    "!=": cur_cmp != req_t,
+                }[op]
+                if not ok:
+                    return f"Python sürüm uyumsuzluğu: paket '{req}' gerektiriyor, hedef ortam Python {py_ver_str}."
+            return ""
     except Exception:
         return ""
     return ""

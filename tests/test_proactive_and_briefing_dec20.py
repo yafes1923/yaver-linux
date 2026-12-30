@@ -200,6 +200,9 @@ class ProactiveAssistantTests(unittest.TestCase):
                 "game_deferred_jobs": [
                     {"id": "job1", "title_tr": "Öğrenme bakımı", "category": "learning_maintenance"},
                 ],
+                "memory_pressure": {},
+                "recurring_solved_error": {},
+                "automation_opportunity": {},
             }
 
             res = eng.evaluate_and_dispatch(prefs=prefs, now_dt=now_dt, overrides=overrides)
@@ -269,6 +272,9 @@ class ProactiveAssistantTests(unittest.TestCase):
                 "useful_lessons": [],
                 "upcoming_reminders": [],
                 "game_deferred_jobs": [],
+                "memory_pressure": {},
+                "recurring_solved_error": {},
+                "automation_opportunity": {},
             }
             r1 = eng.evaluate_and_dispatch(prefs, now_dt=daytime, overrides=ov_multi)
             self.assertEqual(len(r1["dispatched"]), 1)
@@ -295,6 +301,9 @@ class ProactiveAssistantTests(unittest.TestCase):
                 "useful_lessons": [],
                 "upcoming_reminders": [],
                 "game_deferred_jobs": [],
+                "memory_pressure": {},
+                "recurring_solved_error": {},
+                "automation_opportunity": {},
             }
             r_night = eng.evaluate_and_dispatch(prefs, now_dt=night, overrides=ov_night)
             self.assertTrue(r_night["quiet_hours_active"])
@@ -314,6 +323,9 @@ class ProactiveAssistantTests(unittest.TestCase):
                 "useful_lessons": [],
                 "upcoming_reminders": [],
                 "game_deferred_jobs": [],
+                "memory_pressure": {},
+                "recurring_solved_error": {},
+                "automation_opportunity": {},
             }
             r_morning = eng.evaluate_and_dispatch(prefs, now_dt=morning, overrides=ov_empty)
             self.assertFalse(r_morning["quiet_hours_active"])
@@ -334,6 +346,9 @@ class ProactiveAssistantTests(unittest.TestCase):
                 "useful_lessons": [],
                 "upcoming_reminders": [],
                 "game_deferred_jobs": [{"id": "g1", "title_tr": "Ağır tarama"}],
+                "memory_pressure": {},
+                "recurring_solved_error": {},
+                "automation_opportunity": {},
             }
             r_game = eng.evaluate_and_dispatch(prefs, now_dt=morning + timedelta(hours=2), overrides=ov_game)
             self.assertTrue(r_game["game_mode_active"])

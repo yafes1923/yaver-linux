@@ -174,16 +174,19 @@ class GuardianV22HardeningTests(unittest.TestCase):
         }).encode("utf-8")
         rel_incompat = fetch_pypi_latest_release("yara-x", reader=lambda _u: trusted_meta)
         self.assertTrue(rel_incompat["publisher_verified"])
+        # Create isolated venv first so compatibility check runs against a real venv (not system /usr/bin/python3)
+        venv_dir = self.root / "iso-venv"
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv_dir)], check=True, timeout=30)
+        venv_py = venv_dir / "bin" / "python"
+
         compat_bad = assess_venv_compatibility(
             "yara-x", "1.25.0", "1.26.0", requires_python=rel_incompat["requires_python"],
+            python_exe=venv_py,
         )
         self.assertFalse(compat_bad["auto_eligible"])
         self.assertEqual(compat_bad["tier"], "blocked_compat")
 
         # 2. Real isolated virtualenv transactional update + forced failure -> automatic rollback!
-        venv_dir = self.root / "iso-venv"
-        subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv_dir)], check=True, timeout=30)
-        venv_py = venv_dir / "bin" / "python"
         wheels_dir = self.root / "wheels"
         wheels_dir.mkdir()
         whl_old = _make_dummy_yara_x_wheel(wheels_dir, "1.0.0", broken=False)
