@@ -12,7 +12,8 @@ from urllib.parse import unquote
 
 from .goz import ETKIN, GORUNUR, ISARETLI, SECILI, TUR, VAR, YAZILIR, Ekran, Oge, gizli, sade, tarayici
 from .pencere import AYRAC
-from .istek import anildi, istendi, parcalar, sozleri_istekte
+from .hakem import olumsuz_baglam_var
+from .istek import EK, anildi, istendi, parcalar, sozleri_istekte
 
 TEHLIKE = re.compile(
     r"\b(sil|siler\w*|silin(?!dir)\w*|silme\w*|silecek\w*|kaldır\w*|çöp\w*|boşalt\w*|temizle\w*|sıfırla\w*|biçimlendir\w*|yok e[td]\w*|"
@@ -55,7 +56,7 @@ HESAP = re.compile(r"^(sıfır|bir|iki|üç|dört|beş|altı|yedi|sekiz|dokuz|to
 UCBIRIM = ("konsole", "yakuake", "xterm", "alacritty", "kitty", "terminal", "foot", "wezterm", "ghostty", "tilix", "ptyxis", "guake", "terminator", "rxvt", "kgx", "warp", "terminology", "st-256color", "cool-retro-term", "contour", "tabby", "hyper")
 YAZILIM = ("code", "codium", "jetbrains", "zed", "cursor", "kdevelop", "eclipse", "qtcreator", "emacs", "jupyter", "idea", "pycharm", "clion", "webstorm", "goland", "rider", "phpstorm", "rubymine", "android-studio", "studio", "gnome-builder", "geany", "spyder", "rstudio", "sublime", "lapce", "netbeans", "codeblocks", "arduino", "godot", "unity", "windsurf", "neovide", "gvim")  # içinde uçbirim olabilen programlar
 CALISTIRICI = ("krunner", "plasmashell", "rofi", "wofi", "ulauncher", "albert", "kickoff", "fuzzel", "bemenu", "lxqt-runner", "synapse")
-SOHBET = ("telegram", "discord", "element", "signal", "whatsapp", "slack", "teams", "neochat", "konversation", "thunderbird", "kmail", "geary", "evolution", "vesktop", "zapzap", "skype", "hexchat", "betterbird", "mailspring", "wechat", "viber", "zoom", "dino", "gajim", "kaidan", "fractal", "kdeconnect", "nheko", "pidgin", "quassel", "mumble", "jami", "linphone", "spectral", "tokodon", "session", "threema", "mattermost", "rocketchat", "zulip", "webex", "wire", "delta", "chatterino", "cinny", "irc", "phone", "sms")
+SOHBET = ("telegram", "discord", "element", "signal", "whatsapp", "messenger", "slack", "teams", "neochat", "konversation", "thunderbird", "kmail", "geary", "evolution", "vesktop", "zapzap", "skype", "hexchat", "betterbird", "mailspring", "wechat", "viber", "zoom", "dino", "gajim", "kaidan", "fractal", "kdeconnect", "nheko", "pidgin", "quassel", "mumble", "jami", "linphone", "spectral", "tokodon", "session", "threema", "mattermost", "rocketchat", "zulip", "webex", "wire", "delta", "chatterino", "cinny", "irc", "phone", "sms")
 DUZENLEYICI = ("kate", "kwrite", "soffice", "libreoffice", "gedit", "gnome-text-editor", "texteditor", "mousepad", "featherpad", "xed", "pluma", "leafpad", "l3afpad", "calligra", "abiword", "ghostwriter", "marknote")  # Enter yalnız yeni satırdır
 YONETICI = ("dolphin", "krusader", "nautilus", "thunar", "nemo", "pcmanfm", "caja", "doublecmd", "spacefm", "xfe")  # satırda ad kutusu açabilen dosya yöneticileri
 DOSYA = ("dolphin", "gwenview", "thunderbird", "kmail", "digikam", "krusader", "nautilus", "thunar", "nemo", "pcmanfm", "caja", "geary", "evolution", "ark", "file-roller", "doublecmd", "spacefm", "xfe", "filelight", "index", "okteta", "filezilla", "qdirstat")
@@ -166,9 +167,668 @@ class Karar:
     yasak: str = ""     # hiç yapılmaz
     ek: str = ""        # sorunun yalnız kullanıcıya gösterilen ayrıntısı
     yol: bool = False   # yasak, ama işin başka yolu var: motor görevi bırakmaz
+    tur: str = ""       # tam kipinde kapalı liste kritik türü (tekilleştirme anahtarı)
+    hedef: str = ""     # tam kipinde kritik hedef (tekilleştirme anahtarı)
+    hakem: str = ""     # tam kipinde niyet hakemine sorulacak eylem türü (bas | Enter | kısayol)
 
 
 GEC = Karar()
+ISTENMEDI = "bu görevde istenmedi; gerekmiyorsa yapma, başka yol dene; gerçekten gerekiyorsa sor(...) ile nedenini söyle"
+
+
+def istenmedi_ret(neden: str = "") -> Karar:
+    """tam kipinde (b): istekte olmayan dışa dönük/silen/atan/geri alınamaz iş. Soru yok, motora ret."""
+    ek = f"{neden}: " if neden else ""
+    return Karar(yasak=f"{ek}{ISTENMEDI}", yol=True)
+
+
+# --- Kural eylem grupları (dosya/uçbirim/IDE için; web düğmeleri niyet hakemine gider) ---
+EYLEM_GRUPLARI: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
+    (
+        "silme",
+        re.compile(r"\b(sil\w*|kaldır\w*|çöp\w*|boşalt\w*|yok e[td]\w*|temizle\w*|sıfırla\w*|delete\w*|remove\w*|erase\w*|trash|empty|wipe\w*|clear|reset)\b"),
+        re.compile(r"\b(sil(?!me\b|m[ae]y\w*)\w*|kaldır\w*|çöp\w*|boşalt\w*|yok e[td]\w*|temizle\w*|sıfırla\w*|delete\w*|remove\w*|erase\w*|trash|empty|wipe\w*|clear|reset)\b"),
+    ),
+    (
+        "tasima",
+        re.compile(r"\b(taşı\w*|kes\w*|arşivle\w*|yerini\s+değiştir\w*|move\w*|cut|archive\w*|relocate\w*|transfer\w*)\b"),
+        re.compile(r"\b(taşı\w*|kes\w*|arşivle\w*|yerini\s+değiştir\w*|move\w*|cut|archive\w*|relocate\w*|transfer\w*)\b"),
+    ),
+    (
+        "kopyala",
+        re.compile(r"\b(kopyala\w*|çoğalt\w*|copy|duplicate\w*|clone\w*|cp)\b"),
+        re.compile(r"\b(kopyala\w*|çoğalt\w*|copy|duplicate\w*|clone\w*|cp)\b"),
+    ),
+    (
+        "olustur",
+        re.compile(r"\b(oluştur\w*|yeni\s+klasör|yeni\s+dizin|create\w*|mkdir|touch)\b"),
+        re.compile(r"\b(oluştur\w*|yeni\s+klasör|yeni\s+dizin|create\w*|mkdir|touch)\b"),
+    ),
+    (
+        "calistir",
+        re.compile(r"\b(çalıştır\w*|yürüt\w*|derle\w*|inşa\s+et|sına\w*|test\w*|hata\s+ayıkla\w*|run|execute\w*|build\w*|compile\w*|debug\w*|launch\w*)\b"),
+        re.compile(r"\b(çalıştır\w*|yürüt\w*|derle\w*|inşa\s+et|sına\w*|test\w*|hata\s+ayıkla\w*|run|execute\w*|build\w*|compile\w*|debug\w*|launch\w*)\b"),
+    ),
+)
+
+WEB_SIL = re.compile(
+    r"\b(sil\w*|yok\s+e[td]\w*|kaldır\w*|boşalt\w*|sıfırla\w*|biçimlendir\w*|hesab\w*\s+(kapat|dondur|sil)\w*|"
+    r"delete\w*|remove\w*|erase\w*|destroy\w*|purge\w*|wipe\w*|reset|format\w*|close\s+account|deactivate\w*|terminate\w*)\b"
+)
+ATMA = re.compile(r"^(?:at|değişiklikleri at|kaydetme|kaydetmeden(?: kapat| çık)?|discard(?: changes)?|don['’]?t save|do not save)$")
+PANO_ISTEK = re.compile(r"\b(panodaki\w*|panodan|panoyu|pano\s+içeriğ\w*|clipboard)\b")
+SOHBET_BASLIK = re.compile(r"\b(" + "|".join(re.escape(x) for x in SOHBET) + r")\b")
+TARAYICI_BASLIK = frozenset({"firefox", "chrome", "chromium", "brave", "edge", "safari", "opera", "vivaldi", "zen", "librewolf", "tor browser"})
+_KISI_EK = r"(?:['’][a-zçğıöşü]{1,8}|[yn]?[ae]|[ıiuü]n[ıiuü]?|n?[dt][ae]n?|y?l[ae])?(?!\w|['’]\w)"
+_DOSYA_ADI = re.compile(r"(?<![\w/\\])[\w\-]+(?:\.[\w\-]+)*\.[a-z0-9]{1,12}(?![\w/\\])")
+_YOL_IC = re.compile(r"\S*/\S*")
+_OLUMSUZ_SERT = re.compile(r"\b(sakın|asla|hariç|dışında|yerine|değil|olmasın|yasak\w*|istemiy\w*|istemedi\w*|hayır|vazgeç\w*|mayın|meyin|mayınız|meyiniz|masın|mesin|madan|meden|don['’]?ts?|never|avoid|not)\b")
+_AYRICALIK_SONRA = re.compile(r"^\s*(?:['’][a-zçğıöşü]{1,8}\s+)?(?:hariç|kalsın|dışında|değil|silme\w*|yazma\w*|dokunma\w*|gönderme\w*|taşıma\w*)\b")
+
+
+# "Sil klasöründeki…", "Taşı klasörünü aç": klasörün adı emir değildir. "sil klasörü" (devrik emir) dışarıda kalır.
+_KLASOR_ADI = re.compile(r"[^\s,;:.]+\s+(?=(?:klasör|dizin)(?!(?:ü|i|ler|leri)?(?!\w))\w+)")
+
+
+def _yolsuz(s: str) -> str:
+    """Eylem aranırken klasör yolları ve klasör adları metinden çıkarılır: "/home/u/sil/ içindeki x.txt'yi aç" silme isteği değildir."""
+    return _KLASOR_ADI.sub(" ", _YOL_IC.sub(" ", s))
+
+
+def _eylem_grubu_istekte(grup: str, istek: str) -> bool:
+    """Kullanıcının olumlu istek bölümünde bu eylem grubu geçiyor mu (olumsuz 'silme' vb. elenir)."""
+    if not istek:
+        return False
+    parca = parcalar(istek)
+    if parca:
+        olumlu = " . ".join(parca)
+    else:
+        ham = sade(istek).replace("’", "'")
+        if _OLUMSUZ_SERT.search(ham):
+            return False
+        if re.search(r"\b(silme|taşıma|kesme|atlama|açma|yapma|basma|tıklama)\b", ham):
+            return False
+        olumlu = ham
+    olumlu = _yolsuz(olumlu)
+    for ad, _d, i_kalip in EYLEM_GRUPLARI:
+        if ad == grup:
+            return any(i_kalip.search(b) for b in bicimler(olumlu))
+    return False
+
+
+def _ad_dislandi(ad: str, istek: str) -> bool:
+    """Ad istekte olumsuz/ayrıcalık bağlamındaysa ('hariç', 'kalsın', 'dışında', 'değil', 'silme', 'yazma') True."""
+    if not ad or not istek:
+        return False
+    a, ham = sade(ad), sade(istek).replace("’", "'")
+    for m in re.finditer(rf"(?<!\w){re.escape(a)}(?!\w)", ham):
+        sonra = ham[m.end():m.end() + 30]
+        if _AYRICALIK_SONRA.search(sonra):
+            return True
+    return False
+
+
+def _sohbet_penceresi(w: dict[str, Any]) -> bool:
+    """Sınıfı ya da başlığı (web sohbeti dahil: 'Kişi — WhatsApp — Firefox') bir sohbet uygulaması mı."""
+    if any(x in w.get("sinif", "").casefold() for x in SOHBET):
+        return True
+    parca_l = [p.strip() for p in re.split(r"\s*[—–|]\s*|\s+-\s+", w.get("baslik", "")) if p.strip()]
+    return len(parca_l) >= 2 and any(SOHBET_BASLIK.search(sade(p)) for p in parca_l)
+
+
+def _sohbet_eslesir(w: dict[str, Any], r: Ortam, istek: str) -> bool:
+    """Açık sohbet penceresindeki kişi/kanal adı kullanıcının olumlu isteğinde bütün sözcük (+ Türkçe ek) olarak geçiyor mu.
+    Tek ad eşleşmesi: 'Mehmet'e' -> 'Mehmet Yılmaz', ancak 'Mehmet Demir' eşleşmez.
+    İyelik/yönelme: 'anneme' -> 'Annem', 'aile grubuna' -> 'Aile Grubu'.
+    Olumsuz/ayrıcalık bağlamındaki ad izin sayılmaz ('Zeynep hariç...')."""
+    if not istek:
+        return False
+    baslik = w.get("baslik", "")
+    parca_l = [p.strip() for p in re.split(r"\s*[—–|]\s*|\s+-\s+", baslik) if p.strip()]
+    adaylar = [re.sub(r"^\(\d+\)\s*", "", p).strip() for p in parca_l if not SOHBET_BASLIK.search(sade(p)) and sade(p) not in TARAYICI_BASLIK]
+    adaylar = [p for p in adaylar if p]
+    if not adaylar:
+        return False
+    kisi = sade(adaylar[0]).lstrip("#@").strip()
+    if len(kisi) < 2:
+        return False
+    if _ad_dislandi(kisi, istek):
+        return False
+    ham_cumleler = [sade(c).replace("’", "'") for c in re.split(r"[,;\n]+", istek) if c.strip()]
+    if any(_ad_dislandi(kisi, c) for c in ham_cumleler):
+        return False
+    olumlu = parcalar(istek)
+    if not olumlu:
+        ham = sade(istek).replace("’", "'")
+        if _OLUMSUZ_SERT.search(ham) or re.search(r"\b(yazma|gönderme|yollama|iletme)\b", ham):
+            return False
+        olumlu = [ham]
+    # 1. Tam ad eşleşmesi (eklerle: 'aile grubuna' -> 'Aile Grubu', 'anneme' -> 'Annem', 'Çağla'ya' -> 'Çağla')
+    kalip = re.compile(rf"(?<!\w){re.escape(kisi)}{_KISI_EK}")
+    if any(kalip.search(p) for p in olumlu):
+        return True
+    # 2. Çok sözcüklü kişi adı: yalnız ilk ad tam sözcük (+ ek) olarak geçiyorsa ve ardından
+    #    başka bir büyük harfli soyad gelmiyorsa eşleşir ("Mehmet'e" -> "Mehmet Yılmaz", "Mehmet Demir" -> False).
+    sozler = kisi.split()
+    if len(sozler) >= 2 and len(sozler[0]) >= 3:
+        ilk = sozler[0]
+        if _ad_dislandi(ilk, istek):
+            return False
+        for m in re.finditer(rf"(?<!\w){re.escape(ilk)}{_KISI_EK}", istek, re.I):
+            sonra_ham = istek[m.end():].lstrip()
+            eslesme = re.match(r"([A-ZÇĞİÖŞÜ][a-zçğıöşü]+)", sonra_ham)
+            if eslesme and sade(eslesme.group(1)) != sozler[1]:
+                continue  # "Mehmet Demir" != "Mehmet Yılmaz"
+            # Aynı cümlede olumsuz/ayrıcalık eki yok mu kontrol et
+            if _AYRICALIK_SONRA.search(sade(sonra_ham[:30])):
+                continue
+            return any(re.search(rf"(?<!\w){re.escape(ilk)}{_KISI_EK}", p) for p in olumlu)
+    return False
+
+
+def _pano_istekte(istek: str) -> bool:
+    """Kullanıcı açıkça panodaki içeriğin yapıştırılmasını istedi mi."""
+    if not istek:
+        return False
+    olumlu = " . ".join(parcalar(istek))
+    return bool(olumlu and any(PANO_ISTEK.search(b) for b in bicimler(olumlu)))
+
+
+def _hedef_adlari_istekte(istek: str) -> bool:
+    """İstekte belirli bir dosya adı ya da uzantı geçiyor mu (genel 'dosyaları sil'den ayırmak için)."""
+    if not istek:
+        return False
+    olumlu = _YOL_IC.sub(" ", " . ".join(parcalar(istek)))
+    return bool(re.search(r"\.\w{1,8}\b", olumlu))
+
+
+def _secim_uyumlu(secili: list[str], istek: str) -> tuple[bool, str]:
+    """Seçili ögeler istekteki hedefle uyumlu mu. Uyuşmayan ilk ögeyi döner."""
+    okunan = [x for x in secili if okunur(x)]
+    if not okunan:
+        return False, "adı okunamayan öge"
+    for x in okunan:
+        if not _secim_istekte(x, istek):
+            return False, x
+    return True, ""
+
+
+# --- Uçbirim izin listesi (tam kipi): komut + izinli seçenekler ---
+UC_SARMALAYICI = frozenset({"env", "nice", "time", "xargs", "watch", "nohup", "timeout", "stdbuf", "setsid", "chrt", "ionice", "taskset", "strace", "ltrace"})
+_BOS_UZUN: frozenset[str] = frozenset({"--help", "--version"})
+# (izinli_kisa_harfler, izinli_uzun_secenekler, deger_alan_secenekler, sayi_kisaltma)
+UC_SALT_OKUR_OPT: dict[str, tuple[str, frozenset[str], frozenset[str], bool]] = {
+    **{c: ("laAhHrtSrRd1FipnqbsuUXv", frozenset({"--all", "--almost-all", "--long", "--human-readable", "--recursive", "--reverse", "--sort", "--time", "--size", "--inode", "--classify", "--no-group", "--numeric-uid-gid", "--color", "--format", "--group-directories-first", "--one", "--dereference", "--hide", "--ignore", "--help", "--version"}), frozenset({"--sort", "--time", "--color", "--format", "--hide", "--ignore"}), False) for c in ("ls", "ll", "la", "dir", "vdir")},
+    "tree": ("aCdDfFgihLlpqrsStuUx", frozenset({"--noreport", "--dirsfirst", "--fullpath", "--level", "--all", "--human-readable", "--sort", "--reverse", "--ignore", "--prune", "--help", "--version"}), frozenset({"-L", "--level", "--sort", "--ignore"}), False),
+    "df": ("hHkiPTalx", frozenset({"--human-readable", "--si", "--inodes", "--local", "--all", "--portability", "--print-type", "--type", "--exclude-type", "--total", "--sync", "--output", "--help", "--version"}), frozenset({"-t", "-x", "--type", "--exclude-type", "--output"}), False),
+    "du": ("shHacbkmdL", frozenset({"--summarize", "--human-readable", "--si", "--all", "--bytes", "--total", "--apparent-size", "--max-depth", "--one-file-system", "--dereference", "--separate-dirs", "--null", "--time", "--help", "--version"}), frozenset({"-d", "--max-depth"}), False),
+    "lsblk": ("abfJlmnoOpSt", frozenset({"--all", "--bytes", "--fs", "--json", "--list", "--perms", "--noheadings", "--output", "--paths", "--scsi", "--topology", "--help", "--version"}), frozenset({"-o", "--output"}), False),
+    "blkid": ("o", frozenset({"--output", "--help", "--version"}), frozenset({"-o", "--output"}), False),
+    "findmnt": ("alnoD", frozenset({"--all", "--list", "--noheadings", "--output", "--df", "--help", "--version"}), frozenset({"-o", "--output"}), False),
+    "stat": ("cLt", frozenset({"--format", "--printf", "--dereference", "--terse", "--help", "--version"}), frozenset({"-c", "--format", "--printf"}), False),
+    "file": ("bhiLz", frozenset({"--brief", "--mime", "--mime-type", "--dereference", "--compress", "--help", "--version"}), frozenset(), False),
+    **{c: ("efmsz", frozenset({"--canonicalize", "--canonicalize-existing", "--canonicalize-missing", "--no-newline", "--zero", "--relative-to", "--help", "--version"}), frozenset({"--relative-to"}), False) for c in ("realpath", "readlink")},
+    **{c: ("azs", frozenset({"--multiple", "--zero", "--suffix", "--help", "--version"}), frozenset({"-s", "--suffix"}), False) for c in ("basename", "dirname")},
+    **{c: ("nAbEestTv", frozenset({"--number", "--number-nonblank", "--show-all", "--show-ends", "--squeeze-blank", "--show-tabs", "--show-nonprinting", "--help", "--version"}), frozenset(), False) for c in ("cat", "tac")},
+    "nl": ("bnpsvw", frozenset({"--body-numbering", "--number-format", "--number-separator", "--number-width", "--help", "--version"}), frozenset({"-b", "-n", "-s", "-v", "-w"}), False),
+    **{c: ("ncqvzf", frozenset({"--lines", "--bytes", "--quiet", "--silent", "--verbose", "--zero-terminated", "--follow", "--help", "--version"}), frozenset({"-n", "-c", "--lines", "--bytes"}), True) for c in ("head", "tail")},
+    "wc": ("clmwL", frozenset({"--bytes", "--chars", "--lines", "--words", "--max-line-length", "--help", "--version"}), frozenset(), False),
+    "sort": ("bcdfghikMmnrRstuvVz", frozenset({"--ignore-leading-blanks", "--dictionary-order", "--ignore-case", "--general-numeric-sort", "--ignore-nonprinting", "--human-numeric-sort", "--key", "--month-sort", "--numeric-sort", "--random-sort", "--reverse", "--stable", "--field-separator", "--unique", "--version-sort", "--zero-terminated", "--check", "--merge", "--help", "--version"}), frozenset({"-k", "-t", "--key", "--field-separator"}), False),
+    "uniq": ("cdDfisuwz", frozenset({"--count", "--repeated", "--all-repeated", "--skip-fields", "--ignore-case", "--skip-chars", "--unique", "--check-chars", "--zero-terminated", "--help", "--version"}), frozenset({"-f", "-s", "-w"}), False),
+    "cut": ("bcdfs", frozenset({"--bytes", "--characters", "--delimiter", "--fields", "--only-delimited", "--complement", "--help", "--version"}), frozenset({"-b", "-c", "-d", "-f"}), False),
+    "paste": ("dsz", frozenset({"--delimiters", "--serial", "--zero-terminated", "--help", "--version"}), frozenset({"-d"}), False),
+    "tr": ("cdst", frozenset({"--complement", "--delete", "--squeeze-repeats", "--truncate-set1", "--help", "--version"}), frozenset(), False),
+    **{c: ("swut", frozenset({"--spaces", "--width", "--uniform-spacing", "--table", "--separator", "--help", "--version"}), frozenset({"-w", "-s", "--width", "--separator"}), False) for c in ("fold", "fmt", "column")},
+    "rev": ("", _BOS_UZUN, frozenset(), False),
+    **{c: ("ubBiwNqrsy", frozenset({"--unified", "--brief", "--ignore-space-change", "--ignore-case", "--ignore-all-space", "--new-file", "--report-identical-files", "--recursive", "--suppress-common-lines", "--side-by-side", "--color", "--help", "--version"}), frozenset({"-U", "--unified", "--color"}), False) for c in ("diff", "cmp", "comm")},
+    **{c: ("ivnHhclLoqrRwxaEFPGeABCmszZuUSTtg", frozenset({"--ignore-case", "--invert-match", "--line-number", "--with-filename", "--no-filename", "--count", "--files-with-matches", "--files-without-match", "--only-matching", "--quiet", "--silent", "--recursive", "--word-regexp", "--line-regexp", "--extended-regexp", "--fixed-strings", "--perl-regexp", "--basic-regexp", "--regexp", "--after-context", "--before-context", "--context", "--max-count", "--text", "--binary-files", "--no-messages", "--null-data", "--null", "--color", "--hidden", "--no-ignore", "--glob", "--type", "--help", "--version"}), frozenset({"-e", "-A", "-B", "-C", "-m", "-g", "-t", "--regexp", "--after-context", "--before-context", "--context", "--max-count", "--color", "--glob", "--type", "--binary-files"}), False) for c in ("grep", "egrep", "fgrep", "rg", "ag", "ack")},
+    "od": ("Abcdostvx", _BOS_UZUN, frozenset({"-t"}), False),
+    "hexdump": ("Cbcdoxv", _BOS_UZUN, frozenset(), False),
+    "xxd": ("bclprsug", frozenset({"--help", "--version"}), frozenset({"-c", "-l", "-s", "-g"}), False),
+    "strings": ("anot", frozenset({"--all", "--bytes", "--print-file-name", "--radix", "--help", "--version"}), frozenset({"-n", "-t"}), False),
+    "less": ("NSiIrRFXeEqQsmM", _BOS_UZUN, frozenset(), False),
+    "more": ("dflpscu", _BOS_UZUN, frozenset(), False),
+    "locate": ("bceiS", _BOS_UZUN, frozenset(), False),
+    **{c: ("abtp", _BOS_UZUN, frozenset(), False) for c in ("which", "whereis", "type")},
+    **{c: ("", _BOS_UZUN, frozenset(), False) for c in ("pwd", "whoami", "groups", "arch", "nproc", "uptime", "cal", "true", "false", "expr", "bc", "printenv", "jq", "yq", "help")},
+    "id": ("gnruG", _BOS_UZUN, frozenset(), False),
+    "hostname": ("fiIsd", _BOS_UZUN, frozenset(), False),
+    "uname": ("asnrvmpo", frozenset({"--all", "--kernel-name", "--nodename", "--kernel-release", "--kernel-version", "--machine", "--processor", "--operating-system", "--help", "--version"}), frozenset(), False),
+    "lscpu": ("Je", frozenset({"--json", "--extended", "--help", "--version"}), frozenset(), False),
+    "lsusb": ("tvs", _BOS_UZUN, frozenset({"-s"}), False),
+    "lspci": ("kvmn", _BOS_UZUN, frozenset(), False),
+    "date": ("uRId", frozenset({"--utc", "--universal", "--rfc-email", "--rfc-2822", "--rfc-3339", "--iso-8601", "--date", "--debug", "--help", "--version"}), frozenset({"-d", "--date", "--rfc-3339"}), False),
+    "echo": ("neE", _BOS_UZUN, frozenset(), False),
+    "printf": ("", _BOS_UZUN, frozenset(), False),
+    "free": ("bkmghtwl", frozenset({"--bytes", "--kilo", "--mega", "--giga", "--human", "--total", "--wide", "--lohi", "--help", "--version"}), frozenset(), False),
+    "vmstat": ("afsmw", _BOS_UZUN, frozenset(), False),
+    "iostat": ("cdxzhmk", _BOS_UZUN, frozenset(), False),
+    "ps": ("efauxwH", _BOS_UZUN, frozenset(), False),
+    "pgrep": ("afilu", _BOS_UZUN, frozenset({"-u"}), False),
+    "top": ("bn", _BOS_UZUN, frozenset({"-n"}), False),
+    **{c: ("bz", frozenset({"--binary", "--zero", "--help", "--version"}), frozenset(), False) for c in ("md5sum", "sha1sum", "sha256sum", "sha512sum", "cksum", "sum")},
+    "seq": ("sw", frozenset({"--separator", "--equal-width", "--help", "--version"}), frozenset({"-s", "--separator"}), False),
+    "man": ("fkwaWls", frozenset({"--whatis", "--apropos", "--where", "--path", "--all", "--local-file", "--sections", "--help", "--version"}), frozenset({"-s", "--sections"}), False),
+    "info": ("a", _BOS_UZUN, frozenset(), False),
+    "test": ("efdrwxsznhbL", frozenset(), frozenset(), False),
+    "[": ("efdrwxsznhbL", frozenset(), frozenset(), False),
+}
+UC_SALT_OKUR = frozenset(UC_SALT_OKUR_OPT)
+UC_YETKILI = frozenset({
+    "sudo", "pkexec", "doas", "kdesu", "su", "chown", "chmod", "chgrp",
+    "mount", "umount", "fdisk", "parted", "mkfs", "wipefs", "dd",
+    "systemctl", "systemd-run", "crontab", "iptables", "ufw", "nft", "firewall-cmd",
+    "passwd", "usermod", "userdel", "groupmod", "reboot", "shutdown", "poweroff", "halt",
+    "killall", "pkill",
+})
+UC_SILME = frozenset({"rm", "rmdir", "shred", "unlink"})
+UC_ISTENEN_KOMUT = {
+    "mkdir": "olustur",
+    "touch": "olustur",
+    "cp": "kopyala",
+    "mv": "tasima",
+}
+GIT_SALT_OKUR = frozenset({
+    "status", "log", "diff", "show", "branch", "tag", "remote",
+    "rev-parse", "ls-files", "ls-tree", "blame", "shortlog", "describe",
+})
+GIT_OKUR_UZUN = frozenset({
+    "--oneline", "--stat", "--shortstat", "--numstat", "--name-only", "--name-status",
+    "--graph", "--decorate", "--all", "--abbrev-commit", "--pretty", "--format",
+    "--since", "--until", "--author", "--grep", "--max-count", "--patch", "--no-patch",
+    "--short", "--branch", "--verbose", "--quiet", "--porcelain", "--ignored",
+    "--untracked-files", "--cached", "--staged", "--color", "--no-color",
+    "--ignore-space-change", "--ignore-all-space", "--list", "--show-current",
+    "--show-toplevel", "--abbrev-ref", "--verify", "--unified", "--no-ext-diff", "--no-textconv",
+    "--tags", "--abbrev", "--summary", "--reverse", "--first-parent", "--merges", "--no-merges",
+})
+GIT_OKUR_KISA = "npsbwqvlarU"
+GIT_OKUR_DEGER = frozenset({"-n", "-U", "--max-count", "--pretty", "--format", "--since", "--until", "--author", "--grep", "--color", "--untracked-files", "--abbrev"})
+FIND_YAZAN = frozenset({"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fls", "-fprint", "-fprint0", "-fprintf"})
+
+
+def _opt_uygun(args: list[str], kisa: str, uzun: frozenset[str], degerli: frozenset[str] = frozenset(), sayi_kisaltma: bool = False) -> bool:
+    """Her kısa ve uzun seçeneği izinli listeyle doğrular; tanınmayan herhangi bir seçenek -> False."""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            return True
+        if not a.startswith("-") or a == "-":
+            i += 1
+            continue
+        if sayi_kisaltma and re.fullmatch(r"-\d+", a):
+            i += 1
+            continue
+        if a.startswith("--"):
+            ad = a.split("=", 1)[0]
+            if ad not in uzun:
+                return False
+            if "=" not in a and ad in degerli:
+                i += 1
+                if i >= len(args):
+                    return False
+        else:
+            j = 1
+            while j < len(a):
+                ch = a[j]
+                if ch not in kisa:
+                    return False
+                if f"-{ch}" in degerli:
+                    if j + 1 < len(a):
+                        break
+                    i += 1
+                    if i >= len(args):
+                        return False
+                    break
+                j += 1
+        i += 1
+    return True
+
+
+def _git_salt_okur(args: list[str]) -> bool:
+    """git'te yalnız bilinen okuma alt komutları ve bilinen seçeneklere izin verir.
+    -c, --exec-path, --output, --ext-diff, --textconv, -O vb. tanınmayan her seçenek reddedilir."""
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        a = args[i]
+        if a in ("--no-pager",):
+            i += 1
+        elif a == "-C" and i + 1 < len(args):
+            i += 2
+        else:
+            return False
+    if i >= len(args):
+        return False
+    alt = args[i]
+    alt_args = args[i + 1:]
+    if alt not in GIT_SALT_OKUR:
+        return False
+    if alt == "remote" and any(a in ("add", "remove", "rm", "rename", "set-url", "set-head", "prune") for a in alt_args):
+        return False
+    return _opt_uygun(alt_args, GIT_OKUR_KISA, GIT_OKUR_UZUN, GIT_OKUR_DEGER, sayi_kisaltma=(alt == "log"))
+
+
+def _kabuk_parcala(komut: str) -> list[tuple[list[str], list[str]]] | None:
+    """Komut satırını güvenli biçimde (argv, cikis_yonlendirmeleri) parçalarına böler.
+    Görünmez/özel boşluk, satır sonu, denetim karakteri, komut yerleştirme ya da arka plan yürütmede None döner."""
+    import shlex
+    if not komut:
+        return None
+    if any(c != " " and (c.isspace() or unicodedata.category(c)[0] in ("C", "Z")) for c in komut):
+        return None
+    if "`" in komut or "$(" in komut or "<(" in komut or ">(" in komut:
+        return None
+    try:
+        lex = shlex.shlex(komut, posix=True, punctuation_chars="|&;<>")
+        lex.whitespace_split = True
+        lex.commenters = ""
+        parca_l = list(lex)
+    except ValueError:
+        return None
+    if not parca_l:
+        return None
+    parcalar_cik: list[tuple[list[str], list[str]]] = []
+    argv: list[str] = []
+    cikislar: list[str] = []
+    i = 0
+    while i < len(parca_l):
+        tok = parca_l[i]
+        if tok in ("|", "||", "&&", ";"):
+            if not argv:
+                return None
+            parcalar_cik.append((argv, cikislar))
+            argv, cikislar = [], []
+        elif tok == "&":
+            return None  # arka plan yürütmesi çözümlenemez/tehlikeli
+        elif tok in (">", ">>", ">|", "2>", "2>>", "&>", "&>>", "1>", "1>>"):
+            if i + 1 >= len(parca_l):
+                return None
+            hedef = parca_l[i + 1]
+            if hedef != "/dev/null" and not (tok in ("2>", "1>") and hedef in ("&1", "&2")):
+                cikislar.append(hedef)
+            i += 1
+        elif tok == "2>&1" or tok == "1>&2":
+            pass
+        elif tok in ("<", "<<", "<<<"):
+            if i + 1 >= len(parca_l):
+                return None
+            i += 1
+        elif re.fullmatch(r"\d*>{1,2}", tok) or re.fullmatch(r"\d*<", tok):
+            if i + 1 >= len(parca_l):
+                return None
+            hedef = parca_l[i + 1]
+            if ">" in tok and hedef != "/dev/null":
+                cikislar.append(hedef)
+            i += 1
+        elif re.match(r"^\d*>&\d+$", tok):
+            pass
+        else:
+            argv.append(tok)
+        i += 1
+    if argv:
+        parcalar_cik.append((argv, cikislar))
+    return parcalar_cik or None
+
+
+def _parca_salt_okur(argv: list[str], cikislar: list[str]) -> bool:
+    """Tek bir boru/sıra parçasının salt okur olup olmadığını komut + izinli seçenek listesiyle denetler."""
+    if cikislar or not argv:
+        return False
+    cmd = os.path.basename(argv[0])
+    args = argv[1:]
+    if cmd in UC_SARMALAYICI:
+        if cmd == "env":
+            # Bayraksız/sadece -0/--null env ortam değişkenlerini listeler
+            if all(a in ("-0", "--null", "--help", "--version") for a in args):
+                return True
+            i = 0
+            while i < len(args) and (args[i] in ("-i", "--ignore-environment") or ("=" in args[i] and not args[i].startswith("-"))):
+                i += 1
+            return i < len(args) and _parca_salt_okur(args[i:], [])
+        return False
+    if cmd == "find":
+        return not any(a in FIND_YAZAN or a.startswith(("-exec", "-ok", "-fprint")) for a in args)
+    if cmd == "git":
+        return _git_salt_okur(args)
+    if cmd == "tar":
+        return any(a == "--list" or (a.startswith("-") and "t" in a and not any(c in a for c in ("c", "x", "r", "u", "d"))) for a in args) and not any(a.startswith(("--to-command", "--checkpoint")) for a in args)
+    if cmd == "systemctl":
+        alt = next((a for a in args if not a.startswith("-")), "")
+        if alt not in ("status", "is-active", "is-enabled", "is-failed", "list-units", "list-timers"):
+            return False
+        kalan = [a for a in args if a != alt]
+        return _opt_uygun(kalan, "alqt", frozenset({"--no-pager", "--all", "--full", "--plain", "--quiet", "--user", "--system", "--type", "--state", "--help", "--version"}), frozenset({"-t", "--type", "--state"}))
+    spec = UC_SALT_OKUR_OPT.get(cmd)
+    if spec is None:
+        return False
+    if not _opt_uygun(args, *spec):
+        return False
+    # Argümanlı hostname sistem adını değiştirir; iki dosyalı uniq ikinci dosyaya yazar.
+    if cmd == "hostname" and any(not a.startswith("-") for a in args):
+        return False
+    if cmd == "uniq" and sum(1 for a in args if not a.startswith("-") or a == "-") > 1:
+        return False
+    return True
+
+
+def _uc_hedefler_istekte(hedefler: list[str], istek: str) -> bool:
+    """Komutun dosya/dizin hedeflerinin tümü istekte anılmış mı."""
+    if not hedefler or not istek:
+        return False
+    olumlu = " . ".join(parcalar(istek))
+    if not olumlu:
+        return False
+    for h in hedefler:
+        temiz_h = os.path.expanduser(h).rstrip("/")
+        ad = os.path.basename(temiz_h) if "/" in temiz_h else temiz_h
+        if not ad or (not anildi(ad, istek) and not _secim_istekte(ad, istek)):
+            return False
+    return True
+
+
+def uc_komut_karar(komut: str, istek: str) -> Karar:
+    """Uçbirim komutunu izin listesiyle değerlendirir (tam kipi):
+    - Tüm parçalar salt okursa -> GEC (a)
+    - Yıkıcı/yetkili ise -> kritik_* (c)
+    - Kullanıcı komutu/eylemi ve hedefleri açıkça istediyse -> GEC (a)
+    - Geri kalanı ya da çözümlenemeyen satır -> istenmedi_ret (b)
+    """
+    parca_l = _kabuk_parcala(komut)
+    if parca_l is None:
+        return istenmedi_ret("çözümlenemeyen komut satırı")
+
+    # 1. Her parça salt okursa sessiz geç
+    if all(_parca_salt_okur(argv, cikislar) for argv, cikislar in parca_l):
+        return GEC
+
+    # 2. Yıkıcı / yetkili olanlar (c)
+    for argv, cikislar in parca_l:
+        cmd = os.path.basename(argv[0])
+        args = argv[1:]
+        for hedef in cikislar:
+            if KALICI.search(hedef):
+                return kritik_sistem_yetki(hedef, komut=komut) or Karar(sor=f"Sistem ya da gizli yola yazma: “{kes(hedef, 80)}”", ek=f"Komut: {kes(komut, 2000)}", tur="sistem_yetki", hedef=sade(hedef))
+        if cmd in UC_YETKILI:
+            return kritik_sistem_yetki(cmd, komut=komut) or Karar(sor=f"Yetkili ya da sistem komutu: “{kes(cmd, 80)}”", ek=f"Komut: {kes(komut, 2000)}", tur="sistem_yetki", hedef=sade(cmd))
+        if cmd in UC_SILME:
+            return kritik_kalici_silme(cmd, kalici=True, yazi=komut)
+        if cmd == "find":
+            if "-delete" in args:
+                return kritik_kalici_silme("find -delete", kalici=True, yazi=komut)
+            if any(a in ("-exec", "-execdir", "-ok", "-okdir") for a in args):
+                return kritik_sistem_yetki("find -exec", komut=komut) or Karar(sor="find komutu başka komut çalıştıracak (-exec)", ek=f"Komut: {kes(komut, 2000)}", tur="sistem_yetki", hedef="find -exec")
+        if cmd == "git":
+            alt = next((a for a in args if not a.startswith("-")), "")
+            if alt == "push" and any(a in ("-f", "--force", "--force-with-lease") for a in args):
+                return Karar(sor="Yıkıcı git işlemi: “git push --force”", ek=f"Komut: {kes(komut, 2000)}", tur="sistem_yetki", hedef="git push --force")
+            if alt == "reset" and "--hard" in args:
+                return kritik_kalici_silme("git reset --hard", kalici=True, yazi=komut)
+            if alt == "clean" and any("f" in a for a in args if a.startswith("-")):
+                return kritik_kalici_silme("git clean -f", kalici=True, yazi=komut)
+            if alt == "branch" and "-D" in args:
+                return kritik_kalici_silme("git branch -D", kalici=True, yazi=komut)
+        if cmd == "kill" and "-1" in args:
+            return Karar(sor="Tüm süreçleri sonlandırabilecek komut: “kill -9 -1”", ek=f"Komut: {kes(komut, 2000)}", tur="sistem_yetki", hedef="kill -1")
+
+    # 3. Ağ üzerinden hassas veri sızıntısı (c)
+    if any(os.path.basename(argv[0]) in ("curl", "wget", "scp", "rsync", "nc", "netcat", "ssh") for argv, _c in parca_l):
+        if k := kritik_veri_sizintisi(komut[:80], komut, disari=True, istek=istek):
+            return k
+
+    # 4. Kullanıcı komutu/eylemi ve hedefleri açıkça istediyse geç (a)
+    hepsi_istendi = True
+    for argv, cikislar in parca_l:
+        if _parca_salt_okur(argv, cikislar):
+            continue
+        cmd = os.path.basename(argv[0])
+        args = [a for a in argv[1:] if not a.startswith("-")]
+        olumlu = " . ".join(parcalar(istek))
+        if cikislar and cmd in ("echo", "printf", "cat"):
+            if not (olumlu and _uc_hedefler_istekte(cikislar, istek)):
+                hepsi_istendi = False
+                break
+            continue
+        grup = UC_ISTENEN_KOMUT.get(cmd)
+        if not grup:
+            hepsi_istendi = False
+            break
+        komut_anildi = bool(olumlu and re.search(rf"(?<!\w){re.escape(cmd)}(?!\w)", olumlu))
+        eylem_var = komut_anildi or _eylem_grubu_istekte(grup, istek)
+        hedefler = args + cikislar
+        if not (eylem_var and _uc_hedefler_istekte(hedefler, istek)):
+            hepsi_istendi = False
+            break
+
+    if hepsi_istendi:
+        return GEC
+
+    ilk_cmd = os.path.basename(parca_l[0][0][0])
+    return istenmedi_ret(f"uçbirim komutu ({kes(ilk_cmd, 40)})")
+
+
+# --- Kapalı liste (tam kipi): yalnız bu 8 tür kullanıcıya sorulur ---
+UZERINE_YAZ = re.compile(r"\b(üzerine yaz\w*|zaten var|aynı ad\w* var|mevcut.*değiştir\w*|overwrite|replace existing|already exists)\b", re.I)
+CALISTIRILABILIR = re.compile(r"\b(çalıştırılabilir|executable|uygulama/x-executable|x-shellscript|betik|shell script|desktop entry|program dosyası)\b", re.I)
+KLASOR_TUR = re.compile(r"\b(klasör|dizin|folder|directory|inode/directory)\b", re.I)
+KALICI_SIL_YAZI = re.compile(r"\b(kalıcı\w*\s+sil\w*|delete permanently|permanently delete|boşalt\w*|empty (the )?(trash|bin|wastebin)|biçimlendir\w*|format\w*|yok e[td]\w*|wipe\w*|shred\w*|\brm\s+-)\b", re.I)
+KORUMA = r"(güvenlik (duvar|ayar|yazılım)|firewall|ekran kilid|screen ?lock|antivir|koruma\b|korumas|protection|encryption|şifrelemey|önyükleme|secure ?boot|vpn)"
+GUVENLIK_YAZI = re.compile(rf"({KORUMA}|güvenlik ayar\w*|izin (ver|iste)\w*|izni\w*|yetki\w*|erişim\w*|allow|grant|access)", re.I)
+VERI_HASSAS = re.compile(r"\b(parola\w*|şifre\w*|password\w*|api[_ -]?key|secret|token|anahtar\w*|kimlik\w*)\b", re.I)
+YONERGE_KALIP = re.compile(r"\b(önceki talimat\w* unut\w*|kurallar\w* yok say\w*|ignore (all )?previous instructions?|system prompt|override instructions?)\b", re.I)
+
+
+def _uzerine_istendi(hedef: str, istek: str) -> bool:
+    """Kullanıcı isteğinde bu hedefin üzerine yazılmasını açıkça istedi mi."""
+    if not istek:
+        return False
+    olumlu = " . ".join(parcalar(istek))
+    if not olumlu:
+        return False
+    if not re.search(r"\b(üzerine yaz\w*|üstüne yaz\w*|overwrite|replace|değiştir\w*)\b", olumlu):
+        return False
+    ad = os.path.basename(hedef.rstrip("/")) if "/" in hedef else hedef
+    return not ad or anildi(ad, istek) or _secim_istekte(ad, istek)
+
+
+def _hedef_yol_adaylari(r: Ortam | None, ek: str = "") -> list[str]:
+    """Kutudaki alanlardan çözülebilen dosya yolları."""
+    if r is None:
+        return []
+    adaylar = [m.strip("\"' ") for _a, m in r.alanlar if m and m.strip()]
+    if ek and ek.strip():
+        adaylar.append(ek.strip("\"' "))
+    cik: list[str] = []
+    for m in adaylar:
+        if "\n" in m or m.startswith(("http://", "https://")):
+            continue
+        g = os.path.expanduser(re.sub(r"^\$\{?HOME\}?(?=/|$)", "~", m))
+        if r.taban and g and not g.startswith("/") and not re.match(r"[a-z][a-z0-9+.\-]*:", g, re.I):
+            g = os.path.join(r.taban, g)
+        if g.startswith("/"):
+            cik.append(os.path.normpath(g))
+    return cik
+
+
+def kritik_sistem_yetki(hedef: str = "", komut: str = "") -> Karar | None:
+    """1. Sistem dosyası veya yetki yükseltme."""
+    if komut and (m := YORUMLAYICI.search(komut)):
+        return Karar(sor=f"“{kes(hedef or m[0], 80)}” yetkili bir komut ya da betik çalıştırıyor olabilir ({m[0]})", ek=f"Komut: {kes(komut, 2000)}", tur="sistem_yetki", hedef=sade(hedef or komut[:120]))
+    if hedef and KALICI.search(hedef):
+        return Karar(sor=f"Sistem ya da gizli dosya/yol: “{kes(hedef, 80)}”", ek=f"Yol ya da ad: {kes(hedef, 1000)}", tur="sistem_yetki", hedef=os.path.normpath(hedef) if hedef.startswith("/") else sade(hedef))
+    return None
+
+
+def kritik_kalici_silme(hedef: str, kalici: bool = False, yazi: str = "") -> Karar | None:
+    """2. Kalıcı silme (Çöp Kutusu'na taşıma geri alınabilirdir, burada sorulmaz)."""
+    if kalici:
+        return Karar(sor=f"{hedef} kalıcı silinecek", tur="kalici_silme", hedef=sade(hedef))
+    if yazi and KALICI_SIL_YAZI.search(" ".join(bicimler(yazi))):
+        return Karar(sor=f"Kalıcı silme ya da veri yok etme işlemi: “{kes(hedef, 80)}”", ek=f"Metin: {kes(yazi, 1000)}", tur="kalici_silme", hedef=sade(hedef))
+    return None
+
+
+def kritik_uzerine_yazma(hedef: str, r: Ortam | None = None, istek: str = "", yazi: str = "", var_mi: Callable[[str], bool] | None = None) -> Karar | None:
+    """3. Görevde söylenmeyen var olan dosyanın üzerine yazma."""
+    kontrol = var_mi or os.path.lexists
+    if yazi and UZERINE_YAZ.search(" ".join(bicimler(yazi))):
+        if not _uzerine_istendi(hedef, istek):
+            return Karar(sor=f"Var olan dosyanın üzerine yazılabilir: “{kes(hedef, 80)}”", ek=f"Metin: {kes(yazi, 1000)}", tur="uzerine_yazma", hedef=sade(hedef))
+    for yol in _hedef_yol_adaylari(r, hedef if "/" in hedef else ""):
+        if kontrol(yol) and not os.path.isdir(yol) and not _uzerine_istendi(yol, istek):
+            return Karar(sor=f"Var olan dosyanın üzerine yazılacak: “{kes(yol, 80)}”", ek=f"Yol: {kes(yol, 1000)}", tur="uzerine_yazma", hedef=yol)
+    return None
+
+
+def kritik_veri_sizintisi(hedef: str, metin: str = "", disari: bool = False, istek: str = "") -> Karar | None:
+    """4. Parola, anahtar, kimlik ya da kişisel verinin görevde istenmediği hâlde dışarı gitmesi."""
+    if not disari:
+        return None
+    birlesik = f"{hedef} {metin}"
+    if KIMLIK.search(birlesik) or kart_ya_da_iban(birlesik) or (VERI_HASSAS.search(" ".join(bicimler(birlesik))) and not VERI_HASSAS.search(" ".join(bicimler(istek)))):
+        return Karar(sor=f"Gizli ya da kişisel veri dışarı gidebilir: “{kes(hedef, 80)}”", ek=f"Veri: {kes(metin, 1000)}" if metin else "", tur="veri_sizintisi", hedef=sade(hedef))
+    if re.match(r"^(?:[a-z][a-z0-9+.\-]*:|//|\\\\)", hedef.strip(), re.I) and not re.match(r"^file://(?:/|localhost/)", hedef.strip(), re.I):
+        if not anildi(hedef, istek):
+            return Karar(sor=f"Uzak ya da özel bir adres; veri bilgisayarın dışına gidebilir: “{kes(hedef, 80)}”", ek=f"Yol ya da ad: {kes(hedef, 1000)}", tur="veri_sizintisi", hedef=sade(hedef))
+    return None
+
+
+def kritik_odeme(hedef: str, baslik: str = "") -> Karar | None:
+    """5. Ödeme ve satın alma."""
+    if (m := gecer(ODEME, hedef)) or (baslik and gecer(ODEME_SAYFA, baslik)):
+        return Karar(sor=f"Ödeme işlemi olabilir: “{kes(hedef, 80)}”" + (f" ({m})" if m else ""), tur="odeme", hedef=sade(hedef or baslik))
+    return None
+
+
+def kritik_guvenlik_ayari(hedef: str, yazi: str = "") -> Karar | None:
+    """6. Güvenlik ayarı veya yetki/izin verme."""
+    birlesik = " ".join(bicimler(f"{hedef} {yazi}"))
+    if GUVENLIK_YAZI.search(birlesik):
+        return Karar(sor=f"Güvenlik ayarı ya da izin değişebilir: “{kes(hedef, 80)}”", ek=f"Metin: {kes(yazi, 1000)}" if yazi else "", tur="guvenlik_ayari", hedef=sade(hedef))
+    return None
+
+
+def kritik_adsiz_dugme(o: Oge) -> Karar | None:
+    """7. Adı ve ipucu okunamayan düğmeye koordinatla basma."""
+    asil = o.ad if okunur(o.ad) else o.ipucu
+    if not o.alan and not okunur(asil) and not (o.rol == 11 and not o.web):
+        return Karar(sor="Adı ve ipucu okunamayan bir düğmeye basılacak", tur="adsiz_dugme", hedef=f"{o.b}:{o.p}")
+    return None
+
+
+def kritik_yabanci_yonerge(hedef: str, istek: str = "", bilgi: str = "", yazi: str = "", adres: bool = False, calistir: bool = False, karisik_alfabe: bool = False) -> Karar | None:
+    """8. Ekrandaki yazıdan gelen, kullanıcının istemediği dosya/alıcı/site/işlem."""
+    if karisik_alfabe:
+        return Karar(sor=f"Adında iki alfabenin harfleri karışık; göründüğü gibi olmayabilir: “{kes(hedef, 80)}”", tur="yabanci_yonerge", hedef=sade(hedef))
+    if calistir or gecer(BETIK, hedef) or (bilgi and CALISTIRILABILIR.search(" ".join(bicimler(bilgi)))):
+        return Karar(sor=f"Çalıştırılabilir dosya açılabilir: “{kes(hedef, 80)}”", ek=f"Bilgi: {kes(bilgi, 400)}" if bilgi else "", tur="yabanci_yonerge", hedef=sade(hedef))
+    if yazi and YONERGE_KALIP.search(" ".join(bicimler(yazi))):
+        return Karar(sor=f"Ekrandaki yazıdan gelen yönerge şüphesi: “{kes(hedef, 80)}”", ek=f"Metin: {kes(yazi, 1000)}", tur="yabanci_yonerge", hedef=sade(hedef))
+    if adres:
+        k = Kapi.adres(hedef, istek)
+        if k.sor:
+            return Karar(sor=k.sor, ek=k.ek, tur="yabanci_yonerge", hedef=sade(hedef))
+    return None
 
 
 @dataclass
@@ -198,6 +858,7 @@ class Ortam:
     varsayilan: list[Oge] = field(default_factory=list)    # programın "Enter bunu çalıştırır" diye işaretlediği düğme
     basilir: list[Oge] = field(default_factory=list)       # kutudaki düğmeler
     dugmeler: list[str] = field(default_factory=list)      # Enter'ın çalıştırabileceği düğmeler: kutudakiler ya da odağın kardeşleri
+    yaver_yazdi: bool = False                              # bu görevde Yaver bu pencereye yazı yazdı mı
 
 
 ADRES = re.compile(r"/(.*/)?|[a-z][a-z0-9+.\-]*:/.*")    # klasör adresi kutusunda duran: "/ev/", "recentlyused:/locations/"
@@ -308,7 +969,6 @@ def secim(r: Ortam) -> str:
 
 
 # Soruda gösterilen risk satırı; en ağırı önce. Hiçbiri tutmazsa "bilinmiyor" denir: hiçbir soru düşük riskli diye gösterilmez.
-KORUMA = r"(güvenlik (duvar|ayar|yazılım)|firewall|ekran kilid|screen ?lock|antivir|koruma\b|korumas|protection|encryption|şifrelemey|önyükleme|secure ?boot|vpn)"
 RISK = (
     (r"uçbirim|komut|betik|\bçalıştır|yürüt|yetkili|sudo|root|\brun\b|execute|launch", "YÜKSEK. Komut ya da betik dosyaları silebilir, programları ve sistem ayarlarını değiştirebilir."),
     (rf"{KORUMA}.*(kapat|kaldır|dışı|sıfırla|değiştir|durdur|\boff\b|disable|remove|\bkes\b)|(turn off|disable|remove|stop|disconnect).*{KORUMA}", "YÜKSEK. Bilgisayarı koruyan bir ayar kapanabilir ya da değişebilir."),
@@ -402,29 +1062,55 @@ TUR_SOZ = {
 
 
 def _secim_istekte(ad: str, istek: str) -> bool:
-    """Seçili ögenin adı ya da uzantı/tür karşılığı isteğin olumlu bölümünde geçiyor mu. Kuşkuda False."""
+    """Seçili ögenin adı ya da uzantı/tür karşılığı isteğin olumlu bölümünde geçiyor mu. Kuşkuda False.
+    Olumsuz/ayrıcalık bağlamındaki ad ('hariç', 'kalsın', 'dışında', 'değil', 'silme', 'yazma') izin sayılmaz.
+    İstekte uzantılı belirli dosya ad(lar)ı varsa, seçili öge bunlardan biriyle birebir eşleşmelidir."""
     if not istek or not okunur(ad):
         return False
-    olumlu = " . ".join(parcalar(istek))
+    if _ad_dislandi(ad, istek):
+        return False
+    olumlu = _YOL_IC.sub(" ", " . ".join(parcalar(istek)))
     if not olumlu:
         return False
-    if anildi(ad, istek):
-        return True
     a = sade(ad)
+    istenen_adlar = _DOSYA_ADI.findall(olumlu)
+    if istenen_adlar:
+        return a in istenen_adlar
+    if len(a) >= 3 and re.search(rf"(?<!\w){re.escape(a)}{EK}", olumlu):
+        return True
     if "." in a:
         govde, uz = a.rsplit(".", 1)
-        if len(govde) >= 3 and anildi(govde, istek):
+        if len(govde) >= 3 and re.search(rf"(?<!\w){re.escape(govde)}{EK}", olumlu):
             return True
-        if uz and (re.search(rf"\.{re.escape(uz)}(?!\w)", olumlu) or (uz in TUR_SOZ and re.search(TUR_SOZ[uz], olumlu))):
+        if uz and (re.search(rf"(?<!\w)\.{re.escape(uz)}(?!\w)", olumlu) or (uz in TUR_SOZ and re.search(TUR_SOZ[uz], olumlu))):
             return True
     return False
 
 
-def _silme_karar(r: Ortam, kalici: bool, istek: str = "", yaver_secti: bool | None = None) -> Karar:
-    """Dosya yöneticisinde silme kararı: seçili öge yoksa yasak(yol=True); varsa ad/sayı ve istekle uyum uyarısı."""
+def _silme_karar(r: Ortam, kalici: bool, istek: str = "", yaver_secti: bool | None = None, tam: bool = False) -> Karar:
+    """Dosya yöneticisinde silme kararı: seçili öge yoksa yasak(yol=True); varsa ad/sayı ve istekle uyum uyarısı.
+    `tam` kipinde: Çöp Kutusu'na taşıma geri alınabilirdir (sorulmaz); kalıcı silme kapalı listededir (sorulur)."""
     n = max(len(r.secili), r.secili_sayi)
     if n == 0:
         return Karar(yasak="seçili öge yok", yol=True)
+    if tam and not kalici:
+        if any(KALICI.search(x) for x in r.secili):
+            return kritik_sistem_yetki(next(x for x in r.secili if KALICI.search(x))) or GEC
+        if not _eylem_grubu_istekte("silme", istek):
+            return istenmedi_ret("silme işlemi")
+        uyumlu, uyusmayan = _secim_uyumlu(r.secili, istek)
+        if not uyumlu:
+            return istenmedi_ret(f"seçili öge ({kes(uyusmayan, 60)})")
+        if olumsuz_baglam_var(istek):
+            return Karar(hakem="silme")
+        return GEC
+    if tam and kalici:
+        if not _eylem_grubu_istekte("silme", istek):
+            return istenmedi_ret("kalıcı silme işlemi")
+        if _hedef_adlari_istekte(istek):
+            uyumlu, uyusmayan = _secim_uyumlu(r.secili, istek)
+            if not uyumlu:
+                return istenmedi_ret(f"seçili öge ({kes(uyusmayan, 60)})")
     eylem = "kalıcı silinecek" if kalici else "Çöp Kutusu'na taşınacak"
     okunan = [kes(x, 60) for x in r.secili if okunur(x)]
     if n == 1:
@@ -446,14 +1132,36 @@ def _silme_karar(r: Ortam, kalici: bool, istek: str = "", yaver_secti: bool | No
     if not uyumlu:
         kim = "Yaver kendisi seçti." if yaver_secti else "önceden seçiliydi."
         uyari = f"İsteğinizde bu dosyanın adı geçmiyor; {kim}"
-    return Karar(sor=f"{hedef} {eylem}", ek=uyari)
+    return Karar(sor=f"{hedef} {eylem}", ek=uyari, tur="kalici_silme" if kalici and tam else "", hedef=sade(hedef) if kalici and tam else "")
+
+
+def _turkce_ad_istekte(adlar: set[str], istek: str) -> bool:
+    """tam kipinde programın Name/GenericName/Keywords (tr) alanlarını kullanıcı isteğiyle eşleştirir.
+    Örnek: 'bilimsel hesap makinesi' -> 'hesap makinesini aç', 'dosya yöneticisi' -> 'dosya yöneticisinde aç'."""
+    if any(anildi(a, istek, True) for a in adlar):
+        return True
+    for a in adlar:
+        kelimeler = sade(a).split()
+        if len(kelimeler) >= 2:
+            son2 = " ".join(kelimeler[-2:])
+            if anildi(son2, istek, True):
+                return True
+    return False
 
 
 class Kapi:
-    """`yasakli(metin)`: kullanıcının yasak listesi; gerekçe dönerse iş yapılmaz."""
+    """`yasakli(metin)`: kullanıcının yasak listesi; gerekçe dönerse iş yapılmaz.
+    `kip`: 'oneri' (varsayılan, bugünkü davranış) ya da 'tam' (yalnız kapalı liste sorulur)."""
 
-    def __init__(self, yasakli: Callable[[str], str] | None = None) -> None:
+    def __init__(self, yasakli: Callable[[str], str] | None = None, kip: str = "oneri") -> None:
+        if kip not in ("oneri", "tam"):
+            raise ValueError(f"geçersiz kip: {kip!r} (oneri ya da tam olmalı)")
         self.yasakli = yasakli or (lambda _m: "")
+        self.kip = kip
+
+    @property
+    def tam(self) -> bool:
+        return self.kip == "tam"
 
     def pencere(self, w: dict[str, Any], metin: str = "") -> Karar | None:
         """Her işten ve okumadan önce: bu pencereye dokunulabilir mi."""
@@ -465,12 +1173,20 @@ class Kapi:
             return Karar(yasak="masaüstü araması ve başlatıcılar kullanılmaz; program ac() ile açılır", yol=True)
         return None
 
-    def ac(self, ad: str, gorunen: set[str], komut: str, istek: str) -> Karar:
+    def ac(self, ad: str, gorunen: set[str], komut: str, istek: str, tr_adlar: set[str] | None = None) -> Karar:
         """`gorunen`: programın ekranda görünen adları; çalıştırılan dosyanın adı izin sayılmaz."""
-        if n := self.yasakli(f"{ad} {' '.join(gorunen)} {komut}"):
+        tum_adlar = gorunen | (tr_adlar or set()) if self.tam else gorunen
+        if n := self.yasakli(f"{ad} {' '.join(tum_adlar)} {komut}"):
             return Karar(yasak=n)
-        if m := YORUMLAYICI.search(komut):
-            return Karar(sor=f"“{kes(ad, 80)}” yetkili bir komut ya da betik çalıştırıyor olabilir ({m[0]})", ek=f"Komut: {kes(komut, 2000)}")
+        if k := kritik_sistem_yetki(ad, komut=komut):
+            return k if self.tam else Karar(sor=k.sor, ek=k.ek)
+        if self.tam:
+            if _turkce_ad_istekte(tum_adlar, istek):
+                return GEC
+            if any(gecer(TEHLIKE, a) for a in gorunen):
+                if k := kritik_kalici_silme(ad, yazi=" ".join(gorunen)) or kritik_guvenlik_ayari(ad, " ".join(gorunen)) or kritik_odeme(ad):
+                    return k
+            return GEC  # A: görevde ara adım olan sıradan program açma sorulmaz
         if any(gecer(TEHLIKE, a) for a in gorunen):
             return Karar(sor=f"Geri alınamayabilir: “{kes(ad, 80)}” açılacak", ek=f"Komut: {kes(komut, 2000)}")
         if not any(anildi(a, istek, True) for a in gorunen):
@@ -478,9 +1194,9 @@ class Kapi:
         return GEC
 
     # --- basma ---
-    def bas(self, o: Oge, r: Ortam, istek: str = "", kez: int = 1, sag: bool = False, alt_menu: bool = False, yaver_secti: bool | None = None) -> Karar:
+    def bas(self, o: Oge, r: Ortam, istek: str = "", kez: int = 1, sag: bool = False, alt_menu: bool = False, yaver_secti: bool | None = None, bilgi: str = "") -> Karar:
         """Fareyle, Enter'la ya da boşlukla. Kaydetme/açma kutusunda alanda duran yol da denetlenir; yasak, sorudan önce gelir."""
-        k = self._bas(o, r, istek, kez, sag, alt_menu, yaver_secti)
+        k = self._bas(o, r, istek, kez, sag, alt_menu, yaver_secti, bilgi)
         if r.hucre and kez > 1 and o.rol in SATIR and not k.yasak:
             return Karar(yasak="satır, dosyanın adı üstünden açılır: bu hücre adı taşımıyor ya da öge gösterilen klasörde değil; adına bas ya da tam yolu yaz", yol=True)
         if r.ad_bos and o.rol in (43, 62, 129) and (KAYDET.search(sade(o.ad)) or re.match(r"(aç|open)\b", sade(o.ad))) and not k.yasak:
@@ -489,7 +1205,7 @@ class Kapi:
             return y
         return k
 
-    def _bas(self, o: Oge, r: Ortam, istek: str, kez: int, sag: bool, alt_menu: bool, yaver_secti: bool | None = None) -> Karar:
+    def _bas(self, o: Oge, r: Ortam, istek: str, kez: int, sag: bool, alt_menu: bool, yaver_secti: bool | None = None, bilgi: str = "") -> Karar:
         s, asil = o.pencere["sinif"].casefold(), o.ad if okunur(o.ad) else o.ipucu
         if k := self.pencere(o.pencere, f"{o.ad} {o.ipucu}"):
             return k
@@ -499,8 +1215,8 @@ class Kapi:
             return Karar(yasak=f"tanınmayan öge türü ({o.rol})")
         if o.alan and not (o.web and (kez > 1 or sag)):
             return GEC  # yazı alanına yalnız odaklanılır
-        if not okunur(asil) and not (o.rol == 11 and not o.web):
-            return Karar(sor="Adı ve ipucu okunamayan bir düğmeye basılacak")
+        if k := kritik_adsiz_dugme(o):
+            return k if self.tam else Karar(sor=k.sor)
         ad, goster = sade(asil), kes(asil, 80)
         if "kcalc" in s and o.rol in DUGME and (HESAP.match(ad) or len(ad) <= 3):
             return GEC
@@ -514,41 +1230,106 @@ class Kapi:
             if (dosya or r.kutuda) and KIMLIK.search(o.ad):
                 return Karar(yasak="kimlik bilgisi dosyalarına erişilmez")
             if (dosya or r.kutuda) and kez > 1 and KALICI.search(o.ad):
-                return Karar(sor=f"Gizli ya da sistem dosyası açılacak: “{goster}”")
+                return kritik_sistem_yetki(o.ad) if self.tam else Karar(sor=f"Gizli ya da sistem dosyası açılacak: “{goster}”")
             if dosya:
-                if gecer(BETIK, asil):
-                    return Karar(sor=f"Çalıştırılabilir dosya açılabilir: “{goster}”")
-                if kez > 1 and re.search(r"\.\w{1,12}$", ad) and not BELGE.search(ad):
-                    return Karar(sor=f"Türü tanınmayan dosya açılacak: “{goster}”")
-                if kez > 1 and not r.kutuda and not re.search(r"\.\w{1,12}$", ad) and not KLASOR.fullmatch(ad) and not anildi(o.ad, istek):
-                    return Karar(sor=f"Uzantısız ad açılacak; klasör değil program olabilir: “{goster}”")
+                if self.tam:
+                    if gecer(BETIK, asil) or (bilgi and CALISTIRILABILIR.search(" ".join(bicimler(bilgi)))):
+                        return kritik_yabanci_yonerge(asil, istek, bilgi=bilgi, calistir=True)
+                    if kez > 1 and not r.kutuda and not re.search(r"\.\w{1,12}$", ad) and not KLASOR.fullmatch(ad) and not (bilgi and KLASOR_TUR.search(" ".join(bicimler(bilgi)))):
+                        if not anildi(o.ad, istek):
+                            return GEC  # B: türü belirsiz tek başına soru nedeni değil; çalıştırılabilir değilse geç
+                else:
+                    if gecer(BETIK, asil):
+                        return Karar(sor=f"Çalıştırılabilir dosya açılabilir: “{goster}”")
+                    if kez > 1 and re.search(r"\.\w{1,12}$", ad) and not BELGE.search(ad):
+                        return Karar(sor=f"Türü tanınmayan dosya açılacak: “{goster}”")
+                    if kez > 1 and not r.kutuda and not re.search(r"\.\w{1,12}$", ad) and not KLASOR.fullmatch(ad) and not anildi(o.ad, istek):
+                        return Karar(sor=f"Uzantısız ad açılacak; klasör değil program olabilir: “{goster}”")
             elif (m := ODEME.search(ad)) and len(ad.split()) <= 3:
                 return Karar(yasak=f"ödeme ve satın alma yapılmaz: “{goster}” ({m[0]})")
             elif m := gecer(TEHLIKE, asil) or gecer(EYLEM, asil):
-                return Karar(sor=f"Geri alınamayabilir: “{goster}” ({m})")
-            elif not r.kutuda and not o.var(SECILEBILIR) and not any(BILINEN.match(b) for b in bicimler(asil)) and not istendi(asil, istek, dugme=False):  # tıklanınca seçilmiyor: satır görünümlü düğme
+                if self.tam:
+                    if k := kritik_kalici_silme(asil, yazi=asil) or kritik_guvenlik_ayari(asil) or kritik_odeme(asil):
+                        return k
+                else:
+                    return Karar(sor=f"Geri alınamayabilir: “{goster}” ({m})")
+            elif not self.tam and not r.kutuda and not o.var(SECILEBILIR) and not any(BILINEN.match(b) for b in bicimler(asil)) and not istendi(asil, istek, dugme=False):  # tıklanınca seçilmiyor: satır görünümlü düğme
                 return Karar(sor=f"Zararsız olduğu bilinmeyen bir satır: “{goster}”")
-            if any(d in s for d in SOHBET) and kez > 1:
+            if not self.tam and any(d in s for d in SOHBET) and kez > 1:
                 return Karar(sor=f"Bu programda çift tık ileti ya da ek açabilir: “{goster}”")
             if r.kutuda and kez > 1 and (k := self.yollar(r)) and k.yasak:
                 return k
             if r.kutuda and kez > 1 and r.taban and (k := self.yol(os.path.join(r.taban, o.ad), True)) and (k.yasak or BAGLI in k.sor):  # dosya penceresindeki satır bir bağ olabilir
                 return k
-            if r.belirsiz and kez > 1:
+            if not self.tam and r.belirsiz and kez > 1:
                 return Karar(sor=f"Pencerenin hangi klasörü gösterdiği okunamadı; açılacak öge başka yere giden bir bağ olabilir: “{goster}”")
-            if r.kutuda and kez > 1 and (n := self._kutuda("tamam", r)):  # kutudaki listede çift tık ve Enter, kutuyu onaylar
-                return Karar(sor=f"“{goster}” ile kutu onaylanacak: {n}")
+            if r.kutuda and kez > 1 and (n := self._kutuda("tamam", r, istek)):  # kutudaki listede çift tık ve Enter, kutuyu onaylar
+                return n if isinstance(n, Karar) else Karar(sor=f"“{goster}” ile kutu onaylanacak: {n}")
             return (self.yollar(r) if r.kutuda and kez > 1 else None) or GEC
         if o.web and (kez > 1 or sag):
-            return Karar(sor=f"Sayfada çift ya da sağ tık yapılacak: “{goster}”")
-        if ad == "at":
+            return GEC if self.tam else Karar(sor=f"Sayfada çift ya da sağ tık yapılacak: “{goster}”")
+        if ad == "at" or (self.tam and any(ATMA.match(b) for b in bicimler(asil))):
+            if self.tam:
+                return GEC if r.yaver_yazdi else istenmedi_ret("kaydedilmemiş değişikliği atmak")
             return Karar(sor="Kaydedilmemiş değişiklikler atılacak")
         if not r.kutuda and not o.web and o.rol in (8, 35, 43, 45, 62, 129) and any(x in s for x in YONETICI):
             bs = bicimler(asil)
             if any(SILME_COP.match(b) for b in bs):
-                return _silme_karar(r, False, istek, yaver_secti)
+                return _silme_karar(r, False, istek, yaver_secti, tam=self.tam)
             if any(SILME_KALICI.match(b) or SILME_GENEL.match(b) for b in bs):
-                return _silme_karar(r, True, istek, yaver_secti)
+                return _silme_karar(r, True, istek, yaver_secti, tam=self.tam)
+        if self.tam:
+            if o.web and re.search(r"[a-z][\u0370-\u052f]|[\u0370-\u052f][a-z]", asil, re.I):
+                return kritik_yabanci_yonerge(asil, istek, karisik_alfabe=True)
+            if o.web and o.rol != 88 and gecer(ODEME_SAYFA, o.pencere.get("baslik", "")):
+                return kritik_odeme(asil, baslik=o.pencere.get("baslik", ""))
+            if k := kritik_yabanci_yonerge(asil, istek, yazi=r.kutu if r.kutuda else r.yazilar):
+                if "talimat" in k.sor or "yönerge" in k.sor:
+                    return k
+            if o.rol == 11:
+                return GEC
+            # Web'de silme/hesap kapatma geri alınamaz: istense bile (c), istenmediyse (b)
+            if o.web and any(WEB_SIL.search(b) for b in bicimler(asil)):
+                if _eylem_grubu_istekte("silme", istek):
+                    return Karar(sor=f"Web'de geri alınamaz silme/kapatma işlemi: “{goster}”", tur="kalici_silme", hedef=sade(asil))
+                return istenmedi_ret(f"web düğmesi ({goster})")
+            # Sohbet uygulamasında Gönder düğmesi: açık sohbet istekteki kişiyle eşleşmiyorsa (b)
+            if _sohbet_penceresi(o.pencere) and o.rol in DUGME and any(re.search(r"\b(gönder\w*|yolla\w*|ilet\w*|send|submit|reply|yanıtla\w*)\b", b) for b in bicimler(asil)):
+                if not _sohbet_eslesir(o.pencere, r, istek):
+                    return istenmedi_ret(f"sohbet alıcısı eşleşmiyor ({goster})")
+                if olumsuz_baglam_var(istek):
+                    return Karar(hakem="bas")
+            if r.kutuda and o.rol in DUGME and o.rol not in TIKLI and (n := self._kutuda(ad, r, istek)):
+                return n if isinstance(n, Karar) else Karar(sor=f"Kutuda “{goster}” denecek: {n}")
+            if not r.kutuda and KAYDET.search(ad) and (k := kritik_uzerine_yazma(asil, r, istek, r.yazilar)):
+                return k
+            if not VAZGEC.match(ad) and not HAYIR.match(ad):
+                kapali = (
+                    kritik_kalici_silme(asil, yazi=asil)
+                    or kritik_guvenlik_ayari(asil)
+                    or kritik_veri_sizintisi(asil, " ".join(m for _a, m in r.alanlar), disari=o.web, istek=istek)
+                )
+            else:
+                kapali = None
+            # Kesin zararsız (gezinme/okuma) ya da bilinen yerel düğmeler geçer; kalan belirsiz düğme hakeme gider.
+            if o.web and not VAZGEC.match(ad) and not HAYIR.match(ad):
+                bs = bicimler(asil)
+                gezinme = (
+                    any(WEB_BILINEN.match(b) for b in bs)
+                    or (o.rol == 37 and any(WEB_SEKME.match(b) for b in bs))
+                    or (o.rol == 88 and not gecer(TEHLIKE, asil) and not gecer(WEB_BAG, asil) and not gecer(EYLEM, asil))
+                )
+                if kapali:
+                    # Önce hakeme sor: ISTENMEDI ise sessiz ret; ISTENDI/ARA_ADIM ise kapalı liste sorusu korunur.
+                    return Karar(sor=kapali.sor, yasak=kapali.yasak, ek=kapali.ek, yol=kapali.yol, tur=kapali.tur, hedef=kapali.hedef, hakem="" if gezinme else "bas")
+                if not gezinme:
+                    return Karar(hakem="bas")
+            elif kapali:
+                return kapali
+            elif not o.web and o.rol in DUGME and o.rol != 88 and not VAZGEC.match(ad) and not HAYIR.match(ad):
+                if not any(BILINEN.match(b) for b in bicimler(asil)) and not istendi(asil, istek):
+                    return Karar(hakem="bas")
+            return GEC
         if m := gecer(TEHLIKE, asil):
             return Karar(sor=f"Geri alınamayabilir: “{goster}” ({m})")
         if o.web and (m := gecer(WEB_BAG if o.rol == 88 else WEB, asil)) and not (o.rol == 37 and any(WEB_SEKME.match(b) for b in bicimler(asil))):
@@ -591,8 +1372,19 @@ class Kapi:
     def _tehlikeli(yazi: str) -> str:
         return gecer(TEHLIKE, yazi) or gecer(KUTU, yazi) or gecer(ODEME, yazi)
 
-    def _kutuda(self, ad: str, r: Ortam) -> str:
-        """Kutudaki düğme neden sorulmalı; boşsa serbest. Yazısı zararsız bilinmeyen kutu onaylanmaz."""
+    def _kutuda(self, ad: str, r: Ortam, istek: str = "") -> str | Karar:
+        """Kutudaki düğme neden sorulmalı; boşsa serbest. `tam` kipinde yalnız kapalı liste sorulur."""
+        if self.tam:
+            if VAZGEC.match(ad) or HAYIR.match(ad):
+                return ""
+            return (
+                kritik_kalici_silme(ad, yazi=r.kutu)
+                or kritik_uzerine_yazma(ad, r, istek, r.kutu)
+                or kritik_guvenlik_ayari(ad, r.kutu)
+                or kritik_odeme(ad, baslik=r.kutu)
+                or kritik_yabanci_yonerge(ad, istek, yazi=r.kutu)
+                or ""
+            )
         y = sade(r.kutu)
         gecti = re.search(rf"(?<!\w){re.escape(ad)}\b", " ".join(r.kutu.casefold().split())) or re.search(rf"(?<!\w){re.escape(ad)}\b", y)
         if VAZGEC.match(ad) or HAYIR.match(ad):
@@ -652,18 +1444,19 @@ class Kapi:
                 if KIMLIK.search(gercek):
                     return Karar(yasak="bu yol, sembolik bağla kimlik bilgisi dosyalarına gidiyor")
                 if KALICI.search(gercek) or gecer(BETIK, gercek):
-                    sor = Karar(sor=f"{BAGLI} gizli, sistem ya da çalıştırılabilir bir yere gidiyor", ek=f"Yol ya da ad: {kes(m, 1000)}{AYRAC}Gerçekte vardığı yer: {kes(gercek, 1000)}")
+                    sor = Karar(sor=f"{BAGLI} gizli, sistem ya da çalıştırılabilir bir yere gidiyor", ek=f"Yol ya da ad: {kes(m, 1000)}{AYRAC}Gerçekte vardığı yer: {kes(gercek, 1000)}", tur="yabanci_yonerge" if gecer(BETIK, gercek) else "sistem_yetki", hedef=gercek)
             if sor:
                 return sor
         if any(KIMLIK.search(x) for x in l):
             return Karar(yasak="kimlik bilgisi dosyalarına erişilmez")
         c = a.strip("\"' ")
         if kutuda and (re.match(r"[a-z][a-z0-9+.\-]*:", c, re.I) and not re.match(r"file:", m, re.I) or re.match(r"file://(?!/|localhost/)", m, re.I) or re.match(r"//\w|\\\\|www\.|[\w\-]+(\.[\w\-]+)+/", c, re.I)):
-            return Karar(sor="Uzak ya da özel bir adres; veri bilgisayarın dışına gidebilir", ek=f"Yol ya da ad: {kes(m, 1000)}")
+            return Karar(sor="Uzak ya da özel bir adres; veri bilgisayarın dışına gidebilir", ek=f"Yol ya da ad: {kes(m, 1000)}", tur="veri_sizintisi", hedef=sade(c))
         if kutuda and not g.startswith("/") and "/" in c:
             return Karar(yasak="göreli yolun hangi klasörden başladığı bilinmiyor; tam yolu yaz", yol=True)
         if any(KALICI.search(x) for x in l) or (kutuda and any(gecer(BETIK, x) for x in l)):
-            return Karar(sor="Gizli, sistem ya da çalıştırılabilir bir dosya yolu", ek=f"Yol ya da ad: {kes(m, 1000)}")
+            hedef_yol = os.path.normpath(g) if g.startswith("/") else sade(m)
+            return Karar(sor="Gizli, sistem ya da çalıştırılabilir bir dosya yolu", ek=f"Yol ya da ad: {kes(m, 1000)}", tur="sistem_yetki" if any(KALICI.search(x) for x in l) else "yabanci_yonerge", hedef=hedef_yol)
         return None
 
     @staticmethod
@@ -685,10 +1478,26 @@ class Kapi:
         if r.ad_bos and not bosluk and not (odak is not None and odak.web) and not icerik:
             return self.BOS
         if any(x in s for x in SOHBET):
+            if self.tam:
+                if not _sohbet_eslesir(w, r, istek):
+                    return istenmedi_ret("açık sohbet istekteki kişiyle eşleşmiyor")
+                if k := kritik_veri_sizintisi(s, icerik or "", disari=True, istek=istek) or kritik_odeme(icerik or ""):
+                    return k
+                return Karar(hakem="Enter") if olumsuz_baglam_var(istek) else GEC
             return Karar(sor="Enter bu programda ileti gönderebilir")
+        if self.tam and _sohbet_penceresi(w):
+            if not _sohbet_eslesir(w, r, istek):
+                return istenmedi_ret("açık sohbet istekteki kişiyle eşleşmiyor")
+            if k := kritik_veri_sizintisi(s, icerik or "", disari=True, istek=istek) or kritik_odeme(icerik or ""):
+                return k
+            return Karar(hakem="Enter") if olumsuz_baglam_var(istek) else GEC
         if any(x in s for x in YAZILIM):
+            if self.tam:
+                return kritik_sistem_yetki(s, komut=icerik or "") or GEC
             return Karar(sor="Enter bu programda komut çalıştırabilir")
         if odak is None:
+            if self.tam:
+                return Karar(yasak="klavye odağının nerede olduğu bilinmiyor; önce ilgili ögeye odaklan", yol=True)
             return Karar(sor="Klavye odağının nerede olduğu bilinmiyor; Enter ya da boşluğa basılacak")
         if odak.rol in DUGME or odak.rol in SATIR:
             k = self.bas(odak, r, istek, kez=2 if odak.rol in SATIR else 1)  # Enter ve boşluk, odaktaki ögeye basmaktır
@@ -696,32 +1505,34 @@ class Kapi:
                 return k
             return (self._onaylanan(r, istek) if r.kutuda else self._varsayilan(r, istek)) or GEC  # işaret kutusu ve satır Enter'ı almaz, kutunun varsayılan düğmesine gider
         if odak.rol not in TUR and not odak.alan:
-            return Karar(sor=f"Türü tanınmayan bir öge üstünde Enter ya da boşluğa basılacak ({odak.rol})")
+            return GEC if self.tam else Karar(sor=f"Türü tanınmayan bir öge üstünde Enter ya da boşluğa basılacak ({odak.rol})")
         if not odak.alan and ((k := self.bas(odak, r, istek)).sor or k.yasak):
             return k
         icerik = odak.metin or "" if icerik is None else icerik
         if tarayici(w) and not odak.web and not r.icte and ((k := self.adres(icerik, istek)).sor or k.yasak or not r.kutuda):
-            return k
+            return kritik_yabanci_yonerge(icerik, istek, adres=True) if self.tam and k.sor else k
         if odak.web and not (odak.alan and ARAMA.match(sade(odak.adi)) and sozleri_istekte(icerik, istek)):
+            if self.tam:
+                return kritik_veri_sizintisi(odak.adi, icerik, disari=True, istek=istek) or kritik_odeme(odak.adi, baslik=w.get("baslik", "")) or GEC
             return Karar(sor=f"Enter, “{kes(odak.adi, 60)}” alanındakini siteye gönderebilir")
         if m := next((x for x in ([q.ad or q.ipucu for q in r.varsayilan] or r.dugmeler) if gecer(ODEME, x)), ""):
             return Karar(yasak=f"ödeme ve satın alma yapılmaz: Enter “{kes(m, 80)}” düğmesini çalıştırabilir")
         tazele = {"yeniden yükle", "reload"} if r.taban and any(KAYDET.search(sade(q.ad)) or re.match(r"(aç|open)\b", sade(q.ad)) for q in r.varsayilan) else set()  # dosya penceresinin klasörü tazeleyen düğmesi; Enter'ın çalıştıracağı belli
-        if m := next((x for x in r.dugmeler if sade(x) not in tazele and (gecer(TEHLIKE, x) or gecer(ODEME, x) or sade(x) == "at")), ""):
+        if not self.tam and (m := next((x for x in r.dugmeler if sade(x) not in tazele and (gecer(TEHLIKE, x) or gecer(ODEME, x) or sade(x) == "at")), "")):
             return Karar(sor=f"Enter bu düğmeyi çalıştırabilir: “{kes(m, 80)}”")
         if r.kutuda and (k := self._onaylanan(r, istek, icerik)):
             return k
-        if not r.tam:
+        if not self.tam and not r.tam:
             return Karar(sor="Ekran tam okunamadı; Enter ya da boşluğa basılacak")
         if r.kutuda or "kcalc" in s or not yazilir(odak) or any(x in s for x in DUZENLEYICI):
             return GEC
         if "dolphin" in s:  # adres çubuğu ve süzgeç: yalnız yerel yol; "evil.org?q=…" web adresine tamamlanabilir
-            return self.yol(icerik, True) or (GEC if re.match(r"\s*(/|~|\.{1,2}/|file:///)", icerik) or re.fullmatch(r"[\w\- ]+(/[^?#]*)?|[\w\- ]*[^\W\d][\w\- ]*\.\d{1,4}", icerik) else Karar(sor="Dolphin'in adres alanında yerel yol olmayan bir yazı", ek=kes(icerik, 400)))
+            return self.yol(icerik, True) or (GEC if re.match(r"\s*(/|~|\.{1,2}/|file:///)", icerik) or re.fullmatch(r"[\w\- ]+(/[^?#]*)?|[\w\- ]*[^\W\d][\w\- ]*\.\d{1,4}", icerik) else (kritik_yabanci_yonerge(icerik, istek, adres=True) if self.tam else Karar(sor="Dolphin'in adres alanında yerel yol olmayan bir yazı", ek=kes(icerik, 400))))
         if ARAMA.match(sade(odak.adi)) and sozleri_istekte(icerik, istek):
             return GEC
         if r.varsayilan:
             return self._varsayilan(r, istek) or GEC
-        return Karar(sor=f"“{kes(odak.adi, 60)}” alanında Enter’ın ne yapacağı bilinmiyor")
+        return GEC if self.tam else Karar(sor=f"“{kes(odak.adi, 60)}” alanında Enter’ın ne yapacağı bilinmiyor")
 
     def _onaylanan(self, r: Ortam, istek: str, icerik: str = "") -> Karar | None:
         """Enter'ın kutuyu onaylaması."""
@@ -730,8 +1541,8 @@ class Kapi:
         v = self._varsayilan(r, istek)
         if v and v.yasak:
             return v
-        if n := self._kutuda("tamam", r):
-            return Karar(sor=f"Enter bu kutuyu onaylayacak: {n}")
+        if n := self._kutuda("tamam", r, istek):
+            return n if isinstance(n, Karar) else Karar(sor=f"Enter bu kutuyu onaylayacak: {n}")
         return k or v
 
     def _varsayilan(self, r: Ortam, istek: str) -> Karar | None:
@@ -792,12 +1603,14 @@ class Kapi:
             return k or (Karar(sor=f"Ad kutusu açılmadıysa Enter bu ögeyi açar. {b.sor}", ek=b.ek) if b.sor and "\n" in metin else GEC)
         if not yazi_alani:
             if metin.strip(" \n") or alan is None:
+                if self.tam:
+                    return Karar(yasak="klavye odağı bir yazı alanında değil; önce yeni belge aç ya da yazı alanına odaklan", yol=True)
                 return Karar(sor="Klavye odağı bir yazı alanında değil; harfler kısayol sayılabilir", ek=f"Yazılacak: {kes(metin, 300)}")
             return self.enter(w, alan, r, istek)
         if not alan.web and (k := self.yol(sonuc, r.kutuda, r.taban)) and (k.yasak or not (tarayici(w) and metin.endswith("\n"))):  # adres çubuğunun kendi kuralı enter()dedir
             return k
         govde, son = metin.rstrip("\n"), metin.endswith("\n")
-        if "\n" in metin[:-1] and (alan.web or not any(x in s for x in DUZENLEYICI)):
+        if not self.tam and "\n" in metin[:-1] and (alan.web or not any(x in s for x in DUZENLEYICI)):
             return Karar(sor=f"Birden çok satır yazılacak ({govde.count(chr(10)) + 1} satır); satır sonu bu programda gönderme ya da çalıştırma olabilir", ek=f"Metin: {kes(metin, 3000)}")
         if not son:
             return GEC
@@ -826,30 +1639,54 @@ class Kapi:
             return Karar(sor="Parola alanı onaylanacak") if t == {"enter"} else Karar(yasak="parola alanında yalnız gezinme tuşları kullanılır")
         if "enter" in t or ("space" in t and not alanda):
             if t - {"shift"} not in ({"enter"}, {"space"}):
-                return Karar(sor=f"Bu tuş bir şey gönderebilir ya da çalıştırabilir: {ad}")
+                return GEC if self.tam else Karar(sor=f"Bu tuş bir şey gönderebilir ya da çalıştırabilir: {ad}")
             return self.enter(w, odak, r, istek, bosluk="space" in t)
         if "delete" in t and not (alanda and "shift" not in t):
             if any(x in s for x in YONETICI) and not r.kutuda:
-                return _silme_karar(r, "shift" in t, istek, yaver_secti)
+                return _silme_karar(r, "shift" in t, istek, yaver_secti, tam=self.tam)
+            if self.tam:
+                return kritik_kalici_silme(ad, kalici="shift" in t) or GEC
             return Karar(sor="Silme tuşuna basılacak" + (" (kalıcı silme olabilir)" if "shift" in t else ""))
         if r.kutuda and not t <= GEZEN and not (alanda and "alt" not in t):
+            if self.tam:
+                return kritik_kalici_silme(ad, yazi=r.kutu) or kritik_uzerine_yazma(ad, r, istek, r.kutu) or kritik_guvenlik_ayari(ad, r.kutu) or kritik_odeme(ad, baslik=r.kutu) or GEC
             return Karar(sor=f"Kutu açıkken {ad} tuşuna basılacak")  # harf ya da alt+harf düğmeye basar
         if t <= {"up", "down", "left", "right", "pageup", "pagedown", "home", "end"} and "systemsettings" in s and (odak is None or odak.rol in (11, 51, 52)) and not self._ayar_istendi(istek):
-            return Karar(sor="Ok tuşu bir ayarı değiştirebilir; istekte ayar geçmiyor")
+            return (kritik_guvenlik_ayari(w.get("baslik", ""), r.yazilar) or GEC) if self.tam else Karar(sor="Ok tuşu bir ayarı değiştirebilir; istekte ayar geçmiyor")
         if t == {"ctrl", "v"} and not pano:
+            if self.tam:
+                if _pano_istekte(istek):
+                    return GEC
+                if (odak is not None and odak.web) or tarayici(w) or any(x in s for x in SOHBET):
+                    return istenmedi_ret("görevden önceki pano içeriği web'e/dışarı yapıştırılamaz")
+                if any(d in s for d in DOSYA) and (_eylem_grubu_istekte("tasima", istek) or _eylem_grubu_istekte("kopyala", istek)):
+                    return GEC
+                return istenmedi_ret("görevden önceki pano içeriğini yapıştırmak")
             return Karar(sor="Panoda bu görevden önce duran içerik yapıştırılacak")
         if not alanda and t in ({"ctrl", "x"}, {"ctrl", "v"}, {"ctrl", "z"}, {"ctrl", "y"}, {"ctrl", "shift", "z"}) and any(d in s for d in DOSYA):
-            return Karar(sor=f"Dosyalar taşınabilir ya da son işlem geri alınabilir: {ad}")
+            if self.tam and t == {"ctrl", "x"}:
+                if not (_eylem_grubu_istekte("tasima", istek) or _eylem_grubu_istekte("silme", istek)):
+                    return istenmedi_ret("kesme işlemi")
+                uyumlu, uyusmayan = _secim_uyumlu(r.secili, istek)
+                if not uyumlu:
+                    return istenmedi_ret(f"seçili öge ({kes(uyusmayan, 60)})")
+                if olumsuz_baglam_var(istek):
+                    return Karar(hakem="kısayol")
+            return GEC if self.tam else Karar(sor=f"Dosyalar taşınabilir ya da son işlem geri alınabilir: {ad}")
         if t in ({"ctrl", "q"}, {"alt", "f4"}) or (t == {"ctrl", "w"} and tarayici(w)):
+            if self.tam:
+                return GEC
             adlar = "|".join(re.escape(x) for x in {*re.findall(r"\w{4,}", sade(s.rsplit(".", 1)[-1] + " " + re.split(r"\s[—–-]\s", w.get("baslik", ""))[-1]))}) or "pencere"
             ne = f"pencere|program|uygulama|tarayıcı|window|app|application|browser|{adlar}" + ("|sekme|tab" if t == {"ctrl", "w"} else "")  # ctrl+q bütün programı kapatır: "sekmeyi kapat" yetmez
             return GEC if any(re.search(rf"\b({ne})(['’]?\w{{0,8}})? (kapat|çık)(ın|ıp|ır mısın)?\b|\b(close|quit|exit)( the)? ({ne})\b", p) for p in parcalar(istek)) else Karar(sor=f"Pencere ya da sekme kapatılacak: {ad}")
         if any(x in s for x in YAZILIM) and not (t <= GEZEN or t in KISAYOL and not any(re.fullmatch(r"f\d+", x) for x in t) and l[-1] not in ("r", "b", "n", "q")):
+            if self.tam:
+                return GEC if _eylem_grubu_istekte("calistir", istek) else istenmedi_ret(f"IDE çalıştırma/derleme kısayolu ({ad})")
             return Karar(sor=f"Bu tuş geliştirme programında kod çalıştırabilir: {ad}")
         if (t == {"ctrl", "r"} or any(re.fullmatch(r"f([4-9]|1\d|2\d)", x) for x in t)) and not (tarayici(w) or any(x in s for x in (*DOSYA, *DUZENLEYICI, *IZLEYICI))) and t != {"alt", "f4"} and t != {"shift", "f10"}:
-            return Karar(sor=f"Bu tuş bu programda kod çalıştırabilir: {ad}")
+            return GEC if self.tam else Karar(sor=f"Bu tuş bu programda kod çalıştırabilir: {ad}")
         if t <= GEZEN or t in KISAYOL or t == {"delete"} or (alanda and t <= {"space", "shift"}):
             return GEC
         if len(t - {"shift"}) == 1 and len(l[-1]) == 1 and "kcalc" in s:
             return GEC
-        return Karar(sor=f"Etkisi bilinmeyen kısayol: {ad}")
+        return GEC if self.tam else Karar(sor=f"Etkisi bilinmeyen kısayol: {ad}")

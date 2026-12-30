@@ -16,6 +16,7 @@ from .hat import Bozuk, Hat, paket
 class Vekil:
     METIN, RESIM, SATIR = 200_000, 6_000_000, 8_000_000
     GOREVDE = 20  # bir görevde en çok soru
+    HAKEM_GOREVDE = 12  # niyet hakemi için ayrı küçük kota
 
     def __init__(self, yol: str, model: str, motor: socket.socket, acik: Callable[[], bool], resim: Callable[[], str], gunluk: Callable[..., None]) -> None:
         self.model, self.m, self.acik, self.resim, self.gunluk = model, motor, acik, resim, gunluk
@@ -24,6 +25,8 @@ class Vekil:
         self.s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack("ll", 10, 0))  # model okumuyorsa hat kapanır, beklenmez
         self.no, self.oturum, self.bek, self.k, self.mk = 0, "", {}, threading.Lock(), threading.Lock()
         self.soru: dict[str, Any] | None = None  # süren soru
+        self.hakem_q: dict[str, Any] | None = None  # süren niyet hakemi oturumu
+        self.hakem_sayi = 0
         self.bosta = threading.Event()
         self.bosta.set()
         self.iz: list[dict[str, float]] = []
@@ -34,12 +37,23 @@ class Vekil:
 
     # Muhafız çağırır
     def gorev(self) -> None:
-        self.iz, self.sayi, self.arac_reddi = [], 0, 0
+        self.iz, self.sayi, self.hakem_sayi, self.arac_reddi = [], 0, 0, 0
 
     def durdur(self) -> None:
         """Muhafız'ın ana ipliği model hattını beklemez: iptal ayrı iplikte gider. Muhafız görevi önce durdurur; bundan sonra soru gönderilemez (_gonder)."""
+        if (hq := self.hakem_q) is not None:
+            hq["hata"] = "kullanıcı durdurdu"
+            hq["olay"].set()
+            if hq.get("oturum"):
+                threading.Thread(target=self._iptal_sessiz, args=(hq["oturum"],), name="yk-hdur", daemon=True).start()
         if (q := self.soru) is not None:
             threading.Thread(target=self._durdur, args=(q,), name="yk-dur", daemon=True).start()
+
+    def _iptal_sessiz(self, oturum: str) -> None:
+        try:
+            self._iptal(oturum)
+        except OSError:
+            pass
 
     def _durdur(self, q: dict[str, Any]) -> None:
         try:
@@ -110,6 +124,17 @@ class Vekil:
         if not isinstance(u, dict):
             return
         t = u.get("sessionUpdate")
+        hq = self.hakem_q
+        if hq is not None and p.get("sessionId") == hq.get("oturum"):
+            if t == "agent_message_chunk" and isinstance(c := u.get("content"), dict) and not hq["bitti"]:
+                hq["metin"] += str(c.get("text") or "")
+            elif t in ("tool_call", "tool_call_update") and not hq["bitti"]:
+                self.arac_reddi += 1
+                self.gunluk("hakem aracı kesildi", ad=str(u.get("title") or u.get("kind") or "")[:80])
+                hq["hata"] = "model kendi aracını kullanmaya kalktı"
+                hq["olay"].set()
+                self._iptal_sessiz(hq["oturum"])
+            return
         if p.get("sessionId") != self.oturum:  # bırakılmış konuşma: yazısı kimseye gitmez, araç kullanamaz
             if t == "tool_call" and isinstance(e := p.get("sessionId"), str):
                 self.arac_reddi += 1
@@ -215,3 +240,55 @@ class Vekil:
         self._yeni()
         self.bosta.set()
         return False
+
+    def hakem_sor(self, metin: str, sure: float = 4.0) -> str:
+        """Niyet hakemi için kısa, yeni ve araçsız oturum. Var olan Vekil hattını kullanır."""
+        if not self.acik() or self.hakem_sayi >= self.HAKEM_GOREVDE:
+            return ""
+        self.hakem_sayi += 1
+        son = time.monotonic() + max(0.1, sure)
+
+        def kalan() -> float:
+            k = son - time.monotonic()
+            if k <= 0 or not self.acik():
+                raise RuntimeError("hakem zaman aşımı ya da durduruldu")
+            return k
+
+        hq: dict[str, Any] = {"oturum": "", "metin": "", "hata": "", "bitti": False, "olay": threading.Event()}
+        self.hakem_q = hq
+        oturum = ""
+        try:
+            oturum = str(self._sor("session/new", {"cwd": "/tmp", "mcpServers": []}, kalan())["sessionId"])
+            hq["oturum"] = oturum
+            self._sor("session/set_model", {"sessionId": oturum, "modelId": self.model}, kalan())
+
+            def bitti_cb(d: dict[str, Any]) -> None:
+                if d.get("error"):
+                    hq["hata"] = str(d["error"])[:200]
+                hq["bitti"] = True
+                hq["olay"].set()
+
+            with self.mk:
+                self.no += 1
+                no = self.no
+                self.bek[no] = bitti_cb
+            ileti = (json.dumps({"jsonrpc": "2.0", "id": no, "method": "session/prompt", "params": {"sessionId": oturum, "prompt": [{"type": "text", "text": metin}]}}, ensure_ascii=False) + "\n").encode("utf-8", "replace")
+            with self.k:
+                if not self.acik() or hq["hata"]:
+                    self.bek.pop(no, None)
+                    return ""
+                self.s.sendall(ileti)
+            if not hq["olay"].wait(timeout=kalan()):
+                self.bek.pop(no, None)
+                return ""
+            if not self.acik() or hq["hata"]:
+                return ""
+            return str(hq["metin"])
+        except Exception:
+            return ""
+        finally:
+            hq["bitti"] = True
+            if self.hakem_q is hq:
+                self.hakem_q = None
+            if oturum and not hq["olay"].is_set():
+                self._iptal_sessiz(oturum)

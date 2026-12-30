@@ -15,8 +15,10 @@ from typing import Any, Callable
 
 from .cekirdek import Hata
 from .defter import Defter, ozet
-from .goz import GORUNUR, ODAKTA, SECILI, Ekran, Goz, Oge, gizli, sade, tam_gecer, tarayici
-from .kapi import ADRES, BELGE, BETIK, COK_SATIR, DUGME, DUZENLEYICI, GEZEN, KAYDET, KIMLIK, SATIR, SOHBET, YAZILIM, YONETICI, UC_ZARARSIZ, YIKICI, Kapi, Karar, Ortam, ayrinti, kes, secim, masaustu, ortam, risk, tuslar, yazilir
+from .goz import GORUNUR, ODAKTA, SECILI, TUR, Ekran, Goz, Oge, gizli, sade, tam_gecer, tarayici
+from .hakem import Hakem
+from .istek import anildi, parcalar
+from .kapi import ADRES, BELGE, BETIK, CALISTIRILABILIR, COK_SATIR, DUGME, DUZENLEYICI, GEZEN, ISTENMEDI, KALICI, KAYDET, KIMLIK, SATIR, SOHBET, YAZILIM, YONETICI, UC_ZARARSIZ, YIKICI, Kapi, Karar, Ortam, ayrinti, bicimler, kes, kritik_kalici_silme, kritik_sistem_yetki, kritik_veri_sizintisi, kritik_yabanci_yonerge, masaustu, ortam, risk, secim, tuslar, uc_komut_karar, yazilir
 from .hat import Bozuk
 from .pencere import AYRAC, soru as soru_yap
 from .programlar import Programlar
@@ -135,11 +137,15 @@ class Muhafiz:
     PARCA = 240   # uzun yazı bu boyda bölünür; arada "dur" dinlenir
     OKUMA = {"durum": {}, "bekle": {"surum": _tam, "ms": _tam}, "oku": {"pid": _tam, "menu": _mant}, "metin": {"b": _kimlik, "p": _kimlik}, "tek": {"b": _kimlik, "p": _kimlik}, "program": {"ad": _kimlik, "ayar": _mant}}
     ISLEM = {"bas": {"b": _kimlik, "p": _kimlik, "kez": _tam, "sag": _mant, "menu": _mant}, "doldur": {"b": _kimlik, "p": _kimlik, "metin": _metin}, "yaz": {"metin": _metin}, "tus": {"tus": lambda x: isinstance(x, list) and 0 < len(x) <= 5 and all(_metin(t) and len(t) <= 20 for t in x)},
-             "teker": {"dy": _sayi}, "one_al": {"id": _kimlik}, "baslat": {"kimlik": _kimlik}, "resim": {}}
-    SECMELI = {"kez", "sag", "menu", "ayar"}
+             "teker": {"dy": _sayi}, "one_al": {"id": _kimlik}, "baslat": {"kimlik": _kimlik, "klasor": _metin}, "resim": {}}
+    SECMELI = {"kez", "sag", "menu", "ayar", "klasor"}
 
-    def __init__(self, cekirdek: Any, onay: Callable[[str], Any], defter: Defter, prog: Any = None, yasakli: Callable[[str], str] | None = None) -> None:
-        self.c, self.onay, self.defter, self.kapi, self.prog = cekirdek, onay, defter, Kapi(yasakli), prog or Programlar()
+    def __init__(self, cekirdek: Any, onay: Callable[[str], Any], defter: Defter, prog: Any = None, yasakli: Callable[[str], str] | None = None, kip: str = "oneri", hakem: Hakem | Callable[[str, float], str] | None = None) -> None:
+        if kip not in ("oneri", "tam"):
+            raise ValueError(f"geçersiz kip: {kip!r} (oneri ya da tam olmalı)")
+        self._kip = kip
+        self.c, self.onay, self.defter, self.kapi, self.prog = cekirdek, onay, defter, Kapi(yasakli, kip=kip), prog or Programlar()
+        self.hakem = hakem if isinstance(hakem, Hakem) else Hakem(hakem)
         self.canli: Callable[[], None] = lambda: None  # her işten önce: ev sahibi durdurduysa ya da koptuysa Red yükseltir
         self.istek: str | None = None  # açık görev; yoksa iş yapılmaz
         self.durdu = False
@@ -154,6 +160,7 @@ class Muhafiz:
         self.son_satir: tuple[str, str] | None = None  # son tıklanan dosya satırı: pencere, ad
         self.secim_yapti: set[tuple[str, str]] = set() # bu görevde Yaver'in tıklayarak seçtiği dosya satırları: (pencere_id, ad)
         self.secim_tusla: set[str] = set()             # bu görevde Yaver'in klavyeyle seçim değiştirdiği dosya penceresi kimlikleri
+        self.yazilan_pencere: set[str] = set()         # bu görevde Yaver'in yazı yazdığı belge/uygulama pencere kimlikleri
         self.son_basis, self.son_tik = 0.0, ("", (0.0, 0.0), 0.0)  # pencere, nokta, an
         self.bekleyen: dict[tuple[str, str], dict[str, Any]] = {}  # alana yazılıp ekranda henüz doğrulanmayan
         self.supheli: list[tuple[str, str]] = []
@@ -170,13 +177,22 @@ class Muhafiz:
         self._simdi: tuple[str, dict[str, Any]] = ("", {})  # şu anki iş ve değerleri: onay penceresinde anlatılır
         self._cevre: Ortam | None = None
         self._yetki_son: tuple[Callable[[bool], tuple[Karar, tuple[Any, ...], Any]], Karar, tuple[Any, ...], bool] | None = None
+        self._onaylanan_hedefler: set[tuple[str, str]] = set()  # tam kipinde: aynı görevde aynı (tur, hedef) ikinci kez sorulmaz
+
+    @property
+    def kip(self) -> str:
+        """Çalışma kipi yalnız Muhafız kurulurken komut satırından gelir; motor/model değiştiremez."""
+        return self._kip
 
     # --- görev ---
     def gorev(self, istek: str | None) -> None:
         """Yalnız ev sahibi (kullanıcı arayüzü) çağırır; motorun yolu yoktur."""
         self.istek, self.durdu, self.uc, self.okuma, self.pano, self._okunan_w, self.son_resim, self.ret, self.tumu = istek, False, {}, {}, False, "", "", 0, None  # bekleyen yazı, ad kutusu ve gezinti görevle birlikte bitmez: ekranda hâlâ duruyor olabilir
         self.secim_yapti, self.secim_tusla = set(), set()
-        self.defter.yaz("görev açıldı" if istek is not None else "görev kapandı", **({"istek": ozet(istek)} if istek is not None else {}))
+        self.yazilan_pencere = set()
+        self._onaylanan_hedefler = set()
+        self.hakem.gorev()
+        self.defter.yaz("görev açıldı" if istek is not None else "görev kapandı", kip=self._kip, **({"istek": ozet(istek)} if istek is not None else {}))
 
     def durdur(self) -> None:
         self.durdu = True
@@ -454,6 +470,8 @@ class Muhafiz:
     def _yetki(self, hazirla: Callable[[bool], tuple[Karar, tuple[Any, ...], Any]]) -> tuple[Any, bool]:
         """hazirla(taze) -> (karar, kararın dayandığı olgular, işe gerekenler). Sorulduysa ekran yeniden okunur; olgular aynı değilse evet geçmez."""
         if self.supheli:
+            if self._kip == "tam":
+                raise Hata("yazılan metin alanda beklendiği gibi görünmüyor; alanı yeniden okuyup doldur() ile baştan yaz")
             asil = hazirla
 
             def hazirla(taze: bool) -> tuple[Karar, tuple[Any, ...], Any]:
@@ -462,9 +480,34 @@ class Muhafiz:
         k, olgu, ne = hazirla(False)
         if k.yasak:
             raise Red("yol" if k.yol else "yasak", k.yasak)
+        if self._kip == "tam" and k.hakem:
+            eylem = k.hakem if k.hakem in ("bas", "Enter", "kısayol") else ("Enter" if self._simdi[0] == "yaz" else "kısayol" if self._simdi[0] == "tus" else "bas")
+            l = ne if isinstance(ne, tuple) else (ne,)
+            o = next((x for x in l if isinstance(x, Oge)), None)
+            w = next((x for x in l if isinstance(x, dict)), None) or (o.pencere if o else {})
+            r = self._cevre
+            oge_ad = o.adi if o else ""
+            oge_tur = TUR.get(o.rol, "") if o else ""
+            pencere = str(w.get("baslik", "")) if w else ""
+            kutu = r.kutu[:300] if r and r.kutuda else ""
+            sonuc = self.hakem.degerlendir(self.istek or "", eylem, oge_ad, oge_tur, pencere, kutu)
+            self._yaz("hakem", eylem=eylem, oge=oge_ad[:80], pencere=pencere[:80], sonuc=sonuc)
+            if sonuc not in ("ISTENDI", "ARA_ADIM"):
+                raise Red("yol", f"niyet hakemi: {ISTENMEDI}")
+            if not k.sor:
+                self.sayi["izin"] += 1
+                self._karar = "hakem_izin"
+                self._yetki_son = (hazirla, k, olgu, False)
+                return ne, False
         if not k.sor:
             self.sayi["izin"] += 1
-            self._karar = "kural"
+            self._karar = "tam_izin" if self._kip == "tam" else "kural"
+            self._yetki_son = (hazirla, k, olgu, False)
+            return ne, False
+        if self._kip == "tam" and k.tur and k.hedef and (k.tur, sade(k.hedef)) in self._onaylanan_hedefler:
+            self.sayi["izin"] += 1
+            self._karar = "tam_tekrar"
+            self._yaz("tam_tekrar", kritik_tur=k.tur, kritik_hedef=k.hedef[:120], soru=k.sor[:300])
             self._yetki_son = (hazirla, k, olgu, False)
             return ne, False
         k, olgu, ne = hazirla(True)  # soru, sorulduğu andaki ekranı anlatsın
@@ -474,7 +517,7 @@ class Muhafiz:
         r = self._cevre
         alan["risk"] = risk([alan["is"], k.sor, *([r.kutu, *(a for a, d in r.degerler if d == "işaretli")] if r and r.kutuda else ())])
         soru = soru_yap(k.sor, k.ek, alan)
-        self._yaz("soruldu", soru=k.sor[:300])
+        self._yaz("soruldu", soru=k.sor[:300], **({"kritik_tur": k.tur, "kritik_hedef": k.hedef[:120]} if k.tur else {}))
         t, sure = saat(), getattr(self.onay, "sure", 120.0)
         try:
             evet = self.onay(soru)
@@ -493,6 +536,8 @@ class Muhafiz:
         k2, olgu2, ne = hazirla(True)
         if k2 != k or olgu2 != olgu:
             raise Red("reddedildi", f"soru sorulurken ekran değişti, onay geçersiz: {k.sor}")
+        if self._kip == "tam" and k2.tur and k2.hedef:
+            self._onaylanan_hedefler.add((k2.tur, sade(k2.hedef)))
         self.sayi["onayli"] += 1
         self._karar = "onay"
         self._yetki_son = (hazirla, k2, olgu2, True)
@@ -632,6 +677,13 @@ class Muhafiz:
             return e, o, Karar(yasak="bu öge, kimlik bilgisi dosyalarına giden bir bağ")
         if sum(q.ad == o.ad for q in self._bolme(e, o)[0]) > 1:  # açılmış ağaçta aynı adlı iki satır: yazı hangisinin, bilinmez
             y = ""
+        if self._kip == "tam":
+            if y and CALISTIRILABILIR.search(" ".join(bicimler(y))):
+                return e, o, kritik_yabanci_yonerge(o.ad, self.istek or "", bilgi=y, calistir=True)
+            if y and re.search(r"bağlantı|\blink\b|->|→", y, re.I):
+                if k2 := kritik_sistem_yetki(y):
+                    return e, o, k2
+            return e, o, k
         if not y or "…" in y or re.search(r"bağlantı|\blink\b|->|→", y, re.I):
             s = "Bu öge bir bağ: açılınca başka yerdeki bir dosya ya da klasör açılır" if y and re.search(r"bağlantı|\blink\b|->|→", y, re.I) else "Bu ögenin başka yere giden bir bağ olup olmadığı okunamadı"
             return e, o, Karar(sor=k.sor if k and k.sor else f"{s}: “{kes(o.ad, 80)}”", ek=AYRAC.join(x for x in (k.ek if k and k.sor else "", f"{s}. Dolphin'in yazdığı: {kes(y.strip(), 600) or '(yok)'}") if x))
@@ -770,16 +822,20 @@ class Muhafiz:
             acar = not sag and (kez > 1 or ardarda or (o.rol in SATIR and not o.web and self._tek_tik()))
             asil_id = (e.pencere or {}).get("id", "") if o.pencere.get("acilan") else o.pencere["id"]
             yaver_secti = asil_id in self.secim_tusla or any((asil_id, x) in self.secim_yapti for x in r.secili)
-            k = self.kapi.bas(o, r, self.istek or "", 2 if acar else kez, sag, alt, yaver_secti=yaver_secti)
+            bilgi = self._bilgi(e, o) if self._kip == "tam" and self._dolphin(o) else ""
+            k = self.kapi.bas(o, r, self.istek or "", 2 if acar else kez, sag, alt, yaver_secti=yaver_secti, bilgi=bilgi)
             if acar:
                 e, o, k = self._bagli(e, o, k)
                 r = self._ortam(e, o)
-            if o.rol in (8, 35, 45) and "dolphin" in o.pencere["sinif"].casefold() and not (k and (k.yasak or k.sor)) and re.search(r"^(aç|open)\b|(sekmede|pencerede|görünümde|ile|şununla) aç\b|\bopen (in|with)\b|\bhedef|\btarget", sade(o.ad)):  # seçili satırı açar; satır bir bağ olabilir
+            if self._kip != "tam" and o.rol in (8, 35, 45) and "dolphin" in o.pencere["sinif"].casefold() and not (k and (k.yasak or k.sor)) and re.search(r"^(aç|open)\b|(sekmede|pencerede|görünümde|ile|şununla) aç\b|\bopen (in|with)\b|\bhedef|\btarget", sade(o.ad)):  # seçili satırı açar; satır bir bağ olabilir
                 k = Karar(sor=f"Seçili öge açılacak; başka yere giden bir bağ olup olmadığı denetlenmedi: “{kes(o.adi, 80)}”")
             self._ne = {"oge": f"{o.rol} {o.ad[:60]}", "pencere": o.pencere["sinif"][:60]}
             self.ust = "" if self._listede(e, o) else self._ortulu(e, o)
             if self.ust and not (k and (k.sor or k.yasak)) and (kez > 1 or sag or (o.rol in (*SATIR, 11) and not o.web)):
-                k = Karar(sor=f"“{kes(o.adi, 60)}” ile aynı yerde “{kes(self.ust, 60)}” duruyor; tık ona gidebilir")
+                if self._kip == "tam":
+                    k = Karar(yasak=f"“{kes(o.adi, 60)}” ile aynı yerde “{kes(self.ust, 60)}” duruyor; yeniden okuyup başka yoldan dene", yol=True)
+                else:
+                    k = Karar(sor=f"“{kes(o.adi, 60)}” ile aynı yerde “{kes(self.ust, 60)}” duruyor; tık ona gidebilir")
             elif self.ust and k and k.sor:
                 k = Karar(k.sor, ek=AYRAC.join(x for x in (f"Aynı yerde “{kes(self.ust, 60)}” duruyor; tık ona gidebilir", k.ek) if x))
             return self._ekle(k or Karar(), o.pencere, r), (self._olgu(o.pencere, r), o.rol, o.ad, o.ipucu, self.ust), (o, self._listede(e, o))
@@ -826,6 +882,43 @@ class Muhafiz:
             o = self._yeniden(o)
         if not o.icinde:
             raise Hata(f"“{o.adi}” görünen bölümde değil; önce kaydir()")
+        # Dosya yöneticilerinde çift tık yerine: tek tık -> yalnız o ögenin seçili olduğunu doğrula -> Enter
+        if kez == 2 and not sag and o.rol in SATIR and not o.web and not o.pencere.get("kipli") and any(x in o.pencere["sinif"].casefold() for x in YONETICI):
+            if not self._tek_secili(o):
+                try:
+                    self._tikla(o, 1, "", listede, soruldu)
+                except (Hata, Red):
+                    if onceki is not None and self.adlandir is None and not self._yarim:
+                        self.adlandir = onceki
+                    raise
+                self.secim_yapti.add((o.pencere["id"], o.ad))
+                son = time.monotonic() + .4
+                while not self._tek_secili(o):
+                    if time.monotonic() > son:
+                        raise Red("yol", f"“{kes(o.adi, 60)}” tek başına seçili olarak doğrulanamadı; çift tık yerine Enter gönderilmedi")
+                    time.sleep(.04)
+            self.secim_yapti.add((o.pencere["id"], o.ad))
+
+            def enter_hazirla(taze: bool) -> tuple[Karar, tuple[Any, ...], Any]:
+                e2 = self.ekran(False, True)
+                o2 = next((q for q in e2.hepsi if (q.b, q.p) == (o.b, o.p)), None)
+                if o2 is None or o2.ad != o.ad or not self._tek_secili(o2):
+                    raise Red("yol", f"“{kes(o.adi, 60)}” tek başına seçili olarak doğrulanamadı; çift tık yerine Enter gönderilmedi")
+                w2 = e2.pencere or o2.pencere
+                r2 = self._ortam(e2, o2, klavye=True)
+                k2 = self.kapi.tus(w2, ["enter"], o2, r2, self.istek or "", self.pano, yaver_secti=True)
+                if self._dolphin(o2):
+                    e2, o2, k2 = self._bagli(e2, o2, k2)
+                    r2 = self._ortam(e2, o2, klavye=True)
+                return self._ekle(k2, w2, r2), (self._olgu(w2, r2), (o2.b, o2.p, o2.rol, o2.ad)), (w2, o2)
+
+            (w2, o2), _ = self._yetki(enter_hazirla)
+            self._yap("tus", pencere=w2["id"], tus=["enter"], odakta=[o2.b, o2.p])
+            self.son_basis = time.monotonic() - .07
+            self.son_satir = None
+            if self.adlandir and self.adlandir.belki:
+                self.adlandir = None
+            return "enter"
         try:
             self._tikla(o, kez, "sag" if sag else "", listede, soruldu)
         except (Hata, Red):
@@ -842,7 +935,7 @@ class Muhafiz:
             for q in r.surgu[:12]:
                 v = self.c.sor("deger", b=q.b, p=q.p)
                 r.degerler.append((q.adi, f"{v:g}" if isinstance(v, (int, float)) and not isinstance(v, bool) else (q.metin or "")))
-        return Karar(sor=k.sor, ek=AYRAC.join(x for x in (k.ek, ayrinti(w, r)) if x)) if k.sor else k
+        return Karar(sor=k.sor, ek=AYRAC.join(x for x in (k.ek, ayrinti(w, r)) if x), tur=k.tur, hedef=k.hedef, hakem=k.hakem) if k.sor else k
 
     @staticmethod
     def _duz(metin: str) -> None:
@@ -896,6 +989,8 @@ class Muhafiz:
             self._yazdir(h, metin, o.web)
         elif metin:
             self._yap("tus", pencere=h, tus=["end"])  # seçim kalkar
+        if metin.strip("\n") and not o.pencere.get("kipli"):
+            self.yazilan_pencere.add(o.pencere["id"])
         return True
 
     def _odak(self, taze: bool) -> tuple[Ekran, Oge | None]:
@@ -976,8 +1071,21 @@ class Muhafiz:
             return True
         if bastan and m == metin:
             return bool(o.web)
-        self.bekleyen[a] = {"once": m, "parca": metin, "surek": bool(metin), "bastan": bastan, "kisa": sil and not bastan and kisa, "kutu": kutu, "okunmaz": m is None, "w": o.pencere["id"]}
+        self.bekleyen[a] = {"once": m, "parca": metin, "surek": bool(metin), "bastan": bastan, "kisa": sil and not bastan and kisa, "kutu": kutu, "okunmaz": m is None, "w": o.pencere["id"], "adres": self._adres_kutusu(o)}
         return True
+
+    def _adres_kutusu(self, o: Oge | None) -> bool:
+        """Dosya yöneticisinin ya da dosya penceresinin adres çubuğu mu."""
+        if o is None or o.web:
+            return False
+        if (o.b, o.p) in self.adresler or ADRES.fullmatch(o.ad):
+            return True
+        ok = self.okuma.get(False)
+        if ok and 0 <= o.ust < len(ok.ekran.hepsi):
+            ust = ok.ekran.hepsi[o.ust]
+            if ust.rol == 11 and ((ust.b, ust.p) in self.adresler or ADRES.fullmatch(ust.ad) or any(x in o.pencere["sinif"].casefold() for x in YONETICI)):
+                return True
+        return False
 
     @staticmethod
     def _islendi(y: dict[str, Any], m: str | None) -> bool:
@@ -988,6 +1096,8 @@ class Muhafiz:
         l, once = y["parca"], y["once"]
         if not l:
             return m != once and not (y["kisa"] and once is not None and len(m) >= len(once))
+        if y.get("adres") and l.startswith(("/", "~/")):
+            return m.startswith(l)
         rakam = bool(re.fullmatch(r"[\d\s.,:+\-()%₺$€']*\d[\d\s.,:+\-()%₺$€']*", l)) and ".." not in l  # yalnız sayı biçimi; yol parçası sayı değildir
 
         def n(x: str) -> str:  # programın biçimlemesi: 1000 → 1.000, büyük harf
@@ -1086,6 +1196,8 @@ class Muhafiz:
         r = ortam(e, o, klavye=klavye)
         if r.kutuda and o is not None and not o.web:
             r.adreste = r.adreste or any((q.b, q.p) in self.adresler for q in (o, e.hepsi[o.ust] if o.ust >= 0 else o) if q.rol == 11)
+        w_id = (o.pencere if o is not None else (e.pencere or {})).get("id", "")
+        r.yaver_yazdi = bool(w_id and w_id in self.yazilan_pencere)
         return r
 
     def _secili_ad(self) -> str:
@@ -1182,11 +1294,16 @@ class Muhafiz:
         if n := self.kapi.yasakli(s.yazi + ek) or self.kapi.yasakli((ekranda or "") + ek):
             return Karar(yasak=n)
         if not calistir:
+            if self._kip == "tam":
+                return Karar() if s.istem or not ek else Karar(yasak="uçbirimde kabuk satırı görünmüyor; önce durumu kontrol et", yol=True)
             return Karar() if s.istem or not ek else Karar(sor="Uçbirimde kabuk satırı görünmüyor; yazı çalışan bir programa gidebilir ve hemen işlenebilir", ek=f"Yazılacak: {kes(ek, 300)}{AYRAC}Ekranın son satırları: {kes(chr(10).join(self._satirlar(o)) or '(okunamadı)', 900)}")
         if ekranda is None and not (s.yazi + ek):
             return Karar(yasak="uçbirimdeki satır okunamıyor, çalıştırılmaz")
         if len(s.yazi + ek) > 1500:
             return Karar(yasak="bu kadar uzun bir komut soruda gösterilemez; parçala", yol=True)
+        if self._kip == "tam":
+            tam_komut = (s.yazi + ek) or (ekranda or "")
+            return uc_komut_karar(tam_komut, self.istek or "")
         return Karar(sor="Uçbirimde komut çalıştırılacak", ek=AYRAC.join(x for x in (f"{'Komut' if s.kesin else 'Satır sonradan düzenlendi; ilk yazılan'}: {kes(s.yazi + ek, 1600)}" if s.yazi + ek else "", f"Ekrandaki satır: {kes((ekranda or '(okunamadı)') + ek, 1600)}" if s.kesin and s.istem and s.yazi + ek else f"Komutun başı bilinmiyor. Ekranın son satırları: {kes(chr(10).join(self._satirlar(o)) + ek or '(okunamadı)', 1600)}") if x))
 
     def i_yaz(self, metin: str) -> bool:
@@ -1257,6 +1374,8 @@ class Muhafiz:
         self._yazdir(w["id"], metin, bool(o and o.web), not uc and not yazilir(o) and len(metin) <= 40, [o.b, o.p] if o and not uc and metin.endswith("\n") else None)
         if uc and metin.endswith("\n"):
             self.uc[w["id"]] = _Satir()
+        elif not uc and metin.strip("\n") and not w.get("kipli"):
+            self.yazilan_pencere.add(w["id"])
         return True
 
     def i_tus(self, tus: list[str]) -> bool:
@@ -1287,13 +1406,13 @@ class Muhafiz:
                 st.istem = st.istem or (not st.yazi and bool(ISTEM.search(self._satir(o) or "")))
                 k = self.kapi.pencere(w) or masaustu(t)
                 if k is None and "ctrl" in t and t & {"c", "z", "\\"} and not st.istem:
-                    k = Karar(sor=f"Uçbirimde çalışan program durdurulabilir: {'+'.join(l)}", ek=f"Ekranın son satırları: {kes(chr(10).join(self._satirlar(o)) or '(okunamadı)', 900)}")
+                    k = Karar() if self._kip == "tam" else Karar(sor=f"Uçbirimde çalışan program durdurulabilir: {'+'.join(l)}", ek=f"Ekranın son satırları: {kes(chr(10).join(self._satirlar(o)) or '(okunamadı)', 900)}")
                 if k is None and (t <= GEZEN or t in UC_ZARARSIZ):
                     k = Karar()
                 elif k is None and t in ({"enter"}, {"ctrl", "m"}, {"ctrl", "j"}, {"ctrl", "o"}, {"ctrl", "d"}):
                     k = self._uc_karar(w, o, "", True)
                 elif k is None:
-                    k = Karar(sor=f"Uçbirimde etkisi bilinmeyen kısayol: {'+'.join(l)}")
+                    k = Karar() if self._kip == "tam" else Karar(sor=f"Uçbirimde etkisi bilinmeyen kısayol: {'+'.join(l)}")
                 return k, (w["id"], w["sinif"], w["baslik"], o and (o.b, o.p), tuple(self._satirlar(o))), (w, True, o)
             if k := self._ad_engel(w, t, bool(e.acilan)) or (self._adres_goreli(e, o, o.metin or "") if l[-1] == "enter" and o else None):
                 return k, (), (w, False, o)
@@ -1313,7 +1432,10 @@ class Muhafiz:
                 ek.append(u)
                 k = self.kapi.yaz(w, u + "\n", o, r, self.istek or "", adlandir=ad)
                 if o is not None and o.rol in SATIR and self.adlandir and self.adlandir.sira and (o.b, o.p, o.ad) != self.adlandir.sira and not k.yasak:
-                    k = Karar(sor=f"Yazılan harfler başka bir ögeyi seçti; Enter onu açar: “{kes(o.ad, 80)}”")
+                    if self._kip == "tam":
+                        k = Karar(yasak=f"yazılan harfler başka bir ögeyi seçti (“{kes(o.ad, 80)}”); önce tus(\"esc\") ile yeniden dene", yol=True)
+                    else:
+                        k = Karar(sor=f"Yazılan harfler başka bir ögeyi seçti; Enter onu açar: “{kes(o.ad, 80)}”")
             elif harf and yazilir(o) and not e.acilan:  # alanda tek harf yazıdır: aynı denetimler
                 k = self.kapi.yaz(w, l[-1], o, r, self.istek or "")
             else:
@@ -1323,12 +1445,15 @@ class Muhafiz:
             if self._dolphin(o) and o is not None and not e.acilan and l[-1] in ("enter", "right"):  # ayrıntı görünümünde sağ ok, klasörün içini satırın altında açar
                 e, o, k = self._bagli(e, o, k)
                 r = self._ortam(e, o, klavye=True)
-                if l[-1] == "enter" and not k.yasak and (sec := [q for q in self._bolme(e, o)[0] if q.var(SECILI)]) and any(q is not o for q in sec):  # Enter, odaktaki satırı değil seçili olanların hepsini açar
+                if self._kip != "tam" and l[-1] == "enter" and not k.yasak and (sec := [q for q in self._bolme(e, o)[0] if q.var(SECILI)]) and any(q is not o for q in sec):  # Enter, odaktaki satırı değil seçili olanların hepsini açar
                     k = Karar(sor=k.sor or f"Enter seçili ögeleri açar ({len(sec)}); bağ olup olmadıkları tek tek denetlenmedi: {', '.join('“' + kes(q.ad, 60) + '”' for q in sec[:8])}{' …' if len(sec) > 8 else ''}", ek=k.ek)
             if e.acilan and t == {"enter"} and o is not None and yazilir(o) and not o.web and not menude and not k.yasak:
                 k = Karar(yasak="alanın altında bir tamamlama listesi ya da menü açık, Enter ondan bir şey seçebilir; önce tus(\"esc\")", yol=True)
             if e.acilan and not k.yasak and not t <= GEZEN - {"tab"} and not (menude and o and o.adi and l[-1] in ("enter", "space")):
-                k = Karar(sor=f"Açık menüde, seçili ögesi okunamadan {'+'.join(l)} tuşuna basılacak")
+                if self._kip == "tam":
+                    k = Karar(yasak=f"açık menüde seçili öge okunamadı; önce menüden öge seç ya da tus(\"esc\")", yol=True)
+                else:
+                    k = Karar(sor=f"Açık menüde, seçili ögesi okunamadan {'+'.join(l)} tuşuna basılacak")
             return self._ekle(k, w, r), (self._olgu(w, r), o and (o.b, o.p, o.rol, o.ad)), (w, False, o)
 
         (w, uc, o), _ = self._yetki(hazirla)
@@ -1418,17 +1543,55 @@ class Muhafiz:
         self._karar = "kural"
         return bool(self._yap("one_al", id=id))
 
-    def i_baslat(self, kimlik: str) -> int:
+    def _klasor_dogrula(self, kimlik: str, klasor: str) -> str:
+        """ac("dolphin", klasör=...) için: istekte adı/yolu geçiyorsa, kullanıcının evinde, var olan gerçek klasörse
+        (sembolik bağ izlenip yeniden denetlenir; gizli/sistem yolu değil) çözümlenmiş mutlak yolu döner."""
+        if "dolphin" not in sade(kimlik):
+            raise Red("yasak", "klasör argümanı yalnız dolphin ile kullanılabilir")
+        if not klasor or "\x00" in klasor or "\n" in klasor or "\r" in klasor or not os.path.isabs(klasor):
+            raise Red("yol", "klasör tam yol (/ ile başlayan) olmalıdır")
+        if KIMLIK.search(klasor) or KALICI.search(klasor):
+            raise Red("yasak", "gizli, kimlik ya da sistem klasörü açılamaz")
+        ev = Path.home().resolve()
+        ham = Path(klasor)
+        try:
+            gercek = ham.resolve(strict=True)
+        except OSError:
+            raise Red("yol", f"klasör bulunamadı: {kes(klasor, 120)}") from None
+        if not gercek.is_dir():
+            raise Red("yol", f"bir klasör değil: {kes(klasor, 120)}")
+        gercek_str = str(gercek)
+        if gercek != ev and not gercek.is_relative_to(ev):
+            raise Red("yasak", "yalnız kullanıcı ev dizini içindeki klasörler açılabilir")
+        if KIMLIK.search(gercek_str) or KALICI.search(gercek_str):
+            raise Red("yasak", "gizli, kimlik ya da sistem klasörü açılamaz")
+        if gercek != ev and any(part.startswith(".") for part in gercek.relative_to(ev).parts):
+            raise Red("yasak", "gizli klasör açılamaz")
+        istek = self.istek or ""
+        olumlu = " . ".join(parcalar(istek))
+        if not olumlu:
+            raise Red("yol", "klasör bu görevde istenmedi")
+        yol_gecer = (sade(klasor.rstrip("/")) in olumlu if klasor.rstrip("/") else False) or (sade(gercek_str.rstrip("/")) in olumlu)
+        ad_gecer = (anildi(gercek.name, istek) if gercek != ev else bool(re.search(r"\b(ev|ana klasör|home)\b", olumlu)))
+        if not (yol_gecer or ad_gecer):
+            raise Red("yol", f"klasör ({kes(gercek.name or gercek_str, 60)}) bu görevde istenmedi")
+        return gercek_str
+
+    def i_baslat(self, kimlik: str, klasor: str = "") -> int:
         """Yalnız kurulu bir programı, kendi .desktop dosyasındaki komutla. Motor komut veremez."""
         pr = next((p for p in self.prog.l if p[0].rstrip("\0") == kimlik), None)
         if pr is None:
             raise Red("yasak", f"kurulu olmayan program: {kimlik[:80]}")
+        gercek = self._klasor_dogrula(kimlik, klasor) if klasor else ""
         gorunen = getattr(self.prog, "gorunen", {}).get(pr[0]) or pr[1]
+        tr_adlar = getattr(self.prog, "tr_adlar", {}).get(pr[0])
         ad = max(gorunen, key=len) if gorunen else kimlik
-        self._ne = {"oge": ad[:60]}
-        self._yetki(lambda _t: (self.kapi.ac(ad, gorunen, pr[2], self.istek or ""), (pr[2],), None))
+        self._ne = {"oge": ad[:60], **({"gercek_klasor": gercek[:120]} if gercek else {})}
+        self._yetki(lambda _t: (self.kapi.ac(ad, gorunen, pr[2], self.istek or "", tr_adlar=tr_adlar), (pr[2], gercek), None))
         self.canli()
         self.acik()
+        if gercek:
+            return self.prog.ac_klasor(pr[2], gercek).pid
         return self.prog.ac(pr[2]).pid
 
     def i_resim(self) -> Any:
@@ -1446,7 +1609,7 @@ class Muhafiz:
                     raise Hata("tarayıcıda sayfa bölümü bulunamadı, resim verilmez")
                 kirp = [max(0, s.kutu[0]), max(0, s.kutu[1]), s.kutu[2], s.kutu[3]]
             okundu = e.tam and any(o.derin for o in e.hepsi)
-            return Karar() if okundu else Karar(sor="Bu pencerenin içi okunamıyor; resmi modele gönderilecek", ek=f"Pencere: {kes(w['sinif'], 60)} “{kes(w['baslik'], 100)}”"), (w["id"], w["baslik"]), (w, kirp)
+            return Karar() if okundu or self._kip == "tam" else Karar(sor="Bu pencerenin içi okunamıyor; resmi modele gönderilecek", ek=f"Pencere: {kes(w['sinif'], 60)} “{kes(w['baslik'], 100)}”"), (w["id"], w["baslik"]), (w, kirp)
 
         (w, kirp), _ = self._yetki(hazirla)
         self.canli()

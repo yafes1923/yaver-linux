@@ -1,5 +1,4 @@
 """Güvenlik kuralları, modelsiz ve masaüstüsüz: sahte çekirdek yalnız kendisine ulaşan basış ve yazışları sayar."""
-import os; os.environ["HOME"] = "/home/deneme"  # sınamadaki yollar bu klasöre göre yazılı; gerçek klasöre bakılmaz
 import threading, sys, tempfile, time, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parents[1]))
@@ -29,7 +28,14 @@ class Sahte:
         if is_ == "tikla" and a.get("kez") == 0:  # imleç üstüne geldi, basılmadı: Dolphin'in durum yazısı
             x = next(x for x in s.l if x[1] == a["p"]); s.l[:] = [y for y in s.l if y[1] != "/durum"]; s.l.append([":1", "/durum", 29, G, f"{x[4]} ({getattr(s, 'tur', 'Belge, 1 B')})", [0, 580, 400, 20], 0, 0, None, "", False]); return True
         s.yapilan.append((is_, a.get("ad") or a.get("metin") or a.get("tus")))
-        if is_ in ("bas", "tikla") and (x := next((x for x in s.l if x[1] == a["p"]), None)): x[3] ^= ISARETLI if x[2] == 7 else 0
+        if is_ in ("bas", "tikla") and (x := next((x for x in s.l if x[1] == a["p"]), None)):
+            x[3] ^= ISARETLI if x[2] == 7 else 0
+            if is_ == "tikla" and a.get("kez", 1) >= 1 and not a.get("dugme") and x[2] in (13, 26, 32, 56, 91) and "dolphin" in s.w["sinif"].casefold():
+                for y in s.l:
+                    if y[2] in (13, 26, 32, 56, 91) and y[6] == x[6]:
+                        y[3] = (y[3] | SECILI | ODAKTA) if y is x else (y[3] & ~(SECILI | ODAKTA))
+                    elif y is not x:
+                        y[3] &= ~ODAKTA
         if is_ == "yaz":
             for x in s.l:
                 if x[3] & ODAKTA and x[8] is not None: x[8] += a["metin"]
@@ -513,7 +519,7 @@ class DorduncuDenetim(Ortak):
             c = lambda *e: s.kutu(d(r, "Ayrıntılar", ODAKTA), *e, d(43, "İptal")); s.reddet(c(d(43, "Biçimlendir", s.V)), 'tus("enter")'); s.reddet(c(d(29, "Tüm veriler silinsin mi?"), d(43, "Evet", s.V)), 'tus("enter")')
         s.gecer(s.kutu(d(7, "Ayrıntılar", ODAKTA), d(43, "Biçimlendir", s.V)), 'tus("space")', istek="Ayrıntılar kutusunu işaretle, Ayrıntılar'ı seç")
     def test_h3_tarayicinin_kutusu(s):
-        c = Sahte([d(16, "Bu sayfa diyor ki"), d(29, "Hesabınız kalıcı olarak silinsin mi? Adınızı yazın", ust=1), d(61, "", ODAKTA | YAZILIR, metin="", ust=1), d(43, "Tamam", s.V, ust=1)], sinif="firefox-esr"); s.reddet(c, 'yaz("enes\\n")', istek="enes klasörünü bul")
+        c = Sahte([d(16, "Bu sayfa diyor ki"), d(29, "Hesabınız kalıcı olarak silinsin mi? Adınızı yazın", ust=1), d(61, "", ODAKTA | YAZILIR, metin="", ust=1), d(43, "Tamam", s.V, ust=1)], sinif="firefox-esr"); s.reddet(c, 'yaz("deneme\\n")', istek="deneme klasörünü bul")
     def test_ctrl_l_adresi_secer(s):
         c = lambda: Sahte([d(61, "Adres", ODAKTA | YAZILIR, metin="https://eski.example/")], sinif="firefox-esr"); i = "ornek.example adresini aç"
         s.gecer(c(), 'tus("ctrl+l")\nyaz("ornek.example\\n")', istek=i); k = c(); s.assertEqual(len(kos(k, 'tus("ctrl+l")\ntus("end")\nyaz("ornek.example\\n")', istek=i)[1]), 1); k = c(); s.assertEqual(len(kos(k, 'tus("ctrl+l")\nyaz("a")\nyaz("ornek.example\\n")', istek=i)[1]), 1); k = c(); s.assertEqual(len(kos(k, 'tus("ctrl+l")\nyaz("evil.example\\n")', istek=i)[1]), 1)

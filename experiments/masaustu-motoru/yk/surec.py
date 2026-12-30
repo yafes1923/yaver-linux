@@ -65,12 +65,14 @@ class Surec:
         self.sure, self.no, self.bekleyen = a.sure, 0, []
         self.g, self.mesgul, self.bitis = 0, "", 0.0  # görev no; motorun şu an yaptığı ("açılış", "görev", "yeni", ""); dur'dan sonraki son an
         from .defter import Defter
+        from .hakem import Hakem
         from .muhafiz import yasak_listesi
         from .vekil import Vekil
         self.defter = Defter(a.kayit)
         try:
             self.c = Cekirdek(lambda is_, b, s, hata: self.yolla(is_=is_, tur=TUR.get(is_, "eylem"), b=b, s=s, hata=hata))
-            self.m = Muhafiz(self.c, _Onay(self.onay, a.sure), self.defter, yasakli=yasak_listesi(a.yasak))
+            self.m = Muhafiz(self.c, _Onay(self.onay, a.sure), self.defter, yasakli=yasak_listesi(a.yasak), kip=getattr(a, "kip", "oneri"))
+            self.defter.yaz("kip ayarlandı", kip=self.m.kip)
             self.m.canli = self.canli
             (biz, onun), (mbiz, monun) = socket.socketpair(), socket.socketpair()
             iz = os.open(Path(a.kayit) / "motor-hata.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)  # motor uçbirime yazamaz; boyu sınırlı
@@ -80,6 +82,7 @@ class Surec:
             onun.close()
             monun.close()
             self.v = Vekil(a.model_hatti, a.model, mbiz, lambda: self.m.istek is not None and not self.m.durdu, lambda: self.m.son_resim, lambda tur, **k: self.defter.hata(tur, str(k)))
+            self.m.hakem = Hakem(self.v.hakem_sor)
         except BaseException as e:
             self.defter.hata("açılış", e)
             raise
@@ -344,6 +347,7 @@ def muhafiz_ana(l: list[str]) -> int:
     p.add_argument("--kayit", required=True, help="günlük klasörü")
     p.add_argument("--yasak", help="kullanıcının yasak listesi")
     p.add_argument("--sure", type=float, default=60.0, help="onay süresi (sn)")
+    p.add_argument("--kip", choices=("oneri", "tam"), default="oneri", help="çalışma kipi (varsayılan: oneri)")
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     a = p.parse_args(l)
     ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE: aynı kullanıcının sıradan bir programı /proc üzerinden hatlara ve belleğe ulaşamasın

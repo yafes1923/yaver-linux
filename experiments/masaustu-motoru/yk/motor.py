@@ -10,7 +10,8 @@ from typing import Any, Callable, Iterator
 
 from .cekirdek import Hata
 from .goz import ETKIN, GORUNUR, ISARETLI, ODAKTA, SECILI, TUR, Ekran, Goz, Oge, anlat, bul, sade, tam_gecer, tarayici
-from .kapi import tuslar
+from .kapi import ISTENMEDI, _ad_dislandi, _eylem_grubu_istekte, tuslar
+from .istek import parcalar
 from .model import ModelHatasi
 from .muhafiz import Red
 
@@ -18,6 +19,7 @@ KURAL = """Sen Yaver Kontrol'ün planlayıcısısın. KDE masaüstünü aşağı
 Satırlar sen yazarken sırayla yürütülür. Motor her hedefi adıyla, ekranda belirene dek arar. Bu yüzden henüz görünmeyen pencere, menü ve düğmeleri de adıyla yaz ve işi MÜMKÜNSE TEK SEFERDE bitir.
 
 ac("program adı")          programı açar, penceresini bekler
+ac("dolphin", klasör="/tam/yol")  klasör açmak için bunu kullan, adres çubuğuna yazma
 ayar("sayfa adı")          Sistem Ayarları'nı bu sayfada açar
 pencere("ad")              açık pencereyi öne alır (program adı ya da başlığından bir parça)
 bas("ad")                  adı bu olan düğme, sekme, bağlantı, satır… ; bas(12) listedeki 12 numara. Ekler: tur="sekme", kez=2 (çift), sag=True
@@ -79,6 +81,36 @@ def coz(satir: str) -> tuple[str, list[Any], dict[str, Any]] | None:
         raise Olmadi(f"anlaşılmayan satır: {s[:100]}") from None
 
 
+def _istegin_kendisi(red_nedeni: str, soru: str, istek: str) -> bool:
+    """(b) türünden 'istenmedi' reddi alan iş kullanıcının olumlu isteğinin kendisi mi."""
+    if not istek or not red_nedeni or ISTENMEDI not in red_nedeni:
+        return False
+    olumlu = " . ".join(parcalar(istek))
+    if not olumlu:
+        return False
+    konu = red_nedeni.split(":", 1)[0].strip()
+    m = re.search(r"\(([^)]+)\)", konu)
+    if m:
+        ad = m.group(1).strip()
+        if _ad_dislandi(ad, istek):
+            return False
+        return bool(re.search(rf"(?<!\w){re.escape(sade(ad))}(?!\w)", olumlu))
+    konu_s = sade(konu)
+    grup_harita = {
+        "silme": "silme",
+        "kalıcı silme": "silme",
+        "taşıma": "tasima",
+        "kesme": "tasima",
+        "kopyalama": "kopyala",
+        "oluşturma": "olustur",
+        "çalıştırma": "calistir",
+    }
+    for anahtar, grup in grup_harita.items():
+        if anahtar in konu_s:
+            return _eylem_grubu_istekte(grup, istek)
+    return False
+
+
 class Motor:
     def __init__(self, c: Any, iz: Callable[..., None] | None = None) -> None:
         self.c, self.goz, self.iz = c, Goz(c), iz or (lambda **k: None)
@@ -91,6 +123,8 @@ class Motor:
         self.onceki: Ekran | None = None      # son değiştiren adımdan hemen önceki ekran
         self.gosterilen: Ekran | None = None  # modelin gördüğü ekran; numaralar yalnız onundur
         self.yazilan: list[str] = []          # motorun kendi yazdıkları: ekranda durması kanıt sayılmaz
+        self.istenmedi_ret = ""               # son (b) istenmedi reddi
+        self.istenmedi_denendi = False        # görev metni yeniden okunup bir kez denendi mi
 
     # --- okuma ---
     def bak(self, menu: bool = False) -> Ekran:
@@ -322,7 +356,8 @@ class Motor:
                 raise Olmadi(f"“{ad}” penceresi açık değil")
             self.c.sor("bekle", surum=d["surum"], ms=300)
 
-    def ac(self, ad: str) -> None:
+    def ac(self, ad: str, klasör: str = "", klasor: str = "") -> None:
+        hedef_klasor = klasör or klasor
         pr = self.c.sor("program", ad=str(ad))
         if pr is None:
             raise Olmadi(f"“{ad}” adında kurulu program yok")
@@ -331,12 +366,14 @@ class Motor:
         ait = lambda p: sade(p["sinif"]) == wm or sade(p["sinif"]) in (k, k.split(".")[-1]) or k.split(".")[-1] == sade(p["sinif"]).split(".")[-1]
         d = self.goz.pencereler()
         var = [p for p in reversed(d["liste"]) if p["normal"] and ait(p)]
-        if var:
+        if var and not hedef_klasor:
             if not self.c.sor("one_al", id=var[0]["id"]):
                 raise Olmadi(f"“{ad}” penceresi öne gelmedi")
             return
         eski = {p["id"] for p in d["liste"]}
-        pid = self.c.sor("baslat", kimlik=kimlik)
+        eski_baslik = {p["id"]: p["baslik"] for p in var}
+        pid = self.c.sor("baslat", kimlik=kimlik, **({"klasor": str(hedef_klasor)} if hedef_klasor else {}))
+        hedef_ad = sade(hedef_klasor.rstrip("/").rsplit("/", 1)[-1]) if hedef_klasor else ""
         bas_an = time.monotonic()
         son = bas_an + 25
         while time.monotonic() < son:
@@ -345,6 +382,12 @@ class Motor:
                 self.c.sor("one_al", id=yeni[-1]["id"])
                 self._hazir()
                 return
+            if hedef_klasor and var:
+                degisen = [p for p in d["liste"] if p["id"] in eski_baslik and p["normal"] and (p["baslik"] != eski_baslik[p["id"]] or (hedef_ad and hedef_ad in sade(p["baslik"])))]
+                if degisen:
+                    self.c.sor("one_al", id=degisen[-1]["id"])
+                    self._hazir()
+                    return
             d = self.c.sor("bekle", surum=d["surum"], ms=500)
         raise Olmadi(f"“{ad}” 25 saniyede pencere açmadı")
 
@@ -429,7 +472,15 @@ class Motor:
         if ad == "gor":
             raise Dur("gor")
         if ad == "sor":
-            raise Dur("sordu", str(a[0]) if a else "")
+            soru_metin = str(a[0]) if a else ""
+            if (
+                self.istenmedi_ret
+                and not self.istenmedi_denendi
+                and _istegin_kendisi(self.istenmedi_ret, soru_metin, self.istek)
+            ):
+                self.istenmedi_denendi = True
+                raise Dur("yeniden_dene", self.istenmedi_ret.split(":", 1)[0][:80])
+            raise Dur("sordu", soru_metin)
         if ad not in self.EYLEM:
             raise Olmadi(f"böyle bir işlev yok: {ad}")
         t = time.monotonic()
@@ -491,6 +542,7 @@ class Motor:
     def _calistir(self, r: Sonuc, istek: str, model, en_cok: int) -> Sonuc:
         self.istek, self.yazilan, self.onceki = istek, [], None
         self.degisti, self.kanit = False, "yok"
+        self.istenmedi_ret, self.istenmedi_denendi = "", False
         self.ilk = self._bak()
         sekme = "sekme" in sade(istek)
         ekran = self._goster(self.ilk, sekme)
@@ -509,20 +561,28 @@ class Motor:
                         yapilan.append(y)
                         r.adim.append(y)
             except Olmadi as e:
+                if ISTENMEDI in str(e):
+                    self.istenmedi_ret = str(e)
                 neden = f"DURDU: {satir.strip()[:160]} → {e}"
                 r.adim.append(neden)
                 bastan = model.kes() is False
             except Dur as d:
-                if d.tur not in ("bak", "gor"):
+                if d.tur == "yeniden_dene":
+                    neden = f"KULLANICIYA SORULMADI: reddedilen iş ({d.metin}) görevin kendisi olabilir. Görev metnini yeniden oku ve kullanıcıya sormadan bir kez başka yol dene."
+                    r.adim.append(neden)
+                    model.kes()
+                    bastan = True
+                elif d.tur not in ("bak", "gor"):
                     r.durum, r.yanit, r.kanit = {"bitti": "bitti", "sordu": "sordu"}.get(d.tur, "reddedildi"), d.metin, self.kanit
                     model.kes()
                     return r
-                if d.tur == "gor":
-                    try:
-                        resim = self._resim()
-                    except (Olmadi, Hata) as e:
-                        neden = f"resim verilemedi: {e}"
-                bastan = model.kes() is False
+                else:
+                    if d.tur == "gor":
+                        try:
+                            resim = self._resim()
+                        except (Olmadi, Hata) as e:
+                            neden = f"resim verilemedi: {e}"
+                    bastan = model.kes() is False
             except ModelHatasi as e:  # yapılan adımlar kaybolmaz: bir kez, yeni konuşmada kaldığı yerden
                 hata += 1
                 r.adim.append(f"MODEL HATASI: {e}")

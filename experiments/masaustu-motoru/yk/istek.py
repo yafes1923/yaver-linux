@@ -37,11 +37,17 @@ EN_ONCE = re.compile(r"\W*(?:(?:please|now|first|just|finally|next|go ahead|(?:m
 EN_SONRA = re.compile(r"\W*(?:(?:button|link|tab|icon|menu|option|box|checkbox|item)\b\W*)?(?:(?:in|on|of|from) (?:the )?[\w' \-]{1,40}?|at the (?:top|bottom|left|right|side)[\w' \-]{0,30}?|to [\w' \-]{1,60}?)?\W*(?:please|now|for me)?\W*")
 ETKEN = re.compile(r"\b(?:aç|gir|git|bul|ara|oku|bak|yaz|kapat|çık|başlat|çalıştır|geç|kullan|seç|yap|uygula|ayarla|değiştir|getir|göster|söyle|indir|hesapla)(?:[ıiuü]p|y[ıiuü]p|y?[ıiuü]n(?:[ıiuü]z)?|[aeıiuü]?r m[ıiuü]s[ıi]n\w*)?(?!\w)|\b(?:open|go|find|search|read|visit|start|launch|use|close|quit|exit|set|change|switch|select|look|show)\b")
 TIRNAK = re.compile(r"\"([^\"]*)\"|“([^”]*)”|«([^»]*)»|„([^“”]*)[“”]|(?<!\w)['‘]([^\n]+?)['’](?!\w)")
+_YOL_PARCA = re.compile(r"(?<!\w)/(?:[^\s/,;:]+/)*[^\s/,;:]+")
 
 
 def _gecer(k: re.Pattern, s: str) -> bool:
     """Türkçe ve İngilizce küçültme ayrı denenir: "WITHOUT" Türkçede "wıthout" olur."""
     return bool(k.search(s) or k.search(s.replace("ı", "i")))
+
+
+def _olumsuz_mu(s: str) -> bool:
+    """Olumsuzluk denetimi: mutlak klasör/dosya yolları içindeki 'home' gibi sözler olumsuzluk sayılmaz."""
+    return _gecer(OLUMSUZ, _YOL_PARCA.sub(" ", s))
 
 
 def _cumleler(istek: str) -> list[tuple[str, bool, bool]]:
@@ -59,7 +65,7 @@ def parcalar(istek: str, dar: bool = False) -> list[str]:
             continue
         s = SAYI.sub(" ", s)
         geri = _gecer(GERI, s) or _gecer(ONAY, BITINCE.sub(" ", s))  # "bitince haber ver", "Signal'i aç"
-        if not (_gecer(OLUMSUZ, s) or geri):
+        if not (_olumsuz_mu(s) or geri):
             cik.append(s)
             continue
         if cik and (geri or len(s.split()) <= 2 or _gecer(ZAMIR, s)):
@@ -69,7 +75,7 @@ def parcalar(istek: str, dar: bool = False) -> list[str]:
         if not dar or geri:
             continue
         for p in re.split(r",|\b(?:ve|sonra|ama|fakat|ancak|and|then)\b|(?<!thing )(?<!all )\bbut\b", s):
-            if not (_gecer(OLUMSUZ, p) or _gecer(GERI, p)):
+            if not (_olumsuz_mu(p) or _gecer(GERI, p)):
                 if ETKEN.search(p):  # "a.com, b.com adreslerini açma": eylemi olmayan parça da olumsuzdur
                     cik.append(p)
             elif ":" in p:

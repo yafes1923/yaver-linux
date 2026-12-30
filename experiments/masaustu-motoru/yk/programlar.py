@@ -14,7 +14,8 @@ class Programlar:
     def __init__(self) -> None:
         self.l: list[tuple[str, set[str], str]] = []  # kimlik, adlar, komut
         self.sinif: dict[str, str] = {}  # kimlik -> StartupWMClass
-        self.gorunen: dict[str, set[str]] = {}  # kimlik -> ekranda görünen adlar (izin yalnız bunlara bakar)
+        self.gorunen: dict[str, set[str]] = {}  # kimlik -> ekranda görünen adlar (oneri kipinde izin yalnız bunlara bakar)
+        self.tr_adlar: dict[str, set[str]] = {}  # kimlik -> Name/GenericName/Keywords (tr ve temel)
         self.tarayici: set[str] = set()  # web tarayıcılarının pencere sınıfları
         dil = (os.environ.get("LANG") or "tr").split("_")[0]
         gor = set()
@@ -37,9 +38,14 @@ class Programlar:
                     self.sinif[f.stem] = sade(d["StartupWMClass"])
                 kimlik = f.stem + ("\0" if d.get("NoDisplay") == "true" else "")
                 self.gorunen[kimlik] = {sade(x) for x in (d.get(f"Name[{dil}]"), d.get("Name")) if x}
+                tr_set = {sade(x) for x in (d.get(f"Name[{dil}]"), d.get("Name[tr]"), d.get("Name"), d.get(f"GenericName[{dil}]"), d.get("GenericName[tr]"), d.get("GenericName")) if x}
+                for kw_alan in (f"Keywords[{dil}]", "Keywords[tr]", "Keywords"):
+                    if kw := d.get(kw_alan):
+                        tr_set |= {sade(x) for x in kw.split(";") if x.strip()}
+                self.tr_adlar[kimlik] = tr_set
                 if "WebBrowser" in (d.get("Categories") or ""):
                     self.tarayici |= {sade(x) for x in (f.stem, f.stem.split(".")[-1], d.get("StartupWMClass")) if x}
-                self.l.append((f.stem + ("\0" if d.get("NoDisplay") == "true" else ""), ad, d["Exec"]))
+                self.l.append((kimlik, ad, d["Exec"]))
 
     def bul(self, ad: str, ayar: bool = False) -> tuple[str, str] | None:
         a = sade(ad)
@@ -54,3 +60,8 @@ class Programlar:
     def ac(komut: str) -> subprocess.Popen:
         k = [x for x in shlex.split(komut) if not (len(x) == 2 and x[0] == "%")]
         return subprocess.Popen(k, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, cwd=str(Path.home()))
+
+    @staticmethod
+    def ac_klasor(komut: str, klasor: str) -> subprocess.Popen:
+        exe = shlex.split(komut)[0]
+        return subprocess.Popen([exe, "--", klasor], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, cwd=str(Path.home()))
