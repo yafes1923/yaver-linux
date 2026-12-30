@@ -1007,12 +1007,14 @@ class AuthorizationEngine:
                 calls += calls_of("desktop.run_batch", {"steps": steps})
             except Exception:
                 calls.append(Call("system", sure=False))  # what it does is not known: with a ban in force the owner is asked
+        extra_file_calls = file_calls(capability, p)
+        judge_calls = calls + [c for c in extra_file_calls if c.kind != "remove"]
         with self._lock:
             scope = self._scopes_by_conversation.get(cid)
             state, why = self.owner.judge(cid, capability, p, instruction="" if is_continuation_instruction(instruction) else instruction,
-                                          kept=scope.instruction_text if scope is not None else "", mark=FOLLOW_UP_MARK, calls=calls)
+                                          kept=scope.instruction_text if scope is not None else "", mark=FOLLOW_UP_MARK, calls=judge_calls)
             if state != HARD:
-                elsewhere, reason = self.owner.judge_standing(cid, calls + file_calls(capability, p), text=instruction, said_at=said_at, last=only_hard)
+                elsewhere, reason = self.owner.judge_standing(cid, calls + extra_file_calls, text=instruction, said_at=said_at, last=only_hard)
                 if elsewhere == HARD or elsewhere and not state:
                     state, why = elsewhere, reason
         return (state, why) if state == HARD or not only_hard else ("", "")

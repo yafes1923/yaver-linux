@@ -137,12 +137,24 @@ def _settings_files(p: dict[str, Any]) -> list[Call]:
     return out + [Call(domain, "any", _names(path.rsplit("/", 1)[-1]), sure) for path in paths for domain, sure, rule in _SETTINGS_FILES if rule.search(fold(path))]
 
 
+def _file_targets(*raw_paths: Any) -> tuple[str, ...]:
+    names = []
+    for x in raw_paths:
+        if not x:
+            continue
+        base = str(x).rsplit("/", 1)[-1]
+        stem = base.rsplit(".", 1)[0] if "." in base and len(base.rsplit(".", 1)[1]) <= 5 else base
+        names.append(stem if len(re.sub(r"[^a-z0-9]+", "", fold(stem))) >= 3 else base)
+    return _names(*names)
+
+
 def file_calls(capability: str, params: dict[str, Any] | None) -> list[Call]:
-    """Files put in the trash. In the chat itself the file rules ask about them; a ban of another chat has to know as well."""
-    if capability not in ("files.trash", "files.trash_batch"):
+    """Files put in the trash or restored. In the chat itself the file rules ask about them; a ban of another chat has to know as well."""
+    if capability not in ("files.trash", "files.trash_batch", "files.restore_trashed"):
         return []
     p = params if isinstance(params, dict) else {}
-    return [Call("content", "remove", _names(*(str(x).rsplit("/", 1)[-1] for x in (p.get("path"), *(p["paths"] if isinstance(p.get("paths"), (list, tuple)) else [p.get("paths")])) if x)), False)]
+    kind = "remove" if capability in ("files.trash", "files.trash_batch") else "any"
+    return [Call("content", kind, _file_targets(p.get("path"), *(p["paths"] if isinstance(p.get("paths"), (list, tuple)) else [p.get("paths")])), False)]
 
 
 def calls_of(capability: str, params: dict[str, Any] | None, seen: dict[str, Any] | None = None, *, depth: int = 0) -> list[Call]:
@@ -490,7 +502,11 @@ def _about(s: _Said, call: Call, earlier: list[_Said]) -> str:
     rest = [w for w in words if not _FILL.match(w) or _GENERAL.match(w)]
     others = any(_OTHERS.match(w) for w in rest)
     if call.domain == "content":
-        return "" if s.kind != "remove" else "domain" if not s.ban else "others" if others else "all"
+        if s.kind not in ("remove", "any") or (s.kind == "any" and not _CONTENT_RE.search(s.text)):
+            return ""
+        if call.targets and re.search(r"\b[\w-]+·[\w]{1,5}\b", s.text) and not others:
+            return ""
+        return "domain" if not s.ban else "others" if others else "all"
     if call.domain == "packages" and s.kind in ("on", "off"):
         return ""  # "hiçbir uygulamayı kapatma" is about running programs, not about what is installed
     pattern = _DOMAINS.get(call.domain)
@@ -629,7 +645,8 @@ def _standing_sentences(message: str, before: str = "") -> list[tuple[str, bool,
 def stands_against(ban: Standing, call: Call, *, asked_since: bool = False) -> tuple[str, str]:
     """What a ban of another chat means for this call. ``asked_since``: the owner asked for this very thing after that ban."""
     bans, _wants, _near = _weigh(ban.text, call)
-    if call.domain == "content" and not _CONTENT_RE.search(fold(ban.text)):
+    if call.domain == "content" and not _CONTENT_RE.search(fold(ban.text)) and not any(
+            about == "name" and "." in fold(ban.text).replace("·", ".") for _, about in bans):
         return FREE, ""  # "o paketi asla kaldırma" is not about files
     # Without its chat nobody can tell what a lone "bunu" was, and "hiçbir şeyi değiştirme" was that task's own limit unless said for good.
     # A ban on another single thing of the same kind ("yazıcı servisi") may mean this one under another name, as long as nobody asked for it.
