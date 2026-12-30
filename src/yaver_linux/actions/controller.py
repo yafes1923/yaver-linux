@@ -898,15 +898,28 @@ class ActionService(QObject):
      return
     if value.get('choices'):
      self._assumed_note=''
-     self._choices=value['choices'][:3];self._choice_action='steam.play' if value.get('game_choices') else action;self._choice_deadline=time.monotonic()+60
+     choice_action='steam.play' if value.get('game_choices') else action
+     filtered=[]
+     for item in value['choices']:
+      c_params={'game':item.get('id','')} if value.get('game_choices') else {'app':item.get('id') or item.get('name','')}
+      ban_kind,_ban_why=self._check_ban(choice_action,c_params)
+      if ban_kind!='hard':
+       filtered.append(item)
+     if not filtered:
+      ban_kind,ban_why=self._check_ban(choice_action,{'game':value['choices'][0].get('id','')} if value.get('game_choices') else {'app':value['choices'][0].get('id') or value['choices'][0].get('name','')})
+      raise PolicyError(ban_why or 'Kullanıcı yasağı nedeniyle uygulama seçimi engellendi.')
+     self._choices=filtered;self._choice_action=choice_action;self._choice_deadline=time.monotonic()+60
      self._status=str(value.get('prompt') or ('Birden fazla oyun var. Sohbetteki işlem kartından oyun adını ve AppID değerini seç; henüz başlatılmadı.' if value.get('game_choices') else 'Birden fazla veya benzer uygulama var. Sohbetteki işlem kartından doğru uygulamayı seç; henüz açılmadı.'))
     else:
      self._assumed_note=str(value.get('assumed_note') or '')
      target=json.loads(value['target'])
      if target.get('game'):
       action='steam.play';params={'game':target['game']['appid']}
+     resolved_params=params if action=='steam.play' else {'app':target['id']}
+     ban_kind,ban_why=self._check_ban(action,resolved_params)
+     if ban_kind=='hard':raise PolicyError(ban_why)
      if action=='desktop.close' and mode!=Mode.ADVICE:target['window_proof']=self.window_control.snapshot(target)
-     self.plan=make_plan(action,params if action=='steam.play' else {'app':target['id']},mode,json.dumps(target,sort_keys=True))
+     self.plan=make_plan(action,resolved_params,mode,json.dumps(target,sort_keys=True))
      from dataclasses import replace
      self.plan=replace(self.plan,id=self._request_id)
      state='Planlandı' if mode==Mode.ADVICE else 'Onay bekliyor'
